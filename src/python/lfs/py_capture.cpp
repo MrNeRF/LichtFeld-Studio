@@ -218,21 +218,46 @@ namespace lfs::python {
                         throw std::out_of_range("lens index exceeds maximum supported lenses (32)");
                     if (lens < spec.static_lens_valid_mask.size())
                         spec.static_lens_valid_mask[lens] = {};
+                    if (lens < spec.external_static_lens_valid_mask.size())
+                        spec.external_static_lens_valid_mask[lens] = {};
                 },
                 nb::arg("lens"))
             .def(
+                "set_clip_mask",
+                [](slam::CaptureMaskSpec& spec, const size_t lens, const uint64_t first, const uint64_t stop,
+                   const PyTensor& mask) {
+                    if (lens >= slam::CaptureMaskSpec::kMaxMaskLenses || first >= stop)
+                        throw std::invalid_argument("Invalid Capture clip mask range");
+                    auto valid = slam::normalizeBinaryMaskU8(mask.tensor());
+                    if (!valid.is_valid())
+                        throw std::invalid_argument("Capture clip mask must be a uint8 image");
+                    for (auto& clip : spec.clip_masks) {
+                        if (clip.lens != lens || clip.stop <= first || stop <= clip.first)
+                            continue;
+                        if (clip.first != first || clip.stop != stop)
+                            throw std::invalid_argument("Overlapping Capture clip mask ranges");
+                        clip.valid = std::move(valid);
+                        return;
+                    }
+                    spec.ensureLensCount(lens + 1);
+                    spec.clip_masks.push_back({lens, first, stop, std::move(valid)});
+                },
+                nb::arg("lens"), nb::arg("first"), nb::arg("stop"), nb::arg("mask"))
+            .def(
                 "set_frame_mask",
-                [](slam::CaptureMaskSpec& spec, const size_t lens, const uint64_t frame_index, const PyTensor& mask) {
+                [](slam::CaptureMaskSpec& spec, const size_t lens, const uint64_t frame_index, const PyTensor& mask,
+                   const bool replaces_static) {
                     if (lens >= slam::CaptureMaskSpec::kMaxMaskLenses)
                         throw std::out_of_range("lens index exceeds maximum supported lenses (32)");
                     spec.ensureLensCount(lens + 1);
                     auto norm = slam::normalizeBinaryMaskU8(mask.tensor());
                     if (norm.is_valid())
-                        spec.frame_valid_masks[lens][frame_index] = std::move(norm);
+                        spec.frame_valid_masks[lens][frame_index] = {
+                            std::move(norm), replaces_static, replaces_static, true};
                     else
                         spec.frame_valid_masks[lens].erase(frame_index);
                 },
-                nb::arg("lens"), nb::arg("frame_index"), nb::arg("mask"),
+                nb::arg("lens"), nb::arg("frame_index"), nb::arg("mask"), nb::arg("replaces_static") = false,
                 "Set per-frame valid-pixel mask (uint8 2D tensor, nonzero=valid, 0=masked).")
             .def(
                 "set_frame_mask_path",
@@ -326,6 +351,8 @@ namespace lfs::python {
                 for (const auto& [src_idx, p] : job.allMaskPaths())
                     out[nb::cast(src_idx)] = core::path_to_utf8(p);
                 return out; })
+            .def("mask_count", [](const slam::CaptureMaskRangeJob& job) {
+                return job.allMaskPaths().size(); })
             .def("populate_mask_spec", &slam::CaptureMaskRangeJob::populateMaskSpec, nb::arg("spec"));
 
         nb::class_<slam::CaptureSource>(

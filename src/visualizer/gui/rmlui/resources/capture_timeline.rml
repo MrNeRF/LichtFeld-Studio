@@ -2,9 +2,11 @@
 <head>
   <link type="text/template" href="docked_panel.rml"/>
   <link type="text/rcss" href="capture_timeline.rcss"/>
+  <link type="text/rcss" href="capture_mask_tools.rcss"/>
+  <link type="text/template" href="capture_mask_tools.rml"/>
 </head>
 <body template="docked-panel" data-model="capture_timeline">
-  <div id="cs-dock" class="cs-dock">
+  <div id="cs-dock" class="cs-dock" data-class-mask-preview-expanded="mask_preview_expanded">
 
     <div id="cs-media" class="cs-media">
       <div class="cs-preview-chrome" data-if="show_video_chrome">
@@ -27,14 +29,14 @@
       <div class="cs-wells" data-if="dock_wells">
         <div id="cs-well-0" class="cs-well">
           <span class="cs-well-label">{{lens0_label}}</span>
-          <div id="cs-img-0" class="cs-well-img"></div>
+          <div id="cs-img-0" class="cs-well-img" data-pointer-drag="0"><div id="cs-img-0-cursor" class="capture-brush-cursor"></div></div>
           <span class="cs-spinner cs-preview-spinner" data-if="preview_pending" data-class-is-spinning="preview_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span>
           <span class="cs-well-empty" data-if="!has_frames">{{empty_text}}</span>
           <span class="cs-well-foot" data-if="show_foot">{{lens0_foot}}</span>
         </div>
         <div id="cs-well-1" class="cs-well" data-if="show_second_well">
           <span class="cs-well-label">{{lens1_label}}</span>
-          <div id="cs-img-1" class="cs-well-img"></div>
+          <div id="cs-img-1" class="cs-well-img" data-pointer-drag="0"><div id="cs-img-1-cursor" class="capture-brush-cursor"></div></div>
           <span class="cs-spinner cs-preview-spinner" data-if="preview_pending" data-class-is-spinning="preview_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span>
           <span class="cs-well-empty" data-if="!has_frames">{{empty_text}}</span>
           <span class="cs-well-foot" data-if="show_foot">{{lens1_foot}}</span>
@@ -47,6 +49,7 @@
       </div>
     </div>
 
+    <div class="capture-mask-tools" data-if="show_mask_tools"><template src="capture-mask-tools"></template></div>
     <div id="cs-lanes" class="cs-lanes">
       <div class="cs-transport">
         <button class="btn btn--secondary cs-tbtn" data-event-click="step_back" data-if="scrub_mode" data-attrif-disabled="!can_transport" title="@tr:video_extractor.step_backward" data-attr-aria-label="step_back_label"><img class="cs-step-icon" src="../icon/sequencer/skip-back.png"/></button>

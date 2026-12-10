@@ -168,7 +168,9 @@ class CaptureMaskSpec:
 
     def clear_static_lens_mask(self, lens: int) -> None: ...
 
-    def set_frame_mask(self, lens: int, frame_index: int, mask: lichtfeld.Tensor) -> None:
+    def set_clip_mask(self, lens: int, first: int, stop: int, mask: lichtfeld.Tensor) -> None: ...
+
+    def set_frame_mask(self, lens: int, frame_index: int, mask: lichtfeld.Tensor, replaces_static: bool = False) -> None:
         """
         Set per-frame valid-pixel mask (uint8 2D tensor, nonzero=valid, 0=masked).
         """
@@ -208,6 +210,8 @@ class CaptureMaskRangeJob:
     def preview_mask(self, source_frame: int) -> object: ...
 
     def mask_paths(self) -> dict: ...
+
+    def mask_count(self) -> int: ...
 
     def populate_mask_spec(self, spec: CaptureMaskSpec) -> None: ...
 

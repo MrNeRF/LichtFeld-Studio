@@ -11,6 +11,7 @@ import os
 import re
 import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from _lfs_path_io import Path, logical_path
 from typing import Any
@@ -178,6 +179,7 @@ class CaptureController(SlamHandoffMixin):
         self.lanes_rev = 0
         self.range_rev = 0
         self.wells_rev = 0
+        self.paint_rev = [0, 0]
         self.frame_preview_revision = 0
 
         # Unified Mask state (Stage 3) — all masks are CPU uint8 lf.Tensors
@@ -190,11 +192,11 @@ class CaptureController(SlamHandoffMixin):
         self.sam = mk.SamBridge(os.path.join(_work_root(), "sam_frames"))
         self.sam_points: dict[tuple[int, int], list[tuple[float, float, bool]]] = {}
         self.sam_boxes: dict[tuple[int, int], tuple[float, float, float, float]] = {}
-        self.sam_seed_lens: int | None = None
-        self.sam_seed_frame: int | None = None
-        self.mask_range_jobs: dict[int, Any] = {}
+        self.sam_seeds: dict[int, tuple[int, int]] = {}
+        self.sam_clip_enabled: dict[int, bool] = {}
+        self.mask_range_jobs: dict[tuple[int, int], Any] = {}
         self.mask_range_status: dict[str, Any] = {}
-        self._active_range_job_lens: int | None = None
+        self._active_range_job: tuple[int, int] | None = None
         self.coverage = [
             {"rim": 0.0, "paint": 0.0, "sam": 0.0, "masked": 0.0},
             {"rim": 0.0, "paint": 0.0, "sam": 0.0, "masked": 0.0},
@@ -203,12 +205,13 @@ class CaptureController(SlamHandoffMixin):
         self.brush_px = 16.0
         self.paint_scope = "static"
         self.static_paint: list[lf.Tensor | None] = [None, None]
+        self.clip_paint: dict[int, list[lf.Tensor | None]] = {}
         self.frame_add: dict[tuple[int, int], lf.Tensor] = {}
         self.frame_erase: dict[tuple[int, int], lf.Tensor] = {}
         self.brush_cursor: tuple[int, float, float] | None = None
         self._stroke = None
-        self._last_cov = 0.0
-        self._last_cursor = 0.0
+        self._stroke_history = None
+        self._mask_edit_identity = object()
 
         # SLAM state (Stage 4)
         self.session = None
@@ -417,8 +420,8 @@ class CaptureController(SlamHandoffMixin):
             (self.slam_phase == "done" and self.handoff_phase != "handed_off")
             or self.range_in != 0.0 or self.range_out != self.duration or self.excluded or self.density != "all" or self.capture_range.clip_density
             or self.mask_presets != self._default_mask_presets(self.is_fisheye)
-            or self.sam_single or self.sam_points or self.sam_boxes or self.mask_range_jobs
-            or self._active_range_job_lens is not None or any(x is not None for x in self.static_paint)
+            or self.sam_clip_enabled or self.sam_single or self.sam_points or self.sam_boxes or self.mask_range_jobs
+            or self._active_range_job is not None or self.clip_paint or any(x is not None for x in self.static_paint)
             or self.frame_add or self.frame_erase
         )
         if not has_edits:
@@ -1147,7 +1150,7 @@ class CaptureController(SlamHandoffMixin):
             self.frame_preview_failed = False
             self.touch()
         with self._frame_lock:
-            self._pending_frame = (source, idx, self.review_preview_dim if self.stage != 3 else 0)
+            self._pending_frame = (source, idx, self.review_preview_dim)
             if self._frame_worker_busy:
                 return
             self._frame_worker_busy = True
@@ -1483,42 +1486,71 @@ class CaptureController(SlamHandoffMixin):
     def _lens_shape(self, lens: int) -> tuple[int, int]:
         frame = self.displayed[1] if lens == 0 else self.displayed[2]
         if frame is not None:
-            return int(frame.shape[0]), int(frame.shape[1])
+            h, w = int(frame.shape[0]), int(frame.shape[1])
+            limit = mk.PREVIEW_PX if self.lens_count > 1 else MONO_FRAME_PREVIEW_MAX_DIM
+            scale = min(1.0, limit / max(h, w))
+            return max(1, round(h * scale)), max(1, round(w * scale))
         c = self.circles[lens] if lens < len(self.circles) else None
         if c is not None:
             return int(c.shape[0]), int(c.shape[1])
         return (mk.PREVIEW_PX, mk.PREVIEW_PX)
 
-    def brush_preview_radius(self, lens: int) -> float:
-        # Brush size is expressed in pixels at the original preview resolution.
-        extent = max(self._lens_shape(lens))
-        return self._brush_radius_fraction(extent) * extent
-
     def _brush_radius_fraction(self, extent: int) -> float:
         return self.brush_px / max(1, min(extent, mk.PREVIEW_PX))
 
+    def _mask_clip(self, frame: int) -> int:
+        return int(self.source.clip_index_for_frame(frame)) if len(self.clips) > 1 else 0
+
+    def _sam_enabled_in_clip(self, clip: int) -> bool:
+        if len(self.clips) > 1:
+            return self.sam_clip_enabled.get(clip, False)
+        return bool(self.mask_presets.get("operator"))
+
+    def sam_enabled_for(self, frame: int) -> bool:
+        return self._sam_enabled_in_clip(self._mask_clip(frame))
+
+    def has_sam_edit(self) -> bool:
+        clip = self._mask_clip(self.frame)
+        return clip in self.sam_seeds or any(index == clip for index, _ in self.mask_range_jobs)
+
     def sam_mask_for(self, lens: int, frame_idx: int) -> lf.Tensor | None:
-        if not self.mask_presets.get("operator", True):
+        if not self.sam_enabled_for(frame_idx):
             return None
         h, w = self._lens_shape(lens)
-        job = self.mask_range_jobs.get(lens)
-        if job is not None:
-            pm = job.preview_mask(int(frame_idx))
-            if pm is not None:
-                return mk.valid_to_masked(pm, h, w)
-        return self.sam_single.get((lens, frame_idx))
+        key = (lens, frame_idx)
+        single = self.sam_single.get(key)
+        job = self.mask_range_jobs.get((self._mask_clip(frame_idx), lens))
+        tracked = mk.valid_to_masked(job.preview_mask(int(frame_idx)), h, w) if job is not None else None
+        erase = self.frame_erase.get(key)
+        if tracked is None and erase is None:
+            return single
+        if single is None and erase is None:
+            return tracked
+        return lf.capture.combine_paint_masked_u8(h, w, tracked, single, erase)
+
+    def _static_paint_for(self, frame: int, *, create=False):
+        if len(self.clips) <= 1:
+            return self.static_paint
+        index = self._mask_clip(frame)
+        if create:
+            return self.clip_paint.setdefault(index, [None, None])
+        return self.clip_paint.get(index, (None, None))
 
     def user_paint(self, lens: int, frame_idx: int) -> lf.Tensor | None:
-        st = self.static_paint[lens] if lens < len(self.static_paint) else None
+        st = self._static_paint_for(frame_idx)[lens]
         add = self.frame_add.get((lens, frame_idx))
         erase = self.frame_erase.get((lens, frame_idx))
+        if add is None and erase is None:
+            return st
+        if st is None and erase is None:
+            return add
         if st is None and add is None:
             return None
         h, w = self._lens_shape(lens)
         return lf.capture.combine_paint_masked_u8(h, w, st, add, erase)
 
     def has_static_paint(self) -> bool:
-        return any(mk.any_nonzero(p) for p in self.static_paint)
+        return any(mk.any_nonzero(p) for p in self._static_paint_for(self.frame))
 
     def has_frame_paint(self) -> bool:
         return any(mk.any_nonzero(m) for m in self.frame_add.values()) or any(
@@ -1527,24 +1559,29 @@ class CaptureController(SlamHandoffMixin):
 
     def tracked_mask_count(self) -> int:
         total = 0
-        for job in self.mask_range_jobs.values():
+        clip = self._mask_clip(self.frame)
+        for (index, _), job in self.mask_range_jobs.items():
+            if index != clip:
+                continue
             try:
-                total += len(job.mask_paths())
+                total += int(job.mask_count()) if hasattr(job, "mask_count") else len(job.mask_paths())
             except Exception:
                 pass
         return total
 
     def per_frame_mask_keys(self) -> set[tuple[int, int]]:
         keys = {k for k, v in self.frame_add.items() if mk.any_nonzero(v)}
-        if self.mask_presets.get("operator", False):
-            keys |= {k for k, v in self.sam_single.items() if mk.any_nonzero(v)}
+        keys |= {k for k, v in self.sam_single.items() if self.sam_enabled_for(k[1]) and mk.any_nonzero(v)}
         return keys
 
     def mask_range_coverage_entries(self) -> list[dict[str, Any]]:
-        lens = self._active_range_job_lens
-        if lens is None and self.mask_range_jobs:
-            lens = next(iter(self.mask_range_jobs.keys()))
-        job = self.mask_range_jobs.get(lens) if lens is not None else None
+        clip = self._mask_clip(self.frame)
+        if not self.sam_enabled_for(self.frame):
+            return []
+        key = self._active_range_job
+        if key is None or key[0] != clip:
+            key = next((key for key in self.mask_range_jobs if key[0] == clip), None)
+        job = self.mask_range_jobs.get(key)
         if job is None:
             return []
         try:
@@ -1564,6 +1601,7 @@ class CaptureController(SlamHandoffMixin):
     def set_mask_tool(self, tool: str) -> None:
         if tool not in ("sam", "box", "paint", "erase"):
             return
+        self.brush_end()
         self.mask_tool = tool
         if tool not in ("paint", "erase"):
             self.brush_cursor = None
@@ -1572,6 +1610,7 @@ class CaptureController(SlamHandoffMixin):
 
     def set_paint_scope(self, scope: str) -> None:
         if scope in ("static", "frame"):
+            self.brush_end()
             self.paint_scope = scope
             self.touch()
 
@@ -1581,14 +1620,24 @@ class CaptureController(SlamHandoffMixin):
         self.touch()
 
     def clear_paint(self) -> None:
-        if self.loading:
+        if self.loading or self.source is None or self.slam_phase != "ready":
             return
-        if self.paint_scope == "static":
-            self.static_paint = [None, None]
-        else:
-            for lens in range(2):
-                self.frame_add.pop((lens, self.frame), None)
-                self.frame_erase.pop((lens, self.frame), None)
+        self.brush_end()
+        scope, frame = self.paint_scope, self.frame
+        before = tuple(self._brush_buffers(scope, lens, frame) for lens in range(min(2, self.lens_count)))
+        if not any(buffer is not None for buffers in before for buffer in buffers):
+            return
+        after = tuple((None,) * len(buffers) for buffers in before)
+
+        def restore(owner, values):
+            for lens, buffers in enumerate(values):
+                owner._restore_brush_stroke(scope, lens, frame, buffers)
+
+        restore(self, after)
+        self._record_mask_edit(
+            "capture.btn_clear", restore, before, after,
+            sum(buffer.numel for buffers in before for buffer in buffers if buffer is not None),
+        )
         self._update_coverage()
         self.wells_rev += 1
         self.lanes_rev += 1
@@ -1597,16 +1646,52 @@ class CaptureController(SlamHandoffMixin):
     def clear_sam(self) -> None:
         if self.loading:
             return
-        self.cancel_mask_range()
-        self.sam.close()
-        self.sam_points.clear()
-        self.sam_boxes.clear()
-        self.sam_single.clear()
-        self.mask_range_jobs.clear()
-        self.mask_range_status = {}
-        self.sam_seed_lens = None
-        self.sam_seed_frame = None
-        self.mask_presets["operator"] = False
+        clip = self._mask_clip(self.frame)
+        points = {key: list(val) for key, val in self.sam_points.items() if self._mask_clip(key[1]) == clip}
+        boxes = {key: val for key, val in self.sam_boxes.items() if self._mask_clip(key[1]) == clip}
+        singles = {key: val for key, val in self.sam_single.items() if self._mask_clip(key[1]) == clip}
+        seed = self.sam_seeds.get(clip)
+        enabled = self.sam_clip_enabled.get(clip) if len(self.clips) > 1 else bool(self.mask_presets.get("operator"))
+        had_prompt_state = bool(points or boxes or singles or seed is not None)
+        if self._active_range_job is not None and self._active_range_job[0] == clip:
+            self.cancel_mask_range()
+            self.mask_range_status = {}
+        if self.sam.key is not None and self._mask_clip(self.sam.key[1]) == clip:
+            self.sam.close()
+        for key in [key for key in self.mask_range_jobs if key[0] == clip]:
+            self.mask_range_jobs.pop(key)
+
+        def apply_sam_state(owner, state):
+            st_points, st_boxes, st_singles, st_seed, st_enabled = state
+            if owner.sam.key is not None and owner._mask_clip(owner.sam.key[1]) == clip:
+                owner.sam.close()
+            for edits in (owner.sam_points, owner.sam_boxes, owner.sam_single):
+                for key in [key for key in edits if owner._mask_clip(key[1]) == clip]:
+                    edits.pop(key)
+            for key, val in st_points.items():
+                owner.sam_points[key] = list(val)
+            owner.sam_boxes.update(st_boxes)
+            owner.sam_single.update(st_singles)
+            if st_seed is None:
+                owner.sam_seeds.pop(clip, None)
+            else:
+                owner.sam_seeds[clip] = st_seed
+            if len(owner.clips) > 1:
+                if st_enabled is None:
+                    owner.sam_clip_enabled.pop(clip, None)
+                else:
+                    owner.sam_clip_enabled[clip] = st_enabled
+            else:
+                owner.mask_presets["operator"] = bool(st_enabled)
+
+        before = (points, boxes, singles, seed, enabled)
+        after = ({}, {}, {}, None, None if len(self.clips) > 1 else False)
+        apply_sam_state(self, after)
+        if had_prompt_state and self.source is not None and self.slam_phase == "ready":
+            self._record_mask_edit(
+                "capture.btn_clear", apply_sam_state, before, after,
+                sum(mask.numel for mask in singles.values() if mask is not None),
+            )
         self._update_coverage()
         self.wells_rev += 1
         self.lanes_rev += 1
@@ -1618,8 +1703,9 @@ class CaptureController(SlamHandoffMixin):
         radius = self._brush_radius_fraction(max(h, w))
         erase = self.mask_tool == "erase"
         if self.paint_scope == "static":
-            buf = mk.paint_buffer_for_frame(self.static_paint[lens], h, w)
-            self.static_paint[lens] = buf
+            paint = self._static_paint_for(self.frame, create=True)
+            buf = mk.paint_buffer_for_frame(paint[lens], h, w)
+            paint[lens] = buf
             mk.stamp_segment(buf, p0, p1, radius, not erase, clip)
         else:
             key = (lens, self.frame)
@@ -1638,62 +1724,134 @@ class CaptureController(SlamHandoffMixin):
                     self.frame_erase[key] = mk.paint_buffer_for_frame(self.frame_erase[key], h, w)
                     mk.stamp_segment(self.frame_erase[key], p0, p1, radius, False, clip)
 
+    def _record_mask_edit(self, label, apply, before, after, estimated_bytes=0) -> None:
+        owner = weakref.ref(self)
+        identity = self._mask_edit_identity
+
+        def restore(value):
+            controller = owner()
+            if controller is None or controller._mask_edit_identity is not identity:
+                return
+            if controller.loading or controller.slam_phase in ("starting", "running", "finishing"):
+                raise RuntimeError(lf.ui.tr("projects.gallery.error.busy"))
+            if controller.slam_phase != "ready":
+                return
+            apply(controller, value)
+            controller._update_coverage()
+            controller.wells_rev += 1
+            controller.lanes_rev += 1
+            controller.touch()
+
+        lf.undo.push(lf.ui.tr(label), lambda: restore(before), lambda: restore(after),
+                     scope="capture_mask", estimated_bytes=estimated_bytes)
+
+    def _brush_buffers(self, scope, lens, frame):
+        if scope == "static":
+            return (self._static_paint_for(frame)[lens],)
+        key = (lens, frame)
+        return self.frame_add.get(key), self.frame_erase.get(key)
+
+    def _set_brush_buffers(self, scope, lens, frame, buffers):
+        if scope == "static":
+            paint = self._static_paint_for(frame, create=True)
+            paint[lens] = buffers[0]
+            if len(self.clips) > 1 and not any(mask is not None for mask in paint):
+                self.clip_paint.pop(self._mask_clip(frame), None)
+            return
+        key = (lens, frame)
+        for masks, buffer in zip((self.frame_add, self.frame_erase), buffers):
+            if buffer is None:
+                masks.pop(key, None)
+            else:
+                masks[key] = buffer
+
     def brush_start(self, lens: int, u: float, v: float) -> None:
         if self.loading:
             return
+        self.brush_end()
         p = (u, v)
+        scope, frame = self.paint_scope, self.frame
+        label = "capture.mask_erase" if self.mask_tool == "erase" else "capture.mask_brush"
+        before = self._brush_buffers(scope, lens, frame)
+        if scope == "static" and self.mask_tool == "erase" and before[0] is None:
+            return
+        # Later strokes edit private copies so the shared undo entries stay immutable.
+        self._set_brush_buffers(scope, lens, frame, tuple(t.clone() if t is not None else None for t in before))
+        self._stroke_history = (scope, lens, frame, label, before)
         self._stroke = (lens, p)
         self._stamp(lens, p, p)
         self.brush_cursor = (lens, u, v)
-        self._after_stamp(force=True)
+        self._after_stamp(lens)
 
     def brush_to(self, lens: int, u: float, v: float) -> None:
         if self.loading:
             return
         if self._stroke is None:
             return
+        scope, _, frame, label, _ = self._stroke_history
+        tool_label = "capture.mask_erase" if self.mask_tool == "erase" else "capture.mask_brush"
+        if frame != self.frame or scope != self.paint_scope or label != tool_label:
+            self.brush_end()
+            return
         slens, last = self._stroke
         p = (u, v)
         self._stamp(slens, last, p)
         self._stroke = (slens, p)
         self.brush_cursor = (slens, u, v)
-        self._after_stamp(force=False)
+        self._after_stamp(slens)
 
     def brush_end(self) -> None:
         if self._stroke is None:
             return
         self._stroke = None
+        history, self._stroke_history = self._stroke_history, None
+        if history is not None:
+            scope, lens, frame, label, before = history
+            after = self._brush_buffers(scope, lens, frame)
+            self._record_mask_edit(
+                label, lambda owner, value: owner._restore_brush_stroke(scope, lens, frame, value),
+                before, after, sum(t.numel for t in (*before, *after) if t is not None),
+            )
         self.lanes_rev += 1
-        self._after_stamp(force=True)
+        self._update_coverage()
+        self.touch()
 
-    def _after_stamp(self, force: bool = False) -> None:
-        now = time.monotonic()
-        self.wells_rev += 1
-        if force or now - self._last_cov >= 0.033:
-            self._last_cov = now
-            self._update_coverage()
-            self.touch()
-        else:
-            self.touch(rail=False)
+    def _restore_brush_stroke(self, scope, lens, frame, buffers) -> None:
+        self._set_brush_buffers(scope, lens, frame, buffers)
+        self.paint_rev[lens] += 1
+
+    def _after_stamp(self, lens: int) -> None:
+        self.paint_rev[lens] += 1
+        if self.timeline_handle is not None:
+            self.timeline_handle.request_update()
 
     def set_brush_cursor(self, lens: int | None, u: float, v: float) -> None:
         if self.mask_tool not in ("paint", "erase"):
             return
-        now = time.monotonic()
-        if now - self._last_cursor < 0.03 and self._stroke is None:
+        cursor = None if lens is None else (lens, u, v)
+        if cursor == self.brush_cursor:
             return
-        self._last_cursor = now
-        self.brush_cursor = None if lens is None else (lens, u, v)
-        self.wells_rev += 1
+        self.brush_cursor = cursor
         if self.timeline_handle is not None:
             self.timeline_handle.request_update()
 
-    def toggle_preset(self, name: str) -> None:
+    def set_mask_preset(self, name: str, enabled: bool) -> None:
         if self.loading:
             return
         if name not in self.mask_presets:
             return
-        self.mask_presets[name] = not self.mask_presets[name]
+        if name == "operator" and len(self.clips) > 1:
+            clip = self._mask_clip(self.frame)
+            if self.sam_clip_enabled.get(clip, False) == enabled:
+                return
+            if enabled:
+                self.sam_clip_enabled[clip] = True
+            else:
+                self.sam_clip_enabled.pop(clip, None)
+        elif self.mask_presets[name] == enabled:
+            return
+        else:
+            self.mask_presets[name] = enabled
         self._update_coverage()
         self.wells_rev += 1
         self.lanes_rev += 1
@@ -1717,9 +1875,8 @@ class CaptureController(SlamHandoffMixin):
         key = (lens, self.frame)
         pts = self.sam_points.setdefault(key, [])
         pts.append((float(x), float(y), bool(positive)))
-        self.sam_seed_lens = lens
-        self.sam_seed_frame = self.frame
-        self.mask_presets["operator"] = True
+        self.sam_seeds[self._mask_clip(self.frame)] = (lens, self.frame)
+        self.set_mask_preset("operator", True)
         self._submit_sam_preview(lens, self.frame)
 
     def mask_box(self, lens: int, x0: float, y0: float, x1: float, y1: float) -> None:
@@ -1732,11 +1889,75 @@ class CaptureController(SlamHandoffMixin):
         if (bx1 - bx0) < 0.01 or (by1 - by0) < 0.01:
             return
         key = (lens, self.frame)
-        self.sam_boxes[key] = (bx0, by0, bx1, by1)
-        self.sam_seed_lens = lens
-        self.sam_seed_frame = self.frame
-        self.mask_presets["operator"] = True
-        self._submit_sam_preview(lens, self.frame)
+        self._edit_mask_box(key, (bx0, by0, bx1, by1))
+
+    def _current_mask_box_key(self):
+        seed = self.sam_seeds.get(self._mask_clip(self.frame))
+        if seed is not None and seed[1] == self.frame and seed in self.sam_boxes:
+            return seed
+        return next(((lens, self.frame) for lens in range(self.lens_count)
+                     if (lens, self.frame) in self.sam_boxes), None)
+
+    def has_mask_box(self) -> bool:
+        return self._current_mask_box_key() is not None
+
+    def remove_mask_box(self) -> None:
+        if self.loading or self.source is None or self.slam_phase != "ready":
+            return
+        key = self._current_mask_box_key()
+        if key is not None:
+            self._edit_mask_box(key, None)
+
+    def _edit_mask_box(self, key, box) -> None:
+        clip = self._mask_clip(key[1])
+        seed = self.sam_seeds.get(clip)
+        points = tuple(self.sam_points.get(key, ()))
+        before = (self.sam_boxes.get(key), self.sam_single.get(key), seed, points)
+        if before[0] == box:
+            return
+        if box is not None or self.sam_points.get(key):
+            seed = key
+        elif seed == key:
+            seed = None
+        after = (box, None, seed, points)
+        self._restore_mask_box(key, after)
+        mask = before[1]
+        self._record_mask_edit(
+            "capture.remove_box" if box is None else "capture.tool_box",
+            lambda owner, value: owner._restore_mask_box(key, value),
+            before, after, mask.numel if mask is not None else 0,
+        )
+        self._update_coverage()
+        self.wells_rev += 1
+        self.lanes_rev += 1
+        self.touch()
+
+    def _restore_mask_box(self, key, state) -> None:
+        lens, frame = key
+        box, mask, seed, points = state
+        clip = self._mask_clip(frame)
+        if tuple(self.sam_points.get(key, ())) != points:
+            mask = None
+            seed = self.sam_seeds.get(clip)
+        if self.sam.key == key or (frame == self.frame and self.sam.phase == "queued"):
+            self.sam.close()
+        if box is None:
+            self.sam_boxes.pop(key, None)
+        else:
+            self.sam_boxes[key] = box
+        if mask is None:
+            self.sam_single.pop(key, None)
+        else:
+            self.sam_single[key] = mask
+        if seed is None:
+            self.sam_seeds.pop(clip, None)
+        else:
+            self.sam_seeds[clip] = seed
+        if frame == self.frame and (box is not None or self.sam_points.get(key)):
+            if box is not None:
+                self.set_mask_preset("operator", True)
+            if mask is None:
+                self._submit_sam_preview(lens, frame)
 
     def _submit_sam_preview(self, lens: int, frame_idx: int) -> None:
         key = (lens, frame_idx)
@@ -1757,7 +1978,7 @@ class CaptureController(SlamHandoffMixin):
         self.sam.error = ""
 
         def _submit():
-            if self.source is not source:
+            if self.source is not source or self.sam_boxes.get(key) != box or self.sam_points.get(key, []) != pts:
                 return
             try:
                 self.sam.submit(lens, frame_idx, image, pts, box, out_shape)
@@ -1781,8 +2002,8 @@ class CaptureController(SlamHandoffMixin):
                 self.lanes_rev += 1
             changed = True
 
-        if self._active_range_job_lens is not None:
-            job = self.mask_range_jobs.get(self._active_range_job_lens)
+        if self._active_range_job is not None:
+            job = self.mask_range_jobs.get(self._active_range_job)
             if job is not None:
                 st = job.status()
                 prev_completed = self.mask_range_status.get("completed", -1)
@@ -1794,12 +2015,18 @@ class CaptureController(SlamHandoffMixin):
                     self.wells_rev += 1
                     self.lanes_rev += 1
                 if st.get("done", False):
-                    self._active_range_job_lens = None
+                    self._active_range_job = None
                     if st.get("error"):
                         self.error = lf.ui.tr("capture.err_mask_tracking").format(error=st["error"])
         if changed:
             self.touch()
         return changed
+
+    def can_track_mask_range(self) -> bool:
+        key = self.sam_seeds.get(self._mask_clip(self.frame))
+        return bool(not self.loading and self.slam_phase == "ready" and self.source is not None
+                    and self._active_range_job is None and not self.sam.busy
+                    and (self.sam_points.get(key) or self.sam_boxes.get(key)))
 
     def apply_mask_range(
         self,
@@ -1810,13 +2037,21 @@ class CaptureController(SlamHandoffMixin):
     ) -> bool:
         if self.loading or self.source is None or self.slam_phase != "ready":
             return False
-        if self._active_range_job_lens is not None:
+        if self._active_range_job is not None:
             return False
-        if lens is None:
-            lens = self.sam_seed_lens if self.sam_seed_lens is not None else 0
-        if seed_frame is None:
-            seed_frame = self.sam_seed_frame if self.sam_seed_frame is not None else self.frame
-        key = (int(lens), int(seed_frame))
+        current_clip = self._mask_clip(self.frame)
+        default_lens, default_frame = self.sam_seeds.get(current_clip, (0, self.frame))
+        key = (int(default_lens if lens is None else lens), int(default_frame if seed_frame is None else seed_frame))
+        lens, seed_frame = key
+        if not 0 <= seed_frame < self.frame_count:
+            return False
+        clip = self._mask_clip(seed_frame)
+        if len(self.clips) > 1:
+            first, stop = self._clip_span(clip)
+            low, high = frame_window if frame_window is not None else (first, stop - 1)
+            frame_window = (max(first, low), min(stop - 1, high))
+            if not frame_window[0] <= seed_frame <= frame_window[1]:
+                return False
         pts = self.sam_points.get(key, [])
         box = self.sam_boxes.get(key)
         if not pts and box is None:
@@ -1846,10 +2081,13 @@ class CaptureController(SlamHandoffMixin):
                 preview_mask_size=mk.PREVIEW_PX,
                 cache_dir=cache_dir,
             )
-            self.mask_range_jobs[int(lens)] = job
-            self._active_range_job_lens = int(lens)
+            self.mask_range_jobs[(clip, lens)] = job
+            self._active_range_job = (clip, lens)
             self.mask_range_status = job.status()
-            self.mask_presets["operator"] = True
+            if len(self.clips) > 1:
+                self.sam_clip_enabled[clip] = True
+            else:
+                self.mask_presets["operator"] = True
             self.lanes_rev += 1
             self.touch()
             return True
@@ -1859,14 +2097,14 @@ class CaptureController(SlamHandoffMixin):
             return False
 
     def cancel_mask_range(self) -> None:
-        if self._active_range_job_lens is not None:
-            job = self.mask_range_jobs.get(self._active_range_job_lens)
+        if self._active_range_job is not None:
+            job = self.mask_range_jobs.get(self._active_range_job)
             if job is not None:
                 try:
                     job.cancel()
                 except Exception:
                     pass
-            self._active_range_job_lens = None
+            self._active_range_job = None
             self.touch()
 
     def build_mask_spec(self):
@@ -1876,11 +2114,11 @@ class CaptureController(SlamHandoffMixin):
             lens_count=self.lens_count,
             lens_shapes=[self._lens_shape(l) for l in range(min(2, self.lens_count))],
             static_paint=self.static_paint,
+            clip_paint=[(self._clip_span(i), paint) for i, paint in self.clip_paint.items()],
             frame_add=self.frame_add,
             frame_erase=self.frame_erase,
-            sam_single_masks=self.sam_single,
-            sam_enabled=bool(self.mask_presets.get("operator", False)),
-            range_jobs=self.mask_range_jobs,
+            sam_single_masks={key: mask for key, mask in self.sam_single.items() if self.sam_enabled_for(key[1])},
+            range_jobs={key: job for key, job in self.mask_range_jobs.items() if self._sam_enabled_in_clip(key[0])},
             rim_occluders=self.occluders,
         )
         dropped = list(getattr(self, "dropped_mask_paths", []) or [])
@@ -1895,21 +2133,29 @@ class CaptureController(SlamHandoffMixin):
                     spec.set_static_lens_mask_file(lens, str(p))
         return spec
 
-    def mask_summary(self) -> str:
+    def mask_summary(self, *, all_clips: bool = False) -> str:
         parts = []
         if self.mask_presets.get("circle") and self.is_fisheye:
             parts.append("Lens circle")
         if self.mask_presets.get("rim") and self.is_fisheye:
             parts.append("rim")
-        if self.has_static_paint():
+        static_paint = (self.static_paint, *self.clip_paint.values()) if all_clips else (
+            self._static_paint_for(self.frame),)
+        if any(mk.any_nonzero(mask) for paint in static_paint for mask in paint):
             parts.append("static paint")
         if self.has_frame_paint():
             parts.append("frame paint")
-        tracked = self.tracked_mask_count()
-        if tracked > 0 and self.mask_presets.get("operator"):
-            parts.append(f"SAM 2 ({tracked} frames)")
-        elif self.sam_single and self.mask_presets.get("operator"):
-            parts.append("SAM 2")
+        if all_clips:
+            has_tracked = any(self._sam_enabled_in_clip(clip) for clip, _ in self.mask_range_jobs)
+            has_preview = any(self.sam_enabled_for(frame) for _, frame in self.sam_single)
+            if has_tracked or has_preview:
+                parts.append("SAM 2")
+        elif self.sam_enabled_for(self.frame):
+            tracked = self.tracked_mask_count()
+            if tracked > 0:
+                parts.append(f"SAM 2 ({tracked} frames)")
+            elif any((lens, self.frame) in self.sam_single for lens in range(self.lens_count)):
+                parts.append("SAM 2")
         return " · ".join(parts) if parts else "None"
 
     # ------------------------------------------------------------------ Keymap & Tick
@@ -1920,6 +2166,17 @@ class CaptureController(SlamHandoffMixin):
             return True
         if self.slam_phase != "ready" or self.source is None:
             return False
+        if self.stage == 3 and action in (A.UNDO, A.REDO):
+            self.brush_end()
+            if action == A.UNDO:
+                if not lf.undo.can_undo():
+                    return False
+                lf.undo.undo()
+                return True
+            if not lf.undo.can_redo():
+                return False
+            lf.undo.redo()
+            return True
         if action == A.CAPTURE_TOGGLE_MASK_OVERLAY and self.stage == 3:
             self.toggle_mask_overlay()
             return True
@@ -2042,7 +2299,7 @@ class CaptureController(SlamHandoffMixin):
             self.loading
             or self.camera.mode in ("tween", "orbit", "chase")
             or self.sam.busy
-            or self._active_range_job_lens is not None
+            or self._active_range_job is not None
             or self.slam_phase in ("starting", "running", "finishing")
             or self.handoff_phase in ("exporting", "loading", "settling")
             or self.export_frames_future is not None

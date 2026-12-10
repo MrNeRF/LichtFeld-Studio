@@ -186,9 +186,12 @@ def test_capture_static_brush_preserves_strokes_when_preview_changes(lf, first_s
     from lfs_plugins.capture.controller import CaptureController
 
     studio = CaptureController.__new__(CaptureController)
+    studio.lens_count = 1
+    studio.clips = []
     studio.brush_px = 16.0
     studio.static_paint = [None, None]
     studio.paint_scope, studio.mask_tool, studio.mask_presets = "static", "paint", {"circle": False}
+    studio.frame = 0
     studio.displayed = (0, lf.Tensor.zeros([*first_shape, 3], device="cpu", dtype="uint8"), None)
     studio._stamp(0, (0.25, 0.5), (0.25, 0.5))
 
@@ -209,6 +212,99 @@ def test_capture_static_brush_preserves_strokes_when_preview_changes(lf, first_s
     assert result[y, w // 4] and not result[y, x]
 
 
+def test_capture_box_undo_recomputes_mask_after_points_change(lf):
+    from lfs_plugins.capture.controller import CaptureController
+
+    ctrl = CaptureController()
+    key = (0, 0)
+    old_points = [(0.2, 0.3, True)]
+    ctrl.sam_boxes[key] = (0.1, 0.1, 0.8, 0.8)
+    ctrl.sam_points[key] = [*old_points, (0.5, 0.5, True)]
+    ctrl.sam_seeds[0] = key
+    ctrl.sam_single[key] = object()
+    ctrl._submit_sam_preview = Mock()
+
+    ctrl._restore_mask_box(key, (None, object(), key, tuple(old_points)))
+
+    assert key not in ctrl.sam_boxes and key not in ctrl.sam_single
+    assert len(ctrl.sam_points[key]) == 2 and ctrl.sam_seeds[0] == key
+    ctrl._submit_sam_preview.assert_called_once_with(*key)
+
+
+def test_capture_brush_ends_stroke_before_editing_a_different_frame(lf):
+    from lfs_plugins.capture.controller import CaptureController
+
+    studio = CaptureController()
+    studio.paint_scope = "frame"
+    studio.mask_tool = "paint"
+    studio.mask_presets["circle"] = False
+    studio._record_mask_edit = Mock()
+    studio._update_coverage = Mock()
+    image = lf.Tensor.zeros([80, 120, 3], device="cpu", dtype="uint8")
+    studio.frame = 0
+    studio.displayed = (0, image, None)
+    studio.brush_start(0, 0.25, 0.5)
+
+    studio.frame = 1
+    studio.displayed = (1, image, None)
+    studio.brush_to(0, 0.75, 0.5)
+
+    assert set(studio.frame_add) == {(0, 0)}
+    assert studio._stroke is None
+    studio._record_mask_edit.assert_called_once()
+
+
+def test_capture_terminal_slam_leaves_global_undo_unblocked(lf, monkeypatch):
+    from lfs_plugins.capture.controller import CaptureController
+
+    studio = CaptureController()
+    push = Mock()
+    monkeypatch.setattr(lf.undo, "push", push)
+    apply = Mock()
+    studio._record_mask_edit("capture.mask_brush", apply, "before", "after")
+    undo = push.call_args.args[1]
+
+    studio.slam_phase = "running"
+    with pytest.raises(RuntimeError):
+        undo()
+    studio.slam_phase = "done"
+    undo()
+    apply.assert_not_called()
+
+
+def test_capture_global_mask_summary_includes_masks_on_inactive_clips(lf):
+    from lfs_plugins.capture.controller import CaptureController
+
+    studio = CaptureController()
+    studio.clips = [{}, {}]
+    studio.source = SimpleNamespace(clip_index_for_frame=lambda frame: int(frame > 0))
+    studio.sam_clip_enabled[1] = True
+    studio.sam_single[(0, 1)] = object()
+
+    assert studio.mask_summary() == "None"
+    assert studio.mask_summary(all_clips=True) == "SAM 2"
+    studio.sam_clip_enabled[1] = False
+    assert studio.mask_summary(all_clips=True) == "None"
+
+
+def test_capture_eraser_on_empty_clip_does_not_create_mask_edit(lf):
+    from lfs_plugins.capture.controller import CaptureController
+
+    studio = CaptureController()
+    studio.clips = [{}, {}]
+    studio.source = SimpleNamespace(clip_index_for_frame=lambda _frame: 0)
+    studio.paint_scope = "static"
+    studio.mask_tool = "erase"
+    studio._record_mask_edit = Mock()
+
+    studio.brush_start(0, 0.25, 0.5)
+    studio.brush_to(0, 0.75, 0.5)
+    studio.brush_end()
+
+    assert studio.clip_paint == {}
+    studio._record_mask_edit.assert_not_called()
+
+
 def test_capture_timeline_skips_unchanged_playhead_and_inset(capture_timeline):
     panel = capture_timeline.CaptureTimelinePanel()
     panel._renderer = Mock()
@@ -223,6 +319,7 @@ def test_capture_timeline_skips_unchanged_playhead_and_inset(capture_timeline):
     }.get)
     studio = SimpleNamespace(
         source=object(), loading=False, timeline_mode="mask", stage=3, frame_count=10, duration=10.0, playhead=0.0, suggestion_accepted=False, clips=[],
+        brush_cursor=None, displayed=(0, None, None), frame=0,
     )
     capture_timeline.controller_mod.get = lambda: studio
 
@@ -406,7 +503,7 @@ def test_capture_panorama_uses_quality_of_active_clip(capture_timeline):
     assert studio.review_preview_dim == 1280
 
 
-def test_capture_expanded_preview_keeps_review_quality_out_of_mask_editing(capture_timeline):
+def test_capture_expanded_preview_preserves_review_quality_in_mask_editing(capture_timeline):
     panel = capture_timeline.CaptureTimelinePanel()
     preview = object()
     panel.expanded_preview = preview
@@ -421,7 +518,7 @@ def test_capture_expanded_preview_keeps_review_quality_out_of_mask_editing(captu
 
     studio.timeline_mode = "mask"
     panel._sync_review_quality(studio)
-    assert studio.review_preview_dim == 0
+    assert studio.review_preview_dim == 1536
 
     studio.timeline_mode = "range"
     studio.lens_count = 2
@@ -594,3 +691,58 @@ def test_capture_expanded_preview_clears_panorama_and_closes_when_dock_hides(cap
     panel.on_visibility_changed(False)
     expanded.release_surfaces.assert_called_once_with()
     capture_timeline.lf.ui.set_panel_enabled.assert_called_once_with("lfs.capture_preview", False)
+
+
+def test_capture_clear_paint_handles_more_than_two_lenses_and_clear_sam_is_undoable():
+    package = ModuleType("_capture_mask_clear_test")
+    package.__path__ = [str(Path(__file__).resolve().parents[2] / "src/python/lfs_plugins")]
+    undo_stack = []
+    fake_undo = SimpleNamespace(
+        push=lambda _label, undo_fn, redo_fn, **_kw: undo_stack.append((undo_fn, redo_fn)),
+    )
+    fake_lf = SimpleNamespace(
+        ui=SimpleNamespace(request_redraw=lambda: None, tr=lambda key: key),
+        undo=fake_undo,
+    )
+    with patch.dict(sys.modules, {package.__name__: package, "lichtfeld": fake_lf}):
+        module = importlib.import_module(f"{package.__name__}.capture.controller")
+
+    studio = module.CaptureController.__new__(module.CaptureController)
+    studio.loading = False
+    studio.source = object()
+    studio.slam_phase = "ready"
+    studio.lens_count = 3
+    studio.paint_scope = "static"
+    studio.frame = 0
+    studio.clips = []
+    studio.static_paint = [SimpleNamespace(numel=16), None]
+    studio.paint_rev = [0, 0]
+    studio.clip_paint = {}
+    studio.frame_add = {}
+    studio.frame_erase = {}
+    studio._stroke = None
+    studio._mask_edit_identity = object()
+    studio._active_range_job = None
+    studio.mask_range_jobs = {}
+    studio.mask_range_status = {}
+    studio.sam = SimpleNamespace(key=None, close=Mock())
+    studio.sam_points = {}
+    studio.sam_boxes = {(0, 0): (0.1, 0.1, 0.5, 0.5)}
+    studio.sam_single = {}
+    studio.sam_seeds = {0: (0, 0)}
+    studio.sam_clip_enabled = {}
+    studio.mask_presets = {"operator": True}
+    studio._update_coverage = Mock()
+    studio.wells_rev = 0
+    studio.lanes_rev = 0
+    studio.touch = Mock()
+
+    studio.clear_paint()
+    assert studio.static_paint == [None, None]
+    assert len(undo_stack) == 1
+
+    studio.clear_sam()
+    assert studio.sam_boxes == {}
+    assert len(undo_stack) == 2
+    undo_stack[-1][0]()
+    assert studio.sam_boxes == {(0, 0): (0.1, 0.1, 0.5, 0.5)}

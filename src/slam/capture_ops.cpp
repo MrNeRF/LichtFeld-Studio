@@ -25,17 +25,33 @@ namespace lfs::slam {
             return cpu.contiguous();
         }
 
-        [[nodiscard]] bool sampleMaskNearest(const core::Tensor& m,
-                                             const int x,
-                                             const int y,
-                                             const int w,
-                                             const int h) noexcept {
-            const int mh = static_cast<int>(m.shape()[0]);
-            const int mw = static_cast<int>(m.shape()[1]);
-            const int sx = (mw == w) ? x : std::clamp((x * mw) / std::max(1, w), 0, mw - 1);
-            const int sy = (mh == h) ? y : std::clamp((y * mh) / std::max(1, h), 0, mh - 1);
-            return m.ptr<uint8_t>()[static_cast<size_t>(sy) * static_cast<size_t>(mw) + static_cast<size_t>(sx)] != 0;
-        }
+        class MaskSampler {
+        public:
+            explicit MaskSampler(const core::Tensor& source)
+                : mask_(toCpuU8Mask2D(source)) {
+                if (mask_.is_valid()) {
+                    data_ = mask_.ptr<uint8_t>();
+                    width_ = static_cast<int>(mask_.shape()[1]);
+                    height_ = static_cast<int>(mask_.shape()[0]);
+                }
+            }
+
+            [[nodiscard]] bool is_valid() const noexcept { return data_ != nullptr; }
+
+            [[nodiscard]] bool sample(const int x, const int y, const int w, const int h) const noexcept {
+                if (!data_ || w <= 0 || h <= 0 || width_ <= 0 || height_ <= 0)
+                    return false;
+                const int sx = std::clamp((width_ == w) ? x : (x * width_) / w, 0, width_ - 1);
+                const int sy = std::clamp((height_ == h) ? y : (y * height_) / h, 0, height_ - 1);
+                return data_[static_cast<size_t>(sy) * width_ + sx] != 0;
+            }
+
+        private:
+            core::Tensor mask_;
+            const uint8_t* data_ = nullptr;
+            int width_ = 0;
+            int height_ = 0;
+        };
     } // namespace
 
     bool maskAnyNonzeroU8(const core::Tensor& mask) {
@@ -142,7 +158,7 @@ namespace lfs::slam {
         const int h = static_cast<int>(mask.shape()[0]);
         const int w = static_cast<int>(mask.shape()[1]);
         uint8_t* dst = mask.ptr<uint8_t>();
-        const core::Tensor clip = toCpuU8Mask2D(clip_valid);
+        const MaskSampler clip(clip_valid);
         const bool has_clip = clip.is_valid();
         const double r = std::max(1.0, radius_px);
         const double r2 = r * r;
@@ -164,7 +180,7 @@ namespace lfs::slam {
                     const double dx = double(x - cx);
                     if (dx * dx + dy * dy > r2)
                         continue;
-                    if (has_clip && !sampleMaskNearest(clip, x, y, w, h))
+                    if (has_clip && !clip.sample(x, y, w, h))
                         continue;
                     dst[static_cast<size_t>(y) * w + x] = fill;
                 }
@@ -178,10 +194,10 @@ namespace lfs::slam {
                                        const core::Tensor& frame_add,
                                        const core::Tensor& frame_erase,
                                        const core::Tensor& sam_masked) {
-        const core::Tensor st = toCpuU8Mask2D(static_masked);
-        const core::Tensor add = toCpuU8Mask2D(frame_add);
-        const core::Tensor er = toCpuU8Mask2D(frame_erase);
-        const core::Tensor sam = toCpuU8Mask2D(sam_masked);
+        const MaskSampler st(static_masked);
+        const MaskSampler add(frame_add);
+        const MaskSampler er(frame_erase);
+        const MaskSampler sam(sam_masked);
         auto out = core::Tensor::full({size_t(std::max(0, h)), size_t(std::max(0, w))},
                                       255.0f, core::Device::CPU, core::DataType::UInt8);
         if (h <= 0 || w <= 0)
@@ -189,10 +205,10 @@ namespace lfs::slam {
         uint8_t* dst = out.ptr<uint8_t>();
         for (int y = 0; y < h; ++y) {
             for (int x = 0; x < w; ++x) {
-                bool m = (st.is_valid() && sampleMaskNearest(st, x, y, w, h)) ||
-                         (sam.is_valid() && sampleMaskNearest(sam, x, y, w, h)) ||
-                         (add.is_valid() && sampleMaskNearest(add, x, y, w, h));
-                if (er.is_valid() && sampleMaskNearest(er, x, y, w, h))
+                bool m = (st.is_valid() && st.sample(x, y, w, h)) ||
+                         (sam.is_valid() && sam.sample(x, y, w, h)) ||
+                         (add.is_valid() && add.sample(x, y, w, h));
+                if (er.is_valid() && er.sample(x, y, w, h))
                     m = false;
                 if (m)
                     dst[static_cast<size_t>(y) * w + x] = 0;
@@ -206,9 +222,9 @@ namespace lfs::slam {
                                       const core::Tensor& static_masked,
                                       const core::Tensor& frame_add,
                                       const core::Tensor& frame_erase) {
-        const core::Tensor st = toCpuU8Mask2D(static_masked);
-        const core::Tensor add = toCpuU8Mask2D(frame_add);
-        const core::Tensor er = toCpuU8Mask2D(frame_erase);
+        const MaskSampler st(static_masked);
+        const MaskSampler add(frame_add);
+        const MaskSampler er(frame_erase);
         if ((!st.is_valid() && !add.is_valid()) || h <= 0 || w <= 0)
             return {};
         auto out = core::Tensor::zeros({size_t(h), size_t(w)}, core::Device::CPU, core::DataType::UInt8);
@@ -216,9 +232,9 @@ namespace lfs::slam {
         bool any = false;
         for (int y = 0; y < h; ++y) {
             for (int x = 0; x < w; ++x) {
-                bool m = (st.is_valid() && sampleMaskNearest(st, x, y, w, h)) ||
-                         (add.is_valid() && sampleMaskNearest(add, x, y, w, h));
-                if (er.is_valid() && sampleMaskNearest(er, x, y, w, h))
+                bool m = (st.is_valid() && st.sample(x, y, w, h)) ||
+                         (add.is_valid() && add.sample(x, y, w, h));
+                if (er.is_valid() && er.sample(x, y, w, h))
                     m = false;
                 if (m) {
                     dst[static_cast<size_t>(y) * w + x] = 255;
@@ -238,21 +254,21 @@ namespace lfs::slam {
         CaptureMaskCoverage cov;
         if (h <= 0 || w <= 0)
             return cov;
-        const core::Tensor circ = toCpuU8Mask2D(circle_valid);
-        const core::Tensor occ = toCpuU8Mask2D(occluder_masked);
-        const core::Tensor sam = toCpuU8Mask2D(sam_masked);
-        const core::Tensor pnt = toCpuU8Mask2D(paint_masked);
+        const MaskSampler circ(circle_valid);
+        const MaskSampler occ(occluder_masked);
+        const MaskSampler sam(sam_masked);
+        const MaskSampler pnt(paint_masked);
         size_t area = 0, c_rim = 0, c_paint = 0, c_sam = 0;
         for (int y = 0; y < h; ++y) {
             for (int x = 0; x < w; ++x) {
-                if (circ.is_valid() && !sampleMaskNearest(circ, x, y, w, h))
+                if (circ.is_valid() && !circ.sample(x, y, w, h))
                     continue;
                 ++area;
-                if (occ.is_valid() && sampleMaskNearest(occ, x, y, w, h))
+                if (occ.is_valid() && occ.sample(x, y, w, h))
                     ++c_rim;
-                else if (pnt.is_valid() && sampleMaskNearest(pnt, x, y, w, h))
+                else if (pnt.is_valid() && pnt.sample(x, y, w, h))
                     ++c_paint;
-                else if (sam.is_valid() && sampleMaskNearest(sam, x, y, w, h))
+                else if (sam.is_valid() && sam.sample(x, y, w, h))
                     ++c_sam;
             }
         }
@@ -281,11 +297,11 @@ namespace lfs::slam {
         frame = frame.contiguous();
         const int h = static_cast<int>(frame.shape()[0]);
         const int w = static_cast<int>(frame.shape()[1]);
-        const core::Tensor circ = toCpuU8Mask2D(circle_valid);
-        const core::Tensor occ = toCpuU8Mask2D(occluder_masked);
-        const core::Tensor sam = toCpuU8Mask2D(sam_masked);
-        const core::Tensor pnt = toCpuU8Mask2D(paint_masked);
-        const core::Tensor st = toCpuU8Mask2D(static_masked);
+        const MaskSampler circ(circle_valid);
+        const MaskSampler occ(occluder_masked);
+        const MaskSampler sam(sam_masked);
+        const MaskSampler pnt(paint_masked);
+        const MaskSampler st(static_masked);
 
         const int out_w = style.show_training_view ? w * 2 : w;
         auto out = core::Tensor::empty({size_t(h), size_t(out_w), size_t(3)}, core::Device::CPU, core::DataType::UInt8);
@@ -299,11 +315,11 @@ namespace lfs::slam {
         for (int y = 0; y < h; ++y) {
             for (int x = 0; x < w; ++x) {
                 const size_t idx = static_cast<size_t>(y) * w + x;
-                const bool in_c = !circ.is_valid() || sampleMaskNearest(circ, x, y, w, h);
-                const bool is_occ = occ.is_valid() && sampleMaskNearest(occ, x, y, w, h);
-                const bool is_sam = sam.is_valid() && sampleMaskNearest(sam, x, y, w, h);
-                const bool is_pnt = pnt.is_valid() && sampleMaskNearest(pnt, x, y, w, h);
-                const bool is_st = st.is_valid() && sampleMaskNearest(st, x, y, w, h);
+                const bool in_c = !circ.is_valid() || circ.sample(x, y, w, h);
+                const bool is_occ = occ.is_valid() && occ.sample(x, y, w, h);
+                const bool is_sam = sam.is_valid() && sam.sample(x, y, w, h);
+                const bool is_pnt = pnt.is_valid() && pnt.sample(x, y, w, h);
+                const bool is_st = st.is_valid() && st.sample(x, y, w, h);
                 occ_grid[idx] = (is_occ && in_c) ? 1 : 0;
                 usr_grid[idx] = ((is_sam || is_pnt) && in_c) ? 1 : 0;
                 st_grid[idx] = (is_st && in_c) ? 1 : 0;

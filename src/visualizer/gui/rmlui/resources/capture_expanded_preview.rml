@@ -2,16 +2,19 @@
 <head>
   <link type="text/template" href="floating_window.rml"/>
   <link type="text/rcss" href="capture_expanded_preview.rcss"/>
+  <link type="text/rcss" href="capture_mask_tools.rcss"/>
+  <link type="text/template" href="capture_mask_tools.rml"/>
 </head>
 <body template="floating-window" data-model="capture_preview">
   <div class="capture-expanded-body">
     <div class="capture-expanded-media">
       <panorama-preview id="capture-expanded-panorama" class="capture-expanded-panorama" data-if="panoramic"/>
       <div class="capture-expanded-lenses" data-if="!panoramic">
-        <div id="capture-expanded-lens-0" class="capture-expanded-lens"></div>
-        <div id="capture-expanded-lens-1" class="capture-expanded-lens" data-if="second_lens"></div>
+        <div id="capture-expanded-lens-0" class="capture-expanded-lens" data-pointer-drag="0"><div id="capture-expanded-lens-0-cursor" class="capture-brush-cursor"></div></div>
+        <div id="capture-expanded-lens-1" class="capture-expanded-lens" data-if="second_lens" data-pointer-drag="0"><div id="capture-expanded-lens-1-cursor" class="capture-brush-cursor"></div></div>
       </div>
     </div>
+    <div class="capture-mask-tools" data-if="show_mask_tools"><template src="capture-mask-tools"></template></div>
     <div class="capture-expanded-toolbar">
       <button id="capture-expanded-close" class="btn btn--secondary capture-expanded-button"
               data-event-click="close" data-attr-title="close_label"

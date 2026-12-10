@@ -37,6 +37,7 @@ class CaptureTimelinePanel(Panel):
         self._lane_keys = {}
         self._well_tex = [None, None]
         self._well_src = ["", ""]
+        self._drag_image = None
         self._well_key = [None, None]
         self._well_aspect = [1.0, 1.0]
         self._layout_key = None
@@ -74,6 +75,8 @@ class CaptureTimelinePanel(Panel):
             return
         st = controller_mod.get
         b = model.bind_func
+        mk.bind_mask_tools(model, st, available=lambda: self.expanded_preview is None)
+        b("mask_preview_expanded", lambda: self.expanded_preview is not None and st().stage == 3)
 
         b("show_video_chrome", lambda: self._show_video_chrome(st()) or self._can_expand(st()))
         b("can_expand", lambda: self._can_expand(st()))
@@ -183,12 +186,7 @@ class CaptureTimelinePanel(Panel):
             dock.add_event_listener("mouseup", self._on_up)
             dock.add_event_listener("mouseover", lambda _e: setattr(controller_mod.get(), "_pointer_in_timeline", True))
             dock.add_event_listener("mouseout", lambda _e: setattr(controller_mod.get(), "_pointer_in_timeline", False))
-        for lens in range(2):
-            img = doc.get_element_by_id(f"cs-img-{lens}")
-            if img is not None:
-                img.add_event_listener("mousedown", lambda e, lens=lens: self._on_well_down(lens, e))
-                img.add_event_listener("mousemove", lambda e, lens=lens: self._on_well_hover(lens, e))
-                img.add_event_listener("mouseout", lambda _e: controller_mod.get().set_brush_cursor(None, 0.0, 0.0))
+        self.bind_mask_images(doc, "cs-img-")
         self._axis_key = None
         self._playhead_left = None
 
@@ -298,6 +296,7 @@ class CaptureTimelinePanel(Panel):
         self._sync_review_quality(s)
         self._layout(doc, s)
         self._update_wells(doc, s)
+        self.update_brush_cursors(doc, "cs-img-", s)
         if self.expanded_preview is not None:
             self.expanded_preview.sync()
         if s.source is None:
@@ -358,7 +357,7 @@ class CaptureTimelinePanel(Panel):
             width = 1024 if projection == "dual_fisheye" else 2048
             if self.expanded_preview is not None:
                 width = width * 5 // 4
-        elif self.expanded_preview is not None and s.timeline_mode == "range":
+        elif self.expanded_preview is not None and s.timeline_mode in ("range", "mask"):
             width = 1024 if s.lens_count > 1 else 1536
         else:
             width = 0
@@ -529,7 +528,7 @@ class CaptureTimelinePanel(Panel):
             pal = s.palette()
             error_rgb = controller_mod._rgb255(pal["error"])
             warning_rgb = controller_mod._rgb255(pal["warning"])
-            key = ("mask", s.source, idx, lens, s.wells_rev, box, error_rgb, warning_rgb)
+            key = ("mask", s.source, idx, lens, s.wells_rev, s.paint_rev[lens], box, error_rgb, warning_rgb)
             if key == self._well_key[lens]:
                 return key, None, aspect
             circ = s.circles[lens] if s.mask_presets.get("circle", True) else None
@@ -537,10 +536,7 @@ class CaptureTimelinePanel(Panel):
             op = s.sam_mask_for(lens, idx)
             pts = s.sam_points.get((lens, idx), []) if s.mask_show else []
             paint = s.user_paint(lens, idx)
-            static = s.static_paint[lens]
-            cur = None
-            if s.brush_cursor is not None and s.brush_cursor[0] == lens and s.mask_tool in ("paint", "erase"):
-                cur = (s.brush_cursor[1], s.brush_cursor[2], s.brush_preview_radius(lens), s.mask_tool)
+            static = s._static_paint_for(idx)[lens]
             comp = mk.compose_mask_well(
                 frame,
                 circ,
@@ -554,7 +550,6 @@ class CaptureTimelinePanel(Panel):
                 box=box,
                 paint_masked=paint,
                 static_masked=static if s.mask_show else None,
-                cursor=cur,
             )
             return key, comp, aspect
         return ("raw", s.source, idx, lens, s.frame_preview_revision), frame, aspect
@@ -1030,12 +1025,37 @@ class CaptureTimelinePanel(Panel):
         self._drag = ("scrub",)
         self._scrub_to(s, t)
 
-    def _well_norm(self, lens: int, event) -> tuple[float, float] | None:
-        el = self._doc.get_element_by_id(f"cs-img-{lens}") if self._doc else None
+    def update_brush_cursors(self, doc, prefix, s):
+        cursor = s.brush_cursor if s.timeline_mode == "mask" and s.displayed[0] == s.frame else None
+        for lens in range(2):
+            element = doc.get_element_by_id(f"{prefix}{lens}-cursor")
+            if element is None:
+                continue
+            image = doc.get_element_by_id(f"{prefix}{lens}")
+            rect = self._well_rect(lens, image) if cursor and cursor[0] == lens else None
+            if rect is not None:
+                rx, ry, rw, rh = rect
+                _, u, v = cursor
+                radius = s._brush_radius_fraction(max(s._lens_shape(lens))) * max(rw, rh)
+                element.set_property("left", f"{rx - image.absolute_left + rw * u - radius:.2f}px")
+                element.set_property("top", f"{ry - image.absolute_top + rh * v - radius:.2f}px")
+                element.set_property("width", f"{2 * radius:.2f}px")
+                element.set_property("height", f"{2 * radius:.2f}px")
+                for corner in ("top-left", "top-right", "bottom-left", "bottom-right"):
+                    element.set_property(f"border-{corner}-radius", f"{radius:.2f}px")
+            element.set_class("is-visible", rect is not None)
+
+    def bind_mask_images(self, doc, prefix):
+        for lens in range(2):
+            img = doc.get_element_by_id(f"{prefix}{lens}")
+            if img is not None:
+                img.add_event_listener("mousedown", lambda event, lens=lens, img=img: self._on_well_down(lens, event, img))
+                img.add_event_listener("mousemove", lambda event, lens=lens, img=img: self._on_well_hover(lens, event, img))
+                img.add_event_listener("mouseout", lambda _e: controller_mod.get().set_brush_cursor(None, 0.0, 0.0))
+
+    def _well_rect(self, lens, el):
         if el is None:
             return None
-        mx = float(event.get_parameter("mouse_x", "0"))
-        my = float(event.get_parameter("mouse_y", "0"))
         ex, ey = float(el.absolute_left), float(el.absolute_top)
         ew, eh = float(el.absolute_width), float(el.absolute_height)
         if ew < 4.0 or eh < 4.0:
@@ -1047,6 +1067,17 @@ class CaptureTimelinePanel(Panel):
         else:
             rw, rh = ew, ew / aspect
             rx, ry = ex, ey + 0.5 * (eh - rh)
+        return rx, ry, rw, rh
+
+    def _well_norm(self, lens: int, event, image=None) -> tuple[float, float] | None:
+        if image is None and self._doc is not None:
+            image = self._doc.get_element_by_id(f"cs-img-{lens}")
+        rect = self._well_rect(lens, image)
+        if rect is None:
+            return None
+        rx, ry, rw, rh = rect
+        mx = float(event.get_parameter("mouse_x", "0"))
+        my = float(event.get_parameter("mouse_y", "0"))
         u = (mx - rx) / max(1.0, rw)
         v = (my - ry) / max(1.0, rh)
         if not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
@@ -1058,32 +1089,36 @@ class CaptureTimelinePanel(Panel):
                 return None
         return max(0.0, min(1.0, u)), max(0.0, min(1.0, v))
 
-    def _on_well_down(self, lens: int, event):
+    def _on_well_down(self, lens: int, event, image=None):
         s = controller_mod.get()
         if s.loading:
             return
         if s.timeline_mode != "mask" or s.stage != 3 or s.slam_phase != "ready":
             return
-        uv = self._well_norm(lens, event)
+        uv = self._well_norm(lens, event, image)
         if uv is None:
             return
         u, v = uv
         btn = int(event.get_parameter("button", "0"))
+        if btn not in (0, 1) or (btn != 0 and s.mask_tool != "sam"):
+            return
         if s.mask_tool in ("paint", "erase"):
+            self._drag_image = image
             self._drag = ("brush", lens, (s.source, s.frame))
             s.brush_start(lens, u, v)
         elif s.mask_tool == "box":
+            self._drag_image = image
             self._drag = ("box", lens, u, v, u, v, (s.source, s.frame))
             s.wells_rev += 1
             s.touch(rail=False)
         else:
             s.mask_click(lens, u, v, positive=(btn == 0))
 
-    def _on_well_hover(self, lens: int, event):
+    def _on_well_hover(self, lens: int, event, image=None):
         s = controller_mod.get()
         if s.timeline_mode != "mask":
             return
-        uv = self._well_norm(lens, event)
+        uv = self._well_norm(lens, event, image)
         if uv is None:
             s.set_brush_cursor(None, 0.0, 0.0)
             return
@@ -1107,12 +1142,12 @@ class CaptureTimelinePanel(Panel):
                 s.set_clip_edge(kind, t)
         elif kind == "brush":
             lens = self._drag[1]
-            uv = self._well_norm(lens, event)
+            uv = self._well_norm(lens, event, self._drag_image)
             if uv is not None:
                 s.brush_to(lens, uv[0], uv[1])
         elif kind == "box":
             lens, u0, v0 = self._drag[1], self._drag[2], self._drag[3]
-            uv = self._well_norm(lens, event)
+            uv = self._well_norm(lens, event, self._drag_image)
             if uv is not None:
                 self._drag = ("box", lens, u0, v0, uv[0], uv[1], self._drag[-1])
                 s.wells_rev += 1
@@ -1137,6 +1172,7 @@ class CaptureTimelinePanel(Panel):
         if self._drag is None:
             return
         drag, self._drag = self._drag, None
+        self._drag_image = None
         self._drag_clip = None
         if drag[0] == "scrub" and self._transport is not None and not self._awaiting_exact:
             self._finish_transport_preview(s)

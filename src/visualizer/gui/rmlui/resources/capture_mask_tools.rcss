@@ -1,0 +1,50 @@
+/* Shared Capture mask editor controls. */
+.cs-well-img, .capture-expanded-lens { position: relative; }
+.capture-brush-cursor { display: none; position: absolute; pointer-events: none; border-width: 1dp; }
+.capture-brush-cursor.is-visible { display: block; }
+
+.capture-mask-tools { display: flex; gap: 4dp; flex-shrink: 0; min-height: 0; }
+.capture-mask-tool-picker, .capture-mask-size { display: flex; flex-direction: column; gap: 3dp; }
+.capture-mask-size-value { margin-left: auto; }
+.capture-mask-size input { width: 100%; }
+.capture-mask-propagate {
+    display: flex;
+    align-items: center;
+    gap: 4dp;
+    padding: 0 5dp;
+    white-space: nowrap;
+    font-size: 11dp;
+}
+.capture-mask-propagate img { width: 13dp; height: 13dp; flex-shrink: 0; }
+.cs-dock .capture-mask-propagate { max-width: 100%; }
+.capture-mask-tools-row { display: flex; align-items: center; gap: 3dp; }
+.capture-mask-tools-row input { width: 68dp; }
+.capture-mask-tools-row button { min-height: 18dp; padding: 1dp 5dp; white-space: nowrap; }
+.cs-dock .capture-mask-tools { flex-direction: column; overflow-y: auto; width: 142dp; }
+.cs-dock .capture-mask-tools-row { flex-wrap: wrap; }
+.capture-expanded-body .capture-mask-tools { flex-direction: row; flex-wrap: wrap; align-items: flex-start; }
+.capture-expanded-body .capture-mask-tool-picker { flex-direction: row; align-items: center; gap: 6dp; }
+.capture-expanded-body .capture-mask-size { flex-direction: row; align-items: center; gap: 6dp; }
+.capture-expanded-body .capture-mask-size-value { margin-left: 0; }
+.capture-expanded-body .capture-mask-size input { width: 56dp; flex-shrink: 0; }
+.cs-dock.mask-preview-expanded .cs-media { display: none; }
+.capture-mask-options, .capture-mask-sam { display: flex; flex-wrap: wrap; align-items: center; gap: 4dp; }
+.capture-mask-options label { display: flex; align-items: center; gap: 4dp; min-height: 18dp; }
+.capture-mask-options label input { flex-shrink: 0; }
+.capture-mask-tools .capture-mask-icon, .capture-mask-tools .capture-mask-propagate {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    flex-shrink: 0;
+    height: 23dp;
+    min-height: 23dp;
+}
+.capture-mask-tools .capture-mask-icon { width: 23dp; padding: 0; }
+.capture-mask-icon img { display: block; width: 13dp; height: 13dp; }
+.capture-mask-status { font-size: 10dp; white-space: normal; }
+.cs-dock .capture-mask-options { flex-direction: column; align-items: stretch; }
+.cs-dock .capture-mask-sam { flex-direction: row; }
+.cs-dock .capture-mask-status, .cs-dock .capture-mask-sam progress { flex-basis: 100%; }
+.capture-expanded-body .capture-mask-tools > div { padding-right: 6dp; border-right-width: 1dp; }
+.capture-expanded-body .capture-mask-tools > div:last-child { padding-right: 0; border-right-width: 0; }

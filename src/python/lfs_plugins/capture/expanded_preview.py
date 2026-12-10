@@ -8,6 +8,7 @@ from ..panels import panel_class
 from ..rml_keys import KI_ESCAPE
 from ..types import Panel
 from . import controller as controller_mod
+from . import masks as mk
 
 MODEL = "capture_preview"
 
@@ -19,12 +20,14 @@ class CaptureExpandedPreview(Panel):
         self._handle = None
         self._timeline = None
         self._frame_key = None
+        self._cursor_key = None
         self._urls = ("", "")
 
     def on_bind_model(self, ctx):
         model = ctx.create_data_model(MODEL)
         if model is None:
             return
+        mk.bind_mask_tools(model, controller_mod.get)
         model.bind_func("panel_label", lambda: lf.ui.tr("capture.expanded_preview"))
         model.bind_func("close_label", lambda: lf.ui.tr("common.close"))
         model.bind_func("panoramic", lambda: bool(self._timeline and self._timeline._panorama_active))
@@ -60,6 +63,9 @@ class CaptureExpandedPreview(Panel):
             lf.ui.set_panel_enabled("lfs.capture_preview", False)
             return
         doc.add_event_listener("keydown", self._key_down)
+        self._timeline.bind_mask_images(doc, "capture-expanded-lens-")
+        doc.add_event_listener("mousemove", self._timeline._on_move)
+        doc.add_event_listener("mouseup", self._timeline._on_up)
         panorama = self.panorama()
         if panorama is not None and self._handle is not None:
             panorama.add_event_listener("change", lambda _e: self._handle.request_update())
@@ -70,6 +76,8 @@ class CaptureExpandedPreview(Panel):
         if int(event.get_parameter("key_identifier", "0")) == KI_ESCAPE:
             event.stop_propagation()
             self._close()
+        else:
+            controller_mod.get().on_rml_key(event)
 
     @staticmethod
     def _close():
@@ -83,10 +91,20 @@ class CaptureExpandedPreview(Panel):
         if not timeline or self._handle is None or self._doc is None:
             return
         s = controller_mod.get()
+        timeline.update_brush_cursors(self._doc, "capture-expanded-lens-", s)
+        cursor_key = s.brush_cursor if s.timeline_mode == "mask" and s.displayed[0] == s.frame else None
+        cursor_changed = cursor_key != self._cursor_key
+        self._cursor_key = cursor_key
         urls = tuple(timeline._well_src)
         key = (tuple(timeline._well_key), urls, timeline._panorama_active, timeline._playing,
-               s.source, s.frame, s.loading, s.lens_count)
+               s.source, s.frame, s.loading, s.lens_count, s.stage, s.mask_tool,
+               s.paint_scope, s.brush_px, s.mask_alpha, s.mask_show, s.slam_phase,
+               tuple(s.mask_presets.items()), s.sam.phase, s.sam.busy, s.sam.error,
+               s.sam_seeds.get(s._mask_clip(s.frame)), s._active_range_job, s.sam_enabled_for(s.frame),
+               s.mask_range_status.get("progress"), s.tracked_mask_count())
         if key == self._frame_key:
+            if cursor_changed:
+                self._handle.request_update()
             return
         self._frame_key = key
         for lens, (old, new) in enumerate(zip(self._urls, urls)):
@@ -115,6 +133,7 @@ class CaptureExpandedPreview(Panel):
             self._timeline.attach_expanded_preview(self)
             self.sync()
         else:
+            self._timeline._finish_drag(controller_mod.get(), commit=False)
             self._timeline.detach_expanded_preview(self)
             self.release_surfaces()
 
@@ -130,6 +149,7 @@ class CaptureExpandedPreview(Panel):
                 image.remove_property("decorator")
         self._urls = ("", "")
         self._frame_key = None
+        self._cursor_key = None
 
     def on_unmount(self, doc):
         self.release_surfaces()

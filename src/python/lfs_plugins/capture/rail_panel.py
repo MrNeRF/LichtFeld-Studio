@@ -95,7 +95,7 @@ class CaptureRailPanel(Panel):
         b("busy5", lambda: st().handoff_phase in ("exporting", "loading", "settling"))
         b("sum1", self._sum1)
         b("sum2", self._sum2)
-        b("sum3", lambda: st().mask_summary() if st().capture_path else "")
+        b("sum3", lambda: st().mask_summary(all_clips=True) if st().capture_path else "")
         b("sum4", self._sum4)
         b("sum5", self._sum5)
 
@@ -132,28 +132,7 @@ class CaptureRailPanel(Panel):
         b("export_frames_status", lambda: st().export_frames_status)
 
         # Stage 3: Unified Mask
-        b("circle_on", lambda: bool(st().mask_presets.get("circle", False)))
-        b("rim_on", lambda: bool(st().mask_presets.get("rim", False)))
-        b("sam_on", lambda: bool(st().mask_presets.get("operator", False)))
-        b("tool_sam", lambda: st().mask_tool == "sam")
-        b("tool_box", lambda: st().mask_tool == "box")
-        b("tool_paint", lambda: st().mask_tool == "paint")
-        b("tool_erase", lambda: st().mask_tool == "erase")
-        b("tool_brushing", lambda: st().mask_tool in ("paint", "erase"))
-        b("scope_static", lambda: st().paint_scope == "static")
-        b("scope_frame", lambda: st().paint_scope == "frame")
-        model.bind("brush_px", lambda: st().brush_px, lambda v: st().set_brush_px(float(v)))
-        b("brush_text", lambda: f"{st().brush_px:.0f} px")
-        model.bind("mask_alpha", lambda: st().mask_alpha, lambda v: st().set_mask_alpha(float(v)))
-        b("alpha_text", lambda: f"{int(round(100.0 * st().mask_alpha))} %")
-        b("overlay_label", lambda: "Hide  M" if st().mask_show else "Show  M")
-        b("has_sam_seed", lambda: bool(st().sam_points or st().sam_boxes or st().tracked_mask_count()))
-        b("track_running", lambda: st()._active_range_job_lens is not None)
-        b("can_track_range", lambda: bool(st().sam_points or st().sam_boxes) and st().slam_phase == "ready")
-        b("track_mask_progress", lambda: str(float(st().mask_range_status.get("progress", 0.0))))
-        b("mask_busy", lambda: st().sam.busy or st()._active_range_job_lens is not None)
-        b("sam_ready", lambda: st().sam.phase == "ready" or st().tracked_mask_count() > 0)
-        b("sam_text", self._sam_text)
+        b("mask_busy", lambda: st().sam.busy or st()._active_range_job is not None)
         b("has_second_lens", lambda: st().lens_count > 1)
         b("cov0", lambda: self._cov(0))
         b("cov1", lambda: self._cov(1))
@@ -245,20 +224,6 @@ class CaptureRailPanel(Panel):
             "accept_suggestion": lambda: st().accept_suggestion(),
             "restore_span": lambda: st().restore_excluded(),
             "export_frames": lambda: st().export_frames(),
-            "preset_circle": lambda: st().toggle_preset("circle"),
-            "preset_rim": lambda: st().toggle_preset("rim"),
-            "preset_operator": lambda: st().toggle_preset("operator"),
-            "set_tool_sam": lambda: st().set_mask_tool("sam"),
-            "set_tool_box": lambda: st().set_mask_tool("box"),
-            "set_tool_paint": lambda: st().set_mask_tool("paint"),
-            "set_tool_erase": lambda: st().set_mask_tool("erase"),
-            "set_scope_static": lambda: st().set_paint_scope("static"),
-            "set_scope_frame": lambda: st().set_paint_scope("frame"),
-            "clear_paint": lambda: st().clear_paint(),
-            "clear_sam": lambda: st().clear_sam(),
-            "apply_mask_range": lambda: st().apply_mask_range(),
-            "cancel_mask_range": lambda: st().cancel_mask_range(),
-            "toggle_overlay": lambda: st().toggle_mask_overlay(),
             "start_slam": lambda: st().start_slam(),
             "pause_slam": lambda: st().pause_slam(),
             "stop_slam": lambda: st().stop_slam(),
@@ -611,28 +576,6 @@ class CaptureRailPanel(Panel):
         return " · ".join(parts)
 
     @staticmethod
-    def _sam_text() -> str:
-        s = controller_mod.get()
-        if s._active_range_job_lens is not None:
-            st = s.mask_range_status
-            comp = int(st.get("completed", 0))
-            tot = int(st.get("total", 0))
-            stage = str(st.get("stage", "tracking"))
-            return f"SAM 2 tracking ({stage}): {comp}/{tot} frames…"
-        tracked = s.tracked_mask_count()
-        if tracked > 0:
-            wall = float(s.mask_range_status.get("wall_seconds", 0.0))
-            return f"SAM 2 tracked {tracked} frames ({wall:.1f} s) — feeds SLAM & 3DGS"
-        if s.sam.phase == "running" or s.sam.phase == "queued":
-            return "SAM 2 proposing mask…"
-        if s.sam.phase == "error":
-            return f"SAM 2: {s.sam.error}"
-        if s.sam.phase == "ready":
-            sc = f" (score {s.sam.scores[0]:.2f})" if s.sam.scores else ""
-            return f"SAM 2 seed ready{sc} — click Apply to range to track across capture"
-        return "Click or draw a box on an object, or brush with B / E."
-
-    @staticmethod
     def _engine_text() -> str:
         s = controller_mod.get()
         if s.source_kind in ("lidar_rig_mcap", "tersus_mcap"):
@@ -769,7 +712,7 @@ class CaptureRailPanel(Panel):
     @staticmethod
     def _result_masks() -> str:
         s = controller_mod.get()
-        return f"Unified masks: {s.mask_summary()}"
+        return f"Unified masks: {s.mask_summary(all_clips=True)}"
 
     @staticmethod
     def _result_range() -> str:
