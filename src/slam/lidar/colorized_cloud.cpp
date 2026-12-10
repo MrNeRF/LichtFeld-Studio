@@ -2,11 +2,15 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "lidar/colorized_cloud.hpp"
 
+#include <core/logger.hpp>
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <numbers>
 #include <utility>
 
 namespace lfs::slam::lidar {
@@ -210,6 +214,15 @@ namespace lfs::slam::lidar {
     }
 
     namespace {
+        [[nodiscard]] inline uint64_t coarseKeyFromPacked(const uint64_t key) noexcept {
+            constexpr uint64_t kMask = (1ULL << 21) - 1ULL;
+            constexpr int64_t kBias = 1LL << 20;
+            const int64_t ix = static_cast<int64_t>((key >> 42) & kMask) - kBias;
+            const int64_t iy = static_cast<int64_t>((key >> 21) & kMask) - kBias;
+            const int64_t iz = static_cast<int64_t>(key & kMask) - kBias;
+            return packVoxelKey(ix >> 2, iy >> 2, iz >> 2);
+        }
+
         template <typename MapT>
         void appendVoxelMap(
             const MapT& voxels,
@@ -217,9 +230,15 @@ namespace lfs::slam::lidar {
             float* pp,
             float* cp,
             float* np,
-            size_t& idx) {
+            size_t& idx,
+            const std::unordered_map<uint64_t, uint32_t, VoxelKeyHash>* coarse_counts = nullptr,
+            const uint32_t min_coarse_hits = 3u) {
             for (const auto& [key, v] : voxels) {
-                (void)key;
+                if (coarse_counts != nullptr && v.count <= 1u) {
+                    const auto cit = coarse_counts->find(coarseKeyFromPacked(key));
+                    if (cit == coarse_counts->end() || cit->second < min_coarse_hits)
+                        continue;
+                }
                 const float inv_c = 1.0f / float(std::max<uint32_t>(1, v.count));
                 const Eigen::Vector3f p = R_dw_f * (v.pos_sum * inv_c);
                 const Eigen::Vector3f nrm =
@@ -237,6 +256,37 @@ namespace lfs::slam::lidar {
                 np[3 * idx + 2] = nrm.z();
                 ++idx;
             }
+        }
+
+        template <typename MapT>
+        [[nodiscard]] std::unordered_map<uint64_t, uint32_t, VoxelKeyHash> buildCoarseSupportMap(
+            const MapT& voxels) {
+            std::unordered_map<uint64_t, uint32_t, VoxelKeyHash> coarse;
+            coarse.reserve(voxels.size() / 4 + 16);
+            for (const auto& [key, _] : voxels) {
+                auto& hits = coarse[coarseKeyFromPacked(key)];
+                if (hits < UINT32_MAX)
+                    ++hits;
+            }
+            return coarse;
+        }
+
+        template <typename MapT>
+        [[nodiscard]] size_t countSupportedVoxels(
+            const MapT& voxels,
+            const std::unordered_map<uint64_t, uint32_t, VoxelKeyHash>& coarse,
+            const uint32_t min_coarse_hits) {
+            size_t kept = 0;
+            for (const auto& [key, v] : voxels) {
+                if (v.count >= 2u) {
+                    ++kept;
+                    continue;
+                }
+                const auto cit = coarse.find(coarseKeyFromPacked(key));
+                if (cit != coarse.end() && cit->second >= min_coarse_hits)
+                    ++kept;
+            }
+            return kept;
         }
 
         void finalizeSnapshotCloud(
@@ -270,6 +320,7 @@ namespace lfs::slam::lidar {
             state.depth_normals = std::move(nrms);
             state.depth_point_count = n;
             ++state.depth_revision;
+            ++state.depth_updates;
             state.depth_completed_ns = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
                     .count());
@@ -279,6 +330,497 @@ namespace lfs::slam::lidar {
             state.depth_surface_compatible_map_version = state.map_version;
         }
     } // namespace
+
+    // --- LiveDenseCloud::FlatU32Table ---
+
+    void LiveDenseCloud::FlatU32Table::reserve(const size_t expected_entries) {
+        size_t cap = 16;
+        const size_t target = (expected_entries * 10) / 6 + 16;
+        while (cap < target)
+            cap <<= 1;
+        if (cap > keys.size())
+            rehash(cap);
+    }
+
+    void LiveDenseCloud::FlatU32Table::clear() {
+        std::fill(keys.begin(), keys.end(), kEmptyKey);
+        count = 0;
+    }
+
+    void LiveDenseCloud::FlatU32Table::release() {
+        keys.clear();
+        keys.shrink_to_fit();
+        values.clear();
+        values.shrink_to_fit();
+        count = 0;
+        mask = 0;
+    }
+
+    void LiveDenseCloud::FlatU32Table::rehash(const size_t new_cap) {
+        std::vector<uint64_t> old_keys = std::move(keys);
+        std::vector<uint32_t> old_values = std::move(values);
+        keys.assign(new_cap, kEmptyKey);
+        values.assign(new_cap, 0u);
+        mask = new_cap - 1;
+        count = 0;
+        const VoxelKeyHash hasher{};
+        for (size_t i = 0; i < old_keys.size(); ++i) {
+            const uint64_t k = old_keys[i];
+            if (k == kEmptyKey)
+                continue;
+            size_t slot = hasher(k) & mask;
+            while (keys[slot] != kEmptyKey)
+                slot = (slot + 1) & mask;
+            keys[slot] = k;
+            values[slot] = old_values[i];
+            ++count;
+        }
+    }
+
+    uint32_t* LiveDenseCloud::FlatU32Table::find(const uint64_t key) noexcept {
+        if (keys.empty())
+            return nullptr;
+        size_t slot = VoxelKeyHash{}(key)&mask;
+        while (true) {
+            const uint64_t cur = keys[slot];
+            if (cur == key)
+                return &values[slot];
+            if (cur == kEmptyKey)
+                return nullptr;
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    const uint32_t* LiveDenseCloud::FlatU32Table::find(const uint64_t key) const noexcept {
+        if (keys.empty())
+            return nullptr;
+        size_t slot = VoxelKeyHash{}(key)&mask;
+        while (true) {
+            const uint64_t cur = keys[slot];
+            if (cur == key)
+                return &values[slot];
+            if (cur == kEmptyKey)
+                return nullptr;
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    std::pair<uint32_t&, bool> LiveDenseCloud::FlatU32Table::emplace(
+        const uint64_t key, const uint32_t default_val) {
+        if (keys.empty() || (count + 1) * 10 >= keys.size() * 6)
+            rehash(keys.empty() ? 1024 : keys.size() * 2);
+        size_t slot = VoxelKeyHash{}(key)&mask;
+        while (true) {
+            const uint64_t cur = keys[slot];
+            if (cur == key)
+                return {values[slot], false};
+            if (cur == kEmptyKey) {
+                keys[slot] = key;
+                values[slot] = default_val;
+                ++count;
+                return {values[slot], true};
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    // --- LiveDenseCloud ---
+
+    LiveDenseCloud::LiveDenseCloud(const double initial_voxel_m, const size_t max_voxels, const Eigen::Matrix3d& R_DW)
+        : voxel_size_(std::max(1e-3, initial_voxel_m)),
+          inv_voxel_(1.0 / voxel_size_),
+          max_voxels_(std::max<size_t>(64, max_voxels)),
+          R_dw_f_(R_DW.cast<float>()) {
+        const size_t initial_hint = std::min<size_t>(max_voxels_, 262144);
+        voxels_.reserve(initial_hint);
+        fine_table_.reserve(initial_hint);
+        coarse_table_.reserve(initial_hint / 4 + 1024);
+        int device_count = 0;
+        use_cuda_ = (cudaGetDeviceCount(&device_count) == cudaSuccess && device_count > 0);
+    }
+
+    LiveDenseCloud::~LiveDenseCloud() = default;
+
+    void LiveDenseCloud::emitVoxel(LiveVoxel& v) {
+        v.emitted_index = static_cast<uint32_t>(emitted_count_++);
+        if (full_rebuild_needed_)
+            return;
+        const float inv_c = 1.0f / float(std::max<uint32_t>(1u, v.count));
+        const Eigen::Vector3f p = R_dw_f_ * (v.pos_sum * inv_c);
+        const Eigen::Vector3f nrm =
+            v.nrm_sum.norm() > 1e-4f ? (R_dw_f_ * v.nrm_sum.normalized()) : Eigen::Vector3f(0.0f, -1.0f, 0.0f);
+        const Eigen::Vector3f col =
+            v.col_weight > 1e-4f ? (v.col_sum / v.col_weight) : Eigen::Vector3f(0.65f, 0.65f, 0.65f);
+        pending_pts_.push_back(p.x());
+        pending_pts_.push_back(p.y());
+        pending_pts_.push_back(p.z());
+        pending_cols_.push_back(std::clamp(col.x(), 0.0f, 1.0f));
+        pending_cols_.push_back(std::clamp(col.y(), 0.0f, 1.0f));
+        pending_cols_.push_back(std::clamp(col.z(), 0.0f, 1.0f));
+        pending_nrms_.push_back(nrm.x());
+        pending_nrms_.push_back(nrm.y());
+        pending_nrms_.push_back(nrm.z());
+    }
+
+    void LiveDenseCloud::insertScan(
+        const std::vector<Eigen::Vector3d>& world_pts,
+        const Eigen::Vector3d& sensor_pos_world,
+        const ColorSamplerFn& sample_color,
+        const bool has_camera_preview) {
+        if (world_pts.empty())
+            return;
+        touched_.clear();
+        touched_.reserve(world_pts.size());
+
+        // Pass 1: accumulate into fine + coarse spatial hash tables.
+        for (const auto& pw : world_pts) {
+            if (!pw.allFinite())
+                continue;
+            const int64_t ix = static_cast<int64_t>(std::floor(pw.x() * inv_voxel_));
+            const int64_t iy = static_cast<int64_t>(std::floor(pw.y() * inv_voxel_));
+            const int64_t iz = static_cast<int64_t>(std::floor(pw.z() * inv_voxel_));
+            const uint64_t fkey = packVoxelKey(ix, iy, iz);
+            const uint64_t ckey = packVoxelKey(ix >> 2, iy >> 2, iz >> 2);
+
+            auto [v_idx, inserted] = fine_table_.emplace(fkey, static_cast<uint32_t>(voxels_.size()));
+            if (inserted) {
+                voxels_.emplace_back();
+                auto [c_hits, _] = coarse_table_.emplace(ckey, 0u);
+                if (c_hits < UINT32_MAX)
+                    ++c_hits;
+            }
+            auto& v = voxels_[v_idx];
+            v.pos_sum += pw.cast<float>();
+            ++v.count;
+            const Eigen::Vector3d view_dir = sensor_pos_world - pw;
+            const double view_norm = view_dir.norm();
+            if (view_norm > 1e-6)
+                v.nrm_sum += (view_dir / view_norm).cast<float>();
+            if (sample_color && v.col_weight < 4.0f)
+                sample_color(pw, v.col_sum, v.col_weight);
+            if (v.emitted_index == kUnemitted)
+                touched_.emplace_back(v_idx, ckey);
+        }
+
+        // Pass 2: promote voxels backed by multi-scan observations or coarse neighborhood support.
+        for (const auto& [v_idx, ckey] : touched_) {
+            auto& v = voxels_[v_idx];
+            if (v.emitted_index != kUnemitted)
+                continue;
+            const uint32_t* c_ptr = coarse_table_.find(ckey);
+            const uint32_t coarse_support = c_ptr ? *c_ptr : 0u;
+            const bool geometrically_supported = (v.count >= 2u) || (coarse_support >= 4u);
+            if (!geometrically_supported)
+                continue;
+            if (has_camera_preview && v.col_weight <= 1e-4f && v.count < 3u && coarse_support < 8u)
+                continue;
+            emitVoxel(v);
+        }
+
+        // Pass 3: keep memory bounded without ever stopping accumulation.
+        if (emitted_count_ >= max_voxels_) {
+            coarsen();
+        } else if (voxels_.size() >= max_voxels_ + std::max<size_t>(max_voxels_ / 2, 16384)) {
+            pruneTentative();
+        }
+    }
+
+    void LiveDenseCloud::coarsen() {
+        const size_t target_headroom = std::max<size_t>(1, (max_voxels_ * 9) / 10);
+        constexpr double kMaxVoxelM = 2.0;
+
+        do {
+            voxel_size_ = std::min(kMaxVoxelM, voxel_size_ * std::numbers::sqrt2);
+            inv_voxel_ = 1.0 / voxel_size_;
+            ++coarsen_count_;
+
+            fine_table_.clear();
+            coarse_table_.clear();
+            std::vector<LiveVoxel> merged;
+            merged.reserve(emitted_count_ / 2 + 1024);
+
+            for (const auto& v : voxels_) {
+                if (v.emitted_index == kUnemitted || v.count == 0u)
+                    continue;
+                const Eigen::Vector3d p = (v.pos_sum / float(v.count)).cast<double>();
+                const int64_t ix = static_cast<int64_t>(std::floor(p.x() * inv_voxel_));
+                const int64_t iy = static_cast<int64_t>(std::floor(p.y() * inv_voxel_));
+                const int64_t iz = static_cast<int64_t>(std::floor(p.z() * inv_voxel_));
+                const uint64_t fkey = packVoxelKey(ix, iy, iz);
+                const uint64_t ckey = packVoxelKey(ix >> 2, iy >> 2, iz >> 2);
+
+                auto [m_idx, inserted] = fine_table_.emplace(fkey, static_cast<uint32_t>(merged.size()));
+                if (inserted) {
+                    LiveVoxel mv = v;
+                    mv.emitted_index = m_idx;
+                    merged.push_back(mv);
+                    auto [c_hits, _] = coarse_table_.emplace(ckey, 0u);
+                    if (c_hits < UINT32_MAX)
+                        ++c_hits;
+                } else {
+                    auto& mv = merged[m_idx];
+                    mv.pos_sum += v.pos_sum;
+                    mv.nrm_sum += v.nrm_sum;
+                    mv.col_sum += v.col_sum;
+                    mv.col_weight += v.col_weight;
+                    mv.count += v.count;
+                }
+            }
+
+            voxels_.swap(merged);
+            emitted_count_ = voxels_.size();
+        } while (emitted_count_ >= target_headroom && voxel_size_ < kMaxVoxelM);
+
+        pending_pts_.clear();
+        pending_cols_.clear();
+        pending_nrms_.clear();
+        uploaded_count_ = 0;
+        full_rebuild_needed_ = true;
+        LOG_INFO("LiveDenseCloud: adaptively coarsened live grid to {:.1f} cm ({} voxels retained, pass {})",
+                 voxel_size_ * 100.0, emitted_count_, coarsen_count_);
+    }
+
+    void LiveDenseCloud::pruneTentative() {
+        fine_table_.clear();
+        coarse_table_.clear();
+        std::vector<LiveVoxel> kept;
+        kept.reserve(emitted_count_ + 1024);
+
+        for (const auto& v : voxels_) {
+            if (v.emitted_index == kUnemitted || v.count == 0u)
+                continue;
+            const Eigen::Vector3d p = (v.pos_sum / float(v.count)).cast<double>();
+            const int64_t ix = static_cast<int64_t>(std::floor(p.x() * inv_voxel_));
+            const int64_t iy = static_cast<int64_t>(std::floor(p.y() * inv_voxel_));
+            const int64_t iz = static_cast<int64_t>(std::floor(p.z() * inv_voxel_));
+            const uint64_t fkey = packVoxelKey(ix, iy, iz);
+            const uint64_t ckey = packVoxelKey(ix >> 2, iy >> 2, iz >> 2);
+
+            auto [k_idx, inserted] = fine_table_.emplace(fkey, static_cast<uint32_t>(kept.size()));
+            if (inserted) {
+                kept.push_back(v);
+                auto [c_hits, _] = coarse_table_.emplace(ckey, 0u);
+                if (c_hits < UINT32_MAX)
+                    ++c_hits;
+            } else {
+                // Should not happen since keys were unique, but guard defensively.
+                kept[k_idx].pos_sum += v.pos_sum;
+                kept[k_idx].nrm_sum += v.nrm_sum;
+                kept[k_idx].col_sum += v.col_sum;
+                kept[k_idx].col_weight += v.col_weight;
+                kept[k_idx].count += v.count;
+            }
+        }
+        voxels_.swap(kept);
+    }
+
+    void LiveDenseCloud::growStorage(const size_t min_capacity, const size_t keep_count) {
+        const size_t new_cap = std::max(min_capacity, std::max<size_t>(storage_capacity_ * 2, 65536));
+        const core::Device dev = use_cuda_ ? core::Device::CUDA : core::Device::CPU;
+        auto new_pts = core::Tensor::empty({new_cap, size_t{3}}, dev, core::DataType::Float32);
+        auto new_cols = core::Tensor::empty({new_cap, size_t{3}}, dev, core::DataType::Float32);
+        auto new_nrms = core::Tensor::empty({new_cap, size_t{3}}, dev, core::DataType::Float32);
+
+        if (keep_count > 0 && pts_storage_.is_valid() && cols_storage_.is_valid() && nrms_storage_.is_valid()) {
+            const size_t bytes = keep_count * 3 * sizeof(float);
+            if (use_cuda_) {
+                const cudaStream_t stream = new_pts.stream();
+                const cudaError_t e1 = cudaMemcpyAsync(new_pts.ptr<float>(), pts_storage_.ptr<float>(), bytes,
+                                                       cudaMemcpyDeviceToDevice, stream);
+                const cudaError_t e2 = cudaMemcpyAsync(new_cols.ptr<float>(), cols_storage_.ptr<float>(), bytes,
+                                                       cudaMemcpyDeviceToDevice, stream);
+                const cudaError_t e3 = cudaMemcpyAsync(new_nrms.ptr<float>(), nrms_storage_.ptr<float>(), bytes,
+                                                       cudaMemcpyDeviceToDevice, stream);
+                if (e1 != cudaSuccess || e2 != cudaSuccess || e3 != cudaSuccess) {
+                    LOG_ERROR("LiveDenseCloud: device-to-device grow copy failed ({}, {}, {})",
+                              cudaGetErrorString(e1), cudaGetErrorString(e2), cudaGetErrorString(e3));
+                }
+            } else {
+                std::memcpy(new_pts.ptr<float>(), pts_storage_.ptr<float>(), bytes);
+                std::memcpy(new_cols.ptr<float>(), cols_storage_.ptr<float>(), bytes);
+                std::memcpy(new_nrms.ptr<float>(), nrms_storage_.ptr<float>(), bytes);
+            }
+        }
+
+        pts_storage_ = std::move(new_pts);
+        cols_storage_ = std::move(new_cols);
+        nrms_storage_ = std::move(new_nrms);
+        storage_capacity_ = new_cap;
+    }
+
+    void LiveDenseCloud::uploadRange(
+        const size_t dst_offset,
+        const float* const pts,
+        const float* const cols,
+        const float* const nrms,
+        const size_t count) {
+        if (count == 0)
+            return;
+        const size_t elem_off = dst_offset * 3;
+        const size_t bytes = count * 3 * sizeof(float);
+        if (use_cuda_) {
+            const cudaStream_t stream = pts_storage_.stream();
+            const cudaError_t e1 =
+                cudaMemcpyAsync(pts_storage_.ptr<float>() + elem_off, pts, bytes, cudaMemcpyHostToDevice, stream);
+            const cudaError_t e2 =
+                cudaMemcpyAsync(cols_storage_.ptr<float>() + elem_off, cols, bytes, cudaMemcpyHostToDevice, stream);
+            const cudaError_t e3 =
+                cudaMemcpyAsync(nrms_storage_.ptr<float>() + elem_off, nrms, bytes, cudaMemcpyHostToDevice, stream);
+            const cudaError_t es = cudaStreamSynchronize(stream);
+            if (e1 != cudaSuccess || e2 != cudaSuccess || e3 != cudaSuccess || es != cudaSuccess) {
+                LOG_ERROR("LiveDenseCloud: host-to-device upload failed ({}, {}, {}, sync={})",
+                          cudaGetErrorString(e1), cudaGetErrorString(e2), cudaGetErrorString(e3),
+                          cudaGetErrorString(es));
+            }
+        } else {
+            std::memcpy(pts_storage_.ptr<float>() + elem_off, pts, bytes);
+            std::memcpy(cols_storage_.ptr<float>() + elem_off, cols, bytes);
+            std::memcpy(nrms_storage_.ptr<float>() + elem_off, nrms, bytes);
+        }
+    }
+
+    void LiveDenseCloud::attachNativeSnapshot(Snapshot& state, const size_t count) const {
+        auto wrap = [count, cap = storage_capacity_](const core::Tensor& storage) {
+            auto owner = std::make_shared<core::Tensor>(storage);
+            void* const ptr = owner->data_ptr();
+            return core::Tensor::from_external_owner(
+                ptr, {count, size_t{3}},
+                storage.device(), storage.dtype(), std::move(owner), cap,
+                storage.stream(), "slam.native_dense");
+        };
+        state.depth_points = wrap(pts_storage_);
+        state.depth_colors = wrap(cols_storage_);
+        state.depth_normals = wrap(nrms_storage_);
+    }
+
+    void LiveDenseCloud::writeSparseSnapshot(
+        Snapshot& state, const float* const pts, const float* const cols, const size_t n) {
+        if (n == 0)
+            return;
+        const size_t sp_stride = std::max<size_t>(1, n / kMaxSparsePoints);
+        const size_t n_sp = (n + sp_stride - 1) / sp_stride;
+        auto sp_pts = core::Tensor::empty({n_sp, size_t{3}}, core::Device::CPU, core::DataType::Float32);
+        auto sp_cols = core::Tensor::empty({n_sp, size_t{3}}, core::Device::CPU, core::DataType::Float32);
+        float* spp = sp_pts.ptr<float>();
+        float* scp = sp_cols.ptr<float>();
+        size_t sp_idx = 0;
+        for (size_t i = 0; i < n && sp_idx < n_sp; i += sp_stride, ++sp_idx) {
+            std::memcpy(spp + 3 * sp_idx, pts + 3 * i, 3 * sizeof(float));
+            std::memcpy(scp + 3 * sp_idx, cols + 3 * i, 3 * sizeof(float));
+        }
+        state.points = std::move(sp_pts);
+        state.colors = std::move(sp_cols);
+        ++state.bulk_revision;
+    }
+
+    void LiveDenseCloud::publishToSnapshot(Snapshot& state) {
+        if (emitted_count_ == 0)
+            return;
+
+        if (!full_rebuild_needed_ && emitted_count_ == uploaded_count_) {
+            state.map_points = emitted_count_;
+            state.depth_point_count = emitted_count_;
+            return;
+        }
+
+        const bool can_incremental =
+            !full_rebuild_needed_ && uploaded_count_ > 0 && emitted_count_ > uploaded_count_ &&
+            pts_storage_.is_valid() && cols_storage_.is_valid() && nrms_storage_.is_valid() &&
+            pending_pts_.size() == (emitted_count_ - uploaded_count_) * 3 &&
+            pending_cols_.size() == pending_pts_.size() &&
+            pending_nrms_.size() == pending_pts_.size();
+
+        if (can_incremental) {
+            const size_t delta = emitted_count_ - uploaded_count_;
+            if (emitted_count_ > storage_capacity_)
+                growStorage(emitted_count_, uploaded_count_);
+            uploadRange(uploaded_count_, pending_pts_.data(), pending_cols_.data(), pending_nrms_.data(), delta);
+            uploaded_count_ = emitted_count_;
+            pending_pts_.clear();
+            pending_cols_.clear();
+            pending_nrms_.clear();
+
+            attachNativeSnapshot(state, emitted_count_);
+            // Keep state.depth_revision unchanged so SlamScenePublisher takes the O(delta) append path.
+            ++state.depth_updates;
+        } else {
+            std::vector<float> host_pts(emitted_count_ * 3);
+            std::vector<float> host_cols(emitted_count_ * 3);
+            std::vector<float> host_nrms(emitted_count_ * 3);
+            size_t out_idx = 0;
+            for (auto& v : voxels_) {
+                if (v.emitted_index == kUnemitted || v.count == 0u)
+                    continue;
+                v.emitted_index = static_cast<uint32_t>(out_idx);
+                const float inv_c = 1.0f / float(std::max<uint32_t>(1u, v.count));
+                const Eigen::Vector3f p = R_dw_f_ * (v.pos_sum * inv_c);
+                const Eigen::Vector3f nrm =
+                    v.nrm_sum.norm() > 1e-4f ? (R_dw_f_ * v.nrm_sum.normalized()) : Eigen::Vector3f(0.0f, -1.0f, 0.0f);
+                const Eigen::Vector3f col =
+                    v.col_weight > 1e-4f ? (v.col_sum / v.col_weight) : Eigen::Vector3f(0.65f, 0.65f, 0.65f);
+                host_pts[3 * out_idx + 0] = p.x();
+                host_pts[3 * out_idx + 1] = p.y();
+                host_pts[3 * out_idx + 2] = p.z();
+                host_cols[3 * out_idx + 0] = std::clamp(col.x(), 0.0f, 1.0f);
+                host_cols[3 * out_idx + 1] = std::clamp(col.y(), 0.0f, 1.0f);
+                host_cols[3 * out_idx + 2] = std::clamp(col.z(), 0.0f, 1.0f);
+                host_nrms[3 * out_idx + 0] = nrm.x();
+                host_nrms[3 * out_idx + 1] = nrm.y();
+                host_nrms[3 * out_idx + 2] = nrm.z();
+                ++out_idx;
+            }
+            emitted_count_ = out_idx;
+            if (emitted_count_ == 0)
+                return;
+
+            // Allocate fresh storage on full rebuild so any older Snapshot owner stays immutable.
+            storage_capacity_ = 0;
+            growStorage(emitted_count_ + emitted_count_ / 2, 0);
+            uploadRange(0, host_pts.data(), host_cols.data(), host_nrms.data(), emitted_count_);
+            uploaded_count_ = emitted_count_;
+            full_rebuild_needed_ = false;
+            pending_pts_.clear();
+            pending_cols_.clear();
+            pending_nrms_.clear();
+
+            writeSparseSnapshot(state, host_pts.data(), host_cols.data(), emitted_count_);
+            attachNativeSnapshot(state, emitted_count_);
+            ++state.depth_revision;
+            ++state.depth_updates;
+        }
+
+        state.map_points = emitted_count_;
+        state.depth_point_count = emitted_count_;
+        state.depth_completed_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        state.depth_map_version = state.map_version;
+        state.depth_surface_stale = false;
+        state.depth_surface_map_version_compatible = true;
+        state.depth_surface_compatible_map_version = state.map_version;
+    }
+
+    void LiveDenseCloud::clear() {
+        voxels_.clear();
+        voxels_.shrink_to_fit();
+        fine_table_.release();
+        coarse_table_.release();
+        touched_.clear();
+        touched_.shrink_to_fit();
+        pending_pts_.clear();
+        pending_pts_.shrink_to_fit();
+        pending_cols_.clear();
+        pending_cols_.shrink_to_fit();
+        pending_nrms_.clear();
+        pending_nrms_.shrink_to_fit();
+        pts_storage_ = {};
+        cols_storage_ = {};
+        nrms_storage_ = {};
+        storage_capacity_ = 0;
+        uploaded_count_ = 0;
+        emitted_count_ = 0;
+        full_rebuild_needed_ = true;
+    }
 
     void exportVoxelCloudToSnapshot(
         const std::unordered_map<uint64_t, ColorVoxel>& dense_voxels,
@@ -300,17 +842,47 @@ namespace lfs::slam::lidar {
         const std::unordered_map<uint64_t, ColorVoxel, VoxelKeyHash>& far_voxels,
         const Eigen::Matrix3d& R_DW,
         Snapshot& state) {
-        const size_t n = near_voxels.size() + far_voxels.size();
+        const size_t raw_n = near_voxels.size() + far_voxels.size();
+        if (raw_n == 0)
+            return;
+
+        // Filter isolated single-hit floating noise voxels using per-tier 4x coarse-cell support.
+        constexpr uint32_t kMinCoarseHits = 3u;
+        const bool filter_near = near_voxels.size() >= 64;
+        const bool filter_far = far_voxels.size() >= 64;
+        std::unordered_map<uint64_t, uint32_t, VoxelKeyHash> near_coarse;
+        std::unordered_map<uint64_t, uint32_t, VoxelKeyHash> far_coarse;
+        size_t kept_near = near_voxels.size();
+        size_t kept_far = far_voxels.size();
+        if (filter_near) {
+            near_coarse = buildCoarseSupportMap(near_voxels);
+            kept_near = countSupportedVoxels(near_voxels, near_coarse, kMinCoarseHits);
+        }
+        if (filter_far) {
+            far_coarse = buildCoarseSupportMap(far_voxels);
+            kept_far = countSupportedVoxels(far_voxels, far_coarse, kMinCoarseHits);
+        }
+        const bool use_near_filter = filter_near && kept_near > 0;
+        const bool use_far_filter = filter_far && kept_far > 0;
+        const size_t n = (use_near_filter ? kept_near : near_voxels.size()) +
+                         (use_far_filter ? kept_far : far_voxels.size());
         if (n == 0)
             return;
+        if (n < raw_n) {
+            LOG_INFO("Stage 6 voxel denoiser: kept {} / {} voxels (removed {} isolated specks)",
+                     n, raw_n, raw_n - n);
+        }
+
         auto pts = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::Float32);
         auto cols = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::Float32);
         auto nrms = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::Float32);
         const Eigen::Matrix3f R_dw_f = R_DW.cast<float>();
         size_t idx = 0;
-        appendVoxelMap(near_voxels, R_dw_f, pts.ptr<float>(), cols.ptr<float>(), nrms.ptr<float>(), idx);
-        appendVoxelMap(far_voxels, R_dw_f, pts.ptr<float>(), cols.ptr<float>(), nrms.ptr<float>(), idx);
-        finalizeSnapshotCloud(std::move(pts), std::move(cols), std::move(nrms), n, state);
+        appendVoxelMap(near_voxels, R_dw_f, pts.ptr<float>(), cols.ptr<float>(), nrms.ptr<float>(), idx,
+                       use_near_filter ? &near_coarse : nullptr, kMinCoarseHits);
+        appendVoxelMap(far_voxels, R_dw_f, pts.ptr<float>(), cols.ptr<float>(), nrms.ptr<float>(), idx,
+                       use_far_filter ? &far_coarse : nullptr, kMinCoarseHits);
+        finalizeSnapshotCloud(std::move(pts), std::move(cols), std::move(nrms), idx, state);
     }
 
 } // namespace lfs::slam::lidar
