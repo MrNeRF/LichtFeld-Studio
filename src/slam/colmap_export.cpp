@@ -432,6 +432,71 @@ namespace lfs::slam {
             return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
         }
 
+        size_t writeVisualZoneBSidecarPly(const Snapshot& state,
+                                          const glm::dmat3& R_align,
+                                          const std::vector<ColmapPoint3D>& lidar_points,
+                                          const std::filesystem::path& sparse_dir) {
+            if (!state.visual_points.is_valid() || state.visual_points.ndim() != 2 ||
+                state.visual_points.shape()[1] != 3 || state.visual_points.shape()[0] == 0 ||
+                state.visual_points.dtype() != core::DataType::Float32) {
+                return 0;
+            }
+            // Build 0.25m spatial set of exported LiDAR points so sidecar only holds non-LiDAR landmarks.
+            auto pack_key = [](const double x, const double y, const double z) -> uint64_t {
+                const int64_t ix = static_cast<int64_t>(std::floor(x * 4.0));
+                const int64_t iy = static_cast<int64_t>(std::floor(y * 4.0));
+                const int64_t iz = static_cast<int64_t>(std::floor(z * 4.0));
+                const uint64_t ux = static_cast<uint64_t>(ix + (1LL << 20)) & 0x1FFFFFULL;
+                const uint64_t uy = static_cast<uint64_t>(iy + (1LL << 20)) & 0x1FFFFFULL;
+                const uint64_t uz = static_cast<uint64_t>(iz + (1LL << 20)) & 0x1FFFFFULL;
+                return (ux << 42) | (uy << 21) | uz;
+            };
+            std::unordered_set<uint64_t> lidar_voxels;
+            lidar_voxels.reserve(lidar_points.size() / 2 + 16);
+            for (const auto& pt : lidar_points) {
+                lidar_voxels.insert(pack_key(pt.xyz[0], pt.xyz[1], pt.xyz[2]));
+            }
+            const auto vpts_cpu = state.visual_points.cpu().contiguous();
+            const size_t vn = vpts_cpu.shape()[0];
+            const float* vp = vpts_cpu.ptr<float>();
+            const bool have_vc = state.visual_colors.is_valid() && state.visual_colors.ndim() == 2 &&
+                                 state.visual_colors.shape()[0] == vn && state.visual_colors.shape()[1] == 3;
+            const auto vcols_cpu = have_vc ? state.visual_colors.cpu().contiguous() : core::Tensor{};
+            const uint8_t* vc_u8 = (have_vc && vcols_cpu.dtype() == core::DataType::UInt8) ? vcols_cpu.ptr<uint8_t>() : nullptr;
+            const float* vc_f32 = (have_vc && vcols_cpu.dtype() == core::DataType::Float32) ? vcols_cpu.ptr<float>() : nullptr;
+            std::vector<ColmapPoint3D> visual_exported;
+            visual_exported.reserve(vn);
+            for (size_t k = 0; k < vn; ++k) {
+                const float rx = vp[3 * k + 0];
+                const float ry = vp[3 * k + 1];
+                const float rz = vp[3 * k + 2];
+                if (!std::isfinite(rx) || !std::isfinite(ry) || !std::isfinite(rz))
+                    continue;
+                const glm::dvec3 p_out = R_align * glm::dvec3(rx, ry, rz);
+                if (!vectorFinite(p_out))
+                    continue;
+                if (lidar_voxels.contains(pack_key(p_out.x, p_out.y, p_out.z)))
+                    continue;
+                ColmapPoint3D pt;
+                pt.id = static_cast<uint64_t>(visual_exported.size() + 1);
+                pt.xyz = {p_out.x, p_out.y, p_out.z};
+                if (vc_u8) {
+                    pt.rgb = {vc_u8[3 * k + 0], vc_u8[3 * k + 1], vc_u8[3 * k + 2]};
+                } else if (vc_f32) {
+                    for (int ch = 0; ch < 3; ++ch) {
+                        const float v = vc_f32[3 * k + ch];
+                        const float clamped = std::isfinite(v) ? std::clamp(v, 0.f, 1.f) : 0.f;
+                        pt.rgb[ch] = static_cast<uint8_t>(std::lround(clamped * 255.f));
+                    }
+                }
+                visual_exported.push_back(pt);
+            }
+            if (!visual_exported.empty()) {
+                savePointCloudPly(sparse_dir / "points3D_visual.ply", visual_exported, false);
+            }
+            return visual_exported.size();
+        }
+
         void stageImageFile(const std::filesystem::path& source, const std::filesystem::path& destination) {
             std::error_code ec;
             if (lfs::core::native_fs::equivalent(source, destination, ec))
@@ -2179,14 +2244,19 @@ namespace lfs::slam {
                 // multi-view triangulated SfM landmark skeleton (~30k-55k exact points across foreground
                 // and far background) with a clean ~45k planar/foreground MoGe fill so 3DGS starts with
                 // ~75k-95k balanced points (never slamming into 5M splats early or starving the background).
-                // LiDAR mode (state.visual_points valid) stays 100% metric LiDAR and is never altered here.
+                // Metric LiDAR clouds are already uniformly voxelized (3.5cm near / 8cm far); disable
+                // relative-span flat pruning so flat ground & walls never thin out or get dropped first.
+                const bool is_lidar_cloud =
+                    use_depth && (state.visual_points.is_valid() || state.lidar_rmse_m > 0.0);
                 const bool mono_hybrid_export =
-                    use_depth && !state.visual_points.is_valid() && state.lens_count != 2 &&
+                    use_depth && !is_lidar_cloud && state.lens_count != 2 &&
                     effective_max_points >= 100'000 &&
                     state.points.is_valid() && state.points.ndim() == 2 &&
                     state.points.shape()[1] == 3 && state.points.shape()[0] >= 500;
                 PointCloudPruneOptions prune_opts;
                 prune_opts.target_max_points = mono_hybrid_export ? 45'000 : effective_max_points;
+                if (is_lidar_cloud)
+                    prune_opts.enable_geometry_pruning = false;
                 const double scene_ref_r = std::max({dense_p98_r, cam_span, 1e-2});
                 PruneCandidateMetrics pmetrics;
                 const auto kept_indices = selectGeometryAwareIndices(
@@ -2452,55 +2522,10 @@ namespace lfs::slam {
 
         // Optional Zone-B far-field visual landmarks sidecar (sparse/0/points3D_visual.ply):
         // keeps points3D.bin/ply 100% LiDAR-only while giving --profile lidar 6..120m visual anchors.
-        if (use_depth && state.visual_points.is_valid() && state.visual_points.ndim() == 2 &&
-            state.visual_points.shape()[1] == 3 && state.visual_points.shape()[0] > 0 &&
-            state.visual_points.dtype() == core::DataType::Float32) {
-            // Build 0.25m spatial set of exported LiDAR points so sidecar only holds non-LiDAR landmarks.
-            auto pack_key = [](const double x, const double y, const double z) -> uint64_t {
-                const int64_t ix = static_cast<int64_t>(std::floor(x * 4.0));
-                const int64_t iy = static_cast<int64_t>(std::floor(y * 4.0));
-                const int64_t iz = static_cast<int64_t>(std::floor(z * 4.0));
-                const uint64_t ux = static_cast<uint64_t>(ix + (1LL << 20)) & 0x1FFFFFULL;
-                const uint64_t uy = static_cast<uint64_t>(iy + (1LL << 20)) & 0x1FFFFFULL;
-                const uint64_t uz = static_cast<uint64_t>(iz + (1LL << 20)) & 0x1FFFFFULL;
-                return (ux << 42) | (uy << 21) | uz;
-            };
-            std::unordered_set<uint64_t> lidar_voxels;
-            lidar_voxels.reserve(exported_points.size() / 2);
-            for (const auto& pt : exported_points) {
-                lidar_voxels.insert(pack_key(pt.xyz[0], pt.xyz[1], pt.xyz[2]));
-            }
-            const auto vpts_cpu = state.visual_points.cpu().contiguous();
-            const size_t vn = vpts_cpu.shape()[0];
-            const float* vp = vpts_cpu.ptr<float>();
-            const bool have_vc = state.visual_colors.is_valid() && state.visual_colors.ndim() == 2 &&
-                                 state.visual_colors.shape()[0] == vn && state.visual_colors.shape()[1] == 3;
-            const auto vcols_cpu = have_vc ? state.visual_colors.cpu().contiguous() : core::Tensor{};
-            const uint8_t* vc_u8 = (have_vc && vcols_cpu.dtype() == core::DataType::UInt8) ? vcols_cpu.ptr<uint8_t>() : nullptr;
-            std::vector<ColmapPoint3D> visual_exported;
-            visual_exported.reserve(vn);
-            for (size_t k = 0; k < vn; ++k) {
-                const float rx = vp[3 * k + 0];
-                const float ry = vp[3 * k + 1];
-                const float rz = vp[3 * k + 2];
-                if (!std::isfinite(rx) || !std::isfinite(ry) || !std::isfinite(rz))
-                    continue;
-                const glm::dvec3 p_out = R_align * glm::dvec3(rx, ry, rz);
-                if (!vectorFinite(p_out))
-                    continue;
-                if (lidar_voxels.contains(pack_key(p_out.x, p_out.y, p_out.z)))
-                    continue;
-                ColmapPoint3D pt;
-                pt.id = static_cast<uint64_t>(visual_exported.size() + 1);
-                pt.xyz = {p_out.x, p_out.y, p_out.z};
-                if (vc_u8) {
-                    pt.rgb = {vc_u8[3 * k + 0], vc_u8[3 * k + 1], vc_u8[3 * k + 2]};
-                }
-                visual_exported.push_back(pt);
-            }
-            if (!visual_exported.empty()) {
-                savePointCloudPly(sparse_dir / "points3D_visual.ply", visual_exported, false);
-                LOG_INFO("COLMAP export: wrote {} Zone-B visual landmarks to points3D_visual.ply", visual_exported.size());
+        if (use_depth && state.visual_points.is_valid()) {
+            const size_t n_vis = writeVisualZoneBSidecarPly(state, R_align, exported_points, sparse_dir);
+            if (n_vis > 0) {
+                LOG_INFO("COLMAP export: wrote {} Zone-B visual landmarks to points3D_visual.ply", n_vis);
             }
         }
     }
@@ -3441,10 +3466,19 @@ namespace lfs::slam {
             // For visual-only (non-LiDAR) in-memory 3DGS handoff, build a balanced hybrid seed:
             // ALL clean multi-view triangulated SfM landmarks (exact foreground + complete far
             // background) + ~45k geometry-ranked MoGe planar/foreground fill points.
-            // LiDAR mode (state.visual_points valid) stays 100% metric LiDAR and is never altered.
+            // Metric LiDAR clouds are already uniformly voxelized (3.5cm near / 8cm far): bypass
+            // relative-span flat pruning so large outdoor scans never decimate flat ground/walls to
+            // meter-scale gaps, and default to kDefaultColmapExportMaxPoints matching disk export.
             PointCloudPruneOptions effective_prune_options = prune_options;
+            const bool is_lidar_cloud =
+                use_depth && (state.visual_points.is_valid() || state.lidar_rmse_m > 0.0);
+            if (is_lidar_cloud) {
+                effective_prune_options.enable_geometry_pruning = false;
+                if (effective_prune_options.target_max_points == 0)
+                    effective_prune_options.target_max_points = kDefaultColmapExportMaxPoints;
+            }
             const bool mono_dense_auto_seed =
-                use_depth && !state.visual_points.is_valid() && state.lens_count != 2 &&
+                use_depth && !is_lidar_cloud && state.lens_count != 2 &&
                 prune_options.enable_geometry_pruning && prune_options.target_max_points == 0;
             if (mono_dense_auto_seed)
                 effective_prune_options.target_max_points = 45'000;
@@ -3455,6 +3489,20 @@ namespace lfs::slam {
             selected.reserve(kept_indices.size() + 32768);
             for (const size_t idx : kept_indices)
                 selected.push_back(candidates[idx]);
+            if (is_lidar_cloud) {
+                LOG_INFO("In-memory SLAM handoff: kept {} / {} metric LiDAR surfels (uniform stride)",
+                         selected.size(), candidates.size());
+                if (state.visual_points.is_valid() && state.visual_points.ndim() == 2 &&
+                    state.visual_points.shape()[1] == 3 && state.visual_points.shape()[0] > 0) {
+                    const auto sparse_dir = ensure_cache_dir() / "sparse" / "0";
+                    lfs::core::native_fs::create_directories(sparse_dir);
+                    const size_t n_vis = writeVisualZoneBSidecarPly(state, R_align, selected, sparse_dir);
+                    if (n_vis > 0) {
+                        LOG_INFO("In-memory SLAM handoff: wrote {} Zone-B visual landmarks to points3D_visual.ply",
+                                 n_vis);
+                    }
+                }
+            }
 
             // Supplement dense depth clouds with uncovered, well-triangulated, cluster-supported sparse
             // background landmarks (walls, fences, trees, distant buildings beyond MoGe-3 depth range).

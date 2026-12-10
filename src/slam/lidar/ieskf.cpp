@@ -311,6 +311,8 @@ namespace lfs::slam::lidar {
 
         Ros1ImuSample last_imu{};
         bool have_last_imu = false;
+        Eigen::Vector3d calm_accel_raw_sum = Eigen::Vector3d::Zero();
+        double max_calm_gyro = 0.0;
         while (!imu_buffer.empty() && imu_buffer.front().timestamp_ns <= t_cursor) {
             last_imu = imu_buffer.front();
             have_last_imu = true;
@@ -322,12 +324,16 @@ namespace lfs::slam::lidar {
             const double dt = double(imu.timestamp_ns - t_cursor) * 1e-9;
             propagateImuStep(nav, imu, accel_scale, dt);
             const Eigen::Vector3d wm = Eigen::Vector3d(imu.gyro[0], imu.gyro[1], imu.gyro[2]) - nav.bg;
-            const Eigen::Vector3d am =
-                Eigen::Vector3d(imu.accel[0], imu.accel[1], imu.accel[2]) * accel_scale - nav.ba;
+            const Eigen::Vector3d a_raw =
+                Eigen::Vector3d(imu.accel[0], imu.accel[1], imu.accel[2]) * accel_scale;
+            const Eigen::Vector3d am = a_raw - nav.ba;
             const double am_norm = am.norm();
-            if (wm.norm() < 0.35 && std::abs(am_norm - params.gravity_mag) < 1.5 && am_norm > 1.0) {
+            const double wm_norm = wm.norm();
+            if (wm_norm < 0.28 && std::abs(am_norm - params.gravity_mag) < 0.9 && am_norm > 1.0) {
+                calm_accel_raw_sum += a_raw;
                 res.calm_accel_body_sum += am / am_norm;
                 ++res.calm_accel_count;
+                max_calm_gyro = std::max(max_calm_gyro, wm_norm);
             }
             t_cursor = imu.timestamp_ns;
             res.scan_imu_poses.push_back({t_cursor, nav.R, nav.p});
@@ -450,8 +456,6 @@ namespace lfs::slam::lidar {
         if (surfel_map.voxelCount() > 50 && res.scan_reg.size() > 50) {
             const Eigen::Matrix<double, 18, 18> I18 = Eigen::Matrix<double, 18, 18>::Identity();
             const Eigen::Matrix<double, 18, 18> P_inv = (nav_pred.P + I18 * 1e-7).inverse();
-            constexpr double kMeasInvVar = 1.0 / (0.06 * 0.06);
-            constexpr double kHuberDelta = 0.15;
 
             struct IeskfAccum {
                 Eigen::Matrix<double, 6, 6> H6 = Eigen::Matrix<double, 6, 6>::Zero();
@@ -466,20 +470,27 @@ namespace lfs::slam::lidar {
                 const Eigen::Matrix3d R_cur = nav.R;
                 const Eigen::Matrix3d R_cur_T = R_cur.transpose();
                 const Eigen::Vector3d p_cur = nav.p;
+                const double search_r = (iter < 2) ? 0.85 : 0.60;
+                const double search_r2 = search_r * search_r;
+                const double max_ar = (iter < 2) ? 0.55 : 0.30;
+                const double huber_delta = (iter < 2) ? 0.14 : 0.08;
 
                 auto evalRange = [&](const size_t begin, const size_t end, IeskfAccum& acc) {
                     for (size_t i = begin; i < end; ++i) {
                         const Eigen::Vector3d& pb = res.scan_reg[i];
                         const Eigen::Vector3d pw = R_cur * pb + p_cur;
                         Eigen::Vector3d c_pln, n_pln;
-                        if (!surfel_map.findNearestPlane(pw, 0.85 * 0.85, c_pln, n_pln))
+                        float w_surf = 1.0f;
+                        if (!surfel_map.findNearestPlane(pw, search_r2, c_pln, n_pln, 1, &w_surf))
                             continue;
                         const double r = n_pln.dot(pw - c_pln);
                         const double ar = std::abs(r);
-                        if (ar > 0.65)
+                        if (ar > max_ar)
                             continue;
-                        const double hw = ar <= kHuberDelta ? 1.0 : (kHuberDelta / ar);
-                        const double w = hw * kMeasInvVar;
+                        const double hw = ar <= huber_delta ? 1.0 : (huber_delta / ar);
+                        const double range_m = pb.norm();
+                        const double sigma = 0.06 + 0.0015 * range_m;
+                        const double w = hw * double(w_surf) / (sigma * sigma);
 
                         // -n_pln^T * R * [pb]_x = (pb x (R^T * n_pln))^T
                         const Eigen::Vector3d j_rot = pb.cross(R_cur_T * n_pln);
@@ -527,15 +538,15 @@ namespace lfs::slam::lidar {
                 if (valid_obs < 30)
                     break;
 
-                // Eigenspace translation degeneracy attenuation: along poorly constrained corridor /
-                // foliage directions, project down both LiDAR Fisher information and gradient so
-                // noisy surfels cannot overpower the IMU prior or inject bogus velocity impulses.
+                // Eigenspace translation degeneracy attenuation on LiDAR Fisher information:
+                // along poorly constrained corridor / foliage directions, attenuate LiDAR information
+                // and gradient so noisy foliage cannot overpower the IMU prior or inject velocity kicks.
                 Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_t(HTH.block<3, 3>(3, 3));
                 if (eig_t.info() == Eigen::Success) {
                     const Eigen::Vector3d ev = eig_t.eigenvalues();
                     const double lmax = std::max(ev(2), 1.0);
                     constexpr double kRatioThresh = 0.08;
-                    constexpr double kAbsThresh = 30.0 * kMeasInvVar;
+                    constexpr double kAbsThresh = 12.0 / (0.06 * 0.06);
                     Eigen::Vector3d s_sqrt = Eigen::Vector3d::Ones();
                     bool any_degen = false;
                     for (int k = 0; k < 3; ++k) {
@@ -560,24 +571,33 @@ namespace lfs::slam::lidar {
                     }
                 }
 
-                // When world gravity is locked, gently anchor roll/pitch during calm IMU windows and
-                // keep accelerometer bias bounded so long straight corridors cannot develop pitch ramps.
+                // Joint calm-IMU gravity measurement observing both roll/pitch (R) and accelerometer
+                // bias (ba): r_g = R * (a_raw_mean - ba) + g. Heading changes naturally separate body
+                // bias ba from world tilt so 180-deg turnarounds cannot trigger pitch ramps.
                 if (nav.gravity_locked) {
-                    if (res.calm_accel_count >= 5 && res.calm_accel_body_sum.norm() > 1e-3) {
-                        const Eigen::Vector3d u_body = res.calm_accel_body_sum.normalized();
-                        const Eigen::Vector3d r_g = nav.R * u_body - Eigen::Vector3d::UnitZ();
+                    if (res.calm_accel_count >= 5) {
+                        const Eigen::Vector3d a_raw_mean = calm_accel_raw_sum / double(res.calm_accel_count);
+                        const Eigen::Vector3d am_mean = a_raw_mean - nav.ba;
+                        const Eigen::Vector3d r_g = nav.R * am_mean + nav.g;
                         const double rg_norm = r_g.norm();
-                        constexpr double kGravSigma = 0.08;
-                        constexpr double kGravHuber = 0.15;
-                        const double hw_g = rg_norm <= kGravHuber ? 1.0 : (kGravHuber / rg_norm);
-                        const double w_g = hw_g / (kGravSigma * kGravSigma);
-                        const Eigen::Matrix3d J_g = -nav.R * engine::skew(u_body);
-                        HTH.block<3, 3>(0, 0).noalias() += w_g * (J_g.transpose() * J_g);
-                        HTr.segment<3>(0).noalias() += w_g * (J_g.transpose() * r_g);
+                        constexpr double kGravAccelSigma = 0.12;
+                        constexpr double kGravAccelHuber = 0.60;
+                        const double hw_g = rg_norm <= kGravAccelHuber ? 1.0 : (kGravAccelHuber / rg_norm);
+                        const double w_g = hw_g / (kGravAccelSigma * kGravAccelSigma);
+                        const Eigen::Matrix3d J_r = -nav.R * engine::skew(am_mean);
+                        const Eigen::Matrix3d J_ba = -nav.R;
+                        HTH.block<3, 3>(0, 0).noalias() += w_g * (J_r.transpose() * J_r);
+                        HTH.block<3, 3>(0, 12).noalias() += w_g * (J_r.transpose() * J_ba);
+                        HTH.block<3, 3>(12, 0).noalias() += w_g * (J_ba.transpose() * J_r);
+                        HTH.block<3, 3>(12, 12).noalias() += w_g * (J_ba.transpose() * J_ba);
+                        HTr.segment<3>(0).noalias() += w_g * (J_r.transpose() * r_g);
+                        HTr.segment<3>(12).noalias() += w_g * (J_ba.transpose() * r_g);
                     }
-                    constexpr double kBaZeroReg = 4.0;
-                    HTH.block<3, 3>(12, 12).diagonal().array() += kBaZeroReg;
-                    HTr.segment<3>(12).noalias() += kBaZeroReg * nav.ba;
+                    // Gentle zero-mean regularizer (80x lighter than hard pinning) keeps ba bounded
+                    // during straight corridors while still allowing true sensor bias to converge.
+                    constexpr double kBaSoftReg = 0.05;
+                    HTH.block<3, 3>(12, 12).diagonal().array() += kBaSoftReg;
+                    HTr.segment<3>(12).noalias() += kBaSoftReg * nav.ba;
                 }
 
                 Eigen::Matrix<double, 18, 1> dx_prior;
@@ -600,8 +620,8 @@ namespace lfs::slam::lidar {
                 nav.v += delta.segment<3>(6);
                 nav.bg += delta.segment<3>(9);
                 nav.ba += delta.segment<3>(12);
-                if (nav.gravity_locked && nav.ba.norm() > 0.6)
-                    nav.ba = nav.ba.normalized() * 0.6;
+                if (nav.gravity_locked && nav.ba.norm() > 0.8)
+                    nav.ba = nav.ba.normalized() * 0.8;
                 if (!nav.gravity_locked) {
                     nav.g += delta.segment<3>(15);
                     if (nav.g.norm() > 1e-3)
@@ -622,28 +642,38 @@ namespace lfs::slam::lidar {
             if (nav.gravity_locked && (innov_p > 1.5 || innov_r > 0.50)) {
                 nav = nav_pred;
                 nav.v *= 0.90;
+                nav.P.block<3, 3>(3, 3).diagonal().array() += 0.04;
                 nav.g = Eigen::Vector3d(0.0, 0.0, -params.gravity_mag);
                 res.innovation_rejected = true;
             } else {
                 if (nav.gravity_locked) {
                     Eigen::Vector3d dv = nav.v - nav_pred.v;
-                    dv.z() = std::clamp(dv.z(), -0.35, 0.35);
+                    dv.z() = std::clamp(dv.z(), -0.18, 0.18);
                     const double dv_norm = dv.norm();
-                    if (dv_norm > 0.65)
-                        dv *= (0.65 / dv_norm);
+                    if (dv_norm > 0.30)
+                        dv *= (0.30 / dv_norm);
                     nav.v = nav_pred.v + dv;
                     if (last_scan_end_ns > 0 && scan_end_ns > last_scan_end_ns && !res.scan_imu_poses.empty()) {
                         const double dt_s = double(scan_end_ns - last_scan_end_ns) * 1e-9;
                         if (dt_s >= 0.02 && dt_s <= 0.5) {
                             const Eigen::Vector3d v_kin = (nav.p - res.scan_imu_poses.front().p) / dt_s;
-                            if ((nav.v - v_kin).norm() > 1.5)
-                                nav.v = 0.7 * nav.v + 0.3 * v_kin;
+                            if ((nav.v - v_kin).norm() > 1.0)
+                                nav.v = 0.70 * nav.v + 0.30 * v_kin;
+                            if (res.calm_accel_count >= 12 && max_calm_gyro < 0.06 && v_kin.norm() < 0.08)
+                                nav.v *= 0.65;
                         }
                     }
                 }
                 nav.P = final_A.ldlt().solve(I18);
                 nav.P = 0.5 * (nav.P + nav.P.transpose());
             }
+        }
+
+        // Refresh bias-corrected calm gravity body direction using the updated accelerometer bias.
+        if (res.calm_accel_count >= 5) {
+            const Eigen::Vector3d am_corr = calm_accel_raw_sum - double(res.calm_accel_count) * nav.ba;
+            if (am_corr.norm() > 1e-3)
+                res.calm_accel_body_sum = am_corr;
         }
 
         // 4. Smoothly endpoint-correct scan's IMU poses.

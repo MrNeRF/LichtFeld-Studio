@@ -24,8 +24,32 @@ namespace lfs::slam::lidar {
         Eigen::Vector3f nrm_sum = Eigen::Vector3f::Zero();
         Eigen::Vector3f col_sum = Eigen::Vector3f::Zero();
         float col_weight = 0.0f;
+        float best_footprint_m = 1e9f;
         uint32_t count = 0;
     };
+
+    // Best-resolution color fusion: replaces blurry far sky-blended color when a view with < 0.55x
+    // pixel footprint arrives, accumulates comparable views within 1.8x, and discards coarser views.
+    inline void fuseVoxelColorSample(
+        Eigen::Vector3f& col_sum,
+        float& col_weight,
+        float& best_footprint_m,
+        const Eigen::Vector3f& rgb,
+        const float weight,
+        const float footprint_m) noexcept {
+        if (!(weight > 0.0f) || !(footprint_m > 0.0f))
+            return;
+        if (col_weight <= 0.0f || footprint_m < 0.55f * best_footprint_m) {
+            col_sum = weight * rgb;
+            col_weight = weight;
+            best_footprint_m = footprint_m;
+        } else if (footprint_m <= 1.80f * best_footprint_m) {
+            col_sum += weight * rgb;
+            col_weight += weight;
+            if (footprint_m < best_footprint_m)
+                best_footprint_m = footprint_m;
+        }
+    }
 
     // Adaptive, noise-filtered, incremental GPU-streaming live LiDAR voxel cloud.
     // - Suppresses lone single-hit floating sky/air specks using multi-hit + coarse-neighborhood support.
@@ -38,7 +62,8 @@ namespace lfs::slam::lidar {
         using ColorSamplerFn = std::function<void(
             const Eigen::Vector3d& p_world,
             Eigen::Vector3f& col_sum_inout,
-            float& col_weight_inout)>;
+            float& col_weight_inout,
+            float& best_footprint_inout)>;
 
         LiveDenseCloud(double initial_voxel_m, size_t max_voxels, const Eigen::Matrix3d& R_DW);
         ~LiveDenseCloud();
@@ -70,6 +95,7 @@ namespace lfs::slam::lidar {
             Eigen::Vector3f nrm_sum = Eigen::Vector3f::Zero();
             Eigen::Vector3f col_sum = Eigen::Vector3f::Zero();
             float col_weight = 0.0f;
+            float best_footprint_m = 1e9f;
             uint32_t count = 0;
             uint32_t emitted_index = kUnemitted;
         };
@@ -126,7 +152,8 @@ namespace lfs::slam::lidar {
         bool use_cuda_ = false;
     };
 
-    // Samples linear-blended RGB from a fisheye preview image using explicit mask dimensions.
+    // Samples footprint-weighted RGB from a fisheye image using explicit mask dimensions,
+    // guarding thin dark branches silhouetted against overcast sky from white sky bleed.
     [[nodiscard]] bool sampleColorFromImage(
         const PreviewImageBuffer& img,
         const TersusCameraCalibration& cam,
@@ -135,7 +162,8 @@ namespace lfs::slam::lidar {
         int mask_w,
         int mask_h,
         Eigen::Vector3f& rgb_out,
-        float& weight_out);
+        float& weight_out,
+        float* footprint_m_out = nullptr);
 
     // Builds circular fisheye FOV + static near-black outer-edge hardware occluder mask.
     // Returns full native resolution [H, W] uint8 CPU tensor (255 = valid, 0 = masked) and

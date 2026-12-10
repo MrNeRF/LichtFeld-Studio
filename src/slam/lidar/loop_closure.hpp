@@ -119,7 +119,16 @@ namespace lfs::slam::lidar {
         IcpResult* icp_out = nullptr,
         bool* had_candidate_out = nullptr,
         double max_dz_m = 5.0,
-        double max_trans_corr_m = 3.5);
+        double max_trans_corr_m = 3.5,
+        const std::vector<std::pair<size_t, size_t>>* existing_loops = nullptr);
+
+    // Removes loop edges whose solved pose-graph residual exceeds max_trans_err_m or max_rot_err_rad.
+    size_t pruneInconsistentLoopEdges(
+        const std::vector<Eigen::Matrix3d>& R_list,
+        const std::vector<Eigen::Vector3d>& p_list,
+        std::vector<PoseGraphEdge>& edges,
+        double max_trans_err_m = 0.35,
+        double max_rot_err_rad = 0.08);
 
     // Global 6-DOF SE(3) pose graph optimization with gravity tilt preservation (Eigen SparseLDLT).
     void optimizePoseGraph(

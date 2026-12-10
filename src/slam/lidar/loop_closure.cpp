@@ -49,7 +49,9 @@ namespace lfs::slam::lidar {
         for (const double max_dist : stages) {
             const double max_dist_sq = max_dist * max_dist;
             const double huber = 0.25 * max_dist;
-            const int search_rad = (max_dist > target_map.voxelSize() * 1.2) ? 3 : 1;
+            const int search_rad = (max_dist > target_map.voxelSize() * 1.2)
+                                       ? (max_trans_corr_m > 4.0 ? 4 : 3)
+                                       : 1;
             for (int iter = 0; iter < 10; ++iter) {
                 const Eigen::Matrix3d R_cur = out.R_target_from_src;
                 const Eigen::Matrix3d R_cur_T = R_cur.transpose();
@@ -156,16 +158,35 @@ namespace lfs::slam::lidar {
         IcpResult* icp_out,
         bool* had_candidate_out,
         const double max_dz_m,
-        const double max_trans_corr_m) {
+        const double max_trans_corr_m,
+        const std::vector<std::pair<size_t, size_t>>* existing_loops) {
         if (had_candidate_out)
             *had_candidate_out = false;
         if (cur_id < min_kf_gap || cur_id >= lidar_kfs.size())
             return std::nullopt;
 
+        auto isAlreadyLinked = [&](const size_t cand_j) -> bool {
+            if (!existing_loops)
+                return false;
+            for (const auto& [a, b] : *existing_loops) {
+                const size_t da = a > cand_j ? (a - cand_j) : (cand_j - a);
+                const size_t db = b > cur_id ? (b - cur_id) : (cur_id - b);
+                if (da <= 10 && db <= 4)
+                    return true;
+                const size_t da2 = a > cur_id ? (a - cur_id) : (cur_id - a);
+                const size_t db2 = b > cand_j ? (b - cand_j) : (cand_j - b);
+                if (da2 <= 4 && db2 <= 10)
+                    return true;
+            }
+            return false;
+        };
+
         const double max_d2 = max_xy_radius_m * max_xy_radius_m;
         std::vector<std::pair<double, size_t>> nearby;
         nearby.reserve(64);
         for (size_t j = 0; j + min_kf_gap <= cur_id; ++j) {
+            if (isAlreadyLinked(j))
+                continue;
             const Eigen::Vector3d d = lidar_kfs[cur_id].p_WI - lidar_kfs[j].p_WI;
             if (std::abs(d.z()) > max_dz_m)
                 continue;
@@ -179,26 +200,37 @@ namespace lfs::slam::lidar {
             *had_candidate_out = true;
         std::sort(nearby.begin(), nearby.end());
 
-        // Select up to 3 temporally separated candidate clusters (>= 15 KFs apart) so an occluded
-        // nearest pass does not mask a clean revisit on another pass through the same area.
+        // Select up to 3 temporally separated candidate clusters (>= 15 KFs apart), reserving slots
+        // for long-range revisits (gap >= 60 KFs) so local turnaround loops never crowd out true
+        // global loop closures while keeping global sweep latency tight (~5-8 s).
         constexpr size_t kMaxCandidates = 3;
         constexpr size_t kClusterSepKf = 15;
+        constexpr size_t kLongRangeGapKf = 60;
         std::vector<size_t> cand_js;
         cand_js.reserve(kMaxCandidates);
-        for (const auto& [d2, j] : nearby) {
-            bool too_close = false;
+
+        auto tryAddCluster = [&](const size_t j) {
             for (const size_t prev : cand_js) {
                 const size_t gap = j > prev ? (j - prev) : (prev - j);
-                if (gap < kClusterSepKf) {
-                    too_close = true;
-                    break;
-                }
+                if (gap < kClusterSepKf)
+                    return;
             }
-            if (!too_close) {
-                cand_js.push_back(j);
-                if (cand_js.size() >= kMaxCandidates)
+            cand_js.push_back(j);
+        };
+
+        // Prioritize up to 2 nearest long-range clusters first.
+        for (const auto& [d2, j] : nearby) {
+            if (cur_id >= j + kLongRangeGapKf) {
+                tryAddCluster(j);
+                if (cand_js.size() >= 2)
                     break;
             }
+        }
+        // Fill remaining slots with nearest temporally distinct clusters overall.
+        for (const auto& [d2, j] : nearby) {
+            if (cand_js.size() >= kMaxCandidates)
+                break;
+            tryAddCluster(j);
         }
 
         std::optional<PoseGraphEdge> best_edge;
@@ -214,13 +246,19 @@ namespace lfs::slam::lidar {
             const Eigen::Vector3d& pj = lidar_kfs[cand_j].p_WI;
             const size_t j0 = cand_j > 5 ? cand_j - 5 : 0;
             const size_t j1 = std::min(lidar_kfs.size() - 1, cand_j + 5);
+            double submap_z_sum = 0.0;
+            size_t submap_z_cnt = 0;
             for (size_t k = j0; k <= j1; ++k) {
                 const Eigen::Matrix3d R_jk = Rj_T * lidar_kfs[k].R_WI;
                 const Eigen::Vector3d t_jk = Rj_T * (lidar_kfs[k].p_WI - pj);
                 std::vector<Eigen::Vector3d> pts_j;
                 pts_j.reserve(lidar_kfs[k].scan_imu_icp.size());
-                for (const auto& pt : lidar_kfs[k].scan_imu_icp)
-                    pts_j.push_back(R_jk * pt + t_jk);
+                for (const auto& pt : lidar_kfs[k].scan_imu_icp) {
+                    const Eigen::Vector3d q = R_jk * pt + t_jk;
+                    pts_j.push_back(q);
+                    submap_z_sum += q.z();
+                    ++submap_z_cnt;
+                }
                 submap.insert(pts_j);
                 if (coarse_submap)
                     coarse_submap->insert(pts_j);
@@ -229,33 +267,60 @@ namespace lfs::slam::lidar {
             if (coarse_submap)
                 coarse_submap->finalizePlanes();
 
-            Eigen::Matrix3d init_R = Rj_T * lidar_kfs[cur_id].R_WI;
-            Eigen::Vector3d init_t = Rj_T * (lidar_kfs[cur_id].p_WI - pj);
+            const Eigen::Matrix3d init_R = Rj_T * lidar_kfs[cur_id].R_WI;
+            const Eigen::Vector3d init_t = Rj_T * (lidar_kfs[cur_id].p_WI - pj);
             const double rot_gate = max_trans_corr_m > 4.0 ? 0.35 : 0.28;
-            Eigen::Matrix3d seed_R = init_R;
-            Eigen::Vector3d seed_t = init_t;
-            bool coarse_seeded = false;
-            if (coarse_submap && coarse_submap->voxelCount() >= 40) {
-                const auto coarse = runPointToPlaneIcp(
-                    *coarse_submap, lidar_kfs[cur_id].scan_imu_icp, init_R, init_t, max_trans_corr_m, rot_gate);
-                if (coarse.t_target_from_src.allFinite() &&
-                    (coarse.t_target_from_src - init_t).norm() < max_trans_corr_m &&
-                    engine::logSO3(init_R.transpose() * coarse.R_target_from_src).norm() < rot_gate) {
-                    seed_R = coarse.R_target_from_src;
-                    seed_t = coarse.t_target_from_src;
-                    coarse_seeded = true;
+
+            auto attemptIcpFrom = [&](const Eigen::Matrix3d& start_R, const Eigen::Vector3d& start_t) -> IcpResult {
+                Eigen::Matrix3d seed_R = start_R;
+                Eigen::Vector3d seed_t = start_t;
+                bool coarse_seeded = false;
+                if (coarse_submap && coarse_submap->voxelCount() >= 40) {
+                    const auto coarse = runPointToPlaneIcp(
+                        *coarse_submap, lidar_kfs[cur_id].scan_imu_icp, start_R, start_t, max_trans_corr_m, rot_gate);
+                    if (coarse.t_target_from_src.allFinite() &&
+                        (coarse.t_target_from_src - init_t).norm() < max_trans_corr_m &&
+                        engine::logSO3(init_R.transpose() * coarse.R_target_from_src).norm() < rot_gate) {
+                        seed_R = coarse.R_target_from_src;
+                        seed_t = coarse.t_target_from_src;
+                        coarse_seeded = true;
+                    }
+                }
+                const double fine_trans_gate = coarse_seeded ? std::min(max_trans_corr_m, 4.0) : max_trans_corr_m;
+                auto res = runPointToPlaneIcp(
+                    submap, lidar_kfs[cur_id].scan_imu_icp, seed_R, seed_t, fine_trans_gate, rot_gate);
+                // Enforce total displacement gate relative to original odometry init_R/init_t.
+                if (res.accepted) {
+                    const double tot_t = (res.t_target_from_src - init_t).norm();
+                    const double tot_r = engine::logSO3(init_R.transpose() * res.R_target_from_src).norm();
+                    if (tot_t >= max_trans_corr_m || tot_r >= rot_gate)
+                        res.accepted = false;
+                }
+                return res;
+            };
+
+            auto icp = attemptIcpFrom(init_R, init_t);
+
+            // If vertical drift exceeds the coarse ICP capture radius (~3 m), retry once with a
+            // Z-centroid-aligned seed while still enforcing the strict total displacement and
+            // tight verification gates relative to original (init_R, init_t).
+            if (!icp.accepted && max_trans_corr_m > 4.0 && submap_z_cnt > 100 &&
+                !lidar_kfs[cur_id].scan_imu_icp.empty()) {
+                double src_z_sum = 0.0;
+                for (const auto& pt : lidar_kfs[cur_id].scan_imu_icp)
+                    src_z_sum += (init_R * pt + init_t).z();
+                const double submap_z_mean = submap_z_sum / double(submap_z_cnt);
+                const double src_z_mean = src_z_sum / double(lidar_kfs[cur_id].scan_imu_icp.size());
+                const double dz_shift = std::clamp(submap_z_mean - src_z_mean, -max_dz_m, max_dz_m);
+                if (std::abs(dz_shift) > 1.2) {
+                    Eigen::Vector3d shifted_t = init_t;
+                    shifted_t.z() += dz_shift;
+                    const auto retry = attemptIcpFrom(init_R, shifted_t);
+                    if (retry.accepted)
+                        icp = retry;
                 }
             }
-            const double fine_trans_gate = coarse_seeded ? std::min(max_trans_corr_m, 4.0) : max_trans_corr_m;
-            auto icp =
-                runPointToPlaneIcp(submap, lidar_kfs[cur_id].scan_imu_icp, seed_R, seed_t, fine_trans_gate, rot_gate);
-            // Enforce total displacement gate relative to original odometry init_R/init_t, not just coarse seed.
-            if (icp.accepted) {
-                const double tot_t = (icp.t_target_from_src - init_t).norm();
-                const double tot_r = engine::logSO3(init_R.transpose() * icp.R_target_from_src).norm();
-                if (tot_t >= max_trans_corr_m || tot_r >= rot_gate)
-                    icp.accepted = false;
-            }
+
             last_icp = icp;
             if (!icp.accepted)
                 continue;
@@ -279,6 +344,31 @@ namespace lfs::slam::lidar {
         return best_edge;
     }
 
+    size_t pruneInconsistentLoopEdges(
+        const std::vector<Eigen::Matrix3d>& R_list,
+        const std::vector<Eigen::Vector3d>& p_list,
+        std::vector<PoseGraphEdge>& edges,
+        const double max_trans_err_m,
+        const double max_rot_err_rad) {
+        const size_t N = R_list.size();
+        size_t pruned = 0;
+        edges.erase(
+            std::remove_if(edges.begin(), edges.end(), [&](const PoseGraphEdge& e) {
+                if (!e.is_loop || e.from >= N || e.to >= N)
+                    return false;
+                const Eigen::Matrix3d RiT = R_list[e.from].transpose();
+                const Eigen::Vector3d er = engine::logSO3(e.R_from_to.transpose() * RiT * R_list[e.to]);
+                const Eigen::Vector3d et = RiT * (p_list[e.to] - p_list[e.from]) - e.t_from_to;
+                if (et.norm() > max_trans_err_m || er.norm() > max_rot_err_rad) {
+                    ++pruned;
+                    return true;
+                }
+                return false;
+            }),
+            edges.end());
+        return pruned;
+    }
+
     void optimizePoseGraph(
         std::vector<Eigen::Matrix3d>& R_list,
         std::vector<Eigen::Vector3d>& p_list,
@@ -290,10 +380,10 @@ namespace lfs::slam::lidar {
             return;
         const int dim = int(6 * N);
 
-        for (int iter = 0; iter < 20; ++iter) {
+        for (int iter = 0; iter < 35; ++iter) {
             // Graduated non-convexity Cauchy scale: lets valid meter-scale loops pull the graph
             // together in early iterations before tightening to reject inconsistent outliers.
-            const double loop_cauchy = (iter < 6) ? 1e6 : ((iter < 12) ? 2500.0 : 25.0);
+            const double loop_cauchy = (iter < 8) ? 1e6 : ((iter < 16) ? 2500.0 : ((iter < 24) ? 100.0 : 25.0));
             std::vector<Eigen::Triplet<double>> triplets;
             triplets.reserve(edges.size() * 144 + N * 36);
             Eigen::VectorXd b = Eigen::VectorXd::Zero(dim);
@@ -401,7 +491,7 @@ namespace lfs::slam::lidar {
                 p_list[i] += dp;
                 max_step = std::max(max_step, std::max(dth.norm(), dp.norm()));
             }
-            if (iter >= 12 && max_step < 1e-5)
+            if (iter >= 24 && max_step < 1e-5)
                 break;
         }
     }

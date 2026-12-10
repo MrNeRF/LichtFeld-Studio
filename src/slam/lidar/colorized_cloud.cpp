@@ -23,7 +23,8 @@ namespace lfs::slam::lidar {
         const int mask_w,
         const int mask_h,
         Eigen::Vector3f& rgb_out,
-        float& weight_out) {
+        float& weight_out,
+        float* footprint_m_out) {
         if (img.rgb.empty() || img.width <= 0 || img.height <= 0 || cam.width <= 0 || cam.height <= 0)
             return false;
         const Eigen::Vector3d p_cam = img.R_WC.transpose() * (p_world - img.C_W);
@@ -63,11 +64,46 @@ namespace lfs::slam::lidar {
         const Eigen::Vector3f c10 = samplePx(x0 + 1, y0);
         const Eigen::Vector3f c01 = samplePx(x0, y0 + 1);
         const Eigen::Vector3f c11 = samplePx(x0 + 1, y0 + 1);
-        rgb_out = (1.0f - fx) * (1.0f - fy) * c00 + fx * (1.0f - fy) * c10 +
-                  (1.0f - fx) * fy * c01 + fx * fy * c11;
+        Eigen::Vector3f rgb = (1.0f - fx) * (1.0f - fy) * c00 + fx * (1.0f - fy) * c10 +
+                              (1.0f - fx) * fy * c01 + fx * fy * c11;
+
+        // Sky-bleed silhouette guard: when a thin dark twig/branch silhouetted against bright overcast
+        // sky lands in a downsampled or slightly offset pixel, the bilinear sample blends bright neutral
+        // sky into the branch. Check 3x3 neighbors: a real solid white wall is uniformly bright in 3x3
+        // (untouched), whereas a twig against sky has a markedly darker neighbor pixel in 3x3.
+        float sky_bleed_penalty = 1.0f;
+        const float lum = 0.299f * rgb.x() + 0.587f * rgb.y() + 0.114f * rgb.z();
+        const float chroma = std::max({rgb.x(), rgb.y(), rgb.z()}) - std::min({rgb.x(), rgb.y(), rgb.z()});
+        if (lum > 0.72f && chroma < 0.14f) {
+            float min_lum = lum;
+            Eigen::Vector3f darkest = rgb;
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const Eigen::Vector3f nb = samplePx(x0 + dx, y0 + dy);
+                    const float nl = 0.299f * nb.x() + 0.587f * nb.y() + 0.114f * nb.z();
+                    if (nl < min_lum) {
+                        min_lum = nl;
+                        darkest = nb;
+                    }
+                }
+            }
+            if (min_lum < lum - 0.14f) {
+                rgb = darkest;
+                sky_bleed_penalty = 0.35f;
+            }
+        }
+
+        // Physical pixel footprint in meters: weight inversely by footprint^2 so close high-res
+        // observations (e.g. 1.5m vs 6m -> ~16x higher weight) dominate blurry far views.
+        const double f_img = 0.5 * (cam.fx + cam.fy) * (double(img.width) / double(cam.width));
+        const float footprint_m = static_cast<float>(dist / std::max(f_img, 1.0));
+        if (footprint_m_out != nullptr)
+            *footprint_m_out = footprint_m;
+
         const float center_w = std::max(0.05f, 1.0f - static_cast<float>(rn));
-        const float dist_w = 1.0f / (1.0f + 0.08f * static_cast<float>(dist));
-        weight_out = center_w * dist_w;
+        const float inv_fp2 = 1.0f / std::max(footprint_m * footprint_m, 1e-4f);
+        rgb_out = rgb;
+        weight_out = center_w * std::min(inv_fp2, 1e4f) * sky_bleed_penalty;
         return true;
     }
 
@@ -496,8 +532,8 @@ namespace lfs::slam::lidar {
             const double view_norm = view_dir.norm();
             if (view_norm > 1e-6)
                 v.nrm_sum += (view_dir / view_norm).cast<float>();
-            if (sample_color && v.col_weight < 4.0f)
-                sample_color(pw, v.col_sum, v.col_weight);
+            if (sample_color && v.emitted_index == kUnemitted)
+                sample_color(pw, v.col_sum, v.col_weight, v.best_footprint_m);
             if (v.emitted_index == kUnemitted)
                 touched_.emplace_back(v_idx, ckey);
         }
@@ -561,8 +597,11 @@ namespace lfs::slam::lidar {
                     auto& mv = merged[m_idx];
                     mv.pos_sum += v.pos_sum;
                     mv.nrm_sum += v.nrm_sum;
-                    mv.col_sum += v.col_sum;
-                    mv.col_weight += v.col_weight;
+                    if (v.col_weight > 0.0f) {
+                        const Eigen::Vector3f v_rgb = v.col_sum / v.col_weight;
+                        fuseVoxelColorSample(mv.col_sum, mv.col_weight, mv.best_footprint_m,
+                                             v_rgb, v.col_weight, v.best_footprint_m);
+                    }
                     mv.count += v.count;
                 }
             }
@@ -606,8 +645,11 @@ namespace lfs::slam::lidar {
                 // Should not happen since keys were unique, but guard defensively.
                 kept[k_idx].pos_sum += v.pos_sum;
                 kept[k_idx].nrm_sum += v.nrm_sum;
-                kept[k_idx].col_sum += v.col_sum;
-                kept[k_idx].col_weight += v.col_weight;
+                if (v.col_weight > 0.0f) {
+                    const Eigen::Vector3f v_rgb = v.col_sum / v.col_weight;
+                    fuseVoxelColorSample(kept[k_idx].col_sum, kept[k_idx].col_weight, kept[k_idx].best_footprint_m,
+                                         v_rgb, v.col_weight, v.best_footprint_m);
+                }
                 kept[k_idx].count += v.count;
             }
         }
