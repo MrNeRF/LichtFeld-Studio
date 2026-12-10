@@ -410,20 +410,15 @@ def test_runtime_localization_refresh_updates_live_rml_documents():
 
 def test_colmap_overwrite_lists_the_actual_sparse_format():
     export_panel = (ROOT / "src" / "python" / "lfs_plugins" / "export_panel.py").read_text(encoding="utf-8")
-    assert '(path / "cameras.bin").exists() and (path / "images.bin").exists()' in export_panel
-    assert "except OSError:" in export_panel
-    assert 'self._get_colmap_export_extension(),' in export_panel
+    assert "lf.get_colmap_export_info()" in export_panel
+    assert "self._get_colmap_export_extension()," in export_panel
 
     scene_graph = (
         ROOT / "src" / "visualizer" / "gui" / "rmlui" / "elements" / "scene_graph_element.cpp"
     ).read_text(encoding="utf-8")
-    assert 'source_path / "cameras.bin"' in scene_graph
-    assert 'source_path / "images.bin"' in scene_graph
-    assert "std::error_code ec;" in scene_graph
-    assert 'LOCF("export_dialog.colmap_writes_sparse", colmapExportExtension(*path_result))' in scene_graph
-
-    english = _load("en")
-    assert english["export_dialog"]["colmap_writes_sparse"].count("{0}") == 3
+    assert "scene_manager->getColmapExportSource()" in scene_graph
+    assert 'LOCF("export_dialog.colmap_writes_sparse", source->binary ? "bin" : "txt")' in scene_graph
+    assert _load("en")["export_dialog"]["colmap_writes_sparse"].count("{0}") == 3
 
 
 def test_cached_native_panels_request_a_frame_for_language_changes():

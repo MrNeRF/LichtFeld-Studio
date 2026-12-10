@@ -30,6 +30,7 @@
 #include <iomanip>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -41,6 +42,7 @@
 #include <system_error>
 #include <tbb/parallel_for.h>
 #include <tbb/task_group.h>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -3854,6 +3856,97 @@ namespace lfs::io {
         };
     }
 
+    CameraDataIntermediate make_colmap_camera_for_scene(const Camera& camera) {
+        const auto read_distortion = [&](const Tensor& tensor, const size_t max_count) {
+            if (!tensor.is_valid() || tensor.numel() == 0)
+                return std::vector<float>{};
+            if (tensor.numel() > max_count)
+                throw std::runtime_error(std::format("Unsupported COLMAP distortion for '{}'", camera.image_name()));
+            return tensor.to(DataType::Float32).to_vector();
+        };
+        CameraDataIntermediate record;
+        record.width = record.original_width = camera.camera_width();
+        record.height = record.original_height = camera.camera_height();
+        record.params = {camera.focal_x(), camera.focal_y(), camera.center_x(), camera.center_y()};
+        if (camera.is_undistort_prepared() && !lfs::core::is_view(camera.undistort_params())) {
+            // The sparse model describes the original files, including their distortion.
+            const auto& source = camera.undistort_params();
+            record.width = record.original_width = source.src_width;
+            record.height = record.original_height = source.src_height;
+            record.params = {source.src_fx, source.src_fy, source.src_cx, source.src_cy};
+        }
+        CAMERA_MODEL model;
+        switch (camera.camera_model_type()) {
+        case lfs::core::CameraModelType::PINHOLE: {
+            auto radial = read_distortion(camera.radial_distortion(), 6);
+            auto tangential = read_distortion(camera.tangential_distortion(), 2);
+            if (radial.empty() && tangential.empty()) {
+                model = CAMERA_MODEL::PINHOLE;
+                break;
+            }
+            const bool full = radial.size() > 2;
+            radial.resize(full ? 6 : 2);
+            tangential.resize(2);
+            record.params.insert(record.params.end(), {radial[0], radial[1], tangential[0], tangential[1]});
+            if (full)
+                record.params.insert(record.params.end(), radial.begin() + 2, radial.end());
+            model = full ? CAMERA_MODEL::FULL_OPENCV : CAMERA_MODEL::OPENCV;
+            break;
+        }
+        case lfs::core::CameraModelType::FISHEYE: {
+            auto radial = read_distortion(camera.radial_distortion(), 4);
+            (void)read_distortion(camera.tangential_distortion(), 0);
+            radial.resize(4);
+            record.params.insert(record.params.end(), radial.begin(), radial.end());
+            model = CAMERA_MODEL::OPENCV_FISHEYE;
+            break;
+        }
+        case lfs::core::CameraModelType::THIN_PRISM_FISHEYE: {
+            auto radial = read_distortion(camera.radial_distortion(), 4);
+            auto tangential = read_distortion(camera.tangential_distortion(), 4);
+            radial.resize(4);
+            tangential.resize(4);
+            record.params.insert(record.params.end(), {radial[0], radial[1], tangential[0], tangential[1],
+                                                       radial[2], radial[3], tangential[2], tangential[3]});
+            model = CAMERA_MODEL::THIN_PRISM_FISHEYE;
+            break;
+        }
+        case lfs::core::CameraModelType::EQUIRECTANGULAR:
+            model = CAMERA_MODEL::EQUIRECTANGULAR;
+            record.params = {static_cast<float>(record.width), static_cast<float>(record.height)};
+            break;
+        default:
+            throw std::runtime_error(std::format("Unsupported COLMAP camera model for '{}'", camera.image_name()));
+        }
+        if (!std::ranges::all_of(record.params, [](float value) { return std::isfinite(value); }))
+            throw std::runtime_error(std::format("Non-finite COLMAP camera parameters for '{}'", camera.image_name()));
+        record.model_id = static_cast<int>(model);
+        return record;
+    }
+
+    ColmapSparseModelData colmap_model_from_scene(const std::vector<ColmapCameraWriteData>& cameras) {
+        ColmapSparseModelData model;
+        model.source_binary = true;
+        model.images.reserve(cameras.size());
+        std::map<std::tuple<int, int, int, int, std::vector<float>>, uint32_t> intrinsics;
+        for (const auto& entry : cameras) {
+            if (!entry.camera || !entry.camera->has_image())
+                throw std::runtime_error("COLMAP export requires a live image camera for every scene entry");
+            const auto& camera = *entry.camera;
+            auto record = make_colmap_camera_for_scene(camera);
+            auto key = std::make_tuple(camera.camera_id(), record.model_id, record.width, record.height, record.params);
+            const auto [it, inserted] = intrinsics.try_emplace(std::move(key), static_cast<uint32_t>(intrinsics.size() + 1));
+            if (inserted) {
+                record.camera_id = it->second;
+                model.cameras.emplace(record.camera_id, std::move(record));
+            }
+            model.images.push_back(ImageData{.image_id = static_cast<uint32_t>(model.images.size() + 1),
+                                             .camera_id = it->second,
+                                             .name = camera.image_name()});
+        }
+        return model;
+    }
+
     size_t update_image_poses_from_cameras(
         std::vector<ImageData>& images,
         const std::vector<ColmapCameraWriteData>& cameras) {
@@ -4708,7 +4801,7 @@ namespace lfs::io {
     }
 
     Result<std::filesystem::path> find_colmap_sparse_model_path(
-        const std::filesystem::path& source_base) {
+        const std::filesystem::path& source_base, bool* const binary) {
         if (source_base.empty()) {
             return make_error(ErrorCode::PATH_NOT_FOUND,
                               "COLMAP source path is empty",
@@ -4720,12 +4813,16 @@ namespace lfs::io {
             const fs::path cameras_bin = find_file_in_paths(search_paths, "cameras.bin");
             const fs::path images_bin = find_file_in_paths(search_paths, "images.bin");
             if (!cameras_bin.empty() && !images_bin.empty()) {
+                if (binary)
+                    *binary = true;
                 return absolute_sparse_directory(cameras_bin.parent_path());
             }
 
             const fs::path cameras_txt = find_file_in_paths(search_paths, "cameras.txt");
             const fs::path images_txt = find_file_in_paths(search_paths, "images.txt");
             if (!cameras_txt.empty() && !images_txt.empty()) {
+                if (binary)
+                    *binary = false;
                 return absolute_sparse_directory(cameras_txt.parent_path());
             }
 
@@ -5415,7 +5512,28 @@ namespace lfs::io {
         }
 
         try {
-            ColmapSparseModelData model = read_colmap_sparse_model_for_write(source_base);
+            if (options.from_scene) {
+                const auto source = core::native_fs::weakly_canonical(source_base);
+                const auto destination = core::native_fs::weakly_canonical(output_sparse_path);
+                const auto contains = [](const fs::path& root, fs::path path) {
+                    while (!path.empty()) {
+                        if (paths_equivalent_or_lexically_equal(root, path))
+                            return true;
+                        auto parent = path.parent_path();
+                        if (parent == path)
+                            break;
+                        path = std::move(parent);
+                    }
+                    return false;
+                };
+                if (contains(source, destination) || contains(destination, source)) {
+                    return make_error(ErrorCode::PATH_NOT_WRITABLE,
+                                      "Choose a COLMAP export folder separate from the SLAM source",
+                                      output_sparse_path);
+                }
+            }
+            ColmapSparseModelData model = options.from_scene ? colmap_model_from_scene(cameras)
+                                                             : read_colmap_sparse_model_for_write(source_base);
             const size_t dropped_images = update_image_poses_from_cameras(model.images, cameras);
             const bool clear_observation_links = point_cloud_requires_untracked_export(model.points3D, point_cloud);
             model.points3D = build_points3D_for_write(model.points3D, point_cloud, point_cloud_transform);
@@ -5424,6 +5542,10 @@ namespace lfs::io {
                 clear_image_point3D_references(model.images);
                 clear_point3D_tracks(model.points3D);
             }
+
+            const bool write_binary = options.format == ColmapWriteFormat::Binary ||
+                                      (options.format == ColmapWriteFormat::Auto && model.source_binary);
+            validate_colmap_model_for_write(model, write_binary);
 
             std::error_code ec;
             const auto output_parent = output_sparse_path.parent_path().empty()
@@ -5435,10 +5557,6 @@ namespace lfs::io {
                                   std::format("Cannot create COLMAP output parent directory: {}", ec.message()),
                                   output_sparse_path);
             }
-
-            const bool write_binary = options.format == ColmapWriteFormat::Binary ||
-                                      (options.format == ColmapWriteFormat::Auto && model.source_binary);
-            validate_colmap_model_for_write(model, write_binary);
 
             const auto staging_path = make_atomic_temp_output_path(output_sparse_path);
             ScopedStagingDirectory staging_cleanup(staging_path);

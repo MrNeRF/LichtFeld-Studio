@@ -3369,6 +3369,7 @@
     "no_scene_manager": "No scene manager",
     "colmap_requires_dataset": "COLMAP export requires a loaded dataset",
     "colmap_requires_source_path": "COLMAP export requires a source dataset path",
+    "colmap_separate_export_folder": "Choose a COLMAP export folder separate from the SLAM source.",
     "colmap_requires_cameras": "COLMAP export requires scene cameras",
     "rendered_gaussian_invalid": "Rendered Gaussian frame is invalid",
     "rendered_gaussian_shape_invalid": "Rendered Gaussian frame must have shape [H, W, 3] or [H, W, 4]",

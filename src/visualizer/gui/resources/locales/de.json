@@ -3357,6 +3357,7 @@
     "no_scene_manager": "Keine Szenenverwaltung",
     "colmap_requires_dataset": "Der COLMAP-Export erfordert einen geladenen Datensatz",
     "colmap_requires_source_path": "Der COLMAP-Export erfordert einen Quelldatensatzpfad",
+    "colmap_separate_export_folder": "Wählen Sie für den COLMAP-Export einen Ordner außerhalb der SLAM-Quelle.",
     "colmap_requires_cameras": "Der COLMAP-Export erfordert Szenenkameras",
     "rendered_gaussian_invalid": "Das gerenderte Gauß-Frame ist ungültig",
     "rendered_gaussian_shape_invalid": "Das gerenderte Gauß-Frame muss die Form [H, W, 3] oder [H, W, 4] haben",

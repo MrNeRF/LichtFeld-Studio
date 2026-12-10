@@ -3021,6 +3021,15 @@ NB_MODULE(lichtfeld, m) {
         nb::arg("name"), "Get original source path for a node if available");
 
     m.def(
+        "get_colmap_export_info", []() -> std::optional<std::tuple<std::string, std::string>> {
+            const auto* sm = lfs::python::get_scene_manager();
+            if (const auto source = sm ? sm->getColmapExportSource() : std::nullopt)
+                return std::make_tuple(source->from_scene ? std::string{} : lfs::core::path_to_utf8(source->folder), source->binary ? "bin" : "txt");
+            return std::nullopt;
+        },
+        "Get the source sparse folder and COLMAP extension, or None when unavailable. The folder is empty for in-memory SLAM.");
+
+    m.def(
         "get_colmap_sparse_source_path", []() -> std::optional<std::string> {
             const auto* sm = lfs::python::get_scene_manager();
             if (!sm || !sm->hasDataset())

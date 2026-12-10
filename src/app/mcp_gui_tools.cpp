@@ -2089,47 +2089,20 @@ namespace lfs::app {
             const vis::SceneManager& scene_manager,
             const std::filesystem::path& source_path,
             const std::filesystem::path& output_sparse_path,
-            const io::ColmapWriteFormat format) {
-            const auto& scene = scene_manager.getScene();
-            auto cameras = scene.getAllCameras();
-            if (cameras.empty()) {
+            const io::ColmapWriteFormat format,
+            const vis::SceneManager::ColmapExportSource* source) {
+            const auto snapshot = scene_manager.captureColmapExportSnapshot(
+                source ? source->original_points : nullptr);
+            if (snapshot.cameras.empty())
                 return std::unexpected("Scene has no COLMAP cameras to export");
-            }
-
-            std::vector<io::ColmapCameraWriteData> camera_exports;
-            camera_exports.reserve(cameras.size());
-            for (const auto& camera : cameras) {
-                if (!camera)
-                    continue;
-                camera_exports.push_back(io::ColmapCameraWriteData{
-                    .camera = camera,
-                    .data_world_transform = scene.getCameraSceneTransformByUid(camera->uid()).value_or(glm::mat4(1.0f)),
-                });
-            }
-
-            const core::PointCloud* point_cloud = nullptr;
-            glm::mat4 point_cloud_transform{1.0f};
-            if (const auto* node = scene.getDatasetPointCloudNode();
-                node && scene.isNodeEffectivelyVisible(node->id)) {
-                point_cloud = node->point_cloud.get();
-                point_cloud_transform = scene.getWorldTransform(node->id);
-            }
-            if (!point_cloud) {
-                for (const auto* node : scene.getNodes()) {
-                    if (node && node->type == core::NodeType::DATASET) {
-                        point_cloud_transform = scene.getWorldTransform(node->id);
-                        break;
-                    }
-                }
-            }
 
             auto result = io::write_colmap_reconstruction(
                 source_path,
                 output_sparse_path,
-                camera_exports,
-                point_cloud,
-                point_cloud_transform,
-                io::ColmapWriteOptions{.format = format});
+                snapshot.cameras,
+                snapshot.point_cloud.get(),
+                snapshot.point_cloud_transform,
+                io::ColmapWriteOptions{.format = format, .from_scene = source && source->from_scene});
             if (!result) {
                 return std::unexpected(result.error().message);
             }
@@ -4674,9 +4647,13 @@ namespace lfs::app {
                         return json{{"error", "Scene manager not initialized"}};
 
                     std::filesystem::path source_path;
+                    std::optional<vis::SceneManager::ColmapExportSource> source;
                     if (source_arg && !source_arg->empty()) {
                         source_path = *source_arg;
                     } else {
+                        source = scene_manager->getColmapExportSource();
+                        if (!source)
+                            return json{{"error", "Loaded scene has no COLMAP export source"}};
                         source_path = scene_manager->getDatasetPath();
                     }
                     if (source_path.empty()) {
@@ -4684,7 +4661,7 @@ namespace lfs::app {
                     }
 
                     if (auto result = export_colmap_reconstruction_from_scene(
-                            *scene_manager, source_path, path, format);
+                            *scene_manager, source_path, path, format, source ? &*source : nullptr);
                         !result) {
                         return json{{"error", result.error()}};
                     }

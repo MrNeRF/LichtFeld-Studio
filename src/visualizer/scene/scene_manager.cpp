@@ -1110,9 +1110,20 @@ namespace lfs::vis {
         clearPlyPath(id);
     }
 
+    static std::optional<SceneManager::ColmapExportSource> diskColmapExportSource(
+        const std::filesystem::path& path) {
+        bool binary = false;
+        auto folder = lfs::io::find_colmap_sparse_model_path(path, &binary);
+        if (!folder)
+            return std::nullopt;
+        return SceneManager::ColmapExportSource{.folder = std::move(*folder), .binary = binary};
+    }
+
     void SceneManager::setDatasetPath(const std::filesystem::path& path) {
+        auto source = diskColmapExportSource(path);
         std::lock_guard<std::mutex> lock(state_mutex_);
         dataset_path_ = path;
+        disk_colmap_export_source_ = std::move(source);
     }
 
     void SceneManager::loadSplatFile(const std::filesystem::path& path) {
@@ -1806,6 +1817,7 @@ namespace lfs::vis {
             splat_paths_.clear();
             dataset_path_.clear();
             colmap_sparse_path_.clear();
+            disk_colmap_export_source_.reset();
             ppisp_path_.clear();
             cached_params_.reset();
             in_memory_dataset_backup_.reset();
@@ -3375,10 +3387,12 @@ namespace lfs::vis {
         const lfs::core::events::state::SceneLoaded::Type type,
         const size_t num_gaussians,
         const int checkpoint_iteration) {
+        auto source = diskColmapExportSource(dataset_path);
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             content_type_ = ContentType::Dataset;
             dataset_path_ = dataset_path;
+            disk_colmap_export_source_ = std::move(source);
         }
 
         state::SceneLoaded{
@@ -3391,6 +3405,55 @@ namespace lfs::vis {
 
         python::set_application_scene(&scene_);
         syncDatasetCameraFrustumsToRenderSettings();
+    }
+
+    std::optional<SceneManager::ColmapExportSource> SceneManager::getColmapExportSource() const {
+        std::lock_guard lock(state_mutex_);
+        if (content_type_ != ContentType::Dataset || dataset_path_.empty())
+            return std::nullopt;
+        if (in_memory_dataset_backup_ && in_memory_dataset_backup_->loader_used == "slam_in_memory" &&
+            in_memory_dataset_backup_->staging_root == dataset_path_) {
+            return ColmapExportSource{
+                .folder = dataset_path_,
+                .from_scene = true,
+                .original_points = in_memory_dataset_backup_->point_cloud};
+        }
+        return disk_colmap_export_source_;
+    }
+
+    SceneManager::ColmapExportSnapshot SceneManager::captureColmapExportSnapshot(
+        std::shared_ptr<const core::PointCloud> original_points) const {
+        const auto& scene = getScene();
+        const auto cameras = scene.getAllCameras();
+        ColmapExportSnapshot snapshot;
+        snapshot.cameras.reserve(cameras.size());
+        for (const auto& camera : cameras) {
+            if (!camera)
+                continue;
+            snapshot.cameras.push_back(io::ColmapCameraWriteData{
+                .camera = camera,
+                .data_world_transform = scene.getCameraSceneTransformByUid(camera->uid()).value_or(glm::mat4(1.0f)),
+            });
+        }
+
+        if (const auto* node = scene.getDatasetPointCloudNode()) {
+            if (scene.isNodeEffectivelyVisible(node->id)) {
+                snapshot.point_cloud = node->point_cloud;
+                snapshot.point_cloud_transform = scene.getWorldTransform(node->id);
+            }
+        }
+        if (!snapshot.point_cloud) {
+            snapshot.point_cloud = std::move(original_points);
+            // Use the dataset transform for the original SLAM or on-disk cloud.
+            for (const auto* node : scene.getNodes()) {
+                if (node && node->type == core::NodeType::DATASET) {
+                    snapshot.point_cloud_transform = scene.getWorldTransform(node->id);
+                    break;
+                }
+            }
+        }
+
+        return snapshot;
     }
 
     std::expected<void, std::string> SceneManager::applyLoadedDataset(
@@ -4372,6 +4435,7 @@ namespace lfs::vis {
             std::lock_guard lock(state_mutex_);
             content_type_ = ContentType::SplatFiles;
             dataset_path_.clear();
+            disk_colmap_export_source_.reset();
         }
 
         state::SceneLoaded{

@@ -3357,6 +3357,7 @@
     "no_scene_manager": "シーンマネージャーがありません",
     "colmap_requires_dataset": "COLMAP エクスポートには読み込まれたデータセットが必要です",
     "colmap_requires_source_path": "COLMAP エクスポートにはソースデータセットのパスが必要です",
+    "colmap_separate_export_folder": "SLAM のソースとは別のフォルダーを COLMAP の出力先に選択してください。",
     "colmap_requires_cameras": "COLMAP エクスポートにはシーンカメラが必要です",
     "rendered_gaussian_invalid": "レンダリングされたガウシアンフレームが無効です",
     "rendered_gaussian_shape_invalid": "レンダリングされたガウシアンフレームの形状は [H, W, 3] または [H, W, 4] である必要があります",

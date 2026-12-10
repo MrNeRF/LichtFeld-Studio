@@ -3357,6 +3357,7 @@
     "no_scene_manager": "Aucun gestionnaire de scènes",
     "colmap_requires_dataset": "L’exportation COLMAP nécessite un jeu de données chargé",
     "colmap_requires_source_path": "L’exportation COLMAP nécessite un chemin source du jeu de données",
+    "colmap_separate_export_folder": "Choisissez un dossier d’export COLMAP distinct du dossier source SLAM.",
     "colmap_requires_cameras": "L’exportation COLMAP nécessite des caméras de scène",
     "rendered_gaussian_invalid": "L’image gaussienne rendue n’est pas valide",
     "rendered_gaussian_shape_invalid": "L’image gaussienne rendue doit avoir la forme [H, W, 3] ou [H, W, 4]",

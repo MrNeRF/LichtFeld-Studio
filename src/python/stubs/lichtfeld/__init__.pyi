@@ -630,6 +630,11 @@ def get_node_transform(name: str) -> list[float] | None:
 def get_node_source_path(name: str) -> str | None:
     """Get original source path for a node if available"""
 
+def get_colmap_export_info() -> tuple[str, str] | None:
+    """
+    Get the source sparse folder and COLMAP extension, or None when unavailable. The folder is empty for in-memory SLAM.
+    """
+
 def get_colmap_sparse_source_path() -> str | None:
     """Get the loaded dataset's COLMAP sparse metadata folder if available"""
 

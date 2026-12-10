@@ -132,27 +132,6 @@ namespace lfs::vis::gui {
                                colorChannel(alpha));
         }
 
-        [[nodiscard]] lfs::io::Result<std::filesystem::path> colmapSparseSourcePath(
-            const lfs::vis::SceneManager& scene_manager) {
-            const auto dataset_path = scene_manager.getDatasetPath();
-            if (dataset_path.empty()) {
-                return lfs::io::make_error(lfs::io::ErrorCode::PATH_NOT_FOUND,
-                                           "COLMAP export requires a source dataset path",
-                                           dataset_path);
-            }
-
-            return lfs::io::find_colmap_sparse_model_path(dataset_path);
-        }
-
-        [[nodiscard]] std::string_view colmapExportExtension(const std::filesystem::path& source_path) {
-            std::error_code ec;
-            const bool has_binary_cameras = lfs::core::native_fs::exists(source_path / "cameras.bin", ec);
-            ec.clear();
-            const bool has_binary_images = lfs::core::native_fs::exists(source_path / "images.bin", ec);
-            const bool has_binary_metadata = has_binary_cameras && has_binary_images;
-            return has_binary_metadata ? "bin" : "txt";
-        }
-
         [[nodiscard]] bool colmapSparseDataExists(const std::filesystem::path& output_path) {
             constexpr std::array<std::string_view, 6> file_names{
                 "cameras.bin",
@@ -3422,7 +3401,7 @@ namespace lfs::vis::gui {
                 }
                 break;
             case core::NodeType::DATASET:
-                if (colmapSparseSourcePath(*scene_manager)) {
+                if (scene_manager->getColmapExportSource() && !scene->getAllCamerasCached()->empty()) {
                     items.push_back(makeAction(
                         tr("export.format.colmap_sparse") + "...",
                         prefixedAction("export_colmap")));
@@ -3750,15 +3729,16 @@ namespace lfs::vis::gui {
             if (!gui)
                 return;
 
-            auto path_result = colmapSparseSourcePath(*scene_manager);
-            if (!path_result) {
-                const std::string error = path_result.error().format();
+            const auto source = scene_manager->getColmapExportSource();
+            if (!source || scene_manager->getScene().getAllCamerasCached()->empty()) {
+                const std::string error = source ? LOC(lichtfeld::Strings::Runtime::COLMAP_REQUIRES_CAMERAS)
+                                                 : LOC(lichtfeld::Strings::Runtime::COLMAP_REQUIRES_SOURCE_PATH);
                 LOG_ERROR("COLMAP export failed: {}", error);
                 state::ExportFailed{.error = error}.emit();
                 return;
             }
 
-            const auto selected_path = PickColmapSparseFolderDialog(*path_result);
+            const auto selected_path = PickColmapSparseFolderDialog(source->from_scene ? std::filesystem::path{} : source->folder);
             if (selected_path.empty()) {
                 return;
             }
@@ -3777,7 +3757,7 @@ namespace lfs::vis::gui {
 
             const std::string export_button = LOC("export.overwrite");
             const std::string written_files =
-                LOCF("export_dialog.colmap_writes_sparse", colmapExportExtension(*path_result));
+                LOCF("export_dialog.colmap_writes_sparse", source->binary ? "bin" : "txt");
             lfs::core::ModalRequest request;
             request.title = LOC(lichtfeld::Strings::Window::EXPORT);
             request.style = lfs::core::ModalStyle::Warning;

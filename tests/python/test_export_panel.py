@@ -93,7 +93,14 @@ def _install_lf_stub(monkeypatch):
         ),
         get_content_type=lambda: state.content_type,
     )
-    lf_stub.get_colmap_sparse_source_path = lambda: state.colmap_source_path
+    def colmap_export_info():
+        if not state.colmap_source_path:
+            return None
+        folder = Path(state.colmap_source_path)
+        binary = (folder / "cameras.bin").is_file() and (folder / "images.bin").is_file()
+        return state.colmap_source_path, "bin" if binary else "txt"
+
+    lf_stub.get_colmap_export_info = colmap_export_info
     lf_stub.get_scene = lambda: SimpleNamespace(
         get_nodes=lambda: list(state.nodes),
         active_camera_count=state.active_camera_count,
@@ -350,7 +357,6 @@ def test_export_panel_store_subscriptions_mark_panel_dirty(export_panel_module, 
     panel._handle = _HandleStub()
     panel._last_node_key = ("stale",)
     panel._last_colmap_key = ("stale",)
-    panel._last_colmap_source_path = "/old/sparse"
 
     panel._subscribe_reactive_state()
     export_signal.emit({"active": True})
@@ -361,7 +367,6 @@ def test_export_panel_store_subscriptions_mark_panel_dirty(export_panel_module, 
 
     assert panel._last_node_key is None
     assert panel._last_colmap_key is None
-    assert panel._last_colmap_source_path == ""
     assert panel._handle.dirty_fields == ["__update__", "__update__"]
 
     language_signal.emit(1)
@@ -489,6 +494,26 @@ def test_export_panel_colmap_available_has_no_error(export_panel_module):
 
     assert panel._can_export() is True
     assert panel._get_export_error_text() == ""
+
+
+def test_slam_colmap_export_has_no_source_folder_suggestion(export_panel_module, monkeypatch):
+    module, state = export_panel_module
+    panel = module.ExportPanel()
+    panel._format = module.ExportFormat.COLMAP
+    state.content_type = "dataset"
+    state.active_camera_count = 3
+    monkeypatch.setattr(module.lf, "get_colmap_export_info", lambda: ("", "bin"))
+
+    panel._handle = _HandleStub()
+    panel.on_update(None)
+    assert panel._can_export()
+    assert panel._get_colmap_suggested_export_path_raw() == ""
+    assert panel._get_colmap_export_extension() == "bin"
+    monkeypatch.setattr(module.lf, "get_colmap_export_info", lambda: None)
+    assert panel.on_update(None)
+    assert not panel._can_export()
+    assert not panel.on_update(None)
+
 
 
 def test_export_panel_confirms_colmap_overwrite(export_panel_module, tmp_path):
@@ -683,7 +708,6 @@ def test_export_panel_group_selects_nested_models(export_panel_module):
     panel._exporting = False
     panel._selection_seeded, panel._selected_nodes = True, {"A", "B", "Loose"}
     panel._last_lang, panel._last_node_key = "en", None
-    panel._last_colmap_source_path = state.colmap_source_path
     writes, base = [], panel._handle.update_record_list
     panel._handle.update_record_list = lambda name, rows: (writes.append(name) if name == "models" else None, base(name, rows))
     panel.on_update(None)

@@ -119,7 +119,6 @@ class ExportPanel(Panel):
         self._handle = None
         self._last_node_key = None
         self._last_colmap_key = None
-        self._last_colmap_source_path = ""
         self._last_lang = ""
         self._exporting = False
         self._last_progress = -1.0
@@ -378,7 +377,7 @@ class ExportPanel(Panel):
         self._last_progress = -1.0
         self._selection_seeded = False
         self._last_node_key = None
-        self._last_colmap_source_path = ""
+        self._last_colmap_key = None
         self._last_lang = lf.ui.get_current_language()
 
         export_form = doc.get_element_by_id("export-form")
@@ -431,7 +430,6 @@ class ExportPanel(Panel):
     def _request_scene_update(self):
         self._last_node_key = None
         self._last_colmap_key = None
-        self._last_colmap_source_path = ""
         self._request_reactive_update()
 
     def _request_reactive_update(self):
@@ -479,13 +477,6 @@ class ExportPanel(Panel):
         splat_nodes = [node for node in scene_nodes if self._is_exportable_splat(node)]
         # Parentage is in the key so a regroup rebuilds once, and a quiet frame does not.
         node_key = self._model_structure_key(scene_nodes)
-        colmap_source_path = self._get_colmap_sparse_path_raw()
-
-        if colmap_source_path != self._last_colmap_source_path:
-            self._last_colmap_source_path = colmap_source_path
-            self._dirty_model("can_export", "export_error_text")
-            dirty = True
-
         if self._sync_selection(splat_nodes):
             self._rebuild_model_records(scene_nodes)
             self._dirty_model("export_label", "can_export", "export_error_text")
@@ -497,7 +488,7 @@ class ExportPanel(Panel):
             self._dirty_model("show_no_models", "show_splat_settings", "can_export", "export_error_text")
             dirty = True
 
-        colmap_key = (self._format, self._can_export_colmap())
+        colmap_key = (self._format, self._get_colmap_export_info(), self._can_export_colmap())
         if colmap_key != self._last_colmap_key:
             self._last_colmap_key = colmap_key
             self._dirty_model("can_export", "export_error_text")
@@ -509,7 +500,6 @@ class ExportPanel(Panel):
     def on_scene_changed(self, doc):
         self._last_node_key = None
         self._last_colmap_key = None
-        self._last_colmap_source_path = ""
 
     def on_unmount(self, doc):
         self._unsubscribe_reactive_state()
@@ -540,26 +530,19 @@ class ExportPanel(Panel):
             return tr("export_dialog.export_merged")
         return tr("export_dialog.export_file")
 
-    def _get_colmap_sparse_path_raw(self):
+    def _get_colmap_export_info(self):
         try:
-            return lf.get_colmap_sparse_source_path() or ""
+            return lf.get_colmap_export_info()
         except Exception:
-            return ""
+            return None
 
     def _get_colmap_export_extension(self):
-        source_path = self._get_colmap_sparse_path_raw()
-        if not source_path:
-            return "txt"
-
-        path = Path(source_path)
-        try:
-            has_binary_metadata = (path / "cameras.bin").exists() and (path / "images.bin").exists()
-        except OSError:
-            has_binary_metadata = False
-        return "bin" if has_binary_metadata else "txt"
+        info = self._get_colmap_export_info()
+        return info[1] if info is not None else "txt"
 
     def _get_colmap_suggested_export_path_raw(self):
-        source_path = self._get_colmap_sparse_path_raw()
+        info = self._get_colmap_export_info()
+        source_path = info[0] if info is not None else ""
         if not source_path:
             return ""
 
@@ -644,7 +627,7 @@ class ExportPanel(Panel):
         try:
             if lf.ui.get_content_type() != "dataset":
                 return tr("export_dialog.colmap_requires_dataset")
-            if not self._get_colmap_sparse_path_raw():
+            if self._get_colmap_export_info() is None:
                 return tr("export_dialog.colmap_no_sparse")
             scene = lf.get_scene()
             if scene is None or int(getattr(scene, "active_camera_count", 0)) <= 0:
@@ -1022,9 +1005,8 @@ class ExportPanel(Panel):
             if lf.ui.get_content_type() != "dataset":
                 return False
             scene = lf.get_scene()
-            source_path = self._get_colmap_sparse_path_raw()
             return (
-                bool(source_path)
+                self._get_colmap_export_info() is not None
                 and scene is not None
                 and int(getattr(scene, "active_camera_count", 0)) > 0
             )

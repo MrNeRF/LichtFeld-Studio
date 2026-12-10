@@ -3357,6 +3357,7 @@
     "no_scene_manager": "没有场景管理器",
     "colmap_requires_dataset": "COLMAP 导出需要已加载的数据集",
     "colmap_requires_source_path": "COLMAP 导出需要源数据集路径",
+    "colmap_separate_export_folder": "请选择与 SLAM 源目录分开的 COLMAP 导出目录。",
     "colmap_requires_cameras": "COLMAP 导出需要场景相机",
     "rendered_gaussian_invalid": "渲染的高斯帧无效",
     "rendered_gaussian_shape_invalid": "渲染的高斯帧必须具有 [H, W, 3] 或 [H, W, 4] 的形状",
