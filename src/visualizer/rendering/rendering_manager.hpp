@@ -1241,12 +1241,14 @@ namespace lfs::vis {
         std::optional<double> temporal_sample_seconds_;
         std::optional<std::uint64_t> temporal_sample_live_revision_;
         std::shared_ptr<const core::SplatData> temporal_sample_;
+        std::uint64_t temporal_sample_revision_ = 0;
         struct IsolationViewKey {
             const core::SplatData* source = nullptr;
             std::shared_ptr<const core::Tensor> selection;
             std::uint64_t selection_generation = 0;
             std::uint64_t scene_generation = 0;
             std::uint64_t deleted_version = 0;
+            std::uint64_t temporal_revision = 0;
             bool operator==(const IsolationViewKey&) const = default;
         };
         std::mutex isolation_mutex_;
@@ -1254,6 +1256,8 @@ namespace lfs::vis {
         std::shared_ptr<const core::SplatData> isolation_view_;
         // Use a disjoint range from the canonical model's deletion revisions.
         std::uint64_t isolation_revision_ = std::uint64_t{1} << 63;
+        void clearSelectionIsolationView();
+        void disableSelectionIsolation();
         [[nodiscard]] std::pair<bool, SplitViewMode> selectionIsolationSettings() const;
         [[nodiscard]] bool applySelectionIsolation(SceneManager& scene_manager, SceneRenderState& state,
                                                    bool enabled, SplitViewMode split_mode);

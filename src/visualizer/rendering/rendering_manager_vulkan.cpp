@@ -2638,6 +2638,8 @@ namespace lfs::vis {
         // multi-splat scene keeps the same combined-model pointer when every node is
         // hidden, so model-change tracking never clears the stale image.
         if (!has_render_content) {
+            if (!export_draw_)
+                clearSelectionIsolationView();
             if (scene_manager)
                 noteImportRenderFrame(scene_manager->getScene().renderGeneration());
             clearVulkanViewportImageState();
@@ -2870,6 +2872,7 @@ namespace lfs::vis {
                                                  makeViewerSplatTensorAllocator());
                 sampled = std::make_shared<const core::SplatData>(
                     model->render_pose(std::move(pose.means), std::move(pose.rotations), std::move(pose.logits)));
+                ++temporal_sample_revision_;
             }
             temporal_source_ = model;
             temporal_source_generation_ = generation;
@@ -5737,6 +5740,12 @@ namespace lfs::vis {
         };
     }
 
+    void RenderingManager::clearSelectionIsolationView() {
+        std::lock_guard lock(isolation_mutex_);
+        isolation_view_.reset();
+        isolation_view_key_ = {};
+    }
+
     bool RenderingManager::applySelectionIsolation(SceneManager& scene_manager, SceneRenderState& state,
                                                    const bool enabled, const SplitViewMode split_mode) {
         const auto* source = state.combined_model;
@@ -5745,24 +5754,25 @@ namespace lfs::vis {
                               source && !source->lod_tree && state.has_selection && state.selection_mask &&
                               state.selection_mask->numel() == source->size() &&
                               !(scene_manager.hasDataset() && trainer && trainer->isTrainingActive());
-        std::lock_guard lock(isolation_mutex_);
         if (!eligible) {
-            isolation_view_.reset();
-            isolation_view_key_ = {};
+            clearSelectionIsolationView();
             return false;
         }
 
         const auto& scene = scene_manager.getScene();
         const IsolationViewKey key{source, state.selection_mask, scene.selectionGeneration(),
-                                   scene.renderGeneration(), source->deleted_mask_version()};
+                                   scene.renderGeneration(), source->deleted_mask_version(),
+                                   source == temporal_sample_.get() ? temporal_sample_revision_ : 0};
+        std::lock_guard lock(isolation_mutex_);
         if (!isolation_view_ || isolation_view_key_ != key) {
-            auto hidden = state.selection_mask->eq(0);
+            auto hidden = state.selection_mask->to(core::DataType::Bool).logical_not();
             if (hidden.device() != source->means_raw().device())
                 hidden = hidden.to(source->means_raw().device());
             if (source->deleted_mask_matches_size())
                 hidden = hidden.logical_or(source->deleted());
+            // Publish a dense mask so readers never materialize deferred tensors concurrently.
             isolation_view_ = std::make_shared<const core::SplatData>(
-                source->render_with_deleted_mask(std::move(hidden), ++isolation_revision_));
+                source->render_with_deleted_mask(hidden.contiguous(), ++isolation_revision_));
             isolation_view_key_ = key;
         }
 
@@ -5870,6 +5880,7 @@ namespace lfs::vis {
                     stream, makeViewerSplatTensorAllocator(), ranges);
                 temporal_sample_ = std::make_shared<const core::SplatData>(
                     model->render_pose(std::move(pose.means), std::move(pose.rotations), std::move(pose.logits)));
+                ++temporal_sample_revision_;
                 temporal_sample_seconds_ = temporal_splat_seconds_;
                 temporal_source_generation_ = generation;
             }

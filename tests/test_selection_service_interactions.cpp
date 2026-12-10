@@ -16,6 +16,7 @@
 #include "selection/selection_service.hpp"
 #include "tools/selection_tool.hpp"
 #include "tools/tool_base.hpp"
+#include "visualizer/app_store.hpp"
 
 #include <algorithm>
 #include <cuda_runtime.h>
@@ -1084,6 +1085,69 @@ TEST_F(SelectionServiceInteractionsTest, IsolationReusesThePickingViewAndInvalid
     EXPECT_FALSE(rendering_manager_->selectionIsolationEnabled());
     const auto cleared = rendering_manager_->buildSelectionRenderState(*scene_manager_, true);
     EXPECT_EQ(cleared.combined_model, canonical.combined_model);
+}
+
+TEST_F(SelectionServiceInteractionsTest, ClearingSelectionGroupsDisablesIsolationAndUpdatesSettings) {
+    auto& scene = scene_manager_->getScene();
+    const auto second_group = scene.addSelectionGroup("Second", glm::vec3(0.0f));
+    ASSERT_NE(second_group, 0);
+    set_initial_selection({1, second_group});
+    auto settings = rendering_manager_->getSettings();
+    settings.isolate_selected_gaussians = true;
+    rendering_manager_->updateSettings(settings);
+    const auto generation = lfs::vis::app_store().render_settings_generation.get();
+
+    scene.clearSelectionGroup(1);
+    EXPECT_TRUE(rendering_manager_->selectionIsolationEnabled());
+    EXPECT_EQ(lfs::vis::app_store().render_settings_generation.get(), generation);
+    scene.clearSelectionGroup(second_group);
+    EXPECT_FALSE(rendering_manager_->selectionIsolationEnabled());
+    EXPECT_EQ(lfs::vis::app_store().render_settings_generation.get(), generation + 1);
+
+    set_initial_selection({1, 0});
+    rendering_manager_->updateSettings(settings);
+    scene.resetSelectionState();
+    EXPECT_FALSE(rendering_manager_->selectionIsolationEnabled());
+}
+
+TEST_F(SelectionServiceInteractionsTest, ClearingTheSceneReleasesTheCachedIsolationView) {
+    set_initial_selection({1, 0});
+    auto settings = rendering_manager_->getSettings();
+    settings.isolate_selected_gaussians = true;
+    rendering_manager_->updateSettings(settings);
+    std::weak_ptr<const lfs::core::SplatData> cached =
+        rendering_manager_->buildSelectionRenderState(*scene_manager_, true).owned_combined_model;
+    ASSERT_FALSE(cached.expired());
+
+    // Disable without drawing another frame. Scene teardown must still drop the view.
+    settings.isolate_selected_gaussians = false;
+    rendering_manager_->updateSettings(settings);
+    ASSERT_TRUE(scene_manager_->clear());
+    EXPECT_TRUE(cached.expired());
+}
+
+TEST_F(SelectionServiceInteractionsTest, IsolationTracksTemporalPoseAcrossSeeks) {
+    auto moving = make_test_splat({2.0f, 0.0f, 0.0f});
+    lfs::core::TemporalSplatRow row{};
+    row[9] = -2.0;
+    moving->temporal_rows = std::make_shared<std::vector<lfs::core::TemporalSplatRow>>(1, row);
+    moving->temporal_time_range = lfs::core::TemporalSplatTimeRange{0.0, 1.0};
+    ASSERT_NE(scene_manager_->getScene().addSplat("moving", std::move(moving)), lfs::core::NULL_NODE);
+    set_initial_selection({0, 0, 1});
+    auto settings = rendering_manager_->getSettings();
+    settings.isolate_selected_gaussians = true;
+    rendering_manager_->updateSettings(settings);
+
+    uint64_t previous_revision = 0;
+    for (const double seconds : {0.0, 1.0, 0.0, 0.5}) {
+        rendering_manager_->setTemporalSplatTime(seconds);
+        const auto state = rendering_manager_->buildSelectionRenderState(*scene_manager_, true);
+        ASSERT_NE(state.combined_model, nullptr);
+        EXPECT_GT(state.combined_model->deleted_mask_version(), previous_revision);
+        previous_revision = state.combined_model->deleted_mask_version();
+        EXPECT_EQ(state.combined_model->deleted().cpu().to_vector_bool(), (std::vector<bool>{true, true, false}));
+        EXPECT_NEAR(state.combined_model->means_raw().cpu().to_vector()[6], 2.0 * (1.0 - seconds), 1e-5);
+    }
 }
 
 TEST_F(SelectionServiceInteractionsTest, IsolationSkipsHiddenColorPickCandidates) {

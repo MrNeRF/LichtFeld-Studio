@@ -74,16 +74,6 @@ namespace lfs::vis {
         event_handlers_.subscribe<state::SceneLoaded>([this](const auto&) { handleSceneLoaded(); });
         event_handlers_.subscribe<state::SceneChanged>(
             [this](const auto& event) { handleSceneChanged(event.mutation_flags); });
-        event_handlers_.subscribe<state::SelectionChanged>([this](const auto& event) {
-            if (event.has_selection)
-                return;
-            {
-                std::lock_guard lock(settings_mutex_);
-                if (!std::exchange(settings_.isolate_selected_gaussians, false))
-                    return;
-            }
-            markDirty(DirtyFlag::SELECTION, FrameReason::Selection);
-        });
         event_handlers_.subscribe<state::SceneCleared>([this](const auto&) { handleSceneCleared(); });
         event_handlers_.subscribe<cmd::SetPLYVisibility>([this](const auto&) { handleNodeVisibilityChanged(); });
         event_handlers_.subscribe<state::PLYAdded>([this](const auto&) { handlePLYAdded(); });
@@ -335,9 +325,25 @@ namespace lfs::vis {
         }
     }
 
+    void RenderingManager::disableSelectionIsolation() {
+        {
+            std::lock_guard lock(settings_mutex_);
+            if (!std::exchange(settings_.isolate_selected_gaussians, false))
+                return;
+        }
+        clearSelectionIsolationView();
+        auto& generation = app_store().render_settings_generation;
+        generation.set(generation.get() + 1);
+    }
+
     void RenderingManager::handleSceneChanged(const uint32_t mutation_flags) {
         auto dirty = dirtyMaskForSceneMutations(mutation_flags);
         using Mutation = lfs::core::Scene::MutationType;
+        // Group clearing and selection resets both publish a scene mutation.
+        if (hasSceneMutation(mutation_flags, Mutation::SELECTION_CHANGED) && selectionIsolationEnabled()) {
+            if (const auto* manager = services().sceneOrNull(); manager && !manager->getScene().hasSelection())
+                disableSelectionIsolation();
+        }
         if (hasSceneMutation(mutation_flags, Mutation::VISIBILITY_CHANGED) ||
             hasSceneMutation(mutation_flags, Mutation::NODE_REPARENTED) ||
             hasSceneMutation(mutation_flags, Mutation::NODE_REMOVED)) {
@@ -355,12 +361,12 @@ namespace lfs::vis {
     }
 
     void RenderingManager::handleSceneCleared() {
+        disableSelectionIsolation();
         releaseSceneRenderResources();
         invalidateCameraMetricsRequests(true);
         SplitViewService::ModeChangeResult result;
         {
             std::lock_guard<std::mutex> lock(settings_mutex_);
-            settings_.isolate_selected_gaussians = false;
             settings_.raster_backend_before_equirectangular.reset();
             learned_skybox_.reset();
             learned_skybox_visible_ = true;
