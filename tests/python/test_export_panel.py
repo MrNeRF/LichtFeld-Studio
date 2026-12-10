@@ -498,6 +498,19 @@ def test_export_panel_colmap_available_has_no_error(export_panel_module):
     assert panel._get_export_error_text() == ""
 
 
+def test_slam_colmap_export_has_no_source_folder_suggestion(export_panel_module, monkeypatch):
+    module, state = export_panel_module
+    panel = module.ExportPanel()
+    panel._format = module.ExportFormat.COLMAP
+    state.content_type = "dataset"
+    state.active_camera_count = 3
+    monkeypatch.setattr(module.lf, "get_colmap_export_info", lambda: ("", "bin"))
+
+    assert panel._can_export()
+    assert panel._get_colmap_suggested_export_path_raw() == ""
+    assert panel._get_colmap_export_extension() == "bin"
+
+
 def test_export_panel_confirms_colmap_overwrite(export_panel_module, tmp_path):
     module, state = export_panel_module
     panel = module.ExportPanel()

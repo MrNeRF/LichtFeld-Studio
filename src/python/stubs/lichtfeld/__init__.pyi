@@ -632,7 +632,7 @@ def get_node_source_path(name: str) -> str | None:
 
 def get_colmap_export_info() -> tuple[str, str] | None:
     """
-    Get the loaded scene's COLMAP export folder and file extension, including in-memory SLAM datasets.
+    Get the source sparse folder and COLMAP extension, or None when unavailable. The folder is empty for in-memory SLAM.
     """
 
 def get_colmap_sparse_source_path() -> str | None:

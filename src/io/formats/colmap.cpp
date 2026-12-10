@@ -3919,6 +3919,7 @@ namespace lfs::io {
 
     ColmapSparseModelData colmap_model_from_scene(const std::vector<ColmapCameraWriteData>& cameras) {
         ColmapSparseModelData model;
+        model.source_binary = true;
         model.images.reserve(cameras.size());
         std::map<std::tuple<int, int, int, int, std::vector<float>>, uint32_t> intrinsics;
         for (const auto& entry : cameras) {
@@ -4793,7 +4794,7 @@ namespace lfs::io {
     }
 
     Result<std::filesystem::path> find_colmap_sparse_model_path(
-        const std::filesystem::path& source_base) {
+        const std::filesystem::path& source_base, bool* const binary) {
         if (source_base.empty()) {
             return make_error(ErrorCode::PATH_NOT_FOUND,
                               "COLMAP source path is empty",
@@ -4805,12 +4806,16 @@ namespace lfs::io {
             const fs::path cameras_bin = find_file_in_paths(search_paths, "cameras.bin");
             const fs::path images_bin = find_file_in_paths(search_paths, "images.bin");
             if (!cameras_bin.empty() && !images_bin.empty()) {
+                if (binary)
+                    *binary = true;
                 return absolute_sparse_directory(cameras_bin.parent_path());
             }
 
             const fs::path cameras_txt = find_file_in_paths(search_paths, "cameras.txt");
             const fs::path images_txt = find_file_in_paths(search_paths, "images.txt");
             if (!cameras_txt.empty() && !images_txt.empty()) {
+                if (binary)
+                    *binary = false;
                 return absolute_sparse_directory(cameras_txt.parent_path());
             }
 
@@ -5483,7 +5488,7 @@ namespace lfs::io {
         const ColmapWriteOptions& options) {
         LOG_TIMER_TRACE("Write COLMAP reconstruction");
 
-        if (source_base.empty() && !options.from_scene) {
+        if (source_base.empty()) {
             return make_error(ErrorCode::PATH_NOT_FOUND,
                               "COLMAP source path is required for write-back",
                               source_base);
@@ -5500,6 +5505,26 @@ namespace lfs::io {
         }
 
         try {
+            if (options.from_scene) {
+                const auto source = core::native_fs::weakly_canonical(source_base);
+                const auto destination = core::native_fs::weakly_canonical(output_sparse_path);
+                const auto contains = [](const fs::path& root, fs::path path) {
+                    while (!path.empty()) {
+                        if (paths_equivalent_or_lexically_equal(root, path))
+                            return true;
+                        auto parent = path.parent_path();
+                        if (parent == path)
+                            break;
+                        path = std::move(parent);
+                    }
+                    return false;
+                };
+                if (contains(source, destination) || contains(destination, source)) {
+                    return make_error(ErrorCode::PATH_NOT_WRITABLE,
+                                      "Choose a COLMAP export folder separate from the SLAM source",
+                                      output_sparse_path);
+                }
+            }
             ColmapSparseModelData model = options.from_scene ? colmap_model_from_scene(cameras)
                                                              : read_colmap_sparse_model_for_write(source_base);
             const size_t dropped_images = update_image_poses_from_cameras(model.images, cameras);

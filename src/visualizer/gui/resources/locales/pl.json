@@ -3357,6 +3357,7 @@
     "no_scene_manager": "Brak menedżera scen",
     "colmap_requires_dataset": "Eksport COLMAP wymaga wczytanego zestawu danych",
     "colmap_requires_source_path": "Eksport COLMAP wymaga ścieżki źródłowego zestawu danych",
+    "colmap_separate_export_folder": "Wybierz folder eksportu COLMAP oddzielny od folderu źródłowego SLAM.",
     "colmap_requires_cameras": "Eksport COLMAP wymaga kamer sceny",
     "rendered_gaussian_invalid": "Wyrenderowana klatka Gaussa jest nieprawidłowa",
     "rendered_gaussian_shape_invalid": "Wyrenderowana klatka Gaussa musi mieć kształt [H, W, 3] lub [H, W, 4]",

@@ -459,6 +459,7 @@ namespace lfs::vis {
         // resolve to UUID at the API boundary.
         std::unordered_map<core::Uuid, std::filesystem::path> splat_paths_;
         std::filesystem::path dataset_path_;
+        std::optional<ColmapExportSource> disk_colmap_export_source_;
         std::filesystem::path colmap_sparse_path_;
         std::filesystem::path ppisp_path_;
 

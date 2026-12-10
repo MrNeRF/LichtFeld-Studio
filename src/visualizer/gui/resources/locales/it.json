@@ -3370,6 +3370,7 @@
     "no_scene_manager": "Nessun gestore della scena",
     "colmap_requires_dataset": "L’esportazione COLMAP richiede un dataset caricato",
     "colmap_requires_source_path": "L’esportazione COLMAP richiede il percorso del dataset sorgente",
+    "colmap_separate_export_folder": "Scegli una cartella per l’esportazione COLMAP separata dalla sorgente SLAM.",
     "colmap_requires_cameras": "L’esportazione COLMAP richiede le camere della scena",
     "rendered_gaussian_invalid": "Il fotogramma gaussiano renderizzato non è valido",
     "rendered_gaussian_shape_invalid": "Il fotogramma gaussiano renderizzato deve avere forma [H, W, 3] o [H, W, 4]",

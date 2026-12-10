@@ -3733,7 +3733,7 @@ namespace lfs::vis::gui {
                 return;
             }
 
-            const auto selected_path = PickColmapSparseFolderDialog(source->folder);
+            const auto selected_path = PickColmapSparseFolderDialog(source->from_scene ? std::filesystem::path{} : source->folder);
             if (selected_path.empty()) {
                 return;
             }

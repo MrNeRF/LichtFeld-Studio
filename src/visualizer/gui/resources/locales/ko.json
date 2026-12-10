@@ -3357,6 +3357,7 @@
     "no_scene_manager": "씬 관리자가 없습니다",
     "colmap_requires_dataset": "COLMAP 내보내기에는 로드된 데이터세트가 필요합니다",
     "colmap_requires_source_path": "COLMAP 내보내기에는 원본 데이터세트 경로가 필요합니다",
+    "colmap_separate_export_folder": "SLAM 원본 폴더와 별도의 COLMAP 내보내기 폴더를 선택하세요.",
     "colmap_requires_cameras": "COLMAP 내보내기에는 씬 카메라가 필요합니다",
     "rendered_gaussian_invalid": "렌더링된 가우시안 프레임이 올바르지 않습니다",
     "rendered_gaussian_shape_invalid": "렌더링된 가우시안 프레임의 형식은 [H, W, 3] 또는 [H, W, 4]여야 합니다",

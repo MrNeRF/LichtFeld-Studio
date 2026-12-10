@@ -3024,10 +3024,10 @@ NB_MODULE(lichtfeld, m) {
         "get_colmap_export_info", []() -> std::optional<std::tuple<std::string, std::string>> {
             const auto* sm = lfs::python::get_scene_manager();
             if (const auto source = sm ? sm->getColmapExportSource() : std::nullopt)
-                return std::make_tuple(lfs::core::path_to_utf8(source->folder), source->binary ? "bin" : "txt");
+                return std::make_tuple(source->from_scene ? std::string{} : lfs::core::path_to_utf8(source->folder), source->binary ? "bin" : "txt");
             return std::nullopt;
         },
-        "Get the loaded scene's COLMAP export folder and file extension, including in-memory SLAM datasets.");
+        "Get the source sparse folder and COLMAP extension, or None when unavailable. The folder is empty for in-memory SLAM.");
 
     m.def(
         "get_colmap_sparse_source_path", []() -> std::optional<std::string> {

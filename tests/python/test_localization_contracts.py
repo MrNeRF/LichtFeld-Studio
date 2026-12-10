@@ -418,6 +418,7 @@ def test_colmap_overwrite_lists_the_actual_sparse_format():
     ).read_text(encoding="utf-8")
     assert "scene_manager->getColmapExportSource()" in scene_graph
     assert 'LOCF("export_dialog.colmap_writes_sparse", source->binary ? "bin" : "txt")' in scene_graph
+    assert _load("en")["export_dialog"]["colmap_writes_sparse"].count("{0}") == 3
 
 
 def test_cached_native_panels_request_a_frame_for_language_changes():

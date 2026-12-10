@@ -235,7 +235,7 @@ namespace lfs::io {
      * Binary sparse metadata is preferred when both binary and text files exist.
      */
     Result<std::filesystem::path> find_colmap_sparse_model_path(
-        const std::filesystem::path& source_base);
+        const std::filesystem::path& source_base, bool* binary = nullptr);
 
     /**
      * @brief Write transformed cameras and point cloud back to COLMAP sparse files

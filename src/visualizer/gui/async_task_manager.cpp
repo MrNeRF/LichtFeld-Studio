@@ -228,7 +228,7 @@ namespace lfs::vis::gui {
         auto snapshot = scene_manager.captureColmapExportSnapshot(source->original_points);
         if (snapshot.cameras.empty())
             return std::unexpected(LOC(lichtfeld::Strings::Runtime::COLMAP_REQUIRES_CAMERAS));
-        return ColmapExportRequest{std::move(snapshot), source->folder, source->from_scene};
+        return ColmapExportRequest{std::move(snapshot), scene_manager.getDatasetPath(), source->from_scene};
     }
 
     template <typename F>
@@ -2427,7 +2427,10 @@ namespace lfs::vis::gui {
                             success = true;
                             update_stage(1.0f, LOC(lichtfeld::Strings::Runtime::TASK_COMPLETE));
                         } else {
-                            error_msg = result.error().message;
+                            LOG_ERROR("COLMAP export failed: {}", result.error().message);
+                            error_msg = snapshot.from_scene && result.error().code == io::ErrorCode::PATH_NOT_WRITABLE
+                                            ? LOC("runtime.colmap_separate_export_folder")
+                                            : result.error().message;
                         }
                     }
                 } catch (const std::exception& e) {

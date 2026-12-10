@@ -479,7 +479,8 @@ class ExportPanel(Panel):
         splat_nodes = [node for node in scene_nodes if self._is_exportable_splat(node)]
         # Parentage is in the key so a regroup rebuilds once, and a quiet frame does not.
         node_key = self._model_structure_key(scene_nodes)
-        colmap_source_path = self._get_colmap_source_path_raw()
+        colmap_info = self._get_colmap_export_info()
+        colmap_source_path = (colmap_info[0] or None) if colmap_info is not None else ""
 
         if colmap_source_path != self._last_colmap_source_path:
             self._last_colmap_source_path = colmap_source_path
@@ -542,18 +543,17 @@ class ExportPanel(Panel):
 
     def _get_colmap_export_info(self):
         try:
-            return lf.get_colmap_export_info() or ("", "txt")
+            return lf.get_colmap_export_info()
         except Exception:
-            return "", "txt"
-
-    def _get_colmap_source_path_raw(self):
-        return self._get_colmap_export_info()[0]
+            return None
 
     def _get_colmap_export_extension(self):
-        return self._get_colmap_export_info()[1]
+        info = self._get_colmap_export_info()
+        return info[1] if info is not None else "txt"
 
     def _get_colmap_suggested_export_path_raw(self):
-        source_path = self._get_colmap_source_path_raw()
+        info = self._get_colmap_export_info()
+        source_path = info[0] if info is not None else ""
         if not source_path:
             return ""
 
@@ -638,7 +638,7 @@ class ExportPanel(Panel):
         try:
             if lf.ui.get_content_type() != "dataset":
                 return tr("export_dialog.colmap_requires_dataset")
-            if not self._get_colmap_source_path_raw():
+            if self._get_colmap_export_info() is None:
                 return tr("export_dialog.colmap_no_sparse")
             scene = lf.get_scene()
             if scene is None or int(getattr(scene, "active_camera_count", 0)) <= 0:
@@ -1016,9 +1016,8 @@ class ExportPanel(Panel):
             if lf.ui.get_content_type() != "dataset":
                 return False
             scene = lf.get_scene()
-            source_path = self._get_colmap_source_path_raw()
             return (
-                bool(source_path)
+                self._get_colmap_export_info() is not None
                 and scene is not None
                 and int(getattr(scene, "active_camera_count", 0)) > 0
             )
