@@ -273,7 +273,6 @@ class CaptureRailPanel(Panel):
         s.rail_handle = self._handle
         s.rail_doc = doc
         doc.add_event_listener("keydown", lambda ev: controller_mod.get().on_rml_key(ev))
-        doc.add_event_listener("dragdrop", self._drop_clip)
 
     def on_unmount(self, doc):
         s = controller_mod.get()
@@ -372,7 +371,12 @@ class CaptureRailPanel(Panel):
                 f'{rm_btn}</div>'
             )
             html.append(f'<div class="cs-clip-slot" id="{prefix}-slot-{i}">{row}</div>' if reorder else row)
-        el.set_inner_rml("".join(html))
+        rows = "".join(html)
+        el.set_inner_rml(f'<div class="cs-clip-slots" id="cs-clip-slots">{rows}</div>' if reorder else rows)
+        if reorder:
+            slots = doc.get_element_by_id("cs-clip-slots")
+            if slots is not None:
+                slots.add_event_listener("dragdrop", self._drop_clip)
         for i, c in enumerate(clips):
             row = doc.get_element_by_id(f"{prefix}-{i}")
             if row is not None:
@@ -423,12 +427,17 @@ class CaptureRailPanel(Panel):
 
     def _start_clip_drag(self, event, index):
         s = controller_mod.get()
-        if self._doc is None or not s.can_reorder_videos():
+        doc = self._doc
+        count = len(s.clips)
+        if doc is None or not s.can_reorder_videos() or not 0 <= index < count:
             return
-        row = self._doc.get_element_by_id(f"cs-clip-{index}")
+        slots = doc.get_element_by_id("cs-clip-slots")
+        row = doc.get_element_by_id(f"cs-clip-{index}")
+        if slots is None or row is None:
+            return
         grab_offset = float(event.get_parameter("mouse_y", "0")) - row.absolute_top
-        self._clip_drag = (s.source, len(s.clips), index, index, grab_offset)
-        self._doc.get_element_by_id("cs-clips").set_class("is-reordering", True)
+        self._clip_drag = (s.source, count, index, index, grab_offset)
+        slots.set_class("is-reordering", True)
         row.set_class("is-dragged", True)
 
     def _move_clip_drag(self, event):
@@ -436,51 +445,61 @@ class CaptureRailPanel(Panel):
             return
         _, count, index, _, grab_offset = self._clip_drag
         doc = self._doc
-        start = doc.get_element_by_id(f"cs-clip-slot-{index}").absolute_top
-        first = doc.get_element_by_id("cs-clip-slot-0").absolute_top
-        last = doc.get_element_by_id(f"cs-clip-slot-{count - 1}").absolute_top
+        row = doc.get_element_by_id(f"cs-clip-{index}")
+        slot = doc.get_element_by_id(f"cs-clip-slot-{index}")
+        first = doc.get_element_by_id("cs-clip-slot-0")
+        last = doc.get_element_by_id(f"cs-clip-slot-{count - 1}")
+        if row is None or slot is None or first is None or last is None:
+            self._end_clip_drag(event)
+            return
         y = float(event.get_parameter("mouse_y", "0")) - grab_offset
-        offset = min(max(y, first), last) - start
-        doc.get_element_by_id(f"cs-clip-{index}").set_property("top", f"{offset:g}px")
+        offset = min(max(y, first.absolute_top), last.absolute_top) - slot.absolute_top
+        row.set_property("top", f"{offset:g}px")
 
     def _preview_clip_drop(self, target):
         if self._clip_drag is None:
             return
         source, count, index, previous, grab_offset = self._clip_drag
-        if source is not controller_mod.get().source or previous == target:
+        if source is not controller_mod.get().source or not 0 <= target < count or previous == target:
+            return
+        doc = self._doc
+        # Keep the hit targets in their original slots while moving the cards.
+        slots, rows, badges = [
+            [doc.get_element_by_id(f"cs-clip-{prefix}{i}") for i in range(count)]
+            for prefix in ("slot-", "", "idx-")
+        ]
+        if any(el is None for elements in (slots, rows, badges) for el in elements):
+            self._end_clip_drag(None)
             return
         self._clip_drag = (source, count, index, target, grab_offset)
         order = list(range(count))
         order.insert(target, order.pop(index))
-        doc = self._doc
-        # Keep the hit targets in their original slots while moving the cards.
-        slots = [doc.get_element_by_id(f"cs-clip-slot-{i}").absolute_top for i in range(count)]
         for position, clip in enumerate(order):
             if clip != index:
-                row = doc.get_element_by_id(f"cs-clip-{clip}")
-                row.set_property("top", f"{slots[position] - slots[clip]:g}px")
-            doc.get_element_by_id(f"cs-clip-idx-{clip}").set_inner_rml(str(position + 1))
+                offset = slots[position].absolute_top - slots[clip].absolute_top
+                rows[clip].set_property("top", f"{offset:g}px")
+            badges[clip].set_inner_rml(str(position + 1))
 
     def _end_clip_drag(self, _event):
         drag, self._clip_drag = self._clip_drag, None
         doc = self._doc
-        if drag is None or doc is None or doc.get_element_by_id("cs-clips") is None:
+        if drag is None or doc is None:
             return
-        doc.get_element_by_id("cs-clips").set_class("is-reordering", False)
+        slots = doc.get_element_by_id("cs-clip-slots")
+        if slots is not None:
+            slots.set_class("is-reordering", False)
         for i in range(drag[1]):
             row = doc.get_element_by_id(f"cs-clip-{i}")
-            row.remove_property("top")
-            row.set_class("is-dragged", False)
-            doc.get_element_by_id(f"cs-clip-idx-{i}").set_inner_rml(str(i + 1))
+            if row is not None:
+                row.remove_property("top")
+                row.set_class("is-dragged", False)
+            badge = doc.get_element_by_id(f"cs-clip-idx-{i}")
+            if badge is not None:
+                badge.set_inner_rml(str(i + 1))
 
     def _drop_clip(self, event):
         drag = self._clip_drag
         if drag is None:
-            return
-        element = event.target()
-        while element is not None and element.get_attribute("id") != "cs-clips":
-            element = element.parent()
-        if element is None:
             return
         self._end_clip_drag(event)
         s = controller_mod.get()
