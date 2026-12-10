@@ -209,7 +209,69 @@ button.disabled {
 }
 
 .pkg-header,
-.pkg-row,
+.pkg-row {
+    border-color: @{border};
+}
+
 .menu-separator {
     border-color: @{border};
+    background-color: @{border};
+}
+
+/* Run/stop actions: tinted with the status colors. */
+#python-console-toolbar button:active,
+#python-console-toolbar button.active {
+    background-color: @{alpha(primary,0.32)};
+}
+
+.run-button {
+    background-color: @{alpha(success,0.30)};
+}
+
+.run-button:hover {
+    background-color: @{alpha(success,0.42)};
+}
+
+.stop-button {
+    background-color: @{alpha(error,0.35)};
+}
+
+.stop-button:hover {
+    background-color: @{alpha(error,0.45)};
+}
+
+.stop-button.disabled {
+    background-color: @{alpha(error,0.35)};
+    color: @{text};
+}
+
+#python-console-toolbar .run-button {
+    background-color: @{success};
+    color: @{text};
+}
+
+#python-console-toolbar .run-button:hover {
+    background-color: @{lighten(success,0.06)};
+}
+
+#python-console-toolbar .stop-button {
+    background-color: @{error};
+    color: @{text};
+}
+
+#python-console-toolbar .stop-button:hover {
+    background-color: @{lighten(error,0.06)};
+}
+
+#python-console-toolbar .stop-button.disabled {
+    background-color: @{error};
+    color: @{text};
+}
+
+.toolbar-separator {
+    color: @{text_dim};
+}
+
+.pkg-header {
+    color: @{text_dim};
 }

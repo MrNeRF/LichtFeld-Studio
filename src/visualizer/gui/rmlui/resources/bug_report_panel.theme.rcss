@@ -3,3 +3,13 @@
 .bugreport-radio-option {
     border-radius: 3dp;
 }
+
+.bugreport-radio-option:hover {
+    background-color: @{alpha(primary,0.09)};
+}
+
+.bugreport-counter.over-limit,
+.bugreport-error,
+.bugreport-error-detail {
+    color: @{error};
+}

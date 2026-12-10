@@ -7,3 +7,8 @@
 .gallery-segmented .btn {
     border-radius: 0dp;
 }
+
+.gallery-segmented .is-active {
+    background-color: @{blend(surface_bright, primary, button.tint_active)};
+    color: @{text};
+}

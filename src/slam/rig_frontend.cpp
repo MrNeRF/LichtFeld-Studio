@@ -33,8 +33,8 @@ namespace lfs::slam::rig {
                 if (c.inverse_branch != InverseBranch::RejectAmbiguous &&
                     c.inverse_branch != InverseBranch::PlusRoot && c.inverse_branch != InverseBranch::MinusRoot)
                     throw std::invalid_argument("Unknown rig lens inverse branch");
-                if (c.image.output_width != o.processing_width_per_camera || c.image.output_height != o.processing_height_per_camera)
-                    throw std::invalid_argument("Rig image affine dimensions do not match declared processing dimensions");
+                if (c.image.output_width <= 0 || c.image.output_height <= 0)
+                    throw std::invalid_argument("Rig image affine dimensions must be positive");
                 if (!c.R_sr.allFinite() || !c.t_sr.allFinite() || std::abs(c.R_sr.determinant() - 1.0) > 1e-6 ||
                     (c.R_sr.transpose() * c.R_sr - Eigen::Matrix3d::Identity()).norm() > 1e-6)
                     throw std::invalid_argument("Rig sensor transform is not a proper finite rotation");
@@ -65,8 +65,13 @@ namespace lfs::slam::rig {
             if (!options_.uses_camera(camera))
                 continue;
             const auto& image = frame.cameras[camera].rgb;
-            if (!image.is_valid() || image.ndim() != 3 || image.shape()[0] != options_.processing_height_per_camera ||
-                image.shape()[1] != options_.processing_width_per_camera || image.shape()[2] != 3)
+            const auto& expected_affine = options_.cameras[camera].image;
+            const int expected_w =
+                expected_affine.output_width > 0 ? expected_affine.output_width : options_.processing_width_per_camera;
+            const int expected_h =
+                expected_affine.output_height > 0 ? expected_affine.output_height : options_.processing_height_per_camera;
+            if (!image.is_valid() || image.ndim() != 3 || image.shape()[0] != static_cast<size_t>(expected_h) ||
+                image.shape()[1] != static_cast<size_t>(expected_w) || image.shape()[2] != 3)
                 throw std::invalid_argument("Rig frame must be declared-height x declared-width x 3 RGB");
             images[camera] = &image;
         }
