@@ -179,6 +179,19 @@ def test_multi_video_controller_pick_add_remove_and_size(capture_modules, tmp_pa
     ctrl.remove_video(0)
     assert ctrl.open.call_args.args[0] == merged[1]
 
+    # Removing a leading clip would shift external per-frame mask indices.
+    ctrl.open.reset_mock()
+    ctrl.video_paths = merged[:2]
+    mask_dir = tmp_path / "frame-masks"
+    mask_dir.mkdir()
+    ctrl.dropped_mask_paths = [str(mask_dir)]
+    ctrl.remove_video(0)
+    ctrl.open.assert_not_called()
+    ctrl.remove_video(1)
+    ctrl.open.assert_called_once_with(merged[0], calibration_path="",
+                                     mask_paths=[str(mask_dir)], video_paths_only=True)
+    ctrl.dropped_mask_paths = []
+
     # Refuses removal while SLAM is running.
     ctrl.open.reset_mock()
     ctrl.slam_phase = "running"
@@ -226,6 +239,7 @@ def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_module
     src_b = SimpleNamespace(read_preview=Mock(return_value=None))
     s = SimpleNamespace(
         source=src_a,
+        loading=False,
         frame_count=10,
         frame_times=[float(i) for i in range(10)],
         duration=10.0,
@@ -233,7 +247,8 @@ def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_module
         pool=Mock(),
         post=Mock(),
     )
-    panel._film_source = src_a
+    panel._ensure_film(s, 8)
+    canceled = panel._film_cancel
     panel._film = [(0, "stale_thumb")]
     panel._film_n = 8
     panel._lane_keys["film"] = (200, 24, 1, 8, 8)
@@ -244,7 +259,8 @@ def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_module
     assert panel._film_n == 0
     assert panel._film_source is src_b
     assert "film" not in panel._lane_keys
-    s.pool.submit.assert_called_once()
+    assert canceled.is_set()
+    assert s.pool.submit.call_count == 2
 
 
 def test_file_menu_routes_slam_capture_to_capture_not_legacy():
@@ -567,6 +583,7 @@ def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_module
     ctrl = ctrl_mod.CaptureController()
     ctrl.capture_path = "/tmp/sample.insv"
     ctrl.resolved_slam_path = "/tmp/sample.insv"
+    ctrl.source = object()
     ctrl.build_mask_spec = lambda: None
     ctrl.start_slam()
 
@@ -653,11 +670,23 @@ def test_capture_mixed_drop_forwards_calibration_and_masks(capture_modules, tmp_
     fake_lf.ui.request_redraw = lambda *_: None
 
     ctrl = ctrl_mod.CaptureController()
-    ctrl.pool = SimpleNamespace(submit=lambda _fn: SimpleNamespace(add_done_callback=lambda _cb: None))
+    src = SimpleNamespace(kind="video", lens_count=2, duration=1.0, frame_count=lambda _: 24)
+    paths = [str(v1.resolve()), str(v2.resolve())]
+    fake_lf.capture.CaptureRange = lambda: SimpleNamespace(reset=lambda _: None)
+    fake_lf.Tensor = SimpleNamespace(full=lambda shape, *_a, **_kw: SimpleNamespace(shape=shape))
+    ctrl._sync_range_fields = Mock()
+    ctrl._update_coverage = Mock()
+    ctrl._start_background_analysis = Mock()
+    job = Mock()
+    job.result.return_value = (src, {}, [], [], None, (None, None), paths[0], {}, paths, [])
+    ctrl.pool = SimpleNamespace(submit=lambda *_a: job)
+    ctrl.request_frame_decode = Mock()
     ctrl.open([str(v1), str(v2), str(calib), str(mask_png), str(mask_dir)])
+    assert ctrl.calibration_path == "" and ctrl.loading
+    assert ctrl._poll_jobs()
 
     assert ctrl.calibration_path == str(calib.resolve())
-    assert ctrl.video_paths == [str(v1.resolve()), str(v2.resolve())]
+    assert ctrl.video_paths == paths
     assert len(ctrl.dropped_mask_paths) == 2
 
     # Dropping an updated calibration JSON onto an active session preserves loaded videos.
@@ -675,6 +704,210 @@ def test_capture_mixed_drop_forwards_calibration_and_masks(capture_modules, tmp_
     assert kwargs["calibration"] == str(calib2.resolve())
     assert len(loaded_static_files) == 1
     assert len(loaded_mask_dirs) == 1
+
+
+@pytest.mark.parametrize("from_recents", [False, True])
+@pytest.mark.parametrize("phase", ["ready", "done"])
+def test_capture_video_drop_and_recents_append_to_active_source(capture_modules, monkeypatch, from_recents, phase):
+    controller = capture_modules.controller.CaptureController()
+    controller.source_kind = "video"
+    controller.slam_phase = phase
+    controller.video_paths = [str(Path("rig.insv").resolve())]
+    controller._open_source = Mock()
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: controller)
+    bundle = dict(videos=["single.mp4"], mcap=[], image_sequences=[], calibration="", masks=[],
+                  is_clean_slam_drop=True)
+    classify = Mock(return_value=bundle)
+    monkeypatch.setattr(capture_modules.lf, "slam", SimpleNamespace(classify_capture_drop=classify), raising=False)
+    capture = importlib.import_module(capture_modules.controller.__package__)
+
+    from concurrent.futures import Future
+
+    probe = Future()
+    controller.pool = Mock()
+    controller.pool.submit.return_value = probe
+    if from_recents:
+        capture_modules.rail.CaptureRailPanel()._open_recent("single.mp4")
+    else:
+        capture.open_capture("single.mp4", append_videos=True)
+
+    if phase == "done":
+        classify.assert_not_called()
+        assert controller._open_source.call_args.args[0] == "single.mp4"
+        return
+    controller.pool.submit.assert_called_once_with(classify, ["single.mp4"])
+    assert controller.loading
+    assert not controller._poll_jobs()
+    controller._open_source.assert_not_called()
+    probe.set_result(bundle)
+    assert controller._poll_jobs()
+    args = controller._open_source.call_args.args
+    assert args[0] == (controller.video_paths[0], str(Path("single.mp4").resolve()))
+    assert args[-2:] == (True, None)
+
+
+def test_capture_mixed_append_drop_reuses_classification(capture_modules, monkeypatch, tmp_path):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = active = object()
+    ctrl.source_kind = "video"
+    ctrl.mask_presets = ctrl._default_mask_presets(ctrl.is_fisheye)
+    video = tmp_path / "source.mp4"
+    video.touch()
+    calibration = tmp_path / "rig.json"
+    calibration.touch()
+    bundle = dict(videos=[str(video)], mcap=[], image_sequences=[], calibration=str(calibration),
+                  masks=[], is_clean_slam_drop=True)
+    classify = Mock(return_value=bundle)
+    monkeypatch.setattr(capture_modules.lf, "slam", SimpleNamespace(classify_capture_drop=classify), raising=False)
+    from concurrent.futures import Future
+
+    probe, opening, rejected = Future(), Future(), Future()
+    ctrl.pool = Mock()
+    ctrl.pool.submit.side_effect = [probe, opening, rejected]
+    ctrl.open([str(video), str(calibration)], append_videos=True)
+    ctrl.pool.submit.assert_called_once_with(classify, [str(video), str(calibration)])
+    assert not ctrl._poll_jobs()
+    assert ctrl.source is active
+    probe.set_result(bundle)
+    assert ctrl._poll_jobs()
+    assert ctrl._jobs["open"][-2] == str(calibration.resolve())
+    classify.assert_not_called()
+    assert ctrl.source is active
+
+    opening.set_exception(RuntimeError("Open failed"))
+    ctrl._poll_jobs()
+    ctrl.pool.reset_mock()
+    ctrl.open([str(video), str(calibration)], append_videos=True)
+    ctrl.pool.submit.assert_called_once_with(classify, [str(video), str(calibration)])
+    rejected.set_exception(RuntimeError("Probe failure"))
+    assert ctrl._poll_jobs()
+    assert ctrl.error and ctrl.source is active and not ctrl.loading
+
+
+def test_capture_probes_recent_folder_without_blocking_source_controls(capture_modules, monkeypatch, tmp_path):
+    from concurrent.futures import Future
+
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = active = object()
+    ctrl.capture_path = "rig.insv"
+    ctrl.source_kind = "video"
+    ctrl.mask_presets = ctrl._default_mask_presets(ctrl.is_fisheye)
+    ctrl.ensure_hooks = Mock()
+    ctrl._open_source = Mock()
+    future = Future()
+    ctrl.pool = Mock()
+    ctrl.pool.submit.return_value = future
+    classify = Mock()
+    monkeypatch.setattr(capture_modules.lf, "slam", SimpleNamespace(classify_capture_drop=classify), raising=False)
+
+    ctrl.open(str(tmp_path), append_videos=True)
+    ctrl.pool.submit.assert_called_once_with(classify, [str(tmp_path)])
+    assert ctrl.loading and ctrl.source is active
+    ctrl._poll_jobs()
+    ctrl._open_source.assert_not_called()
+
+    bundle = dict(videos=[], mcap=[], image_sequences=[str(tmp_path)], calibration="",
+                  masks=[], is_clean_slam_drop=True)
+    future.set_result(bundle)
+    assert ctrl._poll_jobs()
+    assert not ctrl.loading and ctrl.source is active
+    ctrl._open_source.assert_called_once_with(str(tmp_path), 1, False, "", "", (), False, bundle)
+
+
+def test_capture_reset_starts_analysis_for_replacement_before_stale_job_finishes(capture_modules):
+    from concurrent.futures import Future
+
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    stale, fresh = Future(), Future()
+    assert stale.set_running_or_notify_cancel()
+    ctrl._preview_analysis = (ctrl.source, stale)
+    ctrl.pool = Mock()
+    ctrl.pool.submit.return_value = fresh
+
+    ctrl.reset()
+    ctrl.source = SimpleNamespace(frame_count=lambda _lens: 10)
+    ctrl._start_preview_analysis()
+    ctrl.pool.submit.assert_called_once()
+    assert not stale.done()
+    stale.set_result([1.0])
+    assert not ctrl._poll_jobs()
+    fresh.set_result([2.0])
+    assert ctrl._poll_jobs()
+    assert ctrl._preview_analysis is None
+
+
+def test_capture_replacement_blocks_export_and_edits(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = Mock()
+    ctrl.capture_range = Mock()
+    ctrl.loading = True
+    ctrl.set_in(1.0)
+    ctrl.clear_sam()
+    ctrl.export_frames("output")
+
+    ctrl.capture_range.set_in.assert_not_called()
+    ctrl.source.export_frames.assert_not_called()
+    assert ctrl.export_frames_future is None
+
+    ctrl.loading = False
+    ctrl.pool = Mock()
+
+    def choose_folder():
+        ctrl.source = Mock()
+        return "output"
+
+    monkeypatch.setattr(capture_modules.lf.ui, "open_folder_dialog", choose_folder, raising=False)
+    ctrl.export_frames()
+    ctrl.pool.submit.assert_not_called()
+
+
+def test_capture_discard_confirmation_is_bound_to_source(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = source = object()
+    ctrl.range_in = 1.0
+    confirm = Mock()
+    monkeypatch.setattr(capture_modules.lf.ui, "confirm_dialog", confirm, raising=False)
+    action = ctrl.close_capture = Mock()
+    ctrl.clear_source()
+    done = confirm.call_args.args[-1]
+    done("common.cancel")
+    action.assert_not_called()
+    done("exit_popup.discard")
+    action.assert_called_once()
+    ctrl.source = object()
+    done("exit_popup.discard")
+    assert ctrl.source is not source and action.call_count == 1
+
+
+def test_capture_failed_replacement_preserves_active_source(capture_modules, tmp_path):
+    module = capture_modules.controller
+    ctrl = module.CaptureController()
+    ctrl.source = source = object()
+    ctrl.capture_path = "original.insv"
+    ctrl.status[1] = "done"
+    ctrl.range_in = 0.25
+    ctrl._confirm_source_change = lambda action: action()
+    ctrl.close_capture = Mock()
+    job = Mock()
+    job.result.side_effect = RuntimeError("Incompatible source")
+    ctrl.pool = SimpleNamespace(submit=lambda *_a: job)
+    path = tmp_path / "replacement.mp4"
+    path.touch()
+
+    ctrl.open(str(path))
+    assert ctrl._poll_jobs()
+    assert ctrl.source is source and ctrl.capture_path == "original.insv"
+    assert ctrl.status[1] == "done" and not ctrl.loading and ctrl.range_in == 0.25
+    ctrl.close_capture.assert_not_called()
+
+    empty = module.CaptureController()
+    empty.close_capture = Mock()
+    empty.pool = SimpleNamespace(submit=lambda *_a: job)
+    empty.open(str(path))
+    assert empty._poll_jobs()
+    assert empty.source is None and not empty.capture_path
+    assert empty.status[1] == "error" and not empty.loading
 
 
 def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_explicit_output(capture_modules, tmp_path):

@@ -38,7 +38,7 @@ class SlamHandoffMixin:
     def start_slam(self) -> None:
         if self.session is not None and self.snap.get("running"):
             return
-        if not self.capture_path:
+        if self.loading or self.source is None:
             return
         self.sam.close()
         self.error = ""
@@ -427,7 +427,7 @@ class SlamHandoffMixin:
                 params.bg_mode = solid_bg
 
     def train(self, output_dir: str | None = None) -> None:
-        if self.slam_phase != "done" or self.handoff_phase not in ("ready", "error"):
+        if self.loading or self.slam_phase != "done" or self.handoff_phase not in ("ready", "error"):
             return
         # Ensure SAM preview worker is closed and polled down to idle before training begins.
         self.sam.close()

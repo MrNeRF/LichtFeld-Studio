@@ -165,7 +165,11 @@ namespace lfs::python {
                 fs_paths.reserve(paths.size());
                 for (const auto& p : paths)
                     fs_paths.push_back(core::utf8_to_path(p));
-                const auto bundle = core::classify_slam_capture_drop(fs_paths);
+                core::DroppedSlamCaptureBundle bundle;
+                {
+                    nb::gil_scoped_release release;
+                    bundle = core::classify_slam_capture_drop(fs_paths);
+                }
                 auto to_list = [](const std::vector<std::filesystem::path>& items) {
                     nb::list out;
                     for (const auto& item : items)

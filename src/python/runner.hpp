@@ -270,6 +270,7 @@ namespace lfs::python {
                                                   bool auto_start,
                                                   const std::filesystem::path& output_path = {},
                                                   const std::filesystem::path& calibration_path = {},
-                                                  const std::vector<std::filesystem::path>& mask_paths = {});
+                                                  const std::vector<std::filesystem::path>& mask_paths = {},
+                                                  bool append_videos = false);
 
 } // namespace lfs::python

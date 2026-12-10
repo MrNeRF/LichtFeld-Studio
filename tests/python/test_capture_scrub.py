@@ -30,7 +30,7 @@ def test_mask_gesture_does_not_follow_the_playhead(gesture, capture_timeline):
     module = capture_timeline
 
     studio = SimpleNamespace(
-        source=object(), frame=1, displayed=(1, "frame", None), stage=3,
+        source=object(), loading=False, frame=1, displayed=(1, "frame", None), stage=3,
         timeline_mode="mask", slam_phase="ready", mask_tool="paint" if gesture == "brush" else "box",
         wells_rev=0, brush_start=Mock(), brush_to=Mock(), brush_end=Mock(), mask_box=Mock(),
         touch=Mock(),
@@ -71,6 +71,7 @@ def test_capture_scrub_handles_result_after_navigation(switch_source, stage, sho
     studio._scrub_pool = Mock()
     studio._frame_worker_busy = False
     studio._ready_frame = None
+    studio.loading = False
     studio.frame_count = 3
     studio.frame = 1
     studio.frame_preview_failed = False
@@ -220,7 +221,7 @@ def test_capture_timeline_skips_unchanged_playhead_and_inset(capture_timeline):
         "cs-inset-tex": SimpleNamespace(absolute_width=0, absolute_height=0),
     }.get)
     studio = SimpleNamespace(
-        timeline_mode="mask", stage=3, frame_count=10, duration=10.0, playhead=0.0, suggestion_accepted=False,
+        source=object(), loading=False, timeline_mode="mask", stage=3, frame_count=10, duration=10.0, playhead=0.0, suggestion_accepted=False,
     )
     capture_timeline.controller_mod.get = lambda: studio
 

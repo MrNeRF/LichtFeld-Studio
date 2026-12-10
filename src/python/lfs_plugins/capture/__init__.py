@@ -54,6 +54,8 @@ def open_capture(
     initial_stage: int = 1,
     calibration_path: str = "",
     mask_paths: Sequence[str] = (),
+    *,
+    append_videos: bool = False,
 ) -> bool:
     """Open Capture, optionally loading a capture folder, video(s), calibration JSON, masks, or MCAP."""
     import lichtfeld as lf
@@ -74,6 +76,7 @@ def open_capture(
             output_path=output_path,
             calibration_path=calibration_path,
             mask_paths=mask_paths,
+            append_videos=append_videos,
         )
     else:
         try:

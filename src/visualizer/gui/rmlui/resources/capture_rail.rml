@@ -16,9 +16,10 @@
     <div class="cs-card" data-class-is-open="open1" data-class-is-done="done1">
       <div class="cs-card-head" data-event-click="stage1">
         <span class="cs-num">1</span>
-        <span class="cs-card-title">@tr:capture.stage_source</span>
-        <span class="cs-card-sum" data-if="!open1">{{sum1}}</span>
-        <span class="cs-spacer"></span>
+        <div class="cs-card-caption">
+          <span class="cs-card-title">@tr:capture.stage_source</span>
+          <span class="cs-card-subline" data-if="!open1 &amp;&amp; has_capture" data-attr-title="source_path">{{sum1}}</span>
+        </div>
         <span class="cs-dot" data-class-dot-done="done1" data-class-dot-busy="busy1" data-class-dot-error="error1"></span>
       </div>
       <div class="cs-card-body" data-if="open1">
@@ -26,28 +27,21 @@
           <div class="cs-drop">
             <span class="cs-drop-title">@tr:capture.drop_title</span>
             <span class="cs-drop-hint">@tr:capture.drop_hint</span>
-            <div class="cs-btn-row cs-drop-actions">
-              <button class="btn btn--primary cs-half" data-event-click="pick_folder">@tr:capture.pick_folder</button>
-              <button class="btn btn--secondary cs-half" data-event-click="pick_file">@tr:capture.pick_files</button>
-            </div>
           </div>
-          <span class="cs-section-label" data-if="has_recent">@tr:capture.recent_captures</span>
-          <div id="cs-shelf" class="cs-shelf"></div>
-          <span class="cs-note" data-if="!has_recent">@tr:capture.no_recent</span>
         </div>
         <div data-if="has_capture">
           <div class="cs-device">
-            <div id="cs-device-thumb" class="cs-device-thumb"></div>
+            <div id="cs-device-thumb" class="cs-device-thumb" data-if="has_device_thumb"></div>
             <div class="cs-device-text">
-              <span class="cs-device-name">{{dev_name}}</span>
+              <span class="cs-device-name" data-if="!single_video_clip" data-attr-title="source_path">{{dev_name}}</span>
               <span class="cs-device-product">{{dev_product}}</span>
-              <span class="cs-device-serial">{{dev_serial}}</span>
+              <span class="cs-device-serial" data-if="dev_serial != ''">{{dev_serial}}</span>
             </div>
           </div>
           <div class="cs-pills">
             <span class="cs-pill" data-if="has_lidar" data-class-pill-ok="ready" data-class-pill-wait="!ready"><span class="cs-pill-k">@tr:capture.pill_lidar</span>{{pill_lidar}}</span>
             <span class="cs-pill" data-if="has_imu" data-class-pill-ok="ready" data-class-pill-wait="!ready"><span class="cs-pill-k">IMU</span>{{pill_imu}}</span>
-            <span class="cs-pill" data-class-pill-ok="ready" data-class-pill-wait="!ready"><span class="cs-pill-k">@tr:capture.pill_cameras</span>{{pill_cam}}</span>
+            <span class="cs-pill cs-pill-cameras" data-class-pill-ok="ready" data-class-pill-wait="!ready"><span class="cs-pill-k">@tr:capture.pill_cameras</span>{{pill_cam}}</span>
             <span class="cs-pill" data-if="has_calib" data-class-pill-ok="ready" data-class-pill-wait="!ready"><span class="cs-pill-k">@tr:capture.pill_calibration</span>{{pill_calib}}</span>
             <span class="cs-pill pill-neutral" data-if="has_lidar"><span class="cs-pill-k">@tr:capture.pill_imu_mount</span>{{pill_mount}}</span>
             <span class="cs-pill pill-dim" data-if="has_lidar"><span class="cs-pill-k">RTK</span>{{pill_rtk}}</span>
@@ -59,15 +53,25 @@
           </div>
           <span class="cs-facts">{{facts}}</span>
           <span class="cs-section-label" data-if="has_multi_video">{{clips_label}}</span>
-          <div id="cs-clips" class="cs-clips" data-if="has_multi_video"></div>
-          <span class="cs-note">{{source_note}}</span>
-          <div class="cs-btn-row">
-            <button class="btn btn--secondary cs-half" data-event-click="pick_folder">@tr:capture.pick_folder</button>
-            <button class="btn btn--secondary cs-half" data-event-click="pick_file">@tr:capture.pick_files</button>
-          </div>
-          <button class="btn btn--secondary cs-full" data-if="has_video_capture" data-event-click="add_videos">@tr:capture.add_videos</button>
-          <button class="btn btn--primary cs-primary" data-event-click="continue1" data-attrif-disabled="!ready">@tr:capture.next_range</button>
+          <div id="cs-clips" class="cs-clips" data-if="has_video_clips"></div>
+          <span class="cs-note" data-if="source_note != ''">{{source_note}}</span>
         </div>
+        <div class="cs-btn-row cs-source-actions">
+          <button type="button" class="btn btn--secondary cs-source-action" data-if="!can_edit_videos" data-event-click="pick_folder" data-attrif-disabled="source_change_blocked" data-tooltip="capture.pick_folder" title="@tr:capture.pick_folder"><img src="../icon/scene/dataset.png"/></button>
+          <button type="button" class="btn btn--secondary cs-source-action" data-if="!can_edit_videos" data-event-click="pick_file" data-attrif-disabled="source_change_blocked" data-tooltip="capture.pick_files" title="@tr:capture.pick_files"><img src="../icon/video.png"/></button>
+          <button type="button" class="btn btn--secondary cs-source-action" data-if="can_edit_videos" data-event-click="add_video_folder" data-tooltip="capture.add_video_folder" title="@tr:capture.add_video_folder"><img src="../icon/scene/dataset.png"/></button>
+          <button type="button" class="btn btn--secondary cs-source-action" data-if="can_edit_videos" data-event-click="add_videos" data-tooltip="capture.add_videos" title="@tr:capture.add_videos"><img src="../icon/video.png"/></button>
+          <button type="button" class="btn btn--secondary cs-source-action" data-if="has_capture"
+                  data-event-click="clear_source" data-attrif-disabled="source_change_blocked"
+                  data-attr-title="clear_source_label" data-attr-aria-label="clear_source_label"><img src="../icon/scene/x.png"/></button>
+          <button type="button" class="btn btn--secondary cs-source-action" id="cs-recent-toggle" data-event-click="toggle_recent" data-class-is-on="recent_open" data-attr-aria-expanded="recent_expanded" data-attrif-disabled="loading" data-tooltip="capture.recent_captures" title="@tr:capture.recent_captures"><img src="../icon/layout-list.png"/></button>
+        </div>
+        <div data-if="recent_open">
+          <span class="cs-section-label">@tr:capture.recent_captures</span>
+          <div id="cs-shelf" class="cs-shelf" data-if="has_recent"></div>
+          <span class="cs-note" data-if="!has_recent">@tr:capture.no_recent</span>
+        </div>
+        <button class="btn btn--primary cs-primary" data-if="has_capture" data-event-click="continue1" data-attrif-disabled="!ready">@tr:capture.next_range</button>
       </div>
     </div>
 
@@ -75,12 +79,13 @@
     <div class="cs-card" data-class-is-open="open2" data-class-is-done="done2" data-class-is-locked="locked2">
       <div class="cs-card-head" data-event-click="stage2">
         <span class="cs-num">2</span>
-        <span class="cs-card-title">@tr:capture.stage_range</span>
-        <span class="cs-card-sum" data-if="!open2">{{sum2}}</span>
-        <span class="cs-spacer"></span>
+        <div class="cs-card-caption">
+          <span class="cs-card-title">@tr:capture.stage_range</span>
+          <span class="cs-card-subline" data-if="!open2 &amp;&amp; has_capture" data-attr-title="sum2">{{sum2}}</span>
+        </div>
         <span class="cs-dot" data-class-dot-done="done2" data-class-dot-ready="ready2"></span>
       </div>
-      <div class="cs-card-body" data-if="open2">
+      <div class="cs-card-body" data-if="open2" data-class-source-loading="loading">
         <div class="cs-kv-row">
           <div class="cs-kv"><span class="cs-k">@tr:capture.range_in</span><span class="cs-v">{{in_text}}</span></div>
           <div class="cs-kv"><span class="cs-k">@tr:capture.range_out</span><span class="cs-v">{{out_text}}</span></div>
@@ -124,12 +129,13 @@
     <div class="cs-card" data-class-is-open="open3" data-class-is-done="done3" data-class-is-locked="locked3">
       <div class="cs-card-head" data-event-click="stage3">
         <span class="cs-num">3</span>
-        <span class="cs-card-title">@tr:capture.stage_mask</span>
-        <span class="cs-spacer"></span>
+        <div class="cs-card-caption">
+          <span class="cs-card-title">@tr:capture.stage_mask</span>
+          <span class="cs-card-subline" data-if="!open3 &amp;&amp; has_capture">{{sum3}}</span>
+        </div>
         <span class="cs-dot" data-class-dot-done="done3" data-class-dot-busy="mask_busy" data-class-dot-ready="ready3"></span>
       </div>
-      <span class="cs-card-subline" data-if="!open3 &amp;&amp; has_capture" data-event-click="stage3">{{sum3}}</span>
-      <div class="cs-card-body" data-if="open3">
+      <div class="cs-card-body" data-if="open3" data-class-source-loading="loading">
         <div class="cs-chips">
           <span class="cs-chip" data-class-is-on="circle_on" data-event-click="preset_circle">@tr:capture.mask_lens_circle</span>
           <span class="cs-chip" data-class-is-on="rim_on" data-event-click="preset_rim">@tr:capture.mask_rim_occluder</span>
@@ -177,9 +183,10 @@
     <div class="cs-card" data-class-is-open="open4" data-class-is-done="done4" data-class-is-locked="locked4" data-class-is-running="running4">
       <div class="cs-card-head" data-event-click="stage4">
         <span class="cs-num">4</span>
-        <span class="cs-card-title">@tr:capture.stage_slam</span>
-        <span class="cs-card-sum" data-if="!open4">{{sum4}}</span>
-        <span class="cs-spacer"></span>
+        <div class="cs-card-caption">
+          <span class="cs-card-title">@tr:capture.stage_slam</span>
+          <span class="cs-card-subline" data-if="!open4 &amp;&amp; sum4 != ''">{{sum4}}</span>
+        </div>
         <span class="cs-dot" data-class-dot-done="done4" data-class-dot-busy="running4" data-class-dot-ready="ready4"></span>
       </div>
       <div class="cs-card-body" data-if="open4">
@@ -233,9 +240,10 @@
     <div class="cs-card" data-class-is-open="open5" data-class-is-done="done5" data-class-is-locked="locked5">
       <div class="cs-card-head" data-event-click="stage5">
         <span class="cs-num">5</span>
-        <span class="cs-card-title">@tr:capture.stage_train</span>
-        <span class="cs-card-sum" data-if="!open5">{{sum5}}</span>
-        <span class="cs-spacer"></span>
+        <div class="cs-card-caption">
+          <span class="cs-card-title">@tr:capture.stage_train</span>
+          <span class="cs-card-subline" data-if="!open5 &amp;&amp; sum5 != ''">{{sum5}}</span>
+        </div>
         <span class="cs-dot" data-class-dot-done="done5" data-class-dot-busy="busy5" data-class-dot-ready="ready5"></span>
       </div>
       <div class="cs-card-body" data-if="open5">
@@ -274,7 +282,11 @@
       </div>
     </div>
 
-    <span class="cs-error" data-if="has_error">{{error_text}}</span>
+    <div class="cs-error" data-if="has_error">
+      <span class="cs-error-message">{{error_text}}</span>
+      <button class="btn btn--secondary cs-error-close" type="button" data-event-click="dismiss_error"
+              data-tooltip="common.close" title="@tr:common.close" data-attr-aria-label="close_label">&#215;</button>
+    </div>
   </div>
 </body>
 </rml>
