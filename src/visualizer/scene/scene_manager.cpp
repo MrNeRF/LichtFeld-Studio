@@ -7239,49 +7239,88 @@ namespace lfs::vis {
             }
         }
 
-        // Cache selection mask count to avoid redundant GPU->CPU syncs
-        const auto scene_mask = scene_.getSelectionMask();
-        const size_t selection_count =
-            (scene_mask && scene_mask->is_valid()) ? static_cast<size_t>(scene_mask->ne(0).sum_scalar()) : 0;
-        const bool use_selection = selection_count > 0 && nodes.size() == 1 &&
-                                   static_cast<size_t>(scene_mask->size(0)) == nodes[0]->model->size();
-
+        const bool has_selection = scene_.hasSelection();
+        struct Target {
+            core::SceneNode* node;
+            core::Tensor mask;
+        };
+        std::vector<Target> targets;
+        std::vector<std::string> target_names;
         size_t total_count = 0;
-        auto history = std::make_unique<MirrorUndoEntry>(scene_);
-
+        bool edits_sequence_frame = false;
         for (auto* node : nodes) {
             auto& model = *node->model;
-            auto mask = use_selection
-                            ? scene_mask
-                            : std::make_shared<lfs::core::Tensor>(lfs::core::Tensor::ones(
-                                  {model.size()}, model.means().device(), lfs::core::DataType::UInt8));
-            if (model.has_deleted_mask() && model.deleted().numel() == static_cast<size_t>(model.size())) {
-                auto live_mask = mask->to(lfs::core::DataType::Bool)
-                                     .logical_and(model.deleted().logical_not().to(mask->device()));
-                mask = std::make_shared<lfs::core::Tensor>(std::move(live_mask));
+            const auto device = model.means().device();
+            core::Tensor mask;
+            if (has_selection) {
+                const auto slice = scene_.selectionMaskSliceForNode(node->id);
+                if (!slice || slice->numel() != model.size())
+                    continue;
+                mask = slice->ne(0);
+                if (mask.device() != device)
+                    mask = mask.to(device);
+            } else {
+                mask = core::Tensor::ones({model.size()}, device, core::DataType::Bool);
             }
-            const size_t count = static_cast<size_t>(mask->count_nonzero());
-            if (count == 0) {
-                continue;
+            if (model.deleted_mask_matches_size()) {
+                auto live = model.deleted().logical_not();
+                if (live.device() != device)
+                    live = live.to(device);
+                mask = mask.logical_and(live);
             }
-            total_count += count;
 
-            history->captureBefore(*node);
-            const auto center = lfs::core::compute_selection_center(model, *mask);
-            lfs::core::mirror_gaussians(model, *mask, axis, center);
-            scene_.markPayloadDiverged(node->id);
+            const auto count = mask.count_nonzero();
+            if (count == 0)
+                continue;
+            total_count += count;
+            targets.push_back({node, std::move(mask)});
+            target_names.push_back(node->name);
+            const auto* parent = scene_.getNodeById(node->parent_id);
+            edits_sequence_frame |= parent && parent->type == core::NodeType::PLY_SEQUENCE;
         }
 
-        if (total_count == 0) {
+        if (targets.empty()) {
             LOG_WARN("Mirror: no live selected gaussians");
             return false;
         }
 
+        // A streamed frame may be evicted between undo and redo. Capture its
+        // payload through the same scoped history used by Apply Transform.
+        const op::SceneGraphCaptureOptions stream_history_options{
+            .mode = op::SceneGraphCaptureMode::FULL,
+            .include_selected_nodes = false,
+            .include_scene_context = false,
+            .scoped_topology = true,
+            .preserve_stream_frame_visibility = true,
+        };
+        std::unique_ptr<MirrorUndoEntry> history;
+        op::SceneGraphStateSnapshot before;
+        if (edits_sequence_frame) {
+            before = op::SceneGraphPatchEntry::captureState(*this, target_names, stream_history_options);
+        } else {
+            history = std::make_unique<MirrorUndoEntry>(scene_);
+            for (const auto& target : targets)
+                history->captureBefore(*target.node);
+        }
+
+        for (const auto& [node, mask] : targets) {
+            auto& model = *node->model;
+            const auto center = core::compute_selection_center(model, mask);
+            core::mirror_gaussians(model, mask, axis, center);
+            scene_.markPayloadDiverged(node->id);
+        }
+
         scene_.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
-        op::undoHistory().push(std::move(history));
+        if (edits_sequence_frame) {
+            auto after = op::SceneGraphPatchEntry::captureState(*this, target_names, stream_history_options);
+            op::undoHistory().push(std::make_unique<op::SceneGraphPatchEntry>(
+                *this, "Mirror", std::move(before), std::move(after)));
+        } else {
+            op::undoHistory().push(std::move(history));
+        }
 
         static constexpr const char* AXIS_NAMES[] = {"X", "Y", "Z"};
-        LOG_INFO("Mirrored {} gaussians ({} nodes) along {} axis", total_count, nodes.size(),
+        LOG_INFO("Mirrored {} gaussians ({} nodes) along {} axis", total_count, targets.size(),
                  AXIS_NAMES[static_cast<int>(axis)]);
         return true;
     }

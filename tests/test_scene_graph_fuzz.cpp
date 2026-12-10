@@ -416,6 +416,27 @@ namespace {
         EXPECT_DOUBLE_EQ((*pasted_node->model->temporal_rows)[1][0], 1.75);
     }
 
+    TEST_F(SceneGraphRegression, MirrorUsesPerNodeGaussianSelectionInMixedScene) {
+        auto& scene = manager_->getScene();
+        const auto group = scene.addGroup("mixed");
+        auto motion = make_cpu_splat(3, 0.0f);
+        motion->temporal_time_range = lfs::core::TemporalSplatTimeRange{0.0, 1.0};
+        motion->temporal_rows = std::make_shared<std::vector<lfs::core::TemporalSplatRow>>(3);
+        const auto animated = scene.addSplat("animated", std::move(motion), group);
+        const auto still = scene.addSplat("still", make_cpu_splat(2, 5.0f), group);
+        manager_->selectNode("mixed");
+        auto mask = Tensor::from_vector({1.0f, 1.0f, 0.0f, 0.0f, 0.0f}, {5}, Device::CPU).to(lfs::core::DataType::UInt8);
+        scene.setSelectionMask(std::make_shared<Tensor>(std::move(mask)));
+        const auto original_still = scene.getNodeById(still)->model->means_raw().to_vector();
+        ASSERT_TRUE(manager_->executeMirror(lfs::core::MirrorAxis::X));
+        const auto reflected = scene.getNodeById(animated)->model->means_raw().to_vector();
+        EXPECT_FLOAT_EQ(reflected[0], 1.0f);
+        EXPECT_FLOAT_EQ(reflected[3], 0.0f);
+        EXPECT_FLOAT_EQ(reflected[6], 2.0f);
+        EXPECT_EQ(scene.getNodeById(still)->model->means_raw().to_vector(), original_still);
+        EXPECT_FALSE(scene.getNodeById(still)->payload_diverged);
+    }
+
     TEST_F(SceneGraphRegression, MirrorSequenceEditsOnlyDisplayedFrame) {
         auto& scene = manager_->getScene();
         const auto sequence = scene.addPlySequence("sequence", lfs::core::NULL_NODE, 2);
@@ -426,11 +447,20 @@ namespace {
         const auto hidden_original = scene.getNodeById(hidden)->model->means_raw().to_vector();
         manager_->selectNode("sequence");
         ASSERT_TRUE(manager_->executeMirror(lfs::core::MirrorAxis::X));
+        const auto mirrored = scene.getNodeById(shown)->model->means_raw().to_vector();
         EXPECT_TRUE(scene.getNodeById(shown)->payload_diverged);
         EXPECT_FALSE(scene.getNodeById(hidden)->payload_diverged);
         EXPECT_EQ(scene.getNodeById(hidden)->model->means_raw().to_vector(), hidden_original);
         ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
         EXPECT_EQ(scene.getNodeById(shown)->model->means_raw().to_vector(), original);
+        scene.setNodeVisibility(shown, false);
+        scene.setNodeVisibility(hidden, true);
+        ASSERT_TRUE(scene.swapNodeModel("shown", nullptr));
+        ASSERT_TRUE(lfs::vis::op::undoHistory().redo().success);
+        ASSERT_TRUE(scene.getNodeById(shown)->model);
+        EXPECT_EQ(scene.getNodeById(shown)->model->means_raw().to_vector(), mirrored);
+        EXPECT_FALSE(scene.getNodeById(shown)->visible.get());
+        EXPECT_TRUE(scene.getNodeById(hidden)->visible.get());
     }
 
     TEST_F(SceneGraphRegression, BakeDatasetTransformIntoChildSplats) {
