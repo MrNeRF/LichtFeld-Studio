@@ -3467,7 +3467,8 @@
       "title": "Trainer non ripristinato",
       "message": "Il modello del progetto è disponibile per la visualizzazione, ma non è stato possibile riprendere l'addestramento. Controlla il percorso del dataset e i log."
     },
-    "camera_masks_disabled": "Questo dataset contiene maschere immagine, ma il masking è disattivato. Scegli una modalità maschera nelle impostazioni di addestramento per utilizzarle."
+    "camera_masks_disabled": "Questo dataset contiene maschere immagine, ma il masking è disattivato. Scegli una modalità maschera nelle impostazioni di addestramento per utilizzarle.",
+    "skysphere_weak_detection": "Segnale del cielo debole rilevato. La skysphere resta attiva con inizializzazione neutra e protezione del primo piano."
   },
   "recovery": {
     "crash_title": "LichtFeld Studio si è chiuso inaspettatamente",

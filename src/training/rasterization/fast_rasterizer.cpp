@@ -107,6 +107,17 @@ namespace lfs::training {
         fused_adam.sky_up_x = fused_extra_gradients.sky_up_x;
         fused_adam.sky_up_y = fused_extra_gradients.sky_up_y;
         fused_adam.sky_up_z = fused_extra_gradients.sky_up_z;
+        fused_adam.sky_cap_center_x = fused_extra_gradients.sky_cap_center_x;
+        fused_adam.sky_cap_center_y = fused_extra_gradients.sky_cap_center_y;
+        fused_adam.sky_cap_center_z = fused_extra_gradients.sky_cap_center_z;
+        fused_adam.sky_cap_radius = fused_extra_gradients.sky_cap_radius;
+        if (fused_extra_gradients.sky_render_alpha != nullptr &&
+            fused_extra_gradients.sky_render_alpha_w > 0 &&
+            fused_extra_gradients.sky_render_alpha_h > 0) {
+            fused_adam.sky_render_alpha = fused_extra_gradients.sky_render_alpha;
+            fused_adam.sky_render_alpha_w = fused_extra_gradients.sky_render_alpha_w;
+            fused_adam.sky_render_alpha_h = fused_extra_gradients.sky_render_alpha_h;
+        }
         fused_adam.flatten_reg_weight = fused_extra_gradients.flatten_reg_weight;
         fused_adam.opacity_reg_weight = fused_extra_gradients.opacity_reg_weight;
         fused_adam.scale_reg_loss_out = fused_extra_gradients.scale_reg_loss_out;

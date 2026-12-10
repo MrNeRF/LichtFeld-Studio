@@ -3454,7 +3454,8 @@
       "title": "Entrenador no restaurado",
       "message": "El modelo del proyecto está disponible para visualización, pero no se pudo reanudar el entrenamiento. Compruebe la ruta del conjunto de datos y los registros."
     },
-    "camera_masks_disabled": "Este conjunto de datos contiene máscaras de imagen, pero el enmascaramiento está desactivado. Elige un modo de máscara en los ajustes de entrenamiento para utilizarlas."
+    "camera_masks_disabled": "Este conjunto de datos contiene máscaras de imagen, pero el enmascaramiento está desactivado. Elige un modo de máscara en los ajustes de entrenamiento para utilizarlas.",
+    "skysphere_weak_detection": "Se detectó una señal de cielo débil. La skysphere sigue activada con inicialización neutra y protección del primer plano."
   },
   "recovery": {
     "crash_title": "LichtFeld Studio se cerró inesperadamente",

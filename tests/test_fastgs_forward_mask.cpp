@@ -1139,6 +1139,57 @@ namespace {
         }
     }
 
+    TEST(FastGSForwardMask, SkyNullspaceSfMCaptureAndTransmittanceGatesProtectForeground) {
+        constexpr int W = 64, H = 64;
+        constexpr float fx = 64.0f, tz = 4.0f, kY0 = 0.28209479177387814f;
+        std::array<float, kSkyboxShMaxCoeffs * 3> sky{};
+        sky[0] = sky[1] = sky[2] = (0.75f - 0.50f) / kY0;
+        const auto sky_gpu = Tensor::from_vector(
+            std::vector<float>(sky.begin(), sky.end()), {kSkyboxShMaxCoeffs, 3}, Device::CUDA);
+
+        // Three sky-colored splats in the upper hemisphere (-y):
+        //   0: inside capture volume (dist from origin ~1.0 < r_g = 2.0) -> protected (grad == 0)
+        //   1: far outside capture volume (dist ~9.0 > 2*r_g = 4.0) on opaque FG pixel (alpha = 0.98) -> protected
+        //   2: far outside capture volume (dist ~9.0 > 2*r_g = 4.0) on open sky pixel (alpha = 0.05) -> regularized
+        const std::vector<std::array<float, 3>> pos = {
+            {-0.6f, -0.8f, 0.0f},
+            {0.0f, -3.5f, 8.3f},
+            {3.5f, -3.5f, 8.3f},
+        };
+        const std::vector<float> log_s = {-2.0f, -1.6f, -1.6f};
+        const std::vector<float> raw_op = {logit_f(0.55f), logit_f(0.55f), logit_f(0.55f)};
+        const std::vector<std::array<float, 3>> sh0(3, {sky[0], sky[1], sky[2]});
+        Camera cam(Tensor::eye(3, Device::CUDA), Tensor::from_vector({0.0f, 0.0f, tz}, {3}, Device::CUDA),
+                   fx, fx, W * 0.5f, H * 0.5f, Tensor{}, Tensor{}, CameraModelType::PINHOLE, "sn_gate", "", {},
+                   W, H, 0);
+
+        // Alpha map: left/center half opaque FG (0.98), right half open sky (0.05).
+        std::vector<float> alpha_h(static_cast<size_t>(W * H), 0.05f);
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W / 2 + 8; ++x)
+                alpha_h[static_cast<size_t>(y * W + x)] = 0.98f;
+        const Tensor alpha_gpu = Tensor::from_vector(alpha_h, {H, W}, Device::CUDA);
+
+        FastGSFusedExtraGradients ex;
+        ex.sky_nullspace_reg_weight = 0.025f;
+        ex.sky_sh_coeffs = sky_gpu.ptr<float>();
+        ex.sky_sh_degree = 3;
+        ex.sky_up_y = -1.0f;
+        ex.sky_cap_center_x = 0.0f;
+        ex.sky_cap_center_y = 0.0f;
+        ex.sky_cap_center_z = 0.0f;
+        ex.sky_cap_radius = 2.0f;
+        ex.sky_render_alpha = alpha_gpu.ptr<float>();
+        ex.sky_render_alpha_w = W;
+        ex.sky_render_alpha_h = H;
+
+        auto m = make_test_splats(pos, log_s, raw_op, sh0);
+        const auto g = run_capture_backward(cam, m, ex);
+        EXPECT_EQ(g.opacity.ptr<float>()[0], 0.0f);  // inside capture volume -> zero FG erosion
+        EXPECT_EQ(g.opacity.ptr<float>()[1], 0.0f);  // opaque FG pixel -> zero FG erosion
+        EXPECT_GT(g.opacity.ptr<float>()[2], 1e-6f); // distant open-sky floater -> regularized
+    }
+
     TEST(FastGSForwardMask, DepthCoherenceConcentrationExactAndBoundaryGuards) {
         constexpr int W = 32, H = 32;
         constexpr float fx = 32.0f;

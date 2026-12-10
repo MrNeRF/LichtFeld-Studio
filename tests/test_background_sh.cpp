@@ -607,3 +607,87 @@ TEST(BackgroundShTest, LowerSoftAnchorPullsNadirNotZenith) {
     EXPECT_GT(upper_avg, 0.55);
     EXPECT_GT(upper_avg - lower_avg, 0.20);
 }
+
+TEST(BackgroundShTest, NarrowCanyonSkyStripAndNeutralLearnableFallback) {
+    // 1) Petra-style narrow canyon: 90%+ of directions hit warm textured sandstone cliffs,
+    //    only a narrow bright smooth overhead strip sees sky. Stage 2b must recover the sky
+    //    strip without locking closed-black.
+    constexpr int kViews = 24;
+    constexpr int kW_c = 64;
+    constexpr int kH_c = 48;
+    std::vector<ParallaxViewInput> canyon;
+    canyon.reserve(kViews);
+    const double fx = 0.65 * kW_c, fy = 0.65 * kW_c, cx = 0.5 * kW_c, cy = 0.5 * kH_c;
+    for (int i = 0; i < kViews; ++i) {
+        const double t = -1.0 + 2.0 * static_cast<double>(i) / static_cast<double>(kViews - 1);
+        const glm::dvec3 eye(0.4 * std::sin(t * 2.0), -1.0, 6.0 * t);
+        const glm::dvec3 target(eye.x + 0.1 * std::cos(t * 3.0), -1.8, eye.z + 2.0);
+        const auto R = look_at_w2c(eye, target);
+        ParallaxViewInput v{.rotation_w2c = R,
+                            .cam_center = {eye.x, eye.y, eye.z},
+                            .fx = fx,
+                            .fy = fy,
+                            .cx = cx,
+                            .cy = cy,
+                            .model = sky::kModelPinhole,
+                            .width = kW_c,
+                            .height = kH_c,
+                            .rgb_hwc = std::vector<float>(static_cast<size_t>(kW_c * kH_c * 3))};
+        for (int y = 0; y < kH_c; ++y) {
+            for (int x = 0; x < kW_c; ++x) {
+                double cd[3];
+                sky::camera_ray<double>(sky::kModelPinhole, x, y, kW_c, kH_c, fx, fy, cx, cy, cd);
+                const glm::dvec3 d = glm::normalize(glm::dvec3(
+                    R[0] * cd[0] + R[3] * cd[1] + R[6] * cd[2],
+                    R[1] * cd[0] + R[4] * cd[1] + R[7] * cd[2],
+                    R[2] * cd[0] + R[5] * cd[1] + R[8] * cd[2]));
+                // Narrow overhead slit: |d.x| < 0.22 and elevation -d.y > 0.55.
+                const bool in_sky_slit = (-d.y > 0.55) && (std::abs(d.x) < 0.22);
+                const double rock_tex = 0.08 * ((((x + i) ^ y) & 1) ? 1.0 : -1.0);
+                const glm::dvec3 rgb =
+                    in_sky_slit ? glm::dvec3(0.86, 0.90, 0.96)
+                                : glm::dvec3(0.42 + rock_tex, 0.30 + rock_tex, 0.22 + rock_tex);
+                const size_t base = static_cast<size_t>(y * kW_c + x) * 3;
+                for (int c = 0; c < 3; ++c)
+                    v.rgb_hwc[base + c] = static_cast<float>(std::clamp(rgb[c], 0.0, 1.0));
+            }
+        }
+        canyon.push_back(std::move(v));
+    }
+
+    BackgroundSH canyon_sky(3);
+    const auto canyon_summary = canyon_sky.fit_parallax_prior_from_views(canyon);
+    EXPECT_FALSE(canyon_summary.closed_scene);
+    EXPECT_FALSE(canyon_sky.is_closed_black());
+    EXPECT_GT(min_raw_4pi(canyon_sky.coefficient_values()), 0.0);
+
+    // 2) Neutral learnable fallback: even after a closed-room detection, explicit
+    //    initialize_neutral_learnable unlocks the skysphere into positive learnable SH.
+    auto closed = make_outdoor_views(16, 48, 36);
+    for (size_t i = 0; i < closed.size(); ++i) {
+        for (size_t p = 0; p < closed[i].rgb_hwc.size(); p += 3) {
+            const float pat = (((p / 3 + i * 7) & 1u) ? 0.30f : 0.14f);
+            closed[i].rgb_hwc[p + 0] = pat;
+            closed[i].rgb_hwc[p + 1] = pat;
+            closed[i].rgb_hwc[p + 2] = pat;
+        }
+    }
+    BackgroundSH neutral_sky(3);
+    const auto closed_summary = neutral_sky.fit_parallax_prior_from_views(closed);
+    EXPECT_TRUE(closed_summary.closed_scene);
+    EXPECT_TRUE(neutral_sky.is_closed_black());
+
+    neutral_sky.initialize_neutral_learnable();
+    EXPECT_FALSE(neutral_sky.is_closed_black());
+    EXPECT_GT(min_raw_4pi(neutral_sky.coefficient_values()), 0.4);
+
+    const auto before = neutral_sky.coefficient_values();
+    const auto cam = make_camera(test_rot());
+    neutral_sky.zero_grad();
+    neutral_sky.backward(*cam,
+                         Tensor::full({3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, -1.0f, Device::CUDA),
+                         Tensor::zeros({1, static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA));
+    neutral_sky.step();
+    const auto after = neutral_sky.coefficient_values();
+    EXPECT_GT(after[0], before[0]);
+}

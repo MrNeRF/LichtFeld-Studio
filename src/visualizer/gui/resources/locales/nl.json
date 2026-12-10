@@ -3454,7 +3454,8 @@
       "title": "Trainer niet hersteld",
       "message": "Het projectmodel is beschikbaar om te bekijken, maar training kon niet worden hervat. Controleer het datasetpad en de logboeken."
     },
-    "camera_masks_disabled": "Deze dataset bevat afbeeldingsmaskers, maar maskering is uitgeschakeld. Kies een maskermodus in de trainingsinstellingen om ze te gebruiken."
+    "camera_masks_disabled": "Deze dataset bevat afbeeldingsmaskers, maar maskering is uitgeschakeld. Kies een maskermodus in de trainingsinstellingen om ze te gebruiken.",
+    "skysphere_weak_detection": "Zwak luchtsignaal gedetecteerd. Skysphere blijft ingeschakeld met neutrale initialisatie en voorgrondbescherming."
   },
   "recovery": {
     "crash_title": "LichtFeld Studio is onverwacht afgesloten",

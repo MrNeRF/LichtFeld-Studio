@@ -3454,7 +3454,8 @@
       "title": "Nie przywrócono trenera",
       "message": "Model projektu jest dostępny do podglądu, ale nie udało się wznowić treningu. Sprawdź ścieżkę zestawu danych i logi."
     },
-    "camera_masks_disabled": "Ten zbiór danych zawiera maski obrazów, ale maskowanie jest wyłączone. Wybierz tryb maski w ustawieniach treningu, aby ich użyć."
+    "camera_masks_disabled": "Ten zbiór danych zawiera maski obrazów, ale maskowanie jest wyłączone. Wybierz tryb maski w ustawieniach treningu, aby ich użyć.",
+    "skysphere_weak_detection": "Wykryto słaby sygnał nieba. Skysphere pozostaje włączona z neutralną inicjalizacją i ochroną pierwszego planu."
   },
   "recovery": {
     "crash_title": "LichtFeld Studio zostało nieoczekiwanie zamknięte",

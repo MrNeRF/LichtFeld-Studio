@@ -499,6 +499,13 @@ bool fast_lfs::rasterization::backward(
                 geom_adam.sky_up_x = fused_adam.sky_up_x;
                 geom_adam.sky_up_y = fused_adam.sky_up_y;
                 geom_adam.sky_up_z = fused_adam.sky_up_z;
+                geom_adam.sky_cap_center_x = fused_adam.sky_cap_center_x;
+                geom_adam.sky_cap_center_y = fused_adam.sky_cap_center_y;
+                geom_adam.sky_cap_center_z = fused_adam.sky_cap_center_z;
+                geom_adam.sky_cap_radius = fused_adam.sky_cap_radius;
+                geom_adam.sky_render_alpha = fused_adam.sky_render_alpha;
+                geom_adam.sky_render_alpha_w = fused_adam.sky_render_alpha_w;
+                geom_adam.sky_render_alpha_h = fused_adam.sky_render_alpha_h;
                 geom_adam.rendered_count = fused_adam.rendered_count;
                 geom_adam.dc_reg_loss_out = fused_adam.dc_reg_loss_out;
                 geom_adam.scale_reg_loss_out = fused_adam.scale_reg_loss_out;

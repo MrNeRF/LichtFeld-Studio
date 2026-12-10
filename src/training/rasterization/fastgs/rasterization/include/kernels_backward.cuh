@@ -199,6 +199,12 @@ namespace fast_lfs::rasterization::kernels::backward {
         const float3 cam_pos,
         const float3 sky_up,
         const float3 raw_color,
+        const float op,
+        const float3 sky_cap_center,
+        const float sky_cap_radius,
+        const float* __restrict__ sky_render_alpha,
+        const int sky_render_alpha_w,
+        const int sky_render_alpha_h,
         const uint primitive_idx,
         bool& high_canopy_out) {
         high_canopy_out = false;
@@ -219,7 +225,41 @@ namespace fast_lfs::rasterization::kernels::backward {
         if (!is_porous) {
             if (sky_px_w <= 0.0f)
                 return 0.0f;
-            return zone_w * sky_px_w * compute_sky_nullspace_match(sky_coeffs, sky_degree, mean3d, cam_pos, sky_up, raw_color);
+            // SfM legacy path (no LiDAR zone or foreground render masks): protect the foreground
+            // capture volume and opaque multi-layer surfaces (e.g. white bicycles, snowfields)
+            // while keeping full weight on isolated floaters in open sky.
+            float sfm_gate = 1.0f;
+            if (zone_flags == nullptr && fg_render_mask == nullptr) {
+                if (sky_cap_radius > 0.0f) {
+                    const float cx = mean3d.x - sky_cap_center.x;
+                    const float cy = mean3d.y - sky_cap_center.y;
+                    const float cz = mean3d.z - sky_cap_center.z;
+                    const float cap_dist = sqrtf(cx * cx + cy * cy + cz * cz);
+                    const float t = fminf(fmaxf((cap_dist - sky_cap_radius) / sky_cap_radius, 0.0f), 1.0f);
+                    const float w_cap = t * t * (3.0f - 2.0f * t);
+                    if (w_cap <= 0.0f)
+                        return 0.0f;
+                    sfm_gate *= w_cap;
+                }
+                if (sky_render_alpha != nullptr && sky_render_alpha_w > 0 && sky_render_alpha_h > 0) {
+                    const int px = static_cast<int>(floorf(mean2d.x));
+                    const int py = static_cast<int>(floorf(mean2d.y));
+                    if (px >= 0 && px < sky_render_alpha_w && py >= 0 && py < sky_render_alpha_h) {
+                        const float alpha_px =
+                            sky_render_alpha[static_cast<size_t>(py) * static_cast<size_t>(sky_render_alpha_w) +
+                                             static_cast<size_t>(px)];
+                        const float t_px = fmaxf(1.0f - alpha_px, 0.0f);
+                        const float ratio = t_px / fmaxf(1.0f - op, 1e-3f);
+                        const float u = fminf(fmaxf((ratio - 0.25f) * 2.0f, 0.0f), 1.0f);
+                        const float w_open = u * u * (3.0f - 2.0f * u);
+                        if (w_open <= 0.0f)
+                            return 0.0f;
+                        sfm_gate *= w_open;
+                    }
+                }
+            }
+            return zone_w * sky_px_w * sfm_gate *
+                   compute_sky_nullspace_match(sky_coeffs, sky_degree, mean3d, cam_pos, sky_up, raw_color);
         }
         if (el_sin > 0.26f) {
             const float match = compute_sky_nullspace_match(
@@ -656,6 +696,12 @@ namespace fast_lfs::rasterization::kernels::backward {
                                 mean3d, cam_position[0],
                                 make_float3(fused_adam.sky_up_x, fused_adam.sky_up_y, fused_adam.sky_up_z),
                                 make_float3(projected[work_idx].color),
+                                op,
+                                make_float3(fused_adam.sky_cap_center_x, fused_adam.sky_cap_center_y, fused_adam.sky_cap_center_z),
+                                fused_adam.sky_cap_radius,
+                                fused_adam.sky_render_alpha,
+                                fused_adam.sky_render_alpha_w,
+                                fused_adam.sky_render_alpha_h,
                                 primitive_idx, high_canopy);
                             if (eff_w > 0.0f) {
                                 const float op_fac = high_canopy ? fmaxf(one_minus_op, 0.15f) : one_minus_op;
@@ -1383,6 +1429,13 @@ namespace fast_lfs::rasterization::kernels::backward {
         float sky_up_x = 0.0f;
         float sky_up_y = -1.0f;
         float sky_up_z = 0.0f;
+        float sky_cap_center_x = 0.0f;
+        float sky_cap_center_y = 0.0f;
+        float sky_cap_center_z = 0.0f;
+        float sky_cap_radius = 0.0f;
+        const float* sky_render_alpha = nullptr;
+        int sky_render_alpha_w = 0;
+        int sky_render_alpha_h = 0;
         float* rendered_count = nullptr;
         float* dc_reg_loss_out = nullptr;
         float* scale_reg_loss_out = nullptr;
@@ -1696,6 +1749,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                 if (sky_null_active) {
                     if (s_vis_weight[threadIdx.x] > 0.0f) {
                         bool high_canopy = false;
+                        const float op_for_sky = 1.0f / (1.0f + expf(-raw_opacities[primitive_idx]));
                         const float eff_w = compute_sky_nullspace_effective_weight(
                             geom_adam.sky_nullspace_exclude_mask, geom_adam.sky_nullspace_exclude_mask_n,
                             geom_adam.splat_zone_flags, geom_adam.splat_zone_flags_n,
@@ -1706,7 +1760,14 @@ namespace fast_lfs::rasterization::kernels::backward {
                             s_sky_coeffs, geom_adam.sky_sh_degree,
                             means[primitive_idx], cam_position[0],
                             make_float3(geom_adam.sky_up_x, geom_adam.sky_up_y, geom_adam.sky_up_z),
-                            colour, primitive_idx, high_canopy);
+                            colour,
+                            op_for_sky,
+                            make_float3(geom_adam.sky_cap_center_x, geom_adam.sky_cap_center_y, geom_adam.sky_cap_center_z),
+                            geom_adam.sky_cap_radius,
+                            geom_adam.sky_render_alpha,
+                            geom_adam.sky_render_alpha_w,
+                            geom_adam.sky_render_alpha_h,
+                            primitive_idx, high_canopy);
                         s_sky_match[threadIdx.x] = high_canopy ? -eff_w : eff_w;
                     } else {
                         s_sky_match[threadIdx.x] = 0.0f;

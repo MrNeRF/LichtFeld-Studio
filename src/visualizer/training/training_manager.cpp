@@ -34,6 +34,7 @@
 #include "training/rasterization/gsplat/Ops.h"
 #include "training/rasterization/gsplat_rasterizer.hpp"
 #include "training/session_colors.hpp"
+#include "training/skybox_training_notice.hpp"
 #include "training/training_cropbox_mask.hpp"
 #include "training/training_setup.hpp"
 
@@ -1326,6 +1327,20 @@ namespace lfs::vis {
         });
     }
 
+    void TrainerManager::notifySkysphereNotice() {
+        auto* const gui = viewer_ ? viewer_->getGuiManager() : nullptr;
+        if (!gui || !trainer_)
+            return;
+        detail::dispatch_skysphere_training_notice(trainer_->skybox_notice(), [gui] {
+            gui->enqueueToast({
+                .title = LOC("window.training"),
+                .message = LOC("toast.skysphere_weak_detection"),
+                .level = gui::ErrorNoticeLevel::Warning,
+                .fingerprint = 0x4c4653534b590002ULL,
+            });
+        });
+    }
+
     bool TrainerManager::startTraining() {
         LOG_TIMER("TrainerManager::startTraining");
 
@@ -1677,6 +1692,7 @@ namespace lfs::vis {
                         (void)scene_->syncCameraAssetPaths(true, /*transient=*/true);
                     }
                     notifyUnusedCameraMasks();
+                    notifySkysphereNotice();
                 }
                 if (state_machine_.getState() == TrainingState::Starting &&
                     !stop_token.stop_requested() &&
@@ -1783,6 +1799,7 @@ namespace lfs::vis {
 
         if (!need_thread) {
             notifyUnusedCameraMasks();
+            notifySkysphereNotice();
             trainer_->request_resume();
             lfs::training::CommandCenter::instance().control_session_colors(
                 lfs::training::CommandCenter::SessionControl::Resume);

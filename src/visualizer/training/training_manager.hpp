@@ -252,6 +252,7 @@ namespace lfs::vis {
 
     private:
         void notifyUnusedCameraMasks();
+        void notifySkysphereNotice();
 
         struct TrainingCompletionData {
             int iteration = 0;

@@ -83,6 +83,7 @@
 #include "visualizer/preferences.hpp"
 #include "visualizer/project/project_switch_error.hpp"
 #include "visualizer/project/session_state.hpp"
+#include "visualizer/training/skybox_training_notice.hpp"
 #include "visualizer/visualizer_impl.hpp"
 #include "window/vulkan_context.hpp"
 #include "window/vulkan_result.hpp"
@@ -2244,6 +2245,21 @@ namespace lfs::vis {
             }
         }
         EXPECT_EQ(bg_count, 1);
+    }
+
+    TEST(SkysphereTrainingNoticeTest, DispatchesOnlyOnWeakDetectionNeutral) {
+        int fired = 0;
+        EXPECT_FALSE(lfs::vis::detail::dispatch_skysphere_training_notice(
+            lfs::training::Trainer::SkyboxNotice::None, [&] { ++fired; }));
+        EXPECT_EQ(fired, 0);
+
+        EXPECT_TRUE(lfs::vis::detail::dispatch_skysphere_training_notice(
+            lfs::training::Trainer::SkyboxNotice::WeakDetectionNeutral, [&] { ++fired; }));
+        EXPECT_EQ(fired, 1);
+
+        EXPECT_FALSE(lfs::vis::detail::dispatch_skysphere_training_notice(
+            lfs::training::Trainer::SkyboxNotice::WeakDetectionNeutral, {}));
+        EXPECT_EQ(fired, 1);
     }
 
     TEST_F(CameraMaskApplyTest, DeletedCameraMaskIsPrunedButRetainedBySharedUndo) {
