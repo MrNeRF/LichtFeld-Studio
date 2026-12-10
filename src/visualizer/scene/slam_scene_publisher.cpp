@@ -27,6 +27,7 @@
 #include <deque>
 #include <limits>
 #include <map>
+#include <optional>
 #include <slam/session.hpp>
 #include <stdexcept>
 #include <unordered_set>
@@ -795,6 +796,7 @@ namespace lfs::vis {
         uint64_t sparse_dense_cells_revision_ = UINT64_MAX;
         size_t dense_grid_point_count_ = 0;
         std::shared_ptr<const slam::Snapshot> displayed_bulk_;
+        std::optional<glm::mat4> overlay_root_transform_;
         uint64_t held_bulk_updates_ = 0;
         uint64_t displayed_map_version_ = 0;
         uint64_t displayed_surface_revision_ = 0;
@@ -1070,19 +1072,24 @@ namespace lfs::vis {
             }
         }
 
-        void publishOverlaySnapshot(core::Scene* scene, const slam::Snapshot* latest) {
-            if (!started_ || !scene || scene != scene_ || !visual_options_.show_overlays) {
-                clearSlamLiveOverlayData(this);
-                return;
-            }
+        std::optional<glm::mat4> visibleOverlayRootTransform(const core::Scene* scene) const {
+            if (!started_ || !scene || scene != scene_ || !visual_options_.show_overlays)
+                return std::nullopt;
             const auto* root = scene->getNodeByUuid(root_);
-            if (!root || !scene->isNodeEffectivelyVisible(root->id)) {
+            if (!root || !scene->isNodeEffectivelyVisible(root->id))
+                return std::nullopt;
+            return scene->getWorldTransform(root->id);
+        }
+
+        void publishOverlaySnapshot(core::Scene* scene, const slam::Snapshot* latest) {
+            overlay_root_transform_ = visibleOverlayRootTransform(scene);
+            if (!overlay_root_transform_) {
                 clearSlamLiveOverlayData(this);
                 return;
             }
 
             const glm::mat4 root_world =
-                rendering::dataWorldTransformToVisualizerWorld(scene->getWorldTransform(root->id));
+                rendering::dataWorldTransformToVisualizerWorld(*overlay_root_transform_);
             const float world_scale = std::max(1e-4f, glm::length(glm::vec3(root_world[0])));
             const auto to_vis = [&](const glm::dvec3& p_map) -> glm::vec3 {
                 return glm::vec3(root_world * glm::vec4(static_cast<float>(p_map.x),
@@ -1327,6 +1334,8 @@ namespace lfs::vis {
                     active = true;
             }
 
+            // A scene edit can move the finished reconstruction without a new SLAM snapshot.
+            active = active || visibleOverlayRootTransform(scene) != overlay_root_transform_;
             if (active) {
                 publishOverlaySnapshot(scene, displayed_bulk_.get());
                 if (app_scene)

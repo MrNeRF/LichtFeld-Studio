@@ -418,6 +418,50 @@ TEST(SlamScenePublisherTest, VisualOptionsToggleOverlaysWavefrontAndSparseGapFil
     EXPECT_FALSE(overlay.trajectory_segments.empty());
 }
 
+TEST(SlamScenePublisherTest, FinishedTrajectoryFollowsSceneScale) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    auto opts = publisher.visualOptions();
+    opts.scan_wavefront = false;
+    publisher.setVisualOptions(opts);
+
+    auto snapshot = makeSnapshot(1, 1, {}, 0);
+    snapshot->running = false;
+    lfs::slam::CameraSample cam0;
+    cam0.id = 0;
+    cam0.center = {0.0, 0.0, 0.0};
+    lfs::slam::CameraSample cam1;
+    cam1.id = UINT32_MAX;
+    cam1.center = {0.0, 0.0, 0.5};
+    snapshot->trajectory = {cam0, cam1};
+    publisher.publishSnapshot(snapshot, scene, true);
+
+    const auto* root = scene.getNode("Camera Tracking");
+    ASSERT_NE(root, nullptr);
+    const auto original_transform = scene.getNodeTransform(root->id);
+    const auto before = lfs::vis::getSlamLiveOverlayData();
+    ASSERT_EQ(before.trajectory_segments.size(), 1);
+    ASSERT_EQ(before.trajectory_segments.front().size(), 2);
+    EXPECT_FALSE(publisher.tickVisuals());
+
+    auto scaled_transform = original_transform;
+    for (int axis = 0; axis < 3; ++axis)
+        scaled_transform[axis] *= 2.0f;
+    scene.setNodeTransform(root->id, scaled_transform);
+    ASSERT_TRUE(publisher.tickVisuals());
+    const auto after = lfs::vis::getSlamLiveOverlayData();
+    ASSERT_EQ(after.trajectory_segments.size(), 1);
+    ASSERT_EQ(after.trajectory_segments.front().size(), 2);
+    const auto& original = before.trajectory_segments.front();
+    const auto& scaled = after.trajectory_segments.front();
+    EXPECT_NEAR(glm::distance(scaled[0], scaled[1]), 2.0f * glm::distance(original[0], original[1]), 1e-5f);
+    EXPECT_FALSE(publisher.tickVisuals());
+
+    scene.setNodeTransform(root->id, original_transform);
+    ASSERT_TRUE(publisher.tickVisuals());
+    EXPECT_EQ(lfs::vis::getSlamLiveOverlayData().trajectory_segments, before.trajectory_segments);
+}
+
 TEST(SlamScenePublisherTest, DualFisheyeRigPublishesPerLensModelsAndWideAngleVisibility) {
     lfs::core::Scene scene;
     lfs::vis::SlamScenePublisher publisher;
