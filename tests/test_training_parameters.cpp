@@ -628,10 +628,15 @@ namespace {
         EXPECT_EQ(OptimizationParameters::mrnf_defaults().to_json().at("bg_mode").get<std::string>(), "solid_color");
 
         auto params = OptimizationParameters::mrnf_defaults();
-        params.bg_mode = BackgroundMode::Skybox;
+        params.bg_mode = BackgroundMode::Skysphere;
         const auto json = params.to_json();
-        EXPECT_EQ(json.at("bg_mode").get<std::string>(), "skybox");
-        EXPECT_EQ(OptimizationParameters::from_json(json).bg_mode, BackgroundMode::Skybox);
+        EXPECT_EQ(json.at("bg_mode").get<std::string>(), "skysphere");
+        EXPECT_EQ(OptimizationParameters::from_json(json).bg_mode, BackgroundMode::Skysphere);
+
+        // Legacy checkpoints saved with "bg_mode": "skybox" still load cleanly as Skysphere.
+        auto legacy_json = json;
+        legacy_json["bg_mode"] = "skybox";
+        EXPECT_EQ(OptimizationParameters::from_json(legacy_json).bg_mode, BackgroundMode::Skysphere);
     }
 
     TEST_F(TrainingParametersTest, MrnfFloaterRegularizerDefaultsAndNonMrnfZero) {

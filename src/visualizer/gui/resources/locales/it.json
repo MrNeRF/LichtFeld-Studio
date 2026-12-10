@@ -839,7 +839,7 @@
     "options.bg.modulation": "Modulazione",
     "options.bg.image": "Immagine",
     "options.bg.random": "Casuale",
-    "options.bg.skybox": "Skybox",
+    "options.bg.skybox": "Skysphere",
     "button.clear": "Cancella",
     "button.switch_edit_mode": "Modalità Modifica",
     "tooltip": {
@@ -902,7 +902,7 @@
           "modulation": "Varia uno sfondo RGB solido con colori sinusoidali durante i passi. Usalo per evitare che aree vuote/trasparenti si fissino su un colore, senza rumore completo.",
           "image": "Usa l immagine di sfondo selezionata. Ideale quando il training deve corrispondere a una background plate nota.",
           "random": "Genera rumore RGB per pixel a ogni passo. Usalo per impedire fortemente che regioni trasparenti si adattino a uno sfondo fisso.",
-          "skybox": "Apprende un cielo liscio dalla direzione del raggio dietro la scena. Usalo per riprese all'aperto, così cielo e sfondo lontano sono modellati dallo sfondo invece che da splat fluttuanti."
+          "skybox": "Apprende una skysphere uniforme dalla direzione del raggio dietro la scena. Usala per riprese all'aperto, così cielo e sfondo lontano sono modellati dalla skysphere invece che da splat fluttuanti."
         },
         "resize_factor": {
           "1": "Allena alla risoluzione originale dell'immagine",
@@ -1744,7 +1744,7 @@
       "environment_mode": {
         "solid_color": "Renderizza con un colore di sfondo uniforme",
         "equirect": "Renderizza con una mappa ambientale HDR a 360°",
-        "skybox": "Renderizza con la skybox in armoniche sferiche appresa in addestramento"
+        "skybox": "Renderizza con la skysphere in armoniche sferiche appresa in addestramento"
       },
       "environment_map_preset": {
         "kloofendal": "Integrato: Kloofendal Pure Sky",
@@ -3209,7 +3209,7 @@
     "search_annotations": "Cerca annotazioni...",
     "solid_color": "Colore uniforme",
     "equirectangular_hdri": "HDRI equirettangolare",
-    "skybox": "Skybox",
+    "skybox": "Skysphere",
     "off": "Disattivato",
     "grid_plane_yz": "YZ",
     "grid_plane_xz": "XZ",

@@ -1216,7 +1216,7 @@ def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_exp
         bg_mode=None,
     )
     fake_lf.MaskMode = SimpleNamespace(IGNORE="ignore", NONE="none")
-    fake_lf.BackgroundMode = SimpleNamespace(SKYBOX="skybox")
+    fake_lf.BackgroundMode = SimpleNamespace(SKYSPHERE="skysphere")
     fake_lf.get_render_settings = lambda: SimpleNamespace(point_cloud_mode=True)
     fake_lf.optimization_params = lambda: fake_params
     fake_lf.load_file = lambda *a, **kw: load_file_calls.append((a, kw))

@@ -608,6 +608,9 @@ namespace lfs::python {
             auto candidate = scale_schedule ? p.scaled_to_iterations(std::any_cast<size_t>(new_value)) : p;
             auto candidate_ref = PropertyObjectRef::cpp(&candidate);
             meta->setter(candidate_ref, new_value);
+            if (prop_id == "bg_mode") {
+                candidate.bg_modulation = (candidate.bg_mode == BackgroundMode::Modulation);
+            }
             if (const auto error = candidate.validate(); !error.empty())
                 throw std::invalid_argument(error);
             if (const auto* tm = get_trainer_manager()) {
@@ -1121,7 +1124,7 @@ namespace lfs::python {
             .value("MODULATION", BackgroundMode::Modulation)
             .value("IMAGE", BackgroundMode::Image)
             .value("RANDOM", BackgroundMode::Random)
-            .value("SKYBOX", BackgroundMode::Skybox);
+            .value("SKYSPHERE", BackgroundMode::Skysphere);
 
         nb::class_<PyOptimizationParams>(m, "OptimizationParams")
             .def(nb::init<>())
@@ -1370,7 +1373,7 @@ namespace lfs::python {
             .def_prop_rw("ppisp_controller_activation_step", [](PyOptimizationParams& self) { return self.params().ppisp_controller_activation_step; }, [](PyOptimizationParams& self, int v) { self.set("ppisp_controller_activation_step", nb::cast(v)); }, "Iteration to start controller distillation (negative = default schedule)")
             .def_prop_rw("ppisp_controller_lr", [](PyOptimizationParams& self) { return self.params().ppisp_controller_lr; }, [](PyOptimizationParams& self, float v) { self.set("ppisp_controller_lr", nb::cast(v)); }, "Learning rate for PPISP controller")
             .def_prop_rw("ppisp_freeze_gaussians", [](PyOptimizationParams& self) { return self.params().ppisp_freeze_gaussians_on_distill; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.ppisp_freeze_gaussians_on_distill = v; }); }, "Freeze Gaussians during controller distillation")
-            .def_prop_rw("bg_mode", [](PyOptimizationParams& self) { return self.params().bg_mode; }, [](PyOptimizationParams&, BackgroundMode v) { modify_params([v](auto& p) { p.bg_mode = v; }); }, "Background rendering mode")
+            .def_prop_rw("bg_mode", [](PyOptimizationParams& self) { return self.params().bg_mode; }, [](PyOptimizationParams&, BackgroundMode v) { modify_params([v](auto& p) { p.bg_mode = v; p.bg_modulation = (v == BackgroundMode::Modulation); }); }, "Background rendering mode")
             .def_prop_rw("bg_color", [](PyOptimizationParams& self) {
                     auto& c = self.params().bg_color;
                     return std::make_tuple(c[0], c[1], c[2]); }, [](PyOptimizationParams&, std::tuple<float, float, float> v) { modify_params([v](auto& p) { p.bg_color = {std::get<0>(v), std::get<1>(v), std::get<2>(v)}; }); }, "Background color as (r, g, b) tuple")

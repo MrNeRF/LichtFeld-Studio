@@ -826,7 +826,7 @@
     "options.bg.modulation": "変調",
     "options.bg.image": "画像",
     "options.bg.random": "ランダム",
-    "options.bg.skybox": "スカイボックス",
+    "options.bg.skybox": "スカイスフィア",
     "button.clear": "クリア",
     "button.switch_edit_mode": "編集モード",
     "tooltip": {
@@ -889,7 +889,7 @@
           "modulation": "sinusoidal colors で solid RGB background を training step ごとに変化させます。empty/transparent area が単一色に固定されるのを避けたいが、完全な noise は強すぎる場合に使います。",
           "image": "選択した background image を使います。known background plate に training を合わせたい場合に適しています。",
           "random": "各 step で pixel ごとの RGB noise background を生成します。transparent region が固定背景に fit するのを強く防ぎたい場合に使います。",
-          "skybox": "シーンの背後に、レイ方向から滑らかな空を学習します。屋外撮影で、空や遠景を浮遊する splat ではなく背景で表現したい場合に使います。"
+          "skybox": "シーン背後の視線方向から滑らかなスカイスフィアを学習します。屋外撮影で使用すると、空や遠景が浮遊スプラットではなくスカイスフィアで表現されます。"
         },
         "resize_factor": {
           "1": "元の画像解像度で学習",
@@ -1731,7 +1731,7 @@
       "environment_mode": {
         "solid_color": "単色背景でレンダリング",
         "equirect": "360° HDR 環境マップでレンダリング",
-        "skybox": "トレーニングで学習した球面調和スカイボックスを背景に描画します"
+        "skybox": "トレーニングで学習した球面調和スカイスフィアでレンダリング"
       },
       "environment_map_preset": {
         "kloofendal": "組み込み：Kloofendal Pure Sky",
@@ -3196,7 +3196,7 @@
     "search_annotations": "注釈を検索...",
     "solid_color": "単色",
     "equirectangular_hdri": "正距円筒HDRI",
-    "skybox": "スカイボックス",
+    "skybox": "スカイスフィア",
     "off": "オフ",
     "grid_plane_yz": "YZ",
     "grid_plane_xz": "XZ",

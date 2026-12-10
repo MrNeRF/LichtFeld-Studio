@@ -764,7 +764,7 @@ namespace lfs::python {
         add_int_enum(&Proxy::environment_mode, "environment_mode", "Environment", "Viewport background mode",
                      {{"Solid Color", "SOLID_COLOR", 0},
                       {"Equirectangular HDRI", "EQUIRECTANGULAR", 1},
-                      {"Skybox", "SKYBOX", 2}},
+                      {"Skysphere", "SKYSPHERE", 2}},
                      0);
         add_string(&Proxy::environment_map_path, "environment_map_path", "Preset",
                    "Relative asset path or absolute HDRI path for the environment background",
@@ -1633,7 +1633,7 @@ namespace lfs::python {
             const bool export_skybox_environment =
                 render_settings &&
                 render_settings->environment_mode ==
-                    static_cast<int>(vis::EnvironmentBackgroundMode::Skybox) &&
+                    static_cast<int>(vis::EnvironmentBackgroundMode::Skysphere) &&
                 rendering_manager && rendering_manager->hasLearnedSkybox();
             const bool export_environment = export_hdr_environment || export_skybox_environment;
             image = unwrap(renderCurrentViewExport(

@@ -789,7 +789,7 @@ namespace lfs::vis {
             if (!explicit_environment_mode &&
                 restored.environment_mode == EnvironmentBackgroundMode::SolidColor &&
                 skybox_auto_enabled_on_open_ && learned_skybox_ != nullptr) {
-                restored.environment_mode = EnvironmentBackgroundMode::Skybox;
+                restored.environment_mode = EnvironmentBackgroundMode::Skysphere;
             }
             skybox_auto_enabled_on_open_ = false;
         }
@@ -817,13 +817,13 @@ namespace lfs::vis {
                 skybox_auto_enabled_on_open_ = true;
                 if (!project_environment_mode_explicit_ &&
                     settings_.environment_mode == EnvironmentBackgroundMode::SolidColor) {
-                    settings_.environment_mode = EnvironmentBackgroundMode::Skybox;
+                    settings_.environment_mode = EnvironmentBackgroundMode::Skysphere;
                     changed = true;
                     mode_changed = true;
                 }
             } else if (!learned_skybox_) {
                 skybox_auto_enabled_on_open_ = false;
-                if (settings_.environment_mode == EnvironmentBackgroundMode::Skybox) {
+                if (settings_.environment_mode == EnvironmentBackgroundMode::Skysphere) {
                     settings_.environment_mode = EnvironmentBackgroundMode::SolidColor;
                     changed = true;
                     mode_changed = true;
@@ -847,7 +847,7 @@ namespace lfs::vis {
             std::lock_guard<std::mutex> lock(settings_mutex_);
             skybox_auto_enabled_on_open_ = false;
             if (!project_environment_mode_explicit_ &&
-                settings_.environment_mode == EnvironmentBackgroundMode::Skybox) {
+                settings_.environment_mode == EnvironmentBackgroundMode::Skysphere) {
                 settings_.environment_mode = EnvironmentBackgroundMode::SolidColor;
                 mode_changed = true;
             }
@@ -872,7 +872,7 @@ namespace lfs::vis {
             auto_enabled_skybox_trainer_ = nullptr;
             skybox_auto_enabled_on_open_ = false;
             project_environment_mode_explicit_ = false;
-            if (settings_.environment_mode == EnvironmentBackgroundMode::Skybox) {
+            if (settings_.environment_mode == EnvironmentBackgroundMode::Skysphere) {
                 settings_.environment_mode = EnvironmentBackgroundMode::SolidColor;
                 changed = true;
                 mode_changed = true;

@@ -826,7 +826,7 @@
     "options.bg.modulation": "Modulacja",
     "options.bg.image": "Obraz",
     "options.bg.random": "Losowe",
-    "options.bg.skybox": "Skybox",
+    "options.bg.skybox": "Skysphere",
     "button.clear": "Wyczyść",
     "button.switch_edit_mode": "Tryb Edycji",
     "tooltip": {
@@ -889,7 +889,7 @@
           "modulation": "Zmienia jednolite tlo RGB kolorami sinusoidalnymi. Używaj, gdy puste/przezroczyste obszary nie powinny trzymac sie jednej barwy, ale pelny szum bylby zbyt mocny.",
           "image": "Uzywa wybranego obrazu tla. Najlepsze, gdy trening ma pasowac do znanej background plate.",
           "random": "Generuje pikselowy szum RGB w kazdym kroku. Używaj, aby mocno zapobiec dopasowaniu przezroczystych obszarow do stalego tla.",
-          "skybox": "Uczy gladkiego nieba z kierunku promienia za scena. Używaj przy zdjeciach plenerowych, aby niebo i dalekie tlo modelowalo tlo zamiast unoszacych sie splatow."
+          "skybox": "Uczy gładkiej skysphere na podstawie kierunku promieni za sceną. Użyj przy ujęciach plenerowych, aby niebo i dalekie tło były modelowane przez skysphere zamiast unoszących się splatów."
         },
         "resize_factor": {
           "1": "Trenuj w oryginalnej rozdzielczości obrazu",
@@ -1731,7 +1731,7 @@
       "environment_mode": {
         "solid_color": "Renderuj z jednolitym kolorem tła",
         "equirect": "Renderuj z mapą środowiska HDR 360°",
-        "skybox": "Renderuj z wyuczonym podczas treningu skyboxem harmonik sferycznych"
+        "skybox": "Renderuj z wyuczoną podczas treningu skysphere w harmonikach sferycznych"
       },
       "environment_map_preset": {
         "kloofendal": "Wbudowany: Kloofendal Pure Sky",
@@ -3196,7 +3196,7 @@
     "search_annotations": "Szukaj adnotacji...",
     "solid_color": "Jednolity kolor",
     "equirectangular_hdri": "HDRI ekwiprostokątne",
-    "skybox": "Skybox",
+    "skybox": "Skysphere",
     "off": "Wył.",
     "grid_plane_yz": "YZ",
     "grid_plane_xz": "XZ",

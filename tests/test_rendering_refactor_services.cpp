@@ -202,7 +202,7 @@ namespace lfs::vis {
 
     TEST(EnvironmentCompositingTest, SkyboxModeRequiresLearnedSnapshotAndCompositesDisplaySrgb) {
         RenderSettings settings;
-        settings.environment_mode = EnvironmentBackgroundMode::Skybox;
+        settings.environment_mode = EnvironmentBackgroundMode::Skysphere;
         EXPECT_FALSE(environmentBackgroundEnabled(settings, false));
         EXPECT_TRUE(environmentBackgroundEnabled(settings, true));
         for (const auto mode : {SplitViewMode::Disabled, SplitViewMode::IndependentDual, SplitViewMode::NodeComparison}) {
@@ -299,7 +299,7 @@ namespace lfs::vis {
                 mgr.setLearnedSkybox(snapshot, true);
                 mgr.restoreSettingsFromProject(*parsed, false);
             }
-            EXPECT_EQ(mgr.getSettings().environment_mode, EnvironmentBackgroundMode::Skybox);
+            EXPECT_EQ(mgr.getSettings().environment_mode, EnvironmentBackgroundMode::Skysphere);
             EXPECT_FALSE(mgr.isEnvironmentModeExplicit());
 
             // User switch back to SolidColor marks mode explicit and survives round-trip in both orders.

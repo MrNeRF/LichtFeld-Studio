@@ -2551,7 +2551,7 @@ namespace lfs::training {
 
         std::unique_ptr<lfs::core::SplatData> skybox_shell;
         std::optional<lfs::core::SplatData> skybox_pruned_model;
-        if (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
+        if (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere) {
             if (const auto skybox = trainer.skybox_snapshot();
                 skybox && lfs::core::skybox_snapshot_is_non_black(*skybox)) {
                 try {
@@ -2598,20 +2598,20 @@ namespace lfs::training {
         }
         if (skybox_shell) {
             const std::string bg_stem = params.dataset.output_name.empty()
-                                            ? std::format("background_{}", trainer.get_current_iteration())
-                                            : params.dataset.output_stem() + "_background";
+                                            ? std::format("skysphere_{}", trainer.get_current_iteration())
+                                            : params.dataset.output_stem() + "_skysphere";
             for (const auto format : params.export_formats) {
                 const std::filesystem::path bg_path = out_dir / (bg_stem + final_export_extension(format));
                 const std::string bg_file = lfs::core::path_to_utf8(bg_path);
                 try {
                     if (const auto result = save_final_splat(*skybox_shell, bg_path, format, stamp, params); !result) {
-                        LOG_ERROR("Failed to export skybox background to {}: {}", bg_file, result.error().message);
+                        LOG_ERROR("Failed to export skysphere background to {}: {}", bg_file, result.error().message);
                         failed += failed.empty() ? bg_file : ", " + bg_file;
                         continue;
                     }
-                    LOG_INFO("Exported skybox background: {}", bg_file);
+                    LOG_INFO("Exported skysphere background: {}", bg_file);
                 } catch (const std::exception& e) {
-                    LOG_ERROR("Failed to export skybox background to {}: {}", bg_file, e.what());
+                    LOG_ERROR("Failed to export skysphere background to {}: {}", bg_file, e.what());
                     failed += failed.empty() ? bg_file : ", " + bg_file;
                 }
             }

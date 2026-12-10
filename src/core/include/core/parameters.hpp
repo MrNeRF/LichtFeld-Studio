@@ -196,7 +196,7 @@ namespace lfs::core {
             Modulation, // Sinusoidal background modulation
             Image,      // Use custom background image
             Random,     // Random per-pixel colors each iteration
-            Skybox      // Learned spherical-harmonics sky of the ray direction
+            Skysphere   // Learned spherical-harmonics skysphere of the ray direction
         };
 
         inline constexpr std::string_view kStrategyMCMC = "mcmc";

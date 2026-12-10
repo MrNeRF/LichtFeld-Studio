@@ -745,7 +745,7 @@ namespace lfs::training {
                 write_trailing_block(destination, CALIBRATION_CORRECTION_TAG,
                                      [&](std::ostream& os) { os << calibration_correction->field(); });
             }
-            if (skybox && (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox ||
+            if (skybox && (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere ||
                            skybox->step_count() > 0)) {
                 write_trailing_block(destination, SKYBOX_BACKGROUND_TAG,
                                      [&](std::ostream& os) { skybox->serialize(os); });

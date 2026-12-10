@@ -649,7 +649,7 @@ namespace lfs::vis::gui {
         const bool has_skybox = learned_skybox != nullptr;
         const bool render_environment = environmentBackgroundEnabled(render_settings, has_skybox);
         const bool use_skybox =
-            render_environment && render_settings.environment_mode == EnvironmentBackgroundMode::Skybox;
+            render_environment && render_settings.environment_mode == EnvironmentBackgroundMode::Skysphere;
         const bool requires_composite_pass = render_environment || !snapshot.meshes.empty();
 
         std::optional<rendering::GpuFrame> primary_frame;
@@ -2567,7 +2567,7 @@ namespace lfs::vis::gui {
                 const auto learned_skybox = rendering->learnedSkyboxSnapshot();
                 publication.published_render = project::renderSettingsToProjectJson(settings);
                 fallback_ortho_scale = settings.ortho_scale;
-                if (settings.environment_mode == EnvironmentBackgroundMode::Skybox) {
+                if (settings.environment_mode == EnvironmentBackgroundMode::Skysphere) {
                     if (learned_skybox) {
                         publication.skybox_sh = learned_skybox;
                         publication.skybox_world_to_data =

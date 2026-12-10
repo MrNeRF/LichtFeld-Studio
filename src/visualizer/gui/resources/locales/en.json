@@ -835,7 +835,7 @@
     "options.bg.modulation": "Modulation",
     "options.bg.image": "Image",
     "options.bg.random": "Random",
-    "options.bg.skybox": "Skybox",
+    "options.bg.skybox": "Skysphere",
     "button.clear": "Clear",
     "button.switch_edit_mode": "Edit Mode",
     "tooltip": {
@@ -898,7 +898,7 @@
           "modulation": "Vary a solid RGB background over training steps using sinusoidal colors. Use when empty or transparent regions should not settle on one fixed color, but full noise would be too aggressive.",
           "image": "Use the selected background image. Best when training should match a known background plate.",
           "random": "Generate a per-pixel RGB noise background each step. Use when you strongly want to prevent transparent regions from fitting any fixed background.",
-          "skybox": "Learn a smooth sky from the ray direction behind the scene. Use for outdoor captures, so sky and distant background are modelled by the background instead of by floating splats."
+          "skybox": "Learn a smooth skysphere from the ray direction behind the scene. Use for outdoor captures, so sky and distant background are modelled by the skysphere instead of by floating splats."
         },
         "resize_factor": {
           "1": "Train at original image resolution",
@@ -1742,7 +1742,7 @@
       "environment_mode": {
         "solid_color": "Render with a flat background color",
         "equirect": "Render with a 360° HDR environment map",
-        "skybox": "Render with the learned spherical-harmonics skybox from training"
+        "skybox": "Render with the learned spherical-harmonics skysphere from training"
       },
       "environment_map_preset": {
         "kloofendal": "Built-in: Kloofendal Pure Sky",
@@ -3208,7 +3208,7 @@
     "search_annotations": "Search annotations...",
     "solid_color": "Solid Color",
     "equirectangular_hdri": "Equirectangular HDRI",
-    "skybox": "Skybox",
+    "skybox": "Skysphere",
     "off": "Off",
     "grid_plane_yz": "YZ",
     "grid_plane_xz": "XZ",

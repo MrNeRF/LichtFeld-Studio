@@ -1168,7 +1168,7 @@ namespace lfs::core::param {
                         {"Modulation", BackgroundMode::Modulation, "training.options.bg.modulation", "modulation"},
                         {"Image", BackgroundMode::Image, "training.options.bg.image", "image"},
                         {"Random", BackgroundMode::Random, "training.options.bg.random", "random"},
-                        {"Skybox", BackgroundMode::Skybox, "training.options.bg.skybox", "skybox"}},
+                        {"Skysphere", BackgroundMode::Skysphere, "training.options.bg.skybox", "skysphere"}},
                        "Background mode")
             .locale("training_params.bg_mode")
             .tooltip("training.tooltip.bg_modulation")

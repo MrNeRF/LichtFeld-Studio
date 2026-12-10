@@ -1061,7 +1061,7 @@ namespace lfs::vis {
             VulkanEnvironmentParams environment;
             const bool has_skybox = learned_skybox != nullptr;
             const bool use_skybox =
-                settings.environment_mode == EnvironmentBackgroundMode::Skybox && has_skybox;
+                settings.environment_mode == EnvironmentBackgroundMode::Skysphere && has_skybox;
             environment.enabled = environmentBackgroundEnabled(settings, has_skybox);
             environment.map_path = use_skybox ? nullptr : environment_map_path;
             environment.skybox_sh = use_skybox ? learned_skybox : nullptr;
@@ -2013,7 +2013,7 @@ namespace lfs::vis {
                 if (auto live_snap = trainer->skybox_snapshot()) {
                     const bool trainer_uses_skybox =
                         trainer->getParams().optimization.bg_mode ==
-                        lfs::core::param::BackgroundMode::Skybox;
+                        lfs::core::param::BackgroundMode::Skysphere;
                     std::lock_guard lock(settings_mutex_);
                     const bool snap_differs =
                         learned_skybox_trainer_ != trainer || !learned_skybox_ ||
@@ -2029,7 +2029,7 @@ namespace lfs::vis {
                         auto_enabled_skybox_trainer_ = trainer;
                         if (settings_.environment_mode == EnvironmentBackgroundMode::SolidColor &&
                             !project_environment_mode_explicit_) {
-                            settings_.environment_mode = EnvironmentBackgroundMode::Skybox;
+                            settings_.environment_mode = EnvironmentBackgroundMode::Skysphere;
                             skybox_changed = true;
                             mode_changed = true;
                         }
@@ -2041,7 +2041,7 @@ namespace lfs::vis {
                         learned_skybox_trainer_ = nullptr;
                         auto_enabled_skybox_trainer_ = nullptr;
                         skybox_changed = true;
-                        if (settings_.environment_mode == EnvironmentBackgroundMode::Skybox) {
+                        if (settings_.environment_mode == EnvironmentBackgroundMode::Skysphere) {
                             settings_.environment_mode = EnvironmentBackgroundMode::SolidColor;
                             mode_changed = true;
                         }
@@ -4955,7 +4955,7 @@ namespace lfs::vis {
                         const lfs::rendering::FrameView capture_frame_view = request.frame_view;
                         const bool use_skybox_capture =
                             transparent_viewer_compositing &&
-                            frame_settings.environment_mode == EnvironmentBackgroundMode::Skybox &&
+                            frame_settings.environment_mode == EnvironmentBackgroundMode::Skysphere &&
                             has_learned_skybox;
                         const glm::mat3 capture_skybox_world_to_data = skyboxWorldToData(frame_ctx.scene_state);
                         const auto make_capture_composite_request =

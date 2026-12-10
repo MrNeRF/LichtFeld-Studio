@@ -411,7 +411,7 @@ TEST_F(BackgroundImageTest, Checkpoint_OldCheckpointLoadsWithDefaults) {
 }
 
 TEST_F(BackgroundImageTest, Checkpoint_AllBackgroundModesSerialize) {
-    static constexpr const char* EXPECTED_NAMES[] = {"solid_color", "modulation", "image", "random", "skybox"};
+    static constexpr const char* EXPECTED_NAMES[] = {"solid_color", "modulation", "image", "random", "skysphere"};
 
     for (int mode_int = 0; mode_int < 5; ++mode_int) {
         OptimizationParameters params;

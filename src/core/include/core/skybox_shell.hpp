@@ -17,9 +17,19 @@
 namespace lfs::core {
 
     class Scene;
+    class SceneNode;
     using NodeId = int32_t;
 
-    inline constexpr std::string_view kSkyboxBackgroundNodeName = "Background";
+    inline constexpr std::string_view kSkysphereNodeName = "Skysphere";
+    inline constexpr std::string_view kLegacySkyboxBackgroundNodeName = "Background";
+    inline constexpr std::string_view kSkyboxBackgroundNodeName = kSkysphereNodeName;
+
+    [[nodiscard]] inline constexpr bool is_skybox_background_node_name(const std::string_view name) noexcept {
+        return name == kSkysphereNodeName || name == kLegacySkyboxBackgroundNodeName;
+    }
+
+    // Finds the skysphere node ("Skysphere", or legacy "Background") in `scene`.
+    [[nodiscard]] LFS_CORE_API const SceneNode* find_skybox_background_node(const Scene& scene) noexcept;
 
     struct SkyboxShellBounds {
         std::array<float, 3> center{0.0f, 0.0f, 0.0f};
