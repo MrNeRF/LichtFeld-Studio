@@ -2054,6 +2054,8 @@ namespace lfs::slam {
                         double clip_offset = probed_offsets[clip_idx];
                         double local_next_timestamp = initial_local_seek;
                         size_t selected_frames = 0;
+                        size_t density_clip_idx = std::numeric_limits<size_t>::max();
+                        size_t density_kept_count = 0;
                         uint64_t applied_pause_ns = 0;
                         bool has_emitted_frame = false;
                         double last_emitted_global_t = 0.0;
@@ -2168,6 +2170,25 @@ namespace lfs::slam {
                                             local_next_timestamp = seek_local;
                                         }
                                     }
+                                    continue;
+                                }
+                                if (density_clip_idx != clip_idx) {
+                                    density_clip_idx = clip_idx;
+                                    density_kept_count = 0;
+                                }
+                                auto clip_density_mode = options.range.density;
+                                if (!options.range.clip_density.empty()) {
+                                    const auto it = std::ranges::find(
+                                        options.range.clip_density,
+                                        static_cast<size_t>(clip_start_frames[clip_idx]),
+                                        &std::pair<size_t, io::CaptureDensityMode>::first);
+                                    if (it != options.range.clip_density.end())
+                                        clip_density_mode = it->second;
+                                }
+                                const size_t kept_ordinal = density_kept_count++;
+                                if (clip_density_mode == io::CaptureDensityMode::EveryNth &&
+                                    options.range.every_n > 1 &&
+                                    (kept_ordinal % static_cast<size_t>(options.range.every_n)) != 0) {
                                     continue;
                                 }
                             }
