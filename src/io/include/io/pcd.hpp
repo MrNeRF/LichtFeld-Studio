@@ -24,4 +24,11 @@ namespace lfs::io {
         int keep_every = 1,
         const std::array<float, 9>& rotation_row_major = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f});
 
+    // Loads an uncompressed binary LAS (v1.0-1.4) point cloud using chunked streaming I/O.
+    // Applies optional row-major 3x3 rotation to each finite point (default: identity).
+    [[nodiscard]] BinaryPcdCloud loadBinaryLas(
+        const std::filesystem::path& path,
+        int keep_every = 1,
+        const std::array<float, 9>& rotation_row_major = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f});
+
 } // namespace lfs::io

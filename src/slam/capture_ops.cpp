@@ -622,13 +622,16 @@ namespace lfs::slam {
         const uint8_t* src = cpu.ptr<uint8_t>();
         uint8_t* dst = out.ptr<uint8_t>();
         const size_t n = cpu.shape()[0];
-        const float sat = static_cast<float>(saturation);
+        const int sat_q8 = static_cast<int>(std::clamp(std::lround(saturation * 256.0), 0L, 1024L));
+        const int inv_q8 = 256 - sat_q8;
         for (size_t i = 0; i < n; ++i) {
-            const float r = src[3 * i + 0], g = src[3 * i + 1], b = src[3 * i + 2];
-            const float m = (r + g + b) * (1.0f / 3.0f);
-            dst[3 * i + 0] = static_cast<uint8_t>(std::clamp(std::lround(m + (r - m) * sat), 0L, 255L));
-            dst[3 * i + 1] = static_cast<uint8_t>(std::clamp(std::lround(m + (g - m) * sat), 0L, 255L));
-            dst[3 * i + 2] = static_cast<uint8_t>(std::clamp(std::lround(m + (b - m) * sat), 0L, 255L));
+            const int r = src[3 * i + 0];
+            const int g = src[3 * i + 1];
+            const int b = src[3 * i + 2];
+            const int m = (r + g + b + 1) / 3;
+            dst[3 * i + 0] = static_cast<uint8_t>(std::clamp((m * inv_q8 + r * sat_q8 + 128) >> 8, 0, 255));
+            dst[3 * i + 1] = static_cast<uint8_t>(std::clamp((m * inv_q8 + g * sat_q8 + 128) >> 8, 0, 255));
+            dst[3 * i + 2] = static_cast<uint8_t>(std::clamp((m * inv_q8 + b * sat_q8 + 128) >> 8, 0, 255));
         }
         return out;
     }

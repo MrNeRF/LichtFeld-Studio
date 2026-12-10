@@ -6,6 +6,8 @@
 
 #include "io/pcd.hpp"
 
+#include <core/path_utils.hpp>
+
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -60,6 +62,13 @@ namespace lfs::io {
 
     [[nodiscard]] inline BinaryPcdCloud loadTersusPreviewCloud(const std::filesystem::path& path,
                                                                const int keep_every = 1) {
+        std::string ext = core::path_to_utf8(path.extension());
+        for (char& c : ext) {
+            if (c >= 'A' && c <= 'Z')
+                c = static_cast<char>(c - 'A' + 'a');
+        }
+        if (ext == ".las")
+            return loadBinaryLas(path, keep_every, kZUpWorldToDatasetRotation);
         return loadBinaryPcd(path, keep_every, kZUpWorldToDatasetRotation);
     }
 

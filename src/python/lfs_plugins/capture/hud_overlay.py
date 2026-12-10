@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import os
+
 import lichtfeld as lf
 
 from . import controller as controller_mod
@@ -78,7 +80,9 @@ class CaptureHudOverlay(lf.ui.Panel):
             if s.preview_cloud:
                 path = f"  |  {s.odometry['path_length_m']:.0f} m path" if s.odometry else ""
                 pts = f"{s.preview_point_count / 1e6:.1f} M points" if s.preview_point_count else ""
-                return "Device preview  |  not yet refined", f"Preview.pcd  {pts}{path}  |  on-device odometry"
+                cloud_path = getattr(s.source, "preview_point_cloud_path", "") if s.source is not None else ""
+                cloud_name = os.path.basename(cloud_path) if cloud_path else "Preview.pcd"
+                return "Device preview  |  not yet refined", f"{cloud_name}  {pts}{path}  |  on-device odometry"
             if s.loading:
                 return "Reading capture...", ""
             kept = s.kept_count() if s.frame_count else 0
