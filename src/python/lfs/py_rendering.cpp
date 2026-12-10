@@ -1015,8 +1015,13 @@ namespace lfs::python {
         const std::string& name, nb::object value,
         const bool mark_session_dirty) {
         std::optional<std::any> previous_value;
-        if (mark_session_dirty && name != "isolate_selected_gaussians") {
+        if (mark_session_dirty && !vis::RenderSettingsProxy::isViewportOnly(name)) {
             previous_value = prop_.get_value(name);
+        }
+        if (!vis::RenderSettingsProxy::isViewportOnly(name)) {
+            // Other property writes must preserve the live selection preview.
+            if (const auto current = vis::get_render_settings())
+                settings_.isolate_selected_gaussians = current->isolate_selected_gaussians;
         }
         prop_.setattr(name, value);
         if (name == "raster_backend") {

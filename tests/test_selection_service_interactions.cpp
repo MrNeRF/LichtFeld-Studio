@@ -1076,7 +1076,12 @@ TEST_F(SelectionServiceInteractionsTest, IsolationReusesThePickingViewAndInvalid
     EXPECT_EQ(second.combined_model->deleted().cpu().to_vector_bool(), (std::vector<bool>{true, false}));
     EXPECT_FALSE(canonical.combined_model->has_deleted_mask());
 
+    ASSERT_TRUE(service_->selectAllFiltered().success);
+    EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{1, 1}));
+    EXPECT_TRUE(rendering_manager_->selectionIsolationEnabled());
+
     set_initial_selection({0, 0});
+    EXPECT_FALSE(rendering_manager_->selectionIsolationEnabled());
     const auto cleared = rendering_manager_->buildSelectionRenderState(*scene_manager_, true);
     EXPECT_EQ(cleared.combined_model, canonical.combined_model);
 }
@@ -1085,11 +1090,21 @@ TEST_F(SelectionServiceInteractionsTest, IsolationSkipsHiddenColorPickCandidates
     auto settings = rendering_manager_->getSettings();
     settings.isolate_selected_gaussians = true;
     rendering_manager_->updateSettings(settings);
+    auto* const node = scene_manager_->getScene().getNode("test");
+    ASSERT_NE(node, nullptr);
+    node->model->sh0() =
+        Tensor::from_vector(std::vector<float>{1.0f, -1.0f, -1.0f, -1.0f, 1.0f, -1.0f},
+                            {2, 1, 3}, Device::CUDA);
     set_initial_selection({0, 1});
     service_->setTestingScreenPositions(make_screen_positions({10.0f, 10.0f, 15.0f, 10.0f}));
     const auto result = service_->selectByColorAt(10.0f, 10.0f, lfs::vis::SelectionMode::Replace, {}, -1);
     ASSERT_TRUE(result.success) << result.error;
     EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{0, 1}));
+
+    settings.isolate_selected_gaussians = false;
+    rendering_manager_->updateSettings(settings);
+    ASSERT_TRUE(service_->selectByColorAt(10.0f, 10.0f, lfs::vis::SelectionMode::Replace, {}, -1).success);
+    EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{1, 0}));
 }
 
 TEST_F(SelectionServiceInteractionsTest, DeletingAllRowsOfASequenceFramePreservesTheFrameAcrossUndo) {

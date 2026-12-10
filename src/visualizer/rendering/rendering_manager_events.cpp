@@ -13,6 +13,7 @@
 #include "viewport_request_builder.hpp"
 #include "visualizer/app_store.hpp"
 #include <algorithm>
+#include <utility>
 
 namespace lfs::vis {
 
@@ -73,6 +74,16 @@ namespace lfs::vis {
         event_handlers_.subscribe<state::SceneLoaded>([this](const auto&) { handleSceneLoaded(); });
         event_handlers_.subscribe<state::SceneChanged>(
             [this](const auto& event) { handleSceneChanged(event.mutation_flags); });
+        event_handlers_.subscribe<state::SelectionChanged>([this](const auto& event) {
+            if (event.has_selection)
+                return;
+            {
+                std::lock_guard lock(settings_mutex_);
+                if (!std::exchange(settings_.isolate_selected_gaussians, false))
+                    return;
+            }
+            markDirty(DirtyFlag::SELECTION, FrameReason::Selection);
+        });
         event_handlers_.subscribe<state::SceneCleared>([this](const auto&) { handleSceneCleared(); });
         event_handlers_.subscribe<cmd::SetPLYVisibility>([this](const auto&) { handleNodeVisibilityChanged(); });
         event_handlers_.subscribe<state::PLYAdded>([this](const auto&) { handlePLYAdded(); });
@@ -349,6 +360,7 @@ namespace lfs::vis {
         SplitViewService::ModeChangeResult result;
         {
             std::lock_guard<std::mutex> lock(settings_mutex_);
+            settings_.isolate_selected_gaussians = false;
             settings_.raster_backend_before_equirectangular.reset();
             learned_skybox_.reset();
             learned_skybox_visible_ = true;

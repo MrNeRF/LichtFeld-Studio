@@ -355,7 +355,7 @@
     "select.invert_selection": "Odwróć zaznaczenie",
     "select.select_all": "Zaznacz wszystko",
     "select.deselect_all": "Odznacz wszystko",
-    "select.isolate_gaussians": "Pokaż tylko zaznaczone gausjany",
+    "select.isolate_gaussians": "Pokaż tylko zaznaczone funkcje Gaussa",
     "select.selection_groups": "Grupy Zaznaczenia",
     "tools": "Narzędzia",
     "tools.asset_manager": "Projekty",

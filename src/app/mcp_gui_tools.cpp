@@ -3814,7 +3814,7 @@ namespace lfs::app {
                     } catch (const std::invalid_argument& error) {
                         return mcp::invalid_argument_result(error.what(), "environment_map_path");
                     }
-                    if (args.size() != 1 || !args.contains("isolate_selected_gaussians"))
+                    if (args.size() != 1 || !vis::RenderSettingsProxy::isViewportOnly(args.begin().key()))
                         viewer_impl->projectMarkSessionChapterCommitted("VIEW");
 
                     auto* const scene_manager = viewer_impl->getSceneManager();

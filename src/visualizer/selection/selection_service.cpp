@@ -1505,7 +1505,8 @@ namespace lfs::vis {
             return {true, 0, {}};
         }
 
-        const auto filters = defaultFilterState();
+        auto filters = defaultFilterState();
+        filters.match_isolation = false;
         if (const auto motion = displayedSplatMotion(rendering_manager_);
             (filters.crop_filter || filters.depth_filter) && motion != SplatMotion::None)
             return selectionBlocked(motion, true);

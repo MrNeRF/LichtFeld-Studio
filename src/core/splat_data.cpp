@@ -969,6 +969,7 @@ namespace lfs::core {
 
     SplatData SplatData::render_with_deleted_mask(Tensor mask, const std::uint64_t revision) const {
         auto view = render_pose(_means, _rotation, _opacity);
+        // A render view uses the mask directly. Edit-time counts belong to the source model.
         view._deleted = std::move(mask);
         view._deleted_mask_version.store(revision, std::memory_order_relaxed);
         return view;

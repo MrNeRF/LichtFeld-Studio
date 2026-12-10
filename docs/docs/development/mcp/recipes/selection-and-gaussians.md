@@ -53,9 +53,11 @@ A selection made on one frame does not identify corresponding rows in another fi
 
 Use **Select > Isolate Selected Gaussians** to inspect selected rows in the main
 editing viewport. The preview follows committed selection changes and scrubbing.
-Clearing the selection restores the full viewport. Invert Selection still finds
-the complement within the usual selection scope. The preview does not edit the
-project or affect asset export.
+Clearing the selection turns isolation off and restores the full viewport.
+Select All and Invert Selection operate within the usual selection scope, including
+rows hidden by isolation. To toggle this preview through MCP, call
+`render.settings.set` with `isolate_selected_gaussians`. The preview does not edit
+the project or affect asset export.
 
 ## Confirm The Result
 

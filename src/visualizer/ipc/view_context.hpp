@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string_view>
 
 namespace lfs::core {
     class Tensor;
@@ -68,6 +69,10 @@ namespace lfs::vis {
     LFS_VIS_API void apply_set_ortho_scale(std::optional<float> scale);
 
     struct RenderSettingsProxy {
+        [[nodiscard]] static constexpr bool isViewportOnly(std::string_view property) {
+            return property == "isolate_selected_gaussians";
+        }
+
         float focal_length_mm = 35.0f;
         float scaling_modifier = 1.0f;
         bool antialiasing = false;
