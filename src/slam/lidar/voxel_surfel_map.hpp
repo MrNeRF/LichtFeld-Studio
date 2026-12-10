@@ -4,15 +4,16 @@
 
 #include <Eigen/Core>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace lfs::slam::lidar {
 
-    // 21-bit signed spatial hash per axis (covers +/- 1,048,575 voxels per axis).
+    // 21-bit signed spatial hash per axis (covers +/- 1,048,575 voxels per axis; bit 63 is always 0).
     [[nodiscard]] inline uint64_t packVoxelKey(const int64_t ix, const int64_t iy, const int64_t iz) noexcept {
         constexpr uint64_t kMask = (1ULL << 21) - 1ULL;
         constexpr int64_t kBias = 1LL << 20;
@@ -38,21 +39,111 @@ namespace lfs::slam::lidar {
         }
     };
 
+    // High-speed open-addressing flat hash map from 63-bit voxel key -> uint32_t index.
+    // UINT64_MAX is the empty sentinel (never collides with 63-bit packVoxelKey).
+    struct FlatVoxelIndex {
+        static constexpr uint64_t kEmptyKey = UINT64_MAX;
+        static constexpr uint32_t kNotFound = UINT32_MAX;
+
+        std::vector<uint64_t> keys;
+        std::vector<uint32_t> values;
+        size_t count = 0;
+        size_t mask = 0;
+
+        void reserve(const size_t expected_entries) {
+            size_t cap = 64;
+            const size_t target = (expected_entries * 10) / 6 + 16;
+            while (cap < target)
+                cap <<= 1;
+            if (cap > keys.size())
+                rehash(cap);
+        }
+
+        void clear() {
+            std::fill(keys.begin(), keys.end(), kEmptyKey);
+            count = 0;
+        }
+
+        void release() {
+            std::vector<uint64_t>().swap(keys);
+            std::vector<uint32_t>().swap(values);
+            count = 0;
+            mask = 0;
+        }
+
+        void rehash(const size_t new_cap) {
+            std::vector<uint64_t> old_keys = std::move(keys);
+            std::vector<uint32_t> old_values = std::move(values);
+            keys.assign(new_cap, kEmptyKey);
+            values.assign(new_cap, 0u);
+            mask = new_cap - 1;
+            count = 0;
+            const VoxelKeyHash hasher{};
+            for (size_t i = 0; i < old_keys.size(); ++i) {
+                const uint64_t k = old_keys[i];
+                if (k == kEmptyKey)
+                    continue;
+                size_t slot = hasher(k) & mask;
+                while (keys[slot] != kEmptyKey)
+                    slot = (slot + 1) & mask;
+                keys[slot] = k;
+                values[slot] = old_values[i];
+                ++count;
+            }
+        }
+
+        [[nodiscard]] inline uint32_t find(const uint64_t key) const noexcept {
+            if (keys.empty())
+                return kNotFound;
+            size_t slot = VoxelKeyHash{}(key)&mask;
+            while (true) {
+                const uint64_t cur = keys[slot];
+                if (cur == key)
+                    return values[slot];
+                if (cur == kEmptyKey)
+                    return kNotFound;
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        inline std::pair<uint32_t, bool> emplace(const uint64_t key, const uint32_t value) {
+            if (keys.empty() || (count + 1) * 10 >= keys.size() * 6)
+                rehash(keys.empty() ? 1024 : keys.size() * 2);
+            size_t slot = VoxelKeyHash{}(key)&mask;
+            while (true) {
+                const uint64_t cur = keys[slot];
+                if (cur == key)
+                    return {values[slot], false};
+                if (cur == kEmptyKey) {
+                    keys[slot] = key;
+                    values[slot] = value;
+                    ++count;
+                    return {value, true};
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+    };
+
     // Centroid voxel downsampling with finite-point guard.
     [[nodiscard]] std::vector<Eigen::Vector3d> voxelDownsample(
         const std::vector<Eigen::Vector3d>& pts,
         double leaf_size);
 
-    // Spatial-hash incremental surfel voxel map with bounded memory eviction.
+    // Spatial-hash incremental surfel voxel map with flat SoA storage and bounded memory eviction.
     class VoxelSurfelMap {
     public:
-        struct Voxel {
-            std::vector<Eigen::Vector3d> pts;
+        struct SurfelPlane {
             Eigen::Vector3d mean = Eigen::Vector3d::Zero();
             Eigen::Vector3d normal = Eigen::Vector3d::UnitZ();
-            bool valid_plane = false;
-            bool dirty = false;
+            uint8_t valid_plane = 0;
+            uint8_t dirty = 0;
+        };
+
+        struct SurfelPoints {
+            uint64_t key = 0;
             uint32_t last_touched_epoch = 0;
+            std::vector<Eigen::Vector3d> pts;
         };
 
         VoxelSurfelMap(double voxel_size, size_t max_pts_per_voxel, double planarity_thresh,
@@ -61,7 +152,7 @@ namespace lfs::slam::lidar {
         void insert(const std::vector<Eigen::Vector3d>& world_pts);
         void finalizePlanes();
 
-        // Evicts farthest / stalest voxels when map exceeds max_voxels_.
+        // Evicts farthest voxels when map exceeds max_voxels_.
         void evictIfNeeded(const Eigen::Vector3d& anchor_pos);
 
         [[nodiscard]] bool findNearestPlane(
@@ -71,7 +162,7 @@ namespace lfs::slam::lidar {
             Eigen::Vector3d& normal_out,
             int max_voxel_radius = 1) const;
 
-        [[nodiscard]] size_t voxelCount() const noexcept { return map_.size(); }
+        [[nodiscard]] size_t voxelCount() const noexcept { return planes_.size(); }
         [[nodiscard]] double voxelSize() const noexcept { return voxel_size_; }
 
     private:
@@ -81,8 +172,10 @@ namespace lfs::slam::lidar {
         double planarity_thresh_ = 0.10;
         size_t max_voxels_ = 400'000;
         uint32_t epoch_ = 0;
-        std::unordered_map<uint64_t, Voxel> map_;
-        std::vector<uint64_t> dirty_keys_;
+        FlatVoxelIndex index_;
+        std::vector<SurfelPlane> planes_;
+        std::vector<SurfelPoints> points_;
+        std::vector<uint32_t> dirty_indices_;
     };
 
 } // namespace lfs::slam::lidar

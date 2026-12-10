@@ -3,6 +3,8 @@
 #include "lidar/ieskf.hpp"
 
 #include <Eigen/Dense>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_reduce.h>
 
 #include <algorithm>
 #include <array>
@@ -345,23 +347,102 @@ namespace lfs::slam::lidar {
         const Eigen::Matrix3d R_end_T = nav_pred.R.transpose();
         const Eigen::Vector3d p_end = nav_pred.p;
 
-        // 2. Deskew Livox points into scan-end IMU frame, filtering confidence tag, range & scanline spikes.
+        // 2. Filter confidence tags & scanline flying pixels, then deskew into scan-end IMU frame
+        // using precomputed per-IMU-interval relative transforms (eliminates per-point slerp/SVD).
         const auto inlier_mask = filterLivoxScanInliers(scan, params.min_range_m, params.max_range_m);
+        struct DeskewSeg {
+            uint64_t t0 = 0;
+            uint64_t t1 = 0;
+            double inv_dt = 0.0;
+            Eigen::Matrix3d R_end_from_0 = Eigen::Matrix3d::Identity();
+            Eigen::Vector3d p_end_from_0 = Eigen::Vector3d::Zero();
+            Eigen::Vector3d omega_01 = Eigen::Vector3d::Zero();
+            Eigen::Vector3d dp_end = Eigen::Vector3d::Zero();
+        };
+        const size_t n_poses = res.scan_imu_poses.size();
+        const uint64_t first_pose_t = n_poses > 0 ? res.scan_imu_poses.front().t_ns : scan_start_ns;
+        const uint64_t last_pose_t = n_poses > 0 ? res.scan_imu_poses.back().t_ns : scan_end_ns;
+        const Eigen::Matrix3d R_end_from_first =
+            n_poses > 0 ? Eigen::Matrix3d(R_end_T * res.scan_imu_poses.front().R) : Eigen::Matrix3d::Identity();
+        const Eigen::Vector3d p_end_from_first =
+            n_poses > 0 ? Eigen::Vector3d(R_end_T * (res.scan_imu_poses.front().p - p_end)) : Eigen::Vector3d::Zero();
+        const Eigen::Matrix3d R_end_from_last =
+            n_poses > 0 ? Eigen::Matrix3d(R_end_T * res.scan_imu_poses.back().R) : Eigen::Matrix3d::Identity();
+        const Eigen::Vector3d p_end_from_last =
+            n_poses > 0 ? Eigen::Vector3d(R_end_T * (res.scan_imu_poses.back().p - p_end)) : Eigen::Vector3d::Zero();
+
+        std::vector<DeskewSeg> segs;
+        if (n_poses >= 2) {
+            segs.reserve(n_poses - 1);
+            for (size_t k = 0; k + 1 < n_poses; ++k) {
+                const auto& a = res.scan_imu_poses[k];
+                const auto& b = res.scan_imu_poses[k + 1];
+                DeskewSeg seg;
+                seg.t0 = a.t_ns;
+                seg.t1 = b.t_ns;
+                seg.inv_dt = b.t_ns > a.t_ns ? (1.0 / double(b.t_ns - a.t_ns)) : 0.0;
+                seg.R_end_from_0 = R_end_T * a.R;
+                seg.p_end_from_0 = R_end_T * (a.p - p_end);
+                seg.omega_01 = engine::logSO3(a.R.transpose() * b.R);
+                seg.dp_end = R_end_T * (b.p - a.p);
+                segs.push_back(seg);
+            }
+        }
+
+        constexpr uint64_t kDeskewTolNs = 200'000'000ULL;
         res.deskewed_imu.reserve(scan.points.size());
+        size_t seg_cursor = 0;
         for (size_t i = 0; i < scan.points.size(); ++i) {
             if (!inlier_mask[i])
                 continue;
             const auto& pt = scan.points[i];
             const Eigen::Vector3d p_imu = R_imu_lidar * Eigen::Vector3d(pt.x, pt.y, pt.z) + t_imu_lidar;
             const uint64_t pt_t = scan_start_ns + uint64_t(pt.offset_time_ns);
-            Eigen::Matrix3d R_t;
-            Eigen::Vector3d p_t;
-            if (!interpolatePose(res.scan_imu_poses, pt_t, R_t, p_t, 200'000'000ULL)) {
-                R_t = nav_pred.R;
-                p_t = nav_pred.p;
+            if (n_poses == 0) {
+                res.deskewed_imu.push_back(p_imu);
+                continue;
             }
-            const Eigen::Vector3d p_world_pred = R_t * p_imu + p_t;
-            res.deskewed_imu.push_back(R_end_T * (p_world_pred - p_end));
+            if (pt_t <= first_pose_t) {
+                if (first_pose_t - pt_t <= kDeskewTolNs)
+                    res.deskewed_imu.push_back(R_end_from_first * p_imu + p_end_from_first);
+                else
+                    res.deskewed_imu.push_back(p_imu);
+                continue;
+            }
+            if (pt_t >= last_pose_t || segs.empty()) {
+                if (pt_t >= last_pose_t && pt_t - last_pose_t <= kDeskewTolNs)
+                    res.deskewed_imu.push_back(R_end_from_last * p_imu + p_end_from_last);
+                else
+                    res.deskewed_imu.push_back(p_imu);
+                continue;
+            }
+            if (!(pt_t >= segs[seg_cursor].t0 && pt_t <= segs[seg_cursor].t1)) {
+                if (seg_cursor + 1 < segs.size() &&
+                    pt_t >= segs[seg_cursor + 1].t0 && pt_t <= segs[seg_cursor + 1].t1) {
+                    ++seg_cursor;
+                } else {
+                    const auto it = std::lower_bound(
+                        segs.begin(), segs.end(), pt_t,
+                        [](const DeskewSeg& s, const uint64_t t) { return s.t1 < t; });
+                    seg_cursor = it == segs.end() ? (segs.size() - 1) : size_t(it - segs.begin());
+                }
+            }
+            const auto& seg = segs[seg_cursor];
+            const double alpha =
+                seg.inv_dt > 0.0 ? std::clamp(double(pt_t - seg.t0) * seg.inv_dt, 0.0, 1.0) : 0.0;
+            const Eigen::Vector3d w = alpha * seg.omega_01;
+            const double theta2 = w.squaredNorm();
+            Eigen::Vector3d p_rot;
+            if (theta2 < 1e-10) {
+                p_rot = p_imu + w.cross(p_imu);
+            } else {
+                const double theta = std::sqrt(theta2);
+                const double s = std::sin(theta) / theta;
+                const double c = (1.0 - std::cos(theta)) / theta2;
+                const Eigen::Vector3d wxp = w.cross(p_imu);
+                p_rot = p_imu + s * wxp + c * w.cross(wxp);
+            }
+            res.deskewed_imu.push_back(seg.R_end_from_0 * p_rot + seg.p_end_from_0 + alpha * seg.dp_end);
         }
         res.scan_reg = voxelDownsample(res.deskewed_imu, params.reg_voxel_m);
 
@@ -372,34 +453,74 @@ namespace lfs::slam::lidar {
             constexpr double kMeasInvVar = 1.0 / (0.06 * 0.06);
             constexpr double kHuberDelta = 0.15;
 
-            Eigen::Matrix<double, 18, 18> final_A = P_inv;
-            for (int iter = 0; iter < 5; ++iter) {
-                Eigen::Matrix<double, 18, 18> HTH = Eigen::Matrix<double, 18, 18>::Zero();
-                Eigen::Matrix<double, 18, 1> HTr = Eigen::Matrix<double, 18, 1>::Zero();
+            struct IeskfAccum {
+                Eigen::Matrix<double, 6, 6> H6 = Eigen::Matrix<double, 6, 6>::Zero();
+                Eigen::Matrix<double, 6, 1> g6 = Eigen::Matrix<double, 6, 1>::Zero();
                 size_t valid_obs = 0;
                 double sq_sum = 0.0;
+            };
 
-                for (const auto& pb : res.scan_reg) {
-                    const Eigen::Vector3d pw = nav.R * pb + nav.p;
-                    Eigen::Vector3d c_pln, n_pln;
-                    if (!surfel_map.findNearestPlane(pw, 0.85 * 0.85, c_pln, n_pln))
-                        continue;
-                    const double r = n_pln.dot(pw - c_pln);
-                    const double ar = std::abs(r);
-                    if (ar > 0.65)
-                        continue;
-                    const double hw = ar <= kHuberDelta ? 1.0 : (kHuberDelta / ar);
-                    const double w = hw * kMeasInvVar;
+            Eigen::Matrix<double, 18, 18> final_A = P_inv;
+            const size_t n_reg = res.scan_reg.size();
+            for (int iter = 0; iter < 5; ++iter) {
+                const Eigen::Matrix3d R_cur = nav.R;
+                const Eigen::Matrix3d R_cur_T = R_cur.transpose();
+                const Eigen::Vector3d p_cur = nav.p;
 
-                    Eigen::Matrix<double, 1, 6> J6;
-                    J6.head<3>() = -n_pln.transpose() * nav.R * engine::skew(pb);
-                    J6.tail<3>() = n_pln.transpose();
+                auto evalRange = [&](const size_t begin, const size_t end, IeskfAccum& acc) {
+                    for (size_t i = begin; i < end; ++i) {
+                        const Eigen::Vector3d& pb = res.scan_reg[i];
+                        const Eigen::Vector3d pw = R_cur * pb + p_cur;
+                        Eigen::Vector3d c_pln, n_pln;
+                        if (!surfel_map.findNearestPlane(pw, 0.85 * 0.85, c_pln, n_pln))
+                            continue;
+                        const double r = n_pln.dot(pw - c_pln);
+                        const double ar = std::abs(r);
+                        if (ar > 0.65)
+                            continue;
+                        const double hw = ar <= kHuberDelta ? 1.0 : (kHuberDelta / ar);
+                        const double w = hw * kMeasInvVar;
 
-                    HTH.block<6, 6>(0, 0).noalias() += w * (J6.transpose() * J6);
-                    HTr.head<6>().noalias() += w * (J6.transpose() * r);
-                    ++valid_obs;
-                    sq_sum += r * r;
+                        // -n_pln^T * R * [pb]_x = (pb x (R^T * n_pln))^T
+                        const Eigen::Vector3d j_rot = pb.cross(R_cur_T * n_pln);
+                        Eigen::Matrix<double, 6, 1> J6;
+                        J6.head<3>() = j_rot;
+                        J6.tail<3>() = n_pln;
+
+                        acc.H6.noalias() += w * (J6 * J6.transpose());
+                        acc.g6.noalias() += (w * r) * J6;
+                        ++acc.valid_obs;
+                        acc.sq_sum += r * r;
+                    }
+                };
+
+                IeskfAccum total;
+                if (n_reg >= 256) {
+                    total = tbb::parallel_reduce(
+                        tbb::blocked_range<size_t>(0, n_reg, 128),
+                        IeskfAccum{},
+                        [&](const tbb::blocked_range<size_t>& r, IeskfAccum acc) {
+                            evalRange(r.begin(), r.end(), acc);
+                            return acc;
+                        },
+                        [](const IeskfAccum& a, const IeskfAccum& b) {
+                            IeskfAccum out;
+                            out.H6 = a.H6 + b.H6;
+                            out.g6 = a.g6 + b.g6;
+                            out.valid_obs = a.valid_obs + b.valid_obs;
+                            out.sq_sum = a.sq_sum + b.sq_sum;
+                            return out;
+                        });
+                } else {
+                    evalRange(0, n_reg, total);
                 }
+
+                Eigen::Matrix<double, 18, 18> HTH = Eigen::Matrix<double, 18, 18>::Zero();
+                Eigen::Matrix<double, 18, 1> HTr = Eigen::Matrix<double, 18, 1>::Zero();
+                HTH.block<6, 6>(0, 0) = total.H6;
+                HTr.head<6>() = total.g6;
+                const size_t valid_obs = total.valid_obs;
+                const double sq_sum = total.sq_sum;
 
                 res.inliers = valid_obs;
                 res.rmse_m = valid_obs > 0 ? std::sqrt(sq_sum / double(valid_obs)) : 0.0;

@@ -75,8 +75,10 @@ namespace lfs::slam::lidar {
         uint64_t last_scan_t_ns_ = 0;
         Eigen::Matrix3d kf_R_WI_ = Eigen::Matrix3d::Identity();
         Eigen::Vector3d kf_p_WI_ = Eigen::Vector3d::Zero();
-        std::unordered_map<uint64_t, LocalVoxel, VoxelKeyHash> near_voxels_;
-        std::unordered_map<uint64_t, LocalVoxel, VoxelKeyHash> far_voxels_;
+        FlatVoxelIndex near_index_;
+        FlatVoxelIndex far_index_;
+        std::vector<LocalVoxel> near_voxels_;
+        std::vector<LocalVoxel> far_voxels_;
     };
 
     struct IcpResult {
