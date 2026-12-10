@@ -149,6 +149,16 @@ TEST_F(ColmapCameraImportTest, ResetReloadsInMemorySlamHandoffWithoutColmapFiles
         EXPECT_EQ(sm.getScene().getInitialPointCloud()->size(), 4);
     }
 
+    // Training can prepare only the enabled cameras. Both still reference the original files.
+    const auto live_cameras = sm.getScene().getAllCameras();
+    auto& prepared = *live_cameras.at(1);
+    prepared.prepare_undistortion();
+    ASSERT_TRUE(prepared.is_undistort_prepared());
+    ASSERT_FALSE(live_cameras.at(0)->is_undistort_prepared());
+    ASSERT_TRUE(prepared.camera_width() != 64 || prepared.camera_height() != 48 ||
+                prepared.focal_x() != 500.0f || prepared.focal_y() != 500.0f ||
+                prepared.center_x() != 32.0f || prepared.center_y() != 24.0f);
+
     const auto source = sm.getColmapExportSource();
     ASSERT_TRUE(source.has_value());
     EXPECT_TRUE(source->from_scene);
@@ -189,6 +199,9 @@ TEST_F(ColmapCameraImportTest, ResetReloadsInMemorySlamHandoffWithoutColmapFiles
     EXPECT_EQ(cameras.at(1)->camera_width(), 64);
     EXPECT_EQ(cameras.at(1)->camera_height(), 48);
     EXPECT_FLOAT_EQ(cameras.at(1)->focal_x(), 500.0f);
+    EXPECT_FLOAT_EQ(cameras.at(1)->focal_y(), 500.0f);
+    EXPECT_FLOAT_EQ(cameras.at(1)->center_x(), 32.0f);
+    EXPECT_FLOAT_EQ(cameras.at(1)->center_y(), 24.0f);
     EXPECT_EQ(cameras.at(1)->radial_distortion().to_vector(), (std::vector{0.1f, 0.02f}));
     EXPECT_EQ(cameras.at(1)->tangential_distortion().to_vector(), (std::vector{0.003f, 0.004f}));
     EXPECT_EQ(cameras.at(0)->camera_id(), cameras.at(1)->camera_id());

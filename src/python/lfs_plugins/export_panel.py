@@ -377,6 +377,7 @@ class ExportPanel(Panel):
         self._last_progress = -1.0
         self._selection_seeded = False
         self._last_node_key = None
+        self._last_colmap_key = None
         self._last_lang = lf.ui.get_current_language()
 
         export_form = doc.get_element_by_id("export-form")

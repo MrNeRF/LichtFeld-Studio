@@ -3868,6 +3868,13 @@ namespace lfs::io {
         record.width = record.original_width = camera.camera_width();
         record.height = record.original_height = camera.camera_height();
         record.params = {camera.focal_x(), camera.focal_y(), camera.center_x(), camera.center_y()};
+        if (camera.is_undistort_prepared() && !lfs::core::is_view(camera.undistort_params())) {
+            // The sparse model describes the original files, including their distortion.
+            const auto& source = camera.undistort_params();
+            record.width = record.original_width = source.src_width;
+            record.height = record.original_height = source.src_height;
+            record.params = {source.src_fx, source.src_fy, source.src_cx, source.src_cy};
+        }
         CAMERA_MODEL model;
         switch (camera.camera_model_type()) {
         case lfs::core::CameraModelType::PINHOLE: {

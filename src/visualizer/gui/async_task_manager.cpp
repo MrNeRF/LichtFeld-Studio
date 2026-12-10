@@ -2427,7 +2427,6 @@ namespace lfs::vis::gui {
                             success = true;
                             update_stage(1.0f, LOC(lichtfeld::Strings::Runtime::TASK_COMPLETE));
                         } else {
-                            LOG_ERROR("COLMAP export failed: {}", result.error().message);
                             error_msg = snapshot.from_scene && result.error().code == io::ErrorCode::PATH_NOT_WRITABLE
                                             ? LOC("runtime.colmap_separate_export_folder")
                                             : result.error().message;
