@@ -42,6 +42,17 @@ class SlamHandoffMixin:
         self._stop_timeline_transport()
         self.sam.close()
         self.error = ""
+        # Drop any in-flight device preview cloud and remove existing preview nodes so an RGB
+        # preview cloud never lingers underneath live SLAM LiDAR-height / color-mode clouds.
+        pending_cloud = self._jobs.pop("cloud", None)
+        if pending_cloud is not None:
+            pending_cloud.cancel()
+        if self.preview_cloud:
+            scene = lf.get_scene()
+            for name in (PREVIEW_NODE, PATH_NODE):
+                if scene is not None and scene.get_node(name) is not None:
+                    scene.remove_node(name)
+            self.preview_cloud = False
         mask_spec = self.build_mask_spec()
         self.session = lf.slam.Session()
         self.publisher = lf.slam.ScenePublisher()
@@ -206,12 +217,12 @@ class SlamHandoffMixin:
         created = self.publisher.publish(self.session, dense) if self.publisher is not None else False
         if created or (self.publisher is not None and self.publisher.name and not self.render_mode_set):
             self._apply_slam_render_settings()
-            if self.preview_cloud:
-                scene = lf.get_scene()
-                for name in (PREVIEW_NODE, PATH_NODE):
-                    if scene is not None and scene.get_node(name) is not None:
-                        scene.remove_node(name)
-                self.preview_cloud = False
+        if self.preview_cloud and self.publisher is not None and self.publisher.name:
+            scene = lf.get_scene()
+            for name in (PREVIEW_NODE, PATH_NODE):
+                if scene is not None and scene.get_node(name) is not None:
+                    scene.remove_node(name)
+            self.preview_cloud = False
 
         if (img_l is not None or img_r is not None) and self.slam_phase not in ("finishing", "done"):
             if img_l is not None:

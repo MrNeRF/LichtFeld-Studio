@@ -2268,6 +2268,10 @@ namespace lfs::vis {
                 pos_same_identity && col_same_identity &&
                 cache.cached_positions_count == cache.cached_colors_count &&
                 cache.cached_positions_count <= n_points &&
+                cache.cached_positions_revision > 0 &&
+                cache.cached_colors_revision > 0 &&
+                req.positions_revision == cache.cached_positions_revision + 1 &&
+                req.colors_revision == cache.cached_colors_revision + 1 &&
                 !req.force_full_upload && req.dirty_ranges && !req.dirty_ranges->empty();
 
             const auto now = std::chrono::steady_clock::now();

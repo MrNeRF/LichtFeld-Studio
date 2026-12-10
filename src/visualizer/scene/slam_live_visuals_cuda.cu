@@ -141,26 +141,20 @@ namespace lfs::vis {
                                       clamp01(src_colors[base + 1]),
                                       clamp01(src_colors[base + 2]));
             } else {
-                // Photorealistic normal-lit RGB with gentle shadow lift & soft highlight shoulder
-                // so dark details and red stripes pop while bright concrete floors keep micro-contrast.
+                // Balanced live RGB with subtle directional shading and gentle saturation so
+                // overcast scenes stay faithful without blowing out mid-grays into white.
                 const float r0 = clamp01(src_colors[base + 0]);
                 const float g0 = clamp01(src_colors[base + 1]);
                 const float b0 = clamp01(src_colors[base + 2]);
                 const float ndl = 0.5f + 0.5f * (nx * p.l_x + ny * p.l_y + nz * p.l_z);
-                const float shade = (0.80f + 0.28f * ndl) * 1.07f;
-                const auto soft_shoulder = [](float v) -> float {
-                    if (v <= 0.78f)
-                        return v;
-                    const float excess = v - 0.78f;
-                    return 0.78f + (0.22f * excess) / (0.22f + excess);
-                };
-                float r = soft_shoulder(powf(r0, 0.90f) * shade);
-                float g = soft_shoulder(powf(g0, 0.90f) * shade);
-                float b = soft_shoulder(powf(b0, 0.90f) * shade);
+                const float shade = 0.94f + 0.08f * ndl;
+                float r = clamp01(r0 * shade);
+                float g = clamp01(g0 * shade);
+                float b = clamp01(b0 * shade);
                 const float lum = 0.299f * r + 0.587f * g + 0.114f * b;
-                r = clamp01(lum + (r - lum) * 1.22f);
-                g = clamp01(lum + (g - lum) * 1.22f);
-                b = clamp01(lum + (b - lum) * 1.22f);
+                r = clamp01(lum + (r - lum) * 1.08f);
+                g = clamp01(lum + (g - lum) * 1.08f);
+                b = clamp01(lum + (b - lum) * 1.08f);
 
                 if (p.scan_wave_enabled && birth_times != nullptr) {
                     const float age = p.now_sec - birth_times[idx];

@@ -539,4 +539,11 @@ TEST_F(RenderCacheOracleTest, AllUInt8MergedCloudsKeepUInt8StorageAndPartialDirt
     EXPECT_FALSE(r_wave.point_cloud_force_full_upload);
     ASSERT_EQ(r_wave.point_cloud_dirty_ranges.size(), 1u);
     EXPECT_EQ(r_wave.point_cloud_dirty_ranges[0], (std::pair<size_t, size_t>{4u + 160u, 20u}));
+
+    // Full color-mode recolor (dirty_begin = 0) must set force_full_upload when covering the cloud!
+    sparse->recordRenderDirtyRange(2, 0);
+    dense->recordRenderDirtyRange(5, 0);
+    const auto r_recolor = stream_mgr.buildRenderState();
+    ASSERT_NE(r_recolor.point_cloud, nullptr);
+    EXPECT_TRUE(r_recolor.point_cloud_force_full_upload);
 }
