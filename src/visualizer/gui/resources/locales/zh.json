@@ -4490,6 +4490,22 @@
     "crumb_refine": "优化",
     "crumb_color": "着色",
     "lane_loops": "回环",
-    "lane_fit": "拟合"
+    "lane_fit": "拟合",
+    "hold_ref_short": "参考",
+    "lane_speed": "速度",
+    "loops_empty": "尚无回环闭合 · 重访已扫描区域后自动检测",
+    "lane_lidar_fit": "LiDAR拟合",
+    "lane_reproj": "重投影误差",
+    "fit_good": "良好",
+    "fit_watch": "注意",
+    "fit_poor": "偏高",
+    "fit_limit": "阈值",
+    "matched_unit": "匹配",
+    "phase_tracking_lidar": "正在通过 LiDAR + IMU 估计位姿",
+    "phase_tracking_visual": "正在跟踪视觉特征与相机位姿",
+    "phase_loops": "正在闭合回环并优化位姿图",
+    "phase_refine": "正在对相机位姿进行光束法平差",
+    "phase_color": "正在为稠密点云着色",
+    "phase_done": "已就绪，可筛选训练帧并开始训练"
   }
 }

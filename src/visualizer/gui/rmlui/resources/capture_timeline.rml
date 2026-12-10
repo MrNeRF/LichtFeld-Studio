@@ -28,22 +28,30 @@
         <span class="cs-spinner cs-preview-spinner" data-if="preview_pending" data-class-is-spinning="preview_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span>
       </div>
       <div class="cs-wells" data-if="dock_wells">
-        <div id="cs-well-0" class="cs-well" data-class-is-degraded="lens0_degraded">
+        <div id="cs-well-0" class="cs-well" data-class-is-degraded="lens0_degraded" data-class-is-ref="hold_ref">
           <span class="cs-well-label" data-if="!match_mode">{{lens0_label}}</span>
           <div id="cs-img-0" class="cs-well-img" data-pointer-drag="0"><div id="cs-img-0-cursor" class="capture-brush-cursor"></div></div>
-          <span class="cs-match-badge" data-if="match_mode" data-class-is-ref="hold_ref">{{match_badge0}}</span>
-          <span id="cs-hold-ref" class="cs-match-hint" data-if="match_mode" data-class-is-active="hold_ref">@tr:capture.hold_r_ref</span>
-          <span class="cs-match-count" data-if="match_mode" data-class-is-degraded="lens0_degraded"><span class="cs-match-inl">{{lens0_inliers}}</span><span class="cs-match-tot">{{lens0_total}}</span></span>
+          <div class="cs-match-top" data-if="match_mode">
+            <span class="cs-match-badge" data-class-is-ref="hold_ref">{{match_badge0}}</span>
+            <span id="cs-hold-ref" class="cs-match-hint" data-class-is-active="hold_ref"><span class="cs-keycap">R</span><span>@tr:capture.hold_ref_short</span></span>
+          </div>
+          <div class="cs-match-bot" data-if="match_mode">
+            <span class="cs-match-count" data-class-is-degraded="lens0_degraded"><span class="cs-match-inl">{{lens0_inliers}}</span><span class="cs-match-tot">{{lens0_total}}</span></span>
+          </div>
           <div class="cs-match-meter-track" data-if="match_mode"><div id="cs-meter-0" class="cs-match-meter-fill" data-class-is-degraded="lens0_degraded"></div></div>
           <span class="cs-spinner cs-preview-spinner" data-if="preview_pending" data-class-is-spinning="preview_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span>
           <span class="cs-well-empty" data-if="!has_frames">{{empty_text}}</span>
           <span class="cs-well-foot" data-if="show_foot">{{lens0_foot}}</span>
         </div>
-        <div id="cs-well-1" class="cs-well" data-if="show_second_well" data-class-is-degraded="lens1_degraded">
+        <div id="cs-well-1" class="cs-well" data-if="show_second_well" data-class-is-degraded="lens1_degraded" data-class-is-ref="hold_ref">
           <span class="cs-well-label" data-if="!match_mode">{{lens1_label}}</span>
           <div id="cs-img-1" class="cs-well-img" data-pointer-drag="0"><div id="cs-img-1-cursor" class="capture-brush-cursor"></div></div>
-          <span class="cs-match-badge" data-if="match_mode" data-class-is-ref="hold_ref">{{match_badge1}}</span>
-          <span class="cs-match-count" data-if="match_mode" data-class-is-degraded="lens1_degraded"><span class="cs-match-inl">{{lens1_inliers}}</span><span class="cs-match-tot">{{lens1_total}}</span></span>
+          <div class="cs-match-top" data-if="match_mode">
+            <span class="cs-match-badge" data-class-is-ref="hold_ref">{{match_badge1}}</span>
+          </div>
+          <div class="cs-match-bot" data-if="match_mode">
+            <span class="cs-match-count" data-class-is-degraded="lens1_degraded"><span class="cs-match-inl">{{lens1_inliers}}</span><span class="cs-match-tot">{{lens1_total}}</span></span>
+          </div>
           <div class="cs-match-meter-track" data-if="match_mode"><div id="cs-meter-1" class="cs-match-meter-fill" data-class-is-degraded="lens1_degraded"></div></div>
           <span class="cs-spinner cs-preview-spinner" data-if="preview_pending" data-class-is-spinning="preview_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span>
           <span class="cs-well-empty" data-if="!has_frames">{{empty_text}}</span>
@@ -65,6 +73,8 @@
         <button class="btn btn--secondary cs-tbtn preview-transport" data-event-click="step_fwd" data-if="scrub_mode" data-attrif-disabled="!can_transport" title="@tr:video_extractor.step_forward" data-attr-aria-label="step_fwd_label"><img class="cs-step-icon" src="../icon/sequencer/skip-forward.png"/></button>
         <span class="cs-state-dot" data-if="!scrub_mode" data-class-is-live="slam_live"></span>
         <span class="cs-state" data-if="!scrub_mode">{{slam_state}}</span>
+        <span class="cs-tsep" data-if="match_mode"></span>
+        <span class="cs-match-clock" data-if="match_mode">{{match_clock}}</span>
         <span class="cs-time" data-if="scrub_mode">{{time_text}}</span>
         <span class="cs-tsep" data-if="show_kept"></span>
         <span class="cs-tv cs-kept" data-if="show_kept" title="@tr:capture.range_kept">{{kept_text}} <span>@tr:video_extractor.frames_unit</span></span>
@@ -75,15 +85,15 @@
           <option value="every2">@tr:capture.density_every2</option>
           <option value="distance" data-if="show_distance_density">@tr:capture.density_half_m</option>
         </select>
-        <div class="cs-spacer cs-phase"><span class="cs-tv" data-if="scrub_mode && can_transport">{{capture_phase}}</span></div>
-        <div class="cs-stage-crumb" data-if="match_mode">
-          <span class="cs-crumb-step" data-class-is-active="step0_active" data-class-is-done="step0_done">@tr:capture.crumb_track</span>
-          <span class="cs-crumb-arrow">›</span>
-          <span class="cs-crumb-step" data-class-is-active="step1_active" data-class-is-done="step1_done">@tr:capture.crumb_loops</span>
-          <span class="cs-crumb-arrow">›</span>
-          <span class="cs-crumb-step" data-class-is-active="step2_active" data-class-is-done="step2_done">@tr:capture.crumb_refine</span>
-          <span class="cs-crumb-arrow">›</span>
-          <span class="cs-crumb-step" data-class-is-active="step3_active" data-class-is-done="step3_done">@tr:capture.crumb_color</span>
+        <div class="cs-spacer cs-phase"><span class="cs-tv" data-if="scrub_mode && can_transport">{{capture_phase}}</span><span class="cs-phase-sub" data-if="match_mode">{{match_phase_sub}}</span></div>
+        <div class="cs-stage-stepper" data-if="match_mode">
+          <span class="cs-step-pill" data-class-is-active="step0_active" data-class-is-done="step0_done"><span class="cs-step-dot"></span><span class="cs-step-num">1</span><span>@tr:capture.crumb_track</span></span>
+          <span class="cs-step-arrow">→</span>
+          <span class="cs-step-pill" data-class-is-active="step1_active" data-class-is-done="step1_done"><span class="cs-step-dot"></span><span class="cs-step-num">2</span><span>@tr:capture.crumb_loops</span></span>
+          <span class="cs-step-arrow">→</span>
+          <span class="cs-step-pill" data-class-is-active="step2_active" data-class-is-done="step2_done"><span class="cs-step-dot"></span><span class="cs-step-num">3</span><span>@tr:capture.crumb_refine</span></span>
+          <span class="cs-step-arrow">→</span>
+          <span class="cs-step-pill" data-class-is-active="step3_active" data-class-is-done="step3_done"><span class="cs-step-dot"></span><span class="cs-step-num">4</span><span>@tr:capture.crumb_color</span></span>
         </div>
         <button class="btn btn--secondary cs-tbtn" data-if="show_clip_selector" data-event-click="clip_back" data-attrif-disabled="!can_clip_back" title="@tr:image_preview.previous"><img class="cs-step-icon cs-clip-arrow-back" src="../icon/dropdown-arrow.png"/></button>
         <span class="cs-tv" data-if="show_clip_selector" data-attr-title="status_text">{{clip_number}}</span>
@@ -102,17 +112,27 @@
             <div id="cs-tex-film2" class="cs-tex"></div>
           </div>
           <div class="cs-lane cs-lane-slam-loops" data-if="show_slam_lane">
-            <div class="cs-lab cs-lab-loops">
-              <span class="cs-lab-top">@tr:capture.lane_loops</span>
-              <span class="cs-lab-kf">KF</span>
+            <div class="cs-gut">
+              <div class="cs-gut-title">@tr:capture.lane_loops</div>
+              <div class="cs-gut-val" data-class-is-ok="loops_has_any">{{loops_now}}</div>
+              <div class="cs-gut-sub">{{loops_sub}}</div>
             </div>
-            <div id="cs-tex-slam_loops" class="cs-tex"></div>
+            <div class="cs-tex-wrap">
+              <div id="cs-tex-slam_loops" class="cs-tex"></div>
+              <span class="cs-lane-empty" data-if="!loops_has_any">@tr:capture.loops_empty</span>
+            </div>
           </div>
           <div class="cs-lane cs-lane-motion" data-if="show_motion">
-            <span class="cs-lab">@tr:capture.lane_motion</span>
+            <span class="cs-lab" data-if="!match_mode">@tr:capture.lane_motion</span>
+            <div class="cs-gut" data-if="match_mode">
+              <div class="cs-gut-title">@tr:capture.lane_speed</div>
+              <div class="cs-gut-val is-primary">{{speed_now}}</div>
+              <div class="cs-gut-sub">{{speed_sub}}</div>
+            </div>
             <div class="cs-tex-wrap">
               <div id="cs-tex-motion" class="cs-tex"></div>
               <span class="cs-scale-label" data-if="match_mode">{{motion_scale_label}}</span>
+              <span class="cs-scale-zero" data-if="match_mode">0</span>
             </div>
           </div>
           <div class="cs-lane cs-lane-sharp" data-if="show_sharp">
@@ -128,11 +148,16 @@
             <div id="cs-tex-range" class="cs-tex"></div>
           </div>
           <div class="cs-lane cs-lane-slam-fit" data-if="show_slam_lane">
-            <span class="cs-lab cs-lab-mid">@tr:capture.lane_fit</span>
+            <div class="cs-gut">
+              <div class="cs-gut-title">{{fit_title}}</div>
+              <div class="cs-gut-val" data-class-is-ok="fit_health == 0" data-class-is-warn="fit_health == 1" data-class-is-bad="fit_health == 2">{{fit_now}}</div>
+              <div class="cs-gut-sub" data-class-is-ok="fit_health == 0" data-class-is-warn="fit_health == 1" data-class-is-bad="fit_health == 2">{{fit_sub}}</div>
+            </div>
             <div class="cs-tex-wrap">
               <div id="cs-tex-slam_fit" class="cs-tex"></div>
               <span class="cs-scale-label" data-if="match_mode">{{fit_scale_label}}</span>
-              <span class="cs-thresh-label" data-if="match_mode">{{fit_thresh_label}}</span>
+              <span class="cs-scale-zero" data-if="match_mode">0</span>
+              <span id="cs-fit-thresh" class="cs-thresh-pill" data-if="match_mode">{{fit_thresh_label}}</span>
             </div>
           </div>
           <div id="cs-texcol" class="cs-track-overlay">

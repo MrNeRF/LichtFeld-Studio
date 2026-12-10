@@ -4490,6 +4490,22 @@
     "crumb_refine": "Uściślij",
     "crumb_color": "Kolor",
     "lane_loops": "Pętle",
-    "lane_fit": "Dopas."
+    "lane_fit": "Dopas.",
+    "hold_ref_short": "Ref",
+    "lane_speed": "Prędkość",
+    "loops_empty": "Brak zamknięć pętli · odwiedź ponownie wcześniejsze miejsce",
+    "lane_lidar_fit": "Dopas. LiDAR",
+    "lane_reproj": "Błąd reproj.",
+    "fit_good": "Dobry",
+    "fit_watch": "Uwaga",
+    "fit_poor": "Słaby",
+    "fit_limit": "limit",
+    "matched_unit": "dopas.",
+    "phase_tracking_lidar": "Estymacja pozy z LiDAR + IMU",
+    "phase_tracking_visual": "Śledzenie cech wizualnych i póz kamer",
+    "phase_loops": "Zamykanie pętli i optymalizacja grafu póz",
+    "phase_refine": "Wyrównanie wiązek póz kamer",
+    "phase_color": "Kolorowanie gęstej chmury punktów",
+    "phase_done": "Gotowe do wyboru klatek i treningu"
   }
 }

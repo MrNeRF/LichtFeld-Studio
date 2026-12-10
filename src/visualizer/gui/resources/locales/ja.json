@@ -4490,6 +4490,22 @@
     "crumb_refine": "最適化",
     "crumb_color": "着色",
     "lane_loops": "ループ",
-    "lane_fit": "誤差"
+    "lane_fit": "誤差",
+    "hold_ref_short": "参照",
+    "lane_speed": "速度",
+    "loops_empty": "ループ閉合なし · 以前の場所を再訪すると検出",
+    "lane_lidar_fit": "LiDAR適合",
+    "lane_reproj": "再投影誤差",
+    "fit_good": "良好",
+    "fit_watch": "注意",
+    "fit_poor": "低下",
+    "fit_limit": "上限",
+    "matched_unit": "一致",
+    "phase_tracking_lidar": "LiDAR + IMU から姿勢を推定中",
+    "phase_tracking_visual": "視覚特徴とカメラ姿勢を追跡中",
+    "phase_loops": "ループ閉合と姿勢グラフを最適化中",
+    "phase_refine": "カメラ姿勢のバンドル調整を実行中",
+    "phase_color": "高密度点群を着色中",
+    "phase_done": "データセット選択と学習の準備完了"
   }
 }

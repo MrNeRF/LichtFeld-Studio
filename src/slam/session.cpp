@@ -212,7 +212,7 @@ namespace lfs::slam {
         std::function<void()> on_update;
         Options last_options;
         Clock::time_point last_preview{};
-        static constexpr double preview_publish_interval = 0.05;
+        static constexpr double preview_publish_interval = 0.016;
 
         void cleanupOwnedTempStagingDir() noexcept {
             if (owned_temp_staging_dir.empty())
@@ -1735,10 +1735,16 @@ namespace lfs::slam {
                             return f.preview_rgb.cpu().contiguous();
                         return f.rgb.is_valid() ? f.rgb.cpu().contiguous() : core::Tensor{};
                     };
-                    if (n_cams >= 1)
+                    if (n_cams >= 1) {
                         state.preview = pick_preview(frames[0]);
-                    if (n_cams >= 2)
+                        if (state.preview.is_valid())
+                            ++state.preview_revision_left;
+                    }
+                    if (n_cams >= 2) {
                         state.preview_right = pick_preview(frames[1]);
+                        if (state.preview_right.is_valid())
+                            ++state.preview_revision_right;
+                    }
                 }
 
                 ++pair_idx;
@@ -2336,9 +2342,13 @@ namespace lfs::slam {
                         const auto match_input = tracker.matchPreviewInput();
                         const auto& pts = tracker.imagePoints();
                         state.preview = renderLiveFlowPreview(preview, pts, match_input, state);
+                        if (state.preview.is_valid())
+                            ++state.preview_revision_left;
                         state.preview_ref = match_input.ref_rgb.is_valid()
                                                 ? renderRefPreview(match_input.ref_rgb, state)
                                                 : renderRefPreview(preview, state);
+                        if (state.preview_ref.is_valid())
+                            ++state.preview_ref_revision_left;
                         state.lens_features = {pts.size(), 0};
                         if (state.lens_inliers.empty())
                             state.lens_inliers = {state.inliers, 0};
@@ -2923,6 +2933,13 @@ namespace lfs::slam {
                 impl_->sharpness_cache.emplace(k, v);
         }
         return proposal;
+    }
+    std::vector<CameraSample> Session::datasetCandidateCameras(
+        const bool use_tracked_trajectory) const {
+        const auto state = snapshot();
+        if (!state)
+            return {};
+        return collectDatasetCandidateCameras(*state, use_tracked_trajectory);
     }
     void Session::exportColmap(const std::filesystem::path& output_dir,
                                size_t max_points,

@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <slam/display_orientation.hpp>
+#include <vector>
 
 namespace lfs::slam {
     namespace {
@@ -96,18 +98,35 @@ namespace lfs::slam {
             const auto corner = glm::ivec2(dst_x0, dst_y0) + orientation.origin(pane_w, pane_h);
             const int dx = orientation.x.y * dst_w + orientation.x.x;
             const int dy = orientation.y.y * dst_w + orientation.y.x;
+            const bool apply_dim = dim_factor < 0.999f;
+            const uint32_t dim_fp = static_cast<uint32_t>(std::clamp(std::lround(dim_factor * 256.0f), 0L, 256L));
+            if (dx == 1 && !apply_dim && src_w == pane_w && src_h == pane_h) {
+                for (int y = 0; y < pane_h; ++y) {
+                    const uint8_t* srow = src + size_t(y) * size_t(src_w) * 3;
+                    uint8_t* drow = dst + size_t(corner.y * dst_w + corner.x + y * dy) * 3;
+                    std::memcpy(drow, srow, size_t(pane_w) * 3);
+                }
+                return;
+            }
+            std::vector<int> sx_lut(static_cast<size_t>(pane_w));
+            for (int x = 0; x < pane_w; ++x)
+                sx_lut[size_t(x)] = (src_w == pane_w) ? x : (x * src_w) / pane_w;
             for (int y = 0; y < pane_h; ++y) {
-                const int sy = (y * src_h) / pane_h;
+                const int sy = (src_h == pane_h) ? y : (y * src_h) / pane_h;
+                const uint8_t* srow = src + size_t(sy) * size_t(src_w) * 3;
                 const int row = corner.y * dst_w + corner.x + y * dy;
-                for (int x = 0; x < pane_w; ++x) {
-                    const int sx = src_w == pane_w ? x : (x * src_w) / pane_w;
-                    const uint8_t* s = src + (sy * src_w + sx) * 3;
-                    uint8_t* d = dst + (row + x * dx) * 3;
-                    if (dim_factor < 0.999f) {
-                        d[0] = uint8_t(s[0] * dim_factor);
-                        d[1] = uint8_t(s[1] * dim_factor);
-                        d[2] = uint8_t(s[2] * dim_factor);
-                    } else {
+                if (apply_dim) {
+                    for (int x = 0; x < pane_w; ++x) {
+                        const uint8_t* s = srow + size_t(sx_lut[size_t(x)]) * 3;
+                        uint8_t* d = dst + size_t(row + x * dx) * 3;
+                        d[0] = static_cast<uint8_t>((uint32_t(s[0]) * dim_fp) >> 8);
+                        d[1] = static_cast<uint8_t>((uint32_t(s[1]) * dim_fp) >> 8);
+                        d[2] = static_cast<uint8_t>((uint32_t(s[2]) * dim_fp) >> 8);
+                    }
+                } else {
+                    for (int x = 0; x < pane_w; ++x) {
+                        const uint8_t* s = srow + size_t(sx_lut[size_t(x)]) * 3;
+                        uint8_t* d = dst + size_t(row + x * dx) * 3;
                         d[0] = s[0];
                         d[1] = s[1];
                         d[2] = s[2];
@@ -297,16 +316,16 @@ namespace lfs::slam {
     core::Tensor renderRefPreview(const core::Tensor& ref_rgb, const Snapshot& snapshot) {
         if (!ref_rgb.is_valid() || ref_rgb.ndim() != 3 || ref_rgb.shape()[2] != 3)
             return {};
-        constexpr int pane_w = 480;
         const DisplayOrientation orientation(snapshot.display_rotation);
         const int src_w = std::max(1, int(ref_rgb.shape()[1]));
         const int src_h = std::max(1, int(ref_rgb.shape()[0]));
-        const int pane_h = std::clamp(int(std::lround(double(src_h) * pane_w / src_w)), 240, 480);
+        // Never waste CPU upscaling already-compact DCT previews (let Vulkan's linear sampler scale).
+        const int pane_w = std::min(src_w, 480);
+        const int pane_h = std::clamp(int(std::lround(double(src_h) * pane_w / src_w)), 180, 480);
         const auto pane = orientation.size(pane_w, pane_h);
         auto result = core::Tensor::empty({size_t(pane.y), size_t(pane.x), 3}, core::Device::CPU, core::DataType::UInt8);
         uint8_t* out = result.ptr<uint8_t>();
-        std::fill(out, out + pane.x * pane.y * 3, uint8_t(12));
-        blitScaled(out, pane.x, pane.y, 0, 0, pane_w, pane_h, ref_rgb, orientation, 0.90f);
+        blitScaled(out, pane.x, pane.y, 0, 0, pane_w, pane_h, ref_rgb, orientation, 0.92f);
         return result;
     }
 
@@ -318,16 +337,16 @@ namespace lfs::slam {
         if (!curr_rgb.is_valid() || curr_rgb.ndim() != 3 || curr_rgb.shape()[2] != 3)
             return {};
 
-        constexpr int pane_w = 480;
         const DisplayOrientation orientation(snapshot.display_rotation);
         const int src_w = std::max(1, int(curr_rgb.shape()[1]));
         const int src_h = std::max(1, int(curr_rgb.shape()[0]));
-        const int pane_h = std::clamp(int(std::lround(double(src_h) * pane_w / src_w)), 240, 480);
+        // Avoid CPU upscale on compact previews (e.g. 364px Tersus DCT previews stay native 364px).
+        const int pane_w = std::min(src_w, 480);
+        const int pane_h = std::clamp(int(std::lround(double(src_h) * pane_w / src_w)), 180, 480);
         const auto pane = orientation.size(pane_w, pane_h);
 
         auto result = core::Tensor::empty({size_t(pane.y), size_t(pane.x), 3}, core::Device::CPU, core::DataType::UInt8);
         uint8_t* out = result.ptr<uint8_t>();
-        std::fill(out, out + pane.x * pane.y * 3, uint8_t(12));
         blitScaled(out, pane.x, pane.y, 0, 0, pane_w, pane_h, curr_rgb, orientation, 0.94f);
 
         const int fallback_w = match_input.ref_width > 0 ? match_input.ref_width : src_w;

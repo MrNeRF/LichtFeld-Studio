@@ -7,7 +7,9 @@
 #include "visualizer/scene/slam_scene_publisher.hpp"
 
 #include <nanobind/stl/array.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/vector.h>
 #include <slam/session.hpp>
 
 namespace lfs::python {
@@ -22,9 +24,9 @@ namespace lfs::python {
             .def(nanobind::init<bool>(), nanobind::arg("record_presentations") = false)
             .def("publish", &vis::SlamScenePublisher::publish, nanobind::arg("session"),
                  nanobind::arg("publish_dense") = true)
+            .def("sync_proposed_cameras", [](vis::SlamScenePublisher& self, const slam::Session& session, const std::optional<std::vector<uint32_t>>& selected_ids) { return self.syncProposedCameras(session, selected_ids); }, nanobind::arg("session"), nanobind::arg("selected_ids") = std::nullopt)
             .def("tick_visuals", &vis::SlamScenePublisher::tickVisuals)
-            .def("viewport_state",
-                 [](const vis::SlamScenePublisher& self) {
+            .def("viewport_state", [](const vis::SlamScenePublisher& self) {
                      nanobind::dict result;
                      const auto state = self.viewportState();
                      if (!state)
@@ -44,10 +46,8 @@ namespace lfs::python {
                      if (state->fit_fov)
                          result["fit_fov"] = *state->fit_fov;
                      result["root_uuid"] = state->root_uuid;
-                     return result;
-                 })
-            .def("presentation_receipts",
-                 [](const vis::SlamScenePublisher& self) {
+                     return result; })
+            .def("presentation_receipts", [](const vis::SlamScenePublisher& self) {
                      nanobind::list result;
                      for (const auto& pub : self.presentationReceipts()) {
                          nanobind::dict row;
@@ -60,10 +60,8 @@ namespace lfs::python {
                          row["surface_visible"] = pub.surface_visible;
                          result.append(row);
                      }
-                     return result;
-                 })
-            .def("render_cache_stats",
-                 [](const vis::SlamScenePublisher& self) {
+                     return result; })
+            .def("render_cache_stats", [](const vis::SlamScenePublisher& self) {
                      const auto s = self.renderCacheStats();
                      nanobind::dict result;
                      if (s.has_manager_stats) {
@@ -105,8 +103,7 @@ namespace lfs::python {
                      result["surface_node_present"] = s.surface_node_present;
                      result["surface_shares_snapshot_storage"] = s.surface_shares_snapshot_storage;
                      result["surface_node_visible"] = s.surface_node_visible;
-                     return result;
-                 })
+                     return result; })
             .def("set_lidar_color", &vis::SlamScenePublisher::setLidarColor, nanobind::arg("enabled"))
             .def("lidar_color", &vis::SlamScenePublisher::lidarColor)
             .def("set_color_mode", [](vis::SlamScenePublisher& self, const std::string& mode) {

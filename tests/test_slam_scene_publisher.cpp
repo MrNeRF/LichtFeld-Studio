@@ -1114,3 +1114,57 @@ TEST(SlamScenePublisherTest, ColorModeSwitchingMarksFullDirtyAndUpdatesHeightVsR
     // Warm source RGB (0.65, 0.55, 0.40) must remain warm (R > B) without cyan flash artifact.
     EXPECT_GT(cols_l2.ptr<float>()[0], cols_l2.ptr<float>()[2] + 0.10f);
 }
+
+TEST(SlamScenePublisherTest, SyncProposedCamerasLiveUpdatesStandardColmapFrustums) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+
+    constexpr size_t kN = 32;
+    std::vector<float> pts(kN * 3, 1.0f);
+    auto s = makeSnapshot(1, 1, lfs::core::Tensor::from_vector(pts, {kN, 3}, lfs::core::Device::CUDA), kN);
+    s->running = false;
+    s->image_width = 640;
+    s->image_height = 480;
+    s->fx = 500.0;
+    s->fy = 500.0;
+    s->cx = 320.0;
+    s->cy = 240.0;
+
+    // Include one live camera (UINT32_MAX) and 4 dataset keyframe cameras (ids 10..13).
+    lfs::slam::CameraSample live_cam;
+    live_cam.id = UINT32_MAX;
+    live_cam.center = glm::dvec3(0.0, 0.0, 0.0);
+    s->cameras.push_back(live_cam);
+    for (uint32_t id = 10; id < 14; ++id) {
+        lfs::slam::CameraSample cam;
+        cam.id = id;
+        cam.lens_index = id % 2;
+        cam.center = glm::dvec3(double(id - 10) * 1.5, 0.0, 0.0);
+        cam.image_width = 640;
+        cam.image_height = 480;
+        cam.fx = 500.0;
+        cam.fy = 500.0;
+        cam.cx = 320.0;
+        cam.cy = 240.0;
+        s->cameras.push_back(cam);
+    }
+
+    ASSERT_NO_THROW(publisher.publishSnapshot(s, scene, true));
+
+    // 1. Sync a subset {10, 12}: only those 2 dataset frustums are visible & training-enabled.
+    const std::vector<uint32_t> subset1 = {10u, 12u};
+    EXPECT_EQ(publisher.syncProposedCameras(s, scene, subset1), 2u);
+    EXPECT_EQ(scene.getVisibleCamerasCached()->size(), 2u);
+    const auto* live_node = scene.getNode("Live camera lens 1");
+    ASSERT_NE(live_node, nullptr);
+    EXPECT_FALSE(live_node->visible);
+
+    // 2. Tweaking sliders to {11, 12, 13} live-updates visibility without recreating nodes.
+    const std::vector<uint32_t> subset2 = {11u, 12u, 13u};
+    EXPECT_EQ(publisher.syncProposedCameras(s, scene, subset2), 3u);
+    EXPECT_EQ(scene.getVisibleCamerasCached()->size(), 3u);
+
+    // 3. Clearing filter (std::nullopt) shows all 4 dataset frustums.
+    EXPECT_EQ(publisher.syncProposedCameras(s, scene, std::nullopt), 4u);
+    EXPECT_EQ(scene.getVisibleCamerasCached()->size(), 4u);
+}

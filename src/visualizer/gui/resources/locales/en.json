@@ -4490,6 +4490,22 @@
     "crumb_refine": "Refine",
     "crumb_color": "Color",
     "lane_loops": "Loops",
-    "lane_fit": "Fit"
+    "lane_fit": "Fit",
+    "hold_ref_short": "Ref",
+    "lane_speed": "Speed",
+    "loops_empty": "No loop closures yet · revisit an earlier area",
+    "lane_lidar_fit": "LiDAR Fit",
+    "lane_reproj": "Reproj Error",
+    "fit_good": "Good",
+    "fit_watch": "Watch",
+    "fit_poor": "Poor",
+    "fit_limit": "limit",
+    "matched_unit": "matched",
+    "phase_tracking_lidar": "Estimating pose from LiDAR + IMU",
+    "phase_tracking_visual": "Tracking visual features & camera poses",
+    "phase_loops": "Closing loops & optimizing pose graph",
+    "phase_refine": "Bundle-adjusting camera poses",
+    "phase_color": "Colorizing dense point cloud",
+    "phase_done": "Ready for dataset selection & training"
   }
 }

@@ -285,6 +285,7 @@ namespace lfs::slam::lidar {
         int width = 0;
         int height = 0;
         std::vector<uint8_t> rgb; // H*W*3 uint8
+        float sharpness = -1.0f;  // Precomputed preview optical sharpness (< 0 = unset)
         Eigen::Matrix3d R_WC = Eigen::Matrix3d::Identity();
         Eigen::Vector3d C_W = Eigen::Vector3d::Zero();
     };

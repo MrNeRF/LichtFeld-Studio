@@ -586,6 +586,10 @@ namespace lfs::slam {
         core::Tensor preview_right;
         core::Tensor preview_ref;       // Clean Reference KF frame for hold-R blink (left / mono).
         core::Tensor preview_ref_right; // Clean Reference KF frame for hold-R blink (right lens).
+        uint64_t preview_revision_left = 0;
+        uint64_t preview_revision_right = 0;
+        uint64_t preview_ref_revision_left = 0;
+        uint64_t preview_ref_revision_right = 0;
         unsigned lens_count = 1;
         std::array<int64_t, 2> source_pts{};
         int64_t pair_skew_ns = 0;
@@ -683,6 +687,9 @@ namespace lfs::slam {
         void recordSurfaceConsumption(uint64_t depth_revision) const;
         [[nodiscard]] DatasetFrameProposal proposeDatasetKeyframes(
             const DatasetFrameSelectionOptions& options) const;
+        // Returns the eligible dataset candidate camera pool matching proposeDatasetKeyframes().
+        [[nodiscard]] std::vector<CameraSample> datasetCandidateCameras(
+            bool use_tracked_trajectory = true) const;
         void exportColmap(const std::filesystem::path& output_dir,
                           size_t max_points = 4000000,
                           const DatasetFrameSelectionOptions& frame_selection = {}) const;

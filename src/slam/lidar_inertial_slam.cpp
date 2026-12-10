@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "lidar_inertial_slam.hpp"
 
+#include "colmap_export.hpp"
 #include "image_sequence.hpp"
 #include "lidar/colorized_cloud.hpp"
 #include "lidar/ieskf.hpp"
@@ -29,6 +30,7 @@
 #include <exception>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -63,6 +65,8 @@ namespace lfs::slam {
 
         struct LiveLensMatchRef {
             core::Tensor ref_rgb;
+            core::Tensor ref_rendered;
+            size_t ref_rendered_pair = std::numeric_limits<size_t>::max();
             std::vector<Eigen::Vector2d> ref_xy;
             DescriptorMatrix ref_desc;
             Eigen::Matrix3d R_wc = Eigen::Matrix3d::Identity();
@@ -249,7 +253,11 @@ namespace lfs::slam {
                     ++inlier_count;
                 }
                 rendered = renderLiveFlowPreview(curr_rgb, display, minput, state);
-                ref_rendered = renderRefPreview(ref.ref_rgb, state);
+                if (!ref.ref_rendered.is_valid() || ref.ref_rendered_pair != ref.pair_idx) {
+                    ref.ref_rendered = renderRefPreview(ref.ref_rgb, state);
+                    ref.ref_rendered_pair = ref.pair_idx;
+                    ref_rendered = ref.ref_rendered;
+                }
             } else {
                 MatchPreviewInput empty_input;
                 empty_input.ref_width = cam.width;
@@ -261,14 +269,18 @@ namespace lfs::slam {
 
             if (lens_idx == 0) {
                 state.preview = std::move(rendered);
-                state.preview_ref = std::move(ref_rendered);
+                if (ref_rendered.is_valid())
+                    state.preview_ref = std::move(ref_rendered);
             } else {
                 state.preview_right = std::move(rendered);
-                state.preview_ref_right = std::move(ref_rendered);
+                if (ref_rendered.is_valid())
+                    state.preview_ref_right = std::move(ref_rendered);
             }
 
             if (!ref.ref_rgb.is_valid() || (pidx >= ref.pair_idx + 4) || (inlier_count < 22 && curr_desc.rows >= 40)) {
                 ref.ref_rgb = std::move(curr_rgb);
+                ref.ref_rendered = core::Tensor{};
+                ref.ref_rendered_pair = std::numeric_limits<size_t>::max();
                 ref.ref_xy = std::move(curr_xy);
                 ref.ref_desc = std::move(curr_desc);
                 ref.R_wc = prev.R_WC;
@@ -494,6 +506,9 @@ namespace lfs::slam {
             core::Tensor preview_ref_right;
             bool has_left = false;
             bool has_right = false;
+            bool has_ref_left = false;
+            bool has_ref_right = false;
+            std::atomic<bool> output_ready{false};
             std::array<size_t, 2> lens_inliers{0, 0};
             std::array<size_t, 2> lens_features{0, 0};
             size_t features = 0;
@@ -527,18 +542,33 @@ namespace lfs::slam {
                 in_cv.notify_one();
             }
 
+            [[nodiscard]] bool hasPendingOutput() const noexcept {
+                return output_ready.load(std::memory_order_acquire);
+            }
+
             void applyTo(Snapshot& state) {
                 std::lock_guard lock(out_mtx);
                 if (has_left) {
                     state.preview = std::move(preview_left);
-                    state.preview_ref = std::move(preview_ref_left);
+                    ++state.preview_revision_left;
                     has_left = false;
+                }
+                if (has_ref_left) {
+                    state.preview_ref = std::move(preview_ref_left);
+                    ++state.preview_ref_revision_left;
+                    has_ref_left = false;
                 }
                 if (has_right) {
                     state.preview_right = std::move(preview_right);
-                    state.preview_ref_right = std::move(preview_ref_right);
+                    ++state.preview_revision_right;
                     has_right = false;
                 }
+                if (has_ref_right) {
+                    state.preview_ref_right = std::move(preview_ref_right);
+                    ++state.preview_ref_revision_right;
+                    has_ref_right = false;
+                }
+                output_ready.store(false, std::memory_order_release);
                 if (state.lens_inliers.size() < 2)
                     state.lens_inliers.assign(2, 0);
                 if (state.lens_features.size() < 2)
@@ -571,6 +601,7 @@ namespace lfs::slam {
                 std::array<LiveLensMatchRef, 2> refs;
                 std::unique_ptr<TensorSift> sift;
                 bool sift_disabled = false;
+                size_t next_slot = 0;
                 while (true) {
                     Job job;
                     {
@@ -578,7 +609,9 @@ namespace lfs::slam {
                         in_cv.wait(lock, [&] { return stopping || pending[0].valid || pending[1].valid; });
                         if (stopping)
                             break;
-                        const size_t slot = pending[0].valid ? 0 : 1;
+                        // Round-robin across lenses so high-rate frames on lens 0 never starve lens 1.
+                        const size_t slot = pending[next_slot].valid ? next_slot : (1u - next_slot);
+                        next_slot = 1u - slot;
                         job = std::move(pending[slot]);
                         pending[slot].valid = false;
                     }
@@ -592,15 +625,32 @@ namespace lfs::slam {
                         cap.cameras[job.lens_idx], rig_cals[job.lens_idx],
                         capture_masks, sift, sift_disabled, refs, scratch);
                     std::lock_guard lock(out_mtx);
-                    if (job.lens_idx == 0 && scratch.preview.is_valid()) {
-                        preview_left = std::move(scratch.preview);
-                        preview_ref_left = std::move(scratch.preview_ref);
-                        has_left = true;
-                    } else if (job.lens_idx == 1 && scratch.preview_right.is_valid()) {
-                        preview_right = std::move(scratch.preview_right);
-                        preview_ref_right = std::move(scratch.preview_ref_right);
-                        has_right = true;
+                    bool updated = false;
+                    if (job.lens_idx == 0) {
+                        if (scratch.preview.is_valid()) {
+                            preview_left = std::move(scratch.preview);
+                            has_left = true;
+                            updated = true;
+                        }
+                        if (scratch.preview_ref.is_valid()) {
+                            preview_ref_left = std::move(scratch.preview_ref);
+                            has_ref_left = true;
+                            updated = true;
+                        }
+                    } else if (job.lens_idx == 1) {
+                        if (scratch.preview_right.is_valid()) {
+                            preview_right = std::move(scratch.preview_right);
+                            has_right = true;
+                            updated = true;
+                        }
+                        if (scratch.preview_ref_right.is_valid()) {
+                            preview_ref_right = std::move(scratch.preview_ref_right);
+                            has_ref_right = true;
+                            updated = true;
+                        }
                     }
+                    if (updated)
+                        output_ready.store(true, std::memory_order_release);
                     if (job.lens_idx < 2) {
                         if (job.lens_idx < scratch.lens_inliers.size())
                             lens_inliers[job.lens_idx] = scratch.lens_inliers[job.lens_idx];
@@ -734,20 +784,8 @@ namespace lfs::slam {
                     q_cv.notify_one();
 
                     try {
-                        {
-                            std::ofstream out(lfs::core::native_fs::native_path(job.jpg_path), std::ios::binary);
-                            if (!out) {
-                                throw std::runtime_error(
-                                    "Cannot create staged camera image: " + core::path_to_utf8(job.jpg_path));
-                            }
-                            out.write(reinterpret_cast<const char*>(job.jpeg_bytes.data()),
-                                      static_cast<std::streamsize>(job.jpeg_bytes.size()));
-                            if (!out) {
-                                throw std::runtime_error(
-                                    "Failed writing staged camera image: " + core::path_to_utf8(job.jpg_path));
-                            }
-                        }
-
+                        // Decode RAM preview and submit live match overlay BEFORE staging full JPEG to disk
+                        // so filesystem latency never stalls the live video tiles.
                         PreviewImageBuffer decoded;
                         decoded.R_WC = job.R_WC;
                         decoded.C_W = job.C_W;
@@ -767,6 +805,8 @@ namespace lfs::slam {
                                         decoded.rgb[3 * i + 2] = rgb_ptr[pc * i + 2];
                                     }
                                 }
+                                if (pw >= 3 && ph >= 3)
+                                    decoded.sharpness = computeOpticalSharpness(decoded.rgb.data(), pw, ph);
                             }
                             if (rgb_ptr)
                                 core::free_image(rgb_ptr);
@@ -802,6 +842,20 @@ namespace lfs::slam {
                             }
                             if (newer)
                                 match_worker.submit(job.lens_idx, job.pair_idx, job.source_frame_index, decoded);
+                        }
+
+                        {
+                            std::ofstream out(lfs::core::native_fs::native_path(job.jpg_path), std::ios::binary);
+                            if (!out) {
+                                throw std::runtime_error(
+                                    "Cannot create staged camera image: " + core::path_to_utf8(job.jpg_path));
+                            }
+                            out.write(reinterpret_cast<const char*>(job.jpeg_bytes.data()),
+                                      static_cast<std::streamsize>(job.jpeg_bytes.size()));
+                            if (!out) {
+                                throw std::runtime_error(
+                                    "Failed writing staged camera image: " + core::path_to_utf8(job.jpg_path));
+                            }
                         }
 
                         {
@@ -995,6 +1049,7 @@ namespace lfs::slam {
                         s.rotation = toGlmMat3(R_DW * R_wc);
                         s.center = toGlmVec3(R_DW * C_w);
                         s.is_slam_keyframe = true;
+                        s.sharpness = cf.preview.sharpness;
                         s.source_image_path = cf.staged_jpg_path;
                         s.image_path = cf.staged_jpg_path;
                         s.image_width = cam.width;
@@ -1253,7 +1308,8 @@ namespace lfs::slam {
 
             const auto now = Clock::now();
             const double since_pub = std::chrono::duration<double>(now - last_publish_wall).count();
-            if (scans_processed == 3 || since_pub >= 0.05) {
+            const bool preview_ready = live_match_worker.hasPendingOutput();
+            if (scans_processed == 3 || since_pub >= 0.05 || (preview_ready && since_pub >= 0.016)) {
                 ++state.map_version;
                 publishLiveCamerasAndTrajectory(nav.R, nav.p, rel_t);
                 live_dense_cloud.publishToSnapshot(state);
@@ -2145,6 +2201,7 @@ namespace lfs::slam {
                     s.rotation = toGlmMat3(R_DW * R_wc);
                     s.center = toGlmVec3(R_DW * C_w);
                     s.is_slam_keyframe = true;
+                    s.sharpness = cf.preview.sharpness;
                     s.source_image_path = cf.staged_jpg_path;
                     s.image_path = cf.staged_jpg_path;
                     s.image_width = cam.width;

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 
 namespace lfs::slam {
@@ -674,6 +675,487 @@ namespace lfs::slam {
             cp[3 * k + 2] = cb;
         }
         return std::make_pair(std::move(pos_t), std::move(col_t));
+    }
+
+    namespace {
+        struct Rgb8 {
+            uint8_t r, g, b;
+        };
+
+        inline void blendRgba(uint8_t* buf, const int w, const int h, const int x, const int y,
+                              const Rgb8 c, const float alpha) {
+            if (x < 0 || y < 0 || x >= w || y >= h || alpha <= 0.0f)
+                return;
+            uint8_t* p = buf + (static_cast<size_t>(y) * size_t(w) + size_t(x)) * 4;
+            if (alpha >= 0.999f) {
+                p[0] = c.r;
+                p[1] = c.g;
+                p[2] = c.b;
+                return;
+            }
+            const float inv = 1.0f - alpha;
+            p[0] = static_cast<uint8_t>(std::clamp(p[0] * inv + c.r * alpha, 0.0f, 255.0f));
+            p[1] = static_cast<uint8_t>(std::clamp(p[1] * inv + c.g * alpha, 0.0f, 255.0f));
+            p[2] = static_cast<uint8_t>(std::clamp(p[2] * inv + c.b * alpha, 0.0f, 255.0f));
+        }
+
+        inline void fillRectRgba(uint8_t* buf, const int w, const int h,
+                                 int x0, int y0, int x1, int y1,
+                                 const Rgb8 c, const float alpha) {
+            x0 = std::clamp(x0, 0, w);
+            x1 = std::clamp(x1, 0, w);
+            y0 = std::clamp(y0, 0, h);
+            y1 = std::clamp(y1, 0, h);
+            if (x1 <= x0 || y1 <= y0 || alpha <= 0.0f)
+                return;
+            if (alpha >= 0.999f) {
+                for (int y = y0; y < y1; ++y) {
+                    uint8_t* row = buf + (static_cast<size_t>(y) * size_t(w) + size_t(x0)) * 4;
+                    for (int x = x0; x < x1; ++x, row += 4) {
+                        row[0] = c.r;
+                        row[1] = c.g;
+                        row[2] = c.b;
+                        row[3] = 255;
+                    }
+                }
+            } else {
+                const float inv = 1.0f - alpha;
+                for (int y = y0; y < y1; ++y) {
+                    uint8_t* row = buf + (static_cast<size_t>(y) * size_t(w) + size_t(x0)) * 4;
+                    for (int x = x0; x < x1; ++x, row += 4) {
+                        row[0] = static_cast<uint8_t>(row[0] * inv + c.r * alpha);
+                        row[1] = static_cast<uint8_t>(row[1] * inv + c.g * alpha);
+                        row[2] = static_cast<uint8_t>(row[2] * inv + c.b * alpha);
+                    }
+                }
+            }
+        }
+
+        void drawLineAaRgba(uint8_t* buf, const int w, const int h,
+                            float x0, float y0, float x1, float y1,
+                            const Rgb8 c, const float alpha) {
+            float dx = x1 - x0;
+            float dy = y1 - y0;
+            const bool steep = std::abs(dy) > std::abs(dx);
+            if (steep) {
+                std::swap(x0, y0);
+                std::swap(x1, y1);
+                std::swap(dx, dy);
+            }
+            if (x0 > x1) {
+                std::swap(x0, x1);
+                std::swap(y0, y1);
+                dx = -dx;
+                dy = -dy;
+            }
+            const float grad = std::abs(dx) > 1e-4f ? (dy / dx) : 0.0f;
+            const int xs = std::max(0, static_cast<int>(std::floor(x0)));
+            const int xe = std::min((steep ? h : w) - 1, static_cast<int>(std::ceil(x1)));
+            float y = y0 + grad * (float(xs) - x0);
+            for (int x = xs; x <= xe; ++x) {
+                const int iy = static_cast<int>(std::floor(y));
+                const float frac = y - float(iy);
+                if (steep) {
+                    blendRgba(buf, w, h, iy, x, c, alpha * (1.0f - frac));
+                    blendRgba(buf, w, h, iy + 1, x, c, alpha * frac);
+                } else {
+                    blendRgba(buf, w, h, x, iy, c, alpha * (1.0f - frac));
+                    blendRgba(buf, w, h, x, iy + 1, c, alpha * frac);
+                }
+                y += grad;
+            }
+        }
+
+        void drawThickLineAaRgba(uint8_t* buf, const int w, const int h,
+                                 const float x0, const float y0, const float x1, const float y1,
+                                 const Rgb8 c, const float alpha, const float thickness) {
+            drawLineAaRgba(buf, w, h, x0, y0, x1, y1, c, alpha);
+            if (thickness > 1.35f) {
+                const float off = 0.5f * std::min(2.0f, thickness - 1.0f);
+                drawLineAaRgba(buf, w, h, x0, y0 - off, x1, y1 - off, c, alpha * 0.72f);
+                drawLineAaRgba(buf, w, h, x0, y0 + off, x1, y1 + off, c, alpha * 0.72f);
+            }
+        }
+
+        void drawSoftDotRgba(uint8_t* buf, const int w, const int h,
+                             const float cx, const float cy, const float radius,
+                             const Rgb8 c, const float alpha) {
+            const int r = static_cast<int>(std::ceil(radius + 1.0f));
+            const int x0 = std::max(0, static_cast<int>(std::floor(cx)) - r);
+            const int x1 = std::min(w - 1, static_cast<int>(std::ceil(cx)) + r);
+            const int y0 = std::max(0, static_cast<int>(std::floor(cy)) - r);
+            const int y1 = std::min(h - 1, static_cast<int>(std::ceil(cy)) + r);
+            for (int y = y0; y <= y1; ++y) {
+                const float dy = float(y) - cy;
+                for (int x = x0; x <= x1; ++x) {
+                    const float dx = float(x) - cx;
+                    const float dist = std::sqrt(dx * dx + dy * dy);
+                    if (dist <= radius + 0.75f) {
+                        const float cov = std::clamp(radius + 0.75f - dist, 0.0f, 1.0f);
+                        blendRgba(buf, w, h, x, y, c, alpha * cov);
+                    }
+                }
+            }
+        }
+
+        double timelineTickStep(const double duration, const double span_px, const double min_label_px = 72.0) {
+            static constexpr double kSteps[] = {1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0};
+            const double d = std::max(1e-6, duration);
+            for (const double cand : kSteps) {
+                if ((cand / d) * span_px >= min_label_px)
+                    return cand;
+            }
+            return 1800.0;
+        }
+
+        int timeToX(const double t, const double duration, const int w) {
+            const int v = static_cast<int>((t / std::max(1e-6, duration)) * double(w));
+            return std::clamp(v, 0, std::max(0, w - 1));
+        }
+
+        int initMatchCanvas(uint8_t* buf, const int w, const int h,
+                            const double ts, const double duration,
+                            const bool draw_h_guides, const int top_pad, const int bot_pad) {
+            constexpr Rgb8 kBg{16, 18, 23};
+            constexpr Rgb8 kWash{21, 25, 32};
+            constexpr Rgb8 kGrid{30, 36, 46};
+            constexpr Rgb8 kHGuide{26, 30, 39};
+            constexpr Rgb8 kBase{42, 49, 62};
+            const int x_now = (ts > 0.0 && duration > 0.0) ? timeToX(ts, duration, w) : 0;
+
+            std::vector<uint8_t> row(static_cast<size_t>(w) * 4);
+            for (int x = 0; x < w; ++x) {
+                const Rgb8 c = (x < x_now) ? kWash : kBg;
+                row[size_t(x) * 4 + 0] = c.r;
+                row[size_t(x) * 4 + 1] = c.g;
+                row[size_t(x) * 4 + 2] = c.b;
+                row[size_t(x) * 4 + 3] = 255;
+            }
+            if (duration > 0.0 && w >= 40) {
+                const double step = timelineTickStep(duration, double(w), 72.0);
+                for (double t = step; t < duration - 0.1 * step; t += step) {
+                    const int gx = static_cast<int>(std::lround((t / duration) * double(w)));
+                    if (gx >= 1 && gx < w - 1) {
+                        row[size_t(gx) * 4 + 0] = kGrid.r;
+                        row[size_t(gx) * 4 + 1] = kGrid.g;
+                        row[size_t(gx) * 4 + 2] = kGrid.b;
+                    }
+                }
+            }
+            const size_t row_bytes = row.size();
+            for (int y = 0; y < h; ++y)
+                std::memcpy(buf + static_cast<size_t>(y) * row_bytes, row.data(), row_bytes);
+
+            if (draw_h_guides && h > top_pad + bot_pad + 6) {
+                const int y_top = std::clamp(top_pad, 0, h - 2);
+                const int y_bot = std::clamp(h - bot_pad, 0, h - 2);
+                const int y_mid = (y_top + y_bot) / 2;
+                for (const int gy : {y_top, y_mid, y_bot})
+                    fillRectRgba(buf, w, h, 0, gy, w, gy + 1, kHGuide, 0.72f);
+            }
+            if (h >= 1)
+                fillRectRgba(buf, w, h, 0, h - 1, w, h, kBase, 1.0f);
+            return x_now;
+        }
+    } // namespace
+
+    core::Tensor renderSlamLoopsLane(
+        const int w,
+        const int h,
+        const double duration,
+        const double ts,
+        const std::vector<double>& kf_times,
+        const std::vector<std::pair<double, double>>& loop_arcs,
+        const std::vector<double>& loop_marks,
+        const float dp_scale) {
+        auto out = core::Tensor::empty({size_t(std::max(0, h)), size_t(std::max(0, w)), size_t(4)},
+                                       core::Device::CPU, core::DataType::UInt8);
+        if (w <= 0 || h <= 0)
+            return out;
+        uint8_t* buf = out.ptr<uint8_t>();
+        const float dp = std::clamp(dp_scale, 0.75f, 3.0f);
+        const double d = std::max(1e-6, duration);
+        const int x_now = initMatchCanvas(buf, w, h, ts, duration, false, 0, 0);
+        if (duration <= 0.0 || h < 12)
+            return out;
+
+        const int rail_h = std::clamp(static_cast<int>(std::lround(10.0f * dp)), 6, std::max(6, h / 4));
+        const int rail_y1 = h - 1;
+        const int rail_y0 = std::max(1, rail_y1 - rail_h);
+        constexpr Rgb8 kKfCol{124, 136, 156};
+        constexpr Rgb8 kKfDim{52, 60, 74};
+
+        if (x_now > 0)
+            fillRectRgba(buf, w, h, 0, rail_y0 + 1, x_now, rail_y1, kKfDim, 0.36f);
+
+        const int slot_w = std::max(2, static_cast<int>(std::lround(3.0f * dp)));
+        const int tick_w = std::max(2, static_cast<int>(std::lround(2.0f * dp)));
+        std::vector<uint16_t> slot_counts(size_t((w + slot_w - 1) / slot_w), 0);
+        for (const double t_kf : kf_times) {
+            const int sx = timeToX(t_kf, d, w) / slot_w;
+            if (sx >= 0 && size_t(sx) < slot_counts.size() && slot_counts[size_t(sx)] < 65535)
+                ++slot_counts[size_t(sx)];
+        }
+        for (size_t s = 0; s < slot_counts.size(); ++s) {
+            const uint16_t cnt = slot_counts[s];
+            if (cnt == 0)
+                continue;
+            const int x = static_cast<int>(s) * slot_w;
+            const int bh = std::min(rail_h, std::max(4, static_cast<int>(std::lround(
+                                                            double(rail_h) * std::min(1.0, 0.62 + 0.14 * double(cnt))))));
+            fillRectRgba(buf, w, h, x, rail_y1 - bh, std::min(w, x + tick_w), rail_y1, kKfCol, 0.90f);
+        }
+
+        constexpr Rgb8 kEmerald{52, 211, 153};
+        constexpr Rgb8 kEmeraldHi{92, 242, 188};
+        const float stroke = std::clamp(1.8f * dp, 1.4f, 3.0f);
+        if (loop_arcs.empty() && !loop_marks.empty()) {
+            for (const double t_lp : loop_marks) {
+                const int x = timeToX(t_lp, d, w);
+                fillRectRgba(buf, w, h, x - 1, 5, x + 2, rail_y0, kEmerald, 0.72f);
+                drawSoftDotRgba(buf, w, h, float(x), float(rail_y0), 3.0f * dp, kEmeraldHi, 0.95f);
+            }
+        } else if (!loop_arcs.empty()) {
+            const int arc_top_pad = std::max(5, static_cast<int>(std::lround(6.0f * dp)));
+            const float max_ry = std::max(8.0f, float(rail_y0 - arc_top_pad));
+            const size_t n_arcs = loop_arcs.size();
+            std::vector<size_t> indices;
+            if (n_arcs > 64) {
+                const size_t step_i = std::max<size_t>(1, (n_arcs - 8) / 56);
+                for (size_t i = 0; i < n_arcs - 8; i += step_i)
+                    indices.push_back(i);
+                for (size_t i = n_arcs - 8; i < n_arcs; ++i)
+                    indices.push_back(i);
+            } else {
+                indices.resize(n_arcs);
+                for (size_t i = 0; i < n_arcs; ++i)
+                    indices[i] = i;
+            }
+            for (const size_t idx : indices) {
+                const auto [ta, tb] = loop_arcs[idx];
+                const float x0 = float(timeToX(std::min(ta, tb), d, w));
+                const float x1 = float(timeToX(std::max(ta, tb), d, w));
+                const float span = x1 - x0;
+                const bool is_newest = idx + 2 >= n_arcs;
+                const Rgb8 col = is_newest ? kEmeraldHi : kEmerald;
+                const float alpha = is_newest ? 0.96f : 0.64f;
+                if (span < 3.0f) {
+                    drawSoftDotRgba(buf, w, h, x1, float(rail_y0), 2.8f * dp, col, 0.92f);
+                    continue;
+                }
+                const float cx = 0.5f * (x0 + x1);
+                const float rx = 0.5f * span;
+                const float ry = std::clamp(std::sqrt(span / std::max(1.0f, float(w))) * max_ry * 1.18f, 8.0f, max_ry);
+                const int segs = std::clamp(static_cast<int>(span / 7.0f) + 14, 16, 56);
+                float px_prev = x0;
+                float py_prev = float(rail_y0);
+                for (int s = 1; s <= segs; ++s) {
+                    const float ang = 3.14159265358979323846f * (1.0f - float(s) / float(segs));
+                    const float px = cx + rx * std::cos(ang);
+                    const float py = float(rail_y0) - ry * std::sin(ang);
+                    drawThickLineAaRgba(buf, w, h, px_prev, py_prev, px, py, col, alpha,
+                                        is_newest ? stroke * 1.25f : stroke);
+                    px_prev = px;
+                    py_prev = py;
+                }
+                const float dot_r = (is_newest ? 3.0f : 2.0f) * dp;
+                drawSoftDotRgba(buf, w, h, x0, float(rail_y0), dot_r, col, is_newest ? 0.96f : 0.82f);
+                drawSoftDotRgba(buf, w, h, x1, float(rail_y0), dot_r, col, is_newest ? 0.96f : 0.82f);
+            }
+        }
+        return out;
+    }
+
+    core::Tensor renderSlamMotionLane(
+        const int w,
+        const int h,
+        const double duration,
+        const double ts,
+        const std::vector<double>& times_s,
+        const std::vector<double>& speeds_mps,
+        const std::vector<std::pair<double, double>>& at_rest_spans,
+        const double vmax_in,
+        const float dp_scale) {
+        auto out = core::Tensor::empty({size_t(std::max(0, h)), size_t(std::max(0, w)), size_t(4)},
+                                       core::Device::CPU, core::DataType::UInt8);
+        if (w <= 0 || h <= 0)
+            return out;
+        uint8_t* buf = out.ptr<uint8_t>();
+        const float dp = std::clamp(dp_scale, 0.75f, 3.0f);
+        const int top_pad = std::max(6, static_cast<int>(std::lround(7.0f * dp)));
+        const int bot_pad = std::max(3, static_cast<int>(std::lround(4.0f * dp)));
+        const double d = std::max(1e-6, duration);
+        const int x_now = initMatchCanvas(buf, w, h, ts, duration, true, top_pad, bot_pad);
+        if (times_s.empty() || times_s.size() != speeds_mps.size() || duration <= 0.0 || h < 10)
+            return out;
+
+        const double vmax = std::max(0.5, vmax_in);
+        constexpr Rgb8 kBlue{82, 152, 252};
+        constexpr Rgb8 kBlueCore{156, 204, 255};
+        constexpr Rgb8 kRestCol{106, 118, 138};
+
+        const int rest_h = std::max(3, static_cast<int>(std::lround(3.0f * dp)));
+        for (const auto& [a, b] : at_rest_spans) {
+            if (ts > 0.0 && a > ts)
+                continue;
+            const int xa = timeToX(a, d, w);
+            const int xb = std::min(ts > 0.0 ? x_now : w, timeToX(b, d, w) + 1);
+            if (xb > xa)
+                fillRectRgba(buf, w, h, xa, std::max(0, h - 1 - rest_h), xb, h - 1, kRestCol, 0.85f);
+        }
+
+        const int draw_w = (ts > 0.0) ? std::min(w, std::max(1, x_now + 1)) : 0;
+        if (draw_w >= 2) {
+            const float y_base = float(h - bot_pad);
+            const float usable_h = std::max(4.0f, y_base - float(top_pad));
+            const float stroke = std::clamp(2.0f * dp, 1.5f, 3.2f);
+            size_t seg = 0;
+            float prev_y = y_base;
+            bool has_prev = false;
+            float last_y = y_base;
+            for (int x = 0; x < draw_w; ++x) {
+                const double t = ((double(x) + 0.5) / double(w)) * d;
+                while (seg + 2 < times_s.size() && times_s[seg + 1] < t)
+                    ++seg;
+                double sp = speeds_mps[seg];
+                if (t <= times_s.front()) {
+                    sp = speeds_mps.front();
+                } else if (t >= times_s.back()) {
+                    sp = speeds_mps.back();
+                } else if (seg + 1 < times_s.size()) {
+                    const double span = times_s[seg + 1] - times_s[seg];
+                    const double u = span > 1e-12 ? std::clamp((t - times_s[seg]) / span, 0.0, 1.0) : 0.0;
+                    sp = speeds_mps[seg] + (speeds_mps[seg + 1] - speeds_mps[seg]) * u;
+                }
+                const float frac = static_cast<float>(std::clamp(sp / vmax, 0.0, 1.0));
+                const float yf = y_base - frac * usable_h;
+                const int yi = std::clamp(static_cast<int>(std::lround(yf)), top_pad, h - 2);
+                const int fill_end = std::max(yi + 1, h - 1);
+                const float span_f = float(fill_end - yi);
+                for (int y = yi; y < fill_end; ++y) {
+                    const float a = 0.22f * (1.0f - float(y - yi) / span_f);
+                    blendRgba(buf, w, h, x, y, kBlue, a);
+                }
+                if (has_prev)
+                    drawThickLineAaRgba(buf, w, h, float(x - 1), prev_y, float(x), yf, kBlue, 0.96f, stroke);
+                prev_y = yf;
+                last_y = yf;
+                has_prev = true;
+            }
+            if (has_prev) {
+                const float tip_x = float(draw_w - 1);
+                drawSoftDotRgba(buf, w, h, tip_x, last_y, 6.0f * dp, kBlue, 0.28f);
+                drawSoftDotRgba(buf, w, h, tip_x, last_y, 3.0f * dp, kBlueCore, 0.98f);
+            }
+        }
+        return out;
+    }
+
+    core::Tensor renderSlamFitLane(
+        const int w,
+        const int h,
+        const double duration,
+        const double ts,
+        const std::vector<double>& trace_times,
+        const std::vector<double>& trace_values,
+        const double ymax_in,
+        const double thresh_in,
+        const float dp_scale) {
+        auto out = core::Tensor::empty({size_t(std::max(0, h)), size_t(std::max(0, w)), size_t(4)},
+                                       core::Device::CPU, core::DataType::UInt8);
+        if (w <= 0 || h <= 0)
+            return out;
+        uint8_t* buf = out.ptr<uint8_t>();
+        const float dp = std::clamp(dp_scale, 0.75f, 3.0f);
+        const int top_pad = std::max(6, static_cast<int>(std::lround(7.0f * dp)));
+        const int bot_pad = std::max(3, static_cast<int>(std::lround(4.0f * dp)));
+        const double d = std::max(1e-6, duration);
+        initMatchCanvas(buf, w, h, ts, duration, true, top_pad, bot_pad);
+        if (duration <= 0.0 || h < 10)
+            return out;
+
+        const double ymax = std::max(1e-3, ymax_in);
+        const double thresh = std::clamp(thresh_in, 0.0, ymax);
+        const float y_base = float(h - bot_pad);
+        const float usable_h = std::max(4.0f, y_base - float(top_pad));
+        const int y_thresh = std::clamp(static_cast<int>(std::lround(y_base - float(thresh / ymax) * usable_h)),
+                                        top_pad, h - 2);
+        constexpr Rgb8 kOk{74, 214, 158};
+        constexpr Rgb8 kWatch{238, 174, 72};
+        constexpr Rgb8 kBad{242, 108, 92};
+        constexpr Rgb8 kSlate{206, 216, 230};
+
+        // Subtle danger band above threshold so "lower = better" is immediately readable.
+        if (y_thresh > top_pad)
+            fillRectRgba(buf, w, h, 0, top_pad, w, y_thresh, kBad, 0.06f);
+
+        // Crisp dashed amber threshold line.
+        const int dash_period = std::max(6, static_cast<int>(std::lround(10.0f * dp)));
+        const int dash_on = std::max(3, (dash_period * 3) / 5);
+        for (int x = 0; x < w; ++x) {
+            if ((x % dash_period) < dash_on)
+                blendRgba(buf, w, h, x, y_thresh, kWatch, 0.65f);
+        }
+
+        if (trace_times.size() >= 2 && trace_times.size() == trace_values.size()) {
+            const double t_max = std::min(ts > 0.0 ? ts : d, trace_times.back());
+            const int x_start = timeToX(trace_times.front(), d, w);
+            const int x_end = std::min(w - 1, timeToX(t_max, d, w));
+            const float stroke = std::clamp(2.0f * dp, 1.5f, 3.2f);
+            size_t seg = 0;
+            float prev_y = y_base;
+            bool has_prev = false;
+            float last_y = y_base;
+            double last_val = trace_values.back();
+            const double watch_lo = thresh * (2.0 / 3.0);
+
+            for (int x = x_start; x <= x_end; ++x) {
+                const double t = ((double(x) + 0.5) / double(w)) * d;
+                while (seg + 2 < trace_times.size() && trace_times[seg + 1] < t)
+                    ++seg;
+                double val = trace_values[seg];
+                if (t <= trace_times.front()) {
+                    val = trace_values.front();
+                } else if (t >= trace_times.back()) {
+                    val = trace_values.back();
+                } else if (seg + 1 < trace_times.size()) {
+                    const double span = trace_times[seg + 1] - trace_times[seg];
+                    const double u = span > 1e-12 ? std::clamp((t - trace_times[seg]) / span, 0.0, 1.0) : 0.0;
+                    val = trace_values[seg] + (trace_values[seg + 1] - trace_values[seg]) * u;
+                }
+                const float frac = static_cast<float>(std::clamp(val / ymax, 0.0, 1.0));
+                const float yf = y_base - frac * usable_h;
+                const bool above = val > thresh;
+                const bool watch = !above && val > watch_lo;
+                const Rgb8 col = above ? kBad : (watch ? kWatch : kSlate);
+
+                const int yi = std::clamp(static_cast<int>(std::floor(yf)), top_pad, h - 2);
+                if (above && yi < y_thresh) {
+                    for (int y = yi; y < y_thresh; ++y)
+                        blendRgba(buf, w, h, x, y, kBad, 0.22f);
+                } else {
+                    const int fill_end = std::max(yi + 1, h - 1);
+                    const float span_f = float(fill_end - yi);
+                    for (int y = yi; y < fill_end; ++y) {
+                        const float a = 0.14f * (1.0f - float(y - yi) / span_f);
+                        blendRgba(buf, w, h, x, y, watch ? kWatch : kOk, a);
+                    }
+                }
+                if (has_prev)
+                    drawThickLineAaRgba(buf, w, h, float(x - 1), prev_y, float(x), yf, col, 0.96f, stroke);
+                prev_y = yf;
+                last_y = yf;
+                last_val = val;
+                has_prev = true;
+            }
+            if (has_prev) {
+                const Rgb8 tip_col = last_val > thresh ? kBad : (last_val > watch_lo ? kWatch : kOk);
+                const float tip_x = float(x_end);
+                drawSoftDotRgba(buf, w, h, tip_x, last_y, 6.0f * dp, tip_col, 0.30f);
+                drawSoftDotRgba(buf, w, h, tip_x, last_y, 3.0f * dp, tip_col, 0.98f);
+            }
+        }
+        return out;
     }
 
 } // namespace lfs::slam

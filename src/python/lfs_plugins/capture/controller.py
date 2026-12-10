@@ -225,6 +225,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.next_publish = 0.0
         self.match_images: list[Any] = [None, None]
         self.match_ref_images: list[Any] = [None, None]
+        self.match_lens_rev: list[int] = [0, 0]
+        self.match_ref_rev: list[int] = [0, 0]
+        self._last_preview_rev: list[int] = [0, 0]
+        self._last_ref_rev: list[int] = [0, 0]
+        self._step5_frustums_applied = False
         self.match_counts: list[tuple[int, int]] = [(0, 0), (0, 0)]
         self.hold_ref = False
         self.match_rev = 0
@@ -1489,7 +1494,30 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 "median_sharpness": 0.0,
             }
             self._proposal_future = None
+            self._apply_proposed_cameras_to_viewport(None)
             return
+        # Once sharpness scores are already cached/precomputed, proposal selection is pure in-memory
+        # O(N) C++ (< 1 ms): run inline for zero-frame-latency live frustum scrubbing while dragging.
+        cache_warm = (
+            self._proposal_future is None
+            and isinstance(self.frame_proposal, dict)
+            and float(self.frame_proposal.get("median_sharpness", 0.0) or 0.0) > 0.0
+        )
+        if cache_warm:
+            try:
+                res = propose_fn(
+                    sharp_only=sel["sharp_only"],
+                    min_sharpness_ratio=sel["min_sharpness_ratio"],
+                    spatial_select=sel["spatial_select"],
+                    max_overlap_pct=sel["max_overlap_pct"],
+                    target_max_frames=sel["target_max_frames"],
+                )
+                if isinstance(res, dict):
+                    self.frame_proposal = res
+                    self._apply_proposed_cameras_to_viewport(res.get("selected_camera_ids"))
+                    return
+            except Exception:
+                pass
         fut = self.pool.submit(
             propose_fn,
             sharp_only=sel["sharp_only"],
@@ -1509,6 +1537,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             res = fut.result()
             if isinstance(res, dict):
                 self.frame_proposal = res
+                self._apply_proposed_cameras_to_viewport(res.get("selected_camera_ids"))
         except Exception:
             pass
         if self._proposal_seq > self._proposal_inflight_seq:
@@ -2408,8 +2437,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         changed |= self._poll_sam()
         if self.session is not None and self.slam_phase in ("starting", "running", "finishing", "done"):
             if self.slam_phase != "done" or now - self.finished_at < 6.0:
-                self._poll_slam()
-                changed = True
+                if self._poll_slam():
+                    changed = True
             elif self.publisher is not None and self.publisher.name:
                 self.publisher.tick_visuals()
 
