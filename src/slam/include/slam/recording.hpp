@@ -23,6 +23,7 @@ namespace lfs::slam {
         std::array<double, 13> distortion;
         double xi;
         double fx, fy, cx, cy; // Normalized to the decoded lens rectangle.
+        // When set, the native theta model replaces the normalized unified model above.
         std::shared_ptr<const rig::LensCalibration> theta_calibration;
 
         [[nodiscard]] std::array<float, 2> project(const std::array<float, 3>& ray) const;

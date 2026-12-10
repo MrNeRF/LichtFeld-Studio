@@ -14,8 +14,10 @@
 #include <core/image_io.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <numbers>
 #include <vector>
 
 namespace {
@@ -64,8 +66,14 @@ namespace {
         };
         auto& recording = metadata.dji_osmo.emplace_back();
         recording.metadata_stream_index = 4;
+        constexpr double tilt = 2.0 * std::numbers::pi_v<double> / 180.0;
+        const auto sx = static_cast<float>(std::sin(tilt / 2));
+        const auto cx = static_cast<float>(std::cos(tilt / 2));
+        constexpr float sz = 0.1f;
+        const float cz = std::sqrt(1.0f - sz * sz);
         for (const bool master : {true, false}) {
             auto& profile = recording.dewarp_profiles.emplace_back();
+            profile.schema_slot = master ? 1 : 2;
             profile.kind = master ? "native_refine_master" : "native_refine_slave";
             profile.width = profile.height = 3840;
             profile.fx = profile.fy = 1000;
@@ -75,8 +83,9 @@ namespace {
             profile.has_intrinsics = true;
             std::fill_n(profile.distortion_present.begin(), 5, true);
             profile.tangent_coeff = {0, 0};
-            profile.cam_extri_q = master ? osmo::Quaternion{.y = 1, .present = true}
-                                         : osmo::Quaternion{.w = 1, .present = true};
+            // q_master = Rx(tilt) * Ry(pi) * q_slave.
+            profile.cam_extri_q = master ? osmo::Quaternion{.w = -sx * sz, .x = cx * sz, .y = cx * cz, .z = sx * cz, .present = true}
+                                         : osmo::Quaternion{.w = cz, .z = sz, .present = true};
         }
 
         const auto calibrated = recordingPreviewCalibration(metadata);
@@ -85,9 +94,20 @@ namespace {
         const auto front = (*calibrated)[1].project({0, 0, 1});
         EXPECT_FLOAT_EQ(rear[0], 1920.5f / 3840);
         EXPECT_FLOAT_EQ(front[0], 1900.5f / 3840);
-        EXPECT_FLOAT_EQ(front[1], rear[1]);
+        EXPECT_FLOAT_EQ(front[1], static_cast<float>((1920.5 - 1000 * tilt) / 3840));
 
-        recording.dewarp_profiles.front().cam_extri_q = {};
+        metadata.report["product"] = "Osmo 360 II";
+        EXPECT_FALSE(recordingPreviewCalibration(metadata));
+        metadata.report["product"] = "Osmo 360";
+        metadata.report["video_tracks"][0]["width"] = 1920;
+        EXPECT_FALSE(recordingPreviewCalibration(metadata));
+        metadata.report["video_tracks"][0]["width"] = 3840;
+
+        auto& master = recording.dewarp_profiles.front();
+        master.k1 = -0.15f; // Monotonic radial domain ends before the seam.
+        EXPECT_FALSE(recordingPreviewCalibration(metadata));
+        master.k1 = 0;
+        master.cam_extri_q = {};
         EXPECT_FALSE(recordingPreviewCalibration(metadata));
     }
 

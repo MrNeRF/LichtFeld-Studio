@@ -200,7 +200,7 @@ namespace lfs::slam {
 
     namespace {
         std::shared_ptr<const RecordingPreviewCalibration> osmoPreviewCalibration(const RecordingMetadata& metadata) {
-            const auto& tracks = metadata.report.at("video_tracks");
+            const auto tracks = metadata.report.value("video_tracks", nlohmann::json::array());
             if (metadata.report.value("product", std::string{}) != "Osmo 360" ||
                 tracks.size() != 2 || tracks[0].at("stream_index") != 0 || tracks[1].at("stream_index") != 1)
                 return {};
@@ -211,7 +211,10 @@ namespace lfs::slam {
                 master.metadata_stream_index != slave.metadata_stream_index)
                 return {};
 
-            // The original OQ101 recording maps stream 0 to slave and stream 1 to master.
+            // The original OQ101 sample aligns stream 0 to slave and stream 1 to master.
+            // Metadata alone does not establish that association. The preview
+            // uses the slave as its orientation reference. Tracking verifies its
+            // rig assignment and transforms independently.
             const std::array profiles{&slave, &master};
             std::array<Eigen::Quaterniond, 2> rotations;
             for (size_t i = 0; i < profiles.size(); ++i) {
