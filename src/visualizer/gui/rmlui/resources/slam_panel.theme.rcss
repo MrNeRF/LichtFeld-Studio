@@ -6,6 +6,7 @@
 
 .slam-preview-wrap {
     border-radius: @{radius.surface}dp;
+    background-color: @{background};
 }
 
 .slam-preview-lens + .slam-preview-lens {
@@ -14,4 +15,6 @@
 
 .slam-lens-label {
     border-radius: @{radius.control}dp;
+    color: @{text};
+    background-color: @{alpha(surface,0.8)};
 }
