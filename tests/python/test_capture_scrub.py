@@ -783,3 +783,27 @@ def test_capture_clear_paint_handles_more_than_two_lenses_and_clear_sam_is_undoa
     studio._people_range = None
     undo_stack[-1][0]()
     assert studio.sam_boxes == {(0, 0): (0.1, 0.1, 0.5, 0.5)}
+
+
+def test_late_preview_cloud_ignored_while_slam_session_active():
+    package = ModuleType("_capture_preview_race_test")
+    package.__path__ = [str(Path(__file__).resolve().parents[2] / "src/python/lfs_plugins")]
+    fake_lf = SimpleNamespace(ui=SimpleNamespace(request_redraw=lambda: None))
+    with patch.dict(sys.modules, {package.__name__: package, "lichtfeld": fake_lf}):
+        module = importlib.import_module(f"{package.__name__}.capture.controller")
+
+    studio = module.CaptureController.__new__(module.CaptureController)
+    done_job = Mock()
+    done_job.done.return_value = True
+    done_job.result.return_value = ("pts", "cols", (0.0, 1.0))
+    studio._jobs = {"cloud": done_job}
+    studio._preview_analysis = None
+    studio.export_frames_future = None
+    studio._show_device_preview = Mock()
+    studio.session = object()  # active SLAM session
+
+    changed = studio._poll_jobs()
+
+    assert changed is False
+    assert "cloud" not in studio._jobs
+    studio._show_device_preview.assert_not_called()

@@ -995,14 +995,15 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         job = self._jobs.get("cloud")
         if job is not None and job.done():
             self._jobs.pop("cloud")
-            try:
-                res = job.result()
-                if res is not None:
-                    pos_t, col_t, bounds = res
-                    self._show_device_preview(pos_t, col_t, bounds)
-            except Exception as error:
-                self.error = lf.ui.tr("capture.err_preview_unavailable").format(error=error)
-            changed = True
+            if self.session is None:
+                try:
+                    res = job.result()
+                    if res is not None:
+                        pos_t, col_t, bounds = res
+                        self._show_device_preview(pos_t, col_t, bounds)
+                except Exception as error:
+                    self.error = lf.ui.tr("capture.err_preview_unavailable").format(error=error)
+                changed = True
 
         if self._preview_analysis is not None:
             analyzed_source, job = self._preview_analysis

@@ -710,6 +710,8 @@ namespace lfs::vis {
         bool sparse_auto_hidden_ = false;
         float lidar_h_lo_ = 0.0f;
         float lidar_h_hi_ = 1.0f;
+        double last_lidar_bounds_sec_ = -10.0;
+        size_t lidar_bounds_point_count_ = 0;
 
         // Auto indoor ceiling cutaway & scene scale state.
         bool ceiling_cut_active_ = false;
@@ -1009,11 +1011,24 @@ namespace lfs::vis {
                 if (color_mode_ == SlamColorMode::LidarHeight) {
                     computeLidarBounds(src_pts_gpu, published_alignment_, trajectory_poses_, lidar_h_lo_, lidar_h_hi_);
                     lidar_bounds_valid_ = true;
+                    last_lidar_bounds_sec_ = steadyClockSec();
+                    lidar_bounds_point_count_ = n;
                 }
 
                 if (usesProcessedDisplayBuffer()) {
-                    ensureVec3Capacity(depth_display_points_storage_, n, 0, src_pts_gpu.stream());
-                    ensureVec3Capacity(depth_display_colors_storage_, n, 0, src_pts_gpu.stream());
+                    const cudaStream_t stream = src_pts_gpu.stream();
+                    ensureVec3Capacity(depth_display_points_storage_, n, 0, stream);
+                    ensureVec3Capacity(depth_display_colors_storage_, n, 0, stream);
+                    if (color_mode_ == SlamColorMode::LiveRgb) {
+                        // Ensure birth times are settled (-1000s) when re-entering LiveRgb so points
+                        // grown under LidarHeight/RawRgb never read uninitialized GPU memory.
+                        ensureScalarCapacity(depth_birth_times_storage_, n, 0, stream);
+                        depth_birth_times_storage_.slice(0, 0, n).fill_(-1000.0f);
+                        wave_cohorts_.clear();
+                        wave_active_begin_ = n;
+                        wave_active_until_sec_ = 0.0;
+                        wave_needs_settle_pass_ = false;
+                    }
                     runSurfaceDisplayKernel(src_pts_gpu, src_cols_gpu, src_nrms_gpu, 0, n, elapsedSec(), !finalized_);
                     depth_node->point_cloud->means =
                         residentPrefix(depth_display_points_storage_, n, "slam.display_points");
@@ -1023,9 +1038,8 @@ namespace lfs::vis {
                     depth_node->point_cloud->means = src_pts_gpu;
                     depth_node->point_cloud->colors = src_cols_gpu;
                 }
-                if (depth_node->point_cloud->render_cache_revision)
-                    depth_node->point_cloud->recordRenderDirtyRange(
-                        depth_node->point_cloud->render_cache_revision + 1, 0);
+                depth_node->point_cloud->recordRenderDirtyRange(
+                    depth_node->point_cloud->render_cache_revision + 1, 0);
                 depth_node->payload_diverged = true;
                 mutated = true;
             }
@@ -1037,8 +1051,8 @@ namespace lfs::vis {
                         pts_node->point_cloud->means, published_alignment_, trajectory_poses_,
                         lidar_h_lo_, lidar_h_hi_, !lidar_bounds_valid_);
                     lidar_bounds_valid_ = true;
-                    if (pts_node->point_cloud->render_cache_revision)
-                        ++pts_node->point_cloud->render_cache_revision;
+                    pts_node->point_cloud->recordRenderDirtyRange(
+                        pts_node->point_cloud->render_cache_revision + 1, 0);
                     pts_node->payload_diverged = true;
                     mutated = true;
                 } else {
@@ -1051,8 +1065,8 @@ namespace lfs::vis {
                             sparse_rgb.device() == core::Device::CUDA
                                 ? sparse_rgb
                                 : sparse_rgb.to(core::Device::CUDA);
-                        if (pts_node->point_cloud->render_cache_revision)
-                            ++pts_node->point_cloud->render_cache_revision;
+                        pts_node->point_cloud->recordRenderDirtyRange(
+                            pts_node->point_cloud->render_cache_revision + 1, 0);
                         pts_node->payload_diverged = true;
                         mutated = true;
                     } else {
@@ -1931,11 +1945,29 @@ namespace lfs::vis {
                     }
                 }
 
+                bool lidar_bounds_shifted = false;
+                if (color_mode_ == SlamColorMode::LidarHeight && lidar_bounds_valid_ &&
+                    (now_s - last_lidar_bounds_sec_) >= 2.0) {
+                    float cand_lo = lidar_h_lo_;
+                    float cand_hi = lidar_h_hi_;
+                    computeLidarBounds(src_pts_gpu, published_alignment_, trajectory_poses_, cand_lo, cand_hi);
+                    last_lidar_bounds_sec_ = now_s;
+                    lidar_bounds_point_count_ = snapshot_depth_count;
+                    const float span = std::max(1e-2f, lidar_h_hi_ - lidar_h_lo_);
+                    if (std::abs(cand_lo - lidar_h_lo_) > 0.06f * span ||
+                        std::abs(cand_hi - lidar_h_hi_) > 0.06f * span) {
+                        lidar_h_lo_ = cand_lo;
+                        lidar_h_hi_ = cand_hi;
+                        lidar_bounds_shifted = true;
+                    }
+                }
+
                 const bool processed = usesProcessedDisplayBuffer();
                 const bool can_append =
                     native && depth_source_.is_valid() && depth_generation_ == s->depth_revision &&
                     depth_sequence_ < s->depth_updates && prev_count <= snapshot_depth_count &&
                     !alignment_changed && display_visuals_applied_ && !ceiling_params_changed &&
+                    !lidar_bounds_shifted &&
                     (!processed || (depth_display_points_storage_.is_valid() &&
                                     depth_display_colors_storage_.is_valid() &&
                                     depth_display_points_storage_.shape()[0] >= prev_count &&
@@ -1962,10 +1994,13 @@ namespace lfs::vis {
 
                 size_t render_dirty_begin = 0;
                 if (processed) {
-                    if (color_mode_ == SlamColorMode::LidarHeight && (!can_append || !lidar_bounds_valid_)) {
+                    if (color_mode_ == SlamColorMode::LidarHeight &&
+                        (!lidar_bounds_valid_ || (!can_append && !lidar_bounds_shifted))) {
                         computeLidarBounds(src_pts_gpu, published_alignment_, trajectory_poses_,
                                            lidar_h_lo_, lidar_h_hi_);
                         lidar_bounds_valid_ = true;
+                        last_lidar_bounds_sec_ = now_s;
+                        lidar_bounds_point_count_ = new_count;
                     }
                     if (ceiling_cut_active_ && !trajectory_poses_.empty()) {
                         ceiling_anchor_count_ =
@@ -1977,6 +2012,9 @@ namespace lfs::vis {
                     ensureVec3Capacity(depth_display_points_storage_, new_count, keep_prefix, depth_stream);
                     ensureVec3Capacity(depth_display_colors_storage_, new_count, keep_prefix, depth_stream);
                     ensureScalarCapacity(depth_birth_times_storage_, new_count, keep_prefix, depth_stream);
+                    if (color_mode_ != SlamColorMode::LiveRgb && new_count > keep_prefix) {
+                        depth_birth_times_storage_.slice(0, keep_prefix, new_count).fill_(-1000.0f);
+                    }
 
                     const bool allow_scan_wave = s->running;
                     const bool had_active_wave = wave_needs_settle_pass_ || now_s <= wave_active_until_sec_;

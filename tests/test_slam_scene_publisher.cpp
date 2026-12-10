@@ -986,3 +986,65 @@ TEST(SlamScenePublisherTest, IncrementalAppendRecordsDirtyTailAndOrdersDepthBefo
     EXPECT_EQ(*dirty_after_append, 500u);
     EXPECT_EQ(depth_node->point_cloud->render_cache_revision, rev1 + 1u);
 }
+
+TEST(SlamScenePublisherTest, ColorModeSwitchingMarksFullDirtyAndUpdatesHeightVsRgbCleanly) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setColorMode(lfs::vis::SlamColorMode::LiveRgb);
+    publisher.setCutawayMode(lfs::vis::SlamCutawayMode::Off);
+
+    constexpr size_t kN = 128;
+    std::vector<float> pts(kN * 3, 0.0f);
+    std::vector<float> cols(kN * 3, 0.0f);
+    std::vector<float> nrms(kN * 3, 0.0f);
+    for (size_t i = 0; i < kN; ++i) {
+        pts[3 * i + 0] = float(i % 16) * 0.2f;
+        pts[3 * i + 1] = float(i) * 0.1f - 6.0f; // wide elevation span for distinct Turbo height colors
+        pts[3 * i + 2] = 3.0f;
+        cols[3 * i + 0] = 0.65f;
+        cols[3 * i + 1] = 0.55f;
+        cols[3 * i + 2] = 0.40f;
+        nrms[3 * i + 1] = -1.0f;
+    }
+
+    auto s = makeSnapshot(1, 1, lfs::core::Tensor::from_vector(pts, {kN, 3}, lfs::core::Device::CUDA), kN);
+    s->running = true;
+    s->depth_colors = lfs::core::Tensor::from_vector(cols, {kN, 3}, lfs::core::Device::CUDA);
+    s->depth_normals = lfs::core::Tensor::from_vector(nrms, {kN, 3}, lfs::core::Device::CUDA);
+    ASSERT_NO_THROW(publisher.publishSnapshot(s, scene, true));
+
+    auto* depth_node = scene.getNode("Camera Tracking Depth");
+    ASSERT_NE(depth_node, nullptr);
+    const uint64_t rev_live = depth_node->point_cloud->render_cache_revision;
+
+    // Switch LiveRgb -> LidarHeight: must bump revision, clear partial dirty tail (full upload), and emit Turbo height ramp.
+    publisher.setColorMode(lfs::vis::SlamColorMode::LidarHeight);
+    const uint64_t rev_height = depth_node->point_cloud->render_cache_revision;
+    EXPECT_GT(rev_height, rev_live);
+    EXPECT_FALSE(depth_node->point_cloud->dirtyBeginSince(rev_live).has_value());
+    const auto cols_h = depth_node->point_cloud->colors.cpu().contiguous();
+    // Lowest vs highest elevation point must differ significantly in Turbo color (unlike flat warm RGB).
+    const float diff_height =
+        std::abs(cols_h.ptr<float>()[0] - cols_h.ptr<float>()[(kN - 1) * 3 + 0]) +
+        std::abs(cols_h.ptr<float>()[2] - cols_h.ptr<float>()[(kN - 1) * 3 + 2]);
+    EXPECT_GT(diff_height, 0.35f);
+
+    // Switch LidarHeight -> RawRgb: must clear partial dirty tail (full upload) and match source RGB identically.
+    publisher.setColorMode(lfs::vis::SlamColorMode::RawRgb);
+    const uint64_t rev_raw = depth_node->point_cloud->render_cache_revision;
+    EXPECT_GT(rev_raw, rev_height);
+    EXPECT_FALSE(depth_node->point_cloud->dirtyBeginSince(rev_height).has_value());
+    const auto cols_r = depth_node->point_cloud->colors.cpu().contiguous();
+    EXPECT_NEAR(cols_r.ptr<float>()[0], 0.65f, 1e-4f);
+    EXPECT_NEAR(cols_r.ptr<float>()[1], 0.55f, 1e-4f);
+    EXPECT_NEAR(cols_r.ptr<float>()[2], 0.40f, 1e-4f);
+
+    // Switch RawRgb -> LiveRgb: must clear partial dirty tail (full upload) and NOT leave cyan birth-time flashes.
+    publisher.setColorMode(lfs::vis::SlamColorMode::LiveRgb);
+    const uint64_t rev_live2 = depth_node->point_cloud->render_cache_revision;
+    EXPECT_GT(rev_live2, rev_raw);
+    EXPECT_FALSE(depth_node->point_cloud->dirtyBeginSince(rev_raw).has_value());
+    const auto cols_l2 = depth_node->point_cloud->colors.cpu().contiguous();
+    // Warm source RGB (0.65, 0.55, 0.40) must remain warm (R > B) without cyan flash artifact.
+    EXPECT_GT(cols_l2.ptr<float>()[0], cols_l2.ptr<float>()[2] + 0.10f);
+}

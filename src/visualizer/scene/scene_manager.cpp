@@ -4924,6 +4924,10 @@ namespace lfs::vis {
                         }
                     }
                     cache.dirty_ranges.resize(range_count);
+                    if (range_count == 1 && cache.dirty_ranges[0].first == 0 &&
+                        cache.dirty_ranges[0].second >= cache.logical_points) {
+                        cache.force_full_upload = true;
+                    }
 
                     size_t pose_changes = 0;
                     size_t visibility_changes = 0;
