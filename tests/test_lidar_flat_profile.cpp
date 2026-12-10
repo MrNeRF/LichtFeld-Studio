@@ -604,7 +604,7 @@ namespace {
         EXPECT_TRUE(lidar.use_depth_loss);
         EXPECT_EQ(lidar.depth_loss_mode, "metric");
         EXPECT_TRUE(lidar.use_normal_loss);
-        EXPECT_EQ(lidar.bg_mode, param::BackgroundMode::Skybox);
+        EXPECT_EQ(lidar.bg_mode, param::BackgroundMode::Skysphere);
         EXPECT_FLOAT_EQ(lidar.sky_nullspace_reg, 0.08f);
         EXPECT_TRUE(lidar.validate().empty()) << lidar.validate();
 
@@ -625,7 +625,7 @@ namespace {
         EXPECT_FLOAT_EQ(restored.lidar_solid_opacity, 0.40f);
         EXPECT_FLOAT_EQ(restored.thin_structure_weight, 0.75f);
         EXPECT_EQ(restored.depth_loss_mode, "metric");
-        EXPECT_EQ(restored.bg_mode, param::BackgroundMode::Skybox);
+        EXPECT_EQ(restored.bg_mode, param::BackgroundMode::Skysphere);
         EXPECT_FLOAT_EQ(restored.sky_nullspace_reg, 0.08f);
 
         // If an older build resaves depth_loss_mode as "ssi" while retaining stale depth_loss_mode_v2,

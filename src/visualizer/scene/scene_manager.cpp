@@ -4127,7 +4127,7 @@ namespace lfs::vis {
                 controller_pool = trainer->takePPISPControllerPool();
             }
             if (trainer && !trainer_was_finished &&
-                trainer->getParams().optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
+                trainer->getParams().optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere) {
                 early_stop_skybox = trainer->skybox_snapshot();
                 early_stop_skybox_use_lidar = trainer->getParams().optimization.use_lidar_priors;
             }
@@ -4181,11 +4181,12 @@ namespace lfs::vis {
             if (!node || node->id == model_node->id || node->type != core::NodeType::SPLAT || !node->model) {
                 continue;
             }
-            if (node->name == lfs::core::kSkyboxBackgroundNodeName) {
+            const bool is_bg = lfs::core::is_skybox_background_node_name(node->name);
+            if (is_bg) {
                 has_preserved_background = true;
             }
             preserved_extra_splats.push_back({
-                .name = node->name,
+                .name = is_bg ? std::string(lfs::core::kSkysphereNodeName) : node->name,
                 .model = nullptr,
                 .world_transform = scene_.getWorldTransform(node->id),
                 .visible = node->visible,
@@ -4204,7 +4205,11 @@ namespace lfs::vis {
         // a deferred clear must not destroy it through a local unique_ptr.
         auto splat_data = std::move(model_node->model);
         for (auto& extra : preserved_extra_splats) {
-            if (auto* node = scene_.getMutableNode(extra.name)) {
+            auto* node = scene_.getMutableNode(extra.name);
+            if (!node && extra.name == lfs::core::kSkysphereNodeName) {
+                node = scene_.getMutableNode(std::string(lfs::core::kLegacySkyboxBackgroundNodeName));
+            }
+            if (node) {
                 extra.model = std::move(node->model);
             }
         }
@@ -4274,7 +4279,7 @@ namespace lfs::vis {
             }
         } else if (has_preserved_background) {
             for (const auto& extra : preserved_extra_splats) {
-                if (extra.name == lfs::core::kSkyboxBackgroundNodeName && extra.model) {
+                if (lfs::core::is_skybox_background_node_name(extra.name) && extra.model) {
                     try {
                         if (const auto bounds = lfs::core::compute_skybox_shell_bounds_from_shell(*extra.model)) {
                             const glm::mat4 model_to_bg = glm::inverse(extra.world_transform) * old_model_world;

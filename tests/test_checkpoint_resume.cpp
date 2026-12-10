@@ -3018,7 +3018,7 @@ namespace {
             params.dataset.max_width = 64;
             params.dataset.output_path = output;
             params.optimization = lfs::core::param::OptimizationParameters::mcmc_defaults();
-            params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skybox;
+            params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skysphere;
             params.optimization.iterations = 2;
             params.optimization.sh_degree = 0;
             params.optimization.headless = true;
@@ -3043,7 +3043,7 @@ namespace {
             int count = 0;
             if (nodes) {
                 for (const auto& rec : *nodes) {
-                    if (rec.type == "splat" && rec.name == "Background") {
+                    if (rec.type == "splat" && rec.name == lfs::core::kSkysphereNodeName) {
                         ++count;
                         EXPECT_TRUE(rec.payload.has_value() && rec.payload->fourcc == "SPLT");
                         EXPECT_NE(doc.find_splat(rec.uuid), nullptr);
@@ -3053,7 +3053,8 @@ namespace {
             return count;
         };
 
-        // 1. Fresh headless skybox run embeds a separate Background SPLT node and leaves VIEW at SolidColor (0).
+        // 1. Fresh headless skysphere run embeds a separate Skysphere SPLT node and marks VIEW
+        //    explicit SolidColor (0) so older builds open it without duplicating a Background node.
         ASSERT_NO_FATAL_FAILURE(run_headless_skybox());
         ASSERT_TRUE(std::filesystem::is_regular_file(project_path));
         {
@@ -3061,6 +3062,7 @@ namespace {
             ASSERT_TRUE(doc) << lfs::format_for_developer(doc.error());
             const auto env_mode = doc->view().dom().get<int>("render_settings.environment_mode");
             EXPECT_TRUE(!env_mode || *env_mode == 0);
+            EXPECT_EQ(doc->view().dom().get<bool>("render_settings.environment_mode_explicit"), true);
             EXPECT_EQ(count_background_nodes(*doc), 1);
 
             const auto ids = doc->checkpoint_uuids();
@@ -3108,7 +3110,7 @@ namespace {
         params.dataset.max_width = 64;
         params.dataset.output_path = output;
         params.optimization = lfs::core::param::OptimizationParameters::mcmc_defaults();
-        params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skybox;
+        params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skysphere;
         params.optimization.iterations = 2;
         params.optimization.sh_degree = 0;
         params.optimization.headless = true;
@@ -3241,7 +3243,7 @@ namespace {
         params.dataset.max_width = 64;
         params.dataset.output_path = output;
         params.optimization = lfs::core::param::OptimizationParameters::mcmc_defaults();
-        params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skybox;
+        params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skysphere;
         params.optimization.iterations = 2;
         params.optimization.sh_degree = 0;
         params.optimization.headless = true;
@@ -5953,7 +5955,7 @@ namespace {
         std::vector<float> sky_values;
 
         SkyboxCheckpoints() {
-            params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skybox;
+            params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skysphere;
             sky_values.resize(3 * 16 * 3);
             for (size_t i = 0; i < sky_values.size(); ++i)
                 sky_values[i] = 0.003f * static_cast<float>(static_cast<int>(i % 41) - 20) + (i >= 96 ? 0.5f : 0.0f);
@@ -5996,14 +5998,14 @@ namespace {
         using lfs::core::param::BackgroundMode;
         SkyboxCheckpoints fixture;
         for (const bool correction : {false, true}) {
-            const auto bytes = fixture.write_with(correction, BackgroundMode::Skybox);
+            const auto bytes = fixture.write_with(correction, BackgroundMode::Skysphere);
             const auto header = checkpoint_header_of(bytes);
             lfs::training::BackgroundSH restored(0);
             lfs::training::CalibrationCorrection warp(5);
             const auto loaded = fixture.load_with(bytes, &warp, &restored);
             ASSERT_TRUE(loaded.iteration.has_value()) << loaded.iteration.error();
             EXPECT_EQ(*loaded.iteration, 1500);
-            EXPECT_EQ(loaded.params.optimization.bg_mode, BackgroundMode::Skybox);
+            EXPECT_EQ(loaded.params.optimization.bg_mode, BackgroundMode::Skysphere);
             EXPECT_EQ(restored.degree(), 3);
             EXPECT_EQ(restored.step_count(), 7);
             EXPECT_EQ(restored.values().to_vector(), fixture.sky_values);
@@ -6036,7 +6038,7 @@ namespace {
     TEST(CheckpointSkyboxTest, DamagedSkyBlockFallsBackToNeutralGrey) {
         using lfs::core::param::BackgroundMode;
         SkyboxCheckpoints fixture;
-        const auto bytes = fixture.write_with(true, BackgroundMode::Skybox);
+        const auto bytes = fixture.write_with(true, BackgroundMode::Skysphere);
         const auto sky_tag_at = bytes.rfind(std::string("BSFL", 4));
         ASSERT_NE(sky_tag_at, std::string::npos);
         auto bad_degree = bytes;

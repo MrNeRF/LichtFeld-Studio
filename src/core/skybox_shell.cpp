@@ -511,6 +511,12 @@ namespace lfs::core {
             SplatData::ShNLayout::Canonical);
     }
 
+    const SceneNode* find_skybox_background_node(const Scene& scene) noexcept {
+        if (const auto* node = scene.getNode(std::string(kSkysphereNodeName)))
+            return node;
+        return scene.getNode(std::string(kLegacySkyboxBackgroundNodeName));
+    }
+
     NodeId upsert_skybox_background_node(Scene& scene, const SkyboxSHSnapshot& snapshot,
                                          const SkyboxShellOptions& options) {
         if (!skybox_snapshot_is_non_black(snapshot))
@@ -521,7 +527,7 @@ namespace lfs::core {
             anchor = nullptr;
             for (const auto* node : scene.getNodes()) {
                 if (node && node->type == NodeType::SPLAT && node->model &&
-                    node->name != kSkyboxBackgroundNodeName) {
+                    !is_skybox_background_node_name(node->name)) {
                     anchor = node;
                     break;
                 }
@@ -545,7 +551,7 @@ namespace lfs::core {
         bool locked = false;
         glm::mat4 transform = anchor->local_transform.get();
 
-        if (const auto* existing = scene.getNode(std::string(kSkyboxBackgroundNodeName));
+        if (const auto* existing = find_skybox_background_node(scene);
             existing && existing->type == NodeType::SPLAT) {
             visible = existing->visible;
             locked = existing->locked;
@@ -553,13 +559,13 @@ namespace lfs::core {
             scene.removeNodeById(existing->id, false);
         }
 
-        const NodeId bg_id = scene.addSplat(std::string(kSkyboxBackgroundNodeName), std::move(shell), parent_id);
+        const NodeId bg_id = scene.addSplat(std::string(kSkysphereNodeName), std::move(shell), parent_id);
         if (bg_id != NULL_NODE) {
             scene.setNodeTransform(bg_id, transform);
             if (!visible)
                 scene.setNodeVisibility(bg_id, false);
             if (locked)
-                scene.setNodeLocked(std::string(kSkyboxBackgroundNodeName), true);
+                scene.setNodeLocked(std::string(kSkysphereNodeName), true);
         }
         return bg_id;
     }

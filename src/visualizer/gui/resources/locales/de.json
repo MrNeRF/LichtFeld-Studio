@@ -826,7 +826,7 @@
     "options.bg.modulation": "Modulation",
     "options.bg.image": "Bild",
     "options.bg.random": "Zufällig",
-    "options.bg.skybox": "Skybox",
+    "options.bg.skybox": "Skysphere",
     "button.clear": "Löschen",
     "button.switch_edit_mode": "Bearbeitungsmodus",
     "tooltip": {
@@ -889,7 +889,7 @@
           "modulation": "Variiert einen soliden RGB-Hintergrund sinusförmig über Trainingsschritte. Nutze es, wenn leere oder transparente Bereiche nicht auf eine feste Farbe einrasten sollen, volles Rauschen aber zu stark wäre.",
           "image": "Verwendet das ausgewählte Hintergrundbild. Am besten, wenn Training zu einer bekannten Hintergrundplatte passen soll.",
           "random": "Erzeugt je Schritt pixelweises RGB-Rauschen als Hintergrund. Nutze es, um stark zu verhindern, dass transparente Bereiche auf einen festen Hintergrund passen.",
-          "skybox": "Lernt einen glatten Himmel aus der Strahlrichtung hinter der Szene. Für Außenaufnahmen, damit Himmel und ferner Hintergrund vom Hintergrund statt von schwebenden Splats dargestellt werden."
+          "skybox": "Lernt eine glatte Skysphere aus der Strahlrichtung hinter der Szene. Verwenden Sie dies für Außenaufnahmen, damit Himmel und ferner Hintergrund durch die Skysphere statt durch schwebende Splats modelliert werden."
         },
         "resize_factor": {
           "1": "Mit Originalbildauflösung trainieren",
@@ -1731,7 +1731,7 @@
       "environment_mode": {
         "solid_color": "Mit Volltonfarben-Hintergrund rendern",
         "equirect": "Mit 360°-HDR-Umgebungsmap rendern",
-        "skybox": "Mit der im Training gelernten Sphärische-Harmonische-Skybox rendern"
+        "skybox": "Mit der im Training gelernten Kugelflächenfunktionen-Skysphere rendern"
       },
       "environment_map_preset": {
         "kloofendal": "Integriert: Kloofendal Pure Sky",
@@ -3196,7 +3196,7 @@
     "search_annotations": "Annotationen suchen...",
     "solid_color": "Einheitliche Farbe",
     "equirectangular_hdri": "Equirectangular-HDRI",
-    "skybox": "Skybox",
+    "skybox": "Skysphere",
     "off": "Aus",
     "grid_plane_yz": "YZ",
     "grid_plane_xz": "XZ",

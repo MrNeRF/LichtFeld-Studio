@@ -891,11 +891,11 @@ namespace lfs::vis::project {
                 if (auto* rendering = viewer.getRenderingManager()) {
                     if (auto snap = trainer->skybox_snapshot()) {
                         const bool has_bg_shell =
-                            scene_manager.getScene().getNode(std::string(lfs::core::kSkyboxBackgroundNodeName)) != nullptr;
+                            lfs::core::find_skybox_background_node(scene_manager.getScene()) != nullptr;
                         const bool auto_enable =
                             !has_bg_shell &&
                             trainer->getParams().optimization.bg_mode ==
-                                lfs::core::param::BackgroundMode::Skybox;
+                                lfs::core::param::BackgroundMode::Skysphere;
                         rendering->setLearnedSkybox(std::move(snap), auto_enable);
                         if (has_bg_shell) {
                             rendering->deactivateAutoSkyboxMode();
@@ -2113,8 +2113,8 @@ namespace lfs::vis::project {
                 if (!hasMatchingEmbeddedDecision(project, node->uuid, fourcc)) {
                     const std::string reason =
                         node->type == lfs::core::NodeType::SPLAT &&
-                                node->name == lfs::core::kSkyboxBackgroundNodeName
-                            ? "generated skybox background shell"
+                                lfs::core::is_skybox_background_node_name(node->name)
+                            ? "generated skysphere background shell"
                             : "project-owned scene payload";
                     if (auto decision = project.upsert_embed_decision({
                             .uuid = node->uuid,
@@ -9497,7 +9497,7 @@ namespace lfs::vis::project {
                     const bool auto_enable_skybox_on_open =
                         !hydration_report.checkpoint_params ||
                         hydration_report.checkpoint_params->optimization.bg_mode ==
-                            lfs::core::param::BackgroundMode::Skybox;
+                            lfs::core::param::BackgroundMode::Skysphere;
                     const auto payload_staged_at =
                         std::chrono::steady_clock::now();
                     if (project_open_job) {
@@ -9569,8 +9569,7 @@ namespace lfs::vis::project {
                                                                     std::move(appearance->controller), true);
                                     }
                                     bool has_bg_shell =
-                                        manager->getScene().getNode(
-                                            std::string(lfs::core::kSkyboxBackgroundNodeName)) != nullptr;
+                                        lfs::core::find_skybox_background_node(manager->getScene()) != nullptr;
                                     if (!has_bg_shell && skybox_snapshot && auto_enable_skybox_on_open &&
                                         lfs::core::skybox_snapshot_is_non_black(*skybox_snapshot)) {
                                         const auto view_mode =

@@ -276,7 +276,7 @@ namespace lfs::training {
                         image_bg = get_background_image_for_camera(cam->image_width(), cam->image_height());
                     else if (params_.optimization.bg_mode == core::param::BackgroundMode::Random)
                         image_bg = get_random_background_for_camera(cam->image_width(), cam->image_height(), background_step);
-                    else if (params_.optimization.bg_mode == core::param::BackgroundMode::Skybox)
+                    else if (params_.optimization.bg_mode == core::param::BackgroundMode::Skysphere)
                         image_bg = get_skybox_background_for_camera(*cam, background_step, nullptr);
                     if (params_.optimization.gut) {
                         auto rendered = gsplat_rasterize_forward(*cam, model, bg, 0, 0, 0, 0,

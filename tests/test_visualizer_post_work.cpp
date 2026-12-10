@@ -1902,7 +1902,7 @@ namespace lfs::vis {
             params.max_cap = 512;
             params.sh_degree = 0;
             params.enable_eval = false;
-            params.bg_mode = core::param::BackgroundMode::Skybox;
+            params.bg_mode = core::param::BackgroundMode::Skysphere;
             params.save_steps.clear();
             params.eval_steps.clear();
             params.start_refine = 0;
@@ -2183,7 +2183,7 @@ namespace lfs::vis {
             params.max_cap = 512;
             params.sh_degree = 0;
             params.enable_eval = false;
-            params.bg_mode = core::param::BackgroundMode::Skybox;
+            params.bg_mode = core::param::BackgroundMode::Skysphere;
             params.save_steps.clear();
             params.eval_steps.clear();
             params.start_refine = 0;

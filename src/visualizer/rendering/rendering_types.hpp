@@ -74,7 +74,7 @@ namespace lfs::vis {
     enum class EnvironmentBackgroundMode {
         SolidColor = 0,
         Equirectangular = 1,
-        Skybox = 2,
+        Skysphere = 2,
     };
 
     inline constexpr std::string_view kDefaultEnvironmentMapPath =
@@ -537,7 +537,7 @@ namespace lfs::vis {
         if (settings.environment_mode == EnvironmentBackgroundMode::Equirectangular) {
             return !settings.environment_map_path.empty();
         }
-        if (settings.environment_mode == EnvironmentBackgroundMode::Skybox) {
+        if (settings.environment_mode == EnvironmentBackgroundMode::Skysphere) {
             return has_learned_skybox;
         }
         return false;

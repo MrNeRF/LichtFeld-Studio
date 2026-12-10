@@ -826,7 +826,7 @@
     "options.bg.modulation": "Modulation",
     "options.bg.image": "Image",
     "options.bg.random": "Aléatoire",
-    "options.bg.skybox": "Skybox",
+    "options.bg.skybox": "Skysphere",
     "button.clear": "Effacer",
     "button.switch_edit_mode": "Mode Édition",
     "tooltip": {
@@ -889,7 +889,7 @@
           "modulation": "Fait varier un fond RGB uni avec des couleurs sinusoïdales au fil des étapes. Utilisez-le pour éviter qu'une zone vide/transparente se fixe sur une seule couleur, sans bruit complet.",
           "image": "Utilise l'image de fond choisie. Idéal quand l'entraînement doit correspondre à une plaque de fond connue.",
           "random": "Génère un bruit RGB par pixel à chaque étape. Utilisez-le pour empêcher fortement les régions transparentes de s'adapter à un fond fixe.",
-          "skybox": "Apprend un ciel lisse selon la direction du rayon derrière la scène. Utilisez-le en extérieur pour que le ciel et le fond lointain soient modélisés par le fond plutôt que par des splats flottants."
+          "skybox": "Apprend une skysphere lisse à partir de la direction des rayons derrière la scène. Utilisez-la pour les captures en extérieur afin que le ciel et l'arrière-plan lointain soient modélisés par la skysphere plutôt que par des splats flottants."
         },
         "resize_factor": {
           "1": "Entraîner à la résolution originale d'image",
@@ -1731,7 +1731,7 @@
       "environment_mode": {
         "solid_color": "Rendre avec une couleur de fond unie",
         "equirect": "Rendre avec une carte d'environnement HDR à 360°",
-        "skybox": "Afficher la skybox en harmoniques sphériques apprise lors de l'entraînement"
+        "skybox": "Rendre avec la skysphere en harmoniques sphériques apprise lors de l'entraînement"
       },
       "environment_map_preset": {
         "kloofendal": "Intégré : Kloofendal Pure Sky",
@@ -3196,7 +3196,7 @@
     "search_annotations": "Rechercher des annotations...",
     "solid_color": "Couleur unie",
     "equirectangular_hdri": "HDRI équirectangulaire",
-    "skybox": "Skybox",
+    "skybox": "Skysphere",
     "off": "Désactivé",
     "grid_plane_yz": "YZ",
     "grid_plane_xz": "XZ",

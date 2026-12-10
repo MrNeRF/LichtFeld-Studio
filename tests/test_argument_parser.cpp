@@ -78,8 +78,8 @@ TEST(ArgumentParserTest, TemporalTrainingRequiresAnExplicitHeadlessManifest) {
     EXPECT_FALSE((*parsed)->optimization.use_exposure_correction);
 
     auto skybox = **parsed;
-    skybox.optimization.bg_mode = lfs::core::param::BackgroundMode::Skybox;
-    EXPECT_NE(skybox.validate().find("skybox"), std::string::npos);
+    skybox.optimization.bg_mode = lfs::core::param::BackgroundMode::Skysphere;
+    EXPECT_NE(skybox.validate().find("skysphere"), std::string::npos);
 
     auto per_day = **parsed;
     per_day.optimization.session_colors = true;
@@ -2327,14 +2327,27 @@ TEST(ArgumentParserTest, TrainingParsesBackgroundModeSkybox) {
         "--output-path",
         output_path.c_str(),
         "--bg-mode",
-        "skybox"};
+        "skysphere"};
 
     auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
     ASSERT_TRUE(parsed.has_value()) << parsed.error();
 
-    EXPECT_EQ((*parsed)->optimization.bg_mode, lfs::core::param::BackgroundMode::Skybox);
+    EXPECT_EQ((*parsed)->optimization.bg_mode, lfs::core::param::BackgroundMode::Skysphere);
     EXPECT_FALSE((*parsed)->optimization.bg_modulation);
-    EXPECT_NE(lfs::core::args::optimization_cli_help("--bg-mode").find("skybox"), std::string::npos);
+    EXPECT_NE(lfs::core::args::optimization_cli_help("--bg-mode").find("skysphere"), std::string::npos);
+
+    const char* removed_argv[] = {
+        "LichtFeld-Studio",
+        "--headless",
+        "--data-path",
+        data_path.c_str(),
+        "--output-path",
+        output_path.c_str(),
+        "--bg-mode",
+        "skybox"};
+    auto parsed_removed = lfs::core::args::parse_args_and_params(
+        static_cast<int>(std::size(removed_argv)), removed_argv);
+    EXPECT_FALSE(parsed_removed.has_value());
 }
 
 TEST(ArgumentParserTest, TrainingDepthCoherenceRegDefaultOverrideAndValidation) {

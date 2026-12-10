@@ -826,7 +826,7 @@
     "options.bg.modulation": "Modulatie",
     "options.bg.image": "Afbeelding",
     "options.bg.random": "Willekeurig",
-    "options.bg.skybox": "Skybox",
+    "options.bg.skybox": "Skysphere",
     "button.clear": "Wissen",
     "button.switch_edit_mode": "Bewerkingsmodus",
     "tooltip": {
@@ -889,7 +889,7 @@
           "modulation": "Varieert een solide RGB-achtergrond met sinusvormige kleuren. Gebruik wanneer lege/transparante gebieden niet op een vaste kleur mogen vastlopen, maar volledige ruis te agressief is.",
           "image": "Gebruikt de geselecteerde achtergrondafbeelding. Het beste wanneer training moet aansluiten op een bekende background plate.",
           "random": "Genereert elke stap per-pixel RGB-ruis. Gebruik wanneer je sterk wilt voorkomen dat transparante regio’s op een vaste achtergrond fitten.",
-          "skybox": "Leert een gladde lucht uit de straalrichting achter de scène. Gebruik bij buitenopnamen, zodat lucht en verre achtergrond door de achtergrond worden gemodelleerd in plaats van door zwevende splats."
+          "skybox": "Leert een vloeiende skysphere uit de straalrichting achter de scène. Gebruik dit bij buitenopnamen zodat lucht en verre achtergrond door de skysphere worden gemodelleerd in plaats van door zwevende splats."
         },
         "resize_factor": {
           "1": "Trainen op originele afbeeldingsresolutie",
@@ -1731,7 +1731,7 @@
       "environment_mode": {
         "solid_color": "Renderen met effen achtergrondkleur",
         "equirect": "Renderen met 360° HDR-omgevingskaart",
-        "skybox": "Renderen met de tijdens training geleerde sferische-harmonische skybox"
+        "skybox": "Render met de tijdens training geleerde sferische-harmonische skysphere"
       },
       "environment_map_preset": {
         "kloofendal": "Ingebouwd: Kloofendal Pure Sky",
@@ -3196,7 +3196,7 @@
     "search_annotations": "Annotaties zoeken...",
     "solid_color": "Effen kleur",
     "equirectangular_hdri": "Equirectangulaire HDRI",
-    "skybox": "Skybox",
+    "skybox": "Skysphere",
     "off": "Uit",
     "grid_plane_yz": "YZ",
     "grid_plane_xz": "XZ",

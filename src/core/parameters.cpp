@@ -385,7 +385,9 @@ namespace lfs::core {
                         meta.setter(ref, std::any(value.get<size_t>()));
                         break;
                     case PropType::Enum: {
-                        const auto wire_value = value.get<std::string>();
+                        auto wire_value = value.get<std::string>();
+                        if (meta.id == "bg_mode" && wire_value == "skybox")
+                            wire_value = "skysphere";
                         const auto item = std::ranges::find_if(meta.enum_items, [&wire_value](const auto& candidate) {
                             const auto& candidate_wire = candidate.wire_value.empty()
                                                              ? candidate.identifier
@@ -466,6 +468,9 @@ namespace lfs::core {
                     LOG_WARN("Ignoring oversize_split_fraction: MRNF no longer reserves growth for oversized splats");
                 }
                 read_registered_optimization_properties(json, params, skip_missing);
+                if (json.contains("bg_mode")) {
+                    params.bg_modulation = (params.bg_mode == BackgroundMode::Modulation);
+                }
                 if (const auto image_count_scaler = stored_image_count_scaler(json, params.steps_scaler))
                     params.image_count_scaler = *image_count_scaler;
 
@@ -1303,8 +1308,8 @@ namespace lfs::core {
             if (optimization.enable_eval || optimization.enable_sparsity ||
                 !dataset.timelapse_images.empty())
                 return "Temporal training requires evaluation, sparsity, PPISP controller and timelapse to be disabled";
-            if (optimization.bg_mode == BackgroundMode::Skybox)
-                return "Temporal training does not support a learned skybox background";
+            if (optimization.bg_mode == BackgroundMode::Skysphere)
+                return "Temporal training does not support a learned skysphere background";
             if (optimization.use_depth_loss)
                 return "Temporal training does not support depth supervision";
             if (optimization.session_colors || optimization.colors_only || dataset.capture_day)
@@ -1615,7 +1620,8 @@ namespace lfs::core {
                 training_profile = std::string(kTrainingProfileLidar);
                 gut = false;
                 undistort = true;
-                bg_mode = BackgroundMode::Skybox;
+                bg_mode = BackgroundMode::Skysphere;
+                bg_modulation = false;
                 flat_init = true;
                 flat_init_ratio = 0.04f;
                 flat_init_tangent_scale = 1.0f;
@@ -1657,6 +1663,7 @@ namespace lfs::core {
                 gut = base.gut;
                 undistort = base.undistort;
                 bg_mode = base.bg_mode;
+                bg_modulation = (bg_mode == BackgroundMode::Modulation);
                 flat_init = base.flat_init;
                 flat_init_ratio = base.flat_init_ratio;
                 flat_init_tangent_scale = base.flat_init_tangent_scale;

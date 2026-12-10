@@ -826,7 +826,7 @@
     "options.bg.modulation": "调制",
     "options.bg.image": "图像",
     "options.bg.random": "随机",
-    "options.bg.skybox": "天空盒",
+    "options.bg.skybox": "天空球",
     "button.clear": "清除",
     "button.switch_edit_mode": "编辑模式",
     "tooltip": {
@@ -889,7 +889,7 @@
           "modulation": "用正弦颜色改变纯 RGB 背景。用于避免空/透明区域锁定到单一颜色，同时又不想使用过强的全噪声。",
           "image": "使用选定的背景图。适合训练需要匹配已知 background plate 的情况。",
           "random": "每个 step 生成逐像素 RGB 噪声背景。用于强力防止透明区域拟合到任何固定背景。",
-          "skybox": "在场景后方根据光线方向学习平滑的天空。用于户外拍摄，使天空和远景由背景表示，而不是由漂浮的 splat 表示。"
+          "skybox": "根据场景后方的射线方向学习平滑的天空球。用于户外拍摄，使天空和远景由天空球建模，而不是由漂浮的 splat 组成。"
         },
         "resize_factor": {
           "1": "以原始图像分辨率训练",
@@ -1731,7 +1731,7 @@
       "environment_mode": {
         "solid_color": "使用纯色背景渲染",
         "equirect": "使用 360° HDR 环境贴图渲染",
-        "skybox": "使用训练学习到的球谐天空盒作为背景进行渲染"
+        "skybox": "使用训练中学到的球谐天空球进行渲染"
       },
       "environment_map_preset": {
         "kloofendal": "内置：Kloofendal Pure Sky",
@@ -3196,7 +3196,7 @@
     "search_annotations": "搜索注释...",
     "solid_color": "纯色",
     "equirectangular_hdri": "等距圆柱 HDRI",
-    "skybox": "天空盒",
+    "skybox": "天空球",
     "off": "关闭",
     "grid_plane_yz": "YZ",
     "grid_plane_xz": "XZ",

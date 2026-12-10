@@ -2174,7 +2174,7 @@ class BackgroundMode(enum.Enum):
 
     RANDOM = 3
 
-    SKYBOX = 4
+    SKYSPHERE = 4
 
 class OptimizationParams:
     def __init__(self) -> None: ...

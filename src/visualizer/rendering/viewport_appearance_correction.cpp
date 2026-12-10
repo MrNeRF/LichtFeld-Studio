@@ -371,7 +371,7 @@ namespace lfs::vis {
 
         std::shared_ptr<const lfs::rendering::CudaEnvironmentMap> env_map;
         const bool use_skybox_env =
-            needs_env && settings.environment_mode == EnvironmentBackgroundMode::Skybox;
+            needs_env && settings.environment_mode == EnvironmentBackgroundMode::Skysphere;
         lfs::rendering::EnvironmentCompositeBandParams env_params;
         if (needs_env) {
             if (use_skybox_env) {

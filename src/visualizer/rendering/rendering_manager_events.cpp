@@ -355,7 +355,7 @@ namespace lfs::vis {
             auto_enabled_skybox_trainer_ = nullptr;
             skybox_auto_enabled_on_open_ = false;
             project_environment_mode_explicit_ = false;
-            if (settings_.environment_mode == EnvironmentBackgroundMode::Skybox) {
+            if (settings_.environment_mode == EnvironmentBackgroundMode::Skysphere) {
                 settings_.environment_mode = EnvironmentBackgroundMode::SolidColor;
             }
             result = split_view_service_.handleSceneCleared(settings_);

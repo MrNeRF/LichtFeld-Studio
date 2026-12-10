@@ -203,7 +203,7 @@
           <select data-value="environment_mode">
             <option value="SOLID_COLOR" data-tooltip="tooltip.opt.environment_mode.solid_color">@tr:ui.solid_color</option>
             <option value="EQUIRECTANGULAR" data-tooltip="tooltip.opt.environment_mode.equirect">@tr:ui.equirectangular_hdri</option>
-            <option value="SKYBOX" data-tooltip="tooltip.opt.environment_mode.skybox">@tr:ui.skybox</option>
+            <option value="SKYSPHERE" data-tooltip="tooltip.opt.environment_mode.skybox">@tr:ui.skybox</option>
           </select>
         </div>
       </div>

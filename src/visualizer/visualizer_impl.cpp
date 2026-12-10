@@ -5291,7 +5291,7 @@ namespace lfs::vis {
             if ((event.success || event.user_stopped) && trainer_manager_) {
                 if (const auto* trainer = trainer_manager_->getTrainer();
                     trainer &&
-                    trainer->getParams().optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
+                    trainer->getParams().optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere) {
                     if (const auto snap = trainer->skybox_snapshot();
                         snap && lfs::core::skybox_snapshot_is_non_black(*snap)) {
                         const lfs::core::SkyboxShellOptions shell_opts =

@@ -1568,7 +1568,7 @@ namespace lfs::training {
             config.lr = params_.optimization.ppisp_lr;
             config.warmup_steps = params_.optimization.ppisp_warmup_steps;
             if (exposure_correction) {
-                if ((lidar_exposure || params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) &&
+                if ((lidar_exposure || params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere) &&
                     config.warmup_steps == lfs::core::param::OptimizationParameters{}.ppisp_warmup_steps) {
                     config.warmup_steps = std::min(config.warmup_steps, 100);
                 }
@@ -2698,7 +2698,7 @@ namespace lfs::training {
             for (const auto& rec : *nodes) {
                 if (rec.uuid == **train_uuid)
                     model_rec = &rec;
-                if (rec.type == "splat" && rec.name == lfs::core::kSkyboxBackgroundNodeName)
+                if (rec.type == "splat" && lfs::core::is_skybox_background_node_name(rec.name))
                     existing_bg = &rec;
             }
             if (!model_rec)
@@ -2730,8 +2730,16 @@ namespace lfs::training {
             if (auto s = document.set_splat(bg_rec.uuid, payload); !s)
                 return lfs::Status::failure(std::move(s).error().with_context(
                     "stage skybox background splat payload", LFS_SOURCE_SITE_CURRENT()));
+            if (!document.view().dom().get<bool>("render_settings.environment_mode_explicit").value_or(false)) {
+                if (auto s = document.edit_view().dom().set("render_settings.environment_mode", 0); !s)
+                    return lfs::Status::failure(std::move(s).error().with_context(
+                        "stage skysphere view environment mode", LFS_SOURCE_SITE_CURRENT()));
+                if (auto s = document.edit_view().dom().set("render_settings.environment_mode_explicit", true); !s)
+                    return lfs::Status::failure(std::move(s).error().with_context(
+                        "stage skysphere view explicit flag", LFS_SOURCE_SITE_CURRENT()));
+            }
             return stage_embedded_geometry_metadata(
-                document, bg_rec.uuid, "SPLT", "generated skybox background shell");
+                document, bg_rec.uuid, "SPLT", "generated skysphere background shell");
         }
 
         struct StagedTrainingExtraSplat {
@@ -2836,7 +2844,7 @@ namespace lfs::training {
 
     lfs::Status Trainer::prune_outside_skybox(const int terminal_iteration) {
         if (!strategy_ || !skybox_ || skybox_->is_closed_black() ||
-            params_.optimization.bg_mode != lfs::core::param::BackgroundMode::Skybox) {
+            params_.optimization.bg_mode != lfs::core::param::BackgroundMode::Skysphere) {
             return {};
         }
         publish_skybox_snapshot();
@@ -2920,7 +2928,7 @@ namespace lfs::training {
         const auto adam_state = make_shell_adam_state(
             strategy_->get_optimizer(), static_cast<size_t>(model.size()), training_stream_);
         const bool allow_distant_sky =
-            (step_params.bg_mode != lfs::core::param::BackgroundMode::Skybox) ||
+            (step_params.bg_mode != lfs::core::param::BackgroundMode::Skysphere) ||
             !skybox_ || skybox_->is_closed_black();
         const std::array<float, 3> sky_up =
             skybox_ ? skybox_->up_axis() : std::array<float, 3>{0.0f, -1.0f, 0.0f};
@@ -4447,7 +4455,7 @@ namespace lfs::training {
                 }
             }
 
-            if (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
+            if (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere) {
                 auto& sky = ensure_skybox();
                 if (!params_.resume_checkpoint.has_value() && !params_.resume_project.has_value() && train_dataset_) {
                     sky.fit_parallax_prior(train_dataset_->get_cameras());
@@ -4584,7 +4592,7 @@ namespace lfs::training {
             evaluator_->set_background_image([this](const lfs::core::Camera& reference,
                                                     const lfs::core::Camera& render_camera) -> lfs::core::Tensor {
                 const auto& opt = params_.optimization;
-                if (opt.bg_mode != lfs::core::param::BackgroundMode::Skybox || !skybox_)
+                if (opt.bg_mode != lfs::core::param::BackgroundMode::Skysphere || !skybox_)
                     return {};
                 // A reference composited over the solid background is scored against that background.
                 if (opt.mask_mode == lfs::core::param::MaskMode::None && opt.use_alpha_as_mask && reference.has_alpha())
@@ -4952,7 +4960,7 @@ namespace lfs::training {
                     auto& model = strategy_->get_model();
                     auto& background = background_;
                     lfs::core::Tensor metric_bg_image;
-                    if (opt_params.bg_mode == lfs::core::param::BackgroundMode::Skybox && skybox_ &&
+                    if (opt_params.bg_mode == lfs::core::param::BackgroundMode::Skysphere && skybox_ &&
                         !(opt_params.mask_mode == lfs::core::param::MaskMode::None &&
                           opt_params.use_alpha_as_mask && camera.has_alpha())) {
                         skybox_->render(render_camera, metric_bg_image);
@@ -5314,7 +5322,7 @@ namespace lfs::training {
                 LOG_ERROR("{}", result.error().user_message());
         }
         // A sky learned earlier in the run is kept when the mode switches away and back.
-        if (initialized_ && params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
+        if (initialized_ && params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere) {
             (void)ensure_skybox();
             publish_skybox_snapshot();
         } else {
@@ -6483,7 +6491,7 @@ namespace lfs::training {
                         .uuid = target_uuid,
                         .payload = std::make_shared<const lfs::io::project::SplatChapterPayload>(
                             std::move(*captured)),
-                        .is_skybox_background = node->name == lfs::core::kSkyboxBackgroundNodeName,
+                        .is_skybox_background = lfs::core::is_skybox_background_node_name(node->name),
                     });
                 } else if (node->type == lfs::core::NodeType::POINTCLOUD) {
                     if (!node->point_cloud) {
@@ -6532,7 +6540,7 @@ namespace lfs::training {
         }
         const bool headless_default_skybox_view =
             checkpoint_params.optimization.bg_mode ==
-                lfs::core::param::BackgroundMode::Skybox &&
+                lfs::core::param::BackgroundMode::Skysphere &&
             skybox_ && !skybox_->is_closed_black();
         std::shared_ptr<lfs::io::project::SplatChapterPayload> skybox_shell_payload;
         if (headless_default_skybox_view && !chapters->document_context && strategy_) {
@@ -8319,7 +8327,7 @@ namespace lfs::training {
                     LFS_VRAM_SCOPE("train.random_background");
                     LOG_VRAM_DIFF("train.random_background");
                     bg_image = get_random_background_for_camera(cam->image_width(), cam->image_height(), iter);
-                } else if (step_params.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
+                } else if (step_params.bg_mode == lfs::core::param::BackgroundMode::Skysphere) {
                     LFS_VRAM_SCOPE("train.skybox_background");
                     LOG_VRAM_DIFF("train.skybox_background");
                     // RGBA targets composited over solid background match held-out eval and avoid sky self-feedback.
@@ -8381,7 +8389,7 @@ namespace lfs::training {
                 lfs::core::Tensor stable_gt = gt_image;
                 if (rgba_solid_composite) {
                     const lfs::core::Tensor& composite_bg =
-                        step_params.bg_mode == lfs::core::param::BackgroundMode::Skybox
+                        step_params.bg_mode == lfs::core::param::BackgroundMode::Skysphere
                             ? background_
                             : (bg_image.is_valid() ? bg_image : bg);
                     gt_image = kernels::composite_over_background(gt_image, pipelined_mask_, composite_bg);
@@ -8458,7 +8466,7 @@ namespace lfs::training {
                 auto* const learning_fit = update_gaussians_this_iter && !in_sparsification ? fit : nullptr;
                 // The sky follows the photos under the same rule (closed-black locks are invariant).
                 const bool skybox_learns = update_gaussians_this_iter && !in_sparsification && !in_popspa &&
-                                           step_params.bg_mode == lfs::core::param::BackgroundMode::Skybox &&
+                                           step_params.bg_mode == lfs::core::param::BackgroundMode::Skysphere &&
                                            !closed_black_skybox;
                 const bool run_fastgs_gaussian_backward =
                     fastgs_path &&
@@ -11309,7 +11317,7 @@ namespace lfs::training {
                                     hidden_noise.emplace(strategy_->get_model().opacity_raw(), 0, noise_rows, kHiddenOpacity);
                                 RenderOutput rendered_timelapse_output;
                                 lfs::core::Tensor timelapse_bg_image;
-                                if (step_params.bg_mode == lfs::core::param::BackgroundMode::Skybox && skybox_ &&
+                                if (step_params.bg_mode == lfs::core::param::BackgroundMode::Skysphere && skybox_ &&
                                     !(step_params.mask_mode == lfs::core::param::MaskMode::None &&
                                       step_params.use_alpha_as_mask && cam_to_use->has_alpha()) &&
                                     !(skybox_->is_closed_black() &&
@@ -11536,7 +11544,7 @@ namespace lfs::training {
                               .invert_masks = params_.optimization.invert_masks,
                               .mask_threshold = params_.optimization.mask_threshold,
                               .use_alpha_as_mask = params_.optimization.use_alpha_as_mask,
-                              .skybox = (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox && skybox_)
+                              .skybox = (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere && skybox_)
                                             ? skybox_.get()
                                             : nullptr,
                               .couple_rigs = pose_refinement_->is_rig_coupled(),
@@ -12543,7 +12551,7 @@ namespace lfs::training {
                 append_terminal_error(std::move(cropped).error());
         }
         if (!terminal_error && !user_stopped &&
-            params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
+            params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere) {
             if (auto pruned = prune_outside_skybox(terminal_iteration); !pruned)
                 append_terminal_error(std::move(pruned).error());
         }
@@ -12773,7 +12781,7 @@ namespace lfs::training {
                 attach_train_stamp(std::move(*terminal_error)));
         }
         if (skybox_ && skybox_->step_count() > 0 &&
-            params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
+            params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere) {
             const auto existing_snap = skybox_snapshot();
             std::optional<lfs::core::SkyboxShellBounds> preserved_bounds;
             if (existing_snap && existing_snap->shell_radius > 0.0f) {
@@ -13333,7 +13341,7 @@ namespace lfs::training {
         if (restore_popspa && !popspa_optimizer_)
             initialize_popspa_optimizer();
         // Only allocate CUDA skybox buffers when loading a skybox checkpoint or Skybox mode is active.
-        if (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox || has_skybox_block)
+        if (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere || has_skybox_block)
             ensure_skybox();
         auto result = lfs::training::load_checkpoint(
             source, source_bytes, *strategy_, params_,
@@ -13357,7 +13365,7 @@ namespace lfs::training {
         adopt_legacy_view_uids();
         if (!params_.optimization.calibration_correction)
             calibration_correction_.reset();
-        if (params_.optimization.bg_mode != lfs::core::param::BackgroundMode::Skybox) {
+        if (params_.optimization.bg_mode != lfs::core::param::BackgroundMode::Skysphere) {
             skybox_bg_buffer_ = {};
             eval_skybox_bg_buffer_ = {};
             if (skybox_ && skybox_->step_count() > 0) {
