@@ -460,6 +460,8 @@ class CaptureController(SlamHandoffMixin):
         return self._clip_span(self.active_clip_index() if index is None else index)
 
     def _clip_span(self, index):
+        if not 0 <= index < len(self.clips):
+            return None
         clip = self.clips[index]
         first = int(clip["start_frame"])
         stop = min(len(self.frame_times), first + int(clip["frame_count"]))
@@ -517,8 +519,13 @@ class CaptureController(SlamHandoffMixin):
         if self._manual_exclusions is None:
             return
         spans = list(self._manual_exclusions)
-        for index in self._clip_trims.keys() | self._excluded_clips:
-            first, stop = self._clip_span(index)
+        for index in tuple(self._clip_trims.keys() | self._excluded_clips):
+            span = self._clip_span(index)
+            if span is None:
+                self._clip_trims.pop(index, None)
+                self._excluded_clips.discard(index)
+                continue
+            first, stop = span
             if index in self._excluded_clips:
                 spans.append(lf.capture.CaptureSpan(self._frame_boundary(first), self._frame_boundary(stop)))
                 continue
@@ -527,6 +534,7 @@ class CaptureController(SlamHandoffMixin):
                 if a < b:
                     spans.append(lf.capture.CaptureSpan(self._frame_boundary(a), self._frame_boundary(b)))
         self.capture_range.excluded_spans = spans
+        self.capture_range.normalize(self.duration)
 
     def _edit_manual_range(self, operation, *args):
         if self._manual_exclusions is None:
@@ -554,14 +562,14 @@ class CaptureController(SlamHandoffMixin):
         self._sync_range_fields()
         self.touch()
 
-    def set_clip_edge(self, edge, seconds):
+    def set_clip_edge(self, edge, seconds, clip_index=None):
         if self.loading or self.stage != 2:
             return
-        span = self.review_clip_span()
+        index = self.active_clip_index() if clip_index is None else int(clip_index)
+        span = self.review_clip_span(index)
         if span is None:
             (self.set_in if edge == "in" else self.set_out)(seconds)
             return
-        index = self.active_clip_index()
         if index in self._excluded_clips:
             return
         self._begin_clip_edits()
@@ -1043,7 +1051,16 @@ class CaptureController(SlamHandoffMixin):
         )
         self.camera.tween_to(eye, tgt, duration, then)
 
+    def _stop_timeline_transport(self) -> None:
+        try:
+            panel = lf.ui.get_panel_object("lfs.capture_timeline")
+        except Exception:
+            panel = None
+        if panel is not None and hasattr(panel, "stop_transport"):
+            panel.stop_transport()
+
     def close_capture(self) -> None:
+        self._stop_timeline_transport()
         self.cancel_mask_range()
         sam = self.sam
         sam.close()
@@ -1240,8 +1257,13 @@ class CaptureController(SlamHandoffMixin):
     def exclude_around_playhead(self, half_width_s: float = 2.0) -> None:
         if self.duration <= 0.0:
             return
-        a = max(self.range_in, self.playhead - half_width_s)
-        b = min(self.range_out, self.playhead + half_width_s)
+        lo, hi = self.range_in, self.range_out
+        span = self.review_clip_span()
+        if span is not None and self.frame_times:
+            lo = max(lo, float(self.frame_times[span[0]]))
+            hi = min(hi, float(self.frame_times[span[1] - 1]))
+        a = max(lo, self.playhead - half_width_s)
+        b = min(hi, self.playhead + half_width_s)
         if b > a:
             self.exclude_span(a, b)
 
@@ -1301,6 +1323,8 @@ class CaptureController(SlamHandoffMixin):
             overrides = {start: density for start, density in self.capture_range.clip_density if start != first}
             if mode == "every2":
                 overrides[first] = modes.EVERY_NTH
+            self.density = "all"
+            self.capture_range.density = modes.ALL
             self.capture_range.every_n = 2
             self.capture_range.clip_density = sorted(overrides.items())
         else:

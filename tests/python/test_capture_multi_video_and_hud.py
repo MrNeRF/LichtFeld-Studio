@@ -164,6 +164,32 @@ def test_capture_transport_open_failure_requests_exact_preview(capture_modules, 
     assert panel._transport is None
 
 
+def test_capture_timeline_visibility_hide_closes_transport(capture_modules, monkeypatch):
+    transport = Mock()
+    source = object()
+    state = SimpleNamespace(
+        source=source,
+        loading=False,
+        frame=7,
+        displayed=(2, "old", None),
+        pool=Mock(),
+        request_frame_decode=Mock(),
+    )
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: state)
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+    panel._transport = transport
+    panel._transport_source = source
+    panel._playing = True
+
+    panel.on_visibility_changed(False)
+
+    assert panel._transport is None
+    assert not panel._playing
+    transport.pause.assert_called_once_with()
+    state.pool.submit.assert_called_once_with(transport.close)
+    state.request_frame_decode.assert_called_once_with(7)
+
+
 def test_hud_reads_live_kf_and_loops_without_timeline_or_shown_state(capture_modules):
     hud = capture_modules.hud.CaptureHudOverlay
     ctrl = capture_modules.controller.CaptureController()
