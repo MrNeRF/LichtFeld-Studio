@@ -1056,6 +1056,42 @@ TEST_F(SelectionServiceInteractionsTest, CommandRingSelectionUsesHoveredGaussian
     EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{0, 1}));
 }
 
+TEST_F(SelectionServiceInteractionsTest, IsolationReusesThePickingViewAndInvalidatesItOnSelectionChange) {
+    auto settings = rendering_manager_->getSettings();
+    settings.isolate_selected_gaussians = true;
+    rendering_manager_->updateSettings(settings);
+    set_initial_selection({1, 0});
+    const auto canonical = rendering_manager_->buildSelectionRenderState(*scene_manager_);
+    const auto first = rendering_manager_->buildSelectionRenderState(*scene_manager_, true);
+    ASSERT_NE(first.combined_model, nullptr);
+    ASSERT_NE(first.combined_model, canonical.combined_model);
+    EXPECT_EQ(first.combined_model->deleted().cpu().to_vector_bool(), (std::vector<bool>{false, true}));
+    EXPECT_EQ(rendering_manager_->buildSelectionRenderState(*scene_manager_, true).combined_model, first.combined_model);
+
+    ASSERT_TRUE(service_->invertFiltered().success);
+    EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{0, 1}));
+    const auto second = rendering_manager_->buildSelectionRenderState(*scene_manager_, true);
+    ASSERT_NE(second.combined_model, nullptr);
+    EXPECT_NE(second.combined_model->deleted_mask_version(), first.combined_model->deleted_mask_version());
+    EXPECT_EQ(second.combined_model->deleted().cpu().to_vector_bool(), (std::vector<bool>{true, false}));
+    EXPECT_FALSE(canonical.combined_model->has_deleted_mask());
+
+    set_initial_selection({0, 0});
+    const auto cleared = rendering_manager_->buildSelectionRenderState(*scene_manager_, true);
+    EXPECT_EQ(cleared.combined_model, canonical.combined_model);
+}
+
+TEST_F(SelectionServiceInteractionsTest, IsolationSkipsHiddenColorPickCandidates) {
+    auto settings = rendering_manager_->getSettings();
+    settings.isolate_selected_gaussians = true;
+    rendering_manager_->updateSettings(settings);
+    set_initial_selection({0, 1});
+    service_->setTestingScreenPositions(make_screen_positions({10.0f, 10.0f, 15.0f, 10.0f}));
+    const auto result = service_->selectByColorAt(10.0f, 10.0f, lfs::vis::SelectionMode::Replace, {}, -1);
+    ASSERT_TRUE(result.success) << result.error;
+    EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{0, 1}));
+}
+
 TEST_F(SelectionServiceInteractionsTest, DeletingAllRowsOfASequenceFramePreservesTheFrameAcrossUndo) {
     auto& scene = scene_manager_->getScene();
     const auto sequence = scene.addPlySequence("sequence", lfs::core::NULL_NODE, 2);

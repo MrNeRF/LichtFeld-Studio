@@ -51,6 +51,12 @@ asset, a selected row follows its trajectory. Deleting the selection removes tho
 for their duration. In a PLY frame sequence, each frame owns its Gaussian rows.
 A selection made on one frame does not identify corresponding rows in another file.
 
+Use **Select > Isolate Selected Gaussians** to inspect selected rows in the main
+editing viewport. The preview follows committed selection changes and scrubbing.
+Clearing the selection restores the full viewport. Invert Selection still finds
+the complement within the usual selection scope. The preview does not edit the
+project or affect asset export.
+
 ## Confirm The Result
 
 ```json

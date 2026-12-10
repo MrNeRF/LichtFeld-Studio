@@ -37,6 +37,7 @@ namespace lfs::vis {
         p.selection_outline_threshold = s.selection_outline_threshold;
         p.selection_outline_holes = s.selection_outline_holes;
         p.selection_outline_color = detail::to_array(s.selection_outline_color);
+        p.isolate_selected_gaussians = s.isolate_selected_gaussians;
         p.desaturate_unselected = s.desaturate_unselected;
         p.desaturate_cropping = s.desaturate_cropping;
         p.hide_outside_depth_box = s.hide_outside_depth_box;
@@ -140,6 +141,7 @@ namespace lfs::vis {
         s.selection_outline_threshold = p.selection_outline_threshold;
         s.selection_outline_holes = p.selection_outline_holes;
         s.selection_outline_color = detail::to_vec3(p.selection_outline_color);
+        s.isolate_selected_gaussians = p.isolate_selected_gaussians;
         s.desaturate_unselected = p.desaturate_unselected;
         s.desaturate_cropping = p.desaturate_cropping;
         s.hide_outside_depth_box = p.hide_outside_depth_box;

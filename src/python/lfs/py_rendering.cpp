@@ -815,6 +815,8 @@ namespace lfs::python {
         add_float(&Proxy::selection_outline_threshold, "selection_outline_threshold", "Threshold", "Outline appearance", 0.5, 0.05, 0.95);
         add_bool(&Proxy::selection_outline, "selection_outline", "Selection Outline",
                  "Outline selected splat objects using precise per-pixel rendering", false);
+        add_bool(&Proxy::isolate_selected_gaussians, "isolate_selected_gaussians", "Isolate Selected Gaussians",
+                 "Preview only the selected Gaussians in the viewport", false);
         add_bool(&Proxy::desaturate_unselected, "desaturate_unselected", "Desaturate Unselected",
                  "Desaturate unselected PLYs when one is selected", false);
         add_bool(&Proxy::desaturate_cropping, "desaturate_cropping", "Desaturate Cropping",
@@ -1013,7 +1015,7 @@ namespace lfs::python {
         const std::string& name, nb::object value,
         const bool mark_session_dirty) {
         std::optional<std::any> previous_value;
-        if (mark_session_dirty) {
+        if (mark_session_dirty && name != "isolate_selected_gaussians") {
             previous_value = prop_.get_value(name);
         }
         prop_.setattr(name, value);

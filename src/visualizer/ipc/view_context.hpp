@@ -88,6 +88,7 @@ namespace lfs::vis {
         float selection_outline_threshold = 0.5f;
         bool selection_outline_holes = true;
         std::array<float, 3> selection_outline_color{0.0f, 0.604f, 0.733f};
+        bool isolate_selected_gaussians = false; // Viewport preview only.
         bool desaturate_unselected = false;
         bool desaturate_cropping = false;
         bool hide_outside_depth_box = false;
