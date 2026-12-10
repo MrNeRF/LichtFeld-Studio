@@ -197,6 +197,18 @@ TEST(MirrorPrecisionTest, CentroidRejectsMismatchedSelectionSize) {
     EXPECT_THROW((void)compute_selection_center(model, mask), std::exception);
 }
 
+TEST(MirrorPrecisionTest, MismatchedTemporalMaskLeavesGeometryAndMotionUnchanged) {
+    auto model = mirror_model({1, 2, 3, 3, 4, 5});
+    model.temporal_time_range = TemporalSplatTimeRange{0.0, 1.0};
+    model.temporal_rows = std::make_shared<std::vector<TemporalSplatRow>>(2);
+    const auto motion = model.temporal_rows;
+    const auto before = model.means().cpu().to_vector();
+    const auto mask = Tensor::from_vector({0.0f, 0.0f, 1.0f}, {3}, Device::CUDA);
+    EXPECT_THROW(mirror_gaussians(model, mask, MirrorAxis::X, glm::vec3(0.0f)), std::invalid_argument);
+    EXPECT_EQ(model.means().cpu().to_vector(), before);
+    EXPECT_EQ(model.temporal_rows, motion);
+}
+
 TEST(MirrorPrecisionTest, ReflectsSelectedTemporalPosesOnEveryAxis) {
     for (const bool quartic : {false, true}) {
         for (int axis = 0; axis < 3; ++axis) {
@@ -213,7 +225,7 @@ TEST(MirrorPrecisionTest, ReflectsSelectedTemporalPosesOnEveryAxis) {
                 row[i] = 0.071 * static_cast<double>(i);
             model.temporal_rows = rows;
             model.temporal_time_range = TemporalSplatTimeRange{0.0, 2.0};
-            const auto mask = Tensor::from_vector({1.0f, 0.0f}, {2}, Device::CUDA).to(DataType::UInt8);
+            const auto mask = Tensor::from_vector({1.0f, 0.0f}, {2, 1}, Device::CUDA).to(DataType::UInt8);
             mirror_gaussians(model, mask, static_cast<MirrorAxis>(axis), center);
 
             auto reflected_mean = mean;

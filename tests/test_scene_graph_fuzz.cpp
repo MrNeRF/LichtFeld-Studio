@@ -437,6 +437,23 @@ namespace {
         EXPECT_FALSE(scene.getNodeById(still)->payload_diverged);
     }
 
+    TEST_F(SceneGraphRegression, MirrorExcludesCpuSoftDeletedRowsFromPivotAndEdit) {
+        auto& scene = manager_->getScene();
+        auto model = make_cpu_splat(3, 0.0f);
+        const auto deleted = Tensor::from_vector({0.0f, 0.0f, 1.0f}, {3}, Device::CPU).ne(0);
+        model->soft_delete(deleted);
+        ASSERT_EQ(model->deleted().device(), Device::CPU);
+        const auto id = scene.addSplat("cpu", std::move(model));
+        manager_->selectNode(id);
+        ASSERT_TRUE(manager_->executeMirror(lfs::core::MirrorAxis::X));
+        const auto& mirrored = *scene.getNodeById(id)->model;
+        const auto positions = mirrored.means_raw().to_vector();
+        EXPECT_FLOAT_EQ(positions[0], 1.0f);
+        EXPECT_FLOAT_EQ(positions[3], 0.0f);
+        EXPECT_FLOAT_EQ(positions[6], 2.0f);
+        EXPECT_EQ(mirrored.deleted().to_vector_bool(), (std::vector<bool>{false, false, true}));
+    }
+
     TEST_F(SceneGraphRegression, MirrorSequenceEditsOnlyDisplayedFrame) {
         auto& scene = manager_->getScene();
         const auto sequence = scene.addPlySequence("sequence", lfs::core::NULL_NODE, 2);

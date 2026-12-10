@@ -7262,7 +7262,7 @@ namespace lfs::vis {
             } else {
                 mask = core::Tensor::ones({model.size()}, device, core::DataType::Bool);
             }
-            if (model.deleted_mask_matches_size()) {
+            if (model.has_deleted_mask() && model.deleted().numel() == model.size()) {
                 auto live = model.deleted().logical_not();
                 if (live.device() != device)
                     live = live.to(device);

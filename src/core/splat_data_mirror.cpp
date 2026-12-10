@@ -97,6 +97,13 @@ namespace lfs::core {
             return true;
         }();
 
+        Tensor selected_rows(const Tensor& mask, const size_t count, const Device device) {
+            if (!mask.is_valid() || mask.numel() != count) {
+                throw std::invalid_argument("Mirror selection mask must have one entry per Gaussian");
+            }
+            return mask.ne(0).reshape(TensorShape{count}).to(device).contiguous();
+        }
+
     } // namespace
 
     glm::vec3 compute_selection_center(const SplatData& splat_data, const Tensor& selection_mask) {
@@ -104,10 +111,7 @@ namespace lfs::core {
         if (!means.is_valid() || means.size(0) == 0)
             return glm::vec3(0.0f);
 
-        const auto selected = selection_mask.ne(0)
-                                  .reshape(TensorShape{means.size(0)})
-                                  .to(means.device())
-                                  .contiguous();
+        const auto selected = selected_rows(selection_mask, means.size(0), means.device());
         if (means.device() == Device::CUDA)
             return detail::selected_centroid_cuda(means.contiguous(), selected);
 
@@ -147,12 +151,11 @@ namespace lfs::core {
 
         const int a = static_cast<int>(axis);
         const auto device = means.device();
-        ensure_cache(device);
-
-        const auto selected = selection_mask.ne(0);
+        const auto selected = selected_rows(selection_mask, means.size(0), device);
         if (selected.sum_scalar() == 0)
             return;
 
+        ensure_cache(device);
         auto indices = selected.nonzero();
         if (indices.ndim() == 2)
             indices = indices.squeeze(1);

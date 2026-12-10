@@ -4,6 +4,7 @@
 #include "core/parameters.hpp"
 #include "core/splat_data.hpp"
 #include "core/splat_exportable_storage.hpp"
+#include "core/temporal_playback.hpp"
 #include "lfs/training/sh_value_codec.hpp"
 #include "lfs/training/sh_value_storage.hpp"
 #include "training/training_setup.hpp"
@@ -169,6 +170,34 @@ TEST(SplatDataCloneTest, CloneCarriesDeletedMask) {
     ASSERT_TRUE(copy.has_deleted_mask());
     EXPECT_EQ(copy.deleted_count(), model.deleted_count());
     EXPECT_EQ(copy.deleted().cpu().to_vector_bool(), model.deleted().cpu().to_vector_bool());
+}
+
+TEST(SplatDataCloneTest, SnapshotMigrationPreservesTemporalPlayback) {
+    auto model = make_random_sh3(kN);
+    model.temporal_rows = std::make_shared<std::vector<TemporalSplatRow>>(kN);
+    model.temporal_time_range = TemporalSplatTimeRange{0.0, 1.0};
+    auto timeline = std::make_shared<TemporalPlaybackTimeline>();
+    timeline->fps = 24.0;
+    timeline->frames = 25;
+    model.playback_timeline = timeline;
+    auto restored = model.clone();
+
+    int allocations = 0;
+    const SplatTensorAllocator allocator = [&](TensorShape shape, size_t capacity, DataType dtype, std::string_view) {
+        ++allocations;
+        return Tensor::zeros_direct(std::move(shape), capacity, Device::CUDA, dtype);
+    };
+    param::TrainingParameters params;
+    params.optimization.max_cap = 0;
+    const auto migrated = migrateTrainingModelToAllocator(params, restored, allocator);
+    ASSERT_TRUE(migrated.has_value()) << migrated.error();
+    EXPECT_GT(allocations, 0);
+    EXPECT_TRUE(restored.has_temporal_motion());
+    EXPECT_EQ(restored.temporal_rows, model.temporal_rows);
+    ASSERT_TRUE(restored.temporal_time_range);
+    EXPECT_DOUBLE_EQ(restored.temporal_time_range->first_seconds, 0.0);
+    EXPECT_DOUBLE_EQ(restored.temporal_time_range->last_seconds, 1.0);
+    EXPECT_EQ(restored.playback_timeline, model.playback_timeline);
 }
 
 TEST(SplatDataCloneTest, Q16CloneMigratesToExportableAllocator) {
