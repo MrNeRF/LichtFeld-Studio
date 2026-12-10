@@ -30,6 +30,7 @@ class CaptureExpandedPreview(Panel):
         model.bind_func("panoramic", lambda: bool(self._timeline and self._timeline._panorama_active))
         model.bind_func("can_panorama", lambda: bool(self._timeline and self._timeline._can_panorama(controller_mod.get())))
         model.bind_func("second_lens", lambda: controller_mod.get().lens_count > 1)
+        model.bind_func("can_transport", lambda: bool(self._timeline and self._timeline._can_transport(controller_mod.get())))
         model.bind_func("back_label", lambda: lf.ui.tr("video_extractor.step_backward"))
         model.bind_func("forward_label", lambda: lf.ui.tr("video_extractor.step_forward"))
         model.bind_func("play_label", self._play_label)
@@ -120,6 +121,9 @@ class CaptureExpandedPreview(Panel):
     def release_surfaces(self):
         if self._doc is None:
             return
+        panorama = self.panorama()
+        if panorama is not None and hasattr(panorama, "clear_capture_panorama"):
+            panorama.clear_capture_panorama()
         for lens in range(2):
             image = self._doc.get_element_by_id(f"capture-expanded-lens-{lens}")
             if image is not None:

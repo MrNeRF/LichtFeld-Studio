@@ -555,3 +555,42 @@ def test_capture_panorama_clears_stale_sources_and_refreshes_while_settling(capt
     capture_timeline.controller_mod.get = lambda: studio
     panel._toggle_panorama()
     panorama.clear_capture_panorama.assert_called_once_with()
+
+
+def test_capture_expanded_preview_clears_panorama_and_closes_when_dock_hides(capture_timeline):
+    panel = capture_timeline.CaptureTimelinePanel()
+    dock_pano = SimpleNamespace(
+        set_capture_panorama=Mock(),
+        reset_capture_panorama=Mock(),
+        clear_capture_panorama=Mock(),
+        copy_capture_panorama_view=Mock(),
+    )
+    exp_pano = SimpleNamespace(
+        set_capture_panorama=Mock(),
+        reset_capture_panorama=Mock(),
+        clear_capture_panorama=Mock(),
+        copy_capture_panorama_view=Mock(),
+    )
+    panel._doc = SimpleNamespace(get_element_by_id={"cs-panorama": dock_pano}.get)
+    source = SimpleNamespace(clip_index_for_frame=lambda _idx: 0)
+    studio = SimpleNamespace(
+        source=source, loading=False, stage=2, timeline_mode="range",
+        clips=[{"projection": "dual_fisheye"}], active_clip_index=lambda: 0,
+        lens_count=2, frame=0, displayed=(0, None, None), frame_preview_revision=1,
+        review_preview_dim=1024, request_frame_decode=Mock(), touch=Mock(),
+    )
+    capture_timeline.controller_mod.get = lambda: studio
+    capture_timeline.lf.ui.set_panel_enabled = Mock()
+    panel._panorama_active = True
+    panel._well_key = [("raw", source, 0, 0, 1), ("raw", source, 0, 1, 1)]
+    panel._well_src = ["lfs-vk://live0", "lfs-vk://live1"]
+
+    expanded = SimpleNamespace(panorama=lambda: exp_pano, release_surfaces=Mock())
+    panel.attach_expanded_preview(expanded)
+    dock_pano.clear_capture_panorama.assert_called_once_with()
+    exp_pano.copy_capture_panorama_view.assert_called_once_with(dock_pano)
+    exp_pano.set_capture_panorama.assert_called_once_with(source, 0, "lfs-vk://live0", "lfs-vk://live1")
+
+    panel.on_visibility_changed(False)
+    expanded.release_surfaces.assert_called_once_with()
+    capture_timeline.lf.ui.set_panel_enabled.assert_called_once_with("lfs.capture_preview", False)

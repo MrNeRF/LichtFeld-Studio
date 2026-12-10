@@ -206,6 +206,9 @@ class CaptureTimelinePanel(Panel):
 
     def on_visibility_changed(self, visible):
         if not visible:
+            if self.expanded_preview is not None:
+                self.expanded_preview.release_surfaces()
+                lf.ui.set_panel_enabled("lfs.capture_preview", False)
             self.stop_transport(restore_frame=True)
             self._finish_drag(controller_mod.get(), commit=False)
 
@@ -379,26 +382,28 @@ class CaptureTimelinePanel(Panel):
     def attach_expanded_preview(self, panel):
         if self.expanded_preview is panel:
             return
-        if self._doc is not None:
-            dock = self._doc.get_element_by_id("cs-panorama")
-            panorama = panel.panorama()
-            if dock is not None and panorama is not None:
-                panorama.copy_capture_panorama_view(dock)
+        dock = self._doc.get_element_by_id("cs-panorama") if self._doc is not None else None
+        panorama = panel.panorama() if hasattr(panel, "panorama") else None
+        if dock is not None and panorama is not None:
+            panorama.copy_capture_panorama_view(dock)
+        self._clear_panorama_element(dock)
         self.expanded_preview = panel
         s = controller_mod.get()
+        self._sync_panorama_surface(s, panorama)
         self._sync_review_quality(s)
         s.touch(rail=False)
 
     def detach_expanded_preview(self, panel, *, restore_view=True):
         if self.expanded_preview is not panel:
             return
-        if restore_view and self._doc is not None:
-            dock = self._doc.get_element_by_id("cs-panorama")
-            panorama = panel.panorama()
-            if dock is not None and panorama is not None:
-                dock.copy_capture_panorama_view(panorama)
+        dock = self._doc.get_element_by_id("cs-panorama") if self._doc is not None else None
+        panorama = panel.panorama() if hasattr(panel, "panorama") else None
+        if restore_view and dock is not None and panorama is not None:
+            dock.copy_capture_panorama_view(panorama)
+        self._clear_panorama_element(panorama)
         self.expanded_preview = None
         s = controller_mod.get()
+        self._sync_panorama_surface(s, dock)
         self._sync_review_quality(s)
         s.touch(rail=False)
 
@@ -554,6 +559,29 @@ class CaptureTimelinePanel(Panel):
             return key, comp, aspect
         return ("raw", s.source, idx, lens, s.frame_preview_revision), frame, aspect
 
+    def _sync_panorama_surface(self, s, panorama):
+        if panorama is None:
+            return
+        if not self._panorama_active or s.source is None or not getattr(s, "clips", ()):
+            self._clear_panorama_element(panorama)
+            return
+        index = s.active_clip_index()
+        key = (s.source, index)
+        if self._panorama_key != key:
+            panorama.reset_capture_panorama()
+            self._panorama_key = key
+        urls = []
+        for frame_key, url in zip(self._well_key, self._well_src):
+            if not frame_key or (
+                frame_key[0] == "raw" and s.source.clip_index_for_frame(frame_key[2]) != index
+            ):
+                url = ""
+            urls.append(url)
+        if any(urls):
+            panorama.set_capture_panorama(s.source, index, *urls)
+        else:
+            self._clear_panorama_element(panorama)
+
     def _update_wells(self, doc, s):
         for lens in range(2):
             el = doc.get_element_by_id(f"cs-img-{lens}")
@@ -580,26 +608,7 @@ class CaptureTimelinePanel(Panel):
 
         panorama = (self.expanded_preview.panorama() if self.expanded_preview is not None
                     else doc.get_element_by_id("cs-panorama"))
-        if panorama is not None:
-            if not self._panorama_active or s.source is None or not s.clips:
-                self._clear_panorama_element(panorama)
-            else:
-                index = s.active_clip_index()
-                key = (s.source, index)
-                if self._panorama_key != key:
-                    panorama.reset_capture_panorama()
-                    self._panorama_key = key
-                urls = []
-                for frame_key, url in zip(self._well_key, self._well_src):
-                    if not frame_key or (
-                        frame_key[0] == "raw" and s.source.clip_index_for_frame(frame_key[2]) != index
-                    ):
-                        url = ""
-                    urls.append(url)
-                if any(urls):
-                    panorama.set_capture_panorama(s.source, index, *urls)
-                else:
-                    self._clear_panorama_element(panorama)
+        self._sync_panorama_surface(s, panorama)
 
     def _cancel_film_work(self):
         if self._film_job is None:
