@@ -16,6 +16,7 @@
 #include "rendering/rendering_manager.hpp"
 #include "scene/scene_manager.hpp"
 #include "scene/viewer_splat_quantize.hpp"
+#include "selection/selection_service.hpp"
 #include <algorithm>
 #include <cassert>
 #include <chrono>
@@ -983,6 +984,8 @@ namespace lfs::vis {
             evict_excess();
             return;
         }
+        if (auto* selection = scene_manager.getSelectionService())
+            selection->onPlaybackFrameChanged();
         const auto set_frame_visibility = [&](const size_t index, const bool visible) {
             const auto& frame = sequence.frames[index];
             const auto resolved_node = resolvePlySequenceNode(scene, frame.node_uuid, frame.node_name);

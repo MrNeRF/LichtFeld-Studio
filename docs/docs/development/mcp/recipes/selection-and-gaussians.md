@@ -44,6 +44,13 @@ Other supported selection entry points:
 - `selection_ring`
 - `selection_by_description`
 
+## Animated splats
+
+Pause playback and select in the displayed pose. In a temporal PLY, TRiGS or Animated SOG
+asset, a selected row follows its trajectory. Deleting the selection removes those rows
+for their duration. In a PLY frame sequence, each frame owns its Gaussian rows.
+A selection made on one frame does not identify corresponding rows in another file.
+
 ## Confirm The Result
 
 ```json

@@ -379,6 +379,8 @@ namespace lfs::vis {
             CustomEffect, // the frame on screen ran a custom program, which may move them
         };
         [[nodiscard]] SplatMotion displayedSplatMotion() const;
+        [[nodiscard]] SceneRenderState buildSelectionRenderState(SceneManager& scene_manager);
+        [[nodiscard]] core::Tensor temporalSelectionVisibility(SceneManager& scene_manager);
 
         // Interactive edits validate changed environment maps before committing settings.
         [[nodiscard]] lfs::Result<void> updateSettingsFromUser(const RenderSettings& settings);

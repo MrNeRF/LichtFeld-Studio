@@ -1056,6 +1056,95 @@ TEST_F(SelectionServiceInteractionsTest, CommandRingSelectionUsesHoveredGaussian
     EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{0, 1}));
 }
 
+TEST_F(SelectionServiceInteractionsTest, DeletingAllRowsOfASequenceFramePreservesTheFrameAcrossUndo) {
+    auto& scene = scene_manager_->getScene();
+    const auto sequence = scene.addPlySequence("sequence", lfs::core::NULL_NODE, 2);
+    const auto first = scene.addSplat("first", make_test_splat({0.0f, 0.0f, 0.0f}), sequence);
+    const auto second = scene.addSplat("second", make_test_splat({0.0f, 0.0f, 0.0f}), sequence);
+    scene.setNodeVisibility(second, false);
+    scene_manager_->selectNode("first");
+    set_initial_selection({0, 0, 1, 0});
+
+    ASSERT_TRUE(scene_manager_->deleteSelectedGaussiansWithHistory());
+    const auto* frame = scene.getNodeById(first);
+    ASSERT_NE(frame, nullptr);
+    ASSERT_TRUE(frame->model);
+    EXPECT_TRUE(frame->payload_diverged);
+    EXPECT_EQ(deleted_values(*frame->model), (std::vector<bool>{true}));
+    EXPECT_TRUE(deleted_values(*scene.getNodeById(second)->model).empty());
+
+    ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
+    frame = scene.getNodeById(first);
+    ASSERT_NE(frame, nullptr);
+    EXPECT_FALSE(frame->payload_diverged);
+    EXPECT_EQ(frame->model->visible_count(), 1u);
+    ASSERT_TRUE(lfs::vis::op::undoHistory().redo().success);
+    EXPECT_EQ(deleted_values(*scene.getNodeById(first)->model), (std::vector<bool>{true}));
+}
+
+TEST_F(SelectionServiceInteractionsTest, DepthSelectionFollowsTheTemporalPoseInAMixedScene) {
+    auto moving = make_test_splat({2.0f, 0.0f, 0.0f});
+    lfs::core::TemporalSplatRow row{};
+    row[9] = -2.0; // Base linear velocity along X.
+    moving->temporal_rows = std::make_shared<std::vector<lfs::core::TemporalSplatRow>>(1, row);
+    moving->temporal_time_range = lfs::core::TemporalSplatTimeRange{0.0, 1.0};
+    ASSERT_NE(scene_manager_->getScene().addSplat("moving", std::move(moving)), lfs::core::NULL_NODE);
+
+    auto settings = rendering_manager_->getSettings();
+    settings.depth_filter_enabled = true;
+    settings.crop_filter_for_selection = false;
+    settings.depth_filter_min = {-0.25f, -0.25f, -0.25f};
+    settings.depth_filter_max = {0.25f, 0.25f, 0.25f};
+    rendering_manager_->updateSettings(settings);
+
+    rendering_manager_->setTemporalSplatTime(0.0);
+    ASSERT_TRUE(service_->selectAllFiltered().success);
+    EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{1, 0, 0}));
+    ASSERT_TRUE(service_->beginInteractiveSelection(
+        lfs::vis::SelectionShape::Rectangle, lfs::vis::SelectionMode::Replace, {0.0f, 0.0f}, 0.0f));
+    rendering_manager_->setTemporalSplatTime(1.0);
+    EXPECT_FALSE(service_->isInteractiveSelectionActive());
+    ASSERT_TRUE(service_->selectAllFiltered().success);
+    EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{1, 0, 1}));
+}
+
+TEST_F(SelectionServiceInteractionsTest, FilteredSelectionRespectsTheClipOnTheSourcesOwnClock) {
+    auto clip = make_test_splat({0.0f, 0.0f, 0.0f});
+    clip->temporal_rows = std::make_shared<std::vector<lfs::core::TemporalSplatRow>>(1);
+    clip->temporal_time_range = lfs::core::TemporalSplatTimeRange{0.0, 1.0};
+    auto timeline = std::make_shared<lfs::core::TemporalPlaybackTimeline>();
+    timeline->fps = 2.0;
+    timeline->frames = 3;
+    timeline->clips = {{.active_start = 1, .active_end = 3, .core_start = 1, .core_end = 3}};
+    timeline->groups = {{.rows = 1, .clip = 0}};
+    clip->playback_timeline = std::move(timeline);
+    auto& scene = scene_manager_->getScene();
+    const auto id = scene.addSplat("clip", std::move(clip));
+    ASSERT_NE(id, lfs::core::NULL_NODE);
+    const auto uuid = scene.getNodeById(id)->uuid;
+
+    rendering_manager_->setTemporalSplatTime(1.0, {{uuid, 0.0}});
+    service_->setTestingScreenPositions(make_screen_positions({10.0f, 10.0f, 20.0f, 20.0f, 15.0f, 15.0f}));
+    ASSERT_TRUE(service_->beginInteractiveSelection(
+        lfs::vis::SelectionShape::Rectangle, lfs::vis::SelectionMode::Replace, {0.0f, 0.0f}, 0.0f));
+    service_->updateInteractiveSelection({30.0f, 30.0f});
+    service_->refreshInteractivePreview();
+    const auto* preview = service_->interactivePreviewSelectionForTesting();
+    ASSERT_NE(preview, nullptr);
+    EXPECT_EQ(preview->cpu().to_vector_bool(), (std::vector<bool>{true, true, false}));
+    service_->cancelInteractiveSelection();
+    const auto color = service_->selectByColorAt(15.0f, 15.0f, lfs::vis::SelectionMode::Replace, {}, -1);
+    ASSERT_TRUE(color.success) << color.error;
+    EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{1, 1, 0}));
+    ASSERT_TRUE(service_->selectAllFiltered().success);
+    EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{1, 1, 0}));
+    ASSERT_TRUE(service_->applyMask(std::vector<uint8_t>{0, 0, 1}, lfs::vis::SelectionMode::Replace).success);
+    EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{0, 0, 1}));
+    rendering_manager_->setTemporalSplatTime(1.0, {{uuid, 0.5}});
+    ASSERT_TRUE(service_->selectAllFiltered().success);
+    EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{1, 1, 1}));
+}
+
 TEST_F(SelectionServiceInteractionsTest, ComparisonSelectAllFilteredStillAppliesDepthFilter) {
     ASSERT_NE(scene_manager_->getScene().addSplat(
                   "right",

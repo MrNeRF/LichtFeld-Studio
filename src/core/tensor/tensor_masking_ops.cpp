@@ -330,6 +330,7 @@ namespace lfs::core {
 
         if (device_ == Device::CUDA) {
             pin_operands({this, &dense_mask});
+            prepare_inputs_for_stream({this, &dense_mask}, stream());
             switch (dtype_) {
             case DataType::Float32:
                 tensor_ops::launch_masked_fill(ptr<float>(), dense_mask.ptr<unsigned char>(),

@@ -16,6 +16,7 @@
 #include "internal/viewport.hpp"
 #include "operation/undo_entry.hpp"
 #include "operation/undo_history.hpp"
+#include "operator/operator_registry.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include "rendering/model_renderability.hpp"
 #include "rendering/rendering_manager.hpp"
@@ -1549,7 +1550,7 @@ namespace lfs::vis {
         const auto inverted = current_active.logical_xor(toggle_mask);
 
         return commitSelection(
-            inverted, SelectionMode::Replace, node_mask, SelectionFilterState{}, "selection.invert.filtered");
+            inverted, SelectionMode::Replace, node_mask, SelectionFilterState{.displayed_rows_only = false}, "selection.invert.filtered");
     }
 
     SelectionResult SelectionService::applyMask(const std::vector<uint8_t>& mask, SelectionMode mode) {
@@ -1579,7 +1580,7 @@ namespace lfs::vis {
             return {false, 0, "Mask size mismatch"};
         }
 
-        return commitSelection(mask, mode, {}, SelectionFilterState{}, "selection.mask");
+        return commitSelection(mask, mode, {}, SelectionFilterState{.displayed_rows_only = false}, "selection.mask");
     }
 
     SelectionResult SelectionService::previewMask(const core::Tensor& mask, SelectionMode mode) {
@@ -1595,7 +1596,7 @@ namespace lfs::vis {
 
         SelectionCommitOptions options;
         options.push_undo = false;
-        return commitSelection(mask, mode, {}, SelectionFilterState{}, "selection.preview", options);
+        return commitSelection(mask, mode, {}, SelectionFilterState{.displayed_rows_only = false}, "selection.preview", options);
     }
 
     void SelectionService::beginStroke() {
@@ -1902,7 +1903,7 @@ namespace lfs::vis {
             // through to the production combined-model path.
         }
 
-        scene_state = scene_manager_->buildRenderState();
+        scene_state = rendering_manager_->buildSelectionRenderState(*scene_manager_);
         if (!hasRenderableGaussians(scene_state.combined_model)) {
             viewport_screen_positions_[panel_index].reset();
             viewport_screen_position_keys_[panel_index] = {};
@@ -2212,6 +2213,16 @@ namespace lfs::vis {
     void SelectionService::cancelInteractiveSelection() {
         clearInteractivePreviewState();
         interactive_selection_ = {};
+    }
+
+    void SelectionService::onPlaybackFrameChanged() {
+        passive_ring_preview_key_valid_ = false;
+        if (!interactive_selection_.active)
+            return;
+        if (op::operators().isModal(op::BuiltinOp::SelectionStroke))
+            op::operators().cancelModalOperator();
+        if (interactive_selection_.active)
+            cancelInteractiveSelection();
     }
 
     void SelectionService::updatePassiveRingHoverPreview(const glm::vec2 cursor_pos,
@@ -2741,7 +2752,7 @@ namespace lfs::vis {
             return nullptr;
         }
 
-        auto scene_state = scene_manager_->buildRenderState();
+        auto scene_state = rendering_manager_->buildSelectionRenderState(*scene_manager_);
         if (!scene_state.combined_model || scene_state.combined_model->size() == 0) {
             return nullptr;
         }
@@ -2832,7 +2843,7 @@ namespace lfs::vis {
         }
 
         auto render_lock = acquireLiveModelRenderLock(scene_manager_);
-        auto scene_state = scene_manager_->buildRenderState();
+        auto scene_state = rendering_manager_->buildSelectionRenderState(*scene_manager_);
         if (!scene_state.combined_model || scene_state.combined_model->size() == 0) {
             return std::nullopt;
         }
@@ -2861,7 +2872,19 @@ namespace lfs::vis {
             return std::nullopt;
         }
 
-        const auto hovered_result = pickProjectedGaussian(screen_positions, cursor_pos);
+        auto positions = screen_positions;
+        if (filters.displayed_rows_only && rendering_manager_ && screen_positions.is_valid() &&
+            screen_positions.ndim() == 2 && screen_positions.size(1) == 2) {
+            auto visible = rendering_manager_->temporalSelectionVisibility(*scene_manager_);
+            if (visible.is_valid() && visible.numel() == screen_positions.size(0)) {
+                if (visible.device() != screen_positions.device())
+                    visible = visible.to(screen_positions.device());
+                const auto hidden = visible.logical_not().unsqueeze(1);
+                positions = screen_positions.clone();
+                positions.masked_fill_(hidden, std::numeric_limits<float>::infinity());
+            }
+        }
+        const auto hovered_result = pickProjectedGaussian(positions, cursor_pos);
         if (!hovered_result) {
             return std::nullopt;
         }
@@ -3738,6 +3761,15 @@ namespace lfs::vis {
             return;
         }
 
+        if (filters.displayed_rows_only) {
+            auto visible = rendering_manager_->temporalSelectionVisibility(*scene_manager_);
+            if (visible.is_valid() && visible.numel() == selection.numel()) {
+                if (visible.device() != selection.device())
+                    visible = visible.to(selection.device());
+                selection.and_live_(visible.reshape(selection.shape()));
+            }
+        }
+
         if (nodeMaskRestrictsSelection(node_mask)) {
             LOG_TIMER("applyFilters.filter_selection_by_node_mask");
             if (const auto transform_indices = scene_manager_->getScene().getTransformIndices();
@@ -3770,7 +3802,10 @@ namespace lfs::vis {
             LOG_TIMER("applyCropFilter.acquireLiveModelRenderLock");
             return acquireLiveModelRenderLock(scene_manager_);
         }();
-        const auto* const model = scene_manager_->getModelForRendering();
+        auto render_state = rendering_manager_ ? rendering_manager_->buildSelectionRenderState(*scene_manager_) : scene_manager_->buildRenderState();
+        if (!rendering_manager_)
+            render_state.combined_model = scene_manager_->getModelForRendering();
+        const auto* const model = render_state.combined_model;
         if (!model || model->size() == 0) {
             return;
         }
@@ -3788,10 +3823,6 @@ namespace lfs::vis {
         const core::Tensor* crop_max_ptr = nullptr;
         bool crop_inverse = false;
 
-        const auto render_state = [&] {
-            LOG_TIMER("applyCropFilter.buildRenderState");
-            return scene_manager_->buildRenderState();
-        }();
         if (crop_box_transform && crop_box_min && crop_box_max) {
             crop_t_ptr = crop_box_transform;
             crop_min_ptr = crop_box_min;
@@ -3909,17 +3940,18 @@ namespace lfs::vis {
             return;
         }
 
+        const auto settings = rendering_manager_->getSettings();
+        if (!settings.depth_filter_enabled) {
+            return;
+        }
+
         auto render_lock = [&] {
             LOG_TIMER("applyDepthFilter.acquireLiveModelRenderLock");
             return acquireLiveModelRenderLock(scene_manager_);
         }();
-        const auto* const model = scene_manager_->getModelForRendering();
+        auto render_state = rendering_manager_->buildSelectionRenderState(*scene_manager_);
+        const auto* const model = render_state.combined_model;
         if (!model || model->size() == 0) {
-            return;
-        }
-
-        const auto settings = rendering_manager_->getSettings();
-        if (!settings.depth_filter_enabled) {
             return;
         }
 
@@ -3936,10 +3968,6 @@ namespace lfs::vis {
         const auto depth_max = core::Tensor::from_vector(
             {settings.depth_filter_max.x, settings.depth_filter_max.y, settings.depth_filter_max.z}, {3});
 
-        const auto render_state = [&] {
-            LOG_TIMER("applyDepthFilter.buildRenderState");
-            return scene_manager_->buildRenderState();
-        }();
         core::Tensor model_transforms_cuda;
         const core::Tensor* model_transforms_ptr = nullptr;
         if (!render_state.model_transforms.empty()) {
@@ -3973,6 +4001,7 @@ namespace lfs::vis {
     }
 
     void SelectionService::clearInteractivePreviewState() {
+        passive_ring_preview_key_valid_ = false;
         if (rendering_manager_) {
             rendering_manager_->clearSelectionPreviews();
             rendering_manager_->markDirty(DirtyFlag::SELECTION, lfs::vis::FrameReason::Selection);

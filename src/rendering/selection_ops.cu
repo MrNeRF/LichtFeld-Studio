@@ -908,6 +908,7 @@ namespace lfs::rendering {
 
         const int grid_size = std::min((n + kBlockSize - 1) / kBlockSize, kCountMaxBlocks);
         const cudaStream_t stream = currentSelectionStream(&output);
+        means_contig.sync_to_stream(stream);
         projectScreenPositionsKernel<<<grid_size, kBlockSize, 0, stream>>>(
             reinterpret_cast<const float3*>(means_contig.ptr<float>()),
             reinterpret_cast<float2*>(output.ptr<float>()),
@@ -1392,8 +1393,10 @@ namespace lfs::rendering {
         }
 
         const int grid_size = (n + kBlockSize - 1) / kBlockSize;
+        const auto stream = currentSelectionStream(&selection);
+        means.sync_to_stream(stream);
         const auto launch = [&]<bool Scoped>() {
-            filterSelectionByCropKernel<Scoped><<<grid_size, kBlockSize, 0, currentSelectionStream(&selection)>>>(
+            filterSelectionByCropKernel<Scoped><<<grid_size, kBlockSize, 0, stream>>>(
                 selection.ptr<bool>(),
                 reinterpret_cast<const float3*>(means.ptr<float>()),
                 crop_t_ptr,
@@ -1413,7 +1416,7 @@ namespace lfs::rendering {
                 prepared_transforms.count,
                 parent_node_index,
                 n);
-            LFS_CUDA_LAUNCH_CHECK(currentSelectionStream(&selection), "render.selection.filter_crop");
+            LFS_CUDA_LAUNCH_CHECK(stream, "render.selection.filter_crop");
         };
         if (parent_node_index >= 0) {
             launch.template operator()<true>();

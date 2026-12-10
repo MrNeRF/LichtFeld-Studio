@@ -145,6 +145,31 @@ TEST_F(TensorMultiStreamTest, DeviceCopyStaysOrderedWithItsNonBlockingStream) {
         ASSERT_EQ(value, 0x55);
 }
 
+TEST_F(TensorMultiStreamTest, MaskedFillWaitsForMaskOnNonBlockingStream) {
+    GateStream producer;
+    auto destination = Tensor::zeros({1024}, Device::CUDA);
+    Tensor mask;
+    {
+        CUDAStreamGuard guard(producer.get());
+        mask = Tensor::zeros({1024}, Device::CUDA, DataType::Bool);
+    }
+    ASSERT_EQ(cudaStreamSynchronize(producer.get()), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(destination.stream()), cudaSuccess);
+
+    producer.close();
+    ASSERT_EQ(cudaMemsetAsync(mask.data_ptr(), 1, mask.bytes(), producer.get()), cudaSuccess);
+    destination.masked_fill_(mask, 2.0f);
+    mask = {};
+    for (int i = 0; i < 100 && cudaStreamQuery(destination.stream()) == cudaErrorNotReady; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(cudaStreamQuery(destination.stream()), cudaErrorNotReady);
+
+    producer.release();
+    ASSERT_EQ(cudaStreamSynchronize(destination.stream()), cudaSuccess);
+    for (const float value : destination.cpu().to_vector())
+        ASSERT_EQ(value, 2.0f);
+}
+
 TEST_F(TensorMultiStreamTest, VectorUploadWaitsForRecycledDestinationStorage) {
     GateStream producer;
     CUDAStreamGuard guard(producer.get());
