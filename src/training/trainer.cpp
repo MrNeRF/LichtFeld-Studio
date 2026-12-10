@@ -3096,7 +3096,7 @@ namespace lfs::training {
         }
         std::vector<float> v_log_scales(vn, std::log(0.10f));
         for (size_t k = 0; k < vn; ++k) {
-            float best_d2 = 400.0f;
+            float best_d2 = cam_pts.empty() ? 400.0f : std::numeric_limits<float>::max();
             for (const auto& cc : cam_pts) {
                 const float dx = v_means[k * 3 + 0] - cc[0];
                 const float dy = v_means[k * 3 + 1] - cc[1];
@@ -3104,7 +3104,7 @@ namespace lfs::training {
                 best_d2 = std::min(best_d2, dx * dx + dy * dy + dz * dz);
             }
             const float d = std::sqrt(std::max(best_d2, 1.0f));
-            v_log_scales[k] = std::log(std::clamp(0.0045f * d, 0.04f, 0.45f));
+            v_log_scales[k] = std::log(std::clamp(0.0050f * d, 0.04f, 1.50f));
         }
         const size_t added = strategy_->append_external_zone_b_seeds(v_means, v_colors, v_log_scales);
         LOG_INFO("Loaded {} visual Zone-B sidecar landmarks from '{}' ({} added to model)",
@@ -8520,7 +8520,7 @@ namespace lfs::training {
                                     lidar_prior_projector_->project_solid_labels(
                                         *cam, cam->image_width(), cam->image_height(), skybox.up_axis(),
                                         lidar_fg_mask_, lidar_fg_bwd_mask_, lidar_behind_porous_mask_,
-                                        lidar_solid_depth_buffer_, training_stream_)) {
+                                        lidar_solid_depth_buffer_, training_stream_, 0, 0, gt_image)) {
                                     LidarPriorProjector::build_solid_only_sky_mask(
                                         lidar_solid_depth_buffer_, lidar_fg_mask_, lidar_behind_porous_mask_,
                                         lidar_solid_only_mask_, training_stream_);
@@ -8535,7 +8535,7 @@ namespace lfs::training {
                                     lidar_solid_labels_valid = true;
                                 } else if (lidar_prior_projector_->build_foreground_sky_mask(
                                                *cam, cam->image_width(), cam->image_height(), skybox.up_axis(),
-                                               lidar_fg_mask_, training_stream_)) {
+                                               lidar_fg_mask_, training_stream_, 0, 0, gt_image)) {
                                     skybox_bwd_mask = BackgroundSHMask{
                                         .mask = lidar_fg_mask_,
                                         .segment_and_ignore = false};
@@ -8931,14 +8931,19 @@ namespace lfs::training {
                         if (fastgs_path && !in_popspa && !in_sparsification &&
                             core::param::is_mrnf_strategy(step_params.strategy) &&
                             (iter < static_cast<int>(step_params.stop_refine) || step_params.use_lidar_priors)) {
-                            constexpr int kVisRegStartIter = 3000;
-                            constexpr int kVisRegEndIter = 7000;
+                            const float vis_scale =
+                                (step_params.use_lidar_priors && std::isfinite(step_params.steps_scaler) &&
+                                 step_params.steps_scaler > 0.0f)
+                                    ? step_params.steps_scaler
+                                    : 1.0f;
+                            const int vis_reg_start = std::max(1, static_cast<int>(std::lround(3000.0f * vis_scale)));
+                            const int vis_reg_end = std::max(vis_reg_start + 1, static_cast<int>(std::lround(7000.0f * vis_scale)));
                             float vis_ramp = 0.0f;
-                            if (iter >= kVisRegEndIter) {
+                            if (iter >= vis_reg_end) {
                                 vis_ramp = 1.0f;
-                            } else if (iter > kVisRegStartIter) {
-                                vis_ramp = static_cast<float>(iter - kVisRegStartIter) /
-                                           static_cast<float>(kVisRegEndIter - kVisRegStartIter);
+                            } else if (iter > vis_reg_start) {
+                                vis_ramp = static_cast<float>(iter - vis_reg_start) /
+                                           static_cast<float>(vis_reg_end - vis_reg_start);
                             }
                             const float post_refine_ent_scale =
                                 (iter >= static_cast<int>(step_params.stop_refine)) ? 0.20f : 1.0f;
@@ -10737,15 +10742,8 @@ namespace lfs::training {
                             nvtxRangePush("skybox_backward");
                             LFS_VRAM_SCOPE("train.skybox_background.backward");
                             LOG_VRAM_DIFF("train.skybox_background.backward");
-                            std::optional<BackgroundSHMask> eff_bwd_mask = skybox_bwd_mask;
-                            if (lidar_priors_active_ && lidar_solid_labels_valid &&
-                                lidar_fg_bwd_mask_.is_valid() && lidar_fg_bwd_mask_.ndim() == 2) {
-                                if (!eff_bwd_mask)
-                                    eff_bwd_mask.emplace();
-                                eff_bwd_mask->sky_fg_bwd_mask = lidar_fg_bwd_mask_;
-                            }
                             skybox_->backward(*cam, raster_grad, output.alpha,
-                                              eff_bwd_mask ? &*eff_bwd_mask : nullptr);
+                                              skybox_bwd_mask ? &*skybox_bwd_mask : nullptr);
                             skybox_grad_accumulated = true;
                             nvtxRangePop();
                         }

@@ -2870,10 +2870,6 @@ namespace lfs::training {
                             ? std::min(static_cast<size_t>(std::max<int64_t>(0, int64_t{_params->max_cap} - static_cast<int64_t>(active_count()))),
                                        static_cast<size_t>(kBlobSeedCapacityFraction * _params->max_cap))
                             : seeds.size();
-        if (surfel_mode()) {
-            constexpr size_t kMaxZoneBSeeds = 5000;
-            budget = std::min(budget, kMaxZoneBSeeds);
-        }
         const size_t count = clamp_growth_to_vram(std::min(seeds.size(), budget), *_splat_data, _optimizer.get(), _temporal_motion ? sizeof(TemporalMotion) : 0,
                                                   _temporal_motion ? TemporalMotionState::bytes_per_gaussian : 0);
         if (count == 0) {

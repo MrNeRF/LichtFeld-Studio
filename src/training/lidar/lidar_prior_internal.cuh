@@ -980,6 +980,53 @@ namespace lfs::training::lidar_detail {
         return make_float3(nx, ny, nz);
     }
 
+    // Photo-based sky predicate for LiDAR solid-label gating (no dependency on learned SH sky).
+    // Returns true when the pixel sits in a locally smooth (5x5 luma std < 0.022), bright or bluish
+    // non-warm patch consistent with real open sky, rejecting textured far buildings, trees, valleys,
+    // and masonry behind ivy so BackgroundSH never absorbs far structure into a beige horizon.
+    // Returns true when photo_chw is null for backward compatibility with geometry-only callers.
+    __device__ __forceinline__ bool photo_is_sky_like(
+        const float* __restrict__ photo_chw,
+        const int width,
+        const int height,
+        const int px,
+        const int py) {
+        if (photo_chw == nullptr || width <= 0 || height <= 0)
+            return true;
+        const size_t num_pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+        const size_t cidx = static_cast<size_t>(py) * static_cast<size_t>(width) + static_cast<size_t>(px);
+        const float r = photo_chw[cidx];
+        const float g = photo_chw[num_pixels + cidx];
+        const float b = photo_chw[2 * num_pixels + cidx];
+        if (!isfinite(r) || !isfinite(g) || !isfinite(b))
+            return false;
+        const float lum = 0.299f * r + 0.587f * g + 0.114f * b;
+        const bool bluish = (b - r) >= 0.055f;
+        if (lum < 0.56f && !bluish)
+            return false;
+        // Reject warm tan/beige/ochre facades and sunlit stone walls that lack blue sky hue.
+        if (!bluish && (r - b) > 0.045f)
+            return false;
+        float sum_l = 0.0f;
+        float sum_l2 = 0.0f;
+        for (int dy = -2; dy <= 2; ++dy) {
+            const int ny = min(max(py + dy, 0), height - 1);
+            const size_t row = static_cast<size_t>(ny) * static_cast<size_t>(width);
+            for (int dx = -2; dx <= 2; ++dx) {
+                const int nx = min(max(px + dx, 0), width - 1);
+                const size_t q = row + static_cast<size_t>(nx);
+                const float nl = 0.299f * photo_chw[q] +
+                                 0.587f * photo_chw[num_pixels + q] +
+                                 0.114f * photo_chw[2 * num_pixels + q];
+                sum_l += nl;
+                sum_l2 += nl * nl;
+            }
+        }
+        const float mean_l = sum_l * (1.0f / 25.0f);
+        const float var_l = fmaxf(0.0f, sum_l2 * (1.0f / 25.0f) - mean_l * mean_l);
+        return var_l < (0.022f * 0.022f);
+    }
+
     // Cross-TU CUDA launchers shared between support shell, solid field, projection, and carving.
     void launch_assign_voxel_payload_indices(
         const uint64_t* keys,

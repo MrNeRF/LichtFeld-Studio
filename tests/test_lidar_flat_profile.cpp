@@ -605,7 +605,7 @@ namespace {
         EXPECT_EQ(lidar.depth_loss_mode, "metric");
         EXPECT_TRUE(lidar.use_normal_loss);
         EXPECT_EQ(lidar.bg_mode, param::BackgroundMode::Skysphere);
-        EXPECT_FLOAT_EQ(lidar.sky_nullspace_reg, 0.08f);
+        EXPECT_FLOAT_EQ(lidar.sky_nullspace_reg, 0.03f);
         EXPECT_TRUE(lidar.validate().empty()) << lidar.validate();
 
         const auto json = lidar.to_json();
@@ -626,7 +626,7 @@ namespace {
         EXPECT_FLOAT_EQ(restored.thin_structure_weight, 0.75f);
         EXPECT_EQ(restored.depth_loss_mode, "metric");
         EXPECT_EQ(restored.bg_mode, param::BackgroundMode::Skysphere);
-        EXPECT_FLOAT_EQ(restored.sky_nullspace_reg, 0.08f);
+        EXPECT_FLOAT_EQ(restored.sky_nullspace_reg, 0.03f);
 
         // If an older build resaves depth_loss_mode as "ssi" while retaining stale depth_loss_mode_v2,
         // from_json must honor "ssi" instead of overriding it back to "metric".
@@ -2028,7 +2028,7 @@ namespace {
 
         const auto logit = [](float p) { return std::log(p / (1.0f - p)); };
         // 0: Zone-B solid distant building at (6.0, -2.0, 20.0) (open rays, op=0.85) -> MUST SURVIVE!
-        // 1: Zone-B low-opacity haze at (6.0, -3.0, 20.0) (op=0.08 < 0.15) -> MUST BE PRUNED!
+        // 1: Zone-B freshly grown low-opacity splat at (6.0, -3.0, 20.0) (open rays, op=0.08) -> SURVIVES open-ray sweep!
         // 2: Hidden-behind-LiDAR junk at (0.0, 0.0, 18.0) (behind z=4m wall in all 5 views, 0 open views) -> MUST DIE!
         // 3: On-wall splat at (0.0, 0.0, 4.0) with giant Z-axis 0.50m lobe protruding into free space -> HALVED!
         Tensor means = Tensor::from_vector(
@@ -2075,10 +2075,10 @@ namespace {
             nullptr, &scales, &rots, {0.0f, -1.0f, 0.0f}, /*enable_virtual_raised=*/true);
         cudaDeviceSynchronize();
 
-        EXPECT_EQ(killed, 2u);
+        EXPECT_EQ(killed, 1u);
         const auto op_cpu = raw_op.cpu();
         EXPECT_NEAR(op_cpu.ptr<float>()[0], logit(0.85f), 1e-4f);
-        EXPECT_LE(op_cpu.ptr<float>()[1], -9.5f);
+        EXPECT_NEAR(op_cpu.ptr<float>()[1], logit(0.08f), 1e-4f);
         EXPECT_LE(op_cpu.ptr<float>()[2], -9.5f);
         EXPECT_NEAR(op_cpu.ptr<float>()[3], logit(0.95f), 1e-4f);
 
@@ -2795,8 +2795,8 @@ namespace {
         // Splat 1: puff between bar and wall at (0.0, 0, 4.0) (adjacent to bar in screen space, center ray hits 6.0m wall)
         //          -> carved by F1 center-ray sweep!
         // Splat 2: distant Zone-B splat at (0, -7.0, 20.0) with op = 0.18 (logit = -1.516) seen through open ray
-        //          (cleanly above 6m wall top y=-1.5 -> v=65.5 vs v=40.5) -> SURVIVES F2 0.10 prune!
-        // Splat 3: distant Zone-B haze at (0.2, -7.0, 20.0) with op = 0.05 (logit = -2.944) -> KILLED by F2 0.10 prune!
+        //          (cleanly above 6m wall top y=-1.5 -> v=65.5 vs v=40.5) -> SURVIVES open-ray sweep!
+        // Splat 3: distant Zone-B low-opacity newborn at (0.2, -7.0, 20.0) with op = 0.05 (logit = -2.944) -> SURVIVES open-ray sweep!
         Tensor means = Tensor::from_vector(
             {-0.05f, 0.0f, 2.0f,
              0.0f, 0.0f, 4.0f,
@@ -2829,12 +2829,12 @@ namespace {
             cams, means, raw_op, frozen, deleted, 5, 256, 3, 16.0f, nullptr,
             &scales, &rots, {0.0f, -1.0f, 0.0f}, /*enable_virtual_raised=*/true);
         cudaDeviceSynchronize();
-        EXPECT_GE(sweep_killed, 2u);
+        EXPECT_GE(sweep_killed, 1u);
         const auto op_end = raw_op.cpu();
         EXPECT_GT(op_end.ptr<float>()[0], 1.5f);  // bar splat SURVIVES
         EXPECT_LE(op_end.ptr<float>()[1], -9.5f); // puff behind bar CARVED by F1
-        EXPECT_GT(op_end.ptr<float>()[2], -2.0f); // Zone-B op=0.18 SURVIVES F2 0.10 prune
-        EXPECT_LE(op_end.ptr<float>()[3], -9.5f); // Zone-B op=0.05 KILLED by F2 0.10 prune
+        EXPECT_GT(op_end.ptr<float>()[2], -2.0f); // Zone-B op=0.18 SURVIVES open-ray sweep
+        EXPECT_GT(op_end.ptr<float>()[3], -3.5f); // Zone-B op=0.05 SURVIVES open-ray sweep without geometric violation
     }
 
     TEST(LidarFlatProfileTest, V6bTransientSkySeeThroughAndStaticWallPreservation) {
@@ -3079,9 +3079,9 @@ namespace {
         EXPECT_EQ(flags_cpu.ptr<uint8_t>()[2] & 3u, 2u);
         EXPECT_EQ(flags_cpu.ptr<uint8_t>()[4] & 3u, 3u); // Zone B unsupported
 
-        // Sweep free-space floaters: splat 0 (visually supported, op=0.05) MUST survive evidence-free
-        // haze prune, whereas splat 4 (unsupported far Zone-B, op=0.05) MUST be pruned!
-        // Place camera looking off-wall so neither splat hits wall occlusion; only haze prune distinguishes them.
+        // Sweep free-space floaters:
+        // 1) Open-ray side view: neither splat has a geometric violation, so both splat 0 (supported)
+        //    and splat 4 (unsupported low-op Zone-B) survive open-ray sweep cleanly.
         Tensor R_side = Tensor::eye(3, Device::CUDA);
         Tensor T_side = Tensor::from_vector({-8.0f, 0.0f, 0.0f}, {3}, Device::CUDA);
         auto cam_side = std::make_shared<Camera>(
@@ -3095,7 +3095,25 @@ namespace {
 
         const auto op_sweep = raw_op.cpu();
         EXPECT_NEAR(op_sweep.ptr<float>()[0], -2.944f, 1e-4f); // visually supported low-op seed SURVIVES!
-        EXPECT_LE(op_sweep.ptr<float>()[4], -9.5f);            // unsupported low-op far haze KILLED!
+        EXPECT_NEAR(op_sweep.ptr<float>()[4], -2.944f, 1e-4f); // open-ray low-op Zone-B seed SURVIVES!
+
+        // 2) Hidden behind solid wall at z = 2.0m: visually supported splat 0 MUST survive hidden-behind-wall
+        //    occlusion, whereas an unsupported splat moved behind the same solid wall MUST be killed!
+        {
+            auto m_h = means.cpu();
+            m_h.ptr<float>()[4 * 3 + 0] = 0.05f;
+            m_h.ptr<float>()[4 * 3 + 1] = 0.0f;
+            m_h.ptr<float>()[4 * 3 + 2] = 20.0f;
+            means = m_h.cuda();
+        }
+        std::vector<std::shared_ptr<Camera>> occ_cams = {cam, cam, cam};
+        (void)proj.sweep_freespace_floaters(
+            occ_cams, means, raw_op, frozen, deleted, 3, 128, 2, 16.0f, nullptr,
+            &scales, &rots, {0.0f, -1.0f, 0.0f}, /*enable_virtual_raised=*/true);
+        cudaDeviceSynchronize();
+        const auto op_occ = raw_op.cpu();
+        EXPECT_NEAR(op_occ.ptr<float>()[0], -2.944f, 1e-4f); // visually supported behind wall SURVIVES!
+        EXPECT_LE(op_occ.ptr<float>()[4], -9.5f);            // unsupported hidden behind solid wall KILLED!
     }
 
     TEST(LidarFlatProfileTest, V7aTransientFilterProtectsLinearLampPole) {
@@ -3337,7 +3355,7 @@ namespace {
         ASSERT_TRUE(solid_only.is_valid());
         const auto so_h = solid_only.cpu();
         EXPECT_EQ(so_h.ptr<uint8_t>()[0], 255u); // clean solid interior
-        EXPECT_EQ(so_h.ptr<uint8_t>()[1], 0u);   // solid behind porous bars/leaves -> smooth skybox
+        EXPECT_EQ(so_h.ptr<uint8_t>()[1], 255u); // solid wall behind porous ivy/leaves -> random-bg sealing
         EXPECT_EQ(so_h.ptr<uint8_t>()[2], 255u); // enclosed solid dropout hole (dark fresco)
         EXPECT_EQ(so_h.ptr<uint8_t>()[3], 0u);   // below-horizon / non-solid hedge/road -> smooth skybox
         EXPECT_EQ(so_h.ptr<uint8_t>()[4], 0u);   // open sky
@@ -3390,11 +3408,11 @@ namespace {
         EXPECT_TRUE(raw_sup_h.ptr<bool>()[0]);
         EXPECT_GT(std::exp(sc_h.ptr<float>()[0]), 0.15f);
         EXPECT_LE(std::exp(sc_h.ptr<float>()[0]), 0.49f);
-        // Splat 1 (unanchored beyond at 24m): NOT raw_support_mask protected, and strictly capped <= 0.51m!
+        // Splat 1 (unanchored beyond at 24m): NOT raw_support_mask protected, and angularly capped <= 0.55m!
         EXPECT_FALSE(raw_sup_h.ptr<bool>()[1]);
-        EXPECT_LE(std::exp(sc_h.ptr<float>()[3]), 0.51f);
-        EXPECT_LE(std::exp(sc_h.ptr<float>()[4]), 0.51f);
-        EXPECT_LE(std::exp(sc_h.ptr<float>()[5]), 0.51f);
+        EXPECT_LE(std::exp(sc_h.ptr<float>()[3]), 0.55f);
+        EXPECT_LE(std::exp(sc_h.ptr<float>()[4]), 0.55f);
+        EXPECT_LE(std::exp(sc_h.ptr<float>()[5]), 0.55f);
     }
 
     TEST(LidarFlatProfileTest, V8kSunlitWhitePlasterFacadeProtectedFromTransientHole) {
@@ -3469,6 +3487,258 @@ namespace {
                 ++facade_trans;
         }
         EXPECT_EQ(facade_trans, 0);
+    }
+
+    TEST(LidarFlatProfileTest, ZoneBGroundBelowMinus22DegSurvivesWhenSkysphereActive) {
+        // Minimal dense LiDAR wall patch at z = 2.0m to initialize projector.
+        std::vector<float> pts, nrms;
+        for (int iy = -6; iy <= 6; ++iy) {
+            for (int ix = -6; ix <= 6; ++ix) {
+                pts.push_back(static_cast<float>(ix) * 0.05f);
+                pts.push_back(static_cast<float>(iy) * 0.05f);
+                pts.push_back(2.0f);
+                nrms.push_back(0.0f);
+                nrms.push_back(0.0f);
+                nrms.push_back(-1.0f);
+            }
+        }
+        const size_t n = pts.size() / 3;
+        LidarPriorProjector proj;
+        ASSERT_TRUE(proj.initialize(Tensor::from_vector(pts, {n, 3}, Device::CUDA),
+                                    Tensor::from_vector(nrms, {n, 3}, Device::CUDA)));
+
+        auto cam = std::make_shared<Camera>(make_pinhole_camera(128, 128, 120.0f, 120.0f, 64.0f, 64.0f));
+        ASSERT_EQ(proj.set_camera_corridor(std::vector<std::shared_ptr<Camera>>{cam}), 1u);
+
+        // Two splats beyond the 6m near-field zone (dist = 10m), with up_axis = (0, -1, 0):
+        // 0: Downward sloped ground/embankment at -45 deg (el_sin = -0.707 < -0.38) -> MUST SURVIVE!
+        // 1: High-sky outer dome floater at +60 deg (el_sin = +0.866 > +0.62) -> MUST BE KILLED!
+        Tensor means = Tensor::from_vector(
+            {0.0f, 7.071f, 7.071f,
+             0.0f, -8.660f, 5.000f},
+            {2, 3}, Device::CUDA);
+        Tensor raw_op = Tensor::from_vector({2.0f, 2.0f}, {2, 1}, Device::CUDA);
+        Tensor scales = Tensor::from_vector(
+            {std::log(0.05f), std::log(0.05f), std::log(0.01f),
+             std::log(0.05f), std::log(0.05f), std::log(0.01f)},
+            {2, 3}, Device::CUDA);
+        Tensor rots = Tensor::from_vector(
+            {1.0f, 0.0f, 0.0f, 0.0f,
+             1.0f, 0.0f, 0.0f, 0.0f},
+            {2, 4}, Device::CUDA);
+        Tensor frozen = Tensor::zeros_bool({2}, Device::CUDA);
+        Tensor deleted = Tensor::zeros_bool({2}, Device::CUDA);
+
+        // allow_distant_sky = false mirrors active Skysphere training.
+        const size_t killed = proj.enforce_support_shell(
+            means, raw_op, scales, rots, frozen, deleted, /*allow_distant_sky=*/false, nullptr,
+            /*project_surface=*/true, /*readback_count=*/true, {}, 0.08f, {0.0f, -1.0f, 0.0f});
+        cudaDeviceSynchronize();
+
+        EXPECT_EQ(killed, 1u);
+        const auto op = raw_op.cpu();
+        EXPECT_NEAR(op.ptr<float>()[0], 2.0f, 1e-5f); // downward ground below -22 deg survives
+        EXPECT_LE(op.ptr<float>()[1], -9.5f);         // high-sky dome floater killed
+    }
+
+    TEST(LidarFlatProfileTest, PhotoSkyGateSeparatesTexturedFarBuildingFromSmoothSky) {
+        // Minimal near-field wall to the far left (x = -10m) so center pixels have NO LiDAR hits (OPEN class).
+        std::vector<float> pts, nrms;
+        for (int iy = -6; iy <= 6; ++iy) {
+            for (int ix = -6; ix <= 6; ++ix) {
+                pts.push_back(-10.0f + static_cast<float>(ix) * 0.05f);
+                pts.push_back(static_cast<float>(iy) * 0.05f);
+                pts.push_back(3.0f);
+                nrms.push_back(0.0f);
+                nrms.push_back(0.0f);
+                nrms.push_back(-1.0f);
+            }
+        }
+        const size_t n = pts.size() / 3;
+        LidarPriorProjector proj;
+        ASSERT_TRUE(proj.initialize(Tensor::from_vector(pts, {n, 3}, Device::CUDA),
+                                    Tensor::from_vector(nrms, {n, 3}, Device::CUDA)));
+
+        auto cam = std::make_shared<Camera>(make_pinhole_camera(128, 128, 120.0f, 120.0f, 64.0f, 64.0f));
+        ASSERT_GT(proj.set_camera_corridor(std::vector<std::shared_ptr<Camera>>{cam}), 0u);
+        ASSERT_GT(proj.build_solid_field(std::vector<std::shared_ptr<Camera>>{cam}), 10u);
+
+        // Synthetic photo [3, 128, 128] above horizon (y < 64 has el_sin > 0 since up_axis = (0, -1, 0)):
+        // - Top half (y in [0, 32)): smooth bright overcast sky (0.84, 0.86, 0.90) -> fg_render=0, fg_bwd=0.
+        // - Horizon band (y in [32, 62)): textured distant apartment facade (warm dark/light window grid)
+        //   at the SAME above-horizon elevation -> fg_render=255, fg_bwd=255 (blocked from Skysphere!).
+        std::vector<float> photo_h(3 * 128 * 128, 0.0f);
+        for (int y = 0; y < 128; ++y) {
+            for (int x = 0; x < 128; ++x) {
+                const size_t idx = static_cast<size_t>(y) * 128u + static_cast<size_t>(x);
+                if (y < 32) {
+                    photo_h[0 * 128 * 128 + idx] = 0.84f;
+                    photo_h[1 * 128 * 128 + idx] = 0.86f;
+                    photo_h[2 * 128 * 128 + idx] = 0.90f;
+                } else {
+                    const bool dark = ((x / 2 + y / 2) % 2) == 0;
+                    photo_h[0 * 128 * 128 + idx] = dark ? 0.28f : 0.56f;
+                    photo_h[1 * 128 * 128 + idx] = dark ? 0.26f : 0.52f;
+                    photo_h[2 * 128 * 128 + idx] = dark ? 0.22f : 0.44f;
+                }
+            }
+        }
+        Tensor photo = Tensor::from_vector(photo_h, {3, 128, 128}, Device::CUDA);
+
+        Tensor fg_render, fg_bwd, behind_porous, solid_depth;
+        ASSERT_TRUE(proj.project_solid_labels(
+            *cam, 128, 128, {0.0f, -1.0f, 0.0f}, fg_render, fg_bwd, behind_porous, solid_depth, nullptr, 0, 0, photo));
+        cudaDeviceSynchronize();
+
+        const auto r_cpu = fg_render.cpu();
+        const auto b_cpu = fg_bwd.cpu();
+        // Smooth sky pixel at (64, 16) -> sky (0, 0).
+        EXPECT_EQ(r_cpu.ptr<uint8_t>()[16 * 128 + 64], 0u);
+        EXPECT_EQ(b_cpu.ptr<uint8_t>()[16 * 128 + 64], 0u);
+        // Textured far apartment pixel above horizon at (64, 48) -> foreground (255, 255).
+        EXPECT_EQ(r_cpu.ptr<uint8_t>()[48 * 128 + 64], 255u);
+        EXPECT_EQ(b_cpu.ptr<uint8_t>()[48 * 128 + 64], 255u);
+    }
+
+    TEST(LidarFlatProfileTest, PorousCanopyDoesNotHiddenKillFarSplatBehindTrees) {
+        // Build two structures at z = 3.0m:
+        // - Left (x in [-1.0, -0.2]): dense planar SOLID wall (normal -Z).
+        // - Right (x in [+0.2, +1.0]): 3D isotropic POROUS winter tree canopy (random normals, multi-depth volume).
+        std::vector<float> pts, nrms;
+        for (int iy = -12; iy <= 12; ++iy) {
+            for (int ix = -10; ix <= 10; ++ix) {
+                pts.push_back(-0.60f + static_cast<float>(ix) * 0.04f);
+                pts.push_back(static_cast<float>(iy) * 0.04f);
+                pts.push_back(3.0f);
+                nrms.push_back(0.0f);
+                nrms.push_back(0.0f);
+                nrms.push_back(-1.0f);
+            }
+        }
+        for (int iz = 0; iz <= 6; ++iz) {
+            for (int iy = -8; iy <= 8; ++iy) {
+                for (int ix = -6; ix <= 6; ++ix) {
+                    const float jx = static_cast<float>(((ix * 73 + iy * 19 + iz * 37) & 7) - 3) * 0.008f;
+                    const float jy = static_cast<float>(((ix * 29 + iy * 83 + iz * 11) & 7) - 3) * 0.008f;
+                    pts.push_back(0.60f + static_cast<float>(ix) * 0.07f + jx);
+                    pts.push_back(static_cast<float>(iy) * 0.07f + jy);
+                    pts.push_back(2.85f + static_cast<float>(iz) * 0.07f);
+                    // Isotropic normals so solid field classifies the 3D volume as POROUS (not SOLID).
+                    const float a = static_cast<float>((ix * 31 + iy * 17 + iz * 53) & 15) * 0.4f;
+                    nrms.push_back(std::cos(a));
+                    nrms.push_back(std::sin(a));
+                    nrms.push_back(0.0f);
+                }
+            }
+        }
+        const size_t n = pts.size() / 3;
+        LidarPriorProjector proj;
+        ASSERT_TRUE(proj.initialize(Tensor::from_vector(pts, {n, 3}, Device::CUDA),
+                                    Tensor::from_vector(nrms, {n, 3}, Device::CUDA)));
+
+        std::vector<std::shared_ptr<Camera>> cams;
+        for (int k = 0; k < 5; ++k) {
+            cams.push_back(std::make_shared<Camera>(make_pinhole_camera(128, 128, 120.0f, 120.0f, 64.0f, 64.0f)));
+        }
+        ASSERT_GT(proj.set_camera_corridor(cams), 0u);
+        ASSERT_GT(proj.build_solid_field(cams), 50u);
+
+        // Two distant Zone-B splats at z = 25.0m:
+        // 0: Behind SOLID wall at x = -5.0, z = 25.0 (projects onto x = -0.6 at z = 3.0) -> KILLED as hidden!
+        // 1: Behind POROUS canopy at x = +5.0, z = 25.0 (projects onto x = +0.6 at z = 3.0) -> MUST SURVIVE!
+        Tensor means = Tensor::from_vector({-5.0f, 0.0f, 25.0f, 5.0f, 0.0f, 25.0f}, {2, 3}, Device::CUDA);
+        Tensor raw_op = Tensor::from_vector({2.0f, 2.0f}, {2, 1}, Device::CUDA);
+        Tensor scales = Tensor::from_vector(
+            {std::log(0.10f), std::log(0.10f), std::log(0.10f),
+             std::log(0.10f), std::log(0.10f), std::log(0.10f)},
+            {2, 3}, Device::CUDA);
+        Tensor rots = Tensor::from_vector({1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f}, {2, 4}, Device::CUDA);
+        Tensor frozen = Tensor::zeros_bool({2}, Device::CUDA);
+        Tensor deleted = Tensor::zeros_bool({2}, Device::CUDA);
+
+        (void)proj.enforce_support_shell(
+            means, raw_op, scales, rots, frozen, deleted, false, nullptr, false, false, {}, 0.08f, {0.0f, -1.0f, 0.0f});
+        (void)proj.sweep_freespace_floaters(
+            cams, means, raw_op, frozen, deleted, 5, 128, 3, 16.0f, nullptr,
+            &scales, &rots, {0.0f, -1.0f, 0.0f}, /*enable_virtual_raised=*/true);
+        cudaDeviceSynchronize();
+
+        const auto op = raw_op.cpu();
+        EXPECT_LE(op.ptr<float>()[0], -9.5f);         // hidden behind solid wall -> killed
+        EXPECT_NEAR(op.ptr<float>()[1], 2.0f, 1e-4f); // visible through bare porous trees -> survives!
+    }
+
+    TEST(LidarFlatProfileTest, IvyShadowNearZoneAdmitsWallBehindVolumetricFoliage) {
+        // Volumetric porous ivy patch centered at (0, 0, 3.0) + thin 1D vertical iron bar at (1.5, 0, 3.0).
+        std::vector<float> pts, nrms;
+        for (int iz = 0; iz <= 4; ++iz) {
+            for (int iy = -6; iy <= 6; ++iy) {
+                for (int ix = -6; ix <= 6; ++ix) {
+                    pts.push_back(static_cast<float>(ix) * 0.06f);
+                    pts.push_back(static_cast<float>(iy) * 0.06f);
+                    pts.push_back(2.85f + static_cast<float>(iz) * 0.06f);
+                    const float a = static_cast<float>((ix * 31 + iy * 17 + iz * 53) & 15) * 0.4f;
+                    nrms.push_back(std::cos(a));
+                    nrms.push_back(std::sin(a));
+                    nrms.push_back(0.0f);
+                }
+            }
+        }
+        // Thin 1D vertical iron bar at x = 1.5, z = 3.0 (should NOT trigger ivy-shadow admission).
+        for (int iy = -20; iy <= 20; ++iy) {
+            pts.push_back(1.5f);
+            pts.push_back(static_cast<float>(iy) * 0.03f);
+            pts.push_back(3.0f);
+            nrms.push_back(0.0f);
+            nrms.push_back(0.0f);
+            nrms.push_back(-1.0f);
+        }
+        const size_t n = pts.size() / 3;
+        LidarPriorProjector proj;
+        ASSERT_TRUE(proj.initialize(Tensor::from_vector(pts, {n, 3}, Device::CUDA),
+                                    Tensor::from_vector(nrms, {n, 3}, Device::CUDA)));
+
+        auto cam = std::make_shared<Camera>(make_pinhole_camera(128, 128, 120.0f, 120.0f, 64.0f, 64.0f));
+        ASSERT_GT(proj.set_camera_corridor(std::vector<std::shared_ptr<Camera>>{cam}), 0u);
+        (void)proj.build_solid_field(std::vector<std::shared_ptr<Camera>>{cam});
+
+        // 3 near-zone splats at z = 3.35m (26cm behind ivy front, outside 18cm fine shell):
+        // 0: Behind volumetric ivy at (0.0, 0.0, 3.35) -> SURVIVES with tight scale cap, not lidar_core!
+        // 1: Behind 1D iron bar at (1.5, 0.0, 3.35) -> KILLED (linear bars excluded)!
+        // 2: Open air at (-1.5, 0.0, 3.35) -> KILLED!
+        Tensor means = Tensor::from_vector(
+            {0.0f, 0.0f, 3.35f,
+             1.5f, 0.0f, 3.35f,
+             -1.5f, 0.0f, 3.35f},
+            {3, 3}, Device::CUDA);
+        Tensor raw_op = Tensor::from_vector({2.0f, 2.0f, 2.0f}, {3, 1}, Device::CUDA);
+        Tensor scales = Tensor::from_vector(
+            {std::log(0.20f), std::log(0.20f), std::log(0.20f),
+             std::log(0.05f), std::log(0.05f), std::log(0.05f),
+             std::log(0.05f), std::log(0.05f), std::log(0.05f)},
+            {3, 3}, Device::CUDA);
+        Tensor rots = Tensor::from_vector(
+            {1.0f, 0.0f, 0.0f, 0.0f,
+             1.0f, 0.0f, 0.0f, 0.0f,
+             1.0f, 0.0f, 0.0f, 0.0f},
+            {3, 4}, Device::CUDA);
+        Tensor frozen = Tensor::zeros_bool({3}, Device::CUDA);
+        Tensor deleted = Tensor::zeros_bool({3}, Device::CUDA);
+
+        const size_t killed = proj.enforce_support_shell(
+            means, raw_op, scales, rots, frozen, deleted, /*allow_distant_sky=*/false, nullptr,
+            /*project_surface=*/true, /*readback_count=*/true, {}, 0.08f, {0.0f, -1.0f, 0.0f});
+        cudaDeviceSynchronize();
+
+        EXPECT_EQ(killed, 2u);
+        const auto op = raw_op.cpu();
+        const auto sc = scales.cpu();
+        const auto core = proj.lidar_core_mask().cpu();
+        EXPECT_NEAR(op.ptr<float>()[0], 2.0f, 1e-4f);    // ivy-shadowed stone wall survives!
+        EXPECT_FALSE(core.ptr<bool>()[0]);               // NOT promoted to lidar_core
+        EXPECT_LE(std::exp(sc.ptr<float>()[0]), 0.065f); // tightly scale-capped
+        EXPECT_LE(op.ptr<float>()[1], -9.5f);            // behind 1D bar -> killed
+        EXPECT_LE(op.ptr<float>()[2], -9.5f);            // open air -> killed
     }
 
 } // namespace

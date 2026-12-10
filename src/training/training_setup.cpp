@@ -1910,12 +1910,24 @@ namespace lfs::training {
             point_cloud_to_use = *createRandomPointCloud(params);
         }
 
-        if (!params.optimization.random && max_cap > 0 &&
-            point_cloud_to_use.size() > static_cast<int64_t>(max_cap)) {
-            LOG_WARN("Max cap ({}) is less than initial point count ({}), "
-                     "sampling point cloud before training tensor allocation",
-                     max_cap, point_cloud_to_use.size());
-            randomChoosePointCloud(point_cloud_to_use, max_cap);
+        if (!params.optimization.random && max_cap > 0) {
+            // In LiDAR profile, keep the full dense LiDAR cloud on scene.getInitialPointCloud() for
+            // LidarPriorProjector / LidarSolidField, while reserving ~50% of max_cap for MRNF growth
+            // and Zone-B far-field reconstruction instead of saturating the cap at step 0-800.
+            const int seed_cap = params.optimization.use_lidar_priors
+                                     ? std::max(1, max_cap / 2)
+                                     : max_cap;
+            if (point_cloud_to_use.size() > static_cast<int64_t>(seed_cap)) {
+                if (params.optimization.use_lidar_priors) {
+                    LOG_INFO("LiDAR init: seeding {} / {} surfels into model (reserving {} slots of max_cap={} for growth; full cloud kept for LiDAR priors)",
+                             seed_cap, point_cloud_to_use.size(), max_cap - seed_cap, max_cap);
+                } else {
+                    LOG_WARN("Max cap ({}) is less than initial point count ({}), "
+                             "sampling point cloud before training tensor allocation",
+                             max_cap, point_cloud_to_use.size());
+                }
+                randomChoosePointCloud(point_cloud_to_use, seed_cap);
+            }
         }
 
         lfs::core::Tensor scene_center = context.scene_center;

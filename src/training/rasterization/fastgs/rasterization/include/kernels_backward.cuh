@@ -264,9 +264,9 @@ namespace fast_lfs::rasterization::kernels::backward {
         if (el_sin > 0.26f) {
             const float match = compute_sky_nullspace_match(
                 sky_coeffs, sky_degree, mean3d, cam_pos, sky_up, raw_color);
-            if (match > 0.35f) {
+            if (match > 0.35f && sky_px_w > 0.0f) {
                 high_canopy_out = true;
-                return match;
+                return match * sky_px_w;
             }
             return (sky_px_w > 0.0f) ? (zone_w * sky_px_w * match) : 0.0f;
         }

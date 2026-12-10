@@ -1636,7 +1636,7 @@ namespace lfs::core {
                 sh_degree = 3;
                 sh_rest_reg = 0.375f;
                 vis_opacity_entropy_reg = 0.95f;
-                sky_nullspace_reg = 0.08f;
+                sky_nullspace_reg = 0.03f;
                 depth_coherence_reg = 0.06f;
                 lidar_solid_field = true;
                 lidar_solid_opacity = 0.40f;

@@ -856,6 +856,7 @@ namespace lfs::training {
             bool in_fine_solid_band = false;
             bool in_porous_core = false;
             bool bridge_candidate = false;
+            bool ivy_shadow_kept = false;
             bool near_coarse_surface = false;
             bool in_coarse_shell = false;
             bool in_fine = false;
@@ -1162,20 +1163,60 @@ namespace lfs::training {
                     }
                     // Zone B (real 3D beyond near-field LiDAR): seamlessly open beyond near_field_radius (6m)
                     // in unmeasured sparse-LiDAR gaps (excluding off-plane puffs hovering directly in front of
-                    // a planar coarse facade) so street ends, opposite facades, and grazing-angle asphalt roads
-                    // never hit a 6-12m kill moat, while elevation gating ([-22, +35 deg]), angular scale cap,
-                    // LOS carving, and free-space sweeps prevent outer fog domes or mid-air floaters.
+                    // a planar coarse facade) so street ends, opposite facades, sloped embankments, and grazing-angle
+                    // roads never hit a 6-12m kill moat, while elevation gating ([-55, +38 deg]), angular scale cap,
+                    // LOS carving, and free-space sweeps prevent outer sky fog domes or deep underground ghosts.
                     if (!keep && !near_zone && !coarse_planar_off_plane) {
                         bool zone_b_elev_ok = true;
                         if (!allow_distant_sky && has_up_axis) {
                             const float el_sin =
                                 ((mx - near_cx) * up_x + (my - near_cy) * up_y + (mz - near_cz) * up_z) *
                                 rsqrtf(fmaxf(d_cam2, 1e-6f));
-                            zone_b_elev_ok = (el_sin >= -0.38f && el_sin <= 0.62f);
+                            zone_b_elev_ok = (el_sin >= -0.82f && el_sin <= 0.62f);
                         }
                         if (zone_b_elev_ok) {
                             keep = true;
                             beyond = true;
+                        }
+                    }
+                    // Bounded near-zone foliage-shadow admission (<= 0.60m behind volumetric 3D porous
+                    // foliage such as ivy-covered stone walls where the laser's first return stopped on
+                    // the leaves): march toward the nearest camera in half-voxel steps; exclude 1D linear
+                    // bars/poles so wrought-iron gates and archways stay tightly carved with zero smoke.
+                    if (!keep && near_zone && fine_payload_idx != nullptr && fine_surfel_pos != nullptr &&
+                        fine_solid != nullptr && d_cam2 > 0.04f) {
+                        const float d_cam = sqrtf(d_cam2);
+                        const float max_march = fminf(0.60f, 0.5f * d_cam);
+                        const float step_len = fmaxf(0.5f * fine_voxel_size, 0.025f);
+                        const float inv_d = 1.0f / d_cam;
+                        const float dir_x = (near_cx - mx) * inv_d;
+                        const float dir_y = (near_cy - my) * inv_d;
+                        const float dir_z = (near_cz - mz) * inv_d;
+                        for (float s = step_len; s <= max_march; s += step_len) {
+                            const float qx = mx + s * dir_x;
+                            const float qy = my + s * dir_y;
+                            const float qz = mz + s * dir_z;
+                            const int32_t qix = static_cast<int32_t>(floorf(qx * inv_fine_voxel));
+                            const int32_t qiy = static_cast<int32_t>(floorf(qy * inv_fine_voxel));
+                            const int32_t qiz = static_cast<int32_t>(floorf(qz * inv_fine_voxel));
+                            const int64_t qslot =
+                                voxel_hash_lookup_slot(fine_table, fine_mask, pack_voxel_key(qix, qiy, qiz));
+                            if (qslot < 0)
+                                continue;
+                            const int32_t qvid = fine_payload_idx[qslot];
+                            if (qvid < 0 || fine_solid[qvid] != kSolidPorous)
+                                continue;
+                            if (fine_surfel_line != nullptr && fine_surfel_line[qvid].w > 0.0f)
+                                continue;
+                            bool dummy_w = false;
+                            const int qnb = count_volumetric_porous_neighbors(
+                                fine_table, fine_payload_idx, fine_surfel_pos, fine_solid, fine_surfel_line,
+                                fine_mask, qix, qiy, qiz, qx, qy, qz, 0.0f, dummy_w);
+                            if (qnb >= 2) {
+                                keep = true;
+                                ivy_shadow_kept = true;
+                                break;
+                            }
                         }
                     }
                     if (!keep) {
@@ -1183,7 +1224,20 @@ namespace lfs::training {
                     }
                 }
 
-                if (!kill && bridge_candidate) {
+                if (!kill && ivy_shadow_kept) {
+                    if (scaling_raw != nullptr) {
+                        const float d_cam = sqrtf(fmaxf(d_cam2, 1.0f));
+                        const float ivy_cap = fminf(fmaxf(zone_b_ang_cap * d_cam, 0.025f), 0.060f);
+                        const float log_ivy_cap = logf(ivy_cap);
+                        for (int a = 0; a < 3; ++a) {
+                            const float ls = scaling_raw[i * 3 + a];
+                            if (isfinite(ls) && ls > log_ivy_cap) {
+                                scaling_raw[i * 3 + a] = log_ivy_cap;
+                                scale_clamped_mask |= (1u << a);
+                            }
+                        }
+                    }
+                } else if (!kill && bridge_candidate) {
                     // Planar bridge projection: keep within +-2.5cm of the bridged wall plane,
                     // cap tangent scale at full wall_cap (no polka dots), and align normal inside 25 deg.
                     const float wall_cap = fminf(fmaxf(1.75f * fine_voxel_size, 0.095f), 0.108f);
@@ -1544,12 +1598,12 @@ namespace lfs::training {
                         }
                     }
                 } else if (!kill && beyond) {
-                    // Zone B screen-footprint anisotropic angular cap: tightly bounds unanchored
-                    // Zone-B splats (<= 0.38m perp, <= 0.50m max axis) so exterior void floaters
-                    // and giant mid-air fog clouds can never form.
+                    // Zone B screen-footprint anisotropic angular cap: bounds unanchored Zone-B splats
+                    // proportionally to camera distance (~7 px angular footprint, <= 2.5m perp / 3.5m
+                    // max axis) so distant 40-150m facades/trees keep natural scale without fog domes.
                     if (scaling_raw != nullptr && zone_b_ang_cap > 0.0f) {
                         const float d_cam = sqrtf(fmaxf(d_cam2, 1.0f));
-                        const float max_s_perp = fminf(fmaxf(zone_b_ang_cap * d_cam, 0.015f), 0.38f);
+                        const float max_s_perp = fminf(fmaxf(zone_b_ang_cap * d_cam, 0.015f), 2.50f);
                         const float inv_d = 1.0f / d_cam;
                         const float rdx = (mx - near_cx) * inv_d;
                         const float rdy = (my - near_cy) * inv_d;
@@ -1586,7 +1640,7 @@ namespace lfs::training {
                             if (have_rot) {
                                 const float cos_r = fabsf(axes[a][0] * rdx + axes[a][1] * rdy + axes[a][2] * rdz);
                                 const float sin_r = sqrtf(fmaxf(0.0f, 1.0f - cos_r * cos_r));
-                                max_s_axis = fminf(max_s_perp / fmaxf(sin_r, 0.40f), 0.50f);
+                                max_s_axis = fminf(max_s_perp / fmaxf(sin_r, 0.40f), 3.50f);
                             }
                             const float log_max_s = logf(max_s_axis);
                             if (isfinite(ls) && ls > log_max_s) {
@@ -1844,7 +1898,7 @@ namespace lfs::training {
                             const float step_mult = fminf(fmaxf(d_cam * 0.05f, 1.125f), 2.0f);
                             const int step_q = min(max(static_cast<int>(rintf((step_mult - 1.0f) * 8.0f)), 0), 63);
                             zf = static_cast<uint8_t>(cls | (static_cast<uint8_t>(step_q) << 2u));
-                        } else if (!(in_fine_solid_band || bridge_candidate || is_planar_surfel)) {
+                        } else if (!(in_fine_solid_band || bridge_candidate || is_planar_surfel || ivy_shadow_kept)) {
                             zf = 1u; // Zone A porous / non-planar (foliage, bars, branches)
                         }
                     }
