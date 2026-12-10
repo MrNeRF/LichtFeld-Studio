@@ -192,9 +192,14 @@ namespace lfs::slam {
             const auto meta_p = cap.root_dir / "metadata.yaml";
             if (lfs::core::native_fs::is_regular_file(meta_p, ec))
                 cap.metadata_yaml_path = meta_p;
+            const auto las_p = cap.root_dir / "colorized-realtime.las";
             const auto pcd_p = cap.root_dir / "Preview.pcd";
-            if (lfs::core::native_fs::is_regular_file(pcd_p, ec))
+            if (lfs::core::native_fs::is_regular_file(las_p, ec) &&
+                lfs::core::native_fs::file_size(las_p, ec) >= 227) {
+                cap.preview_cloud_path = las_p;
+            } else if (lfs::core::native_fs::is_regular_file(pcd_p, ec)) {
                 cap.preview_cloud_path = pcd_p;
+            }
             const auto jpg_p = cap.root_dir / "Preview.jpg";
             if (lfs::core::native_fs::is_regular_file(jpg_p, ec))
                 cap.preview_image_path = jpg_p;
