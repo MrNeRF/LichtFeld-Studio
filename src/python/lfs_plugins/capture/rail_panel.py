@@ -70,6 +70,7 @@ class CaptureRailPanel(Panel):
         if model is None:
             return
         st = controller_mod.get
+        model.bind_func("people_range_running", lambda: st()._people_range is not None)
         b = model.bind_func
 
         b("flow_text", self._flow_text)

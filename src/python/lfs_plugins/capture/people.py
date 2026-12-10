@@ -1,0 +1,326 @@
+# SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Review and propagate semantic people masks in Capture."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from functools import cache
+from typing import Any
+
+import lichtfeld as lf
+
+from ..bert_tokenizer import BertTokenizer
+from ..preview_masking import DEFAULT_SEMANTIC_CONFIDENCE_PCT, PERSON_DESCRIPTION
+from . import masks as mk
+
+
+@cache
+def _person_tokens() -> tuple[int, ...]:
+    return tuple(BertTokenizer.load().encode(PERSON_DESCRIPTION))
+
+
+@dataclass
+class PeopleProposal:
+    source: Any
+    frame: int
+    semantic: dict
+    next_lens: int = 0
+    masks: dict[int, lf.Tensor] = field(default_factory=dict)
+    ready: bool = False
+    limited: bool = False
+    border_offset: int = 0
+    adjusted_masks: dict[int, lf.Tensor] = field(default_factory=dict)
+
+    @property
+    def preview_masks(self) -> dict[int, lf.Tensor]:
+        return self.adjusted_masks if self.border_offset else self.masks
+
+
+@dataclass
+class PeopleRange:
+    proposal: PeopleProposal
+    selection: Any
+    clip: int
+    window: tuple[int, int]
+    pending: list[int]
+    completed: dict[tuple[int, int], Any] = field(default_factory=dict)
+    job: Any = None
+    cancelled: bool = False
+
+    def cancel(self) -> None:
+        self.cancelled = True
+        for job in self.completed.values():
+            job.cancel()
+        if self.job is not None:
+            self.job.cancel()
+
+
+class PeopleMaskingMixin:
+    def _reset_people_masking(self) -> None:
+        self.people_proposal: PeopleProposal | None = None
+        self.people_status = ""
+        self._people_range: PeopleRange | None = None
+
+    def _people_ui_key(self) -> tuple:
+        proposal = self.people_proposal
+        return (id(proposal), proposal.ready if proposal is not None else False,
+                proposal.border_offset if proposal is not None else 0,
+                self.people_status, self._people_range is not None)
+
+    def can_find_people(self) -> bool:
+        return bool(self.stage == 3 and self.slam_phase == "ready" and self.source is not None
+                    and not self.loading and not self.sam.busy and self._active_range_job is None
+                    and self._stroke is None and self.people_proposal is None
+                    and 1 <= self.lens_count <= 2 and self.displayed[0] == self.frame)
+
+    def find_people(self) -> None:
+        if not self.can_find_people():
+            return
+        try:
+            semantic = {"descriptions": [list(_person_tokens())],
+                        "confidence": DEFAULT_SEMANTIC_CONFIDENCE_PCT / 100.0}
+        except (OSError, EOFError, ValueError):
+            self.people_status = lf.ui.tr("image_preview.sam_semantic_resource_error")
+            self.touch()
+            return
+        proposal = PeopleProposal(self.source, self.frame, semantic)
+        self.people_proposal = proposal
+        self.brush_cursor = None
+        self.mask_show = True
+        self.people_status = lf.ui.tr("image_preview.sam_predicting")
+        self.sam.phase = "queued"
+        self.post(lambda: self._submit_people_lens(proposal))
+        self.touch()
+
+    def _people_context_matches(self, proposal: PeopleProposal) -> bool:
+        return (self.source is proposal.source and self.frame == proposal.frame
+                and self.stage == 3 and self.slam_phase == "ready" and not self.loading)
+
+    def _submit_people_lens(self, proposal: PeopleProposal) -> None:
+        if self.people_proposal is not proposal:
+            return
+        if not self._people_context_matches(proposal):
+            self.cancel_people()
+            return
+        lens = proposal.next_lens
+        try:
+            image = self._sam_preview_input(lens, proposal.frame)
+            if image is None:
+                raise ValueError(lf.ui.tr("image_preview.load_failed"))
+            if not self.sam.submit(lens, proposal.frame, image, [], None, self._lens_shape(lens),
+                                   semantic=proposal.semantic):
+                raise RuntimeError(lf.ui.tr("capture.err_sam_failed"))
+        except Exception as error:
+            self.cancel_people()
+            self.people_status = str(error)
+            self.touch()
+
+    def cancel_people(self) -> None:
+        proposal, self.people_proposal = self.people_proposal, None
+        if proposal is None and not self.people_status:
+            return
+        if proposal is not None and not proposal.ready:
+            if self.sam.request or self.sam.phase == "queued":
+                self.sam.close()
+            self.sam.mask = None
+            self.sam.key = None
+        self.people_status = ""
+        self.wells_rev += 1
+        self.touch()
+
+    def set_people_border_offset(self, offset: int) -> None:
+        proposal = self.people_proposal
+        if proposal is None or not proposal.ready or not self._people_context_matches(proposal):
+            return
+        offset = max(-6, min(6, offset))
+        if offset == proposal.border_offset:
+            return
+        proposal.adjusted_masks = (
+            {lens: lf.capture.offset_masked_boundary_u8(mask, offset) for lens, mask in proposal.masks.items()}
+            if offset else {}
+        )
+        proposal.border_offset = offset
+        self.wells_rev += 1
+        self.touch()
+
+    def people_preview_for(self, lens: int, frame: int) -> lf.Tensor | None:
+        proposal = self.people_proposal
+        if proposal is not None and proposal.ready and frame == proposal.frame and self._people_context_matches(proposal):
+            return proposal.preview_masks.get(lens)
+        return None
+
+    def _merge_people_paint(self, lens: int, add: lf.Tensor | None, people: lf.Tensor) -> lf.Tensor:
+        h, w = self._lens_shape(lens)
+        return lf.capture.combine_paint_masked_u8(h, w, add, people, None)
+
+    def apply_people(self) -> None:
+        proposal = self.people_proposal
+        if proposal is None or not proposal.ready or not self._people_context_matches(proposal):
+            return
+        self.brush_end()
+        frame = proposal.frame
+        before = {lens: self._brush_buffers("frame", lens, frame) for lens in proposal.masks}
+        after = {}
+        for lens, mask in proposal.preview_masks.items():
+            add, erase = before[lens]
+            after[lens] = (self._merge_people_paint(lens, add, mask), erase)
+
+        def restore(owner, state):
+            for lens, buffers in state.items():
+                owner._restore_brush_stroke("frame", lens, frame, buffers)
+
+        self._record_mask_edit(
+            "capture.find_people", restore, before, after,
+            sum(add.numel for state in (before, after) for add, _ in state.values() if add is not None),
+        )
+        restore(self, after)
+        self.cancel_people()
+        self._update_coverage()
+        self.lanes_rev += 1
+        self.touch()
+
+    def _people_range_window(self, proposal: PeopleProposal) -> tuple[int, int] | None:
+        clip = self._mask_clip(proposal.frame)
+        span = self._clip_span(clip) or (0, len(self.frame_times))
+        kept = self.clip_kept_frames(span)
+        if (kept is None or not kept[0] <= proposal.frame < kept[1]
+                or any(proposal.frame >= self.source.frame_count(lens)
+                       or not self.capture_range.is_time_kept(self.source.frame_time(lens, proposal.frame))
+                       for lens in proposal.masks)):
+            return None
+        return kept[0], kept[1] - 1
+
+    def can_track_people_range(self) -> bool:
+        proposal = self.people_proposal
+        return bool(proposal is not None and proposal.ready and self._people_context_matches(proposal)
+                    and self._active_range_job is None and self._people_range_window(proposal) is not None)
+
+    def apply_people_range(self) -> None:
+        if not self.can_track_people_range():
+            return
+        proposal = self.people_proposal
+        clip = self._mask_clip(proposal.frame)
+        if any((clip, lens) in self.mask_range_jobs for lens in proposal.masks):
+            tr = lf.ui.tr
+            apply = tr("common.apply")
+
+            def confirm(button):
+                if button == apply and self.people_proposal is proposal and self.can_track_people_range():
+                    self._start_people_range(proposal)
+
+            lf.ui.confirm_dialog(tr("capture.mask_apply_range"), tr("capture.people_propagate"),
+                                 [apply, tr("common.cancel")], confirm)
+            return
+        self._start_people_range(proposal)
+
+    def _start_people_range(self, proposal: PeopleProposal) -> None:
+        window = self._people_range_window(proposal)
+        if window is None:
+            return
+        clip = self._mask_clip(proposal.frame)
+        pending = sorted(proposal.masks)
+        self._people_range = PeopleRange(proposal, self._copy_capture_range(), clip, window, pending)
+        self._active_range_job = (clip, pending[0])
+        self.mask_range_status = {}
+        self.error = ""
+        self.cancel_people()
+
+    def _poll_people_range(self) -> bool:
+        tracking = self._people_range
+        if tracking.job is not None:
+            status = tracking.job.status()
+            if not status.get("done", False):
+                progress = (len(tracking.completed) + float(status.get("progress", 0.0))) / len(tracking.proposal.masks)
+                update = {**status, "progress": progress}
+                changed = update != self.mask_range_status
+                self.mask_range_status = update
+                return changed
+            if tracking.cancelled or status.get("cancelled") or status.get("error"):
+                if not tracking.cancelled and status.get("error"):
+                    self._people_range_failed("capture.err_mask_tracking", status["error"])
+                else:
+                    self._discard_people_range()
+                return True
+            tracking.completed[self._active_range_job] = tracking.job
+            tracking.job = None
+
+        if tracking.cancelled or self.source is not tracking.proposal.source:
+            self._discard_people_range()
+            return True
+        if self.sam.busy:
+            return False
+        if not tracking.pending:
+            self.mask_range_jobs.update(tracking.completed)
+            self._enable_tracked_clip(tracking.clip)
+            self._people_range = None
+            self._active_range_job = None
+            self.mask_range_status = {}
+            self._update_coverage()
+            self.wells_rev += 1
+            self.lanes_rev += 1
+            return True
+
+        lens = tracking.pending.pop(0)
+        self._active_range_job = (tracking.clip, lens)
+        mask = tracking.proposal.masks[lens]
+        try:
+            tracking.job = self._launch_mask_range(
+                lens, tracking.proposal.frame, tracking.window,
+                selection=tracking.selection,
+                seed_mask=mask.reshape([1, 1, *mask.shape]),
+                reviewed_border_offset=tracking.proposal.border_offset,
+            )
+        except Exception as error:
+            self._people_range_failed("capture.err_mask_tracking_failed", error)
+        return True
+
+    def _people_range_failed(self, key: str, error) -> None:
+        proposal = self._people_range.proposal
+        self._discard_people_range()
+        self.error = lf.ui.tr(key).format(error=error)
+        if self._people_context_matches(proposal):
+            self.people_proposal = proposal
+            self.people_status = lf.ui.tr("capture.people_limited" if proposal.limited else "image_preview.sam_ready")
+            self.wells_rev += 1
+
+    def _discard_people_range(self) -> None:
+        self._people_range.cancel()
+        self._people_range = None
+        self._active_range_job = None
+        self.mask_range_status = {}
+
+    def _poll_people_proposal(self, updated: bool) -> bool:
+        changed = False
+        proposal = self.people_proposal
+        if proposal is not None and not self._people_context_matches(proposal):
+            self.cancel_people()
+            proposal = None
+            changed = True
+        if updated and proposal is not None and not proposal.ready:
+            if self.sam.phase == "error":
+                error = self.sam.error
+                self.cancel_people()
+                self.people_status = error
+            else:
+                proposal.limited |= self.sam.semantic_limited
+                if self.sam.mask is not None and mk.any_nonzero(self.sam.mask):
+                    proposal.masks[proposal.next_lens] = self.sam.mask
+                proposal.next_lens += 1
+                if proposal.next_lens < self.lens_count:
+                    self._submit_people_lens(proposal)
+                elif proposal.masks:
+                    self.sam.close()
+                    self.sam.mask = None
+                    self.sam.key = None
+                    proposal.ready = True
+                    self.people_status = lf.ui.tr("capture.people_limited" if proposal.limited else "image_preview.sam_ready")
+                    self.wells_rev += 1
+                else:
+                    self.cancel_people()
+                    self.people_status = lf.ui.tr("image_preview.sam_semantic_no_matches")
+            return True
+        if proposal is not None and not proposal.ready and not self.sam.request and not self.sam.busy:
+            self.cancel_people()
+            return True
+        return changed

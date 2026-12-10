@@ -21,8 +21,12 @@ class MaskApply:
     kind: str = "apply"
 
 
+PERSON_DESCRIPTION = "person"
+DEFAULT_SEMANTIC_CONFIDENCE_PCT = 40
+
+
 class FrameMaskEditor:
-    DEFAULT_SEMANTIC_CONFIDENCE = 40
+    DEFAULT_SEMANTIC_CONFIDENCE = DEFAULT_SEMANTIC_CONFIDENCE_PCT
     BUSY_PHASES = frozenset(("queued", "loading", "encoding", "predicting", "rendering", "closing", "tracking", "storing", "saving"))
 
     def __init__(self, on_edit=None):

@@ -1077,6 +1077,10 @@ namespace lfs::preprocessing {
             return std::unexpected(failure(ErrorCode::InvalidArgument, "Invalid video masking inputs"));
         if (subject && (!options.enabled || !options.prompt || !options.prompt->mask.is_valid() || options.recenter_fisheye))
             return std::unexpected(failure(ErrorCode::InvalidArgument, "Subject tracking requires a reviewed seed mask"));
+        if (options.reviewed_border_offset &&
+            (!options.prompt || !options.prompt->mask.is_valid() ||
+             *options.reviewed_border_offset < -6 || *options.reviewed_border_offset > 6))
+            return std::unexpected(failure(ErrorCode::InvalidArgument, "Invalid reviewed mask border offset"));
         for (const auto& frame : frames)
             if (frame.width <= 0 || frame.height <= 0 ||
                 (!options.mask_ready && frame.mask_path.empty()) || frame.image_path.empty() || !std::isfinite(frame.time_seconds))
@@ -1186,7 +1190,7 @@ namespace lfs::preprocessing {
                 prepared_weights = std::move(*ensured);
             }
             MaskDecodeSettings decode;
-            Tensor seed_mask;
+            Tensor binary_seed_mask;
             if (!sequence.empty()) {
                 size_t free_bytes = 0, total_bytes = 0;
                 LFS_CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
@@ -1207,10 +1211,10 @@ namespace lfs::preprocessing {
                 }
                 model->set_encoder_dtype(DataType::Float16);
                 if (options.prompt && options.prompt->mask.is_valid()) {
-                    seed_mask = options.prompt->mask.to(Device::CPU).contiguous();
+                    binary_seed_mask = options.prompt->mask.to(Device::CPU).contiguous();
                     LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
-                    seed_mask = seed_mask.gt(0).to(DataType::Float32).contiguous();
-                    if (seed_mask.sum().item<float>() == 0)
+                    binary_seed_mask = binary_seed_mask.gt(0).to(DataType::Float32).contiguous();
+                    if (binary_seed_mask.sum().item<float>() == 0)
                         return std::unexpected(failure(ErrorCode::InvalidArgument, "The reviewed seed mask is empty"));
                 } else {
                     const int image = sequence[size_t(seed_index)];
@@ -1219,9 +1223,9 @@ namespace lfs::preprocessing {
                                                     circle, options, circle_keep, stream);
                     if (!inferred)
                         return std::unexpected(inferred.error());
-                    seed_mask = std::move(*inferred);
+                    binary_seed_mask = std::move(*inferred);
 
-                    if (!seed_mask.is_valid()) {
+                    if (!binary_seed_mask.is_valid()) {
                         detection.status = "unconfirmed_operator";
                         warn();
                         if (options.require_operator)
@@ -1232,7 +1236,7 @@ namespace lfs::preprocessing {
                 }
             }
             std::vector<int> decode_order;
-            if (seed_mask.is_valid()) {
+            if (binary_seed_mask.is_valid()) {
                 if (options.direction != VideoMaskDirection::Reverse)
                     for (int index = seed_index; index < int(sequence.size()); ++index)
                         decode_order.push_back(sequence[size_t(index)]);
@@ -1266,15 +1270,22 @@ namespace lfs::preprocessing {
             const auto propagate = [&]() -> std::expected<VideoMaskReport, Error> {
                 int cuda_device = 0;
                 LFS_CUDA_CHECK(cudaGetDevice(&cuda_device));
-                if (seed_mask.is_valid()) {
+                if (binary_seed_mask.is_valid()) {
                     const int seed_image = sequence[size_t(seed_index)];
                     const int width = input.width(seed_image), height = input.height(seed_image);
                     const auto circle_tensor = byte_tensor(circle_keep, height, width).to(Device::CUDA, stream).gt(0);
-                    const auto seed = seed_mask.to(Device::CUDA, stream);
+                    // Both inferred and reviewed seeds are normalized Float32 NCHW masks.
+                    const auto seed = binary_seed_mask.to(Device::CUDA, stream);
+                    const double border_scale = double(std::max(width, height)) /
+                                                std::max(seed.size(2), seed.size(3));
+                    const int output_offset = options.reviewed_border_offset
+                                                  ? int(std::lround(std::clamp(*options.reviewed_border_offset * border_scale,
+                                                                               -128.0, 128.0)))
+                                                  : options.dilation_radius;
                     std::optional<OperatorView> view;
                     Tensor tracking_seed = seed;
                     if (options.recenter_fisheye && circle.radius_x > 0 && circle.radius_y > 0) {
-                        const auto values = seed_mask.contiguous().to_vector();
+                        const auto values = binary_seed_mask.contiguous().to_vector();
                         double sum_x = 0, sum_y = 0, count = 0;
                         for (size_t pixel = 0; pixel < values.size(); ++pixel) {
                             if (values[pixel] <= 0)
@@ -1429,10 +1440,21 @@ namespace lfs::preprocessing {
                                     finish_mask();
                                 continue;
                             }
-                            const auto object = core::nn::dilate_binary_disk(raw_mask, options.dilation_radius).squeeze(0).squeeze(0).gt(0).logical_and(circle_tensor);
+                            const bool reviewed_seed_frame = options.reviewed_border_offset && index == seed_index;
+                            if (reviewed_seed_frame) {
+                                raw_mask = core::nn::resize2d(seed, height, width, core::nn::ResizeMode::Nearest,
+                                                              core::nn::CoordTransform::HalfPixel)
+                                               .gt(0)
+                                               .logical_and(circle_tensor)
+                                               .to(DataType::Float32);
+                            }
+                            const auto object = core::nn::offset_binary_disk(raw_mask, output_offset).squeeze(0).squeeze(0).gt(0);
                             const auto keep = (options.keep_subject ? object : !object).logical_and(circle_tensor).to(DataType::Float32).mul(255).to(DataType::UInt8).to(Device::CPU, stream).contiguous();
-                            const float score = options.mask_ready ? prediction->iou.to(DataType::Float32).item<float>() : 0;
-                            const bool reliable = options.mask_ready && score >= kSam2MinIou && prediction->object_score_logits.item<float>() > 0;
+                            const float score = reviewed_seed_frame  ? 1.0f
+                                                : options.mask_ready ? prediction->iou.to(DataType::Float32).item<float>()
+                                                                     : 0.0f;
+                            const bool reliable = reviewed_seed_frame ||
+                                                  (options.mask_ready && score >= kSam2MinIou && prediction->object_score_logits.item<float>() > 0);
                             auto completion = std::make_shared<MaskCompletion>(stream);
                             ++sam_frames;
                             pending_masks.push_back(std::async(std::launch::async,

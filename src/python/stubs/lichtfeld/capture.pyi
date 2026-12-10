@@ -294,7 +294,7 @@ class CaptureSource:
 
     def export_frames(self, range: CaptureRange, output_dir: str, format: str = 'jpg', jpeg_quality: int = 95) -> dict: ...
 
-    def mask_range(self, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '') -> CaptureMaskRangeJob: ...
+    def mask_range(self, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '', reviewed_border_offset: int | None = None) -> CaptureMaskRangeJob: ...
 
 @overload
 def open(path: str, camera_vendor: str = 'auto') -> CaptureSource:
@@ -308,7 +308,7 @@ def open(paths: Sequence[str], camera_vendor: str = 'auto') -> CaptureSource:
     Open multiple videos together as one unified multi-video CaptureSource.
     """
 
-def mask_range(source: CaptureSource, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '') -> CaptureMaskRangeJob:
+def mask_range(source: CaptureSource, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '', reviewed_border_offset: int | None = None) -> CaptureMaskRangeJob:
     """
     Run bidirectional SAM 2 video-sequence masking directly on a CaptureSource + CaptureRange.
     """
@@ -371,6 +371,9 @@ def combine_paint_masked_u8(h: int, w: int, static_masked: lichtfeld.Tensor | No
     """
     Combine static paint + frame add - frame erase into a single masked-pixel tensor (255=masked).
     """
+
+def offset_masked_boundary_u8(mask: lichtfeld.Tensor, offset: int) -> lichtfeld.Tensor:
+    """Expand or contract a CPU uint8 masked-pixel tensor by a signed offset."""
 
 def mask_coverage(h: int, w: int, circle_valid: lichtfeld.Tensor | None = None, occluder_masked: lichtfeld.Tensor | None = None, sam_masked: lichtfeld.Tensor | None = None, paint_masked: lichtfeld.Tensor | None = None) -> dict:
     """Compute per-layer masked fraction inside the valid lens area."""

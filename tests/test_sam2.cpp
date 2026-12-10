@@ -89,6 +89,21 @@ TEST(Sam2Morphology, RealImageComponentsAndDiskDilation) {
         }
 }
 
+TEST(Sam2Morphology, SignedDiskOffsetUsesPositiveForeground) {
+    TestStream stream;
+    CUDAStreamGuard guard(stream.value);
+    std::vector<float> pixels(25, -2.0f);
+    for (int y = 1; y <= 3; ++y)
+        for (int x = 1; x <= 3; ++x)
+            pixels[size_t(y * 5 + x)] = 1.0f;
+    const auto mask = Tensor::from_vector(pixels, {1, 1, 5, 5}, Device::CPU).to(Device::CUDA, stream.value);
+    EXPECT_EQ(nn::offset_binary_disk(mask, 0).cpu().to_vector(), pixels);
+    EXPECT_FLOAT_EQ(nn::offset_binary_disk(mask, 1).sum().item<float>(), 21.0f);
+    std::vector<float> eroded(25, 0.0f);
+    eroded[12] = 1.0f;
+    EXPECT_EQ(nn::offset_binary_disk(mask, -1).cpu().to_vector(), eroded);
+}
+
 TEST(Sam2Predict, MasksDoNotDependOnEarlierPrompts) {
     ::testing::Test::RecordProperty("catches", "Decoder scratch shared with a later predict's activations changing its masks, as a workspace "
                                                "taken from the activation arena did after the Float16 encoder");

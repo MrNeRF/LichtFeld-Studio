@@ -174,6 +174,7 @@ def test_video_sam_stages_the_displayed_lens_without_encoded_bytes(lf, tmp_path,
     right = lf.Tensor.from_numpy(rgb)
     source = types.SimpleNamespace(kind="video", lens_count=2, read_encoded=Mock(return_value=b""))
     controller = controller_mod.CaptureController.__new__(controller_mod.CaptureController)
+    controller._reset_people_masking()
     controller.source = source
     controller.lens_count = source.lens_count
     controller.displayed = (3, left, right)
@@ -208,6 +209,7 @@ def test_queued_video_sam_preview_is_discarded_after_source_change():
 
     callbacks = []
     controller = controller_mod.CaptureController.__new__(controller_mod.CaptureController)
+    controller._reset_people_masking()
     controller.source = types.SimpleNamespace(kind="video")
     controller.lens_count = 1
     controller.displayed = (3, types.SimpleNamespace(shape=(48, 64, 3)), None)
@@ -246,6 +248,7 @@ def test_image_folder_sam_submits_the_original_png(lf, tmp_path, monkeypatch):
     monkeypatch.setattr(masks, "lf", types.SimpleNamespace(ui=types.SimpleNamespace(sam_preview_submit=submit)))
     work_dir = tmp_path / "sam"
     controller = controller_mod.CaptureController.__new__(controller_mod.CaptureController)
+    controller._reset_people_masking()
     controller.source = source
     controller.lens_count = source.lens_count
     controller.displayed = (0, source.read_preview(0, 0, 64), None)
@@ -308,3 +311,214 @@ def test_capture_reports_unicode_rig_sidecar_path(lf, tmp_path, sidecar_location
     metadata = source.metadata()
     assert metadata["input_kind"] == "dual_image_sequence"
     assert Path(metadata["rig_calibration_path"]).samefile(sidecar)
+
+def test_people_proposal_is_applied_to_both_lenses_in_one_edit(lf):
+    from lfs_plugins.capture import controller as capture
+    from lfs_plugins.capture.people import PeopleProposal
+
+    studio = capture.CaptureController()
+    studio.source = object()
+    studio.stage, studio.frame, studio.slam_phase = 3, 4, "ready"
+    studio._lens_shape = lambda _lens: (2, 2)
+    studio.touch = lambda **_kwargs: None
+    studio._update_coverage = lambda: None
+    edits = []
+    studio._record_mask_edit = lambda *args: edits.append(args)
+    mask = lf.Tensor.full([2, 2], 255, dtype="uint8", device="cpu")
+    studio.people_proposal = PeopleProposal(
+        studio.source, studio.frame, {}, masks={0: mask, 1: mask}, ready=True)
+
+    # Applying a proposal to a different frame must leave both lenses untouched.
+    studio.frame = 5
+    studio.apply_people()
+    assert not studio.frame_add and not edits
+
+    studio.frame = 4
+    studio.frame_erase[0, 4] = mask
+    assert not capture.mk.any_nonzero(studio.user_paint(0, 4, include_people=True))
+    assert capture.mk.any_nonzero(studio.user_paint(1, 4, include_people=True))
+    studio.apply_people()
+    assert not capture.mk.any_nonzero(studio.user_paint(0, 4))
+    assert capture.mk.any_nonzero(studio.user_paint(1, 4))
+    assert set(studio.frame_add) == {(0, 4), (1, 4)}
+    assert len(edits) == 1
+    _, restore, before, after, _ = edits[0]
+    restore(studio, before)
+    assert not studio.frame_add
+    restore(studio, after)
+    assert set(studio.frame_add) == {(0, 4), (1, 4)}
+
+def test_people_request_is_discarded_when_sam_worker_retires(lf, monkeypatch):
+    from lfs_plugins.capture import controller as capture
+    from lfs_plugins.capture.people import PeopleProposal
+
+    studio = capture.CaptureController()
+    studio.source = object()
+    studio.stage, studio.frame, studio.slam_phase = 3, 4, "ready"
+    studio.people_proposal = PeopleProposal(studio.source, studio.frame, {})
+    studio.people_status = "Searching"
+    studio.touch = lambda **_kwargs: None
+    sam = types.SimpleNamespace(request=0, busy=True, phase="closing", mask=None, key=None)
+
+    def poll():
+        sam.busy = False
+        sam.phase = "idle"
+        return False
+
+    sam.poll = poll
+    monkeypatch.setattr(studio, "sam", sam)
+    assert studio._poll_sam()
+    assert studio.people_proposal is None
+    assert not studio.people_status
+    assert not studio.frame_add
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancel"])
+def test_people_range_publishes_both_lenses_together(lf, monkeypatch, outcome):
+    from lfs_plugins.capture import controller as capture
+    from lfs_plugins.capture.people import PeopleProposal
+
+    studio = capture.CaptureController()
+    times = [[0.0, 0.1, 0.2], [0.0, 0.3, 0.4]]
+    studio.source = types.SimpleNamespace(
+        frame_count=lambda lens: len(times[lens]),
+        frame_time=lambda lens, frame: times[lens][frame],
+    )
+    studio.stage, studio.frame, studio.slam_phase = 3, 1, "ready"
+    studio.frame_times = [0.0, 0.1, 0.2]
+    studio.capture_range.out_time = 0.2
+    studio.lens_count = 2
+    studio.sam = types.SimpleNamespace(busy=True)
+    mask = lf.Tensor.full([2, 2], 255, dtype="uint8", device="cpu")
+    adjusted = lf.Tensor.full([2, 2], 0, dtype="uint8", device="cpu")
+    studio.people_proposal = PeopleProposal(
+        studio.source, studio.frame, {}, masks={0: mask, 1: mask}, ready=True,
+        border_offset=-2, adjusted_masks={0: adjusted, 1: adjusted})
+    monkeypatch.setattr(studio, "_update_coverage", lambda: None)
+    jobs = []
+
+    class Job:
+        done = False
+        error = ""
+        cancelled = False
+
+        def status(self):
+            return dict(done=self.done, error=self.error, cancelled=self.cancelled)
+
+        def cancel(self):
+            self.cancelled = True
+
+    def launch(lens, seed_frame, window, *, selection, seed_mask, reviewed_border_offset):
+        assert lens == len(jobs)
+        assert seed_frame == 1 and window == (0, 2)
+        assert selection is not studio.capture_range
+        assert selection.min_angle_deg == 4.5 and selection.target_fps == 3.0
+        assert list(seed_mask.shape) == [1, 1, 2, 2]
+        assert seed_mask.to("float32").sum().item() == 4 * 255
+        assert reviewed_border_offset == -2
+        jobs.append(Job())
+        return jobs[-1]
+
+    monkeypatch.setattr(studio, "_launch_mask_range", launch)
+    # Lens 0 is in range, but lens 1 initially has an out-of-range timestamp.
+    assert not studio.can_track_people_range()
+    studio.apply_people_range()
+    assert not jobs and studio.people_proposal is not None
+    times[1][1] = 0.12
+    studio.capture_range.min_angle_deg = 4.5
+    studio.capture_range.target_fps = 3.0
+    studio.apply_people_range()
+    assert studio.people_proposal is None
+    assert not studio._poll_people_range() and not jobs
+    studio.sam.busy = False
+    assert studio._poll_people_range()
+    jobs[0].done = True
+    assert studio._poll_people_range()
+    assert not studio.mask_range_jobs
+    assert len(jobs) == 2
+
+    if outcome == "cancel":
+        studio.cancel_mask_range()
+        assert studio._active_range_job is not None
+    elif outcome == "failure":
+        jobs[1].error = "write failed"
+    jobs[1].done = True
+    assert studio._poll_people_range()
+    assert studio._active_range_job is None
+    if outcome == "success":
+        assert studio.mask_range_jobs == {(0, 0): jobs[0], (0, 1): jobs[1]}
+        assert studio.sam_enabled_for(studio.frame)
+    else:
+        assert not studio.mask_range_jobs
+        assert all(job.cancelled for job in jobs)
+
+def test_find_people_submits_two_lenses_and_clears_review_on_seek(lf, monkeypatch):
+    from unittest.mock import Mock
+
+    from lfs_plugins.capture import controller as capture, people
+
+    studio = capture.CaptureController()
+    studio.stage, studio.slam_phase = 3, "ready"
+    studio.frame_count, studio.lens_count, studio.duration = 2, 2, 1.0
+    studio.source = types.SimpleNamespace(nearest_frame=lambda *_args: 1)
+    studio.displayed = (0, object(), object())
+    studio._sam_preview_input = lambda lens, _frame: studio.displayed[lens + 1]
+    studio._lens_shape = lambda _lens: (2, 2)
+    studio.touch = lambda **_kwargs: None
+    studio._update_coverage = lambda: None
+    studio.post = lambda callback: callback()
+    studio.sam = types.SimpleNamespace(busy=False, phase="idle", request=0,
+                                       submit=Mock(return_value=True), close=Mock(),
+                                       semantic_limited=False, key=None,
+                                       mask=lf.Tensor.full([2, 2], 255, dtype="uint8", device="cpu"))
+    monkeypatch.setattr(people, "_person_tokens", lambda: (101, 2711, 102))
+    studio.find_people()
+    assert studio.sam.submit.call_args.args[0] == 0
+    assert studio._poll_people_proposal(True)
+    assert studio.sam.submit.call_args.args[0] == 1
+    assert not studio.people_proposal.ready
+    assert studio._poll_people_proposal(True)
+    assert set(studio.people_proposal.preview_masks) == {0, 1}
+    assert studio.people_proposal.ready
+
+    studio.seek(1.0, decode_preview=False)
+    assert studio.people_proposal is None
+    assert not studio.people_status
+    assert not studio.mask_edit_locked()
+
+
+def test_people_range_blocks_mask_shortcuts_and_direct_edits(lf, monkeypatch):
+    from lfs_plugins.capture import controller as capture
+
+    studio = capture.CaptureController()
+    studio.stage, studio.source, studio.slam_phase = 3, object(), "ready"
+    studio._people_range = object()
+    before = studio.paint_scope
+    def forbidden(*_args):
+        pytest.fail("Mask edit ran while range tracking owned SAM")
+    monkeypatch.setattr(studio, "brush_end", forbidden)
+    monkeypatch.setattr(studio, "_sam_preview_input", forbidden)
+    assert studio._dispatch_capture_action(lf.keymap.Action.UNDO)
+    assert studio._dispatch_capture_action(lf.keymap.Action.REDO)
+    studio.clear_paint()
+    studio.clear_sam()
+    studio.remove_mask_box()
+    studio.set_paint_scope("frame" if before == "static" else "static")
+    studio._submit_sam_preview(0, 0)
+    assert studio.paint_scope == before
+
+
+def test_offset_masked_boundary_u8_signed_disk(lf, gpu_available):
+    if not gpu_available:
+        pytest.skip("CUDA device unavailable")
+    import numpy as np
+
+    pixels = np.zeros((5, 5), dtype=np.uint8)
+    pixels[1:4, 1:4] = 255
+    mask = lf.Tensor.from_numpy(pixels)
+    for offset, count in ((-1, 1), (0, 9), (1, 21)):
+        result = lf.capture.offset_masked_boundary_u8(mask, offset)
+        assert tuple(result.shape) == (5, 5)
+        assert result.to("float32").sum().item() == 255 * count
+    with pytest.raises(ValueError):
+        lf.capture.offset_masked_boundary_u8(mask, 7)

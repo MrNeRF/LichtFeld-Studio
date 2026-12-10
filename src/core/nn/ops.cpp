@@ -1059,6 +1059,18 @@ namespace lfs::core::nn {
         return output;
     }
 
+    Tensor offset_binary_disk(const Tensor& input, const int offset) {
+        require_nn_tensor(input, "offset_binary_disk", "input");
+        LFS_ASSERT_MSG(input.ndim() == 4 && input.dtype() == DataType::Float32,
+                       "Disk offset expects Float32 NCHW");
+        // The disk kernel squares its radius using int arithmetic.
+        constexpr int max_radius = 46'340;
+        LFS_ASSERT_MSG(offset >= -max_radius && offset <= max_radius, "Disk offset is out of range");
+        if (offset >= 0)
+            return offset == 0 ? input : dilate_binary_disk(input, offset);
+        return dilate_binary_disk((!input.gt(0)).to(DataType::Float32), -offset).eq(0).to(DataType::Float32);
+    }
+
     namespace {
         Tensor replace_small_components(const Tensor& scores, const float fill, const bool foreground) {
             require_nn_tensor(scores, "replace_small_components", "scores");

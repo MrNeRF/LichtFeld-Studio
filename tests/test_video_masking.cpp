@@ -120,20 +120,39 @@ TEST(VideoMaskingPipeline, ReviewedSubjectTracksRequestedDirectionsWithoutPublis
         // An explicitly reviewed full-frame subject must survive the operator's
         // 40% heuristic, and the seed must not be inferred again from dummy points.
         options.prompt->mask = core::Tensor::ones({1, 1, 64, 64}, core::Device::CPU);
-        if (direction == VideoMaskDirection::Reverse)
-            options.prompt->mask = core::Tensor::full({1, 1, 64, 64}, 255, core::Device::CPU, core::DataType::UInt8);
+        const bool reviewed_border = direction == VideoMaskDirection::Reverse;
+        if (reviewed_border) {
+            std::vector<float> pixels(64 * 64);
+            for (size_t y = 0; y < 64; ++y)
+                std::fill_n(pixels.begin() + y * 64 + 32, 32, 255.0f);
+            options.prompt->mask = core::Tensor::from_vector(pixels, {1, 1, 64, 64}, core::Device::CPU).to(core::DataType::UInt8);
+            options.reviewed_border_offset = 2;
+        }
         std::mutex mutex;
         std::set<size_t> seen;
-        options.mask_ready = [&](size_t index, const core::Tensor& mask, float, bool) {
+        options.mask_ready = [&](size_t index, const core::Tensor& mask, float score, bool reliable) {
             EXPECT_EQ(mask.device(), core::Device::CPU);
             EXPECT_EQ(mask.dtype(), core::DataType::UInt8);
             EXPECT_EQ(mask.numel(), size_t(frames[index].width) * frames[index].height);
-            if (index == 1)
-                EXPECT_GT(mask.to(core::DataType::Float32).sum().item<float>() / (255.0f * mask.numel()), 0.95f);
+            if (index == 1) {
+                const auto fraction = mask.to(core::DataType::Float32).sum().item<float>() / (255.0f * mask.numel());
+                if (reviewed_border) {
+                    const auto* pixels = mask.ptr<uint8_t>();
+                    EXPECT_EQ(pixels[0], 0);
+                    const int center = (frames[index].height / 2) * frames[index].width + frames[index].width / 2;
+                    EXPECT_EQ(pixels[center], 255);
+                    EXPECT_EQ(pixels[center - 1], 255);
+                    EXPECT_FLOAT_EQ(score, 1.0f);
+                    EXPECT_TRUE(reliable);
+                } else {
+                    EXPECT_GT(fraction, 0.95f);
+                }
+            }
             std::lock_guard lock(mutex);
             EXPECT_TRUE(seen.insert(index).second);
         };
-        const auto result = mask_video_sequence(frames, {}, options, stream.value, &*model);
+        const ImageCircle circle = reviewed_border ? ImageCircle{.radius_x = 0.4, .radius_y = 0.4} : ImageCircle{};
+        const auto result = mask_video_sequence(frames, circle, options, stream.value, &*model);
         ASSERT_TRUE(result) << result.error().user_message();
         const std::set<size_t> expected = direction == VideoMaskDirection::Forward ? std::set<size_t>{1, 2} : direction == VideoMaskDirection::Reverse ? std::set<size_t>{0, 1}
                                                                                                                                                        : std::set<size_t>{0, 1, 2};

@@ -21,6 +21,7 @@ import lichtfeld as lf
 from ..rml_keys import native_key
 from . import masks as mk
 from . import preferences as prefs
+from .people import PeopleMaskingMixin
 from .camera_director import (
     CameraDirector,
     _default_export_dir,
@@ -60,7 +61,7 @@ def _natural_sort_key(path: str) -> list[tuple[int, Any]]:
     return parts
 
 
-class CaptureController(SlamHandoffMixin):
+class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     """Unified Capture state machine driving rail, timeline dock, and HUD."""
 
     review_preview_dim = 0
@@ -189,6 +190,7 @@ class CaptureController(SlamHandoffMixin):
         self.circles: list[lf.Tensor | None] = [None, None]
         self.occluders: list[lf.Tensor | None] = [None, None]
         self.sam_single: dict[tuple[int, int], lf.Tensor] = {}
+        self._reset_people_masking()
         self.sam = mk.SamBridge(os.path.join(_work_root(), "sam_frames"))
         self.sam_points: dict[tuple[int, int], list[tuple[float, float, bool]]] = {}
         self.sam_boxes: dict[tuple[int, int], tuple[float, float, float, float]] = {}
@@ -429,7 +431,7 @@ class CaptureController(SlamHandoffMixin):
         return {"circle": is_fisheye, "rim": is_fisheye, "operator": False}
 
     def source_change_blocked(self) -> bool:
-        return (self.loading or self.export_frames_future is not None or self.slam_phase in ("starting", "running", "finishing")
+        return (self.loading or self._people_range is not None or self.export_frames_future is not None or self.slam_phase in ("starting", "running", "finishing")
                 or self.handoff_phase in ("exporting", "loading", "settling"))
 
     def _confirm_source_change(self, action) -> None:
@@ -1139,11 +1141,15 @@ class CaptureController(SlamHandoffMixin):
         if self.loading:
             return
         n = int(n)
+        if n != 3 and self._people_range is not None:
+            return
         if self.status.get(n) == "locked":
             return
         if self.slam_phase in ("starting", "running", "finishing") and n in (1, 2, 3):
             return
         prev = self.stage
+        if n != prev:
+            self.cancel_people()
         self.stage = n
         if n == 3:
             self.set_timeline_mode("mask")
@@ -1261,6 +1267,7 @@ class CaptureController(SlamHandoffMixin):
         self.playhead = float(max(0.0, min(self.duration, seconds)))
         idx = int(self.source.nearest_frame(0, self.playhead))
         if idx != self.frame:
+            self.cancel_people()
             self.frame = idx
             if decode_preview:
                 self.request_frame_decode(idx)
@@ -1275,6 +1282,8 @@ class CaptureController(SlamHandoffMixin):
         if self.source is None or self.frame_count <= 0:
             return
         idx = max(0, min(self.frame_count - 1, self.frame + int(delta)))
+        if idx != self.frame:
+            self.cancel_people()
         self.frame = idx
         self.playhead = float(self.frame_times[idx]) if idx < len(self.frame_times) else 0.0
         self.request_frame_decode(idx)
@@ -1518,6 +1527,14 @@ class CaptureController(SlamHandoffMixin):
             output_dir = lf.ui.open_folder_dialog()
         if not output_dir or self.loading or self.source is not src or self.export_frames_future is not None:
             return
+        rng = self._copy_capture_range()
+        self.export_frames_status = "Exporting frames…"
+        fut = self.pool.submit(src.export_frames, rng, str(output_dir), "jpg", 95)
+        fut.add_done_callback(lambda _f: lf.ui.request_redraw())
+        self.export_frames_future = fut
+        self.touch()
+
+    def _copy_capture_range(self):
         rng = lf.capture.CaptureRange()
         rng.in_time = self.capture_range.in_time
         rng.out_time = self.capture_range.out_time
@@ -1526,11 +1543,9 @@ class CaptureController(SlamHandoffMixin):
         rng.clip_density = list(self.capture_range.clip_density)
         rng.every_n = self.capture_range.every_n
         rng.min_distance_m = self.capture_range.min_distance_m
-        self.export_frames_status = "Exporting frames…"
-        fut = self.pool.submit(src.export_frames, rng, str(output_dir), "jpg", 95)
-        fut.add_done_callback(lambda _f: lf.ui.request_redraw())
-        self.export_frames_future = fut
-        self.touch()
+        rng.min_angle_deg = self.capture_range.min_angle_deg
+        rng.target_fps = self.capture_range.target_fps
+        return rng
 
     # ------------------------------------------------------------------ Stage 3: Unified Masking
     def _lens_shape(self, lens: int) -> tuple[int, int]:
@@ -1586,10 +1601,13 @@ class CaptureController(SlamHandoffMixin):
             return self.clip_paint.setdefault(index, [None, None])
         return self.clip_paint.get(index, (None, None))
 
-    def user_paint(self, lens: int, frame_idx: int) -> lf.Tensor | None:
+    def user_paint(self, lens: int, frame_idx: int, *, include_people: bool = False) -> lf.Tensor | None:
         st = self._static_paint_for(frame_idx)[lens]
         add = self.frame_add.get((lens, frame_idx))
         erase = self.frame_erase.get((lens, frame_idx))
+        people = self.people_preview_for(lens, frame_idx) if include_people else None
+        if people is not None:
+            add = self._merge_people_paint(lens, add, people)
         if add is None and erase is None:
             return st
         if st is None and erase is None:
@@ -1648,8 +1666,11 @@ class CaptureController(SlamHandoffMixin):
             pnt = self.user_paint(lens, self.frame)
             self.coverage[lens] = mk.coverage(h, w, circ, occ, op, pnt)
 
+    def mask_edit_locked(self) -> bool:
+        return self.people_proposal is not None or self._people_range is not None
+
     def set_mask_tool(self, tool: str) -> None:
-        if tool not in ("sam", "box", "paint", "erase"):
+        if self.mask_edit_locked() or tool not in ("sam", "box", "paint", "erase"):
             return
         self.brush_end()
         self.mask_tool = tool
@@ -1659,7 +1680,7 @@ class CaptureController(SlamHandoffMixin):
         self.touch()
 
     def set_paint_scope(self, scope: str) -> None:
-        if scope in ("static", "frame"):
+        if not self.mask_edit_locked() and scope in ("static", "frame"):
             self.brush_end()
             self.paint_scope = scope
             self.touch()
@@ -1670,7 +1691,7 @@ class CaptureController(SlamHandoffMixin):
         self.touch()
 
     def clear_paint(self) -> None:
-        if self.loading or self.source is None or self.slam_phase != "ready":
+        if self.mask_edit_locked() or self.loading or self.source is None or self.slam_phase != "ready":
             return
         self.brush_end()
         scope, frame = self.paint_scope, self.frame
@@ -1694,7 +1715,7 @@ class CaptureController(SlamHandoffMixin):
         self.touch()
 
     def clear_sam(self) -> None:
-        if self.loading:
+        if self.mask_edit_locked() or self.loading:
             return
         clip = self._mask_clip(self.frame)
         points = {key: list(val) for key, val in self.sam_points.items() if self._mask_clip(key[1]) == clip}
@@ -1782,7 +1803,7 @@ class CaptureController(SlamHandoffMixin):
             controller = owner()
             if controller is None or controller._mask_edit_identity is not identity:
                 return
-            if controller.loading or controller.slam_phase in ("starting", "running", "finishing"):
+            if controller.loading or controller.mask_edit_locked() or controller.slam_phase in ("starting", "running", "finishing"):
                 raise RuntimeError(lf.ui.tr("projects.gallery.error.busy"))
             if controller.slam_phase != "ready":
                 return
@@ -1816,8 +1837,9 @@ class CaptureController(SlamHandoffMixin):
                 masks[key] = buffer
 
     def brush_start(self, lens: int, u: float, v: float) -> None:
-        if self.loading:
+        if self.loading or self.mask_edit_locked():
             return
+        self.cancel_people()
         self.brush_end()
         p = (u, v)
         scope, frame = self.paint_scope, self.frame
@@ -1876,7 +1898,7 @@ class CaptureController(SlamHandoffMixin):
             self.timeline_handle.request_update()
 
     def set_brush_cursor(self, lens: int | None, u: float, v: float) -> None:
-        if self.mask_tool not in ("paint", "erase"):
+        if self.mask_edit_locked() or self.mask_tool not in ("paint", "erase"):
             return
         cursor = None if lens is None else (lens, u, v)
         if cursor == self.brush_cursor:
@@ -1918,7 +1940,7 @@ class CaptureController(SlamHandoffMixin):
         self.touch()
 
     def mask_click(self, lens: int, x: float, y: float, positive: bool = True) -> None:
-        if self.loading:
+        if self.loading or self.mask_edit_locked():
             return
         if self.source is None or self.slam_phase != "ready":
             return
@@ -1930,7 +1952,7 @@ class CaptureController(SlamHandoffMixin):
         self._submit_sam_preview(lens, self.frame)
 
     def mask_box(self, lens: int, x0: float, y0: float, x1: float, y1: float) -> None:
-        if self.loading:
+        if self.loading or self.mask_edit_locked():
             return
         if self.source is None or self.slam_phase != "ready":
             return
@@ -1952,7 +1974,7 @@ class CaptureController(SlamHandoffMixin):
         return self._current_mask_box_key() is not None
 
     def remove_mask_box(self) -> None:
-        if self.loading or self.source is None or self.slam_phase != "ready":
+        if self.mask_edit_locked() or self.loading or self.source is None or self.slam_phase != "ready":
             return
         key = self._current_mask_box_key()
         if key is not None:
@@ -2009,26 +2031,33 @@ class CaptureController(SlamHandoffMixin):
             if mask is None:
                 self._submit_sam_preview(lens, frame)
 
+    def _sam_preview_input(self, lens: int, frame_idx: int):
+        source = self.source
+        if source.kind == "video":
+            displayed_idx, *frames = self.displayed
+            return frames[lens] if displayed_idx == frame_idx and lens < len(frames) else None
+        if source.kind == "image_folder":
+            return source.image_frame_path(lens, frame_idx)
+        return bytes(source.read_encoded(lens, frame_idx))
+
     def _submit_sam_preview(self, lens: int, frame_idx: int) -> None:
+        if self.mask_edit_locked():
+            return
+        self.cancel_people()
         key = (lens, frame_idx)
         pts = list(self.sam_points.get(key, []))
         box = self.sam_boxes.get(key)
         source = self.source
-        if source.kind == "video":
-            displayed_idx, *frames = self.displayed
-            image = frames[lens]
-            if displayed_idx != frame_idx or image is None:
-                return
-        elif source.kind == "image_folder":
-            image = source.image_frame_path(lens, frame_idx)
-        else:
-            image = bytes(source.read_encoded(lens, frame_idx))
+        image = self._sam_preview_input(lens, frame_idx)
+        if image is None:
+            return
         out_shape = self._lens_shape(lens)
         self.sam.phase = "queued"
         self.sam.error = ""
 
         def _submit():
-            if self.source is not source or self.sam_boxes.get(key) != box or self.sam_points.get(key, []) != pts:
+            if (self.source is not source or self.mask_edit_locked()
+                    or self.sam_boxes.get(key) != box or self.sam_points.get(key, []) != pts):
                 return
             try:
                 self.sam.submit(lens, frame_idx, image, pts, box, out_shape)
@@ -2043,16 +2072,21 @@ class CaptureController(SlamHandoffMixin):
         self.touch()
 
     def _poll_sam(self) -> bool:
-        changed = False
-        if (self.sam.request or self.sam.busy) and self.sam.poll():
+        worker_was_busy = self.sam.busy
+        people_was_active = self.people_proposal is not None
+        updated = (self.sam.request or self.sam.busy) and self.sam.poll()
+        changed = self._poll_people_proposal(updated)
+        if updated and not people_was_active:
             if self.sam.mask is not None and self.sam.key is not None:
                 self.sam_single[self.sam.key] = self.sam.mask
                 self._update_coverage()
                 self.wells_rev += 1
                 self.lanes_rev += 1
             changed = True
-
-        if self._active_range_job is not None:
+        changed |= worker_was_busy != self.sam.busy
+        if self._people_range is not None:
+            changed |= self._poll_people_range()
+        elif self._active_range_job is not None:
             job = self.mask_range_jobs.get(self._active_range_job)
             if job is not None:
                 st = job.status()
@@ -2075,7 +2109,7 @@ class CaptureController(SlamHandoffMixin):
     def can_track_mask_range(self) -> bool:
         key = self.sam_seeds.get(self._mask_clip(self.frame))
         return bool(not self.loading and self.slam_phase == "ready" and self.source is not None
-                    and self._active_range_job is None and not self.sam.busy
+                    and self.people_proposal is None and self._active_range_job is None and not self.sam.busy
                     and (self.sam_points.get(key) or self.sam_boxes.get(key)))
 
     def apply_mask_range(
@@ -2087,7 +2121,7 @@ class CaptureController(SlamHandoffMixin):
     ) -> bool:
         if self.loading or self.source is None or self.slam_phase != "ready":
             return False
-        if self._active_range_job is not None:
+        if self.people_proposal is not None or self._active_range_job is not None:
             return False
         current_clip = self._mask_clip(self.frame)
         default_lens, default_frame = self.sam_seeds.get(current_clip, (0, self.frame))
@@ -2113,31 +2147,13 @@ class CaptureController(SlamHandoffMixin):
         self.error = ""
         pts_arg = [[float(x), float(y), 1.0 if pos else 0.0] for (x, y, pos) in pts]
         box_arg = [float(box[0]), float(box[1]), float(box[2]), float(box[3])] if box is not None else None
-        cache_dir = os.path.join(_work_root(), f"mask_range_lens{lens}_{int(time.time())}")
         try:
-            job = lf.capture.mask_range(
-                source=self.source,
-                range=self.capture_range,
-                lens=int(lens),
-                seed_frame=int(seed_frame),
-                points=pts_arg,
-                box=box_arg,
-                frame_window=frame_window,
-                dilation=8,
-                apply_lens_circle=bool(self.mask_presets.get("circle", True) and self.is_fisheye),
-                circle_radius_fraction=float(mk.ENGINE_CIRCLE_FRAC),
-                direction=direction,
-                keep_subject=False,
-                preview_mask_size=mk.PREVIEW_PX,
-                cache_dir=cache_dir,
-            )
+            job = self._launch_mask_range(lens, seed_frame, frame_window, selection=self.capture_range,
+                                          points=pts_arg, box=box_arg, direction=direction)
             self.mask_range_jobs[(clip, lens)] = job
             self._active_range_job = (clip, lens)
             self.mask_range_status = job.status()
-            if len(self.clips) > 1:
-                self.sam_clip_enabled[clip] = True
-            else:
-                self.mask_presets["operator"] = True
+            self._enable_tracked_clip(clip)
             self.lanes_rev += 1
             self.touch()
             return True
@@ -2146,7 +2162,27 @@ class CaptureController(SlamHandoffMixin):
             self.touch()
             return False
 
+    def _launch_mask_range(self, lens, seed_frame, frame_window, *, selection, **prompt):
+        reviewed = prompt.get("reviewed_border_offset") is not None
+        return lf.capture.mask_range(
+            source=self.source, range=selection, lens=lens, seed_frame=seed_frame,
+            frame_window=frame_window, dilation=8,
+            apply_lens_circle=not reviewed and self.mask_presets.get("circle", True) and self.is_fisheye,
+            circle_radius_fraction=mk.ENGINE_CIRCLE_FRAC, preview_mask_size=mk.PREVIEW_PX,
+            cache_dir=_work_root(), **prompt,
+        )
+
+    def _enable_tracked_clip(self, clip: int) -> None:
+        if len(self.clips) > 1:
+            self.sam_clip_enabled[clip] = True
+        else:
+            self.mask_presets["operator"] = True
+
     def cancel_mask_range(self) -> None:
+        if self._people_range is not None:
+            self._people_range.cancel()
+            self.touch()
+            return
         if self._active_range_job is not None:
             job = self.mask_range_jobs.get(self._active_range_job)
             if job is not None:
@@ -2217,6 +2253,8 @@ class CaptureController(SlamHandoffMixin):
         if self.slam_phase != "ready" or self.source is None:
             return False
         if self.stage == 3 and action in (A.UNDO, A.REDO):
+            if self.mask_edit_locked():
+                return True
             self.brush_end()
             if action == A.UNDO:
                 if not lf.undo.can_undo():

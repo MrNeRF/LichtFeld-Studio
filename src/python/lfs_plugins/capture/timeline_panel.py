@@ -538,7 +538,7 @@ class CaptureTimelinePanel(Panel):
             occ = s.occluders[lens] if s.mask_presets.get("rim", False) else None
             op = s.sam_mask_for(lens, idx)
             pts = s.sam_points.get((lens, idx), []) if s.mask_show else []
-            paint = s.user_paint(lens, idx)
+            paint = s.user_paint(lens, idx, include_people=s.mask_show)
             static = s._static_paint_for(idx)[lens]
             comp = mk.compose_mask_well(
                 frame,
@@ -1133,7 +1133,7 @@ class CaptureTimelinePanel(Panel):
         s = controller_mod.get()
         if s.loading:
             return
-        if s.timeline_mode != "mask" or s.stage != 3 or s.slam_phase != "ready":
+        if s.mask_edit_locked() or s.timeline_mode != "mask" or s.stage != 3 or s.slam_phase != "ready":
             return
         uv = self._well_norm(lens, event, image)
         if uv is None:

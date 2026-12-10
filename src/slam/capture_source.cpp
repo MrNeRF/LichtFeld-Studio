@@ -1089,18 +1089,21 @@ namespace lfs::slam {
         std::unordered_map<uint64_t, core::Tensor> preview_masks;
         std::unordered_map<uint64_t, std::filesystem::path> mask_paths;
         std::filesystem::path staging_frames_dir;
-        std::filesystem::path owned_masks_dir;
-
-        ~Impl() {
-            cancel_flag.store(true, std::memory_order_release);
-            if (worker.joinable())
-                worker.join();
-            removeDirQuietly(staging_frames_dir);
-        }
+        std::filesystem::path owned_work_root;
+        bool discard_cancelled_masks = false;
     };
 
     CaptureMaskRangeJob::CaptureMaskRangeJob() : impl_(std::make_unique<Impl>()) {}
-    CaptureMaskRangeJob::~CaptureMaskRangeJob() = default;
+    CaptureMaskRangeJob::~CaptureMaskRangeJob() {
+        const bool discarded = impl_->cancel_flag.exchange(true, std::memory_order_acq_rel);
+        wait();
+        // Keep the worker's owner alive through join, then use its final status.
+        if (impl_->discard_cancelled_masks &&
+            (discarded || impl_->status.cancelled || !impl_->status.error.empty()))
+            removeDirQuietly(impl_->owned_work_root);
+        else
+            removeDirQuietly(impl_->staging_frames_dir);
+    }
 
     void CaptureMaskRangeJob::cancel() {
         impl_->cancel_flag.store(true, std::memory_order_release);
@@ -1161,7 +1164,15 @@ namespace lfs::slam {
         if (request.lens >= source->lensCount())
             throw std::invalid_argument("CaptureMaskRangeJob: invalid lens index");
 
+        if (request.reviewed_border_offset &&
+            (!request.seed_mask.is_valid() || request.seed_mask.ndim() != 4 ||
+             request.seed_mask.size(0) != 1 || request.seed_mask.size(1) != 1 ||
+             request.seed_mask.size(2) == 0 || request.seed_mask.size(3) == 0 ||
+             *request.reviewed_border_offset < -6 || *request.reviewed_border_offset > 6))
+            throw std::invalid_argument("CaptureMaskRangeJob: invalid reviewed mask seed or border");
+
         impl_->lens = request.lens;
+        impl_->discard_cancelled_masks = request.reviewed_border_offset.has_value();
         impl_->cancel_flag.store(false, std::memory_order_release);
         {
             std::lock_guard lock(impl_->mutex);
@@ -1197,10 +1208,23 @@ namespace lfs::slam {
                     return;
                 }
 
+                if (req.reviewed_border_offset &&
+                    (req.seed_source_frame >= times.size() || !range.isTimeKept(times[req.seed_source_frame]) ||
+                     (req.frame_window && (req.seed_source_frame < req.frame_window->first ||
+                                           req.seed_source_frame > req.frame_window->second)))) {
+                    fail("Reviewed mask seed is outside the selected capture range");
+                    return;
+                }
                 auto selected = source->selectFrames(range, req.lens);
                 if (req.frame_window) {
                     const auto [lo, hi] = *req.frame_window;
                     std::erase_if(selected, [&](const size_t idx) { return idx < lo || idx > hi; });
+                }
+                const bool emit_seed = !req.reviewed_border_offset ||
+                                       std::find(selected.begin(), selected.end(), req.seed_source_frame) != selected.end();
+                if (req.reviewed_border_offset && selected.empty()) {
+                    fail("No frames selected in capture range for masking");
+                    return;
                 }
                 // Always include the seed frame in the tracked sequence so the prompt index is valid.
                 if (req.seed_source_frame < times.size() &&
@@ -1221,6 +1245,7 @@ namespace lfs::slam {
                     work_root = core::native_fs::temp_directory_path() /
                                 ("lfs_capture_masks_" + core::generate_uuid_v4().to_string());
                 }
+                impl_->owned_work_root = work_root;
                 frames_dir = work_root / "frames";
                 masks_dir = work_root / "masks";
                 core::native_fs::create_directories(frames_dir);
@@ -1228,7 +1253,6 @@ namespace lfs::slam {
                 {
                     std::lock_guard lock(impl_->mutex);
                     impl_->staging_frames_dir = frames_dir;
-                    impl_->owned_masks_dir = masks_dir;
                     impl_->status.stage = "staging";
                     impl_->status.total = selected.size();
                     impl_->status.completed = 0;
@@ -1325,8 +1349,10 @@ namespace lfs::slam {
                 vm_opts.allow_download = false;
                 vm_opts.recenter_fisheye = false;
                 vm_opts.dilation_radius = std::clamp(req.dilation_radius, 0, 64);
-                vm_opts.profile = req.keep_subject ? preprocessing::VideoMaskProfile::Subject
-                                                   : preprocessing::VideoMaskProfile::Operator;
+                vm_opts.reviewed_border_offset = req.reviewed_border_offset;
+                vm_opts.profile = req.keep_subject || req.reviewed_border_offset
+                                      ? preprocessing::VideoMaskProfile::Subject
+                                      : preprocessing::VideoMaskProfile::Operator;
                 vm_opts.direction = req.direction;
                 vm_opts.keep_subject = req.keep_subject;
                 vm_opts.cancel_requested = [this]() { return impl_->cancel_flag.load(std::memory_order_acquire); };
@@ -1350,12 +1376,13 @@ namespace lfs::slam {
                 }
 
                 vm_opts.mask_ready = [this, &selected, &masks_dir, req_lens = req.lens,
-                                      prev_sz = req.preview_mask_size, circle](
+                                      prev_sz = req.preview_mask_size, circle, emit_seed, seed_seq_idx,
+                                      reviewed = req.reviewed_border_offset.has_value()](
                                          const size_t seq_idx,
                                          const core::Tensor& keep_mask_u8,
                                          const float score,
                                          const bool found) {
-                    if (seq_idx >= selected.size() || !keep_mask_u8.is_valid())
+                    if (seq_idx >= selected.size() || (!emit_seed && seq_idx == seed_seq_idx) || !keep_mask_u8.is_valid())
                         return;
                     const uint64_t src_idx = selected[seq_idx];
                     const auto cpu_keep = keep_mask_u8.device() == core::Device::CPU
@@ -1365,7 +1392,9 @@ namespace lfs::slam {
                     const int mw = static_cast<int>(cpu_keep.shape()[1]);
                     const auto mask_path = masks_dir / std::format("lens{}_{:06}.png", req_lens + 1, src_idx);
                     if (mw > 0 && mh > 0) {
-                        (void)core::save_png(mask_path, cpu_keep.ptr<uint8_t>(), mw, mh, 1, 8, 1);
+                        const bool saved = core::save_png(mask_path, cpu_keep.ptr<uint8_t>(), mw, mh, 1, 8, 1);
+                        if (!saved && reviewed)
+                            throw std::runtime_error("Failed to write capture mask for frame " + std::to_string(src_idx));
                     }
                     auto prev_mask = downsampleMaskNearest(cpu_keep, prev_sz);
                     const float masked_frac = computeMaskedFractionInCircle(
@@ -1425,8 +1454,10 @@ namespace lfs::slam {
                 impl_->status.done = true;
                 impl_->status.cancelled = impl_->cancel_flag.load(std::memory_order_acquire);
                 impl_->status.stage = impl_->status.cancelled ? "cancelled" : "done";
-                impl_->status.completed = selected.size();
-                impl_->status.total = selected.size();
+                if (!emit_seed)
+                    impl_->coverage.erase(impl_->coverage.begin() + seed_seq_idx);
+                impl_->status.completed = impl_->coverage.size();
+                impl_->status.total = impl_->coverage.size();
                 impl_->status.progress = 1.0;
                 impl_->status.warning = report->warning;
                 impl_->status.wall_seconds = std::chrono::duration<double>(Clock::now() - t_start).count();

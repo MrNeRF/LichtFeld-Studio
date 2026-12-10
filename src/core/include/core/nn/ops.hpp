@@ -190,6 +190,8 @@ namespace lfs::core::nn {
     [[nodiscard]] LFS_CORE_API Tensor round_bfloat16(const Tensor& input);
 
     [[nodiscard]] LFS_CORE_API Tensor dilate_binary_disk(const Tensor& input, int radius);
+    // Signed disk offset for binary Float32 NCHW tensors.
+    [[nodiscard]] LFS_CORE_API Tensor offset_binary_disk(const Tensor& input, int offset);
 
     // Sets background (score <= 0) components of at most eight 8-connected pixels to `fill`, per NCHW plane.
     [[nodiscard]] LFS_CORE_API Tensor fill_small_background(const Tensor& scores, float fill);

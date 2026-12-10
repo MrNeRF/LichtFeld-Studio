@@ -2546,7 +2546,7 @@ if(TARGET lfs_slam)
 
     add_executable(capture_mask_slam_tests test_capture_mask_slam.cpp)
     target_include_directories(capture_mask_slam_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
-    target_link_libraries(capture_mask_slam_tests PRIVATE lfs_slam lfs_io lfs_core GTest::gtest_main)
+    target_link_libraries(capture_mask_slam_tests PRIVATE lfs_slam lfs_preprocessing lfs_io lfs_core GTest::gtest_main)
     target_compile_features(capture_mask_slam_tests PRIVATE cxx_std_23)
     add_test(NAME capture_mask_slam_tests COMMAND $<TARGET_FILE:capture_mask_slam_tests> --gtest_color=no)
     set_tests_properties(capture_mask_slam_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;capture;fast;cpu" TIMEOUT 120)
