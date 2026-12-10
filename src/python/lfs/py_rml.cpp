@@ -1265,6 +1265,12 @@ namespace lfs::python {
             .def("reset_capture_panorama", [](PyRmlElement& element) {
                 if (auto* panorama = dynamic_cast<vis::gui::PanoramaPreviewElement*>(element.raw()))
                     panorama->resetView(); })
+            .def("copy_capture_panorama_view", [](PyRmlElement& element, PyRmlElement& source) {
+                auto* destination = dynamic_cast<vis::gui::PanoramaPreviewElement*>(element.raw());
+                const auto* origin = dynamic_cast<vis::gui::PanoramaPreviewElement*>(source.raw());
+                if (destination && origin)
+                    destination->copyViewFrom(*origin);
+            })
             .def("query_selector_all", &PyRmlElement::query_selector_all)
             .def("query_selector", &PyRmlElement::query_selector)
             .def("parent", &PyRmlElement::parent)

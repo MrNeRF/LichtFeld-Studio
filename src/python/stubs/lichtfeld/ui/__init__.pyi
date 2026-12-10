@@ -301,6 +301,8 @@ class PanelOption(enum.Enum):
 
     HIDE_HEADER = 2
 
+    FILL_VIEWPORT = 16
+
 class PollDependency(enum.Enum):
     NONE = 0
 

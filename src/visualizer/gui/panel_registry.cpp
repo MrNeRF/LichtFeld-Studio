@@ -45,7 +45,8 @@ namespace lfs::vis::gui {
                    panel.panel->renderCapabilities().direct &&
                    !panel.has_option(PanelOption::SELF_MANAGED) &&
                    !panel.has_option(PanelOption::HIDE_HEADER) &&
-                   !panel.has_option(PanelOption::FLOAT_IN_VIEWPORT);
+                   !panel.has_option(PanelOption::FLOAT_IN_VIEWPORT) &&
+                   !panel.has_option(PanelOption::FILL_VIEWPORT);
         }
 
         float floatingUiScale() {
@@ -274,20 +275,24 @@ namespace lfs::vis::gui {
         void writeProvisionalFloatingBounds(const PanelInfo& panel,
                                             FloatingPanelInteraction& interaction) {
             const auto seed = cachedLayoutDrawContext();
-            const bool in_viewport = panel.has_option(PanelOption::FLOAT_IN_VIEWPORT);
+            const bool fill = panel.has_option(PanelOption::FILL_VIEWPORT);
+            const bool in_viewport = fill || panel.has_option(PanelOption::FLOAT_IN_VIEWPORT);
+            if (fill && !seed.viewport)
+                return;
             const auto anchor = floatingAnchorRect(seed, in_viewport);
             if (anchor.width <= 0.0f || anchor.height <= 0.0f)
                 return;
 
-            const auto box = resolveFloatingPanelBox(anchor,
-                                                     panel.initial_width,
-                                                     panel.initial_height,
-                                                     interaction.x,
-                                                     interaction.y,
-                                                     interaction.auto_center,
-                                                     in_viewport,
-                                                     floatingUiScale(),
-                                                     interaction.last_height);
+            const auto box = fill ? FloatingPanelBox{anchor.x, anchor.y, anchor.width, anchor.height}
+                                  : resolveFloatingPanelBox(anchor,
+                                                            panel.initial_width,
+                                                            panel.initial_height,
+                                                            interaction.x,
+                                                            interaction.y,
+                                                            interaction.auto_center,
+                                                            in_viewport,
+                                                            floatingUiScale(),
+                                                            interaction.last_height);
             interaction.last_x = box.x;
             interaction.last_y = box.y;
             interaction.last_width = box.width;
@@ -806,7 +811,10 @@ apply_registered_chrome:
                 snap.has_option(PanelOption::SELF_MANAGED))
                 return;
 
-            const bool in_viewport = snap.has_option(PanelOption::FLOAT_IN_VIEWPORT);
+            const bool fill = snap.has_option(PanelOption::FILL_VIEWPORT);
+            const bool in_viewport = fill || snap.has_option(PanelOption::FLOAT_IN_VIEWPORT);
+            if (fill && (!ctx.viewport || ctx.viewport->size.x <= 0.0f || ctx.viewport->size.y <= 0.0f))
+                return;
             if (!in_viewport)
                 snap.panel->restoreDesktopWindow();
             if (auto* native = snap.panel->nativeWindow()) {
@@ -827,7 +835,8 @@ apply_registered_chrome:
             if (anchor.width <= 0.0f || anchor.height <= 0.0f)
                 return;
 
-            layout.window_state = snap.float_window_state.value_or(FloatingWindowState::Normal);
+            layout.window_state = fill ? FloatingWindowState::Maximized
+                                       : snap.float_window_state.value_or(FloatingWindowState::Normal);
             if (layout.window_state != FloatingWindowState::Normal) {
                 layout.valid = true;
                 layout.has_user_height = true;
@@ -852,7 +861,7 @@ apply_registered_chrome:
                     layout.pos_y = shelf_top;
                 } else {
                     layout.width = anchor.width;
-                    layout.height = std::max(kTitleH, shelf_anchor.height - shelf_height);
+                    layout.height = fill ? anchor.height : std::max(kTitleH, shelf_anchor.height - shelf_height);
                     layout.pos_x = anchor.x;
                     layout.pos_y = anchor.y;
                 }
@@ -1886,7 +1895,7 @@ apply_registered_chrome:
                 if (saved.float_stack_order != 0)
                     interaction.stack_order =
                         saved.float_stack_order;
-                if (found->has_option(PanelOption::FLOAT_IN_VIEWPORT))
+                if (found->has_option(PanelOption::FLOAT_IN_VIEWPORT) || found->has_option(PanelOption::FILL_VIEWPORT))
                     writeProvisionalFloatingBounds(*found, interaction);
                 requested_project_floating_state_.insert_or_assign(
                     saved.id, saved);

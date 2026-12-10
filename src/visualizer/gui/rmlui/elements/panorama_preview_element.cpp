@@ -325,6 +325,13 @@ namespace lfs::vis::gui {
         dirty_ = true;
     }
 
+    void PanoramaPreviewElement::copyViewFrom(const PanoramaPreviewElement& other) {
+        yaw_ = other.yaw_;
+        pitch_ = other.pitch_;
+        fov_ = other.fov_;
+        dirty_ = true;
+    }
+
     void PanoramaPreviewElement::OnResize() { dirty_ = true; }
 
     void PanoramaPreviewElement::OnRender() {

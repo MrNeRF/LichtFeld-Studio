@@ -4313,6 +4313,7 @@
   },
   "capture": {
     "assumed_sdr": "Sin metadatos de color. Se muestra como SDR.",
+    "expanded_preview": "Ampliar vista previa",
     "approximate_panorama": "Vista aproximada de 360°",
     "tab_label": "Capture",
     "timeline_label": "Capture Timeline",

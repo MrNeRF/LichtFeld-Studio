@@ -4313,6 +4313,7 @@
   },
   "capture": {
     "assumed_sdr": "Brak metadanych koloru. Obraz wyświetlany jako SDR.",
+    "expanded_preview": "Powiększ podgląd",
     "approximate_panorama": "Przybliżony widok 360°",
     "tab_label": "Capture",
     "timeline_label": "Capture Timeline",

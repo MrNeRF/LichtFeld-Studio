@@ -319,6 +319,8 @@ namespace lfs::python {
                 values.add(nb::cast(gui::PanelOption::DEFAULT_CLOSED));
             if ((options & static_cast<uint32_t>(gui::PanelOption::HIDE_HEADER)) != 0)
                 values.add(nb::cast(gui::PanelOption::HIDE_HEADER));
+            if ((options & static_cast<uint32_t>(gui::PanelOption::FILL_VIEWPORT)) != 0)
+                values.add(nb::cast(gui::PanelOption::FILL_VIEWPORT));
             return values;
         }
 
@@ -638,7 +640,8 @@ namespace lfs::python {
             .value("CONTENT", PanelHeightMode::Content);
         nb::enum_<gui::PanelOption>(m, "PanelOption")
             .value("DEFAULT_CLOSED", gui::PanelOption::DEFAULT_CLOSED)
-            .value("HIDE_HEADER", gui::PanelOption::HIDE_HEADER);
+            .value("HIDE_HEADER", gui::PanelOption::HIDE_HEADER)
+            .value("FILL_VIEWPORT", gui::PanelOption::FILL_VIEWPORT);
         nb::enum_<PollDependency>(m, "PollDependency")
             .value("NONE", PollDependency::NONE)
             .value("SELECTION", PollDependency::SELECTION)

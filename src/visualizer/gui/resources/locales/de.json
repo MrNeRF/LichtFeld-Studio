@@ -4313,6 +4313,7 @@
   },
   "capture": {
     "assumed_sdr": "Farbmetadaten fehlen. Anzeige als SDR.",
+    "expanded_preview": "Vorschau vergrößern",
     "approximate_panorama": "Ungefähre 360°-Ansicht",
     "tab_label": "Capture",
     "timeline_label": "Capture Timeline",

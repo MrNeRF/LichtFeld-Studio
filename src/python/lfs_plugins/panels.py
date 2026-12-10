@@ -95,6 +95,11 @@ PANEL_SPECS = {
         "Capture Timeline", "BOTTOM_DOCK", 25, "rmlui/capture_timeline.rml", "FILL",
         (1100, 280),
     ),
+    "capture_preview": _PanelSpec(
+        "lfs_plugins.capture.expanded_preview", "CaptureExpandedPreview", "lfs.capture_preview",
+        "capture.expanded_preview", "FLOATING", 26, "rmlui/capture_expanded_preview.rml",
+        "FILL", (960, 540), options=("DEFAULT_CLOSED", "FILL_VIEWPORT"),
+    ),
     "scripts": _PanelSpec(
         "lfs_plugins.scripts_panel", "ScriptsPanel", "lfs.scripts", "Python Scripts",
         "FLOATING", 200, "rmlui/scripts_panel.rml", "CONTENT", (520, 0),
@@ -361,6 +366,7 @@ def _build_builtin_panel_steps(lf):
         lf.register_class(CaptureRailPanel)
         lf.register_class(CaptureTimelinePanel)
         lf.register_class(CaptureHudOverlay)
+        _register_lazy_panel(lf, "capture_preview")
         lf.ui.set_panel_enabled("lfs.capture_timeline", False)
         get_controller().ensure_hooks()
 

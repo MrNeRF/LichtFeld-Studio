@@ -4313,6 +4313,7 @@
   },
   "capture": {
     "assumed_sdr": "색상 메타데이터가 없어 SDR로 표시합니다.",
+    "expanded_preview": "미리 보기 확대",
     "approximate_panorama": "근사 360° 보기",
     "tab_label": "Capture",
     "timeline_label": "Capture Timeline",

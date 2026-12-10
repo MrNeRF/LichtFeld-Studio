@@ -1,0 +1,35 @@
+<rml>
+<head>
+  <link type="text/template" href="floating_window.rml"/>
+  <link type="text/rcss" href="capture_expanded_preview.rcss"/>
+</head>
+<body template="floating-window" data-model="capture_preview">
+  <div class="capture-expanded-body">
+    <div class="capture-expanded-media">
+      <panorama-preview id="capture-expanded-panorama" class="capture-expanded-panorama" data-if="panoramic"/>
+      <div class="capture-expanded-lenses" data-if="!panoramic">
+        <div id="capture-expanded-lens-0" class="capture-expanded-lens"></div>
+        <div id="capture-expanded-lens-1" class="capture-expanded-lens" data-if="second_lens"></div>
+      </div>
+    </div>
+    <div class="capture-expanded-toolbar">
+      <button id="capture-expanded-close" class="btn btn--secondary capture-expanded-button"
+              data-event-click="close" data-attr-title="close_label"
+              data-attr-aria-label="close_label"><img src="../icon/arrows-minimize.png"/></button>
+      <button class="btn btn--secondary capture-expanded-button" data-event-click="back"
+              data-attrif-disabled="!can_transport"
+              data-attr-title="back_label" data-attr-aria-label="back_label"><img src="../icon/sequencer/skip-back.png"/></button>
+      <button class="btn btn--secondary capture-expanded-button" data-event-click="play"
+              data-attrif-disabled="!can_transport"
+              data-attr-title="play_label" data-attr-aria-label="play_label"><img data-attr-src="play_icon"/></button>
+      <button class="btn btn--secondary capture-expanded-button" data-event-click="forward"
+              data-attrif-disabled="!can_transport"
+              data-attr-title="forward_label" data-attr-aria-label="forward_label"><img src="../icon/sequencer/skip-forward.png"/></button>
+      <span class="capture-expanded-time">{{frame_time}}</span>
+      <button class="btn btn--secondary capture-expanded-button" data-event-click="panorama" data-if="can_panorama"
+              data-class-active="panoramic" data-attr-aria-pressed="panoramic ? 'true' : 'false'"
+              data-attr-title="panorama_label" data-attr-aria-label="panorama_label"><img src="../icon/world.png"/></button>
+    </div>
+  </div>
+</body>
+</rml>

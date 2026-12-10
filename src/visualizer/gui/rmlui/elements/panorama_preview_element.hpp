@@ -24,6 +24,7 @@ namespace lfs::vis::gui {
                        const std::shared_ptr<const slam::RecordingPreviewCalibration>& calibration);
         void clearSources();
         void resetView();
+        void copyViewFrom(const PanoramaPreviewElement& other);
 
     protected:
         void OnRender() override;

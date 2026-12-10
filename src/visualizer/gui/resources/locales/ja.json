@@ -4313,6 +4313,7 @@
   },
   "capture": {
     "assumed_sdr": "色のメタデータがないため、SDR として表示します。",
+    "expanded_preview": "プレビューを拡大",
     "approximate_panorama": "近似 360° ビュー",
     "tab_label": "Capture",
     "timeline_label": "Capture Timeline",
