@@ -3,8 +3,6 @@ body {
     width: 100%;
     height: 100%;
     font-family: Inter;
-    background-color: rgb(30, 30, 30);
-    color: rgb(229, 229, 229);
 }
 
 #window-frame,
@@ -12,10 +10,6 @@ body {
 #content {
     width: 100%;
     height: 100%;
-}
-
-#window-frame {
-    background-color: rgb(30, 30, 30);
 }
 
 #content-wrap,
@@ -38,13 +32,7 @@ body {
     padding: 4dp 0;
     border-bottom-width: 1dp;
 
-    background-color: rgb(24, 25, 32);
     flex-shrink: 0;
-}
-
-#content #python-console-toolbar {
-
-    background-color: rgb(24, 25, 32);
 }
 
 /* Actions wrap onto more rows when the console is narrow or the UI scale is large. */
@@ -83,8 +71,6 @@ button {
     margin: 0;
     border-width: 1dp;
 
-    background-color: rgb(46, 46, 46);
-    color: rgb(229, 229, 229);
     text-align: center;
     white-space: nowrap;
     overflow: hidden;
@@ -96,14 +82,8 @@ button {
     height: 22dp;
     padding: 0 6dp;
 
-    background-color: rgb(28, 31, 40);
-    color: rgb(232, 236, 244);
     font-size: 12dp;
     line-height: 22dp;
-}
-
-#python-console-toolbar button:hover {
-    background-color: rgb(38, 42, 54);
 }
 
 #close-panel-button {
@@ -119,16 +99,6 @@ button {
     font-size: 18dp;
     line-height: 22dp;
     text-align: center;
-}
-
-#python-console-toolbar button:active,
-#python-console-toolbar button.active {
-    background-color: rgb(31, 74, 111);
-}
-
-#python-console-toolbar button.disabled {
-    color: rgb(128, 134, 146);
-    background-color: rgb(24, 26, 34);
 }
 
 .toolbar-button {
@@ -179,67 +149,6 @@ button {
 .btn-clear {
     width: 30dp;
 }
-button:hover {
-    background-color: rgb(58, 58, 58);
-}
-
-button:active,
-button.active {
-    background-color: rgb(64, 96, 130);
-}
-
-button.disabled {
-    color: rgb(112, 112, 112);
-    background-color: rgb(38, 38, 38);
-}
-
-.run-button {
-    background-color: rgb(40, 97, 63);
-}
-
-.run-button:hover {
-    background-color: rgb(47, 115, 73);
-}
-
-.stop-button {
-    background-color: rgb(112, 44, 49);
-}
-
-.stop-button:hover {
-    background-color: rgb(133, 52, 58);
-}
-
-.stop-button.disabled {
-    background-color: rgb(112, 44, 49);
-
-    color: rgb(245, 245, 245);
-}
-
-#python-console-toolbar .run-button {
-    background-color: rgb(35, 197, 82);
-
-    color: rgb(255, 255, 255);
-}
-
-#python-console-toolbar .run-button:hover {
-    background-color: rgb(42, 212, 92);
-}
-
-#python-console-toolbar .stop-button {
-    background-color: rgb(166, 63, 67);
-
-    color: rgb(255, 255, 255);
-}
-
-#python-console-toolbar .stop-button:hover {
-    background-color: rgb(184, 72, 77);
-}
-
-#python-console-toolbar .stop-button.disabled {
-    background-color: rgb(166, 63, 67);
-
-    color: rgb(255, 255, 255);
-}
 
 #script-label {
     display: none;
@@ -248,7 +157,6 @@ button.disabled {
     flex: 1;
     min-width: 120dp;
     max-width: 320dp;
-    color: rgb(198, 205, 212);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -259,7 +167,6 @@ button.disabled {
     display: block;
     height: 22dp;
     line-height: 22dp;
-    color: rgb(150, 150, 150);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -277,17 +184,6 @@ button.disabled {
     width: 78dp;
 }
 
-#run-status.running {
-    color: rgb(231, 170, 76);
-}
-
-#syntax-status.status-ok {
-    color: rgb(105, 184, 121);
-}
-
-#syntax-status.status-error {
-    color: rgb(221, 94, 94);
-}
 #font-status {
     display: none;
     width: 58dp;
@@ -303,7 +199,6 @@ button.disabled {
     display: block;
     height: 22dp;
     line-height: 22dp;
-    color: rgb(128, 134, 146);
     flex-shrink: 0;
 }
 
@@ -325,7 +220,6 @@ button.disabled {
     overflow-y: auto;
     border-width: 1dp;
 
-    background-color: rgb(36, 36, 36);
     padding: 4dp;
 }
 
@@ -353,10 +247,6 @@ button.disabled {
     background-color: transparent;
 }
 
-.menu-item:hover {
-    background-color: rgb(54, 62, 70);
-}
-
 .menu-label,
 .menu-detail {
     display: block;
@@ -365,25 +255,18 @@ button.disabled {
     text-overflow: ellipsis;
 }
 
-.menu-label {
-    color: rgb(230, 230, 230);
-}
-
 .menu-detail {
     margin-top: 2dp;
-    color: rgb(146, 146, 146);
     font-size: 12dp;
 }
 
 .menu-empty {
     padding: 8dp;
-    color: rgb(146, 146, 146);
 }
 
 .menu-separator {
     height: 1dp;
     margin: 4dp 0;
-    background-color: rgb(58, 58, 58);
 }
 
 #editor-panel {
@@ -399,21 +282,15 @@ button.disabled {
     min-width: 0;
     min-height: 0;
     font-family: "JetBrains Mono";
-    color: rgb(229, 229, 229);
-    background-color: rgb(30, 30, 30);
 }
 
 #python-splitter {
     height: 6dp;
     flex-shrink: 0;
     cursor: ns-resize;
-    background-color: rgb(40, 40, 40);
     border-top-width: 1dp;
 
     border-bottom-width: 1dp;
-}
-
-#python-splitter:hover {
 }
 
 #bottom-panel {
@@ -432,7 +309,6 @@ button.disabled {
     gap: 2dp;
     border-bottom-width: 1dp;
 
-    background-color: rgb(31, 31, 31);
     flex-shrink: 0;
 }
 
@@ -444,19 +320,8 @@ button.disabled {
 
     border-width: 1dp;
 
-    background-color: rgb(36, 36, 36);
-    color: rgb(170, 170, 170);
     line-height: 24dp;
     text-align: center;
-}
-
-#tabbar button:hover {
-    background-color: rgb(45, 45, 45);
-}
-
-#tabbar button.active {
-    background-color: rgb(30, 30, 30);
-    color: rgb(235, 235, 235);
 }
 
 #bottom-content,
@@ -521,7 +386,6 @@ button.disabled {
     display: block;
     min-width: 64dp;
     text-align: right;
-    color: rgb(150, 150, 150);
     flex-shrink: 0;
 }
 
@@ -544,7 +408,6 @@ button.disabled {
 
 .pkg-header {
     font-weight: 600;
-    color: rgb(170, 170, 170);
 }
 
 .pkg-row {
@@ -563,7 +426,6 @@ button.disabled {
     display: block;
     width: 18%;
     min-width: 0;
-    color: rgb(150, 150, 150);
     overflow: hidden;
     text-overflow: ellipsis;
 }
@@ -572,7 +434,6 @@ button.disabled {
     display: block;
     flex: 1;
     min-width: 0;
-    color: rgb(150, 150, 150);
     overflow: hidden;
     text-overflow: ellipsis;
 }
@@ -580,7 +441,6 @@ button.disabled {
 #packages-empty {
     display: none;
     padding-top: 12dp;
-    color: rgb(150, 150, 150);
 }
 
 #shader-controls { display: none; flex-shrink: 0; max-height: 140dp; padding: 4dp; overflow-y: auto; }

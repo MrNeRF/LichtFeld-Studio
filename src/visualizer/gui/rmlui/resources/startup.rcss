@@ -24,7 +24,7 @@ body {
     padding: 28dp 40dp;
 
     border-width: 1dp;
-    background-color: rgba(0, 0, 0, 0);
+    background-color: transparent;
 
     position: relative;
     z-index: 1;

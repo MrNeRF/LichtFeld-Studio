@@ -60,6 +60,7 @@ namespace lfs::slam::engine {
         keyframes.clear();
         landmarks.clear();
         keyframe_order.clear();
+        recent_landmarks.clear();
         trajectory.clear();
         provenance.clear();
         landmark_replacements.clear();
@@ -93,6 +94,7 @@ namespace lfs::slam::engine {
         keyframes = std::move(other.keyframes);
         landmarks = std::move(other.landmarks);
         keyframe_order = std::move(other.keyframe_order);
+        recent_landmarks = std::move(other.recent_landmarks);
         trajectory = std::move(other.trajectory);
         provenance = std::move(other.provenance);
         landmark_replacements = std::move(other.landmark_replacements);
@@ -144,6 +146,7 @@ namespace lfs::slam::engine {
         lm->created_kf_id = creator_kf_id;
         lm->color = color;
         landmarks[lm->id] = lm;
+        recent_landmarks.push_back(lm->id);
         dirty_landmarks.insert(lm->id);
         return lm;
     }
@@ -164,6 +167,7 @@ namespace lfs::slam::engine {
                 return;
         }
         lm->observations.emplace_back(kf_id, obs_idx);
+        lm->descriptor_dirty = true;
         dirty_landmarks.insert(lm_id);
         dirty_keyframes.insert(kf_id);
     }
@@ -182,6 +186,7 @@ namespace lfs::slam::engine {
         if (!lm)
             return;
         std::erase_if(lm->observations, [&](const auto& p) { return p.first == kf_id && p.second == obs_idx; });
+        lm->descriptor_dirty = true;
         dirty_landmarks.insert(lm_id);
         if (lm->observations.size() < 2) {
             // Keep 1-obs landmarks only if they are stereo-triangulated in their creator KF
@@ -195,6 +200,11 @@ namespace lfs::slam::engine {
             }
             if (!has_stereo)
                 eraseLandmark(lm_id, 1);
+            else
+                recent_landmarks.push_back(lm_id);
+        } else if (lm->observations.size() == 2) {
+            // Re-queue degraded landmarks so cullLandmarks can re-check them.
+            recent_landmarks.push_back(lm_id);
         }
     }
 
@@ -264,6 +274,7 @@ namespace lfs::slam::engine {
                 dirty_keyframes.insert(kf_id);
             }
         }
+        new_lm->descriptor_dirty = true;
         updateLandmarkGeometry(*new_lm);
         dirty_landmarks.insert(new_lm_id);
     }
@@ -342,9 +353,11 @@ namespace lfs::slam::engine {
         if (lm.erased || lm.observations.empty())
             return;
 
-        // Gather descriptors and viewing directions.
+        // Gather viewing directions (and descriptors only when the observation set changed).
+        const bool need_desc = lm.descriptor_dirty;
         std::vector<const uint8_t*> descs;
-        descs.reserve(lm.observations.size());
+        if (need_desc)
+            descs.reserve(lm.observations.size());
         std::vector<Eigen::Vector3d> view_dirs;
         view_dirs.reserve(std::min<size_t>(lm.observations.size(), 16));
         Eigen::Vector3d normal_sum = Eigen::Vector3d::Zero();
@@ -371,7 +384,8 @@ namespace lfs::slam::engine {
                 max_d = std::max(max_d, dist * scale_factor * 2.5);
                 ++valid_views;
             }
-            descs.push_back(kf->descRow(obs_idx));
+            if (need_desc)
+                descs.push_back(kf->descRow(obs_idx));
         }
 
         if (valid_views > 0 && normal_sum.squaredNorm() > 1e-12) {
@@ -389,6 +403,8 @@ namespace lfs::slam::engine {
                                       : 0.0f;
         }
 
+        if (!need_desc)
+            return;
         if (descs.size() == 1) {
             std::memcpy(lm.descriptor.data(), descs[0], kRootSiftDim);
         } else if (descs.size() > 1) {
@@ -409,6 +425,7 @@ namespace lfs::slam::engine {
             }
             std::memcpy(lm.descriptor.data(), descs[best_idx], kRootSiftDim);
         }
+        lm.descriptor_dirty = false;
     }
 
     void SlamMap::updateCovisibility(const uint32_t kf_id) {
