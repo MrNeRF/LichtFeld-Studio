@@ -157,7 +157,7 @@
 
 .comparison-name {
     border-radius: 4dp;
-    background-color: @{alpha(overlay.surface,0.63)};
+    background-color: @{alpha(surface,0.63)};
     color: @{alpha(overlay.text,0.82)};
 }
 
