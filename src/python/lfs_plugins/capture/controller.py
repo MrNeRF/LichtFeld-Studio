@@ -13,11 +13,13 @@ import threading
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from _lfs_path_io import Path, logical_path
 from typing import Any
 
 import lichtfeld as lf
 
+from ..bert_tokenizer import BertTokenizer
 from ..rml_keys import native_key
 from . import masks as mk
 from . import preferences as prefs
@@ -46,6 +48,16 @@ from .handoff import (
 STAGES = ("capture.stage_source", "capture.stage_range", "capture.stage_mask", "capture.stage_slam", "capture.stage_train")
 MONO_FRAME_PREVIEW_MAX_DIM = 640
 _NATURAL_TOKEN_RE = re.compile(r"(\d+)")
+
+
+@dataclass
+class PeopleProposal:
+    source: Any
+    frame: int
+    semantic: dict
+    next_lens: int = 0
+    masks: dict[int, lf.Tensor] = field(default_factory=dict)
+    ready: bool = False
 
 
 def _natural_sort_key(path: str) -> list[tuple[int, Any]]:
@@ -189,6 +201,9 @@ class CaptureController(SlamHandoffMixin):
         self.circles: list[lf.Tensor | None] = [None, None]
         self.occluders: list[lf.Tensor | None] = [None, None]
         self.sam_single: dict[tuple[int, int], lf.Tensor] = {}
+        self.people_proposal: PeopleProposal | None = None
+        self.people_status = ""
+        self._people_tokenizer: BertTokenizer | None = None
         self.sam = mk.SamBridge(os.path.join(_work_root(), "sam_frames"))
         self.sam_points: dict[tuple[int, int], list[tuple[float, float, bool]]] = {}
         self.sam_boxes: dict[tuple[int, int], tuple[float, float, float, float]] = {}
@@ -2009,20 +2024,118 @@ class CaptureController(SlamHandoffMixin):
             if mask is None:
                 self._submit_sam_preview(lens, frame)
 
+    def can_find_people(self) -> bool:
+        return bool(self.stage == 3 and self.slam_phase == "ready" and self.source is not None
+                    and not self.loading and not self.sam.busy and self._active_range_job is None
+                    and self._stroke is None and self.people_proposal is None
+                    and 1 <= self.lens_count <= 2 and self.displayed[0] == self.frame)
+
+    def find_people(self) -> None:
+        if not self.can_find_people():
+            return
+        try:
+            if self._people_tokenizer is None:
+                self._people_tokenizer = BertTokenizer.load()
+            semantic = {"descriptions": [list(self._people_tokenizer.encode("person"))],
+                        "confidence": 0.4}
+        except (OSError, EOFError, ValueError):
+            self.people_status = lf.ui.tr("image_preview.sam_semantic_resource_error")
+            self.touch()
+            return
+        proposal = PeopleProposal(self.source, self.frame, semantic)
+        self.people_proposal = proposal
+        self.mask_show = True
+        self.people_status = lf.ui.tr("image_preview.sam_loading")
+        self.sam.phase = "queued"
+        self.post(lambda: self._submit_people_lens(proposal))
+        self.touch()
+
+    def _people_context_matches(self, proposal: PeopleProposal) -> bool:
+        return (self.source is proposal.source and self.frame == proposal.frame
+                and self.stage == 3 and self.slam_phase == "ready" and not self.loading)
+
+    def _submit_people_lens(self, proposal: PeopleProposal) -> None:
+        if self.people_proposal is not proposal:
+            return
+        if not self._people_context_matches(proposal):
+            self.cancel_people()
+            return
+        lens = proposal.next_lens
+        try:
+            image = self._sam_preview_input(lens, proposal.frame)
+            if image is None:
+                raise ValueError(lf.ui.tr("image_preview.load_failed"))
+            if not self.sam.submit(lens, proposal.frame, image, [], None, self._lens_shape(lens),
+                                   semantic=proposal.semantic):
+                raise RuntimeError(lf.ui.tr("capture.err_sam_failed"))
+        except Exception as error:
+            self.cancel_people()
+            self.people_status = lf.ui.tr("capture.err_mask_tracking").format(error=error)
+            self.touch()
+
+    def cancel_people(self) -> None:
+        proposal, self.people_proposal = self.people_proposal, None
+        if proposal is not None and not proposal.ready:
+            self.sam.close()
+            self.sam.mask = None
+            self.sam.key = None
+        self.people_status = ""
+        self.wells_rev += 1
+        self.touch()
+
+    def people_preview_for(self, lens: int, frame: int) -> lf.Tensor | None:
+        proposal = self.people_proposal
+        if proposal is not None and proposal.ready and frame == proposal.frame and self._people_context_matches(proposal):
+            return proposal.masks.get(lens)
+        return None
+
+    def apply_people(self) -> None:
+        proposal = self.people_proposal
+        if proposal is None or not proposal.ready or not self._people_context_matches(proposal):
+            return
+        self.brush_end()
+        frame = proposal.frame
+        before = {lens: self._brush_buffers("frame", lens, frame) for lens in proposal.masks}
+        after = {}
+        for lens, mask in proposal.masks.items():
+            add, erase = before[lens]
+            h, w = self._lens_shape(lens)
+            add = lf.capture.combine_paint_masked_u8(h, w, add, mask, None)
+            after[lens] = (add, erase)
+
+        def restore(owner, state):
+            for lens, buffers in state.items():
+                owner._restore_brush_stroke("frame", lens, frame, buffers)
+
+        self._record_mask_edit(
+            "capture.find_people", restore, before, after,
+            sum(add.numel for state in (before, after) for add, _ in state.values() if add is not None),
+        )
+        restore(self, after)
+        self.cancel_people()
+        self._update_coverage()
+        self.lanes_rev += 1
+        self.touch()
+
+    def _sam_preview_input(self, lens: int, frame_idx: int):
+        source = self.source
+        if source.kind == "video":
+            displayed_idx, *frames = self.displayed
+            return frames[lens] if displayed_idx == frame_idx and lens < len(frames) else None
+        if source.kind == "image_folder":
+            return source.image_frame_path(lens, frame_idx)
+        return bytes(source.read_encoded(lens, frame_idx))
+
     def _submit_sam_preview(self, lens: int, frame_idx: int) -> None:
         key = (lens, frame_idx)
         pts = list(self.sam_points.get(key, []))
         box = self.sam_boxes.get(key)
         source = self.source
-        if source.kind == "video":
-            displayed_idx, *frames = self.displayed
-            image = frames[lens]
-            if displayed_idx != frame_idx or image is None:
-                return
-        elif source.kind == "image_folder":
-            image = source.image_frame_path(lens, frame_idx)
-        else:
-            image = bytes(source.read_encoded(lens, frame_idx))
+        if self.people_proposal is not None:
+            self.cancel_people()
+        image = self._sam_preview_input(lens, frame_idx)
+        if image is None:
+            return
         out_shape = self._lens_shape(lens)
         self.sam.phase = "queued"
         self.sam.error = ""
@@ -2044,8 +2157,34 @@ class CaptureController(SlamHandoffMixin):
 
     def _poll_sam(self) -> bool:
         changed = False
+        proposal = self.people_proposal
+        if proposal is not None and not self._people_context_matches(proposal):
+            self.cancel_people()
+            proposal = None
+            changed = True
         if (self.sam.request or self.sam.busy) and self.sam.poll():
-            if self.sam.mask is not None and self.sam.key is not None:
+            if proposal is not None and not proposal.ready:
+                if self.sam.phase == "error":
+                    error = self.sam.error
+                    self.cancel_people()
+                    self.people_status = lf.ui.tr("capture.err_mask_tracking").format(error=error)
+                else:
+                    if self.sam.mask is not None and mk.any_nonzero(self.sam.mask):
+                        proposal.masks[proposal.next_lens] = self.sam.mask
+                    proposal.next_lens += 1
+                    if proposal.next_lens < self.lens_count:
+                        self._submit_people_lens(proposal)
+                    elif proposal.masks:
+                        self.sam.close()
+                        self.sam.mask = None
+                        self.sam.key = None
+                        proposal.ready = True
+                        self.people_status = lf.ui.tr("image_preview.sam_ready")
+                        self.wells_rev += 1
+                    else:
+                        self.cancel_people()
+                        self.people_status = lf.ui.tr("image_preview.sam_semantic_no_matches")
+            elif self.sam.mask is not None and self.sam.key is not None:
                 self.sam_single[self.sam.key] = self.sam.mask
                 self._update_coverage()
                 self.wells_rev += 1

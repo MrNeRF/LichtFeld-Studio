@@ -174,6 +174,7 @@ def test_video_sam_stages_the_displayed_lens_without_encoded_bytes(lf, tmp_path,
     right = lf.Tensor.from_numpy(rgb)
     source = types.SimpleNamespace(kind="video", lens_count=2, read_encoded=Mock(return_value=b""))
     controller = controller_mod.CaptureController.__new__(controller_mod.CaptureController)
+    controller.people_proposal = None
     controller.source = source
     controller.lens_count = source.lens_count
     controller.displayed = (3, left, right)
@@ -208,6 +209,7 @@ def test_queued_video_sam_preview_is_discarded_after_source_change():
 
     callbacks = []
     controller = controller_mod.CaptureController.__new__(controller_mod.CaptureController)
+    controller.people_proposal = None
     controller.source = types.SimpleNamespace(kind="video")
     controller.lens_count = 1
     controller.displayed = (3, types.SimpleNamespace(shape=(48, 64, 3)), None)
@@ -246,6 +248,7 @@ def test_image_folder_sam_submits_the_original_png(lf, tmp_path, monkeypatch):
     monkeypatch.setattr(masks, "lf", types.SimpleNamespace(ui=types.SimpleNamespace(sam_preview_submit=submit)))
     work_dir = tmp_path / "sam"
     controller = controller_mod.CaptureController.__new__(controller_mod.CaptureController)
+    controller.people_proposal = None
     controller.source = source
     controller.lens_count = source.lens_count
     controller.displayed = (0, source.read_preview(0, 0, 64), None)
@@ -308,3 +311,33 @@ def test_capture_reports_unicode_rig_sidecar_path(lf, tmp_path, sidecar_location
     metadata = source.metadata()
     assert metadata["input_kind"] == "dual_image_sequence"
     assert Path(metadata["rig_calibration_path"]).samefile(sidecar)
+
+def test_people_proposal_is_applied_to_both_lenses_in_one_edit(lf):
+    from lfs_plugins.capture import controller as capture
+
+    studio = capture.CaptureController()
+    studio.source = object()
+    studio.stage, studio.frame, studio.slam_phase = 3, 4, "ready"
+    studio._lens_shape = lambda _lens: (2, 2)
+    studio.touch = lambda **_kwargs: None
+    studio._update_coverage = lambda: None
+    edits = []
+    studio._record_mask_edit = lambda *args: edits.append(args)
+    mask = lf.Tensor.full([2, 2], 255, dtype="uint8", device="cpu")
+    studio.people_proposal = capture.PeopleProposal(
+        studio.source, studio.frame, {}, masks={0: mask, 1: mask}, ready=True)
+
+    # Moving to a different frame invalidates even a completed proposal.
+    studio.frame = 5
+    studio.apply_people()
+    assert not studio.frame_add and not edits
+
+    studio.frame = 4
+    studio.apply_people()
+    assert set(studio.frame_add) == {(0, 4), (1, 4)}
+    assert len(edits) == 1
+    _, restore, before, after, _ = edits[0]
+    restore(studio, before)
+    assert not studio.frame_add
+    restore(studio, after)
+    assert set(studio.frame_add) == {(0, 4), (1, 4)}

@@ -4429,6 +4429,7 @@
     "density_every2": "Every 2nd",
     "density_half_m": "Every 0.5 m",
     "mask_sam2": "SAM 2",
+    "find_people": "Find people",
     "tool_sam_click": "SAM 2 click",
     "tool_box": "Box",
     "remove_box": "Remove box",

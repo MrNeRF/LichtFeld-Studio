@@ -4429,6 +4429,7 @@
     "density_every2": "1 フレームおき",
     "density_half_m": "0.5 m ごと",
     "mask_sam2": "SAM 2",
+    "find_people": "人物を検出",
     "tool_sam_click": "SAM 2 の点",
     "tool_box": "ボックス",
     "remove_box": "ボックスを削除",

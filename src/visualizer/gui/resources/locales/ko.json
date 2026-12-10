@@ -4429,6 +4429,7 @@
     "density_every2": "한 프레임씩 건너뛰기",
     "density_half_m": "0.5 m마다",
     "mask_sam2": "SAM 2",
+    "find_people": "사람 찾기",
     "tool_sam_click": "SAM 2 점",
     "tool_box": "상자",
     "remove_box": "상자 제거",

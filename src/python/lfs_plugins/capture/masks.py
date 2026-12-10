@@ -18,6 +18,9 @@ ENGINE_CIRCLE_FRAC = 0.455
 
 def bind_mask_tools(model, state, *, available=lambda: True) -> None:
     for name, key in (
+        ("find_people", "capture.find_people"),
+        ("apply_people", "common.apply"),
+        ("cancel_people", "common.cancel"),
         ("set_tool_sam", "capture.tool_sam_click"),
         ("set_tool_box", "capture.tool_box"),
         ("set_tool_paint", "capture.mask_brush"),
@@ -33,6 +36,13 @@ def bind_mask_tools(model, state, *, available=lambda: True) -> None:
         model.bind_func(name + "_label", lambda key=key: lf.ui.tr(key))
     model.bind_func("show_mask_tools", lambda: available() and state().stage == 3 and state().timeline_mode == "mask")
     model.bind_func("mask_tools_ready", lambda: not state().loading and state().slam_phase == "ready")
+    model.bind_func("can_find_people", lambda: state().can_find_people())
+    model.bind_func("people_pending", lambda: state().people_proposal is not None)
+    model.bind_func("people_ready", lambda: state().people_proposal is not None and state().people_proposal.ready)
+    model.bind_func("people_status", lambda: state().people_status)
+    model.bind_event("find_people", lambda *_args: state().find_people())
+    model.bind_event("apply_people", lambda *_args: state().apply_people())
+    model.bind_event("cancel_people", lambda *_args: state().cancel_people())
     model.bind_func("tool_brushing", lambda: state().mask_tool in ("paint", "erase"))
     model.bind_func("mask_overlay_on", lambda: state().mask_show)
     model.bind("brush_px", lambda: state().brush_px, lambda value: state().set_brush_px(float(value)))
@@ -282,7 +292,7 @@ _SAM_BUSY_PHASES = frozenset((
 
 
 class SamBridge:
-    """Single-frame SAM 2 click/box proposal via native assisted-masking worker."""
+    """Single-frame proposal via the native assisted-masking worker."""
 
     def __init__(self, work_dir: str):
         self.work_dir = work_dir
@@ -318,6 +328,8 @@ class SamBridge:
         points: list[tuple[float, float, bool]],
         box: tuple[float, float, float, float] | None,
         out_shape: tuple[int, int],
+        *,
+        semantic: dict | None = None,
     ) -> int:
         if isinstance(image, (str, bytes)) and not image:
             raise ValueError(lf.ui.tr("image_preview.load_failed"))
@@ -347,6 +359,7 @@ class SamBridge:
         self.scores = []
         fg_bg = [[float(x), float(y), 1.0 if pos else 0.0] for (x, y, pos) in points]
         box_arg = [float(box[0]), float(box[1]), float(box[2]), float(box[3])] if box is not None else None
+        options = {"semantic": semantic} if semantic is not None else {}
         req = lf.ui.sam_preview_submit(
             path=img_path,
             revision=f"lens{lens}_f{frame_idx}_{int(st.st_mtime_ns)}",
@@ -354,6 +367,7 @@ class SamBridge:
             size_bytes=int(st.st_size),
             points=fg_bg,
             box=box_arg,
+            **options,
         )
         self.request = int(req)
         self.phase = "running" if self.request else "closing"
@@ -396,7 +410,7 @@ class SamBridge:
             best = 0
             if scores and len(scores) == len(overlays):
                 best = max(range(len(scores)), key=lambda i: scores[i])
-            overlay = overlays[best] if overlays else None
+            overlay = overlays[best] if overlays and res.get("matched_objects") != 0 else None
             self.mask = overlay_to_masked(overlay, self._shape[0], self._shape[1]) if overlay is not None else None
             self.scores = sorted(scores, reverse=True)
             self.ready_ms = (time.monotonic() - self.submitted_at) * 1000.0
