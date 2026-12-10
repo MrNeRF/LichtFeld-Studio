@@ -7,6 +7,7 @@
 #include <RmlUi/Core/Element.h>
 #include <RmlUi/Core/EventListener.h>
 #include <RmlUi/Core/Geometry.h>
+#include <RmlUi/Core/Texture.h>
 #include <core/export.hpp>
 
 #include <array>
@@ -21,6 +22,7 @@ namespace lfs::vis::gui {
         void setSource(const Rml::String& source, int rotation);
         void setLenses(const std::array<Rml::String, 2>& sources,
                        const std::shared_ptr<const slam::RecordingPreviewCalibration>& calibration);
+        void clearSources();
         void resetView();
         void copyViewFrom(const PanoramaPreviewElement& other);
 
@@ -33,6 +35,8 @@ namespace lfs::vis::gui {
         void zoom(Rml::Event& event);
         Rml::String source_;
         std::array<Rml::String, 2> lenses_;
+        std::array<Rml::String, 2> texture_sources_;
+        std::array<Rml::Texture, 2> textures_;
         std::array<Rml::Geometry, 2> geometry_;
         bool dual_ = false;
         std::shared_ptr<const slam::RecordingPreviewCalibration> calibration_;
