@@ -136,6 +136,7 @@ namespace lfs::slam::lidar {
         struct SurfelPlane {
             Eigen::Vector3d mean = Eigen::Vector3d::Zero();
             Eigen::Vector3d normal = Eigen::Vector3d::UnitZ();
+            float weight = 1.0f;
             uint8_t valid_plane = 0;
             uint8_t dirty = 0;
         };
@@ -160,7 +161,8 @@ namespace lfs::slam::lidar {
             double max_dist_sq,
             Eigen::Vector3d& center_out,
             Eigen::Vector3d& normal_out,
-            int max_voxel_radius = 1) const;
+            int max_voxel_radius = 1,
+            float* weight_out = nullptr) const;
 
         [[nodiscard]] size_t voxelCount() const noexcept { return planes_.size(); }
         [[nodiscard]] double voxelSize() const noexcept { return voxel_size_; }

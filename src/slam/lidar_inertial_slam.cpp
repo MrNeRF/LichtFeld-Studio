@@ -1064,10 +1064,13 @@ namespace lfs::slam {
                 (scans_processed < 5) || (!upd.innovation_rejected && upd.inliers >= 30);
 
             if (scan_reliable_for_map) {
+                const double surfel_max_r2 = params.surfel_max_range_m * params.surfel_max_range_m;
                 std::vector<Eigen::Vector3d> world_reg;
                 world_reg.reserve(upd.scan_reg.size());
-                for (const auto& pb : upd.scan_reg)
-                    world_reg.push_back(nav.R * pb + nav.p);
+                for (const auto& pb : upd.scan_reg) {
+                    if (pb.squaredNorm() <= surfel_max_r2)
+                        world_reg.push_back(nav.R * pb + nav.p);
+                }
                 surfel_map.insert(world_reg);
                 surfel_map.finalizePlanes();
                 surfel_map.evictIfNeeded(nav.p);
@@ -1092,18 +1095,18 @@ namespace lfs::slam {
                     (cap.cameras.size() > 1 && color_snaps[1] && !color_snaps[1]->preview.rgb.empty());
                 live_dense_cloud.insertScan(
                     dense_world, nav.p,
-                    [&](const Eigen::Vector3d& pw, Eigen::Vector3f& col_sum, float& col_weight) {
+                    [&](const Eigen::Vector3d& pw, Eigen::Vector3f& col_sum, float& col_weight, float& best_fp) {
                         for (size_t l = 0; l < 2 && l < cap.cameras.size(); ++l) {
                             const auto& snap = color_snaps[l];
                             if (!snap || snap->preview.rgb.empty())
                                 continue;
                             Eigen::Vector3f rgb;
                             float w = 0.0f;
+                            float fp = 1e9f;
                             const uint8_t* lm = snap->lowres_mask.empty() ? nullptr : snap->lowres_mask.data();
                             if (sampleColorFromImage(snap->preview, cap.cameras[l], pw,
-                                                     lm, snap->mask_w, snap->mask_h, rgb, w)) {
-                                col_sum += w * rgb;
-                                col_weight += w;
+                                                     lm, snap->mask_w, snap->mask_h, rgb, w, &fp)) {
+                                fuseVoxelColorSample(col_sum, col_weight, best_fp, rgb, w, fp);
                             }
                         }
                     },
@@ -1154,7 +1157,8 @@ namespace lfs::slam {
                 if (cur_id >= 25 && (cur_id - last_loop_kf_idx) >= 3) {
                     IcpResult icp;
                     bool had_cand = false;
-                    if (auto edge = tryLoopClosure(lidar_kfs, cur_id, 25, 10.0, &icp, &had_cand)) {
+                    if (auto edge = tryLoopClosure(lidar_kfs, cur_id, 25, 10.0, &icp, &had_cand,
+                                                   5.0, 3.5, &loop_pairs_found)) {
                         pg_edges.push_back(*edge);
                         loop_pairs_found.emplace_back(edge->from, edge->to);
                         ++state.loop_closures;
@@ -1327,9 +1331,10 @@ namespace lfs::slam {
 
         const double mean_scan_ms = scans_processed > 0 ? (total_scan_ms / double(scans_processed)) : 0.0;
         LOG_INFO("LiDAR stream summary: {} scans (mean={:.2f} ms, max={:.2f} ms, degen={}, innov_rej={}), {} KFs, {} kept pairs ({} skipped by range), "
-                 "{} masked keypoints rejected ({} in-mask audit), {} extrapolated IMU steps, {} out-of-order scans dropped",
+                 "ba=({:.3f},{:.3f},{:.3f}) m/s^2, {} masked keypoints rejected ({} in-mask audit), {} extrapolated IMU steps, {} out-of-order scans dropped",
                  scans_processed, mean_scan_ms, max_scan_ms, degenerate_scans, innovation_rejected_scans,
                  lidar_kfs.size(), rig_pairs.size(), skipped_range_pairs,
+                 nav.ba.x(), nav.ba.y(), nav.ba.z(),
                  state.masked_keypoints_rejected, state.masked_keypoints_in_mask,
                  total_extrapolated_imu, sync_buf.droppedOutOfOrderScans());
 
@@ -1340,27 +1345,57 @@ namespace lfs::slam {
                      grav.tilt_deg, grav.samples_used);
         }
 
-        // Stage 3: Parallel global multi-submap loop closure sweep (Pass 1 + conditional Pass 2) + 6-DOF PGO.
-        auto runGlobalLoopSweep = [&](const int pass_idx) -> size_t {
+        // Stage 3: Iterative multi-pass global loop zipper + 6-DOF GNC pose graph optimization + outlier pruning.
+        auto hasNearLoopPair = [&](const size_t a_new, const size_t b_new) -> bool {
+            for (const auto& [a, b] : loop_pairs_found) {
+                const size_t da = a > a_new ? (a - a_new) : (a_new - a);
+                const size_t db = b > b_new ? (b - b_new) : (b_new - b);
+                if (da <= 4 && db <= 4)
+                    return true;
+                const size_t da2 = a > b_new ? (a - b_new) : (b_new - a);
+                const size_t db2 = b > a_new ? (b - a_new) : (a_new - b);
+                if (da2 <= 4 && db2 <= 4)
+                    return true;
+            }
+            return false;
+        };
+
+        auto runGlobalLoopSweep = [&](const int pass_idx,
+                                      const std::vector<Eigen::Vector3d>* prev_p = nullptr) -> size_t {
             if (lidar_kfs.size() < 25 || stop.stop_requested())
                 return 0;
 
-            auto hasNearLoopTo = [&](const size_t cur_id) -> bool {
+            auto hasLongRangeLoopNear = [&](const size_t cur_id) -> bool {
                 for (const auto& [a, b] : loop_pairs_found) {
-                    if (b + 2 >= cur_id && cur_id + 2 >= b)
+                    const size_t gap = b > a ? (b - a) : (a - b);
+                    if (gap < 60)
+                        continue;
+                    const size_t db = b > cur_id ? (b - cur_id) : (cur_id - b);
+                    if (db <= 4)
                         return true;
                 }
                 return false;
             };
 
+            // Evaluate every 2nd keyframe on pass 1 (and every unclosed / moved KF on subsequent
+            // zipper passes); existing_loops is passed into tryLoopClosure so a local turnaround
+            // loop never blocks discovering a distant global revisit on the same keyframe.
             std::vector<size_t> cand_ids;
+            cand_ids.reserve(lidar_kfs.size() / 2);
             for (size_t cur_id = 20; cur_id < lidar_kfs.size(); cur_id += 2) {
-                if (!hasNearLoopTo(cur_id))
-                    cand_ids.push_back(cur_id);
+                if (hasLongRangeLoopNear(cur_id))
+                    continue;
+                if (pass_idx >= 2 && prev_p && cur_id < prev_p->size()) {
+                    const double moved = (lidar_kfs[cur_id].p_WI - (*prev_p)[cur_id]).norm();
+                    if (moved < 0.25)
+                        continue;
+                }
+                cand_ids.push_back(cur_id);
             }
             if (cand_ids.empty())
                 return 0;
 
+            const auto existing_snapshot = loop_pairs_found;
             struct SweepOut {
                 std::optional<PoseGraphEdge> edge;
                 IcpResult icp;
@@ -1373,7 +1408,8 @@ namespace lfs::slam {
                     if (stop.stop_requested())
                         return;
                     results[i].edge = tryLoopClosure(
-                        lidar_kfs, cand_ids[i], 20, 16.0, &results[i].icp, &results[i].had_cand, 8.0, 8.0);
+                        lidar_kfs, cand_ids[i], 20, 20.0, &results[i].icp, &results[i].had_cand,
+                        15.0, 12.0, &existing_snapshot);
                 }
             });
 
@@ -1383,7 +1419,7 @@ namespace lfs::slam {
                     ++state.loop_checks;
                     ++state.loop_candidates;
                 }
-                if (results[i].edge && !hasNearLoopTo(cand_ids[i])) {
+                if (results[i].edge && !hasNearLoopPair(results[i].edge->from, results[i].edge->to)) {
                     const auto& edge = *results[i].edge;
                     const auto& icp = results[i].icp;
                     pg_edges.push_back(edge);
@@ -1427,22 +1463,45 @@ namespace lfs::slam {
                 has_grav[i] = lidar_kfs[i].has_gravity_obs ? 1 : 0;
             }
 
-            optimizePoseGraph(R_opt, p_opt, pg_edges, grav_b, &has_grav);
-
+            constexpr int kMaxZipperPasses = 5;
             double max_pg_corr = 0.0;
-            for (size_t i = 0; i < lidar_kfs.size(); ++i) {
-                max_pg_corr = std::max(max_pg_corr, (p_opt[i] - p_orig[i]).norm());
-                lidar_kfs[i].R_WI = R_opt[i];
-                lidar_kfs[i].p_WI = p_opt[i];
+            for (int pass = 1; pass <= kMaxZipperPasses && !stop.stop_requested(); ++pass) {
+                const std::vector<Eigen::Vector3d> p_before = p_opt;
+                optimizePoseGraph(R_opt, p_opt, pg_edges, grav_b, &has_grav);
+
+                double pass_corr = 0.0;
+                max_pg_corr = 0.0;
+                for (size_t i = 0; i < lidar_kfs.size(); ++i) {
+                    pass_corr = std::max(pass_corr, (p_opt[i] - p_before[i]).norm());
+                    max_pg_corr = std::max(max_pg_corr, (p_opt[i] - p_orig[i]).norm());
+                    lidar_kfs[i].R_WI = R_opt[i];
+                    lidar_kfs[i].p_WI = p_opt[i];
+                }
+
+                if (pass == kMaxZipperPasses || (pass >= 2 && pass_corr < 0.08))
+                    break;
+
+                const size_t added_next = runGlobalLoopSweep(pass + 1, &p_before);
+                if (added_next == 0)
+                    break;
+                state.message = std::format("Re-optimizing 6-DOF pose graph ({} loop closures, pass {})",
+                                            loop_pairs_found.size(), pass + 1);
+                publish(state);
             }
 
-            // Conditional Pass 2: if Pass 1 moved trajectory significantly, capture loops brought into radius.
-            if (max_pg_corr > 0.15 && !stop.stop_requested()) {
-                const size_t added_pass2 = runGlobalLoopSweep(2);
-                if (added_pass2 > 0) {
-                    state.message = std::format("Re-optimizing 6-DOF pose graph ({} loop closures)",
-                                                loop_pairs_found.size());
-                    publish(state);
+            // Prune any loop edge strongly inconsistent with global pose-graph consensus and re-solve cleanly.
+            if (!stop.stop_requested()) {
+                const size_t pruned = pruneInconsistentLoopEdges(R_opt, p_opt, pg_edges, 0.35, 0.08);
+                if (pruned > 0) {
+                    LOG_WARN("Pruned {} inconsistent LiDAR loop edges after PGO; re-solving cleanly", pruned);
+                    loop_pairs_found.clear();
+                    for (const auto& e : pg_edges) {
+                        if (e.is_loop)
+                            loop_pairs_found.emplace_back(e.from, e.to);
+                    }
+                    state.loop_closures = loop_pairs_found.size();
+                    R_opt = R_orig;
+                    p_opt = p_orig;
                     optimizePoseGraph(R_opt, p_opt, pg_edges, grav_b, &has_grav);
                     max_pg_corr = 0.0;
                     for (size_t i = 0; i < lidar_kfs.size(); ++i) {
@@ -1471,6 +1530,29 @@ namespace lfs::slam {
                 grav.applied) {
                 LOG_INFO("Global gravity leveling (post-loop): {:.2f} deg ({} calm IMU windows)",
                          grav.tilt_deg, grav.samples_used);
+            }
+
+            // Immediately publish the loop-closed trajectory so the viewport reflects PGO before Stage 5 BA.
+            if (!rig_pairs.empty()) {
+                const Eigen::Matrix3d R_c0_imu =
+                    !cap.cameras.empty() ? cap.cameras[0].R_cam_imu : Eigen::Matrix3d::Identity();
+                const Eigen::Vector3d t_c0_imu =
+                    !cap.cameras.empty() ? cap.cameras[0].t_cam_imu : Eigen::Vector3d::Zero();
+                state.trajectory.clear();
+                state.trajectory.reserve(rig_pairs.size());
+                for (size_t ri = 0; ri < rig_pairs.size(); ++ri) {
+                    const auto& rp = rig_pairs[ri];
+                    const Eigen::Matrix3d R_wc = rp.R_WI * R_c0_imu.transpose();
+                    const Eigen::Vector3d C_w = rp.p_WI - R_wc * t_c0_imu;
+                    CameraSample traj_pt;
+                    traj_pt.id = static_cast<uint32_t>(ri);
+                    traj_pt.timestamp = double(rp.timestamp_ns > first_ts_ns ? (rp.timestamp_ns - first_ts_ns) : 0ULL) * 1e-9;
+                    traj_pt.rotation = toGlmMat3(R_DW * R_wc);
+                    traj_pt.center = toGlmVec3(R_DW * C_w);
+                    state.trajectory.push_back(std::move(traj_pt));
+                }
+                ++state.pose_revision;
+                publish(state);
             }
         }
 
@@ -1692,16 +1774,76 @@ namespace lfs::slam {
             }
         }
 
+        // Bounded LRU cache of 1024px DCT-decoded images for final cloud colorization so thin twigs
+        // and branches against overcast sky resolve cleanly (~8x pixel area vs 364px previews) at low RAM.
+        struct HiResCacheEntry {
+            size_t cf_idx = SIZE_MAX;
+            uint64_t stamp = 0;
+            PreviewImageBuffer img;
+        };
+        constexpr size_t kHiResCacheCap = 24;
+        constexpr int kFinalColorMaxDim = 1080;
+        std::vector<HiResCacheEntry> hires_cache;
+        hires_cache.reserve(kHiResCacheCap);
+        uint64_t hires_stamp = 0;
+        auto getFinalColorImage = [&](const size_t cf_idx) -> const PreviewImageBuffer& {
+            const auto& cf = cam_frames[cf_idx];
+            if (cf.staged_jpg_path.empty())
+                return cf.preview;
+            for (auto& e : hires_cache) {
+                if (e.cf_idx == cf_idx) {
+                    e.stamp = ++hires_stamp;
+                    return e.img.rgb.empty() ? cf.preview : e.img;
+                }
+            }
+            PreviewImageBuffer hi;
+            hi.R_WC = cf.preview.R_WC;
+            hi.C_W = cf.preview.C_W;
+            auto [rgb_ptr, pw_img, ph_img, pc_img] =
+                core::load_image_dct_preview(cf.staged_jpg_path, kFinalColorMaxDim);
+            if (rgb_ptr && pw_img > 0 && ph_img > 0 && pc_img >= 3) {
+                hi.width = pw_img;
+                hi.height = ph_img;
+                const size_t npix = size_t(pw_img) * size_t(ph_img);
+                hi.rgb.resize(npix * 3);
+                if (pc_img == 3) {
+                    std::memcpy(hi.rgb.data(), rgb_ptr, npix * 3);
+                } else {
+                    for (size_t p = 0; p < npix; ++p) {
+                        hi.rgb[3 * p + 0] = rgb_ptr[size_t(pc_img) * p + 0];
+                        hi.rgb[3 * p + 1] = rgb_ptr[size_t(pc_img) * p + 1];
+                        hi.rgb[3 * p + 2] = rgb_ptr[size_t(pc_img) * p + 2];
+                    }
+                }
+            }
+            if (rgb_ptr)
+                core::free_image(rgb_ptr);
+            if (hires_cache.size() < kHiResCacheCap) {
+                hires_cache.push_back({cf_idx, ++hires_stamp, std::move(hi)});
+                return hires_cache.back().img.rgb.empty() ? cf.preview : hires_cache.back().img;
+            }
+            auto oldest = std::min_element(
+                hires_cache.begin(), hires_cache.end(),
+                [](const HiResCacheEntry& a, const HiResCacheEntry& b) { return a.stamp < b.stamp; });
+            oldest->cf_idx = cf_idx;
+            oldest->stamp = ++hires_stamp;
+            oldest->img = std::move(hi);
+            return oldest->img.rgb.empty() ? cf.preview : oldest->img;
+        };
+
         auto accumulateVoxelColor = [&](ColorVoxel& v, const Eigen::Vector3d& pw, const size_t p0, const size_t p1) {
-            if (rig_pairs.empty() || v.col_weight >= 4.0f)
+            if (rig_pairs.empty())
                 return;
             for (size_t pi = p0; pi <= p1 && pi < rig_pairs.size(); ++pi) {
                 for (size_t l = 0; l < 2 && l < cap.cameras.size(); ++l) {
                     if (!rig_pairs[pi].cam_frame_idx[l])
                         continue;
-                    const auto& cf = cam_frames[*rig_pairs[pi].cam_frame_idx[l]];
+                    const size_t cf_idx = *rig_pairs[pi].cam_frame_idx[l];
+                    const auto& cf = cam_frames[cf_idx];
+                    const PreviewImageBuffer& color_img = getFinalColorImage(cf_idx);
                     Eigen::Vector3f rgb;
                     float w = 0.0f;
+                    float fp = 1e9f;
                     const bool use_frame_mask = !cf.unified_lowres_mask.empty() &&
                                                 cf.unified_mask_w > 0 && cf.unified_mask_h > 0;
                     const uint8_t* mptr = use_frame_mask
@@ -1709,9 +1851,8 @@ namespace lfs::slam {
                                               : (lowres_masks[l].empty() ? nullptr : lowres_masks[l].data());
                     const int mw = use_frame_mask ? cf.unified_mask_w : mask_w[l];
                     const int mh = use_frame_mask ? cf.unified_mask_h : mask_h[l];
-                    if (sampleColorFromImage(cf.preview, cap.cameras[l], pw, mptr, mw, mh, rgb, w)) {
-                        v.col_sum += w * rgb;
-                        v.col_weight += w;
+                    if (sampleColorFromImage(color_img, cap.cameras[l], pw, mptr, mw, mh, rgb, w, &fp)) {
+                        fuseVoxelColorSample(v.col_sum, v.col_weight, v.best_footprint_m, rgb, w, fp);
                     }
                 }
             }
@@ -1724,7 +1865,7 @@ namespace lfs::slam {
                    static_cast<float>(params.far_preserve_range_m * params.far_preserve_range_m);
         };
 
-        // Phase 1: Interleaved near-field (< far_preserve_range_m) insertion at full 3.5 cm resolution.
+        // Phase 1: Interleaved near-field (< far_preserve_range_m) geometry at full 3.5 cm resolution.
         constexpr size_t kInterleaveRounds = 4;
         for (size_t round = 0; round < kInterleaveRounds; ++round) {
             for (size_t k = 0; k < lidar_kfs.size(); ++k) {
@@ -1733,7 +1874,6 @@ namespace lfs::slam {
                     return;
                 }
                 const auto& kf = lidar_kfs[k];
-                const auto [p0, p1] = kf_pair_windows[k];
                 for (size_t i = round; i < kf.scan_imu_dense.size(); i += kInterleaveRounds) {
                     if (isFarPoint(kf, i))
                         continue;
@@ -1752,12 +1892,11 @@ namespace lfs::slam {
                     v.pos_sum += pw.cast<float>();
                     v.nrm_sum += nw;
                     ++v.count;
-                    accumulateVoxelColor(v, pw, p0, p1);
                 }
             }
         }
 
-        // Phase 2: Interleaved true-far (>= far_preserve_range_m) insertion at 8.0 cm resolution,
+        // Phase 2: Interleaved true-far (>= far_preserve_range_m) geometry at 8.0 cm resolution,
         // skipping coarse cells already covered at 3.5 cm by Phase 1 so there is zero overlap.
         const size_t far_budget = params.max_final_dense_voxels > final_near.size()
                                       ? (params.max_final_dense_voxels - final_near.size())
@@ -1769,7 +1908,6 @@ namespace lfs::slam {
                     return;
                 }
                 const auto& kf = lidar_kfs[k];
-                const auto [p0, p1] = kf_pair_windows[k];
                 for (size_t i = round; i < kf.scan_imu_dense.size(); i += kInterleaveRounds) {
                     if (!isFarPoint(kf, i))
                         continue;
@@ -1789,7 +1927,6 @@ namespace lfs::slam {
                     v.pos_sum += pw.cast<float>();
                     v.nrm_sum += nw;
                     ++v.count;
-                    accumulateVoxelColor(v, pw, p0, p1);
                 }
             }
         }
@@ -1805,7 +1942,6 @@ namespace lfs::slam {
                         return;
                     }
                     const auto& kf = lidar_kfs[k];
-                    const auto [p0, p1] = kf_pair_windows[k];
                     for (size_t i = round; i < kf.scan_imu_dense.size(); i += kInterleaveRounds) {
                         if (isFarPoint(kf, i))
                             continue;
@@ -1821,7 +1957,50 @@ namespace lfs::slam {
                         v.pos_sum += pw.cast<float>();
                         v.nrm_sum += nw;
                         ++v.count;
-                        accumulateVoxelColor(v, pw, p0, p1);
+                    }
+                }
+            }
+        }
+
+        // Phase 4: Single monotonic-time colorization pass so each 1080px DCT camera frame is decoded
+        // at most once in the 24-frame LRU cache, projecting clean averaged voxel centroids.
+        if (!rig_pairs.empty()) {
+            std::unordered_set<uint64_t, VoxelKeyHash> kf_seen_near;
+            std::unordered_set<uint64_t, VoxelKeyHash> kf_seen_far;
+            kf_seen_near.reserve(32768);
+            kf_seen_far.reserve(8192);
+            for (size_t k = 0; k < lidar_kfs.size(); ++k) {
+                if (stop.stop_requested()) {
+                    finalizeCancelled();
+                    return;
+                }
+                const auto& kf = lidar_kfs[k];
+                const auto [p0, p1] = kf_pair_windows[k];
+                kf_seen_near.clear();
+                kf_seen_far.clear();
+                for (size_t i = 0; i < kf.scan_imu_dense.size(); ++i) {
+                    const Eigen::Vector3d pb = kf.scan_imu_dense[i].cast<double>();
+                    const Eigen::Vector3d pw = kf.R_WI * pb + kf.p_WI;
+                    if (!isFarPoint(kf, i)) {
+                        const uint64_t key = voxelKeyFor(pw, kNearInvVoxel);
+                        if (!kf_seen_near.insert(key).second)
+                            continue;
+                        auto vit = final_near.find(key);
+                        if (vit != final_near.end() && vit->second.count > 0) {
+                            const Eigen::Vector3d centroid =
+                                vit->second.pos_sum.cast<double>() / static_cast<double>(vit->second.count);
+                            accumulateVoxelColor(vit->second, centroid, p0, p1);
+                        }
+                    } else {
+                        const uint64_t fkey = voxelKeyFor(pw, kFarInvVoxel);
+                        if (!kf_seen_far.insert(fkey).second)
+                            continue;
+                        auto vit = final_far.find(fkey);
+                        if (vit != final_far.end() && vit->second.count > 0) {
+                            const Eigen::Vector3d centroid =
+                                vit->second.pos_sum.cast<double>() / static_cast<double>(vit->second.count);
+                            accumulateVoxelColor(vit->second, centroid, p0, p1);
+                        }
                     }
                 }
             }

@@ -1147,12 +1147,12 @@ namespace lfs::slam::lidar {
                 const Eigen::Vector3d da = (R_wca * ra).normalized();
                 const Eigen::Vector3d db = (R_wcb * rb).normalized();
                 const auto tri = engine::triangulateRays(C_a, da, C_b, db);
-                if (!tri.valid || tri.cos_parallax > 0.9997)
+                if (!tri.valid || tri.cos_parallax > 0.99992)
                     continue;
                 const Eigen::Vector3d X = tri.position;
                 const Eigen::Vector3d p_ca = R_caw * (X - C_a);
                 const Eigen::Vector3d p_cb = R_cbw * (X - C_b);
-                if (p_ca.norm() < 0.5 || p_ca.norm() > 150.0 || p_cb.norm() < 0.5 || p_cb.norm() > 150.0)
+                if (p_ca.norm() < 0.5 || p_ca.norm() > 250.0 || p_cb.norm() < 0.5 || p_cb.norm() > 250.0)
                     continue;
                 double ua = 0.0, va = 0.0, ub = 0.0, vb = 0.0;
                 if (!projectFisheyeWithJacobian(cam_a, p_ca, ua, va, nullptr) ||
@@ -1231,7 +1231,7 @@ namespace lfs::slam::lidar {
                 const Eigen::Vector3d p_C =
                     cam.R_cam_imu * (rp.R_WI.transpose() * (X - rp.p_WI)) + cam.t_cam_imu;
                 const double dist = p_C.norm();
-                if (dist < 0.5 || dist > 150.0)
+                if (dist < 0.5 || dist > 250.0)
                     continue;
                 double u = 0.0, v = 0.0;
                 if (projectFisheyeWithJacobian(cam, p_C, u, v, nullptr) &&
@@ -1281,9 +1281,11 @@ namespace lfs::slam::lidar {
         ba_stats.masked_keypoints_rejected = stats.masked_keypoints_rejected;
         ba_stats.masked_keypoints_in_mask = stats.masked_keypoints_in_mask;
 
-        // Retain well-conditioned BA-refined visual landmarks (>=3 views, parallax >= 1.5 deg,
-        // range 6..150 m, mean reprojection < 3.0 px) for optional Zone-B sidecar export.
-        constexpr double kMaxCosParallax = 0.9996573249755573; // cos(1.5 deg)
+        // Retain well-conditioned BA-refined visual landmarks (>=3 views, range 6..250 m,
+        // parallax >= 1.5 deg for mid-field and >= 0.5 deg with < 2.0 px reproj for far-field > 20 m)
+        // for optional Zone-B sidecar export so distant buildings and skylines are seeded cleanly.
+        constexpr double kMaxCosParallaxMid = 0.9996573249755573; // cos(1.5 deg)
+        constexpr double kMaxCosParallaxFar = 0.9999619230641713; // cos(0.5 deg)
         ba_stats.visual_points.reserve(tracks.size());
         ba_stats.visual_colors.reserve(tracks.size());
         for (const auto& tr : tracks) {
@@ -1300,7 +1302,7 @@ namespace lfs::slam::lidar {
                 const Eigen::Vector3d p_C =
                     cam.R_cam_imu * (rp.R_WI.transpose() * (tr.X - rp.p_WI)) + cam.t_cam_imu;
                 const double d = p_C.norm();
-                if (!(d >= 0.5 && d <= 150.0))
+                if (!(d >= 0.5 && d <= 250.0))
                     continue;
                 double u = 0.0, v = 0.0;
                 if (!projectFisheyeWithJacobian(cam, p_C, u, v, nullptr))
@@ -1318,12 +1320,16 @@ namespace lfs::slam::lidar {
                 if (rn > 1e-6)
                     rays_w.push_back(r / rn);
             }
-            if (valid_obs < 3 || min_dist < 6.0 || min_dist > 150.0 || (err_sum / double(valid_obs)) >= 3.0)
+            const double mean_err = (valid_obs > 0) ? (err_sum / double(valid_obs)) : 1e9;
+            const bool is_far = (min_dist >= 20.0);
+            const double max_err = is_far ? 2.0 : 3.0;
+            const double max_cos_parallax = is_far ? kMaxCosParallaxFar : kMaxCosParallaxMid;
+            if (valid_obs < 3 || min_dist < 6.0 || min_dist > 250.0 || mean_err >= max_err)
                 continue;
             bool parallax_ok = false;
             for (size_t a = 0; a < rays_w.size() && !parallax_ok; ++a) {
                 for (size_t b = a + 1; b < rays_w.size(); ++b) {
-                    if (rays_w[a].dot(rays_w[b]) <= kMaxCosParallax) {
+                    if (rays_w[a].dot(rays_w[b]) <= max_cos_parallax) {
                         parallax_ok = true;
                         break;
                     }

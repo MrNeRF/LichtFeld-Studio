@@ -2860,3 +2860,88 @@ TEST(SlamQualityPolish, ExportRefusesToOverwriteSourceImagesInOutputDir) {
 
     fs::remove_all(root, ec);
 }
+
+TEST(SlamQualityPolish, InMemoryHandoffPreservesDenseMetricLidarCloudAndVisualSidecar) {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / "lfs_test_lidar_in_memory_handoff";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+
+    // Write two tiny valid JPEG images so buildLoadedSceneFromSnapshot can inspect dimensions.
+    auto dummy_rgb = lfs::core::Tensor::empty({24, 32, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    std::memset(dummy_rgb.ptr<uint8_t>(), 128, 32 * 24 * 3);
+    const fs::path img0 = root / "cam0.jpg";
+    const fs::path img1 = root / "cam1.jpg";
+    lfs::core::save_image_u8(img0, dummy_rgb, 90);
+    lfs::core::save_image_u8(img1, dummy_rgb, 90);
+
+    lfs::slam::Snapshot snap;
+    snap.lens_count = 1;
+    snap.lidar_rmse_m = 0.025;
+    snap.image_width = 32;
+    snap.image_height = 24;
+    snap.fx = 24.0;
+    snap.fy = 24.0;
+    snap.cx = 16.0;
+    snap.cy = 12.0;
+
+    // 180m linear trajectory span (like a long castle-wall walk) where relative-span 0.012*R = 2.16m
+    // would otherwise destroy >95% of flat ground points if geometry pruning were applied.
+    lfs::slam::CameraSample cam0;
+    cam0.id = 1;
+    cam0.timestamp = 0.0;
+    cam0.is_slam_keyframe = true;
+    cam0.source_image_path = img0;
+    cam0.image_path = img0;
+    cam0.image_width = 32;
+    cam0.image_height = 24;
+    cam0.rotation = glm::dmat3(1.0);
+    cam0.center = glm::dvec3(0.0, 0.0, 0.0);
+
+    lfs::slam::CameraSample cam1 = cam0;
+    cam1.id = 2;
+    cam1.timestamp = 1.0;
+    cam1.source_image_path = img1;
+    cam1.image_path = img1;
+    cam1.center = glm::dvec3(180.0, 0.0, 0.0);
+    snap.cameras = {cam0, cam1};
+
+    // 2,500 flat uniform-color ground surfels at 0.08m spacing with identical upward normals.
+    constexpr size_t kN = 2500;
+    std::vector<float> pts(kN * 3);
+    std::vector<float> nrms(kN * 3);
+    std::vector<uint8_t> cols(kN * 3, 90);
+    for (size_t i = 0; i < kN; ++i) {
+        const size_t ix = i % 50;
+        const size_t iz = i / 50;
+        pts[i * 3 + 0] = static_cast<float>(ix) * 0.08f;
+        pts[i * 3 + 1] = 1.5f;
+        pts[i * 3 + 2] = static_cast<float>(iz) * 0.08f;
+        nrms[i * 3 + 0] = 0.0f;
+        nrms[i * 3 + 1] = -1.0f;
+        nrms[i * 3 + 2] = 0.0f;
+    }
+    snap.depth_points = lfs::core::Tensor::from_vector(pts, {kN, 3}, lfs::core::Device::CPU);
+    snap.depth_normals = lfs::core::Tensor::from_vector(nrms, {kN, 3}, lfs::core::Device::CPU);
+    snap.depth_colors = lfs::core::Tensor::empty({kN, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    std::memcpy(snap.depth_colors.ptr<uint8_t>(), cols.data(), cols.size());
+
+    // Far-field visual landmarks (Zone-B sidecar): 1 overlapping with LiDAR + 2 far tower landmarks.
+    snap.visual_points = lfs::core::Tensor::from_vector(
+        {0.08f, 1.5f, 0.08f, 50.0f, -18.0f, 30.0f, 95.0f, -22.0f, 45.0f}, {3, 3}, lfs::core::Device::CPU);
+    const std::array<uint8_t, 9> vis_cols = {100, 100, 100, 180, 170, 150, 190, 180, 160};
+    snap.visual_colors = lfs::core::Tensor::empty({3, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    std::memcpy(snap.visual_colors.ptr<uint8_t>(), vis_cols.data(), vis_cols.size());
+
+    const auto handoff = lfs::slam::buildLoadedSceneFromSnapshot(snap, root / "cache");
+    // All 2,500 flat metric LiDAR surfels must survive intact (not collapsed to 2m voxels!).
+    EXPECT_EQ(handoff.point_count, kN);
+    const auto vis_ply = handoff.staging_root / "sparse" / "0" / "points3D_visual.ply";
+    ASSERT_TRUE(fs::is_regular_file(vis_ply));
+    auto loaded_vis = lfs::io::load_ply_point_cloud(vis_ply);
+    ASSERT_TRUE(loaded_vis.has_value());
+    EXPECT_EQ(loaded_vis->means.shape()[0], 2u);
+
+    fs::remove_all(root, ec);
+}

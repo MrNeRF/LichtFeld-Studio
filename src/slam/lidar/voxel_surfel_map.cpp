@@ -130,7 +130,7 @@ namespace lfs::slam::lidar {
     }
 
     void VoxelSurfelMap::finalizePlanes() {
-        const double max_thickness_var = (0.12 * voxel_size_) * (0.12 * voxel_size_);
+        const double max_thickness_var = (0.09 * voxel_size_) * (0.09 * voxel_size_);
         for (const uint32_t idx : dirty_indices_) {
             if (idx >= planes_.size())
                 continue;
@@ -139,6 +139,7 @@ namespace lfs::slam::lidar {
             pln.dirty = 0;
             if (pts.size() < 5) {
                 pln.valid_plane = 0;
+                pln.weight = 0.0f;
                 continue;
             }
             Eigen::Vector3d mean = Eigen::Vector3d::Zero();
@@ -159,6 +160,7 @@ namespace lfs::slam::lidar {
             eig.computeDirect(cov);
             if (eig.info() != Eigen::Success) {
                 pln.valid_plane = 0;
+                pln.weight = 0.0f;
                 continue;
             }
             const Eigen::Vector3d ev = eig.eigenvalues();
@@ -167,9 +169,17 @@ namespace lfs::slam::lidar {
                 ev(1) > 1e-4) {
                 pln.mean = mean;
                 pln.normal = eig.eigenvectors().col(0).normalized();
+                // Keep crisp, well-sampled, isotropic planar walls/ground near 1.0 while
+                // downweighting thin foliage clusters, branches (low ev1/ev2), and sparse voxels.
+                const double flat_ratio = ev(0) / std::max(planarity_thresh_ * ev(1), 1e-9);
+                const double flat_score = std::clamp(1.0 - 0.75 * flat_ratio, 0.20, 1.0);
+                const double iso_score = std::clamp((ev(1) / std::max(ev(2), 1e-9)) / 0.15, 0.25, 1.0);
+                const double count_score = std::clamp(double(pts.size() - 4) / 10.0, 0.30, 1.0);
+                pln.weight = static_cast<float>(flat_score * iso_score * count_score);
                 pln.valid_plane = 1;
             } else {
                 pln.valid_plane = 0;
+                pln.weight = 0.0f;
             }
         }
         dirty_indices_.clear();
@@ -217,7 +227,8 @@ namespace lfs::slam::lidar {
         const double max_dist_sq,
         Eigen::Vector3d& center_out,
         Eigen::Vector3d& normal_out,
-        const int max_voxel_radius) const {
+        const int max_voxel_radius,
+        float* weight_out) const {
         if (index_.keys.empty())
             return false;
         const int64_t ix = static_cast<int64_t>(std::floor(q.x() * inv_voxel_));
@@ -245,6 +256,8 @@ namespace lfs::slam::lidar {
                 best_d2 = d2;
                 center_out = pln.mean;
                 normal_out = pln.normal;
+                if (weight_out)
+                    *weight_out = pln.weight;
                 found = true;
             }
         };

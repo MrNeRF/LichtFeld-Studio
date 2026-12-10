@@ -1672,3 +1672,238 @@ TEST(LidarDenseAccumulationTest, ExportVoxelCloudsToSnapshotFiltersIsolatedFloat
     EXPECT_EQ(snap.depth_point_count, 80u);
     EXPECT_EQ(snap.depth_points.shape()[0], 80u);
 }
+
+TEST(VoxelSurfelAndIcpTest, SurfelQualityWeightDownweightsThinBranchesSparseLeavesAndRejectsVolume) {
+    VoxelSurfelMap map(0.40, 20, 0.06, 1000);
+
+    // 1. Crisp, well-sampled isotropic wall at x in [0.05, 0.35], y in [0.05, 0.35], z = 0.20.
+    std::vector<Eigen::Vector3d> pts;
+    for (int ix = 0; ix < 4; ++ix)
+        for (int iy = 0; iy < 4; ++iy)
+            pts.emplace_back(0.05 + 0.09 * double(ix), 0.05 + 0.09 * double(iy), 0.20);
+
+    // 2. Sparse 6-point slightly noisy leaf patch in voxel (2, 0, 0).
+    const std::array<double, 6> leaf_dz = {-0.014, 0.014, -0.012, 0.013, -0.011, 0.012};
+    for (int i = 0; i < 6; ++i)
+        pts.emplace_back(0.84 + 0.13 * double(i % 3), 0.06 + 0.26 * double(i / 3), 0.20 + leaf_dz[size_t(i)]);
+
+    // 3. Thin elongated 1D branch (high ev2, tiny ev1) in voxel (4, 0, 0).
+    for (int i = 0; i < 16; ++i)
+        pts.emplace_back(1.62 + 0.022 * double(i), 0.20 + (i % 2 == 0 ? -0.014 : 0.014), 0.20);
+
+    // 4. Thick volumetric foliage blob (dz +/- 0.10 m > 0.09 * 0.40 m) in voxel (6, 0, 0).
+    for (int ix = 0; ix < 3; ++ix)
+        for (int iy = 0; iy < 3; ++iy)
+            for (int iz = 0; iz < 2; ++iz)
+                pts.emplace_back(2.45 + 0.12 * double(ix), 0.05 + 0.12 * double(iy), 0.10 + 0.20 * double(iz));
+
+    map.insert(pts);
+    map.finalizePlanes();
+
+    Eigen::Vector3d c, n;
+    float w_wall = 0.0f, w_leaf = 0.0f, w_branch = 0.0f;
+    ASSERT_TRUE(map.findNearestPlane({0.20, 0.20, 0.20}, 0.15 * 0.15, c, n, 1, &w_wall));
+    ASSERT_TRUE(map.findNearestPlane({0.97, 0.19, 0.20}, 0.15 * 0.15, c, n, 1, &w_leaf));
+    ASSERT_TRUE(map.findNearestPlane({1.78, 0.20, 0.20}, 0.15 * 0.15, c, n, 1, &w_branch));
+    EXPECT_FALSE(map.findNearestPlane({2.57, 0.17, 0.20}, 0.15 * 0.15, c, n, 1, nullptr));
+
+    EXPECT_GT(w_wall, 0.85f);
+    EXPECT_LT(w_leaf, 0.45f);
+    EXPECT_LT(w_branch, 0.50f);
+    EXPECT_GT(w_wall, w_leaf * 2.0f);
+    EXPECT_GT(w_wall, w_branch * 1.8f);
+}
+
+TEST(IeskfAndColorTest, JointGravityFactorLearnsAccelBiasAcross180DegreeTurnaround) {
+    LioParams params;
+    const auto room = makeSyntheticRoomCloud();
+    VoxelSurfelMap surfel_map(0.25, 20, 0.06, 50'000);
+    surfel_map.insert(room);
+    surfel_map.finalizePlanes();
+
+    // True body accelerometer bias (m/s^2) that previously caused pitch ramps after 180 deg turns.
+    const Eigen::Vector3d ba_true(0.25, -0.18, 0.0);
+    std::vector<Ros1ImuSample> init_samples;
+    const uint64_t t0 = 10'000'000'000ULL;
+    const size_t n_init = std::max<size_t>(60, params.imu_init_min_samples);
+    for (size_t i = 0; i < n_init; ++i) {
+        Ros1ImuSample s;
+        s.timestamp_ns = t0 + i * 5'000'000ULL;
+        s.gyro = {0.0, 0.0, 0.0};
+        // Biased static accelerometer reading in m/s^2 (world Z-up gravity + ba_true).
+        s.accel = {ba_true.x(), ba_true.y(), params.gravity_mag + ba_true.z()};
+        init_samples.push_back(s);
+    }
+    NavState nav;
+    const auto init = initImuFromStatic(init_samples, params, nav, false);
+    ASSERT_TRUE(init.initialized);
+    ASSERT_TRUE(init.static_verified);
+
+    // Override initial R to true level world frame while nav.ba starts at zero, then slowly yaw 0 -> 180 deg
+    // across 30 scans (3 s) inside the synthetic room so heading change makes (R, ba) jointly observable.
+    nav.R = Eigen::Matrix3d::Identity();
+    nav.p.setZero();
+    nav.v.setZero();
+    nav.ba.setZero();
+
+    uint64_t last_end = t0 + n_init * 5'000'000ULL;
+    std::deque<Ros1ImuSample> imu_buf;
+    constexpr int kScans = 30;
+    const double yaw_rate = std::numbers::pi / (double(kScans) * 0.1);
+    for (int s_idx = 0; s_idx < kScans; ++s_idx) {
+        const uint64_t scan_start = last_end;
+        for (int k = 1; k <= 20; ++k) {
+            Ros1ImuSample imu;
+            imu.timestamp_ns = scan_start + uint64_t(k) * 5'000'000ULL;
+            // Calm yaw rate (< 0.28 rad/s) in final 10 scans after 180 deg turnaround; faster during turn.
+            const double cur_yaw_rate = (s_idx < 15) ? (yaw_rate * 2.0) : 0.0;
+            imu.gyro = {0.0, 0.0, cur_yaw_rate};
+            imu.accel = {ba_true.x(), ba_true.y(), params.gravity_mag + ba_true.z()};
+            imu_buf.push_back(imu);
+        }
+        const double yaw_end = std::min(std::numbers::pi, double(s_idx + 1) * (std::numbers::pi / 15.0));
+        const Eigen::Matrix3d R_true = engine::expSO3(Eigen::Vector3d(0.0, 0.0, yaw_end));
+        LivoxLidarScan scan;
+        scan.timebase_ns = scan_start;
+        for (size_t pi = 0; pi < room.size(); pi += 4) {
+            const Eigen::Vector3d pl = R_true.transpose() * room[pi];
+            if (pl.norm() < params.min_range_m || pl.norm() > params.max_range_m)
+                continue;
+            LivoxPoint lp;
+            lp.offset_time_ns = 95'000'000u;
+            lp.x = static_cast<float>(pl.x());
+            lp.y = static_cast<float>(pl.y());
+            lp.z = static_cast<float>(pl.z());
+            lp.tag = 0;
+            scan.points.push_back(lp);
+        }
+        const auto upd = propagateDeskewAndUpdateIeskf(
+            scan, imu_buf, last_end, 1.0, Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(),
+            params, surfel_map, nav);
+        ASSERT_TRUE(upd.accepted);
+    }
+
+    EXPECT_LT((nav.ba.head<2>() - ba_true.head<2>()).norm(), 0.09);
+    EXPECT_GT((nav.R * Eigen::Vector3d::UnitZ()).z(), 0.999);
+    EXPECT_LT(std::abs(nav.p.z()), 0.05);
+}
+
+TEST(LoopClosureAndGravityTest, ExistingLocalLoopsDoNotBlockLongRangeRevisitAndPruneDropsOutliers) {
+    const auto room = voxelDownsample(makeSyntheticRoomCloud(), 0.20);
+    std::vector<LidarKeyframe> kfs(90);
+    for (size_t i = 0; i < kfs.size(); ++i) {
+        kfs[i].id = i;
+        kfs[i].t_ns = uint64_t(i) * 1'000'000'000ULL;
+        kfs[i].R_WI = Eigen::Matrix3d::Identity();
+        // Loop back to the origin around KF 55..60 (local turnaround) AND again at KF 85 (long-range revisit).
+        if (i <= 10 || i >= 80) {
+            kfs[i].p_WI = Eigen::Vector3d(0.0, 0.0, 0.0);
+        } else if (i >= 50 && i <= 62) {
+            kfs[i].p_WI = Eigen::Vector3d(0.2, 0.0, 0.0);
+        } else {
+            kfs[i].p_WI = Eigen::Vector3d(25.0 + double(i), 0.0, 0.0);
+        }
+        kfs[i].scan_imu_icp = room;
+    }
+
+    // Existing local loop (55, 85) must NOT prevent discovering the long-range loop to KF 0..10.
+    const std::vector<std::pair<size_t, size_t>> existing = {{55, 85}};
+    IcpResult icp;
+    const auto edge = tryLoopClosure(kfs, 85, 20, 10.0, &icp, nullptr, 5.0, 3.5, &existing);
+    ASSERT_TRUE(edge.has_value());
+    EXPECT_TRUE(icp.accepted);
+    EXPECT_LE(edge->from, 10u);
+    EXPECT_EQ(edge->to, 85u);
+
+    // pruneInconsistentLoopEdges must drop outlier loop edges while retaining consistent loops and odometry.
+    std::vector<Eigen::Matrix3d> R_list(3, Eigen::Matrix3d::Identity());
+    std::vector<Eigen::Vector3d> p_list = {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
+    std::vector<PoseGraphEdge> edges;
+    PoseGraphEdge odom;
+    odom.from = 0;
+    odom.to = 1;
+    odom.t_from_to = {1.0, 0.0, 0.0};
+    odom.is_loop = false;
+    edges.push_back(odom);
+
+    PoseGraphEdge good_loop;
+    good_loop.from = 0;
+    good_loop.to = 2;
+    good_loop.t_from_to = {0.02, 0.0, 0.0};
+    good_loop.is_loop = true;
+    edges.push_back(good_loop);
+
+    PoseGraphEdge bad_loop;
+    bad_loop.from = 0;
+    bad_loop.to = 2;
+    bad_loop.t_from_to = {2.5, 0.0, 0.0};
+    bad_loop.is_loop = true;
+    edges.push_back(bad_loop);
+
+    const size_t pruned = pruneInconsistentLoopEdges(R_list, p_list, edges, 0.35, 0.08);
+    EXPECT_EQ(pruned, 1u);
+    ASSERT_EQ(edges.size(), 2u);
+    EXPECT_FALSE(edges[0].is_loop);
+    EXPECT_TRUE(edges[1].is_loop);
+    EXPECT_NEAR(edges[1].t_from_to.x(), 0.02, 1e-9);
+}
+
+TEST(LidarDenseAccumulationTest, FootprintWeightedColorFusionAndSkyBleedGuard) {
+    TersusCameraCalibration cam;
+    cam.width = 1000;
+    cam.height = 1000;
+    cam.fx = 320.0;
+    cam.fy = 320.0;
+    cam.cx = 500.0;
+    cam.cy = 500.0;
+    cam.theta_max = 1.65;
+
+    // 1. Uniform bright white plaster wall stays white (guard must NOT darken uniform bright surfaces)
+    //    and inverse-square footprint weight is ~16x higher at 1.5m than at 6.0m.
+    PreviewImageBuffer white_img;
+    white_img.width = 64;
+    white_img.height = 64;
+    white_img.rgb.assign(64 * 64 * 3, 240);
+
+    Eigen::Vector3f rgb_close, rgb_far;
+    float w_close = 0.0f, w_far = 0.0f, fp_close = 0.0f, fp_far = 0.0f;
+    ASSERT_TRUE(sampleColorFromImage(white_img, cam, Eigen::Vector3d(0.0, 0.0, 1.5), nullptr, 0, 0, rgb_close, w_close, &fp_close));
+    ASSERT_TRUE(sampleColorFromImage(white_img, cam, Eigen::Vector3d(0.0, 0.0, 6.0), nullptr, 0, 0, rgb_far, w_far, &fp_far));
+    EXPECT_NEAR(rgb_close.x(), 240.0f / 255.0f, 1e-2f);
+    EXPECT_NEAR(fp_far / fp_close, 4.0f, 0.05f);
+    EXPECT_GT(w_close / w_far, 12.0f);
+
+    // 2. Dark twig silhouetted against bright overcast sky: center pixel is sky-blended white (235, 238, 242),
+    //    adjacent 3x3 neighbor is dark bark (60, 48, 38) -> guard substitutes bark with reduced weight.
+    PreviewImageBuffer twig_img = white_img;
+    const int cx = 32, cy = 32;
+    const size_t bark_idx = (size_t(cy) * 64u + size_t(cx - 1)) * 3u;
+    twig_img.rgb[bark_idx + 0] = 60;
+    twig_img.rgb[bark_idx + 1] = 48;
+    twig_img.rgb[bark_idx + 2] = 38;
+    Eigen::Vector3f rgb_twig;
+    float w_twig = 0.0f;
+    ASSERT_TRUE(sampleColorFromImage(twig_img, cam, Eigen::Vector3d(0.0, 0.0, 3.0), nullptr, 0, 0, rgb_twig, w_twig));
+    EXPECT_LT(rgb_twig.x(), 0.35f);
+    EXPECT_LT(rgb_twig.y(), 0.30f);
+
+    // 3. fuseVoxelColorSample: sharp close dark sample replaces blurry far white sample in EITHER order.
+    {
+        Eigen::Vector3f sum = Eigen::Vector3f::Zero();
+        float w = 0.0f, best_fp = 1e9f;
+        fuseVoxelColorSample(sum, w, best_fp, Eigen::Vector3f(0.95f, 0.95f, 0.95f), 1.0f, 0.030f);
+        fuseVoxelColorSample(sum, w, best_fp, Eigen::Vector3f(0.20f, 0.16f, 0.12f), 8.0f, 0.008f);
+        const Eigen::Vector3f avg = sum / w;
+        EXPECT_NEAR(avg.x(), 0.20f, 1e-4f);
+        EXPECT_NEAR(best_fp, 0.008f, 1e-6f);
+    }
+    {
+        Eigen::Vector3f sum = Eigen::Vector3f::Zero();
+        float w = 0.0f, best_fp = 1e9f;
+        fuseVoxelColorSample(sum, w, best_fp, Eigen::Vector3f(0.20f, 0.16f, 0.12f), 8.0f, 0.008f);
+        fuseVoxelColorSample(sum, w, best_fp, Eigen::Vector3f(0.95f, 0.95f, 0.95f), 1.0f, 0.030f);
+        const Eigen::Vector3f avg = sum / w;
+        EXPECT_NEAR(avg.x(), 0.20f, 1e-4f);
+        EXPECT_NEAR(best_fp, 0.008f, 1e-6f);
+    }
+}
