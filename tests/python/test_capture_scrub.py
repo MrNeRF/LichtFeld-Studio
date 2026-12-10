@@ -530,3 +530,219 @@ def test_capture_expanded_preview_preserves_review_quality_in_mask_editing(captu
     panel.detach_expanded_preview(preview, restore_view=False)
     assert panel.expanded_preview is None
     assert studio.review_preview_dim == 0
+
+
+def test_capture_clip_playback_respects_trims_exclusions_and_clip_bounds(capture_timeline):
+    lf = pytest.importorskip("lichtfeld")
+    transport = Mock()
+    transport.has_pending_seek.return_value = False
+    transport.snapshot.return_value = SimpleNamespace(revision=0)
+    capture_timeline.lf.slam = SimpleNamespace(RecordingPlayback=lambda: transport)
+    module = capture_timeline.controller_mod
+    studio = module.CaptureController.__new__(module.CaptureController)
+    studio.loading, studio.stage, studio.timeline_mode = False, 2, "range"
+    studio.source_kind = "video"
+    studio.frame_count, studio.duration = 9, 9.0
+    studio.frame_times = [float(i) for i in range(9)]
+    studio.clips = [
+        {"path": "c0.mp4", "start_time": 0.0, "start_frame": 0, "frame_count": 3},
+        {"path": "c1.mp4", "start_time": 3.0, "start_frame": 3, "frame_count": 3},
+        {"path": "c2.mp4", "start_time": 6.0, "start_frame": 6, "frame_count": 3},
+    ]
+    studio.playhead, studio.frame = 0.0, 0
+    studio.frame_preview_revision = 0
+    studio.source = SimpleNamespace(nearest_frame=lambda _lens, t: max(0, min(8, round(t))))
+    studio.active_clip_index = lambda: min(2, int(studio.playhead // 3.0))
+    studio.range_in, studio.range_out, studio.range_rev = 0.0, 9.0, 0
+    studio.lanes_rev = 0
+    studio.capture_range = lf.capture.CaptureRange()
+    studio.capture_range.reset(9.0)
+    studio._clip_trims = {}
+    studio._excluded_clips = set()
+    studio._manual_exclusions = None
+    studio.request_frame_decode = Mock()
+    studio.touch = Mock()
+    studio.seek = Mock(side_effect=lambda t, **_kw: (
+        setattr(studio, "playhead", t),
+        setattr(studio, "frame", studio.source.nearest_frame(0, t)),
+    ))
+    module.lf.capture = lf.capture
+    module.get = lambda: studio
+
+    # Trim clip 0 Out to 1.0s and verify playback stops at 1.0s.
+    studio.set_clip_edge("out", 1.0)
+    panel = capture_timeline.CaptureTimelinePanel()
+    panel._toggle_play()
+    assert panel._playing
+    transport.snapshot.return_value = SimpleNamespace(
+        error="", loading=False, lens_count=1, timestamp=1.2, finished=False, revision=1,
+    )
+    panel._poll_transport(studio)
+    assert not panel._playing
+    assert studio.playhead == pytest.approx(1.0)
+    transport.pause.assert_called_once()
+
+    # Restore clip 0, exclude clip 1, verify clip 0 EOF skips clip 1 and enters clip 2.
+    studio.set_clip_edge("out", 2.0)
+    studio.toggle_clip_exclusion(1)
+    studio.playhead, studio.frame = 0.0, 0
+    panel._awaiting_exact = False
+    panel._toggle_play()
+    transport.snapshot.return_value = SimpleNamespace(
+        error="", loading=False, lens_count=1, timestamp=2.0, finished=True, revision=2,
+    )
+    panel._poll_transport(studio)
+    assert panel._playing
+    assert studio.playhead == pytest.approx(6.0)
+    transport.open.assert_called_with("c2.mp4", width=320, allow_proxy=True)
+
+    # exclude_around_playhead near clip 2 start must stay inside clip 2.
+    studio.playhead = 6.2
+    studio.exclude_around_playhead(2.0)
+    assert all(a >= 6.0 - 1e-6 for a, _ in studio.excluded if a >= 5.5)
+
+    # Stale clip edit indices are pruned safely and excluded spans stay normalized.
+    studio._clip_trims[99] = (0, 1)
+    studio._excluded_clips.add(100)
+    studio._apply_clip_edits()
+    assert 99 not in studio._clip_trims
+    assert 100 not in studio._excluded_clips
+    spans = [(sp.start, sp.end) for sp in studio.capture_range.excluded_spans]
+    assert spans == sorted(spans)
+
+    # Multi-clip set_density resets any stale non-interval base density to ALL.
+    studio.odometry = None
+    studio.capture_range.density = lf.capture.CaptureDensityMode.BY_DISTANCE
+    studio.set_density("every2")
+    assert studio.capture_range.density == lf.capture.CaptureDensityMode.ALL
+    assert studio.capture_range.clip_density == [(6, lf.capture.CaptureDensityMode.EVERY_NTH)]
+
+
+def test_capture_panorama_clears_stale_sources_and_refreshes_while_settling(capture_timeline):
+    panel = capture_timeline.CaptureTimelinePanel()
+    panorama = SimpleNamespace(
+        set_capture_panorama=Mock(),
+        reset_capture_panorama=Mock(),
+        clear_capture_panorama=Mock(),
+    )
+    img0 = SimpleNamespace(set_property=Mock(), remove_property=Mock())
+    img1 = SimpleNamespace(set_property=Mock(), remove_property=Mock())
+    doc = SimpleNamespace(get_element_by_id={
+        "cs-img-0": img0, "cs-img-1": img1, "cs-panorama": panorama,
+    }.get)
+    source = SimpleNamespace(clip_index_for_frame=lambda _idx: 0)
+    studio = SimpleNamespace(
+        source=source, loading=False, stage=2, timeline_mode="range",
+        clips=[{"projection": "dual_fisheye"}], active_clip_index=lambda: 0,
+        lens_count=2, frame=0, displayed=(0, None, None), frame_preview_revision=1,
+        panorama_preview_dim=1024, request_frame_decode=Mock(), touch=Mock(),
+    )
+    panel._doc = doc
+    panel._panorama_active = True
+    panel._awaiting_exact = True
+    panel._well_key = [("raw", source, 0, 0, 1), ("raw", source, 0, 1, 1)]
+    panel._well_src = ["lfs-vk://live0", "lfs-vk://live1"]
+    panel._well_image = lambda _s, lens: (panel._well_key[lens], None, 1.0)
+
+    # Even while awaiting an exact frame, active panorama binds live URLs instead of going black/stale.
+    panel._update_wells(doc, studio)
+    panorama.set_capture_panorama.assert_called_once_with(source, 0, "lfs-vk://live0", "lfs-vk://live1")
+
+    # Turning panorama off clears stored texture references immediately.
+    capture_timeline.controller_mod.get = lambda: studio
+    panel._toggle_panorama()
+    panorama.clear_capture_panorama.assert_called_once_with()
+
+
+def test_capture_expanded_preview_clears_panorama_and_closes_when_dock_hides(capture_timeline):
+    panel = capture_timeline.CaptureTimelinePanel()
+    dock_pano = SimpleNamespace(
+        set_capture_panorama=Mock(),
+        reset_capture_panorama=Mock(),
+        clear_capture_panorama=Mock(),
+        copy_capture_panorama_view=Mock(),
+    )
+    exp_pano = SimpleNamespace(
+        set_capture_panorama=Mock(),
+        reset_capture_panorama=Mock(),
+        clear_capture_panorama=Mock(),
+        copy_capture_panorama_view=Mock(),
+    )
+    panel._doc = SimpleNamespace(get_element_by_id={"cs-panorama": dock_pano}.get)
+    source = SimpleNamespace(clip_index_for_frame=lambda _idx: 0)
+    studio = SimpleNamespace(
+        source=source, loading=False, stage=2, timeline_mode="range",
+        clips=[{"projection": "dual_fisheye"}], active_clip_index=lambda: 0,
+        lens_count=2, frame=0, displayed=(0, None, None), frame_preview_revision=1,
+        review_preview_dim=1024, request_frame_decode=Mock(), touch=Mock(),
+    )
+    capture_timeline.controller_mod.get = lambda: studio
+    capture_timeline.lf.ui.set_panel_enabled = Mock()
+    panel._panorama_active = True
+    panel._well_key = [("raw", source, 0, 0, 1), ("raw", source, 0, 1, 1)]
+    panel._well_src = ["lfs-vk://live0", "lfs-vk://live1"]
+
+    expanded = SimpleNamespace(panorama=lambda: exp_pano, release_surfaces=Mock())
+    panel.attach_expanded_preview(expanded)
+    dock_pano.clear_capture_panorama.assert_called_once_with()
+    exp_pano.copy_capture_panorama_view.assert_called_once_with(dock_pano)
+    exp_pano.set_capture_panorama.assert_called_once_with(source, 0, "lfs-vk://live0", "lfs-vk://live1")
+
+    panel.on_visibility_changed(False)
+    expanded.release_surfaces.assert_called_once_with()
+    capture_timeline.lf.ui.set_panel_enabled.assert_called_once_with("lfs.capture_preview", False)
+
+
+def test_capture_clear_paint_handles_more_than_two_lenses_and_clear_sam_is_undoable():
+    package = ModuleType("_capture_mask_clear_test")
+    package.__path__ = [str(Path(__file__).resolve().parents[2] / "src/python/lfs_plugins")]
+    undo_stack = []
+    fake_undo = SimpleNamespace(
+        push=lambda _label, undo_fn, redo_fn, **_kw: undo_stack.append((undo_fn, redo_fn)),
+    )
+    fake_lf = SimpleNamespace(
+        ui=SimpleNamespace(request_redraw=lambda: None, tr=lambda key: key),
+        undo=fake_undo,
+    )
+    with patch.dict(sys.modules, {package.__name__: package, "lichtfeld": fake_lf}):
+        module = importlib.import_module(f"{package.__name__}.capture.controller")
+
+    studio = module.CaptureController.__new__(module.CaptureController)
+    studio.loading = False
+    studio.source = object()
+    studio.slam_phase = "ready"
+    studio.lens_count = 3
+    studio.paint_scope = "static"
+    studio.frame = 0
+    studio.clips = []
+    studio.static_paint = [SimpleNamespace(numel=16), None]
+    studio.paint_rev = [0, 0]
+    studio.clip_paint = {}
+    studio.frame_add = {}
+    studio.frame_erase = {}
+    studio._stroke = None
+    studio._mask_edit_identity = object()
+    studio._active_range_job = None
+    studio.mask_range_jobs = {}
+    studio.mask_range_status = {}
+    studio.sam = SimpleNamespace(key=None, close=Mock())
+    studio.sam_points = {}
+    studio.sam_boxes = {(0, 0): (0.1, 0.1, 0.5, 0.5)}
+    studio.sam_single = {}
+    studio.sam_seeds = {0: (0, 0)}
+    studio.sam_clip_enabled = {}
+    studio.mask_presets = {"operator": True}
+    studio._update_coverage = Mock()
+    studio.wells_rev = 0
+    studio.lanes_rev = 0
+    studio.touch = Mock()
+
+    studio.clear_paint()
+    assert studio.static_paint == [None, None]
+    assert len(undo_stack) == 1
+
+    studio.clear_sam()
+    assert studio.sam_boxes == {}
+    assert len(undo_stack) == 2
+    undo_stack[-1][0]()
+    assert studio.sam_boxes == {(0, 0): (0.1, 0.1, 0.5, 0.5)}

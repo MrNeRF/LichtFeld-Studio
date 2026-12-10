@@ -20,6 +20,7 @@ class CaptureExpandedPreview(Panel):
         self._handle = None
         self._timeline = None
         self._frame_key = None
+        self._cursor_key = None
         self._urls = ("", "")
 
     def on_bind_model(self, ctx):
@@ -32,6 +33,7 @@ class CaptureExpandedPreview(Panel):
         model.bind_func("panoramic", lambda: bool(self._timeline and self._timeline._panorama_active))
         model.bind_func("can_panorama", lambda: bool(self._timeline and self._timeline._can_panorama(controller_mod.get())))
         model.bind_func("second_lens", lambda: controller_mod.get().lens_count > 1)
+        model.bind_func("can_transport", lambda: bool(self._timeline and self._timeline._can_transport(controller_mod.get())))
         model.bind_func("back_label", lambda: lf.ui.tr("video_extractor.step_backward"))
         model.bind_func("forward_label", lambda: lf.ui.tr("video_extractor.step_forward"))
         model.bind_func("play_label", self._play_label)
@@ -90,6 +92,9 @@ class CaptureExpandedPreview(Panel):
             return
         s = controller_mod.get()
         timeline.update_brush_cursors(self._doc, "capture-expanded-lens-", s)
+        cursor_key = s.brush_cursor if s.timeline_mode == "mask" and s.displayed[0] == s.frame else None
+        cursor_changed = cursor_key != self._cursor_key
+        self._cursor_key = cursor_key
         urls = tuple(timeline._well_src)
         key = (tuple(timeline._well_key), urls, timeline._panorama_active, timeline._playing,
                s.source, s.frame, s.loading, s.lens_count, s.stage, s.mask_tool,
@@ -98,6 +103,8 @@ class CaptureExpandedPreview(Panel):
                s.sam_seeds.get(s._mask_clip(s.frame)), s._active_range_job, s.sam_enabled_for(s.frame),
                s.mask_range_status.get("progress"), s.tracked_mask_count())
         if key == self._frame_key:
+            if cursor_changed:
+                self._handle.request_update()
             return
         self._frame_key = key
         for lens, (old, new) in enumerate(zip(self._urls, urls)):
@@ -133,12 +140,16 @@ class CaptureExpandedPreview(Panel):
     def release_surfaces(self):
         if self._doc is None:
             return
+        panorama = self.panorama()
+        if panorama is not None and hasattr(panorama, "clear_capture_panorama"):
+            panorama.clear_capture_panorama()
         for lens in range(2):
             image = self._doc.get_element_by_id(f"capture-expanded-lens-{lens}")
             if image is not None:
                 image.remove_property("decorator")
         self._urls = ("", "")
         self._frame_key = None
+        self._cursor_key = None
 
     def on_unmount(self, doc):
         self.release_surfaces()

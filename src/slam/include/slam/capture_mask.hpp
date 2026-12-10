@@ -28,6 +28,12 @@ namespace lfs::slam {
         // Default-sized to 2 for backward compatibility; grows up to kMaxMaskLenses for N-camera rigs.
         std::vector<core::Tensor> static_lens_valid_mask{2};
 
+        // External file-backed static lens mask (CPU uint8 [H, W], 255=keep, 0=masked).
+        // Stored separately from static_lens_valid_mask so attaching a lens mask PNG does not
+        // overwrite static brush paint or rim occluders, and per-frame brush erasers do not
+        // erase the external lens mask.
+        std::vector<core::Tensor> external_static_lens_valid_mask{2};
+
         struct ClipMask {
             size_t lens;
             uint64_t first;
@@ -44,6 +50,9 @@ namespace lfs::slam {
             bool replaces_static = false;
             // Keep the baked clip paint even when a separate lens mask is supplied.
             bool includes_edited_paint = false;
+            // Apply valid on top of an existing disk-backed frame_mask_paths PNG
+            // (used for explicit user paint/SAM edits; false for preview copies of disk SAM masks).
+            bool apply_over_file_mask = false;
         };
         std::vector<std::unordered_map<uint64_t, FrameMask>> frame_valid_masks{2};
 
