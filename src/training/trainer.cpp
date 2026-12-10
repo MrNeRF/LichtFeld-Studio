@@ -2842,7 +2842,7 @@ namespace lfs::training {
         return {};
     }
 
-    lfs::Status Trainer::prune_outside_skybox(const int terminal_iteration) {
+    lfs::Status Trainer::fit_model_inside_skybox(const int terminal_iteration) {
         if (!strategy_ || !skybox_ || skybox_->is_closed_black() ||
             params_.optimization.bg_mode != lfs::core::param::BackgroundMode::Skysphere) {
             return {};
@@ -2853,7 +2853,7 @@ namespace lfs::training {
             return {};
         }
 
-        resize_rasterizer_arena_at_boundary("skybox prune", true);
+        resize_rasterizer_arena_at_boundary("skybox fit", true);
         lfs::core::Tensor::trim_memory_pool();
         std::unique_lock render_lock(render_mutex_);
         std::unique_lock model_lock(model_access_mutex_);
@@ -2878,26 +2878,64 @@ namespace lfs::training {
                 ? lfs::core::make_lidar_skybox_shell_options()
                 : lfs::core::SkyboxShellOptions{};
         const auto bounds = lfs::core::compute_skybox_shell_bounds(&model, shell_opts);
-        const auto outside = lfs::core::skybox_outside_mask(model, bounds);
-        const size_t before = model.visible_count();
-        const size_t outside_count = outside.is_valid() ? outside.count_nonzero() : 0;
-        if (outside_count > 0 && outside_count < before) {
-            strategy_->remove_gaussians(outside);
+
+        const auto nonfinite = lfs::core::skybox_nonfinite_mask(model);
+        const size_t before_nonfinite = model.visible_count();
+        const size_t nonfinite_count = nonfinite.is_valid() ? nonfinite.count_nonzero() : 0;
+        if (nonfinite_count > 0 && nonfinite_count < before_nonfinite) {
+            strategy_->remove_gaussians(nonfinite);
             if (auto storage = lfs::from_legacy_expected(
-                    ensureModelTensorAllocatorStorage(model, "skybox prune at training completion"),
+                    ensureModelTensorAllocatorStorage(model, "skybox non-finite prune at training completion"),
                     lfs::LegacyErrorContext{
                         .code = lfs::ErrorCode::Internal,
                         .domain = lfs::ErrorDomain::Training,
-                        .operation = "restore model storage after skybox pruning",
+                        .operation = "restore model storage after skybox non-finite pruning",
                         .source = LFS_SOURCE_SITE_CURRENT(),
                     });
                 !storage) {
                 return lfs::Status::failure(std::move(storage).error());
             }
-            strategy_->get_model().refresh_deleted_count();
-            syncTrainingSceneTopology(scene_, strategy_->get_model());
-            LOG_INFO("Pruned {} splats outside skybox sphere (radius={:.1f}): {} of {} splats kept",
-                     outside_count, bounds.radius, strategy_->get_model().visible_count(), before);
+            model.refresh_deleted_count();
+            syncTrainingSceneTopology(scene_, model);
+        }
+
+        if (lfs::core::skybox_contraction_is_safe(model, bounds)) {
+            const auto moved_mask = lfs::core::contract_splats_into_skybox(model, bounds);
+            const size_t moved_count = moved_mask.is_valid() ? moved_mask.count_nonzero() : 0;
+            if (moved_count > 0) {
+                const auto moved_indices = moved_mask.nonzero().squeeze(-1);
+                auto& optimizer = strategy_->get_optimizer();
+                optimizer.reset_state_at_indices(ParamType::Means, moved_indices);
+                optimizer.reset_state_at_indices(ParamType::Scaling, moved_indices);
+                optimizer.reset_state_at_indices(ParamType::Rotation, moved_indices);
+                recordParamsReady();
+                LOG_INFO("Contracted {} distant splats into skybox sphere (radius={:.1f}, inner_cap={:.1f}): {} splats preserved",
+                         moved_count, bounds.radius,
+                         bounds.radius * lfs::core::kSkyboxContractionRadiusRatio,
+                         model.visible_count());
+            }
+        } else {
+            const auto outside = lfs::core::skybox_outside_mask(model, bounds);
+            const size_t before = model.visible_count();
+            const size_t outside_count = outside.is_valid() ? outside.count_nonzero() : 0;
+            if (outside_count > 0 && outside_count < before) {
+                strategy_->remove_gaussians(outside);
+                if (auto storage = lfs::from_legacy_expected(
+                        ensureModelTensorAllocatorStorage(model, "skybox prune at training completion"),
+                        lfs::LegacyErrorContext{
+                            .code = lfs::ErrorCode::Internal,
+                            .domain = lfs::ErrorDomain::Training,
+                            .operation = "restore model storage after skybox pruning",
+                            .source = LFS_SOURCE_SITE_CURRENT(),
+                        });
+                    !storage) {
+                    return lfs::Status::failure(std::move(storage).error());
+                }
+                model.refresh_deleted_count();
+                syncTrainingSceneTopology(scene_, model);
+                LOG_INFO("Pruned {} splats outside skybox sphere (radius={:.1f}): {} of {} splats kept",
+                         outside_count, bounds.radius, model.visible_count(), before);
+            }
         }
         publish_skybox_snapshot(bounds);
         return {};
@@ -12552,8 +12590,8 @@ namespace lfs::training {
         }
         if (!terminal_error && !user_stopped &&
             params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere) {
-            if (auto pruned = prune_outside_skybox(terminal_iteration); !pruned)
-                append_terminal_error(std::move(pruned).error());
+            if (auto fitted = fit_model_inside_skybox(terminal_iteration); !fitted)
+                append_terminal_error(std::move(fitted).error());
         }
         const bool training_failed = terminal_error.has_value();
         if (training_failed)

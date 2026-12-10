@@ -1275,3 +1275,74 @@ TEST(GalleryScenePublicationTest, MergesModelAndRealSkyboxShellPruningSplatsOuts
     const auto published = read_published_node(request.path);
     EXPECT_EQ(published.publication_count, kInBounds + bg_count);
 }
+
+TEST(GalleryScenePublicationTest, MergesModelAndSkysphereContractingSafeFarSplatsInsideDome) {
+    TemporaryDirectory temporary;
+    constexpr std::size_t kInBounds = 6;
+    constexpr std::size_t kOutliers = 3;
+    constexpr std::size_t N = kInBounds + kOutliers;
+    std::vector<float> means(N * 3, 0.0f);
+    std::vector<float> rots(N * 4, 0.0f);
+    for (std::size_t i = 0; i < kInBounds; ++i) {
+        means[i * 3 + 0] = static_cast<float>(i) * 1.5f;
+        rots[i * 4] = 1.0f;
+    }
+    for (std::size_t i = 0; i < kOutliers; ++i) {
+        const std::size_t idx = kInBounds + i;
+        means[idx * 3 + 0] = 250.0f + static_cast<float>(i) * 30.0f;
+        rots[idx * 4] = 1.0f;
+    }
+    // scene_scale = 5.0 <= 0.25 * (0.75 * 40.0) = 7.5 -> contraction is safe and preserves all 9 splats!
+    auto model_splat = std::make_shared<SplatData>(
+        3, lfs::core::Tensor::from_vector(means, {N, 3}, lfs::core::Device::CPU),
+        lfs::core::Tensor::zeros({N, 1, 3}, lfs::core::Device::CPU),
+        lfs::core::Tensor::zeros({N, 15, 3}, lfs::core::Device::CPU),
+        lfs::core::Tensor::full({N, 3}, -3.0f, lfs::core::Device::CPU),
+        lfs::core::Tensor::from_vector(rots, {N, 4}, lfs::core::Device::CPU),
+        lfs::core::Tensor::zeros({N, 1}, lfs::core::Device::CPU), 5.0f,
+        SplatData::ShNLayout::Canonical);
+
+    lfs::core::SkyboxSHSnapshot sky{.degree = 3, .revision = 1u};
+    constexpr float kShC0 = 0.28209479177387814f;
+    sky.coeffs[0] = (0.55f - lfs::core::kSkyboxShColorOffset) / kShC0;
+    sky.coeffs[1] = (0.68f - lfs::core::kSkyboxShColorOffset) / kShC0;
+    sky.coeffs[2] = (0.85f - lfs::core::kSkyboxShColorOffset) / kShC0;
+    auto bg_splat = lfs::core::build_skybox_shell_splat_data(
+        sky, nullptr,
+        lfs::core::SkyboxShellOptions{
+            .subdivisions = 3,
+            .radius = 40.0f,
+            .center = {0.0f, 0.0f, 0.0f},
+            .auto_center = false,
+            .device = lfs::core::Device::CPU,
+        });
+    ASSERT_NE(bg_splat, nullptr);
+    const std::size_t bg_count = bg_splat->size();
+
+    Scene::SplatSnapshot model_snap;
+    model_snap.data = model_splat;
+    model_snap.world_transform = glm::mat4{1.0f};
+    model_snap.row_count = model_splat->size();
+    model_snap.active_sh_degree = model_splat->get_active_sh_degree();
+
+    Scene::SplatSnapshot bg_snap;
+    bg_snap.data = std::shared_ptr<SplatData>(bg_splat.release());
+    bg_snap.world_transform = glm::mat4{1.0f};
+    bg_snap.row_count = bg_count;
+    bg_snap.active_sh_degree = bg_snap.data->get_active_sh_degree();
+
+    auto request = base_request(temporary.path / "skysphere-contracted.scene", ExportFormat::GALLERY_SCENE);
+    request.nodes.push_back(GalleryScenePublishNode{
+        .snapshot = std::move(model_snap),
+        .name = "SfM Model",
+    });
+    request.nodes.push_back(GalleryScenePublishNode{
+        .snapshot = std::move(bg_snap),
+        .name = std::string(lfs::core::kSkysphereNodeName),
+    });
+
+    writeGalleryScenePublication(request, {}, {});
+
+    const auto published = read_published_node(request.path);
+    EXPECT_EQ(published.publication_count, N + bg_count);
+}

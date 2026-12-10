@@ -2,9 +2,12 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/skybox_shell.hpp"
+#include "core/cuda/splat_transform.hpp"
 #include "core/logger.hpp"
 #include "core/scene.hpp"
 #include "core/splat_data_transform.hpp"
+#include "core/splat_transform_math.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
 
 #include <algorithm>
 #include <array>
@@ -12,6 +15,7 @@
 #include <cstdint>
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <limits>
 #include <unordered_map>
 #include <vector>
 
@@ -115,7 +119,7 @@ namespace lfs::core {
 
         [[nodiscard]] float fallback_auto_radius(const SplatData* ref) noexcept {
             const float scale = ref ? ref->get_scene_scale() : 10.0f;
-            return std::clamp(std::max(scale * 5.0f, kMinAutoRadius), kMinAutoRadius, kMaxAutoRadius);
+            return std::clamp(std::max(scale * 8.0f, kMinAutoRadius), kMinAutoRadius, kMaxAutoRadius);
         }
 
         void compute_reference_bounds(const SplatData* ref, const SkyboxShellOptions& options,
@@ -179,7 +183,7 @@ namespace lfs::core {
                 const float p995 = percentile(buf, 0.995);
                 const float p999 = percentile(buf, 0.999);
                 const float raw_radius = std::max({p995 * 2.5f, p999 * 1.35f,
-                                                   std::max(ref->get_scene_scale(), 0.0f) * 5.0f, min_r});
+                                                   std::max(ref->get_scene_scale(), 0.0f) * 8.0f, min_r});
                 out_radius = std::clamp(raw_radius, min_r, kMaxAutoRadius);
             }
         }
@@ -201,6 +205,182 @@ namespace lfs::core {
                 }
             }
             return true;
+        }
+
+        [[nodiscard]] bool extract_linear_transform_double(
+            const glm::mat4& model_to_skybox,
+            double out_linear[9],
+            double out_trans[3],
+            double out_linear_inv[9],
+            double& out_max_scale) noexcept {
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c)
+                    out_linear[3 * r + c] = static_cast<double>(model_to_skybox[c][r]);
+                out_trans[r] = static_cast<double>(model_to_skybox[3][r]);
+            }
+            const double* L = out_linear;
+            const double c00 = L[4] * L[8] - L[5] * L[7];
+            const double c01 = L[5] * L[6] - L[3] * L[8];
+            const double c02 = L[3] * L[7] - L[4] * L[6];
+            const double det = L[0] * c00 + L[1] * c01 + L[2] * c02;
+            if (!std::isfinite(det) || std::abs(det) <= 1e-12)
+                return false;
+            const double inv_det = 1.0 / det;
+            out_linear_inv[0] = c00 * inv_det;
+            out_linear_inv[1] = (L[2] * L[7] - L[1] * L[8]) * inv_det;
+            out_linear_inv[2] = (L[1] * L[5] - L[2] * L[4]) * inv_det;
+            out_linear_inv[3] = c01 * inv_det;
+            out_linear_inv[4] = (L[0] * L[8] - L[2] * L[6]) * inv_det;
+            out_linear_inv[5] = (L[2] * L[3] - L[0] * L[5]) * inv_det;
+            out_linear_inv[6] = c02 * inv_det;
+            out_linear_inv[7] = (L[1] * L[6] - L[0] * L[7]) * inv_det;
+            out_linear_inv[8] = (L[0] * L[4] - L[1] * L[3]) * inv_det;
+            double max_col = 0.0;
+            for (int c = 0; c < 3; ++c) {
+                const double n2 = L[c] * L[c] + L[3 + c] * L[3 + c] + L[6 + c] * L[6 + c];
+                if (!std::isfinite(n2))
+                    return false;
+                max_col = std::max(max_col, std::sqrt(n2));
+            }
+            out_max_scale = max_col;
+            return true;
+        }
+
+        void contract_splats_into_skybox_cpu(
+            float* means,
+            float* scales_raw,
+            float* rotations_raw,
+            const bool* deleted,
+            bool* out_moved,
+            const size_t count,
+            const float center[3],
+            const float r_c,
+            const float r0,
+            const double linear_m2s[9],
+            const double trans_m2s[3],
+            const double linear_s2m[9],
+            const bool is_identity) {
+            const double cx = static_cast<double>(center[0]);
+            const double cy = static_cast<double>(center[1]);
+            const double cz = static_cast<double>(center[2]);
+            const double rc_d = static_cast<double>(r_c);
+            const double r0_d = static_cast<double>(r0);
+            const double delta = rc_d - r0_d;
+            const double delta_sq = delta * delta;
+            const double g_max = rc_d * (1.0 - 1.0e-6);
+
+            for (size_t i = 0; i < count; ++i) {
+                if (deleted && deleted[i]) {
+                    if (out_moved)
+                        out_moved[i] = false;
+                    continue;
+                }
+                float* const mp = means + 3 * i;
+                const double mx = mp[0];
+                const double my = mp[1];
+                const double mz = mp[2];
+                if (!std::isfinite(mx) || !std::isfinite(my) || !std::isfinite(mz)) {
+                    if (out_moved)
+                        out_moved[i] = false;
+                    continue;
+                }
+                double sx, sy, sz;
+                if (is_identity) {
+                    sx = mx;
+                    sy = my;
+                    sz = mz;
+                } else {
+                    sx = linear_m2s[0] * mx + linear_m2s[1] * my + linear_m2s[2] * mz + trans_m2s[0];
+                    sy = linear_m2s[3] * mx + linear_m2s[4] * my + linear_m2s[5] * mz + trans_m2s[1];
+                    sz = linear_m2s[6] * mx + linear_m2s[7] * my + linear_m2s[8] * mz + trans_m2s[2];
+                }
+                const double dx = sx - cx;
+                const double dy = sy - cy;
+                const double dz = sz - cz;
+                const double r = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (!std::isfinite(r) || r <= r0_d) {
+                    if (out_moved)
+                        out_moved[i] = false;
+                    continue;
+                }
+
+                const double inv_r = 1.0 / r;
+                const double ux = dx * inv_r;
+                const double uy = dy * inv_r;
+                const double uz = dz * inv_r;
+                const double denom = (r - r0_d) + delta;
+                const double g = std::min(rc_d - delta_sq / denom, g_max);
+                const double a = g * inv_r;
+                const double b = std::max(delta_sq / (denom * denom), 1.0e-12 * a);
+
+                const double nx = cx + g * ux;
+                const double ny = cy + g * uy;
+                const double nz = cz + g * uz;
+                if (is_identity) {
+                    mp[0] = static_cast<float>(nx);
+                    mp[1] = static_cast<float>(ny);
+                    mp[2] = static_cast<float>(nz);
+                } else {
+                    const double tx = nx - trans_m2s[0];
+                    const double ty = ny - trans_m2s[1];
+                    const double tz = nz - trans_m2s[2];
+                    mp[0] = static_cast<float>(linear_s2m[0] * tx + linear_s2m[1] * ty + linear_s2m[2] * tz);
+                    mp[1] = static_cast<float>(linear_s2m[3] * tx + linear_s2m[4] * ty + linear_s2m[5] * tz);
+                    mp[2] = static_cast<float>(linear_s2m[6] * tx + linear_s2m[7] * ty + linear_s2m[8] * tz);
+                }
+
+                const double ba = b - a;
+                const double J[9] = {
+                    a + ba * ux * ux,
+                    ba * ux * uy,
+                    ba * ux * uz,
+                    ba * uy * ux,
+                    a + ba * uy * uy,
+                    ba * uy * uz,
+                    ba * uz * ux,
+                    ba * uz * uy,
+                    a + ba * uz * uz,
+                };
+                splat_transform::LinearTransform linear{};
+                if (is_identity) {
+                    for (int k = 0; k < 9; ++k)
+                        linear.rows[k] = static_cast<float>(J[k]);
+                } else {
+                    double JL[9];
+                    for (int r_idx = 0; r_idx < 3; ++r_idx) {
+                        for (int c_idx = 0; c_idx < 3; ++c_idx) {
+                            JL[3 * r_idx + c_idx] =
+                                J[3 * r_idx + 0] * linear_m2s[0 * 3 + c_idx] +
+                                J[3 * r_idx + 1] * linear_m2s[1 * 3 + c_idx] +
+                                J[3 * r_idx + 2] * linear_m2s[2 * 3 + c_idx];
+                        }
+                    }
+                    for (int r_idx = 0; r_idx < 3; ++r_idx) {
+                        for (int c_idx = 0; c_idx < 3; ++c_idx) {
+                            const double v =
+                                linear_s2m[3 * r_idx + 0] * JL[0 * 3 + c_idx] +
+                                linear_s2m[3 * r_idx + 1] * JL[1 * 3 + c_idx] +
+                                linear_s2m[3 * r_idx + 2] * JL[2 * 3 + c_idx];
+                            linear.rows[3 * r_idx + c_idx] = static_cast<float>(v);
+                        }
+                    }
+                }
+
+                float* const sp = scales_raw + 3 * i;
+                float* const qp = rotations_raw + 4 * i;
+                float out_s[3];
+                float out_q[4];
+                splat_transform::affine_geometry(linear, sp, qp, out_s, out_q);
+                sp[0] = out_s[0];
+                sp[1] = out_s[1];
+                sp[2] = out_s[2];
+                qp[0] = out_q[0];
+                qp[1] = out_q[1];
+                qp[2] = out_q[2];
+                qp[3] = out_q[3];
+                if (out_moved)
+                    out_moved[i] = true;
+            }
         }
 
     } // namespace
@@ -405,6 +585,220 @@ namespace lfs::core {
             outside = outside.logical_and(del.logical_not());
         }
         return outside.contiguous();
+    }
+
+    Tensor skybox_nonfinite_mask(const SplatData& model) {
+        const auto& means = model.means();
+        if (!means.is_valid() || means.ndim() != 2 || means.shape()[0] == 0 || means.shape()[1] < 3) {
+            return {};
+        }
+        const size_t n = static_cast<size_t>(means.shape()[0]);
+        const Device device = means.device();
+        const auto x = means.slice(1, 0, 1).squeeze(1);
+        const auto y = means.slice(1, 1, 2).squeeze(1);
+        const auto z = means.slice(1, 2, 3).squeeze(1);
+        const auto sum_sq = x * x + y * y + z * z;
+        // !(sum_sq >= 0 && sum_sq < inf) marks NaN and +/-Inf rows cleanly on CPU or CUDA.
+        auto finite = (sum_sq >= 0.0f).logical_and(sum_sq < std::numeric_limits<float>::infinity());
+        auto nonfinite = finite.logical_not();
+        if (model.has_deleted_mask() && model.deleted().ndim() == 1 &&
+            static_cast<size_t>(model.deleted().numel()) == n &&
+            model.deleted().dtype() == DataType::Bool) {
+            Tensor del = model.deleted().device() == device ? model.deleted() : model.deleted().to(device);
+            nonfinite = nonfinite.logical_and(del.logical_not());
+        }
+        return nonfinite.contiguous();
+    }
+
+    bool skybox_contraction_is_safe(
+        const SplatData& model,
+        const SkyboxShellBounds& bounds,
+        const glm::mat4& model_to_skybox) noexcept {
+        if (!bounds.valid() || !std::isfinite(bounds.radius) ||
+            !std::isfinite(bounds.center[0]) || !std::isfinite(bounds.center[1]) ||
+            !std::isfinite(bounds.center[2])) {
+            return false;
+        }
+        if (model.has_temporal_motion()) {
+            return false;
+        }
+        double linear_m2s[9]{};
+        double trans_m2s[3]{};
+        double linear_s2m[9]{};
+        double max_scale = 1.0;
+        if (!extract_linear_transform_double(model_to_skybox, linear_m2s, trans_m2s, linear_s2m, max_scale)) {
+            return false;
+        }
+        const double r_c = static_cast<double>(kSkyboxContractionRadiusRatio) * static_cast<double>(bounds.radius);
+        const double scene_scale = std::max(static_cast<double>(model.get_scene_scale()), 0.0) * max_scale;
+        // Require the foreground capture volume to stay strictly inside the r0 = 0.5 * R_c identity core
+        // and satisfy the view-space depth-order preservation bound (rho * tan(45 deg) < R_c / 4).
+        if (scene_scale > 0.25 * r_c) {
+            return false;
+        }
+        return true;
+    }
+
+    Tensor contract_splats_into_skybox(
+        SplatData& model,
+        const SkyboxShellBounds& bounds,
+        const glm::mat4& model_to_skybox) {
+        if (model.size() == 0 || !model.means().is_valid() ||
+            !model.scaling_raw().is_valid() || !model.rotation_raw().is_valid()) {
+            return {};
+        }
+        if (!skybox_contraction_is_safe(model, bounds, model_to_skybox)) {
+            return {};
+        }
+        const SkyboxShellBounds trigger_bounds{
+            .center = bounds.center,
+            .radius = bounds.radius * kSkyboxContractionTriggerRatio,
+        };
+        const auto outside = skybox_outside_mask(model, trigger_bounds, model_to_skybox);
+        if (!outside.is_valid()) {
+            return {};
+        }
+        const auto nonfinite = skybox_nonfinite_mask(model);
+        const auto finite_outside =
+            nonfinite.is_valid() ? outside.logical_and(nonfinite.logical_not()) : outside;
+        const size_t finite_outside_count = finite_outside.count_nonzero();
+        if (finite_outside_count == 0) {
+            return {};
+        }
+
+        double linear_m2s[9]{};
+        double trans_m2s[3]{};
+        double linear_s2m[9]{};
+        double max_scale = 1.0;
+        if (!extract_linear_transform_double(model_to_skybox, linear_m2s, trans_m2s, linear_s2m, max_scale)) {
+            return {};
+        }
+        const bool identity = is_identity_transform(model_to_skybox);
+        // Detect an already-contracted model (e.g., resumed training) where most distant splats
+        // already sit inside the primary band (inner, trigger] and only strays escaped past trigger.
+        const SkyboxShellBounds inner_bounds{
+            .center = bounds.center,
+            .radius = bounds.radius * kSkyboxContractionInnerRatio,
+        };
+        const auto outside_inner = skybox_outside_mask(model, inner_bounds, model_to_skybox);
+        size_t primary_band_count = 0;
+        if (outside_inner.is_valid()) {
+            const auto in_band = outside_inner.logical_and(outside.logical_not());
+            primary_band_count = in_band.count_nonzero();
+        }
+        const bool stray_only_pass = primary_band_count > 4 * finite_outside_count;
+        const float r0 = (stray_only_pass ? kSkyboxContractionRadiusRatio : kSkyboxContractionInnerRatio) * bounds.radius;
+        const float r_c = (stray_only_pass ? kSkyboxContractionStrayCapRatio : kSkyboxContractionRadiusRatio) * bounds.radius;
+        const size_t n = static_cast<size_t>(model.size());
+        const Device device = model.means().device();
+
+        if (!model.means().is_contiguous())
+            model.means() = model.means().contiguous();
+        if (!model.scaling_raw().is_contiguous())
+            model.scaling_raw() = model.scaling_raw().contiguous();
+        if (!model.rotation_raw().is_contiguous())
+            model.rotation_raw() = model.rotation_raw().contiguous();
+
+        Tensor deleted_on_dev;
+        const bool has_del = model.has_deleted_mask() && model.deleted().ndim() == 1 &&
+                             static_cast<size_t>(model.deleted().numel()) == n &&
+                             model.deleted().dtype() == DataType::Bool;
+        if (has_del) {
+            deleted_on_dev = model.deleted().device() == device
+                                 ? model.deleted().contiguous()
+                                 : model.deleted().to(device).contiguous();
+        }
+
+        Tensor moved = Tensor::zeros_bool({n}, device);
+        if (device == Device::CUDA) {
+            const cudaStream_t stream = getCurrentCUDAStream();
+            cuda::contract_splats_into_skybox_cuda(
+                model.means().ptr<float>(),
+                model.scaling_raw().ptr<float>(),
+                model.rotation_raw().ptr<float>(),
+                has_del ? reinterpret_cast<const unsigned char*>(deleted_on_dev.ptr<bool>()) : nullptr,
+                reinterpret_cast<unsigned char*>(moved.ptr<bool>()),
+                n,
+                bounds.center.data(),
+                r_c,
+                r0,
+                linear_m2s,
+                trans_m2s,
+                linear_s2m,
+                identity,
+                stream);
+        } else {
+            contract_splats_into_skybox_cpu(
+                model.means().ptr<float>(),
+                model.scaling_raw().ptr<float>(),
+                model.rotation_raw().ptr<float>(),
+                has_del ? deleted_on_dev.ptr<bool>() : nullptr,
+                moved.ptr<bool>(),
+                n,
+                bounds.center.data(),
+                r_c,
+                r0,
+                linear_m2s,
+                trans_m2s,
+                linear_s2m,
+                identity);
+        }
+        return moved;
+    }
+
+    std::optional<SplatData> with_splats_inside_skybox(
+        const SplatData& model,
+        const SkyboxShellBounds& bounds,
+        const glm::mat4& model_to_skybox) {
+        const SkyboxShellBounds trigger_bounds{
+            .center = bounds.center,
+            .radius = bounds.radius * kSkyboxContractionTriggerRatio,
+        };
+        const auto outside = skybox_outside_mask(model, trigger_bounds, model_to_skybox);
+        if (!outside.is_valid())
+            return std::nullopt;
+        const size_t outside_count = outside.count_nonzero();
+        if (outside_count == 0)
+            return std::nullopt;
+
+        if (!skybox_contraction_is_safe(model, bounds, model_to_skybox)) {
+            LOG_WARN("Skybox contraction skipped (temporal model or shell radius {:.1f} too small for scene scale {:.2f}); falling back to pruning",
+                     bounds.radius, model.get_scene_scale());
+            return without_splats_outside_skybox(model, bounds, model_to_skybox);
+        }
+
+        const auto nonfinite = skybox_nonfinite_mask(model);
+        const size_t nonfinite_count = nonfinite.is_valid() ? nonfinite.count_nonzero() : 0;
+        const size_t visible = model.visible_count();
+        if (nonfinite_count >= visible) {
+            LOG_WARN("Skybox fit skipped: all {} visible splats are non-finite", visible);
+            return std::nullopt;
+        }
+
+        const bool drop_rows = nonfinite_count > 0 || (model.has_deleted_mask() && model.deleted_count() > 0);
+        SplatData result = [&]() {
+            if (drop_rows) {
+                Tensor keep = nonfinite.is_valid()
+                                  ? nonfinite.logical_not()
+                                  : Tensor::ones_bool({static_cast<size_t>(model.size())}, model.means().device());
+                if (model.has_deleted_mask() && model.deleted().ndim() == 1 &&
+                    static_cast<size_t>(model.deleted().numel()) == static_cast<size_t>(model.size()) &&
+                    model.deleted().dtype() == DataType::Bool) {
+                    Tensor del = model.deleted().device() == keep.device()
+                                     ? model.deleted()
+                                     : model.deleted().to(keep.device());
+                    keep = keep.logical_and(del.logical_not());
+                }
+                return extract_by_mask(model, keep);
+            }
+            return model.clone();
+        }();
+
+        const auto moved = contract_splats_into_skybox(result, bounds, model_to_skybox);
+        const size_t moved_count = moved.is_valid() ? moved.count_nonzero() : 0;
+        LOG_INFO("Contracted {} far splats inside skybox sphere (radius={:.1f}, inner_cap={:.1f}, removed {} non-finite)",
+                 moved_count, bounds.radius, kSkyboxContractionRadiusRatio * bounds.radius, nonfinite_count);
+        return result;
     }
 
     std::optional<SplatData> without_splats_outside_skybox(

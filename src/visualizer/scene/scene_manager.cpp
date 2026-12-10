@@ -4249,16 +4249,16 @@ namespace lfs::vis {
                 if (auto bg_shell = lfs::core::build_skybox_shell_splat_data(*early_stop_skybox, splat_data.get(), shell_opts)) {
                     const auto splat_allocator = makeViewerSplatTensorAllocator();
                     try {
-                        if (auto inside = lfs::core::without_splats_outside_skybox(*splat_data, bounds)) {
+                        if (auto inside = lfs::core::with_splats_inside_skybox(*splat_data, bounds)) {
                             *splat_data = std::move(*inside);
                             if (splat_allocator && !lfs::io::splatTensorsRendererReady(*splat_data)) {
                                 if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*splat_data, splat_allocator); !migrated) {
-                                    LOG_WARN("Skybox-pruned edit-mode migration skipped: {}", migrated.error().format());
+                                    LOG_WARN("Skysphere-fitted edit-mode migration skipped: {}", migrated.error().format());
                                 }
                             }
                         }
                     } catch (const std::exception& e) {
-                        LOG_ERROR("Edit mode keeps unpruned splats outside skybox: {}", e.what());
+                        LOG_ERROR("Edit mode keeps unfitted splats outside skysphere: {}", e.what());
                     }
                     if (splat_allocator && !lfs::io::splatTensorsRendererReady(*bg_shell)) {
                         if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*bg_shell, splat_allocator); !migrated) {
@@ -4283,18 +4283,18 @@ namespace lfs::vis {
                     try {
                         if (const auto bounds = lfs::core::compute_skybox_shell_bounds_from_shell(*extra.model)) {
                             const glm::mat4 model_to_bg = glm::inverse(extra.world_transform) * old_model_world;
-                            if (auto inside = lfs::core::without_splats_outside_skybox(*splat_data, *bounds, model_to_bg)) {
+                            if (auto inside = lfs::core::with_splats_inside_skybox(*splat_data, *bounds, model_to_bg)) {
                                 *splat_data = std::move(*inside);
                                 const auto splat_allocator = makeViewerSplatTensorAllocator();
                                 if (splat_allocator && !lfs::io::splatTensorsRendererReady(*splat_data)) {
                                     if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*splat_data, splat_allocator); !migrated) {
-                                        LOG_WARN("Skybox-pruned edit-mode migration skipped: {}", migrated.error().format());
+                                        LOG_WARN("Skysphere-fitted edit-mode migration skipped: {}", migrated.error().format());
                                     }
                                 }
                             }
                         }
                     } catch (const std::exception& e) {
-                        LOG_ERROR("Edit mode keeps unpruned splats outside skybox: {}", e.what());
+                        LOG_ERROR("Edit mode keeps unfitted splats outside skysphere: {}", e.what());
                     }
                     break;
                 }
