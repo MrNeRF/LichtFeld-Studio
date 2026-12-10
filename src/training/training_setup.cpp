@@ -2566,9 +2566,9 @@ namespace lfs::training {
                     skybox_shell = lfs::core::build_skybox_shell_splat_data(*skybox, &model, shell_opts);
                     if (skybox_shell) {
                         try {
-                            skybox_pruned_model = lfs::core::without_splats_outside_skybox(model, bounds);
+                            skybox_pruned_model = lfs::core::with_splats_inside_skybox(model, bounds);
                         } catch (const std::exception& e) {
-                            LOG_ERROR("Final export keeps unpruned splats outside skybox: {}", e.what());
+                            LOG_ERROR("Final export keeps unfitted splats outside skybox: {}", e.what());
                         }
                     }
                 } catch (const std::exception& e) {

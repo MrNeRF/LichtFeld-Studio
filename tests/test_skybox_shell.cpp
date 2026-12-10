@@ -376,4 +376,111 @@ namespace {
         EXPECT_FLOAT_EQ(pinned_bounds.radius, expected_bounds.radius);
     }
 
+    TEST(SkyboxShellTest, ContractSplatsIntoSkyboxPreservesOrderIsIdempotentAndMatchesCpuCuda) {
+        using namespace lfs::core;
+        constexpr float R = 100.0f;
+        constexpr float r0 = kSkyboxContractionInnerRatio * R;
+        constexpr float R_c = kSkyboxContractionRadiusRatio * R;
+        constexpr float delta = R_c - r0;
+        const SkyboxShellBounds bounds{.center = {5.0f, -2.0f, 3.0f}, .radius = R};
+
+        // 0: core (r=10 < r0) -> untouched
+        // 1: r=70 (r0 < r < R_c) -> contracted smoothly
+        // 2: r=120 (> R) -> contracted
+        // 3: r=5000 (>> R) -> contracted, strictly behind #2
+        // 4: r=200000 (extreme far mountain) -> contracted, strictly behind #3, strictly < R_c
+        const std::vector<float> radii = {10.0f, 70.0f, 120.0f, 5000.0f, 200000.0f};
+        const size_t N = radii.size();
+        std::vector<float> means(N * 3), scales(N * 3), rots(N * 4, 0.0f);
+        for (size_t i = 0; i < N; ++i) {
+            means[i * 3 + 0] = bounds.center[0] + radii[i];
+            means[i * 3 + 1] = bounds.center[1];
+            means[i * 3 + 2] = bounds.center[2];
+            scales[i * 3 + 0] = std::log(2.0f);
+            scales[i * 3 + 1] = std::log(2.0f);
+            scales[i * 3 + 2] = std::log(2.0f);
+            rots[i * 4 + 0] = 1.0f;
+        }
+
+        auto make_model = [&](const Device dev) {
+            return SplatData(
+                0, Tensor::from_vector(means, {N, 3}, dev), Tensor::zeros({N, 1, 3}, dev),
+                Tensor::empty({N, 0, 3}, dev), Tensor::from_vector(scales, {N, 3}, dev),
+                Tensor::from_vector(rots, {N, 4}, dev), Tensor::zeros({N, 1}, dev), 5.0f,
+                SplatData::ShNLayout::Canonical);
+        };
+
+        SplatData gpu_model = make_model(Device::CUDA);
+        SplatData cpu_model = make_model(Device::CPU);
+        ASSERT_TRUE(skybox_contraction_is_safe(gpu_model, bounds));
+
+        const auto moved_gpu = contract_splats_into_skybox(gpu_model, bounds).cpu();
+        const auto moved_cpu = contract_splats_into_skybox(cpu_model, bounds).cpu();
+        ASSERT_TRUE(moved_gpu.is_valid());
+        ASSERT_TRUE(moved_cpu.is_valid());
+        EXPECT_FALSE(moved_gpu.ptr<bool>()[0]);
+        for (size_t i = 1; i < N; ++i) {
+            EXPECT_TRUE(moved_gpu.ptr<bool>()[i]);
+            EXPECT_TRUE(moved_cpu.ptr<bool>()[i]);
+        }
+
+        const auto gm = gpu_model.means().cpu().contiguous();
+        const auto cm = cpu_model.means().cpu().contiguous();
+        const auto gs = gpu_model.scaling_raw().cpu().contiguous();
+        const auto cs = cpu_model.scaling_raw().cpu().contiguous();
+        float prev_r = 0.0f;
+        for (size_t i = 0; i < N; ++i) {
+            const float gx = gm.ptr<float>()[i * 3 + 0] - bounds.center[0];
+            const float cx = cm.ptr<float>()[i * 3 + 0] - bounds.center[0];
+            EXPECT_NEAR(gx, cx, 1e-4f);
+            EXPECT_GT(gx, prev_r);
+            EXPECT_LT(gx, R_c);
+            prev_r = gx;
+            if (i == 0) {
+                EXPECT_FLOAT_EQ(gx, radii[0]);
+            } else {
+                const float denom = (radii[i] - r0) + delta;
+                const float expected = std::min(R_c - (delta * delta) / denom, R_c * (1.0f - 1e-6f));
+                EXPECT_NEAR(gx, expected, 1e-3f);
+            }
+            for (int c = 0; c < 3; ++c) {
+                EXPECT_NEAR(gs.ptr<float>()[i * 3 + c], cs.ptr<float>()[i * 3 + c], 1e-3f);
+            }
+        }
+
+        // Strict idempotency: a second contraction pass moves zero splats and with_splats_inside_skybox returns nullopt.
+        const auto moved_pass2 = contract_splats_into_skybox(gpu_model, bounds);
+        EXPECT_FALSE(moved_pass2.is_valid() && moved_pass2.count_nonzero() > 0);
+        EXPECT_FALSE(with_splats_inside_skybox(gpu_model, bounds).has_value());
+
+        // Continue-training stray protection: if an already-contracted model has many mountains
+        // in (r0, R_c) and one stray splat escapes past trigger, pass 2 moves ONLY the stray
+        // into (R_c, kSkyboxContractionStrayCapRatio * R) without double-contracting the mountains.
+        std::vector<float> resumed_radii = {10.0f, 70.0f, 72.0f, 74.0f, 75.0f, 76.0f, 77.0f, 500.0f};
+        const size_t M = resumed_radii.size();
+        std::vector<float> rm(M * 3), rs(M * 3, std::log(2.0f)), rq(M * 4, 0.0f);
+        for (size_t i = 0; i < M; ++i) {
+            rm[i * 3 + 0] = bounds.center[0] + resumed_radii[i];
+            rm[i * 3 + 1] = bounds.center[1];
+            rm[i * 3 + 2] = bounds.center[2];
+            rq[i * 4 + 0] = 1.0f;
+        }
+        SplatData resumed(
+            0, Tensor::from_vector(rm, {M, 3}, Device::CUDA), Tensor::zeros({M, 1, 3}, Device::CUDA),
+            Tensor::empty({M, 0, 3}, Device::CUDA), Tensor::from_vector(rs, {M, 3}, Device::CUDA),
+            Tensor::from_vector(rq, {M, 4}, Device::CUDA), Tensor::zeros({M, 1}, Device::CUDA), 5.0f,
+            SplatData::ShNLayout::Canonical);
+        const auto moved_resumed = contract_splats_into_skybox(resumed, bounds).cpu();
+        ASSERT_TRUE(moved_resumed.is_valid());
+        const auto rm_after = resumed.means().cpu().contiguous();
+        for (size_t i = 0; i < M - 1; ++i) {
+            EXPECT_FALSE(moved_resumed.ptr<bool>()[i]);
+            EXPECT_FLOAT_EQ(rm_after.ptr<float>()[i * 3 + 0] - bounds.center[0], resumed_radii[i]);
+        }
+        EXPECT_TRUE(moved_resumed.ptr<bool>()[M - 1]);
+        const float stray_r = rm_after.ptr<float>()[(M - 1) * 3 + 0] - bounds.center[0];
+        EXPECT_GT(stray_r, R_c);
+        EXPECT_LT(stray_r, kSkyboxContractionStrayCapRatio * R);
+    }
+
 } // namespace

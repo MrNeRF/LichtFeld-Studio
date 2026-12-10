@@ -806,7 +806,7 @@ namespace lfs::training {
         // Removes the splats outside the training crop box (inside it when inverse).
         [[nodiscard]] lfs::Status crop_to_training_cropbox();
         // Removes splats lying outside the materialized skybox shell sphere (for both LiDAR and SfM).
-        [[nodiscard]] lfs::Status prune_outside_skybox(int terminal_iteration);
+        [[nodiscard]] lfs::Status fit_model_inside_skybox(int terminal_iteration);
         void initialize_lidar_priors(bool want_depth_priors, bool want_normal_priors);
         void clear_lidar_buffers();
         size_t enforce_lidar_support_shell(

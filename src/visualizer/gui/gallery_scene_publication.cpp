@@ -282,7 +282,7 @@ namespace lfs::vis::gui {
                         (item.world_transform == bg_world_transform)
                             ? glm::mat4{1.0f}
                             : (world_to_bg * item.world_transform);
-                    if (auto inside = core::without_splats_outside_skybox(*src, *bg_bounds, model_to_bg)) {
+                    if (auto inside = core::with_splats_inside_skybox(*src, *bg_bounds, model_to_bg)) {
                         if (needs_cuda) {
                             cuda_owned.back() = std::move(*inside);
                             src = &cuda_owned.back();

@@ -31,6 +31,17 @@ namespace lfs::core {
     // Finds the skysphere node ("Skysphere", or legacy "Background") in `scene`.
     [[nodiscard]] LFS_CORE_API const SceneNode* find_skybox_background_node(const Scene& scene) noexcept;
 
+    // Smooth C1 band contraction bounds as fractions of the skysphere shell radius R:
+    // - Primary band maps (kSkyboxContractionInnerRatio*R, inf) -> (inner, kSkyboxContractionRadiusRatio*R).
+    // - Continue-training drift up to kSkyboxContractionTriggerRatio*R is left untouched.
+    // - Stray splats escaping past trigger on an already-contracted model are mapped into
+    //   (kSkyboxContractionRadiusRatio*R, kSkyboxContractionStrayCapRatio*R) without touching
+    //   previously contracted mountains, while staying strictly in front of shell discs across wide FOVs.
+    inline constexpr float kSkyboxContractionInnerRatio = 0.65f;
+    inline constexpr float kSkyboxContractionRadiusRatio = 0.78f;
+    inline constexpr float kSkyboxContractionTriggerRatio = 0.82f;
+    inline constexpr float kSkyboxContractionStrayCapRatio = 0.85f;
+
     struct SkyboxShellBounds {
         std::array<float, 3> center{0.0f, 0.0f, 0.0f};
         float radius = 0.0f;
@@ -88,6 +99,35 @@ namespace lfs::core {
     // whose center lies strictly outside `bounds` (or is non-finite). `model_to_skybox` maps model
     // local coordinates into the skybox sphere's coordinate frame.
     [[nodiscard]] LFS_CORE_API Tensor skybox_outside_mask(
+        const SplatData& model,
+        const SkyboxShellBounds& bounds,
+        const glm::mat4& model_to_skybox = glm::mat4{1.0f});
+
+    // Returns a [N] Bool mask on `model.means().device()` marking every live (non-deleted) Gaussian
+    // with any non-finite coordinate in `means`.
+    [[nodiscard]] LFS_CORE_API Tensor skybox_nonfinite_mask(const SplatData& model);
+
+    // Returns true when radial contraction inside `bounds` is geometrically safe for `model`
+    // (non-temporal, invertible transform, and foreground scene scale safely inside the identity core).
+    [[nodiscard]] LFS_CORE_API bool skybox_contraction_is_safe(
+        const SplatData& model,
+        const SkyboxShellBounds& bounds,
+        const glm::mat4& model_to_skybox = glm::mat4{1.0f}) noexcept;
+
+    // Smoothly contracts finite live Gaussians beyond r0 = 0.5 * R_c into the interior of `bounds`
+    // (R_c = kSkyboxContractionRadiusRatio * bounds.radius) in-place using g(r) = R_c - r0^2 / r
+    // and exact local Jacobian covariance scaling. Only activates if at least one finite live row
+    // lies strictly outside `bounds.radius` and `skybox_contraction_is_safe` holds.
+    // Returns a [N] Bool mask of moved rows, or an invalid Tensor when no contraction occurred.
+    [[nodiscard]] LFS_CORE_API Tensor contract_splats_into_skybox(
+        SplatData& model,
+        const SkyboxShellBounds& bounds,
+        const glm::mat4& model_to_skybox = glm::mat4{1.0f});
+
+    // Returns a copy of `model` with all non-finite (and soft-deleted) rows removed and finite far
+    // Gaussians smoothly contracted inside `bounds` (or falls back to pruning if contraction is unsafe).
+    // Returns std::nullopt when no live Gaussian lies outside `bounds` (idempotent no-op).
+    [[nodiscard]] LFS_CORE_API std::optional<SplatData> with_splats_inside_skybox(
         const SplatData& model,
         const SkyboxShellBounds& bounds,
         const glm::mat4& model_to_skybox = glm::mat4{1.0f});
