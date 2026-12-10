@@ -21,10 +21,13 @@
               data-event-click="close" data-attr-title="close_label"
               data-attr-aria-label="close_label"><img src="../icon/arrows-minimize.png"/></button>
       <button class="btn btn--secondary capture-expanded-button" data-event-click="back"
+              data-attrif-disabled="!can_transport"
               data-attr-title="back_label" data-attr-aria-label="back_label"><img src="../icon/sequencer/skip-back.png"/></button>
       <button class="btn btn--secondary capture-expanded-button" data-event-click="play"
+              data-attrif-disabled="!can_transport"
               data-attr-title="play_label" data-attr-aria-label="play_label"><img data-attr-src="play_icon"/></button>
       <button class="btn btn--secondary capture-expanded-button" data-event-click="forward"
+              data-attrif-disabled="!can_transport"
               data-attr-title="forward_label" data-attr-aria-label="forward_label"><img src="../icon/sequencer/skip-forward.png"/></button>
       <span class="capture-expanded-time">{{frame_time}}</span>
       <span class="cs-preview-badge" data-if="has_video_color" data-class-is-hdr="video_is_hdr" data-attr-title="video_color_detail">{{video_color}}</span>

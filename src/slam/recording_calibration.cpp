@@ -196,8 +196,12 @@ namespace lfs::slam {
             lens_type = 113;
         else
             return {};
-        const auto& tracks = metadata.report.at("video_tracks");
-        if (tracks.size() != 2 || tracks[0].at("stream_index") != 0 || tracks[1].at("stream_index") != 1)
+        const auto tracks_it = metadata.report.find("video_tracks");
+        if (tracks_it == metadata.report.end() || !tracks_it->is_array())
+            return {};
+        const auto& tracks = *tracks_it;
+        if (tracks.size() != 2 || tracks[0].value("stream_index", -1) != 0 ||
+            tracks[1].value("stream_index", -1) != 1)
             return {};
         const auto field = [&](const uint32_t key) {
             const auto it = maker.window_crop_info.find(key);

@@ -250,7 +250,7 @@ def build_capture_mask_spec(
 
             # Combine any active per-frame layers
             if has_add or has_erase or has_sam or tracked_masked is not None:
-                if has_add or has_erase:
+                if has_add or has_erase or has_sam:
                     spec.set_frame_mask_path(lens, int(frame_idx), "")
                 # Combine SAM (tracked or single) with per-frame brush add/erase
                 sam_combined = tracked_masked if tracked_masked is not None else sam

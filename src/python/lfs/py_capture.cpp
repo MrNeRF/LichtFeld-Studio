@@ -218,6 +218,8 @@ namespace lfs::python {
                         throw std::out_of_range("lens index exceeds maximum supported lenses (32)");
                     if (lens < spec.static_lens_valid_mask.size())
                         spec.static_lens_valid_mask[lens] = {};
+                    if (lens < spec.external_static_lens_valid_mask.size())
+                        spec.external_static_lens_valid_mask[lens] = {};
                 },
                 nb::arg("lens"))
             .def(
@@ -250,7 +252,8 @@ namespace lfs::python {
                     spec.ensureLensCount(lens + 1);
                     auto norm = slam::normalizeBinaryMaskU8(mask.tensor());
                     if (norm.is_valid())
-                        spec.frame_valid_masks[lens][frame_index] = {std::move(norm), replaces_static, replaces_static};
+                        spec.frame_valid_masks[lens][frame_index] = {
+                            std::move(norm), replaces_static, replaces_static, true};
                     else
                         spec.frame_valid_masks[lens].erase(frame_index);
                 },
@@ -348,6 +351,8 @@ namespace lfs::python {
                 for (const auto& [src_idx, p] : job.allMaskPaths())
                     out[nb::cast(src_idx)] = core::path_to_utf8(p);
                 return out; })
+            .def("mask_count", [](const slam::CaptureMaskRangeJob& job) {
+                return job.allMaskPaths().size(); })
             .def("populate_mask_spec", &slam::CaptureMaskRangeJob::populateMaskSpec, nb::arg("spec"));
 
         nb::class_<slam::CaptureSource>(

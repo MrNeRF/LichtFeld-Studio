@@ -39,8 +39,10 @@ namespace lfs::slam {
             [[nodiscard]] bool is_valid() const noexcept { return data_ != nullptr; }
 
             [[nodiscard]] bool sample(const int x, const int y, const int w, const int h) const noexcept {
-                const int sx = (width_ == w) ? x : (x * width_) / w;
-                const int sy = (height_ == h) ? y : (y * height_) / h;
+                if (!data_ || w <= 0 || h <= 0 || width_ <= 0 || height_ <= 0)
+                    return false;
+                const int sx = std::clamp((width_ == w) ? x : (x * width_) / w, 0, width_ - 1);
+                const int sy = std::clamp((height_ == h) ? y : (y * height_) / h, 0, height_ - 1);
                 return data_[static_cast<size_t>(sy) * width_ + sx] != 0;
             }
 
