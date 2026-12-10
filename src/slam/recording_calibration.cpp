@@ -175,7 +175,9 @@ namespace lfs::slam {
             m[3] * ray[0] + m[4] * ray[1] + m[5] * ray[2],
             m[6] * ray[0] + m[7] * ray[1] + m[8] * ray[2]};
         if (theta_calibration) {
-            const auto pixel = rig::project(*theta_calibration, direction);
+            const rig::ImageAffine raster{.output_width = theta_calibration->width,
+                                          .output_height = theta_calibration->height};
+            const auto pixel = rig::project(*theta_calibration, direction, raster, /*require_output_bounds=*/true);
             if (!pixel) {
                 const auto invalid = std::numeric_limits<float>::quiet_NaN();
                 return {invalid, invalid};

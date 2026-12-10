@@ -97,6 +97,17 @@ namespace {
         EXPECT_FLOAT_EQ(front[0], 1900.5f / 3840);
         EXPECT_FLOAT_EQ(front[1], static_cast<float>((1920.5 - 1000 * tilt) / 3840));
 
+        auto narrow_raster = (*calibrated)[0];
+        auto lens = *narrow_raster.theta_calibration;
+        lens.camera_matrix(0, 0) = 1500;
+        narrow_raster.theta_calibration = std::make_shared<const lfs::slam::rig::LensCalibration>(lens);
+        const auto center = narrow_raster.project({0, 0, -1});
+        EXPECT_FLOAT_EQ(center[0], rear[0]);
+        // This ray is inside theta_max but projects beyond the left raster edge.
+        const auto outside = narrow_raster.project({-1, 0, 0});
+        EXPECT_TRUE(std::isnan(outside[0]));
+        EXPECT_TRUE(std::isnan(outside[1]));
+
         metadata.report["product"] = "Osmo 360 II";
         EXPECT_FALSE(recordingPreviewCalibration(metadata));
         metadata.report["product"] = "Osmo 360";
