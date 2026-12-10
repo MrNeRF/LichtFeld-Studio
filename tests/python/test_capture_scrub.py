@@ -54,12 +54,12 @@ def test_mask_gesture_does_not_follow_the_playhead(gesture, capture_timeline):
         studio.brush_end.assert_called_once_with()
 
 
-@pytest.mark.parametrize(("switch_source", "stage", "show_intermediate"), [
-    (True, 2, False),
-    (False, 3, False),
-    (False, 2, True),
+@pytest.mark.parametrize(("switch_source", "stage"), [
+    (True, 2),
+    (False, 3),
+    (False, 2),
 ])
-def test_capture_scrub_handles_result_after_navigation(switch_source, stage, show_intermediate):
+def test_capture_scrub_handles_result_after_navigation(switch_source, stage):
     package = ModuleType("_capture_scrub_test")
     package.__path__ = [str(Path(__file__).resolve().parents[2] / "src/python/lfs_plugins")]
     fake_lf = SimpleNamespace(ui=SimpleNamespace(request_redraw=lambda: None))
@@ -78,6 +78,7 @@ def test_capture_scrub_handles_result_after_navigation(switch_source, stage, sho
     studio.stage = stage
     studio._update_coverage = Mock()
     studio.wells_rev = 0
+    studio.frame_preview_revision = 0
     studio.displayed = (-1, None, None)
 
     def finish_old_decode(*_args):
@@ -93,9 +94,9 @@ def test_capture_scrub_handles_result_after_navigation(switch_source, stage, sho
     studio.request_frame_decode(1)
     studio._drain_frame_decode()
 
-    assert studio._poll_frame_decode() == show_intermediate
-    assert studio.displayed == ((1, "old", None) if show_intermediate else (-1, None, None))
-    assert studio.wells_rev == int(show_intermediate)
+    assert not studio._poll_frame_decode()
+    assert studio.displayed == (-1, None, None)
+    assert studio.wells_rev == 0
 
     if not switch_source:
         first.read_preview.side_effect = None
@@ -105,7 +106,7 @@ def test_capture_scrub_handles_result_after_navigation(switch_source, stage, sho
 
     assert studio._poll_frame_decode()
     assert studio.displayed == (studio.frame, "current", None)
-    assert studio.wells_rev == 1 + int(show_intermediate)
+    assert studio.wells_rev == 1
 
     if stage == 3:
         studio.frame = 0
@@ -143,7 +144,7 @@ def test_capture_scrub_handles_result_after_navigation(switch_source, stage, sho
 def test_capture_match_layout_scales_the_lane_budget(capture_timeline, scale, dock_width, expected_width):
     capture_timeline.lf.ui.get_ui_scale = lambda: scale
     panel = capture_timeline.CaptureTimelinePanel()
-    dock = SimpleNamespace(absolute_width=1600, absolute_height=420)
+    dock = SimpleNamespace(absolute_width=1600, absolute_height=420, set_class=Mock())
     media = Mock()
     doc = SimpleNamespace(get_element_by_id={"cs-dock": dock, "cs-media": media}.get)
     studio = SimpleNamespace(lens_count=1, timeline_mode="match", displayed=(0, None, None))
@@ -221,7 +222,7 @@ def test_capture_timeline_skips_unchanged_playhead_and_inset(capture_timeline):
         "cs-inset-tex": SimpleNamespace(absolute_width=0, absolute_height=0),
     }.get)
     studio = SimpleNamespace(
-        source=object(), loading=False, timeline_mode="mask", stage=3, frame_count=10, duration=10.0, playhead=0.0, suggestion_accepted=False,
+        source=object(), loading=False, timeline_mode="mask", stage=3, frame_count=10, duration=10.0, playhead=0.0, suggestion_accepted=False, clips=[],
     )
     capture_timeline.controller_mod.get = lambda: studio
 
@@ -241,3 +242,223 @@ def test_capture_timeline_skips_unchanged_playhead_and_inset(capture_timeline):
     assert not panel.on_update(doc)
     inset.set_property.assert_called_once_with("display", "block")
     panel._handle.request_update.assert_called_once_with()
+
+
+def test_capture_range_out_can_be_dragged_from_each_clip_edge(capture_timeline):
+    lf = pytest.importorskip("lichtfeld")
+    panel = capture_timeline.CaptureTimelinePanel()
+    timeline = SimpleNamespace(absolute_left=100, absolute_width=200)
+    range_row = SimpleNamespace(absolute_top=25, absolute_height=10)
+    panel._doc = SimpleNamespace(get_element_by_id={"cs-hit": timeline, "cs-tex-range": range_row}.get)
+    module = capture_timeline.controller_mod
+    studio = module.CaptureController.__new__(module.CaptureController)
+    studio.loading, studio.stage, studio.timeline_mode = False, 2, "range"
+    studio.frame_count, studio.duration = 6, 6.0
+    studio.frame_times = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+    studio.clips = [{"start_frame": 0, "frame_count": 3}, {"start_frame": 3, "frame_count": 3}]
+    studio.active_clip_index = lambda: 0
+    studio.source = SimpleNamespace(nearest_frame=lambda lens, time: round(time))
+    studio.range_in, studio.range_out, studio.range_rev = 0.0, 6.0, 0
+    studio.lanes_rev = 0
+    studio.capture_range = lf.capture.CaptureRange()
+    studio.capture_range.reset(6.0)
+    studio._clip_trims = {}
+    studio._excluded_clips = set()
+    studio._manual_exclusions = None
+    module.lf.capture = lf.capture
+    studio.touch = Mock()
+    module.get = lambda: studio
+
+    def event(x):
+        return SimpleNamespace(get_parameter=lambda name, default: str(x if name == "mouse_x" else 30))
+
+    def indices():
+        return studio.capture_range.select_frame_indices(studio.frame_times)
+
+    panel._on_lane_down(event(299))
+    assert panel._drag == ("out",)
+    panel._on_move(event(200))
+    panel._on_up(None)
+    assert indices() == [0, 1, 3, 4, 5]
+
+    studio.active_clip_index = lambda: 1
+    panel._on_lane_down(event(299))
+    assert panel._drag == ("out",)
+    panel._on_move(event(200))
+    panel._on_up(None)
+    assert indices() == [0, 1, 3, 4]
+
+    studio.exclude_span(3.75, 4.25)
+    assert indices() == [0, 1, 3]
+    studio.toggle_clip_exclusion(1)
+    assert indices() == [0, 1]
+    studio.toggle_clip_exclusion(1)
+    assert indices() == [0, 1, 3]
+
+    studio.set_clip_edge("out", 3.0)
+    studio.set_clip_edge("out", 5.0)
+    assert indices() == [0, 1, 3, 5]
+    studio.set_clip_edge("in", 5.0)
+    studio.set_clip_edge("in", 3.0)
+    assert indices() == [0, 1, 3, 5]
+
+    studio.toggle_clip_exclusion(1)
+    studio.exclude_span(4.75, 5.25)
+    assert indices() == [0, 1]
+    studio.toggle_clip_exclusion(1)
+    assert indices() == [0, 1, 3]
+
+
+def test_capture_range_draws_ticks_for_kept_frames(capture_timeline):
+    renderer = capture_timeline.lanes_mod.LaneRenderer(dict.fromkeys(
+        ("primary", "primary_dim", "warning", "success", "error", "text", "text_dim", "border"),
+        (0.8, 0.8, 0.8),
+    ))
+    studio = SimpleNamespace(
+        duration=2.0, range_in=0.0, range_out=2.0, excluded=[],
+        suggestion=None, active_density="all", frame_times=[0.0, 0.5, 1.0, 1.5],
+        kept_indices=lambda: [0, 2], review_clip_span=lambda: None,
+    )
+    base = renderer.range_bytes(studio, 40, 12)
+    studio.active_density = "every2"
+    sampled = renderer.range_bytes(studio, 40, 12)
+    kept_pixel = (7 * 40 + 20) * 4
+    dropped_pixel = (7 * 40 + 10) * 4
+    assert sampled[kept_pixel] > base[kept_pixel]
+    assert sampled[dropped_pixel] == base[dropped_pixel]
+
+
+def test_capture_mask_scrub_uses_proxy_without_editing_the_preview(capture_timeline):
+    panel = capture_timeline.CaptureTimelinePanel()
+    capture_timeline.lf.slam = SimpleNamespace(RecordingPlayback=Mock())
+    preview = SimpleNamespace(shape=(90, 160, 3))
+    studio = SimpleNamespace(
+        loading=False, source=SimpleNamespace(nearest_frame=lambda _lens, timestamp: round(timestamp * 25)),
+        source_kind="video", stage=3, timeline_mode="mask", slam_phase="ready", playhead=2.0, frame=50,
+        frame_count=51, frame_times=[i / 25 for i in range(51)],
+        clips=[{"path": "clip.insv", "start_time": 0.0}], active_clip_index=lambda: 0,
+        displayed=(50, preview, None), frame_preview_revision=0,
+        seek=Mock(), request_frame_decode=Mock(),
+    )
+    capture_timeline.controller_mod.get = lambda: studio
+    panel._doc = SimpleNamespace(get_element_by_id=lambda _: SimpleNamespace(
+        absolute_left=0, absolute_top=0, absolute_width=160, absolute_height=90,
+    ))
+    panel._well_aspect[0] = 160 / 90
+    panel._lane_time = Mock(side_effect=[(0.48, 0, 100), (2.0, 0, 100)])
+
+    def seek(seconds, *, decode_preview):
+        assert not decode_preview
+        studio.playhead = seconds
+        studio.frame = round(seconds * 25)
+
+    studio.seek.side_effect = seek
+    panel._on_lane_down(None)
+    studio.request_frame_decode.assert_not_called()
+    panel._on_move(None)
+    assert studio.seek.call_count == 2
+    panel._transport.seek.assert_called_with(2.0, approximate=True)
+    panel._transport_snapshot = SimpleNamespace(revision=1, lens_count=1, preview=[preview], timestamp=1.6)
+    key, image, aspect = panel._well_image(studio, 0)
+    assert image is preview
+    panel._well_key[0] = key
+
+    event = SimpleNamespace(get_parameter=lambda *_: "40")
+    assert panel._well_norm(0, event) is None
+    panel._on_up(None)
+    studio.request_frame_decode.assert_called_once_with(50)
+    panel._transport.has_pending_seek.return_value = False
+    assert panel._well_image(studio, 0) == (key, None, aspect)
+    target = SimpleNamespace(shape=(90, 160, 3))
+    panel._transport.snapshot.return_value = SimpleNamespace(
+        revision=2, lens_count=1, preview=[target], timestamp=2.0, error="", loading=False,
+    )
+    panel._poll_transport(studio)
+    assert panel._well_image(studio, 0)[1] is target
+    assert panel._well_norm(0, event) is None
+
+
+def test_capture_clip_playback_respects_trims_exclusions_and_clip_bounds(capture_timeline):
+    lf = pytest.importorskip("lichtfeld")
+    transport = Mock()
+    transport.has_pending_seek.return_value = False
+    transport.snapshot.return_value = SimpleNamespace(revision=0)
+    capture_timeline.lf.slam = SimpleNamespace(RecordingPlayback=lambda: transport)
+    module = capture_timeline.controller_mod
+    studio = module.CaptureController.__new__(module.CaptureController)
+    studio.loading, studio.stage, studio.timeline_mode = False, 2, "range"
+    studio.source_kind = "video"
+    studio.frame_count, studio.duration = 9, 9.0
+    studio.frame_times = [float(i) for i in range(9)]
+    studio.clips = [
+        {"path": "c0.mp4", "start_time": 0.0, "start_frame": 0, "frame_count": 3},
+        {"path": "c1.mp4", "start_time": 3.0, "start_frame": 3, "frame_count": 3},
+        {"path": "c2.mp4", "start_time": 6.0, "start_frame": 6, "frame_count": 3},
+    ]
+    studio.playhead, studio.frame = 0.0, 0
+    studio.frame_preview_revision = 0
+    studio.source = SimpleNamespace(nearest_frame=lambda _lens, t: max(0, min(8, round(t))))
+    studio.active_clip_index = lambda: min(2, int(studio.playhead // 3.0))
+    studio.range_in, studio.range_out, studio.range_rev = 0.0, 9.0, 0
+    studio.lanes_rev = 0
+    studio.capture_range = lf.capture.CaptureRange()
+    studio.capture_range.reset(9.0)
+    studio._clip_trims = {}
+    studio._excluded_clips = set()
+    studio._manual_exclusions = None
+    studio.request_frame_decode = Mock()
+    studio.touch = Mock()
+    studio.seek = Mock(side_effect=lambda t, **_kw: (
+        setattr(studio, "playhead", t),
+        setattr(studio, "frame", studio.source.nearest_frame(0, t)),
+    ))
+    module.lf.capture = lf.capture
+    module.get = lambda: studio
+
+    # Trim clip 0 Out to 1.0s and verify playback stops at 1.0s.
+    studio.set_clip_edge("out", 1.0)
+    panel = capture_timeline.CaptureTimelinePanel()
+    panel._toggle_play()
+    assert panel._playing
+    transport.snapshot.return_value = SimpleNamespace(
+        error="", loading=False, lens_count=1, timestamp=1.2, finished=False, revision=1,
+    )
+    panel._poll_transport(studio)
+    assert not panel._playing
+    assert studio.playhead == pytest.approx(1.0)
+    transport.pause.assert_called_once()
+
+    # Restore clip 0, exclude clip 1, verify clip 0 EOF skips clip 1 and enters clip 2.
+    studio.set_clip_edge("out", 2.0)
+    studio.toggle_clip_exclusion(1)
+    studio.playhead, studio.frame = 0.0, 0
+    panel._awaiting_exact = False
+    panel._toggle_play()
+    transport.snapshot.return_value = SimpleNamespace(
+        error="", loading=False, lens_count=1, timestamp=2.0, finished=True, revision=2,
+    )
+    panel._poll_transport(studio)
+    assert panel._playing
+    assert studio.playhead == pytest.approx(6.0)
+    transport.open.assert_called_with("c2.mp4", width=320, allow_proxy=True)
+
+    # exclude_around_playhead near clip 2 start must stay inside clip 2.
+    studio.playhead = 6.2
+    studio.exclude_around_playhead(2.0)
+    assert all(a >= 6.0 - 1e-6 for a, _ in studio.excluded if a >= 5.5)
+
+    # Stale clip edit indices are pruned safely and excluded spans stay normalized.
+    studio._clip_trims[99] = (0, 1)
+    studio._excluded_clips.add(100)
+    studio._apply_clip_edits()
+    assert 99 not in studio._clip_trims
+    assert 100 not in studio._excluded_clips
+    spans = [(sp.start, sp.end) for sp in studio.capture_range.excluded_spans]
+    assert spans == sorted(spans)
+
+    # Multi-clip set_density resets any stale non-interval base density to ALL.
+    studio.odometry = None
+    studio.capture_range.density = lf.capture.CaptureDensityMode.BY_DISTANCE
+    studio.set_density("every2")
+    assert studio.capture_range.density == lf.capture.CaptureDensityMode.ALL
+    assert studio.capture_range.clip_density == [(6, lf.capture.CaptureDensityMode.EVERY_NTH)]

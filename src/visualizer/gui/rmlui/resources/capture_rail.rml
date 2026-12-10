@@ -86,16 +86,11 @@
         <span class="cs-dot" data-class-dot-done="done2" data-class-dot-ready="ready2"></span>
       </div>
       <div class="cs-card-body" data-if="open2" data-class-source-loading="loading">
+        <div id="cs-range-clips" class="cs-clips" data-if="has_multi_video"></div>
         <div class="cs-kv-row">
-          <div class="cs-kv"><span class="cs-k">@tr:capture.range_in</span><span class="cs-v">{{in_text}}</span></div>
-          <div class="cs-kv"><span class="cs-k">@tr:capture.range_out</span><span class="cs-v">{{out_text}}</span></div>
-          <div class="cs-kv"><span class="cs-k">@tr:capture.range_kept</span><span class="cs-v cs-v-accent">{{kept_text}}</span></div>
-        </div>
-        <div class="cs-btn-row">
-          <button class="btn btn--secondary cs-tool-btn" data-event-click="set_in_here">@tr:capture.btn_in_key</button>
-          <button class="btn btn--secondary cs-tool-btn" data-event-click="set_out_here">@tr:capture.btn_out_key</button>
-          <button class="btn btn--secondary cs-tool-btn" data-event-click="exclude_here">@tr:capture.btn_exclude_key</button>
-          <button class="btn btn--secondary cs-tool-btn" data-event-click="reset_range">@tr:capture.btn_reset</button>
+          <div class="cs-kv"><span class="cs-k">@tr:status_bar.slam_frames</span><span class="cs-v">{{range_total}}</span></div>
+          <div class="cs-kv"><span class="cs-k">@tr:capture.range_kept</span><span class="cs-v cs-v-accent">{{range_selected}}</span></div>
+          <button class="btn btn--secondary cs-range-reset" data-event-click="reset_range" title="@tr:capture.btn_reset"><img src="../icon/reset.png"/></button>
         </div>
         <div class="cs-suggest" data-if="suggestion_accepted">
           <span class="cs-suggest-icon">&#x25CB;</span>
@@ -109,19 +104,9 @@
           <span class="cs-spacer"></span>
           <button class="btn btn--primary cs-chip-btn" data-event-click="accept_suggestion">@tr:capture.suggestion_accept</button>
         </div>
-        <span class="cs-section-label">@tr:capture.range_density</span>
-        <div class="cs-seg">
-          <span class="cs-seg-item" data-class-is-on="dens_all" data-event-click="set_dens_all">@tr:capture.density_all</span>
-          <span class="cs-seg-item" data-class-is-on="dens_every2" data-event-click="set_dens_every2">@tr:capture.density_every2</span>
-          <span class="cs-seg-item" data-class-is-on="dens_distance" data-event-click="set_dens_distance">@tr:capture.density_half_m</span>
-          <span class="cs-seg-item" data-class-is-on="dens_sharpest" data-event-click="set_dens_sharpest">@tr:capture.density_sharpest</span>
-        </div>
-        <span class="cs-truth">{{range_truth}}</span>
         <span class="cs-note" data-if="export_frames_status">{{export_frames_status}}</span>
-        <div class="cs-btn-row">
-          <button class="btn btn--secondary cs-half" data-event-click="export_frames" data-attrif-disabled="export_frames_busy">@tr:capture.export_frames</button>
-          <button class="btn btn--primary cs-half" data-event-click="continue2">@tr:capture.next_mask</button>
-        </div>
+        <button class="btn btn--secondary cs-full" data-event-click="export_frames" data-attrif-disabled="export_frames_busy">@tr:capture.export_frames</button>
+        <button class="btn btn--primary cs-full" data-event-click="continue2">@tr:capture.next_mask</button>
       </div>
     </div>
 

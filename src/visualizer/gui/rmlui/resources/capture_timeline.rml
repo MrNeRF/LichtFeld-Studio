@@ -11,67 +11,90 @@
         <div id="cs-well-0" class="cs-well">
           <span class="cs-well-label">{{lens0_label}}</span>
           <div id="cs-img-0" class="cs-well-img"></div>
+          <span class="cs-spinner cs-preview-spinner" data-if="preview_pending" data-class-is-spinning="preview_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span>
           <span class="cs-well-empty" data-if="!has_frames">{{empty_text}}</span>
           <span class="cs-well-foot" data-if="show_foot">{{lens0_foot}}</span>
         </div>
         <div id="cs-well-1" class="cs-well" data-if="show_second_well">
           <span class="cs-well-label">{{lens1_label}}</span>
           <div id="cs-img-1" class="cs-well-img"></div>
+          <span class="cs-spinner cs-preview-spinner" data-if="preview_pending" data-class-is-spinning="preview_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span>
           <span class="cs-well-empty" data-if="!has_frames">{{empty_text}}</span>
           <span class="cs-well-foot" data-if="show_foot">{{lens1_foot}}</span>
         </div>
       </div>
       <div class="cs-legend">
-        <span>{{legend_left}}</span>
+        <span data-attr-title="legend_left">{{legend_left}}</span>
         <span class="cs-spacer"></span>
-        <span>{{legend_right}}</span>
+        <span data-attr-title="legend_right">{{legend_right}}</span>
       </div>
     </div>
 
     <div id="cs-lanes" class="cs-lanes">
       <div class="cs-transport">
-        <button class="btn btn--secondary cs-tbtn" data-event-click="step_back" data-if="scrub_mode">&#x25C0;</button>
-        <button class="btn btn--secondary cs-tbtn cs-play" data-event-click="play" data-if="scrub_mode">{{play_glyph}}</button>
-        <button class="btn btn--secondary cs-tbtn" data-event-click="step_fwd" data-if="scrub_mode">&#x25B6;</button>
+        <button class="btn btn--secondary cs-tbtn" data-event-click="step_back" data-if="scrub_mode" data-attrif-disabled="!can_transport" title="@tr:video_extractor.step_backward" data-attr-aria-label="step_back_label"><img class="cs-step-icon" src="../icon/sequencer/skip-back.png"/></button>
+        <button class="btn btn--secondary cs-tbtn cs-play" data-event-click="play" data-if="scrub_mode" data-attrif-disabled="!can_transport" data-attr-title="play_label" data-attr-aria-label="play_label"><img class="cs-step-icon" data-if="!playing" src="../icon/sequencer/play.png"/><img class="cs-step-icon" data-if="playing" src="../icon/sequencer/pause.png"/></button>
+        <button class="btn btn--secondary cs-tbtn" data-event-click="step_fwd" data-if="scrub_mode" data-attrif-disabled="!can_transport" title="@tr:video_extractor.step_forward" data-attr-aria-label="step_fwd_label"><img class="cs-step-icon" src="../icon/sequencer/skip-forward.png"/></button>
         <span class="cs-state-dot" data-if="!scrub_mode" data-class-is-live="slam_live"></span>
         <span class="cs-state" data-if="!scrub_mode">{{slam_state}}</span>
         <span class="cs-time">{{time_text}}</span>
-        <span class="cs-tsep" data-if="show_inout"></span>
-        <span class="cs-tk" data-if="show_inout">@tr:capture.range_in</span><span class="cs-tv" data-if="show_inout">{{in_text}}</span>
-        <span class="cs-tk" data-if="show_inout">@tr:capture.range_out</span><span class="cs-tv" data-if="show_inout">{{out_text}}</span>
         <span class="cs-tsep" data-if="show_kept"></span>
-        <span class="cs-tv cs-kept" data-if="show_kept">{{kept_text}}</span>
-        <span class="cs-spacer"></span>
+        <span class="cs-tv cs-kept" data-if="show_kept" title="@tr:capture.range_kept">{{kept_text}} <span>@tr:video_extractor.frames_unit</span></span>
+        <span class="cs-tsep" data-if="show_range"></span>
+        <label class="cs-tdim" for="cs-density" data-if="show_range">@tr:capture.range_density</label>
+        <select id="cs-density" class="control cs-density-select" data-if="show_range" data-value="range_density" data-attrif-disabled="!can_transport" title="@tr:capture.range_density">
+          <option value="all">@tr:capture.density_all</option>
+          <option value="every2">@tr:capture.density_every2</option>
+          <option value="distance" data-if="show_distance_density">@tr:capture.density_half_m</option>
+        </select>
+        <div class="cs-spacer cs-phase"><span class="cs-tv" data-if="can_transport">{{capture_phase}}</span></div>
+        <button class="btn btn--secondary cs-tbtn" data-if="show_clip_selector" data-event-click="clip_back" data-attrif-disabled="!can_clip_back" title="@tr:image_preview.previous"><img class="cs-step-icon cs-clip-arrow-back" src="../icon/dropdown-arrow.png"/></button>
+        <span class="cs-tv" data-if="show_clip_selector" data-attr-title="status_text">{{clip_number}}</span>
+        <button class="btn btn--secondary cs-tbtn" data-if="show_clip_selector" data-event-click="clip_fwd" data-attrif-disabled="!can_clip_fwd" title="@tr:image_preview.next"><img class="cs-step-icon cs-clip-arrow-forward" src="../icon/dropdown-arrow.png"/></button>
         <span class="cs-suggest-chip" data-if="show_chip" data-event-click="accept_suggestion">{{chip_text}}</span>
         <span class="cs-tdim" data-if="!show_chip">{{right_text}}</span>
       </div>
-      <div class="cs-stack">
-        <div class="cs-labels">
-          <span class="cs-lab cs-lab-film" data-if="show_film">@tr:capture.lane_lens1</span>
-          <span class="cs-lab cs-lab-film" data-if="show_film2">@tr:capture.lane_lens2</span>
-          <span class="cs-lab cs-lab-motion">@tr:capture.lane_motion</span>
-          <span class="cs-lab cs-lab-sharp" data-if="show_sharp">@tr:capture.lane_sharpness</span>
-          <span class="cs-lab cs-lab-mask" data-if="show_mask_lane">@tr:capture.lane_mask</span>
-          <span class="cs-lab cs-lab-range">@tr:capture.lane_range</span>
-          <span class="cs-lab cs-lab-slam">SLAM</span>
-        </div>
-        <div id="cs-texcol" class="cs-texcol">
-          <div id="cs-tex-film" class="cs-tex cs-tex-film" data-if="show_film"></div>
-          <div id="cs-tex-film2" class="cs-tex cs-tex-film" data-if="show_film2"></div>
-          <div id="cs-tex-motion" class="cs-tex cs-tex-motion"></div>
-          <div id="cs-tex-sharp" class="cs-tex cs-tex-sharp" data-if="show_sharp"></div>
-          <div id="cs-tex-mask" class="cs-tex cs-tex-mask" data-if="show_mask_lane"></div>
-          <div id="cs-tex-range" class="cs-tex cs-tex-range"></div>
-          <div id="cs-tex-slam" class="cs-tex cs-tex-slam"></div>
-          <div id="cs-playhead" class="cs-playhead"><div class="cs-playhead-cap"></div></div>
-          <div id="cs-hit" class="cs-hit"></div>
-          <div id="cs-inset" class="cs-inset">
-            <div id="cs-inset-tex" class="cs-inset-tex"></div>
-            <span class="cs-inset-label">{{inset_text}}</span>
+      <div class="cs-stack" data-class-has-film="show_film" data-class-has-second-film="show_film2" data-class-has-range="show_range" data-class-has-mask="show_mask_lane">
+        <div class="cs-tracks">
+          <div class="cs-lane cs-lane-film" data-if="show_film">
+            <span class="cs-lab cs-lab-progress" data-class-pending="film_pending"><span class="cs-spinner" data-if="film_pending" data-class-is-spinning="film_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span><span>@tr:capture.lane_lens1</span></span>
+            <div id="cs-tex-film" class="cs-tex"></div>
+          </div>
+          <div class="cs-lane cs-lane-film" data-if="show_film2">
+            <span class="cs-lab cs-lab-progress" data-class-pending="film_pending"><span class="cs-spinner" data-if="film_pending" data-class-is-spinning="film_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span><span>@tr:capture.lane_lens2</span></span>
+            <div id="cs-tex-film2" class="cs-tex"></div>
+          </div>
+          <div class="cs-lane cs-lane-motion" data-if="show_motion">
+            <span class="cs-lab">@tr:capture.lane_motion</span>
+            <div id="cs-tex-motion" class="cs-tex"></div>
+          </div>
+          <div class="cs-lane cs-lane-sharp" data-if="show_sharp">
+            <span class="cs-lab cs-lab-progress" data-class-pending="sharp_pending"><span class="cs-spinner" data-if="sharp_pending" data-class-is-spinning="sharp_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span><span>@tr:capture.lane_sharpness</span></span>
+            <div id="cs-tex-sharp" class="cs-tex"></div>
+          </div>
+          <div class="cs-lane cs-lane-mask" data-if="show_mask_lane">
+            <span class="cs-lab">@tr:capture.lane_mask</span>
+            <div id="cs-tex-mask" class="cs-tex"></div>
+          </div>
+          <div class="cs-lane cs-lane-range" data-if="show_range">
+            <span class="cs-lab">@tr:capture.lane_range</span>
+            <div id="cs-tex-range" class="cs-tex"></div>
+          </div>
+          <div class="cs-lane cs-lane-slam" data-if="show_slam_lane">
+            <span class="cs-lab">SLAM</span>
+            <div id="cs-tex-slam" class="cs-tex"></div>
+          </div>
+          <div id="cs-texcol" class="cs-track-overlay">
+            <div id="cs-playhead" class="cs-playhead" data-if="can_transport"><div class="cs-playhead-cap"></div></div>
+            <div id="cs-hit" class="cs-hit" data-pointer-drag="0"></div>
+            <div id="cs-inset" class="cs-inset">
+              <div id="cs-inset-tex" class="cs-inset-tex"></div>
+              <span class="cs-inset-label">{{inset_text}}</span>
+            </div>
           </div>
         </div>
+        <div id="cs-axis" class="cs-axis"></div>
       </div>
-      <div id="cs-axis" class="cs-axis"></div>
       <span class="cs-status">{{status_text}}</span>
     </div>
   </div>

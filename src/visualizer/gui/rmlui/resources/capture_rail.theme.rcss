@@ -26,7 +26,7 @@
 .cs-shelf-row { border-color: @{border}; border-radius: @{radius.control}dp; background-color: @{alpha(background,0.5)}; }
 .cs-shelf-row:hover { border-color: @{primary}; background-color: @{blend(surface,primary,0.12)}; }
 .cs-clip-row { border-color: @{border}; border-radius: @{radius.control}dp; background-color: @{alpha(background,0.5)}; }
-.cs-clip-row:hover { border-color: @{primary}; background-color: @{blend(surface,primary,0.12)}; }
+.cs-clip-row:hover, .cs-clip-row.is-active { border-color: @{primary}; background-color: @{blend(surface,primary,0.12)}; }
 .cs-clip-idx { color: @{text_dim}; border-color: @{border}; border-radius: @{radius.round}dp; }
 .cs-clip-name { color: @{text}; }
 .cs-clip-meta { color: @{text_dim}; }

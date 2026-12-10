@@ -32,7 +32,7 @@ def capture_modules():
             open_slam_capture_file_dialog=Mock(return_value=""),
             open_video_file_dialog=Mock(return_value=""),
         ),
-        capture=SimpleNamespace(CaptureRange=lambda: SimpleNamespace()),
+        capture=SimpleNamespace(CaptureRange=lambda: SimpleNamespace(clip_density=[])),
     )
     modules = {
         package.__name__: package,
@@ -54,6 +54,20 @@ def capture_modules():
         )
 
 
+def test_capture_empty_timeline_cannot_start_transport(capture_modules, monkeypatch):
+    state = SimpleNamespace(loading=False, source=None, frame_count=0, step=Mock(), touch=Mock())
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: state)
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+
+    panel._toggle_play()
+    panel._step_frame(1)
+
+    assert not panel._can_transport(state)
+    assert not panel._playing
+    state.step.assert_not_called()
+    state.touch.assert_not_called()
+
+
 def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_modules, monkeypatch):
     transport = Mock()
     transport.has_pending_seek.return_value = False
@@ -70,6 +84,8 @@ def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_mod
         range_out=3.0,
         clips=[{"path": "a.mp4", "start_time": 0.0}, {"path": "b.mp4", "start_time": 2.0}],
         frame=0,
+        frame_count=90,
+        frame_preview_revision=0,
         request_frame_decode=Mock(),
         touch=Mock(),
     )
@@ -785,7 +801,7 @@ def test_capture_mixed_drop_forwards_calibration_and_masks(capture_modules, tmp_
         classify_capture_drop=fake_classify,
     )
     fake_lf.capture.CaptureMaskSpec = FakeMaskSpec
-    fake_lf.capture.CaptureRange = lambda: SimpleNamespace()
+    fake_lf.capture.CaptureRange = lambda: SimpleNamespace(clip_density=[])
     fake_lf.ui.set_panel_enabled = lambda *_: None
     fake_lf.ui.set_main_panel_active_tab = lambda *_: None
     fake_lf.ui.set_bottom_dock_collapsed = lambda *_: None
@@ -1004,6 +1020,26 @@ def test_capture_discard_confirmation_is_bound_to_source(capture_modules, monkey
     ctrl.source = object()
     done("exit_popup.discard")
     assert ctrl.source is not source and action.call_count == 1
+
+
+def test_capture_waits_for_posted_sharpness_samples_before_finishing_analysis(capture_modules):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.sharpness = [0.1, 0.9]
+    ctrl.frame_count = 2
+    ctrl.frame_times = [0.0, 0.5]
+    ctrl._preview_analysis = (ctrl.source, Mock())
+    ctrl.rail_handle = Mock()
+
+    final_sample = Mock()
+    ctrl.post(final_sample)
+
+    assert not ctrl._poll_jobs()
+    ctrl._posted.pop(0)()
+    assert ctrl._poll_jobs()
+    final_sample.assert_called_once()
+
+    assert ctrl._preview_analysis is None
 
 
 def test_capture_failed_replacement_preserves_active_source(capture_modules, tmp_path):

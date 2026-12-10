@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 import math
 import os
@@ -22,7 +23,6 @@ from . import preferences as prefs
 from .camera_director import (
     CameraDirector,
     _default_export_dir,
-    _interp1d,
     _rgb255,
     _smooth,
     _work_root,
@@ -32,7 +32,6 @@ from .camera_director import (
     fmt_clock,
 )
 from .handoff import (
-    DOCK_HEIGHT_MASK,
     DOCK_HEIGHT_MATCH,
     DOCK_HEIGHT_RANGE,
     PATH_NODE,
@@ -43,7 +42,7 @@ from .handoff import (
     SlamHandoffMixin,
 )
 
-STAGES = ("Source", "Range", "Mask", "SLAM", "Train")
+STAGES = ("capture.stage_source", "capture.stage_range", "capture.stage_mask", "capture.stage_slam", "capture.stage_train")
 MONO_FRAME_PREVIEW_MAX_DIM = 640
 _NATURAL_TOKEN_RE = re.compile(r"(\d+)")
 
@@ -127,6 +126,9 @@ class CaptureController(SlamHandoffMixin):
         self.dropped_mask_paths: list[str] = []
         self.video_paths: list[str] = []
         self.clips: list[dict[str, Any]] = []
+        self._clip_trims: dict[int, tuple[int, int]] = {}
+        self._excluded_clips: set[int] = set()
+        self._manual_exclusions: list[lf.capture.CaptureSpan] | None = None
         self.stage = 1
         self.status = {1: "empty", 2: "locked", 3: "locked", 4: "locked", 5: "locked"}
         self.source = None
@@ -174,6 +176,7 @@ class CaptureController(SlamHandoffMixin):
         self.lanes_rev = 0
         self.range_rev = 0
         self.wells_rev = 0
+        self.frame_preview_revision = 0
 
         # Unified Mask state (Stage 3) — all masks are CPU uint8 lf.Tensors
         self.mask_show = True
@@ -410,7 +413,7 @@ class CaptureController(SlamHandoffMixin):
             return
         has_edits = source is not None and (
             (self.slam_phase == "done" and self.handoff_phase != "handed_off")
-            or self.range_in != 0.0 or self.range_out != self.duration or self.excluded or self.density != "all"
+            or self.range_in != 0.0 or self.range_out != self.duration or self.excluded or self.density != "all" or self.capture_range.clip_density
             or self.mask_presets != self._default_mask_presets(self.is_fisheye)
             or self.sam_single or self.sam_points or self.sam_boxes or self.mask_range_jobs
             or self._active_range_job_lens is not None or any(x is not None for x in self.static_paint)
@@ -445,6 +448,144 @@ class CaptureController(SlamHandoffMixin):
             if self.frame < start + count:
                 return i
         return len(self.clips) - 1
+
+    def review_clip_span(self, index=None):
+        if self.timeline_mode not in ("range", "mask") or len(self.clips) <= 1:
+            return None
+        return self._clip_span(self.active_clip_index() if index is None else index)
+
+    def _clip_span(self, index):
+        if not 0 <= index < len(self.clips):
+            return None
+        clip = self.clips[index]
+        first = int(clip["start_frame"])
+        stop = min(len(self.frame_times), first + int(clip["frame_count"]))
+        return (first, stop) if 0 <= first < stop else None
+
+    def clip_is_excluded(self, index):
+        return index in self._excluded_clips
+
+    def clip_trim_frames(self, span):
+        index = self.active_clip_index()
+        if self.clip_is_excluded(index):
+            return None
+        return self._clip_trims.get(index, span)
+
+    def clip_kept_frames(self, span):
+        first, stop = span
+        while first < stop and not self.capture_range.is_time_kept(self.frame_times[first]):
+            first += 1
+        while first < stop and not self.capture_range.is_time_kept(self.frame_times[stop - 1]):
+            stop -= 1
+        return (first, stop) if first < stop else None
+
+    def _frame_boundary(self, index):
+        if index <= 0:
+            return 0.0
+        if index >= len(self.frame_times):
+            return self.duration
+        return (self.frame_times[index - 1] + self.frame_times[index]) / 2.0
+
+    def _use_clip_exclusions(self):
+        # Keep the canonical range shared by masks, SLAM and export. Convert
+        # any older global trim to frame-safe exclusions before editing a clip.
+        if self.range_in == 0.0 and self.range_out == self.duration:
+            return
+        first = bisect_left(self.frame_times, self.range_in - 1e-6)
+        stop = bisect_right(self.frame_times, self.range_out + 1e-6)
+        rng = self.capture_range
+        rng.in_time, rng.out_time = 0.0, self.duration
+        if first > 0:
+            rng.exclude_span(0.0, self._frame_boundary(first), self.duration)
+        if stop < len(self.frame_times):
+            rng.exclude_span(self._frame_boundary(stop), self.duration, self.duration)
+
+    def _copy_excluded_spans(self):
+        # The binding exposes span elements by reference to the native vector.
+        return [lf.capture.CaptureSpan(span.start, span.end)
+                for span in self.capture_range.excluded_spans]
+
+    def _begin_clip_edits(self):
+        if self._manual_exclusions is None:
+            self._use_clip_exclusions()
+            self._manual_exclusions = self._copy_excluded_spans()
+
+    def _apply_clip_edits(self):
+        if self._manual_exclusions is None:
+            return
+        spans = list(self._manual_exclusions)
+        for index in tuple(self._clip_trims.keys() | self._excluded_clips):
+            span = self._clip_span(index)
+            if span is None:
+                self._clip_trims.pop(index, None)
+                self._excluded_clips.discard(index)
+                continue
+            first, stop = span
+            if index in self._excluded_clips:
+                spans.append(lf.capture.CaptureSpan(self._frame_boundary(first), self._frame_boundary(stop)))
+                continue
+            begin, end = self._clip_trims[index]
+            for a, b in ((first, begin), (end, stop)):
+                if a < b:
+                    spans.append(lf.capture.CaptureSpan(self._frame_boundary(a), self._frame_boundary(b)))
+        self.capture_range.excluded_spans = spans
+        self.capture_range.normalize(self.duration)
+
+    def _edit_manual_range(self, operation, *args):
+        if self._manual_exclusions is None:
+            operation(*args)
+            return
+        self.capture_range.excluded_spans = self._manual_exclusions
+        try:
+            operation(*args)
+            self._manual_exclusions = self._copy_excluded_spans()
+        finally:
+            self._apply_clip_edits()
+            self.capture_range.normalize(self.duration)
+
+    def toggle_clip_exclusion(self, index):
+        if self.loading or self.stage != 2 or not 0 <= index < len(self.clips):
+            return
+        if self.review_clip_span(index) is None:
+            return
+        self._begin_clip_edits()
+        if index in self._excluded_clips:
+            self._excluded_clips.remove(index)
+        else:
+            self._excluded_clips.add(index)
+        self._apply_clip_edits()
+        self._sync_range_fields()
+        self.touch()
+
+    def set_clip_edge(self, edge, seconds, clip_index=None):
+        if self.loading or self.stage != 2:
+            return
+        index = self.active_clip_index() if clip_index is None else int(clip_index)
+        span = self.review_clip_span(index)
+        if span is None:
+            (self.set_in if edge == "in" else self.set_out)(seconds)
+            return
+        if index in self._excluded_clips:
+            return
+        self._begin_clip_edits()
+        first, stop = span
+        begin, end = self._clip_trims.get(index, span)
+        frame = min(stop - 1, max(first, int(self.source.nearest_frame(0, seconds))))
+        if edge == "in":
+            begin = min(frame, end - 1)
+        else:
+            end = max(frame + 1, begin + 1)
+        self._clip_trims[index] = (begin, end)
+        self._apply_clip_edits()
+        self._sync_range_fields()
+        self.touch()
+
+    def review_frame_counts(self) -> tuple[int, int]:
+        span = self.review_clip_span()
+        if span is None:
+            return self.kept_count() if self.frame_count else 0, self.frame_count
+        first, stop = span
+        return sum(first <= frame < stop for frame in self.kept_indices()), stop - first
 
     def open(self, path: str | Sequence[str], *, initial_stage: int = 1, auto_start: bool = False,
              output_path: str = "", calibration_path: str = "",
@@ -640,16 +781,35 @@ class CaptureController(SlamHandoffMixin):
 
         self._start_preview_analysis()
 
+    @property
+    def sharpness_pending(self) -> bool:
+        return self._preview_analysis is not None and self._preview_analysis[0] is self.source
+
     def _start_preview_analysis(self) -> None:
         src = self.source
         if src is None or self._preview_analysis is not None:
             return
 
         estimate_occluders = self.is_fisheye and self.frame_count >= 16
+        is_video = self.source_kind == "video"
+
+        frame_count = src.frame_count(0)
+        stride = max(1, frame_count // 48)
+        self.sharpness = [math.nan] * frame_count
+        spans = tuple(
+            (int(clip["start_frame"]), min(frame_count, int(clip["start_frame"]) + int(clip["frame_count"])))
+            for clip in self.clips
+        ) or ((0, frame_count),)
+
+        def _publish_sharpness(first, scores):
+            if self.source is src:
+                self.sharpness[first:first + len(scores)] = scores
+                self.lanes_rev += 1
+                self.touch(rail=False)
 
         def _analysis_job():
             if self.source is not src:
-                return []
+                return
             if estimate_occluders:
                 occ = list(lf.capture.estimate_rim_occluders(src, mk.PREVIEW_PX, 20))
                 def _apply_occ(occ_val=occ):
@@ -660,11 +820,20 @@ class CaptureController(SlamHandoffMixin):
                     self.wells_rev += 1
                     self.touch()
                 self.post(_apply_occ)
-            if self.source is not src:
-                return []
-            stride = max(1, src.frame_count(0) // 48)
-            sharp = [float(v) for v in src.compute_sharpness(0, 160, stride)]
-            return sharp
+            if not is_video:
+                if self.source is src:
+                    scores = src.compute_sharpness(0, 160, stride)
+                    self.post(lambda: _publish_sharpness(0, scores))
+                return
+            for start, stop in spans:
+                indices = list(range(start, stop, stride))
+                if indices and indices[-1] != stop - 1:
+                    indices.append(stop - 1)
+                for index in indices:
+                    if self.source is not src:
+                        return
+                    score = src.compute_sharpness(0, 160, 1, index, index + 1)
+                    self.post(lambda index=index, score=score: _publish_sharpness(index, score))
 
         afut = self.pool.submit(_analysis_job)
         afut.add_done_callback(lambda _f: lf.ui.request_redraw())
@@ -783,15 +952,17 @@ class CaptureController(SlamHandoffMixin):
 
         if self._preview_analysis is not None:
             analyzed_source, job = self._preview_analysis
-            if job.done():
+            # The worker posts its last samples before marking the future done.
+            if job.done() and not self._posted:
                 self._preview_analysis = None
                 if analyzed_source is self.source:
                     try:
-                        self.sharpness = job.result()
-                        self.lanes_rev += 1
-                        changed = True
+                        job.result()
                     except Exception:
-                        pass
+                        self.sharpness = []
+                        self.lanes_rev += 1
+                    self.touch(rail=False)
+                    changed = True
                 elif not self.loading:
                     self._start_preview_analysis()
 
@@ -904,6 +1075,14 @@ class CaptureController(SlamHandoffMixin):
         self.touch()
 
     # ------------------------------------------------------------------ Stage Navigation
+    def stage_title(self) -> str:
+        return lf.ui.tr(STAGES[self.stage - 1])
+
+    def flow_text(self) -> str:
+        if not self.capture_path:
+            return lf.ui.tr("capture.no_source")
+        return f"{self.stage}/5 · {self.stage_title()}"
+
     def open_stage(self, n: int) -> None:
         if self.loading:
             return
@@ -926,14 +1105,12 @@ class CaptureController(SlamHandoffMixin):
 
     def set_timeline_mode(self, mode: str) -> None:
         if mode != self.timeline_mode:
+            match_layout_changed = (self.timeline_mode == "match") != (mode == "match")
             self.timeline_mode = mode
             self.wells_rev += 1
-            self.lanes_rev += 1
-            target_h = (
-                DOCK_HEIGHT_MASK if mode == "mask"
-                else (DOCK_HEIGHT_MATCH if mode == "match" else DOCK_HEIGHT_RANGE)
-            )
-            if self.timeline_visible and self._applied_dock_height != target_h:
+            target_h = DOCK_HEIGHT_MATCH if mode == "match" else DOCK_HEIGHT_RANGE
+            if (match_layout_changed and self.timeline_visible
+                    and self._applied_dock_height != target_h):
                 self._applied_dock_height = target_h
                 try:
                     lf.ui.set_bottom_dock_height(target_h, 220)
@@ -1007,21 +1184,17 @@ class CaptureController(SlamHandoffMixin):
         return self._accept_frame_preview(*ready)
 
     def _accept_frame_preview(self, source, index, left, right) -> bool:
-        if source is not self.source:
+        if source is not self.source or index != self.frame:
             return False
         if left is None or (source.lens_count > 1 and right is None):
-            if index != self.frame or self.frame_preview_failed:
+            if self.frame_preview_failed:
                 return False
             self.frame_preview_failed = True
             self._frame_preview_error_dismissed = False
             return True
-        # Range scrubbing can display the latest decoded image while the
-        # playhead moves. Mask controls require the exact selected frame.
-        if self.stage == 3 and index != self.frame:
-            return False
         self.displayed = (index, left, right)
-        if index == self.frame:
-            self.frame_preview_failed = False
+        self.frame_preview_failed = False
+        self.frame_preview_revision += 1
         self.wells_rev += 1
         if self.stage == 3:
             self._update_coverage()
@@ -1034,9 +1207,9 @@ class CaptureController(SlamHandoffMixin):
         idx = int(self.source.nearest_frame(0, self.playhead))
         if idx != self.frame:
             self.frame = idx
-            if decode_preview or self.stage == 3:
+            if decode_preview:
                 self.request_frame_decode(idx)
-            if self.stage == 3:
+            if self.stage == 3 and decode_preview:
                 self._update_coverage()
                 self.wells_rev += 1
         elif self.frame_preview_failed and decode_preview:
@@ -1058,29 +1231,34 @@ class CaptureController(SlamHandoffMixin):
     def set_in(self, seconds: float) -> None:
         if self.loading:
             return
-        self.capture_range.set_in(float(seconds), self.duration)
+        self._edit_manual_range(self.capture_range.set_in, float(seconds), self.duration)
         self._sync_range_fields()
         self.touch()
 
     def set_out(self, seconds: float) -> None:
         if self.loading:
             return
-        self.capture_range.set_out(float(seconds), self.duration)
+        self._edit_manual_range(self.capture_range.set_out, float(seconds), self.duration)
         self._sync_range_fields()
         self.touch()
 
     def exclude_span(self, start_s: float, end_s: float) -> None:
         if self.loading:
             return
-        self.capture_range.exclude_span(float(start_s), float(end_s), self.duration)
+        self._edit_manual_range(self.capture_range.exclude_span, float(start_s), float(end_s), self.duration)
         self._sync_range_fields()
         self.touch()
 
     def exclude_around_playhead(self, half_width_s: float = 2.0) -> None:
         if self.duration <= 0.0:
             return
-        a = max(self.range_in, self.playhead - half_width_s)
-        b = min(self.range_out, self.playhead + half_width_s)
+        lo, hi = self.range_in, self.range_out
+        span = self.review_clip_span()
+        if span is not None and self.frame_times:
+            lo = max(lo, float(self.frame_times[span[0]]))
+            hi = min(hi, float(self.frame_times[span[1] - 1]))
+        a = max(lo, self.playhead - half_width_s)
+        b = min(hi, self.playhead + half_width_s)
         if b > a:
             self.exclude_span(a, b)
 
@@ -1088,6 +1266,9 @@ class CaptureController(SlamHandoffMixin):
         if self.loading:
             return
         self.capture_range.reset(self.duration)
+        self._clip_trims.clear()
+        self._excluded_clips.clear()
+        self._manual_exclusions = None
         self.suggestion_accepted = False
         self.density = "all"
         self.capture_range.density = lf.capture.CaptureDensityMode.ALL
@@ -1100,7 +1281,7 @@ class CaptureController(SlamHandoffMixin):
         if self.suggestion is None or self.suggestion_accepted:
             return
         a, b = self.suggestion
-        self.capture_range.exclude_span(a, b, self.duration)
+        self._edit_manual_range(self.capture_range.exclude_span, a, b, self.duration)
         self.suggestion_accepted = True
         self._sync_range_fields()
         self.touch()
@@ -1110,26 +1291,44 @@ class CaptureController(SlamHandoffMixin):
             return
         if self.suggestion is not None:
             a, b = self.suggestion
-            self.capture_range.restore_span(a, b)
+            self._edit_manual_range(self.capture_range.restore_span, a, b)
         self.suggestion_accepted = False
         self._sync_range_fields()
         self.touch()
 
+    @property
+    def active_density(self) -> str:
+        if not self.clips:
+            return self.density
+        first = int(self.clips[self.active_clip_index()]["start_frame"])
+        return "every2" if any(start == first for start, _ in self.capture_range.clip_density) else "all"
+
     def set_density(self, mode: str) -> None:
-        if self.loading:
+        if self.loading or self.source is None:
             return
-        self.density = mode
-        if mode == "every2":
-            self.capture_range.density = lf.capture.CaptureDensityMode.EVERY_NTH
+        modes = lf.capture.CaptureDensityMode
+        if mode not in ("all", "every2") and not (
+            mode == "distance" and self.odometry and self.odometry.get("times_s")
+        ):
+            return
+        if self.clips:
+            if mode == "distance":
+                return
+            first = int(self.clips[self.active_clip_index()]["start_frame"])
+            overrides = {start: density for start, density in self.capture_range.clip_density if start != first}
+            if mode == "every2":
+                overrides[first] = modes.EVERY_NTH
+            self.density = "all"
+            self.capture_range.density = modes.ALL
             self.capture_range.every_n = 2
-        elif mode == "distance":
-            self.capture_range.density = lf.capture.CaptureDensityMode.BY_DISTANCE
-            self.capture_range.min_distance_m = 0.5
-        elif mode == "sharpest":
-            self.capture_range.density = lf.capture.CaptureDensityMode.SHARPEST_IN_WINDOW
-            self.capture_range.window_seconds = 1.0
+            self.capture_range.clip_density = sorted(overrides.items())
         else:
-            self.capture_range.density = lf.capture.CaptureDensityMode.ALL
+            self.density = mode
+            self.capture_range.density = {
+                "all": modes.ALL, "every2": modes.EVERY_NTH, "distance": modes.BY_DISTANCE,
+            }[mode]
+            self.capture_range.every_n = 2
+            self.capture_range.min_distance_m = 0.5
         self._sync_range_fields()
         self.touch()
 
@@ -1248,19 +1447,7 @@ class CaptureController(SlamHandoffMixin):
     def kept_indices(self) -> list[int]:
         if self.frame_count <= 0 or not self.frame_times:
             return []
-        positions = []
-        if self.density == "distance" and self.odometry and self.odometry.get("times_s"):
-            ot = self.odometry["times_s"]
-            op = self.odometry["positions_dataset"]
-            ox = [p[0] for p in op]
-            oy = [p[1] for p in op]
-            oz = [p[2] for p in op]
-            positions = [
-                (_interp1d(ot, ox, t), _interp1d(ot, oy, t), _interp1d(ot, oz, t))
-                for t in self.frame_times
-            ]
-        sharp = list(self.sharpness) if len(self.sharpness) == len(self.frame_times) else []
-        return [int(i) for i in self.capture_range.select_frame_indices(self.frame_times, positions, [], sharp)]
+        return list(self.source.select_frames(self.capture_range)) if self.source is not None else []
 
     def kept_count(self) -> int:
         return len(self.kept_indices())
@@ -1281,6 +1468,7 @@ class CaptureController(SlamHandoffMixin):
         rng.out_time = self.capture_range.out_time
         rng.excluded_spans = list(self.capture_range.excluded_spans)
         rng.density = self.capture_range.density
+        rng.clip_density = list(self.capture_range.clip_density)
         rng.every_n = self.capture_range.every_n
         rng.min_distance_m = self.capture_range.min_distance_m
         self.export_frames_status = "Exporting frames…"
@@ -1765,10 +1953,10 @@ class CaptureController(SlamHandoffMixin):
                 return True
             if self.slam_phase == "ready" and self.source is not None and mods == 0:
                 if logical_key == int(lf.ui.Key.I) and self.stage == 2:
-                    self.set_in(self.playhead)
+                    self.set_clip_edge("in", self.playhead)
                     return True
                 if logical_key == int(lf.ui.Key.O) and self.stage == 2:
-                    self.set_out(self.playhead)
+                    self.set_clip_edge("out", self.playhead)
                     return True
         except Exception:
             pass
@@ -1804,10 +1992,10 @@ class CaptureController(SlamHandoffMixin):
                 return
             if self.slam_phase == "ready" and mods == 0 and self.stage == 2:
                 if code == ord("I"):
-                    self.set_in(self.playhead)
+                    self.set_clip_edge("in", self.playhead)
                     event.stop_propagation()
                 elif code == ord("O"):
-                    self.set_out(self.playhead)
+                    self.set_clip_edge("out", self.playhead)
                     event.stop_propagation()
         except Exception:
             pass

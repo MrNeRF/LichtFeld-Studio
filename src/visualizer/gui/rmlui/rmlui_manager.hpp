@@ -327,6 +327,8 @@ namespace lfs::vis::gui {
         LFS_VIS_API bool registerInput(Rml::Context* context, const PanelInputState& input,
                                        std::function<void(const PanelInputState&)> handler, bool exclusive,
                                        std::function<bool(float, float)> pointer_blocker, InputInterceptor interceptor);
+        [[nodiscard]] Rml::Context* pointerDragOwner(SDL_Window* window) const;
+
         enum class PointerPressState { None,
                                        Accepted,
                                        Blocked };
@@ -336,6 +338,7 @@ namespace lfs::vis::gui {
             std::function<bool(float, float)> pointer_blocker;
             InputInterceptor interceptor;
             PointerPressState pointer_presses[3] = {};
+            Rml::ObserverPtr<Rml::Element> pointer_drag_targets[3];
             Rml::ObserverPtr<Rml::Element> pointer_documents[3];
             Rml::ObserverPtr<Rml::Element> drag_element;
             std::vector<SDL_Scancode> shortcuts;

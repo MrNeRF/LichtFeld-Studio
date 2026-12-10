@@ -649,6 +649,8 @@ namespace lfs::slam {
         std::vector<ClipEntry> clip_entries;
         size_t decode_clip_index = 0;
         size_t tracker_clip_index = 0;
+        size_t density_clip_index = std::numeric_limits<size_t>::max();
+        size_t density_kept_count = 0;
         uint64_t pair_index_base = 0;
         uint64_t last_emitted_pair_index = 0;
         double last_emitted_global_t = 0.0;
@@ -2250,6 +2252,25 @@ namespace lfs::slam {
                             p.decode_local_next_time = seek_local;
                         }
                     }
+                    continue;
+                }
+                if (p.density_clip_index != p.decode_clip_index) {
+                    p.density_clip_index = p.decode_clip_index;
+                    p.density_kept_count = 0;
+                }
+                auto clip_density_mode = p.options.range.density;
+                if (!p.options.range.clip_density.empty()) {
+                    const auto it = std::ranges::find(
+                        p.options.range.clip_density,
+                        static_cast<size_t>(entry.start_frame),
+                        &std::pair<size_t, io::CaptureDensityMode>::first);
+                    if (it != p.options.range.clip_density.end())
+                        clip_density_mode = it->second;
+                }
+                const size_t kept_ordinal = p.density_kept_count++;
+                if (clip_density_mode == io::CaptureDensityMode::EveryNth &&
+                    p.options.range.every_n > 1 &&
+                    (kept_ordinal % static_cast<size_t>(p.options.range.every_n)) != 0) {
                     continue;
                 }
             }
