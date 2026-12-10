@@ -360,4 +360,80 @@ namespace lfs::rendering {
                                                 execution_stream));
     }
 
+    ExportResult<lfs::core::Tensor> compositeSkyboxOverRgbaFloat(
+        const lfs::core::SkyboxSHSnapshot& skybox,
+        const EnvironmentCompositeBandParams& params,
+        const lfs::core::Tensor& rgba_float,
+        const bool flip_y,
+        const cudaStream_t stream) {
+        if (!rgba_float.is_valid() || rgba_float.ndim() != 3 ||
+            rgba_float.dtype() != lfs::core::DataType::Float32) {
+            return std::unexpected("skysphere composite requires a 3D float32 RGBA tensor");
+        }
+        const bool is_hwc = rgba_float.size(2) == 4;
+        const bool is_chw = !is_hwc && rgba_float.size(0) == 4;
+        if (!is_hwc && !is_chw) {
+            return std::unexpected("skysphere composite requires 4 RGBA channels");
+        }
+        const int height = static_cast<int>(is_hwc ? rgba_float.size(0) : rgba_float.size(1));
+        const int width = static_cast<int>(is_hwc ? rgba_float.size(1) : rgba_float.size(2));
+        if (width <= 0 || height <= 0) {
+            return std::unexpected("skysphere composite requires positive image dimensions");
+        }
+
+        const auto src_cuda = (rgba_float.device() == lfs::core::Device::CUDA
+                                   ? rgba_float
+                                   : rgba_float.cuda())
+                                  .contiguous();
+        if (!src_cuda.is_valid()) {
+            return std::unexpected("failed to upload RGBA tensor to CUDA for skysphere composite");
+        }
+
+        const lfs::core::TensorShape out_shape =
+            is_hwc ? lfs::core::TensorShape{static_cast<size_t>(height), static_cast<size_t>(width), size_t{3}}
+                   : lfs::core::TensorShape{size_t{3}, static_cast<size_t>(height), static_cast<size_t>(width)};
+        auto rgb_out = lfs::core::Tensor::empty(out_shape, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
+        if (!rgb_out.is_valid()) {
+            return std::unexpected("failed to allocate composited RGB tensor");
+        }
+
+        exportpp::SkyboxCompositeParams device_params;
+        std::memcpy(device_params.rotation, &params.camera_rotation[0][0], sizeof(device_params.rotation));
+        std::memcpy(device_params.skybox_world_to_data, &params.skybox_world_to_data[0][0],
+                    sizeof(device_params.skybox_world_to_data));
+        std::memcpy(device_params.coeffs, skybox.coeffs.data(), sizeof(device_params.coeffs));
+        device_params.degree = skybox.degree;
+        device_params.full_width = params.full_size.x > 0 ? params.full_size.x : width;
+        device_params.full_height = params.full_size.y > 0 ? params.full_size.y : height;
+        device_params.band_width = width;
+        device_params.band_height = height;
+        device_params.y_offset = params.y_offset;
+        device_params.focal_x = params.focal_x;
+        device_params.focal_y = params.focal_y;
+        device_params.center_x = params.center_x;
+        device_params.center_y = params.center_y;
+        device_params.equirect_view = params.equirectangular_view;
+        device_params.orthographic = params.orthographic;
+        const float env_rot_rad = glm::radians(params.rotation_degrees);
+        device_params.exposure_factor = std::exp2(params.exposure);
+        device_params.env_rot_cos = std::cos(env_rot_rad);
+        device_params.env_rot_sin = std::sin(env_rot_rad);
+
+        const cudaStream_t execution_stream = resolveExportStream(stream);
+        src_cuda.sync_to_stream(execution_stream);
+        rgb_out.set_stream(execution_stream);
+        if (auto status = launchStatus(
+                "composite_skybox_rgba_float_kernel",
+                exportpp::launchCompositeSkyboxRgbaFloat(device_params,
+                                                         src_cuda.ptr<float>(),
+                                                         rgb_out.ptr<float>(),
+                                                         is_hwc,
+                                                         flip_y,
+                                                         execution_stream));
+            !status) {
+            return std::unexpected(status.error());
+        }
+        return rgb_out;
+    }
+
 } // namespace lfs::rendering

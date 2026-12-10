@@ -396,4 +396,91 @@ namespace {
         }
     }
 
+    TEST(ExportEnvCompositeSkyboxTest, SkyboxOverRgbaFloatMatchesCpuReferenceForHwcChwAndFlipY) {
+        lfs::core::SkyboxSHSnapshot sky{};
+        sky.degree = 1;
+        sky.revision = 11;
+        constexpr float inv_c0 = 1.0f / 0.28209479177387814f;
+        constexpr float inv_c1 = 1.0f / 0.4886025119029199f;
+        sky.coeffs[0] = (0.40f - 0.5f) * inv_c0;
+        sky.coeffs[1] = (0.50f - 0.5f) * inv_c0;
+        sky.coeffs[2] = (0.65f - 0.5f) * inv_c0;
+        sky.coeffs[3] = 0.25f * inv_c1;
+        sky.coeffs[4] = 0.30f * inv_c1;
+        sky.coeffs[5] = 0.35f * inv_c1;
+
+        const auto rgb_host = makeRgbChw();
+        const auto alpha_host = makeAlpha();
+        const size_t plane = static_cast<size_t>(HEIGHT) * WIDTH;
+
+        std::vector<float> rgba_hwc(plane * 4u);
+        std::vector<float> rgba_chw(plane * 4u);
+        for (size_t i = 0; i < plane; ++i) {
+            const float r = rgb_host[i];
+            const float g = rgb_host[plane + i];
+            const float b = rgb_host[2u * plane + i];
+            const float a = alpha_host[i];
+            rgba_hwc[i * 4u + 0u] = r;
+            rgba_hwc[i * 4u + 1u] = g;
+            rgba_hwc[i * 4u + 2u] = b;
+            rgba_hwc[i * 4u + 3u] = a;
+            rgba_chw[0u * plane + i] = r;
+            rgba_chw[1u * plane + i] = g;
+            rgba_chw[2u * plane + i] = b;
+            rgba_chw[3u * plane + i] = a;
+        }
+
+        const Tensor hwc_gpu = Tensor::from_vector(rgba_hwc, {HEIGHT, WIDTH, 4}, lfs::core::Device::CUDA);
+        const Tensor chw_gpu = Tensor::from_vector(rgba_chw, {4, HEIGHT, WIDTH}, lfs::core::Device::CUDA);
+
+        auto params = makeParams(false);
+        params.focal_x *= 1.1f;
+        params.center_x = static_cast<float>(WIDTH) * 0.42f;
+        params.center_y = static_cast<float>(HEIGHT) * 0.31f;
+
+        for (const bool flip_y : {false, true}) {
+            auto out_hwc_res = lfs::rendering::compositeSkyboxOverRgbaFloat(sky, params, hwc_gpu, flip_y);
+            ASSERT_TRUE(out_hwc_res.has_value()) << out_hwc_res.error();
+            auto out_chw_res = lfs::rendering::compositeSkyboxOverRgbaFloat(sky, params, chw_gpu, flip_y);
+            ASSERT_TRUE(out_chw_res.has_value()) << out_chw_res.error();
+
+            const auto hwc_cpu = out_hwc_res->cpu();
+            const auto chw_cpu = out_chw_res->cpu();
+            ASSERT_EQ(hwc_cpu.shape(), lfs::core::TensorShape({HEIGHT, WIDTH, 3}));
+            ASSERT_EQ(chw_cpu.shape(), lfs::core::TensorShape({3, HEIGHT, WIDTH}));
+            const float* hp = hwc_cpu.ptr<float>();
+            const float* cp = chw_cpu.ptr<float>();
+
+            const float exposure_factor = std::exp2(params.exposure);
+            const float rot_rad = glm::radians(params.rotation_degrees);
+            for (int y = 0; y < HEIGHT; ++y) {
+                const float sample_y = flip_y ? static_cast<float>(HEIGHT - 1 - y) : static_cast<float>(y);
+                for (int x = 0; x < WIDTH; ++x) {
+                    auto dir = envmath::environmentWorldDirection(
+                        static_cast<float>(x), sample_y,
+                        static_cast<float>(WIDTH), static_cast<float>(HEIGHT),
+                        false, params.focal_x, params.focal_y, params.center_x, params.center_y,
+                        &params.camera_rotation[0][0], false);
+                    dir = envmath::rotateAroundY(dir, rot_rad);
+                    const glm::vec3 data_dir = glm::normalize(
+                        params.skybox_world_to_data * glm::vec3(dir.x, dir.y, dir.z));
+                    const auto sky_rgb = lfs::core::eval_skybox_sh_rgb(sky, data_dir.x, data_dir.y, data_dir.z);
+                    const envmath::Vec3 bg{
+                        std::max(sky_rgb[0] * exposure_factor, 0.0f),
+                        std::max(sky_rgb[1] * exposure_factor, 0.0f),
+                        std::max(sky_rgb[2] * exposure_factor, 0.0f)};
+                    const size_t idx = static_cast<size_t>(y) * WIDTH + x;
+                    const envmath::Vec3 fg{rgb_host[idx], rgb_host[plane + idx], rgb_host[2u * plane + idx]};
+                    const envmath::Vec3 ref = envmath::mix(bg, fg, alpha_host[idx]);
+                    EXPECT_NEAR(hp[idx * 3u + 0u], ref.x, 1e-5f);
+                    EXPECT_NEAR(hp[idx * 3u + 1u], ref.y, 1e-5f);
+                    EXPECT_NEAR(hp[idx * 3u + 2u], ref.z, 1e-5f);
+                    EXPECT_NEAR(cp[0u * plane + idx], ref.x, 1e-5f);
+                    EXPECT_NEAR(cp[1u * plane + idx], ref.y, 1e-5f);
+                    EXPECT_NEAR(cp[2u * plane + idx], ref.z, 1e-5f);
+                }
+            }
+        }
+    }
+
 } // namespace

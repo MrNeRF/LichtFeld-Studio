@@ -21,6 +21,7 @@
 #include "point_cloud_vulkan_renderer.hpp"
 #include "rendering/environment_image.hpp"
 #include "rendering/environment_math.hpp"
+#include "rendering/export_post_process.hpp"
 #include "rendering/image_layout.hpp"
 #include "rendering_manager.hpp"
 #include "scene/scene_manager.hpp"
@@ -3778,6 +3779,27 @@ namespace lfs::vis {
                                 request.equirectangular = render_camera->equirectangular;
                             }
 
+                            const bool gt_rgba_solid_composite = [&]() {
+                                if (!camera || !camera->has_alpha() || !trainer_manager)
+                                    return false;
+                                const auto* trainer = trainer_manager->getTrainer();
+                                if (!trainer)
+                                    return false;
+                                const auto& opt = trainer->getParams().optimization;
+                                return opt.mask_mode == lfs::core::param::MaskMode::None && opt.use_alpha_as_mask;
+                            }();
+                            const bool gt_composite_skysphere =
+                                gtComparisonUsesRGBReference(gt_mode) &&
+                                frame_settings.environment_mode == EnvironmentBackgroundMode::Skysphere &&
+                                has_learned_skybox &&
+                                render_camera.has_value() &&
+                                !gt_rgba_solid_composite &&
+                                !frame_settings.point_cloud_mode &&
+                                has_visible_gaussian_model;
+                            if (gt_composite_skysphere) {
+                                request.transparent_background = true;
+                            }
+
                             RenderedPanel compare_panel{};
                             std::string compare_error;
                             bool compare_placeholder = false;
@@ -4081,6 +4103,65 @@ namespace lfs::vis {
 
                             if (compare_panel.image || compare_panel.external_image_view != VK_NULL_HANDLE) {
                                 if (gtComparisonUsesRGBReference(gt_mode)) {
+                                    if (gt_composite_skysphere && !compare_placeholder && learned_skybox) {
+                                        std::shared_ptr<lfs::core::Tensor> rgba_image = compare_panel.image;
+                                        if (!rgba_image &&
+                                            compare_panel.external_image_view != VK_NULL_HANDLE &&
+                                            vksplat_viewport_renderer_ &&
+                                            context.vulkan_context) {
+                                            auto read = vksplat_viewport_renderer_->readOutputImageRgba(
+                                                *context.vulkan_context,
+                                                VksplatViewportRenderer::OutputSlot::SplitRight);
+                                            if (read && *read) {
+                                                rgba_image = std::move(*read);
+                                            } else {
+                                                LOG_WARN("VkSplat GT comparison skysphere readback failed: {}",
+                                                         read ? "missing image payload" : read.error());
+                                            }
+                                        }
+                                        if (rgba_image && rgba_image->is_valid() && rgba_image->ndim() == 3 &&
+                                            (rgba_image->size(2) == 4 || rgba_image->size(0) == 4)) {
+                                            const bool is_hwc = rgba_image->size(2) == 4;
+                                            const int img_h = static_cast<int>(is_hwc ? rgba_image->size(0) : rgba_image->size(1));
+                                            const int img_w = static_cast<int>(is_hwc ? rgba_image->size(1) : rgba_image->size(2));
+                                            lfs::rendering::EnvironmentCompositeBandParams env_params{};
+                                            env_params.camera_rotation = render_camera->rotation;
+                                            env_params.full_size = {img_w, img_h};
+                                            env_params.equirectangular_view = render_camera->equirectangular;
+                                            env_params.orthographic = false;
+                                            env_params.exposure = frame_settings.environment_exposure;
+                                            env_params.rotation_degrees = frame_settings.environment_rotation_degrees;
+                                            env_params.skybox_world_to_data = skyboxWorldToData(frame_ctx.scene_state);
+                                            if (render_camera->intrinsics.has_value()) {
+                                                const float sx = static_cast<float>(img_w) /
+                                                                 static_cast<float>(std::max(render_gt_size.x, 1));
+                                                const float sy = static_cast<float>(img_h) /
+                                                                 static_cast<float>(std::max(render_gt_size.y, 1));
+                                                env_params.focal_x = render_camera->intrinsics->focal_x * sx;
+                                                env_params.focal_y = render_camera->intrinsics->focal_y * sy;
+                                                env_params.center_x = render_camera->intrinsics->center_x * sx;
+                                                env_params.center_y = render_camera->intrinsics->center_y * sy;
+                                            } else {
+                                                const auto [fx, fy] = lfs::rendering::computePixelFocalLengths(
+                                                    {img_w, img_h}, frame_settings.focal_length_mm);
+                                                env_params.focal_x = fx;
+                                                env_params.focal_y = fy;
+                                                env_params.center_x = static_cast<float>(img_w) * 0.5f;
+                                                env_params.center_y = static_cast<float>(img_h) * 0.5f;
+                                            }
+                                            if (auto composited = lfs::rendering::compositeSkyboxOverRgbaFloat(
+                                                    *learned_skybox, env_params, *rgba_image,
+                                                    compare_panel.metadata.flip_y);
+                                                composited) {
+                                                compare_panel.image = std::make_shared<lfs::core::Tensor>(std::move(*composited));
+                                                compare_panel.flip_y = compare_panel.metadata.flip_y;
+                                                compare_panel.external_image_view = VK_NULL_HANDLE;
+                                                compare_panel.external_image_generation = 0;
+                                            } else {
+                                                LOG_WARN("GT comparison skysphere composite failed: {}", composited.error());
+                                            }
+                                        }
+                                    }
                                     bool compare_panel_ppisp_applied = false;
                                     if (!compare_panel.image &&
                                         compare_panel.external_image_view != VK_NULL_HANDLE &&
