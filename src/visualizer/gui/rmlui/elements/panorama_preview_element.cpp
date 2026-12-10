@@ -352,6 +352,7 @@ namespace lfs::vis::gui {
         }
         if (id == Rml::EventId::Mouseup && event.GetParameter("button", -1) == orbit_button_) {
             orbit_button_ = -1;
+            event.StopPropagation();
             return;
         }
         if (id == Rml::EventId::Mousemove && orbit_button_ >= 0 &&

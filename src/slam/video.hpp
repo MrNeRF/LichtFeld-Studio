@@ -198,6 +198,8 @@ namespace lfs::slam {
         Video(const std::filesystem::path& path, int max_width, std::stop_token stop,
               VideoOptions options = {});
         ~Video();
+        // With a finite preview deadline, the first available frame may precede
+        // minimum_timestamp once that deadline expires. Exact callers omit it.
         bool next(VideoFrame& frame, double minimum_timestamp,
                   std::chrono::steady_clock::time_point preview_deadline = std::chrono::steady_clock::time_point::max());
         void seek(double timestamp); // Offline image sampling; resets attitude history.

@@ -20,7 +20,7 @@
 .cs-playhead-cap { background-color: @{primary}; border-radius: @{radius.control}dp; }
 .cs-spinner > progress, .cs-spinner > progress fill { image-color: @{text_dim}; background-color: transparent; border-width: 0; decorator: none; }
 .cs-preview-badge { background-color: @{surface_bright}; border-color: @{border}; color: @{text}; border-radius: @{radius.round}dp; }
-.cs-preview-badge.is-hdr { background-color: @{alpha(warning,0.12)}; border-color: @{alpha(warning,0.55)}; color: @{warning}; }
-.cs-preview-badge.is-projection { background-color: @{alpha(primary,0.12)}; border-color: @{alpha(primary,0.55)}; color: @{text}; }
+.cs-preview-badge.is-hdr { background-color: @{alpha(warning,0.12)}; border-color: @{warning}; color: @{warning}; }
+.cs-preview-badge.is-projection { background-color: @{alpha(primary,0.12)}; border-color: @{primary}; color: @{text}; }
 .cs-panorama-toggle.active { background-color: @{alpha(primary,0.35)}; border-color: @{primary}; }
 .cs-panorama { background-color: @{background}; }
