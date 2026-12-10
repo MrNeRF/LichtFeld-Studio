@@ -143,9 +143,17 @@ namespace lfs::vis::gui {
                         output[count++] = a;
                     if ((sa >= 0.0f) != (sb >= 0.0f)) {
                         const float t = sa / (sa - sb);
-                        output[count++] = {a.position + (b.position - a.position) * t,
-                                           rendering::envmath::mix(a.ray, b.ray, t),
-                                           {}};
+                        auto ray = rendering::envmath::mix(a.ray, b.ray, t);
+                        if (calibration) {
+                            // Keep clipped directions on the spherical seam. Normalizing the
+                            // chord alone moves its direction past the angular boundary.
+                            const float radial = std::hypot(ray.x, ray.y);
+                            if (radial > 0.0f) {
+                                const float scale = std::sqrt(1.0f - boundary * boundary) / radial;
+                                ray = {ray.x * scale, ray.y * scale, sign * boundary};
+                            }
+                        }
+                        output[count++] = {a.position + (b.position - a.position) * t, ray, {}};
                     }
                 }
                 return std::span<const RaySample>{output.data(), count};
