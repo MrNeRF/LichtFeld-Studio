@@ -1667,13 +1667,8 @@ namespace lfs::vis::gui {
                                     const VulkanGuidePanelTarget& panel,
                                     const RenderSettings& settings,
                                     const SceneManager& scene_manager) {
-            const auto overlay = getSlamLiveOverlayData();
+            const auto overlay = getSlamLiveOverlayData(scene_manager.getScene());
             if (!overlay.active || !overlay.options.show_overlays)
-                return;
-            const auto& scene = scene_manager.getScene();
-            const auto root_uuid = core::Uuid::from_string(overlay.root_uuid);
-            const auto* root_node = root_uuid ? scene.getNodeByUuid(*root_uuid) : nullptr;
-            if (!root_node || !scene.isNodeEffectivelyVisible(root_node->id))
                 return;
 
             const float unit = std::max(0.15f, overlay.scale_unit);
@@ -1706,14 +1701,10 @@ namespace lfs::vis::gui {
             }
 
             // 2. Active tracked 3D sparse SLAM sighting rays + delicate glowing emerald landmark sparks.
-            if (overlay.options.show_sighting_rays && overlay.has_sighting_origin) {
+            if (overlay.options.show_sighting_rays) {
                 const glm::vec4 ray_col(0.16f, 0.96f, 0.62f, 0.24f);
-                const bool per_ray_origin =
-                    overlay.sighting_ray_origins.size() == overlay.sighting_ray_targets.size();
-                for (size_t i = 0; i < overlay.sighting_ray_targets.size(); ++i) {
-                    const glm::vec3 origin = per_ray_origin ? overlay.sighting_ray_origins[i]
-                                                            : overlay.sighting_origin;
-                    addProjectedOverlayLine(params, panel, settings, origin, overlay.sighting_ray_targets[i],
+                for (const auto& ray : overlay.sighting_rays) {
+                    addProjectedOverlayLine(params, panel, settings, ray.origin, ray.target,
                                             ray_col, 1.05f, true);
                 }
             }
@@ -2402,11 +2393,8 @@ namespace lfs::vis::gui {
                     const float radius = unit * 0.25f + ring.max_radius * p;
                     const float alpha = std::pow(1.0f - p, 1.3f) * 0.95f;
                     const glm::vec4 rcol(0.18f, 0.98f, 0.62f, alpha);
-                    const glm::vec3 up = glm::normalize(ring.up);
-                    const glm::vec3 ref = std::abs(up.y) < 0.9f ? glm::vec3(0.0f, 1.0f, 0.0f)
-                                                                : glm::vec3(1.0f, 0.0f, 0.0f);
-                    const glm::vec3 u = glm::normalize(glm::cross(up, ref));
-                    const glm::vec3 v = glm::normalize(glm::cross(up, u));
+                    const glm::vec3 u(0.0f, 0.0f, -1.0f);
+                    const glm::vec3 v(-1.0f, 0.0f, 0.0f);
                     constexpr int kSegs = 48;
                     glm::vec3 prev = ring.center + u * radius;
                     for (int s = 1; s <= kSegs; ++s) {

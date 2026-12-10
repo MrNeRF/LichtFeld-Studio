@@ -363,7 +363,7 @@ TEST(SlamScenePublisherTest, VisualOptionsToggleOverlaysWavefrontAndSparseGapFil
     ASSERT_NO_THROW(publisher.publishSnapshot(s, scene, true));
 
     // Defaults: overlays active, trajectory populated, sparse gap-fill visible, cyan wavefront active.
-    auto overlay = lfs::vis::getSlamLiveOverlayData();
+    auto overlay = lfs::vis::getSlamLiveOverlayData(scene);
     EXPECT_TRUE(overlay.active);
     EXPECT_TRUE(overlay.options.show_overlays);
     EXPECT_FALSE(overlay.trajectory_segments.empty());
@@ -390,7 +390,7 @@ TEST(SlamScenePublisherTest, VisualOptionsToggleOverlaysWavefrontAndSparseGapFil
     opts.show_scan_beam = false;
     opts.show_sighting_rays = false;
     publisher.setVisualOptions(opts);
-    overlay = lfs::vis::getSlamLiveOverlayData();
+    overlay = lfs::vis::getSlamLiveOverlayData(scene);
     EXPECT_TRUE(overlay.active);
     EXPECT_TRUE(overlay.trajectory_segments.empty());
     EXPECT_FALSE(overlay.options.show_scan_beam);
@@ -400,7 +400,7 @@ TEST(SlamScenePublisherTest, VisualOptionsToggleOverlaysWavefrontAndSparseGapFil
     // Master overlay switch clears live overlay data immediately.
     opts.show_overlays = false;
     publisher.setVisualOptions(opts);
-    overlay = lfs::vis::getSlamLiveOverlayData();
+    overlay = lfs::vis::getSlamLiveOverlayData(scene);
     EXPECT_FALSE(overlay.active);
 
     // Turning sparse gap-fill off hides the sparse cloud when dense surface exists, and back on restores it.
@@ -413,9 +413,76 @@ TEST(SlamScenePublisherTest, VisualOptionsToggleOverlaysWavefrontAndSparseGapFil
     opts.show_trajectory_ribbon = true;
     publisher.setVisualOptions(opts);
     EXPECT_TRUE(sparse_node->visible);
-    overlay = lfs::vis::getSlamLiveOverlayData();
+    overlay = lfs::vis::getSlamLiveOverlayData(scene);
     EXPECT_TRUE(overlay.active);
     EXPECT_FALSE(overlay.trajectory_segments.empty());
+}
+
+TEST(SlamScenePublisherTest, FinishedTrajectoryFollowsSceneScale) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    auto opts = publisher.visualOptions();
+    opts.scan_wavefront = false;
+    publisher.setVisualOptions(opts);
+
+    auto snapshot = makeSnapshot(1, 1, {}, 0);
+    snapshot->running = false;
+    lfs::slam::CameraSample cam0;
+    cam0.id = 0;
+    cam0.center = {0.0, 0.0, 0.0};
+    lfs::slam::CameraSample cam1;
+    cam1.id = UINT32_MAX;
+    cam1.center = {0.0, 0.0, 0.5};
+    const double diagonal = std::sqrt(0.5);
+    cam1.rotation = glm::dmat3(diagonal, 0.0, -diagonal,
+                               0.0, 1.0, 0.0,
+                               diagonal, 0.0, diagonal);
+    snapshot->trajectory = {cam0, cam1};
+    snapshot->cameras = {cam1};
+    publisher.publishSnapshot(snapshot, scene, true);
+
+    const auto* root = scene.getNode("Camera Tracking");
+    ASSERT_NE(root, nullptr);
+    const auto original_transform = scene.getNodeTransform(root->id);
+    const auto before = lfs::vis::getSlamLiveOverlayData(scene);
+    ASSERT_EQ(before.trajectory_segments.size(), 1);
+    ASSERT_EQ(before.trajectory_segments.front().size(), 2);
+    EXPECT_FALSE(publisher.tickVisuals());
+
+    auto scaled_transform = original_transform;
+    scaled_transform[1] *= 8.0f;
+    scaled_transform[2] *= 4.0f;
+    scene.setNodeTransform(root->id, scaled_transform);
+    const auto after = lfs::vis::getSlamLiveOverlayData(scene);
+    ASSERT_EQ(after.trajectory_segments.size(), 1);
+    ASSERT_EQ(after.trajectory_segments.front().size(), 2);
+    const auto& original = before.trajectory_segments.front();
+    const auto& scaled = after.trajectory_segments.front();
+    EXPECT_NEAR(glm::distance(scaled[0], scaled[1]), 4.0f * glm::distance(original[0], original[1]), 1e-5f);
+    EXPECT_GT(after.scale_unit, before.scale_unit);
+    ASSERT_EQ(before.live_frustums.size(), 1);
+    ASSERT_EQ(after.live_frustums.size(), 1);
+    const auto& frustum = after.live_frustums.front();
+    EXPECT_NEAR(glm::distance(frustum.center, scaled.back()), 0.0f, 1e-5f);
+    EXPECT_NEAR(glm::dot(frustum.right, frustum.forward), 0.0f, 1e-5f);
+    EXPECT_NEAR(glm::dot(frustum.down, frustum.forward), 0.0f, 1e-5f);
+    EXPECT_NEAR(glm::dot(frustum.right, frustum.down), 0.0f, 1e-5f);
+    EXPECT_NEAR(glm::length(frustum.forward), 1.0f, 1e-5f);
+
+    scene.setNodeVisibility(root->id, false);
+    EXPECT_FALSE(lfs::vis::getSlamLiveOverlayData(scene).active);
+    scene.setNodeVisibility(root->id, true);
+    EXPECT_TRUE(lfs::vis::getSlamLiveOverlayData(scene).active);
+    EXPECT_FALSE(publisher.tickVisuals());
+
+    scene.setNodeTransform(root->id, original_transform);
+    const auto restored = lfs::vis::getSlamLiveOverlayData(scene);
+    ASSERT_EQ(restored.trajectory_segments.size(), 1);
+    ASSERT_EQ(restored.trajectory_segments.front().size(), original.size());
+    const auto& restored_points = restored.trajectory_segments.front();
+    for (size_t i = 0; i < original.size(); ++i)
+        EXPECT_NEAR(glm::distance(restored_points[i], original[i]), 0.0f, 1e-5f);
+    EXPECT_FALSE(publisher.tickVisuals());
 }
 
 TEST(SlamScenePublisherTest, DualFisheyeRigPublishesPerLensModelsAndWideAngleVisibility) {
@@ -508,7 +575,7 @@ TEST(SlamScenePublisherTest, DualFisheyeRigPublishesPerLensModelsAndWideAngleVis
     EXPECT_EQ(cam_node_1->camera->camera_model_type(), lfs::core::CameraModelType::FISHEYE);
 
     // Verify live overlay frustums preserve per-lens model types and true angular FOVs.
-    const auto overlay = lfs::vis::getSlamLiveOverlayData();
+    const auto overlay = lfs::vis::getSlamLiveOverlayData(scene);
     ASSERT_EQ(overlay.live_frustums.size(), 2u);
     EXPECT_EQ(overlay.live_frustums[0].model_type, lfs::core::CameraModelType::THIN_PRISM_FISHEYE);
     EXPECT_EQ(overlay.live_frustums[1].model_type, lfs::core::CameraModelType::FISHEYE);
@@ -517,8 +584,7 @@ TEST(SlamScenePublisherTest, DualFisheyeRigPublishesPerLensModelsAndWideAngleVis
 
     // All 3 landmarks (front, wide side past 90 deg, and rear seen by lens 1) must be visible.
     EXPECT_EQ(overlay.active_landmarks.size(), 3u);
-    EXPECT_EQ(overlay.sighting_ray_targets.size(), 3u);
-    EXPECT_EQ(overlay.sighting_ray_origins.size(), 3u);
+    EXPECT_EQ(overlay.sighting_rays.size(), 3u);
 }
 
 TEST(SlamScenePublisherTest, AutoIndoorCeilingCutawayStaysOffForOutdoorTreeCanopy) {

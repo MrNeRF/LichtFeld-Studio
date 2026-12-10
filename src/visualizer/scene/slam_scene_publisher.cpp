@@ -20,6 +20,7 @@
 #include "visualizer/app_store.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -27,6 +28,7 @@
 #include <deque>
 #include <limits>
 #include <map>
+#include <optional>
 #include <slam/session.hpp>
 #include <stdexcept>
 #include <unordered_set>
@@ -1085,31 +1087,22 @@ namespace lfs::vis {
         }
 
         void publishOverlaySnapshot(core::Scene* scene, const slam::Snapshot* latest) {
-            if (!started_ || !scene || scene != scene_ || !visual_options_.show_overlays) {
-                clearSlamLiveOverlayData(this);
-                return;
-            }
-            const auto* root = scene->getNodeByUuid(root_);
-            if (!root || !scene->isNodeEffectivelyVisible(root->id)) {
+            const auto* root = started_ && scene && scene == scene_ ? scene->getNodeByUuid(root_) : nullptr;
+            if (!root || !visual_options_.show_overlays) {
                 clearSlamLiveOverlayData(this);
                 return;
             }
 
-            const glm::mat4 root_world =
-                rendering::dataWorldTransformToVisualizerWorld(scene->getWorldTransform(root->id));
-            const float world_scale = std::max(1e-4f, glm::length(glm::vec3(root_world[0])));
-            const auto to_vis = [&](const glm::dvec3& p_map) -> glm::vec3 {
-                return glm::vec3(root_world * glm::vec4(static_cast<float>(p_map.x),
-                                                        static_cast<float>(p_map.y),
-                                                        static_cast<float>(p_map.z), 1.0f));
-            };
+            const auto root_world = rendering::dataWorldTransformToVisualizerWorld(scene->getWorldTransform(root->id));
+            const float world_scale = slamOverlayWorldScale(root_world);
 
             SlamLiveOverlayData overlay;
             overlay.active = true;
             overlay.running = latest ? latest->running : false;
             overlay.has_lidar = latest && latest->calibration_source.find("LiDAR") != std::string::npos;
             overlay.tracking_lost = latest && latest->state == "Lost";
-            overlay.root_uuid = root_.to_string();
+            overlay.root_uuid = root_;
+            overlay.map_scale_unit = scene_h_cam_;
             overlay.scale_unit = std::max(0.15f, scene_h_cam_ * world_scale);
             overlay.options = visual_options_;
 
@@ -1125,23 +1118,16 @@ namespace lfs::vis {
                 }
                 return nullptr;
             };
+            std::array<bool, 2> lens_visible{};
             const auto push_live_frustum = [&](const uint32_t cam_id, const unsigned lens_index) {
                 auto it = camera_nodes_.find(cam_id);
                 if (it == camera_nodes_.end())
                     return;
-                const auto* cam_node = scene->getNodeByUuid(it->second);
-                if (!cam_node || !scene->isNodeEffectivelyVisible(cam_node->id))
-                    return;
-                const glm::mat4 cam_vis =
-                    rendering::dataWorldTransformToVisualizerWorld(scene->getWorldTransform(cam_node->id));
+                SlamLiveOverlayData::LiveFrustum fr;
+                fr.camera_uuid = it->second;
+                lens_visible[lens_index] = resolveSlamFrustumPose(*scene, fr);
                 const auto* sample = find_live_sample(cam_id);
                 const auto resolved = resolveSlamSampleLens(sample, latest);
-
-                SlamLiveOverlayData::LiveFrustum fr;
-                fr.center = glm::vec3(cam_vis[3]);
-                fr.right = glm::normalize(glm::vec3(cam_vis[0]));
-                fr.down = glm::normalize(glm::vec3(cam_vis[1]));
-                fr.forward = glm::normalize(glm::vec3(cam_vis[2]));
                 fr.lens_index = lens_index;
                 fr.model_type = resolved.model_type;
                 if (resolved.spec.shape == core::CameraLensShape::Fisheye) {
@@ -1179,7 +1165,7 @@ namespace lfs::vis {
                     const auto& c = trajectory_poses_[i].center;
                     if (!std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.z))
                         continue;
-                    const glm::vec3 v = to_vis(c);
+                    const glm::vec3 v(c);
                     if (seg.empty() || glm::length(v - seg.back()) > 1e-4f)
                         seg.push_back(v);
                 }
@@ -1197,7 +1183,7 @@ namespace lfs::vis {
 
                 struct VisibleLandmark {
                     glm::vec3 point;
-                    glm::vec3 origin;
+                    unsigned lens_index;
                 };
                 std::vector<VisibleLandmark> visible;
                 visible.reserve(256);
@@ -1206,6 +1192,8 @@ namespace lfs::vis {
                 for (size_t i = 0; i < n_sp; i += stride) {
                     const glm::vec3 pw = glm::vec3(root_world * glm::vec4(cached_sparse_map_pts_[i], 1.0f));
                     for (const auto& fr : overlay.live_frustums) {
+                        if (!lens_visible[fr.lens_index])
+                            continue;
                         const glm::vec3 d = pw - fr.center;
                         const float d2 = glm::dot(d, d);
                         if (d2 < min_d2 || d2 > max_d2)
@@ -1236,7 +1224,7 @@ namespace lfs::vis {
                             }
                         }
                         if (in_fov) {
-                            visible.push_back({pw, fr.center});
+                            visible.push_back({cached_sparse_map_pts_[i], fr.lens_index});
                             break;
                         }
                     }
@@ -1258,15 +1246,11 @@ namespace lfs::vis {
 
                 constexpr size_t kMaxSightingRays = 26;
                 if (visual_options_.show_sighting_rays && !selected.empty()) {
-                    overlay.sighting_origin = overlay.live_frustums.front().center;
-                    overlay.has_sighting_origin = true;
                     const size_t n_rays = std::min(kMaxSightingRays, selected.size());
-                    overlay.sighting_ray_targets.reserve(n_rays);
-                    overlay.sighting_ray_origins.reserve(n_rays);
+                    overlay.sighting_rays.reserve(n_rays);
                     for (size_t k = 0; k < n_rays; ++k) {
                         const size_t idx = n_rays == 1 ? 0 : (k * (selected.size() - 1)) / (n_rays - 1);
-                        overlay.sighting_ray_targets.push_back(selected[idx].point);
-                        overlay.sighting_ray_origins.push_back(selected[idx].origin);
+                        overlay.sighting_rays.push_back({selected[idx].point, selected[idx].lens_index});
                     }
                 }
                 if (!visual_options_.show_active_landmarks)
@@ -2239,12 +2223,13 @@ namespace lfs::vis {
                         const auto* root_node = scene->getNodeByUuid(root_);
                         const glm::mat4 root_vis = rendering::dataWorldTransformToVisualizerWorld(
                             root_node ? scene->getWorldTransform(root_node->id) : glm::mat4(1.0f));
-                        const float world_scale = std::max(1e-4f, glm::length(glm::vec3(root_vis[0])));
-                        const float unit = std::max(0.25f, scene_h_cam_ * world_scale);
-                        const double now_s = steadyClockSec();
-                        const glm::vec3 center = glm::vec3(cam_vis[3]) - glm::vec3(0.0f, 0.25f * unit, 0.0f);
-                        loop_rings_.push_back({center, glm::vec3(0.0f, 1.0f, 0.0f), now_s, unit * 2.8f});
-                        loop_rings_.push_back({center, glm::vec3(0.0f, 1.0f, 0.0f), now_s + 0.35, unit * 2.2f});
+                        const float det = glm::determinant(glm::mat3(root_vis));
+                        if (std::isfinite(det) && det != 0.0f) {
+                            const double now_s = steadyClockSec();
+                            const glm::vec3 center(glm::inverse(root_vis) * cam_vis[3]);
+                            loop_rings_.push_back({center, now_s, 2.8f});
+                            loop_rings_.push_back({center, now_s + 0.35, 2.2f});
+                        }
                     }
                 }
             } else if (latest->loop_closures < last_loop_closures_) {
@@ -2510,7 +2495,7 @@ namespace lfs::vis {
             }
         }
         const auto to_array = [](const glm::vec3& v) { return std::array<float, 3>{v.x, v.y, v.z}; };
-        const float world_scale = std::max(1e-4f, glm::length(glm::vec3(world[0])));
+        const float world_scale = slamOverlayWorldScale(world);
         SlamViewportState result;
         result.center = to_array(center);
         result.forward = to_array(glm::normalize(glm::vec3(world[2])));

@@ -6,10 +6,14 @@
 
 #include "core/camera_types.h"
 #include "core/export.hpp"
+#include "core/uuid.hpp"
 
 #include <glm/glm.hpp>
-#include <string>
 #include <vector>
+
+namespace lfs::core {
+    class Scene;
+}
 
 namespace lfs::vis {
 
@@ -32,11 +36,13 @@ namespace lfs::vis {
         bool running = false;
         bool has_lidar = false;
         bool tracking_lost = false;
-        std::string root_uuid;
+        core::Uuid root_uuid;
+        float map_scale_unit = 1.0f;
         float scale_unit = 1.0f;
         SlamVisualOptions options{};
 
         struct LiveFrustum {
+            core::Uuid camera_uuid;
             glm::vec3 center{0.0f};
             glm::vec3 right{1.0f, 0.0f, 0.0f};
             glm::vec3 down{0.0f, -1.0f, 0.0f};
@@ -50,19 +56,20 @@ namespace lfs::vis {
         };
         std::vector<LiveFrustum> live_frustums;
 
-        // Connected trajectory ribbons in visualizer world coordinates.
+        // Stored in map coordinates, resolved to visualizer world coordinates when read.
         std::vector<std::vector<glm::vec3>> trajectory_segments;
 
-        // Active tracked 3D sparse SLAM landmarks in front of the live camera (visualizer world).
+        // Landmark positions and ray targets are stored in map coordinates.
         std::vector<glm::vec3> active_landmarks;
-        std::vector<glm::vec3> sighting_ray_targets;
-        std::vector<glm::vec3> sighting_ray_origins;
-        glm::vec3 sighting_origin{0.0f};
-        bool has_sighting_origin = false;
+        struct SightingRay {
+            glm::vec3 target;
+            unsigned lens_index;
+            glm::vec3 origin{0.0f};
+        };
+        std::vector<SightingRay> sighting_rays;
 
         struct LoopRing {
             glm::vec3 center{0.0f};
-            glm::vec3 up{0.0f, 1.0f, 0.0f};
             double start_sec = 0.0;
             float max_radius = 3.0f;
         };
@@ -71,6 +78,8 @@ namespace lfs::vis {
 
     LFS_VIS_API void setSlamLiveOverlayData(const void* owner, SlamLiveOverlayData data);
     LFS_VIS_API void clearSlamLiveOverlayData(const void* owner);
-    LFS_VIS_API SlamLiveOverlayData getSlamLiveOverlayData();
+    float slamOverlayWorldScale(const glm::mat4& world);
+    bool resolveSlamFrustumPose(const core::Scene& scene, SlamLiveOverlayData::LiveFrustum& frustum);
+    LFS_VIS_API SlamLiveOverlayData getSlamLiveOverlayData(const core::Scene& scene);
 
 } // namespace lfs::vis
