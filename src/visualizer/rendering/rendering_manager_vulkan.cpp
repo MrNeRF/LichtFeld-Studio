@@ -5702,7 +5702,8 @@ namespace lfs::vis {
         if (temporal_sample_ && model == temporal_sample_.get()) {
             const auto& logits = state.combined_model->opacity_raw();
             logits.sync_to_stream(core::getCurrentCUDAStream());
-            selection = selection.logical_and(logits.reshape(selection.shape()).gt(core::temporal_hidden_logit));
+            const auto visible = logits.reshape(selection.shape()).gt(core::temporal_hidden_logit);
+            selection = selection.logical_and(visible.device() == selection.device() ? visible : visible.to(selection.device()));
         }
         if (isolated && !model->lod_tree && state.has_selection && state.selection_mask) {
             const auto* trainer = scene_manager.getTrainerManager();

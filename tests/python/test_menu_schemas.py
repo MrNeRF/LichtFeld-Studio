@@ -320,6 +320,10 @@ def test_menu_helpers_and_builtin_schemas(monkeypatch):
     )
     select_items[3]["callback"]()
     assert settings.isolate_selected_gaussians
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(select_mod.lf, "get_render_settings", lambda: None)
+        select_items[3]["callback"]()
+        assert not select_mod.SelectMenu().menu_items()[3]["enabled"]
     assert select_items[5]["callback"]()
     assert state["main_panel_active_tab"] == "lfs.rendering"
     assert revealed == [True]

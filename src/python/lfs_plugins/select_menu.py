@@ -63,6 +63,14 @@ class SelectMenu:
         selection_tool_active = _is_selection_tool_active()
         settings = lf.get_render_settings()
         isolated = bool(getattr(settings, "isolate_selected_gaussians", False))
+        set_preview = getattr(settings, "_set_without_session_dirty", None)
+
+        def toggle_isolation():
+            current = lf.get_render_settings()
+            setter = getattr(current, "_set_without_session_dirty", None)
+            if callable(setter):
+                setter("isolate_selected_gaussians", not current.isolate_selected_gaussians)
+
         action = lf.keymap.Action
 
         return [
@@ -86,9 +94,9 @@ class SelectMenu:
             ),
             menu_toggle(
                 tr("menu.select.isolate_gaussians"),
-                lambda: settings._set_without_session_dirty("isolate_selected_gaussians", not isolated),
+                toggle_isolation,
                 selected=isolated,
-                enabled=settings is not None and (isolated or (can_edit and has_selection)),
+                enabled=callable(set_preview) and (isolated or (can_edit and has_selection)),
             ),
             menu_separator(),
             menu_action(

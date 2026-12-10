@@ -362,12 +362,12 @@ namespace lfs::vis::tools {
         if (!tool_context_) {
             return;
         }
-        if (op::operators().isModal(op::BuiltinOp::SelectionStroke)) {
+        const bool had_stroke = op::operators().isModal(op::BuiltinOp::SelectionStroke);
+        if (had_stroke)
             op::operators().cancelModalOperator();
-            return;
-        }
         if (auto* const sm = tool_context_->getSceneManager()) {
-            if (auto* const service = sm->getSelectionService()) {
+            if (auto* const service = sm->getSelectionService();
+                service && (!had_stroke || service->isInteractiveSelectionActive())) {
                 service->cancelInteractiveSelection();
             }
         }
