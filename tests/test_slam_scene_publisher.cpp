@@ -459,7 +459,13 @@ TEST(SlamScenePublisherTest, FinishedTrajectoryFollowsSceneScale) {
 
     scene.setNodeTransform(root->id, original_transform);
     ASSERT_TRUE(publisher.tickVisuals());
-    EXPECT_EQ(lfs::vis::getSlamLiveOverlayData().trajectory_segments, before.trajectory_segments);
+    const auto restored = lfs::vis::getSlamLiveOverlayData();
+    ASSERT_EQ(restored.trajectory_segments.size(), 1);
+    ASSERT_EQ(restored.trajectory_segments.front().size(), original.size());
+    const auto& restored_points = restored.trajectory_segments.front();
+    for (size_t i = 0; i < original.size(); ++i)
+        EXPECT_NEAR(glm::distance(restored_points[i], original[i]), 0.0f, 1e-5f);
+    EXPECT_FALSE(publisher.tickVisuals());
 }
 
 TEST(SlamScenePublisherTest, DualFisheyeRigPublishesPerLensModelsAndWideAngleVisibility) {
