@@ -327,13 +327,18 @@ def test_people_proposal_is_applied_to_both_lenses_in_one_edit(lf):
     studio.people_proposal = capture.PeopleProposal(
         studio.source, studio.frame, {}, masks={0: mask, 1: mask}, ready=True)
 
-    # Moving to a different frame invalidates even a completed proposal.
+    # Applying a proposal to a different frame must leave both lenses untouched.
     studio.frame = 5
     studio.apply_people()
     assert not studio.frame_add and not edits
 
     studio.frame = 4
+    studio.frame_erase[0, 4] = mask
+    assert not capture.mk.any_nonzero(studio.user_paint(0, 4, include_people=True))
+    assert capture.mk.any_nonzero(studio.user_paint(1, 4, include_people=True))
     studio.apply_people()
+    assert not capture.mk.any_nonzero(studio.user_paint(0, 4))
+    assert capture.mk.any_nonzero(studio.user_paint(1, 4))
     assert set(studio.frame_add) == {(0, 4), (1, 4)}
     assert len(edits) == 1
     _, restore, before, after, _ = edits[0]
@@ -341,3 +346,26 @@ def test_people_proposal_is_applied_to_both_lenses_in_one_edit(lf):
     assert not studio.frame_add
     restore(studio, after)
     assert set(studio.frame_add) == {(0, 4), (1, 4)}
+
+def test_people_request_is_discarded_when_sam_worker_retires(lf, monkeypatch):
+    from lfs_plugins.capture import controller as capture
+
+    studio = capture.CaptureController()
+    studio.source = object()
+    studio.stage, studio.frame, studio.slam_phase = 3, 4, "ready"
+    studio.people_proposal = capture.PeopleProposal(studio.source, studio.frame, {})
+    studio.people_status = "Searching"
+    studio.touch = lambda **_kwargs: None
+    sam = types.SimpleNamespace(request=0, busy=True, phase="closing", mask=None, key=None)
+
+    def poll():
+        sam.busy = False
+        sam.phase = "idle"
+        return False
+
+    sam.poll = poll
+    monkeypatch.setattr(studio, "sam", sam)
+    assert studio._poll_sam()
+    assert studio.people_proposal is None
+    assert not studio.people_status
+    assert not studio.frame_add

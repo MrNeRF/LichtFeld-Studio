@@ -18,7 +18,7 @@ from .utils import refresh_scene_sidecars
 from .preview_geometry import (FILMSTRIP_WIDTH_DP, clamp_filmstrip_width, thumbnail_row_dp,
                                visible_thumbnail_range, view_to_source, source_to_view)
 from .preview_metadata import PreviewMetadata, SourceChangedError
-from .preview_masking import FrameMaskEditor, MaskApply
+from .preview_masking import FrameMaskEditor, MaskApply, PERSON_DESCRIPTION
 from . import mask_overlay_preferences
 from .bert_tokenizer import BertTokenizer
 from .default_reset import LabelDefaultReset
@@ -43,7 +43,7 @@ ZOOM_MAX = 10.0
 PRECISE_SCROLL_STEP = 32.0
 THUMB_MAX_PX = 256
 SEMANTIC_CATEGORIES = {
-    "person": "person", "car": "car", "bicycle": "bicycle", "motorcycle": "motorcycle",
+    "person": PERSON_DESCRIPTION, "car": "car", "bicycle": "bicycle", "motorcycle": "motorcycle",
     "bus": "bus", "truck": "truck", "boat": "boat", "dog": "dog", "cat": "cat",
     "plant": "potted plant", "chair": "chair", "bottle": "bottle",
     "backpack": "backpack", "suitcase": "suitcase", "sky": "sky",

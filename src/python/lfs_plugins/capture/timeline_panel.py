@@ -538,10 +538,7 @@ class CaptureTimelinePanel(Panel):
             occ = s.occluders[lens] if s.mask_presets.get("rim", False) else None
             op = s.sam_mask_for(lens, idx)
             pts = s.sam_points.get((lens, idx), []) if s.mask_show else []
-            paint = s.user_paint(lens, idx)
-            people = s.people_preview_for(lens, idx) if s.mask_show else None
-            if people is not None:
-                paint = people if paint is None else paint.maximum(people)
+            paint = s.user_paint(lens, idx, include_people=s.mask_show)
             static = s._static_paint_for(idx)[lens]
             comp = mk.compose_mask_well(
                 frame,

@@ -20,6 +20,7 @@ from typing import Any
 import lichtfeld as lf
 
 from ..bert_tokenizer import BertTokenizer
+from ..preview_masking import DEFAULT_SEMANTIC_CONFIDENCE, PERSON_DESCRIPTION
 from ..rml_keys import native_key
 from . import masks as mk
 from . import preferences as prefs
@@ -58,6 +59,7 @@ class PeopleProposal:
     next_lens: int = 0
     masks: dict[int, lf.Tensor] = field(default_factory=dict)
     ready: bool = False
+    limited: bool = False
 
 
 def _natural_sort_key(path: str) -> list[tuple[int, Any]]:
@@ -1601,10 +1603,13 @@ class CaptureController(SlamHandoffMixin):
             return self.clip_paint.setdefault(index, [None, None])
         return self.clip_paint.get(index, (None, None))
 
-    def user_paint(self, lens: int, frame_idx: int) -> lf.Tensor | None:
+    def user_paint(self, lens: int, frame_idx: int, *, include_people: bool = False) -> lf.Tensor | None:
         st = self._static_paint_for(frame_idx)[lens]
         add = self.frame_add.get((lens, frame_idx))
         erase = self.frame_erase.get((lens, frame_idx))
+        people = self.people_preview_for(lens, frame_idx) if include_people else None
+        if people is not None:
+            add = self._merge_people_paint(lens, add, people)
         if add is None and erase is None:
             return st
         if st is None and erase is None:
@@ -2036,8 +2041,8 @@ class CaptureController(SlamHandoffMixin):
         try:
             if self._people_tokenizer is None:
                 self._people_tokenizer = BertTokenizer.load()
-            semantic = {"descriptions": [list(self._people_tokenizer.encode("person"))],
-                        "confidence": 0.4}
+            semantic = {"descriptions": [list(self._people_tokenizer.encode(PERSON_DESCRIPTION))],
+                        "confidence": DEFAULT_SEMANTIC_CONFIDENCE / 100.0}
         except (OSError, EOFError, ValueError):
             self.people_status = lf.ui.tr("image_preview.sam_semantic_resource_error")
             self.touch()
@@ -2045,7 +2050,7 @@ class CaptureController(SlamHandoffMixin):
         proposal = PeopleProposal(self.source, self.frame, semantic)
         self.people_proposal = proposal
         self.mask_show = True
-        self.people_status = lf.ui.tr("image_preview.sam_loading")
+        self.people_status = lf.ui.tr("image_preview.sam_predicting")
         self.sam.phase = "queued"
         self.post(lambda: self._submit_people_lens(proposal))
         self.touch()
@@ -2070,13 +2075,14 @@ class CaptureController(SlamHandoffMixin):
                 raise RuntimeError(lf.ui.tr("capture.err_sam_failed"))
         except Exception as error:
             self.cancel_people()
-            self.people_status = lf.ui.tr("capture.err_mask_tracking").format(error=error)
+            self.people_status = str(error)
             self.touch()
 
     def cancel_people(self) -> None:
         proposal, self.people_proposal = self.people_proposal, None
         if proposal is not None and not proposal.ready:
-            self.sam.close()
+            if self.sam.request or self.sam.phase == "queued":
+                self.sam.close()
             self.sam.mask = None
             self.sam.key = None
         self.people_status = ""
@@ -2089,6 +2095,10 @@ class CaptureController(SlamHandoffMixin):
             return proposal.masks.get(lens)
         return None
 
+    def _merge_people_paint(self, lens: int, add: lf.Tensor | None, people: lf.Tensor) -> lf.Tensor:
+        h, w = self._lens_shape(lens)
+        return lf.capture.combine_paint_masked_u8(h, w, add, people, None)
+
     def apply_people(self) -> None:
         proposal = self.people_proposal
         if proposal is None or not proposal.ready or not self._people_context_matches(proposal):
@@ -2099,9 +2109,7 @@ class CaptureController(SlamHandoffMixin):
         after = {}
         for lens, mask in proposal.masks.items():
             add, erase = before[lens]
-            h, w = self._lens_shape(lens)
-            add = lf.capture.combine_paint_masked_u8(h, w, add, mask, None)
-            after[lens] = (add, erase)
+            after[lens] = (self._merge_people_paint(lens, add, mask), erase)
 
         def restore(owner, state):
             for lens, buffers in state.items():
@@ -2156,6 +2164,7 @@ class CaptureController(SlamHandoffMixin):
         self.touch()
 
     def _poll_sam(self) -> bool:
+        worker_was_busy = self.sam.busy
         changed = False
         proposal = self.people_proposal
         if proposal is not None and not self._people_context_matches(proposal):
@@ -2167,8 +2176,9 @@ class CaptureController(SlamHandoffMixin):
                 if self.sam.phase == "error":
                     error = self.sam.error
                     self.cancel_people()
-                    self.people_status = lf.ui.tr("capture.err_mask_tracking").format(error=error)
+                    self.people_status = error
                 else:
+                    proposal.limited |= self.sam.semantic_limited
                     if self.sam.mask is not None and mk.any_nonzero(self.sam.mask):
                         proposal.masks[proposal.next_lens] = self.sam.mask
                     proposal.next_lens += 1
@@ -2179,7 +2189,7 @@ class CaptureController(SlamHandoffMixin):
                         self.sam.mask = None
                         self.sam.key = None
                         proposal.ready = True
-                        self.people_status = lf.ui.tr("image_preview.sam_ready")
+                        self.people_status = lf.ui.tr("capture.people_limited" if proposal.limited else "image_preview.sam_ready")
                         self.wells_rev += 1
                     else:
                         self.cancel_people()
@@ -2190,7 +2200,11 @@ class CaptureController(SlamHandoffMixin):
                 self.wells_rev += 1
                 self.lanes_rev += 1
             changed = True
+        elif proposal is not None and not proposal.ready and not self.sam.request and not self.sam.busy:
+            self.cancel_people()
+            changed = True
 
+        changed |= worker_was_busy != self.sam.busy
         if self._active_range_job is not None:
             job = self.mask_range_jobs.get(self._active_range_job)
             if job is not None:

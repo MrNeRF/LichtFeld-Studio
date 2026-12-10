@@ -303,6 +303,7 @@ class SamBridge:
         self.error = ""
         self.mask: lf.Tensor | None = None
         self.scores: list[float] = []
+        self.semantic_limited = False
         self.points: list[tuple[float, float, bool]] = []
         self.box: tuple[float, float, float, float] | None = None
         self.submitted_at = 0.0
@@ -357,6 +358,7 @@ class SamBridge:
         self.error = ""
         self.mask = None
         self.scores = []
+        self.semantic_limited = False
         fg_bg = [[float(x), float(y), 1.0 if pos else 0.0] for (x, y, pos) in points]
         box_arg = [float(box[0]), float(box[1]), float(box[2]), float(box[3])] if box is not None else None
         options = {"semantic": semantic} if semantic is not None else {}
@@ -413,6 +415,7 @@ class SamBridge:
             overlay = overlays[best] if overlays and res.get("matched_objects") != 0 else None
             self.mask = overlay_to_masked(overlay, self._shape[0], self._shape[1]) if overlay is not None else None
             self.scores = sorted(scores, reverse=True)
+            self.semantic_limited = bool(res.get("semantic_limited"))
             self.ready_ms = (time.monotonic() - self.submitted_at) * 1000.0
             self.phase = "ready"
             self.error = ""

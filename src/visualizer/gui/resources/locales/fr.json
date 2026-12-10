@@ -4430,6 +4430,7 @@
     "density_half_m": "Tous les 0,5 m",
     "mask_sam2": "SAM 2",
     "find_people": "Rechercher des personnes",
+    "people_limited": "Proposition prête. Certaines détections ont été omises.",
     "tool_sam_click": "Point SAM 2",
     "tool_box": "Cadre",
     "remove_box": "Supprimer le cadre",
