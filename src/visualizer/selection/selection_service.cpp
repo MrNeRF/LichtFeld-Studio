@@ -3766,7 +3766,7 @@ namespace lfs::vis {
             if (visible.is_valid() && visible.numel() == selection.numel()) {
                 if (visible.device() != selection.device())
                     visible = visible.to(selection.device());
-                selection.masked_fill_(visible.logical_not(), 0.0f);
+                selection.and_live_(visible.reshape(selection.shape()));
             }
         }
 
