@@ -1,0 +1,1 @@
+.cs-preview-badge { flex: 0 0 auto; border-width: 1dp; font-size: 10dp; line-height: 13dp; padding: 0 5dp; white-space: nowrap; }

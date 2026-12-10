@@ -96,6 +96,34 @@ def test_capture_sam_tracking_keeps_lens_jobs_and_windows_per_clip(capture_modul
     assert studio.mask_range_jobs == {(0, 0): left_job, (1, 0): right_job}
 
 
+def test_capture_source_edits_preserve_external_masks_indexed_by_frame(capture_modules, tmp_path):
+    cls = capture_modules.controller.CaptureController
+    state = cls.__new__(cls)
+    state.stage = 1
+    state.clips = [{"path": "b.insv"}, {"path": "a.insv"}]
+    state.video_paths = ["unresolved-folder"]
+    state.calibration_path = ""
+    state.can_edit_videos = Mock(return_value=True)
+    state.open = Mock()
+    mask_dir = tmp_path / "masks"
+    mask_dir.mkdir()
+    state.dropped_mask_paths = [str(mask_dir)]
+    state.move_video(1, 0)
+    state.remove_video(0)
+    state.open.assert_not_called()
+
+    state.remove_video(1)
+    state.open.assert_called_once_with("b.insv", calibration_path="",
+                                       mask_paths=[str(mask_dir)], video_paths_only=True)
+    state.open.reset_mock()
+
+    static_mask = str(tmp_path / "lens.png")
+    state.dropped_mask_paths = [static_mask]
+    state.move_video(1, 0)
+    state.open.assert_called_once_with(["a.insv", "b.insv"], calibration_path="",
+                                       mask_paths=[static_mask], video_paths_only=True)
+
+
 def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_modules, monkeypatch):
     transport = Mock()
     transport.has_pending_seek.return_value = False
@@ -151,7 +179,7 @@ def test_capture_transport_open_failure_requests_exact_preview(capture_modules, 
     capture_modules.lf.slam = SimpleNamespace(RecordingPlayback=lambda: transport)
     state = SimpleNamespace(
         source=object(), clips=[{"path": "clip.insv", "start_time": 0.0}],
-        frame=3, playhead=0.1, active_clip_index=lambda: 0,
+        frame=3, frame_times=[0.0, 0.04, 0.08, 0.12], playhead=0.1, active_clip_index=lambda: 0,
         seek=Mock(), pool=Mock(), request_frame_decode=Mock(), touch=Mock(),
     )
     monkeypatch.setattr(capture_modules.controller, "get", lambda: state)
@@ -433,6 +461,52 @@ def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_module
     assert s.pool.submit.call_count == 2
 
 
+def test_timeline_filmstrip_reuses_surviving_clip_after_removal(capture_modules, tmp_path):
+    from concurrent.futures import Future
+
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+    s = capture_modules.controller.CaptureController()
+    s.source = object()
+    s.source_kind = "video"
+    s.lens_count = 1
+    s.timeline_mode = "range"
+    s.frame = 2
+    s.frame_times = [0.0, 0.5, 1.0, 1.5]
+    s.duration = 2.0
+    s.pool = Mock()
+    first, second = tmp_path / "first.mp4", tmp_path / "second.mp4"
+    for path in (first, second):
+        path.write_bytes(b"capture")
+    original = [{"path": str(first), "start_frame": 0, "frame_count": 2},
+                {"path": str(second), "start_frame": 2, "frame_count": 2}]
+    s.clips = original.copy()
+    job = Future()
+    s.pool.submit.return_value = job
+    panel._ensure_film(s, 2)
+    rows = [[object(), object()]]
+    job.set_result(rows)
+    assert panel._ensure_film(s, 2) is rows
+
+    s.loading = True
+    assert panel._ensure_film(s, 2) is rows
+    s.loading = False
+    s.source = object()
+    s.clips = [dict(original[1], start_frame=0)]
+    s.frame = 0
+    s.frame_times = [0.0, 0.5]
+    s.duration = 1.0
+    assert panel._ensure_film(s, 2) is rows
+    assert s.pool.submit.call_count == 1
+    s.playhead = 0.1
+    assert panel._scrub_tile(s, 0, None) is rows[0][0]
+
+    second.write_bytes(b"replacement clip")
+    s.source = object()
+    s.pool.submit.return_value = Future()
+    assert panel._ensure_film(s, 2) is None
+    assert s.pool.submit.call_count == 2
+
+
 def test_file_menu_routes_slam_capture_to_capture_not_legacy():
     package = ModuleType("_file_menu_route_test")
     package.__path__ = [str(ROOT / "src" / "python" / "lfs_plugins")]
@@ -514,6 +588,22 @@ def test_real_capture_source_and_slam_discovery_on_multi_video_folder(lf):
         report = lf.slam.inspect_recording(open_arg)
         assert report["video_count"] == 2
         assert len(report["video_paths"]) == 2
+
+        remaining_path = src.video_paths[1]
+        trimmed = src.without_video(0)
+        fresh = lf.capture.open(remaining_path)
+        assert src.clip_count == 2
+        assert trimmed.video_paths == [remaining_path]
+        assert trimmed.metadata() == fresh.metadata()
+        assert trimmed.frame_times(0) == fresh.frame_times(0)
+        assert trimmed.clip_index_for_frame(0) == 0
+
+        reversed_paths = list(reversed(src.video_paths))
+        reordered = src.with_videos(reversed_paths)
+        fresh_reordered = lf.capture.open(reversed_paths)
+        assert reordered.video_paths == reversed_paths
+        assert reordered.metadata() == fresh_reordered.metadata()
+        assert reordered.frame_times(0) == fresh_reordered.frame_times(0)
 
 
 def test_stage4_color_modes_visual_toggles_and_rml_bindings(capture_modules):
@@ -1160,3 +1250,117 @@ def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_exp
     assert ctrl.handoff_phase == "exporting"
     assert len(submitted) == 1
     assert submitted[0][1][0] == str(explicit_dir)
+
+
+def test_capture_reorder_grips_survive_stage_roundtrip_and_cancel_clears_focus(capture_modules, tmp_path, monkeypatch):
+    ctrl_mod = capture_modules.controller
+    rail_mod = capture_modules.rail
+    fake_lf = capture_modules.lf
+
+    clip_a = tmp_path / "a.mp4"
+    clip_b = tmp_path / "b.mp4"
+    clip_a.write_bytes(b"a")
+    clip_b.write_bytes(b"b")
+
+    ctrl = ctrl_mod.CaptureController()
+    ctrl.source_kind = "video"
+    ctrl.slam_phase = "ready"
+    ctrl.stage = 1
+    ctrl.capture_path = str(clip_a)
+    ctrl.video_paths = [str(clip_a), str(clip_b)]
+    ctrl.clips = [
+        {"path": str(clip_a), "display_name": "a.mp4", "start_time": 0.0, "duration": 2.0,
+         "start_frame": 0, "frame_count": 60, "width": 640, "height": 360, "fps": 30.0},
+        {"path": str(clip_b), "display_name": "b.mp4", "start_time": 2.0, "duration": 2.0,
+         "start_frame": 60, "frame_count": 60, "width": 640, "height": 360, "fps": 30.0},
+    ]
+    ctrl.frame_times = [i / 30.0 for i in range(120)]
+    ctrl.duration = 4.0
+    ctrl.range_out = 4.0
+
+    with_videos_calls = []
+    fake_reordered = SimpleNamespace(
+        kind="video",
+        metadata=lambda: {},
+        lenses=lambda: [{"width": 640, "height": 360, "is_fisheye": False}],
+        frame_times=lambda _l: [0.0],
+        video_paths=[str(clip_b), str(clip_a)],
+        clips=lambda: [],
+        odometry=lambda: None,
+        lens_count=1,
+        read_preview=lambda *_a: None,
+    )
+    ctrl.source = SimpleNamespace(
+        clip_index_for_frame=lambda _f: 0,
+        with_videos=lambda paths: (with_videos_calls.append(list(paths)), fake_reordered)[1],
+    )
+
+    monkeypatch.setattr(rail_mod.controller_mod, "get", lambda: ctrl)
+
+    class FakeEl:
+        def __init__(self):
+            self.rml = ""
+            self.attrs = {}
+            self.listeners = {}
+
+        def set_inner_rml(self, rml):
+            self.rml = rml
+
+        def set_attribute(self, k, v):
+            self.attrs[k] = v
+
+        def add_event_listener(self, ev, fn):
+            self.listeners[ev] = fn
+
+        def focus(self):
+            pass
+
+    elements = {"cs-clips": FakeEl(), "cs-review-clips": FakeEl()}
+
+    class FakeDoc:
+        def get_element_by_id(self, eid):
+            if eid not in elements:
+                elements[eid] = FakeEl()
+            return elements[eid]
+
+    panel = rail_mod.CaptureRailPanel()
+    doc = FakeDoc()
+
+    # Stage 1 shows reorder grips; Stage 3 hides them (same cs-clips container); returning to Stage 1 restores them.
+    panel.on_update(doc)
+    assert "cs-clip-grip" in elements["cs-clips"].rml
+
+    ctrl.stage = 3
+    panel.on_update(doc)
+    assert "cs-clip-grip" not in elements["cs-clips"].rml
+
+    ctrl.stage = 1
+    panel.on_update(doc)
+    assert "cs-clip-grip" in elements["cs-clips"].rml
+
+    # Cancelling discard dialog during keyboard reorder must not leave stale _clip_focus_path.
+    ctrl.range_in = 0.5  # unsaved edit forces confirm_dialog
+    confirm = Mock()
+    monkeypatch.setattr(fake_lf.ui, "confirm_dialog", confirm, raising=False)
+    submitted = []
+    ctrl.pool = SimpleNamespace(
+        submit=lambda fn: (submitted.append(fn), SimpleNamespace(add_done_callback=lambda _cb: None))[1]
+    )
+    event = SimpleNamespace(
+        get_parameter=lambda _k, _d="0": str(rail_mod.KI_DOWN),
+        stop_propagation=lambda: None,
+    )
+    panel._reorder_clip_with_key(event, 0)
+    confirm.assert_called_once()
+    assert panel._clip_focus_path is None
+    confirm.call_args.args[-1]("common.cancel")
+    assert panel._clip_focus_path is None
+    assert len(submitted) == 0
+
+    # Confirming discard sets focus target and runs previous.with_videos(reordered_paths).
+    confirm.call_args.args[-1]("exit_popup.discard")
+    assert panel._clip_focus_path == str(clip_a)
+    assert len(submitted) == 1
+    fake_lf.capture = SimpleNamespace(open=Mock(side_effect=AssertionError("expected cached with_videos")))
+    submitted[0]()
+    assert with_videos_calls == [[str(clip_b), str(clip_a)]]

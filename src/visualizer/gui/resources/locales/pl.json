@@ -4359,6 +4359,7 @@
     "range_exclude": "Exclude (X)",
     "range_reset": "Reset range",
     "clip_excluded": "Wykluczono",
+    "reorder_clip": "Przeciągnij, aby zmienić kolejność filmów",
     "clip_include_action": "Uwzględnij klip",
     "clip_exclude_action": "Wyklucz klip",
     "range_density": "Gęstość klatek",

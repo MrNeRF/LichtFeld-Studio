@@ -4359,6 +4359,7 @@
     "range_exclude": "Exclude (X)",
     "range_reset": "Reset range",
     "clip_excluded": "Exclu",
+    "reorder_clip": "Faites glisser pour réorganiser les vidéos",
     "clip_include_action": "Inclure le clip",
     "clip_exclude_action": "Exclure le clip",
     "range_density": "Densité d’images",

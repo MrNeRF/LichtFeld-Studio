@@ -2,11 +2,12 @@
 <head>
   <link type="text/template" href="docked_panel.rml"/>
   <link type="text/rcss" href="capture_timeline.rcss"/>
+  <link type="text/rcss" href="capture_preview_badges.rcss"/>
   <link type="text/rcss" href="capture_mask_tools.rcss"/>
   <link type="text/template" href="capture_mask_tools.rml"/>
 </head>
 <body template="docked-panel" data-model="capture_timeline">
-  <div id="cs-dock" class="cs-dock" data-class-mask-preview-expanded="mask_preview_expanded">
+  <div id="cs-dock" class="cs-dock" data-class-preview-expanded="preview_expanded">
 
     <div id="cs-media" class="cs-media">
       <div class="cs-preview-chrome" data-if="show_video_chrome">
@@ -52,9 +53,9 @@
     <div class="capture-mask-tools" data-if="show_mask_tools"><template src="capture-mask-tools"></template></div>
     <div id="cs-lanes" class="cs-lanes">
       <div class="cs-transport">
-        <button class="btn btn--secondary cs-tbtn" data-event-click="step_back" data-if="scrub_mode" data-attrif-disabled="!can_transport" title="@tr:video_extractor.step_backward" data-attr-aria-label="step_back_label"><img class="cs-step-icon" src="../icon/sequencer/skip-back.png"/></button>
-        <button class="btn btn--secondary cs-tbtn cs-play" data-event-click="play" data-if="scrub_mode" data-attrif-disabled="!can_transport" data-attr-title="play_label" data-attr-aria-label="play_label"><img class="cs-step-icon" data-if="!playing" src="../icon/sequencer/play.png"/><img class="cs-step-icon" data-if="playing" src="../icon/sequencer/pause.png"/></button>
-        <button class="btn btn--secondary cs-tbtn" data-event-click="step_fwd" data-if="scrub_mode" data-attrif-disabled="!can_transport" title="@tr:video_extractor.step_forward" data-attr-aria-label="step_fwd_label"><img class="cs-step-icon" src="../icon/sequencer/skip-forward.png"/></button>
+        <button class="btn btn--secondary cs-tbtn preview-transport" data-event-click="step_back" data-if="scrub_mode" data-attrif-disabled="!can_transport" title="@tr:video_extractor.step_backward" data-attr-aria-label="step_back_label"><img class="cs-step-icon" src="../icon/sequencer/skip-back.png"/></button>
+        <button class="btn btn--secondary cs-tbtn preview-transport cs-play" data-event-click="play" data-if="scrub_mode" data-attrif-disabled="!can_transport" data-attr-title="play_label" data-attr-aria-label="play_label"><img class="cs-step-icon" data-if="!playing" src="../icon/sequencer/play.png"/><img class="cs-step-icon" data-if="playing" src="../icon/sequencer/pause.png"/></button>
+        <button class="btn btn--secondary cs-tbtn preview-transport" data-event-click="step_fwd" data-if="scrub_mode" data-attrif-disabled="!can_transport" title="@tr:video_extractor.step_forward" data-attr-aria-label="step_fwd_label"><img class="cs-step-icon" src="../icon/sequencer/skip-forward.png"/></button>
         <span class="cs-state-dot" data-if="!scrub_mode" data-class-is-live="slam_live"></span>
         <span class="cs-state" data-if="!scrub_mode">{{slam_state}}</span>
         <span class="cs-time">{{time_text}}</span>

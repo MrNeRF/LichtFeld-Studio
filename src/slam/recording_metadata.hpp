@@ -5,6 +5,7 @@
 #include "calibration.hpp"
 #include "insv_metadata.hpp"
 #include "osmo_metadata.hpp"
+#include <functional>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <slam/recording.hpp>
@@ -54,6 +55,7 @@ namespace lfs::slam {
 
     RecordingMetadata readRecordingMetadata(const std::filesystem::path& video,
                                             CameraVendor vendor, std::stop_token stop = {});
-    RecordingMetadata readMultiVideoMetadata(const std::vector<std::filesystem::path>& videos,
-                                             CameraVendor vendor, std::stop_token stop = {});
+    RecordingMetadata readMultiVideoMetadata(
+        const std::vector<std::filesystem::path>& videos, CameraVendor vendor, std::stop_token stop = {},
+        const std::function<RecordingMetadata(const std::filesystem::path&)>& read_clip = {});
 } // namespace lfs::slam

@@ -1,0 +1,3 @@
+.cs-preview-badge { background-color: @{surface_bright}; border-color: @{border}; color: @{text}; border-radius: @{radius.round}dp; }
+.cs-preview-badge.is-hdr { background-color: @{alpha(warning,0.12)}; border-color: @{warning}; color: @{warning}; }
+.cs-preview-badge.is-projection { background-color: @{alpha(primary,0.12)}; border-color: @{primary}; color: @{text}; }

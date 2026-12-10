@@ -4359,6 +4359,7 @@
     "range_exclude": "Exclude (X)",
     "range_reset": "Reset range",
     "clip_excluded": "除外済み",
+    "reorder_clip": "ドラッグして動画を並べ替え",
     "clip_include_action": "クリップを含める",
     "clip_exclude_action": "クリップを除外",
     "range_density": "フレーム密度",

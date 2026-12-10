@@ -80,3 +80,6 @@
 .cs-clip-rm:hover { background-color: @{alpha(error,0.12)}; }
 
 .cs-source-action.is-on { border-color: @{primary}; background-color: @{alpha(primary,0.22)}; }
+
+.cs-clip-row.is-drop-target { border-color: @{primary}; }
+.cs-clip-grip:focus { background-color: @{alpha(primary,0.35)}; }

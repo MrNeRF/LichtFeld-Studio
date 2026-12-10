@@ -428,14 +428,18 @@ namespace lfs::slam {
         return info;
     }
 
-    RecordingMetadata readMultiVideoMetadata(const std::vector<std::filesystem::path>& videos,
-                                             const CameraVendor vendor, const std::stop_token stop) {
+    RecordingMetadata readMultiVideoMetadata(
+        const std::vector<std::filesystem::path>& videos, const CameraVendor vendor, const std::stop_token stop,
+        const std::function<RecordingMetadata(const std::filesystem::path&)>& read_clip) {
         using nlohmann::json;
         cameraVendorName(vendor);
         if (videos.empty())
             throw std::invalid_argument("Choose at least one video file");
+        const auto read = [&](const std::filesystem::path& path) {
+            return read_clip ? read_clip(path) : readRecordingMetadata(path, vendor, stop);
+        };
         if (videos.size() == 1)
-            return readRecordingMetadata(videos.front(), vendor, stop);
+            return read(videos.front());
 
         std::vector<RecordingMetadata> per_clip;
         per_clip.reserve(videos.size());
@@ -448,7 +452,7 @@ namespace lfs::slam {
         for (size_t i = 0; i < videos.size(); ++i) {
             if (stop.stop_requested())
                 throw std::runtime_error("Camera metadata inspection cancelled");
-            auto clip = readRecordingMetadata(videos[i], vendor, stop);
+            auto clip = read(videos[i]);
             const auto& tracks = clip.report.contains("video_tracks") && clip.report["video_tracks"].is_array()
                                      ? clip.report["video_tracks"]
                                      : json::array();
@@ -507,7 +511,7 @@ namespace lfs::slam {
         std::vector<RecordingPreviewInfo> clip_previews;
         clip_previews.reserve(per_clip.size());
         for (const auto& clip : per_clip)
-            clip_previews.push_back(recordingPreviewInfo(clip));
+            clip_previews.push_back(clip.clip_previews.empty() ? recordingPreviewInfo(clip) : clip.clip_previews.front());
         RecordingMetadata result = std::move(per_clip.front());
         result.clip_previews = std::move(clip_previews);
         result.source = videos.front();

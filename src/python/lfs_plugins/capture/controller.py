@@ -72,7 +72,7 @@ class CaptureController(SlamHandoffMixin):
         self._preview_analysis = None
         self._frame_lock = threading.Lock()
         self._pending_frame: tuple[lf.capture.CaptureSource, int, int] | None = None
-        self._ready_frame: tuple[lf.capture.CaptureSource, int, lf.Tensor | None, lf.Tensor | None] | None = None
+        self._ready_frame: tuple[lf.capture.CaptureSource, int, int, lf.Tensor | None, lf.Tensor | None] | None = None
         self._frame_worker_busy = False
         self.camera = CameraDirector()
         self.rail_handle = None
@@ -363,7 +363,7 @@ class CaptureController(SlamHandoffMixin):
             self.error = lf.ui.tr("capture.err_source_busy")
             self.touch()
             return
-        existing = list(self.video_paths) or [clip["path"] for clip in self.clips]
+        existing = self._ordered_clip_paths()
         merged = list(existing)
         seen = {os.path.normcase(os.path.abspath(logical_path(path))) for path in existing}
         for path in picked:
@@ -381,15 +381,37 @@ class CaptureController(SlamHandoffMixin):
         # External mask directories use global frame indices.
         return any(Path(path).is_dir() for path in self.dropped_mask_paths)
 
+    def can_reorder_videos(self) -> bool:
+        return (self.stage == 1 and len(self.clips) > 1 and self.can_edit_videos()
+                and not self._has_frame_mask_directory())
+
+    def _ordered_clip_paths(self) -> list[str]:
+        if self.clips:
+            return [clip["path"] for clip in self.clips]
+        return list(self.video_paths)
+
     def can_remove_video(self, index: int) -> bool:
-        count = len(self.video_paths or self.clips)
+        count = len(self.clips or self.video_paths)
         return (self.can_edit_videos() and 0 <= index < count
                 and (index == count - 1 or not self._has_frame_mask_directory()))
+
+    def move_video(self, source_index: int, target_index: int, *, on_commit=None) -> None:
+        if not self.can_reorder_videos() or source_index == target_index:
+            return
+        paths = self._ordered_clip_paths()
+        if not (0 <= source_index < len(paths) and 0 <= target_index < len(paths)):
+            return
+        paths.insert(target_index, paths.pop(source_index))
+        kwargs = dict(calibration_path=self.calibration_path,
+                      mask_paths=self.dropped_mask_paths, video_paths_only=True)
+        if on_commit is not None:
+            kwargs["on_commit"] = on_commit
+        self.open(paths, **kwargs)
 
     def remove_video(self, index: int) -> None:
         if not self.can_remove_video(index):
             return
-        paths = list(self.video_paths) or [clip["path"] for clip in self.clips]
+        paths = self._ordered_clip_paths()
         del paths[index]
         if paths:
             self.open(paths if len(paths) > 1 else paths[0],
@@ -595,7 +617,7 @@ class CaptureController(SlamHandoffMixin):
     def open(self, path: str | Sequence[str], *, initial_stage: int = 1, auto_start: bool = False,
              output_path: str = "", calibration_path: str = "",
              mask_paths: Sequence[str] = (), video_paths_only: bool = False,
-             append_videos: bool = False) -> None:
+             append_videos: bool = False, on_commit=None) -> None:
         # Allow dropping calibration JSON and/or mask files onto an already-loaded Capture session
         # without resetting the active video list.
         has_primary = bool(path) if not isinstance(path, (list, tuple)) else any(str(p).strip() for p in path)
@@ -623,10 +645,16 @@ class CaptureController(SlamHandoffMixin):
                     not (bundle["mcap"] or bundle["image_sequences"] or bundle["calibration"] or bundle["masks"])):
                 self.append_videos(bundle["videos"])
                 return
-            self._confirm_source_change(
-                lambda: self._open_source(paths, initial_stage, auto_start, output_path, calibration_path, masks,
-                                          video_paths_only, bundle)
-            )
+            if on_commit is not None:
+                self._confirm_source_change(
+                    lambda: self._open_source(paths, initial_stage, auto_start, output_path, calibration_path, masks,
+                                              video_paths_only, bundle, on_commit=on_commit)
+                )
+            else:
+                self._confirm_source_change(
+                    lambda: self._open_source(paths, initial_stage, auto_start, output_path, calibration_path, masks,
+                                              video_paths_only, bundle)
+                )
 
         if append_videos and has_primary and not (auto_start or calibration_path or mask_paths) and self.can_edit_videos():
             candidates = [paths] if isinstance(paths, str) else list(paths)
@@ -635,7 +663,7 @@ class CaptureController(SlamHandoffMixin):
         accept()
 
     def _open_source(self, path, initial_stage, auto_start, output_path, calibration_path, mask_paths,
-                     video_paths_only, bundle=None) -> None:
+                     video_paths_only, bundle=None, *, on_commit=None) -> None:
         self.ensure_hooks()
 
         resolved_calib = os.path.abspath(logical_path(str(calibration_path))) if str(calibration_path or "").strip() else ""
@@ -735,8 +763,24 @@ class CaptureController(SlamHandoffMixin):
         except Exception:
             pass
 
+        previous = self.source if video_paths_only and self.source_kind == "video" else None
+        removed_index = None
+        if previous is not None:
+            current_paths = self._ordered_clip_paths()
+            next_paths = multi_paths or [norm]
+            if len(current_paths) == len(next_paths) + 1:
+                index = next((i for i, (old, new) in enumerate(zip(current_paths, next_paths))
+                              if old != new), len(next_paths))
+                if current_paths[index + 1:] == next_paths[index:]:
+                    removed_index = index
+
         def _open_job():
-            src = lf.capture.open(multi_paths) if multi_paths else lf.capture.open(norm)
+            if removed_index is not None:
+                src = previous.without_video(removed_index)
+            elif previous is not None and multi_paths and callable(getattr(previous, "with_videos", None)):
+                src = previous.with_videos(multi_paths)
+            else:
+                src = lf.capture.open(multi_paths) if multi_paths else lf.capture.open(norm)
             meta = src.metadata() or {}
             lenses = src.lenses() or []
             times = [float(t) for t in src.frame_times(0)]
@@ -754,16 +798,19 @@ class CaptureController(SlamHandoffMixin):
                     resolved = lf.slam.resolve_capture_path(norm) or norm
                 except Exception:
                     pass
-            rep = {}
-            try:
-                rep = lf.slam.inspect_recording(vpaths if len(vpaths) > 1 else resolved) or {}
-            except Exception:
-                pass
+            rep = meta if src.kind == "video" else {}
+            if not rep:
+                try:
+                    rep = lf.slam.inspect_recording(vpaths if len(vpaths) > 1 else resolved) or {}
+                except Exception:
+                    pass
             return src, meta, lenses, times, odo, first, resolved, rep, vpaths, clips
 
         fut = self.pool.submit(_open_job)
         fut.add_done_callback(lambda _f: lf.ui.request_redraw())
         self._jobs["open"] = (fut, norm, not multi_paths, initial_stage, auto_start, output_path, resolved_calib, resolved_masks)
+        if on_commit is not None:
+            on_commit()
         self.touch()
 
     def _start_background_analysis(self) -> None:
@@ -1179,14 +1226,17 @@ class CaptureController(SlamHandoffMixin):
             src, idx, max_dim = request
             img0, img1 = self._decode_frame_preview(src, idx, max_dim)
             with self._frame_lock:
-                self._ready_frame = (src, idx, img0, img1)
+                self._ready_frame = (src, idx, max_dim, img0, img1)
 
     def _poll_frame_decode(self) -> bool:
         with self._frame_lock:
             ready, self._ready_frame = self._ready_frame, None
         if ready is None:
             return False
-        return self._accept_frame_preview(*ready)
+        source, index, width, left, right = ready
+        if width < self.review_preview_dim:
+            return False
+        return self._accept_frame_preview(source, index, left, right)
 
     def _accept_frame_preview(self, source, index, left, right) -> bool:
         if source is not self.source or index != self.frame:
@@ -2273,6 +2323,9 @@ class CaptureController(SlamHandoffMixin):
 
         now = time.monotonic()
         if now - self._last_tick < 0.004:
+            # A settled frame may be the only update that wakes an idle viewport.
+            if self._poll_frame_decode():
+                self.touch()
             return
         self._last_tick = now
 
