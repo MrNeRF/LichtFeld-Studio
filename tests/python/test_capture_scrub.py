@@ -691,3 +691,58 @@ def test_capture_expanded_preview_clears_panorama_and_closes_when_dock_hides(cap
     panel.on_visibility_changed(False)
     expanded.release_surfaces.assert_called_once_with()
     capture_timeline.lf.ui.set_panel_enabled.assert_called_once_with("lfs.capture_preview", False)
+
+
+def test_capture_clear_paint_handles_more_than_two_lenses_and_clear_sam_is_undoable():
+    package = ModuleType("_capture_mask_clear_test")
+    package.__path__ = [str(Path(__file__).resolve().parents[2] / "src/python/lfs_plugins")]
+    undo_stack = []
+    fake_undo = SimpleNamespace(
+        push=lambda _label, undo_fn, redo_fn, **_kw: undo_stack.append((undo_fn, redo_fn)),
+    )
+    fake_lf = SimpleNamespace(
+        ui=SimpleNamespace(request_redraw=lambda: None, tr=lambda key: key),
+        undo=fake_undo,
+    )
+    with patch.dict(sys.modules, {package.__name__: package, "lichtfeld": fake_lf}):
+        module = importlib.import_module(f"{package.__name__}.capture.controller")
+
+    studio = module.CaptureController.__new__(module.CaptureController)
+    studio.loading = False
+    studio.source = object()
+    studio.slam_phase = "ready"
+    studio.lens_count = 3
+    studio.paint_scope = "static"
+    studio.frame = 0
+    studio.clips = []
+    studio.static_paint = [SimpleNamespace(numel=16), None]
+    studio.paint_rev = [0, 0]
+    studio.clip_paint = {}
+    studio.frame_add = {}
+    studio.frame_erase = {}
+    studio._stroke = None
+    studio._mask_edit_identity = object()
+    studio._active_range_job = None
+    studio.mask_range_jobs = {}
+    studio.mask_range_status = {}
+    studio.sam = SimpleNamespace(key=None, close=Mock())
+    studio.sam_points = {}
+    studio.sam_boxes = {(0, 0): (0.1, 0.1, 0.5, 0.5)}
+    studio.sam_single = {}
+    studio.sam_seeds = {0: (0, 0)}
+    studio.sam_clip_enabled = {}
+    studio.mask_presets = {"operator": True}
+    studio._update_coverage = Mock()
+    studio.wells_rev = 0
+    studio.lanes_rev = 0
+    studio.touch = Mock()
+
+    studio.clear_paint()
+    assert studio.static_paint == [None, None]
+    assert len(undo_stack) == 1
+
+    studio.clear_sam()
+    assert studio.sam_boxes == {}
+    assert len(undo_stack) == 2
+    undo_stack[-1][0]()
+    assert studio.sam_boxes == {(0, 0): (0.1, 0.1, 0.5, 0.5)}

@@ -1500,12 +1500,19 @@ namespace lfs::slam {
         std::array<core::Tensor, 2> static_native_masks = native_masks;
         if (capture_masks) {
             for (size_t l = 0; l < 2 && l < cap.cameras.size(); ++l) {
-                if (capture_masks->static_lens_valid_mask[l].is_valid()) {
+                const bool has_static = l < capture_masks->static_lens_valid_mask.size() &&
+                                        capture_masks->static_lens_valid_mask[l].is_valid();
+                const bool has_ext_static = l < capture_masks->external_static_lens_valid_mask.size() &&
+                                            capture_masks->external_static_lens_valid_mask[l].is_valid();
+                if (has_static || has_ext_static) {
                     CaptureMaskSpec static_only;
                     static_only.enable_lens_circle = capture_masks->enable_lens_circle;
                     static_only.lens_circle_radius_fraction = capture_masks->lens_circle_radius_fraction;
                     static_only.enable_rim_occluder = capture_masks->enable_rim_occluder;
-                    static_only.static_lens_valid_mask[l] = capture_masks->static_lens_valid_mask[l];
+                    if (has_static)
+                        static_only.static_lens_valid_mask[l] = capture_masks->static_lens_valid_mask[l];
+                    if (has_ext_static)
+                        static_only.external_static_lens_valid_mask[l] = capture_masks->external_static_lens_valid_mask[l];
                     static_native_masks[l] = static_only.composeNativeValidMask(
                         l, 0, cap.cameras[l].width, cap.cameras[l].height, native_masks[l]);
                 }
@@ -1565,7 +1572,7 @@ namespace lfs::slam {
                         // with the same 4 px JPEG-ringing safety erosion as colmap_export, and write directly
                         // to stage_dir so RAM stays bounded across 700+ unique per-frame masks.
                         auto composed = capture_masks->composeNativeValidMask(
-                            l, cf.source_frame_index, cam.width, cam.height, static_native_masks[l]);
+                            l, cf.source_frame_index, cam.width, cam.height, native_masks[l]);
                         if (composed.is_valid()) {
                             composed = erodeBinaryMaskU8(composed, 4);
                             const auto mask_stage_path =

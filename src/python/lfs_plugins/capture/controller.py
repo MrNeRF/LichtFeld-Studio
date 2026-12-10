@@ -1564,7 +1564,7 @@ class CaptureController(SlamHandoffMixin):
             if index != clip:
                 continue
             try:
-                total += len(job.mask_paths())
+                total += int(job.mask_count()) if hasattr(job, "mask_count") else len(job.mask_paths())
             except Exception:
                 pass
         return total
@@ -1624,7 +1624,7 @@ class CaptureController(SlamHandoffMixin):
             return
         self.brush_end()
         scope, frame = self.paint_scope, self.frame
-        before = tuple(self._brush_buffers(scope, lens, frame) for lens in range(self.lens_count))
+        before = tuple(self._brush_buffers(scope, lens, frame) for lens in range(min(2, self.lens_count)))
         if not any(buffer is not None for buffers in before for buffer in buffers):
             return
         after = tuple((None,) * len(buffers) for buffers in before)
@@ -1647,21 +1647,51 @@ class CaptureController(SlamHandoffMixin):
         if self.loading:
             return
         clip = self._mask_clip(self.frame)
+        points = {key: list(val) for key, val in self.sam_points.items() if self._mask_clip(key[1]) == clip}
+        boxes = {key: val for key, val in self.sam_boxes.items() if self._mask_clip(key[1]) == clip}
+        singles = {key: val for key, val in self.sam_single.items() if self._mask_clip(key[1]) == clip}
+        seed = self.sam_seeds.get(clip)
+        enabled = self.sam_clip_enabled.get(clip) if len(self.clips) > 1 else bool(self.mask_presets.get("operator"))
+        had_prompt_state = bool(points or boxes or singles or seed is not None)
         if self._active_range_job is not None and self._active_range_job[0] == clip:
             self.cancel_mask_range()
             self.mask_range_status = {}
         if self.sam.key is not None and self._mask_clip(self.sam.key[1]) == clip:
             self.sam.close()
-        for edits in (self.sam_points, self.sam_boxes, self.sam_single):
-            for key in [key for key in edits if self._mask_clip(key[1]) == clip]:
-                edits.pop(key)
         for key in [key for key in self.mask_range_jobs if key[0] == clip]:
             self.mask_range_jobs.pop(key)
-        self.sam_seeds.pop(clip, None)
-        if len(self.clips) > 1:
-            self.sam_clip_enabled.pop(clip, None)
-        else:
-            self.mask_presets["operator"] = False
+
+        def apply_sam_state(owner, state):
+            st_points, st_boxes, st_singles, st_seed, st_enabled = state
+            if owner.sam.key is not None and owner._mask_clip(owner.sam.key[1]) == clip:
+                owner.sam.close()
+            for edits in (owner.sam_points, owner.sam_boxes, owner.sam_single):
+                for key in [key for key in edits if owner._mask_clip(key[1]) == clip]:
+                    edits.pop(key)
+            for key, val in st_points.items():
+                owner.sam_points[key] = list(val)
+            owner.sam_boxes.update(st_boxes)
+            owner.sam_single.update(st_singles)
+            if st_seed is None:
+                owner.sam_seeds.pop(clip, None)
+            else:
+                owner.sam_seeds[clip] = st_seed
+            if len(owner.clips) > 1:
+                if st_enabled is None:
+                    owner.sam_clip_enabled.pop(clip, None)
+                else:
+                    owner.sam_clip_enabled[clip] = st_enabled
+            else:
+                owner.mask_presets["operator"] = bool(st_enabled)
+
+        before = (points, boxes, singles, seed, enabled)
+        after = ({}, {}, {}, None, None if len(self.clips) > 1 else False)
+        apply_sam_state(self, after)
+        if had_prompt_state and self.source is not None and self.slam_phase == "ready":
+            self._record_mask_edit(
+                "capture.btn_clear", apply_sam_state, before, after,
+                sum(mask.numel for mask in singles.values() if mask is not None),
+            )
         self._update_coverage()
         self.wells_rev += 1
         self.lanes_rev += 1

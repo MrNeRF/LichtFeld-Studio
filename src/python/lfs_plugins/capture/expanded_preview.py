@@ -20,6 +20,7 @@ class CaptureExpandedPreview(Panel):
         self._handle = None
         self._timeline = None
         self._frame_key = None
+        self._cursor_key = None
         self._urls = ("", "")
 
     def on_bind_model(self, ctx):
@@ -91,6 +92,9 @@ class CaptureExpandedPreview(Panel):
             return
         s = controller_mod.get()
         timeline.update_brush_cursors(self._doc, "capture-expanded-lens-", s)
+        cursor_key = s.brush_cursor if s.timeline_mode == "mask" and s.displayed[0] == s.frame else None
+        cursor_changed = cursor_key != self._cursor_key
+        self._cursor_key = cursor_key
         urls = tuple(timeline._well_src)
         key = (tuple(timeline._well_key), urls, timeline._panorama_active, timeline._playing,
                s.source, s.frame, s.loading, s.lens_count, s.stage, s.mask_tool,
@@ -99,6 +103,8 @@ class CaptureExpandedPreview(Panel):
                s.sam_seeds.get(s._mask_clip(s.frame)), s._active_range_job, s.sam_enabled_for(s.frame),
                s.mask_range_status.get("progress"), s.tracked_mask_count())
         if key == self._frame_key:
+            if cursor_changed:
+                self._handle.request_update()
             return
         self._frame_key = key
         for lens, (old, new) in enumerate(zip(self._urls, urls)):
@@ -143,6 +149,7 @@ class CaptureExpandedPreview(Panel):
                 image.remove_property("decorator")
         self._urls = ("", "")
         self._frame_key = None
+        self._cursor_key = None
 
     def on_unmount(self, doc):
         self.release_surfaces()
