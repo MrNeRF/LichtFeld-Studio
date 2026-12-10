@@ -888,18 +888,14 @@ namespace lfs::vis::project {
                     .on_stop_or_error = false,
                     .at_step_boundaries = true,
                 });
+                scene_manager.syncLearnedSkyboxNode();
                 if (auto* rendering = viewer.getRenderingManager()) {
-                    if (auto snap = trainer->skybox_snapshot()) {
-                        const bool has_bg_shell =
-                            lfs::core::find_skybox_background_node(scene_manager.getScene()) != nullptr;
-                        const bool auto_enable =
-                            !has_bg_shell &&
-                            trainer->getParams().optimization.bg_mode ==
-                                lfs::core::param::BackgroundMode::Skysphere;
-                        rendering->setLearnedSkybox(std::move(snap), auto_enable);
-                        if (has_bg_shell) {
-                            rendering->deactivateAutoSkyboxMode();
-                        }
+                    if (auto snap = trainer->skybox_snapshot();
+                        snap && trainer->skybox_active()) {
+                        rendering->setLearnedSkybox(std::move(snap), true, true);
+                    } else {
+                        rendering->clearLearnedSkybox();
+                        rendering->deactivateAutoSkyboxMode();
                     }
                 }
             }
@@ -9580,9 +9576,24 @@ namespace lfs::vis::project {
                                             !view_explicit.has_value() ||
                                             (view_mode && *view_mode == 2 && !*view_explicit);
                                         if (legacy_skybox_project) {
-                                            has_bg_shell =
-                                                lfs::core::upsert_skybox_background_node(
-                                                    manager->getScene(), *skybox_snapshot) != lfs::core::NULL_NODE;
+                                            if (const auto bg_id = lfs::core::upsert_skybox_background_node(
+                                                    manager->getScene(), *skybox_snapshot);
+                                                bg_id != lfs::core::NULL_NODE) {
+                                                has_bg_shell = true;
+                                                if (const auto splat_allocator = makeViewerSplatTensorAllocator()) {
+                                                    manager->getScene().setCombinedModelAllocator(splat_allocator);
+                                                    if (auto* bg_node = manager->getScene().getNodeById(bg_id);
+                                                        bg_node && bg_node->model &&
+                                                        !lfs::io::splatTensorsRendererReady(*bg_node->model)) {
+                                                        if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(
+                                                                *bg_node->model, splat_allocator);
+                                                            !migrated) {
+                                                            LOG_WARN("Hydrated skysphere storage migration skipped: {}",
+                                                                     migrated.error().format());
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                     if (auto* rendering = viewer_.getRenderingManager()) {

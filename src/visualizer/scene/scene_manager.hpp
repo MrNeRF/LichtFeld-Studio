@@ -249,6 +249,8 @@ namespace lfs::vis {
         [[nodiscard]] bool hasTemporalCapture() const;
         [[nodiscard]] bool canDetachTrainingMotion() const;
         void switchToEditMode(); // Keep trained model, discard dataset
+        void syncLearnedSkyboxNode();
+        [[nodiscard]] bool learnedSkyboxVisible() const;
 
         // For rendering - gets appropriate model
         const lfs::core::SplatData* getModelForRendering() const;
@@ -604,6 +606,8 @@ namespace lfs::vis {
         mutable bool cached_render_metadata_only_ = false;
         lfs::io::MaskDiscoveryCache mask_discovery_cache_;
         mutable bool cached_render_use_combined_ = false;
+        const void* last_skybox_sync_trainer_ = nullptr;
+        std::uint64_t last_skybox_sync_revision_ = 0;
 
         lfs::event::ScopedHandler event_handlers_;
     };

@@ -801,12 +801,14 @@ namespace lfs::vis {
     }
 
     void RenderingManager::setLearnedSkybox(std::shared_ptr<const lfs::core::SkyboxSHSnapshot> snapshot,
-                                            const bool auto_enable_from_solid) {
+                                            const bool auto_enable_from_solid,
+                                            const bool force_from_solid) {
         bool changed = false;
         bool mode_changed = false;
         {
             std::lock_guard<std::mutex> lock(settings_mutex_);
             learned_skybox_trainer_ = nullptr;
+            learned_skybox_visible_ = true;
             if (learned_skybox_ != snapshot &&
                 (!learned_skybox_ || !snapshot || learned_skybox_->revision != snapshot->revision ||
                  learned_skybox_->degree != snapshot->degree || learned_skybox_->coeffs != snapshot->coeffs)) {
@@ -815,9 +817,10 @@ namespace lfs::vis {
             }
             if (auto_enable_from_solid && learned_skybox_) {
                 skybox_auto_enabled_on_open_ = true;
-                if (!project_environment_mode_explicit_ &&
+                if ((!project_environment_mode_explicit_ || force_from_solid) &&
                     settings_.environment_mode == EnvironmentBackgroundMode::SolidColor) {
                     settings_.environment_mode = EnvironmentBackgroundMode::Skysphere;
+                    project_environment_mode_explicit_ = false;
                     changed = true;
                     mode_changed = true;
                 }
@@ -869,6 +872,7 @@ namespace lfs::vis {
                 changed = true;
             }
             learned_skybox_trainer_ = nullptr;
+            learned_skybox_visible_ = true;
             auto_enabled_skybox_trainer_ = nullptr;
             skybox_auto_enabled_on_open_ = false;
             project_environment_mode_explicit_ = false;
@@ -894,12 +898,12 @@ namespace lfs::vis {
 
     bool RenderingManager::hasLearnedSkybox() const {
         std::lock_guard<std::mutex> lock(settings_mutex_);
-        return learned_skybox_ != nullptr;
+        return learned_skybox_ != nullptr && learned_skybox_visible_;
     }
 
     std::shared_ptr<const lfs::core::SkyboxSHSnapshot> RenderingManager::learnedSkyboxSnapshot() const {
         std::lock_guard<std::mutex> lock(settings_mutex_);
-        return learned_skybox_;
+        return learned_skybox_visible_ ? learned_skybox_ : nullptr;
     }
 
     bool RenderingManager::setViewportRenderMode(std::string_view mode) {
