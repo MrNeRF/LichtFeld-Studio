@@ -1259,6 +1259,9 @@ namespace lfs::python {
                     panorama->setLenses({left, right}, preview.calibration);
                 else if (preview.projection == "equirectangular")
                     panorama->setSource(left, 0); }, nb::arg("source"), nb::arg("clip"), nb::arg("left"), nb::arg("right"))
+            .def("clear_capture_panorama", [](PyRmlElement& element) {
+                if (auto* panorama = dynamic_cast<vis::gui::PanoramaPreviewElement*>(element.raw()))
+                    panorama->clearSources(); })
             .def("reset_capture_panorama", [](PyRmlElement& element) {
                 if (auto* panorama = dynamic_cast<vis::gui::PanoramaPreviewElement*>(element.raw()))
                     panorama->resetView(); })

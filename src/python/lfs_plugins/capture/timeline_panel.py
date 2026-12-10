@@ -202,9 +202,15 @@ class CaptureTimelinePanel(Panel):
             self.stop_transport(restore_frame=True)
             self._finish_drag(controller_mod.get(), commit=False)
 
+    @staticmethod
+    def _clear_panorama_element(panorama):
+        if panorama is not None and hasattr(panorama, "clear_capture_panorama"):
+            panorama.clear_capture_panorama()
+
     def on_unmount(self, doc):
         s = controller_mod.get()
         self.stop_transport(restore_frame=True)
+        self._clear_panorama_element(doc.get_element_by_id("cs-panorama"))
         s.panorama_preview_dim = 0
         self._panorama_active = False
         self._panorama_key = None
@@ -267,6 +273,7 @@ class CaptureTimelinePanel(Panel):
             self._panorama_active = False
             self._panorama_key = None
             s.panorama_preview_dim = 0
+            self._clear_panorama_element(doc.get_element_by_id("cs-panorama"))
             if self._handle is not None:
                 self._handle.dirty("panorama_active")
         self._sync_panorama_quality(s)
@@ -316,6 +323,8 @@ class CaptureTimelinePanel(Panel):
         if not self._can_panorama(s):
             return
         self._panorama_active = not self._panorama_active
+        if not self._panorama_active and self._doc is not None:
+            self._clear_panorama_element(self._doc.get_element_by_id("cs-panorama"))
         self._sync_panorama_quality(s)
         s.touch(rail=False)
 
@@ -501,9 +510,11 @@ class CaptureTimelinePanel(Panel):
                 el.set_property("decorator", f"image({src} contain center)")
                 self._well_src[lens] = src
 
-        if self._panorama_active and (not self._awaiting_exact or self._settled_proxy_preview(s) is not None):
-            panorama = doc.get_element_by_id("cs-panorama")
-            if panorama is not None:
+        panorama = doc.get_element_by_id("cs-panorama")
+        if panorama is not None:
+            if not self._panorama_active or s.source is None or not s.clips:
+                self._clear_panorama_element(panorama)
+            else:
                 index = s.active_clip_index()
                 key = (s.source, index)
                 if self._panorama_key != key:
@@ -516,7 +527,10 @@ class CaptureTimelinePanel(Panel):
                     ):
                         url = ""
                     urls.append(url)
-                panorama.set_capture_panorama(s.source, index, *urls)
+                if any(urls):
+                    panorama.set_capture_panorama(s.source, index, *urls)
+                else:
+                    self._clear_panorama_element(panorama)
 
     def _cancel_film_work(self):
         if self._film_job is None:

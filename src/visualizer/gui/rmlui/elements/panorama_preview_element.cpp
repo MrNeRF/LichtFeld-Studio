@@ -274,10 +274,17 @@ namespace lfs::vis::gui {
     }
 
     void PanoramaPreviewElement::setSource(const Rml::String& source, const int rotation) {
-        if (source_ != source)
+        if (source_ != source) {
             source_ = source;
+            texture_sources_[0].clear();
+            textures_[0] = {};
+        }
+        texture_sources_[1].clear();
+        textures_[1] = {};
+        lenses_ = {};
         if (dual_ || rotation_ != rotation) {
             dual_ = false;
+            calibration_.reset();
             rotation_ = rotation;
             dirty_ = true;
         }
@@ -286,12 +293,30 @@ namespace lfs::vis::gui {
     void PanoramaPreviewElement::setLenses(
         const std::array<Rml::String, 2>& sources,
         const std::shared_ptr<const slam::RecordingPreviewCalibration>& calibration) {
-        lenses_ = sources;
+        source_.clear();
+        for (size_t i = 0; i < lenses_.size(); ++i) {
+            if (lenses_[i] != sources[i]) {
+                lenses_[i] = sources[i];
+                texture_sources_[i].clear();
+                textures_[i] = {};
+            }
+        }
         if (!dual_ || calibration_ != calibration) {
             dual_ = true;
             calibration_ = calibration;
             dirty_ = true;
         }
+    }
+
+    void PanoramaPreviewElement::clearSources() {
+        source_.clear();
+        lenses_ = {};
+        texture_sources_ = {};
+        textures_ = {};
+        geometry_ = {};
+        calibration_.reset();
+        dual_ = false;
+        dirty_ = true;
     }
 
     void PanoramaPreviewElement::resetView() {
@@ -315,9 +340,15 @@ namespace lfs::vis::gui {
             dirty_ = false;
         }
         const auto offset = GetAbsoluteOffset(Rml::BoxArea::Content);
-        for (size_t i = 0; i < (dual_ ? lenses_.size() : 1); ++i) {
-            if (const auto texture = manager->LoadTexture(dual_ ? lenses_[i] : source_))
-                geometry_[i].Render(offset, texture);
+        const size_t count = dual_ ? lenses_.size() : 1;
+        for (size_t i = 0; i < count; ++i) {
+            const auto& src = dual_ ? lenses_[i] : source_;
+            if (texture_sources_[i] != src || !textures_[i]) {
+                textures_[i] = manager->LoadTexture(src);
+                texture_sources_[i] = textures_[i] ? src : Rml::String{};
+            }
+            if (textures_[i])
+                geometry_[i].Render(offset, textures_[i]);
         }
     }
 
