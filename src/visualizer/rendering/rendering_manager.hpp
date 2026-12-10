@@ -1249,10 +1249,12 @@ namespace lfs::vis {
             std::uint64_t deleted_version = 0;
             bool operator==(const IsolationViewKey&) const = default;
         };
+        std::mutex isolation_mutex_;
         IsolationViewKey isolation_view_key_;
         std::shared_ptr<const core::SplatData> isolation_view_;
         // Use a disjoint range from the canonical model's deletion revisions.
         std::uint64_t isolation_revision_ = std::uint64_t{1} << 63;
+        [[nodiscard]] std::pair<bool, SplitViewMode> selectionIsolationSettings() const;
         [[nodiscard]] bool applySelectionIsolation(SceneManager& scene_manager, SceneRenderState& state,
                                                    bool enabled, SplitViewMode split_mode);
         void applyTemporalPoseToSceneState(SceneManager* scene_manager, SceneRenderState& scene_state);

@@ -5741,10 +5741,12 @@ namespace lfs::vis {
                                                    const bool enabled, const SplitViewMode split_mode) {
         const auto* source = state.combined_model;
         const auto* trainer = scene_manager.getTrainerManager();
-        if (!enabled || splitViewUsesNodeComparison(split_mode) || independent_panel_overrides_ ||
-            !source || source->lod_tree || !state.has_selection || !state.selection_mask ||
-            state.selection_mask->numel() != source->size() ||
-            (scene_manager.hasDataset() && trainer && trainer->isTrainingActive())) {
+        const bool eligible = enabled && !splitViewUsesNodeComparison(split_mode) && !independent_panel_overrides_ &&
+                              source && !source->lod_tree && state.has_selection && state.selection_mask &&
+                              state.selection_mask->numel() == source->size() &&
+                              !(scene_manager.hasDataset() && trainer && trainer->isTrainingActive());
+        std::lock_guard lock(isolation_mutex_);
+        if (!eligible) {
             isolation_view_.reset();
             isolation_view_key_ = {};
             return false;
@@ -5776,33 +5778,36 @@ namespace lfs::vis {
             state.combined_model = scene_manager.getModelForRendering();
         applyTemporalPoseToSceneState(&scene_manager, state);
         if (match_isolation) {
-            const auto [enabled, split_mode] = [&] {
-                std::lock_guard lock(settings_mutex_);
-                return std::pair{settings_.isolate_selected_gaussians, settings_.split_view_mode};
-            }();
+            const auto [enabled, split_mode] = selectionIsolationSettings();
             (void)applySelectionIsolation(scene_manager, state, enabled, split_mode);
         }
         return state;
     }
 
-    bool RenderingManager::selectionIsolationEnabled() const {
+    std::pair<bool, SplitViewMode> RenderingManager::selectionIsolationSettings() const {
         std::lock_guard lock(settings_mutex_);
-        return settings_.isolate_selected_gaussians;
+        return {settings_.isolate_selected_gaussians, settings_.split_view_mode};
+    }
+
+    bool RenderingManager::selectionIsolationEnabled() const {
+        return selectionIsolationSettings().first;
     }
 
     core::Tensor RenderingManager::selectionVisibility(SceneManager& scene_manager, const bool match_isolation) {
-        const bool isolation_requested = match_isolation && selectionIsolationEnabled();
+        const auto [enabled, split_mode] = selectionIsolationSettings();
+        const bool isolation_requested = match_isolation && enabled;
         if (!temporal_splat_seconds_ && !isolation_requested)
             return {};
         auto render_lock = acquireLiveModelRenderLock(&scene_manager);
-        auto state = buildSelectionRenderState(scene_manager, isolation_requested);
-        const auto* model = state.combined_model;
-        if (!model)
+        auto state = buildSelectionRenderState(scene_manager);
+        if (!state.combined_model)
             return {};
+        const bool temporal = state.combined_model == temporal_sample_.get();
+        const bool isolated = isolation_requested &&
+                              applySelectionIsolation(scene_manager, state, true, split_mode);
+        const auto* model = state.combined_model;
         core::Tensor visible;
-        const bool isolated = isolation_view_ && model == isolation_view_.get();
-        if (temporal_sample_ && (model == temporal_sample_.get() ||
-                                 (isolated && isolation_view_key_.source == temporal_sample_.get()))) {
+        if (temporal) {
             const auto& logits = model->opacity_raw();
             logits.sync_to_stream(core::getCurrentCUDAStream());
             visible = logits.flatten().gt(core::temporal_hidden_logit);

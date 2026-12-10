@@ -69,8 +69,10 @@ namespace lfs::vis {
     LFS_VIS_API void apply_set_ortho_scale(std::optional<float> scale);
 
     struct RenderSettingsProxy {
+        static constexpr char ISOLATION_PROPERTY[] = "isolate_selected_gaussians";
+
         [[nodiscard]] static constexpr bool isViewportOnly(std::string_view property) {
-            return property == "isolate_selected_gaussians";
+            return property == ISOLATION_PROPERTY;
         }
 
         float focal_length_mm = 35.0f;
