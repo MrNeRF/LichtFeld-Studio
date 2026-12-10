@@ -200,9 +200,17 @@ namespace lfs::slam {
 
     namespace {
         std::shared_ptr<const RecordingPreviewCalibration> osmoPreviewCalibration(const RecordingMetadata& metadata) {
-            const auto tracks = metadata.report.value("video_tracks", nlohmann::json::array());
-            if (metadata.report.value("product", std::string{}) != "Osmo 360" ||
-                tracks.size() != 2 || tracks[0].at("stream_index") != 0 || tracks[1].at("stream_index") != 1)
+            const auto product = metadata.report.find("product");
+            const auto tracks_it = metadata.report.find("video_tracks");
+            if (product == metadata.report.end() || *product != "Osmo 360" ||
+                tracks_it == metadata.report.end() || !tracks_it->is_array() || tracks_it->size() != 2)
+                return {};
+            const auto& tracks = *tracks_it;
+            const auto matches_integer = [](const json& track, const char* field, const int expected) {
+                const auto it = track.find(field);
+                return it != track.end() && it->is_number_integer() && *it == expected;
+            };
+            if (!matches_integer(tracks[0], "stream_index", 0) || !matches_integer(tracks[1], "stream_index", 1))
                 return {};
 
             RecordingLensProfile master, slave;
@@ -220,11 +228,16 @@ namespace lfs::slam {
             for (size_t i = 0; i < profiles.size(); ++i) {
                 const auto& profile = *profiles[i];
                 const auto& calibration = profile.calibration;
-                if (calibration.width != tracks[i].at("width") ||
-                    calibration.height != tracks[i].at("height") ||
-                    !profile.raw_geometry.value("has_camera_rotation", false))
+                const auto& geometry = profile.raw_geometry;
+                const auto present = geometry.find("has_camera_rotation");
+                const auto rotation = geometry.find("camera_rotation_wxyz");
+                if (!matches_integer(tracks[i], "width", calibration.width) ||
+                    !matches_integer(tracks[i], "height", calibration.height) ||
+                    present == geometry.end() || *present != true ||
+                    rotation == geometry.end() || !rotation->is_array() || rotation->size() != 4 ||
+                    !std::ranges::all_of(*rotation, [](const json& component) { return component.is_number(); }))
                     return {};
-                const auto q = profile.raw_geometry.at("camera_rotation_wxyz").get<std::array<double, 4>>();
+                const auto q = rotation->get<std::array<double, 4>>();
                 rotations[i] = Eigen::Quaterniond{q[0], q[1], q[2], q[3]};
                 if (!rotations[i].coeffs().allFinite() || std::abs(rotations[i].norm() - 1.0) > 0.01)
                     return {};

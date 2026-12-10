@@ -59,6 +59,7 @@ namespace {
 
     TEST(CaptureMaskSlamTest, OsmoPreviewUsesTheEmbeddedRearAndFrontLensProfiles) {
         RecordingMetadata metadata;
+        metadata.detected_vendor = CameraVendor::DJI;
         metadata.report["product"] = "Osmo 360";
         metadata.report["video_tracks"] = {
             {{"stream_index", 0}, {"width", 3840}, {"height", 3840}},
@@ -102,6 +103,20 @@ namespace {
         metadata.report["video_tracks"][0]["width"] = 1920;
         EXPECT_FALSE(recordingPreviewCalibration(metadata));
         metadata.report["video_tracks"][0]["width"] = 3840;
+
+        const auto tracks = metadata.report["video_tracks"];
+        metadata.report["video_tracks"] = "invalid";
+        EXPECT_FALSE(recordingPreviewCalibration(metadata));
+        EXPECT_FALSE(recordingPreviewInfo(metadata).calibration);
+        metadata.report["video_tracks"] = tracks;
+        metadata.report["video_tracks"][0].erase("stream_index");
+        EXPECT_FALSE(recordingPreviewCalibration(metadata));
+        metadata.report["video_tracks"] = tracks;
+        metadata.report["video_tracks"][1]["height"] = "3840";
+        EXPECT_FALSE(recordingPreviewCalibration(metadata));
+        EXPECT_FALSE(recordingPreviewInfo(metadata).calibration);
+        metadata.report["video_tracks"] = tracks;
+        ASSERT_TRUE(recordingPreviewInfo(metadata).calibration);
 
         auto& master = recording.dewarp_profiles.front();
         master.k1 = -0.15f; // Monotonic radial domain ends before the seam.
