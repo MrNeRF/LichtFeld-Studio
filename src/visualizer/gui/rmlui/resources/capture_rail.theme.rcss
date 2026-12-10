@@ -81,5 +81,5 @@
 
 .cs-source-action.is-on { border-color: @{primary}; background-color: @{alpha(primary,0.22)}; }
 
-.cs-clip-row.is-drop-target { border-color: @{primary}; }
-.cs-clip-grip:focus { background-color: @{alpha(primary,0.35)}; }
+.cs-clip-row.is-dragged { border-color: @{primary}; background-color: @{blend(surface,primary,0.22)}; }
+.cs-clip-grip:focus-visible, .cs-clip-grip.has-restored-focus:focus { background-color: @{alpha(primary,0.35)}; }
