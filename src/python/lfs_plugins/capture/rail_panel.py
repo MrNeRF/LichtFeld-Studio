@@ -154,8 +154,13 @@ class CaptureRailPanel(Panel):
         b("slam_msg", self._slam_msg)
         b("show_mask_audit", lambda: int(st().snap.get("masked_keypoints_rejected", 0) or 0) > 0)
         b("mask_audit_text", self._mask_audit_text)
-        b("pause_label", lambda: "Resume" if st().snap.get("paused") else "Pause")
-        b("timeline_btn", lambda: "Hide timeline  T" if st().timeline_visible else "Timeline  T")
+        b("pause_label", lambda: lf.ui.tr("slam.resume" if st().snap.get("paused") else "slam.pause"))
+        b("pause_icon", lambda: ("../icon/sequencer/play.png" if st().snap.get("paused")
+                                 else "../icon/sequencer/pause.png"))
+        b("stop_slam_label", lambda: lf.ui.tr("capture.stop_slam"))
+        b("timeline_label", lambda: lf.ui.tr("capture.timeline_label"))
+        b("timeline_tooltip", self._timeline_tooltip)
+        b("timeline_visible", lambda: st().timeline_visible)
         b("visuals_btn", lambda: _tr("capture.slam_hide_options", "Hide options")
           if st().show_visuals else _tr("capture.slam_visuals", "3D Overlays"))
         b("show_visuals", lambda: st().show_visuals)
@@ -777,11 +782,20 @@ class CaptureRailPanel(Panel):
         return "Exports poses, colorized cloud & unified masks, then opens the Training tab."
 
     @staticmethod
+    def _timeline_tooltip() -> str:
+        label = lf.ui.tr("capture.timeline_label")
+        keymap = lf.keymap
+        trigger = keymap.get_trigger_description(
+            keymap.Action.CAPTURE_TOGGLE_TIMELINE, keymap.ToolMode.CAPTURE,
+        )
+        return f"{label} ({trigger})" if trigger else label
+
+    @staticmethod
     def _train_label() -> str:
         s = controller_mod.get()
         if s.handoff_phase in ("exporting", "loading", "settling"):
-            return "Preparing scene…"
-        return "Train 3DGS"
+            return lf.ui.tr("capture.exporting_scene")
+        return lf.ui.tr("capture.train_3dgs")
 
     @staticmethod
     def _export_note() -> str:
