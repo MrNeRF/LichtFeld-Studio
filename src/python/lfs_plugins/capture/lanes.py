@@ -47,6 +47,15 @@ def _percentile(values: list[float], pct: float) -> float:
     return s[idx]
 
 
+def timeline_tick_step(duration: float, span_px: float, min_label_px: float = 58.0) -> float:
+    step = 1800.0
+    for cand in (1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0):
+        if (cand / max(1e-6, duration)) * span_px >= min_label_px:
+            step = cand
+            break
+    return step
+
+
 def visible_range_handles(studio, view):
     span = studio.review_clip_span()
     if span is not None:
@@ -375,4 +384,259 @@ class LaneRenderer:
         if ts > 0.0 and studio.slam_phase in ("starting", "running"):
             x = self._x(ts, d, w)
             self._fill_rect(buf, w, h, max(0, x - 1), 0, x + 1, h, self.text, 1.0)
+        return lf.capture.tensor_from_bytes(bytes(buf), [h, w, 4])
+
+    # ------------------------------------------------------------------ Variant B Match-Mode Hero Lanes
+    @staticmethod
+    def _grid_xs(duration: float, w: int) -> list[int]:
+        if duration <= 0.0 or w < 40:
+            return []
+        step = timeline_tick_step(duration, float(w), 72.0)
+        xs = []
+        t = step
+        while t < duration - 0.1 * step:
+            x = int(round((t / duration) * w))
+            if 1 <= x < w - 1:
+                xs.append(x)
+            t += step
+        return xs
+
+    def _match_canvas(self, w: int, h: int, ts: float, duration: float) -> tuple[bytearray, int]:
+        bg = (16, 18, 23)
+        wash = (21, 24, 30)
+        grid = (30, 35, 44)
+        base = (40, 46, 58)
+        x_now = self._x(ts, duration, w) if (ts > 0.0 and duration > 0.0) else 0
+        row_arr = bytearray(bytes([bg[0], bg[1], bg[2], 255]) * w)
+        if x_now > 0:
+            row_arr[: x_now * 4] = bytes([wash[0], wash[1], wash[2], 255]) * x_now
+        for gx in self._grid_xs(duration, w):
+            off = gx * 4
+            row_arr[off : off + 3] = bytes(grid)
+        row_bytes = bytes(row_arr)
+        buf = bytearray(row_bytes * h)
+        if h >= 1:
+            base_row = bytes([base[0], base[1], base[2], 255]) * w
+            buf[(h - 1) * w * 4 : h * w * 4] = base_row
+        return buf, x_now
+
+    def _draw_line_aa(self, buf: bytearray, w: int, h: int,
+                      x0: float, y0: float, x1: float, y1: float,
+                      rgb: tuple[int, int, int], alpha: float = 1.0) -> None:
+        dx = x1 - x0
+        dy = y1 - y0
+        steep = abs(dy) > abs(dx)
+        if steep:
+            x0, y0 = y0, x0
+            x1, y1 = y1, x1
+            dx, dy = dy, dx
+        if x0 > x1:
+            x0, x1 = x1, x0
+            y0, y1 = y1, y0
+            dx, dy = -dx, -dy
+        grad = dy / dx if abs(dx) > 1e-4 else 0.0
+        xs = max(0, int(math.floor(x0)))
+        xe = min((h if steep else w) - 1, int(math.ceil(x1)))
+        y = y0 + grad * (xs - x0)
+        for x in range(xs, xe + 1):
+            iy = int(math.floor(y))
+            frac = y - iy
+            if steep:
+                if 0 <= iy < w and 0 <= x < h:
+                    self._set_px(buf, w, iy, x, rgb, alpha * (1.0 - frac))
+                if 0 <= iy + 1 < w and 0 <= x < h:
+                    self._set_px(buf, w, iy + 1, x, rgb, alpha * frac)
+            else:
+                if 0 <= x < w and 0 <= iy < h:
+                    self._set_px(buf, w, x, iy, rgb, alpha * (1.0 - frac))
+                if 0 <= x < w and 0 <= iy + 1 < h:
+                    self._set_px(buf, w, x, iy + 1, rgb, alpha * frac)
+            y += grad
+
+    def _draw_dot(self, buf: bytearray, w: int, h: int, cx: int, cy: int,
+                  rgb: tuple[int, int, int], radius: int = 2, alpha: float = 1.0) -> None:
+        r2 = radius * radius + 1
+        for dy in range(-radius, radius + 1):
+            yy = cy + dy
+            if yy < 0 or yy >= h:
+                continue
+            for dx in range(-radius, radius + 1):
+                xx = cx + dx
+                if 0 <= xx < w and dx * dx + dy * dy <= r2:
+                    self._set_px(buf, w, xx, yy, rgb, alpha)
+
+    def slam_loops_lane(self, studio, w: int, h: int) -> lf.Tensor:
+        d = max(1e-6, float(studio.duration or 0.0))
+        ts = float(studio.snap.get("timestamp", 0.0) or 0.0) if studio.session is not None else 0.0
+        buf, x_now = self._match_canvas(w, h, ts, d)
+        if studio.duration <= 0.0 or h < 12:
+            return lf.capture.tensor_from_bytes(bytes(buf), [h, w, 4])
+
+        rail_h = min(8, max(4, h // 9))
+        rail_y1 = h - 1
+        rail_y0 = max(1, rail_y1 - rail_h)
+        kf_col = (86, 96, 114)
+        kf_dim = (56, 63, 76)
+
+        # Subtle KF rail background up to playhead + individual KF density ticks.
+        if x_now > 0:
+            self._fill_rect(buf, w, h, 0, rail_y0 + 1, x_now, rail_y1, kf_dim, 0.35)
+        slot_counts: dict[int, int] = {}
+        for t_kf, _kf in getattr(studio, "kf_marks", ()):
+            sx = (self._x(t_kf, d, w) // 3) * 3
+            slot_counts[sx] = slot_counts.get(sx, 0) + 1
+        for sx, cnt in slot_counts.items():
+            bh = min(rail_h, max(3, int(round(rail_h * min(1.0, 0.55 + 0.15 * cnt)))))
+            self._fill_rect(buf, w, h, sx, rail_y1 - bh, min(w, sx + 2), rail_y1, kf_col, 0.92)
+
+        # Verified loop closure half-ellipse arcs sitting directly on the KF rail.
+        arcs = list(getattr(studio, "loop_arcs", ()) or ())
+        if not arcs and getattr(studio, "loop_marks", ()):
+            # Graceful fallback when only scalar loop timestamps exist.
+            for t_lp in sorted(set(round(float(t), 1) for t in studio.loop_marks)):
+                x = self._x(t_lp, d, w)
+                self._draw_dot(buf, w, h, x, rail_y0, (52, 211, 153), 2, 0.95)
+        else:
+            emerald = (52, 211, 153)
+            emerald_hi = (78, 236, 178)
+            arc_top_pad = 5
+            max_ry = max(8.0, float(rail_y0 - arc_top_pad))
+            n_arcs = len(arcs)
+            # Cap drawn arcs if hundreds exist (keep spatially distinct + newest 8 always drawn).
+            if n_arcs > 64:
+                step_i = max(1, (n_arcs - 8) // 56)
+                drawn = [(i, arcs[i]) for i in range(0, n_arcs - 8, step_i)]
+                drawn.extend((i, arcs[i]) for i in range(max(0, n_arcs - 8), n_arcs))
+            else:
+                drawn = list(enumerate(arcs))
+            for idx, (t_a, t_b) in drawn:
+                x0 = float(self._x(min(t_a, t_b), d, w))
+                x1 = float(self._x(max(t_a, t_b), d, w))
+                span = x1 - x0
+                if span < 3.0:
+                    self._draw_dot(buf, w, h, int(round(x1)), rail_y0, emerald, 2, 0.85)
+                    continue
+                cx = 0.5 * (x0 + x1)
+                rx = 0.5 * span
+                ry = max(8.0, min(max_ry, math.sqrt(span / max(1.0, float(w))) * max_ry * 1.18))
+                is_newest = idx >= n_arcs - 2
+                col = emerald_hi if is_newest else emerald
+                alpha = 0.94 if is_newest else 0.56
+                segs = max(14, min(48, int(span / 8.0) + 12))
+                px_prev, py_prev = x0, float(rail_y0)
+                for s_i in range(1, segs + 1):
+                    ang = math.pi * (1.0 - float(s_i) / float(segs))
+                    px = cx + rx * math.cos(ang)
+                    py = float(rail_y0) - ry * math.sin(ang)
+                    self._draw_line_aa(buf, w, h, px_prev, py_prev, px, py, col, alpha)
+                    if is_newest:
+                        self._draw_line_aa(buf, w, h, px_prev, py_prev - 0.8, px, py - 0.8, col, alpha * 0.55)
+                    px_prev, py_prev = px, py
+                self._draw_dot(buf, w, h, int(round(x0)), rail_y0, col, 2 if is_newest else 1, 0.95 if is_newest else 0.78)
+                self._draw_dot(buf, w, h, int(round(x1)), rail_y0, col, 2 if is_newest else 1, 0.95 if is_newest else 0.78)
+        return lf.capture.tensor_from_bytes(bytes(buf), [h, w, 4])
+
+    @staticmethod
+    def motion_scale_max(studio) -> float:
+        odo = getattr(studio, "odometry", None)
+        speeds = odo.get("speeds_mps") if odo else None
+        if not speeds:
+            return 2.0
+        p98 = _percentile(speeds, 98.0)
+        return max(2.0, math.ceil(p98 * 1.15 * 2.0) / 2.0)
+
+    def slam_motion_lane(self, studio, w: int, h: int) -> lf.Tensor:
+        d = max(1e-6, float(studio.duration or 0.0))
+        ts = float(studio.snap.get("timestamp", 0.0) or 0.0) if studio.session is not None else 0.0
+        buf, x_now = self._match_canvas(w, h, ts, d)
+        odo = getattr(studio, "odometry", None)
+        if not odo or not odo.get("times_s") or studio.duration <= 0.0 or h < 8:
+            return lf.capture.tensor_from_bytes(bytes(buf), [h, w, 4])
+
+        times = odo["times_s"]
+        speeds = odo["speeds_mps"]
+        vmax = self.motion_scale_max(studio)
+        blue = (74, 143, 247)
+        rest_col = (91, 100, 114)
+
+        # Quiet 3 px baseline rest bars up to playhead.
+        for a, b in odo.get("at_rest_spans", []):
+            if a > ts and ts > 0.0:
+                continue
+            xa = self._x(a, d, w)
+            xb = min(x_now if ts > 0.0 else w, self._x(b, d, w) + 1)
+            if xb > xa:
+                self._fill_rect(buf, w, h, xa, max(0, h - 4), xb, h - 1, rest_col, 0.85)
+
+        draw_w = min(w, max(1, x_now + 1)) if ts > 0.0 else 0
+        if draw_w >= 2:
+            top_pad = 6
+            usable_h = max(4.0, float(h - 2 - top_pad))
+            prev_y = None
+            for x in range(draw_w):
+                t = ((x + 0.5) / float(w)) * d
+                sp = _interp1d(times, speeds, t)
+                frac = min(1.0, max(0.0, sp / vmax))
+                yf = float(h - 2) - frac * usable_h
+                y_i = max(top_pad, min(h - 2, int(round(yf))))
+                # Soft gradient fill under the blue speed curve (capped to 28px band for speed).
+                fill_end = min(h - 1, y_i + 28)
+                span_f = max(1, fill_end - y_i)
+                for y in range(y_i, fill_end):
+                    a = 0.22 * (1.0 - float(y - y_i) / float(span_f))
+                    self._set_px(buf, w, x, y, blue, a)
+                if prev_y is not None:
+                    self._draw_line_aa(buf, w, h, float(x - 1), prev_y, float(x), yf, blue, 0.96)
+                prev_y = yf
+        return lf.capture.tensor_from_bytes(bytes(buf), [h, w, 4])
+
+    @staticmethod
+    def fit_scale_and_threshold(studio) -> tuple[float, float, str]:
+        unit = getattr(studio, "fit_unit", "cm") or "cm"
+        if unit == "cm":
+            return 20.0, 15.0, "cm"
+        return 4.0, 2.0, "px"
+
+    def slam_fit_lane(self, studio, w: int, h: int) -> lf.Tensor:
+        d = max(1e-6, float(studio.duration or 0.0))
+        ts = float(studio.snap.get("timestamp", 0.0) or 0.0) if studio.session is not None else 0.0
+        buf, x_now = self._match_canvas(w, h, ts, d)
+        if studio.duration <= 0.0 or h < 8:
+            return lf.capture.tensor_from_bytes(bytes(buf), [h, w, 4])
+
+        ymax, thresh, _unit = self.fit_scale_and_threshold(studio)
+        top_pad = 6
+        usable_h = max(4.0, float(h - 2 - top_pad))
+        y_thresh = max(top_pad, min(h - 2, int(round(float(h - 2) - (thresh / ymax) * usable_h))))
+        amber = (232, 168, 74)
+        slate = (196, 203, 214)
+
+        # Dashed amber threshold across full width.
+        for x in range(w):
+            if (x // 5) % 2 == 0:
+                self._set_px(buf, w, x, y_thresh, amber, 0.45)
+
+        trace = getattr(studio, "fit_trace", ()) or ()
+        if len(trace) >= 2:
+            xs_tr = [pt[0] for pt in trace]
+            ys_tr = [pt[1] for pt in trace]
+            t_max = min(ts if ts > 0.0 else d, xs_tr[-1])
+            x_start = self._x(xs_tr[0], d, w)
+            x_end = min(w - 1, self._x(t_max, d, w))
+            prev_y = None
+            for x in range(x_start, x_end + 1):
+                t = ((x + 0.5) / float(w)) * d
+                val = _interp1d(xs_tr, ys_tr, t)
+                frac = min(1.0, max(0.0, val / ymax))
+                yf = float(h - 2) - frac * usable_h
+                above = val > thresh
+                if above:
+                    y_top = max(top_pad, int(math.floor(yf)))
+                    if y_top < y_thresh:
+                        for y in range(y_top, y_thresh):
+                            self._set_px(buf, w, x, y, amber, 0.16)
+                if prev_y is not None:
+                    col = amber if above else slate
+                    self._draw_line_aa(buf, w, h, float(x - 1), prev_y, float(x), yf, col, 0.96 if above else 0.88)
+                prev_y = yf
         return lf.capture.tensor_from_bytes(bytes(buf), [h, w, 4])

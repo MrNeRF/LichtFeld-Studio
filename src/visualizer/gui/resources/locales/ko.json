@@ -4482,6 +4482,13 @@
     "fs_spatial": "공간 분포",
     "fs_min_sharpness": "선명도",
     "fs_max_overlap": "최대 중첩",
-    "fs_max_frames": "최대 프레임"
+    "fs_max_frames": "최대 프레임",
+    "hold_r_ref": "R 길게 · 기준",
+    "crumb_track": "추적",
+    "crumb_loops": "루프",
+    "crumb_refine": "정밀화",
+    "crumb_color": "색상",
+    "lane_loops": "루프",
+    "lane_fit": "정합"
   }
 }

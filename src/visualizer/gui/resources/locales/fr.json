@@ -4482,6 +4482,13 @@
     "fs_spatial": "Répartition spatiale",
     "fs_min_sharpness": "Netteté",
     "fs_max_overlap": "Chevauchement max.",
-    "fs_max_frames": "Images max."
+    "fs_max_frames": "Images max.",
+    "hold_r_ref": "Maintenir R · Réf",
+    "crumb_track": "Suivi",
+    "crumb_loops": "Boucles",
+    "crumb_refine": "Affiner",
+    "crumb_color": "Couleur",
+    "lane_loops": "Boucles",
+    "lane_fit": "Ajust."
   }
 }

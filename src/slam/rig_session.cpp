@@ -2538,13 +2538,20 @@ namespace lfs::slam {
                 if (observation.calibration_valid)
                     display.push_back({{observation.pixel.x(), observation.pixel.y()}, false});
             const auto match_input = p.tracker ? p.tracker->matchPreviewInput(lens) : MatchPreviewInput{};
-            auto preview = match_input.ref_rgb.is_valid()
-                               ? renderSideBySideMatchPreview(frame.preview_rgb, display, match_input, state)
-                               : renderPreview(frame.preview_rgb, display, {}, state);
-            if (lens == 0)
+            if (state.lens_features.size() < 2)
+                state.lens_features.assign(2, 0);
+            state.lens_features[lens] = display.size();
+            auto preview = renderLiveFlowPreview(frame.preview_rgb, display, match_input, state);
+            auto ref_preview = match_input.ref_rgb.is_valid()
+                                   ? renderRefPreview(match_input.ref_rgb, state)
+                                   : renderRefPreview(frame.preview_rgb, state);
+            if (lens == 0) {
                 state.preview = std::move(preview);
-            else
+                state.preview_ref = std::move(ref_preview);
+            } else {
                 state.preview_right = std::move(preview);
+                state.preview_ref_right = std::move(ref_preview);
+            }
         }
         const double preview_ms = encode_preview ? elapsed(preview_begin) * 1000 : 0;
         if (encode_preview)

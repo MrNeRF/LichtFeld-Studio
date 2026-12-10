@@ -4482,6 +4482,13 @@
     "fs_spatial": "Distribución espacial",
     "fs_min_sharpness": "Nitidez",
     "fs_max_overlap": "Solapamiento máx.",
-    "fs_max_frames": "Máx. fotogramas"
+    "fs_max_frames": "Máx. fotogramas",
+    "hold_r_ref": "Mantén R · Ref",
+    "crumb_track": "Rastrear",
+    "crumb_loops": "Bucles",
+    "crumb_refine": "Refinar",
+    "crumb_color": "Color",
+    "lane_loops": "Bucles",
+    "lane_fit": "Ajuste"
   }
 }

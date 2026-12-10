@@ -168,9 +168,15 @@ namespace lfs::slam {
             auto& ref = refs[lens_idx];
             ref.last_kps = curr_xy.size();
             state.features = refs[0].last_kps + refs[1].last_kps;
+            if (state.lens_features.size() < 2)
+                state.lens_features.assign(2, 0);
+            if (state.lens_inliers.size() < 2)
+                state.lens_inliers.assign(2, 0);
+            state.lens_features[lens_idx] = curr_xy.size();
 
             size_t inlier_count = 0;
             core::Tensor rendered;
+            core::Tensor ref_rendered;
             if (ref.ref_rgb.is_valid() && ref.ref_desc.rows >= 12 && curr_desc.rows >= 12) {
                 std::vector<DescriptorBatchItem> items = {
                     {ref.ref_desc.uint8Bytes(), uint32_t(ref.ref_desc.rows)},
@@ -242,15 +248,24 @@ namespace lfs::slam {
                     });
                     ++inlier_count;
                 }
-                rendered = renderSideBySideMatchPreview(curr_rgb, display, minput, state);
+                rendered = renderLiveFlowPreview(curr_rgb, display, minput, state);
+                ref_rendered = renderRefPreview(ref.ref_rgb, state);
             } else {
-                rendered = renderPreview(curr_rgb, display, {}, state);
+                MatchPreviewInput empty_input;
+                empty_input.ref_width = cam.width;
+                empty_input.ref_height = cam.height;
+                rendered = renderLiveFlowPreview(curr_rgb, display, empty_input, state);
+                ref_rendered = renderRefPreview(curr_rgb, state);
             }
+            state.lens_inliers[lens_idx] = inlier_count;
 
-            if (lens_idx == 0)
+            if (lens_idx == 0) {
                 state.preview = std::move(rendered);
-            else
+                state.preview_ref = std::move(ref_rendered);
+            } else {
                 state.preview_right = std::move(rendered);
+                state.preview_ref_right = std::move(ref_rendered);
+            }
 
             if (!ref.ref_rgb.is_valid() || (pidx >= ref.pair_idx + 4) || (inlier_count < 22 && curr_desc.rows >= 40)) {
                 ref.ref_rgb = std::move(curr_rgb);
@@ -341,6 +356,8 @@ namespace lfs::slam {
             }
             state.preview = {};
             state.preview_right = {};
+            state.preview_ref = {};
+            state.preview_ref_right = {};
             state.phase = SlamPhase::Stopped;
             state.state = "Stopped";
             state.message = "LiDAR tracking stopped";
@@ -473,8 +490,12 @@ namespace lfs::slam {
             std::mutex out_mtx;
             core::Tensor preview_left;
             core::Tensor preview_right;
+            core::Tensor preview_ref_left;
+            core::Tensor preview_ref_right;
             bool has_left = false;
             bool has_right = false;
+            std::array<size_t, 2> lens_inliers{0, 0};
+            std::array<size_t, 2> lens_features{0, 0};
             size_t features = 0;
             size_t masked_rejected_delta = 0;
             size_t masked_in_mask_delta = 0;
@@ -510,12 +531,22 @@ namespace lfs::slam {
                 std::lock_guard lock(out_mtx);
                 if (has_left) {
                     state.preview = std::move(preview_left);
+                    state.preview_ref = std::move(preview_ref_left);
                     has_left = false;
                 }
                 if (has_right) {
                     state.preview_right = std::move(preview_right);
+                    state.preview_ref_right = std::move(preview_ref_right);
                     has_right = false;
                 }
+                if (state.lens_inliers.size() < 2)
+                    state.lens_inliers.assign(2, 0);
+                if (state.lens_features.size() < 2)
+                    state.lens_features.assign(2, 0);
+                state.lens_inliers[0] = lens_inliers[0];
+                state.lens_inliers[1] = lens_inliers[1];
+                state.lens_features[0] = lens_features[0];
+                state.lens_features[1] = lens_features[1];
                 if (features > 0)
                     state.features = features;
                 state.masked_keypoints_rejected += masked_rejected_delta;
@@ -554,6 +585,8 @@ namespace lfs::slam {
                     if (!job.valid || job.lens_idx >= cap.cameras.size() || job.lens_idx >= rig_cals.size())
                         continue;
                     Snapshot scratch;
+                    scratch.image_width = cap.cameras[job.lens_idx].width;
+                    scratch.image_height = cap.cameras[job.lens_idx].height;
                     updateLiveFeatureMatchPreview(
                         job.lens_idx, job.pair_idx, job.source_frame_index, job.preview,
                         cap.cameras[job.lens_idx], rig_cals[job.lens_idx],
@@ -561,10 +594,18 @@ namespace lfs::slam {
                     std::lock_guard lock(out_mtx);
                     if (job.lens_idx == 0 && scratch.preview.is_valid()) {
                         preview_left = std::move(scratch.preview);
+                        preview_ref_left = std::move(scratch.preview_ref);
                         has_left = true;
                     } else if (job.lens_idx == 1 && scratch.preview_right.is_valid()) {
                         preview_right = std::move(scratch.preview_right);
+                        preview_ref_right = std::move(scratch.preview_ref_right);
                         has_right = true;
+                    }
+                    if (job.lens_idx < 2) {
+                        if (job.lens_idx < scratch.lens_inliers.size())
+                            lens_inliers[job.lens_idx] = scratch.lens_inliers[job.lens_idx];
+                        if (job.lens_idx < scratch.lens_features.size())
+                            lens_features[job.lens_idx] = scratch.lens_features[job.lens_idx];
                     }
                     if (scratch.features > 0)
                         features = scratch.features;
@@ -1161,6 +1202,15 @@ namespace lfs::slam {
                                                    5.0, 3.5, &loop_pairs_found)) {
                         pg_edges.push_back(*edge);
                         loop_pairs_found.emplace_back(edge->from, edge->to);
+                        const double t_from = double(lidar_kfs[edge->from].t_ns > first_ts_ns
+                                                         ? (lidar_kfs[edge->from].t_ns - first_ts_ns)
+                                                         : 0ULL) *
+                                              1e-9;
+                        const double t_to = double(lidar_kfs[edge->to].t_ns > first_ts_ns
+                                                       ? (lidar_kfs[edge->to].t_ns - first_ts_ns)
+                                                       : 0ULL) *
+                                            1e-9;
+                        state.loop_arcs.emplace_back(std::min(t_from, t_to), std::max(t_from, t_to));
                         ++state.loop_closures;
                         last_loop_kf_idx = cur_id;
                         LOG_INFO("LiDAR loop closure: kf {} <-> kf {} (inliers={}, ratio={:.2f}, med={:.4f} m)",
@@ -1316,6 +1366,8 @@ namespace lfs::slam {
         if (lidar_kfs.empty()) {
             state.preview = {};
             state.preview_right = {};
+            state.preview_ref = {};
+            state.preview_ref_right = {};
             state.phase = SlamPhase::Error;
             state.state = "Error";
             state.error = "No LiDAR keyframes tracked from capture";
@@ -1327,6 +1379,8 @@ namespace lfs::slam {
         // Stop re-emitting the last live match pair once tracking has finished.
         state.preview = {};
         state.preview_right = {};
+        state.preview_ref = {};
+        state.preview_ref_right = {};
         state.processing_ms = 0.0;
 
         const double mean_scan_ms = scans_processed > 0 ? (total_scan_ms / double(scans_processed)) : 0.0;
@@ -1424,6 +1478,15 @@ namespace lfs::slam {
                     const auto& icp = results[i].icp;
                     pg_edges.push_back(edge);
                     loop_pairs_found.emplace_back(edge.from, edge.to);
+                    const double t_from = double(lidar_kfs[edge.from].t_ns > first_ts_ns
+                                                     ? (lidar_kfs[edge.from].t_ns - first_ts_ns)
+                                                     : 0ULL) *
+                                          1e-9;
+                    const double t_to = double(lidar_kfs[edge.to].t_ns > first_ts_ns
+                                                   ? (lidar_kfs[edge.to].t_ns - first_ts_ns)
+                                                   : 0ULL) *
+                                        1e-9;
+                    state.loop_arcs.emplace_back(std::min(t_from, t_to), std::max(t_from, t_to));
                     ++state.loop_closures;
                     ++added;
                     LOG_INFO("Global LiDAR loop closure (pass {}): kf {} <-> kf {} (inliers={} {:.1f}%, med={:.3f}m)",
@@ -1495,9 +1558,20 @@ namespace lfs::slam {
                 if (pruned > 0) {
                     LOG_WARN("Pruned {} inconsistent LiDAR loop edges after PGO; re-solving cleanly", pruned);
                     loop_pairs_found.clear();
+                    state.loop_arcs.clear();
                     for (const auto& e : pg_edges) {
-                        if (e.is_loop)
+                        if (e.is_loop) {
                             loop_pairs_found.emplace_back(e.from, e.to);
+                            const double t_from = double(lidar_kfs[e.from].t_ns > first_ts_ns
+                                                             ? (lidar_kfs[e.from].t_ns - first_ts_ns)
+                                                             : 0ULL) *
+                                                  1e-9;
+                            const double t_to = double(lidar_kfs[e.to].t_ns > first_ts_ns
+                                                           ? (lidar_kfs[e.to].t_ns - first_ts_ns)
+                                                           : 0ULL) *
+                                                1e-9;
+                            state.loop_arcs.emplace_back(std::min(t_from, t_to), std::max(t_from, t_to));
+                        }
                     }
                     state.loop_closures = loop_pairs_found.size();
                     R_opt = R_orig;
@@ -2123,6 +2197,8 @@ namespace lfs::slam {
         state.phase = SlamPhase::Finished;
         state.preview = {};
         state.preview_right = {};
+        state.preview_ref = {};
+        state.preview_ref_right = {};
         state.state = "Finished";
         state.message = state.final_ba_status.empty()
                             ? std::format("LiDAR-Inertial SLAM complete ({} points, {} loops)",

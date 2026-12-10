@@ -357,6 +357,14 @@ namespace lfs::slam {
             state.loop_checks = engine->loopChecks();
             state.loop_candidates = engine->loopCandidates();
             state.loop_closures = engine->loopClosures();
+            if (state.loop_closures != state.loop_arcs.size()) {
+                state.loop_arcs.clear();
+                for (const auto& r : engine->loopReceipts()) {
+                    if (r.applied)
+                        state.loop_arcs.emplace_back(std::min(r.candidate_timestamp, r.current_timestamp),
+                                                     std::max(r.candidate_timestamp, r.current_timestamp));
+                }
+            }
 
             if (!due) {
                 if (curr.pose_valid) {
@@ -1387,6 +1395,14 @@ namespace lfs::slam {
         state.loop_checks = p.engine->loopChecks();
         state.loop_candidates = p.engine->loopCandidates();
         state.loop_closures = p.engine->loopClosures();
+        if (state.loop_closures != state.loop_arcs.size()) {
+            state.loop_arcs.clear();
+            for (const auto& r : p.engine->loopReceipts()) {
+                if (r.applied)
+                    state.loop_arcs.emplace_back(std::min(r.candidate_timestamp, r.current_timestamp),
+                                                 std::max(r.candidate_timestamp, r.current_timestamp));
+            }
+        }
         state.orientation_status = p.motion.status();
         state.orientation_samples = p.motion.samplesThrough(frame.timestamp);
         if (metrics.imu_prior_used)

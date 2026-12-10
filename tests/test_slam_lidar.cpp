@@ -7,6 +7,7 @@
 #include "lidar/visual_lidar_refinement.hpp"
 #include "lidar/voxel_surfel_map.hpp"
 #include "lidar_inertial_slam.hpp"
+#include "preview.hpp"
 #include "tersus_mvp_s1.hpp"
 #include <io/mcap_reader.hpp>
 
@@ -1906,4 +1907,54 @@ TEST(LidarDenseAccumulationTest, FootprintWeightedColorFusionAndSkyBleedGuard) {
         EXPECT_NEAR(avg.x(), 0.20f, 1e-4f);
         EXPECT_NEAR(best_fp, 0.008f, 1e-6f);
     }
+}
+
+TEST(LivePreviewTest, RenderLiveFlowPreviewHandlesZeroSnapshotSizeAndSpreadsAcrossQuadrants) {
+    auto img = lfs::core::Tensor::zeros({480, 640, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    Snapshot snap;
+    // Deliberately leave image_width/height = 0 to guard against the single-line collapse bug.
+    snap.image_width = 0;
+    snap.image_height = 0;
+
+    MatchPreviewInput input;
+    input.ref_rgb = img;
+    input.ref_width = 640;
+    input.ref_height = 480;
+    for (int gy = 0; gy < 5; ++gy) {
+        for (int gx = 0; gx < 5; ++gx) {
+            DisplayMatchPair m;
+            m.ref_pixel = {60.0f + 130.0f * float(gx), 50.0f + 95.0f * float(gy)};
+            m.curr_pixel = {m.ref_pixel.x + 18.0f, m.ref_pixel.y - 10.0f};
+            m.depth = 3.0f + float(gx + gy);
+            m.inlier = true;
+            input.matches.push_back(m);
+        }
+    }
+
+    const auto flow = renderLiveFlowPreview(img, {}, input, snap);
+    ASSERT_TRUE(flow.is_valid());
+    ASSERT_EQ(flow.ndim(), 3u);
+    EXPECT_EQ(flow.shape()[1], 480u);
+    EXPECT_EQ(flow.shape()[2], 3u);
+
+    const int h = int(flow.shape()[0]);
+    const int w = int(flow.shape()[1]);
+    const uint8_t* px = flow.ptr<uint8_t>();
+    std::array<int, 4> quad_hits = {0, 0, 0, 0};
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const uint8_t* p = px + (size_t(y) * size_t(w) + size_t(x)) * 3;
+            if (p[1] > 120 && (p[1] > p[0] + 40 || p[2] > p[0] + 40)) {
+                const int q = (y >= h / 2 ? 2 : 0) + (x >= w / 2 ? 1 : 0);
+                ++quad_hits[size_t(q)];
+            }
+        }
+    }
+    for (int q = 0; q < 4; ++q)
+        EXPECT_GT(quad_hits[size_t(q)], 15) << "Flow trails missing from quadrant " << q;
+
+    const auto ref = renderRefPreview(img, snap);
+    ASSERT_TRUE(ref.is_valid());
+    EXPECT_EQ(ref.shape()[0], flow.shape()[0]);
+    EXPECT_EQ(ref.shape()[1], flow.shape()[1]);
 }

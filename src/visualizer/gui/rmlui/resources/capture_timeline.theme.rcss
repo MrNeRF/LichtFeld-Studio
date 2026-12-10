@@ -26,3 +26,31 @@
 
 .capture-mask-tools .btn.is-selected { color: @{text}; background-color: @{blend(surface,primary,button.tint_active)}; border-color: @{primary}; }
 .capture-mask-status { color: @{text_dim}; }
+
+/* Variant B Match Mode theme tokens */
+.cs-dock--match .cs-well { background-color: #0b0d12; border-color: @{alpha(border,0.9)}; }
+.cs-dock--match .cs-well.is-degraded { border-color: @{warning}; }
+.cs-match-badge { color: @{text}; background-color: rgba(12, 15, 20, 195); border-color: @{success}; border-radius: 2dp; }
+.cs-match-badge.is-ref { border-color: @{warning}; color: @{warning}; }
+.cs-match-hint { color: @{text_dim}; background-color: rgba(12, 15, 20, 175); border-radius: 2dp; }
+.cs-match-hint:hover, .cs-match-hint.is-active { color: @{warning}; background-color: rgba(24, 28, 36, 225); }
+.cs-match-count { background-color: rgba(12, 15, 20, 185); border-radius: 2dp; }
+.cs-match-inl { color: @{success}; }
+.cs-match-count.is-degraded .cs-match-inl { color: @{warning}; }
+.cs-match-tot { color: @{text_dim}; }
+.cs-match-meter-track { background-color: rgba(34, 40, 52, 190); }
+.cs-match-meter-fill { background-color: @{success}; }
+.cs-match-meter-fill.is-degraded { background-color: @{warning}; }
+
+.cs-crumb-step { color: @{alpha(text_dim,0.55)}; }
+.cs-crumb-step.is-done { color: @{text_dim}; }
+.cs-crumb-step.is-active { color: @{text}; font-weight: 600; border-color: @{primary}; }
+.cs-crumb-arrow { color: @{alpha(text_dim,0.40)}; }
+
+.cs-dock--match .cs-stack { background-color: #101217; border-color: @{alpha(border,0.75)}; }
+.cs-dock--match .cs-lab, .cs-dock--match .cs-axis { background-color: #101217; }
+.cs-scale-label { color: @{alpha(text_dim,0.72)}; }
+.cs-thresh-label { color: @{alpha(warning,0.82)}; }
+.cs-hover-line { background-color: @{alpha(text,0.35)}; }
+.cs-hover-chip { color: @{text}; background-color: rgba(18, 22, 30, 238); border-color: @{border}; border-radius: @{radius.control}dp; }
+.cs-axis-chip { color: #0b0e14; background-color: @{primary}; border-radius: 2dp; }

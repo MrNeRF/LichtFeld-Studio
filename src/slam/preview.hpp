@@ -43,4 +43,15 @@ namespace lfs::slam {
         const std::vector<DisplayPoint>& curr_features,
         const MatchPreviewInput& match_input,
         const Snapshot& snapshot);
+
+    // Renders a single live frame with depth-colored optical-flow trails (ref -> curr, tail-clipped
+    // on wide baselines) and quiet slate candidate dots for the stacked Capture Timeline tiles.
+    core::Tensor renderLiveFlowPreview(
+        const core::Tensor& curr_rgb,
+        const std::vector<DisplayPoint>& curr_features,
+        const MatchPreviewInput& match_input,
+        const Snapshot& snapshot);
+
+    // Renders the clean Reference Keyframe at matching tile dimensions for hold-R blink comparison.
+    core::Tensor renderRefPreview(const core::Tensor& ref_rgb, const Snapshot& snapshot);
 } // namespace lfs::slam

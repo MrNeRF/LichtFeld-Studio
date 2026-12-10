@@ -224,9 +224,15 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.slam_revision = -1
         self.next_publish = 0.0
         self.match_images: list[Any] = [None, None]
+        self.match_ref_images: list[Any] = [None, None]
+        self.match_counts: list[tuple[int, int]] = [(0, 0), (0, 0)]
+        self.hold_ref = False
         self.match_rev = 0
         self.kf_marks: list[tuple[float, int]] = []
         self.loop_marks: list[float] = []
+        self.loop_arcs: list[tuple[float, float]] = []
+        self.fit_trace: list[tuple[float, float, float]] = []
+        self.fit_unit = "cm"
         self.last_loops = 0
         self.slam_t0 = 0.0
         self.finished_at = 0.0
@@ -2338,6 +2344,13 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             if action != lf.keymap.Action.NONE and self._dispatch_capture_action(action):
                 event.stop_propagation()
                 return
+            if self.timeline_mode == "match" and mods == 0 and code == ord("R"):
+                if not self.hold_ref:
+                    self.hold_ref = True
+                    self.match_rev += 1
+                    self.touch(rail=False)
+                event.stop_propagation()
+                return
             if self.slam_phase == "ready" and mods == 0 and self.stage == 2:
                 if code == ord("I"):
                     self.set_clip_edge("in", self.playhead)
@@ -2347,6 +2360,27 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                     event.stop_propagation()
         except Exception:
             pass
+
+    def on_rml_keyup(self, event) -> None:
+        if not self.hold_ref:
+            return
+        try:
+            ki = int(event.get_parameter("key_identifier", "0"))
+            code = native_key(ki)
+            if code == ord("R"):
+                self.hold_ref = False
+                self.match_rev += 1
+                self.touch(rail=False)
+                event.stop_propagation()
+        except Exception:
+            pass
+
+    def set_hold_ref(self, active: bool) -> None:
+        active = bool(active)
+        if active != self.hold_ref:
+            self.hold_ref = active
+            self.match_rev += 1
+            self.touch(rail=False)
 
     def post(self, fn) -> None:
         self._posted.append(fn)
