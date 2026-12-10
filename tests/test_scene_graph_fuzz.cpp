@@ -387,11 +387,19 @@ namespace {
             EXPECT_TRUE(merged.empty());
         });
 
-        // Mirror must reject animated splats cleanly without corrupting means.
+        // Undo and redo must restore geometry and motion together.
         manager_->selectNode("animated");
         const auto before_mirror = scene.getNodeById(animated)->model->means_raw().cpu().to_vector();
-        EXPECT_FALSE(manager_->executeMirror(lfs::core::MirrorAxis::X));
-        EXPECT_EQ(scene.getNodeById(animated)->model->means_raw().cpu().to_vector(), before_mirror);
+        auto& model = *scene.getNodeById(animated)->model;
+        const auto original_rows = model.temporal_rows;
+        ASSERT_TRUE(manager_->executeMirror(lfs::core::MirrorAxis::X));
+        const auto reflected_rows = model.temporal_rows;
+        EXPECT_NE(*reflected_rows, *original_rows);
+        ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
+        EXPECT_EQ(model.means_raw().cpu().to_vector(), before_mirror);
+        EXPECT_EQ(model.temporal_rows, original_rows);
+        ASSERT_TRUE(lfs::vis::op::undoHistory().redo().success);
+        EXPECT_EQ(model.temporal_rows, reflected_rows);
 
         // Copy & paste of an animated splat must preserve temporal motion and range.
         ASSERT_TRUE(manager_->copySelectedNodes());
@@ -406,6 +414,23 @@ namespace {
         EXPECT_DOUBLE_EQ(pasted_node->model->temporal_time_range->last_seconds, 3.0);
         EXPECT_DOUBLE_EQ((*pasted_node->model->temporal_rows)[0][0], 0.25);
         EXPECT_DOUBLE_EQ((*pasted_node->model->temporal_rows)[1][0], 1.75);
+    }
+
+    TEST_F(SceneGraphRegression, MirrorSequenceEditsOnlyDisplayedFrame) {
+        auto& scene = manager_->getScene();
+        const auto sequence = scene.addPlySequence("sequence", lfs::core::NULL_NODE, 2);
+        const auto shown = scene.addSplat("shown", make_cpu_splat(2, 0.0f), sequence);
+        const auto hidden = scene.addSplat("hidden", make_cpu_splat(2, 2.0f), sequence);
+        scene.setNodeVisibility(hidden, false);
+        const auto original = scene.getNodeById(shown)->model->means_raw().to_vector();
+        const auto hidden_original = scene.getNodeById(hidden)->model->means_raw().to_vector();
+        manager_->selectNode("sequence");
+        ASSERT_TRUE(manager_->executeMirror(lfs::core::MirrorAxis::X));
+        EXPECT_TRUE(scene.getNodeById(shown)->payload_diverged);
+        EXPECT_FALSE(scene.getNodeById(hidden)->payload_diverged);
+        EXPECT_EQ(scene.getNodeById(hidden)->model->means_raw().to_vector(), hidden_original);
+        ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
+        EXPECT_EQ(scene.getNodeById(shown)->model->means_raw().to_vector(), original);
     }
 
     TEST_F(SceneGraphRegression, BakeDatasetTransformIntoChildSplats) {

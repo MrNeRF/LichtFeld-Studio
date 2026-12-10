@@ -397,9 +397,12 @@ namespace lfs::vis {
             [[nodiscard]] DirtyMask dirtyFlags() const override { return DirtyFlag::SPLATS; }
             [[nodiscard]] size_t estimatedBytes() const override {
                 size_t bytes = 0;
-                for (const auto& state : states_)
+                for (const auto& state : states_) {
+                    if (state.motion)
+                        bytes += state.motion->size() * sizeof(core::TemporalSplatRow);
                     for (const auto& field : state.fields)
                         bytes += field.is_valid() ? field.bytes() : 0;
+                }
                 return bytes;
             }
 
@@ -412,6 +415,7 @@ namespace lfs::vis {
                 bool point_cloud_source = false;
                 std::array<core::Tensor, 4> fields;
                 std::array<size_t, 4> capacities;
+                std::shared_ptr<const std::vector<core::TemporalSplatRow>> motion;
             };
 
             static auto fields(core::SplatData& model) {
@@ -426,7 +430,8 @@ namespace lfs::vis {
                             .payload_diverged = node.payload_diverged,
                             .point_cloud_source = node.point_cloud_source,
                             .fields = {},
-                            .capacities = {}};
+                            .capacities = {},
+                            .motion = node.model->temporal_rows};
                 const auto tensors = fields(*node.model);
                 for (size_t i = 0; i < tensors.size(); ++i) {
                     if (tensors[i]->is_valid()) {
@@ -469,6 +474,7 @@ namespace lfs::vis {
                             }
                             target.copy_from(saved);
                         }
+                        model.temporal_rows = state.motion;
                         node.payload_diverged = state.payload_diverged;
                         node.point_cloud_source = state.point_cloud_source;
                     }
@@ -7206,10 +7212,12 @@ namespace lfs::vis {
                 auto* node = scene_.getNodeById(id);
                 if (!node || scene_.isNodeEffectivelyLocked(node->id))
                     continue;
-                if (node->type == core::NodeType::SPLAT && node->model)
-                    nodes.push_back(node);
-                else if (node->type == core::NodeType::CROPBOX || node->type == core::NodeType::ELLIPSOID ||
-                         node->type == core::NodeType::CROP_POLYGON)
+                if (node->type == core::NodeType::SPLAT && node->model) {
+                    const auto* parent = scene_.getNodeById(node->parent_id);
+                    if (!parent || parent->type != core::NodeType::PLY_SEQUENCE || scene_.isNodeEffectivelyVisible(id))
+                        nodes.push_back(node);
+                } else if (node->type == core::NodeType::CROPBOX || node->type == core::NodeType::ELLIPSOID ||
+                           node->type == core::NodeType::CROP_POLYGON)
                     pending.push_back(node->parent_id);
                 else
                     pending.insert(pending.end(), node->children.begin(), node->children.end());
@@ -7222,7 +7230,8 @@ namespace lfs::vis {
         }
 
         for (const auto* node : nodes) {
-            if (node->model && (node->model->has_temporal_motion() || node->model->temporal_time_range.has_value())) {
+            if (node == temporalTrainingModelNode() ||
+                (node->model->temporal_time_range && !node->model->has_temporal_motion())) {
                 const std::string message = LOC("scene.temporal_operation_unavailable");
                 LOG_WARN("Mirror blocked for animated splat '{}': {}", node->name, message);
                 publishSceneOperationToast(message, LFS_SOURCE_SITE_CURRENT());
