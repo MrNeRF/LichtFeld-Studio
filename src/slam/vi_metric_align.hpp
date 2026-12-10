@@ -41,6 +41,8 @@ namespace lfs::slam {
         double gyro_median_error_deg = 0.0;
         double pos_residual_rms_m = 0.0;
         double vel_residual_rms_mps = 0.0;
+        double eiv_spread = 1.0;
+        double scale_std_rel = 1.0;
         size_t intervals_used = 0;
         std::vector<std::array<double, 3>> velocities_zup;
     };
@@ -66,6 +68,8 @@ namespace lfs::slam {
 
     struct FloorplanLocalizationResult {
         bool valid = false;
+        bool refinement_applied = false;
+        bool clamp_hit = false;
         double scale = 1.0;
         double yaw_rad = 0.0;
         std::array<double, 3> translation{};

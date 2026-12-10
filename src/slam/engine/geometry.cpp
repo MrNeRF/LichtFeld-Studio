@@ -875,6 +875,35 @@ namespace lfs::slam::engine {
         double best_score = std::numeric_limits<double>::infinity();
         best.inliers.assign(n, 0);
         std::vector<uint8_t> cur_inliers(n, 0);
+        std::vector<uint8_t> refit_inliers(n, 0);
+        std::vector<Eigen::Vector3d> inl_src;
+        std::vector<Eigen::Vector3d> inl_dst;
+        inl_src.reserve(n);
+        inl_dst.reserve(n);
+
+        auto evaluate_cand = [&](const Sim3& cand, std::vector<uint8_t>& out_inliers,
+                                 size_t& out_count, double& out_score) {
+            const Sim3 inv = cand.inverse();
+            out_count = 0;
+            out_score = 0.0;
+            std::fill(out_inliers.begin(), out_inliers.end(), uint8_t(0));
+            for (size_t k = 0; k < n; ++k) {
+                Eigen::Vector2d uv_a, uv_b;
+                const bool ok_a = camera.projectRig(observations[k].sensor_a, cand * pb_cam[k], uv_a, true);
+                const bool ok_b = camera.projectRig(observations[k].sensor_b, inv * pa_cam[k], uv_b, true);
+                if (ok_a && ok_b) {
+                    const double err_a = (uv_a - observations[k].pixel_a).squaredNorm();
+                    const double err_b = (uv_b - observations[k].pixel_b).squaredNorm();
+                    if (err_a < thresh_sq && err_b < thresh_sq) {
+                        out_inliers[k] = 1;
+                        ++out_count;
+                        out_score += 0.5 * (err_a + err_b);
+                        continue;
+                    }
+                }
+                out_score += thresh_sq;
+            }
+        };
 
         int dynamic_limit = max_iterations;
         for (int iter = 0; iter < dynamic_limit; ++iter) {
@@ -888,34 +917,49 @@ namespace lfs::slam::engine {
                 continue;
             if (!fix_scale && (cand->s < 0.125 || cand->s > 8.0))
                 continue;
-            const Sim3 inv = cand->inverse();
 
             size_t count = 0;
             double score = 0.0;
-            std::fill(cur_inliers.begin(), cur_inliers.end(), uint8_t(0));
-            for (size_t k = 0; k < n; ++k) {
-                Eigen::Vector2d uv_a, uv_b;
-                const bool ok_a = camera.projectRig(observations[k].sensor_a, (*cand) * pb_cam[k], uv_a, true);
-                const bool ok_b = camera.projectRig(observations[k].sensor_b, inv * pa_cam[k], uv_b, true);
-                if (ok_a && ok_b) {
-                    const double err_a = (uv_a - observations[k].pixel_a).squaredNorm();
-                    const double err_b = (uv_b - observations[k].pixel_b).squaredNorm();
-                    if (err_a < thresh_sq && err_b < thresh_sq) {
-                        cur_inliers[k] = 1;
-                        ++count;
-                        score += 0.5 * (err_a + err_b);
-                        continue;
-                    }
-                }
-                score += thresh_sq;
-            }
+            evaluate_cand(*cand, cur_inliers, count, score);
+
             if (count > best.inlier_count || (count == best.inlier_count && score < best_score)) {
                 best.success = count >= 12;
                 best.S_a_from_b = *cand;
                 best.inlier_count = count;
                 best.inliers = cur_inliers;
                 best_score = score;
-                const double ratio = double(count) / double(n);
+
+                // Local Optimization (LO-RANSAC): refit Umeyama on all inliers whenever a new best is found.
+                for (int lo = 0; lo < 2 && best.inlier_count >= 6; ++lo) {
+                    inl_src.clear();
+                    inl_dst.clear();
+                    for (size_t k = 0; k < n; ++k) {
+                        if (best.inliers[k]) {
+                            inl_src.push_back(pb_cam[k]);
+                            inl_dst.push_back(pa_cam[k]);
+                        }
+                    }
+                    const auto refit = solveUmeyamaSim3(inl_src, inl_dst, fix_scale);
+                    if (!refit || (!fix_scale && (refit->s < 0.125 || refit->s > 8.0)))
+                        break;
+                    size_t rcount = 0;
+                    double rscore = 0.0;
+                    evaluate_cand(*refit, refit_inliers, rcount, rscore);
+                    if (rcount > best.inlier_count || (rcount == best.inlier_count && rscore < best_score - 1e-9)) {
+                        const bool grew = rcount > best.inlier_count;
+                        best.success = rcount >= 12;
+                        best.S_a_from_b = *refit;
+                        best.inlier_count = rcount;
+                        best.inliers = refit_inliers;
+                        best_score = rscore;
+                        if (!grew)
+                            break;
+                    } else {
+                        break;
+                    }
+                }
+
+                const double ratio = double(best.inlier_count) / double(n);
                 const double p3 = ratio * ratio * ratio;
                 if (p3 > 1e-6 && p3 < 0.999999) {
                     const int needed = int(std::ceil(std::log(0.005) / std::log(1.0 - p3)));

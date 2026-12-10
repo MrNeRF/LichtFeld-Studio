@@ -196,6 +196,7 @@ namespace lfs::slam::engine {
         uint32_t found_count = 1;
         uint32_t created_kf_id = 0;
         std::vector<std::pair<uint32_t, uint32_t>> observations; // (kf_id, obs_idx)
+        bool descriptor_dirty = true;
         bool erased = false;
     };
 
@@ -241,7 +242,8 @@ namespace lfs::slam::engine {
 
         std::unordered_map<uint32_t, std::shared_ptr<Keyframe>> keyframes;
         std::unordered_map<uint32_t, std::shared_ptr<Landmark>> landmarks;
-        std::vector<uint32_t> keyframe_order; // insertion order
+        std::vector<uint32_t> keyframe_order;   // insertion order
+        std::vector<uint32_t> recent_landmarks; // recently created landmarks awaiting culling checks
         std::vector<TrackedPoseRecord> trajectory;
         std::vector<ProvenanceLink> provenance;
         std::unordered_map<uint32_t, uint32_t> landmark_replacements;

@@ -618,7 +618,9 @@ namespace lfs::slam::engine {
                     const Eigen::Vector3d p_rig = P[e.pose_idx].pose_cw * X[e.point_idx].pos;
                     Eigen::Vector2d uv;
                     if (!cam.projectRig(e.sensor, p_rig, uv, false)) {
-                        sum += 25.0 * delta2;
+                        // Penalize out-of-domain projections strongly enough to keep points in front of the
+                        // camera without letting a single boundary crossing dominate intrinsics LM steps.
+                        sum += 100.0 * delta2;
                         continue;
                     }
                     const double e2 = e.inv_var * (uv - e.pixel).squaredNorm();
@@ -720,7 +722,7 @@ namespace lfs::slam::engine {
                     continue;
                 Eigen::Vector2d uv;
                 if (!active_cam.projectRig(e.sensor, poses[e.pose_idx].pose_cw * points[e.point_idx].pos, uv, false)) {
-                    c_vis += 25.0 * delta2;
+                    c_vis += std::max(1000.0 * delta2, 1e4);
                     continue;
                 }
                 double rho = 0.0, w = 1.0;
@@ -2137,12 +2139,31 @@ namespace lfs::slam::engine {
         const int total_dim = dof * n_var;
         double lambda = 1e-3;
 
+        // Normalize pose-graph translation residuals by the median edge translation length so
+        // rotation (rad) and translation stiffness stay consistent across arbitrary and metric map scales.
+        double median_edge_len = 1.0;
+        {
+            std::vector<double> lens;
+            lens.reserve(edges.size());
+            for (const auto& e : edges) {
+                const double len = e.S_ij_meas.t.norm();
+                if (std::isfinite(len) && len > 1e-4)
+                    lens.push_back(len);
+            }
+            if (!lens.empty()) {
+                const size_t mid = lens.size() / 2;
+                std::nth_element(lens.begin(), lens.begin() + ptrdiff_t(mid), lens.end());
+                median_edge_len = std::max(1e-3, lens[mid]);
+            }
+        }
+        const double inv_t_var = 1.0 / (median_edge_len * median_edge_len);
+
         auto eval_cost = [&](const std::vector<PoseGraphNode>& state) {
             double cost = 0.0;
             for (const auto& e : edges) {
                 const Sim3 err_S = e.S_ij_meas.inverse() * (state[e.idx_i].S_cw * state[e.idx_j].S_cw.inverse());
                 const Eigen::Matrix<double, 7, 1> r = logSim3(err_S);
-                cost += e.weight * r.head<6>().squaredNorm();
+                cost += e.weight * (r.head<3>().squaredNorm() + inv_t_var * r.segment<3>(3).squaredNorm());
                 if (!fix_scale) {
                     const double ws = (e.scale_weight > 0.0) ? e.scale_weight : e.weight;
                     cost += ws * r[6] * r[6];
@@ -2151,82 +2172,154 @@ namespace lfs::slam::engine {
             return cost;
         };
 
+        // Precompute the fixed block sparsity pattern and analyze the sparse Cholesky graph once.
+        auto key_of = [](int a, int b) -> uint64_t {
+            return (uint64_t(uint32_t(a)) << 32) | uint32_t(b);
+        };
+        std::vector<uint64_t> block_keys;
+        block_keys.reserve(size_t(n_var) + edges.size());
+        for (int v = 0; v < n_var; ++v)
+            block_keys.push_back(key_of(v, v));
+        for (const auto& e : edges) {
+            const int vi = node_to_var[e.idx_i];
+            const int vj = node_to_var[e.idx_j];
+            if (vi >= 0 && vj >= 0 && vi != vj)
+                block_keys.push_back(vi < vj ? key_of(vi, vj) : key_of(vj, vi));
+        }
+        std::sort(block_keys.begin(), block_keys.end());
+        block_keys.erase(std::unique(block_keys.begin(), block_keys.end()), block_keys.end());
+
+        std::unordered_map<uint64_t, size_t> block_lookup;
+        block_lookup.reserve(block_keys.size() * 2 + 16);
+        for (size_t bi = 0; bi < block_keys.size(); ++bi)
+            block_lookup.emplace(block_keys[bi], bi);
+
+        Eigen::SparseMatrix<double> H_sparse(total_dim, total_dim);
+        {
+            std::vector<Eigen::Triplet<double>> pat;
+            pat.reserve(block_keys.size() * size_t(dof * dof) * 2);
+            for (const uint64_t k : block_keys) {
+                const int va = int(uint32_t(k >> 32));
+                const int vb = int(uint32_t(k));
+                for (int r = 0; r < dof; ++r) {
+                    for (int c = 0; c < dof; ++c) {
+                        if (va == vb && c < r)
+                            continue;
+                        pat.emplace_back(dof * va + r, dof * vb + c, 1.0);
+                        if (va != vb || r != c)
+                            pat.emplace_back(dof * vb + c, dof * va + r, 1.0);
+                    }
+                }
+            }
+            H_sparse.setFromTriplets(pat.begin(), pat.end());
+            H_sparse.makeCompressed();
+        }
+
+        // Precompute direct value-array offsets for every block entry so numerical updates are O(nnz) with zero allocations.
+        struct BlockOffsets {
+            int va = 0;
+            int vb = 0;
+            std::array<int, 49> upper_idx{};
+            std::array<int, 49> lower_idx{};
+        };
+        std::vector<BlockOffsets> blk_offsets(block_keys.size());
+        auto find_sparse_offset = [&](int row, int col) -> int {
+            const int start = H_sparse.outerIndexPtr()[col];
+            const int end = H_sparse.outerIndexPtr()[col + 1];
+            const int* rows = H_sparse.innerIndexPtr();
+            const int* it = std::lower_bound(rows + start, rows + end, row);
+            return (it != rows + end && *it == row) ? int(it - rows) : -1;
+        };
+        for (size_t bi = 0; bi < block_keys.size(); ++bi) {
+            auto& bo = blk_offsets[bi];
+            bo.va = int(uint32_t(block_keys[bi] >> 32));
+            bo.vb = int(uint32_t(block_keys[bi]));
+            bo.upper_idx.fill(-1);
+            bo.lower_idx.fill(-1);
+            for (int r = 0; r < dof; ++r) {
+                for (int c = 0; c < dof; ++c) {
+                    if (bo.va == bo.vb && c < r)
+                        continue;
+                    bo.upper_idx[size_t(r * 7 + c)] = find_sparse_offset(dof * bo.va + r, dof * bo.vb + c);
+                    if (bo.va != bo.vb || r != c)
+                        bo.lower_idx[size_t(r * 7 + c)] = find_sparse_offset(dof * bo.vb + c, dof * bo.va + r);
+                }
+            }
+        }
+
+        Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
+        solver.analyzePattern(H_sparse);
+
+        std::vector<Eigen::Matrix<double, 7, 7>> blocks(block_keys.size());
+        Eigen::VectorXd g(total_dim);
         double cur_cost = eval_cost(nodes);
         bool any_applied = false;
 
         for (int iter = 0; iter < max_iterations; ++iter) {
-            std::unordered_map<uint64_t, Eigen::MatrixXd> blocks;
-            blocks.reserve(edges.size() * 2 + size_t(n_var));
-            Eigen::VectorXd g = Eigen::VectorXd::Zero(total_dim);
-
-            auto key_of = [](int a, int b) -> uint64_t {
-                return (uint64_t(uint32_t(a)) << 32) | uint32_t(b);
-            };
-            auto add_blk = [&](int a, int b, const Eigen::MatrixXd& M) {
-                auto [it, ins] = blocks.emplace(key_of(a, b), Eigen::MatrixXd::Zero(dof, dof));
-                it->second.noalias() += M;
-            };
+            for (auto& blk : blocks)
+                blk.setZero();
+            g.setZero();
 
             for (const auto& e : edges) {
                 const Sim3 E = e.S_ij_meas.inverse() * (nodes[e.idx_i].S_cw * nodes[e.idx_j].S_cw.inverse());
                 const Eigen::Matrix<double, 7, 1> r7 = logSim3(E);
-                const Eigen::VectorXd r = r7.head(dof);
 
                 const Eigen::Matrix<double, 7, 7> Ji7 = adjointSim3(e.S_ij_meas.inverse());
                 const Eigen::Matrix<double, 7, 7> Jj7 = -adjointSim3(E);
-                const Eigen::MatrixXd Ji = Ji7.topLeftCorner(dof, dof);
-                const Eigen::MatrixXd Jj = Jj7.topLeftCorner(dof, dof);
-                Eigen::VectorXd w_diag(dof);
-                w_diag.head<6>().setConstant(e.weight);
+                Eigen::Matrix<double, 7, 1> w7 = Eigen::Matrix<double, 7, 1>::Zero();
+                w7.head<3>().setConstant(e.weight);
+                w7.segment<3>(3).setConstant(e.weight * inv_t_var);
                 if (!fix_scale)
-                    w_diag[6] = (e.scale_weight > 0.0) ? e.scale_weight : e.weight;
-                const auto W = w_diag.asDiagonal();
+                    w7[6] = (e.scale_weight > 0.0) ? e.scale_weight : e.weight;
+                const auto W = w7.asDiagonal();
 
                 const int vi = node_to_var[e.idx_i];
                 const int vj = node_to_var[e.idx_j];
                 if (vi >= 0) {
-                    add_blk(vi, vi, Ji.transpose() * W * Ji);
-                    g.segment(dof * vi, dof).noalias() += Ji.transpose() * (W * r);
+                    const size_t bii = block_lookup.at(key_of(vi, vi));
+                    blocks[bii].noalias() += Ji7.transpose() * W * Ji7;
+                    const Eigen::Matrix<double, 7, 1> gi = Ji7.transpose() * (W * r7);
+                    g.segment(dof * vi, dof).noalias() += gi.head(dof);
                 }
                 if (vj >= 0) {
-                    add_blk(vj, vj, Jj.transpose() * W * Jj);
-                    g.segment(dof * vj, dof).noalias() += Jj.transpose() * (W * r);
+                    const size_t bjj = block_lookup.at(key_of(vj, vj));
+                    blocks[bjj].noalias() += Jj7.transpose() * W * Jj7;
+                    const Eigen::Matrix<double, 7, 1> gj = Jj7.transpose() * (W * r7);
+                    g.segment(dof * vj, dof).noalias() += gj.head(dof);
                 }
                 if (vi >= 0 && vj >= 0 && vi != vj) {
-                    const Eigen::MatrixXd Hij = Ji.transpose() * W * Jj;
-                    if (vi < vj)
-                        add_blk(vi, vj, Hij);
-                    else
-                        add_blk(vj, vi, Hij.transpose());
+                    const Eigen::Matrix<double, 7, 7> Hij = Ji7.transpose() * W * Jj7;
+                    if (vi < vj) {
+                        blocks[block_lookup.at(key_of(vi, vj))].noalias() += Hij;
+                    } else {
+                        blocks[block_lookup.at(key_of(vj, vi))].noalias() += Hij.transpose();
+                    }
                 }
             }
 
             bool accepted = false;
+            double* h_vals = H_sparse.valuePtr();
             for (int trial = 0; trial < 6; ++trial) {
-                std::vector<Eigen::Triplet<double>> triplets;
-                triplets.reserve(blocks.size() * size_t(dof * dof));
-                for (const auto& [k, blk] : blocks) {
-                    const int va = int(uint32_t(k >> 32));
-                    const int vb = int(uint32_t(k));
+                for (size_t bi = 0; bi < blocks.size(); ++bi) {
+                    const auto& bo = blk_offsets[bi];
+                    const auto& blk = blocks[bi];
                     for (int r = 0; r < dof; ++r) {
                         for (int c = 0; c < dof; ++c) {
-                            if (va == vb && c < r)
+                            if (bo.va == bo.vb && c < r)
                                 continue;
                             double val = blk(r, c);
-                            if (va == vb && r == c)
+                            if (bo.va == bo.vb && r == c)
                                 val += lambda * std::max(1e-4, std::abs(val));
-                            if (val == 0.0)
-                                continue;
-                            triplets.emplace_back(dof * va + r, dof * vb + c, val);
-                            if (va != vb || r != c)
-                                triplets.emplace_back(dof * vb + c, dof * va + r, val);
+                            const int uo = bo.upper_idx[size_t(r * 7 + c)];
+                            if (uo >= 0)
+                                h_vals[uo] = val;
+                            const int lo = bo.lower_idx[size_t(r * 7 + c)];
+                            if (lo >= 0)
+                                h_vals[lo] = val;
                         }
                     }
                 }
-                Eigen::SparseMatrix<double> H_sparse(total_dim, total_dim);
-                H_sparse.setFromTriplets(triplets.begin(), triplets.end());
-                Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
-                solver.compute(H_sparse);
+                solver.factorize(H_sparse);
                 if (solver.info() != Eigen::Success) {
                     lambda *= 5.0;
                     continue;
@@ -2255,7 +2348,7 @@ namespace lfs::slam::engine {
                     lambda = std::max(1e-8, lambda * 0.35);
                     any_applied = true;
                     accepted = true;
-                    if (rel < 1e-6 && dx.norm() < 1e-5)
+                    if (rel < 1e-6 || (rel < 1e-5 && dx.norm() < 1e-4))
                         iter = max_iterations;
                     break;
                 }
