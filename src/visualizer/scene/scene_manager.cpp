@@ -7377,7 +7377,9 @@ namespace lfs::vis {
                 }
 
                 const size_t selected_count = plan.selection_mask.slice(0, offset, node_end).count_nonzero();
-                if (selected_count == node_size) {
+                // A fully erased sequence frame must retain its playback slot and UUID.
+                const auto* parent = scene_.getNodeById(node->parent_id);
+                if (selected_count == node_size && !(parent && parent->type == core::NodeType::PLY_SEQUENCE)) {
                     plan.removed_node_names.push_back(node->name);
                 } else if (selected_count > 0) {
                     plan.partial_slices.push_back(GaussianDeletionSlice{

@@ -21,6 +21,7 @@
 #include "rendering/selection_ops.hpp"
 #include "rendering/viewport_request_builder.hpp"
 #include "scene/scene_manager.hpp"
+#include "selection/selection_service.hpp"
 #include "sequencer/timeline.hpp"
 #include "theme/theme.hpp"
 #include "training/trainer.hpp"
@@ -397,6 +398,10 @@ namespace lfs::vis {
     void RenderingManager::setTemporalSplatTime(const std::optional<double> seconds, const TemporalSplatPreviewTimes& previews) {
         if (temporal_splat_seconds_ == seconds && temporal_preview_times_ == previews)
             return;
+        if (auto* scene_manager = services().sceneOrNull()) {
+            if (auto* selection = scene_manager->getSelectionService(); selection && selection->isInteractiveSelectionActive())
+                selection->cancelInteractiveSelection();
+        }
         temporal_splat_seconds_ = seconds;
         if (temporal_preview_times_ != previews) {
             temporal_preview_times_ = previews;

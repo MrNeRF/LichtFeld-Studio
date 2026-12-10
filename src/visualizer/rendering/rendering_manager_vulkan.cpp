@@ -1753,7 +1753,7 @@ namespace lfs::vis {
         }
 
         auto render_lock = acquireLiveModelRenderLock(&scene_manager);
-        auto scene_state = scene_manager.buildRenderState();
+        auto scene_state = buildSelectionRenderState(scene_manager);
         const lfs::core::SplatData* const model = scene_state.combined_model;
         if (!hasRenderableGaussians(model)) {
             return std::unexpected("VkSplat selection query found no renderable Gaussian model");
@@ -2890,6 +2890,38 @@ namespace lfs::vis {
         } else {
             applyTemporalPoseToSceneState(scene_manager, scene_state);
             model = scene_state.combined_model;
+        }
+
+        if (frame_settings.isolate_selected_gaussians && !is_training &&
+            !export_draw_ && !splitViewUsesNodeComparison(frame_settings.split_view_mode) &&
+            model && !model->lod_tree && scene_manager && scene_state.has_selection &&
+            scene_state.selection_mask && scene_state.selection_mask->numel() == model->size()) {
+            const auto& selection = scene_state.selection_mask;
+            const auto generation = scene_manager->getScene().selectionGeneration();
+            const auto* deleted_storage = model->has_deleted_mask() ? model->deleted().storage_ptr() : nullptr;
+            if (isolation_selection_ != selection || isolation_selection_generation_ != generation ||
+                isolation_deleted_storage_ != deleted_storage || isolation_deleted_version_ != model->deleted_mask_version()) {
+                auto hidden = selection->eq(0);
+                if (hidden.device() != model->means_raw().device())
+                    hidden = hidden.to(model->means_raw().device());
+                if (model->deleted_mask_matches_size())
+                    hidden = hidden.logical_or(model->deleted());
+                isolation_hidden_ = std::move(hidden);
+                isolation_selection_ = selection;
+                isolation_selection_generation_ = generation;
+                isolation_deleted_storage_ = deleted_storage;
+                isolation_deleted_version_ = model->deleted_mask_version();
+            }
+            auto view = std::make_shared<core::SplatData>(
+                model->render_pose(model->means_raw(), model->rotation_raw(), model->opacity_raw()));
+            view->deleted() = isolation_hidden_;
+            view->notify_deleted_mask_changed();
+            model = view.get();
+            scene_state.combined_model = model;
+            scene_state.owned_combined_model = std::move(view);
+        } else {
+            isolation_selection_.reset();
+            isolation_hidden_ = {};
         }
 
         // Explicit panel models are rendered without scene-wide meshes or effects.
@@ -5646,6 +5678,42 @@ namespace lfs::vis {
         };
     }
 
+    SceneRenderState RenderingManager::buildSelectionRenderState(SceneManager& scene_manager) {
+        auto state = scene_manager.buildRenderState();
+        // Script-created splats can be editable before a file import sets the scene content type.
+        if (!state.combined_model)
+            state.combined_model = scene_manager.getModelForRendering();
+        applyTemporalPoseToSceneState(&scene_manager, state);
+        return state;
+    }
+
+    void RenderingManager::filterSelectionToDisplayedRows(SceneManager& scene_manager, core::Tensor& selection) {
+        const bool isolated = [&] {
+            std::lock_guard lock(settings_mutex_);
+            return settings_.isolate_selected_gaussians && !splitViewUsesNodeComparison(settings_.split_view_mode);
+        }();
+        if (!temporal_splat_seconds_ && !isolated)
+            return;
+        auto render_lock = acquireLiveModelRenderLock(&scene_manager);
+        auto state = buildSelectionRenderState(scene_manager);
+        const auto* model = state.combined_model;
+        if (!model || model->size() != selection.numel())
+            return;
+        if (temporal_sample_ && model == temporal_sample_.get()) {
+            const auto& logits = state.combined_model->opacity_raw();
+            logits.sync_to_stream(core::getCurrentCUDAStream());
+            selection = selection.logical_and(logits.reshape(selection.shape()).gt(core::temporal_hidden_logit));
+        }
+        if (isolated && !model->lod_tree && state.has_selection && state.selection_mask) {
+            const auto* trainer = scene_manager.getTrainerManager();
+            if (!(scene_manager.hasDataset() && trainer && trainer->isTrainingActive())) {
+                const auto& mask = *state.selection_mask;
+                const auto visible = mask.ne(0);
+                selection = selection.logical_and(visible.device() == selection.device() ? visible : visible.to(selection.device()));
+            }
+        }
+    }
+
     void RenderingManager::applyTemporalPoseToSceneState(SceneManager* scene_manager, SceneRenderState& scene_state) {
         const auto* model = scene_state.combined_model;
         if (!scene_manager || !model || !temporal_splat_seconds_)
@@ -5673,7 +5741,9 @@ namespace lfs::vis {
             temporal_sample_seconds_.reset();
         }
         if (temporal_motion_gpu_.is_valid()) {
-            if (!temporal_sample_ || temporal_sample_seconds_ != temporal_splat_seconds_) {
+            const auto generation = scene.renderGeneration();
+            if (!temporal_sample_ || temporal_sample_seconds_ != temporal_splat_seconds_ || temporal_source_generation_ != generation ||
+                temporal_sample_->deleted_mask_version() != model->deleted_mask_version()) {
                 std::vector<lfs::training::TemporalRasterRange> ranges;
                 if (!temporal_motion_ranges_.empty()) {
                     ranges.reserve(temporal_motion_ranges_.size());
@@ -5694,6 +5764,7 @@ namespace lfs::vis {
                 temporal_sample_ = std::make_shared<const core::SplatData>(
                     model->render_pose(std::move(pose.means), std::move(pose.rotations), std::move(pose.logits)));
                 temporal_sample_seconds_ = temporal_splat_seconds_;
+                temporal_source_generation_ = generation;
             }
             scene_state.combined_model = temporal_sample_.get();
             scene_state.owned_combined_model = temporal_sample_;

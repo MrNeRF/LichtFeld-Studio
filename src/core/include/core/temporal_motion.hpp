@@ -18,6 +18,8 @@
 #endif
 
 namespace lfs::core {
+    inline constexpr float temporal_hidden_logit = -80.0f;
+
     struct TemporalTwist {
         glm::dvec3 angular{0.0};
         glm::dvec3 linear{0.0};

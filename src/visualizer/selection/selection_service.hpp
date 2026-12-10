@@ -64,6 +64,7 @@ namespace lfs::vis {
         bool crop_filter = false;
         bool depth_filter = false;
         bool restrict_to_selected_nodes = true;
+        bool displayed_rows_only = true;
     };
 
     struct SelectionCommitOptions {

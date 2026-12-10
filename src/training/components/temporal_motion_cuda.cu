@@ -90,7 +90,7 @@ namespace lfs::training {
             if constexpr (ApplyClipOpacity)
                 visibility = clip_opacity * fmax(visibility - cutoff, 0.0) / (1.0 - cutoff);
             if (visibility == 0.0) {
-                deformed.logits[row] = -80.f;
+                deformed.logits[row] = lfs::core::temporal_hidden_logit;
             } else if (visibility == 1.0) {
                 deformed.logits[row] = static_cast<float>(raw);
             } else {

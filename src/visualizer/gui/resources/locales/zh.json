@@ -355,6 +355,7 @@
     "select.invert_selection": "反选",
     "select.select_all": "全选",
     "select.deselect_all": "取消全选",
+    "select.isolate_gaussians": "仅显示选中的高斯基元",
     "select.selection_groups": "选择组",
     "tools": "工具",
     "tools.asset_manager": "项目",
