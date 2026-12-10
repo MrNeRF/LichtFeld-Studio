@@ -674,6 +674,7 @@ namespace lfs::slam::engine {
         if (config_.deterministic_ordered_mapping)
             return;
         std::unique_lock lock(map_queue_mutex_);
+        ++mapper_pause_depth_;
         mapper_pause_req_ = true;
         map_queue_cv_.notify_all();
         map_queue_cv_.wait(lock, [&] { return mapper_paused_ || mapper_stop_ || !mapper_busy_; });
@@ -684,24 +685,47 @@ namespace lfs::slam::engine {
             return;
         {
             std::lock_guard lock(map_queue_mutex_);
-            mapper_pause_req_ = false;
+            if (mapper_pause_depth_ > 0)
+                --mapper_pause_depth_;
+            if (mapper_pause_depth_ == 0)
+                mapper_pause_req_ = false;
         }
         map_queue_cv_.notify_all();
     }
 
-    void SlamEngine::drainOrdered() {
-        if (config_.deterministic_ordered_mapping)
+    void SlamEngine::pauseLoopCloser() {
+        if (config_.deterministic_ordered_mapping || !config_.enable_loop_closure)
+            return;
+        std::unique_lock lock(loop_queue_mutex_);
+        ++loop_pause_depth_;
+        loop_pause_req_ = true;
+        loop_queue_cv_.notify_all();
+        loop_queue_cv_.wait(lock, [&] { return loop_paused_ || loop_stop_ || !loop_busy_; });
+    }
+
+    void SlamEngine::resumeLoopCloser() {
+        if (config_.deterministic_ordered_mapping || !config_.enable_loop_closure)
             return;
         {
-            std::unique_lock lock(map_queue_mutex_);
-            map_queue_cv_.wait(lock, [&] { return (map_queue_.empty() && !mapper_busy_) || mapper_stop_; });
+            std::lock_guard lock(loop_queue_mutex_);
+            if (loop_pause_depth_ > 0)
+                --loop_pause_depth_;
+            if (loop_pause_depth_ == 0)
+                loop_pause_req_ = false;
         }
-        if (config_.enable_loop_closure) {
-            std::unique_lock lock(loop_queue_mutex_);
-            loop_queue_cv_.wait(lock, [&] {
-                return (loop_queue_.empty() && reloc_bridge_queue_.empty() && !loop_busy_) || loop_stop_;
-            });
-        }
+        loop_queue_cv_.notify_all();
+    }
+
+    void SlamEngine::pauseWorkers() {
+        // Always pause loop closer before mapper to preserve lock/wait hierarchy
+        // (applyLoopClosure on loop_thread_ pauses mapper, never vice versa).
+        pauseLoopCloser();
+        pauseMapper();
+    }
+
+    void SlamEngine::resumeWorkers() {
+        resumeMapper();
+        resumeLoopCloser();
     }
 
     void SlamEngine::buildLiveMatches(const FrameData& frame, const uint32_t ref_kf_id,
@@ -839,6 +863,7 @@ namespace lfs::slam::engine {
             kf2->spanning_parent = 1;
             kf2->spanning_root = 1;
 
+            uint64_t init_warp_epoch = 0;
             {
                 std::lock_guard lock(map_.mutex);
                 map_.clear();
@@ -872,6 +897,7 @@ namespace lfs::slam::engine {
                 map_.recordTrackedPose(added2->frame_id, added2->timestamp, added2->id, added2->pose_cw, false,
                                        added2->clip_id, added2->mono_camera_index, &meta2);
                 map_.bumpGeometryVersion();
+                init_warp_epoch = map_.warp_epoch;
             }
 
             frame.pose_cw = init.curr_pose_cw;
@@ -885,10 +911,17 @@ namespace lfs::slam::engine {
             frames_since_kf_ = 0;
             consecutive_lost_frames_ = 0;
             const double init_span = double(std::max(1, init.frames_spanned));
-            const Eigen::AngleAxisd init_aa(init.curr_pose_cw.R);
-            velocity_ = SE3(Eigen::AngleAxisd(init_aa.angle() / init_span, init_aa.axis()).toRotationMatrix(),
-                            init.curr_pose_cw.t / init_span);
-            has_velocity_ = velocity_.finite();
+            const double raw_init_dt = kf2->timestamp - kf1->timestamp;
+            const double init_dt = (std::isfinite(raw_init_dt) && raw_init_dt > 1e-4 && raw_init_dt < 10.0)
+                                       ? raw_init_dt
+                                       : (init_span / 30.0);
+            const Eigen::Matrix<double, 6, 1> init_twist = logSE3(init.curr_pose_cw) / init_dt;
+            has_velocity_ = init_twist.allFinite();
+            if (has_velocity_) {
+                velocity_twist_ = init_twist;
+                last_velocity_dt_ = std::clamp(init_dt / init_span, 1e-3, 1.0);
+                velocity_epoch_ = init_warp_epoch;
+            }
             prev_frame_ = frame;
             has_prev_frame_ = true;
             curr_frame_ = frame;
@@ -915,11 +948,13 @@ namespace lfs::slam::engine {
         uint64_t start_warp_epoch = 0;
         CachedGpsAnchor gps_anchor;
         CachedGimbalAnchor gimbal_anchor;
+        LiveViState live_vi;
         {
             std::lock_guard lock(map_.mutex);
             start_warp_epoch = map_.warp_epoch;
             gps_anchor = live_gps_anchor_;
             gimbal_anchor = live_gimbal_anchor_;
+            live_vi = live_vi_state_;
             if (status_ == TrackingStatus::Tracking && has_prev_frame_) {
                 if (!map_.trajectory.empty() && map_.trajectory.back().frame_id == prev_frame_.frame_id) {
                     prev_frame_.pose_cw = map_.resolvePose(map_.trajectory.back());
@@ -936,8 +971,16 @@ namespace lfs::slam::engine {
                             const SE3 p_curr = map_.resolvePose(rec_curr);
                             const SE3 p_prev = map_.resolvePose(rec_prev);
                             if (p_curr.finite() && p_prev.finite()) {
-                                velocity_ = p_curr * p_prev.inverse();
-                                has_velocity_ = velocity_.finite();
+                                const double dt_rec = rec_curr.timestamp - rec_prev.timestamp;
+                                const double dt_use = (std::isfinite(dt_rec) && dt_rec > 1e-4 && dt_rec < 5.0)
+                                                          ? dt_rec
+                                                          : last_velocity_dt_;
+                                const Eigen::Matrix<double, 6, 1> twist = logSE3(p_curr * p_prev.inverse()) / dt_use;
+                                if (twist.allFinite()) {
+                                    velocity_twist_ = twist;
+                                    last_velocity_dt_ = dt_use;
+                                    has_velocity_ = true;
+                                }
                             }
                         }
                     }
@@ -950,30 +993,50 @@ namespace lfs::slam::engine {
                 velocity_epoch_ = start_warp_epoch;
             }
         }
+        auto integrate_with_live_vi = [&](const FrameMotion& prev_m, const FrameMotion& curr_m,
+                                          double max_dt) -> std::optional<RelativeRotationInterval> {
+            const bool use_vi = live_vi.valid && live_vi.clip_id == frame.clip_id &&
+                                curr_m.source && curr_m.source == live_vi.imu_src;
+            const Eigen::Vector3d bg = use_vi ? live_vi.gyro_bias : Eigen::Vector3d::Zero();
+            const double shift = use_vi ? live_vi.timeshift_s : 0.0;
+            auto interval = integrateRelativeRotation(prev_m, curr_m, bg, max_dt, shift);
+            if (interval && use_vi) {
+                const Eigen::Matrix3d R_delta = live_vi.R_rig_imu * live_vi.imu_src->rig_from_imu.transpose();
+                interval->current_from_previous =
+                    R_delta * interval->current_from_previous * R_delta.transpose();
+            }
+            return interval;
+        };
         if (status_ == TrackingStatus::Tracking && has_prev_frame_) {
             const SE3 prev_pose_cw = prev_frame_.pose_cw;
             if (has_velocity_) {
+                const double raw_dt = frame.timestamp - prev_frame_.timestamp;
+                const double dt_pred = (std::isfinite(raw_dt) && raw_dt > 1e-4 && raw_dt < 2.5)
+                                           ? raw_dt
+                                           : (last_velocity_dt_ * double(coasted_frames_ + 1));
+                Eigen::Matrix<double, 6, 1> xi_step = velocity_twist_ * dt_pred;
                 if (coasted_frames_ > 0) {
-                    // Extrapolate translation linearly across coasted whip-pan/blur frames while
-                    // bounding step magnitude so projection stays near the local map.
+                    // Bound coasted rotational extrapolation while scaling both rotation and translation by dt.
+                    const double rot_ang = xi_step.head<3>().norm();
+                    constexpr double kMaxCoastRotRad = 1.2;
+                    if (rot_ang > kMaxCoastRotRad)
+                        xi_step.head<3>() *= (kMaxCoastRotRad / rot_ang);
+                }
+                predicted_pose = expSE3(xi_step) * prev_pose_cw;
+                if (coasted_frames_ > 0 && prev_median_depth_ > 0.0) {
                     const Eigen::Vector3d c_prev = prev_pose_cw.center();
-                    const Eigen::Vector3d step_w = (velocity_ * prev_pose_cw).center() - c_prev;
-                    const double scale = double(coasted_frames_ + 1);
-                    Eigen::Vector3d delta = step_w * scale;
-                    if (prev_median_depth_ > 0.0 && delta.norm() > 1.5 * prev_median_depth_)
+                    Eigen::Vector3d delta = predicted_pose.center() - c_prev;
+                    if (delta.norm() > 1.5 * prev_median_depth_) {
                         delta = delta.normalized() * (1.5 * prev_median_depth_);
-                    const Eigen::Matrix3d R_pred = velocity_.R * prev_pose_cw.R;
-                    predicted_pose = SE3(R_pred, -(R_pred * (c_prev + delta)));
-                } else {
-                    predicted_pose = velocity_ * prev_pose_cw;
+                        predicted_pose.t = -(predicted_pose.R * (c_prev + delta));
+                    }
                 }
             } else {
                 predicted_pose = prev_pose_cw;
             }
 
             if (frame.motion.rotation_enabled && prev_frame_.motion.rotation_enabled) {
-                const auto interval = integrateRelativeRotation(
-                    prev_frame_.motion, frame.motion, Eigen::Vector3d::Zero(), 2.5);
+                const auto interval = integrate_with_live_vi(prev_frame_.motion, frame.motion, 2.5);
                 if (interval) {
                     const Eigen::Matrix3d R_prior = interval->current_from_previous * prev_pose_cw.R;
                     const Eigen::Vector3d C_pred = predicted_pose.center();
@@ -1025,6 +1088,7 @@ namespace lfs::slam::engine {
 
         bool ok = false;
         bool gps_reseeded = false;
+        const uint32_t prior_coasted_frames = coasted_frames_;
         if (status_ == TrackingStatus::Tracking) {
             const auto t0 = Clock::now();
             ok = trackFromPrevious(frame, predicted_pose, rot_prior, metrics, pos_prior);
@@ -1088,7 +1152,8 @@ namespace lfs::slam::engine {
                     std::fill(rec_frame.landmark_ids.begin(), rec_frame.landmark_ids.end(), 0);
                     TrackingMetrics rec_metrics = metrics;
                     bool matched_recent = false;
-                    if (relocalize(rec_frame, rec_metrics, &matched_recent) && matched_recent &&
+                    uint32_t rec_matched_kf = 0;
+                    if (relocalize(rec_frame, rec_metrics, &matched_recent, &rec_matched_kf) && matched_recent &&
                         trackLocalMap(rec_frame, rot_prior, rec_metrics, pos_prior, false) &&
                         rec_metrics.inliers >= 12 && rec_metrics.rmse_px < 3.2) {
                         bool imu_ok = true;
@@ -1102,6 +1167,8 @@ namespace lfs::slam::engine {
                             frame.pose_cw = rec_frame.pose_cw;
                             frame.pose_valid = true;
                             frame.landmark_ids = std::move(rec_frame.landmark_ids);
+                            if (rec_matched_kf != 0)
+                                last_tracked_ref_kf_ = rec_matched_kf;
                             metrics = rec_metrics;
                             ok = true;
                         }
@@ -1248,8 +1315,9 @@ namespace lfs::slam::engine {
                     }
                 }
             }
+            uint32_t reloc_matched_kf = 0;
             if (!ok) {
-                ok = relocalize(frame, metrics, &reloc_matched_recent);
+                ok = relocalize(frame, metrics, &reloc_matched_recent, &reloc_matched_kf);
                 metrics.relocalization_ms = elapsedMs(t0);
                 if (ok) {
                     const bool low_texture = frame.observations.size() < 420;
@@ -1287,8 +1355,7 @@ namespace lfs::slam::engine {
                     }
                     if (ok && reloc_matched_recent && last_confirmed_ && frame.motion.rotation_enabled &&
                         last_confirmed_->motion.rotation_enabled) {
-                        if (const auto gap = integrateRelativeRotation(
-                                last_confirmed_->motion, frame.motion, Eigen::Vector3d::Zero(), 60.0)) {
+                        if (const auto gap = integrate_with_live_vi(last_confirmed_->motion, frame.motion, 60.0)) {
                             const Eigen::Matrix3d R_expected =
                                 gap->current_from_previous * last_confirmed_->pose_cw.R;
                             const double dev_deg =
@@ -1300,6 +1367,8 @@ namespace lfs::slam::engine {
                 }
             }
             if (ok) {
+                if (reloc_matched_kf != 0)
+                    last_tracked_ref_kf_ = reloc_matched_kf;
                 const bool was_clip_reloc = clip_reloc_active_;
                 clip_reloc_active_ = false;
                 status_ = TrackingStatus::Tracking;
@@ -1331,12 +1400,12 @@ namespace lfs::slam::engine {
                     kf_count = map_.numKeyframes();
                 }
                 if (clip_started_empty_map_ && !clip_reloc_active_ && kf_count <= 4 && consecutive_lost_frames_ >= 12) {
-                    pauseMapper();
+                    pauseWorkers();
                     {
                         std::lock_guard lock(map_.mutex);
                         map_.clear();
                     }
-                    resumeMapper();
+                    resumeWorkers();
                     initializer_.reset();
                     status_ = TrackingStatus::Initializing;
                     has_prev_frame_ = false;
@@ -1437,10 +1506,18 @@ namespace lfs::slam::engine {
                 prev_median_depth_ = medianOf(std::move(tracked_depths));
             last_tracked_ref_kf_ = best_ref;
 
-            // Update constant-velocity model and recent step scale history.
+            // Update time-based constant-velocity twist model and recent step scale history.
             if (has_prev_frame_ && !metrics.relocalized && !gps_reseeded) {
-                velocity_ = frame.pose_cw * prev_frame_.pose_cw.inverse();
-                has_velocity_ = velocity_.finite();
+                const double raw_dt = frame.timestamp - prev_frame_.timestamp;
+                const double dt_step = (std::isfinite(raw_dt) && raw_dt > 1e-4 && raw_dt < 5.0)
+                                           ? raw_dt
+                                           : (last_velocity_dt_ * double(prior_coasted_frames + 1));
+                const Eigen::Matrix<double, 6, 1> twist = logSE3(frame.pose_cw * prev_frame_.pose_cw.inverse()) / dt_step;
+                has_velocity_ = twist.allFinite();
+                if (has_velocity_) {
+                    velocity_twist_ = twist;
+                    last_velocity_dt_ = std::clamp(dt_step / double(prior_coasted_frames + 1), 1e-3, 1.0);
+                }
                 const double step = (frame.pose_cw.center() - prev_frame_.pose_cw.center()).norm();
                 if (std::isfinite(step) && reloc_probation_ == 0) {
                     recent_steps_.push_back(step);
@@ -1536,9 +1613,6 @@ namespace lfs::slam::engine {
         }
 
         curr_frame_ = frame;
-        if (config_.deterministic_ordered_mapping) {
-            drainOrdered();
-        }
         return metrics;
     }
 
@@ -1610,13 +1684,14 @@ namespace lfs::slam::engine {
 
             const size_t min_needed = (pass + 1 == radii.size()) ? 10 : 18;
             if (obs_best.size() >= min_needed) {
-                // Enforce strict 1-to-1 obs <-> landmark uniqueness on highest-scoring matches.
-                std::unordered_map<uint32_t, std::pair<uint32_t, int32_t>> lm_best;
+                // Enforce 1-to-1 obs <-> (landmark, sensor) uniqueness so multi-lens rigs keep cross-lens constraints.
+                std::unordered_map<uint64_t, std::pair<uint32_t, int32_t>> lm_best;
                 lm_best.reserve(obs_best.size());
                 for (const auto& [obs_idx, lm_dot] : obs_best) {
-                    auto it = lm_best.find(lm_dot.first);
+                    const uint64_t key = (uint64_t(lm_dot.first) << 8) | uint64_t(frame.observations[obs_idx].sensor);
+                    auto it = lm_best.find(key);
                     if (it == lm_best.end() || lm_dot.second > it->second.second)
-                        lm_best[lm_dot.first] = {obs_idx, lm_dot.second};
+                        lm_best[key] = {obs_idx, lm_dot.second};
                 }
                 std::unordered_map<uint32_t, Eigen::Vector3d> lm_pos;
                 lm_pos.reserve(prev_lms.size());
@@ -1624,7 +1699,8 @@ namespace lfs::slam::engine {
                     lm_pos[lm.id] = lm.pos;
                 pose_obs.reserve(lm_best.size());
                 matched_pairs.reserve(lm_best.size());
-                for (const auto& [lm_id, obs_dot] : lm_best) {
+                for (const auto& [key, obs_dot] : lm_best) {
+                    const uint32_t lm_id = static_cast<uint32_t>(key >> 8);
                     const uint32_t obs_idx = obs_dot.first;
                     const auto& obs = frame.observations[obs_idx];
                     const double iv = 1.0 / std::max(0.25, double(obs.sigma_px) * double(obs.sigma_px));
@@ -1883,10 +1959,27 @@ namespace lfs::slam::engine {
         std::vector<LocalMapCandidate> candidates;
         std::unordered_map<uint32_t, Eigen::Vector3d> matched_lm_pos;
         std::unordered_set<uint32_t> already_matched;
+        std::unordered_set<uint64_t> already_matched_ls;
+        std::unordered_map<uint32_t, unsigned> matched_sensor_count;
 
-        for (const uint32_t lm_id : frame.landmark_ids) {
-            if (lm_id != 0)
-                already_matched.insert(lm_id);
+        unsigned active_sensors = 1u;
+        if (camera_.isRig()) {
+            active_sensors = 0u;
+            for (unsigned s = 0; s < camera_.sensorCount(); ++s) {
+                if (camera_.usesSensor(s))
+                    ++active_sensors;
+            }
+            active_sensors = std::max(1u, active_sensors);
+        }
+
+        for (size_t i = 0; i < frame.landmark_ids.size(); ++i) {
+            const uint32_t lm_id = frame.landmark_ids[i];
+            if (lm_id == 0)
+                continue;
+            already_matched.insert(lm_id);
+            const uint64_t ls_key = (uint64_t(lm_id) << 8) | uint64_t(frame.observations[i].sensor);
+            if (already_matched_ls.insert(ls_key).second && active_sensors > 1u)
+                ++matched_sensor_count[lm_id];
         }
 
         // Snapshot local covisible landmarks under a short lock.
@@ -2002,7 +2095,16 @@ namespace lfs::slam::engine {
                     local_kfs.insert(id);
             }
 
-            std::unordered_set<uint32_t> seen_lm = already_matched;
+            std::unordered_set<uint32_t> seen_lm;
+            if (active_sensors <= 1u) {
+                seen_lm = already_matched;
+            } else {
+                seen_lm.reserve(already_matched.size());
+                for (const auto& [lm_id, cnt] : matched_sensor_count) {
+                    if (cnt >= active_sensors)
+                        seen_lm.insert(lm_id);
+                }
+            }
             candidates.reserve(2500);
             for (const uint32_t kf_id : local_kfs) {
                 const auto kf = map_.getKeyframe(kf_id);
@@ -2044,6 +2146,8 @@ namespace lfs::slam::engine {
             for (unsigned s = s_begin; s < s_end; ++s) {
                 if (!camera_.usesSensor(s))
                     continue;
+                if (active_sensors > 1u && already_matched_ls.contains((uint64_t(cand.id) << 8) | uint64_t(s)))
+                    continue;
                 Eigen::Vector2d uv;
                 if (!camera_.projectRig(s, p_rig, uv, true, 4.0))
                     continue;
@@ -2065,19 +2169,22 @@ namespace lfs::slam::engine {
                         new_matches[uint32_t(idx)] = {cand.id, dot};
                 }
             }
-            if (projected_any)
+            if (projected_any && !already_matched.contains(cand.id))
                 visible_lms.push_back(cand.id);
         }
 
-        // Attach new matches with strict 1-to-1 landmark uniqueness.
-        std::unordered_map<uint32_t, std::pair<uint32_t, int32_t>> lm_best;
+        // Attach new matches with 1-to-1 (landmark, sensor) uniqueness so cross-lens stereo constraints survive.
+        std::unordered_map<uint64_t, std::pair<uint32_t, int32_t>> lm_best;
         for (const auto& [obs_idx, lm_dot] : new_matches) {
-            auto it = lm_best.find(lm_dot.first);
+            const uint64_t key = (uint64_t(lm_dot.first) << 8) | uint64_t(frame.observations[obs_idx].sensor);
+            if (already_matched_ls.contains(key))
+                continue;
+            auto it = lm_best.find(key);
             if (it == lm_best.end() || lm_dot.second > it->second.second)
-                lm_best[lm_dot.first] = {obs_idx, lm_dot.second};
+                lm_best[key] = {obs_idx, lm_dot.second};
         }
-        for (const auto& [lm_id, obs_dot] : lm_best) {
-            frame.landmark_ids[obs_dot.first] = lm_id;
+        for (const auto& [key, obs_dot] : lm_best) {
+            frame.landmark_ids[obs_dot.first] = static_cast<uint32_t>(key >> 8);
         }
         // Build position map for newly added landmarks too.
         std::unordered_map<uint32_t, Eigen::Vector3d> cand_pos;
@@ -2177,10 +2284,12 @@ namespace lfs::slam::engine {
         return true;
     }
 
-    bool SlamEngine::relocalize(FrameData& frame, TrackingMetrics& metrics, bool* matched_recent) {
+    bool SlamEngine::relocalize(FrameData& frame, TrackingMetrics& metrics, bool* matched_recent,
+                                uint32_t* matched_kf_id) {
         // Vocabulary-free PlaceDatabase top-K query (strictly sorted & capped at K=6 -> ZERO stalls!).
         const auto query_sig = map_.place_db.computeSignature(frame.descriptors, frame.observations.size());
         std::vector<PlaceDatabase::Candidate> cands;
+        LiveViState live_vi;
         struct CandData {
             uint32_t kf_id = 0;
             bool is_recent = false;
@@ -2192,6 +2301,7 @@ namespace lfs::slam::engine {
 
         {
             std::lock_guard lock(map_.mutex);
+            live_vi = live_vi_state_;
             const size_t query_k = clip_reloc_active_ ? 16 : 6;
             const float query_min_score = clip_reloc_active_ ? 0.08f : 0.14f;
             cands = map_.place_db.query(query_sig, query_k, query_min_score);
@@ -2329,6 +2439,23 @@ namespace lfs::slam::engine {
         cfg.min_num_matches = static_cast<uint32_t>(min_reloc_matches);
         const auto batch = matchSiftGpuBatch(items, pairs, cfg);
 
+        struct BestReloc {
+            bool valid = false;
+            bool is_recent = false;
+            uint32_t kf_id = 0;
+            SE3 pose_cw;
+            size_t inliers = 0;
+            double rmse_px = 1e9;
+            std::vector<std::pair<int, uint32_t>> obs_lms;
+        };
+        BestReloc best_recent;
+        BestReloc best_global;
+
+        const bool use_vi = live_vi.valid && live_vi.clip_id == frame.clip_id &&
+                            frame.motion.source && frame.motion.source == live_vi.imu_src;
+        const Eigen::Vector3d vi_bg = use_vi ? live_vi.gyro_bias : Eigen::Vector3d::Zero();
+        const double vi_shift = use_vi ? live_vi.timeshift_s : 0.0;
+
         for (size_t k = 0; k < batch.size(); ++k) {
             const auto& matches = batch[k];
             if (matches.size() < min_reloc_matches)
@@ -2383,8 +2510,13 @@ namespace lfs::slam::engine {
             bool imu_recent_rot_ok = false;
             if (cd.is_recent && last_confirmed_ && frame.motion.rotation_enabled &&
                 last_confirmed_->motion.rotation_enabled) {
-                if (const auto gap = integrateRelativeRotation(
-                        last_confirmed_->motion, frame.motion, Eigen::Vector3d::Zero(), 10.0)) {
+                if (auto gap = integrateRelativeRotation(
+                        last_confirmed_->motion, frame.motion, vi_bg, 10.0, vi_shift)) {
+                    if (use_vi) {
+                        const Eigen::Matrix3d R_delta = live_vi.R_rig_imu * live_vi.imu_src->rig_from_imu.transpose();
+                        gap->current_from_previous =
+                            R_delta * gap->current_from_previous * R_delta.transpose();
+                    }
                     const Eigen::Matrix3d R_expected =
                         gap->current_from_previous * last_confirmed_->pose_cw.R;
                     const double dev_deg =
@@ -2402,22 +2534,50 @@ namespace lfs::slam::engine {
                                                  (low_texture_frame && opt.inliers >= 12 && opt.rmse_px < 1.85))
                                               : (opt.inliers >= 20 && opt.rmse_px < 1.9)));
             if (accepted) {
-                std::fill(frame.landmark_ids.begin(), frame.landmark_ids.end(), 0);
-                for (size_t i = 0; i < pose_obs.size(); ++i) {
-                    if (!pose_obs[i].outlier)
-                        frame.landmark_ids[pnp_obs[i].obs_index] = match_lm_ids[i];
+                BestReloc& target = cd.is_recent ? best_recent : best_global;
+                if (!target.valid || opt.inliers > target.inliers ||
+                    (opt.inliers == target.inliers && opt.rmse_px < target.rmse_px)) {
+                    target.valid = true;
+                    target.is_recent = cd.is_recent;
+                    target.kf_id = cd.kf_id;
+                    target.pose_cw = opt.pose_cw;
+                    target.inliers = opt.inliers;
+                    target.rmse_px = opt.rmse_px;
+                    target.obs_lms.clear();
+                    for (size_t i = 0; i < pose_obs.size(); ++i) {
+                        if (!pose_obs[i].outlier)
+                            target.obs_lms.emplace_back(pnp_obs[i].obs_index, match_lm_ids[i]);
+                    }
                 }
-                frame.pose_cw = opt.pose_cw;
-                frame.pose_valid = true;
-                last_tracked_ref_kf_ = cd.kf_id;
-                if (matched_recent)
-                    *matched_recent = cd.is_recent;
-                metrics.inliers = opt.inliers;
-                metrics.rmse_px = opt.rmse_px;
-                return true;
             }
         }
-        return false;
+
+        // Prefer recent-keyframe recovery during in-tracking recovery so an old place hit cannot preempt it.
+        const BestReloc* chosen = nullptr;
+        if (!clip_reloc_active_ && best_recent.valid) {
+            chosen = &best_recent;
+        } else if (best_global.valid && (!best_recent.valid || best_global.inliers > best_recent.inliers ||
+                                         (best_global.inliers == best_recent.inliers &&
+                                          best_global.rmse_px < best_recent.rmse_px))) {
+            chosen = &best_global;
+        } else if (best_recent.valid) {
+            chosen = &best_recent;
+        }
+        if (!chosen)
+            return false;
+
+        std::fill(frame.landmark_ids.begin(), frame.landmark_ids.end(), 0);
+        for (const auto& [obs_idx, lm_id] : chosen->obs_lms)
+            frame.landmark_ids[obs_idx] = lm_id;
+        frame.pose_cw = chosen->pose_cw;
+        frame.pose_valid = true;
+        if (matched_recent)
+            *matched_recent = chosen->is_recent;
+        if (matched_kf_id)
+            *matched_kf_id = chosen->kf_id;
+        metrics.inliers = chosen->inliers;
+        metrics.rmse_px = chosen->rmse_px;
+        return true;
     }
 
     bool SlamEngine::shouldInsertKeyframe(const FrameData& frame, const size_t inliers) const {
@@ -3249,7 +3409,8 @@ namespace lfs::slam::engine {
                     const Eigen::Vector3d r0 = aa * Ta.center() + ab * Tb.center() + ac * Tc.center() +
                                                Ta.R.transpose() * va + Tb.R.transpose() * vb +
                                                Tc.R.transpose() * vc - g_term;
-                    if (!r0.allFinite() || r0.norm() > 0.65)
+                    // Gate on preintegration validity + finiteness only (Huber loss bounds drifted residuals).
+                    if (!r0.allFinite() || r0.norm() > 25.0)
                         continue;
                     const double sig = std::max(0.06, 0.08 * std::sqrt(pre1.dt + pre2.dt));
                     imu_triplets.push_back({ia, ib, ic, aa, ab, ac, va, vb, vc, g_term,
@@ -3503,7 +3664,11 @@ namespace lfs::slam::engine {
             return;
         const bool auto_pinhole =
             camera_.monoCalibration().source.find("Automatic pinhole") != std::string::npos;
-        pauseMapper();
+        pauseWorkers();
+        struct ResumeGuard {
+            SlamEngine* self;
+            ~ResumeGuard() { self->resumeWorkers(); }
+        } resume_guard{this};
 
         std::vector<std::shared_ptr<Keyframe>> ordered_kfs;
         std::vector<BaPose> ba_poses;
@@ -3531,7 +3696,6 @@ namespace lfs::slam::engine {
             const bool use_gps = live_gps_anchor_.valid;
             const size_t min_kfs = use_gps ? 25 : (early_mono_calib_passes_ == 0 ? 10 : 28);
             if (ordered_kfs.size() < min_kfs || (!use_gps && !auto_pinhole)) {
-                resumeMapper();
                 return;
             }
             if (!use_gps) {
@@ -3546,7 +3710,6 @@ namespace lfs::slam::engine {
                 }
                 const double min_rot_deg = ordered_kfs.size() < 25 ? 22.0 : 18.0;
                 if (max_rot_deg < min_rot_deg) {
-                    resumeMapper();
                     return;
                 }
             }
@@ -3785,13 +3948,16 @@ namespace lfs::slam::engine {
                     prev_median_depth_ = medianOf(std::move(post_depths));
             }
         }
-        resumeMapper();
     }
 
     bool SlamEngine::runEarlyViMetricRescale() {
         if (early_vi_rescaled_)
             return false;
-        pauseMapper();
+        pauseWorkers();
+        struct ResumeGuard {
+            SlamEngine* self;
+            ~ResumeGuard() { self->resumeWorkers(); }
+        } resume_guard{this};
 
         std::shared_ptr<const ImuMeasurements> imu_src;
         uint32_t imu_clip = 0;
@@ -3812,14 +3978,12 @@ namespace lfs::slam::engine {
             }
         }
         if (!imu_src || vi_kfs_ptrs.size() < 18) {
-            resumeMapper();
             return false;
         }
         std::sort(vi_kfs_ptrs.begin(), vi_kfs_ptrs.end(),
                   [](const auto& a, const auto& b) { return a->timestamp < b->timestamp; });
         const double dur_s = vi_kfs_ptrs.back()->timestamp - vi_kfs_ptrs.front()->timestamp;
         if (dur_s < 6.5) {
-            resumeMapper();
             return false;
         }
 
@@ -3873,7 +4037,6 @@ namespace lfs::slam::engine {
                       vi_kfs_ptrs.size(), aligned.valid ? 1 : 0, aligned.metres_per_unit,
                       aligned.gyro_median_error_deg, aligned.pos_residual_rms_m, aligned.vel_residual_rms_mps,
                       aligned.metres_per_unit * raw_path, ba_chk.norm());
-            resumeMapper();
             return false;
         }
 
@@ -3958,9 +4121,14 @@ namespace lfs::slam::engine {
                     map_.updateLandmarkGeometry(*lm);
                 }
             }
+            // Invalidate pre-rescale coordinate-frame anchors and loop streak entries.
+            live_gps_anchor_ = {};
+            live_gimbal_anchor_ = {};
+            loop_consistency_.clear();
             ++map_.warp_epoch;
             map_.bumpGeometryVersion();
         }
+        has_velocity_ = false;
         prev_median_depth_ *= sc;
 
         // 2. Fast mini Metric VI-BA on the early keyframes so poses & landmarks settle at scale=1.0.
@@ -4093,6 +4261,11 @@ namespace lfs::slam::engine {
                         map_.dirty_landmarks.insert(lm->id);
                     }
                 }
+                for (const auto& e : ba_edges) {
+                    if (!e.outlier)
+                        continue;
+                    map_.removeObservation(ba_poses[size_t(e.pose_idx)].kf_id, e.obs_idx);
+                }
                 ++map_.warp_epoch;
                 map_.bumpGeometryVersion();
             }
@@ -4115,15 +4288,17 @@ namespace lfs::slam::engine {
                  "shift={:+.2f} ms, gyro_med={:.3f} deg, triplets={}",
                  vi_kfs_ptrs.size(), dur_s, sc * raw_path, sc,
                  aligned.timeshift_cam_imu_s * 1e3, aligned.gyro_median_error_deg, imu_triplets.size());
-        resumeMapper();
         return true;
     }
 
     void SlamEngine::cullLandmarksAndKeyframes(const uint32_t kf_id) {
         std::lock_guard lock(map_.mutex);
-        // Cull weak/outlier landmarks created recently.
+        // Cull weak/outlier landmarks created recently using the bounded recent_landmarks list.
         std::vector<uint32_t> bad_lms;
-        for (const auto& [id, lm] : map_.landmarks) {
+        std::vector<uint32_t> keep_recent;
+        keep_recent.reserve(map_.recent_landmarks.size());
+        for (const uint32_t id : map_.recent_landmarks) {
+            const auto lm = map_.getLandmark(id);
             if (!lm || lm->erased)
                 continue;
             if (lm->observations.size() < 2) {
@@ -4133,8 +4308,12 @@ namespace lfs::slam::engine {
             if (kf_id > lm->created_kf_id + 2 && lm->observations.size() <= 2 &&
                 lm->visible_count >= 5 && double(lm->found_count) < 0.25 * double(lm->visible_count)) {
                 bad_lms.push_back(id);
+                continue;
             }
+            if (lm->observations.size() <= 2 && kf_id <= lm->created_kf_id + 60)
+                keep_recent.push_back(id);
         }
+        map_.recent_landmarks = std::move(keep_recent);
         for (const uint32_t id : bad_lms)
             map_.eraseLandmark(id, 2);
 
@@ -4203,9 +4382,18 @@ namespace lfs::slam::engine {
             {
                 std::unique_lock lock(loop_queue_mutex_);
                 loop_busy_ = false;
+                loop_paused_ = loop_pause_req_;
                 loop_queue_cv_.notify_all();
                 loop_queue_cv_.wait(lock, [&] {
-                    return loop_stop_ || !reloc_bridge_queue_.empty() || !loop_queue_.empty();
+                    if (loop_stop_)
+                        return true;
+                    if (loop_pause_req_) {
+                        loop_paused_ = true;
+                        loop_queue_cv_.notify_all();
+                        return false;
+                    }
+                    loop_paused_ = false;
+                    return !reloc_bridge_queue_.empty() || !loop_queue_.empty();
                 });
                 if (loop_stop_)
                     break;
@@ -4228,6 +4416,7 @@ namespace lfs::slam::engine {
         }
         std::lock_guard lock(loop_queue_mutex_);
         loop_busy_ = false;
+        loop_paused_ = true;
         loop_queue_cv_.notify_all();
     }
 
@@ -4248,8 +4437,10 @@ namespace lfs::slam::engine {
             std::unordered_map<uint32_t, Eigen::Vector3d> lm_pos;
         };
         std::vector<BridgeCand> cands;
+        uint64_t snap_warp_epoch = 0;
         {
             std::lock_guard lock(map_.mutex);
+            snap_warp_epoch = map_.warp_epoch;
             const auto kf = map_.getKeyframe(job.post_kf_id);
             if (!kf || kf->erased)
                 return;
@@ -4346,13 +4537,18 @@ namespace lfs::slam::engine {
                                     cur_obs[ci].pixel, lc.obs[li].pixel,
                                     cur_obs[ci].sensor, lc.obs[li].sensor});
             }
-            auto ransac = solveSim3Ransac(camera_, cur_pose_cw, lc.pose_cw, sim3_obs, false, 4.5, 280,
+            auto ransac = solveSim3Ransac(camera_, cur_pose_cw, lc.pose_cw, sim3_obs, false, 4.5, 600,
                                           0x42524447ULL ^ job.post_kf_id ^ lc.kf_id);
             if (!ransac.success || ransac.inlier_count < 20)
                 continue;
             Sim3 S_cur_from_cand = ransac.S_a_from_b;
+            const bool metric_map = early_vi_rescaled_ || (camera_.isRig() && camera_.maxPairwiseBaseline() >= 0.10);
+            const bool bridge_fix_scale =
+                metric_map && std::abs(std::log(std::max(1e-6, S_cur_from_cand.s))) < std::log(1.06);
+            if (bridge_fix_scale)
+                S_cur_from_cand.s = 1.0;
             const size_t opt_inliers = optimizeSim3Bidirectional(
-                camera_, cur_pose_cw, lc.pose_cw, S_cur_from_cand, sim3_obs, ransac.inliers, false, 3.5, 15);
+                camera_, cur_pose_cw, lc.pose_cw, S_cur_from_cand, sim3_obs, ransac.inliers, bridge_fix_scale, 3.5, 15);
             if (opt_inliers < 24 || !std::isfinite(S_cur_from_cand.s) ||
                 S_cur_from_cand.s < 0.125 || S_cur_from_cand.s > 8.0)
                 continue;
@@ -4447,7 +4643,7 @@ namespace lfs::slam::engine {
                          job.post_kf_id, lc.kf_id, job.anchor_kf_id, opt_inliers, proj_matches, S_cur_from_cand.s);
                 applyLoopClosure(job.post_kf_id, lc.kf_id, S_cur_from_cand,
                                  uint32_t(matches.size()), uint32_t(opt_inliers), uint32_t(proj_matches),
-                                 /*correct_poses=*/true, job.anchor_kf_id);
+                                 /*correct_poses=*/true, job.anchor_kf_id, snap_warp_epoch);
                 return;
             }
         }
@@ -4478,9 +4674,11 @@ namespace lfs::slam::engine {
             std::unordered_map<uint32_t, Eigen::Vector3d> lm_pos;
         };
         std::vector<LoopCand> cands;
+        uint64_t snap_warp_epoch = 0;
 
         {
             std::lock_guard lock(map_.mutex);
+            snap_warp_epoch = map_.warp_epoch;
             const auto kf = map_.getKeyframe(kf_id);
             if (!kf)
                 return;
@@ -4636,16 +4834,23 @@ namespace lfs::slam::engine {
                 });
             }
 
-            const bool fix_scale = false; // Allow Sim(3) scale drift correction for mono & temporally-init rigs!
-            auto ransac = solveSim3Ransac(camera_, cur_pose_cw, lc.pose_cw, sim3_obs, fix_scale, 4.5, 280,
+            const bool fix_scale = false; // Detect both rigid and scale-drifted loops first via Sim(3) RANSAC.
+            auto ransac = solveSim3Ransac(camera_, cur_pose_cw, lc.pose_cw, sim3_obs, fix_scale, 4.5, 600,
                                           0x4C4F4F50ULL ^ kf_id ^ lc.kf_id);
             const size_t min_ransac_inliers = camera_.isRig() ? 20 : 16;
             if (!ransac.success || ransac.inlier_count < min_ransac_inliers)
                 continue;
 
             Sim3 S_cur_from_cand = ransac.S_a_from_b;
+            // On already-metric maps (VI-rescaled or wide-baseline rig), lock SE(3) when measured scale
+            // is near 1.0 so Sim(3) scale estimation noise is never injected into metric poses.
+            const bool metric_map = early_vi_rescaled_ || (camera_.isRig() && camera_.maxPairwiseBaseline() >= 0.10);
+            const bool opt_fix_scale =
+                metric_map && std::abs(std::log(std::max(1e-6, S_cur_from_cand.s))) < std::log(1.06);
+            if (opt_fix_scale)
+                S_cur_from_cand.s = 1.0;
             const size_t opt_inliers = optimizeSim3Bidirectional(
-                camera_, cur_pose_cw, lc.pose_cw, S_cur_from_cand, sim3_obs, ransac.inliers, fix_scale, 3.5, 15);
+                camera_, cur_pose_cw, lc.pose_cw, S_cur_from_cand, sim3_obs, ransac.inliers, opt_fix_scale, 3.5, 15);
             if (!std::isfinite(S_cur_from_cand.s) || S_cur_from_cand.s <= 0.0)
                 continue;
             const double loop_log_s = std::log(S_cur_from_cand.s);
@@ -4929,7 +5134,7 @@ namespace lfs::slam::engine {
                         std::abs(std::log(std::max(1e-6, dS.s))) < 0.01;
                     applyLoopClosure(kf_id, lc.kf_id, S_cur_from_cand,
                                      uint32_t(matches.size()), uint32_t(opt_inliers), uint32_t(proj_matches),
-                                     /*correct_poses=*/!already_consistent, lc.kf_id);
+                                     /*correct_poses=*/!already_consistent, lc.kf_id, snap_warp_epoch);
                     return;
                 }
             }
@@ -4940,154 +5145,231 @@ namespace lfs::slam::engine {
                                       const Sim3& S_curr_from_cand,
                                       const uint32_t raw_matches, const uint32_t opt_inliers,
                                       const uint32_t proj_matches,
-                                      const bool correct_poses, const uint32_t anchor_kf_id) {
+                                      const bool correct_poses, const uint32_t anchor_kf_id,
+                                      const std::optional<uint64_t> expected_warp_epoch) {
         pauseMapper();
 
         bool applied = false;
         double cur_time = 0.0, cand_time = 0.0;
         const uint32_t effective_anchor = (anchor_kf_id != 0) ? anchor_kf_id : cand_kf_id;
 
+        // Snapshot pose-graph inputs under map_.mutex, then run the sparse solve OUTSIDE map_.mutex
+        // so tracking never stalls during loop-closure optimization.
+        std::vector<PoseGraphNode> nodes;
+        std::unordered_map<uint32_t, int> kf_to_node;
+        std::vector<Sim3> old_cw;
+        std::vector<PoseGraphEdge> pg_edges;
+        uint64_t snapshot_epoch = 0;
+        bool epoch_stale = false;
+        bool have_endpoints = false;
+        const bool metric_map = early_vi_rescaled_ || (camera_.isRig() && camera_.maxPairwiseBaseline() >= 0.10);
+        const bool fix_scale_pg =
+            metric_map && std::abs(std::log(std::max(1e-6, S_curr_from_cand.s))) < std::log(1.06);
+
         {
             std::lock_guard lock(map_.mutex);
-            const auto curr_kf = map_.getKeyframe(curr_kf_id);
-            const auto cand_kf = map_.getKeyframe(cand_kf_id);
-            if (curr_kf && cand_kf) {
-                cur_time = curr_kf->timestamp;
-                cand_time = cand_kf->timestamp;
+            snapshot_epoch = map_.warp_epoch;
+            if (expected_warp_epoch && snapshot_epoch != *expected_warp_epoch) {
+                epoch_stale = true;
+            } else {
+                const auto curr_kf = map_.getKeyframe(curr_kf_id);
+                const auto cand_kf = map_.getKeyframe(cand_kf_id);
+                if (curr_kf && cand_kf) {
+                    have_endpoints = true;
+                    cur_time = curr_kf->timestamp;
+                    cand_time = cand_kf->timestamp;
 
-                bool ready_to_fuse = !correct_poses;
-                if (correct_poses) {
-                    // Build Essential Graph over all active keyframes.
-                    std::vector<PoseGraphNode> nodes;
-                    std::unordered_map<uint32_t, int> kf_to_node;
-                    std::vector<Sim3> old_cw;
-                    nodes.reserve(map_.keyframes.size());
-                    old_cw.reserve(map_.keyframes.size());
+                    if (correct_poses) {
+                        nodes.reserve(map_.keyframes.size());
+                        old_cw.reserve(map_.keyframes.size());
 
-                    for (const uint32_t id : map_.keyframe_order) {
-                        const auto k = map_.getKeyframe(id);
-                        if (!k)
-                            continue;
-                        kf_to_node[id] = int(nodes.size());
-                        const Sim3 s_cw{1.0, k->pose_cw.R, k->pose_cw.t};
-                        nodes.push_back({id, s_cw, id == effective_anchor});
-                        old_cw.push_back(s_cw);
-                    }
-
-                    if (kf_to_node.contains(curr_kf_id) && kf_to_node.contains(cand_kf_id) && nodes.size() >= 3) {
-                        std::vector<PoseGraphEdge> pg_edges;
-                        pg_edges.reserve(nodes.size() * 6);
-                        std::unordered_set<uint64_t> added_pairs;
-                        auto add_pg_edge = [&](uint32_t id_i, uint32_t id_j, const Sim3& S_ij,
-                                               double weight, double scale_weight = 1.0) {
-                            const auto iti = kf_to_node.find(id_i);
-                            const auto itj = kf_to_node.find(id_j);
-                            if (iti == kf_to_node.end() || itj == kf_to_node.end() || id_i == id_j)
-                                return;
-                            const uint64_t key = (uint64_t(std::min(id_i, id_j)) << 32) | std::max(id_i, id_j);
-                            if (!added_pairs.insert(key).second)
-                                return;
-                            pg_edges.push_back({iti->second, itj->second, S_ij, weight, scale_weight});
-                        };
-
-                        // New loop closure edge with high weight on both SE(3) and scale.
-                        add_pg_edge(curr_kf_id, cand_kf_id, S_curr_from_cand, 12.0, 16.0);
-
-                        // Spanning tree edges + existing loop edges + top covisibility edges.
-                        // Keep covisibility scale weight modest (and relax scale weight across
-                        // tracking-loss/relocalization seams) so a loop closure rescales an entire
-                        // drifted/relocalized subgraph cleanly instead of dumping scale jumps onto
-                        // a single doorway neck.
-                        for (const auto& node : nodes) {
-                            const auto k = map_.getKeyframe(node.kf_id);
+                        for (const uint32_t id : map_.keyframe_order) {
+                            const auto k = map_.getKeyframe(id);
                             if (!k)
                                 continue;
-                            const Sim3 Si{1.0, k->pose_cw.R, k->pose_cw.t};
-                            if (k->spanning_parent != 0) {
-                                if (const auto parent = map_.getKeyframe(k->spanning_parent)) {
-                                    const Sim3 Sp{1.0, parent->pose_cw.R, parent->pose_cw.t};
-                                    const auto cov_it = k->covisibility.find(parent->id);
-                                    const int shared = (cov_it != k->covisibility.end()) ? cov_it->second : 0;
-                                    const double parent_w = std::clamp(double(shared) / 50.0, 0.35, 6.0);
-                                    const bool seam_edge = isSpanningSeamEdge(*k, *parent);
-                                    add_pg_edge(k->id, parent->id, Si * Sp.inverse(), parent_w, seam_edge ? 0.25 : 1.0);
-                                }
-                            }
-                            for (const uint32_t le : k->loop_edges) {
-                                if (const auto other = map_.getKeyframe(le)) {
-                                    const Sim3 So{1.0, other->pose_cw.R, other->pose_cw.t};
-                                    add_pg_edge(k->id, other->id, Si * So.inverse(), 5.0, 6.0);
-                                }
-                            }
-                            int cov_added = 0;
-                            for (const auto& [nb_id, w] : k->ordered_covisibles) {
-                                if (w < 40 || cov_added >= 6)
-                                    break;
-                                if (const auto other = map_.getKeyframe(nb_id)) {
-                                    const Sim3 So{1.0, other->pose_cw.R, other->pose_cw.t};
-                                    const double cov_w = std::clamp(double(w) / 100.0, 0.5, 4.0);
-                                    add_pg_edge(k->id, other->id, Si * So.inverse(), cov_w, 0.25);
-                                    ++cov_added;
-                                }
-                            }
+                            kf_to_node[id] = int(nodes.size());
+                            const Sim3 s_cw{1.0, k->pose_cw.R, k->pose_cw.t};
+                            nodes.push_back({id, s_cw, id == effective_anchor});
+                            old_cw.push_back(s_cw);
                         }
 
-                        // Solve Sim(3) Pose Graph!
-                        if (optimizePoseGraphSim3(nodes, pg_edges, false, 40)) {
-                            const double max_node_log_s =
-                                std::abs(std::log(std::max(1e-6, S_curr_from_cand.s))) + std::log(1.85);
-                            const std::vector<PoseGraphLoopConstraint> loop_constraints = {
-                                {curr_kf_id, cand_kf_id, S_curr_from_cand},
+                        if (kf_to_node.contains(curr_kf_id) && kf_to_node.contains(cand_kf_id) && nodes.size() >= 3) {
+                            pg_edges.reserve(nodes.size() * 6);
+                            std::unordered_set<uint64_t> added_pairs;
+                            auto add_pg_edge = [&](uint32_t id_i, uint32_t id_j, const Sim3& S_ij,
+                                                   double weight, double scale_weight = 1.0) {
+                                const auto iti = kf_to_node.find(id_i);
+                                const auto itj = kf_to_node.find(id_j);
+                                if (iti == kf_to_node.end() || itj == kf_to_node.end() || id_i == id_j)
+                                    return;
+                                const uint64_t key = (uint64_t(std::min(id_i, id_j)) << 32) | std::max(id_i, id_j);
+                                if (!added_pairs.insert(key).second)
+                                    return;
+                                pg_edges.push_back({iti->second, itj->second, S_ij, weight, scale_weight});
                             };
-                            if (!verifyPoseGraphSanity(map_, nodes, old_cw, kf_to_node, max_node_log_s,
-                                                       loop_constraints, "Loop pose graph")) {
-                                LOG_WARN("Loop pose graph rejected by sanity gate: kf {} <-> kf {} (s={:.3f})",
-                                         curr_kf_id, cand_kf_id, S_curr_from_cand.s);
-                                nodes.clear();
+
+                            // New loop closure edge with high weight on both SE(3) and scale.
+                            Sim3 S_loop = S_curr_from_cand;
+                            if (fix_scale_pg)
+                                S_loop.s = 1.0;
+                            add_pg_edge(curr_kf_id, cand_kf_id, S_loop, 12.0, 16.0);
+
+                            // Spanning tree edges + existing loop edges + top covisibility edges.
+                            for (const auto& node : nodes) {
+                                const auto k = map_.getKeyframe(node.kf_id);
+                                if (!k)
+                                    continue;
+                                const Sim3 Si{1.0, k->pose_cw.R, k->pose_cw.t};
+                                if (k->spanning_parent != 0) {
+                                    if (const auto parent = map_.getKeyframe(k->spanning_parent)) {
+                                        const Sim3 Sp{1.0, parent->pose_cw.R, parent->pose_cw.t};
+                                        const auto cov_it = k->covisibility.find(parent->id);
+                                        const int shared = (cov_it != k->covisibility.end()) ? cov_it->second : 0;
+                                        const double parent_w = std::clamp(double(shared) / 50.0, 0.35, 6.0);
+                                        const bool seam_edge = isSpanningSeamEdge(*k, *parent);
+                                        const double span_scale_w =
+                                            seam_edge ? 0.25 : (metric_map ? 4.0 : 1.0);
+                                        add_pg_edge(k->id, parent->id, Si * Sp.inverse(), parent_w, span_scale_w);
+                                    }
+                                }
+                                for (const uint32_t le : k->loop_edges) {
+                                    if (const auto other = map_.getKeyframe(le)) {
+                                        const Sim3 So{1.0, other->pose_cw.R, other->pose_cw.t};
+                                        add_pg_edge(k->id, other->id, Si * So.inverse(), 5.0, 6.0);
+                                    }
+                                }
+                                int cov_added = 0;
+                                for (const auto& [nb_id, w] : k->ordered_covisibles) {
+                                    if (w < 40 || cov_added >= 6)
+                                        break;
+                                    if (const auto other = map_.getKeyframe(nb_id)) {
+                                        const Sim3 So{1.0, other->pose_cw.R, other->pose_cw.t};
+                                        const double cov_w = std::clamp(double(w) / 100.0, 0.5, 4.0);
+                                        add_pg_edge(k->id, other->id, Si * So.inverse(), cov_w, 0.25);
+                                        ++cov_added;
+                                    }
+                                }
                             }
                         } else {
                             nodes.clear();
                         }
-                        if (!nodes.empty()) {
-                            // Compute per-KF world correction S_corr = S_new_wc * S_old_cw.
-                            std::unordered_map<uint32_t, Sim3> kf_world_corr;
-                            std::unordered_map<uint32_t, double> kf_scale;
-                            kf_world_corr.reserve(nodes.size());
-                            kf_scale.reserve(nodes.size());
-                            for (size_t i = 0; i < nodes.size(); ++i) {
-                                const Sim3 S_new_wc = nodes[i].S_cw.inverse();
-                                kf_world_corr[nodes[i].kf_id] = S_new_wc * old_cw[i];
-                                kf_scale[nodes[i].kf_id] = nodes[i].S_cw.s;
-                                if (auto k = map_.getKeyframe(nodes[i].kf_id)) {
-                                    k->pose_cw.R = orthonormalizeSO3(nodes[i].S_cw.R);
-                                    k->pose_cw.t = nodes[i].S_cw.t / nodes[i].S_cw.s;
-                                    map_.markKeyframePoseDirty(k->id);
-                                }
+                    }
+                }
+            }
+        }
+
+        if (epoch_stale || !have_endpoints) {
+            if (epoch_stale) {
+                LOG_INFO("Loop closure skipped (stale warp_epoch across rescale/warp): kf {} <-> kf {}",
+                         curr_kf_id, cand_kf_id);
+            }
+            resumeMapper();
+            return;
+        }
+
+        bool pg_solved = false;
+        if (correct_poses && !nodes.empty() && !pg_edges.empty()) {
+            pg_solved = optimizePoseGraphSim3(nodes, pg_edges, fix_scale_pg, 40);
+            if (!pg_solved)
+                nodes.clear();
+        }
+
+        {
+            std::lock_guard lock(map_.mutex);
+            if (map_.warp_epoch != snapshot_epoch) {
+                LOG_INFO("Loop closure discarded after solve (map warped concurrently): kf {} <-> kf {}",
+                         curr_kf_id, cand_kf_id);
+                nodes.clear();
+            }
+            const auto curr_kf = map_.getKeyframe(curr_kf_id);
+            const auto cand_kf = map_.getKeyframe(cand_kf_id);
+            if (curr_kf && cand_kf && map_.warp_epoch == snapshot_epoch) {
+                bool ready_to_fuse = !correct_poses;
+                if (correct_poses && pg_solved && !nodes.empty()) {
+                    const double max_node_log_s =
+                        std::abs(std::log(std::max(1e-6, S_curr_from_cand.s))) + std::log(1.85);
+                    const std::vector<PoseGraphLoopConstraint> loop_constraints = {
+                        {curr_kf_id, cand_kf_id, S_curr_from_cand},
+                    };
+                    if (!verifyPoseGraphSanity(map_, nodes, old_cw, kf_to_node, max_node_log_s,
+                                               loop_constraints, "Loop pose graph")) {
+                        LOG_WARN("Loop pose graph rejected by sanity gate: kf {} <-> kf {} (s={:.3f})",
+                                 curr_kf_id, cand_kf_id, S_curr_from_cand.s);
+                        nodes.clear();
+                    }
+                    if (!nodes.empty()) {
+                        // Compute per-KF world correction S_corr = S_new_wc * S_old_cw.
+                        std::unordered_map<uint32_t, Sim3> kf_world_corr;
+                        std::unordered_map<uint32_t, double> kf_scale;
+                        kf_world_corr.reserve(nodes.size());
+                        kf_scale.reserve(nodes.size());
+                        for (size_t i = 0; i < nodes.size(); ++i) {
+                            const Sim3 S_new_wc = nodes[i].S_cw.inverse();
+                            kf_world_corr[nodes[i].kf_id] = S_new_wc * old_cw[i];
+                            kf_scale[nodes[i].kf_id] = nodes[i].S_cw.s;
+                            if (auto k = map_.getKeyframe(nodes[i].kf_id)) {
+                                k->pose_cw.R = orthonormalizeSO3(nodes[i].S_cw.R);
+                                k->pose_cw.t = nodes[i].S_cw.t / nodes[i].S_cw.s;
+                                map_.markKeyframePoseDirty(k->id);
                             }
-                            for (auto& rec : map_.trajectory) {
-                                if (const auto it = kf_scale.find(rec.ref_kf_id); it != kf_scale.end() && it->second > 1e-6) {
-                                    rec.rel_pose_from_ref.t /= it->second;
-                                }
-                            }
-                            for (auto& [lm_id, lm] : map_.landmarks) {
-                                if (!lm || lm->erased)
-                                    continue;
-                                uint32_t ref_id = lm->created_kf_id;
-                                auto it = kf_world_corr.find(ref_id);
-                                if (it == kf_world_corr.end() && !lm->observations.empty())
-                                    it = kf_world_corr.find(lm->observations.front().first);
-                                if (it != kf_world_corr.end()) {
-                                    const Eigen::Vector3d new_pos = it->second * lm->position;
-                                    if (new_pos.allFinite()) {
-                                        lm->position = new_pos;
-                                        map_.updateLandmarkGeometry(*lm);
-                                        map_.dirty_landmarks.insert(lm_id);
-                                    }
-                                }
-                            }
-                            ++map_.warp_epoch;
-                            ready_to_fuse = true;
                         }
+                        // Propagate the loop warp to any keyframe inserted while the pose-graph solve ran
+                        // unlocked so new keyframes, their landmarks, and trajectory records stay consistent.
+                        uint32_t last_warped_kf = 0;
+                        for (const uint32_t kid : map_.keyframe_order) {
+                            if (kf_world_corr.contains(kid)) {
+                                last_warped_kf = kid;
+                                continue;
+                            }
+                            const auto k = map_.getKeyframe(kid);
+                            if (!k || k->erased)
+                                continue;
+                            uint32_t anchor_id = k->spanning_parent;
+                            for (size_t depth = 0; anchor_id != 0 && depth < map_.keyframes.size(); ++depth) {
+                                if (kf_world_corr.contains(anchor_id))
+                                    break;
+                                const auto parent_kf = map_.getKeyframe(anchor_id);
+                                anchor_id = parent_kf ? parent_kf->spanning_parent : 0;
+                            }
+                            if (!kf_world_corr.contains(anchor_id))
+                                anchor_id = last_warped_kf;
+                            const auto anc_it = kf_world_corr.find(anchor_id);
+                            if (anc_it == kf_world_corr.end())
+                                continue;
+                            const Sim3& S_corr = anc_it->second;
+                            const Sim3 S_new_cw = Sim3(1.0, k->pose_cw.R, k->pose_cw.t) * S_corr.inverse();
+                            if (S_new_cw.finite() && S_new_cw.s > 1e-6) {
+                                k->pose_cw.R = orthonormalizeSO3(S_new_cw.R);
+                                k->pose_cw.t = S_new_cw.t / S_new_cw.s;
+                                map_.markKeyframePoseDirty(k->id);
+                                kf_world_corr[kid] = S_corr;
+                                kf_scale[kid] = S_new_cw.s;
+                                last_warped_kf = kid;
+                            }
+                        }
+                        for (auto& rec : map_.trajectory) {
+                            if (const auto it = kf_scale.find(rec.ref_kf_id); it != kf_scale.end() && it->second > 1e-6) {
+                                rec.rel_pose_from_ref.t /= it->second;
+                            }
+                        }
+                        for (auto& [lm_id, lm] : map_.landmarks) {
+                            if (!lm || lm->erased)
+                                continue;
+                            uint32_t ref_id = lm->created_kf_id;
+                            auto it = kf_world_corr.find(ref_id);
+                            if (it == kf_world_corr.end() && !lm->observations.empty())
+                                it = kf_world_corr.find(lm->observations.front().first);
+                            if (it != kf_world_corr.end()) {
+                                const Eigen::Vector3d new_pos = it->second * lm->position;
+                                if (new_pos.allFinite()) {
+                                    lm->position = new_pos;
+                                    map_.updateLandmarkGeometry(*lm);
+                                    map_.dirty_landmarks.insert(lm_id);
+                                }
+                            }
+                        }
+                        ++map_.warp_epoch;
+                        ready_to_fuse = true;
                     }
                 }
                 if (ready_to_fuse) {
@@ -5520,23 +5802,27 @@ namespace lfs::slam::engine {
     }
 
     void SlamEngine::updateCameraModel(const CameraModel& camera) {
-        camera_ = camera;
-        std::lock_guard lock(map_.mutex);
-        for (const uint32_t id : map_.keyframe_order) {
-            auto kf = map_.getKeyframe(id);
-            if (!kf || kf->erased)
-                continue;
-            for (auto& obs : kf->observations) {
-                const auto b = camera_.unprojectSensor(obs.sensor, obs.pixel);
-                if (!b)
+        pauseWorkers();
+        {
+            std::lock_guard lock(map_.mutex);
+            camera_ = camera;
+            for (const uint32_t id : map_.keyframe_order) {
+                auto kf = map_.getKeyframe(id);
+                if (!kf || kf->erased)
                     continue;
-                obs.bearing_sensor = *b;
-                obs.rig_origin = camera_.sensorOriginInRig(obs.sensor);
-                obs.rig_dir = (camera_.R_sr(obs.sensor).transpose() * (*b)).normalized();
+                for (auto& obs : kf->observations) {
+                    const auto b = camera_.unprojectSensor(obs.sensor, obs.pixel);
+                    if (!b)
+                        continue;
+                    obs.bearing_sensor = *b;
+                    obs.rig_origin = camera_.sensorOriginInRig(obs.sensor);
+                    obs.rig_dir = (camera_.R_sr(obs.sensor).transpose() * (*b)).normalized();
+                }
             }
+            map_.publication_reset = true;
+            map_.bumpGeometryVersion();
         }
-        map_.publication_reset = true;
-        map_.bumpGeometryVersion();
+        resumeWorkers();
     }
 
     size_t SlamEngine::enrichSpatialCovisibility(const bool allow_pnp_bridge,
@@ -6671,28 +6957,15 @@ namespace lfs::slam::engine {
                 for (const auto& v : views) {
                     const Eigen::Vector3d pc = v.pose_cw * pos;
                     Eigen::Vector2d uv;
-                    if (!camera_.projectRig(v.sensor, pc, uv, true))
+                    Eigen::Matrix<double, 2, 3> J_proj;
+                    if (!camera_.projectRigWithJacobian(v.sensor, pc, uv, J_proj, true))
                         continue;
                     const Eigen::Vector2d r = uv - v.pixel;
                     const double r2 = r.squaredNorm();
                     if (!std::isfinite(r2) || r2 > active_sq)
                         continue;
-                    const double depth = std::max(0.05, pc.norm());
-                    const double eps = std::max(1e-5, 1e-5 * depth);
-                    Eigen::Matrix<double, 2, 3> J;
-                    bool jac_ok = true;
-                    for (int axis = 0; axis < 3; ++axis) {
-                        Eigen::Vector3d dp = Eigen::Vector3d::Zero();
-                        dp[axis] = eps;
-                        Eigen::Vector2d uvp, uvm;
-                        if (!camera_.projectRig(v.sensor, v.pose_cw * (pos + dp), uvp, false) ||
-                            !camera_.projectRig(v.sensor, v.pose_cw * (pos - dp), uvm, false)) {
-                            jac_ok = false;
-                            break;
-                        }
-                        J.col(axis) = (uvp - uvm) / (2.0 * eps);
-                    }
-                    if (!jac_ok || !J.allFinite())
+                    const Eigen::Matrix<double, 2, 3> J = J_proj * v.pose_cw.R;
+                    if (!J.allFinite())
                         continue;
                     const double rn = std::sqrt(r2);
                     const double w = (rn > kHuberDelta) ? (kHuberDelta / rn) : 1.0;
@@ -7203,11 +7476,16 @@ namespace lfs::slam::engine {
 
         const auto ba_start = std::chrono::steady_clock::now();
         const double total_budget = config_.final_global_ba_budget_seconds;
-        const bool opt_mono_intrinsics = !camera_.isRig() && camera_.monoCameraCount() == 1 && !camera_.isFisheye();
+        // Refine monocular intrinsics automatically only for estimated pinhole profiles;
+        // preserve supplied calibrations intact.
+        const bool opt_mono_intrinsics =
+            !camera_.isRig() && camera_.monoCameraCount() == 1 && !camera_.isFisheye() &&
+            camera_.monoCalibration().source.find("Automatic pinhole") != std::string::npos;
 
         struct ViMetricState {
             bool active = false;
             bool deskewed = false;
+            bool map_rescaled = false;
             double last_rescale = 1.0;
             double gyro_med_deg = 1.0;
             uint32_t clip_id = 0;
@@ -7219,6 +7497,7 @@ namespace lfs::slam::engine {
             Eigen::Vector3d accel_bias = Eigen::Vector3d::Zero();
             Eigen::Vector3d gravity_world = Eigen::Vector3d(0.0, 0.0, -9.80665);
         } vi_state;
+        vi_state.map_rescaled = early_vi_rescaled_;
 
         auto run_global_ba_pass = [&](double budget_seconds, int max_iters, int second_pass_iters,
                                       double pre_ba_max_err_sq, bool opt_mono,
@@ -7742,6 +8021,7 @@ namespace lfs::slam::engine {
             if (!aligned.valid || !(aligned.metres_per_unit > 1e-3 && aligned.metres_per_unit < 1e3))
                 return false;
 
+            const ViMetricState prev_vi_state = vi_state;
             vi_state.active = true;
             vi_state.last_rescale = aligned.metres_per_unit;
             vi_state.gyro_med_deg = aligned.gyro_median_error_deg;
@@ -7814,22 +8094,43 @@ namespace lfs::slam::engine {
                 for (int c = 0; c < 3; ++c)
                     Rz_align(r, c) = aligned.R_zup_world[size_t(3 * r + c)];
             if (apply_rescale) {
+                // Gate metric rescaling on scale observability and fit quality regardless of whether
+                // early online VI rescaling succeeded, preventing weak-excitation runs from locking in bogus scale.
+                const bool poor_observability =
+                    aligned.intervals_used < 10 ||
+                    !std::isfinite(aligned.eiv_spread) || aligned.eiv_spread > 0.35 ||
+                    !std::isfinite(aligned.scale_std_rel) || aligned.scale_std_rel > 0.25 ||
+                    !vi_state.accel_bias.allFinite() || vi_state.accel_bias.norm() > 0.65 ||
+                    aligned.pos_residual_rms_m > 0.35 || aligned.vel_residual_rms_mps > 0.50 ||
+                    aligned.gyro_median_error_deg > 0.60;
+                const bool already_metric = prev_vi_state.map_rescaled;
                 const bool metric_outlier =
-                    early_vi_rescaled_ &&
-                    (!(sc > 0.05 && sc < 20.0) || vi_state.accel_bias.norm() > 0.65 ||
-                     aligned.pos_residual_rms_m > 0.35 || aligned.gyro_median_error_deg > 0.60);
+                    poor_observability || (already_metric && !(sc > 0.05 && sc < 20.0));
                 if (metric_outlier) {
-                    LOG_WARN("VI metric map rescaling rejected implausible rescale on already-metric map: "
-                             "s={:.5f}, |ba|={:.3f}, pos_rms={:.3f}m; retaining existing metric scale",
-                             sc, vi_state.accel_bias.norm(), aligned.pos_residual_rms_m);
-                    vi_state.last_rescale = 1.0;
-                    if (live_vi_state_.valid) {
-                        vi_state.timeshift_s = live_vi_state_.timeshift_s;
-                        vi_state.gyro_bias = live_vi_state_.gyro_bias;
-                        vi_state.accel_bias = live_vi_state_.accel_bias;
-                        vi_state.gravity_world = live_vi_state_.gravity_world;
+                    LOG_WARN("VI metric map rescaling rejected (metric={}, s={:.5f}, eiv={:.4f}, s_std={:.3f}, "
+                             "|ba|={:.3f}, pos_rms={:.3f}m, vel_rms={:.3f}m/s, gmed={:.3f}deg)",
+                             already_metric ? 1 : 0, sc, aligned.eiv_spread, aligned.scale_std_rel,
+                             vi_state.accel_bias.norm(), aligned.pos_residual_rms_m, aligned.vel_residual_rms_mps,
+                             aligned.gyro_median_error_deg);
+                    if (already_metric) {
+                        if (prev_vi_state.active) {
+                            vi_state = prev_vi_state;
+                        } else if (live_vi_state_.valid) {
+                            vi_state.timeshift_s = live_vi_state_.timeshift_s;
+                            vi_state.gyro_bias = live_vi_state_.gyro_bias;
+                            vi_state.accel_bias = live_vi_state_.accel_bias;
+                            vi_state.gravity_world = live_vi_state_.gravity_world;
+                        }
+                        vi_state.active = true;
+                        vi_state.map_rescaled = true;
+                        vi_state.last_rescale = 1.0;
+                    } else {
+                        vi_state = prev_vi_state;
+                        vi_state.active = false;
+                        return false;
                     }
                 } else {
+                    vi_state.map_rescaled = true;
                     vi_state.gravity_world = Eigen::Vector3d(0.0, 0.0, -9.80665);
                     // Rescale & gravity-align the entire map in-place into metric Z-up coordinates so
                     // physical rig baselines (t_sr) and IMU triplet priors operate at exact scale 1.0 m/unit.
@@ -8188,8 +8489,9 @@ namespace lfs::slam::engine {
                 if (need_settle) {
                     const double elapsed_vi =
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
-                    const double vi_budget = std::min(14.0, std::max(0.0, total_budget - elapsed_vi - 16.0));
-                    if (vi_budget > 1.0) {
+                    const double rem_vi = std::max(0.0, total_budget - elapsed_vi);
+                    const double vi_budget = std::min(14.0, rem_vi * 0.40);
+                    if (vi_budget > 0.5) {
                         const bool lock_fb = need_fallback_rescale && std::abs(vi_state.last_rescale - 1.0) > 0.06;
                         const auto pass_vi = run_global_ba_pass(
                             vi_budget, 22, 8, 400.0, /*opt_mono=*/false, 1.5, 3.0, 1e-5,
@@ -8231,9 +8533,9 @@ namespace lfs::slam::engine {
         for (int polish = 0; polish < max_polish_passes && stats.applied && !stop_.stop_requested(); ++polish) {
             const double elapsed_p =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
-            const double reserve_stage3d = !opt_mono_intrinsics ? 16.0 : 0.0;
+            const double reserve_stage3d = !opt_mono_intrinsics ? std::min(16.0, 0.25 * total_budget) : 0.0;
             const double rem_budget = total_budget - elapsed_p - reserve_stage3d;
-            if (rem_budget <= (polish == 0 ? 2.5 : 1.5))
+            if (rem_budget <= (polish == 0 ? 0.8 : 0.6))
                 break;
             if (polish > 0 && !prev_intr_shifted && prev_pass_links < 200)
                 break;
@@ -8275,13 +8577,13 @@ namespace lfs::slam::engine {
             const double rel_drop = (stats.initial_cost - stats.final_cost) / std::max(1.0, stats.initial_cost);
             const double elapsed_b =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
-            const double avail_b = total_budget - elapsed_b - reserve_stage3d;
-            const double pass_budget = applied_polish_seeds ? std::max(14.0, std::min(24.0, avail_b))
+            const double avail_b = std::max(0.0, total_budget - elapsed_b - reserve_stage3d);
+            const double pass_budget = applied_polish_seeds ? std::min(24.0, avail_b)
                                                             : std::min(20.0, avail_b);
             const bool worth_running =
                 (polish == 0) ? (links >= 100 || rel_drop >= 1e-3 || !polish_seeds.empty())
                               : (links >= 150 || prev_intr_shifted);
-            if (pass_budget <= 1.2 || !worth_running || stop_.stop_requested())
+            if (pass_budget <= 0.5 || !worth_running || stop_.stop_requested())
                 break;
 
             const auto cal_pre_pass = opt_mono_intrinsics ? camera_.monoCalibration() : Calibration{};
@@ -8313,8 +8615,8 @@ namespace lfs::slam::engine {
         // live Sim3 warping) without disturbing global loop constraints, then polish briefly.
         if (stats.applied && !stop_.stop_requested() && repairOutlierKeyframes(/*post_ba_chord_repair=*/true) > 0) {
             const double elapsed_3 = std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
-            const double pass3_budget = std::max(1.0, total_budget - elapsed_3);
-            if (!stop_.stop_requested()) {
+            const double pass3_budget = std::min(8.0, std::max(0.0, (total_budget - elapsed_3) * 0.45));
+            if (pass3_budget > 0.35 && !stop_.stop_requested()) {
                 const auto pass3 = run_global_ba_pass(
                     pass3_budget,
                     12,
@@ -8325,7 +8627,8 @@ namespace lfs::slam::engine {
                     3.0,
                     1e-5,
                     5.991,
-                    0.0);
+                    0.0,
+                    /*lock_metric_scale=*/vi_state.active);
                 if (pass3.applied) {
                     stats.iterations += pass3.iterations;
                     stats.outlier_edges += pass3.outlier_edges;
@@ -8345,8 +8648,8 @@ namespace lfs::slam::engine {
             if (retri_links >= 200 && !stop_.stop_requested()) {
                 const double elapsed_r =
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
-                const double retri_budget = std::min(24.0, std::max(16.0, total_budget - elapsed_r));
-                if (retri_budget > 0.6) {
+                const double retri_budget = std::min(24.0, std::max(0.0, total_budget - elapsed_r));
+                if (retri_budget > 0.5) {
                     // Final polish pass decouples accelerometer triplets while retaining strong
                     // multi-stride gyro priors and soft macro-chord scale anchors so post-BA
                     // metric VI alignment sees uncontaminated visual kinematics at scale ~1.0.

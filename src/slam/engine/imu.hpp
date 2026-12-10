@@ -36,6 +36,7 @@ namespace lfs::slam::engine {
         double gyro_noise = 0.005;
         double accel_noise = 0.05;
         double max_gap = 0.02;
+        double nominal_dt = 0.005;
         bool has_calibrated_accel = false; // true when accelerometer is calibrated metric m/s^2
         std::string provenance;
 
@@ -43,15 +44,7 @@ namespace lfs::slam::engine {
         ImuMeasurements(std::vector<ImuSample> s, Eigen::Matrix3d r_fi,
                         double g_noise, double a_noise, double gap, std::string prov,
                         Eigen::Vector3d t_ri = Eigen::Vector3d::Zero(),
-                        bool calibrated_accel = false)
-            : samples(std::move(s)),
-              rig_from_imu(std::move(r_fi)),
-              t_rig_imu(std::move(t_ri)),
-              gyro_noise(g_noise),
-              accel_noise(a_noise),
-              max_gap(gap),
-              has_calibrated_accel(calibrated_accel),
-              provenance(std::move(prov)) {}
+                        bool calibrated_accel = false);
 
         [[nodiscard]] size_t sampleCountThrough(double time) const;
     };

@@ -22,6 +22,7 @@
 #include "rig_video.hpp"
 #include "sift_matcher.hpp"
 #include "submap_merge.hpp"
+#include "vi_mcap.hpp"
 
 #include <core/image_io.hpp>
 #include <core/native_fs.hpp>
@@ -3894,4 +3895,386 @@ TEST(SubmapMerge, NonRootSeamReRootsSpanningTreeAndPopulatesOutwardNormalsAndDis
         }
     }
     EXPECT_GT(outward_z_neg, snap.map_points / 2);
+}
+
+TEST(NativeSlamImuTest, SingleDropped100HzSampleInflatesSigmaWithoutDroppingPrior) {
+    // Construct a 100 Hz IMU stream rotating at constant 0.8 rad/s around Y, plus an identical stream
+    // with one dropped sample (dt = 20 ms) and a third stream with a 70 ms dropout.
+    const Eigen::Vector3d omega(0.0, 0.8, 0.0);
+    auto make_stream = [&](double drop_start, double drop_end) {
+        std::vector<ImuSample> samples;
+        for (int i = 0; i <= 50; ++i) {
+            const double t = 0.01 * double(i);
+            if (t > drop_start && t < drop_end)
+                continue;
+            samples.push_back(ImuSample{t, omega, Eigen::Vector3d(0.0, 0.0, 9.80665)});
+        }
+        return std::make_shared<const ImuMeasurements>(
+            std::move(samples), Eigen::Matrix3d::Identity(), 0.002, 0.02, 0.02, "test_100hz");
+    };
+
+    const auto clean_src = make_stream(-1.0, -1.0);
+    const auto single_drop_src = make_stream(0.195, 0.205); // drops t=0.20 -> dt = 0.02 s
+    const auto big_gap_src = make_stream(0.195, 0.265);     // drops 7 samples -> dt = 0.08 s
+
+    auto eval_interval = [](const std::shared_ptr<const ImuMeasurements>& src) {
+        FrameMotion m0, m1;
+        m0.timestamp = 0.10;
+        m1.timestamp = 0.30;
+        m0.source = src;
+        m1.source = src;
+        m0.rotation_enabled = true;
+        m1.rotation_enabled = true;
+        return integrateRelativeRotation(m0, m1, Eigen::Vector3d::Zero(), 1.0, 0.0);
+    };
+
+    const auto r_clean = eval_interval(clean_src);
+    const auto r_drop = eval_interval(single_drop_src);
+    const auto r_gap = eval_interval(big_gap_src);
+
+    ASSERT_TRUE(r_clean.has_value());
+    ASSERT_TRUE(r_drop.has_value());
+    EXPECT_FALSE(r_gap.has_value());
+
+    const Eigen::Matrix3d R_expected = expSO3(-omega * 0.20);
+    const double err_clean = Eigen::AngleAxisd(r_clean->current_from_previous * R_expected.transpose()).angle();
+    const double err_drop = Eigen::AngleAxisd(r_drop->current_from_previous * R_expected.transpose()).angle();
+    EXPECT_LT(err_clean, 1e-6);
+    EXPECT_LT(err_drop, 1e-6);
+    EXPECT_GT(r_drop->sigma_rad, r_clean->sigma_rad);
+}
+
+TEST(NativeSlamImuTest, CaptureMotionStationarityGateRejectsWalkingBiasAndRecoversRestBias) {
+    rig::RigFrontendOptions rig_opts;
+    rig_opts.cameras[0].R_sr = Eigen::Matrix3d::Identity();
+    rig_opts.cameras[0].t_sr = Eigen::Vector3d::Zero();
+
+    auto make_meta = [](const std::vector<ViImuSample>& samples) {
+        RecordingMetadata meta;
+        auto vi = std::make_shared<ViMcapMetadata>();
+        vi->cameras[0].has_extrinsics = true;
+        vi->cameras[0].R_cam_imu = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        vi->start_time_ns = 1'000'000'000ULL;
+        vi->imu = samples;
+        meta.vi_mcap = vi;
+        return meta;
+    };
+
+    // Case 1: Slow walking motion with |w| = 0.03 rad/s (< 0.05 threshold!) and footstep accel variation
+    // must NOT be absorbed into startup gyro bias.
+    std::vector<ViImuSample> walking;
+    for (int i = 0; i < 120; ++i) {
+        ViImuSample s;
+        s.timestamp_ns = 1'000'000'000ULL + uint64_t(i) * 10'000'000ULL;
+        const double t = 0.01 * double(i);
+        s.gyro_radps = {0.0, 0.0, 0.03 + 0.002 * std::sin(8.0 * t)};
+        s.accel_mps2 = {0.8 * std::sin(12.0 * t), 0.5 * std::cos(10.0 * t), 9.80665 + 1.2 * std::sin(14.0 * t)};
+        walking.push_back(s);
+    }
+    const auto walk_meta = make_meta(walking);
+    CaptureMotion cm_walk(/*enabled=*/true, &walk_meta, &rig_opts);
+    const auto fm_walk = cm_walk.frame(0.5);
+    ASSERT_NE(fm_walk.source, nullptr);
+    EXPECT_NEAR(fm_walk.source->samples[50].angular_velocity.z(), 0.03 + 0.002 * std::sin(8.0 * 0.5), 1e-6);
+
+    // Case 2: Genuine stationary rest window with 0.018 rad/s bias + low sensor noise must recover and subtract bias.
+    std::vector<ViImuSample> rest;
+    for (int i = 0; i < 120; ++i) {
+        ViImuSample s;
+        s.timestamp_ns = 1'000'000'000ULL + uint64_t(i) * 10'000'000ULL;
+        const double ripple = 0.0005 * double((i % 3) - 1);
+        s.gyro_radps = {0.018 + ripple, -0.009, 0.006};
+        s.accel_mps2 = {0.02 * ripple, -0.02 * ripple, 9.80665 + 0.02 * ripple};
+        rest.push_back(s);
+    }
+    const auto rest_meta = make_meta(rest);
+    CaptureMotion cm_rest(/*enabled=*/true, &rest_meta, &rig_opts);
+    const auto fm_rest = cm_rest.frame(0.5);
+    ASSERT_NE(fm_rest.source, nullptr);
+    EXPECT_NEAR(fm_rest.source->samples[50].angular_velocity.x(), 0.0, 1e-3);
+    EXPECT_NEAR(fm_rest.source->samples[50].angular_velocity.y(), 0.0, 1e-3);
+    EXPECT_NEAR(fm_rest.source->samples[50].angular_velocity.z(), 0.0, 1e-3);
+}
+
+TEST(NativeSlamCameraModel, MonoMonotonicFoldLimitRejectsPastFoldRays) {
+    // 1. RadialTangential with strong negative k1 folds radially: d(r*(1 + k1*r^2))/dr = 1 + 3*k1*r^2 = 0
+    // at r = sqrt(-1 / (3 * k1)). For k1 = -0.35, fold occurs at r ~ 0.976.
+    Calibration rt = makePinhole(1280, 720, 400.0);
+    rt.model = Calibration::Model::RadialTangential;
+    rt.k = {-0.35, 0.0, 0.0, 0.0};
+    const CameraModel rt_cam = CameraModel::fromMono(rt);
+
+    Eigen::Vector2d uv;
+    Eigen::Matrix<double, 2, 3> J;
+    // Ray well inside monotonic region (r = 0.5 < 0.976) succeeds with finite Jacobian.
+    EXPECT_TRUE(rt_cam.projectRig(0u, Eigen::Vector3d(0.5, 0.0, 1.0), uv, false));
+    EXPECT_TRUE(rt_cam.projectRigWithJacobian(0u, Eigen::Vector3d(0.5, 0.0, 1.0), uv, J, false));
+    EXPECT_TRUE(J.allFinite());
+    // Ray past the fold turning point (r = 1.4 > 0.976) must be rejected by both projection and Jacobian paths.
+    EXPECT_FALSE(rt_cam.projectRig(0u, Eigen::Vector3d(1.4, 0.0, 1.0), uv, false));
+    EXPECT_FALSE(rt_cam.projectRigWithJacobian(0u, Eigen::Vector3d(1.4, 0.0, 1.0), uv, J, false));
+
+    // 2. Fisheye with strong negative k1 = -0.30 folds around theta ~ 1.05 rad (d(theta*(1 + k1*theta^2))/dtheta = 0).
+    Calibration fe = makeFisheye(1280, 720);
+    fe.k = {-0.30, 0.0, 0.0, 0.0};
+    const CameraModel fe_cam = CameraModel::fromMono(fe);
+    // theta = 0.5 rad (inside monotonic region) succeeds.
+    EXPECT_TRUE(fe_cam.projectRig(0u, Eigen::Vector3d(std::sin(0.5), 0.0, std::cos(0.5)), uv, false));
+    EXPECT_TRUE(fe_cam.projectRigWithJacobian(0u, Eigen::Vector3d(std::sin(0.5), 0.0, std::cos(0.5)), uv, J, false));
+    // theta = 1.35 rad (past fold) must be rejected by both paths.
+    EXPECT_FALSE(fe_cam.projectRig(0u, Eigen::Vector3d(std::sin(1.35), 0.0, std::cos(1.35)), uv, false));
+    EXPECT_FALSE(fe_cam.projectRigWithJacobian(0u, Eigen::Vector3d(std::sin(1.35), 0.0, std::cos(1.35)), uv, J, false));
+}
+
+TEST(NativeSlamGeometry, SolveSim3RansacLoRefitHandlesLowInlierNoisyData) {
+    const CameraModel cam = CameraModel::fromMono(makePinhole(1280, 720, 800.0));
+    const SE3 T_a_cw = SE3{};
+    const SE3 T_b_cw = SE3{};
+    Sim3 S_gt;
+    S_gt.s = 2.6;
+    S_gt.R = expSO3(Eigen::Vector3d(0.18, -0.22, 0.12));
+    S_gt.t = Eigen::Vector3d(0.45, -0.30, 0.70);
+
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<double> u_xy(-2.0, 2.0);
+    std::uniform_real_distribution<double> u_z(2.5, 7.0);
+    std::normal_distribution<double> noise_3d(0.0, 0.008);
+    std::normal_distribution<double> noise_px(0.0, 0.4);
+
+    std::vector<Sim3Observation> obs;
+    // 28 noisy inliers + 72 gross outliers (~28% inlier ratio).
+    for (int i = 0; i < 28; ++i) {
+        const Eigen::Vector3d pb(u_xy(rng), u_xy(rng), u_z(rng));
+        const Eigen::Vector3d pa = S_gt * pb;
+        Eigen::Vector2d uva, uvb;
+        if (!cam.projectRig(0u, pa, uva, true) || !cam.projectRig(0u, pb, uvb, true)) {
+            --i;
+            continue;
+        }
+        Sim3Observation o;
+        o.point_a = pa + Eigen::Vector3d(noise_3d(rng), noise_3d(rng), noise_3d(rng));
+        o.point_b = pb + Eigen::Vector3d(noise_3d(rng), noise_3d(rng), noise_3d(rng));
+        o.pixel_a = uva + Eigen::Vector2d(noise_px(rng), noise_px(rng));
+        o.pixel_b = uvb + Eigen::Vector2d(noise_px(rng), noise_px(rng));
+        obs.push_back(o);
+    }
+    for (int i = 0; i < 72; ++i) {
+        const Eigen::Vector3d pa(u_xy(rng) * 3.0, u_xy(rng) * 3.0, u_z(rng));
+        const Eigen::Vector3d pb(u_xy(rng) * 3.0, u_xy(rng) * 3.0, u_z(rng));
+        Eigen::Vector2d uva(640.0 + 250.0 * u_xy(rng), 360.0 + 150.0 * u_xy(rng));
+        Eigen::Vector2d uvb(640.0 + 250.0 * u_xy(rng), 360.0 + 150.0 * u_xy(rng));
+        obs.push_back(Sim3Observation{pa, pb, uva, uvb, 0u, 0u});
+    }
+
+    const auto res = solveSim3Ransac(cam, T_a_cw, T_b_cw, obs, /*fix_scale=*/false, 5.0, 600, 0x12345ULL);
+    ASSERT_TRUE(res.success);
+    EXPECT_GE(res.inlier_count, 24u);
+    EXPECT_NEAR(res.S_a_from_b.s, S_gt.s, 0.04);
+    const double rot_err_deg =
+        Eigen::AngleAxisd(res.S_a_from_b.R * S_gt.R.transpose()).angle() * (180.0 / std::numbers::pi);
+    EXPECT_LT(rot_err_deg, 1.5);
+    EXPECT_LT((res.S_a_from_b.t - S_gt.t).norm(), 0.08);
+}
+
+TEST(NativeSlamOptimizer, PoseGraphSim3ScaleInvariantAndFixScale) {
+    auto run_loop = [](double world_scale, bool fix_scale) {
+        constexpr int N = 24;
+        std::vector<Sim3> gt(N);
+        for (int i = 0; i < N; ++i) {
+            const double ang = 2.0 * std::numbers::pi * double(i) / double(N);
+            const Eigen::Vector3d c(world_scale * 5.0 * std::cos(ang), 0.0, world_scale * 5.0 * std::sin(ang));
+            const Eigen::Matrix3d R_cw = Eigen::AngleAxisd(-ang, Eigen::Vector3d::UnitY()).toRotationMatrix();
+            gt[size_t(i)] = Sim3(1.0, R_cw, -(R_cw * c));
+        }
+
+        // Accumulate progressive translation, rotation, and (when !fix_scale) scale drift along the ring.
+        auto sim3_center = [](const Sim3& S) -> Eigen::Vector3d {
+            return S.inverse().t;
+        };
+        std::vector<PoseGraphNode> nodes(N);
+        for (int i = 0; i < N; ++i) {
+            const double frac = double(i) / double(N - 1);
+            const double drift_s = fix_scale ? 1.0 : (1.0 + 0.14 * frac);
+            const Eigen::Matrix3d drift_R = expSO3(Eigen::Vector3d(0.0, 0.12 * frac, 0.02 * frac));
+            const Eigen::Vector3d drift_c = sim3_center(gt[size_t(i)]) * drift_s +
+                                            Eigen::Vector3d(0.4 * world_scale * frac, 0.1 * world_scale * frac, 0.0);
+            const Eigen::Matrix3d R_d = drift_R * gt[size_t(i)].R;
+            nodes[size_t(i)] = PoseGraphNode{uint32_t(i + 1), Sim3(drift_s, R_d, -(drift_s * R_d * drift_c)), i == 0};
+        }
+
+        std::vector<PoseGraphEdge> edges;
+        for (int i = 0; i + 1 < N; ++i) {
+            // Sequential odometry edges come from true relative transforms.
+            edges.push_back(PoseGraphEdge{i, i + 1, gt[size_t(i)] * gt[size_t(i + 1)].inverse(), 1.0, 1.0});
+        }
+        // Loop edge tying node N-1 back to node 0 with true relative transform.
+        edges.push_back(PoseGraphEdge{0, N - 1, gt[0] * gt[size_t(N - 1)].inverse(), 4.0, 4.0});
+
+        EXPECT_TRUE(optimizePoseGraphSim3(nodes, edges, fix_scale, 30));
+
+        double max_rel_pos_err = 0.0;
+        for (int i = 0; i < N; ++i) {
+            if (fix_scale)
+                EXPECT_NEAR(nodes[size_t(i)].S_cw.s, 1.0, 1e-12);
+            const double rel_err = (sim3_center(nodes[size_t(i)].S_cw) - sim3_center(gt[size_t(i)])).norm() / (5.0 * world_scale);
+            max_rel_pos_err = std::max(max_rel_pos_err, rel_err);
+        }
+        return max_rel_pos_err;
+    };
+
+    const double err_tiny = run_loop(0.02, false);
+    const double err_unit = run_loop(1.0, false);
+    const double err_huge = run_loop(25.0, false);
+    const double err_se3 = run_loop(1.0, true);
+
+    EXPECT_LT(err_tiny, 0.01);
+    EXPECT_LT(err_unit, 0.01);
+    EXPECT_LT(err_huge, 0.01);
+    EXPECT_LT(err_se3, 0.01);
+    EXPECT_NEAR(err_tiny, err_unit, 0.005);
+    EXPECT_NEAR(err_huge, err_unit, 0.005);
+}
+
+TEST(NativeSlamMap, DescriptorDirtyAndRecentLandmarksTracking) {
+    SlamMap map;
+    auto kf1 = std::make_shared<Keyframe>();
+    kf1->pose_cw = SE3{};
+    Observation obs1;
+    obs1.pixel = {640.0, 360.0};
+    obs1.rig_origin = Eigen::Vector3d::Zero();
+    obs1.rig_dir = Eigen::Vector3d::UnitZ();
+    kf1->observations.push_back(obs1);
+    kf1->descriptors.assign(kRootSiftDim, 11u);
+    kf1->landmark_ids.assign(1, 0);
+    auto added1 = map.addKeyframe(kf1);
+
+    auto kf2 = std::make_shared<Keyframe>();
+    kf2->pose_cw = SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(-0.5, 0.0, 0.0));
+    kf2->observations.push_back(obs1);
+    kf2->descriptors.assign(kRootSiftDim, 77u);
+    kf2->landmark_ids.assign(1, 0);
+    auto added2 = map.addKeyframe(kf2);
+
+    auto lm = map.createLandmark(Eigen::Vector3d(0.0, 0.0, 4.0), added1->id, {0.5f, 0.5f, 0.5f});
+    ASSERT_NE(lm, nullptr);
+    EXPECT_EQ(map.recent_landmarks.size(), 1u);
+    EXPECT_EQ(map.recent_landmarks.front(), lm->id);
+    EXPECT_TRUE(lm->descriptor_dirty);
+
+    map.addObservation(added1->id, 0, lm->id);
+    map.updateLandmarkGeometry(*lm);
+    EXPECT_FALSE(lm->descriptor_dirty);
+    EXPECT_EQ(lm->descriptor[0], 11u);
+
+    // Sentinel descriptor check: updating position alone does NOT recompute medoid descriptor.
+    lm->descriptor[0] = 222u;
+    lm->position = Eigen::Vector3d(0.1, 0.0, 4.2);
+    map.updateLandmarkGeometry(*lm);
+    EXPECT_EQ(lm->descriptor[0], 222u);
+
+    // Adding a second observation marks descriptor_dirty and recomputes medoid on next geometry update.
+    map.addObservation(added2->id, 0, lm->id);
+    EXPECT_TRUE(lm->descriptor_dirty);
+    map.updateLandmarkGeometry(*lm);
+    EXPECT_FALSE(lm->descriptor_dirty);
+    EXPECT_NE(lm->descriptor[0], 222u);
+
+    map.clear();
+    EXPECT_TRUE(map.recent_landmarks.empty());
+}
+
+TEST(NativeSlamEngine, StereoRigMultiLensTrackingIrregularDtAndUpdateCamera) {
+    // 2-lens forward-facing stereo rig with 0.30 m baseline observing shared 3D landmarks from both sensors.
+    MultiCameraRigOptions opts;
+    opts.source = "synthetic-stereo";
+    for (unsigned s = 0; s < 2; ++s) {
+        MultiCameraRigSensor sensor;
+        sensor.name = "cam" + std::to_string(s);
+        sensor.calibration = makePinhole(1280, 720, 750.0);
+        sensor.R_sr = Eigen::Matrix3d::Identity();
+        sensor.t_sr = Eigen::Vector3d(s == 0 ? 0.0 : -0.30, 0.0, 0.0);
+        opts.sensors.push_back(std::move(sensor));
+    }
+    const CameraModel cam = CameraModel::fromMultiCameraRig(opts);
+
+    EngineConfig cfg;
+    cfg.deterministic_ordered_mapping = false; // Exercise async mapper + loop closer worker pause/resume.
+    cfg.enable_loop_closure = true;
+    cfg.final_global_ba_budget_seconds = 0.0;
+    std::stop_source stop;
+    SlamEngine engine(cam, cfg, stop.get_token());
+
+    // Generate 120 3D landmarks visible from both lenses at depth matching 45x rig baseline (~13.5 m).
+    std::mt19937 rng(98765);
+    std::uniform_real_distribution<double> ux(-5.0, 5.0);
+    std::uniform_real_distribution<double> uy(-3.0, 3.0);
+    std::uniform_real_distribution<double> uz(10.0, 17.0);
+    std::vector<Eigen::Vector3d> pts;
+    pts.reserve(120);
+    for (int i = 0; i < 120; ++i)
+        pts.emplace_back(ux(rng), uy(rng), uz(rng));
+    const auto descs = makeDistinctDescriptors(pts.size(), 123456);
+
+    auto build_frame = [&](uint64_t fid, double t, const SE3& T_cw) {
+        FrameData fd;
+        fd.frame_id = fid;
+        fd.timestamp = t;
+        fd.ensureGridCount(2);
+        for (size_t i = 0; i < pts.size(); ++i) {
+            const Eigen::Vector3d p_rig = T_cw * pts[i];
+            for (unsigned s = 0; s < 2; ++s) {
+                Eigen::Vector2d uv;
+                if (!cam.projectRig(s, p_rig, uv, true, 12.0))
+                    continue;
+                const auto ray = cam.unprojectRig(s, uv);
+                if (!ray)
+                    continue;
+                Observation obs;
+                obs.pixel = uv;
+                obs.rig_origin = cam.sensorOriginInRig(s);
+                obs.rig_dir = *ray;
+                obs.sigma_px = 1.0f;
+                obs.sensor = uint8_t(s);
+                fd.observations.push_back(obs);
+                fd.descriptors.insert(fd.descriptors.end(), descs[i].begin(), descs[i].end());
+            }
+        }
+        fd.landmark_ids.assign(fd.observations.size(), 0);
+        for (unsigned s = 0; s < 2; ++s)
+            fd.grids[s].build(fd.observations, s, cam.width(s), cam.height(s));
+        return fd;
+    };
+
+    // Initial step gives clear baseline parallax to initialize, followed by irregular frame intervals
+    // (0.04 s, 0.04 s, 0.16 s, 0.03 s, 0.12 s, 0.04 s) to exercise time-based SE(3) twist prediction.
+    const std::vector<double> times = {0.00, 0.25, 0.29, 0.33, 0.49, 0.52, 0.64, 0.68};
+    const Eigen::Matrix<double, 6, 1> twist =
+        (Eigen::Matrix<double, 6, 1>() << 0.0, 0.12, 0.0, -4.5, 0.4, 1.2).finished();
+
+    size_t dual_sensor_obs_frames = 0;
+    for (size_t k = 0; k < times.size(); ++k) {
+        const SE3 T_gt = expSE3(twist * times[k]);
+        FrameData fd = build_frame(uint64_t(k + 1), times[k], T_gt);
+        const TrackingMetrics m = engine.processFrame(fd);
+        if (k >= 1) {
+            ASSERT_TRUE(m.pose_valid) << "Failed tracking at step " << k << " (t=" << times[k] << ")";
+            // Verify BOTH sensors observe landmarks simultaneously (not collapsed to 1 obs per landmark).
+            std::unordered_map<uint32_t, uint8_t> sensor_mask;
+            for (size_t i = 0; i < fd.landmark_ids.size(); ++i) {
+                if (fd.landmark_ids[i] != 0)
+                    sensor_mask[fd.landmark_ids[i]] |= uint8_t(1u << fd.observations[i].sensor);
+            }
+            size_t shared_both = 0;
+            for (const auto& [lm_id, mask] : sensor_mask)
+                if (mask == 3u)
+                    ++shared_both;
+            if (k >= 2 && shared_both >= 15)
+                ++dual_sensor_obs_frames;
+        }
+    }
+    EXPECT_GE(dual_sensor_obs_frames, 4u);
+
+    // Exercise updateCameraModel while async loop closer + mapper threads are active (must not deadlock).
+    engine.updateCameraModel(cam);
+    engine.stopWorkers();
 }

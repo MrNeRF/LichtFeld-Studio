@@ -157,7 +157,8 @@ namespace lfs::slam::engine {
                            TrackingMetrics& metrics,
                            const std::optional<PositionPrior>& pos_prior = std::nullopt,
                            bool wide_gps_search = false);
-        bool relocalize(FrameData& frame, TrackingMetrics& metrics, bool* matched_recent = nullptr);
+        bool relocalize(FrameData& frame, TrackingMetrics& metrics, bool* matched_recent = nullptr,
+                        uint32_t* matched_kf_id = nullptr);
         bool stepIsPlausible(const SE3& pose_cw, const SE3& predicted_cw, bool imu_rot) const;
         void runEarlyMonoIntrinsicsCalibration();
         bool runEarlyViMetricRescale();
@@ -194,12 +195,16 @@ namespace lfs::slam::engine {
         void checkRelocBridge(const RelocBridgeJob& job);
         void applyLoopClosure(uint32_t curr_kf_id, uint32_t cand_kf_id, const Sim3& S_curr_from_cand,
                               uint32_t raw_matches, uint32_t opt_inliers, uint32_t proj_matches,
-                              bool correct_poses = true, uint32_t anchor_kf_id = 0);
+                              bool correct_poses = true, uint32_t anchor_kf_id = 0,
+                              std::optional<uint64_t> expected_warp_epoch = std::nullopt);
         size_t applyDeferredLoopSeeds(const std::vector<DeferredLoopSeed>& seeds);
 
         void pauseMapper();
         void resumeMapper();
-        void drainOrdered();
+        void pauseLoopCloser();
+        void resumeLoopCloser();
+        void pauseWorkers();
+        void resumeWorkers();
         size_t enrichSpatialCovisibility(bool allow_pnp_bridge = true,
                                          std::vector<DeferredLoopSeed>* loop_seeds = nullptr,
                                          double reproj_gate_px = 3.5);
@@ -217,7 +222,8 @@ namespace lfs::slam::engine {
         FrameData curr_frame_;
         FrameData prev_frame_;
         bool has_prev_frame_ = false;
-        SE3 velocity_; // T_curr_from_prev
+        Eigen::Matrix<double, 6, 1> velocity_twist_ = Eigen::Matrix<double, 6, 1>::Zero(); // SE(3) twist per second
+        double last_velocity_dt_ = 1.0 / 30.0;
         bool has_velocity_ = false;
         uint64_t velocity_epoch_ = 0;
         uint32_t last_kf_id_ = 0;
@@ -265,6 +271,7 @@ namespace lfs::slam::engine {
         bool mapper_pause_req_ = false;
         bool mapper_paused_ = false;
         bool mapper_busy_ = false;
+        int mapper_pause_depth_ = 0;
         std::jthread mapper_thread_;
 
         // Async loop closing queue.
@@ -281,7 +288,10 @@ namespace lfs::slam::engine {
         };
         std::optional<ConfirmedPose> last_confirmed_;
         bool loop_stop_ = false;
+        bool loop_pause_req_ = false;
+        bool loop_paused_ = false;
         bool loop_busy_ = false;
+        int loop_pause_depth_ = 0;
         std::jthread loop_thread_;
 
         std::atomic<size_t> local_ba_runs_{0};
