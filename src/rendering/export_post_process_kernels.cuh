@@ -68,4 +68,9 @@ namespace lfs::rendering::exportpp {
     cudaError_t launchCompositeSkyboxBand(const SkyboxCompositeParams& params, const float* rgb_chw,
                                           const float* alpha, unsigned char* dst, cudaStream_t stream);
 
+    // out float RGB = mix(max(sh_skybox * exposure_factor, 0), rgb, alpha) with straight alpha.
+    // Supports HWC ([H,W,4] -> [H,W,3]) when is_hwc is true and CHW ([4,H,W] -> [3,H,W]) otherwise.
+    cudaError_t launchCompositeSkyboxRgbaFloat(const SkyboxCompositeParams& params, const float* rgba_src,
+                                               float* rgb_dst, bool is_hwc, bool flip_y, cudaStream_t stream);
+
 } // namespace lfs::rendering::exportpp

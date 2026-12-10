@@ -85,4 +85,13 @@ namespace lfs::rendering {
                                            lfs::core::Tensor& band_u8_hwc_out,
                                            cudaStream_t stream = nullptr);
 
+    // Composites learned SH skysphere behind a float32 RGBA image ([H, W, 4] or [4, H, W],
+    // straight alpha, CPU or CUDA) into a contiguous CUDA float32 RGB tensor matching layout.
+    ExportResult<lfs::core::Tensor> compositeSkyboxOverRgbaFloat(
+        const lfs::core::SkyboxSHSnapshot& skybox,
+        const EnvironmentCompositeBandParams& params,
+        const lfs::core::Tensor& rgba_float,
+        bool flip_y = false,
+        cudaStream_t stream = nullptr);
+
 } // namespace lfs::rendering
