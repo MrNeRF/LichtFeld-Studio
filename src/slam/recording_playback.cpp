@@ -477,20 +477,32 @@ namespace lfs::slam {
                     bool used_proxy = false;
                     try {
                         double minimum = current.timestamp + 1e-9;
+                        auto decode_deadline = Clock::time_point::max();
                         if (interactive_preview) {
-                            // Drop stale presentation frames before converting pixels.
-                            // The decoder still consumes the intervening reference frames.
+                            // Drop stale presentation frames before converting pixels,
+                            // but bound catch-up and decode wait so slow decoders stay
+                            // responsive to pause and seek requests.
                             constexpr double max_preview_delay = 0.08;
-                            const double wall_time = std::chrono::duration<double>(Clock::now() - epoch).count();
-                            minimum = std::max(minimum, source_epoch + wall_time - max_preview_delay);
+                            constexpr double max_catchup_step = 0.5;
+                            const auto now = Clock::now();
+                            const double wall_time = std::chrono::duration<double>(now - epoch).count();
+                            const double target_time = source_epoch + wall_time - max_preview_delay;
+                            if (target_time > current.timestamp + max_catchup_step) {
+                                epoch = now;
+                                source_epoch = current.timestamp;
+                                minimum = current.timestamp + 1e-9;
+                            } else {
+                                minimum = std::max(minimum, target_time);
+                            }
                             if (current.duration > 0.0 && minimum >= current.duration - max_preview_delay)
                                 minimum = current.timestamp + 1e-9;
+                            decode_deadline = now + std::chrono::milliseconds(100);
                         }
                         if (proxy && !proxy_scrub_only) {
                             try {
                                 if (!current_from_proxy)
                                     proxy->seek(current.timestamp);
-                                used_proxy = nextProxy(*proxy, minimum, decoded, true);
+                                used_proxy = nextProxy(*proxy, minimum, decoded, true, decode_deadline);
                             } catch (const std::exception& error) {
                                 LOG_DEBUG("Recording playback proxy decode failed: {}", error.what());
                                 proxy.reset();
@@ -500,7 +512,7 @@ namespace lfs::slam {
                         if (!ok) {
                             if (current_from_proxy)
                                 rig->seek(current.timestamp);
-                            ok = next(video, rig, minimum, decoded);
+                            ok = next(video, rig, minimum, decoded, decode_deadline);
                         }
                         current_from_proxy = used_proxy;
                     } catch (const std::exception& error) {
