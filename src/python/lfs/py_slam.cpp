@@ -75,11 +75,11 @@ namespace lfs::python {
             return result;
         }
 
-        slam::DatasetFrameSelectionOptions parseFrameSelection(const nb::object& obj) {
+        slam::DatasetFrameSelectionOptions parseFrameSelection(const std::optional<nb::dict>& obj) {
             slam::DatasetFrameSelectionOptions opts;
-            if (obj.is_none())
+            if (!obj)
                 return opts;
-            const auto d = nb::cast<nb::dict>(obj);
+            const auto& d = *obj;
             opts.enabled = d.contains("enabled") ? nb::cast<bool>(d["enabled"]) : true;
             if (d.contains("sharp_only"))
                 opts.sharp_only = nb::cast<bool>(d["sharp_only"]);
@@ -431,7 +431,7 @@ namespace lfs::python {
                         ids.append(id);
                     out["selected_camera_ids"] = std::move(ids);
                     return out; }, nb::arg("sharp_only") = true, nb::arg("min_sharpness_ratio") = 0.80f, nb::arg("spatial_select") = true, nb::arg("max_overlap_pct") = 70.0f, nb::arg("target_max_frames") = size_t(0), nb::arg("default_export_fps") = 6.0f, nb::arg("use_tracked_trajectory") = true, "Propose sharp, spatially distinct frames post-hoc for 3DGS dataset creation (defaults to ~6 fps Auto target, capped at 300).")
-            .def("export_colmap", [](const slam::Session& session, const std::string& output_dir, size_t max_points, const nb::object& frame_selection) {
+            .def("export_colmap", [](const slam::Session& session, const std::string& output_dir, size_t max_points, const std::optional<nb::dict>& frame_selection) {
                     const auto path = core::utf8_to_path(output_dir);
                     const auto sel = parseFrameSelection(frame_selection);
                     {
@@ -439,7 +439,7 @@ namespace lfs::python {
                         session.exportColmap(path, max_points, sel);
                     }
                     return core::path_to_utf8(path); }, nb::arg("output_dir"), nb::arg("max_points") = size_t(4000000), nb::arg("frame_selection") = nb::none(), "Export tracked keyframes, images, and point cloud as a COLMAP binary dataset.")
-            .def("handoff_to_scene", [](const slam::Session& session, const std::string& image_cache_dir, const size_t max_points, const nb::object& frame_selection) {
+            .def("handoff_to_scene", [](const slam::Session& session, const std::string& image_cache_dir, const size_t max_points, const std::optional<nb::dict>& frame_selection) {
                     auto* sm = get_scene_manager();
                     if (!sm)
                         throw std::runtime_error("No active SceneManager available for in-memory SLAM handoff");

@@ -83,6 +83,11 @@ namespace lfs::io::video {
     void readVideoHdrMetadata(const AVCodecParameters* const parameters, VideoMetadata& metadata) {
         metadata.has_dolby_vision = false;
         metadata.dolby_vision_single_layer = false;
+        if (!parameters) {
+            metadata.hdr_format = HdrFormat::SDR;
+            metadata.is_hdr = false;
+            return;
+        }
         metadata.hdr_format = detectHdrFormat(
             parameters->color_trc, pixelFormatBitDepth(parameters),
             hasCodedSideData(parameters, AV_PKT_DATA_MASTERING_DISPLAY_METADATA),
