@@ -399,8 +399,8 @@ namespace lfs::vis {
         if (temporal_splat_seconds_ == seconds && temporal_preview_times_ == previews)
             return;
         if (auto* scene_manager = services().sceneOrNull()) {
-            if (auto* selection = scene_manager->getSelectionService(); selection && selection->isInteractiveSelectionActive())
-                selection->cancelInteractiveSelection();
+            if (auto* selection = scene_manager->getSelectionService())
+                selection->onPlaybackFrameChanged();
         }
         temporal_splat_seconds_ = seconds;
         if (temporal_preview_times_ != previews) {

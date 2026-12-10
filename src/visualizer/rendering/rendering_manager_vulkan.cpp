@@ -2892,38 +2892,6 @@ namespace lfs::vis {
             model = scene_state.combined_model;
         }
 
-        if (frame_settings.isolate_selected_gaussians && !is_training &&
-            !export_draw_ && !splitViewUsesNodeComparison(frame_settings.split_view_mode) &&
-            model && !model->lod_tree && scene_manager && scene_state.has_selection &&
-            scene_state.selection_mask && scene_state.selection_mask->numel() == model->size()) {
-            const auto& selection = scene_state.selection_mask;
-            const auto generation = scene_manager->getScene().selectionGeneration();
-            const auto* deleted_storage = model->has_deleted_mask() ? model->deleted().storage_ptr() : nullptr;
-            if (isolation_selection_ != selection || isolation_selection_generation_ != generation ||
-                isolation_deleted_storage_ != deleted_storage || isolation_deleted_version_ != model->deleted_mask_version()) {
-                auto hidden = selection->eq(0);
-                if (hidden.device() != model->means_raw().device())
-                    hidden = hidden.to(model->means_raw().device());
-                if (model->deleted_mask_matches_size())
-                    hidden = hidden.logical_or(model->deleted());
-                isolation_hidden_ = std::move(hidden);
-                isolation_selection_ = selection;
-                isolation_selection_generation_ = generation;
-                isolation_deleted_storage_ = deleted_storage;
-                isolation_deleted_version_ = model->deleted_mask_version();
-            }
-            auto view = std::make_shared<core::SplatData>(
-                model->render_pose(model->means_raw(), model->rotation_raw(), model->opacity_raw()));
-            view->deleted() = isolation_hidden_;
-            view->notify_deleted_mask_changed();
-            model = view.get();
-            scene_state.combined_model = model;
-            scene_state.owned_combined_model = std::move(view);
-        } else {
-            isolation_selection_.reset();
-            isolation_hidden_ = {};
-        }
-
         // Explicit panel models are rendered without scene-wide meshes or effects.
         if (independent_panel_overrides_) {
             scene_state.meshes.clear();
@@ -5687,32 +5655,16 @@ namespace lfs::vis {
         return state;
     }
 
-    void RenderingManager::filterSelectionToDisplayedRows(SceneManager& scene_manager, core::Tensor& selection) {
-        const bool isolated = [&] {
-            std::lock_guard lock(settings_mutex_);
-            return settings_.isolate_selected_gaussians && !splitViewUsesNodeComparison(settings_.split_view_mode);
-        }();
-        if (!temporal_splat_seconds_ && !isolated)
-            return;
+    core::Tensor RenderingManager::temporalSelectionVisibility(SceneManager& scene_manager) {
+        if (!temporal_splat_seconds_)
+            return {};
         auto render_lock = acquireLiveModelRenderLock(&scene_manager);
         auto state = buildSelectionRenderState(scene_manager);
-        const auto* model = state.combined_model;
-        if (!model || model->size() != selection.numel())
-            return;
-        if (temporal_sample_ && model == temporal_sample_.get()) {
-            const auto& logits = state.combined_model->opacity_raw();
-            logits.sync_to_stream(core::getCurrentCUDAStream());
-            const auto visible = logits.reshape(selection.shape()).gt(core::temporal_hidden_logit);
-            selection = selection.logical_and(visible.device() == selection.device() ? visible : visible.to(selection.device()));
-        }
-        if (isolated && !model->lod_tree && state.has_selection && state.selection_mask) {
-            const auto* trainer = scene_manager.getTrainerManager();
-            if (!(scene_manager.hasDataset() && trainer && trainer->isTrainingActive())) {
-                const auto& mask = *state.selection_mask;
-                const auto visible = mask.ne(0);
-                selection = selection.logical_and(visible.device() == selection.device() ? visible : visible.to(selection.device()));
-            }
-        }
+        if (!temporal_sample_ || state.combined_model != temporal_sample_.get())
+            return {};
+        const auto& logits = state.combined_model->opacity_raw();
+        logits.sync_to_stream(core::getCurrentCUDAStream());
+        return logits.flatten().gt(core::temporal_hidden_logit);
     }
 
     void RenderingManager::applyTemporalPoseToSceneState(SceneManager* scene_manager, SceneRenderState& scene_state) {

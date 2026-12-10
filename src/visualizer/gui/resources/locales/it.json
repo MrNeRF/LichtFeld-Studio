@@ -368,7 +368,6 @@
     "select.invert_selection": "Inverti selezione",
     "select.select_all": "Seleziona tutto",
     "select.deselect_all": "Deseleziona tutto",
-    "select.isolate_gaussians": "Isola gaussiane selezionate",
     "select.selection_groups": "Gruppi di Selezione",
     "tools": "Strumenti",
     "tools.asset_manager": "Progetti",

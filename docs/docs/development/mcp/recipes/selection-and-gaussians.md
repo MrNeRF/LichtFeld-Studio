@@ -51,11 +51,6 @@ asset, a selected row follows its trajectory. Deleting the selection removes tho
 for their duration. In a PLY frame sequence, each frame owns its Gaussian rows.
 A selection made on one frame does not identify corresponding rows in another file.
 
-Use **Select → Isolate Selected Gaussians** to inspect a selection in the main splat
-viewport while scrubbing. Toggle it again to see the full model. The preview leaves the
-source data and exported assets intact. Training, node comparison and hierarchical LOD
-views use their own display settings.
-
 ## Confirm The Result
 
 ```json

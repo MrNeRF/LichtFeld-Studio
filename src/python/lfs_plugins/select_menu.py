@@ -3,7 +3,7 @@
 """Select menu implementation."""
 
 import lichtfeld as lf
-from .layouts.menus import keymap_shortcut, register_menu, menu_action, menu_separator, menu_toggle
+from .layouts.menus import keymap_shortcut, register_menu, menu_action, menu_separator
 
 __lfs_menu_classes__ = ["SelectMenu"]
 
@@ -61,16 +61,6 @@ class SelectMenu:
         can_edit = _can_edit_selection()
         has_selection = _has_gaussian_selection()
         selection_tool_active = _is_selection_tool_active()
-        settings = lf.get_render_settings()
-        isolated = bool(getattr(settings, "isolate_selected_gaussians", False))
-        set_preview = getattr(settings, "_set_without_session_dirty", None)
-
-        def toggle_isolation():
-            current = lf.get_render_settings()
-            setter = getattr(current, "_set_without_session_dirty", None)
-            if callable(setter):
-                setter("isolate_selected_gaussians", not current.isolate_selected_gaussians)
-
         action = lf.keymap.Action
 
         return [
@@ -91,12 +81,6 @@ class SelectMenu:
                 lf.ui.invert_gaussian_selection,
                 shortcut=keymap_shortcut(action.INVERT_SELECTION),
                 enabled=can_edit,
-            ),
-            menu_toggle(
-                tr("menu.select.isolate_gaussians"),
-                toggle_isolation,
-                selected=isolated,
-                enabled=callable(set_preview) and (isolated or (can_edit and has_selection)),
             ),
             menu_separator(),
             menu_action(

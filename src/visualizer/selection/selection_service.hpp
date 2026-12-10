@@ -150,6 +150,7 @@ namespace lfs::vis {
         bool undoInteractivePolygonVertex();
         [[nodiscard]] SelectionResult finishInteractiveSelection();
         void cancelInteractiveSelection();
+        void onPlaybackFrameChanged();
         void refreshInteractivePreview();
         [[nodiscard]] bool isInteractiveSelectionActive() const { return interactive_selection_.active; }
         [[nodiscard]] SelectionShape getInteractiveSelectionShape() const { return interactive_selection_.shape; }

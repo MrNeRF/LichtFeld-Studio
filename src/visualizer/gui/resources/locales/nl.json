@@ -355,7 +355,6 @@
     "select.invert_selection": "Selectie omkeren",
     "select.select_all": "Alles selecteren",
     "select.deselect_all": "Selectie opheffen",
-    "select.isolate_gaussians": "Alleen geselecteerde gaussianen tonen",
     "select.selection_groups": "Selectie Groepen",
     "tools": "Hulpmiddelen",
     "tools.asset_manager": "Projecten",

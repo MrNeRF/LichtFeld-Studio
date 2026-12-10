@@ -1124,6 +1124,18 @@ TEST_F(SelectionServiceInteractionsTest, FilteredSelectionRespectsTheClipOnTheSo
     const auto uuid = scene.getNodeById(id)->uuid;
 
     rendering_manager_->setTemporalSplatTime(1.0, {{uuid, 0.0}});
+    service_->setTestingScreenPositions(make_screen_positions({10.0f, 10.0f, 20.0f, 20.0f, 15.0f, 15.0f}));
+    ASSERT_TRUE(service_->beginInteractiveSelection(
+        lfs::vis::SelectionShape::Rectangle, lfs::vis::SelectionMode::Replace, {0.0f, 0.0f}, 0.0f));
+    service_->updateInteractiveSelection({30.0f, 30.0f});
+    service_->refreshInteractivePreview();
+    const auto* preview = service_->interactivePreviewSelectionForTesting();
+    ASSERT_NE(preview, nullptr);
+    EXPECT_EQ(preview->cpu().to_vector_bool(), (std::vector<bool>{true, true, false}));
+    service_->cancelInteractiveSelection();
+    const auto color = service_->selectByColorAt(15.0f, 15.0f, lfs::vis::SelectionMode::Replace, {}, -1);
+    ASSERT_TRUE(color.success) << color.error;
+    EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{1, 1, 0}));
     ASSERT_TRUE(service_->selectAllFiltered().success);
     EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{1, 1, 0}));
     ASSERT_TRUE(service_->applyMask(std::vector<uint8_t>{0, 0, 1}, lfs::vis::SelectionMode::Replace).success);

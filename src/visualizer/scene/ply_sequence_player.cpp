@@ -984,8 +984,8 @@ namespace lfs::vis {
             evict_excess();
             return;
         }
-        if (auto* selection = scene_manager.getSelectionService(); selection && selection->isInteractiveSelectionActive())
-            selection->cancelInteractiveSelection();
+        if (auto* selection = scene_manager.getSelectionService())
+            selection->onPlaybackFrameChanged();
         const auto set_frame_visibility = [&](const size_t index, const bool visible) {
             const auto& frame = sequence.frames[index];
             const auto resolved_node = resolvePlySequenceNode(scene, frame.node_uuid, frame.node_name);

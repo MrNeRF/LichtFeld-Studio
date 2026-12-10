@@ -1050,7 +1050,6 @@ namespace lfs::app {
                                  {"selection_outline_threshold", settings.selection_outline_threshold},
                                  {"selection_outline_holes", settings.selection_outline_holes},
                                  {"selection_outline_color", settings.selection_outline_color},
-                                 {"isolate_selected_gaussians", settings.isolate_selected_gaussians},
                                  {"desaturate_unselected", settings.desaturate_unselected},
                                  {"desaturate_cropping", settings.desaturate_cropping},
                                  {"hide_outside_depth_box", settings.hide_outside_depth_box},
@@ -1300,7 +1299,6 @@ namespace lfs::app {
                 touched = true;
             }
 
-            set_bool("isolate_selected_gaussians", settings.isolate_selected_gaussians);
             set_bool("desaturate_unselected", settings.desaturate_unselected);
             set_bool("desaturate_cropping", settings.desaturate_cropping);
             set_bool("hide_outside_depth_box", settings.hide_outside_depth_box);
@@ -3786,7 +3784,6 @@ namespace lfs::app {
                         {"show_camera_frustums", json{{"type", "boolean"}}},
                         {"hide_disabled_camera_frustums", json{{"type", "boolean"}}},
                         {"point_cloud_mode", json{{"type", "boolean"}}},
-                        {"isolate_selected_gaussians", json{{"type", "boolean"}}},
                         {"selection_outline", json{{"type", "boolean"}}},
                         {"selection_outline_holes", json{{"type", "boolean"}}},
                         {"selection_outline_color", json{{"type", "array"}, {"items", json{{"type", "number"}, {"minimum", 0}, {"maximum", 1}}}, {"minItems", 3}, {"maxItems", 3}}},

@@ -380,7 +380,7 @@ namespace lfs::vis {
         };
         [[nodiscard]] SplatMotion displayedSplatMotion() const;
         [[nodiscard]] SceneRenderState buildSelectionRenderState(SceneManager& scene_manager);
-        void filterSelectionToDisplayedRows(SceneManager& scene_manager, core::Tensor& selection);
+        [[nodiscard]] core::Tensor temporalSelectionVisibility(SceneManager& scene_manager);
 
         // Interactive edits validate changed environment maps before committing settings.
         [[nodiscard]] lfs::Result<void> updateSettingsFromUser(const RenderSettings& settings);
@@ -1239,11 +1239,6 @@ namespace lfs::vis {
         std::optional<std::uint64_t> temporal_sample_live_revision_;
         std::shared_ptr<const core::SplatData> temporal_sample_;
         void applyTemporalPoseToSceneState(SceneManager* scene_manager, SceneRenderState& scene_state);
-        std::shared_ptr<const core::Tensor> isolation_selection_;
-        core::Tensor isolation_hidden_;
-        const void* isolation_deleted_storage_ = nullptr;
-        std::uint64_t isolation_deleted_version_ = 0;
-        std::uint64_t isolation_selection_generation_ = 0;
         FramebufferViewportRect framebuffer_viewport_rect_;
         ViewportArtifactService viewport_artifact_service_;
         std::unique_ptr<ViewportInteropService> viewport_interop_;

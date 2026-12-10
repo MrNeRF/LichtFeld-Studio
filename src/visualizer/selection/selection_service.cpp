@@ -16,6 +16,7 @@
 #include "internal/viewport.hpp"
 #include "operation/undo_entry.hpp"
 #include "operation/undo_history.hpp"
+#include "operator/operator_registry.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include "rendering/model_renderability.hpp"
 #include "rendering/rendering_manager.hpp"
@@ -2214,6 +2215,16 @@ namespace lfs::vis {
         interactive_selection_ = {};
     }
 
+    void SelectionService::onPlaybackFrameChanged() {
+        passive_ring_preview_key_valid_ = false;
+        if (!interactive_selection_.active)
+            return;
+        if (op::operators().isModal(op::BuiltinOp::SelectionStroke))
+            op::operators().cancelModalOperator();
+        if (interactive_selection_.active)
+            cancelInteractiveSelection();
+    }
+
     void SelectionService::updatePassiveRingHoverPreview(const glm::vec2 cursor_pos,
                                                          const SelectionMode mode,
                                                          const SelectionFilterState filters) {
@@ -2861,7 +2872,19 @@ namespace lfs::vis {
             return std::nullopt;
         }
 
-        const auto hovered_result = pickProjectedGaussian(screen_positions, cursor_pos);
+        auto positions = screen_positions;
+        if (filters.displayed_rows_only && rendering_manager_ && screen_positions.is_valid() &&
+            screen_positions.ndim() == 2 && screen_positions.size(1) == 2) {
+            auto visible = rendering_manager_->temporalSelectionVisibility(*scene_manager_);
+            if (visible.is_valid() && visible.numel() == screen_positions.size(0)) {
+                if (visible.device() != screen_positions.device())
+                    visible = visible.to(screen_positions.device());
+                const auto hidden = visible.logical_not().unsqueeze(1);
+                positions = screen_positions.clone();
+                positions.masked_fill_(hidden, std::numeric_limits<float>::infinity());
+            }
+        }
+        const auto hovered_result = pickProjectedGaussian(positions, cursor_pos);
         if (!hovered_result) {
             return std::nullopt;
         }
@@ -3738,8 +3761,14 @@ namespace lfs::vis {
             return;
         }
 
-        if (filters.displayed_rows_only)
-            rendering_manager_->filterSelectionToDisplayedRows(*scene_manager_, selection);
+        if (filters.displayed_rows_only) {
+            auto visible = rendering_manager_->temporalSelectionVisibility(*scene_manager_);
+            if (visible.is_valid() && visible.numel() == selection.numel()) {
+                if (visible.device() != selection.device())
+                    visible = visible.to(selection.device());
+                selection.masked_fill_(visible.logical_not(), 0.0f);
+            }
+        }
 
         if (nodeMaskRestrictsSelection(node_mask)) {
             LOG_TIMER("applyFilters.filter_selection_by_node_mask");
