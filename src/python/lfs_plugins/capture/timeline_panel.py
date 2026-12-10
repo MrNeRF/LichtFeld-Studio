@@ -41,6 +41,7 @@ class CaptureTimelinePanel(Panel):
         self._well_aspect = [1.0, 1.0]
         self._layout_key = None
         self._drag = None
+        self._drag_clip = None
         self._hit_cursor = None
         self._playing = False
         self._play_last = 0.0
@@ -184,14 +185,26 @@ class CaptureTimelinePanel(Panel):
         self._axis_key = None
         self._playhead_left = None
 
-    def on_unmount(self, doc):
+    def stop_transport(self, *, restore_frame: bool = False):
         s = controller_mod.get()
-        restore_frame = (self._transport is not None and s.source is self._transport_source
-                         and not s.loading and s.displayed[0] != s.frame)
+        should_restore = (
+            restore_frame and self._transport is not None
+            and s.source is self._transport_source and not s.loading
+            and s.displayed[0] != s.frame
+        )
         self._close_transport()
         self._playing = False
-        if restore_frame:
+        if should_restore:
             s.request_frame_decode(s.frame)
+
+    def on_visibility_changed(self, visible):
+        if not visible:
+            self.stop_transport(restore_frame=True)
+            self._finish_drag(controller_mod.get(), commit=False)
+
+    def on_unmount(self, doc):
+        s = controller_mod.get()
+        self.stop_transport(restore_frame=True)
         s.panorama_preview_dim = 0
         self._panorama_active = False
         self._panorama_key = None
@@ -472,8 +485,8 @@ class CaptureTimelinePanel(Panel):
             key, tensor, aspect = self._well_image(s, lens)
             if key == self._well_key[lens]:
                 continue
-            self._well_key[lens] = key
             if tensor is None:
+                self._well_key[lens] = key
                 if self._well_src[lens]:
                     el.remove_property("decorator")
                     self._well_src[lens] = ""
@@ -481,6 +494,7 @@ class CaptureTimelinePanel(Panel):
             if self._well_tex[lens] is None:
                 self._well_tex[lens] = lf.ui.DynamicTexture()
             self._well_tex[lens].update(tensor)
+            self._well_key[lens] = key
             self._well_aspect[lens] = aspect
             src = self._well_tex[lens].rml_source
             if src != self._well_src[lens]:
@@ -891,7 +905,11 @@ class CaptureTimelinePanel(Panel):
         handles = lanes_mod.visible_range_handles(s, (start, end))
         if not handles:
             return None
-        name, timestamp = min(handles, key=lambda handle: abs(t - handle[1]))
+        if len(handles) == 2 and abs(handles[0][1] - handles[1][1]) <= 1e-6:
+            timestamp = handles[0][1]
+            name = "in" if t < timestamp else "out"
+        else:
+            name, timestamp = min(handles, key=lambda handle: abs(t - handle[1]))
         tolerance = (end - start) * 10.0 / max(1.0, width)
         return name if abs(t - timestamp) <= tolerance else None
 
@@ -915,6 +933,7 @@ class CaptureTimelinePanel(Panel):
         handle = self._range_handle_at(s, t, y, width)
         if handle:
             self._drag = (handle,)
+            self._drag_clip = s.active_clip_index()
             return
         self._drag = ("scrub",)
         self._scrub_to(s, t)
@@ -988,12 +1007,12 @@ class CaptureTimelinePanel(Panel):
         if kind == "scrub":
             t, _, _ = self._lane_time(event)
             self._scrub_to(s, t)
-        elif kind == "in" and s.stage == 2:
+        elif kind in ("in", "out") and s.stage == 2:
             t, _, _ = self._lane_time(event)
-            s.set_clip_edge("in", t)
-        elif kind == "out" and s.stage == 2:
-            t, _, _ = self._lane_time(event)
-            s.set_clip_edge("out", t)
+            if self._drag_clip is not None:
+                s.set_clip_edge(kind, t, clip_index=self._drag_clip)
+            else:
+                s.set_clip_edge(kind, t)
         elif kind == "brush":
             lens = self._drag[1]
             uv = self._well_norm(lens, event)
@@ -1026,6 +1045,7 @@ class CaptureTimelinePanel(Panel):
         if self._drag is None:
             return
         drag, self._drag = self._drag, None
+        self._drag_clip = None
         if drag[0] == "scrub" and self._transport is not None and not self._awaiting_exact:
             self._finish_transport_preview(s)
         elif drag[0] == "brush":
@@ -1101,6 +1121,38 @@ class CaptureTimelinePanel(Panel):
         clip_start = float(s.clips[self._transport_clip]["start_time"])
         return snapshot if s.source.nearest_frame(0, clip_start + snapshot.timestamp) == s.frame else None
 
+    @staticmethod
+    def _clip_playback_window(s, clip_index=None):
+        review_span = getattr(s, "review_clip_span", None)
+        frame_times = getattr(s, "frame_times", None)
+        if review_span is not None and frame_times:
+            idx = s.active_clip_index() if clip_index is None else int(clip_index)
+            span = review_span(idx)
+            if span is not None:
+                excluded = getattr(s, "_excluded_clips", None)
+                if excluded and idx in excluded:
+                    return None
+                first, stop = span
+                trims = getattr(s, "_clip_trims", None)
+                begin, end = trims.get(idx, span) if trims else span
+                clip_in = max(float(s.range_in), float(frame_times[begin]))
+                clip_out = min(float(s.range_out), float(frame_times[end - 1]))
+                trimmed_out = end < stop
+                return clip_in, clip_out, trimmed_out
+        return float(s.range_in), float(s.range_out), False
+
+    @classmethod
+    def _next_playable_clip_start(cls, s, start_index):
+        clips = getattr(s, "clips", ()) or ()
+        for idx in range(start_index, len(clips)):
+            window = cls._clip_playback_window(s, idx)
+            if window is None:
+                continue
+            clip_in, clip_out, _ = window
+            if clip_in <= clip_out and clip_in < s.range_out:
+                return max(float(clips[idx]["start_time"]), clip_in)
+        return None
+
     def _poll_transport(self, s):
         snapshot = self._transport.snapshot()
         if self._awaiting_exact:
@@ -1125,21 +1177,36 @@ class CaptureTimelinePanel(Panel):
         self._request_update()
         clip = s.clips[self._transport_clip]
         timestamp = float(clip["start_time"]) + snapshot.timestamp
-        if timestamp >= s.range_out:
-            self._playing = False
-            self._transport.pause()
-            s.seek(s.range_out, decode_preview=False)
-            self._finish_transport_preview(s)
-        elif snapshot.finished:
-            next_index = self._transport_clip + 1
-            if next_index < len(s.clips) and s.clips[next_index]["start_time"] < s.range_out:
-                self._seek_transport(s, s.clips[next_index]["start_time"])
+        window = self._clip_playback_window(s, self._transport_clip)
+        if window is None:
+            next_start = self._next_playable_clip_start(s, self._transport_clip + 1)
+            if next_start is not None:
+                self._seek_transport(s, next_start)
             else:
                 self._playing = False
-                s.seek(timestamp, decode_preview=False)
+                self._transport.pause()
+                self._finish_transport_preview(s)
+            return
+        _, clip_out, trimmed_out = window
+        stop_time = clip_out if trimmed_out else float(s.range_out)
+        if timestamp >= stop_time:
+            self._playing = False
+            self._transport.pause()
+            s.seek(stop_time, decode_preview=False)
+            self._finish_transport_preview(s)
+        elif snapshot.finished:
+            next_start = self._next_playable_clip_start(s, self._transport_clip + 1)
+            if next_start is not None:
+                self._seek_transport(s, next_start)
+            else:
+                self._playing = False
+                s.seek(min(timestamp, clip_out), decode_preview=False)
                 self._finish_transport_preview(s)
         elif timestamp != s.playhead:
-            s.seek(timestamp, decode_preview=False)
+            # Clamp slightly past-end VFR estimates to the transport clip so
+            # on_update does not tear down playback before snapshot.finished.
+            clamped = min(timestamp, clip_out) if not snapshot.finished else timestamp
+            s.seek(clamped, decode_preview=False)
 
     def _scrub_to(self, s, seconds):
         if not self._uses_transport(s):
@@ -1177,7 +1244,17 @@ class CaptureTimelinePanel(Panel):
         self._play_last = time.monotonic()
         if self._uses_transport(s):
             if self._playing:
-                start = max(s.range_in, s.playhead) if s.playhead < s.range_out else s.range_in
+                window = self._clip_playback_window(s)
+                if window is None:
+                    start = self._next_playable_clip_start(s, 0)
+                    if start is None:
+                        self._playing = False
+                        s.touch(rail=False)
+                        return
+                else:
+                    clip_in, clip_out, trimmed_out = window
+                    limit = clip_out if trimmed_out else float(s.range_out)
+                    start = max(clip_in, s.playhead) if s.playhead < limit else clip_in
                 self._seek_transport(s, start)
             elif self._transport is not None:
                 self._transport.pause()

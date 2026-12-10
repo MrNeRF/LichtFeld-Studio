@@ -636,8 +636,7 @@ namespace lfs::vis::gui {
 
         [[nodiscard]] bool ensureImage(const int new_width, const int new_height) {
             if (mode == Mode::CudaInterop) {
-                LOG_ERROR("Vulkan UI texture used CPU upload after CUDA-interop mode was engaged");
-                return false;
+                destroyImage();
             }
             if (image != VK_NULL_HANDLE && width == new_width && height == new_height) {
                 return true;
@@ -748,14 +747,22 @@ namespace lfs::vis::gui {
                 return false;
             }
             if (mode == Mode::Cpu) {
-                LOG_ERROR("Vulkan UI texture used CUDA-interop after CPU mode was engaged");
-                return false;
+                releaseRetiredImages(false);
+                retireCurrentImage();
+                mode = Mode::Uninitialized;
+                width = 0;
+                height = 0;
+                rml_source.clear();
             }
             if (interop.valid() && width == new_width && height == new_height) {
                 return true;
             }
 
-            destroyImage();
+            if (mode != Mode::Uninitialized || interop.valid() ||
+                interop_image.image != VK_NULL_HANDLE ||
+                interop_semaphore.semaphore != VK_NULL_HANDLE) {
+                destroyImage();
+            }
             width = new_width;
             height = new_height;
 
@@ -825,8 +832,9 @@ namespace lfs::vis::gui {
             mode = Mode::CudaInterop;
 
             // Skip allocating an internal descriptor set: the interop path is consumed via RmlUi
-            // (which allocates its own descriptor against its texture-set layout).
-            descriptor_set = VK_NULL_HANDLE;
+            // (which allocates its own descriptor against its texture-set layout). Retain any
+            // previously allocated CPU descriptor set so switching back to Mode::Cpu reuses it
+            // without exhausting the 1-set descriptor pool.
             return true;
         }
 
@@ -1270,8 +1278,7 @@ namespace lfs::vis::gui {
         if (!impl_) {
             impl_ = new Impl();
         }
-        if (image.is_valid() && image.device() == lfs::core::Device::CUDA &&
-            impl_->mode != Impl::Mode::Cpu) {
+        if (image.is_valid() && image.device() == lfs::core::Device::CUDA) {
             if (impl_->uploadCudaTensorImpl(image, expected_width, expected_height, flip_y))
                 return true;
         }
@@ -1285,6 +1292,9 @@ namespace lfs::vis::gui {
         }
         impl_->tryReleasePendingUpload();
         impl_->releaseRetiredImages(false);
+        if (impl_->mode != Impl::Mode::Cpu) {
+            return 0;
+        }
         return reinterpret_cast<std::uintptr_t>(impl_->descriptor_set);
     }
 

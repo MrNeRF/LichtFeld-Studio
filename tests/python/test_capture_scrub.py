@@ -397,3 +397,89 @@ def test_capture_panorama_uses_quality_of_active_clip(capture_timeline):
     panel._sync_panorama_quality(studio)
     assert studio.panorama_preview_dim == 2048
     assert [call.args for call in studio.request_frame_decode.call_args_list] == [(3,), (20,)]
+
+
+def test_capture_clip_playback_respects_trims_exclusions_and_clip_bounds(capture_timeline):
+    lf = pytest.importorskip("lichtfeld")
+    transport = Mock()
+    transport.has_pending_seek.return_value = False
+    transport.snapshot.return_value = SimpleNamespace(revision=0)
+    capture_timeline.lf.slam = SimpleNamespace(RecordingPlayback=lambda: transport)
+    module = capture_timeline.controller_mod
+    studio = module.CaptureController.__new__(module.CaptureController)
+    studio.loading, studio.stage, studio.timeline_mode = False, 2, "range"
+    studio.source_kind = "video"
+    studio.frame_count, studio.duration = 9, 9.0
+    studio.frame_times = [float(i) for i in range(9)]
+    studio.clips = [
+        {"path": "c0.mp4", "start_time": 0.0, "start_frame": 0, "frame_count": 3},
+        {"path": "c1.mp4", "start_time": 3.0, "start_frame": 3, "frame_count": 3},
+        {"path": "c2.mp4", "start_time": 6.0, "start_frame": 6, "frame_count": 3},
+    ]
+    studio.playhead, studio.frame = 0.0, 0
+    studio.frame_preview_revision = 0
+    studio.source = SimpleNamespace(nearest_frame=lambda _lens, t: max(0, min(8, round(t))))
+    studio.active_clip_index = lambda: min(2, int(studio.playhead // 3.0))
+    studio.range_in, studio.range_out, studio.range_rev = 0.0, 9.0, 0
+    studio.lanes_rev = 0
+    studio.capture_range = lf.capture.CaptureRange()
+    studio.capture_range.reset(9.0)
+    studio._clip_trims = {}
+    studio._excluded_clips = set()
+    studio._manual_exclusions = None
+    studio.request_frame_decode = Mock()
+    studio.touch = Mock()
+    studio.seek = Mock(side_effect=lambda t, **_kw: (
+        setattr(studio, "playhead", t),
+        setattr(studio, "frame", studio.source.nearest_frame(0, t)),
+    ))
+    module.lf.capture = lf.capture
+    module.get = lambda: studio
+
+    # Trim clip 0 Out to 1.0s and verify playback stops at 1.0s.
+    studio.set_clip_edge("out", 1.0)
+    panel = capture_timeline.CaptureTimelinePanel()
+    panel._toggle_play()
+    assert panel._playing
+    transport.snapshot.return_value = SimpleNamespace(
+        error="", loading=False, lens_count=1, timestamp=1.2, finished=False, revision=1,
+    )
+    panel._poll_transport(studio)
+    assert not panel._playing
+    assert studio.playhead == pytest.approx(1.0)
+    transport.pause.assert_called_once()
+
+    # Restore clip 0, exclude clip 1, verify clip 0 EOF skips clip 1 and enters clip 2.
+    studio.set_clip_edge("out", 2.0)
+    studio.toggle_clip_exclusion(1)
+    studio.playhead, studio.frame = 0.0, 0
+    panel._awaiting_exact = False
+    panel._toggle_play()
+    transport.snapshot.return_value = SimpleNamespace(
+        error="", loading=False, lens_count=1, timestamp=2.0, finished=True, revision=2,
+    )
+    panel._poll_transport(studio)
+    assert panel._playing
+    assert studio.playhead == pytest.approx(6.0)
+    transport.open.assert_called_with("c2.mp4", width=320, allow_proxy=True)
+
+    # exclude_around_playhead near clip 2 start must stay inside clip 2.
+    studio.playhead = 6.2
+    studio.exclude_around_playhead(2.0)
+    assert all(a >= 6.0 - 1e-6 for a, _ in studio.excluded if a >= 5.5)
+
+    # Stale clip edit indices are pruned safely and excluded spans stay normalized.
+    studio._clip_trims[99] = (0, 1)
+    studio._excluded_clips.add(100)
+    studio._apply_clip_edits()
+    assert 99 not in studio._clip_trims
+    assert 100 not in studio._excluded_clips
+    spans = [(sp.start, sp.end) for sp in studio.capture_range.excluded_spans]
+    assert spans == sorted(spans)
+
+    # Multi-clip set_density resets any stale non-interval base density to ALL.
+    studio.odometry = None
+    studio.capture_range.density = lf.capture.CaptureDensityMode.BY_DISTANCE
+    studio.set_density("every2")
+    assert studio.capture_range.density == lf.capture.CaptureDensityMode.ALL
+    assert studio.capture_range.clip_density == [(6, lf.capture.CaptureDensityMode.EVERY_NTH)]
