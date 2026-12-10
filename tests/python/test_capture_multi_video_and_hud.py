@@ -721,6 +721,11 @@ def test_capture_video_drop_and_recents_append_to_active_source(capture_modules,
     monkeypatch.setattr(capture_modules.lf, "slam", SimpleNamespace(classify_capture_drop=classify), raising=False)
     capture = importlib.import_module(capture_modules.controller.__package__)
 
+    from concurrent.futures import Future
+
+    probe = Future()
+    controller.pool = Mock()
+    controller.pool.submit.return_value = probe
     if from_recents:
         capture_modules.rail.CaptureRailPanel()._open_recent("single.mp4")
     else:
@@ -730,7 +735,12 @@ def test_capture_video_drop_and_recents_append_to_active_source(capture_modules,
         classify.assert_not_called()
         assert controller._open_source.call_args.args[0] == "single.mp4"
         return
-    classify.assert_called_once_with(["single.mp4"])
+    controller.pool.submit.assert_called_once_with(classify, ["single.mp4"])
+    assert controller.loading
+    assert not controller._poll_jobs()
+    controller._open_source.assert_not_called()
+    probe.set_result(bundle)
+    assert controller._poll_jobs()
     args = controller._open_source.call_args.args
     assert args[0] == (controller.video_paths[0], str(Path("single.mp4").resolve()))
     assert args[-2:] == (True, None)
@@ -749,18 +759,29 @@ def test_capture_mixed_append_drop_reuses_classification(capture_modules, monkey
                   masks=[], is_clean_slam_drop=True)
     classify = Mock(return_value=bundle)
     monkeypatch.setattr(capture_modules.lf, "slam", SimpleNamespace(classify_capture_drop=classify), raising=False)
+    from concurrent.futures import Future
+
+    probe, opening, rejected = Future(), Future(), Future()
     ctrl.pool = Mock()
+    ctrl.pool.submit.side_effect = [probe, opening, rejected]
     ctrl.open([str(video), str(calibration)], append_videos=True)
-    classify.assert_called_once_with([str(video), str(calibration)])
+    ctrl.pool.submit.assert_called_once_with(classify, [str(video), str(calibration)])
+    assert not ctrl._poll_jobs()
+    assert ctrl.source is active
+    probe.set_result(bundle)
+    assert ctrl._poll_jobs()
     assert ctrl._jobs["open"][-2] == str(calibration.resolve())
+    classify.assert_not_called()
     assert ctrl.source is active
 
-    ctrl.loading = False
-    classify.side_effect = RuntimeError("Probe failure")
+    opening.set_exception(RuntimeError("Open failed"))
+    ctrl._poll_jobs()
     ctrl.pool.reset_mock()
     ctrl.open([str(video), str(calibration)], append_videos=True)
-    ctrl.pool.submit.assert_not_called()
-    assert ctrl.error and ctrl.source is active
+    ctrl.pool.submit.assert_called_once_with(classify, [str(video), str(calibration)])
+    rejected.set_exception(RuntimeError("Probe failure"))
+    assert ctrl._poll_jobs()
+    assert ctrl.error and ctrl.source is active and not ctrl.loading
 
 
 def test_capture_probes_recent_folder_without_blocking_source_controls(capture_modules, monkeypatch, tmp_path):
@@ -791,6 +812,29 @@ def test_capture_probes_recent_folder_without_blocking_source_controls(capture_m
     assert ctrl._poll_jobs()
     assert not ctrl.loading and ctrl.source is active
     ctrl._open_source.assert_called_once_with(str(tmp_path), 1, False, "", "", (), False, bundle)
+
+
+def test_capture_reset_starts_analysis_for_replacement_before_stale_job_finishes(capture_modules):
+    from concurrent.futures import Future
+
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    stale, fresh = Future(), Future()
+    assert stale.set_running_or_notify_cancel()
+    ctrl._preview_analysis = (ctrl.source, stale)
+    ctrl.pool = Mock()
+    ctrl.pool.submit.return_value = fresh
+
+    ctrl.reset()
+    ctrl.source = SimpleNamespace(frame_count=lambda _lens: 10)
+    ctrl._start_preview_analysis()
+    ctrl.pool.submit.assert_called_once()
+    assert not stale.done()
+    stale.set_result([1.0])
+    assert not ctrl._poll_jobs()
+    fresh.set_result([2.0])
+    assert ctrl._poll_jobs()
+    assert ctrl._preview_analysis is None
 
 
 def test_capture_replacement_blocks_export_and_edits(capture_modules, monkeypatch):

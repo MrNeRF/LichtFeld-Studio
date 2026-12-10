@@ -115,8 +115,9 @@ class CaptureController(SlamHandoffMixin):
         cloud = getattr(self, "_jobs", {}).get("cloud")
         if cloud is not None:
             cloud.cancel()
-        if self._preview_analysis is not None:
-            self._preview_analysis[1].cancel()
+        analysis, self._preview_analysis = self._preview_analysis, None
+        if analysis is not None:
+            analysis[1].cancel()
         with self._frame_lock:
             self._pending_frame = None
             self._ready_frame = None
@@ -483,16 +484,7 @@ class CaptureController(SlamHandoffMixin):
 
         if append_videos and has_primary and not (auto_start or calibration_path or mask_paths) and self.can_edit_videos():
             candidates = [paths] if isinstance(paths, str) else list(paths)
-            if any(Path(logical_path(str(candidate))).is_dir() for candidate in candidates):
-                self._probe_source_folder(lf.slam.classify_capture_drop, candidates, accept)
-                return
-            try:
-                bundle = lf.slam.classify_capture_drop(candidates)
-            except Exception as error:
-                self.error = lf.ui.tr("capture.err_open_failed").format(error=error)
-                self.touch()
-                return
-            accept(bundle)
+            self._probe_source_folder(lf.slam.classify_capture_drop, candidates, accept)
             return
         accept()
 
