@@ -48,19 +48,22 @@ namespace lfs::core {
     };
 
     template <typename Scalar>
-    [[nodiscard]] inline TemporalMotion decode_temporal_motion_row(const std::array<Scalar, 30>& values) {
+    [[nodiscard]] inline TemporalMotion decode_temporal_motion_row(const std::array<Scalar, temporal_row::row_width>& values) {
         const auto vector = [&](const size_t offset) {
             return glm::dvec3(values[offset], values[offset + 1], values[offset + 2]);
         };
         TemporalMotion motion;
         motion.center_seconds = values[0];
         motion.log_duration = values[1];
-        motion.is_static = values[2] == 1;
-        motion.axial_quartic = values[2] == axial_quartic_motion_tag;
-        motion.anchor = vector(3);
-        motion.base = {vector(6), vector(9)};
-        for (size_t i = 0; i < motion.residuals.size(); ++i)
-            motion.residuals[i] = {vector(12 + i * 6), vector(15 + i * 6)};
+        motion.is_static = values[temporal_row::motion_tag] == 1;
+        motion.axial_quartic = values[temporal_row::motion_tag] == axial_quartic_motion_tag;
+        motion.anchor = vector(temporal_row::anchor);
+        motion.base = {vector(temporal_row::base_twist),
+                       vector(temporal_row::base_twist + temporal_row::linear_offset)};
+        for (size_t i = 0; i < motion.residuals.size(); ++i) {
+            const size_t offset = temporal_row::first_residual + i * temporal_row::twist_width;
+            motion.residuals[i] = {vector(offset), vector(offset + temporal_row::linear_offset)};
+        }
         return motion;
     }
 

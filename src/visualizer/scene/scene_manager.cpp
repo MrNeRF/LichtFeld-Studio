@@ -7245,7 +7245,7 @@ namespace lfs::vis {
             core::Tensor mask;
         };
         std::vector<Target> targets;
-        std::vector<std::string> target_names;
+        std::vector<core::NodeId> target_ids;
         size_t total_count = 0;
         bool edits_sequence_frame = false;
         for (auto* node : nodes) {
@@ -7274,7 +7274,7 @@ namespace lfs::vis {
                 continue;
             total_count += count;
             targets.push_back({node, std::move(mask)});
-            target_names.push_back(node->name);
+            target_ids.push_back(node->id);
             const auto* parent = scene_.getNodeById(node->parent_id);
             edits_sequence_frame |= parent && parent->type == core::NodeType::PLY_SEQUENCE;
         }
@@ -7296,7 +7296,7 @@ namespace lfs::vis {
         std::unique_ptr<MirrorUndoEntry> history;
         op::SceneGraphStateSnapshot before;
         if (edits_sequence_frame) {
-            before = op::SceneGraphPatchEntry::captureState(*this, target_names, stream_history_options);
+            before = op::SceneGraphPatchEntry::captureStateByIds(*this, target_ids, stream_history_options);
         } else {
             history = std::make_unique<MirrorUndoEntry>(scene_);
             for (const auto& target : targets)
@@ -7312,7 +7312,7 @@ namespace lfs::vis {
 
         scene_.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
         if (edits_sequence_frame) {
-            auto after = op::SceneGraphPatchEntry::captureState(*this, target_names, stream_history_options);
+            auto after = op::SceneGraphPatchEntry::captureStateByIds(*this, target_ids, stream_history_options);
             op::undoHistory().push(std::make_unique<op::SceneGraphPatchEntry>(
                 *this, "Mirror", std::move(before), std::move(after)));
         } else {

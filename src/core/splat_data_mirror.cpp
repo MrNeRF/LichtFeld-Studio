@@ -161,20 +161,22 @@ namespace lfs::core {
 
         std::shared_ptr<std::vector<TemporalSplatRow>> reflected_motion;
         if (splat_data.has_temporal_motion()) {
+            // Snapshots and clipboard copies can share the immutable original.
             reflected_motion = std::make_shared<std::vector<TemporalSplatRow>>(*splat_data.temporal_rows);
-            const auto host_indices = indices.cpu();
-            const auto* rows = host_indices.ptr<int32_t>();
-            for (size_t i = 0; i < host_indices.numel(); ++i) {
-                auto& row = (*reflected_motion)[rows[i]];
-                row[3 + a] = 2.0 * center[a] - row[3 + a];
-                const bool quartic = row[2] == axial_quartic_motion_tag;
-                for (int twist = 6; twist < 30; twist += 6) {
+            const bool all_rows = indices.numel() == reflected_motion->size();
+            const auto host_indices = all_rows ? Tensor{} : indices.cpu();
+            const auto* rows = all_rows ? nullptr : host_indices.ptr<int32_t>();
+            for (size_t i = 0; i < indices.numel(); ++i) {
+                auto& row = (*reflected_motion)[all_rows ? i : static_cast<size_t>(rows[i])];
+                row[temporal_row::anchor + a] = 2.0 * center[a] - row[temporal_row::anchor + a];
+                const bool quartic = row[temporal_row::motion_tag] == axial_quartic_motion_tag;
+                for (size_t twist = temporal_row::base_twist; twist < row.size(); twist += temporal_row::twist_width) {
                     // Angular velocity is axial, so a reflection contributes an extra sign.
                     for (int component = 0; component < 3; ++component)
                         if (component != a)
                             row[twist + component] *= -1.0;
                     if (!quartic)
-                        row[twist + 3 + a] *= -1.0;
+                        row[twist + temporal_row::linear_offset + a] *= -1.0;
                 }
                 // The quartic coefficients are dot products of angular and linear vectors.
                 if (quartic)
