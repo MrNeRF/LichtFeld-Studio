@@ -5,10 +5,12 @@
 #include <gtest/gtest.h>
 
 #include "gui/rmlui/rml_document_utils.hpp"
+#include "gui/rmlui/rml_theme.hpp"
 
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <regex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -81,4 +83,23 @@ TEST(RmlStaticStyleBoundaries, ImmediateModeStaticStylesStayInRcss) {
     EXPECT_NE(rcss.find(".im-spacing"), std::string::npos);
     EXPECT_NE(rcss.find(".im-control--fill"), std::string::npos);
     EXPECT_NE(rcss.find(".im-table-cell--fill"), std::string::npos);
+}
+
+TEST(RmlStaticStyleBoundaries, ShippedThemeSheetsResolveEveryToken) {
+    const std::regex empty_declaration(R"([\w-]+\s*:\s*;)");
+    std::size_t sheet_count = 0;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(rmlResourceDir())) {
+        const auto name = entry.path().filename().string();
+        if (!name.ends_with(".theme.rcss"))
+            continue;
+        ++sheet_count;
+
+        const auto media = lfs::vis::gui::rml_theme::generateThemeMediaFromTemplate(readText(entry.path()));
+        EXPECT_EQ(media.find("@{"), std::string::npos) << name;
+
+        std::istringstream lines(media);
+        for (std::string line; std::getline(lines, line);)
+            EXPECT_FALSE(std::regex_search(line, empty_declaration)) << name << ": " << line;
+    }
+    EXPECT_GT(sheet_count, 0u);
 }
