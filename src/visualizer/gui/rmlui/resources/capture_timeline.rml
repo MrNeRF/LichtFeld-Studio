@@ -16,29 +16,29 @@
         <span class="cs-spacer"></span>
         <button class="btn btn--secondary cs-panorama-toggle" data-if="can_panorama"
                 data-event-click="panorama" data-class-active="panorama_active"
-                data-attr-aria-pressed="panorama_active" data-attr-title="panorama_label"
+                data-attr-aria-pressed="panorama_active ? 'true' : 'false'" data-attr-title="panorama_label"
                 data-attr-aria-label="panorama_label"><img src="../icon/world.png"/></button>
         <button class="btn btn--secondary cs-panorama-toggle" data-if="can_expand"
                 data-event-click="expand_preview" data-class-active="preview_expanded"
                 data-attr-title="expanded_label" data-attr-aria-label="expanded_label"
-                data-attr-aria-pressed="preview_expanded"><img src="../icon/arrows-maximize.png"/></button>
+                data-attr-aria-pressed="preview_expanded ? 'true' : 'false'"><img src="../icon/arrows-maximize.png"/></button>
       </div>
       <div class="cs-panorama-view" data-if="dock_panorama">
         <panorama-preview id="cs-panorama" class="cs-panorama"/>
-        <span class="cs-spinner cs-preview-spinner" data-if="preview_pending" data-class-spinning="preview_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span>
+        <span class="cs-spinner cs-preview-spinner" data-if="preview_pending" data-class-is-spinning="preview_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span>
       </div>
       <div class="cs-wells" data-if="dock_wells">
         <div id="cs-well-0" class="cs-well">
           <span class="cs-well-label">{{lens0_label}}</span>
           <div id="cs-img-0" class="cs-well-img" data-pointer-drag="0"><div id="cs-img-0-cursor" class="capture-brush-cursor"></div></div>
-          <span class="cs-spinner cs-preview-spinner" data-if="preview_pending" data-class-spinning="preview_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span>
+          <span class="cs-spinner cs-preview-spinner" data-if="preview_pending" data-class-is-spinning="preview_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span>
           <span class="cs-well-empty" data-if="!has_frames">{{empty_text}}</span>
           <span class="cs-well-foot" data-if="show_foot">{{lens0_foot}}</span>
         </div>
         <div id="cs-well-1" class="cs-well" data-if="show_second_well">
           <span class="cs-well-label">{{lens1_label}}</span>
           <div id="cs-img-1" class="cs-well-img" data-pointer-drag="0"><div id="cs-img-1-cursor" class="capture-brush-cursor"></div></div>
-          <span class="cs-spinner cs-preview-spinner" data-if="preview_pending" data-class-spinning="preview_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span>
+          <span class="cs-spinner cs-preview-spinner" data-if="preview_pending" data-class-is-spinning="preview_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span>
           <span class="cs-well-empty" data-if="!has_frames">{{empty_text}}</span>
           <span class="cs-well-foot" data-if="show_foot">{{lens1_foot}}</span>
         </div>
@@ -78,11 +78,11 @@
       <div class="cs-stack" data-class-has-film="show_film" data-class-has-second-film="show_film2" data-class-has-range="show_range" data-class-has-mask="show_mask_lane">
         <div class="cs-tracks">
           <div class="cs-lane cs-lane-film" data-if="show_film">
-            <span class="cs-lab cs-lab-progress" data-class-pending="film_pending"><span class="cs-spinner" data-if="film_pending" data-class-spinning="film_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span><span>@tr:capture.lane_lens1</span></span>
+            <span class="cs-lab cs-lab-progress" data-class-pending="film_pending"><span class="cs-spinner" data-if="film_pending" data-class-is-spinning="film_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span><span>@tr:capture.lane_lens1</span></span>
             <div id="cs-tex-film" class="cs-tex"></div>
           </div>
           <div class="cs-lane cs-lane-film" data-if="show_film2">
-            <span class="cs-lab cs-lab-progress" data-class-pending="film_pending"><span class="cs-spinner" data-if="film_pending" data-class-spinning="film_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span><span>@tr:capture.lane_lens2</span></span>
+            <span class="cs-lab cs-lab-progress" data-class-pending="film_pending"><span class="cs-spinner" data-if="film_pending" data-class-is-spinning="film_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span><span>@tr:capture.lane_lens2</span></span>
             <div id="cs-tex-film2" class="cs-tex"></div>
           </div>
           <div class="cs-lane cs-lane-motion" data-if="show_motion">
@@ -90,7 +90,7 @@
             <div id="cs-tex-motion" class="cs-tex"></div>
           </div>
           <div class="cs-lane cs-lane-sharp" data-if="show_sharp">
-            <span class="cs-lab cs-lab-progress" data-class-pending="sharp_pending"><span class="cs-spinner" data-if="sharp_pending" data-class-spinning="sharp_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span><span>@tr:capture.lane_sharpness</span></span>
+            <span class="cs-lab cs-lab-progress" data-class-pending="sharp_pending"><span class="cs-spinner" data-if="sharp_pending" data-class-is-spinning="sharp_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span><span>@tr:capture.lane_sharpness</span></span>
             <div id="cs-tex-sharp" class="cs-tex"></div>
           </div>
           <div class="cs-lane cs-lane-mask" data-if="show_mask_lane">

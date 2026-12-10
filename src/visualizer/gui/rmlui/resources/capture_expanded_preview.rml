@@ -30,7 +30,7 @@
       <span class="cs-preview-badge" data-if="has_video_color" data-class-is-hdr="video_is_hdr" data-attr-title="video_color_detail">{{video_color}}</span>
       <span class="cs-preview-badge is-projection" data-if="has_video_projection" data-attr-title="panorama_label">{{video_projection}}</span>
       <button class="btn btn--secondary capture-expanded-button" data-event-click="panorama" data-if="can_panorama"
-              data-class-active="panoramic" data-attr-aria-pressed="panoramic"
+              data-class-active="panoramic" data-attr-aria-pressed="panoramic ? 'true' : 'false'"
               data-attr-title="panorama_label" data-attr-aria-label="panorama_label"><img src="../icon/world.png"/></button>
     </div>
   </div>

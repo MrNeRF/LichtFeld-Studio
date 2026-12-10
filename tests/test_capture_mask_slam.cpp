@@ -143,7 +143,7 @@ namespace {
         auto static_mask = all_valid.clone();
         static_mask.ptr<uint8_t>()[0] = 0;
         spec.static_lens_valid_mask[0] = std::move(static_mask);
-        spec.frame_valid_masks[0][3] = {all_valid, true};
+        spec.frame_valid_masks[0][3] = {all_valid, true, true};
         auto base = all_valid.clone();
         base.ptr<uint8_t>()[1] = 0;
 
@@ -192,7 +192,7 @@ namespace {
         auto clip = all_valid.clone();
         clip.ptr<uint8_t>()[0] = 0;
         spec.clip_masks.push_back({0, 10, 20, clip});
-        spec.frame_valid_masks[0][10] = {all_valid, true};
+        spec.frame_valid_masks[0][10] = {all_valid, true, true};
         ASSERT_TRUE(spec.setStaticLensMaskFromFile(0, mask_path));
 
         EXPECT_TRUE(spec.isPixelValid(0, 10, 0.25, 0.25));

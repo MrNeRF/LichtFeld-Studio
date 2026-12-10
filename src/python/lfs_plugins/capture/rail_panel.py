@@ -13,6 +13,7 @@ from urllib.parse import quote
 import lichtfeld as lf
 
 from ..panels import panel_class
+from ..rml_keys import KI_DOWN, KI_UP
 from ..types import Panel
 from . import controller as controller_mod, open_capture
 
@@ -58,6 +59,7 @@ class CaptureRailPanel(Panel):
         self._handle = None
         self._doc = None
         self._clip_drag = None
+        self._clip_focus_path = None
         self._recent_rows = None
         self._shelf_built = False
         self._clips_sig = None
@@ -373,8 +375,13 @@ class CaptureRailPanel(Panel):
             if reorder and row is not None:
                 grip = doc.get_element_by_id(f"{prefix}-grip-{i}")
                 if grip is not None:
+                    grip.set_attribute("aria-keyshortcuts", "ArrowUp ArrowDown")
                     grip.add_event_listener("dragstart", lambda _e, idx=i: self._start_clip_drag(idx))
                     grip.add_event_listener("dragend", self._end_clip_drag)
+                    grip.add_event_listener("keydown", lambda ev, idx=i: self._reorder_clip_with_key(ev, idx))
+                    if self._clip_focus_path == c.get("path"):
+                        self._clip_focus_path = None
+                        grip.focus()
                 row.add_event_listener("dragover", lambda ev: self._mark_clip_drop(ev, True))
                 row.add_event_listener("dragout", lambda ev: self._mark_clip_drop(ev, False))
                 row.add_event_listener("dragdrop", lambda ev, idx=i: self._drop_clip(ev, idx))
@@ -388,6 +395,17 @@ class CaptureRailPanel(Panel):
                         else:
                             controller_mod.get().remove_video(idx)
                     rm.add_event_listener("click", _on_rm)
+
+    def _reorder_clip_with_key(self, event, index):
+        key = int(event.get_parameter("key_identifier", "0"))
+        if key not in (KI_UP, KI_DOWN):
+            return
+        event.stop_propagation()
+        s = controller_mod.get()
+        target = index + (-1 if key == KI_UP else 1)
+        if s.can_reorder_videos() and 0 <= index < len(s.clips) and 0 <= target < len(s.clips):
+            self._clip_focus_path = s.clips[index]["path"]
+            s.move_video(index, target)
 
     def _start_clip_drag(self, index):
         self._clip_drag = (controller_mod.get().source, index)

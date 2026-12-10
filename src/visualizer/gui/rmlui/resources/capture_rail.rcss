@@ -119,5 +119,5 @@ body { width: 100%; height: 100%; }
 .cs-stage-slider-head .cs-alpha-v { width: auto; flex-shrink: 0; white-space: nowrap; }
 .cs-stage-slider .cs-alpha { flex: 0 0 auto; width: 100%; }
 
-.cs-clip-grip { drag: drag-drop; display: flex; flex-shrink: 0; cursor: grab; }
+.cs-clip-grip { tab-index: auto; drag: drag-drop; display: flex; flex-shrink: 0; cursor: grab; }
 .cs-clip-grip img { width: 12dp; height: 12dp; pointer-events: none; }

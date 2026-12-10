@@ -559,7 +559,9 @@ class CaptureTimelinePanel(Panel):
                     self._panorama_key = key
                 urls = []
                 for frame_key, url in zip(self._well_key, self._well_src):
-                    if frame_key and frame_key[0] == "raw" and s.source.clip_index_for_frame(frame_key[2]) != index:
+                    if not frame_key or (
+                        frame_key[0] == "raw" and s.source.clip_index_for_frame(frame_key[2]) != index
+                    ):
                         url = ""
                     urls.append(url)
                 panorama.set_capture_panorama(s.source, index, *urls)
@@ -627,7 +629,14 @@ class CaptureTimelinePanel(Panel):
         jobs = ((source.clip_index_for_frame(source.nearest_frame(0, timestamp)) if clips else 0,
                  index, timestamp) for index, timestamp in samples)
         if len(clips) > 1:
-            jobs = sorted(jobs, key=lambda job: job[0])
+            # Show one sample per clip first, then amortize decoder opens.
+            first_by_clip, remaining = {}, []
+            for job in jobs:
+                if job[0] in first_by_clip:
+                    remaining.append(job)
+                else:
+                    first_by_clip[job[0]] = job
+            jobs = [*first_by_clip.values(), *sorted(remaining, key=lambda job: job[0])]
         try:
             for clip_index, index, timestamp in jobs:
                 if cancel.is_set():
