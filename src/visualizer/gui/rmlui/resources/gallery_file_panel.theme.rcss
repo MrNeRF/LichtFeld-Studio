@@ -9,6 +9,6 @@
 }
 
 .gallery-segmented .is-active {
-    background-color: @{primary};
-    color: #ffffff;
+    background-color: @{blend(surface_bright, primary, button.tint_active)};
+    color: @{text};
 }

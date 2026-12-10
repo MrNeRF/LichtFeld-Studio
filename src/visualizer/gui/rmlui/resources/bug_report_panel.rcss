@@ -88,9 +88,6 @@
     cursor: pointer;
 }
 
-.bugreport-radio-option:hover {
-}
-
 .bugreport-radio-option span {
     flex: 1;
 }
@@ -172,11 +169,6 @@
     text-align: right;
     font-size: 10dp;
     opacity: 0.75;
-}
-
-.bugreport-counter.over-limit,
-.bugreport-error,
-.bugreport-error-detail {
 }
 
 .bugreport-checkbox {

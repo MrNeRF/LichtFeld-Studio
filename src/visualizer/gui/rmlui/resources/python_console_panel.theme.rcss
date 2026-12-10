@@ -209,9 +209,13 @@ button.disabled {
 }
 
 .pkg-header,
-.pkg-row,
+.pkg-row {
+    border-color: @{border};
+}
+
 .menu-separator {
     border-color: @{border};
+    background-color: @{border};
 }
 
 /* Run/stop actions: tinted with the status colors. */
@@ -243,7 +247,7 @@ button.disabled {
 
 #python-console-toolbar .run-button {
     background-color: @{success};
-    color: #ffffff;
+    color: @{text};
 }
 
 #python-console-toolbar .run-button:hover {
@@ -252,7 +256,7 @@ button.disabled {
 
 #python-console-toolbar .stop-button {
     background-color: @{error};
-    color: #ffffff;
+    color: @{text};
 }
 
 #python-console-toolbar .stop-button:hover {
@@ -261,15 +265,11 @@ button.disabled {
 
 #python-console-toolbar .stop-button.disabled {
     background-color: @{error};
-    color: #ffffff;
+    color: @{text};
 }
 
 .toolbar-separator {
     color: @{text_dim};
-}
-
-.menu-separator {
-    background-color: @{border};
 }
 
 .pkg-header {
