@@ -123,4 +123,6 @@ body { width: 100%; height: 100%; }
 .cs-clip-grip img { width: 12dp; height: 12dp; pointer-events: none; }
 
 .cs-clip-slot .cs-clip-row { position: relative; }
+.cs-clip-row.is-dragged { z-index: 1; }
+.cs-clip-grip:active, .cs-clips.is-reordering .cs-clip-slot { cursor: grabbing; }
 .cs-clips.is-reordering .cs-clip-row { pointer-events: none; }
