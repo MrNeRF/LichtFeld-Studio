@@ -3916,10 +3916,10 @@ namespace lfs::vis {
         try {
             const auto source = getColmapExportSource();
             auto trainer = std::make_unique<lfs::training::Trainer>(scene_);
-            if (source) {
+            if (source && source->from_scene) {
                 auto params = trainer->getParams();
-                params.dataset.data_path = getDatasetPath();
-                params.dataset.colmap_from_scene = source->from_scene;
+                params.dataset.data_path = source->folder;
+                params.dataset.colmap_from_scene = true;
                 trainer->setParams(params);
             }
             trainer_mgr->setScene(&scene_);

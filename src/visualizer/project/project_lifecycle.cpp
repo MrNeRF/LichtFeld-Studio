@@ -1351,7 +1351,7 @@ namespace lfs::vis::project {
                         .data_path);
             if (dataset_root && !dataset_root->empty() &&
                 lfs::core::native_fs::exists(*dataset_root)) {
-                // Checkpoint trainers are restored lazily, but scene export is available once the project opens.
+                // A SLAM project already has the cameras needed for export in the hydrated scene.
                 if (report.pending_parameters.dataset.colmap_from_scene) {
                     if (auto* manager = viewer_.getSceneManager())
                         manager->setDatasetPath(*dataset_root, true);
