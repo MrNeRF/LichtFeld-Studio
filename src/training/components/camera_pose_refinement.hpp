@@ -204,10 +204,11 @@ namespace lfs::training {
         CameraPoseOffsets::HostState fitted_;
     };
 
-    // The scene's cameras as COLMAP sparse files in output_sparse_path, written over the dataset's model.
+    // Export refined poses using the on-disk COLMAP model or the original image cameras from a SLAM handoff.
     [[nodiscard]] lfs::Status write_scene_cameras_colmap(
         const lfs::core::Scene& scene,
         const std::filesystem::path& dataset_path,
-        const std::filesystem::path& output_sparse_path);
+        const std::filesystem::path& output_sparse_path,
+        bool colmap_from_scene = false);
 
 } // namespace lfs::training

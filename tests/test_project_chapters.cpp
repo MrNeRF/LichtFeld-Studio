@@ -533,6 +533,23 @@ namespace {
         EXPECT_FALSE(ParametersChapter::from_bytes(chapter.to_bytes()));
     }
 
+    TEST(ProjectChapterTest, SlamColmapSourceRoundTripsAndDefaultsToDisk) {
+        ParametersChapter chapter;
+        auto snapshot = parameter_snapshot();
+        snapshot.dataset.colmap_from_scene = true;
+        ASSERT_TRUE(chapter.set_snapshot(snapshot));
+        auto parsed = require_result(ParametersChapter::from_bytes(chapter.to_bytes()));
+        EXPECT_TRUE(require_result(parsed.snapshot()).dataset.colmap_from_scene);
+        EXPECT_TRUE(lfs::core::param::DatasetConfig::from_json(snapshot.dataset.to_json()).colmap_from_scene);
+
+        snapshot.dataset.colmap_from_scene = false;
+        ASSERT_TRUE(parsed.set_snapshot(snapshot));
+        EXPECT_FALSE(parsed.dom().get_json("dataset.colmap_from_scene").has_value());
+        EXPECT_FALSE(snapshot.dataset.to_json().contains("colmap_from_scene"));
+        auto legacy_chapter = require_result(ParametersChapter::from_bytes(parsed.to_bytes()));
+        EXPECT_FALSE(require_result(legacy_chapter.snapshot()).dataset.colmap_from_scene);
+    }
+
     TEST(ProjectChapterTest, ParametersMutationRetainsUnknownNestedObjects) {
         ParametersChapter chapter;
         auto snapshot = parameter_snapshot();

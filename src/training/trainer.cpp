@@ -12902,7 +12902,8 @@ namespace lfs::training {
                     LOG_ERROR("Pose refinement table: {}", lfs::format_for_developer(written.error()));
                 if (scene_) {
                     if (auto written = write_scene_cameras_colmap(*scene_, params_.dataset.data_path,
-                                                                  output / "cameras_refined");
+                                                                  output / "cameras_refined",
+                                                                  params_.dataset.colmap_from_scene);
                         !written)
                         LOG_WARN("Refined cameras not written as COLMAP files: {}",
                                  lfs::format_for_developer(written.error()));

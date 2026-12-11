@@ -73,6 +73,8 @@
 namespace lfs::vis {
 
     namespace {
+        constexpr std::string_view kSlamInMemoryLoader = "slam_in_memory";
+
         constexpr float DEFAULT_VOXEL_SIZE = 0.01f;
 
         [[nodiscard]] float computeRobustPointSpan(const core::Tensor& means) {
@@ -1116,8 +1118,10 @@ namespace lfs::vis {
         clearPlyPath(id);
     }
 
-    static std::optional<SceneManager::ColmapExportSource> diskColmapExportSource(
-        const std::filesystem::path& path) {
+    static std::optional<SceneManager::ColmapExportSource> colmapExportSource(
+        const std::filesystem::path& path, const bool from_scene) {
+        if (from_scene && !path.empty())
+            return SceneManager::ColmapExportSource{.folder = path, .from_scene = true};
         bool binary = false;
         auto folder = lfs::io::find_colmap_sparse_model_path(path, &binary);
         if (!folder)
@@ -1125,11 +1129,11 @@ namespace lfs::vis {
         return SceneManager::ColmapExportSource{.folder = std::move(*folder), .binary = binary};
     }
 
-    void SceneManager::setDatasetPath(const std::filesystem::path& path) {
-        auto source = diskColmapExportSource(path);
+    void SceneManager::setDatasetPath(const std::filesystem::path& path, const bool colmap_from_scene) {
+        auto source = colmapExportSource(path, colmap_from_scene);
         std::lock_guard<std::mutex> lock(state_mutex_);
         dataset_path_ = path;
-        disk_colmap_export_source_ = std::move(source);
+        colmap_export_source_ = std::move(source);
     }
 
     void SceneManager::loadSplatFile(const std::filesystem::path& path) {
@@ -1823,7 +1827,7 @@ namespace lfs::vis {
             splat_paths_.clear();
             dataset_path_.clear();
             colmap_sparse_path_.clear();
-            disk_colmap_export_source_.reset();
+            colmap_export_source_.reset();
             ppisp_path_.clear();
             cached_params_.reset();
             in_memory_dataset_backup_.reset();
@@ -3392,13 +3396,14 @@ namespace lfs::vis {
         const std::filesystem::path& scene_path,
         const lfs::core::events::state::SceneLoaded::Type type,
         const size_t num_gaussians,
-        const int checkpoint_iteration) {
-        auto source = diskColmapExportSource(dataset_path);
+        const int checkpoint_iteration,
+        const bool colmap_from_scene) {
+        auto source = colmapExportSource(dataset_path, colmap_from_scene);
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             content_type_ = ContentType::Dataset;
             dataset_path_ = dataset_path;
-            disk_colmap_export_source_ = std::move(source);
+            colmap_export_source_ = std::move(source);
         }
 
         state::SceneLoaded{
@@ -3417,14 +3422,14 @@ namespace lfs::vis {
         std::lock_guard lock(state_mutex_);
         if (content_type_ != ContentType::Dataset || dataset_path_.empty())
             return std::nullopt;
-        if (in_memory_dataset_backup_ && in_memory_dataset_backup_->loader_used == "slam_in_memory" &&
+        if (in_memory_dataset_backup_ && in_memory_dataset_backup_->loader_used == kSlamInMemoryLoader &&
             in_memory_dataset_backup_->staging_root == dataset_path_) {
             return ColmapExportSource{
                 .folder = dataset_path_,
                 .from_scene = true,
                 .original_points = in_memory_dataset_backup_->point_cloud};
         }
-        return disk_colmap_export_source_;
+        return colmap_export_source_;
     }
 
     SceneManager::ColmapExportSnapshot SceneManager::captureColmapExportSnapshot(
@@ -3474,10 +3479,11 @@ namespace lfs::vis {
             };
 
             std::optional<InMemoryDatasetBackup> captured_backup;
+            const bool is_slam_handoff = load_result.loader_used == kSlamInMemoryLoader;
             const bool retain_in_memory_backup =
                 !params.temporal_training &&
                 std::holds_alternative<lfs::io::LoadedScene>(load_result.data) &&
-                (load_result.loader_used == "slam_in_memory" ||
+                (is_slam_handoff ||
                  (!path.empty() && !lfs::io::Loader::isDatasetPath(path)));
             if (retain_in_memory_backup) {
                 const auto& loaded_scene = std::get<lfs::io::LoadedScene>(load_result.data);
@@ -3545,6 +3551,7 @@ namespace lfs::vis {
 
             auto dataset_params = params;
             dataset_params.dataset.data_path = path;
+            dataset_params.dataset.colmap_from_scene = retain_in_memory_backup && is_slam_handoff;
             cached_params_ = dataset_params;
 
             auto apply_result = lfs::training::applyLoadResultToScene(dataset_params, scene_, std::move(load_result));
@@ -3569,7 +3576,8 @@ namespace lfs::vis {
             const size_t num_points = visiblePointCloudPointCount(scene_);
 
             finalizeDatasetSceneLoad(dataset_params.temporal_training ? path.parent_path() : path,
-                                     path, state::SceneLoaded::Type::Dataset, num_gaussians);
+                                     path, state::SceneLoaded::Type::Dataset, num_gaussians, 0,
+                                     dataset_params.dataset.colmap_from_scene);
 
             if ((num_gaussians > 0 || num_points > 0) && services().trainerOrNull() && services().trainerOrNull()->getTrainer()) {
                 const size_t pc_count = num_points > 0 ? num_points : num_gaussians;
@@ -3600,6 +3608,7 @@ namespace lfs::vis {
             // Setup training parameters
             auto dataset_params = params;
             dataset_params.dataset.data_path = path;
+            dataset_params.dataset.colmap_from_scene = false;
 
             const bool explicit_colmap_capture = !dataset_params.temporal_training &&
                                                  lfs::training::is_synchronized_colmap_capture_manifest(path);
@@ -3905,7 +3914,14 @@ namespace lfs::vis {
         }
 
         try {
+            const auto source = getColmapExportSource();
             auto trainer = std::make_unique<lfs::training::Trainer>(scene_);
+            if (source && source->from_scene) {
+                auto params = trainer->getParams();
+                params.dataset.data_path = source->folder;
+                params.dataset.colmap_from_scene = true;
+                trainer->setParams(params);
+            }
             trainer_mgr->setScene(&scene_);
             trainer_mgr->setTrainer(std::move(trainer));
 
@@ -4007,6 +4023,8 @@ namespace lfs::vis {
                 throw std::runtime_error("Failed to load checkpoint params: " + params_result.error());
             }
             auto checkpoint_params = *params_result;
+            // Standalone checkpoints load their cameras from a disk dataset.
+            checkpoint_params.dataset.colmap_from_scene = false;
 
             // CLI path overrides
             if (!params.dataset.data_path.empty()) {
@@ -4441,7 +4459,7 @@ namespace lfs::vis {
             std::lock_guard lock(state_mutex_);
             content_type_ = ContentType::SplatFiles;
             dataset_path_.clear();
-            disk_colmap_export_source_.reset();
+            colmap_export_source_.reset();
         }
 
         state::SceneLoaded{

@@ -970,7 +970,8 @@ namespace lfs::training {
 
     lfs::Status write_scene_cameras_colmap(const lfs::core::Scene& scene,
                                            const std::filesystem::path& dataset_path,
-                                           const std::filesystem::path& output_sparse_path) {
+                                           const std::filesystem::path& output_sparse_path,
+                                           const bool colmap_from_scene) {
         std::vector<lfs::io::ColmapCameraWriteData> cameras;
         for (const auto& camera : scene.getAllCameras()) {
             if (camera)
@@ -986,7 +987,7 @@ namespace lfs::training {
             }
         }
         auto written = lfs::io::write_colmap_reconstruction(dataset_path, output_sparse_path, cameras, nullptr,
-                                                            points_transform);
+                                                            points_transform, {.from_scene = colmap_from_scene});
         if (!written)
             return lfs::Status::failure(lfs::io::to_lfs_error(written.error(), LFS_SOURCE_SITE_CURRENT()));
         return {};

@@ -557,6 +557,7 @@ namespace lfs::vis::op {
     struct SceneGraphContextSnapshot {
         int content_type = 0;
         std::filesystem::path dataset_path;
+        bool colmap_from_scene = false;
         lfs::core::Uuid training_model_uuid;
         std::string training_model_node_name;
     };

@@ -3805,9 +3805,11 @@ namespace lfs::vis::op {
             const auto training_model_uuid = documentTrainingModelUuid(scene_manager.getScene());
             const std::string training_model_node_name =
                 training_model_uuid.is_nil() ? std::string{} : scene_manager.getScene().getTrainingModelNodeName();
+            const auto colmap_source = scene_manager.getColmapExportSource();
             snapshot.context = SceneGraphContextSnapshot{
                 .content_type = static_cast<int>(scene_manager.getContentType()),
                 .dataset_path = scene_manager.getDatasetPath(),
+                .colmap_from_scene = colmap_source && colmap_source->from_scene,
                 .training_model_uuid = training_model_uuid,
                 .training_model_node_name = training_model_node_name,
             };
@@ -4036,7 +4038,7 @@ namespace lfs::vis::op {
             } else if (!documentTrainingModelUuid(scene).is_nil()) {
                 scene.setTrainingModelNode(lfs::core::Uuid{});
             }
-            scene_.setDatasetPath(desired.context->dataset_path);
+            scene_.setDatasetPath(desired.context->dataset_path, desired.context->colmap_from_scene);
             scene_.changeContentType(static_cast<SceneManager::ContentType>(desired.context->content_type));
 
             if (scene.getNodeCount() == 0 &&

@@ -3421,7 +3421,7 @@ namespace lfs::io::project {
         }
 
         Json dataset_json(const lfs::core::param::DatasetConfig& value) {
-            return Json{
+            Json result{
                 {"images", value.images},
                 {"resize_factor", value.resize_factor},
                 {"test_every", value.test_every},
@@ -3434,6 +3434,9 @@ namespace lfs::io::project {
                 {"centralize_dataset", value.centralize_dataset},
                 {"loading_params", ordered_json_from(value.loading_params.to_json())},
             };
+            if (value.colmap_from_scene)
+                result["colmap_from_scene"] = true;
+            return result;
         }
 
         lfs::Result<lfs::core::param::DatasetConfig> parse_dataset_json(
@@ -3464,11 +3467,12 @@ namespace lfs::io::project {
                 required<float>(value, "mask_threshold", "PRMS", "dataset");
             auto centralize = required<std::string>(
                 value, "centralize_dataset", "PRMS", "dataset");
+            auto colmap_from_scene = optional<bool>(value, "colmap_from_scene", "PRMS", "dataset");
             const auto loading = value.find("loading_params");
             if (auto error =
                     first_error(images, resize, test_every, timelapse_images,
                                 timelapse_every, max_width, min_track, invert,
-                                threshold, centralize)) {
+                                threshold, centralize, colmap_from_scene)) {
                 return std::move(*error);
             }
             if (loading == value.end() || !loading->is_object()) {
@@ -3498,6 +3502,7 @@ namespace lfs::io::project {
             result.timelapse_every = *timelapse_every;
             result.max_width = *max_width;
             result.min_track_length = *min_track;
+            result.colmap_from_scene = colmap_from_scene->value_or(false);
             result.invert_masks = *invert;
             result.mask_threshold = *threshold;
             result.centralize_dataset = std::move(*centralize);
@@ -3827,6 +3832,8 @@ namespace lfs::io::project {
             merged.erase("ppisp_sidecar_path");
             merged.erase("config_file");
             merged.erase("headless");
+            if (path == "dataset" && !known.contains("colmap_from_scene"))
+                merged.erase("colmap_from_scene");
             return dom_.set_json(path, std::move(merged));
         };
         if (auto result =

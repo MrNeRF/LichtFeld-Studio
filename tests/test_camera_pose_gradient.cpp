@@ -604,15 +604,31 @@ TEST(CameraPoseOffsetsTest, TableAndExportUseTheScenePhotograph) {
     const auto output = temp.path / "cameras_refined";
     const auto written_scene = write_scene_cameras_colmap(scene, temp.path, output);
     ASSERT_TRUE(written_scene) << lfs::format_for_developer(written_scene.error());
-    const auto exported = lfs::io::read_colmap_cameras_only(output);
-    ASSERT_TRUE(exported) << exported.error().format();
-    const auto& cameras = std::get<0>(*exported);
-    ASSERT_EQ(cameras.size(), 1u);
-    EXPECT_EQ(cameras.front()->image_name(), photo->image_name());
-    const auto written = cameras.front()->world_view_transform().cpu().to_vector();
-    const auto committed = photo->world_view_transform().cpu().to_vector();
-    for (size_t i = 0; i < committed.size(); ++i)
-        EXPECT_NEAR(written[i], committed[i], 2e-6f);
+    const auto slam_staging = temp.path / "slam_handoff";
+    std::filesystem::create_directory(slam_staging);
+    const auto slam_output = temp.path / "slam_output" / "cameras_refined";
+    EXPECT_FALSE(write_scene_cameras_colmap(scene, slam_staging, slam_output));
+    EXPECT_FALSE(std::filesystem::exists(slam_output));
+    const auto overlapping_output = slam_staging / "cameras_refined";
+    EXPECT_FALSE(write_scene_cameras_colmap(scene, slam_staging, overlapping_output, true));
+    EXPECT_FALSE(std::filesystem::exists(overlapping_output));
+    ASSERT_TRUE(std::filesystem::create_directory(slam_output.parent_path()));
+    const auto written_slam = write_scene_cameras_colmap(scene, slam_staging, slam_output, true);
+    ASSERT_TRUE(written_slam) << lfs::format_for_developer(written_slam.error());
+    EXPECT_TRUE(std::filesystem::is_regular_file(slam_output / "cameras.bin"));
+    EXPECT_FALSE(std::filesystem::exists(slam_staging / "cameras.bin"));
+
+    for (const auto& sparse : {output, slam_output}) {
+        const auto exported = lfs::io::read_colmap_cameras_only(sparse);
+        ASSERT_TRUE(exported) << exported.error().format();
+        const auto& cameras = std::get<0>(*exported);
+        ASSERT_EQ(cameras.size(), 1u);
+        EXPECT_EQ(cameras.front()->image_name(), photo->image_name());
+        const auto written = cameras.front()->world_view_transform().cpu().to_vector();
+        const auto committed = photo->world_view_transform().cpu().to_vector();
+        for (size_t i = 0; i < committed.size(); ++i)
+            EXPECT_NEAR(written[i], committed[i], 2e-6f);
+    }
 }
 
 TEST(CameraPoseOffsetsTest, RotatedDrawMatchesHandMappedGradient) {

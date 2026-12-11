@@ -2055,6 +2055,8 @@ namespace lfs::core {
             json["timelapse_every"] = timelapse_every;
             json["max_width"] = max_width;
             json["min_track_length"] = min_track_length;
+            if (colmap_from_scene)
+                json["colmap_from_scene"] = true;
             json["loading_params"] = loading_params.to_json();
             json["invert_masks"] = invert_masks;
             json["mask_threshold"] = mask_threshold;
@@ -2076,6 +2078,7 @@ namespace lfs::core {
             if (j.contains("min_track_length")) {
                 dataset.min_track_length = j["min_track_length"].get<int>();
             }
+            dataset.colmap_from_scene = j.value("colmap_from_scene", false);
             dataset.test_every = j.at("test_every").get<int>();
             if (j.contains("timelapse_images")) {
                 dataset.timelapse_images =

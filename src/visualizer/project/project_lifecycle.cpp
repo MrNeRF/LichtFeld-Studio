@@ -807,7 +807,7 @@ namespace lfs::vis::project {
             // Reset path authority without re-applying
             // PRMS onto the live trainer (ownership
             // matrix rule 3).
-            scene_manager.setDatasetPath(camera_root);
+            scene_manager.setDatasetPath(camera_root, ckpt_params.dataset.colmap_from_scene);
             if (auto* data_loader =
                     viewer.getDataLoader()) {
                 auto loader_params =
@@ -1038,7 +1038,7 @@ namespace lfs::vis::project {
                 }
             }
             data_loader->setParameters(params);
-            scene_manager.setDatasetPath(camera_root);
+            scene_manager.setDatasetPath(camera_root, params.dataset.colmap_from_scene);
             parameter_manager->bindTrainingDataset(params.dataset, params.temporal_training, true);
 
             try {
@@ -1351,6 +1351,11 @@ namespace lfs::vis::project {
                         .data_path);
             if (dataset_root && !dataset_root->empty() &&
                 lfs::core::native_fs::exists(*dataset_root)) {
+                // A SLAM project already has the cameras needed for export in the hydrated scene.
+                if (report.pending_parameters.dataset.colmap_from_scene) {
+                    if (auto* manager = viewer_.getSceneManager())
+                        manager->setDatasetPath(*dataset_root, true);
+                }
                 return false;
             }
             auto parsed_params = checkpointParamsFromReportOrStream(

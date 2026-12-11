@@ -933,6 +933,7 @@ namespace lfs::training {
 
                 const auto cli_data_path =
                     loaded_params.dataset.data_path;
+                const bool colmap_from_scene = loaded_params.dataset.colmap_from_scene;
                 const auto cli_output_path =
                     loaded_params.dataset.output_path;
                 const auto cli_output_name =
@@ -961,8 +962,10 @@ namespace lfs::training {
                 loaded_params = lfs::core::parse_checkpoint_params_json(params_str, std::move(loaded_params));
                 saved_optimization = loaded_params.optimization;
 
-                if (!cli_data_path.empty())
+                if (!cli_data_path.empty()) {
                     loaded_params.dataset.data_path = cli_data_path;
+                    loaded_params.dataset.colmap_from_scene = colmap_from_scene;
+                }
                 if (!cli_output_path.empty())
                     loaded_params.dataset.output_path = cli_output_path;
                 if (!cli_output_name.empty())
