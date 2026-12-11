@@ -4481,6 +4481,7 @@
     "clear_source": "Usuń źródło",
     "folder_no_videos": "Ten folder nie zawiera obsługiwanych filmów.",
     "err_slam_project_open": "Zamknij bieżący projekt przed uruchomieniem SLAM. W razie potrzeby najpierw zapisz zmiany.",
+    "err_slam_empty_range": "Uwzględnij w zakresie co najmniej jedną klatkę przed uruchomieniem SLAM.",
     "err_activate_failed": "Wczytano nagranie, ale przygotowanie się nie powiodło: {error}",
     "err_frame_preview_unavailable": "Podgląd klatki jest niedostępny. Wybierz inną klatkę.",
     "err_preview_unavailable": "Device preview unavailable: {error}",

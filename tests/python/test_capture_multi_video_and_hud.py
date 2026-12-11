@@ -1142,6 +1142,28 @@ def test_capture_source_removal_is_available_after_slam_stops(capture_modules, p
         ctrl.open.assert_not_called()
 
 
+@pytest.mark.parametrize("exclude_all", [False, True])
+def test_capture_does_not_start_slam_without_kept_frames_after_skipping_first_clip(
+    capture_modules, exclude_all,
+):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.video_paths = ["first.mp4", "second.mp4"]
+    ctrl.clips = [{"start_frame": i * 2, "frame_count": 2} for i in range(2)]
+    ctrl.frame_times = [0.0, 0.5, 1.0, 1.5]
+    ctrl._excluded_clips = {0, 1} if exclude_all else {0}
+    ctrl.capture_range.is_time_kept = lambda _: False
+    ctrl._stop_timeline_transport = Mock()
+    capture_modules.lf.slam = SimpleNamespace(Session=Mock())
+
+    ctrl.start_slam()
+
+    assert ctrl.error == "capture.err_slam_empty_range"
+    assert ctrl.slam_phase == "ready"
+    ctrl._stop_timeline_transport.assert_not_called()
+    capture_modules.lf.slam.Session.assert_not_called()
+
+
 @pytest.mark.parametrize("excluded", [(), (1,), (0, 1)])
 @pytest.mark.parametrize("preview_only", [False, True])
 def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_modules, excluded, preview_only):

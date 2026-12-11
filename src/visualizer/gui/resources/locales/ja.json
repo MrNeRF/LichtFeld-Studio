@@ -4481,6 +4481,7 @@
     "clear_source": "ソースを解除",
     "folder_no_videos": "このフォルダーに対応する動画がありません。",
     "err_slam_project_open": "SLAM を開始する前に現在のプロジェクトを閉じてください。必要に応じて先に保存してください。",
+    "err_slam_empty_range": "SLAM を開始する前に、範囲に少なくとも 1 フレームを含めてください。",
     "err_activate_failed": "キャプチャを読み込みましたが、準備に失敗しました: {error}",
     "err_frame_preview_unavailable": "フレームのプレビューを表示できません。別のフレームをお試しください。",
     "err_preview_unavailable": "Device preview unavailable: {error}",

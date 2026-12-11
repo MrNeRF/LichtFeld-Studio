@@ -775,8 +775,10 @@ namespace lfs::slam {
                 calibration_source = "Embedded visual-inertial MCAP dual-fisheye calibration";
             } else if (!has_rig_file && options.calibration.empty() && can_self_calibrate) {
                 auto calibration_options = options;
-                calibration_options.start_timestamp = std::max(
-                    0.0, initial_seek_time - shared_timeline[decode_clip_index].start_time);
+                // Track from the requested range, but use the full selected clip
+                // for calibration when tracking starts in a later clip.
+                if (decode_clip_index > 0)
+                    calibration_options.start_timestamp = 0.0;
                 auto self_cal = selfCalibrateDualFisheyeRig(calibration_options, *primary_meta, stop, startup_progress);
                 cameras = std::move(self_cal.cameras);
                 self_calib_report = std::move(self_cal.report);
@@ -892,7 +894,7 @@ namespace lfs::slam {
             tracker_clip_index = decode_clip_index;
             openClipReader(decode_clip_index, clip_entries[decode_clip_index].start_offset);
             const double local_seek = std::max(0.0, initial_seek_time - clip_entries[decode_clip_index].start_offset);
-            if (local_seek > 0.0 && (options.start_timestamp > 0.0 || !options.realtime))
+            if (local_seek > 0.0 && !options.realtime)
                 seekReader(local_seek);
             decode_local_next_time = local_seek;
             next_time = initial_seek_time;
