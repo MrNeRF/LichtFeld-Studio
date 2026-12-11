@@ -1377,8 +1377,12 @@ body {
 .viewport-transfer-queue .btn { box-sizing: border-box; height: 24dp; min-height: 24dp; max-height: 24dp; padding: 0 8dp; line-height: 22dp; font-size: 11dp; white-space: nowrap; }
 .viewport-transfer-queue .viewport-transfer-toggle { padding: 0; width: 24dp; text-align: center; }
 .viewport-transfer-queue.hidden, .viewport-transfer-queue .hidden { display: none; }
-@keyframes transfer-progress-pulse { from { opacity: 1; } to { opacity: 0.35; } }
-.viewport-transfer-fill.is-indeterminate { animation: transfer-progress-pulse 0.8s quadratic-in-out infinite alternate; }
+@keyframes transfer-progress-sweep {
+    from { transform: translateX(0%); opacity: 0.75; }
+    50% { opacity: 1.0; }
+    to { transform: translateX(185%); opacity: 0.75; }
+}
+.viewport-transfer-fill.is-indeterminate { animation: transfer-progress-sweep 1.2s quadratic-in-out infinite alternate; }
 
 .viewport-status-overlay {
     position: absolute;

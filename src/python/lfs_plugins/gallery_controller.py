@@ -12,7 +12,9 @@ from _lfs_path_io import Path
 import lichtfeld as lf
 from .gallery_messages import tr, localize_message
 from .gallery_actions import gallery_actions
-from .gallery_transfer_ui import TransferEstimate, transfer_metrics, transfer_phase, transfer_rows
+from .gallery_transfer_ui import (
+    TransferEstimate, processing_detail, transfer_bytes_label, transfer_metrics, transfer_phase, transfer_rows
+)
 
 from .gallery_sync import get_gallery_sync, friendly_error, file_stamp
 from .gallery_sync_steps import LocalUpdateSteps, DownloadOpenSteps, PublishSteps
@@ -281,6 +283,8 @@ class GalleryController:
                 self.service.discard(job_id)
         elif name == "keep_waiting":
             self.service.resume(job_id, keep_waiting=True)
+        elif name == "open":
+            self._open_job_scene(job_id)
         elif name == "clear_finished":
             self.service.clear_finished(tuple(self._clearable_jobs()))
         else:
@@ -640,6 +644,21 @@ class GalleryController:
     @staticmethod
     def safe_filename(title):
         return safe_filename(title)
+
+    def _open_job_scene(self, job_id):
+        if not job_id:
+            return
+        snapshot = self.service.snapshot()
+        job = next((j for j in snapshot.get("jobs", ()) if j.get("id") == job_id), None)
+        if not job:
+            return
+        scene = job.get("result") if isinstance(job.get("result"), dict) and job["result"].get("id") else None
+        if not scene:
+            link = (snapshot.get("links") or {}).get(job.get("project", ""))
+            if isinstance(link, dict) and link.get("sceneId"):
+                scene = {"id": link["sceneId"]}
+        if scene:
+            self.open_portal(scene)
 
     def open_portal(self, scene, action="open"):
         if not scene:
@@ -1028,11 +1047,22 @@ class GalleryController:
         if percent >= 0 and (up or down):
             label = tr("gallery.status.progress", prefix="", stage=label, percent=percent)
         speed, remaining = self._transfer_speed_and_eta(running, stage)
-        detail = transfer_metrics(speed, remaining) if stage in ("uploading", "downloading") else ""
+        detail = (
+            transfer_metrics(speed, remaining) if stage in ("uploading", "downloading")
+            else processing_detail(running[0]) if stage == "processing" and running
+            else ""
+        )
         details = [label, detail, tr("sidebar.aggregate", uploads=up, downloads=down, attention=attention)]
         if running:
             details.insert(0, running[0].get("metadata", {}).get("title", ""))
-            details.append(tr("bytes", prefix="gallery.transfer.", done=format_size(done), total=format_size(total)))
+            if len(running) == 1:
+                bytes_line = transfer_bytes_label(running[0], stage, done, total)
+            elif stage == "processing" and done == 0 and total > 0:
+                bytes_line = tr("uploaded_bytes", prefix="gallery.transfer.", size=format_size(total))
+            else:
+                bytes_line = tr("bytes", prefix="gallery.transfer.", done=format_size(done), total=format_size(total))
+            if bytes_line:
+                details.append(bytes_line)
         if snapshot.get("message"):
             details.append(snapshot["message"])
         tooltip = "\n".join(filter(None, details))

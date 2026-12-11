@@ -129,7 +129,7 @@ def _validate_journal(data):
             require(all(type(job.get(key)) is int and 0 <= job[key] <= 2**63-1 for key in ("completed", "total")))
             require(isinstance(job.get("metadata"), dict) and isinstance(job["metadata"].get("title"), str))
             optional_text(job["metadata"], ("description", "visibility", "replaceSceneId"))
-            optional_text(job, ("failureReason", "previewPng", "destinationPath", "downloadProject"))
+            optional_text(job, ("failureReason", "previewPng", "destinationPath", "downloadProject", "processingStage"))
             # Older writers saved full viewport PNGs here. The whole journal is
             # already byte-bounded; one oversized cover must not hide every link
             # and upload key. Validate/resize its image when preparing that job.
@@ -996,17 +996,20 @@ class GallerySync:
                     job.update(completed=done, total=total)
                     if job.get("kind") == "download" and job.get("serverProcessing"):
                         job["serverProcessing"] = False
+                        job.pop("processingStage", None)
                         if job["message"] == "Preparing viewing copy":
                             job["message"] = "Downloading"
                             self.message = job["message"]
                     self.version += 1
 
             def processing(state):
+                stage = state["stage"]
                 label = {"queued": "Waiting for the portal", "assembling": "Assembling upload",
                     "validating": "Checking scene", "publishing": "Publishing scene",
-                    "preparing_download": "Preparing viewing copy"}[state["stage"]]
+                    "preparing_download": "Preparing viewing copy"}[stage]
                 with self._lock:
-                    job.update(serverProcessing=True, completed=state["completed"], total=state["total"], message=label)
+                    job.update(serverProcessing=True, processingStage=stage,
+                               completed=state["completed"], total=state["total"], message=label)
                     if getattr(client, 'processing_deadline', None) and job.get('processingDeadline') != client.processing_deadline:
                         job['processingDeadline'] = client.processing_deadline
                         self._save()
@@ -1046,6 +1049,7 @@ class GallerySync:
                                 previous_undo.append((update, copy.deepcopy(update.get("appliedLink"))))
                                 update["appliedLink"] = copy.deepcopy(bucket["links"][job["project"]])
                     job.update(status="completed", completed=job["total"], serverProcessing=False, message="Uploaded", result=scene)
+                    job.pop("processingStage", None)
                     job.pop("previewPng", None)
                     if job.get("handoff"):
                         bucket["links"].pop(job["handoff"]["oldProject"])
@@ -1102,6 +1106,7 @@ class GallerySync:
                     if extend_processing:
                         job["processingDeadline"] = time.time() + PROCESSING_TIMEOUT
                     job.update(status="running", interrupted=False, needsAttention=False, serverProcessing=False, message="Downloading" if job.get("kind") == "download" else "Uploading")
+                    job.pop("processingStage", None)
                     self.message = job["message"]
                 self._save()
                 if keep_waiting and (job.get('checkpoint') or {}).get('uploadId') and job.get('kind') != 'download':

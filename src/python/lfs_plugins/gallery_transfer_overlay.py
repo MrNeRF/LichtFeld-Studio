@@ -43,7 +43,7 @@ class GalleryTransferOverlay:
         }
         for name, getter in bindings.items():
             model.bind_func("gallery_transfer_" + name, getter)
-        for action in ("pause", "resume", "cancel", "clear_finished", "empty"):
+        for action in ("pause", "resume", "cancel", "clear_finished", "empty", "open"):
             model.bind_func("gallery_transfer_" + action + "_label", lambda a=action: tr("action." + a))
         model.bind_event("gallery_transfer_action", self._action)
         self._handle = model.get_handle()

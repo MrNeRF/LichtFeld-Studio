@@ -2777,3 +2777,115 @@ def test_closed_review_preserves_saved_local_view(
         expected_track = {"duration": 5, "keyframes": [
             {"time": 1, "label": "saved"}, {"time": 2, "label": "gallery"}]}
     assert actions[0]["viewerSettings"]["cameraPath"] == expected_track
+
+
+@pytest.mark.parametrize("stage,message,expected_key", [
+    ("queued", "Waiting for the portal", "processing.queued"),
+    ("assembling", "Assembling upload", "processing.assembling"),
+    ("validating", "Checking scene", "processing.validating"),
+    ("publishing", "Publishing scene", "processing.publishing"),
+    ("", "Checking scene", "processing.validating"),
+    ("", "Processing", "processing.default"),
+])
+def test_server_processing_row_shows_stage_uploaded_bytes_and_stop_waiting(
+    gallery, monkeypatch, stage, message, expected_key
+):
+    from lfs_plugins.gallery_transfer_ui import transfer_rows
+    from lfs_plugins.gallery_actions import gallery_actions
+    from lfs_plugins.ui import RuntimeState
+
+    panel, state, _ = gallery
+    job = dict(
+        id="proc-1",
+        project="proj-1",
+        kind="upload",
+        metadata={"title": "Historic Courtyard"},
+        status="running",
+        serverProcessing=True,
+        completed=0,
+        total=393_000_000,
+        message=message,
+    )
+    if stage:
+        job["processingStage"] = stage
+    state["jobs"] = [job]
+
+    row = transfer_rows(state)[0]
+    assert row["phase"].endswith("phase.processing")
+    assert row["detail"].endswith(expected_key)
+    assert row["bytes"].endswith("uploaded_bytes")
+    assert "0.0 B" not in row["bytes"]
+    assert row["pause_label"].endswith("action.stop_waiting")
+    assert row["can_pause"] and not row["can_open"]
+
+    actions = gallery_actions({}, dict(state, job=job, activity="processing", active=True))
+    pause_action = next(a for a in actions if a["id"] == "pause")
+    assert pause_action["label"].endswith("transfer.stop_waiting")
+
+    panel._publish_runtime_state(panel.snapshot())
+    status = RuntimeState.gallery_state.value
+    assert status["detail"].endswith(expected_key)
+    assert "0.0" not in status["tooltip"]
+
+
+def test_transfer_bytes_and_open_in_portal_across_lifecycle(gallery, monkeypatch):
+    from lfs_plugins.gallery_transfer_ui import transfer_rows
+    from lfs_plugins.gallery_transfer_overlay import GalleryTransferOverlay
+    from test_asset_manager_panel import _Handle
+
+    panel, state, _ = gallery
+    scene_id = "7dea1863-90f1-4f7f-a8c0-fc0776ba78a5"
+
+    # Preparing with 0 bytes copied does not show "0.0 B / 393 MB".
+    prep_job = dict(
+        id="prep-1", project="proj-1", kind="upload",
+        metadata={"title": "Scene"}, status="running",
+        preparation="stage-1", packaged=False,
+        completed=0, total=393_000_000, message="Preparing scene package",
+    )
+    from lfs_plugins.asset_format import format_size
+    prep_row = transfer_rows({"jobs": [prep_job]})[0]
+    assert prep_row["bytes"] == format_size(393_000_000)
+    assert "0.0" not in prep_row["bytes"]
+    assert prep_row["pause_label"].endswith("action.pause")
+
+    # Mid-assembly serverProcessing with nonzero partial bytes still reports progress bytes.
+    mid_job = dict(
+        id="mid-1", project="proj-1", kind="upload",
+        metadata={"title": "Scene"}, status="running",
+        serverProcessing=True, processingStage="assembling",
+        completed=150_000_000, total=393_000_000, message="Assembling upload",
+    )
+    mid_row = transfer_rows({"jobs": [mid_job]})[0]
+    assert mid_row["bytes"].endswith("bytes")
+    assert mid_row["detail"].endswith("processing.assembling")
+
+    # Completed upload exposes "Open in Portal" and routes through open_portal().
+    done_job = dict(
+        id="done-1", project="proj-1", kind="upload",
+        metadata={"title": "Scene"}, status="completed",
+        completed=393_000_000, total=393_000_000, message="Uploaded",
+        result={"id": scene_id, "title": "Scene"},
+    )
+    dl_job = dict(
+        id="dl-1", project="proj-2", kind="download",
+        metadata={"title": "Downloaded"}, status="completed",
+        completed=100_000, total=100_000, message="Downloaded",
+        result={"id": scene_id},
+    )
+    state["jobs"] = [done_job, dl_job]
+    rows = {r["id"]: r for r in transfer_rows(state)}
+    assert rows["done-1"]["can_open"] is True
+    assert rows["dl-1"]["can_open"] is False
+
+    opened = []
+    monkeypatch.setattr(panel, "open_portal", lambda scene, action="open": opened.append((scene, action)))
+    controller_module = import_module("lfs_plugins.gallery_controller")
+    overlay_module = import_module("lfs_plugins.gallery_transfer_overlay")
+    monkeypatch.setattr(controller_module, "get_gallery_controller", lambda: panel)
+    monkeypatch.setattr(overlay_module.lf.ui, "request_redraw", lambda: None, raising=False)
+    overlay = GalleryTransferOverlay()
+    overlay._handle = _Handle()
+    overlay._action(None, None, ["open", "done-1"])
+    assert opened == [({"id": scene_id, "title": "Scene"}, "open")]
+
