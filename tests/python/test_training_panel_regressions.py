@@ -1332,6 +1332,36 @@ def test_browse_background_image_uses_current_image_dialog(training_panel_module
     assert panel._handle.dirty_all_count == 1
 
 
+# Catches the training panel keeping stale advanced-parameter text (e.g. Dataset/Max Width)
+# after the New Project action clears the scene.
+def test_new_project_refreshes_panel_text_buffers(training_panel_module, monkeypatch):
+    panel = training_panel_module.TrainingPanel()
+    panel._handle = _HandleStub()
+    panel._text_bufs["max_width_str"] = "9999"
+    params = _ParamsStub()
+    dataset = _DatasetStub()
+    calls = []
+
+    def new_project(*args, **kwargs):
+        calls.append((args, kwargs))
+
+    monkeypatch.setattr(
+        training_panel_module,
+        "lf",
+        SimpleNamespace(
+            new_project=new_project,
+            optimization_params=lambda: params,
+            dataset_params=lambda: dataset,
+        ),
+    )
+
+    panel._on_action(None, None, ["clear"])
+
+    assert calls == [((), {})]
+    assert panel._text_bufs["max_width_str"] == "2,048"
+    assert panel._handle.dirty_all_count == 1
+
+
 # Catches the mesh resolution row showing for splat or point inits, or a file probe on every redraw.
 def test_mesh_resolution_row_follows_the_init_file(training_panel_module, monkeypatch):
     dataset = SimpleNamespace(init_path="", has_params=lambda: True)

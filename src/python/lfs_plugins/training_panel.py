@@ -2819,6 +2819,9 @@ class TrainingPanel(Panel):
             self._action_reset()
         elif action == "clear":
             lf.new_project()
+            if self._handle:
+                self._sync_text_bufs()
+                self._handle.dirty_all()
         elif action == "switch_edit":
             session = _training_session_state()
             if session.get("hydrated") and session.get("available"):
