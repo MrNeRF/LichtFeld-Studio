@@ -4480,6 +4480,7 @@
     "add_video_folder": "Add videos from folder…",
     "clear_source": "Clear source",
     "folder_no_videos": "This folder contains no supported videos.",
+    "err_slam_project_open": "Save or close the current project, then start SLAM in an empty scene.",
     "err_activate_failed": "Capture loaded, but setup failed: {error}",
     "err_frame_preview_unavailable": "Frame preview unavailable. Try another frame.",
     "err_preview_unavailable": "Device preview unavailable: {error}",

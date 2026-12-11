@@ -4480,6 +4480,7 @@
     "add_video_folder": "Ajouter des vidéos depuis un dossier…",
     "clear_source": "Retirer la source",
     "folder_no_videos": "Ce dossier ne contient aucune vidéo prise en charge.",
+    "err_slam_project_open": "Enregistrez ou fermez le projet actuel, puis lancez SLAM dans une scène vide.",
     "err_activate_failed": "Capture chargée, mais la préparation a échoué : {error}",
     "err_frame_preview_unavailable": "Aperçu de l’image vidéo indisponible. Essayez une autre image.",
     "err_preview_unavailable": "Device preview unavailable: {error}",

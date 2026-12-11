@@ -59,6 +59,19 @@ def _project_has_path() -> bool:
         return False
 
 
+def slam_project_blocked(*, capture_preview_nodes=()) -> bool:
+    if _training_is_active() or _project_has_path():
+        return True
+    if not lf.has_scene():
+        return False
+    if not capture_preview_nodes:
+        return True
+    scene = lf.get_scene()
+    return scene is None or scene.has_training_data() or any(
+        node.name not in capture_preview_nodes for node in scene.get_nodes()
+    )
+
+
 def _save_titled_project() -> bool:
     save = getattr(lf, "project_save", None)
     if not callable(save):

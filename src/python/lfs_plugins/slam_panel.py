@@ -13,6 +13,8 @@ from time import monotonic, monotonic_ns
 
 import lichtfeld as lf
 
+from .training_confirm import slam_project_blocked
+
 from .panels import panel_class
 from .types import Panel
 
@@ -1142,6 +1144,8 @@ class SlamPanel(Panel):
         self._dirty()
 
     def _tracking_unavailable_reason(self):
+        if not self._state.get("running") and slam_project_blocked():
+            return lf.ui.tr("capture.err_slam_project_open")
         if not self._video:
             return "Choose a video to start tracking."
         if self._metadata_future is not None or self._metadata_pending is not None:

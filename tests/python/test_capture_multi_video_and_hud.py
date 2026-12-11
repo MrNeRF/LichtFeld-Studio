@@ -25,6 +25,7 @@ def capture_modules():
     package = ModuleType("_capture_mv_test")
     package.__path__ = [str(ROOT / "src" / "python" / "lfs_plugins")]
     fake_lf = SimpleNamespace(
+        has_scene=lambda: False,
         ui=SimpleNamespace(
             Panel=object,
             PanelSpace=SimpleNamespace(VIEWPORT_OVERLAY=0),
@@ -993,7 +994,38 @@ def test_point_size_and_capture_locale_keys_present_in_all_locales():
         )
 
 
-def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_modules):
+@pytest.mark.parametrize("training, project, nodes", [
+    (True, False, ()),
+    (False, True, ()),
+    (False, False, ("Imported dataset",)),
+    (False, False, ("Capture preview", "Trained splat")),
+])
+def test_capture_blocks_start_in_an_occupied_project(capture_modules, training, project, nodes):
+    lf = capture_modules.lf
+    lf.is_training_active = lambda: training
+    lf.project_has_path = lambda: project
+    lf.has_scene = lambda: bool(nodes)
+    lf.get_scene = lambda: SimpleNamespace(
+        has_training_data=lambda: False,
+        get_nodes=lambda: [SimpleNamespace(name=name) for name in nodes],
+    )
+    lf.slam = SimpleNamespace(Session=Mock(), ScenePublisher=Mock())
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.preview_cloud = "Capture preview" in nodes
+    ctrl._stop_timeline_transport = Mock()
+
+    ctrl.start_slam()
+
+    assert ctrl.error == "capture.err_slam_project_open"
+    assert ctrl.session is None
+    ctrl._stop_timeline_transport.assert_not_called()
+    lf.slam.Session.assert_not_called()
+    lf.slam.ScenePublisher.assert_not_called()
+
+
+@pytest.mark.parametrize("preview_only", [False, True])
+def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_modules, preview_only):
     ctrl_mod = capture_modules.controller
     fake_lf = capture_modules.lf
 
@@ -1027,7 +1059,20 @@ def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_module
     ctrl.resolved_slam_path = "/tmp/sample.insv"
     ctrl.source = object()
     ctrl.build_mask_spec = lambda: None
+    if preview_only:
+        preview = SimpleNamespace(name="Capture preview")
+        scene = SimpleNamespace(
+            has_training_data=lambda: False,
+            get_nodes=lambda: [preview],
+            get_node=lambda name: preview if name == preview.name else None,
+            remove_node=Mock(),
+        )
+        fake_lf.has_scene = lambda: True
+        fake_lf.get_scene = lambda: scene
+        ctrl.preview_cloud = True
     ctrl.start_slam()
+    if preview_only:
+        scene.remove_node.assert_called_once_with("Capture preview")
 
     assert len(started_calls) == 1
     target, kwargs = started_calls[0]

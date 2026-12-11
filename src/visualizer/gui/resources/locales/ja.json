@@ -4480,6 +4480,7 @@
     "add_video_folder": "フォルダーから動画を追加…",
     "clear_source": "ソースを解除",
     "folder_no_videos": "このフォルダーに対応する動画がありません。",
+    "err_slam_project_open": "現在のプロジェクトを保存または閉じてから、空のシーンで SLAM を開始してください。",
     "err_activate_failed": "キャプチャを読み込みましたが、準備に失敗しました: {error}",
     "err_frame_preview_unavailable": "フレームのプレビューを表示できません。別のフレームをお試しください。",
     "err_preview_unavailable": "Device preview unavailable: {error}",

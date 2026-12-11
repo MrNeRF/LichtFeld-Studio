@@ -4480,6 +4480,7 @@
     "add_video_folder": "Añadir vídeos de una carpeta…",
     "clear_source": "Quitar fuente",
     "folder_no_videos": "Esta carpeta no contiene vídeos compatibles.",
+    "err_slam_project_open": "Guarda o cierra el proyecto actual y luego inicia SLAM en una escena vacía.",
     "err_activate_failed": "Se cargó la captura, pero falló la preparación: {error}",
     "err_frame_preview_unavailable": "Vista previa del fotograma no disponible. Prueba con otro fotograma.",
     "err_preview_unavailable": "Device preview unavailable: {error}",

@@ -18,6 +18,7 @@ from typing import Any
 
 import lichtfeld as lf
 
+from ..training_confirm import slam_project_blocked
 from .camera_director import _capture_dataset_location, _work_root
 
 SLAM_STEPS = (
@@ -44,6 +45,11 @@ class SlamHandoffMixin:
         if self.session is not None and self.snap.get("running"):
             return
         if self.loading or self.source is None or self._people_range is not None or self.handoff_phase == "exporting":
+            return
+        preview_nodes = (PREVIEW_NODE, PATH_NODE) if self.preview_cloud else ()
+        if slam_project_blocked(capture_preview_nodes=preview_nodes):
+            self.error = lf.ui.tr("capture.err_slam_project_open")
+            self.touch()
             return
         self._stop_timeline_transport()
         self.sam.close()
