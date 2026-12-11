@@ -3,6 +3,7 @@
 #include "media/dji_timed_metadata.hpp"
 #include "media/protobuf_wire.hpp"
 #include <algorithm>
+#include <bit>
 #include <initializer_list>
 #include <span>
 #include <string_view>
@@ -81,7 +82,8 @@ namespace lfs::media {
             const bool osmo360 = name && version && name->text("dvtm_oq101.proto") &&
                                  (version->text("2.0.5") || version->text("2.0.7"));
             const bool osmo360ii = name && version && name->text("dvtm_OQ102.proto") && version->text("2.1.6");
-            if (!action && !osmo360 && !osmo360ii) {
+            const bool avata = name && version && name->text("dvtm_AVATA360.proto") && version->text("02.00.11");
+            if (!action && !osmo360 && !osmo360ii && !avata) {
                 const auto observed = [](const auto& field) {
                     if (!field)
                         return std::string("<absent>");
@@ -92,7 +94,7 @@ namespace lfs::media {
                 };
                 throw Failure{ErrorCode::Unsupported, "Unsupported DJI declaration in the first packet (schema=" +
                                                           observed(name) + ", version=" + observed(version) +
-                                                          "); supported: dvtm_ac203.proto/dvtm_ac204.proto 2.0.1, dvtm_oq101.proto 2.0.5/2.0.7, dvtm_OQ102.proto 2.1.6"};
+                                                          "); supported: dvtm_ac203.proto/dvtm_ac204.proto 2.0.1, dvtm_oq101.proto 2.0.5/2.0.7, dvtm_OQ102.proto 2.1.6, dvtm_AVATA360.proto 02.00.11"};
             }
             std::vector<DjiSample> result;
             result.reserve(observation.packets.size());
@@ -118,6 +120,28 @@ namespace lfs::media {
                         sample.accelerometer_xyz = std::array{real(*value, 2), real(*value, 3), real(*value, 4)};
                     if (const auto value = sub(packet.bytes, {3, 4, 2}))
                         sample.gps_status = uint(*value, 3);
+                }
+                if (avata) {
+                    if (const auto gps = sub(packet.bytes, {3, 4, 4})) {
+                        if (const auto coords = sub(*gps, {1}); coords) {
+                            const auto lat = wire.last(*coords, 2);
+                            const auto lon = wire.last(*coords, 3);
+                            if (lat && lon) {
+                                const auto latitude = lat->real<double>();
+                                const auto longitude = lon->real<double>();
+                                if (latitude < -90.0 || latitude > 90.0 || longitude < -180.0 || longitude > 180.0)
+                                    throw Failure{ErrorCode::DataLoss, "DJI coordinates out of range (latitude_deg=" +
+                                                                           std::to_string(latitude) + ", longitude_deg=" + std::to_string(longitude) + ")"};
+                                const auto altitude = wire.last(*gps, 2);
+                                sample.gps_position = DjiPosition{
+                                    latitude, longitude, altitude ? std::optional{std::bit_cast<std::int64_t>(altitude->uint())} : std::nullopt};
+                            }
+                        }
+                    }
+                    if (const auto altitude = sub(packet.bytes, {3, 4, 5})) {
+                        if (const auto field = wire.last(*altitude, 1))
+                            sample.relative_altitude_mm = field->real();
+                    }
                 }
                 result.push_back(std::move(sample));
             }
