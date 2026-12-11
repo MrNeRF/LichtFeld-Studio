@@ -46,7 +46,7 @@ class SlamHandoffMixin:
         if self.loading or self.source is None or self._people_range is not None or self.handoff_phase == "exporting":
             return
         if self._project_blocks_capture():
-            self.error = lf.ui.tr("capture.err_slam_project_open")
+            self.error = lf.ui.tr("capture.err_slam_prepared_project_open")
             self.touch()
             return
         start_time = None

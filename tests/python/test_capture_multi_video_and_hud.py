@@ -58,6 +58,49 @@ def capture_modules():
         )
 
 
+def test_capture_source_prompts_before_preparation_in_an_occupied_project(capture_modules, monkeypatch):
+    lf = capture_modules.lf
+    monkeypatch.setattr(lf, "has_scene", lambda: True)
+    dialog = Mock()
+    monkeypatch.setattr(lf.ui, "confirm_dialog", dialog, raising=False)
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl._open_source = Mock()
+    project_switch = Mock()
+    package = capture_modules.controller.__package__.rsplit(".", 1)[0]
+    monkeypatch.setitem(sys.modules, f"{package}.file_menu",
+                        SimpleNamespace(new_project_with_confirmation=project_switch))
+
+    ctrl.open("source.insv", auto_start=True)
+
+    ctrl._open_source.assert_not_called()
+    _, message, buttons, confirm = dialog.call_args.args
+    assert message == "capture.capture_requires_new_project"
+    assert buttons == ["menu.file.new_project", "common.cancel"]
+    confirm("common.cancel")
+    project_switch.assert_not_called()
+    confirm("menu.file.new_project")
+    project_switch.assert_called_once()
+    ctrl._open_source.assert_not_called()
+
+    monkeypatch.setattr(lf, "has_scene", lambda: False)
+    ctrl.open("source.insv", auto_start=True)
+    ctrl._open_source.assert_called_once()
+
+
+def test_extract_video_frames_can_prepare_an_occupied_project(capture_modules, monkeypatch):
+    lf = capture_modules.lf
+    monkeypatch.setattr(lf, "has_scene", lambda: True)
+    dialog = Mock()
+    monkeypatch.setattr(lf.ui, "confirm_dialog", dialog, raising=False)
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl._open_source = Mock()
+
+    ctrl.open("source.mp4", initial_stage=2)
+
+    dialog.assert_not_called()
+    ctrl._open_source.assert_called_once()
+
+
 def test_capture_device_preview_does_not_touch_occupied_scene(capture_modules, monkeypatch):
     lf = capture_modules.lf
     scene = SimpleNamespace(add_point_cloud=Mock(), remove_node=Mock())
@@ -1114,7 +1157,7 @@ def test_capture_blocks_start_in_an_occupied_project(capture_modules, training, 
 
     ctrl.start_slam()
 
-    assert ctrl.error == "capture.err_slam_project_open"
+    assert ctrl.error == "capture.err_slam_prepared_project_open"
     assert ctrl.session is None
     ctrl._stop_timeline_transport.assert_not_called()
     lf.slam.Session.assert_not_called()

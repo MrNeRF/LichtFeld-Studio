@@ -247,15 +247,19 @@ def format_recent_project_entry(path: str, tr) -> tuple[str, str]:
     return template.format(name=name, parent=parent), path
 
 
+def new_project_with_confirmation() -> None:
+    confirm_discard_work_then(
+        lf.ui.tr("menu.file.new_project"),
+        lambda stop_training: _new_project(True, stop_training),
+    )
+
+
 class NewProjectOperator(Operator):
     label = "menu.file.new_project"
     description = "Start a blank, unsaved project"
 
     def execute(self, context) -> set:
-        confirm_discard_work_then(
-            lf.ui.tr("menu.file.new_project"),
-            lambda stop_training: _new_project(True, stop_training),
-        )
+        new_project_with_confirmation()
         return {"FINISHED"}
 
 

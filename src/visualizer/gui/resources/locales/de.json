@@ -4480,6 +4480,8 @@
     "add_video_folder": "Videos aus Ordner hinzufügen…",
     "clear_source": "Quelle entfernen",
     "folder_no_videos": "Dieser Ordner enthält keine unterstützten Videos.",
+    "capture_requires_new_project": "Erstelle ein neues Projekt, bevor du eine Quelle in Capture lädst. Wähle die Quelle anschließend erneut aus.",
+    "err_slam_prepared_project_open": "Starte SLAM über Datei → Neues Projekt. Speichere bei Bedarf zuerst das aktuelle Projekt. Ein neues Projekt setzt Bereich und Masken von Capture zurück.",
     "err_slam_project_open": "Schließe das aktuelle Projekt, bevor du SLAM startest. Speichere bei Bedarf zuerst deine Arbeit.",
     "err_slam_empty_range": "Wähle unter Bereich mindestens ein Bild aus, bevor du SLAM startest.",
     "err_activate_failed": "Aufnahme geladen, aber die Einrichtung ist fehlgeschlagen: {error}",

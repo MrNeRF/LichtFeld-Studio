@@ -4480,6 +4480,8 @@
     "add_video_folder": "Video’s uit map toevoegen…",
     "clear_source": "Bron verwijderen",
     "folder_no_videos": "Deze map bevat geen ondersteunde video’s.",
+    "capture_requires_new_project": "Maak een nieuw project voordat je een bron in Capture laadt. Selecteer daarna de bron opnieuw.",
+    "err_slam_prepared_project_open": "Kies Bestand → Nieuw project om SLAM te starten. Sla zo nodig eerst het huidige project op. Een nieuw project wist het bereik en de maskers van Capture.",
     "err_slam_project_open": "Sluit het huidige project voordat je SLAM start. Sla zo nodig eerst je werk op.",
     "err_slam_empty_range": "Neem minstens één frame op in het bereik voordat je SLAM start.",
     "err_activate_failed": "Opname geladen, maar de voorbereiding is mislukt: {error}",

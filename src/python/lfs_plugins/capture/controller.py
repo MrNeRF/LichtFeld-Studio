@@ -327,15 +327,37 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             })
         return rows
 
+    def _confirm_capture_project(self) -> bool:
+        if not self._project_blocks_capture():
+            return False
+        if self.source is not None:
+            self.error = lf.ui.tr("capture.err_slam_prepared_project_open")
+            self.touch()
+        else:
+            tr = lf.ui.tr
+            new_project = tr("menu.file.new_project")
+
+            def confirm(button):
+                if button == new_project and self._project_blocks_capture():
+                    from ..file_menu import new_project_with_confirmation
+
+                    new_project_with_confirmation()
+
+            lf.ui.confirm_dialog(
+                tr("capture.stage_source"), tr("capture.capture_requires_new_project"),
+                [new_project, tr("common.cancel")], confirm,
+            )
+        return True
+
     def pick_folder(self) -> None:
-        if self.source_change_blocked():
+        if self.source_change_blocked() or self._confirm_capture_project():
             return
         path = lf.ui.open_folder_dialog()
         if path:
             self.open(path)
 
     def pick_file(self) -> None:
-        if self.source_change_blocked():
+        if self.source_change_blocked() or self._confirm_capture_project():
             return
         from . import pick_capture_paths
 
@@ -639,6 +661,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         # Allow dropping calibration JSON and/or mask files onto an already-loaded Capture session
         # without resetting the active video list.
         has_primary = bool(path) if not isinstance(path, (list, tuple)) else any(str(p).strip() for p in path)
+        # Extract Video Frames enters at Range and does not require SLAM.
+        if has_primary and (initial_stage == 1 or auto_start) and self._confirm_capture_project():
+            return
         if not has_primary and self.capture_path:
             if self.source_change_blocked():
                 self.error = lf.ui.tr("capture.err_source_busy")

@@ -4480,6 +4480,8 @@
     "add_video_folder": "Aggiungi video da cartella…",
     "clear_source": "Rimuovi sorgente",
     "folder_no_videos": "La cartella non contiene video supportati.",
+    "capture_requires_new_project": "Avvia un nuovo progetto prima di caricare una sorgente in Capture. Poi seleziona di nuovo la sorgente.",
+    "err_slam_prepared_project_open": "Per avviare SLAM, usa File → Nuovo progetto. Se necessario, salva prima il progetto corrente. Un nuovo progetto azzera intervallo e maschere di Capture.",
     "err_slam_project_open": "Chiudi il progetto corrente prima di avviare SLAM. Se necessario, salva prima il lavoro.",
     "err_slam_empty_range": "Includi almeno un fotogramma nell’intervallo prima di avviare SLAM.",
     "err_activate_failed": "Acquisizione caricata, ma la preparazione non è riuscita: {error}",
