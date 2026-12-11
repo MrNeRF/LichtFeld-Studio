@@ -506,6 +506,7 @@ namespace {
 
         ASSERT_EQ(scene.getNodeByUuid(frame_uuid)->model->visible_count(), 1u);
         EXPECT_EQ(scene.getNodeByUuid(volume_uuid), nullptr);
+        EXPECT_EQ(lfs::vis::op::undoHistory().undoMemory().gpu_bytes, 0u);
         ASSERT_TRUE(scene.swapNodeModel("neighbor", nullptr));
         const auto undo = lfs::vis::op::undoHistory().undo();
         ASSERT_TRUE(undo.success) << undo.error;

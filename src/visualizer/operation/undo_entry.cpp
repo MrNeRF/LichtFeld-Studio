@@ -717,9 +717,18 @@ namespace lfs::vis::op {
         }
 
         std::unique_ptr<lfs::core::SplatData> cloneRendererReadySplatData(
+            const SceneGraphNodeSnapshot& snapshot,
             const lfs::core::SplatData& src,
             const lfs::core::SplatTensorAllocator& allocator) {
-            auto cloned = cloneSplatData(src);
+            auto cloned = snapshot.shared_model && src.means_raw().device() != snapshot.payload_device
+                              ? std::make_unique<lfs::core::SplatData>(src.to(snapshot.payload_device))
+                              : cloneSplatData(src);
+            if (const auto& mask = snapshot.deleted_mask_override) {
+                cloned->deleted() = mask->is_valid() ? mask->to(cloned->means_raw().device())
+                                                     : lfs::core::Tensor{};
+                cloned->notify_deleted_mask_changed();
+                cloned->refresh_deleted_count();
+            }
             if (!allocator) {
                 return cloned;
             }
@@ -936,7 +945,8 @@ namespace lfs::vis::op {
                                                    const lfs::core::Scene::PerNodeSelectionSlices& selection_slices,
                                                    const std::unordered_set<lfs::core::Uuid>& payload_uuids,
                                                    const bool capture_all_payloads,
-                                                   const bool exclude_sequencer_projection) {
+                                                   const bool exclude_sequencer_projection,
+                                                   const bool capture_splat_payload_on_cpu) {
             SceneGraphNodeSnapshot snapshot;
             snapshot.uuid = node.uuid;
             snapshot.id = node.id;
@@ -984,7 +994,12 @@ namespace lfs::vis::op {
             }
             if (capture_payload && node.model) {
                 snapshot.payload_device = node.model->means_raw().device();
-                snapshot.model = cloneSplatData(*node.model);
+                if (capture_splat_payload_on_cpu) {
+                    snapshot.shared_model = std::make_shared<const lfs::core::SplatData>(
+                        node.model->to(lfs::core::Device::CPU));
+                } else {
+                    snapshot.model = cloneSplatData(*node.model);
+                }
             }
             if (capture_payload && node.point_cloud) {
                 snapshot.payload_device = node.point_cloud->means.device();
@@ -1018,7 +1033,8 @@ namespace lfs::vis::op {
                     child && (!exclude_sequencer_projection || !isSequencerProjectionNode(child->type))) {
                     snapshot.children.push_back(
                         captureNodeSnapshot(scene_manager, *child, mode, selection_slices,
-                                            payload_uuids, capture_all_payloads, exclude_sequencer_projection));
+                                            payload_uuids, capture_all_payloads, exclude_sequencer_projection,
+                                            capture_splat_payload_on_cpu));
                 }
             }
 
@@ -1306,7 +1322,7 @@ namespace lfs::vis::op {
                     case lfs::core::NodeType::SPLAT:
                         if (const auto* model = snapshotSplatModel(snapshot)) {
                             auto allocator = makeViewerSplatTensorAllocator();
-                            desc.model = cloneRendererReadySplatData(*model, allocator);
+                            desc.model = cloneRendererReadySplatData(snapshot, *model, allocator);
                             if (allocator) {
                                 plan.combined_model_allocator = std::move(allocator);
                             }
@@ -1464,7 +1480,9 @@ namespace lfs::vis::op {
             if (snapshot.selection_slice) {
                 total += tensorBytes(*snapshot.selection_slice);
             }
-            if (const auto* model = snapshotSplatModel(snapshot)) {
+            if (snapshot.deleted_mask_override) {
+                total += tensorBytes(*snapshot.deleted_mask_override);
+            } else if (const auto* model = snapshotSplatModel(snapshot)) {
                 total += tensorBytes(model->means_raw());
                 total += tensorBytes(model->sh0_raw());
                 total += tensorBytes(model->shN_raw());
@@ -1535,7 +1553,9 @@ namespace lfs::vis::op {
             if (snapshot.selection_slice) {
                 total += tensorMemory(*snapshot.selection_slice);
             }
-            if (const auto* model = snapshotSplatModel(snapshot)) {
+            if (snapshot.deleted_mask_override) {
+                total += tensorMemory(*snapshot.deleted_mask_override);
+            } else if (const auto* model = snapshotSplatModel(snapshot)) {
                 total += estimateSplatDataMemory(*model);
             }
             if (snapshot.point_cloud) {
@@ -1667,7 +1687,7 @@ namespace lfs::vis::op {
             case lfs::core::NodeType::SPLAT:
                 if (const auto* model = snapshotSplatModel(snapshot)) {
                     auto allocator = makeViewerSplatTensorAllocator();
-                    auto restored_model = cloneRendererReadySplatData(*model, allocator);
+                    auto restored_model = cloneRendererReadySplatData(snapshot, *model, allocator);
                     if (allocator) {
                         scene.setCombinedModelAllocator(std::move(allocator));
                     }
@@ -2369,6 +2389,7 @@ namespace lfs::vis::op {
           selection_slice_device(other.selection_slice_device),
           source_path(other.source_path),
           shared_model(other.shared_model),
+          deleted_mask_override(other.deleted_mask_override),
           collision(other.collision),
           camera(other.camera),
           children(other.children) {
@@ -3899,7 +3920,8 @@ namespace lfs::vis::op {
             assert(root);
             snapshot.roots.push_back(
                 captureNodeSnapshot(scene_manager, *root, options.mode, selection_slices,
-                                    payload_uuids, capture_all_payloads, options.scoped_topology));
+                                    payload_uuids, capture_all_payloads, options.scoped_topology,
+                                    options.capture_splat_payload_on_cpu));
         }
 
         return snapshot;

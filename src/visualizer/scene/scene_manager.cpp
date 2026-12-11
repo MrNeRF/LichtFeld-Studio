@@ -390,45 +390,6 @@ namespace lfs::vis {
                    parent && parent->type == core::NodeType::PLY_SEQUENCE;
         }
 
-        class SplatCropHistory {
-        public:
-            SplatCropHistory(SceneManager& manager, const char* label, std::vector<core::NodeId> targets)
-                : manager_(manager), label_(label), targets_(std::move(targets)) {
-                if (std::ranges::any_of(targets_, [&](auto id) { return isSequenceFrame(manager_.getScene(), id); })) {
-                    // A clean frame can be evicted after Undo. Keep its payload for Redo.
-                    before_ = op::SceneGraphPatchEntry::captureStateByIds(manager_, targets_, options_);
-                } else {
-                    masks_ = std::make_unique<op::SceneSnapshot>(manager_, label_);
-                    masks_->captureTopology();
-                }
-            }
-
-            void finish(const bool changed) {
-                if (masks_) {
-                    masks_->captureAfter();
-                    op::pushSceneSnapshotIfChanged(std::move(masks_));
-                } else if (changed) {
-                    auto after = op::SceneGraphPatchEntry::captureStateByIds(manager_, targets_, options_);
-                    op::undoHistory().push(std::make_unique<op::SceneGraphPatchEntry>(
-                        manager_, label_, std::move(before_), std::move(after)));
-                }
-            }
-
-        private:
-            static constexpr op::SceneGraphCaptureOptions options_{
-                .mode = op::SceneGraphCaptureMode::FULL,
-                .include_selected_nodes = false,
-                .include_scene_context = false,
-                .scoped_topology = true,
-                .preserve_stream_frame_visibility = true,
-            };
-            SceneManager& manager_;
-            const char* label_;
-            std::vector<core::NodeId> targets_;
-            op::SceneGraphStateSnapshot before_;
-            std::unique_ptr<op::SceneSnapshot> masks_;
-        };
-
         // Keep exact resident values on the CPU: reflecting again is not an
         // inverse in floating point, and quantized SH must retain its codes/bounds.
         class MirrorUndoEntry final : public op::UndoEntry {
@@ -679,6 +640,68 @@ namespace lfs::vis {
                 collectSubtreeUuids(scene, child_id, result);
             }
         }
+
+        class SplatCropHistory {
+        public:
+            SplatCropHistory(SceneManager& manager, const char* label, std::vector<core::NodeId> targets)
+                : manager_(manager), label_(label), targets_(std::move(targets)) {
+                if (std::ranges::any_of(targets_, [&](auto id) { return isSequenceFrame(manager_.getScene(), id); })) {
+                    // A clean frame can be evicted after Undo. Keep its payload for Redo.
+                    before_ = op::SceneGraphPatchEntry::captureStateByIds(manager_, targets_, options_);
+                } else {
+                    masks_ = std::make_unique<op::SceneSnapshot>(manager_, label_);
+                    masks_->captureTopology();
+                }
+            }
+
+            void finish(const bool changed) {
+                if (masks_) {
+                    masks_->captureAfter();
+                    op::pushSceneSnapshotIfChanged(std::move(masks_));
+                } else if (changed) {
+                    auto after_options = options_;
+                    auto& child_payloads = after_options.payload_uuids.emplace();
+                    const auto& scene = manager_.getScene();
+                    for (const auto& root : before_.roots) {
+                        if (const auto* node = scene.getNodeByUuid(root.uuid)) {
+                            for (const auto child : node->children)
+                                collectSubtreeUuids(scene, child, child_payloads);
+                        }
+                    }
+                    auto after = op::SceneGraphPatchEntry::captureStateByIds(manager_, targets_, after_options);
+                    for (auto& root : after.roots) {
+                        const auto original = std::ranges::find(before_.roots, root.uuid, &op::SceneGraphNodeSnapshot::uuid);
+                        const auto* node = scene.getNodeByUuid(root.uuid);
+                        if (original == before_.roots.end() || !original->shared_model || !node || !node->model)
+                            continue;
+
+                        root.shared_model = original->shared_model;
+                        root.payload_device = original->payload_device;
+                        root.payload_hydration = node->payload_hydration;
+                        root.deleted_mask_override = node->model->has_deleted_mask()
+                                                         ? node->model->deleted().to(core::Device::CPU)
+                                                         : core::Tensor{};
+                    }
+                    op::undoHistory().push(std::make_unique<op::SceneGraphPatchEntry>(
+                        manager_, label_, std::move(before_), std::move(after)));
+                }
+            }
+
+        private:
+            static constexpr op::SceneGraphCaptureOptions options_{
+                .mode = op::SceneGraphCaptureMode::FULL,
+                .include_selected_nodes = false,
+                .include_scene_context = false,
+                .scoped_topology = true,
+                .preserve_stream_frame_visibility = true,
+                .capture_splat_payload_on_cpu = true,
+            };
+            SceneManager& manager_;
+            const char* label_;
+            std::vector<core::NodeId> targets_;
+            op::SceneGraphStateSnapshot before_;
+            std::unique_ptr<op::SceneSnapshot> masks_;
+        };
 
         // Transient nodes are not part of the document, so removing a subtree
         // of nothing but transient nodes leaves nothing to undo.
