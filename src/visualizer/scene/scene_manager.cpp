@@ -73,6 +73,8 @@
 namespace lfs::vis {
 
     namespace {
+        constexpr std::string_view kSlamInMemoryLoader = "slam_in_memory";
+
         constexpr float DEFAULT_VOXEL_SIZE = 0.01f;
 
         [[nodiscard]] float computeRobustPointSpan(const core::Tensor& means) {
@@ -3417,7 +3419,7 @@ namespace lfs::vis {
         std::lock_guard lock(state_mutex_);
         if (content_type_ != ContentType::Dataset || dataset_path_.empty())
             return std::nullopt;
-        if (in_memory_dataset_backup_ && in_memory_dataset_backup_->loader_used == "slam_in_memory" &&
+        if (in_memory_dataset_backup_ && in_memory_dataset_backup_->loader_used == kSlamInMemoryLoader &&
             in_memory_dataset_backup_->staging_root == dataset_path_) {
             return ColmapExportSource{
                 .folder = dataset_path_,
@@ -3474,11 +3476,11 @@ namespace lfs::vis {
             };
 
             std::optional<InMemoryDatasetBackup> captured_backup;
-            const bool from_slam_handoff = load_result.loader_used == "slam_in_memory";
+            const bool is_slam_handoff = load_result.loader_used == kSlamInMemoryLoader;
             const bool retain_in_memory_backup =
                 !params.temporal_training &&
                 std::holds_alternative<lfs::io::LoadedScene>(load_result.data) &&
-                (from_slam_handoff ||
+                (is_slam_handoff ||
                  (!path.empty() && !lfs::io::Loader::isDatasetPath(path)));
             if (retain_in_memory_backup) {
                 const auto& loaded_scene = std::get<lfs::io::LoadedScene>(load_result.data);
@@ -3556,7 +3558,7 @@ namespace lfs::vis {
             if (scene_.hasTrainingData(dataset_params.temporal_training)) {
                 if (dataset_params.temporal_training)
                     dataset_params.apply_temporal_defaults();
-                auto trainer = std::make_unique<lfs::training::Trainer>(scene_, from_slam_handoff);
+                auto trainer = std::make_unique<lfs::training::Trainer>(scene_, retain_in_memory_backup && is_slam_handoff);
                 trainer->setParams(dataset_params);
 
                 if (!services().trainerOrNull()) {
@@ -3906,7 +3908,8 @@ namespace lfs::vis {
         }
 
         try {
-            auto trainer = std::make_unique<lfs::training::Trainer>(scene_);
+            const auto source = getColmapExportSource();
+            auto trainer = std::make_unique<lfs::training::Trainer>(scene_, source && source->from_scene);
             trainer_mgr->setScene(&scene_);
             trainer_mgr->setTrainer(std::move(trainer));
 
