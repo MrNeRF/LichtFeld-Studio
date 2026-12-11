@@ -2072,6 +2072,9 @@ namespace lfs::vis {
         } else {
             scene_state = request.scene_manager->buildRenderState();
             applyTemporalPoseToSceneState(request.scene_manager, scene_state);
+            if (settings.isolate_selected_gaussians) {
+                (void)applySelectionIsolation(*request.scene_manager, scene_state, true, settings.split_view_mode);
+            }
             attachCustomEffect(scene_state, *request.scene_manager, scene_time_);
             model = scene_state.combined_model;
         }

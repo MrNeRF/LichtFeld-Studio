@@ -355,6 +355,7 @@
     "select.invert_selection": "Auswahl umkehren",
     "select.select_all": "Alles auswählen",
     "select.deselect_all": "Auswahl aufheben",
+    "select.isolate_gaussians": "Ausgewählte Gauß-Primitive isolieren",
     "select.selection_groups": "Auswahlgruppen",
     "tools": "Werkzeuge",
     "tools.asset_manager": "Projekte",

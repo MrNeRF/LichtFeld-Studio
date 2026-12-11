@@ -1505,7 +1505,8 @@ namespace lfs::vis {
             return {true, 0, {}};
         }
 
-        const auto filters = defaultFilterState();
+        auto filters = defaultFilterState();
+        filters.match_isolation = false;
         if (const auto motion = displayedSplatMotion(rendering_manager_);
             (filters.crop_filter || filters.depth_filter) && motion != SplatMotion::None)
             return selectionBlocked(motion, true);
@@ -1527,7 +1528,8 @@ namespace lfs::vis {
             return {true, 0, {}};
         }
 
-        const auto filters = defaultFilterState();
+        auto filters = defaultFilterState();
+        filters.match_isolation = false;
         if (const auto motion = displayedSplatMotion(rendering_manager_);
             (filters.crop_filter || filters.depth_filter) && motion != SplatMotion::None)
             return selectionBlocked(motion, true);
@@ -2253,6 +2255,7 @@ namespace lfs::vis {
         };
         std::size_t preview_key = 0;
         hash_combine(preview_key, scene_manager_->getScene().renderGeneration());
+        hash_combine(preview_key, rendering_manager_->selectionIsolationEnabled());
         hash_combine(preview_key, cursor_pos.x);
         hash_combine(preview_key, cursor_pos.y);
         hash_combine(preview_key, static_cast<int>(mode));
@@ -2875,7 +2878,7 @@ namespace lfs::vis {
         auto positions = screen_positions;
         if (filters.displayed_rows_only && rendering_manager_ && screen_positions.is_valid() &&
             screen_positions.ndim() == 2 && screen_positions.size(1) == 2) {
-            auto visible = rendering_manager_->temporalSelectionVisibility(*scene_manager_);
+            auto visible = rendering_manager_->selectionVisibility(*scene_manager_, filters.match_isolation);
             if (visible.is_valid() && visible.numel() == screen_positions.size(0)) {
                 if (visible.device() != screen_positions.device())
                     visible = visible.to(screen_positions.device());
@@ -3762,7 +3765,7 @@ namespace lfs::vis {
         }
 
         if (filters.displayed_rows_only) {
-            auto visible = rendering_manager_->temporalSelectionVisibility(*scene_manager_);
+            auto visible = rendering_manager_->selectionVisibility(*scene_manager_, filters.match_isolation);
             if (visible.is_valid() && visible.numel() == selection.numel()) {
                 if (visible.device() != selection.device())
                     visible = visible.to(selection.device());

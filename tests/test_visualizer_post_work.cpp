@@ -9393,6 +9393,52 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         EXPECT_EQ(after.total.statistics.allocationBytes, before.total.statistics.allocationBytes);
     }
 
+    TEST_F(VisualizerImplResetTest, OrbitDepthIgnoresUnselectedGaussiansDuringIsolation) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        VisualizerImpl viewer(projectOptions());
+        ASSERT_TRUE(viewer.getWindowManager()->init());
+        auto* const context = viewer.getWindowManager()->getVulkanContext();
+        if (!context || !context->externalMemoryInteropEnabled())
+            GTEST_SKIP() << "Vulkan external memory interop unavailable";
+
+        auto splat = lfs::test::licht::make_splat(2);
+        splat->means_raw() = core::Tensor::from_vector(
+            {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2.0f}, {2, 3}, core::Device::CPU);
+        splat->opacity_raw() = core::Tensor::from_vector({8.0f, 8.0f}, {2, 1}, core::Device::CPU);
+        const auto path = temporary_.path / "orbit-overlap.ply";
+        ASSERT_TRUE(lfs::io::save_ply(*splat, {.output_path = path, .binary = true, .async = false}));
+        auto* const scene_manager = viewer.getSceneManager();
+        scene_manager->loadSplatFile(path);
+        ASSERT_NE(viewer.getScene().getNode("orbit-overlap"), nullptr);
+        viewer.getScene().setSelection({1});
+
+        auto* const rendering = viewer.getRenderingManager();
+        auto settings = rendering->getSettings();
+        settings.transparency_mode = lfs::rendering::GaussianTransparencyMode::AlphaBlend;
+        rendering->updateSettings(settings);
+        Viewport viewport(320, 240);
+        viewport.frameBufferSize = viewport.windowSize;
+        viewport.setViewMatrix(glm::mat3(1.0f), glm::vec3(0.0f, 0.0f, 6.0f));
+        static_cast<void>(rendering->renderVulkanFrame({.viewport = viewport,
+                                                        .settings = settings,
+                                                        .scene_manager = scene_manager,
+                                                        .vulkan_context = context}));
+
+        const RenderingManager::ExpectedDepthSampleRequest sample{
+            .scene_manager = scene_manager,
+            .viewport = &viewport,
+            .render_size = viewport.windowSize,
+            .pixel = viewport.windowSize / 2};
+        const float full_depth = rendering->renderExpectedDepthAtPixel(sample);
+        ASSERT_GT(full_depth, 0.0f);
+
+        settings.isolate_selected_gaussians = true;
+        rendering->updateSettings(settings);
+        const float isolated_depth = rendering->renderExpectedDepthAtPixel(sample);
+        EXPECT_GT(isolated_depth, full_depth + 1.0f);
+    }
+
     TEST_F(VisualizerImplResetTest, ZeroExtentComparisonValidationRetiresProvisionalResources) {
         if (!cuda_device_available())
             GTEST_SKIP() << "CUDA device unavailable";

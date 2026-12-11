@@ -303,10 +303,12 @@ def test_menu_helpers_and_builtin_schemas(monkeypatch):
     python_console["callback"]()
     assert state["python_console_shown"] == 1
 
+    settings = SimpleNamespace(isolate_selected_gaussians=False)
+    monkeypatch.setattr(select_mod.lf, "get_render_settings", lambda: settings, raising=False)
     select_items = select_mod.SelectMenu().menu_items()
     assert [item.get("label") for item in select_items] == [
         "tr:menu.select.select_all", "tr:menu.select.deselect_all",
-        "tr:menu.select.invert_selection", None, "tr:menu.select.selection_groups",
+        "tr:menu.select.invert_selection", "tr:menu.select.isolate_gaussians", None, "tr:menu.select.selection_groups",
     ]
     for index, flag in [(0, "select_all_called"), (1, "deselect_all_called"), (2, "invert_called")]:
         select_items[index]["callback"]()
@@ -315,7 +317,13 @@ def test_menu_helpers_and_builtin_schemas(monkeypatch):
     state["panels"]["lfs.rendering"] = SimpleNamespace(
         reveal_selection_groups=lambda: revealed.append(True) or True
     )
-    assert select_items[4]["callback"]()
+    select_items[3]["callback"]()
+    assert settings.isolate_selected_gaussians
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(select_mod.lf, "get_render_settings", lambda: None)
+        select_items[3]["callback"]()
+        assert not select_mod.SelectMenu().menu_items()[3]["enabled"]
+    assert select_items[5]["callback"]()
     assert state["main_panel_active_tab"] == "lfs.rendering"
     assert revealed == [True]
     state["has_gaussian_selection"] = False

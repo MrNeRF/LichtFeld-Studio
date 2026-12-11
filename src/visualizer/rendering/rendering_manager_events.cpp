@@ -13,6 +13,7 @@
 #include "viewport_request_builder.hpp"
 #include "visualizer/app_store.hpp"
 #include <algorithm>
+#include <utility>
 
 namespace lfs::vis {
 
@@ -324,9 +325,25 @@ namespace lfs::vis {
         }
     }
 
+    void RenderingManager::disableSelectionIsolation() {
+        {
+            std::lock_guard lock(settings_mutex_);
+            if (!std::exchange(settings_.isolate_selected_gaussians, false))
+                return;
+        }
+        clearSelectionIsolationView();
+        auto& generation = app_store().render_settings_generation;
+        generation.set(generation.get() + 1);
+    }
+
     void RenderingManager::handleSceneChanged(const uint32_t mutation_flags) {
         auto dirty = dirtyMaskForSceneMutations(mutation_flags);
         using Mutation = lfs::core::Scene::MutationType;
+        // Group clearing and selection resets both publish a scene mutation.
+        if (hasSceneMutation(mutation_flags, Mutation::SELECTION_CHANGED) && selectionIsolationEnabled()) {
+            if (const auto* manager = services().sceneOrNull(); manager && !manager->getScene().hasSelection())
+                disableSelectionIsolation();
+        }
         if (hasSceneMutation(mutation_flags, Mutation::VISIBILITY_CHANGED) ||
             hasSceneMutation(mutation_flags, Mutation::NODE_REPARENTED) ||
             hasSceneMutation(mutation_flags, Mutation::NODE_REMOVED)) {
@@ -344,6 +361,7 @@ namespace lfs::vis {
     }
 
     void RenderingManager::handleSceneCleared() {
+        disableSelectionIsolation();
         releaseSceneRenderResources();
         invalidateCameraMetricsRequests(true);
         SplitViewService::ModeChangeResult result;

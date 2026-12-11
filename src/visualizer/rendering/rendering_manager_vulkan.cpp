@@ -1754,7 +1754,7 @@ namespace lfs::vis {
         }
 
         auto render_lock = acquireLiveModelRenderLock(&scene_manager);
-        auto scene_state = buildSelectionRenderState(scene_manager);
+        auto scene_state = buildSelectionRenderState(scene_manager, true);
         const lfs::core::SplatData* const model = scene_state.combined_model;
         if (!hasRenderableGaussians(model)) {
             return std::unexpected("VkSplat selection query found no renderable Gaussian model");
@@ -2638,6 +2638,8 @@ namespace lfs::vis {
         // multi-splat scene keeps the same combined-model pointer when every node is
         // hidden, so model-change tracking never clears the stale image.
         if (!has_render_content) {
+            if (!export_draw_)
+                clearSelectionIsolationView();
             if (scene_manager)
                 noteImportRenderFrame(scene_manager->getScene().renderGeneration());
             clearVulkanViewportImageState();
@@ -2870,6 +2872,7 @@ namespace lfs::vis {
                                                  makeViewerSplatTensorAllocator());
                 sampled = std::make_shared<const core::SplatData>(
                     model->render_pose(std::move(pose.means), std::move(pose.rotations), std::move(pose.logits)));
+                ++temporal_sample_revision_;
             }
             temporal_source_ = model;
             temporal_source_generation_ = generation;
@@ -2892,6 +2895,14 @@ namespace lfs::vis {
             applyTemporalPoseToSceneState(scene_manager, scene_state);
             model = scene_state.combined_model;
         }
+
+        const bool isolated = scene_manager && !export_draw_ &&
+                              applySelectionIsolation(*scene_manager, scene_state,
+                                                      frame_settings.isolate_selected_gaussians,
+                                                      frame_settings.split_view_mode);
+        if (isolated)
+            model = scene_state.combined_model;
+        const auto isolation_revision = isolated ? model->deleted_mask_version() : 0;
 
         // Explicit panel models are rendered without scene-wide meshes or effects.
         if (independent_panel_overrides_) {
@@ -5267,6 +5278,7 @@ namespace lfs::vis {
                         // Reusing its flags after a tree selection change retains
                         // the previous object's contour, including on deselection.
                         !request.overlay.markers.show_object_outline && !last_vksplat_object_outline_ &&
+                        isolation_revision == last_vksplat_isolation_revision_ &&
                         (frame_dirty & DirtyFlag::SELECTION) != 0 &&
                         (frame_dirty == DirtyFlag::SELECTION ||
                          (is_training && (non_overlay_dirty & ~DirtyFlag::SPLATS) == 0)) &&
@@ -5317,6 +5329,7 @@ namespace lfs::vis {
                     }
                     if (render_result) {
                         last_vksplat_object_outline_ = request.overlay.markers.show_object_outline;
+                        last_vksplat_isolation_revision_ = isolation_revision;
                         noteImportRenderFrame(scene_manager->getScene().renderGeneration(), render_error);
                         last_logged_vksplat_render_error_.clear();
                         return publish_vksplat_result(*render_result);
@@ -5727,25 +5740,95 @@ namespace lfs::vis {
         };
     }
 
-    SceneRenderState RenderingManager::buildSelectionRenderState(SceneManager& scene_manager) {
+    void RenderingManager::clearSelectionIsolationView() {
+        std::lock_guard lock(isolation_mutex_);
+        isolation_view_.reset();
+        isolation_view_key_ = {};
+    }
+
+    bool RenderingManager::applySelectionIsolation(SceneManager& scene_manager, SceneRenderState& state,
+                                                   const bool enabled, const SplitViewMode split_mode) {
+        const auto* source = state.combined_model;
+        const auto* trainer = scene_manager.getTrainerManager();
+        const bool eligible = enabled && !splitViewUsesNodeComparison(split_mode) && !independent_panel_overrides_ &&
+                              source && !source->lod_tree && state.has_selection && state.selection_mask &&
+                              state.selection_mask->numel() == source->size() &&
+                              !(scene_manager.hasDataset() && trainer && trainer->isTrainingActive());
+        if (!eligible) {
+            clearSelectionIsolationView();
+            return false;
+        }
+
+        const auto& scene = scene_manager.getScene();
+        const IsolationViewKey key{source, state.selection_mask, scene.selectionGeneration(),
+                                   scene.renderGeneration(), source->deleted_mask_version(),
+                                   source == temporal_sample_.get() ? temporal_sample_revision_ : 0};
+        std::lock_guard lock(isolation_mutex_);
+        if (!isolation_view_ || isolation_view_key_ != key) {
+            auto hidden = state.selection_mask->to(core::DataType::Bool).logical_not();
+            if (hidden.device() != source->means_raw().device())
+                hidden = hidden.to(source->means_raw().device());
+            if (source->deleted_mask_matches_size())
+                hidden = hidden.logical_or(source->deleted());
+            // Publish a dense mask so readers never materialize deferred tensors concurrently.
+            isolation_view_ = std::make_shared<const core::SplatData>(
+                source->render_with_deleted_mask(hidden.contiguous(), ++isolation_revision_));
+            isolation_view_key_ = key;
+        }
+
+        state.combined_model = isolation_view_.get();
+        state.owned_combined_model = isolation_view_;
+        return true;
+    }
+
+    SceneRenderState RenderingManager::buildSelectionRenderState(SceneManager& scene_manager, const bool match_isolation) {
         auto state = scene_manager.buildRenderState();
         // Script-created splats can be editable before a file import sets the scene content type.
         if (!state.combined_model)
             state.combined_model = scene_manager.getModelForRendering();
         applyTemporalPoseToSceneState(&scene_manager, state);
+        if (match_isolation) {
+            const auto [enabled, split_mode] = selectionIsolationSettings();
+            (void)applySelectionIsolation(scene_manager, state, enabled, split_mode);
+        }
         return state;
     }
 
-    core::Tensor RenderingManager::temporalSelectionVisibility(SceneManager& scene_manager) {
-        if (!temporal_splat_seconds_)
+    std::pair<bool, SplitViewMode> RenderingManager::selectionIsolationSettings() const {
+        std::lock_guard lock(settings_mutex_);
+        return {settings_.isolate_selected_gaussians, settings_.split_view_mode};
+    }
+
+    bool RenderingManager::selectionIsolationEnabled() const {
+        return selectionIsolationSettings().first;
+    }
+
+    core::Tensor RenderingManager::selectionVisibility(SceneManager& scene_manager, const bool match_isolation) {
+        const auto [enabled, split_mode] = selectionIsolationSettings();
+        const bool isolation_requested = match_isolation && enabled;
+        if (!temporal_splat_seconds_ && !isolation_requested)
             return {};
         auto render_lock = acquireLiveModelRenderLock(&scene_manager);
         auto state = buildSelectionRenderState(scene_manager);
-        if (!temporal_sample_ || state.combined_model != temporal_sample_.get())
+        if (!state.combined_model)
             return {};
-        const auto& logits = state.combined_model->opacity_raw();
-        logits.sync_to_stream(core::getCurrentCUDAStream());
-        return logits.flatten().gt(core::temporal_hidden_logit);
+        const bool temporal = state.combined_model == temporal_sample_.get();
+        const bool isolated = isolation_requested &&
+                              applySelectionIsolation(scene_manager, state, true, split_mode);
+        const auto* model = state.combined_model;
+        core::Tensor visible;
+        if (temporal) {
+            const auto& logits = model->opacity_raw();
+            logits.sync_to_stream(core::getCurrentCUDAStream());
+            visible = logits.flatten().gt(core::temporal_hidden_logit);
+        }
+        if (isolated) {
+            auto live = model->deleted().logical_not();
+            if (visible.is_valid())
+                live.and_live_(visible);
+            return live;
+        }
+        return visible;
     }
 
     void RenderingManager::applyTemporalPoseToSceneState(SceneManager* scene_manager, SceneRenderState& scene_state) {
@@ -5797,6 +5880,7 @@ namespace lfs::vis {
                     stream, makeViewerSplatTensorAllocator(), ranges);
                 temporal_sample_ = std::make_shared<const core::SplatData>(
                     model->render_pose(std::move(pose.means), std::move(pose.rotations), std::move(pose.logits)));
+                ++temporal_sample_revision_;
                 temporal_sample_seconds_ = temporal_splat_seconds_;
                 temporal_source_generation_ = generation;
             }

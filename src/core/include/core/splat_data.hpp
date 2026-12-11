@@ -233,6 +233,7 @@ namespace lfs::core {
         // capacity hook, LOD tree, frozen ranges, and layout generation.
         [[nodiscard]] SplatData clone() const;
         [[nodiscard]] SplatData render_pose(Tensor means, Tensor rotations, Tensor logits) const;
+        [[nodiscard]] SplatData render_with_deleted_mask(Tensor mask, std::uint64_t revision) const;
 
         // Deep-copy tensor state onto an already-created CUDA stream. Device
         // copies remain ordered on `stream`; callers synchronize before using

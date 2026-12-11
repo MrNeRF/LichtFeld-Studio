@@ -646,6 +646,7 @@ namespace lfs::vis {
     }
 
     void RenderingManager::releaseSceneRenderResources() {
+        clearSelectionIsolationView();
         if (shader_service_)
             shader_service_->observeDisplay({});
         display_record_.reset();

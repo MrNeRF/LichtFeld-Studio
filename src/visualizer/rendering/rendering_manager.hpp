@@ -379,8 +379,9 @@ namespace lfs::vis {
             CustomEffect, // the frame on screen ran a custom program, which may move them
         };
         [[nodiscard]] SplatMotion displayedSplatMotion() const;
-        [[nodiscard]] SceneRenderState buildSelectionRenderState(SceneManager& scene_manager);
-        [[nodiscard]] core::Tensor temporalSelectionVisibility(SceneManager& scene_manager);
+        [[nodiscard]] SceneRenderState buildSelectionRenderState(SceneManager& scene_manager, bool match_isolation = false);
+        [[nodiscard]] bool selectionIsolationEnabled() const;
+        [[nodiscard]] core::Tensor selectionVisibility(SceneManager& scene_manager, bool match_isolation);
 
         // Interactive edits validate changed environment maps before committing settings.
         [[nodiscard]] lfs::Result<void> updateSettingsFromUser(const RenderSettings& settings);
@@ -1062,6 +1063,7 @@ namespace lfs::vis {
         std::uint64_t vulkan_viewport_image_generation_ = 0;
         std::string last_logged_vksplat_render_error_;
         bool last_vksplat_object_outline_ = false;
+        std::uint64_t last_vksplat_isolation_revision_ = 0;
         std::optional<std::string> prepareImportRenderCheck(const RenderContext& context, const std::function<void()>& prepare_viewport);
         void noteImportRenderFrame(uint64_t scene_generation, std::string error = {});
         glm::ivec2 last_nonzero_viewport_size_{0, 0};
@@ -1239,6 +1241,26 @@ namespace lfs::vis {
         std::optional<double> temporal_sample_seconds_;
         std::optional<std::uint64_t> temporal_sample_live_revision_;
         std::shared_ptr<const core::SplatData> temporal_sample_;
+        std::uint64_t temporal_sample_revision_ = 0;
+        struct IsolationViewKey {
+            const core::SplatData* source = nullptr;
+            std::shared_ptr<const core::Tensor> selection;
+            std::uint64_t selection_generation = 0;
+            std::uint64_t scene_generation = 0;
+            std::uint64_t deleted_version = 0;
+            std::uint64_t temporal_revision = 0;
+            bool operator==(const IsolationViewKey&) const = default;
+        };
+        std::mutex isolation_mutex_;
+        IsolationViewKey isolation_view_key_;
+        std::shared_ptr<const core::SplatData> isolation_view_;
+        // Use a disjoint range from the canonical model's deletion revisions.
+        std::uint64_t isolation_revision_ = std::uint64_t{1} << 63;
+        void clearSelectionIsolationView();
+        void disableSelectionIsolation();
+        [[nodiscard]] std::pair<bool, SplitViewMode> selectionIsolationSettings() const;
+        [[nodiscard]] bool applySelectionIsolation(SceneManager& scene_manager, SceneRenderState& state,
+                                                   bool enabled, SplitViewMode split_mode);
         void applyTemporalPoseToSceneState(SceneManager* scene_manager, SceneRenderState& scene_state);
         FramebufferViewportRect framebuffer_viewport_rect_;
         ViewportArtifactService viewport_artifact_service_;
