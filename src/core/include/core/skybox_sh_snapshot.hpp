@@ -164,7 +164,14 @@ namespace lfs::core {
             float sin_el = x * res_u[0] + y * res_u[1] + z * res_u[2];
             sin_el = sin_el < -1.0f ? -1.0f : (sin_el > 1.0f ? 1.0f : sin_el);
             const float el = asinf(sin_el);
-            if (el >= res_el_min) {
+            constexpr float kLowerTaperSpan = 0.30f; // ~17 deg smooth fade below res_el_min
+            const float taper_min = res_el_min - kLowerTaperSpan;
+            if (el > taper_min) {
+                float res_fade = 1.0f;
+                if (el < res_el_min) {
+                    const float t = (el - taper_min) / kLowerTaperSpan;
+                    res_fade = t * t * (3.0f - 2.0f * t);
+                }
                 const float ex = x * res_e1[0] + y * res_e1[1] + z * res_e1[2];
                 const float ey = x * res_e2[0] + y * res_e2[1] + z * res_e2[2];
                 const float az = atan2f(ey, ex);
@@ -191,8 +198,8 @@ namespace lfs::core {
                 const size_t i01 = (static_cast<size_t>(y1) * W + static_cast<size_t>(x0)) * 3u;
                 const size_t i11 = (static_cast<size_t>(y1) * W + static_cast<size_t>(x1)) * 3u;
                 for (int c = 0; c < 3; ++c) {
-                    out_rgb[c] += w00 * res_rgb[i00 + c] + w10 * res_rgb[i10 + c] +
-                                  w01 * res_rgb[i01 + c] + w11 * res_rgb[i11 + c];
+                    out_rgb[c] += res_fade * (w00 * res_rgb[i00 + c] + w10 * res_rgb[i10 + c] +
+                                              w01 * res_rgb[i01 + c] + w11 * res_rgb[i11 + c]);
                 }
             }
         }

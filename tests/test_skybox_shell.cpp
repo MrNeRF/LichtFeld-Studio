@@ -168,11 +168,10 @@ namespace {
 
         const auto opts = lfs::core::make_lidar_skybox_shell_options();
         EXPECT_EQ(opts.subdivisions, 5);
-        EXPECT_FLOAT_EQ(opts.min_elevation_sin, 0.0f);
+        EXPECT_FLOAT_EQ(opts.min_elevation_sin, -1.0f);
         auto shell = lfs::core::build_skybox_shell_splat_data(sky, ref.get(), opts);
         ASSERT_NE(shell, nullptr);
-        EXPECT_GT(shell->size(), 4500u);
-        EXPECT_LT(shell->size(), 6000u);
+        EXPECT_EQ(shell->size(), 10242u);
         EXPECT_EQ(shell->get_max_sh_degree(), 3);
         EXPECT_GE(shell->shN().numel(), shell->size() * 45u);
 
@@ -210,10 +209,11 @@ namespace {
         EXPECT_NEAR(full_fit->center[2], 3.75f, 1e-2f);
         EXPECT_NEAR(full_fit->radius, 85.0f, 1e-2f);
 
-        // Upper hemisphere (LiDAR dome) with off-origin center — centroid != sphere center.
+        // Upper hemisphere dome with off-origin center — centroid != sphere center.
         auto lidar_sky = make_skybox(false);
         lidar_sky.up_axis = {0.0f, -1.0f, 0.0f};
         lfs::core::SkyboxShellOptions hemi_opts = lfs::core::make_lidar_skybox_shell_options();
+        hemi_opts.min_elevation_sin = 0.0f;
         hemi_opts.subdivisions = 4;
         hemi_opts.radius = 240.0f;
         hemi_opts.center = {-18.0f, 5.5f, 42.0f};

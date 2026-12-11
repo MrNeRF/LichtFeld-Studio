@@ -2489,9 +2489,10 @@ namespace lfs::training {
             _params && (_params->max_flatness_ratio > 0.0f && _params->max_flatness_ratio < 1.0f);
         const bool scale_decay_rendered_only =
             surfel_mode() && _params->opacity_decay_rendered_only && !_params->gut;
-        // Protect solid opaque single-skin surfels from decaying into micro-cracks while keeping
-        // full decay on translucent floaters (excluding surfel+GUT where ScaleRenderedOnly is off).
-        const bool opaque_preserving_decay = flat_ratio_set && (!surfel_mode() || scale_decay_rendered_only);
+        // In LiDAR surfel mode, keep scale_decay_rendered_only (never shrink unrendered walls into
+        // pinholes) but disable opaque_preserving_decay so stale off-surface high-opacity floaters
+        // still decay and recycle cleanly instead of freezing at opacity > 0.90.
+        const bool opaque_preserving_decay = flat_ratio_set && !surfel_mode();
         mrnf_strategy::launch_mrnf_decay(
             _splat_data->opacity_raw().ptr<float>(),
             _splat_data->scaling_raw().ptr<float>(),

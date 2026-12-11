@@ -72,14 +72,15 @@ namespace lfs::core {
         Device device = Device::CUDA;    // Target tensor device
     };
 
-    // Returns standard LiDAR skybox shell options (upper-hemisphere dome).
+    // Returns standard LiDAR skybox shell options (watertight 4pi sphere so open street vistas
+    // past the scan boundary never drop into a black pit below 0 deg elevation).
     [[nodiscard]] inline SkyboxShellOptions make_lidar_skybox_shell_options() noexcept {
         SkyboxShellOptions opts{};
         opts.subdivisions = 5;
-        opts.overlap_scale = 0.85f;
+        opts.overlap_scale = 1.15f;
         opts.normal_thickness = 0.03f;
-        opts.opacity = 0.99f;
-        opts.min_elevation_sin = 0.0f;
+        opts.opacity = 0.995f;
+        opts.min_elevation_sin = -1.0f;
         opts.min_auto_radius = 220.0f;
         return opts;
     }

@@ -278,8 +278,22 @@ namespace lfs::training::kernels {
             LFS_CUDA_LAUNCH_CHECK(stream, "training.mask_preprocess.alpha_reduce");
         }
 
-        constexpr float kCensorLo0 = 3.5f / 255.0f;
-        constexpr float kCensorLo1 = 8.0f / 255.0f;
+        // Shadow crush thresholds: real dark surfaces in properly exposed frames (wrought iron,
+        // bicycle tires) sit at >= 0.075 (19/255), whereas shadows crushed into the 8-bit black
+        // floor sit at 0.008..0.045 (2..11/255).
+        constexpr float kCensorLo0 = 6.0f / 255.0f;
+        constexpr float kCensorLo1 = 14.0f / 255.0f;
+        // Highlight clip thresholds: sensor-saturated white pixels (all 3 channels >= 246/255,
+        // leaving saturated primaries like (255, 0, 0) untouched) carry zero reliable texture or
+        // contrast for decoupled raw D-SSIM and gradient-residual losses.
+        constexpr float kCensorHi0 = 246.0f / 255.0f;
+        constexpr float kCensorHi1 = 252.0f / 255.0f;
+        // Soft one-sided Tobit hinge weights: Adam is scale-invariant on uncontested pixels (so
+        // uncontested white overcast skies and genuinely black interiors still converge cleanly),
+        // while on contested indoor-outdoor boundaries well-exposed views (1.0x L1+SSIM+grad)
+        // decisively outvote clipped views (~8:1) instead of painting two-sided black/white smoke.
+        constexpr float kShadowHingeScale = 0.12f;
+        constexpr float kHighlightHingeScale = 0.15f;
 
         __device__ __forceinline__ float smoothstep01(const float edge0, const float edge1, const float x) {
             const float t = fminf(1.0f, fmaxf(0.0f, (x - edge0) / (edge1 - edge0)));
@@ -323,12 +337,15 @@ namespace lfs::training::kernels {
                 return;
             float r, g, b;
             load_gt_rgb(gt_rgb, p, n, r, g, b);
-            // Shadow-only censoring: ppisp_apply_crf already clamps highlights at 1.0 with zero
-            // over-bright gradient, so keeping full target weight at highlights prevents white bias.
+            // Censor both crushed shadows (c_max near 0) and sensor-clipped white highlights
+            // (c_min near 1) from photometric L1/D-SSIM and raw gradient-residual supervision,
+            // while keeping saturated colors (e.g. (1, 0, 0) where c_max=1, c_min=0) at full weight.
             const float c_max = fmaxf(r, fmaxf(g, b));
+            const float c_min = fminf(r, fminf(g, b));
             const float w_shadow = smoothstep01(kCensorLo0, kCensorLo1, c_max);
+            const float w_highlight = 1.0f - smoothstep01(kCensorHi0, kCensorHi1, c_min);
             const float m = load_base_weight(base_f32, base_u8, p);
-            out[p] = m * w_shadow;
+            out[p] = m * w_shadow * w_highlight;
         }
 
         template <typename TargetT>
@@ -351,9 +368,11 @@ namespace lfs::training::kernels {
                 float r, g, b;
                 load_gt_rgb(gt_rgb, p, n, r, g, b);
                 const float c_max = fmaxf(r, fmaxf(g, b));
+                const float c_min = fminf(r, fminf(g, b));
                 const float shadow_pen = 1.0f - smoothstep01(kCensorLo0, kCensorLo1, c_max);
+                const float hi_pen = smoothstep01(kCensorHi0, kCensorHi1, c_min);
                 if (shadow_pen > 0.0f) {
-                    const float w = m * shadow_pen;
+                    const float w = m * shadow_pen * kShadowHingeScale;
                     const float gt_arr[3] = {r, g, b};
 #pragma unroll
                     for (int c = 0; c < 3; ++c) {
@@ -363,6 +382,20 @@ namespace lfs::training::kernels {
                         if (yh > gt_c) {
                             local_sum += w * (yh - gt_c);
                             grad_corrected[idx] += grad_scale * w;
+                        }
+                    }
+                }
+                if (hi_pen > 0.0f) {
+                    const float w = m * hi_pen * kHighlightHingeScale;
+                    const float gt_arr[3] = {r, g, b};
+#pragma unroll
+                    for (int c = 0; c < 3; ++c) {
+                        const int idx = c * n + p;
+                        const float yh = corrected[idx];
+                        const float gt_c = gt_arr[c];
+                        if (yh < gt_c) {
+                            local_sum += w * (gt_c - yh);
+                            grad_corrected[idx] -= grad_scale * w;
                         }
                     }
                 }

@@ -964,9 +964,9 @@ namespace lfs::training {
                                 }
                             }
                         } else {
-                            // Non-planar SOLID corner/vault/rosette/column arris admission (3.6-6.0cm)
+                            // Non-planar SOLID corner/vault/rosette/column arris admission (3.0-4.5cm)
                             // plus own raw-point immunity so carved stone details stay sharp without column smoke.
-                            const float r_near_edge = fminf(fmaxf(1.10f * sp.w, 0.036f), 0.060f);
+                            const float r_near_edge = fminf(fmaxf(0.95f * sp.w, 0.030f), 0.045f);
                             if (raw_own_ok || best_fine_d2 <= r_near_edge * r_near_edge) {
                                 in_fine = true;
                             } else {
@@ -1204,7 +1204,7 @@ namespace lfs::training {
                         fine_solid != nullptr && d_cam2 > 0.04f) {
                         const float d_cam = sqrtf(d_cam2);
                         const float max_ivy_march = fminf(0.60f, 0.5f * d_cam);
-                        const float max_solid_march = fminf(3.50f, fmaxf(0.0f, d_cam - 0.25f));
+                        const float max_solid_march = fminf(1.50f, fmaxf(0.0f, d_cam - 0.25f));
                         const float step_len = fmaxf(0.5f * fine_voxel_size, 0.025f);
                         const float inv_d = 1.0f / d_cam;
                         const float dir_x = (near_cx - mx) * inv_d;
@@ -1225,7 +1225,7 @@ namespace lfs::training {
                             if (qvid < 0)
                                 continue;
                             const uint8_t qstate = fine_solid[qvid];
-                            if (qstate >= kSolidPlanarPos && qstate <= kSolidCorner && s >= 0.08f) {
+                            if (qstate >= kSolidPlanarPos && qstate <= kSolidCorner && s >= 0.12f) {
                                 keep = true;
                                 near_shadow_kept = true;
                                 break;
@@ -1244,15 +1244,19 @@ namespace lfs::training {
                                 }
                             }
                         }
-                        if (!keep && has_up_axis) {
+                        if (!keep && has_up_axis && coarse_table != nullptr && coarse_mask > 0) {
                             const float el_sin =
                                 ((mx - near_cx) * up_x + (my - near_cy) * up_y + (mz - near_cz) * up_z) * inv_d;
-                            if (el_sin <= -0.08f && el_sin >= -0.98f) {
-                                // Downward ground/water/parapet-shadow LiDAR dropout inside near-zone:
-                                // admit when no real LiDAR ray proves free space (carving sweeps still
-                                // enforce free space if a real laser return lies behind it).
-                                keep = true;
-                                near_shadow_kept = true;
+                            if (el_sin <= -0.18f && el_sin >= -0.98f) {
+                                // Downward ground/cobblestone LiDAR dropout strictly inside measured
+                                // coarse LiDAR context (>10 deg below camera, never mid-air smoke).
+                                const int32_t gcx = static_cast<int32_t>(floorf(mx * inv_coarse_voxel));
+                                const int32_t gcy = static_cast<int32_t>(floorf(my * inv_coarse_voxel));
+                                const int32_t gcz = static_cast<int32_t>(floorf(mz * inv_coarse_voxel));
+                                if (voxel_hash_contains_3x3x3(coarse_table, coarse_mask, gcx, gcy, gcz)) {
+                                    keep = true;
+                                    near_shadow_kept = true;
+                                }
                             }
                         }
                     }
@@ -1855,7 +1859,11 @@ namespace lfs::training {
                             mid_ls = fminf(ls0, ls1);
                         }
                         const float min_ls = (min_ax == 0) ? ls0 : ((min_ax == 1) ? ls1 : ls2);
-                        const float max_min_ls = mid_ls + logf(max_flatness_ratio);
+                        // 1.5mm physical thickness floor keeps sub-1.8cm fine geometry (bicycle spokes,
+                        // railings) from turning into sub-millimeter wafers while planar walls >=2cm
+                        // retain full max_flatness_ratio flattening.
+                        constexpr float kMinPlanarLogThickness = -6.5022902f; // log(0.0015f)
+                        const float max_min_ls = fmaxf(mid_ls + logf(max_flatness_ratio), kMinPlanarLogThickness);
                         if (min_ls > max_min_ls) {
                             scaling_raw[i * 3 + min_ax] = max_min_ls;
                             scale_clamped_mask |= (1u << min_ax);
@@ -1937,7 +1945,7 @@ namespace lfs::training {
                 }
                 if (zone_b_supported_mask_out != nullptr) {
                     zone_b_supported_mask_out[i] =
-                        (active && !kill && ((beyond && visually_supported) || near_shadow_kept || ivy_shadow_kept));
+                        (active && !kill && ((beyond && visually_supported) || ivy_shadow_kept));
                 }
                 if (splat_zone_flags_out != nullptr) {
                     uint8_t zf = 0u;

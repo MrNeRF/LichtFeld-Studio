@@ -472,9 +472,9 @@ namespace lfs::training {
 
             const bool is_bridge =
                 (bridge_candidate_mask != nullptr && i < bridge_size && bridge_candidate_mask[i]);
-            if (is_bridge && v >= 2) {
+            if (is_bridge && (v >= 2 || (occ >= 4 && open == 0))) {
                 hard_kill = true;
-                reason = 1;
+                reason = (v >= 2) ? 1 : 2;
             }
             if (!hard_kill && v >= min_violations) {
                 hard_kill =
@@ -501,6 +501,9 @@ namespace lfs::training {
                 } else if (vv >= 2 && v >= 2 && s == 0) {
                     hard_kill = true;
                     reason = 3;
+                } else if (vv >= 4 && s == 0 && raw_op > -4.0f) {
+                    soft_suppress = true;
+                    reason = 4;
                 } else if (outside_lidar_core && s == 0 && raw_op < -0.200671f &&
                            (is_zone_b_supported ? (v >= 2) : (v >= 2 || (occ >= min_hidden_occ && open == 0)))) {
                     // F2: Mid-air translucent puff kill outside LiDAR core (op < 0.45):

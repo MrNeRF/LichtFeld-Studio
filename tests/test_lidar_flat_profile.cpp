@@ -862,8 +862,9 @@ namespace {
 
     TEST(LidarFlatProfileTest, CensoredClippingWeightAndHingeProtectSaturatedColorsAndShadows) {
         // 4 pixels in a 1x4 image:
-        // p0: crushed black (2, 3, 2)        -> weight 0, shadow hinge active (+grad when y_hat > gt_c)
-        // p1: blown white   (254, 253, 255)  -> weight 1, zero hinge grad (PPISP CRF clamps highlights at 1.0)
+        // p0: crushed black (2, 3, 2)        -> weight 0, soft shadow hinge active (+0.12*grad when y_hat > gt_c)
+        // p1: blown white   (254, 253, 255)  -> weight 0 (stops decoupled raw D-SSIM white fog),
+        //                                       soft highlight hinge active (-0.15*grad when y_hat < gt_c)
         // p2: mid-tone gray (128, 128, 128)  -> weight 1, zero hinge grad
         // p3: saturated red (255, 0, 0)      -> weight 1, zero hinge grad (MUST NOT corrupt saturated colors!)
         constexpr int H = 1, W = 4, N = H * W;
@@ -876,14 +877,14 @@ namespace {
             gt_f32_h[i] = static_cast<float>(gt_u8_h[i]) / 255.0f;
 
         // Corrected predictions:
-        // p0 = (0.30, 0.005, 0.03): R (0.30 > 2/255) & B (0.03 > 2/255, inside old 16/255 dead zone!) get +grad;
+        // p0 = (0.30, 0.005, 0.03): R (0.30 > 2/255) & B (0.03 > 2/255) get +shadow hinge grad;
         //                           G (0.005 <= 3/255) remains free (grad == 0).
-        // p1 = (0.50, 0.98, 0.50): highlight keeps full photometric weight (zero hinge grad)
+        // p1 = (0.50, 0.999, 0.50): R & B (< gt_c) get -highlight hinge grad; G (>= 253/255) gets 0.
         // p2 = (0.50, 0.50, 0.50): unclipped (grad == 0)
         // p3 = (0.90, 0.10, 0.10): saturated red, unclipped (grad == 0)
         const std::vector<float> corr_h = {
             0.30f, 0.50f, 0.50f, 0.90f,
-            0.005f, 0.98f, 0.50f, 0.10f,
+            0.005f, 0.999f, 0.50f, 0.10f,
             0.03f, 0.50f, 0.50f, 0.10f};
 
         Tensor corr = Tensor::from_vector(corr_h, {3, H, W}, Device::CUDA);
@@ -900,20 +901,24 @@ namespace {
             const auto w_cpu = w.cpu();
             const float* wp = w_cpu.ptr<float>();
             EXPECT_FLOAT_EQ(wp[0], 0.0f);
-            EXPECT_FLOAT_EQ(wp[1], 1.0f);
+            EXPECT_FLOAT_EQ(wp[1], 0.0f);
             EXPECT_FLOAT_EQ(wp[2], 1.0f);
             EXPECT_FLOAT_EQ(wp[3], 1.0f);
 
             const auto g_cpu = grad.cpu();
             const float* gp = g_cpu.ptr<float>();
-            const float expected_step = 0.6f / static_cast<float>(3 * N);
-            // p0: per-channel shadow hinge at gt_c
-            EXPECT_NEAR(gp[0 * N + 0], +expected_step, 1e-6f);
+            const float expected_shadow_step = (0.6f * 0.12f) / static_cast<float>(3 * N);
+            const float expected_hi_step = (0.6f * 0.15f) / static_cast<float>(3 * N);
+            // p0: per-channel soft shadow hinge at gt_c
+            EXPECT_NEAR(gp[0 * N + 0], +expected_shadow_step, 1e-6f);
             EXPECT_FLOAT_EQ(gp[1 * N + 0], 0.0f);
-            EXPECT_NEAR(gp[2 * N + 0], +expected_step, 1e-6f);
-            // p1, p2 & p3: zero hinge grad
+            EXPECT_NEAR(gp[2 * N + 0], +expected_shadow_step, 1e-6f);
+            // p1: per-channel soft highlight hinge at gt_c (G already >= gt_c -> 0)
+            EXPECT_NEAR(gp[0 * N + 1], -expected_hi_step, 1e-6f);
+            EXPECT_FLOAT_EQ(gp[1 * N + 1], 0.0f);
+            EXPECT_NEAR(gp[2 * N + 1], -expected_hi_step, 1e-6f);
+            // p2 & p3: zero hinge grad
             for (int c = 0; c < 3; ++c) {
-                EXPECT_FLOAT_EQ(gp[c * N + 1], 0.0f);
                 EXPECT_FLOAT_EQ(gp[c * N + 2], 0.0f);
                 EXPECT_FLOAT_EQ(gp[c * N + 3], 0.0f);
             }

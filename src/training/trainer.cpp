@@ -617,8 +617,12 @@ namespace lfs::training {
                 }
             }
             const lfs::core::CUDAStreamGuard guard(stream);
+            // Keep a 1.5mm physical thickness floor so sub-1.8cm detail splats (bicycle spokes,
+            // railings, carvings) are not crushed into sub-millimeter wafers while planar wall/floor
+            // surfels (>= 2cm) still enforce the full max_flatness_ratio.
+            constexpr float kMinPlanarLogThickness = -6.5022902f; // log(0.0015f)
             lfs::core::cuda::enforce_flat_scales(
-                model.scaling_raw(), frozen_mask, max_flatness_ratio, -11.512925f, active_mask);
+                model.scaling_raw(), frozen_mask, max_flatness_ratio, kMinPlanarLogThickness, active_mask);
         }
 
         void sanitize_model_live_rotations(
@@ -2329,23 +2333,29 @@ namespace lfs::training {
             mode == param::MaskMode::SegmentAndIgnore,
             user_masks_photometric && normal_terms_on);
 
+        const bool use_censored_clipping = opt_params.use_exposure_correction;
+        Tensor grad_residual_weight = base_photometric_weight;
         Tensor photometric_weight = base_photometric_weight;
         float base_denominator = 0.0f;
-        if (structure_map.is_valid()) {
-            kernels::structure_photometric_weight(
-                structure_map, base_photometric_weight, thin_structure_weight_buffer_,
-                opt_params.thin_structure_weight,
-                !base_photometric_weight.is_valid() && opt_params.lambda_dssim > 0.0f);
-            photometric_weight = thin_structure_weight_buffer_;
+        if (use_censored_clipping) {
+            grad_residual_weight = losses::apply_censored_clipping_weight(
+                mask_preprocess_workspace_, base_photometric_weight, gt_image);
+            photometric_weight = grad_residual_weight;
             base_denominator = kernels::structure_base_denominator(
                 base_photometric_weight, static_cast<int>(gt_image.shape()[1]),
                 static_cast<int>(gt_image.shape()[2]), opt_params.lambda_dssim > 0.0f);
         }
-        const bool use_censored_clipping =
-            opt_params.use_exposure_correction && opt_params.use_lidar_priors;
-        if (use_censored_clipping) {
-            photometric_weight = losses::apply_censored_clipping_weight(
-                mask_preprocess_workspace_, photometric_weight, gt_image);
+        if (structure_map.is_valid()) {
+            kernels::structure_photometric_weight(
+                structure_map, photometric_weight, thin_structure_weight_buffer_,
+                opt_params.thin_structure_weight,
+                !base_photometric_weight.is_valid() && opt_params.lambda_dssim > 0.0f);
+            photometric_weight = thin_structure_weight_buffer_;
+            if (base_denominator <= 0.0f) {
+                base_denominator = kernels::structure_base_denominator(
+                    base_photometric_weight, static_cast<int>(gt_image.shape()[1]),
+                    static_cast<int>(gt_image.shape()[2]), opt_params.lambda_dssim > 0.0f);
+            }
         }
 
         Tensor loss, grad_corrected, grad_alpha, mask_regularization_loss;
@@ -2491,7 +2501,7 @@ namespace lfs::training {
         }
 
         if (photometric_weight.is_valid())
-            add_gradient_residual(corrected, gt_image, raw_rendered, base_photometric_weight,
+            add_gradient_residual(corrected, gt_image, raw_rendered, grad_residual_weight,
                                   opt_params, iteration, loss, grad_corrected, raw_residual);
 
         return MaskLossResult{
@@ -9805,7 +9815,7 @@ namespace lfs::training {
 
                         const auto& opt = step_params;
                         const bool exposure_correction = opt.use_exposure_correction;
-                        const bool use_censored_clipping = exposure_correction && opt.use_lidar_priors;
+                        const bool use_censored_clipping = exposure_correction;
                         const bool grid_on = bilateral_grid_ && opt.bilateral_grid_active();
                         const bool ppisp_on = ppisp_ && opt.ppisp_active();
                         const int ppisp_uid = ppisp_on ? ppisp_frame_uid(*cam) : cam->uid();
