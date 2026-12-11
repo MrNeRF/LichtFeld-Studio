@@ -316,7 +316,8 @@ def test_simplify_uses_the_displayed_sequence_frame(rendering_panel_module):
     panel = module.SplatSimplifyPanel()
     panel._refresh_simplify_source(force=True)
     panel._start_simplify()
-    assert state.simplify_calls[0][0] == "displayed"
+    assert panel._simplify_source_name == "displayed"
+    assert state.simplify_calls[0][0] == "Sequence"
 
     state.selected_name = "hidden"
     panel._refresh_simplify_source(force=True)

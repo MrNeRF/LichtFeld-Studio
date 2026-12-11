@@ -366,12 +366,13 @@ class SplatSimplifyPanel(Panel):
         return True
 
     def _start_simplify(self):
+        self._refresh_simplify_source(force=False)
         if not self._can_run_simplify():
             return
         self._simplify_error_text = ""
         self._dirty_model("simplify_show_error", "simplify_error_text")
         lf.simplify_splats(
-            self._simplify_source_name,
+            lf.get_selected_node_name(),
             ratio=self._compute_simplify_ratio(),
             lod_base=self._compute_simplify_lod_base(),
             opacity_prune_threshold=self._compute_simplify_opacity_prune_threshold(),

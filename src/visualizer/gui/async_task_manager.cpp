@@ -4626,16 +4626,25 @@ namespace lfs::vis::gui {
                     return std::unexpected(LOC(lichtfeld::Strings::Runtime::NO_SCENE_MANAGER));
                 }
 
-                const auto* const node = scene_manager->getScene().getNode(source_name);
-                if (!node || node->type != core::NodeType::SPLAT || !node->model) {
-                    return std::unexpected(LOCF(lichtfeld::Strings::Runtime::NO_SPLAT_NODE_NAMED, source_name));
-                }
-
                 const auto& scene = scene_manager->getScene();
+                const auto* node = scene.getNode(source_name);
+                if (node && node->type == core::NodeType::PLY_SEQUENCE) {
+                    const auto sequence_id = node->id;
+                    const auto visible = scene.getVisibleNodes();
+                    const auto frame = std::ranges::find_if(visible, [sequence_id](const core::SceneNode* candidate) {
+                        return candidate->type == core::NodeType::SPLAT && candidate->parent_id == sequence_id;
+                    });
+                    if (frame == visible.end())
+                        return std::unexpected(LOC("scene.simplify_sequence_frame_unavailable"));
+                    node = *frame;
+                }
+                if (!node || node->type != core::NodeType::SPLAT || !node->model)
+                    return std::unexpected(LOCF(lichtfeld::Strings::Runtime::NO_SPLAT_NODE_NAMED, source_name));
+
                 const auto* parent = scene.getNodeById(node->parent_id);
-                if ((node->model->temporal_time_range && !node->model->has_temporal_motion()) ||
-                    (parent && parent->type == core::NodeType::PLY_SEQUENCE &&
-                     !scene.isNodeEffectivelyVisible(node->id)))
+                if (parent && parent->type == core::NodeType::PLY_SEQUENCE && !scene.isNodeEffectivelyVisible(node->id))
+                    return std::unexpected(LOC("scene.simplify_sequence_frame_unavailable"));
+                if (node->model->temporal_time_range && !node->model->has_temporal_motion())
                     return std::unexpected(LOC("scene.temporal_operation_unavailable"));
 
                 const auto input_count = static_cast<int64_t>(node->model->visible_count());
@@ -4645,10 +4654,10 @@ namespace lfs::vis::gui {
                     std::max<int64_t>(int64_t{1}, input_count));
                 return SimplifyCapture{
                     .model = std::make_unique<lfs::core::SplatData>(node->model->clone()),
-                    .source_name = source_name,
+                    .source_name = node->name,
                     .source_uuid = node->uuid,
                     .scene_epoch = splat_simplify_scene_epoch_,
-                    .output_name = std::format("{}_{}", source_name, target_count),
+                    .output_name = std::format("{}_{}", node->name, target_count),
                 };
             });
 

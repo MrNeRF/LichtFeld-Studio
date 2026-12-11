@@ -122,6 +122,7 @@
   "vr.enter_blocked": "Impossible d'entrer en RV. Il faut une scène gaussienne en mode édition, sans entraînement, outil modal ni export en cours.",
   "project.temporal_capture_external": "Les jeux de données de capture temporelle doivent rester externes.",
   "scene.remove_temporal_camera_group": "Supprimez le groupe de caméras pour retirer ses observations temporelles.",
+  "scene.simplify_sequence_frame_unavailable": "Aucune image visible de la séquence PLY n’est disponible pour la simplification.",
   "scene.temporal_operation_unavailable": "Cette opération est indisponible pour les splats temporels.",
   "vr.enter_failed": "Impossible d'entrer en RV. {}",
   "vr.stopped": "La RV s'est arrêtée. {}",
