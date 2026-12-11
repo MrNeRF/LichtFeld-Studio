@@ -387,3 +387,12 @@ def render_filmstrip_lane(tiles: Sequence[lichtfeld.Tensor | None], w: int, h: i
     """
     Render a filmstrip timeline lane RGBA uint8 tensor from preview frame tensors.
     """
+
+def render_slam_loops_lane(w: int, h: int, duration: float, ts: float, kf_times: Sequence[float], loop_arcs: Sequence[tuple[float, float]], loop_marks: Sequence[float], dp_scale: float = 1.0) -> lichtfeld.Tensor:
+    """Render the SLAM Loops & Keyframes timeline lane in native C++."""
+
+def render_slam_motion_lane(w: int, h: int, duration: float, ts: float, times_s: Sequence[float], speeds_mps: Sequence[float], at_rest_spans: Sequence[tuple[float, float]], vmax: float, dp_scale: float = 1.0) -> lichtfeld.Tensor:
+    """Render the SLAM Speed / Motion timeline lane in native C++."""
+
+def render_slam_fit_lane(w: int, h: int, duration: float, ts: float, trace_times: Sequence[float], trace_values: Sequence[float], ymax: float, thresh: float, dp_scale: float = 1.0) -> lichtfeld.Tensor:
+    """Render the SLAM LiDAR Fit / Reprojection timeline lane in native C++."""

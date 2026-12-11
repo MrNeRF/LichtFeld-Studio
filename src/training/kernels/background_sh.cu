@@ -1058,7 +1058,7 @@ namespace lfs::training::kernels {
         constexpr ClassifySfmKernel kClassifySfmKernels[] = {
             classify_sfm_sky_raw_kernel<0>, classify_sfm_sky_raw_kernel<1>,
             classify_sfm_sky_raw_kernel<2>, classify_sfm_sky_raw_kernel<3>};
-        static_assert(std::size(kClassifySfmKernels) == sky::kMaxDegree + 1);
+        static_assert(sizeof(kClassifySfmKernels) / sizeof(kClassifySfmKernels[0]) == sky::kMaxDegree + 1);
 
         using SuppressSkyKernel = void (*)(const float*, const float*, float*, const uint32_t*, const uint32_t*,
                                            const uint32_t*, size_t, const float*, SkyResidualGrid, float3, int, float,
@@ -1066,7 +1066,7 @@ namespace lfs::training::kernels {
         constexpr SuppressSkyKernel kSuppressSkyKernels[] = {
             suppress_sky_floaters_kernel<0>, suppress_sky_floaters_kernel<1>,
             suppress_sky_floaters_kernel<2>, suppress_sky_floaters_kernel<3>};
-        static_assert(std::size(kSuppressSkyKernels) == sky::kMaxDegree + 1);
+        static_assert(sizeof(kSuppressSkyKernels) / sizeof(kSuppressSkyKernels[0]) == sky::kMaxDegree + 1);
 
     } // namespace
 
