@@ -147,10 +147,14 @@ namespace lfs::slam {
             core::Tensor valid_mask;
         };
 
+        using ExportUndistortion = std::vector<std::optional<core::UndistortParams>>;
+        ExportUndistortion planExportUndistortion(const std::vector<io::ColmapBinaryCameraRecord>& cameras);
+
         void undistortExportedDataset(
             const std::filesystem::path& images_dir,
             const std::filesystem::path& masks_dir,
             const std::vector<ColmapImage>& images,
+            const ExportUndistortion& maps,
             std::vector<io::ColmapBinaryCameraRecord>& cameras);
 
         struct ColmapPoint3D {
@@ -2017,6 +2021,7 @@ namespace lfs::slam {
                 "Cannot export COLMAP dataset: only {} valid keyframe image(s) available (need at least 2)",
                 images.size()));
 
+        const auto undistortion = options.undistort ? planExportUndistortion(cameras) : ExportUndistortion{};
         const auto images_dir = output_dir / "images";
         const auto masks_dir = output_dir / "masks";
         const auto sparse_dir = output_dir / "sparse" / "0";
@@ -2685,8 +2690,8 @@ namespace lfs::slam {
             }
         }
 
-        if (options.undistort)
-            undistortExportedDataset(images_dir, masks_dir, images, cameras);
+        if (!undistortion.empty())
+            undistortExportedDataset(images_dir, masks_dir, images, undistortion, cameras);
 
         std::vector<io::ColmapBinaryImageRecord> image_records;
         image_records.reserve(images.size());
@@ -2985,14 +2990,10 @@ namespace lfs::slam {
                 throw std::runtime_error(committed.error().format());
         }
 
-        void undistortExportedDataset(
-            const std::filesystem::path& images_dir,
-            const std::filesystem::path& masks_dir,
-            const std::vector<ColmapImage>& images,
-            std::vector<io::ColmapBinaryCameraRecord>& cameras) {
-            std::vector<std::optional<core::UndistortParams>> maps(cameras.size());
+        ExportUndistortion planExportUndistortion(const std::vector<io::ColmapBinaryCameraRecord>& cameras) {
+            ExportUndistortion maps(cameras.size());
             for (size_t i = 0; i < cameras.size(); ++i) {
-                auto& camera = cameras[i];
+                const auto& camera = cameras[i];
                 if (camera.model_id == 0 || camera.model_id == 1)
                     continue;
                 if (camera.model_id != 2 && camera.model_id != 3 && camera.model_id != 4 &&
@@ -3006,10 +3007,24 @@ namespace lfs::slam {
                 if (params.crop_solve_failed)
                     throw std::runtime_error(std::format("Cannot find a valid undistortion crop for camera {}", camera.camera_id));
                 maps[i] = params;
-                camera.model_id = 1; // PINHOLE
-                camera.width = params.dst_width;
-                camera.height = params.dst_height;
-                camera.params = {params.dst_fx, params.dst_fy, params.dst_cx, params.dst_cy};
+            }
+            return maps;
+        }
+
+        void undistortExportedDataset(
+            const std::filesystem::path& images_dir,
+            const std::filesystem::path& masks_dir,
+            const std::vector<ColmapImage>& images,
+            const ExportUndistortion& maps,
+            std::vector<io::ColmapBinaryCameraRecord>& cameras) {
+            for (size_t i = 0; i < cameras.size(); ++i) {
+                if (const auto& params = maps[i]) {
+                    auto& camera = cameras[i];
+                    camera.model_id = 1; // PINHOLE
+                    camera.width = params->dst_width;
+                    camera.height = params->dst_height;
+                    camera.params = {params->dst_fx, params->dst_fy, params->dst_cx, params->dst_cy};
+                }
             }
 
             for (const auto& image : images) {

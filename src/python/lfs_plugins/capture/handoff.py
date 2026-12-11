@@ -8,13 +8,16 @@ import math
 import os
 import shutil
 import time
+from concurrent.futures import CancelledError
+from contextlib import ExitStack
 from itertools import count
-from _lfs_path_io import Path
+from threading import Event
+from _lfs_path_io import Path, TemporaryDirectory
 from typing import Any
 
 import lichtfeld as lf
 
-from .camera_director import _capture_dataset_location, _default_export_dir
+from .camera_director import _capture_dataset_location, _work_root
 
 SLAM_STEPS = (
     ("Tracking", ("initializing", "tracking")),
@@ -44,6 +47,7 @@ class SlamHandoffMixin:
         self._stop_timeline_transport()
         self.sam.close()
         self.error = ""
+        self.exported_dataset_dir = ""
         # Drop any in-flight device preview cloud and remove existing preview nodes so an RGB
         # preview cloud never lingers underneath live SLAM LiDAR-height / color-mode clouds.
         pending_cloud = self._jobs.pop("cloud", None)
@@ -536,27 +540,65 @@ class SlamHandoffMixin:
         self.error = ""
         self.exported_dataset_dir = ""
         frame_sel = self.frame_selection_dict()
+        _, name = _capture_dataset_location(self.capture_path)
         self._start_colmap_export(
-            self._export_dataset_to_new_folder, self.session, Path(parent), self.capture_path, frame_sel,
-            self.dataset_export_format == "bin", self.dataset_export_undistort, export_only=True,
+            Path(parent) / name, frame_sel,
+            binary=self.dataset_export_format == "bin", undistort=self.dataset_export_undistort, export_only=True,
         )
 
     @staticmethod
-    def _export_dataset_to_new_folder(
-        session, parent: Path, capture_path: str, frame_sel, binary: bool, undistort: bool,
+    def _export_colmap_dataset(
+        session, requested: Path, frame_sel, *, binary: bool, undistort: bool, cancel: Event | None = None,
+        allow_work_root: bool = False, exact_path: bool = False,
     ) -> str:
-        _, name = _capture_dataset_location(capture_path)
-        # Reserve a fresh child of the selected folder without touching any existing export.
-        for index in count(1):
-            target = parent / (name if index == 1 else f"{name}_{index}")
+        if cancel is not None and cancel.is_set():
+            raise CancelledError()
+        with ExitStack() as cleanup:
             try:
-                target.mkdir()
-            except FileExistsError:
-                continue
-            return session.export_colmap(str(target), 4_000_000, frame_sel, binary=binary, undistort=undistort)
+                requested.parent.mkdir(parents=True, exist_ok=True)
+                temp = cleanup.enter_context(TemporaryDirectory(prefix=".lfs-colmap-", dir=requested.parent))
+            except OSError:
+                if not allow_work_root:
+                    raise
+                requested = Path(_work_root()) / "exports" / requested.name
+                requested.parent.mkdir(parents=True, exist_ok=True)
+                temp = cleanup.enter_context(TemporaryDirectory(prefix=".lfs-colmap-", dir=requested.parent))
+            if exact_path and requested.exists():
+                raise FileExistsError(str(requested))
+            staging = Path(temp)
+            session.export_colmap(str(staging), 4_000_000, frame_sel, binary=binary, undistort=undistort)
+            for index in count(1):
+                if cancel is not None and cancel.is_set():
+                    raise CancelledError()
+                target = requested if index == 1 else requested.with_name(f"{requested.name}_{index}")
+                try:
+                    target.mkdir()
+                except FileExistsError:
+                    if exact_path:
+                        raise
+                    continue
+                try:
+                    # Expose the sparse model only after all of its assets are present.
+                    for entry in sorted(staging.iterdir(), key=lambda entry: entry.name == "sparse"):
+                        if cancel is not None and cancel.is_set():
+                            raise CancelledError()
+                        entry.rename(target / entry.name)
+                except (OSError, CancelledError):
+                    shutil.rmtree(target)
+                    raise
+                return str(target)
 
-    def _start_colmap_export(self, export, *args, export_only: bool = False) -> None:
-        future = self.pool.submit(export, *args)
+    def _start_colmap_export(
+        self, target: Path, frame_sel, *, binary: bool, undistort: bool, export_only: bool = False,
+        allow_work_root: bool = False, exact_path: bool = False,
+    ) -> None:
+        cancel = Event()
+        future = self.pool.submit(
+            self._export_colmap_dataset, self.session, target, frame_sel,
+            binary=binary, undistort=undistort, cancel=cancel,
+            allow_work_root=allow_work_root, exact_path=exact_path,
+        )
+        self.dataset_export_cancel = cancel
         self.dataset_export_only = export_only
         self.handoff_phase = "exporting"
         self.status[5] = "running"
@@ -571,6 +613,7 @@ class SlamHandoffMixin:
         # Ensure SAM preview worker is closed and polled down to idle before training begins.
         self.sam.close()
         self.error = ""
+        self.exported_dataset_dir = ""
         explicit_export = bool(output_dir or self._cli_output_path)
         frame_sel = self.frame_selection_dict() if hasattr(self, "frame_selection_dict") else None
         if not explicit_export and self.session is not None and callable(getattr(self.session, "handoff_to_scene", None)):
@@ -601,12 +644,16 @@ class SlamHandoffMixin:
                 if log is not None and callable(getattr(log, "info", None)):
                     log.info(f"Capture: in-memory SLAM handoff unavailable ({exc}); falling back to disk COLMAP export")
 
-        target = output_dir or self._cli_output_path or _default_export_dir(self.capture_path)
-        self.dataset_dir = str(target)
-        if os.path.isdir(self.dataset_dir):
-            shutil.rmtree(self.dataset_dir, ignore_errors=True)
-        os.makedirs(self.dataset_dir, exist_ok=True)
-        self._start_colmap_export(self.session.export_colmap, self.dataset_dir, 4_000_000, frame_sel)
+        override = os.environ.get("LFS_CAPTURE_EXPORT_DIR", "").strip()
+        if explicit_export:
+            target = Path(output_dir or self._cli_output_path)
+        else:
+            parent, name = _capture_dataset_location(self.capture_path)
+            target = (Path(override) if override else parent) / name
+        self._start_colmap_export(
+            target, frame_sel, binary=True, undistort=False,
+            allow_work_root=not explicit_export and not override, exact_path=explicit_export,
+        )
 
     def open_training_tab(self) -> None:
         try:
@@ -617,6 +664,7 @@ class SlamHandoffMixin:
     def _poll_handoff(self) -> None:
         if self.handoff_phase == "exporting" and self.export_future is not None and self.export_future.done():
             fut, self.export_future = self.export_future, None
+            self.dataset_export_cancel = None
             try:
                 result = fut.result()
             except Exception as error:
@@ -631,6 +679,7 @@ class SlamHandoffMixin:
                 self.status[5] = "done"
                 self.touch()
                 return
+            self.dataset_dir = str(result)
             masks_dir = os.path.join(self.dataset_dir, "masks")
             has_masks = os.path.isdir(masks_dir) and any(os.scandir(masks_dir))
             self._configure_training_params_for_handoff(has_masks=has_masks)

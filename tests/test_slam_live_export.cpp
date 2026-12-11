@@ -1,5 +1,6 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "../src/io/formats/colmap.hpp"
 #include "../src/slam/colmap_export.hpp"
 #include "../src/slam/depth.hpp"
 #include "../src/slam/engine/map.hpp"
@@ -984,30 +985,49 @@ TEST(SlamColmapExport, TextExportUndistortsImagesAndMasksWithoutChangingOriginal
     EXPECT_FALSE(fs::exists(sparse / "cameras.bin"));
     EXPECT_TRUE(fs::is_regular_file(sparse / "images.txt"));
     EXPECT_TRUE(fs::is_regular_file(sparse / "points3D.txt"));
-    std::ifstream cameras(sparse / "cameras.txt");
-    std::string line;
-    while (std::getline(cameras, line) && line.starts_with('#')) {}
-    cameras.close();
-    std::istringstream camera_record(line);
-    int id = 0;
-    int rectified_width = 0;
-    int rectified_height = 0;
-    std::string model;
-    ASSERT_TRUE(camera_record >> id >> model >> rectified_width >> rectified_height);
-    EXPECT_EQ(model, "PINHOLE");
+    const auto binary = root / "binary";
+    ASSERT_NO_THROW(slam::exportColmapDataset(state, binary, 100, {}, nullptr, {.undistort = true}));
+    auto text_cameras = io::read_colmap_cameras_only(sparse);
+    auto binary_cameras = io::read_colmap_cameras_only(binary / "sparse" / "0");
+    ASSERT_TRUE(text_cameras);
+    ASSERT_TRUE(binary_cameras);
+    const auto& text_views = std::get<0>(*text_cameras);
+    const auto& binary_views = std::get<0>(*binary_cameras);
+    ASSERT_EQ(text_views.size(), 2u);
+    ASSERT_EQ(text_views.size(), binary_views.size());
+    for (size_t i = 0; i < text_views.size(); ++i) {
+        const auto& text = *text_views[i];
+        const auto& bin = *binary_views[i];
+        EXPECT_EQ(text.camera_model_type(), core::CameraModelType::PINHOLE);
+        EXPECT_EQ(text.camera_width(), bin.camera_width());
+        EXPECT_EQ(text.camera_height(), bin.camera_height());
+        EXPECT_FLOAT_EQ(text.focal_x(), bin.focal_x());
+        EXPECT_FLOAT_EQ(text.focal_y(), bin.focal_y());
+        EXPECT_FLOAT_EQ(text.center_x(), bin.center_x());
+        EXPECT_FLOAT_EQ(text.center_y(), bin.center_y());
+        EXPECT_EQ(text.world_view_transform().cpu().to_vector(), bin.world_view_transform().cpu().to_vector());
+    }
 
     const auto rectified = out / "images" / "frame.png";
     const auto rectified_mask = out / "masks" / "frame.png";
     const auto [image_w, image_h, image_channels] = core::get_image_info(rectified);
     const auto [mask_w, mask_h, mask_channels] = core::get_image_info(rectified_mask);
-    EXPECT_EQ(image_w, rectified_width);
-    EXPECT_EQ(image_h, rectified_height);
+    EXPECT_EQ(image_w, text_views.front()->camera_width());
+    EXPECT_EQ(image_h, text_views.front()->camera_height());
     EXPECT_EQ(image_channels, 3);
     EXPECT_EQ(mask_w, image_w);
     EXPECT_EQ(mask_h, image_h);
     EXPECT_EQ(mask_channels, 1);
     EXPECT_FALSE(fs::equivalent(original, rectified));
     EXPECT_FALSE(fs::equivalent(mask, rectified_mask));
+
+    state.cameras.front().colmap_model_id = 7; // FOV
+    state.cameras.front().colmap_width = width;
+    state.cameras.front().colmap_height = height;
+    state.cameras.front().colmap_params = {72.0, 75.0, 43.2, 27.6, 0.1};
+    const auto rejected = root / "rejected";
+    EXPECT_THROW(slam::exportColmapDataset(state, rejected, 100, {}, nullptr, {.undistort = true}), std::runtime_error);
+    EXPECT_FALSE(fs::exists(rejected));
     fs::remove_all(root);
 }
 

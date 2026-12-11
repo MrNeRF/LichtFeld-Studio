@@ -104,24 +104,6 @@ def _capture_dataset_location(capture_path: str) -> tuple[Path, str]:
     return target_parent, dataset_name
 
 
-def _default_export_dir(capture_path: str) -> str:
-    target_parent, dataset_name = _capture_dataset_location(capture_path)
-    override = os.environ.get("LFS_CAPTURE_EXPORT_DIR", "").strip()
-    if override:
-        base = Path(override) / dataset_name
-        base.mkdir(parents=True, exist_ok=True)
-        return str(base)
-
-    candidate = target_parent / dataset_name
-    try:
-        candidate.mkdir(parents=True, exist_ok=True)
-        return str(candidate)
-    except OSError:
-        fallback = Path(_work_root()) / "exports" / dataset_name
-        fallback.mkdir(parents=True, exist_ok=True)
-        return str(fallback)
-
-
 class CameraDirector:
     """Eased viewport moves and gentle orbits in visualizer (Y-up) coordinates."""
 
