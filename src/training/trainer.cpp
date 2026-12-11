@@ -9883,12 +9883,13 @@ namespace lfs::training {
                         // blank walls, smooth water, or dark parapet-shadowed floors with zero initial points).
                         // Collects interior void seeds during milestone windows and injects them on the next
                         // exclusive refine boundary by recycling dead low-opacity slots (zero cap growth).
+                        const int void_seed_cutoff = std::min(
+                            10080, std::max(2600, static_cast<int>((step_params.stop_refine * 6u) / 10u)));
                         const bool in_void_seed_window =
-                            lidar_solid_labels_valid
-                                ? (iter >= 2400 && iter <= 12000 && (iter % 8 == 0))
-                                : (((iter >= 2400 && iter <= 2580) || (iter >= 4400 && iter <= 4580) ||
-                                    (iter >= 6900 && iter <= 7080) || (iter >= 9900 && iter <= 10080)) &&
-                                   (iter % 4 == 0));
+                            iter <= void_seed_cutoff &&
+                            ((iter >= 2400 && iter <= 2580) || (iter >= 4400 && iter <= 4580) ||
+                             (iter >= 6900 && iter <= 7080) || (iter >= 9900 && iter <= 10080)) &&
+                            (iter % (lidar_solid_labels_valid ? 6 : 4) == 0);
                         if (in_void_seed_window && pending_void_log_scales_.size() < 512 && !in_popspa &&
                             !in_sparsification && fast_ctx.has_value() && fast_ctx->tile_x_offset == 0 &&
                             fast_ctx->tile_y_offset == 0 &&
@@ -9939,6 +9940,13 @@ namespace lfs::training {
                                 if (void_cells.size() >= 8) {
                                     const auto depth_cpu = output.depth.cpu().contiguous();
                                     const auto gt_cpu = gt_image.cpu().contiguous();
+                                    lfs::core::Tensor lidar_sd_cpu;
+                                    const float* lidar_sdp = nullptr;
+                                    if (lidar_solid_labels_valid && lidar_solid_depth_buffer_.is_valid() &&
+                                        lidar_solid_depth_buffer_.numel() == static_cast<size_t>(vw * vh)) {
+                                        lidar_sd_cpu = lidar_solid_depth_buffer_.cpu().contiguous();
+                                        lidar_sdp = lidar_sd_cpu.ptr<float>();
+                                    }
                                     const float* dp = depth_cpu.ptr<float>();
                                     const bool gt_is_u8 = (gt_cpu.dtype() == lfs::core::DataType::UInt8);
                                     const float* gp_f32 = gt_is_u8 ? nullptr : gt_cpu.ptr<float>();
@@ -9966,49 +9974,59 @@ namespace lfs::training {
                                          ci += stride_c) {
                                         const int x = void_cells[ci].first;
                                         const int y = void_cells[ci].second;
-                                        std::vector<float> hit_depths;
-                                        hit_depths.reserve(8);
-                                        for (int di = 0; di < 8; ++di) {
-                                            for (int step = 8; step <= 288; step += 8) {
-                                                const int nx = x + kDirs[di][0] * step;
-                                                const int ny = y + kDirs[di][1] * step;
-                                                if (nx < 0 || nx >= vw || ny < 0 || ny >= vh)
-                                                    break;
-                                                const size_t nidx = static_cast<size_t>(ny) * vw + nx;
-                                                const float na = ap[nidx];
-                                                if (na > 0.50f) {
-                                                    const float nd = dp[nidx] / na;
-                                                    if (std::isfinite(nd) && nd > 0.5f && nd < 20000.0f)
-                                                        hit_depths.push_back(nd);
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        if (hit_depths.size() < 3)
-                                            continue;
-                                        std::sort(hit_depths.begin(), hit_depths.end());
-                                        const float d_min = hit_depths.front();
-                                        const float d_max = hit_depths.back();
-                                        float d_seed = hit_depths[hit_depths.size() / 2];
-                                        if (d_max > 2.2f * d_min) {
-                                            // Layered void (e.g. valley fog between close grass and far mountains):
-                                            // place far-biased behind foreground so it never occludes foreground surfaces.
-                                            const size_t p80 = std::min(hit_depths.size() - 1, (hit_depths.size() * 4) / 5);
-                                            const float d_hi = hit_depths[p80];
-                                            const float d_lo = hit_depths[hit_depths.size() / 2];
-                                            d_seed = std::exp(0.5f * (std::log(d_lo) + std::log(d_hi)));
-                                            d_seed = std::clamp(d_seed, 2.0f * d_min, 0.90f * d_max);
-                                        }
+                                        const size_t pidx = static_cast<size_t>(y) * vw + x;
                                         const float rx = (static_cast<float>(x) + 0.5f - cx) / fx;
                                         const float ry = (static_cast<float>(y) + 0.5f - cy) / fy;
                                         const float rz = 1.0f;
+                                        float d_seed = 0.0f;
+                                        if (lidar_sdp != nullptr) {
+                                            const float sd = lidar_sdp[pidx];
+                                            if (std::isfinite(sd) && sd > 0.25f && sd < 20000.0f) {
+                                                // lidar_solid_depth_buffer_ stores radial distance; convert to camera Z.
+                                                d_seed = sd / std::sqrt(rx * rx + ry * ry + 1.0f);
+                                            }
+                                        }
+                                        if (d_seed <= 0.0f) {
+                                            std::vector<float> hit_depths;
+                                            hit_depths.reserve(8);
+                                            for (int di = 0; di < 8; ++di) {
+                                                for (int step = 8; step <= 288; step += 8) {
+                                                    const int nx = x + kDirs[di][0] * step;
+                                                    const int ny = y + kDirs[di][1] * step;
+                                                    if (nx < 0 || nx >= vw || ny < 0 || ny >= vh)
+                                                        break;
+                                                    const size_t nidx = static_cast<size_t>(ny) * vw + nx;
+                                                    const float na = ap[nidx];
+                                                    if (na > 0.50f) {
+                                                        const float nd = dp[nidx] / na;
+                                                        if (std::isfinite(nd) && nd > 0.5f && nd < 20000.0f)
+                                                            hit_depths.push_back(nd);
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            if (hit_depths.size() < 3)
+                                                continue;
+                                            std::sort(hit_depths.begin(), hit_depths.end());
+                                            const float d_min = hit_depths.front();
+                                            const float d_max = hit_depths.back();
+                                            d_seed = hit_depths[hit_depths.size() / 2];
+                                            if (!lidar_solid_labels_valid && d_max > 2.2f * d_min) {
+                                                // SfM layered void (e.g. valley fog between close grass and far mountains):
+                                                // place far-biased behind foreground so it never occludes foreground surfaces.
+                                                const size_t p80 = std::min(hit_depths.size() - 1, (hit_depths.size() * 4) / 5);
+                                                const float d_hi = hit_depths[p80];
+                                                const float d_lo = hit_depths[hit_depths.size() / 2];
+                                                d_seed = std::exp(0.5f * (std::log(d_lo) + std::log(d_hi)));
+                                                d_seed = std::clamp(d_seed, 2.0f * d_min, 0.90f * d_max);
+                                            }
+                                        }
                                         const float wx = W2C[0] * rx + W2C[4] * ry + W2C[8] * rz;
                                         const float wy = W2C[1] * rx + W2C[5] * ry + W2C[9] * rz;
                                         const float wz = W2C[2] * rx + W2C[6] * ry + W2C[10] * rz;
                                         pending_void_means_.push_back(Cc[0] + d_seed * wx);
                                         pending_void_means_.push_back(Cc[1] + d_seed * wy);
                                         pending_void_means_.push_back(Cc[2] + d_seed * wz);
-                                        const size_t pidx = static_cast<size_t>(y) * vw + x;
                                         const auto read_gt = [&](const size_t ch) -> float {
                                             const size_t off = ch * n_pix + pidx;
                                             return gt_is_u8
