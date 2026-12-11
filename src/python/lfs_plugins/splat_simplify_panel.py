@@ -130,7 +130,7 @@ class SplatSimplifyPanel(Panel):
         model.bind_func("simplify_target_count", lambda: f"{self._compute_simplify_target_count():,}")
         model.bind_func("simplify_output_name", self._simplify_output_name)
         model.bind_func("simplify_can_apply", self._can_run_simplify)
-        model.bind_func("simplify_temporal_blocked", self._temporal_source_selected)
+        model.bind_func("simplify_temporal_source", self._temporal_source_selected)
         model.bind_func("simplify_show_progress", lambda: self._simplify_task_active)
         model.bind_func("simplify_progress_value", lambda: self._simplify_progress_value)
         model.bind_func("simplify_progress_pct", self._simplify_progress_pct)
@@ -168,7 +168,7 @@ class SplatSimplifyPanel(Panel):
         self._handle = None
 
     def _active_splat_node(self):
-        return active_splat_node()
+        return active_splat_node(allow_sequence_frame=True)
 
     def _refresh_simplify_source(self, force: bool) -> bool:
         _node, source_name, source_count = self._active_splat_node()
@@ -303,7 +303,6 @@ class SplatSimplifyPanel(Panel):
             and self._simplify_original_count > 0
             and self._compute_simplify_target_count() > 0
             and not self._simplify_task_active
-            and not self._temporal_source_selected()
         )
 
     def _set_simplify_target_count(self, value):

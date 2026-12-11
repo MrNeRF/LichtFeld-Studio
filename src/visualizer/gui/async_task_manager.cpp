@@ -4631,10 +4631,15 @@ namespace lfs::vis::gui {
                     return std::unexpected(LOCF(lichtfeld::Strings::Runtime::NO_SPLAT_NODE_NAMED, source_name));
                 }
 
-                if (node->model->temporal_time_range.has_value())
+                const auto& scene = scene_manager->getScene();
+                const auto* parent = scene.getNodeById(node->parent_id);
+                if ((node->model->temporal_time_range && !node->model->has_temporal_motion()) ||
+                    (parent && parent->type == core::NodeType::PLY_SEQUENCE &&
+                     !scene.isNodeEffectivelyVisible(node->id)))
                     return std::unexpected(LOC("scene.temporal_operation_unavailable"));
 
-                const auto input_count = static_cast<int64_t>(node->model->size());
+                const auto input_count = static_cast<int64_t>(
+                    node->model->has_temporal_motion() ? node->model->visible_count() : node->model->size());
                 const auto target_count = std::clamp<int64_t>(
                     static_cast<int64_t>(std::ceil(std::clamp(options.ratio, 0.0, 1.0) * static_cast<double>(input_count))),
                     int64_t{1},

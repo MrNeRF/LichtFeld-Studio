@@ -39,7 +39,7 @@ def _install_lf_stub(monkeypatch):
     )
     panel_height_mode = SimpleNamespace(FILL="fill", CONTENT="content")
     panel_option = SimpleNamespace(DEFAULT_CLOSED="DEFAULT_CLOSED", HIDE_HEADER="HIDE_HEADER")
-    node_type = IntEnum("NodeType", {"SPLAT": 20})
+    node_type = IntEnum("NodeType", {"SPLAT": 20, "PLY_SEQUENCE": 21})
 
     state = SimpleNamespace(
         selected_name="",
@@ -55,6 +55,9 @@ def _install_lf_stub(monkeypatch):
     class _SceneStub:
         def get_node(self, name):
             return state.nodes.get(name)
+
+        def get_node_by_id(self, node_id):
+            return state.nodes.get(node_id)
 
     lf_stub = ModuleType("lichtfeld")
     lf_stub.scene = SimpleNamespace(NodeType=node_type)
@@ -283,3 +286,19 @@ def test_simplify_cancel_closes_idle_window_without_cancelling_job(rendering_pan
     panel._on_simplify_cancel()
     assert enabled_calls == [("lfs.splat_simplify", False)]
     assert state.cancel_calls == 0
+
+
+def test_simplify_uses_the_displayed_sequence_frame(rendering_panel_module):
+    module, state = rendering_panel_module
+    from lichtfeld import scene
+    state.selected_name = "Sequence"
+    state.nodes["Sequence"] = SimpleNamespace(
+        type=scene.NodeType.PLY_SEQUENCE, visible=True, children=[1, 2])
+    state.nodes[1] = _make_splat_node(scene.NodeType.SPLAT, "hidden", 100)
+    state.nodes[1].visible = False
+    state.nodes[2] = _make_splat_node(scene.NodeType.SPLAT, "displayed", 200)
+    state.nodes[2].visible = True
+    panel = module.SplatSimplifyPanel()
+    panel._refresh_simplify_source(force=True)
+    panel._start_simplify()
+    assert state.simplify_calls[0][0] == "displayed"

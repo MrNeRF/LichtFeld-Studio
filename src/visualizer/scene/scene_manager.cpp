@@ -6337,6 +6337,13 @@ namespace lfs::vis {
             training_enabled = source->training_enabled;
             if (source->parent_id != core::NULL_NODE) {
                 parent_id = source->parent_id;
+                if (const auto* parent = scene_.getNodeById(parent_id);
+                    parent && parent->type == core::NodeType::PLY_SEQUENCE) {
+                    // A derived still must not become an extra frame in the player's sequence.
+                    parent_id = parent->parent_id;
+                    local_transform = parent->local_transform.get() * local_transform;
+                    visible = parent->visible.get();
+                }
                 if (const auto* parent = scene_.getNodeById(parent_id)) {
                     parent_name = parent->name;
                 }
