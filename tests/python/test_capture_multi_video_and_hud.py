@@ -54,7 +54,103 @@ def capture_modules():
             hud=hud_mod,
             rail=rail_mod,
             timeline=tl_mod,
+            legacy=importlib.import_module(f"{package.__name__}.slam_panel"),
         )
+
+
+def test_capture_device_preview_does_not_touch_occupied_scene(capture_modules, monkeypatch):
+    lf = capture_modules.lf
+    scene = SimpleNamespace(add_point_cloud=Mock(), remove_node=Mock())
+    monkeypatch.setattr(lf, "has_scene", lambda: True)
+    monkeypatch.setattr(lf, "get_scene", lambda: scene, raising=False)
+    monkeypatch.setattr(lf, "get_render_settings", Mock(), raising=False)
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = SimpleNamespace(has_preview_point_cloud=True, load_preview_point_cloud=Mock())
+    ctrl._start_preview_analysis = Mock()
+    ctrl.frame_bounds = Mock()
+    ctrl._start_background_analysis()
+    ctrl._show_device_preview(object(), object(), ((0, 0, 0), (1, 1, 1)))
+
+    assert "cloud" not in ctrl._jobs
+    ctrl.source.load_preview_point_cloud.assert_not_called()
+    ctrl._start_preview_analysis.assert_called_once()
+    scene.add_point_cloud.assert_not_called()
+    scene.remove_node.assert_not_called()
+    lf.get_render_settings.assert_not_called()
+    ctrl.frame_bounds.assert_not_called()
+
+
+@pytest.fixture
+def legacy_tracking(capture_modules, monkeypatch):
+    lf = capture_modules.lf
+    native_session = SimpleNamespace(snapshot=lambda *_: None, start=Mock())
+    publisher = SimpleNamespace(name="", publish=lambda *_: False, render_cache_stats=lambda: {})
+    monkeypatch.setattr(lf, "slam", SimpleNamespace(
+        Session=lambda: native_session, ScenePublisher=lambda: publisher,
+        RecordingPlayback=Mock, MOGE_PRODUCTION_TOKENS=1500,
+    ), raising=False)
+    panel = capture_modules.legacy.SlamPanel()
+    panel._video = "source.mp4"
+    panel._metadata = {"tracking_calibration_ready": True}
+    panel._update_viewport = lambda *_: False
+    panel._handle = SimpleNamespace(dirty_all=Mock())
+    return panel, native_session
+
+
+def test_legacy_tracking_rechecks_project_before_start_and_refreshes_when_closed(
+    capture_modules, legacy_tracking, monkeypatch,
+):
+    panel, session = legacy_tracking
+    lf = capture_modules.lf
+    monkeypatch.setattr(lf, "has_scene", lambda: True)
+    capture_modules.legacy.start_tracking()
+    session.start.assert_not_called()
+    assert panel._tracking_unavailable_reason() == "capture.err_slam_project_open"
+    panel.on_update(None)
+    panel._handle.dirty_all.reset_mock()
+
+    monkeypatch.setattr(lf, "has_scene", lambda: False)
+    assert panel.on_update(None)
+    panel._handle.dirty_all.assert_called_once()
+    assert panel._tracking_unavailable_reason() == ""
+    assert not panel.on_update(None)
+
+
+def test_legacy_tracking_restarts_only_with_its_own_subtree(
+    capture_modules, legacy_tracking, monkeypatch,
+):
+    panel, session = legacy_tracking
+    lf = capture_modules.lf
+    root = SimpleNamespace(id=1, uuid="owned", parent_id=-1, children=[2])
+    camera_group = SimpleNamespace(id=2, children=[3])
+    camera = SimpleNamespace(id=3, children=[])
+    nodes = [root, camera_group, camera]
+    scene = SimpleNamespace(
+        get_node=lambda name: root if name == "Camera Tracking" else None,
+        get_nodes=lambda: nodes,
+        has_training_data=lambda: True,
+    )
+    monkeypatch.setattr(lf, "has_scene", lambda: True)
+    monkeypatch.setattr(lf, "get_scene", lambda: scene, raising=False)
+    panel._published_root = ("Camera Tracking", "owned")
+
+    nodes.append(SimpleNamespace(id=4, children=[]))
+    capture_modules.legacy.start_tracking()
+    session.start.assert_not_called()
+    nodes.pop()
+    root.uuid = "replacement"
+    capture_modules.legacy.start_tracking()
+    session.start.assert_not_called()
+    root.uuid = "owned"
+    monkeypatch.setattr(lf, "project_has_path", lambda: True, raising=False)
+    capture_modules.legacy.start_tracking()
+    session.start.assert_not_called()
+    monkeypatch.setattr(lf, "project_has_path", lambda: False)
+
+    capture_modules.legacy.start_tracking()
+
+    session.start.assert_called_once()
+    assert panel._state["running"]
 
 
 def test_dataset_export_keeps_existing_folder_and_stays_in_capture(capture_modules, monkeypatch, tmp_path):
