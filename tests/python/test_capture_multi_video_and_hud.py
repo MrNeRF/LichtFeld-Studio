@@ -58,6 +58,49 @@ def capture_modules():
         )
 
 
+def test_capture_source_prompts_before_preparation_in_an_occupied_project(capture_modules, monkeypatch):
+    lf = capture_modules.lf
+    monkeypatch.setattr(lf, "has_scene", lambda: True)
+    dialog = Mock()
+    monkeypatch.setattr(lf.ui, "confirm_dialog", dialog, raising=False)
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl._open_source = Mock()
+    project_switch = Mock()
+    package = capture_modules.controller.__package__.rsplit(".", 1)[0]
+    monkeypatch.setitem(sys.modules, f"{package}.file_menu",
+                        SimpleNamespace(new_project_with_confirmation=project_switch))
+
+    ctrl.open("source.insv", auto_start=True)
+
+    ctrl._open_source.assert_not_called()
+    _, message, buttons, confirm = dialog.call_args.args
+    assert message == "capture.capture_requires_new_project"
+    assert buttons == ["menu.file.new_project", "common.cancel"]
+    confirm("common.cancel")
+    project_switch.assert_not_called()
+    confirm("menu.file.new_project")
+    project_switch.assert_called_once()
+    ctrl._open_source.assert_not_called()
+
+    monkeypatch.setattr(lf, "has_scene", lambda: False)
+    ctrl.open("source.insv", auto_start=True)
+    ctrl._open_source.assert_called_once()
+
+
+def test_extract_video_frames_can_prepare_an_occupied_project(capture_modules, monkeypatch):
+    lf = capture_modules.lf
+    monkeypatch.setattr(lf, "has_scene", lambda: True)
+    dialog = Mock()
+    monkeypatch.setattr(lf.ui, "confirm_dialog", dialog, raising=False)
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl._open_source = Mock()
+
+    ctrl.open("source.mp4", initial_stage=2)
+
+    dialog.assert_not_called()
+    ctrl._open_source.assert_called_once()
+
+
 def test_capture_device_preview_does_not_touch_occupied_scene(capture_modules, monkeypatch):
     lf = capture_modules.lf
     scene = SimpleNamespace(add_point_cloud=Mock(), remove_node=Mock())
@@ -1114,7 +1157,7 @@ def test_capture_blocks_start_in_an_occupied_project(capture_modules, training, 
 
     ctrl.start_slam()
 
-    assert ctrl.error == "capture.err_slam_project_open"
+    assert ctrl.error == "capture.err_slam_prepared_project_open"
     assert ctrl.session is None
     ctrl._stop_timeline_transport.assert_not_called()
     lf.slam.Session.assert_not_called()
@@ -1381,6 +1424,42 @@ def test_capture_video_drop_and_recents_append_to_active_source(capture_modules,
     args = controller._open_source.call_args.args
     assert args[0] == (controller.video_paths[0], str(Path("single.mp4").resolve()))
     assert args[-2:] == (True, None)
+
+
+@pytest.mark.parametrize("from_recents", [False, True])
+def test_capture_can_add_videos_to_extraction_in_occupied_project(capture_modules, monkeypatch, from_recents):
+    from concurrent.futures import Future
+
+    lf = capture_modules.lf
+    monkeypatch.setattr(lf, "has_scene", lambda: True)
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = active = object()
+    ctrl.source_kind = "video"
+    ctrl.stage = 2
+    ctrl.video_paths = [str(Path("first.mp4").resolve())]
+    ctrl.mask_presets = ctrl._default_mask_presets(ctrl.is_fisheye)
+    ctrl._open_source = Mock()
+    capture = importlib.import_module(capture_modules.controller.__package__)
+    if from_recents:
+        classify = Mock()
+        monkeypatch.setattr(lf, "slam", SimpleNamespace(classify_capture_drop=classify), raising=False)
+        monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+        probe = Future()
+        ctrl.pool = Mock()
+        ctrl.pool.submit.return_value = probe
+        capture_modules.rail.CaptureRailPanel()._open_recent("second.mp4")
+        ctrl.pool.submit.assert_called_once_with(classify, ["second.mp4"])
+        probe.set_result(dict(videos=["second.mp4"], mcap=[], image_sequences=[], calibration="",
+                              masks=[], is_clean_slam_drop=True))
+        assert ctrl._poll_jobs()
+    else:
+        monkeypatch.setattr(capture, "pick_capture_paths", lambda: ["second.mp4"])
+        ctrl.add_videos()
+
+    ctrl._open_source.assert_called_once()
+    assert ctrl._open_source.call_args.args[0] == tuple(str(Path(p).resolve()) for p in ("first.mp4", "second.mp4"))
+    assert ctrl.source is active
+    assert not ctrl.error
 
 
 def test_capture_mixed_append_drop_reuses_classification(capture_modules, monkeypatch, tmp_path):

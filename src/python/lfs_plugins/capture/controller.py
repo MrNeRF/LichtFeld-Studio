@@ -327,15 +327,37 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             })
         return rows
 
+    def _confirm_capture_project(self) -> bool:
+        if not self._project_blocks_capture():
+            return False
+        if self.source is not None:
+            self.error = lf.ui.tr("capture.err_slam_prepared_project_open")
+            self.touch()
+        else:
+            tr = lf.ui.tr
+            new_project = tr("menu.file.new_project")
+
+            def confirm(button):
+                if button == new_project and self._project_blocks_capture():
+                    from ..file_menu import new_project_with_confirmation
+
+                    new_project_with_confirmation()
+
+            lf.ui.confirm_dialog(
+                tr("capture.stage_source"), tr("capture.capture_requires_new_project"),
+                [new_project, tr("common.cancel")], confirm,
+            )
+        return True
+
     def pick_folder(self) -> None:
-        if self.source_change_blocked():
+        if self.source_change_blocked() or self._confirm_capture_project():
             return
         path = lf.ui.open_folder_dialog()
         if path:
             self.open(path)
 
     def pick_file(self) -> None:
-        if self.source_change_blocked():
+        if self.source_change_blocked() or self._confirm_capture_project():
             return
         from . import pick_capture_paths
 
@@ -662,6 +684,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             if (bundle and bundle["videos"] and bundle["is_clean_slam_drop"] and
                     not (bundle["mcap"] or bundle["image_sequences"] or bundle["calibration"] or bundle["masks"])):
                 self.append_videos(bundle["videos"])
+                return
+            # Video list edits reopen the composite source. Extract Video Frames
+            # enters at Range. Neither operation requires starting SLAM.
+            requires_project = auto_start or (initial_stage == 1 and not video_paths_only)
+            if has_primary and requires_project and self._confirm_capture_project():
                 return
             if on_commit is not None:
                 self._confirm_source_change(
