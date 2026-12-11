@@ -141,6 +141,14 @@ namespace lfs::training {
         virtual size_t append_external_zone_b_seeds(const std::vector<float>& /*means*/,
                                                     const std::vector<float>& /*colors*/,
                                                     const std::vector<float>& /*log_scales*/) { return 0; }
+        // Recycles lowest-opacity non-frozen slots with interior sealed-foreground void seeds
+        // (works even at max_cap with zero extra allocation). Returns count injected.
+        virtual size_t replace_lowest_opacity_with_seeds(const std::vector<float>& /*means*/,
+                                                         const std::vector<float>& /*colors*/,
+                                                         const std::vector<float>& /*log_scales*/,
+                                                         float /*opacity*/ = 0.25f) { return 0; }
+        // Optional predicate invoked before blob-seed injection; returns true to reject a seed (e.g. sky clouds).
+        virtual void set_blob_seed_reject_filter(std::function<bool(const float[3], const float[3])> /*fn*/) {}
     };
 
     class TemporalMotionState;

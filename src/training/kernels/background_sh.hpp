@@ -53,8 +53,37 @@ namespace lfs::training::kernels {
         float lower_target = 0.20f;
     };
 
-    // out [3, H, W] = max(0.5 + sum_k coeffs[k] Y_k, 0) per channel, coeffs [K, 3] for degree 0..3. With a mask, kept
-    // pixels blend in kept_background [3, H, W] by their kept share.
+    struct SkyResidualGrid {
+        const float* res_rgb = nullptr; // [height, width, 3] CUDA Float32
+        const float* prior_p = nullptr; // optional [prior_el_bins, prior_az_bins] CUDA Float32 (SfM support gate)
+        int width = 0;
+        int height = 0;
+        float el_min = -0.04f;
+        int prior_az_bins = 0;
+        int prior_el_bins = 0;
+        float e1[3] = {1.0f, 0.0f, 0.0f};
+        float e2[3] = {0.0f, 0.0f, 1.0f};
+        float u[3] = {0.0f, -1.0f, 0.0f};
+        float strength = 0.0f; // 0 during warmup, ramps to 1.0
+    };
+
+    struct SkyResidualAdam {
+        float lr = 0.008f;
+        float beta1 = 0.9f;
+        float beta2 = 0.999f;
+        float eps = 1e-8f;
+        float bias_correction1_rcp = 1.0f;
+        float bias_correction2_sqrt_rcp = 1.0f;
+        float lambda_tv = 1.5e-4f;
+        float tv_eps = 2.0e-3f;
+        float lambda_l2 = 1.0e-4f;
+        float min_hits = 2.0f;
+        float unhit_decay = 0.9995f;
+        float el_min = -0.04f;
+    };
+
+    // out [3, H, W] = max(0.5 + sum_k coeffs[k] Y_k + G(d)*R_sky(d), 0) per channel, coeffs [K, 3] for degree 0..3.
+    // With a mask, kept pixels blend in kept_background [3, H, W] by their kept share.
     void launch_background_sh_forward(
         const float* coeffs,
         int degree,
@@ -62,12 +91,11 @@ namespace lfs::training::kernels {
         const BackgroundShMask& mask,
         const float* kept_background,
         float* out,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        const SkyResidualGrid* residual = nullptr);
 
-    // Adds dL/d(coeffs) [K, 3] for a render composited as image = colour + (1 - alpha) * background, from
-    // grad_image [3, H, W] = dL/d(image) and alpha [H, W]. Each block adds its sum once per coefficient.
-    // When allow_negative_recovery is true, clamped channels (raw <= 0) whose gradient pulls upward (photo_g < 0)
-    // still pass gradient so open skies cannot trap in dead ReLU regions.
+    // Adds dL/d(coeffs) [K, 3] (and optionally dL/d(R_sky) [H, W, 3] + hit weights [H, W]) for a render composited
+    // as image = colour + (1 - alpha) * background, from grad_image [3, H, W] = dL/d(image) and alpha [H, W].
     void launch_background_sh_backward(
         const float* coeffs,
         int degree,
@@ -77,7 +105,10 @@ namespace lfs::training::kernels {
         const float* alpha,
         float* grad_coeffs,
         bool allow_negative_recovery = true,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        const SkyResidualGrid* residual = nullptr,
+        float* grad_residual = nullptr,
+        float* residual_hits = nullptr);
 
     // One Adam step on state [3, K, 3] (coefficients, first and second moments) from grad [K, 3], which it clears.
     // Adds exact gradients of the convex anchor, Dirichlet l(l+1) smoothness, and 4pi positive-floor hinge regularizers
@@ -89,6 +120,90 @@ namespace lfs::training::kernels {
         const float* y_sphere,
         int num_coeffs,
         const BackgroundShAdam& adam,
+        cudaStream_t stream = nullptr);
+
+    // One hit-gated Adam + cosine-weighted edge-preserving spherical TV step on residual [3, H, W, 3].
+    void launch_background_sh_res_adam(
+        float* state,
+        float* grad,
+        float* hits,
+        int width,
+        int height,
+        const SkyResidualAdam& adam,
+        cudaStream_t stream = nullptr);
+
+    // Bakes gated effective residual G(d) * R_sky(d) into out_baked [H, W, 3] for snapshots & shell export.
+    void launch_bake_sky_residual(
+        const SkyResidualGrid& residual,
+        float* out_baked,
+        cudaStream_t stream = nullptr);
+
+    struct SfmSkyPriorGrid {
+        const float* p_sky = nullptr;   // [el_bins, az_bins] float32 in [0, 1]
+        const float* rgb_sky = nullptr; // [el_bins, az_bins, 3] float32 in [0, 1]
+        float e1[3] = {1.0f, 0.0f, 0.0f};
+        float e2[3] = {0.0f, 0.0f, 1.0f};
+        float u[3] = {0.0f, -1.0f, 0.0f};
+        int az_bins = 64;
+        int el_bins = 32;
+    };
+
+    // Builds 3-state per-pixel SfM foreground/sky masks directly on GPU using the multi-view
+    // parallax sky prior + SH3 (+ optional R_sky) radiance + smoothness + mountain-occlusion column scan.
+    void launch_build_sfm_sky_masks(
+        const float* coeffs,
+        int degree,
+        const BackgroundShCamera& camera,
+        const SfmSkyPriorGrid& prior,
+        const float* photo_chw,
+        uint8_t* raw_scratch,
+        uint8_t* clear_scratch,
+        uint8_t* fg_seal_out,
+        uint8_t* fg_bwd_out,
+        float* seal_depth_out,
+        cudaStream_t stream = nullptr,
+        const SkyResidualGrid* residual = nullptr);
+
+    // Accumulates per-splat multi-view sky/FG visibility votes for sky-floater pruning.
+    void launch_accumulate_sky_floater_votes(
+        const float* means,
+        const float* raw_opacities,
+        const uint8_t* zone_flags,
+        int zone_flags_n,
+        const bool* core_mask,
+        int core_mask_n,
+        size_t num_splats,
+        const BackgroundShCamera& camera,
+        const float* seal_depth,
+        const uint8_t* fg_bwd,
+        const float* rendered_alpha,
+        const float* rendered_depth,
+        const float cam_center[3],
+        const float cap_center[3],
+        float min_cap_radius,
+        const float up_axis[3],
+        uint32_t* vis_cnt,
+        uint32_t* sky_cnt,
+        uint32_t* fg_cnt,
+        cudaStream_t stream = nullptr);
+
+    // Suppresses splats unanimously observed inside eroded OPEN_SKY whose DC color matches sky/clouds.
+    void launch_suppress_sky_floaters(
+        const float* means,
+        const float* sh0,
+        float* raw_opacities,
+        const uint32_t* vis_cnt,
+        const uint32_t* sky_cnt,
+        const uint32_t* fg_cnt,
+        size_t num_splats,
+        const float* coeffs,
+        int degree,
+        const SkyResidualGrid* residual,
+        const float cap_center[3],
+        int min_vis,
+        float min_sky_ratio,
+        float far_uncond_radius,
+        uint32_t* out_killed_count,
         cudaStream_t stream = nullptr);
 
 } // namespace lfs::training::kernels

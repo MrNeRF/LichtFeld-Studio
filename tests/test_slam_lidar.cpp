@@ -823,6 +823,82 @@ TEST(LidarSessionEndToEndTest, CpuOnlyStationarySessionFinishesCleanlyAndNeverWr
     EXPECT_EQ(cancel_state.state, "Stopped");
 }
 
+TEST(LidarSessionEndToEndTest, DelayedValidScansBootstrapSurfelMapWithoutDeadlock) {
+    // Regression test for startup deadlock: when the first >= 5 LiDAR scans contain only invalid/occluded
+    // returns (leaving surfel_map empty past scans_processed >= 5), subsequent valid scans MUST still
+    // bootstrap the surfel map and dense cloud instead of deadlocking at 0 map points.
+    ScopedTempDir tmp("e2e_delayed_seed");
+    const auto cap_dir = tmp.path / "synth_capture";
+    const auto mcap_path = cap_dir / "data" / "data_raw.mcap";
+    const auto cal_path = cap_dir / "info" / "calibration.json";
+
+    const std::string cal_json = makeCalibrationJson(
+        Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(),
+        Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(),
+        Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero());
+    writeBytes(cal_path, std::vector<uint8_t>(cal_json.begin(), cal_json.end()));
+
+    const auto room = makeSyntheticRoomCloud();
+    std::vector<LivoxPoint> room_livox;
+    std::vector<LivoxPoint> blocked_livox;
+    room_livox.reserve(room.size());
+    blocked_livox.reserve(32);
+    for (size_t i = 0; i < room.size(); ++i) {
+        LivoxPoint lp;
+        lp.offset_time_ns = static_cast<uint32_t>((i * 90'000'000ULL) / room.size());
+        lp.x = static_cast<float>(room[i].x());
+        lp.y = static_cast<float>(room[i].y());
+        lp.z = static_cast<float>(room[i].z());
+        lp.reflectivity = 128;
+        lp.tag = 0;
+        lp.line = 0;
+        room_livox.push_back(lp);
+    }
+    for (size_t i = 0; i < 32; ++i) {
+        LivoxPoint bp;
+        bp.offset_time_ns = static_cast<uint32_t>((i * 90'000'000ULL) / 32u);
+        bp.x = 0.05f; // below min_range_m -> filtered out by filterLivoxScanInliers
+        bp.y = 0.0f;
+        bp.z = 0.0f;
+        bp.reflectivity = 10;
+        bp.tag = 0x10;
+        bp.line = 0;
+        blocked_livox.push_back(bp);
+    }
+
+    SyntheticMcapBuilder b;
+    b.schemas = {{1, "sensor_msgs/Imu", "ros1msg", ""}, {2, "livox_msgs/CustomMsg", "ros1msg", ""}};
+    b.channels = {{2, 1, "/livox/imu", "ros1"}, {3, 2, "/livox/lidar", "ros1"}};
+    SyntheticChunkSpec chunk;
+    const uint64_t t0 = 1'700'000'000'000'000'000ULL;
+    int scan_idx = 0;
+    for (int i = 0; i < 560; ++i) {
+        const uint64_t ti = t0 + uint64_t(i) * 5'000'000ULL;
+        chunk.messages.push_back({2, uint32_t(i), ti, ti, serializeRos1Imu(ti, {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0})});
+        if (i >= 100 && i % 20 == 0) {
+            const auto& pts = (scan_idx < 8) ? blocked_livox : room_livox;
+            chunk.messages.push_back({3, uint32_t(scan_idx), ti, ti, serializeLivoxCustomMsg(ti, ti, pts)});
+            ++scan_idx;
+        }
+    }
+    b.chunks = {std::move(chunk)};
+    writeBytes(mcap_path, b.build());
+
+    Options opts;
+    opts.video = cap_dir;
+    const auto meta = readTersusMvpS1Metadata(cap_dir, CameraVendor::Auto);
+    Snapshot state;
+    std::stop_source ss;
+    runLidarInertialSession(
+        opts, meta, state, ss.get_token(), std::chrono::steady_clock::now(),
+        [](Snapshot&) {}, [](std::stop_token) {});
+
+    EXPECT_EQ(state.state, "Finished");
+    EXPECT_TRUE(state.error.empty());
+    EXPECT_GE(state.tracked_frames, 15u);
+    EXPECT_GT(state.depth_point_count, 100u);
+}
+
 TEST(VisualLidarBaTest, RecoversExtrinsicPerturbationAndReducesReprojectionError) {
     // Two fisheye cameras with known factory extrinsics; inject a small 3mm / 0.25deg perturbation
     // into observations (representing true camera offset) and verify anchored BA recovers it.

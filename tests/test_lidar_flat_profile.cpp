@@ -3741,4 +3741,61 @@ namespace {
         EXPECT_LE(op.ptr<float>()[2], -9.5f);            // open air -> killed
     }
 
+    TEST(LidarFlatProfileTest, ForegroundSealMaskClassifiesSolidDepthSealedFgOpenSkyAndSilhouettes) {
+        constexpr int W = 32, H = 32;
+        // Partition the 32x32 image into 4 regions:
+        // - Top-left (y<16, x<16): verified OPEN_SKY (fg_render=0, fg_bwd=0, solid_depth=0)
+        // - Top-right (y<16, x>=16): porous-against-sky (fg_render=0, fg_bwd=255, solid_depth=0)
+        // - Bottom-left (y>=16, x<16): measured SOLID interior (fg_render=255, fg_bwd=255, solid_depth=4.5m)
+        // - Bottom-right (y>=16, x>=16): depth-less foreground (fg_render=255, fg_bwd=255, solid_depth=0)
+        std::vector<float> sd_h(static_cast<size_t>(H * W), 0.0f);
+        std::vector<uint8_t> fgr_h(static_cast<size_t>(H * W), 0u);
+        std::vector<uint8_t> fgb_h(static_cast<size_t>(H * W), 0u);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const size_t idx = static_cast<size_t>(y * W + x);
+                if (y < 16 && x >= 16) {
+                    fgb_h[idx] = 255u;
+                } else if (y >= 16 && x < 16) {
+                    sd_h[idx] = 4.5f;
+                    fgr_h[idx] = 255u;
+                    fgb_h[idx] = 255u;
+                } else if (y >= 16 && x >= 16) {
+                    fgr_h[idx] = 255u;
+                    fgb_h[idx] = 255u;
+                }
+            }
+        }
+        const Tensor sd = Tensor::from_vector(sd_h, {static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA);
+        const Tensor fgr = make_u8_cuda_tensor(fgr_h, {static_cast<size_t>(H), static_cast<size_t>(W)});
+        const Tensor fgb = make_u8_cuda_tensor(fgb_h, {static_cast<size_t>(H), static_cast<size_t>(W)});
+
+        Tensor out_seal, out_depth;
+        LidarPriorProjector::build_foreground_seal_mask(sd, fgr, fgb, out_seal, out_depth);
+        cudaDeviceSynchronize();
+
+        const auto seal_h = out_seal.cpu();
+        const auto depth_h = out_depth.cpu().to_vector();
+
+        // 1) Interior OPEN_SKY (6, 6): unsealed (0) and tagged -2.0f for OPEN_SKY carving.
+        EXPECT_EQ(seal_h.ptr<uint8_t>()[6 * W + 6], 0u);
+        EXPECT_FLOAT_EQ(depth_h[6 * W + 6], -2.0f);
+
+        // 2) Sky silhouette boundary (15, 6): adjacent to FG -> neutral (0, 0.0f), never carved!
+        EXPECT_EQ(seal_h.ptr<uint8_t>()[15 * W + 6], 0u);
+        EXPECT_FLOAT_EQ(depth_h[15 * W + 6], 0.0f);
+
+        // 3) Porous-against-sky interior (6, 24): unsealed (0) and neutral (0.0f).
+        EXPECT_EQ(seal_h.ptr<uint8_t>()[6 * W + 24], 0u);
+        EXPECT_FLOAT_EQ(depth_h[6 * W + 24], 0.0f);
+
+        // 4) Measured SOLID interior (24, 6): sealed (255) and keeps positive depth 4.5m.
+        EXPECT_EQ(seal_h.ptr<uint8_t>()[24 * W + 6], 255u);
+        EXPECT_FLOAT_EQ(depth_h[24 * W + 6], 4.5f);
+
+        // 5) Eroded depth-less FG interior (24, 24): sealed (255) and tagged -1.0f.
+        EXPECT_EQ(seal_h.ptr<uint8_t>()[24 * W + 24], 255u);
+        EXPECT_FLOAT_EQ(depth_h[24 * W + 24], -1.0f);
+    }
+
 } // namespace

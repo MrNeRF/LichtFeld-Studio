@@ -291,4 +291,24 @@ namespace lfs::training::mrnf_strategy {
     // the reach of every other row, as in launch_mrnf_covered_factor.
     void launch_mrnf_retire_key(const float* peak, const float* raw_opacities, float dead_peak, size_t N, float* key,
                                 void* stream = nullptr);
+
+    // Spatial cell-coverage guard for LiDAR raw-support splats: filters candidate victim rows so no
+    // occupied voxel cell of side `cell_size` drops below `min_cell_count` live raw-support splats or
+    // below `min_cell_area_m2` effective opaque tangent area. Off-surface (!raw_support) and low-opacity
+    // (<0.15) candidates are always accepted. Writes `accepted_mask[k]` for each `cand_rows[k]`.
+    void launch_filter_victims_by_cell_coverage(
+        const float* means,
+        const float* log_scales,
+        const float* raw_opacities,
+        const bool* raw_support,
+        const bool* free_mask,
+        const bool* already_pruned,
+        size_t N,
+        const int64_t* cand_rows,
+        size_t n_cand,
+        float cell_size,
+        int min_cell_count,
+        float min_cell_area_m2,
+        bool* accepted_mask,
+        void* stream = nullptr);
 } // namespace lfs::training::mrnf_strategy

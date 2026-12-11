@@ -285,9 +285,15 @@ namespace lfs::training::mrnf_strategy {
             const float op = d_sigmoid(raw_opacities[idx]);
             float eff_delta = opacity_delta;
             if constexpr (OpaquePreserving) {
-                // Protect solid opaque single-skin surfels while still decaying translucent floaters.
                 const float one_minus = fmaxf(1.0f - op, 0.0f);
-                eff_delta = opacity_delta * one_minus * one_minus;
+                if constexpr (ScaleRenderedOnly) {
+                    // LiDAR surfel mode: preserve gentle recycling on stale high-opacity surfels
+                    // while keeping strong decay on translucent floaters.
+                    eff_delta = opacity_delta * (0.35f + 0.65f * one_minus * one_minus);
+                } else {
+                    // Legacy non-LiDAR opaque-preserving decay.
+                    eff_delta = opacity_delta * one_minus * one_minus;
+                }
             }
             if (eff_delta != 0.0f || isinf(raw_opacities[idx])) {
                 raw_opacities[idx] = d_logit(op - eff_delta);
@@ -300,7 +306,16 @@ namespace lfs::training::mrnf_strategy {
                 return; // LiDAR surfel mode: never shrink unrendered walls/vaults into pinholes
         }
 
-        const float decay_factor = 1.0f - scale_decay * t_shrink;
+        const float decay_factor = [&]() {
+            float eff_scale_decay = scale_decay;
+            if constexpr (OpaquePreserving && ScaleRenderedOnly) {
+                // Protect solid opaque cobblestone/wall surfels from shrinking into micro-crack
+                // slivers while keeping strong scale decay on translucent floaters.
+                const float op_s = d_sigmoid(raw_opacities[idx]);
+                eff_scale_decay *= (0.15f + 0.85f * fmaxf(1.0f - op_s * op_s, 0.0f));
+            }
+            return 1.0f - eff_scale_decay * t_shrink;
+        }();
         for (int d = 0; d < 3; ++d) {
             const float scale = expf(log_scales[idx * 3 + d]) * decay_factor;
             log_scales[idx * 3 + d] = logf(fmaxf(scale, 1e-12f));

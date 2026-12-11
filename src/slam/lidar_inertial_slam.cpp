@@ -1096,6 +1096,8 @@ namespace lfs::slam {
         };
 
         size_t scans_processed = 0;
+        size_t seeded_map_scans = 0;
+        bool map_bootstrap_done = false;
         size_t degenerate_scans = 0;
         size_t innovation_rejected_scans = 0;
         double total_scan_ms = 0.0;
@@ -1156,8 +1158,11 @@ namespace lfs::slam {
                     calm_gravity_samples.push_back({scan_end_ns, a_up});
             }
 
+            if (!map_bootstrap_done && seeded_map_scans >= 5 && surfel_map.voxelCount() > 50)
+                map_bootstrap_done = true;
+            const bool map_bootstrapping = !map_bootstrap_done;
             const bool scan_reliable_for_map =
-                (scans_processed < 5) || (!upd.innovation_rejected && upd.inliers >= 30);
+                map_bootstrapping || (!upd.innovation_rejected && upd.inliers >= 30);
 
             if (scan_reliable_for_map) {
                 const double surfel_max_r2 = params.surfel_max_range_m * params.surfel_max_range_m;
@@ -1167,6 +1172,8 @@ namespace lfs::slam {
                     if (pb.squaredNorm() <= surfel_max_r2)
                         world_reg.push_back(nav.R * pb + nav.p);
                 }
+                if (!world_reg.empty())
+                    ++seeded_map_scans;
                 surfel_map.insert(world_reg);
                 surfel_map.finalizePlanes();
                 surfel_map.evictIfNeeded(nav.p);

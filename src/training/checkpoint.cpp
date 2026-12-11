@@ -320,6 +320,22 @@ namespace lfs::training {
             snapshot.revision = static_cast<std::uint64_t>(record.step) + 1;
             std::copy_n(src, 3 * k, snapshot.coeffs.begin());
             snapshot.up_axis = record.up_axis;
+            if (record.res_baked_cpu.is_valid() && record.res_width > 0 && record.res_height > 0 &&
+                record.res_baked_cpu.dtype() == lfs::core::DataType::Float32 &&
+                record.res_baked_cpu.device() == lfs::core::Device::CPU) {
+                const auto baked = record.res_baked_cpu.contiguous();
+                const size_t n = static_cast<size_t>(record.res_width) * static_cast<size_t>(record.res_height) * 3u;
+                if (baked.numel() == n) {
+                    snapshot.res_width = record.res_width;
+                    snapshot.res_height = record.res_height;
+                    snapshot.res_el_min = record.res_el_min;
+                    snapshot.res_e1 = record.res_e1;
+                    snapshot.res_e2 = record.res_e2;
+                    snapshot.res_u = record.res_u;
+                    const float* rp = baked.ptr<float>();
+                    snapshot.res_rgb.assign(rp, rp + n);
+                }
+            }
             return snapshot;
         }
     } // namespace

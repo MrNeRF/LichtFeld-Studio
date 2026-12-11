@@ -124,4 +124,11 @@ namespace lfs::training::kernels {
         uint64_t seed,
         cudaStream_t stream = nullptr);
 
+    // Fill constant RGB background [3, H, W] with a coherent per-iteration color (r, g, b)
+    void launch_solid_color_background(
+        float* output,
+        int H, int W,
+        float r, float g, float b,
+        cudaStream_t stream = nullptr);
+
 } // namespace lfs::training::kernels

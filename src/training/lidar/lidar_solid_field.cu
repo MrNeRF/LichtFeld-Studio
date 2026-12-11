@@ -304,26 +304,65 @@ namespace lfs::training {
             const uint32_t p_bits = zbuf_porous_u32[idx];
             const float d_porous = (p_bits == kFltMaxBits) ? 0.0f : __uint_as_float(p_bits);
 
-            bool solid_interior = (d_solid > 0.25f) && (min_h[idx] > 0.25f);
-            if (solid_interior) {
+            bool has_all_solid_neighbors = (d_solid > 0.25f) && (min_h[idx] > 0.25f);
+            float d_min = 1e30f;
+            float d_max = 0.0f;
+            if (has_all_solid_neighbors) {
                 const int y0 = max(0, py - r_e);
                 const int y1 = min(cam.height - 1, py + r_e);
-                float d_min = 1e30f;
-                float d_max = 0.0f;
                 for (int ny = y0; ny <= y1; ++ny) {
                     const size_t nidx = static_cast<size_t>(ny) * static_cast<size_t>(cam.width) + static_cast<size_t>(px);
                     const float lo = min_h[nidx];
                     const float hi = max_h[nidx];
                     if (!(lo > 0.25f)) {
-                        solid_interior = false;
+                        has_all_solid_neighbors = false;
                         break;
                     }
                     d_min = fminf(d_min, lo);
                     d_max = fmaxf(d_max, hi);
                 }
-                if (solid_interior && (d_max - d_min > fmaxf(0.05f, 0.025f * d_min))) {
-                    solid_interior = false;
+            }
+
+            // Planar-invariant inverse-depth curvature check: 1/d is strictly affine on any 3D plane
+            // regardless of grazing angle (floors, cobblestones, tilted walls) and smoothly bounded on
+            // curved vaults/arches, while rejecting true foreground-vs-background depth discontinuities.
+            bool solid_interior = has_all_solid_neighbors;
+            if (solid_interior && (d_max - d_min > fmaxf(0.05f, 0.025f * d_min))) {
+                bool planar_ok = (d_max <= 1.50f * d_min);
+                if (planar_ok) {
+                    const int step = max(1, r_e);
+                    const float inv_c = 1.0f / d_solid;
+                    if (px >= step && px + step < cam.width) {
+                        const size_t row = static_cast<size_t>(py) * static_cast<size_t>(cam.width);
+                        const uint32_t bl = zbuf_solid_u32[row + static_cast<size_t>(px - step)];
+                        const uint32_t br = zbuf_solid_u32[row + static_cast<size_t>(px + step)];
+                        if (bl == kFltMaxBits || br == kFltMaxBits) {
+                            planar_ok = false;
+                        } else {
+                            const float curv_x = fabsf(1.0f / __uint_as_float(bl) + 1.0f / __uint_as_float(br) - 2.0f * inv_c) * d_solid;
+                            if (curv_x > 0.045f)
+                                planar_ok = false;
+                        }
+                    } else {
+                        planar_ok = false;
+                    }
+                    if (planar_ok) {
+                        if (py >= step && py + step < cam.height) {
+                            const uint32_t bu = zbuf_solid_u32[static_cast<size_t>(py - step) * static_cast<size_t>(cam.width) + static_cast<size_t>(px)];
+                            const uint32_t bd = zbuf_solid_u32[static_cast<size_t>(py + step) * static_cast<size_t>(cam.width) + static_cast<size_t>(px)];
+                            if (bu == kFltMaxBits || bd == kFltMaxBits) {
+                                planar_ok = false;
+                            } else {
+                                const float curv_y = fabsf(1.0f / __uint_as_float(bu) + 1.0f / __uint_as_float(bd) - 2.0f * inv_c) * d_solid;
+                                if (curv_y > 0.045f)
+                                    planar_ok = false;
+                            }
+                        } else {
+                            planar_ok = false;
+                        }
+                    }
                 }
+                solid_interior = planar_ok;
             }
 
             if (solid_interior) {
@@ -430,12 +469,11 @@ namespace lfs::training {
                         fg_sky_bwd_mask_out[idx] = 255u;
                         behind_porous_mask_out[idx] = 0u;
                     } else {
-                        // POROUS above horizon without a measured wall behind:
-                        // only treat as porous-against-open-sky when the photo itself shows smooth sky;
-                        // textured stone/buildings/foliage seen behind ivy or branches stay fg_render=255
-                        // so sky_nullspace_reg never dissolves them.
-                        const bool sky_like = photo_is_sky_like(photo_chw, cam.width, cam.height, px, py);
-                        fg_render_mask_out[idx] = sky_like ? 0u : 255u;
+                        // POROUS above horizon without a measured wall behind (bare winter trees,
+                        // foliage crowns, iron bars): NEVER seal with B/W random bg + log-barrier
+                        // completeness (which turns porous branch gaps into opaque frosted blobs),
+                        // while ALWAYS keeping fg_sky_bwd=255 so BackgroundSH never absorbs branches.
+                        fg_render_mask_out[idx] = 0u;
                         fg_sky_bwd_mask_out[idx] = 255u;
                         behind_porous_mask_out[idx] = 0u;
                     }
@@ -443,8 +481,10 @@ namespace lfs::training {
                 return;
             }
             if (d_solid > 0.25f) {
-                // Non-eroded SOLID boundary rim (within r_e px of roofline/silhouette).
-                fg_render_mask_out[idx] = below_horizon ? 255u : 0u;
+                // Non-interior SOLID pixel: keep fg_render=255 when below horizon OR surrounded by
+                // valid solid returns (curved arches/capitals/vaults); only genuine sky rooflines
+                // adjacent to no-return pixels stay 0 so roof silhouettes never halo.
+                fg_render_mask_out[idx] = (below_horizon || has_all_solid_neighbors) ? 255u : 0u;
                 fg_sky_bwd_mask_out[idx] = 255u;
                 behind_porous_mask_out[idx] = 0u;
                 return;
@@ -459,11 +499,14 @@ namespace lfs::training {
 
             // Above-horizon pixel with no LiDAR return: treat as OPEN sky ONLY when it is not covered
             // by a visual landmark AND the photo shows smooth sky. Textured far buildings, trees, and
-            // valleys beyond LiDAR range hold fg_render=255 & fg_sky_bwd=255 so BackgroundSH never
-            // absorbs far structure into a beige horizon and sky_nullspace never melts far splats.
+            // valleys beyond LiDAR range hold fg_sky_bwd=255 so BackgroundSH never absorbs far
+            // structure; only non-sky-colored pixels (or visual landmarks) set fg_render=255 so bright
+            // sky gaps between bare winter twigs are never sealed into opaque white blobs.
             const bool sky_like = photo_is_sky_like(photo_chw, cam.width, cam.height, px, py);
             const bool hold = vis_bar || !sky_like;
-            fg_render_mask_out[idx] = hold ? 255u : 0u;
+            const bool seal_fg =
+                vis_bar || (!sky_like && !photo_pixel_has_sky_color(photo_chw, cam.width, cam.height, px, py));
+            fg_render_mask_out[idx] = seal_fg ? 255u : 0u;
             fg_sky_bwd_mask_out[idx] = hold ? 255u : 0u;
             behind_porous_mask_out[idx] = 0u;
         }
@@ -1444,7 +1487,8 @@ namespace lfs::training {
         if (w2c == nullptr)
             return;
         if (!photo_chw.is_valid() || photo_chw.device() != core::Device::CUDA ||
-            photo_chw.dtype() != core::DataType::Float32 || photo_chw.ndim() != 3 ||
+            (photo_chw.dtype() != core::DataType::Float32 && photo_chw.dtype() != core::DataType::UInt8) ||
+            photo_chw.ndim() != 3 ||
             photo_chw.shape()[0] != 3 ||
             photo_chw.shape()[1] != static_cast<size_t>(height) ||
             photo_chw.shape()[2] != static_cast<size_t>(width)) {
@@ -1460,9 +1504,16 @@ namespace lfs::training {
             return;
 
         stream = stream ? stream : core::getCurrentCUDAStream();
-        const core::Tensor photo_c = photo_chw.is_contiguous() ? photo_chw : photo_chw.contiguous();
+        core::Tensor photo_c;
+        if (photo_chw.dtype() == core::DataType::UInt8) {
+            photo_chw.sync_to_stream(stream);
+            photo_c = photo_chw.to(core::DataType::Float32).mul_(1.0f / 255.0f).contiguous();
+            photo_c.set_stream(stream);
+        } else {
+            photo_c = photo_chw.is_contiguous() ? photo_chw : photo_chw.contiguous();
+            photo_c.sync_to_stream(stream);
+        }
         const core::Tensor sky_c = sky_sh_coeffs.is_contiguous() ? sky_sh_coeffs : sky_sh_coeffs.contiguous();
-        photo_c.sync_to_stream(stream);
         sky_c.sync_to_stream(stream);
 
         const size_t num_pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
@@ -1739,11 +1790,17 @@ namespace lfs::training {
         core::Tensor photo_c;
         const float* photo_ptr = nullptr;
         if (photo_chw.is_valid() && photo_chw.device() == core::Device::CUDA &&
-            photo_chw.dtype() == core::DataType::Float32 &&
+            (photo_chw.dtype() == core::DataType::Float32 || photo_chw.dtype() == core::DataType::UInt8) &&
             photo_chw.ndim() == 3 && photo_chw.shape()[0] == 3 &&
             photo_chw.shape()[1] == H && photo_chw.shape()[2] == W) {
-            photo_c = photo_chw.is_contiguous() ? photo_chw : photo_chw.contiguous();
-            photo_c.sync_to_stream(stream);
+            if (photo_chw.dtype() == core::DataType::UInt8) {
+                photo_chw.sync_to_stream(stream);
+                photo_c = photo_chw.to(core::DataType::Float32).mul_(1.0f / 255.0f).contiguous();
+                photo_c.set_stream(stream);
+            } else {
+                photo_c = photo_chw.is_contiguous() ? photo_chw : photo_chw.contiguous();
+                photo_c.sync_to_stream(stream);
+            }
             photo_ptr = photo_c.ptr<float>();
         }
 

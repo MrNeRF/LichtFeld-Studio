@@ -13,7 +13,8 @@
 
 namespace lfs::core {
     class Camera;
-}
+    struct SkyboxSHSnapshot;
+} // namespace lfs::core
 
 namespace lfs::training {
 
@@ -29,7 +30,7 @@ namespace lfs::training {
         float lambda_lap = 2.0e-5f;
         float lambda_floor = 5.0e-3f;
         float floor_min = 0.05f;
-        float lambda_lower_soft = 5.0e-5f;
+        float lambda_lower_soft = 0.0f;
         float lower_target = 0.20f;
     };
 
@@ -73,6 +74,17 @@ namespace lfs::training {
             lfs::core::Tensor values_cpu; // [3, K, 3] CPU Float32 contiguous
             lfs::core::Tensor c_init_cpu; // [K, 3] CPU Float32 contiguous
             std::array<float, 3> up_axis{0.0f, -1.0f, 0.0f};
+            // Optional v2 directional sky residual map fields.
+            std::int64_t res_step = 0;
+            int res_width = 0;
+            int res_height = 0;
+            float res_el_min = -0.04f;
+            bool res_use_prior_gate = false;
+            std::array<float, 3> res_e1{1.0f, 0.0f, 0.0f};
+            std::array<float, 3> res_e2{0.0f, 0.0f, 1.0f};
+            std::array<float, 3> res_u{0.0f, -1.0f, 0.0f};
+            lfs::core::Tensor res_state_cpu; // optional [3, H, W, 3] CPU Float32
+            lfs::core::Tensor res_baked_cpu; // optional [H, W, 3] CPU Float32 (for fast snapshot load)
         };
 
         struct State {
@@ -84,6 +96,15 @@ namespace lfs::training {
             lfs::core::Tensor y_sphere; // [64, K] CUDA uniform 4pi Fibonacci SH basis
             std::array<float, 3> up_axis{0.0f, -1.0f, 0.0f};
             bool closed_black = false;
+            std::int64_t res_step = 0;
+            int res_width = 0;
+            int res_height = 0;
+            float res_el_min = -0.04f;
+            bool res_use_prior_gate = false;
+            std::array<float, 3> res_e1{1.0f, 0.0f, 0.0f};
+            std::array<float, 3> res_e2{0.0f, 0.0f, 1.0f};
+            std::array<float, 3> res_u{0.0f, -1.0f, 0.0f};
+            lfs::core::Tensor res_state; // optional [3, H, W, 3] CUDA
         };
 
         explicit BackgroundSH(int degree = kMaxDegree, BackgroundSHConfig config = {});
@@ -115,6 +136,74 @@ namespace lfs::training {
         [[nodiscard]] const lfs::core::Tensor& y_sphere() const noexcept { return y_sphere_; }
         [[nodiscard]] const std::array<float, 3>& up_axis() const noexcept { return up_axis_; }
         [[nodiscard]] bool is_closed_black() const noexcept { return closed_black_; }
+        [[nodiscard]] bool has_sky_prior() const noexcept {
+            return !closed_black_ && sky_prior_p_.is_valid() && sky_prior_rgb_.is_valid();
+        }
+        [[nodiscard]] bool has_residual_map() const noexcept {
+            return res_enabled_ && !closed_black_ && res_state_.is_valid() && res_width_ > 0 && res_height_ > 0;
+        }
+        [[nodiscard]] float residual_strength() const noexcept;
+
+        // Enables the upper-hemisphere directional infinity sky residual map on top of SH3.
+        void enable_residual_map(bool use_prior_gate, int width = 1024, int height = 256,
+                                 std::int64_t warmup_start_step = 2000, std::int64_t warmup_ramp_steps = 1000);
+
+        // Bakes gated residual G(d) * R_sky(d) into `snapshot` when active.
+        void bake_residual_to_snapshot(lfs::core::SkyboxSHSnapshot& snapshot) const;
+
+        // Suppresses far sky/cloud-triangulated COLMAP init points (sets raw_opacity = -10) using
+        // the parallax sky prior while keeping distant mountains, spires, and foreground untouched.
+        [[nodiscard]] size_t filter_sfm_sky_init_points(
+            const lfs::core::Tensor& means,
+            const lfs::core::Tensor& sh0,
+            lfs::core::Tensor& raw_opacities,
+            const std::array<float, 3>& cam_centroid,
+            float r_orb) const;
+
+        // Returns true if a distant 3D point (e.g. visual Zone-B landmark) sits in parallax-verified sky
+        // with sky/cloud color so it should be excluded from foreground support.
+        [[nodiscard]] bool is_sky_prior_point(
+            const float pos[3],
+            const float rgb[3],
+            const std::array<float, 3>& origin,
+            float min_dist) const;
+
+        // Builds 3-state SfM foreground/sky masks for a training camera from the parallax sky prior + SH3/R_sky.
+        bool build_sfm_sky_masks(const lfs::core::Camera& camera,
+                                 const lfs::core::Tensor& photo_chw,
+                                 lfs::core::Tensor& fg_seal_out,
+                                 lfs::core::Tensor& fg_bwd_out,
+                                 lfs::core::Tensor& seal_depth_out) const;
+
+        // Accumulates per-splat multi-view sky/FG visibility votes for sky-floater pruning.
+        void accumulate_sky_floater_votes(
+            const lfs::core::Tensor& means,
+            const lfs::core::Tensor& raw_opacities,
+            const lfs::core::Tensor& zone_flags,
+            const lfs::core::Tensor& core_mask,
+            const lfs::core::Camera& camera,
+            const lfs::core::Tensor& seal_depth,
+            const lfs::core::Tensor& fg_bwd,
+            const lfs::core::Tensor& rendered_alpha,
+            const lfs::core::Tensor& rendered_depth,
+            const std::array<float, 3>& cap_center,
+            float min_cap_radius,
+            lfs::core::Tensor& vis_cnt,
+            lfs::core::Tensor& sky_cnt,
+            lfs::core::Tensor& fg_cnt) const;
+
+        // Suppresses splats unanimously observed inside eroded OPEN_SKY whose color matches the sky model.
+        [[nodiscard]] size_t suppress_sky_floaters(
+            const lfs::core::Tensor& means,
+            const lfs::core::Tensor& sh0,
+            lfs::core::Tensor& raw_opacities,
+            const lfs::core::Tensor& vis_cnt,
+            const lfs::core::Tensor& sky_cnt,
+            const lfs::core::Tensor& fg_cnt,
+            const std::array<float, 3>& cap_center,
+            int min_vis = 3,
+            float min_sky_ratio = 0.85f,
+            float far_uncond_radius = 0.0f) const;
 
         [[nodiscard]] std::vector<float> coefficient_values() const;
         void set_coefficient_values(const std::vector<float>& coefficients);
@@ -134,8 +223,30 @@ namespace lfs::training {
         lfs::core::Tensor grad_;
         lfs::core::Tensor c_init_;
         lfs::core::Tensor y_sphere_;
+        lfs::core::Tensor sky_prior_p_;
+        lfs::core::Tensor sky_prior_rgb_;
+        std::vector<float> sky_prior_p_cpu_;
+        std::vector<float> sky_prior_rgb_cpu_;
+        mutable lfs::core::Tensor sfm_raw_scratch_;
+        mutable lfs::core::Tensor sfm_clear_scratch_;
+        std::array<float, 3> sky_frame_e1_{1.0f, 0.0f, 0.0f};
+        std::array<float, 3> sky_frame_e2_{0.0f, 0.0f, 1.0f};
+        std::array<float, 3> sky_frame_u_{0.0f, -1.0f, 0.0f};
         std::array<float, 3> up_axis_{0.0f, -1.0f, 0.0f};
         bool closed_black_ = false;
+        // High-resolution upper-hemisphere directional sky residual map (optional).
+        bool res_enabled_ = false;
+        bool res_use_prior_gate_ = false;
+        int res_width_ = 0;
+        int res_height_ = 0;
+        float res_el_min_ = -0.04f;
+        std::int64_t res_step_ = 0;
+        std::int64_t res_warmup_start_ = 2000;
+        std::int64_t res_warmup_ramp_ = 1000;
+        lfs::core::Tensor res_state_; // [3, H, W, 3] CUDA: params, exp_avg, exp_avg_sq
+        lfs::core::Tensor res_grad_;  // [H, W, 3] CUDA
+        lfs::core::Tensor res_hits_;  // [H, W] CUDA
+        mutable lfs::core::Tensor res_baked_scratch_;
     };
 
 } // namespace lfs::training

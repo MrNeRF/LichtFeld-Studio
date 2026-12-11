@@ -85,7 +85,8 @@ namespace lfs::training::kernels {
                                               VignettingChannelParams* __restrict__ grad_vignetting_params,
                                               ColorPPISPParams* __restrict__ grad_color_params,
                                               CRFPPISPChannelParams* __restrict__ grad_crf_params,
-                                              float* grad_rgb_in, int camera_idx, int frame_idx) {
+                                              float* grad_rgb_in, int camera_idx, int frame_idx,
+                                              bool restoring_highlight_clamp) {
         static_assert(BLOCK_SIZE >= 64 && (BLOCK_SIZE % 32) == 0, "PPISP backward expects full warps");
         constexpr int kWarps = BLOCK_SIZE / 32;
         const int num_pixels = height * width;
@@ -137,7 +138,8 @@ namespace lfs::training::kernels {
                                           grad_rgb_out[2 * num_pixels + idx]);
 
             if (camera_idx != -1) {
-                ppisp_apply_crf_bwd(rgb_after_color, &crf_params[camera_idx * 3], grad_rgb, grad_rgb, grad_crf_local);
+                ppisp_apply_crf_bwd(rgb_after_color, &crf_params[camera_idx * 3], grad_rgb, grad_rgb, grad_crf_local,
+                                    restoring_highlight_clamp);
             }
 
             if (frame_idx != -1) {
@@ -655,7 +657,8 @@ namespace lfs::training::kernels {
                                    const float* grad_rgb_out, float* grad_exposure_params,
                                    float* grad_vignetting_params, float* grad_color_params, float* grad_crf_params,
                                    float* grad_rgb_in, int height, int width, int num_cameras, int num_frames,
-                                   int camera_idx, int frame_idx, cudaStream_t stream) {
+                                   int camera_idx, int frame_idx, cudaStream_t stream,
+                                   bool restoring_highlight_clamp) {
         const int num_pixels = height * width;
         if (num_pixels <= 0)
             return;
@@ -670,7 +673,8 @@ namespace lfs::training::kernels {
             reinterpret_cast<const CRFPPISPChannelParams*>(crf_params), rgb_in, grad_rgb_out, grad_exposure_params,
             reinterpret_cast<VignettingChannelParams*>(grad_vignetting_params),
             reinterpret_cast<ColorPPISPParams*>(grad_color_params),
-            reinterpret_cast<CRFPPISPChannelParams*>(grad_crf_params), grad_rgb_in, camera_idx, frame_idx);
+            reinterpret_cast<CRFPPISPChannelParams*>(grad_crf_params), grad_rgb_in, camera_idx, frame_idx,
+            restoring_highlight_clamp);
 
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP backward kernel launch failed");
     }

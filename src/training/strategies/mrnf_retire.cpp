@@ -45,11 +45,11 @@ namespace lfs::training {
 
     double MRNF::peak_half_life_steps() const {
         constexpr double kBaseHalfLife = static_cast<double>(MRNF_PEAK_HALF_LIFE_STEPS);
-        // In LiDAR surfel mode on large multi-thousand-view captures (e.g. 5,000+ cubemap faces),
-        // scale the peak half-life to ~0.75 epochs so street ends and rarely-viewed facades do not
-        // decay below MRNF_RETIRE_DEAD_PEAK between epochs and get falsely retired.
+        // In LiDAR surfel mode on large multi-thousand-view captures (e.g. 3,000-5,000+ cubemap faces),
+        // scale the peak half-life to ~2.0 epochs so rarely-viewed shaded arcades, recesses, and street ends
+        // do not decay below MRNF_RETIRE_DEAD_PEAK between sightings and get falsely retired.
         if (surfel_mode() && _views && _views->size() > 0) {
-            return std::max(kBaseHalfLife, 0.75 * static_cast<double>(_views->size()));
+            return std::max(kBaseHalfLife, 2.0 * static_cast<double>(_views->size()));
         }
         return kBaseHalfLife;
     }
@@ -173,17 +173,64 @@ namespace lfs::training {
             // Kept rows leave the pool before the pick; the quota is taken from the others.
             eligible = eligible.logical_and((factor < MRNF_COVERED_REACH).logical_not());
         }
-        eligible = eligible.contiguous();
-        const size_t marked = std::min(count, static_cast<size_t>(eligible.count_nonzero()));
-        if (marked == 0) {
-            return 0;
-        }
         Tensor key = Tensor::empty({n}, Device::CUDA, DataType::Float32);
         mrnf_strategy::launch_mrnf_retire_key(_blend_peak.ptr<float>(), _splat_data->opacity_raw().ptr<float>(),
                                               MRNF_RETIRE_DEAD_PEAK, n, key.ptr<float>());
-        Tensor rows = Tensor::empty({marked}, Device::CUDA, DataType::Int64);
-        mrnf_strategy::launch_lowest_eligible_rows(key.ptr<float>(), eligible.ptr<bool>(), n, marked,
+        const bool has_raw_support =
+            surfel_mode() && _raw_support_mask.is_valid() && _raw_support_mask.numel() == n;
+        if (surfel_mode()) {
+            // In LiDAR surfel mode, retirement is an upper bound on genuinely dead/deeply-occluded or
+            // off-surface low-reach splats — never force-retire healthy visible walls/vaults to fill a quota.
+            if (has_raw_support) {
+                const Tensor raw_cand = _raw_support_mask.logical_and(key < 0.12f);
+                const Tensor off_cand = _raw_support_mask.logical_not().logical_and(key < 0.35f);
+                eligible = eligible.logical_and(raw_cand.logical_or(off_cand));
+            } else {
+                eligible = eligible.logical_and(key < 0.25f);
+            }
+        }
+        eligible = eligible.contiguous();
+        const size_t eligible_count = static_cast<size_t>(eligible.count_nonzero());
+        if (eligible_count == 0) {
+            return 0;
+        }
+        const size_t cand_count = has_raw_support ? std::min(eligible_count, count * 2u)
+                                                  : std::min(eligible_count, count);
+        Tensor rows = Tensor::empty({cand_count}, Device::CUDA, DataType::Int64);
+        mrnf_strategy::launch_lowest_eligible_rows(key.ptr<float>(), eligible.ptr<bool>(), n, cand_count,
                                                    rows.ptr<int64_t>());
+        if (has_raw_support) {
+            const bool huge_walk = _bounds_valid && _bounds.max_extent > 120.0f;
+            const float cell_size =
+                huge_walk ? std::clamp(0.08f * (_bounds.max_extent / 100.0f), 0.08f, 0.14f) : 0.08f;
+            const int min_cell_count = huge_walk ? 1 : 2;
+            const float min_cell_area = 1.15f * cell_size * cell_size;
+            Tensor accepted = Tensor::zeros_bool({cand_count}, Device::CUDA);
+            mrnf_strategy::launch_filter_victims_by_cell_coverage(
+                _splat_data->means().ptr<float>(),
+                _splat_data->scaling_raw().ptr<float>(),
+                _splat_data->opacity_raw().ptr<float>(),
+                _raw_support_mask.ptr<bool>(),
+                _free_mask.is_valid() && _free_mask.numel() >= n ? _free_mask.ptr<bool>() : nullptr,
+                prune_mask.is_valid() && prune_mask.numel() == n ? prune_mask.ptr<bool>() : nullptr,
+                n,
+                rows.ptr<int64_t>(),
+                cand_count,
+                cell_size,
+                min_cell_count,
+                min_cell_area,
+                accepted.ptr<bool>());
+            auto acc_idx = accepted.nonzero().squeeze(-1);
+            if (!acc_idx.is_valid() || acc_idx.numel() == 0) {
+                return 0;
+            }
+            const size_t keep = std::min(count, static_cast<size_t>(acc_idx.numel()));
+            rows = rows.index_select(0, acc_idx.slice(0, 0, keep)).contiguous();
+        }
+        const size_t marked = static_cast<size_t>(rows.numel());
+        if (marked == 0) {
+            return 0;
+        }
         Tensor retired = Tensor::zeros_bool({n}, Device::CUDA);
         mrnf_strategy::launch_fill_index_mask(rows.ptr<int64_t>(), marked, retired.ptr<bool>());
         prune_mask = prune_mask.logical_or(retired).contiguous();

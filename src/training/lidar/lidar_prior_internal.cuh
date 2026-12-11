@@ -1027,6 +1027,34 @@ namespace lfs::training::lidar_detail {
         return var_l < (0.022f * 0.022f);
     }
 
+    // Single-pixel sky-color check (no 5x5 smoothness requirement): true when this pixel itself
+    // looks like bright neutral/overcast or bluish sky (e.g. sky visible through bare winter twigs
+    // where 5x5 variance is high due to adjacent branches). Prevents B/W sealing + log-barrier
+    // completeness from turning porous twig crowns into opaque frosted-white blobs while keeping
+    // warm/dark far buildings sealed.
+    __device__ __forceinline__ bool photo_pixel_has_sky_color(
+        const float* __restrict__ photo_chw,
+        const int width,
+        const int height,
+        const int px,
+        const int py) {
+        if (photo_chw == nullptr || width <= 0 || height <= 0 ||
+            px < 0 || py < 0 || px >= width || py >= height)
+            return false;
+        const size_t num_pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+        const size_t cidx = static_cast<size_t>(py) * static_cast<size_t>(width) + static_cast<size_t>(px);
+        const float r = photo_chw[cidx];
+        const float g = photo_chw[num_pixels + cidx];
+        const float b = photo_chw[2 * num_pixels + cidx];
+        if (!isfinite(r) || !isfinite(g) || !isfinite(b))
+            return false;
+        const float lum = 0.299f * r + 0.587f * g + 0.114f * b;
+        const bool bluish = (b - r) >= 0.055f && b >= 0.45f;
+        if (bluish)
+            return true;
+        return (lum >= 0.62f) && ((r - b) <= 0.035f);
+    }
+
     // Cross-TU CUDA launchers shared between support shell, solid field, projection, and carving.
     void launch_assign_voxel_payload_indices(
         const uint64_t* keys,

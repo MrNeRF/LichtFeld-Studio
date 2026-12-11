@@ -1629,6 +1629,7 @@ namespace lfs::core {
                 init_opacity = 0.60f;
                 opacity_decay = 0.0025f;
                 scale_decay = 0.0012f;
+                scale_reg = 0.002f;
                 means_noise_weight = 0.0f;
                 means_lr = 2.10e-5f;
                 means_lr_end = 2.0e-7f;
@@ -1671,6 +1672,7 @@ namespace lfs::core {
                 init_opacity = base.init_opacity;
                 opacity_decay = base.opacity_decay;
                 scale_decay = base.scale_decay;
+                scale_reg = base.scale_reg;
                 means_noise_weight = base.means_noise_weight;
                 means_lr = base.means_lr;
                 means_lr_end = base.means_lr_end;

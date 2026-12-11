@@ -64,9 +64,9 @@ namespace lfs::core {
         std::array<float, 3> center{0.0f, 0.0f, 0.0f};
         bool auto_center = true;         // Derive shell center from reference_model when available
         int max_sh_degree = 3;           // SH degree of the generated SplatData (shN stays zero)
-        float overlap_scale = 1.15f;     // Tangent disc sigma in multiples of mean icosphere edge length
+        float overlap_scale = 1.25f;     // Tangent disc sigma in multiples of mean icosphere edge length
         float normal_thickness = 0.05f;  // Radial thickness as a fraction of tangent sigma
-        float opacity = 0.90f;           // Soft-opaque discs for crack-free, seam-free 4pi blending
+        float opacity = 0.995f;          // Watertight discs for crack-free, seam-free 4pi blending
         float min_elevation_sin = -1.0f; // Keep vertices with dot(u, up_axis) >= min_elevation_sin (-1 = full 4pi)
         float min_auto_radius = 25.0f;   // Minimum auto-fit shell radius when radius <= 0
         Device device = Device::CUDA;    // Target tensor device
