@@ -32,6 +32,7 @@
 #include <iostream>
 #include <nlohmann/json.hpp>
 #include <slam/session.hpp>
+#include <sstream>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -931,6 +932,76 @@ TEST(MogeOrientation, RectangularQuarterTurnsAndDisplayRotationMatchShiftRecover
         EXPECT_NEAR(cal.shift, kTrueShift, 1e-4) << "display_rot=" << display_rot;
         EXPECT_LT(cal.projection_rmse, 1e-4) << "display_rot=" << display_rot;
     }
+}
+
+TEST(SlamColmapExport, TextExportUndistortsImagesAndMasksWithoutChangingOriginals) {
+    namespace fs = std::filesystem;
+    using namespace lfs;
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA device unavailable";
+
+    const auto root = fs::temp_directory_path() / std::format(
+        "lfs_slam_rectified_export_{}", std::chrono::steady_clock::now().time_since_epoch().count());
+    fs::create_directories(root);
+    const auto original = root / "frame.png";
+    const auto mask = root / "mask.png";
+    constexpr int width = 80;
+    constexpr int height = 60;
+    const std::vector<uint8_t> rgb(width * height * 3, 80);
+    std::vector<uint8_t> alpha(width * height, 255);
+    std::fill_n(alpha.begin(), width * 10, 0);
+    ASSERT_TRUE(core::save_png(original, rgb.data(), width, height, 3, 8, 1));
+    ASSERT_TRUE(core::save_png(mask, alpha.data(), width, height, 1, 8, 1));
+
+    slam::Snapshot state;
+    state.image_width = width;
+    state.image_height = height;
+    state.fx = 72.0;
+    state.fy = 75.0;
+    state.cx = 43.2;
+    state.cy = 27.6;
+    state.radial_distortion = {0.06, -0.08, 0.0, 0.0};
+    state.tangential_distortion = {0.004, -0.003};
+    slam::CameraSample camera;
+    camera.id = 1;
+    camera.source_image_path = original;
+    camera.source_mask_path = mask;
+    camera.image_width = width;
+    camera.image_height = height;
+    camera.rotation = glm::dmat3(1.0);
+    state.cameras = {camera};
+
+    const auto out = root / "out";
+    ASSERT_NO_THROW(slam::exportColmapDataset(state, out, 100, {}, nullptr, {.binary = false, .undistort = true}));
+    const auto sparse = out / "sparse" / "0";
+    EXPECT_FALSE(fs::exists(sparse / "cameras.bin"));
+    EXPECT_TRUE(fs::is_regular_file(sparse / "images.txt"));
+    EXPECT_TRUE(fs::is_regular_file(sparse / "points3D.txt"));
+    std::ifstream cameras(sparse / "cameras.txt");
+    std::string line;
+    while (std::getline(cameras, line) && line.starts_with('#')) {}
+    std::istringstream camera_record(line);
+    int id = 0;
+    int rectified_width = 0;
+    int rectified_height = 0;
+    std::string model;
+    ASSERT_TRUE(camera_record >> id >> model >> rectified_width >> rectified_height);
+    EXPECT_EQ(model, "PINHOLE");
+
+    const auto rectified = out / "images" / "frame.png";
+    const auto rectified_mask = out / "masks" / "frame.png";
+    const auto [image_w, image_h, image_channels] = core::get_image_info(rectified);
+    const auto [mask_w, mask_h, mask_channels] = core::get_image_info(rectified_mask);
+    EXPECT_EQ(image_w, rectified_width);
+    EXPECT_EQ(image_h, rectified_height);
+    EXPECT_EQ(image_channels, 3);
+    EXPECT_EQ(mask_w, image_w);
+    EXPECT_EQ(mask_h, image_h);
+    EXPECT_EQ(mask_channels, 1);
+    EXPECT_FALSE(fs::equivalent(original, rectified));
+    EXPECT_FALSE(fs::equivalent(mask, rectified_mask));
+    fs::remove_all(root);
 }
 
 TEST(SlamColmapExport, DisplayRotationExportsUprightImagesPosesAndExactReprojection) {

@@ -3,6 +3,8 @@
 .cs-rail-flow, .cs-card-subline, .cs-device-serial, .cs-drop-hint, .cs-section-label, .cs-shelf-meta,
 .cs-pill-k, .cs-note, .cs-k, .cs-step-v, .cs-slam-msg, .cs-engine, .cs-result-dim { color: @{text_dim}; }
 
+.cs-dataset-export-ring > progress, .cs-dataset-export-ring > progress fill { image-color: @{text_dim}; background-color: transparent; border-width: 0; decorator: none; }
+
 .cs-card { background-color: @{surface}; border-color: @{border}; border-radius: @{radius.surface}dp; }
 .cs-card.is-open { border-color: @{primary}; background-color: @{blend(surface,primary,0.05)}; }
 .cs-card.is-locked .cs-card-title, .cs-card.is-locked .cs-num { color: @{alpha(text_dim,0.55)}; }

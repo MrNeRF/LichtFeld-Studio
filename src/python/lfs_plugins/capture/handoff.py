@@ -8,11 +8,13 @@ import math
 import os
 import shutil
 import time
+from itertools import count
+from pathlib import Path
 from typing import Any
 
 import lichtfeld as lf
 
-from .camera_director import _default_export_dir
+from .camera_director import _capture_dataset_location, _default_export_dir
 
 SLAM_STEPS = (
     ("Tracking", ("initializing", "tracking")),
@@ -37,7 +39,7 @@ class SlamHandoffMixin:
     def start_slam(self) -> None:
         if self.session is not None and self.snap.get("running"):
             return
-        if self.loading or self.source is None or self._people_range is not None:
+        if self.loading or self.source is None or self._people_range is not None or self.handoff_phase == "exporting":
             return
         self._stop_timeline_transport()
         self.sam.close()
@@ -524,6 +526,45 @@ class SlamHandoffMixin:
             if solid_bg is not None:
                 params.bg_mode = solid_bg
 
+    def export_dataset(self) -> None:
+        if self.loading or self.slam_phase != "done" or self.handoff_phase not in ("ready", "error"):
+            return
+        parent = lf.ui.open_folder_dialog()
+        if not parent:
+            return
+
+        self.error = ""
+        self.exported_dataset_dir = ""
+        frame_sel = self.frame_selection_dict()
+        self._start_colmap_export(
+            self._export_dataset_to_new_folder, self.session, Path(parent), self.capture_path, frame_sel,
+            self.dataset_export_format == "bin", self.dataset_export_undistort, export_only=True,
+        )
+
+    @staticmethod
+    def _export_dataset_to_new_folder(
+        session, parent: Path, capture_path: str, frame_sel, binary: bool, undistort: bool,
+    ) -> str:
+        _, name = _capture_dataset_location(capture_path)
+        # Reserve a fresh child of the selected folder without touching any existing export.
+        for index in count(1):
+            target = parent / (name if index == 1 else f"{name}_{index}")
+            try:
+                target.mkdir()
+            except FileExistsError:
+                continue
+            return session.export_colmap(str(target), 4_000_000, frame_sel, binary=binary, undistort=undistort)
+
+    def _start_colmap_export(self, export, *args, export_only: bool = False) -> None:
+        future = self.pool.submit(export, *args)
+        self.dataset_export_only = export_only
+        self.handoff_phase = "exporting"
+        self.status[5] = "running"
+        self.handoff_t = time.monotonic()
+        self.export_future = future
+        self.export_future.add_done_callback(lambda _f: lf.ui.request_redraw())
+        self.touch()
+
     def train(self, output_dir: str | None = None) -> None:
         if self.loading or self.slam_phase != "done" or self.handoff_phase not in ("ready", "error"):
             return
@@ -565,13 +606,7 @@ class SlamHandoffMixin:
         if os.path.isdir(self.dataset_dir):
             shutil.rmtree(self.dataset_dir, ignore_errors=True)
         os.makedirs(self.dataset_dir, exist_ok=True)
-        self.handoff_phase = "exporting"
-        self.status[5] = "running"
-        self.handoff_t = time.monotonic()
-        fut = self.pool.submit(self.session.export_colmap, self.dataset_dir, 4000000, frame_sel)
-        fut.add_done_callback(lambda _f: lf.ui.request_redraw())
-        self.export_future = fut
-        self.touch()
+        self._start_colmap_export(self.session.export_colmap, self.dataset_dir, 4_000_000, frame_sel)
 
     def open_training_tab(self) -> None:
         try:
@@ -583,11 +618,17 @@ class SlamHandoffMixin:
         if self.handoff_phase == "exporting" and self.export_future is not None and self.export_future.done():
             fut, self.export_future = self.export_future, None
             try:
-                fut.result()
+                result = fut.result()
             except Exception as error:
                 self.handoff_phase = "error"
                 self.status[5] = "error"
                 self.error = lf.ui.tr("capture.err_export_failed").format(error=error)
+                self.touch()
+                return
+            if self.dataset_export_only:
+                self.exported_dataset_dir = str(result)
+                self.handoff_phase = "ready"
+                self.status[5] = "done"
                 self.touch()
                 return
             masks_dir = os.path.join(self.dataset_dir, "masks")

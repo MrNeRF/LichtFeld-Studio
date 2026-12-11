@@ -268,6 +268,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.handoff_phase = "locked"
         self.dataset_dir = ""
         self.export_future = None
+        self.dataset_export_only = False
+        self.dataset_export_format = "bin"
+        self.dataset_export_undistort = False
+        self.exported_dataset_dir = ""
         self.samples: list[dict[str, Any]] = []
         self.disabled_cameras: list[str] = []
         self.handoff_counts: dict[str, Any] = {}

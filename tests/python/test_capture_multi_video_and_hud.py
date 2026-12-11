@@ -54,6 +54,42 @@ def capture_modules():
         )
 
 
+def test_dataset_export_keeps_existing_folder_and_stays_in_capture(capture_modules, monkeypatch, tmp_path):
+    module = capture_modules.controller
+    studio = module.CaptureController()
+    studio.slam_phase = "done"
+    studio.handoff_phase = "ready"
+    studio.capture_path = str(tmp_path / "source.mp4")
+    studio.dataset_export_format = "txt"
+    studio.dataset_export_undistort = True
+    selection = {"sharp_only": True}
+    monkeypatch.setattr(studio, "frame_selection_dict", lambda: selection)
+    monkeypatch.setattr(module.lf.ui, "open_folder_dialog", lambda: str(tmp_path), raising=False)
+    monkeypatch.setattr(module.lf, "load_file", Mock(), raising=False)
+
+    existing = tmp_path / "source_capture_dataset"
+    existing.mkdir()
+    sentinel = existing / "keep.txt"
+    sentinel.write_text("unchanged", encoding="utf-8")
+    exported = existing.with_name(existing.name + "_2")
+    export = Mock(return_value=str(exported))
+    studio.session = SimpleNamespace(export_colmap=export)
+    try:
+        studio.export_dataset()
+        assert studio.handoff_phase == "exporting"
+        assert studio.source_change_blocked()
+        studio.export_future.result(timeout=5)
+        studio._poll_handoff()
+    finally:
+        studio.pool.shutdown(wait=True)
+
+    export.assert_called_once_with(str(exported), 4_000_000, selection, binary=False, undistort=True)
+    assert studio.handoff_phase == "ready"
+    assert studio.exported_dataset_dir == str(exported)
+    assert sentinel.read_text(encoding="utf-8") == "unchanged"
+    assert not module.lf.load_file.called
+
+
 def test_capture_empty_timeline_cannot_start_transport(capture_modules, monkeypatch):
     state = SimpleNamespace(loading=False, source=None, frame_count=0, step=Mock(), touch=Mock())
     monkeypatch.setattr(capture_modules.controller, "get", lambda: state)

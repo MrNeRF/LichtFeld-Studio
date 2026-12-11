@@ -2943,7 +2943,8 @@ namespace lfs::slam {
     }
     void Session::exportColmap(const std::filesystem::path& output_dir,
                                size_t max_points,
-                               const DatasetFrameSelectionOptions& frame_selection) const {
+                               const DatasetFrameSelectionOptions& frame_selection,
+                               const DatasetExportOptions& options) const {
         const auto state = snapshot();
         if (!state)
             throw std::runtime_error("No SLAM snapshot available to export");
@@ -2953,7 +2954,7 @@ namespace lfs::slam {
             cache_copy = impl_->sharpness_cache;
         }
         exportColmapDataset(*state, output_dir, max_points, frame_selection,
-                            frame_selection.enabled ? &cache_copy : nullptr);
+                            frame_selection.enabled ? &cache_copy : nullptr, options);
         if (frame_selection.enabled && !cache_copy.empty()) {
             std::lock_guard lock(impl_->sharpness_cache_mutex);
             for (const auto& [k, v] : cache_copy)

@@ -97,6 +97,13 @@ body { width: 100%; height: 100%; }
 .cs-step-name { font-size: 11.5dp; white-space: nowrap; }
 .cs-step-v { font-size: 10.5dp; white-space: nowrap; }
 .cs-step-progress { display: block; width: 100%; height: 3dp; margin: 0 0 2dp 0; }
+.cs-dataset-export-activity { display: flex; align-items: center; gap: 6dp; }
+.cs-dataset-export-ring { display: block; width: 12dp; height: 12dp; flex-shrink: 0; animation: cs-dataset-export-turn 0.9s linear infinite; }
+.cs-dataset-export-ring > progress { width: 100%; height: 100%; fill-image: ../icon/gallery-progress-ring.png; }
+@keyframes cs-dataset-export-turn {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+}
 .cs-slam-msg { display: block; font-size: 10dp; }
 .cs-visuals { display: flex; flex-direction: column; gap: 4dp; padding-top: 2dp; }
 
