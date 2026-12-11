@@ -383,6 +383,52 @@ namespace lfs::vis {
                                                            std::move(before), std::move(after)));
         }
 
+        [[nodiscard]] bool isSequenceFrame(const core::Scene& scene, const core::NodeId id) {
+            const auto* node = scene.getNodeById(id);
+            const auto* parent = node ? scene.getNodeById(node->parent_id) : nullptr;
+            return node && node->type == core::NodeType::SPLAT &&
+                   parent && parent->type == core::NodeType::PLY_SEQUENCE;
+        }
+
+        class SplatCropHistory {
+        public:
+            SplatCropHistory(SceneManager& manager, const char* label, std::vector<core::NodeId> targets)
+                : manager_(manager), label_(label), targets_(std::move(targets)) {
+                if (std::ranges::any_of(targets_, [&](auto id) { return isSequenceFrame(manager_.getScene(), id); })) {
+                    // A clean frame can be evicted after Undo. Keep its payload for Redo.
+                    before_ = op::SceneGraphPatchEntry::captureStateByIds(manager_, targets_, options_);
+                } else {
+                    masks_ = std::make_unique<op::SceneSnapshot>(manager_, label_);
+                    masks_->captureTopology();
+                }
+            }
+
+            void finish(const bool changed) {
+                if (masks_) {
+                    masks_->captureAfter();
+                    op::pushSceneSnapshotIfChanged(std::move(masks_));
+                } else if (changed) {
+                    auto after = op::SceneGraphPatchEntry::captureStateByIds(manager_, targets_, options_);
+                    op::undoHistory().push(std::make_unique<op::SceneGraphPatchEntry>(
+                        manager_, label_, std::move(before_), std::move(after)));
+                }
+            }
+
+        private:
+            static constexpr op::SceneGraphCaptureOptions options_{
+                .mode = op::SceneGraphCaptureMode::FULL,
+                .include_selected_nodes = false,
+                .include_scene_context = false,
+                .scoped_topology = true,
+                .preserve_stream_frame_visibility = true,
+            };
+            SceneManager& manager_;
+            const char* label_;
+            std::vector<core::NodeId> targets_;
+            op::SceneGraphStateSnapshot before_;
+            std::unique_ptr<op::SceneSnapshot> masks_;
+        };
+
         // Keep exact resident values on the CPU: reflecting again is not an
         // inverse in floating point, and quantized SH must retain its codes/bounds.
         class MirrorUndoEntry final : public op::UndoEntry {
@@ -1949,10 +1995,15 @@ namespace lfs::vis {
 
         bool trainer_cleared = false;
         const bool record_history = history_mode != HistoryMode::Skip && !isTransientSubtree(scene_, id);
-        const bool capture_full_scene = history_mode != HistoryMode::Record;
+        const bool removes_sequence_crop = node_to_remove->cropRole() &&
+                                           isSequenceFrame(scene_, node_to_remove->parent_id);
+        const bool capture_full_scene = history_mode != HistoryMode::Record && !removes_sequence_crop;
         const bool preserve_node_ids = history_mode == HistoryMode::RecordPreserveIds;
         auto history_options = sceneGraphCaptureOptions(true, true);
         history_options.preserve_node_ids = preserve_node_ids;
+        if (removes_sequence_crop) {
+            history_options.scoped_topology = true;
+        }
         std::optional<op::SceneGraphStateSnapshot> history_before;
         if (record_history) {
             std::vector<core::Uuid> payload_uuids;
@@ -5544,8 +5595,12 @@ namespace lfs::vis {
         changeContentType(ContentType::SplatFiles);
 
         // Capture scene state for undo/redo before modifying splat data
-        auto snapshot = std::make_unique<op::SceneSnapshot>(*this, "Crop Box");
-        snapshot->captureTopology();
+        std::vector<core::NodeId> crop_targets;
+        crop_targets.reserve(splat_node_names.size());
+        for (const auto& name : splat_node_names)
+            crop_targets.push_back(scene_.getNodeIdByName(name));
+        SplatCropHistory history(*this, "Crop Box", std::move(crop_targets));
+        bool changed = false;
 
         for (const auto& node_name : splat_node_names) {
             auto* node = scene_.getMutableNode(node_name);
@@ -5568,6 +5623,7 @@ namespace lfs::vis {
                     continue;
                 }
                 scene_.markPayloadDiverged(node->id);
+                changed = true;
 
                 LOG_INFO("Cropped '{}': {} -> {} visible", node_name, original_visible, new_visible);
 
@@ -5588,8 +5644,7 @@ namespace lfs::vis {
             }
         }
 
-        snapshot->captureAfter();
-        op::pushSceneSnapshotIfChanged(std::move(snapshot));
+        history.finish(changed);
 
         scene_.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
     }
@@ -5721,8 +5776,12 @@ namespace lfs::vis {
         changeContentType(ContentType::SplatFiles);
 
         // Capture scene state for undo/redo before modifying splat data
-        auto snapshot = std::make_unique<op::SceneSnapshot>(*this, "Crop Ellipsoid");
-        snapshot->captureTopology();
+        std::vector<core::NodeId> crop_targets;
+        crop_targets.reserve(splat_node_names.size());
+        for (const auto& name : splat_node_names)
+            crop_targets.push_back(scene_.getNodeIdByName(name));
+        SplatCropHistory history(*this, "Crop Ellipsoid", std::move(crop_targets));
+        bool changed = false;
 
         for (const auto& node_name : splat_node_names) {
             auto* node = scene_.getMutableNode(node_name);
@@ -5745,6 +5804,7 @@ namespace lfs::vis {
                 if (new_visible == original_visible)
                     continue;
                 scene_.markPayloadDiverged(node->id);
+                changed = true;
 
                 state::PLYAdded{
                     .name = node_name,
@@ -5762,8 +5822,7 @@ namespace lfs::vis {
             }
         }
 
-        snapshot->captureAfter();
-        op::pushSceneSnapshotIfChanged(std::move(snapshot));
+        history.finish(changed);
 
         scene_.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
     }
@@ -5791,8 +5850,8 @@ namespace lfs::vis {
         const std::string node_name = target->name;
         changeContentType(ContentType::SplatFiles);
 
-        auto snapshot = std::make_unique<op::SceneSnapshot>(*this, "Crop Polygon");
-        snapshot->captureTopology();
+        SplatCropHistory history(*this, "Crop Polygon", {target->id});
+        bool changed = false;
 
         auto* node = scene_.getMutableNode(node_name);
         try {
@@ -5804,6 +5863,7 @@ namespace lfs::vis {
             LOG_INFO("Polygon cropped '{}': {} -> {} visible", node_name, original_visible, new_visible);
             if (applied_mask.is_valid() && new_visible != original_visible) {
                 scene_.markPayloadDiverged(node->id);
+                changed = true;
                 state::PLYAdded{
                     .name = node_name,
                     .uuid = node->uuid,
@@ -5819,8 +5879,7 @@ namespace lfs::vis {
             LOG_ERROR("Failed to polygon crop '{}': {}", node_name, e.what());
         }
 
-        snapshot->captureAfter();
-        op::pushSceneSnapshotIfChanged(std::move(snapshot));
+        history.finish(changed);
 
         scene_.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
     }

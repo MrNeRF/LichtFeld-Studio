@@ -3217,6 +3217,21 @@ namespace lfs::vis::op {
         return DirtyFlag::SPLATS;
     }
 
+    namespace {
+        SceneTopologyProof captureCropVolumeTopology(SceneManager& manager, const lfs::core::Uuid& volume_uuid) {
+            const auto& scene = manager.getScene();
+            const auto* volume = scene.getNodeByUuid(volume_uuid);
+            const auto* frame = volume ? scene.getNodeById(volume->parent_id) : nullptr;
+            const auto* sequence = frame ? scene.getNodeById(frame->parent_id) : nullptr;
+            if (!sequence || sequence->type != lfs::core::NodeType::PLY_SEQUENCE)
+                return captureTopologyProof(scene);
+
+            const auto scope = SceneGraphPatchEntry::captureStateByIds(
+                manager, {volume->id}, {.include_selected_nodes = false, .include_scene_context = false, .scoped_topology = true});
+            return captureTopologyProof(scene, &scope);
+        }
+    } // namespace
+
     CropBoxUndoEntry::CropBoxUndoEntry(SceneManager& scene,
                                        RenderingManager* rendering_manager,
                                        std::string node_name,
@@ -3237,8 +3252,7 @@ namespace lfs::vis::op {
             node_uuid_ = node->uuid;
         }
         expected_topology_ =
-            captureTopologyProof(
-                scene_.getScene());
+            captureCropVolumeTopology(scene_, node_uuid_);
         captureAfter();
     }
 
@@ -3282,8 +3296,7 @@ namespace lfs::vis::op {
             rendering_manager_->updateSettings(settings);
         }
         expected_topology_ =
-            captureTopologyProof(
-                scene_.getScene());
+            captureCropVolumeTopology(scene_, node_uuid_);
     }
 
     void CropBoxUndoEntry::redo() {
@@ -3310,8 +3323,7 @@ namespace lfs::vis::op {
             rendering_manager_->updateSettings(settings);
         }
         expected_topology_ =
-            captureTopologyProof(
-                scene_.getScene());
+            captureCropVolumeTopology(scene_, node_uuid_);
     }
 
     bool CropBoxUndoEntry::hasChanges() const {
@@ -3354,8 +3366,7 @@ namespace lfs::vis::op {
             node_uuid_ = node->uuid;
         }
         expected_topology_ =
-            captureTopologyProof(
-                scene_.getScene());
+            captureCropVolumeTopology(scene_, node_uuid_);
         captureAfter();
     }
 
@@ -3399,8 +3410,7 @@ namespace lfs::vis::op {
             rendering_manager_->updateSettings(settings);
         }
         expected_topology_ =
-            captureTopologyProof(
-                scene_.getScene());
+            captureCropVolumeTopology(scene_, node_uuid_);
     }
 
     void EllipsoidUndoEntry::redo() {
@@ -3427,8 +3437,7 @@ namespace lfs::vis::op {
             rendering_manager_->updateSettings(settings);
         }
         expected_topology_ =
-            captureTopologyProof(
-                scene_.getScene());
+            captureCropVolumeTopology(scene_, node_uuid_);
     }
 
     bool EllipsoidUndoEntry::hasChanges() const {
@@ -3464,7 +3473,7 @@ namespace lfs::vis::op {
         if (const auto* node = scene_.getScene().getNode(node_name_)) {
             node_uuid_ = node->uuid;
         }
-        expected_topology_ = captureTopologyProof(scene_.getScene());
+        expected_topology_ = captureCropVolumeTopology(scene_, node_uuid_);
         captureAfter();
     }
 
@@ -3493,7 +3502,7 @@ namespace lfs::vis::op {
         scene_.getScene().notifyMutation(lfs::core::Scene::MutationType::TRANSFORM_CHANGED);
         scene_.setNodeTransform(node->name, transform);
         scene_.setNodeVisibility(node->id, show);
-        expected_topology_ = captureTopologyProof(scene_.getScene());
+        expected_topology_ = captureCropVolumeTopology(scene_, node_uuid_);
     }
 
     void CropPolygonUndoEntry::undo() {

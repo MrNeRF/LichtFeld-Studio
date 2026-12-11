@@ -480,6 +480,54 @@ namespace {
         EXPECT_TRUE(scene.getNodeById(hidden)->visible.get());
     }
 
+    TEST_F(SceneGraphRegression, SequenceCropUndoSurvivesFrameResidencyChanges) {
+        auto& scene = manager_->getScene();
+        const auto sequence = scene.addPlySequence("sequence", lfs::core::NULL_NODE, 2);
+        const auto shown = scene.addSplat("shown", make_cuda_splat(3, 0.0f), sequence);
+        const auto neighbor = scene.addSplat("neighbor", make_cuda_splat(4, 2.0f), sequence);
+        scene.setNodeVisibility(neighbor, false);
+        const auto volume = scene.addEllipsoid("volume", shown);
+        ASSERT_NE(volume, lfs::core::NULL_NODE);
+        const auto volume_uuid = scene.getNodeById(volume)->uuid;
+        const auto frame_uuid = scene.getNodeById(shown)->uuid;
+
+        {
+            lfs::vis::op::TransactionGuard action("Crop Ellipsoid");
+            lfs::core::events::cmd::CropPLYEllipsoid{
+                .world_transform = glm::mat4(1.0f),
+                .radii = glm::vec3(0.5f),
+                .inverse = false,
+                .target_node_id = shown,
+            }
+                .emit();
+            ASSERT_TRUE(manager_->removeNodeWithResult(volume));
+            action.commit();
+        }
+
+        ASSERT_EQ(scene.getNodeByUuid(frame_uuid)->model->visible_count(), 1u);
+        EXPECT_EQ(scene.getNodeByUuid(volume_uuid), nullptr);
+        ASSERT_TRUE(scene.swapNodeModel("neighbor", nullptr));
+        const auto undo = lfs::vis::op::undoHistory().undo();
+        ASSERT_TRUE(undo.success) << undo.error;
+        EXPECT_EQ(scene.getNodeByUuid(frame_uuid)->model->visible_count(), 3u);
+        EXPECT_NE(scene.getNodeByUuid(volume_uuid), nullptr);
+        EXPECT_FALSE(scene.getNodeByUuid(frame_uuid)->payload_diverged);
+
+        scene.setNodeVisibility(shown, false);
+        ASSERT_TRUE(scene.swapNodeModel("shown", nullptr));
+        (void)scene.swapNodeModel("neighbor", make_cuda_splat(4, 2.0f));
+        ASSERT_TRUE(scene.getNodeById(neighbor)->model);
+        scene.setNodeVisibility(neighbor, true);
+        const auto redo = lfs::vis::op::undoHistory().redo();
+        ASSERT_TRUE(redo.success) << redo.error;
+        ASSERT_TRUE(scene.getNodeByUuid(frame_uuid)->model);
+        EXPECT_EQ(scene.getNodeByUuid(frame_uuid)->model->visible_count(), 1u);
+        EXPECT_FALSE(scene.getNodeByUuid(frame_uuid)->visible.get());
+        EXPECT_EQ(scene.getNodeByUuid(volume_uuid), nullptr);
+        EXPECT_EQ(scene.getNodeById(neighbor)->model->visible_count(), 4u);
+        EXPECT_TRUE(scene.getNodeById(neighbor)->visible.get());
+    }
+
     TEST_F(SceneGraphRegression, BakeDatasetTransformIntoChildSplats) {
         auto& scene = manager_->getScene();
         const NodeId dataset_id = scene.addDataset("dataset");
