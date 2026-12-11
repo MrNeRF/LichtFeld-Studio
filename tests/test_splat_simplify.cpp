@@ -1184,7 +1184,19 @@ TEST(SplatSimplify, TemporalReductionKeepsTrajectoryAndClipIdentity) {
     EXPECT_EQ((*pruned)->means_raw().cpu().to_vector(), output.means_raw().cpu().to_vector());
 
     EXPECT_FALSE(simplify_splats(*source, {.ratio = 0.25}));
-    EXPECT_FALSE(simplify_splats_with_history(*source, {.ratio = 0.5}));
+    const auto history = simplify_splats_with_history(*source, {.ratio = 0.25});
+    ASSERT_TRUE(history) << history.error();
+    EXPECT_EQ(history->merge_tree.leaf_count(), 4);
+    EXPECT_EQ(history->merge_tree.target_count, 2);
+    EXPECT_EQ(history->merge_tree.merge_count(), 0);
+    EXPECT_EQ(history->merge_tree.final_roots, (std::vector<int32_t>{0, 2}));
+    EXPECT_EQ(history->merge_tree.pruned_leaf_ids, (std::vector<int32_t>{1, 3}));
+    ASSERT_TRUE(history->splat->has_temporal_motion());
+    EXPECT_EQ(*history->splat->temporal_rows, *output.temporal_rows);
+    const auto coarsest = simplify_splats_with_history(*history->splat, {.ratio = 0.25});
+    ASSERT_TRUE(coarsest) << coarsest.error();
+    EXPECT_EQ(coarsest->merge_tree.final_roots, (std::vector<int32_t>{0, 1}));
+    EXPECT_EQ(*coarsest->splat->temporal_rows, *output.temporal_rows);
     const auto cancelled = simplify_splats(*source, {.ratio = 0.5},
                                            [](float progress, const std::string&) { return progress < 0.8f; });
     ASSERT_FALSE(cancelled);
