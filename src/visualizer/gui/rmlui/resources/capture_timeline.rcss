@@ -79,7 +79,7 @@ body.docked-panel #content-wrap { padding: 0 16dp; overflow: hidden; height: 100
 
 /* Variant B Match Mode: stacked flow tiles on left (~22%) + full-height readable telemetry timeline on right (~78%). */
 .cs-dock--match .cs-transport { height: 30dp; gap: 7dp; }
-.cs-dock--match .cs-state { font-size: 13.5dp; font-weight: 700; }
+.cs-dock--match .cs-state { font-size: 13.5dp; font-weight: 600; }
 .cs-dock--match .cs-state-dot { width: 8dp; height: 8dp; }
 .cs-match-clock { font-size: 12.5dp; font-weight: 600; min-width: 88dp; flex-shrink: 0; white-space: nowrap; }
 .cs-dock--match .cs-phase { text-align: left; padding: 0 6dp; }
@@ -97,39 +97,39 @@ body.docked-panel #content-wrap { padding: 0 16dp; overflow: hidden; height: 100
 /* Block-layout gutter with block children prevents RmlUI flex-span text clipping. */
 .cs-gut { display: block; flex: 0 0 118dp; width: 118dp; box-sizing: border-box; padding: 3dp 8dp 2dp 10dp; border-right-width: 1dp; border-bottom-width: 1dp; overflow: hidden; }
 .cs-gut-title, .cs-gut-val, .cs-gut-sub { display: block; white-space: nowrap; overflow: hidden; }
-.cs-gut-title { font-size: 11dp; font-weight: 700; line-height: 13dp; }
-.cs-gut-val { font-size: 14.5dp; font-weight: 700; line-height: 17dp; }
+.cs-gut-title { font-size: 11dp; font-weight: 600; line-height: 13dp; }
+.cs-gut-val { font-size: 14.5dp; font-weight: 600; line-height: 17dp; }
 .cs-gut-sub { font-size: 10dp; line-height: 12dp; }
 .cs-dock--match .cs-track-overlay { left: 118dp; }
 
 /* Left lens tile top & bottom scrims */
 .cs-match-top { position: absolute; left: 0; right: 0; top: 0; height: 22dp; z-index: 3; display: flex; flex-direction: row; align-items: center; justify-content: space-between; padding: 0 6dp; box-sizing: border-box; pointer-events: none; }
 .cs-match-bot { position: absolute; left: 0; right: 0; bottom: 3dp; height: 22dp; z-index: 2; display: flex; flex-direction: row; align-items: center; justify-content: flex-end; padding: 0 7dp; box-sizing: border-box; pointer-events: none; }
-.cs-match-badge { display: inline-block; padding: 1dp 6dp 1dp 6dp; border-left-width: 2dp; font-size: 11dp; font-weight: 700; letter-spacing: 0.4dp; pointer-events: none; white-space: nowrap; }
+.cs-match-badge { display: inline-block; padding: 1dp 6dp 1dp 6dp; border-left-width: 2dp; font-size: 11dp; font-weight: 600; letter-spacing: 0.4dp; pointer-events: none; white-space: nowrap; }
 .cs-match-hint { display: flex; flex-direction: row; align-items: center; gap: 4dp; padding: 1dp 5dp; font-size: 10.5dp; cursor: pointer; pointer-events: auto; white-space: nowrap; }
-.cs-keycap { display: inline-block; min-width: 14dp; height: 15dp; line-height: 14dp; text-align: center; font-size: 10dp; font-weight: 700; border-width: 1dp; border-radius: 3dp; padding: 0 2dp; box-sizing: border-box; }
+.cs-keycap { display: inline-block; min-width: 14dp; height: 15dp; line-height: 14dp; text-align: center; font-size: 10dp; font-weight: 600; border-width: 1dp; padding: 0 2dp; box-sizing: border-box; }
 .cs-match-count { font-size: 11dp; white-space: nowrap; }
-.cs-match-inl { font-size: 12.5dp; font-weight: 700; }
+.cs-match-inl { font-size: 12.5dp; font-weight: 600; }
 .cs-match-tot { font-size: 10.5dp; }
 .cs-match-meter-track { position: absolute; left: 0; right: 0; bottom: 0; height: 3dp; z-index: 3; pointer-events: none; }
 .cs-match-meter-fill { height: 100%; width: 0%; }
 
 /* Non-clickable pipeline progress stepper (pills + status dot, zero tab-like underline) */
 .cs-stage-stepper { display: flex; flex-direction: row; align-items: center; gap: 4dp; height: 24dp; flex-shrink: 0; pointer-events: none; cursor: default; }
-.cs-step-pill { display: flex; flex-direction: row; align-items: center; gap: 4dp; height: 20dp; line-height: 18dp; padding: 0 7dp; border-width: 1dp; border-radius: 10dp; font-size: 11dp; white-space: nowrap; box-sizing: border-box; }
-.cs-step-dot { display: block; width: 6dp; height: 6dp; border-radius: 3dp; border-width: 1dp; box-sizing: border-box; flex-shrink: 0; }
-.cs-step-num { font-size: 10dp; font-weight: 700; }
+.cs-step-pill { display: flex; flex-direction: row; align-items: center; gap: 4dp; height: 20dp; line-height: 18dp; padding: 0 7dp; border-width: 1dp; font-size: 11dp; white-space: nowrap; box-sizing: border-box; }
+.cs-step-dot { display: block; width: 6dp; height: 6dp; border-width: 1dp; box-sizing: border-box; flex-shrink: 0; }
+.cs-step-num { font-size: 10dp; font-weight: 600; }
 .cs-step-arrow { font-size: 10.5dp; flex-shrink: 0; }
 
 /* Plot overlays */
 .cs-lane-empty { position: absolute; left: 12dp; top: 38%; z-index: 2; font-size: 11dp; pointer-events: none; white-space: nowrap; }
 .cs-scale-label { position: absolute; left: 6dp; top: 3dp; z-index: 2; font-size: 10dp; font-weight: 600; pointer-events: none; }
 .cs-scale-zero { position: absolute; left: 6dp; bottom: 3dp; z-index: 2; font-size: 10dp; pointer-events: none; }
-.cs-thresh-pill { position: absolute; right: 6dp; top: 8dp; height: 16dp; line-height: 14dp; padding: 0 6dp; z-index: 2; font-size: 10dp; font-weight: 600; border-width: 1dp; border-radius: 3dp; box-sizing: border-box; pointer-events: none; white-space: nowrap; }
+.cs-thresh-pill { position: absolute; right: 6dp; top: 8dp; height: 16dp; line-height: 14dp; padding: 0 6dp; z-index: 2; font-size: 10dp; font-weight: 600; border-width: 1dp; box-sizing: border-box; pointer-events: none; white-space: nowrap; }
 
 .cs-hover-line { display: none; position: absolute; z-index: 3; top: 0; bottom: 0; width: 1dp; pointer-events: none; }
 .cs-hover-chip { display: none; position: absolute; z-index: 6; top: 4dp; height: 22dp; line-height: 18dp; padding: 1dp 8dp; font-size: 11.5dp; white-space: nowrap; pointer-events: none; border-width: 1dp; box-sizing: border-box; }
-.cs-axis-chip { position: absolute; top: 1dp; height: 18dp; line-height: 18dp; padding: 0 6dp; font-size: 11dp; font-weight: 700; white-space: nowrap; z-index: 4; }
+.cs-axis-chip { position: absolute; top: 1dp; height: 18dp; line-height: 18dp; padding: 0 6dp; font-size: 11dp; font-weight: 600; white-space: nowrap; z-index: 4; }
 .cs-dock--match .cs-axis { height: 20dp; line-height: 20dp; margin: 0 0 0 118dp; font-size: 11dp; }
 .cs-dock--match .cs-tick { height: 4dp; }
 .cs-dock--match .cs-tick-l { top: 2dp; }

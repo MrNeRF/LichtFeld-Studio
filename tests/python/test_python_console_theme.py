@@ -25,26 +25,21 @@ def test_python_console_theme_overrides_toolbar_specificity():
     assert "#python-console-toolbar button.disabled" in theme
 
 
-def test_python_console_keeps_original_semantic_controls_outside_theme_overrides():
+def test_python_console_theme_owns_semantic_toolbar_colors():
     base = _resource("python_console_panel.rcss")
     theme = _resource("python_console_panel.theme.rcss")
 
-    active_rule = _rule(base, "#python-console-toolbar button:active")
-    run_rule = _rule(base, "#python-console-toolbar .run-button")
-    stop_rule = _rule(base, "#python-console-toolbar .stop-button")
-
-    assert "rgb(31, 74, 111)" in active_rule
-    assert "rgb(35, 197, 82)" in run_rule
-    assert "rgb(166, 63, 67)" in stop_rule
-    for selector, role in (
-        ("#python-console-toolbar button:active", "primary"),
-        ("#python-console-toolbar button.active", "primary"),
-        ("#python-console-toolbar .run-button", "success"),
-        ("#python-console-toolbar .stop-button", "error"),
+    for selector, role, background in (
+        ("#python-console-toolbar button:active", "primary", "@{alpha(primary,0.32)}"),
+        ("#python-console-toolbar button.active", "primary", "@{alpha(primary,0.32)}"),
+        ("#python-console-toolbar .run-button", "success", "@{success}"),
+        ("#python-console-toolbar .stop-button", "error", "@{error}"),
     ):
-        rules = _rules_with(theme, selector)
-        assert f"border-color: @{{{role}}};" in "\n".join(rules)
-        assert all("background-color:" not in rule for rule in rules)
+        base_rules = "\n".join(_rules_with(base, selector))
+        theme_rules = "\n".join(_rules_with(theme, selector))
+        assert not re.search(r"(^|[\s;])(background-|border-)?color:", base_rules), selector
+        assert f"border-color: @{{{role}}};" in theme_rules, selector
+        assert f"background-color: {background};" in theme_rules, selector
 
 
 def test_python_console_terminals_take_their_colors_from_the_theme():
