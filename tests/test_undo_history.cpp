@@ -10,6 +10,7 @@
 #include "core/services.hpp"
 #include "core/splat_data.hpp"
 #include "core/splat_data_transform.hpp"
+#include "core/temporal_playback.hpp"
 #include "core/tensor.hpp"
 #include "operation/ops/edit_ops.hpp"
 #include "operation/pipeline.hpp"
@@ -1960,6 +1961,61 @@ TEST_F(UndoHistoryTest, TransformedSelectionClipboardCopyPreservesWorldPosition)
     ASSERT_NE(pasted_node, nullptr);
     ASSERT_NE(pasted_node->model, nullptr);
     EXPECT_EQ(mean_x_values(*pasted_node->model), (std::vector<float>{7.0f, 8.0f, 9.0f}));
+}
+
+TEST_F(UndoHistoryTest, MixedTemporalGaussianClipboardPreservesMotionAndUndoesAsOnePaste) {
+    auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
+    auto rendering_manager = std::make_unique<lfs::vis::RenderingManager>();
+    lfs::vis::services().set(scene_manager.get());
+    lfs::vis::services().set(rendering_manager.get());
+
+    auto moving = make_linear_test_splat(3);
+    auto rows = std::make_shared<std::vector<lfs::core::TemporalSplatRow>>(3);
+    (*rows)[1][9] = 2.0;
+    moving->temporal_rows = rows;
+    moving->temporal_time_range = lfs::core::TemporalSplatTimeRange{0.0, 1.0};
+    auto timeline = std::make_shared<lfs::core::TemporalPlaybackTimeline>();
+    timeline->fps = 2.0;
+    timeline->frames = 3;
+    timeline->clips = {{.active_start = 0, .active_end = 3, .core_start = 0, .core_end = 3}};
+    timeline->groups = {{.rows = 3, .clip = 0}};
+    moving->playback_timeline = timeline;
+
+    auto& scene = scene_manager->getScene();
+    const auto moving_id = scene.addSplat("moving", std::move(moving));
+    ASSERT_NE(moving_id, lfs::core::NULL_NODE);
+    const auto still_id = scene.addSplat("still", make_linear_test_splat(2));
+    ASSERT_NE(still_id, lfs::core::NULL_NODE);
+    const auto transform = glm::scale(glm::translate(glm::mat4(1.0f), glm::vec3(7, 0, 0)), glm::vec3(2, 1, 1));
+    scene.setNodeTransform(moving_id, transform);
+    scene.setSelectionMask(std::make_shared<Tensor>(make_uint8_mask({0, 1, 0, 1, 0})));
+
+    ASSERT_TRUE(scene_manager->copySelectedGaussians());
+    scene.setNodeTransform(moving_id, glm::mat4(1.0f));
+    const auto pasted = scene_manager->pasteGaussians();
+    ASSERT_EQ(pasted.size(), 2u);
+    const auto check_paste = [&] {
+        const auto* animated = scene.getNode(pasted[0]);
+        const auto* static_node = scene.getNode(pasted[1]);
+        ASSERT_TRUE(animated && animated->model && static_node && static_node->model);
+        ASSERT_TRUE(animated->model->has_temporal_motion());
+        ASSERT_TRUE(animated->model->playback_timeline);
+        EXPECT_EQ(animated->model->temporal_rows->size(), 1u);
+        EXPECT_EQ(animated->model->temporal_rows->front(), (*rows)[1]);
+        EXPECT_EQ(animated->model->playback_timeline->groups.front().rows, 1u);
+        EXPECT_EQ(animated->model->playback_timeline->groups.front().clip, 0);
+        EXPECT_EQ(animated->model->playback_timeline->frames, 3u);
+        EXPECT_EQ(scene.getNodeTransform(animated->id), transform);
+        EXPECT_EQ(mean_x_values(*animated->model), (std::vector<float>{1.0f}));
+        EXPECT_FALSE(static_node->model->has_temporal_motion());
+        EXPECT_EQ(static_node->model->size(), 1u);
+    };
+    check_paste();
+    ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
+    EXPECT_EQ(scene.getNode(pasted[0]), nullptr);
+    EXPECT_EQ(scene.getNode(pasted[1]), nullptr);
+    ASSERT_TRUE(lfs::vis::op::undoHistory().redo().success);
+    check_paste();
 }
 
 TEST_F(UndoHistoryTest, NodeCopyWithAllRowsDeletedProducesNoClipboard) {

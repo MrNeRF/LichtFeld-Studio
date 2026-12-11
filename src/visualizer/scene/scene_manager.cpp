@@ -7023,12 +7023,11 @@ namespace lfs::vis {
     }
 
     bool SceneManager::hasGaussianClipboard() const {
-        return clipboard_kind_ == ClipboardKind::Gaussians && gaussian_clipboard_ != nullptr;
+        return clipboard_kind_ == ClipboardKind::Gaussians && !clipboard_.empty();
     }
 
     bool SceneManager::copySelectedNodes() {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        gaussian_clipboard_.reset();
         clipboard_.clear();
         clipboard_kind_ = ClipboardKind::None;
 
@@ -7083,7 +7082,6 @@ namespace lfs::vis {
     bool SceneManager::copySelectedGaussians() {
         LOG_TIMER("SceneManager::copySelectedGaussians");
         clipboard_.clear();
-        gaussian_clipboard_.reset();
         clipboard_kind_ = ClipboardKind::None;
 
         if (!scene_.hasSelection())
@@ -7182,6 +7180,19 @@ namespace lfs::vis {
         if (chunks_with_transforms.empty())
             return false;
 
+        if (std::ranges::any_of(owned_chunks, [](const auto& chunk) { return chunk->has_temporal_motion(); })) {
+            // Independent sources can have different clip intervals and world
+            // transforms. Keep each one in local coordinates for playback.
+            std::vector<ClipboardEntry> entries;
+            entries.reserve(chunks_with_transforms.size());
+            for (const auto& [chunk, transform] : chunks_with_transforms) {
+                entries.push_back({.data = cloneSplatDataToCpu(*chunk), .transform = transform});
+            }
+            clipboard_ = std::move(entries);
+            clipboard_kind_ = ClipboardKind::Gaussians;
+            return true;
+        }
+
         const auto& [single_chunk, single_transform] = chunks_with_transforms.front();
         const bool can_copy_single_chunk =
             chunks_with_transforms.size() == 1 && single_transform == glm::mat4{1.0f} &&
@@ -7207,11 +7218,11 @@ namespace lfs::vis {
 
         {
             LOG_TIMER("SceneManager::copySelectedGaussians.copy_to_cpu");
-            gaussian_clipboard_ = cloneSplatDataToCpu(*clipboard_source);
+            clipboard_.push_back({.data = cloneSplatDataToCpu(*clipboard_source)});
         }
         clipboard_kind_ = ClipboardKind::Gaussians;
 
-        LOG_INFO("Copied {} Gaussians", gaussian_clipboard_->size());
+        LOG_INFO("Copied {} Gaussians", clipboard_.front().data->size());
         return true;
     }
 
@@ -7230,51 +7241,74 @@ namespace lfs::vis {
     }
 
     std::vector<std::string> SceneManager::pasteGaussians() {
-        if (!hasGaussianClipboard() || gaussian_clipboard_->size() == 0)
+        if (!hasGaussianClipboard())
             return {};
+
+        // Stage every payload before publishing anything to the scene.
+        const auto allocator = makeExternalSplatAllocator();
+        std::vector<std::unique_ptr<core::SplatData>> payloads;
+        payloads.reserve(clipboard_.size());
+        for (const auto& entry : clipboard_) {
+            auto data = cloneSplatDataToCuda(*entry.data);
+            if (allocator) {
+                if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*data, allocator); !migrated) {
+                    LOG_ERROR("Failed to prepare pasted Gaussians for rendering: {}", migrated.error().format());
+                    return {};
+                }
+            }
+            payloads.push_back(std::move(data));
+        }
 
         const auto history_options = sceneGraphCaptureOptions(true, false);
         auto history_before = op::SceneGraphPatchEntry::captureState(*this, {}, history_options);
+        std::vector<std::string> names;
+        std::vector<core::NodeId> ids;
+        names.reserve(payloads.size());
+        ids.reserve(payloads.size());
 
-        const auto& src = *gaussian_clipboard_;
-        auto data = cloneSplatDataToCuda(src);
-
-        const std::string name = makeUniqueCounterNodeName(scene_, "Selection", clipboard_counter_);
-        if (auto allocator = makeExternalSplatAllocator()) {
-            if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*data, allocator); !migrated) {
-                LOG_ERROR("Failed to prepare pasted Gaussians '{}' for rendering: {}",
-                          name,
-                          migrated.error().format());
-                return {};
-            }
-            scene_.setCombinedModelAllocator(std::move(allocator));
-        }
-        const size_t count = data->size();
-        core::NodeId pasted_id = core::NULL_NODE;
         {
             core::Scene::Transaction txn(scene_);
-            // The copied Gaussian indices refer to the pre-paste topology.
-            // Paste selects the new node below.
+            // The copied indices refer to the topology before insertion.
             scene_.clearSelection();
-            pasted_id = scene_.addSplat(name, std::move(data));
+            for (size_t i = 0; i < payloads.size(); ++i) {
+                auto name = makeUniqueCounterNodeName(scene_, "Selection", clipboard_counter_);
+                const auto id = scene_.addSplat(name, std::move(payloads[i]));
+                if (id == core::NULL_NODE) {
+                    LOG_WARN("Failed to paste Gaussians as '{}'", name);
+                    for (const auto& inserted : names)
+                        scene_.removeNode(inserted);
+                    return {};
+                }
+                if (clipboard_[i].transform != glm::mat4{1.0f})
+                    scene_.setNodeTransform(id, clipboard_[i].transform);
+                scene_.markPayloadDiverged(id);
+                ids.push_back(id);
+                names.push_back(std::move(name));
+            }
+
+            if (allocator)
+                scene_.setCombinedModelAllocator(allocator);
         }
-        if (pasted_id == core::NULL_NODE) {
-            LOG_WARN("Failed to paste Gaussians as '{}'", name);
-            return {};
-        }
-        scene_.markPayloadDiverged(pasted_id);
         selection_.invalidateNodeMask();
 
-        state::PLYAdded{
-            .name = name,
-            .uuid = scene_.getNodeUuid(pasted_id),
-            .node_gaussians = count,
-            .total_gaussians = scene_.getTotalGaussianCount(),
-            .is_visible = true,
-            .parent_name = "",
-            .is_group = false,
-            .node_type = 0}
-            .emit();
+        std::vector<core::Uuid> payload_uuids;
+        payload_uuids.reserve(ids.size());
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const auto* node = scene_.getNodeById(ids[i]);
+            payload_uuids.push_back(node->uuid);
+            const auto count = node->gaussian_count.load(std::memory_order_acquire);
+            state::PLYAdded{
+                .name = names[i],
+                .uuid = node->uuid,
+                .node_gaussians = count,
+                .total_gaussians = scene_.getTotalGaussianCount(),
+                .is_visible = true,
+                .parent_name = "",
+                .is_group = false,
+                .node_type = 0}
+                .emit();
+            LOG_INFO("Pasted {} Gaussians as '{}'", count, names[i]);
+        }
 
         {
             std::lock_guard lock(state_mutex_);
@@ -7283,10 +7317,8 @@ namespace lfs::vis {
             }
         }
 
-        LOG_INFO("Pasted {} Gaussians as '{}'", count, name);
-        pushSceneGraphHistoryEntry(*this, "Paste", std::move(history_before), {name}, history_options,
-                                   {scene_.getNodeUuid(pasted_id)});
-        return {name};
+        pushSceneGraphHistoryEntry(*this, "Paste", std::move(history_before), names, history_options, payload_uuids);
+        return names;
     }
 
     bool SceneManager::executeMirror(const lfs::core::MirrorAxis axis) {
