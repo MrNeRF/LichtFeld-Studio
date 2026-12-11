@@ -4481,6 +4481,7 @@
     "clear_source": "Clear source",
     "folder_no_videos": "This folder contains no supported videos.",
     "err_slam_project_open": "Close the current project before starting SLAM. Save your work first if needed.",
+    "err_slam_empty_range": "Include at least one frame in Range before starting SLAM.",
     "err_activate_failed": "Capture loaded, but setup failed: {error}",
     "err_frame_preview_unavailable": "Frame preview unavailable. Try another frame.",
     "err_preview_unavailable": "Device preview unavailable: {error}",

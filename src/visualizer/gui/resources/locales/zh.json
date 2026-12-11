@@ -4481,6 +4481,7 @@
     "clear_source": "清除来源",
     "folder_no_videos": "此文件夹中没有受支持的视频。",
     "err_slam_project_open": "请先关闭当前项目，再启动 SLAM。如有需要，请先保存工作。",
+    "err_slam_empty_range": "请在启动 SLAM 前确保范围内至少包含一帧。",
     "err_activate_failed": "已加载采集数据，但准备失败：{error}",
     "err_frame_preview_unavailable": "无法预览当前帧。请尝试选择其他帧。",
     "err_preview_unavailable": "Device preview unavailable: {error}",

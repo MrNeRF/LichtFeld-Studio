@@ -4481,6 +4481,7 @@
     "clear_source": "Quitar fuente",
     "folder_no_videos": "Esta carpeta no contiene vídeos compatibles.",
     "err_slam_project_open": "Cierra el proyecto actual antes de iniciar SLAM. Guarda primero los cambios si es necesario.",
+    "err_slam_empty_range": "Incluye al menos un fotograma en el rango antes de iniciar SLAM.",
     "err_activate_failed": "Se cargó la captura, pero falló la preparación: {error}",
     "err_frame_preview_unavailable": "Vista previa del fotograma no disponible. Prueba con otro fotograma.",
     "err_preview_unavailable": "Device preview unavailable: {error}",

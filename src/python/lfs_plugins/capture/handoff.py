@@ -49,6 +49,20 @@ class SlamHandoffMixin:
             self.error = lf.ui.tr("capture.err_slam_project_open")
             self.touch()
             return
+        start_time = None
+        if self.clip_is_excluded(0):
+            for index in range(1, len(self.clips)):
+                if self.clip_is_excluded(index):
+                    continue
+                span = self._clip_span(index)
+                kept = self.clip_kept_frames(span) if span is not None else None
+                if kept is not None:
+                    start_time = self.frame_times[kept[0]]
+                    break
+            if start_time is None:
+                self.error = lf.ui.tr("capture.err_slam_empty_range")
+                self.touch()
+                return
         self._stop_timeline_transport()
         self.sam.close()
         self.error = ""
@@ -89,6 +103,11 @@ class SlamHandoffMixin:
         if len(vpaths) > 1:
             start_kwargs["videos"] = vpaths
             slam_target = vpaths[0]
+            if self._excluded_clips:
+                # The range and masks use Capture's original clip order.
+                start_kwargs["auto_order_clips"] = False
+            if start_time is not None:
+                start_kwargs["start_time"] = start_time
         self.session.start(slam_target, **start_kwargs)
         self.slam_phase = "starting"
         self.frame_proposal = None

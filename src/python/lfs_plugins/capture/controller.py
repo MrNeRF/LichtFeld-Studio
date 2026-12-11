@@ -345,7 +345,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.open(picked if len(picked) > 1 else picked[0])
 
     def can_edit_videos(self) -> bool:
-        return self.source_kind == "video" and self.slam_phase == "ready" and not self.source_change_blocked()
+        return (self.source_kind == "video" and self.slam_phase in ("ready", "stopped", "error")
+                and not self.source_change_blocked())
 
     def add_videos(self) -> None:
         if self.can_edit_videos():
