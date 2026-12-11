@@ -223,7 +223,7 @@
         </div>
         <progress class="cs-step-progress" max="1" data-attr-value="handoff_progress" data-if="handoff_busy &amp;&amp; !dataset_exporting"></progress>
         <div class="cs-dataset-export-activity" data-if="dataset_exporting" role="status">
-          <span class="cs-dataset-export-ring" aria-hidden="true"><progress direction="clockwise" start-edge="top" value="0.72"/></span>
+          <span class="cs-dataset-export-ring" data-class-is-exporting="dataset_exporting" aria-hidden="true"><progress direction="clockwise" start-edge="top" value="0.72"/></span>
           <span class="cs-slam-msg">{{handoff_text}}</span>
         </div>
         <span class="cs-slam-msg" data-if="!dataset_exporting">{{handoff_text}}</span>
