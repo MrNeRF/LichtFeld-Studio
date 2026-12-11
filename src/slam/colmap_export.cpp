@@ -15,6 +15,7 @@
 #include <core/image_io.hpp>
 #include <core/logger.hpp>
 #include <core/native_fs.hpp>
+#include <core/nn/ops.hpp>
 #include <core/path_utils.hpp>
 #include <core/point_cloud.hpp>
 #include <cstdint>
@@ -2976,10 +2977,15 @@ namespace lfs::slam {
         }
         void undistortExportedImage(const std::filesystem::path& path,
                                     const core::UndistortParams& params, const bool mask) {
-            const auto input = mask ? io::load_mask_image_cpu_decoded(path, {})
-                                    : io::load_rgb_image_cpu_decoded(path, {});
-            if (input.shape()[1] != size_t(params.src_height) || input.shape()[2] != size_t(params.src_width))
-                throw std::runtime_error("Image does not match the COLMAP camera grid: " + core::path_to_utf8(path));
+            auto input = mask ? io::load_mask_image_cpu_decoded(path, {})
+                              : io::load_rgb_image_cpu_decoded(path, {});
+            if (input.shape()[1] != size_t(params.src_height) || input.shape()[2] != size_t(params.src_width)) {
+                if (!mask)
+                    throw std::runtime_error("Image does not match the COLMAP camera grid: " + core::path_to_utf8(path));
+                input = core::nn::resize2d(input.unsqueeze(0), params.src_height, params.src_width,
+                                           core::nn::ResizeMode::Nearest, core::nn::CoordTransform::Asymmetric)
+                            .squeeze(0);
+            }
 
             auto output = mask ? core::undistort_mask_area(input, params, input.stream())
                                : core::undistort_image(input, params, input.stream());
