@@ -1304,36 +1304,204 @@ namespace lfs::slam {
             proposal.median_sharpness = valid_unit_scores[valid_unit_scores.size() / 2];
         }
 
-        // Step 1: Reject motion-blurred frames below min_sharpness_ratio * median_sharpness, plus
-        // localized temporal motion-blur dips on dense tracked video trajectories.
+        // Compute a step-preserving local reference sharpness per unit within each continuous
+        // clip/segment so dark indoor corridors and smooth rooms are evaluated against their own
+        // lighting/texture neighborhood rather than being wiped out by bright sunlit outdoors.
+        std::vector<float> local_ref(units.size(), proposal.median_sharpness);
+        if (proposal.median_sharpness > 0.0f && !units.empty()) {
+            constexpr size_t kLocalHalfWin = 15;
+            constexpr size_t kMinSideSamples = 5;
+            std::vector<float> left_buf;
+            std::vector<float> right_buf;
+            std::vector<float> full_buf;
+            left_buf.reserve(kLocalHalfWin + 1);
+            right_buf.reserve(kLocalHalfWin + 1);
+            full_buf.reserve(2 * kLocalHalfWin + 1);
+            const auto median_of = [](std::vector<float>& buf) -> float {
+                const size_t mid = buf.size() / 2;
+                std::nth_element(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(mid), buf.end());
+                return buf[mid];
+            };
+            size_t seg_lo = 0;
+            while (seg_lo < units.size()) {
+                size_t seg_hi = seg_lo + 1;
+                while (seg_hi < units.size() &&
+                       units[seg_hi].clip_index == units[seg_lo].clip_index &&
+                       !units[seg_hi].starts_segment) {
+                    ++seg_hi;
+                }
+                for (size_t i = seg_lo; i < seg_hi; ++i) {
+                    const size_t win_lo = i > seg_lo + kLocalHalfWin ? (i - kLocalHalfWin) : seg_lo;
+                    const size_t win_hi = std::min(seg_hi, i + kLocalHalfWin + 1);
+                    left_buf.clear();
+                    right_buf.clear();
+                    full_buf.clear();
+                    for (size_t k = win_lo; k < win_hi; ++k) {
+                        const float s = units[k].sharpness;
+                        if (s <= 0.0f)
+                            continue;
+                        full_buf.push_back(s);
+                        if (k <= i)
+                            left_buf.push_back(s);
+                        if (k >= i)
+                            right_buf.push_back(s);
+                    }
+                    if (left_buf.size() >= kMinSideSamples && right_buf.size() >= kMinSideSamples) {
+                        // Taking min(trailing, leading) preserves sharp frames right up to an
+                        // indoor/outdoor doorway while still rejecting genuine motion-blur dips.
+                        local_ref[i] = std::min(median_of(left_buf), median_of(right_buf));
+                    } else if (full_buf.size() >= kMinSideSamples) {
+                        local_ref[i] = median_of(full_buf);
+                    } else {
+                        local_ref[i] = proposal.median_sharpness;
+                    }
+                }
+                seg_lo = seg_hi;
+            }
+        }
+
+        // Step 1: Reject genuine motion-blurred frames relative to their local trajectory
+        // neighborhood, plus a gentle global floor for dead/lens-covered frames.
         std::vector<size_t> sharp_unit_indices;
         sharp_unit_indices.reserve(units.size());
         if (options.sharp_only && proposal.median_sharpness > 0.0f && options.min_sharpness_ratio > 0.0f) {
-            const float floor_score =
-                std::clamp(options.min_sharpness_ratio, 0.0f, 1.5f) * proposal.median_sharpness;
-            const bool check_local_dips = is_video_capture && units.size() >= 30;
-            constexpr size_t kLocalHalfWin = 15;
-            std::vector<float> win_buf;
-            win_buf.reserve(2 * kLocalHalfWin + 1);
+            const float ratio = std::clamp(options.min_sharpness_ratio, 0.0f, 1.5f);
+            const float global_safety_floor = 0.10f * ratio * proposal.median_sharpness;
+            std::vector<uint8_t> kept(units.size(), 0);
             for (size_t i = 0; i < units.size(); ++i) {
-                if (units[i].sharpness < floor_score)
+                if (units[i].sharpness <= 0.0f)
                     continue;
-                if (check_local_dips && units[i].sharpness > 0.0f) {
-                    win_buf.clear();
-                    const size_t lo = i > kLocalHalfWin ? (i - kLocalHalfWin) : 0;
-                    const size_t hi = std::min(units.size(), i + kLocalHalfWin + 1);
-                    for (size_t k = lo; k < hi; ++k) {
-                        if (units[k].clip_index == units[i].clip_index && units[k].sharpness > 0.0f)
-                            win_buf.push_back(units[k].sharpness);
-                    }
-                    if (win_buf.size() >= 7) {
-                        const size_t mid = win_buf.size() / 2;
-                        std::nth_element(win_buf.begin(), win_buf.begin() + static_cast<std::ptrdiff_t>(mid), win_buf.end());
-                        if (units[i].sharpness < 0.82f * win_buf[mid])
-                            continue;
+                const float ref_s = local_ref[i] > 0.0f ? local_ref[i] : proposal.median_sharpness;
+                if (units[i].sharpness < ratio * ref_s)
+                    continue;
+                if (units[i].sharpness < global_safety_floor)
+                    continue;
+                kept[i] = 1;
+            }
+
+            // Step 1.5: Trajectory coverage guarantee. Even under extended soft/low-light stretches
+            // or aggressive sharpness sliders, never leave a multi-meter or wide-turn spatial gap
+            // (including orphaned trajectory starts/ends) with zero surviving frames.
+            if (units.size() >= 12) {
+                std::vector<SpatialCameraSnapshot> all_spatial;
+                std::vector<bool> all_starts;
+                all_spatial.reserve(units.size());
+                all_starts.reserve(units.size());
+                for (const auto& u : units) {
+                    all_spatial.push_back(u.spatial);
+                    all_starts.push_back(u.starts_segment);
+                }
+                float scene_radius = 1.0f;
+                (void)computeTrajectoryPathLength(all_spatial, all_starts, scene_radius);
+
+                std::vector<float> step_dists;
+                step_dists.reserve(units.size());
+                for (size_t i = 1; i < units.size(); ++i) {
+                    if (units[i].clip_index != units[i - 1].clip_index || units[i].starts_segment)
+                        continue;
+                    if (!units[i].spatial.pose_valid || !units[i - 1].spatial.pose_valid)
+                        continue;
+                    const float d = glm::distance(units[i].spatial.center, units[i - 1].spatial.center);
+                    if (std::isfinite(d) && d > 1e-6f)
+                        step_dists.push_back(d);
+                }
+                if (!step_dists.empty()) {
+                    const size_t mid = step_dists.size() / 2;
+                    std::nth_element(step_dists.begin(),
+                                     step_dists.begin() + static_cast<std::ptrdiff_t>(mid),
+                                     step_dists.end());
+                    const float med_step = std::max(step_dists[mid], 1e-5f);
+                    const float max_gap_dist = std::max({5.0f * med_step, 0.06f * scene_radius, 1e-4f});
+                    constexpr float kMaxGapAngleRad = 0.78539816f; // 45 deg
+
+                    const auto step_between = [&](size_t a, size_t b) -> std::pair<float, float> {
+                        if (!units[a].spatial.pose_valid || !units[b].spatial.pose_valid)
+                            return {0.0f, 0.0f};
+                        const float d = glm::distance(units[a].spatial.center, units[b].spatial.center);
+                        const float dot = std::clamp(
+                            glm::dot(units[a].spatial.forward, units[b].spatial.forward), -1.0f, 1.0f);
+                        const float ang = std::acos(dot);
+                        return {std::isfinite(d) ? d : 0.0f, std::isfinite(ang) ? ang : 0.0f};
+                    };
+
+                    size_t seg_lo = 0;
+                    while (seg_lo < units.size()) {
+                        size_t seg_hi = seg_lo + 1;
+                        while (seg_hi < units.size() &&
+                               units[seg_hi].clip_index == units[seg_lo].clip_index &&
+                               !units[seg_hi].starts_segment) {
+                            ++seg_hi;
+                        }
+                        size_t k = seg_lo;
+                        while (k < seg_hi) {
+                            if (kept[k] || !units[k].spatial.pose_valid) {
+                                ++k;
+                                continue;
+                            }
+                            const size_t r_lo = k;
+                            while (k < seg_hi && !kept[k] && units[k].spatial.pose_valid)
+                                ++k;
+                            const size_t r_hi = k - 1;
+                            const size_t anchor_lo =
+                                (r_lo > seg_lo && units[r_lo - 1].spatial.pose_valid) ? (r_lo - 1) : r_lo;
+                            const size_t anchor_hi =
+                                (r_hi + 1 < seg_hi && units[r_hi + 1].spatial.pose_valid) ? (r_hi + 1) : r_hi;
+
+                            float run_dist = 0.0f;
+                            float run_ang = 0.0f;
+                            for (size_t m = anchor_lo + 1; m <= anchor_hi; ++m) {
+                                const auto [sd, sa] = step_between(m - 1, m);
+                                run_dist += sd;
+                                run_ang += sa;
+                            }
+                            if (run_dist <= max_gap_dist && run_ang <= kMaxGapAngleRad)
+                                continue;
+
+                            size_t bin_lo = r_lo;
+                            size_t prev = anchor_lo;
+                            float acc_d = 0.0f;
+                            float acc_a = 0.0f;
+                            for (size_t m = r_lo; m <= r_hi; ++m) {
+                                const auto [sd, sa] = step_between(prev, m);
+                                acc_d += sd;
+                                acc_a += sa;
+                                prev = m;
+
+                                float tail_d = 0.0f;
+                                float tail_a = 0.0f;
+                                if (m == r_hi && anchor_hi != r_hi) {
+                                    const auto [td, ta] = step_between(r_hi, anchor_hi);
+                                    tail_d = td;
+                                    tail_a = ta;
+                                }
+                                const bool hit_budget = (acc_d >= max_gap_dist || acc_a >= kMaxGapAngleRad);
+                                const bool hit_tail = (m == r_hi) &&
+                                                      ((acc_d + tail_d) > 0.6f * max_gap_dist ||
+                                                       (acc_a + tail_a) > 0.6f * kMaxGapAngleRad);
+                                if (hit_budget || hit_tail) {
+                                    size_t best_m = bin_lo;
+                                    float best_s = -1.0f;
+                                    for (size_t q = bin_lo; q <= m; ++q) {
+                                        if (units[q].sharpness > best_s) {
+                                            best_s = units[q].sharpness;
+                                            best_m = q;
+                                        }
+                                    }
+                                    kept[best_m] = 1;
+                                    bin_lo = m + 1;
+                                    acc_d = 0.0f;
+                                    acc_a = 0.0f;
+                                }
+                            }
+                        }
+                        seg_lo = seg_hi;
                     }
                 }
-                sharp_unit_indices.push_back(i);
+            }
+
+            for (size_t i = 0; i < units.size(); ++i) {
+                if (kept[i])
+                    sharp_unit_indices.push_back(i);
             }
             if (sharp_unit_indices.size() < 2) {
                 sharp_unit_indices.resize(units.size());
@@ -1349,6 +1517,13 @@ namespace lfs::slam {
         }
         proposal.blurry_rejected =
             units.size() > sharp_unit_indices.size() ? (units.size() - sharp_unit_indices.size()) : 0;
+
+        const auto local_sharpness_ratio = [&](size_t ui) -> float {
+            const float ref_s = local_ref[ui] > 1e-6f ? local_ref[ui] : proposal.median_sharpness;
+            if (ref_s <= 1e-6f)
+                return units[ui].sharpness;
+            return units[ui].sharpness / ref_s;
+        };
 
         // Step 2: FPS-invariant spatial-angular selection + lsfm-comparable Auto / user-specified count.
         // - When the user specifies target_max_frames > 0, pick exactly min(target_max_frames, sharp_count)
@@ -1389,15 +1564,14 @@ namespace lfs::slam {
 
                 std::vector<SpatialCameraSnapshot> cams;
                 cams.reserve(sharp_count);
-                float max_sharp = 1e-6f;
                 size_t seed = 0;
                 float best_seed_score = -1.0f;
                 for (size_t i = 0; i < sharp_count; ++i) {
-                    const auto& u = units[sharp_unit_indices[i]];
+                    const size_t ui = sharp_unit_indices[i];
+                    const auto& u = units[ui];
                     cams.push_back(u.spatial);
-                    if (u.sharpness > max_sharp)
-                        max_sharp = u.sharpness;
-                    const float seed_score = u.sharpness + (u.is_keyframe ? 0.02f : 0.0f);
+                    const float norm_s = std::clamp(local_sharpness_ratio(ui), 0.0f, 1.5f) / 1.5f;
+                    const float seed_score = norm_s + (u.is_keyframe ? 0.02f : 0.0f);
                     if (seed_score > best_seed_score) {
                         best_seed_score = seed_score;
                         seed = i;
@@ -1440,8 +1614,9 @@ namespace lfs::slam {
                     for (size_t j = 0; j < sharp_count; ++j) {
                         if (chosen[j])
                             continue;
-                        const auto& u = units[sharp_unit_indices[j]];
-                        const float norm_s = u.sharpness / max_sharp;
+                        const size_t ui = sharp_unit_indices[j];
+                        const auto& u = units[ui];
+                        const float norm_s = std::clamp(local_sharpness_ratio(ui), 0.0f, 1.5f) / 1.5f;
                         const float kf_bonus = u.is_keyframe ? 0.15f : 0.0f;
                         const float cost = max_ov[j] - 6.0f * norm_s - kf_bonus;
                         if (cost < best_cost) {
@@ -1490,8 +1665,8 @@ namespace lfs::slam {
             std::vector<size_t> sharp_order(sharp_count);
             std::iota(sharp_order.begin(), sharp_order.end(), size_t{0});
             std::stable_sort(sharp_order.begin(), sharp_order.end(), [&](size_t a, size_t b) {
-                const float sa = units[sharp_unit_indices[a]].sharpness;
-                const float sb = units[sharp_unit_indices[b]].sharpness;
+                const float sa = local_sharpness_ratio(sharp_unit_indices[a]);
+                const float sb = local_sharpness_ratio(sharp_unit_indices[b]);
                 return sa != sb ? (sa > sb) : (sharp_unit_indices[a] < sharp_unit_indices[b]);
             });
 

@@ -2808,6 +2808,165 @@ TEST(SlamQualityPolish, PostHocTrajectorySelectionMatchesLsfmDefaultAndCustomTar
     EXPECT_EQ(handoff.camera_count, 35u);
 }
 
+TEST(SlamQualityPolish, ProposeDatasetKeyframesPreservesDarkCorridorAcrossLightingTransitions) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_propose_corridor";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(dir, e);
+        }
+    } cleanup{root};
+
+    Snapshot snap;
+    snap.lens_count = 2;
+    snap.image_width = 64;
+    snap.image_height = 64;
+
+    // 200 dual-lens rig pairs along a 70m walk (0.35m step):
+    // - Pairs 0..59:   dark shaded corridor (sharpness ~8.0), with single blur dips at 15 and 40 (2.8)
+    // - Pairs 60..149: bright sunlit courtyard (sharpness ~24.0), with single blur dips at 90 and 120 (8.0)
+    // - Pairs 150..199: return dark shaded corridor (sharpness ~7.5), with single blur dip at 175 (2.8)
+    constexpr size_t kPairs = 200;
+    const auto dummy_rgb = lfs::core::Tensor::full({64, 64, 3}, 128, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    const auto img_path = root / "dummy.jpg";
+    lfs::core::save_image_u8(img_path, dummy_rgb, 90);
+    const std::unordered_set<size_t> blur_pairs{15, 40, 90, 120, 175};
+    for (size_t p = 0; p < kPairs; ++p) {
+        float sharp = (p < 60) ? 8.0f : (p < 150 ? 24.0f : 7.5f);
+        if (blur_pairs.contains(p))
+            sharp = (p < 60 || p >= 150) ? 2.8f : 8.0f;
+        for (unsigned lens = 0; lens < 2; ++lens) {
+            CameraSample c;
+            c.id = static_cast<uint32_t>(p * 2 + lens + 1);
+            c.pair_index = p;
+            c.lens_index = lens;
+            c.timestamp = double(p) * 0.5;
+            c.rotation = glm::dmat3(1.0);
+            c.center = glm::dvec3(double(p) * 0.35, 0.0, 0.0);
+            c.image_path = img_path;
+            c.image_width = 64;
+            c.image_height = 64;
+            c.image_rgb = dummy_rgb;
+            c.colmap_model_id = 5;
+            c.colmap_width = 64;
+            c.colmap_height = 64;
+            c.colmap_params = {30.0, 30.0, 32.0, 32.0, 0.0, 0.0, 0.0, 0.0};
+            c.sharpness = sharp;
+            snap.cameras.push_back(std::move(c));
+        }
+    }
+
+    DatasetFrameSelectionOptions opts;
+    opts.enabled = true;
+    opts.sharp_only = true;
+    opts.min_sharpness_ratio = 0.80f;
+    opts.spatial_select = true;
+    opts.max_overlap_pct = 70.0f;
+
+    const auto prop = proposeDatasetKeyframes(snap, opts);
+    EXPECT_EQ(prop.total_keyframes, kPairs);
+    EXPECT_EQ(prop.blurry_rejected, blur_pairs.size());
+
+    std::vector<size_t> kept_pairs;
+    for (const uint32_t id : prop.selected_camera_ids) {
+        if ((id - 1) % 2 == 0)
+            kept_pairs.push_back((id - 1) / 2);
+    }
+    std::sort(kept_pairs.begin(), kept_pairs.end());
+    ASSERT_GE(kept_pairs.size(), 150u);
+
+    // Every single blur dip must be rejected while both dark corridor sections remain well covered.
+    const std::unordered_set<size_t> kept_set(kept_pairs.begin(), kept_pairs.end());
+    for (const size_t bp : blur_pairs)
+        EXPECT_FALSE(kept_set.contains(bp)) << "Blurry pair " << bp << " should have been rejected";
+
+    size_t corridor1_kept = 0, corridor2_kept = 0;
+    for (const size_t p : kept_pairs) {
+        if (p < 60)
+            ++corridor1_kept;
+        else if (p >= 150)
+            ++corridor2_kept;
+    }
+    EXPECT_GE(corridor1_kept, 50u);
+    EXPECT_GE(corridor2_kept, 42u);
+
+    // No multi-meter trajectory gap anywhere along the walk (including start/end).
+    EXPECT_LE(kept_pairs.front(), 3u);
+    EXPECT_GE(kept_pairs.back(), kPairs - 4u);
+    for (size_t i = 1; i < kept_pairs.size(); ++i) {
+        const double gap_m = double(kept_pairs[i] - kept_pairs[i - 1]) * 0.35;
+        EXPECT_LE(gap_m, 1.5) << "Spatial gap between pairs " << kept_pairs[i - 1] << " and " << kept_pairs[i];
+    }
+}
+
+TEST(SlamQualityPolish, ProposeDatasetKeyframesBridgesExtendedBlurGapsToPreserveTrajectoryCoverage) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_propose_gap_bridge";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(dir, e);
+        }
+    } cleanup{root};
+
+    Snapshot snap;
+    snap.lens_count = 1;
+    snap.image_width = 64;
+    snap.image_height = 64;
+
+    // 80 frames along a 28m walk (0.35m step); frames 20..55 suffer an extended soft stretch
+    // (sharpness oscillates between 2.0 and 5.0 against 20.0 outdoors) AND slider is high (1.15).
+    constexpr size_t kFrames = 80;
+    const auto dummy_rgb = lfs::core::Tensor::full({64, 64, 3}, 128, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    const auto img_path = root / "dummy.jpg";
+    lfs::core::save_image_u8(img_path, dummy_rgb, 90);
+    for (size_t i = 0; i < kFrames; ++i) {
+        CameraSample c;
+        c.id = static_cast<uint32_t>(i + 1);
+        c.timestamp = double(i) * 0.5;
+        c.rotation = glm::dmat3(1.0);
+        c.center = glm::dvec3(double(i) * 0.35, 0.0, 0.0);
+        c.image_path = img_path;
+        c.image_width = 64;
+        c.image_height = 64;
+        c.image_rgb = dummy_rgb;
+        c.sharpness = (i >= 20 && i <= 55) ? (2.0f + float(i % 4)) : 20.0f;
+        snap.cameras.push_back(std::move(c));
+    }
+
+    DatasetFrameSelectionOptions opts;
+    opts.enabled = true;
+    opts.sharp_only = true;
+    opts.min_sharpness_ratio = 1.15f; // Rejects almost everything in Step 1!
+    opts.spatial_select = false;
+
+    const auto prop = proposeDatasetKeyframes(snap, opts);
+    ASSERT_GE(prop.selected_camera_ids.size(), 10u);
+    std::vector<size_t> kept;
+    for (const uint32_t id : prop.selected_camera_ids)
+        kept.push_back(id - 1);
+    std::sort(kept.begin(), kept.end());
+
+    // Coverage guard must bridge the entire 28m walk including start, middle, and end.
+    EXPECT_LE(double(kept.front()) * 0.35, 2.5);
+    EXPECT_LE(double(kFrames - 1 - kept.back()) * 0.35, 2.5);
+    for (size_t i = 1; i < kept.size(); ++i) {
+        const double gap_m = double(kept[i] - kept[i - 1]) * 0.35;
+        EXPECT_LE(gap_m, 3.0) << "Uncovered gap between frames " << kept[i - 1] << " and " << kept[i];
+    }
+}
+
 TEST(SlamQualityPolish, AutoDynamicMaskDisabledByDefault) {
     const lfs::slam::Options defaults;
     EXPECT_FALSE(defaults.auto_dynamic_mask);
