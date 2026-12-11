@@ -3429,6 +3429,7 @@ namespace lfs::io::project {
                 {"timelapse_every", value.timelapse_every},
                 {"max_width", value.max_width},
                 {"min_track_length", value.min_track_length},
+                {"colmap_from_scene", value.colmap_from_scene},
                 {"invert_masks", value.invert_masks},
                 {"mask_threshold", value.mask_threshold},
                 {"centralize_dataset", value.centralize_dataset},
@@ -3464,11 +3465,12 @@ namespace lfs::io::project {
                 required<float>(value, "mask_threshold", "PRMS", "dataset");
             auto centralize = required<std::string>(
                 value, "centralize_dataset", "PRMS", "dataset");
+            auto colmap_from_scene = optional<bool>(value, "colmap_from_scene", "PRMS", "dataset");
             const auto loading = value.find("loading_params");
             if (auto error =
                     first_error(images, resize, test_every, timelapse_images,
                                 timelapse_every, max_width, min_track, invert,
-                                threshold, centralize)) {
+                                threshold, centralize, colmap_from_scene)) {
                 return std::move(*error);
             }
             if (loading == value.end() || !loading->is_object()) {
@@ -3498,6 +3500,7 @@ namespace lfs::io::project {
             result.timelapse_every = *timelapse_every;
             result.max_width = *max_width;
             result.min_track_length = *min_track;
+            result.colmap_from_scene = colmap_from_scene->value_or(false);
             result.invert_masks = *invert;
             result.mask_threshold = *threshold;
             result.centralize_dataset = std::move(*centralize);

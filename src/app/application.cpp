@@ -358,6 +358,8 @@ namespace lfs::app {
                 return std::unexpected(std::format("Failed to load checkpoint params: {}", params_result.error()));
             }
             auto checkpoint_params = std::move(*params_result);
+            // Standalone checkpoints load their cameras from a disk dataset.
+            checkpoint_params.dataset.colmap_from_scene = false;
 
             if (!params.dataset.data_path.empty())
                 checkpoint_params.dataset.data_path = params.dataset.data_path;

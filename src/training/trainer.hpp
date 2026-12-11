@@ -228,7 +228,7 @@ namespace lfs::training {
          * - Training model via getTrainingModel() (SplatData)
          * - Cameras via getAllCameras() (from CAMERA nodes)
          */
-        Trainer(lfs::core::Scene& scene, bool from_slam_handoff = false);
+        Trainer(lfs::core::Scene& scene);
 
         // Delete copy operations
         Trainer(const Trainer&) = delete;
@@ -997,7 +997,6 @@ namespace lfs::training {
             std::string_view reason);
 
         lfs::core::Scene* scene_ = nullptr;
-        bool from_slam_handoff_ = false;
         std::shared_ptr<CameraDataset> train_dataset_;
         std::optional<core::TemporalSplatTimeRange> temporal_range_;
         std::shared_ptr<CameraDataset> val_dataset_;
