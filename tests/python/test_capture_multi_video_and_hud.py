@@ -1121,8 +1121,30 @@ def test_capture_blocks_start_in_an_occupied_project(capture_modules, training, 
     lf.slam.ScenePublisher.assert_not_called()
 
 
+@pytest.mark.parametrize("phase, editable", [
+    ("ready", True), ("stopped", True), ("error", True),
+    ("starting", False), ("running", False), ("finishing", False), ("done", False),
+])
+def test_capture_source_removal_is_available_after_slam_stops(capture_modules, phase, editable):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.source_kind = "video"
+    ctrl.slam_phase = phase
+    ctrl.video_paths = ["first.mp4", "second.mp4"]
+    ctrl.open = Mock()
+
+    assert ctrl.can_remove_video(0) is editable
+    ctrl.remove_video(0)
+    if editable:
+        ctrl.open.assert_called_once_with("second.mp4", calibration_path="",
+                                         mask_paths=[], video_paths_only=True)
+    else:
+        ctrl.open.assert_not_called()
+
+
+@pytest.mark.parametrize("excluded", [(), (1,), (0, 1)])
 @pytest.mark.parametrize("preview_only", [False, True])
-def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_modules, preview_only):
+def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_modules, excluded, preview_only):
     ctrl_mod = capture_modules.controller
     fake_lf = capture_modules.lf
 
@@ -1167,6 +1189,11 @@ def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_module
         fake_lf.has_scene = lambda: True
         fake_lf.get_scene = lambda: scene
         ctrl.preview_cloud = True
+    ctrl.video_paths = ["/tmp/sample.insv", "/tmp/second.insv", "/tmp/third.insv"]
+    ctrl.clips = [{"start_frame": i * 2, "frame_count": 2} for i in range(3)]
+    ctrl.frame_times = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5]
+    ctrl._excluded_clips = set(excluded)
+    ctrl.capture_range.is_time_kept = lambda timestamp: timestamp != 2.0
     ctrl.start_slam()
     if preview_only:
         scene.remove_node.assert_called_once_with("Capture preview")
@@ -1175,6 +1202,10 @@ def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_module
     target, kwargs = started_calls[0]
     assert target == "/tmp/sample.insv"
     assert kwargs["bulk_publish_interval"] == pytest.approx(2.0)
+    assert kwargs["videos"] == ctrl.video_paths
+    assert kwargs["capture_range"] is ctrl.capture_range
+    assert kwargs.get("auto_order_clips", True) is (not excluded)
+    assert kwargs.get("start_time", 0.0) == (2.5 if 0 in excluded else 0.0)
 
 
 def test_capture_mixed_drop_forwards_calibration_and_masks(capture_modules, tmp_path):

@@ -748,11 +748,19 @@ namespace lfs::slam {
              const SelfCalibProgressCallback& startup_progress = {}) : options(o), stop(token) {
             const std::vector<std::filesystem::path> clip_paths =
                 !options.videos.empty() ? options.videos : std::vector<std::filesystem::path>{options.video};
-            options.video = clip_paths.front();
+            const auto shared_timeline = resolveClipTimeline(metadata.report, clip_paths, 30.0);
+            const double initial_seek_time =
+                options.start_timestamp > 0.0 ? options.start_timestamp : std::max(0.0, options.range.in_time);
+            while (decode_clip_index + 1 < shared_timeline.size() &&
+                   shared_timeline[decode_clip_index + 1].start_time > shared_timeline[decode_clip_index].start_time &&
+                   initial_seek_time >= shared_timeline[decode_clip_index + 1].start_time) {
+                ++decode_clip_index;
+            }
+            options.video = clip_paths[decode_clip_index];
             const bool multi_clip = clip_paths.size() > 1;
             const auto primary_meta = std::make_shared<RecordingMetadata>(
-                multi_clip ? readRecordingMetadata(clip_paths.front(), options.camera_vendor, stop) : metadata);
-            const auto calibration_path = options.calibration.empty() ? recordingRigSidecar(clip_paths.front()) : options.calibration;
+                multi_clip ? readRecordingMetadata(options.video, options.camera_vendor, stop) : metadata);
+            const auto calibration_path = options.calibration.empty() ? recordingRigSidecar(options.video) : options.calibration;
             std::error_code cal_ec;
             const bool has_rig_file = !calibration_path.empty() &&
                                       lfs::core::native_fs::is_regular_file(calibration_path, cal_ec);
@@ -766,7 +774,10 @@ namespace lfs::slam {
                 cameras = loadRecordingRigConfiguration(*primary_meta, {}, options.processing_width);
                 calibration_source = "Embedded visual-inertial MCAP dual-fisheye calibration";
             } else if (!has_rig_file && options.calibration.empty() && can_self_calibrate) {
-                auto self_cal = selfCalibrateDualFisheyeRig(options, *primary_meta, stop, startup_progress);
+                auto calibration_options = options;
+                calibration_options.start_timestamp = std::max(
+                    0.0, initial_seek_time - shared_timeline[decode_clip_index].start_time);
+                auto self_cal = selfCalibrateDualFisheyeRig(calibration_options, *primary_meta, stop, startup_progress);
                 cameras = std::move(self_cal.cameras);
                 self_calib_report = std::move(self_cal.report);
                 calibration_source = "Self-calibrated dual-fisheye rig (" + self_calib_report.mode + ")";
@@ -792,7 +803,6 @@ namespace lfs::slam {
             base_reader_options.decoding.color_matrix = options.color_matrix == "bt709" ? VideoColorMatrix::BT709 : options.color_matrix == "bt601" ? VideoColorMatrix::BT601
                                                                                                                                                     : VideoColorMatrix::SoftwareDefault;
 
-            const auto shared_timeline = resolveClipTimeline(primary_meta->report, clip_paths, 30.0);
             const auto resolve_clip_entry = [&](size_t idx, std::shared_ptr<const RecordingMetadata> clip_meta,
                                                 double offset, size_t start_frame) {
                 ClipEntry entry;
@@ -856,7 +866,7 @@ namespace lfs::slam {
             size_t total_frames = 0;
             clip_entries.reserve(clip_paths.size());
             for (size_t i = 0; i < clip_paths.size(); ++i) {
-                auto clip_meta = i == 0
+                auto clip_meta = i == decode_clip_index
                                      ? std::shared_ptr<const RecordingMetadata>(primary_meta)
                                      : std::make_shared<const RecordingMetadata>(
                                            readRecordingMetadata(clip_paths[i], options.camera_vendor, stop));
@@ -879,14 +889,6 @@ namespace lfs::slam {
             if (!std::isfinite(duration) || duration <= 0.0 || options.start_timestamp >= duration)
                 throw std::invalid_argument("Rig start time must precede the end of both video streams");
 
-            const double initial_seek_time =
-                options.start_timestamp > 0.0 ? options.start_timestamp : std::max(0.0, options.range.in_time);
-            decode_clip_index = 0;
-            while (decode_clip_index + 1 < clip_entries.size() &&
-                   clip_entries[decode_clip_index + 1].start_offset > clip_entries[decode_clip_index].start_offset &&
-                   initial_seek_time >= clip_entries[decode_clip_index + 1].start_offset) {
-                ++decode_clip_index;
-            }
             tracker_clip_index = decode_clip_index;
             openClipReader(decode_clip_index, clip_entries[decode_clip_index].start_offset);
             const double local_seek = std::max(0.0, initial_seek_time - clip_entries[decode_clip_index].start_offset);
