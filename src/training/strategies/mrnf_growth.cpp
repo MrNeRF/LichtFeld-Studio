@@ -203,17 +203,68 @@ namespace lfs::training {
         // A splat is ranked only after a full pass over the training views since its birth.
         eligible = eligible.logical_and(
             _exchange_birth < static_cast<float>(_exchange_windows - exchange_warmup_windows()));
-        count = std::min(count, static_cast<size_t>(eligible.count_nonzero()));
-        if (count == 0) {
+        const bool has_views = _exchange_view_count.is_valid() && _exchange_view_count.numel() == n;
+        const Tensor views = has_views ? _exchange_view_count : Tensor::zeros({n}, Device::CUDA);
+        const bool use_surfel_guard = surfel_mode();
+        if (use_surfel_guard && has_views) {
+            // Never exchange unobserved or barely-observed surfels (e.g. rarely-viewed arcades, recesses,
+            // and elevated roof corners in large multi-thousand-view LiDAR walks).
+            eligible = eligible.logical_and(views >= 3.0f);
+        }
+        eligible = eligible.contiguous();
+        const size_t eligible_count = static_cast<size_t>(eligible.count_nonzero());
+        if (eligible_count == 0) {
             return {};
         }
-        Tensor victims = Tensor::empty({count}, Device::CUDA, DataType::Int64);
-        const Tensor views = _exchange_view_count.is_valid() && _exchange_view_count.numel() == n
-                                 ? _exchange_view_count
-                                 : Tensor::zeros({n}, Device::CUDA);
-        const Tensor ranked = _exchange_importance_sum.div(views.clamp_min(exchange_view_floor())).contiguous();
+        const float k = exchange_view_floor();
+        Tensor ranked;
+        if (use_surfel_guard && has_views) {
+            // Empirical-Bayes shrinkage toward the well-observed population mean importance per view
+            // instead of shrinking toward 0 (which pushed <12-view regions to the bottom of the ranking).
+            const Tensor well_obs = (views >= k).to(DataType::Float32);
+            const float sum_v = (views * well_obs).sum_scalar();
+            const float sum_s = (_exchange_importance_sum * well_obs).sum_scalar();
+            const float prior_m = (sum_v > 1e-6f && std::isfinite(sum_s / sum_v)) ? (sum_s / sum_v) : 0.0f;
+            ranked = (_exchange_importance_sum + prior_m * k).div(views + k).contiguous();
+        } else {
+            ranked = _exchange_importance_sum.div(views.clamp_min(k)).contiguous();
+        }
+
+        const bool has_raw_support =
+            use_surfel_guard && _raw_support_mask.is_valid() && _raw_support_mask.numel() == n;
+        const size_t cand_count = has_raw_support ? std::min(eligible_count, count * 2u)
+                                                  : std::min(eligible_count, count);
+        Tensor victims = Tensor::empty({cand_count}, Device::CUDA, DataType::Int64);
         mrnf_strategy::launch_lowest_eligible_rows(
-            ranked.ptr<float>(), eligible.ptr<bool>(), n, count, victims.ptr<int64_t>());
+            ranked.ptr<float>(), eligible.ptr<bool>(), n, cand_count, victims.ptr<int64_t>());
+        if (has_raw_support) {
+            const bool huge_walk = _bounds_valid && _bounds.max_extent > 120.0f;
+            const float cell_size =
+                huge_walk ? std::clamp(0.08f * (_bounds.max_extent / 100.0f), 0.08f, 0.14f) : 0.08f;
+            const int min_cell_count = huge_walk ? 1 : 2;
+            const float min_cell_area = 1.15f * cell_size * cell_size;
+            Tensor accepted = Tensor::zeros_bool({cand_count}, Device::CUDA);
+            mrnf_strategy::launch_filter_victims_by_cell_coverage(
+                _splat_data->means().ptr<float>(),
+                _splat_data->scaling_raw().ptr<float>(),
+                _splat_data->opacity_raw().ptr<float>(),
+                _raw_support_mask.ptr<bool>(),
+                _free_mask.is_valid() && _free_mask.numel() >= n ? _free_mask.ptr<bool>() : nullptr,
+                nullptr,
+                n,
+                victims.ptr<int64_t>(),
+                cand_count,
+                cell_size,
+                min_cell_count,
+                min_cell_area,
+                accepted.ptr<bool>());
+            auto acc_idx = accepted.nonzero().squeeze(-1);
+            if (!acc_idx.is_valid() || acc_idx.numel() == 0) {
+                return {};
+            }
+            const size_t keep = std::min(count, static_cast<size_t>(acc_idx.numel()));
+            victims = victims.index_select(0, acc_idx.slice(0, 0, keep)).contiguous();
+        }
         return victims;
     }
 

@@ -572,6 +572,73 @@ namespace lfs::training {
             out_mask[idx] = (solid_clean || enclosed_hole) ? 255u : 0u;
         }
 
+        __global__ void build_foreground_seal_mask_kernel(
+            const float* __restrict__ solid_depth,
+            const uint8_t* __restrict__ fg_render_mask,
+            const uint8_t* __restrict__ fg_bwd_mask,
+            uint8_t* __restrict__ out_seal_mask,
+            float* __restrict__ out_seal_depth,
+            const int width,
+            const int height) {
+            const size_t num_pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+            const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (idx >= num_pixels)
+                return;
+            const int px = static_cast<int>(idx % static_cast<size_t>(width));
+            const int py = static_cast<int>(idx / static_cast<size_t>(width));
+
+            const float sd = (solid_depth != nullptr) ? solid_depth[idx] : 0.0f;
+            const bool solid_clean = (isfinite(sd) && sd > 0.25f);
+            const uint8_t fg = (fg_render_mask != nullptr) ? fg_render_mask[idx] : 0u;
+            const bool enclosed_hole = (fg == 254u);
+
+            bool fg_eroded = false;
+            if (!solid_clean && !enclosed_hole && fg >= 254u && fg_render_mask != nullptr) {
+                fg_eroded = true;
+                const int y0 = max(0, py - 2);
+                const int y1 = min(height - 1, py + 2);
+                const int x0 = max(0, px - 2);
+                const int x1 = min(width - 1, px + 2);
+                for (int ny = y0; ny <= y1 && fg_eroded; ++ny) {
+                    const size_t row = static_cast<size_t>(ny) * static_cast<size_t>(width);
+                    for (int nx = x0; nx <= x1; ++nx) {
+                        if (fg_render_mask[row + static_cast<size_t>(nx)] == 0u) {
+                            fg_eroded = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            const bool seal = solid_clean || enclosed_hole || fg_eroded;
+            out_seal_mask[idx] = seal ? 255u : 0u;
+            if (out_seal_depth != nullptr) {
+                if (solid_clean) {
+                    out_seal_depth[idx] = sd;
+                } else if (seal) {
+                    out_seal_depth[idx] = -1.0f;
+                } else if (fg_bwd_mask != nullptr && fg_bwd_mask[idx] == 0u) {
+                    bool open_sky_eroded = true;
+                    const int y0 = max(0, py - 2);
+                    const int y1 = min(height - 1, py + 2);
+                    const int x0 = max(0, px - 2);
+                    const int x1 = min(width - 1, px + 2);
+                    for (int ny = y0; ny <= y1 && open_sky_eroded; ++ny) {
+                        const size_t row = static_cast<size_t>(ny) * static_cast<size_t>(width);
+                        for (int nx = x0; nx <= x1; ++nx) {
+                            if (fg_bwd_mask[row + static_cast<size_t>(nx)] != 0u) {
+                                open_sky_eroded = false;
+                                break;
+                            }
+                        }
+                    }
+                    out_seal_depth[idx] = open_sky_eroded ? -2.0f : 0.0f;
+                } else {
+                    out_seal_depth[idx] = 0.0f;
+                }
+            }
+        }
+
         __global__ void add_solid_hole_error_boost_kernel(
             const float* __restrict__ alpha,
             const float* __restrict__ solid_depth,
@@ -582,13 +649,14 @@ namespace lfs::training {
             const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (idx >= num_pixels)
                 return;
+            const float sd = (solid_depth != nullptr) ? solid_depth[idx] : 0.0f;
             const bool is_solid =
-                (solid_depth != nullptr && solid_depth[idx] > 0.25f) ||
+                (isfinite(sd) && (sd > 0.25f || (sd < -0.5f && sd > -1.5f))) ||
                 (fg_render_mask != nullptr && fg_render_mask[idx] == 254u);
             if (!is_solid)
                 return;
             const float a = alpha[idx];
-            if (!isfinite(a) || a >= 0.99f)
+            if (!isfinite(a) || a >= 0.995f)
                 return;
             const float t = fminf(1.0f, fmaxf(0.0f, 1.0f - a));
             error_map[idx] += gamma * t;
@@ -1131,6 +1199,63 @@ namespace lfs::training {
         build_solid_only_sky_mask_kernel<<<blocks, kThreads, 0, stream>>>(
             solid_depth_ptr, fg_render_mask.ptr<uint8_t>(), behind_ptr, out_mask.ptr<uint8_t>(), num_pixels);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.solid_only_sky_mask");
+    }
+
+    void LidarPriorProjector::build_foreground_seal_mask(const core::Tensor& solid_depth,
+                                                         const core::Tensor& fg_render_mask,
+                                                         const core::Tensor& fg_bwd_mask,
+                                                         core::Tensor& out_seal_mask,
+                                                         core::Tensor& out_seal_depth,
+                                                         cudaStream_t stream) {
+        if (!fg_render_mask.is_valid() || fg_render_mask.ndim() != 2 ||
+            fg_render_mask.dtype() != core::DataType::UInt8 ||
+            fg_render_mask.device() != core::Device::CUDA) {
+            out_seal_mask = {};
+            out_seal_depth = {};
+            return;
+        }
+        const size_t H = fg_render_mask.shape()[0];
+        const size_t W = fg_render_mask.shape()[1];
+        const size_t num_pixels = H * W;
+        if (num_pixels == 0) {
+            out_seal_mask = {};
+            out_seal_depth = {};
+            return;
+        }
+        stream = stream ? stream : core::getCurrentCUDAStream();
+        if (!out_seal_mask.is_valid() || out_seal_mask.ndim() != 2 ||
+            out_seal_mask.shape()[0] != H || out_seal_mask.shape()[1] != W ||
+            out_seal_mask.device() != core::Device::CUDA ||
+            out_seal_mask.dtype() != core::DataType::UInt8) {
+            out_seal_mask = core::Tensor::empty({H, W}, core::Device::CUDA, core::DataType::UInt8);
+        }
+        if (!out_seal_depth.is_valid() || out_seal_depth.ndim() != 2 ||
+            out_seal_depth.shape()[0] != H || out_seal_depth.shape()[1] != W ||
+            out_seal_depth.device() != core::Device::CUDA ||
+            out_seal_depth.dtype() != core::DataType::Float32) {
+            out_seal_depth = core::Tensor::empty({H, W}, core::Device::CUDA, core::DataType::Float32);
+        }
+        out_seal_mask.set_stream(stream);
+        out_seal_depth.set_stream(stream);
+        fg_render_mask.sync_to_stream(stream);
+        const float* solid_depth_ptr = nullptr;
+        if (solid_depth.is_valid() && solid_depth.device() == core::Device::CUDA &&
+            solid_depth.dtype() == core::DataType::Float32 && solid_depth.numel() == num_pixels) {
+            solid_depth.sync_to_stream(stream);
+            solid_depth_ptr = solid_depth.ptr<float>();
+        }
+        const uint8_t* fg_bwd_ptr = nullptr;
+        if (fg_bwd_mask.is_valid() && fg_bwd_mask.device() == core::Device::CUDA &&
+            fg_bwd_mask.dtype() == core::DataType::UInt8 && fg_bwd_mask.numel() == num_pixels) {
+            fg_bwd_mask.sync_to_stream(stream);
+            fg_bwd_ptr = fg_bwd_mask.ptr<uint8_t>();
+        }
+        const int blocks = static_cast<int>((num_pixels + kThreads - 1) / kThreads);
+        build_foreground_seal_mask_kernel<<<blocks, kThreads, 0, stream>>>(
+            solid_depth_ptr, fg_render_mask.ptr<uint8_t>(), fg_bwd_ptr,
+            out_seal_mask.ptr<uint8_t>(), out_seal_depth.ptr<float>(),
+            static_cast<int>(W), static_cast<int>(H));
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.foreground_seal_mask");
     }
 
     void LidarPriorProjector::add_solid_hole_error_boost(const core::Tensor& rendered_alpha,

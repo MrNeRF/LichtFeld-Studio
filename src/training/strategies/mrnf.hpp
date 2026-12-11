@@ -13,6 +13,7 @@
 #include "optimizer/scheduler.hpp"
 #include "strategy_utils.hpp"
 #include <cassert>
+#include <functional>
 #include <future>
 #include <limits>
 #include <memory>
@@ -70,6 +71,7 @@ class MRNFStrategyTest_DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbor
 class MRNFStrategyTest_RayDepthStateFollowsItsSplats_Test;
 class MRNFStrategyTest_SparseEdgeScoreAccumulationMatchesDense_Test;
 class MRNFStrategyTest_SparseStepStatsFoldMatchesDenseAcrossSteps_Test;
+class MRNFStrategyTest_ReplaceLowestOpacityWithSeedsResetsPerRowStrategyState_Test;
 
 namespace lfs::training {
 
@@ -148,6 +150,13 @@ namespace lfs::training {
         size_t append_external_zone_b_seeds(const std::vector<float>& means,
                                             const std::vector<float>& colors,
                                             const std::vector<float>& log_scales) override;
+        size_t replace_lowest_opacity_with_seeds(const std::vector<float>& means,
+                                                 const std::vector<float>& colors,
+                                                 const std::vector<float>& log_scales,
+                                                 float opacity = 0.25f) override;
+        void set_blob_seed_reject_filter(std::function<bool(const float[3], const float[3])> fn) override {
+            _blob_seed_reject_fn = std::move(fn);
+        }
         // The shape regularisers act on rendered splats only.
         bool regularize_rendered_only() const override { return true; }
 
@@ -201,6 +210,7 @@ namespace lfs::training {
         friend class ::MRNFStrategyTest_CheckpointRoundTripPreservesPeakEvidenceAndSkyboxAfterSolid_Test;
         friend class ::MRNFStrategyTest_CheckpointSectionStaysReadableByOlderBuilds_Test;
         friend class ::MRNFStrategyTest_DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbornsAndWalls_Test;
+        friend class ::MRNFStrategyTest_ReplaceLowestOpacityWithSeedsResetsPerRowStrategyState_Test;
 
         void clear_rendered_support(const lfs::core::Tensor& indices);
         // Frees rows the way refine() prunes them: free mask, deleted mask, zero
@@ -383,6 +393,7 @@ namespace lfs::training {
         float _covered_log_size_floor = std::numeric_limits<float>::infinity(); // log of the keep-covered size floor
         lfs::core::Tensor _raw_support_mask;                                    // [N] bool raw LiDAR sub-voxel mask
         lfs::core::Tensor _flat_class_mask;                                     // [N] bool planar SOLID surfel mask
+        std::function<bool(const float[3], const float[3])> _blob_seed_reject_fn;
 
         DensifyNScratch _densify_n_scratch;
         lfs::core::Tensor _refine_counts_dev;

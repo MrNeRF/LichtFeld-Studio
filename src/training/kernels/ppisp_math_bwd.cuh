@@ -441,8 +441,10 @@ __device__ __forceinline__ void ppisp_apply_color_correction_bwd(const float3& r
 // CRF backward
 __device__ __forceinline__ void ppisp_apply_crf_bwd(const float3& rgb_in, const CRFPPISPChannelParams* crf_params,
                                                     const float3& grad_rgb_out, float3& grad_rgb_in,
-                                                    CRFPPISPChannelParams* grad_crf_params) {
+                                                    CRFPPISPChannelParams* grad_crf_params,
+                                                    bool restoring_highlight_clamp = false) {
     float3 rgb_clamped = ppisp_clamp(rgb_in, 0.0f, 1.0f);
+    float raw_arr[3] = {rgb_in.x, rgb_in.y, rgb_in.z};
     float rgb_arr[3] = {rgb_clamped.x, rgb_clamped.y, rgb_clamped.z};
     float grad_out_arr[3] = {grad_rgb_out.x, grad_rgb_out.y, grad_rgb_out.z};
     float grad_in_arr[3] = {0, 0, 0};
@@ -487,6 +489,20 @@ __device__ __forceinline__ void ppisp_apply_crf_bwd(const float3& rgb_in, const 
             float base = __fdividef(1.0f - x, 1.0f - center);
             if (base > 0.0f) {
                 grad_x = grad_y * b * shoulder * __powf(base, shoulder - 1.0f) / (1.0f - center);
+            }
+        }
+
+        if (restoring_highlight_clamp) {
+            // Projected/restoring clamp gradient: when rgb_in strictly clipped outside [0, 1] and
+            // the loss wants to pull it back toward [0, 1] (raw > 1 with grad_out > 0, or raw < 0
+            // with grad_out < 0), pass grad_out through so skybox R_sky and bright splats never get
+            // permanently trapped in the dead clamp zone under auto-exposure swings. Exact boundary
+            // pixels keep the true CRF Jacobian, and truly saturated highlights (grad_out <= 0) keep
+            // exact zero gradient.
+            if (raw_arr[i] > 1.0f && grad_out_arr[i] > 0.0f) {
+                grad_x = grad_out_arr[i];
+            } else if (raw_arr[i] < 0.0f && grad_out_arr[i] < 0.0f) {
+                grad_x = grad_out_arr[i];
             }
         }
 

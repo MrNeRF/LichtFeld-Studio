@@ -2485,14 +2485,13 @@ namespace lfs::training {
             ensure_peak_rows(); // rows appended by this refine start within the grace: factor 1
             reach = covered_factor();
         }
-        // In LiDAR surfel mode, use standard MRNF decay so stale/over-opaque surfels recycle
-        // cleanly instead of freezing at op ~ 0.99 via (1 - op)^2 attenuation, while preserving
-        // legacy opaque-preserving decay for non-LiDAR runs with manual --max-flatness-ratio.
-        const bool opaque_preserving_decay =
-            _params && !surfel_mode() &&
-            (_params->max_flatness_ratio > 0.0f && _params->max_flatness_ratio < 1.0f);
+        const bool flat_ratio_set =
+            _params && (_params->max_flatness_ratio > 0.0f && _params->max_flatness_ratio < 1.0f);
         const bool scale_decay_rendered_only =
             surfel_mode() && _params->opacity_decay_rendered_only && !_params->gut;
+        // Protect solid opaque single-skin surfels from decaying into micro-cracks while keeping
+        // full decay on translucent floaters (excluding surfel+GUT where ScaleRenderedOnly is off).
+        const bool opaque_preserving_decay = flat_ratio_set && (!surfel_mode() || scale_decay_rendered_only);
         mrnf_strategy::launch_mrnf_decay(
             _splat_data->opacity_raw().ptr<float>(),
             _splat_data->scaling_raw().ptr<float>(),
@@ -2863,9 +2862,188 @@ namespace lfs::training {
         return append_blob_seeds(std::move(seeds));
     }
 
+    size_t MRNF::replace_lowest_opacity_with_seeds(const std::vector<float>& means,
+                                                   const std::vector<float>& colors,
+                                                   const std::vector<float>& log_scales,
+                                                   const float opacity) {
+        using namespace lfs::core;
+        const size_t req = log_scales.size();
+        if (req == 0 || means.size() < req * 3 || colors.size() < req * 3 || !_splat_data || !_optimizer)
+            return 0;
+        const size_t n = static_cast<size_t>(_splat_data->size());
+        if (n == 0)
+            return 0;
+
+        std::vector<float> pos_v(means.begin(), means.begin() + static_cast<std::ptrdiff_t>(req * 3));
+        std::vector<float> sh0_v(req * 3);
+        std::vector<float> scl_v(req * 3);
+        std::vector<float> rot_v(req * 4, 0.0f);
+        for (size_t i = 0; i < req; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                sh0_v[i * 3 + c] = (colors[i * 3 + c] - 0.5f) / MRNF_SH_C0;
+                scl_v[i * 3 + c] = log_scales[i];
+            }
+            rot_v[i * 4] = 1.0f;
+        }
+        const float op_logit = logit_clamped(std::clamp(opacity, 0.05f, 0.90f));
+        const auto dev = _splat_data->means().device();
+        auto pos_all = Tensor::from_vector(pos_v, TensorShape({req, 3}), dev);
+        auto rot_all = Tensor::from_vector(rot_v, TensorShape({req, 4}), dev);
+        auto scl_all = Tensor::from_vector(scl_v, TensorShape({req, 3}), dev);
+        auto sh0_all = Tensor::from_vector(sh0_v, TensorShape({req, 1, 3}), dev);
+        auto opa_flat_all = Tensor::full({req}, op_logit, dev);
+        const size_t sh_rest = _splat_data->max_sh_coeffs_rest();
+        const bool has_shn = sh_rest > 0 && _splat_data->shN().is_valid() && _splat_data->shN().numel() > 0;
+        Tensor shN_all;
+        if (has_shn) {
+            shN_all = Tensor::zeros({req, sh_rest, 3}, dev);
+        }
+
+        // First reuse any already-free slots in _free_mask so we avoid overwriting live splats when possible.
+        size_t total_inserted = 0;
+        if (_free_mask.is_valid() && free_count() > 0) {
+            lfs::training::sh_value::ShNMutationBatch shn_batch(*_splat_data);
+            auto [filled_idx, rem] = fill_free_slots_with_data(
+                pos_all, rot_all, scl_all, sh0_all, shN_all, opa_flat_all, static_cast<int64_t>(req), &shn_batch);
+            shn_batch.flush();
+            total_inserted = req - static_cast<size_t>(rem);
+            if (filled_idx.is_valid() && filled_idx.numel() > 0 &&
+                _refine_weight_max.is_valid() && static_cast<size_t>(_refine_weight_max.numel()) == n) {
+                _refine_weight_max.index_put_(filled_idx, Tensor::zeros({static_cast<size_t>(filled_idx.numel())}, dev));
+            }
+        }
+
+        const size_t remaining = req - total_inserted;
+        if (remaining > 0) {
+            auto op_flat = _splat_data->opacity_raw();
+            if (op_flat.ndim() == 2 && op_flat.shape()[1] == 1)
+                op_flat = op_flat.squeeze(-1);
+            auto cand_mask = op_flat < -2.9444f; // opacity < 0.05
+            if (_free_mask.is_valid() && static_cast<size_t>(_free_mask.numel()) == n) {
+                cand_mask = cand_mask.logical_and(_free_mask.logical_not());
+            }
+            if (const auto frozen_mask = make_frozen_mask(*_splat_data, n, op_flat.device()); frozen_mask.is_valid()) {
+                cand_mask = cand_mask.logical_and(frozen_mask.logical_not());
+            }
+            auto cand_idx = cand_mask.nonzero().squeeze(-1);
+            if (!cand_idx.is_valid() || cand_idx.numel() == 0) {
+                // Fallback to slightly higher threshold if everything is already >= 0.05.
+                cand_mask = op_flat < -1.7346f; // opacity < 0.15
+                if (_free_mask.is_valid() && static_cast<size_t>(_free_mask.numel()) == n)
+                    cand_mask = cand_mask.logical_and(_free_mask.logical_not());
+                if (const auto frozen_mask = make_frozen_mask(*_splat_data, n, op_flat.device()); frozen_mask.is_valid())
+                    cand_mask = cand_mask.logical_and(frozen_mask.logical_not());
+                cand_idx = cand_mask.nonzero().squeeze(-1);
+            }
+            if (cand_idx.is_valid() && cand_idx.numel() > 0) {
+                const size_t count = std::min<size_t>(remaining, static_cast<size_t>(cand_idx.numel()));
+                auto target_idx = cand_idx.slice(0, 0, count).contiguous();
+                const int64_t s0 = static_cast<int64_t>(total_inserted);
+                const int64_t s1 = static_cast<int64_t>(total_inserted + count);
+                auto pos = pos_all.slice(0, s0, s1).contiguous();
+                auto rot = rot_all.slice(0, s0, s1).contiguous();
+                auto scl = scl_all.slice(0, s0, s1).contiguous();
+                auto sh0_t = sh0_all.slice(0, s0, s1).contiguous();
+                auto opa_t = _splat_data->opacity_raw().ndim() == 2
+                                 ? Tensor::full({count, 1}, op_logit, dev)
+                                 : Tensor::full({count}, op_logit, dev);
+
+                _splat_data->means().index_put_(target_idx, pos);
+                _splat_data->rotation_raw().index_put_(target_idx, rot);
+                _splat_data->scaling_raw().index_put_(target_idx, scl);
+                _splat_data->sh0().index_put_(target_idx, sh0_t);
+                _splat_data->opacity_raw().index_put_(target_idx, opa_t);
+
+                if (shN_all.is_valid() && shN_all.numel() > 0) {
+                    lfs::training::sh_value::ShNMutationBatch shn_batch(*_splat_data);
+                    auto shN_zero = shN_all.slice(0, s0, s1).contiguous();
+                    shn_batch.scatter(target_idx, shN_zero);
+                    shn_batch.flush();
+                }
+                if (_splat_data->has_deleted_mask() && static_cast<size_t>(_splat_data->deleted().numel()) == n) {
+                    set_deleted_mask_rows(*_splat_data, _free_mask, target_idx, false);
+                }
+
+                _optimizer->reset_state_at_indices(ParamType::Means, target_idx);
+                _optimizer->reset_state_at_indices(ParamType::Rotation, target_idx);
+                _optimizer->reset_state_at_indices(ParamType::Scaling, target_idx);
+                _optimizer->reset_state_at_indices(ParamType::Sh0, target_idx);
+                _optimizer->reset_state_at_indices(ParamType::Opacity, target_idx);
+                if (has_shn) {
+                    _optimizer->reset_state_at_indices(ParamType::ShN, target_idx);
+                }
+                zero_adam_grads_at_indices(*_optimizer, target_idx, has_shn ? static_cast<uint32_t>(sh_rest) : 0u);
+                if (_ray_depth_state.is_valid() && static_cast<size_t>(_ray_depth_state.shape()[0]) >= n) {
+                    _ray_depth_state.index_put_(
+                        target_idx,
+                        Tensor::full({count, static_cast<size_t>(ray_depth::kStateStride)},
+                                     ray_depth::kUnobserved, dev));
+                }
+                clear_rendered_support(target_idx);
+                if (_refine_weight_max.is_valid() && static_cast<size_t>(_refine_weight_max.numel()) == n) {
+                    _refine_weight_max.index_put_(target_idx, Tensor::zeros({count}, dev));
+                }
+                if (_blend_peak.is_valid() && static_cast<size_t>(_blend_peak.numel()) == n) {
+                    flush_blend_peak_scale();
+                    _blend_peak.index_put_(target_idx, Tensor::ones({count}, dev));
+                }
+                if (_renders.is_valid() && static_cast<size_t>(_renders.numel()) == n) {
+                    _renders.index_put_(target_idx, Tensor::zeros({count}, dev));
+                }
+                if (_raw_support_mask.is_valid() && static_cast<size_t>(_raw_support_mask.numel()) == n &&
+                    _raw_support_mask.dtype() == DataType::Bool) {
+                    _raw_support_mask.index_put_(target_idx, Tensor::zeros_bool({count}, dev));
+                }
+                if (_flat_class_mask.is_valid() && static_cast<size_t>(_flat_class_mask.numel()) == n &&
+                    _flat_class_mask.dtype() == DataType::Bool) {
+                    _flat_class_mask.index_put_(target_idx, Tensor::zeros_bool({count}, dev));
+                }
+                if (_exchange_birth.is_valid() && static_cast<size_t>(_exchange_birth.numel()) == n) {
+                    _exchange_birth.index_put_(
+                        target_idx, Tensor::full({count}, static_cast<float>(_exchange_windows), dev));
+                }
+                if (_exchange_importance_sum.is_valid() && static_cast<size_t>(_exchange_importance_sum.numel()) == n) {
+                    _exchange_importance_sum.index_put_(target_idx, Tensor::zeros({count}, dev));
+                }
+                if (_exchange_view_count.is_valid() && static_cast<size_t>(_exchange_view_count.numel()) == n) {
+                    _exchange_view_count.index_put_(target_idx, Tensor::zeros({count}, dev));
+                }
+                total_inserted += count;
+            }
+        }
+        if (total_inserted > 0) {
+            LOG_INFO("MRNF: injected {} sealed-foreground void seeds", total_inserted);
+        }
+        return total_inserted;
+    }
+
     size_t MRNF::append_blob_seeds(BlobSeeds seeds) {
         using namespace lfs::core;
         LOG_TIMER("MRNF::append_blob_seeds");
+        if (_blob_seed_reject_fn && !seeds.log_scales.empty()) {
+            const size_t total_in = seeds.size();
+            if (seeds.means.size() < total_in * 3 || seeds.colors.size() < total_in * 3) {
+                return 0;
+            }
+            BlobSeeds kept;
+            kept.means.reserve(seeds.means.size());
+            kept.colors.reserve(seeds.colors.size());
+            kept.log_scales.reserve(seeds.log_scales.size());
+            size_t rejected = 0;
+            for (size_t i = 0; i < total_in; ++i) {
+                if (_blob_seed_reject_fn(&seeds.means[i * 3], &seeds.colors[i * 3])) {
+                    ++rejected;
+                    continue;
+                }
+                kept.means.insert(kept.means.end(), &seeds.means[i * 3], &seeds.means[i * 3 + 3]);
+                kept.colors.insert(kept.colors.end(), &seeds.colors[i * 3], &seeds.colors[i * 3 + 3]);
+                kept.log_scales.push_back(seeds.log_scales[i]);
+            }
+            if (rejected > 0) {
+                LOG_INFO("MRNF: filtered {} / {} sky-triangulated blob seeds before injection", rejected, total_in);
+            }
+            seeds = std::move(kept);
+        }
         size_t budget = _params->max_cap > 0
                             ? std::min(static_cast<size_t>(std::max<int64_t>(0, int64_t{_params->max_cap} - static_cast<int64_t>(active_count()))),
                                        static_cast<size_t>(kBlobSeedCapacityFraction * _params->max_cap))

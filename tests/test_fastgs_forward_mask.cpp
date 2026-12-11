@@ -989,14 +989,21 @@ namespace {
                 const double x = raw_op[i], op = 1.0 / (1.0 + std::exp(-x)), oe = comp * op;
                 const double va = std::min(w_norm / std::max(oe, 1.0 / 255.0), 1.0);
                 const auto loss = [&](const double rx) {
-                    const double o = 1.0 / (1.0 + std::exp(-rx)), om = std::max(1.0 - comp * o, 0.0);
-                    return 5.0 * (va * va * (1.0 - om * om * om) / 3.0 +
-                                  6000.0 * va * va * va * (1.0 - om * om * om * om) / 4.0);
+                    constexpr double kPivot = 0.30;
+                    const double o = 1.0 / (1.0 + std::exp(-rx));
+                    const double oe_v = comp * o;
+                    if (oe_v >= kPivot)
+                        return 0.0;
+                    const double u = (kPivot - oe_v) / kPivot;
+                    return -5.0 * kPivot *
+                           (va * va * (u * u * u) / 3.0 +
+                            1500.0 * va * va * va * (u * u * u * u) / 4.0);
                 };
                 const double fd = (loss(x + 1e-6) - loss(x - 1e-6)) / 2e-6;
                 EXPECT_NEAR(g.opacity.ptr<float>()[i], fd, std::max(std::abs(fd) * 2e-4, 2e-6));
             }
-            // Solid-wall brake: opaque row 7 gets <1e-3x the pull of translucent row 0.
+            // Solid-wall brake: opaque rows (>= 0.30 effective opacity) receive exact zero pull.
+            EXPECT_EQ(g.opacity.ptr<float>()[7], 0.0f);
             EXPECT_LT(g.opacity.ptr<float>()[7], g.opacity.ptr<float>()[0] * 1e-3f);
         }
 
@@ -1369,15 +1376,20 @@ namespace {
             const auto alpha_cpu = fwd->first.alpha.cpu().contiguous();
             const float* ap = alpha_cpu.ptr<float>();
             double sum = 0.0;
-            constexpr double kTarget = 0.99;
-            constexpr double kDelta = 0.02;
+            constexpr double kTargetT = 0.005;
+            const double kLogTargetT = std::log(kTargetT);
+            constexpr double kDelta = 0.25;
             for (int i = 0; i < W * H; ++i) {
-                const double d = std::max(0.0, kTarget - static_cast<double>(ap[i]));
-                const double psi = (d <= kDelta) ? (0.5 * d * d / kDelta) : (d - 0.5 * kDelta);
+                const double a_p = static_cast<double>(ap[i]);
+                if (a_p >= 1.0 - kTargetT)
+                    continue;
+                const double log_excess = std::max(0.0, std::log(std::max(1.0 - a_p, 1e-5)) - kLogTargetT);
+                const double psi = (log_excess <= kDelta) ? (0.5 * log_excess * log_excess / kDelta)
+                                                          : (log_excess - 0.5 * kDelta);
                 sum += psi;
             }
             fwd->second.release_forward_context();
-            return static_cast<double>(weight) * sum / static_cast<double>(W * H);
+            return 0.15 * static_cast<double>(weight) * sum / static_cast<double>(W * H);
         };
 
         constexpr float kWeight = 2.0f;
@@ -1411,13 +1423,58 @@ namespace {
         for (size_t i = 0; i < g.rotation.numel(); ++i)
             EXPECT_EQ(g.rotation.ptr<float>()[i], 0.0f);
 
-        // 4. Zero gradient when pixel alpha is already saturated >= 0.99 across every pixel.
+        // 4. Zero gradient when pixel alpha is already saturated >= 0.995 across every pixel
+        //    (two overlapping opaque layers since max_fragment_alpha clamps any single splat at 0.99).
         auto sat_model = make_test_splats(
-            {{0.0f, 0.0f, kSolidZ}}, {std::log(40.0f)}, {logit_f(0.995f)}, {{0.0f, 0.0f, 0.0f}});
+            {{0.0f, 0.0f, kSolidZ}, {0.0f, 0.0f, kSolidZ + 0.01f}},
+            {std::log(40.0f), std::log(40.0f)},
+            {logit_f(0.995f), logit_f(0.995f)},
+            {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}});
         const auto g_sat = run_capture_backward(cam, sat_model, ex, false, true);
         EXPECT_EQ(g_sat.opacity.ptr<float>()[0], 0.0f);
+        EXPECT_EQ(g_sat.opacity.ptr<float>()[1], 0.0f);
 
-        // 5. Zero-weight bit-identity check.
+        // 5. Sentinel -1.0f (eroded sealed foreground without LiDAR depth) pushes ALL visible splats
+        //    regardless of depth toward A_p >= 0.995 with exact log-barrier finite-difference match.
+        {
+            const Tensor seal_fg_map = Tensor::full({H, W}, -1.0f, Device::CUDA);
+            FastGSFusedExtraGradients ex_fg;
+            ex_fg.lidar_solid_depth_map = seal_fg_map.ptr<float>();
+            ex_fg.lidar_solid_weight = kWeight;
+            ex_fg.value_only_geometry_grad = true;
+            const auto g_fg = run_capture_backward(cam, model, ex_fg, false, true);
+            const double fg_ana = static_cast<double>(g_fg.opacity.ptr<float>()[0]);
+            const double fg_fd = fd_grad * (0.12 / 0.15);
+            EXPECT_LT(fg_ana, -1e-4);
+            EXPECT_LT(std::abs(fg_ana - fg_fd) / std::max(std::abs(fg_fd), 1e-8), 2e-3);
+            // Depth-unrestricted: splats at z=3.5m and z=6.5m also receive negative (opacity-increasing) pull.
+            EXPECT_LT(g_fg.opacity.ptr<float>()[1], -1e-5f);
+            EXPECT_LT(g_fg.opacity.ptr<float>()[2], -1e-5f);
+        }
+
+        // 6. Sentinel -2.0f (eroded verified OPEN_SKY) carves visible splats toward A_p -> 0
+        //    with strictly positive opacity gradient (driving raw_opacity down) and honors lidar_solid_band_mask.
+        {
+            const Tensor sky_carve_map = Tensor::full({H, W}, -2.0f, Device::CUDA);
+            FastGSFusedExtraGradients ex_sky;
+            ex_sky.lidar_solid_depth_map = sky_carve_map.ptr<float>();
+            ex_sky.lidar_solid_weight = kWeight;
+            ex_sky.value_only_geometry_grad = true;
+            const auto g_sky = run_capture_backward(cam, model, ex_sky, false, true);
+            EXPECT_GT(g_sky.opacity.ptr<float>()[0], 1e-4f);
+            EXPECT_GT(g_sky.opacity.ptr<float>()[1], 1e-5f);
+            EXPECT_GT(g_sky.opacity.ptr<float>()[2], 1e-5f);
+
+            // Protect splat 0 via lidar_solid_band_mask -> exact zero sky-carve gradient on splat 0.
+            const Tensor prot = Tensor::from_vector(std::vector<bool>{true, false, false}, {3}, Device::CUDA);
+            ex_sky.lidar_solid_band_mask = prot.ptr<bool>();
+            ex_sky.lidar_solid_band_mask_n = 3;
+            const auto g_prot = run_capture_backward(cam, model, ex_sky, false, true);
+            EXPECT_EQ(g_prot.opacity.ptr<float>()[0], 0.0f);
+            EXPECT_GT(g_prot.opacity.ptr<float>()[1], 1e-5f);
+        }
+
+        // 7. Zero-weight bit-identity check.
         FastGSFusedExtraGradients ex_off;
         ex_off.lidar_solid_depth_map = solid_depth.ptr<float>();
         ex_off.lidar_solid_weight = 0.0f;

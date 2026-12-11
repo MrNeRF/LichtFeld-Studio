@@ -28,7 +28,8 @@ namespace lfs::training::kernels {
                                    const float* grad_rgb_out, float* grad_exposure_params,
                                    float* grad_vignetting_params, float* grad_color_params, float* grad_crf_params,
                                    float* grad_rgb_in, int height, int width, int num_cameras, int num_frames,
-                                   int camera_idx, int frame_idx, cudaStream_t stream = nullptr);
+                                   int camera_idx, int frame_idx, cudaStream_t stream = nullptr,
+                                   bool restoring_highlight_clamp = false);
 
     // Adam optimizer update
     void launch_ppisp_adam_update(float* params, float* exp_avg, float* exp_avg_sq, const float* grad, int num_elements,

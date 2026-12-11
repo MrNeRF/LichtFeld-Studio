@@ -99,7 +99,14 @@ void main() {
 
     vec3 color;
     if (push.flags.y > 0.5) {
-        color = eval_skybox_sh(world_dir);
+        if (push.flags.w > 0.5) {
+            vec2 uv = environment_uv(world_dir);
+            uv.x = fract(uv.x);
+            uv.y = clamp(uv.y, 0.0, 1.0);
+            color = textureLod(u_environment, uv, 0.0).rgb;
+        } else {
+            color = eval_skybox_sh(world_dir);
+        }
         color = max(color * exp2(push.viewport_exposure.z), vec3(0.0));
     } else {
         vec2 uv = environment_uv(world_dir);

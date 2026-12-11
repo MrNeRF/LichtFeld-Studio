@@ -128,6 +128,8 @@ namespace lfs::vis {
         std::filesystem::path loaded_path;
         bool load_failed_for_path = false;
         bool loaded_from_skybox = false;
+        std::uint64_t uploaded_skybox_tex_revision = 0;
+        bool skybox_tex_ready = false;
 
         ~Impl() { destroy(); }
 
@@ -1078,29 +1080,83 @@ namespace lfs::vis {
             return true;
         }
 
+        bool uploadSkyboxEquirectTexture(const lfs::core::SkyboxSHSnapshot& snap) {
+            if (!snap.has_residual()) {
+                return false;
+            }
+            if (loaded_from_skybox && skybox_tex_ready && image != VK_NULL_HANDLE &&
+                uploaded_skybox_tex_revision == snap.revision && snap.revision != 0) {
+                return true;
+            }
+            if (!retireAndDestroyImage("skybox equirect residual upload")) {
+                return false;
+            }
+            const int kW = std::clamp(snap.res_width, 512, 2048);
+            const int kH = std::clamp(snap.res_height * 2, 256, 1024);
+            constexpr float kPi = 3.14159265358979323846f;
+            std::vector<std::uint16_t> rgba(static_cast<std::size_t>(kW) * static_cast<std::size_t>(kH) * 4u);
+            for (int y = 0; y < kH; ++y) {
+                const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(kH);
+                const float lat = (0.5f - v) * kPi;
+                const float sin_lat = std::sin(lat);
+                const float cos_lat = std::cos(lat);
+                for (int x = 0; x < kW; ++x) {
+                    const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(kW);
+                    const float lon = (u - 0.5f) * (2.0f * kPi);
+                    const float dx = std::sin(lon) * cos_lat;
+                    const float dy = sin_lat;
+                    const float dz = -std::cos(lon) * cos_lat;
+                    const auto rgb = lfs::core::eval_skybox_sh_rgb(snap, dx, dy, dz);
+                    const std::size_t idx = (static_cast<std::size_t>(y) * kW + static_cast<std::size_t>(x)) * 4u;
+                    rgba[idx + 0] = floatToHalf(rgb[0]);
+                    rgba[idx + 1] = floatToHalf(rgb[1]);
+                    rgba[idx + 2] = floatToHalf(rgb[2]);
+                    rgba[idx + 3] = floatToHalf(1.0f);
+                }
+            }
+            if (!uploadRgba16fImage(rgba.data(), kW, kH, "skybox_residual_equirect")) {
+                skybox_tex_ready = false;
+                return false;
+            }
+            uploaded_skybox_tex_revision = snap.revision;
+            skybox_tex_ready = true;
+            return true;
+        }
+
         void prepare(const VulkanEnvironmentParams& params, const std::size_t frame_slot) {
             auto& descriptor = descriptorForFrame(frame_slot);
             if (!params.enabled) {
                 retireAndDestroyImage("environment texture release");
                 load_failed_for_path = false;
                 loaded_from_skybox = false;
+                skybox_tex_ready = false;
+                uploaded_skybox_tex_revision = 0;
                 for (auto& fd : frame_descriptors) {
                     fd.skybox_ready = false;
                 }
                 return;
             }
             if (params.skybox_sh) {
-                if (!loaded_from_skybox && image != VK_NULL_HANDLE) {
-                    retireAndDestroyImage("switching to analytic skybox SH");
+                if (params.skybox_sh->has_residual()) {
+                    const bool tex_ok = uploadSkyboxEquirectTexture(*params.skybox_sh);
+                    rebindImageView(descriptor, tex_ok ? image_view : dummy_image_view);
+                    descriptor.skybox_ready = uploadSkyboxShUbo(descriptor, *params.skybox_sh);
+                } else {
+                    if (image != VK_NULL_HANDLE) {
+                        retireAndDestroyImage("switching to analytic skybox SH");
+                    }
+                    skybox_tex_ready = false;
+                    uploaded_skybox_tex_revision = 0;
+                    rebindImageView(descriptor, dummy_image_view);
+                    descriptor.skybox_ready = uploadSkyboxShUbo(descriptor, *params.skybox_sh);
                 }
-                rebindImageView(descriptor, dummy_image_view);
-                descriptor.skybox_ready = uploadSkyboxShUbo(descriptor, *params.skybox_sh);
                 loaded_path.clear();
                 load_failed_for_path = false;
                 loaded_from_skybox = descriptor.skybox_ready;
                 return;
             }
             descriptor.skybox_ready = false;
+            skybox_tex_ready = false;
             if (!params.map_path || params.map_path->empty()) {
                 retireAndDestroyImage("empty environment path");
                 loaded_from_skybox = false;
@@ -1185,7 +1241,10 @@ namespace lfs::vis {
             push.flags[0] = params.equirectangular_view ? 1.0f : 0.0f;
             push.flags[1] = is_skybox ? 1.0f : 0.0f;
             push.flags[2] = params.orthographic ? 1.0f : 0.0f;
-            push.flags[3] = 0.0f;
+            push.flags[3] = (is_skybox && skybox_tex_ready && descriptor.bound_view == image_view &&
+                             image_view != VK_NULL_HANDLE)
+                                ? 1.0f
+                                : 0.0f;
             push.rect_origin_size[0] = vp.x;
             push.rect_origin_size[1] = vp.y;
             push.rect_origin_size[2] = vp.width;

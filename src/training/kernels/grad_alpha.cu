@@ -403,4 +403,33 @@ namespace lfs::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.grad_alpha.random_background");
     }
 
+    __global__ void solid_color_background_kernel(
+        float* __restrict__ output,
+        const int HW,
+        const float r,
+        const float g,
+        const float b) {
+        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        if (idx >= HW)
+            return;
+        output[idx] = r;
+        output[HW + idx] = g;
+        output[2 * HW + idx] = b;
+    }
+
+    void launch_solid_color_background(
+        float* output,
+        const int H, const int W,
+        const float r, const float g, const float b,
+        cudaStream_t stream) {
+        if (H <= 0 || W <= 0)
+            return;
+        stream = resolve_stream(stream);
+        const int HW = H * W;
+        const unsigned int blocks = num_blocks_1d(HW);
+        solid_color_background_kernel<<<blocks, kThreadsPerBlock, 0, stream>>>(
+            output, HW, r, g, b);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.grad_alpha.solid_color_background");
+    }
+
 } // namespace lfs::training::kernels

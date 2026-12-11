@@ -40,10 +40,112 @@ namespace lfs::training::kernels {
             return 0.0f;
         }
 
+        constexpr float kPiF = 3.14159265358979323846f;
+        constexpr float kHalfPiF = 0.5f * kPiF;
+
+        __device__ __forceinline__ float smoothstep_f(const float edge0, const float edge1, const float x) {
+            const float t = fminf(fmaxf((x - edge0) / fmaxf(edge1 - edge0, 1e-6f), 0.0f), 1.0f);
+            return t * t * (3.0f - 2.0f * t);
+        }
+
+        __device__ __forceinline__ float sample_prior_p_bilinear(
+            const float* __restrict__ prior_p,
+            const int az_bins,
+            const int el_bins,
+            const float az,
+            const float el) {
+            const float uf = (az + kPiF) / (2.0f * kPiF) * static_cast<float>(az_bins) - 0.5f;
+            const float vf = (el + kHalfPiF) / kPiF * static_cast<float>(el_bins) - 0.5f;
+            const int x0_raw = static_cast<int>(floorf(uf));
+            const float fx = uf - static_cast<float>(x0_raw);
+            const int x0 = ((x0_raw % az_bins) + az_bins) % az_bins;
+            const int x1 = (x0 + 1) % az_bins;
+            const int y0 = max(0, min(el_bins - 1, static_cast<int>(floorf(vf))));
+            const int y1 = min(y0 + 1, el_bins - 1);
+            const float fy = fminf(fmaxf(vf - static_cast<float>(y0), 0.0f), 1.0f);
+            const float p00 = prior_p[y0 * az_bins + x0];
+            const float p10 = prior_p[y0 * az_bins + x1];
+            const float p01 = prior_p[y1 * az_bins + x0];
+            const float p11 = prior_p[y1 * az_bins + x1];
+            return (1.0f - fx) * (1.0f - fy) * p00 + fx * (1.0f - fy) * p10 +
+                   (1.0f - fx) * fy * p01 + fx * fy * p11;
+        }
+
+        struct ResBilinearTap {
+            float gate = 0.0f;
+            int i00 = 0, i10 = 0, i01 = 0, i11 = 0;
+            float w00 = 0.0f, w10 = 0.0f, w01 = 0.0f, w11 = 0.0f;
+        };
+
+        __device__ __forceinline__ ResBilinearTap compute_sky_res_tap(
+            const SkyResidualGrid& res,
+            const float wx,
+            const float wy,
+            const float wz) {
+            ResBilinearTap tap{};
+            if (res.res_rgb == nullptr || res.width <= 0 || res.height <= 0 || !(res.strength > 0.0f))
+                return tap;
+            const float sin_el = fminf(fmaxf(wx * res.u[0] + wy * res.u[1] + wz * res.u[2], -1.0f), 1.0f);
+            const float el = asinf(sin_el);
+            if (el < res.el_min)
+                return tap;
+            const float w_el = smoothstep_f(-0.02f, 0.06f, el);
+            if (!(w_el > 0.0f))
+                return tap;
+            const float ex = wx * res.e1[0] + wy * res.e1[1] + wz * res.e1[2];
+            const float ey = wx * res.e2[0] + wy * res.e2[1] + wz * res.e2[2];
+            const float az = atan2f(ey, ex);
+            float w_prior = 1.0f;
+            if (res.prior_p != nullptr && res.prior_az_bins > 0 && res.prior_el_bins > 0) {
+                const float p_val = sample_prior_p_bilinear(res.prior_p, res.prior_az_bins, res.prior_el_bins, az, el);
+                w_prior = smoothstep_f(0.10f, 0.35f, p_val);
+                // Moving cumulus clouds high in open sky can lower multi-view parallax consensus p_val;
+                // above 10 deg elevation let R_sky learn clouds cleanly while keeping horizon/mountains gated.
+                w_prior = fmaxf(w_prior, smoothstep_f(0.16f, 0.26f, el));
+                if (!(w_prior > 0.0f))
+                    return tap;
+            }
+            const int W = res.width;
+            const int H = res.height;
+            const float el_span = fmaxf(kHalfPiF - res.el_min, 1e-4f);
+            const float uf = (az + kPiF) / (2.0f * kPiF) * static_cast<float>(W) - 0.5f;
+            const float vf = fminf(fmaxf((el - res.el_min) / el_span * static_cast<float>(H - 1), 0.0f),
+                                   static_cast<float>(H - 1));
+            const int x0_raw = static_cast<int>(floorf(uf));
+            const float fx = uf - static_cast<float>(x0_raw);
+            const int x0 = ((x0_raw % W) + W) % W;
+            const int x1 = (x0 + 1) % W;
+            const int y0 = max(0, min(H - 1, static_cast<int>(floorf(vf))));
+            const int y1 = min(y0 + 1, H - 1);
+            const float fy = vf - static_cast<float>(y0);
+            tap.gate = res.strength * w_el * w_prior;
+            tap.i00 = y0 * W + x0;
+            tap.i10 = y0 * W + x1;
+            tap.i01 = y1 * W + x0;
+            tap.i11 = y1 * W + x1;
+            tap.w00 = (1.0f - fx) * (1.0f - fy);
+            tap.w10 = fx * (1.0f - fy);
+            tap.w01 = (1.0f - fx) * fy;
+            tap.w11 = fx * fy;
+            return tap;
+        }
+
+        __device__ __forceinline__ float eval_sky_res_channel(
+            const float* __restrict__ res_rgb,
+            const ResBilinearTap& tap,
+            const int c) {
+            return tap.w00 * res_rgb[tap.i00 * 3 + c] + tap.w10 * res_rgb[tap.i10 * 3 + c] +
+                   tap.w01 * res_rgb[tap.i01 * 3 + c] + tap.w11 * res_rgb[tap.i11 * 3 + c];
+        }
+
         // Unit world direction of the ray through pixel idx and the basis there.
         template <int Degree>
-        __device__ __forceinline__ void pixel_basis(const BackgroundShCamera& camera, const float* w2c,
-                                                    const size_t idx, float* basis) {
+        __device__ __forceinline__ void pixel_dir_and_basis(
+            const BackgroundShCamera& camera,
+            const float* w2c,
+            const size_t idx,
+            float* out_dir,
+            float* basis) {
             const size_t w = static_cast<size_t>(camera.width);
             const int x = static_cast<int>(idx % w);
             const int y = static_cast<int>(idx / w);
@@ -53,7 +155,10 @@ namespace lfs::training::kernels {
             float world[3];
             sky::world_direction<float>(w2c, cam, world);
             const float inv = rsqrtf(fmaxf(world[0] * world[0] + world[1] * world[1] + world[2] * world[2], 1e-20f));
-            sky::eval_basis<Degree, float>(world[0] * inv, world[1] * inv, world[2] * inv, basis);
+            out_dir[0] = world[0] * inv;
+            out_dir[1] = world[1] * inv;
+            out_dir[2] = world[2] * inv;
+            sky::eval_basis<Degree, float>(out_dir[0], out_dir[1], out_dir[2], basis);
         }
 
         template <int Degree>
@@ -72,6 +177,7 @@ namespace lfs::training::kernels {
             const BackgroundShCamera camera,
             const BackgroundShMask mask,
             const float* __restrict__ kept_background,
+            const SkyResidualGrid residual,
             float* __restrict__ out) {
             constexpr int K = sky::num_coeffs(Degree);
             __shared__ float shared_coeffs[3 * K];
@@ -82,17 +188,27 @@ namespace lfs::training::kernels {
                 shared_w2c[i] = camera.world_to_camera[i];
             __syncthreads();
 
+            const bool has_res = (residual.res_rgb != nullptr && residual.width > 0 &&
+                                  residual.height > 0 && residual.strength > 0.0f);
             const size_t n = static_cast<size_t>(camera.width) * static_cast<size_t>(camera.height);
             const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
             for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride) {
                 const float kept = kept_share(mask, idx);
                 float color[3] = {0.0f, 0.0f, 0.0f};
                 if (kept < 1.0f) {
+                    float dir[3];
                     float basis[K];
-                    pixel_basis<Degree>(camera, shared_w2c, idx, basis);
+                    pixel_dir_and_basis<Degree>(camera, shared_w2c, idx, dir, basis);
+                    ResBilinearTap tap{};
+                    if (has_res)
+                        tap = compute_sky_res_tap(residual, dir[0], dir[1], dir[2]);
 #pragma unroll
-                    for (int c = 0; c < 3; ++c)
-                        color[c] = fmaxf(sky_channel<Degree>(shared_coeffs, basis, c), 0.0f);
+                    for (int c = 0; c < 3; ++c) {
+                        float raw = sky_channel<Degree>(shared_coeffs, basis, c);
+                        if (tap.gate > 0.0f)
+                            raw = fmaf(tap.gate, eval_sky_res_channel(residual.res_rgb, tap, c), raw);
+                        color[c] = fmaxf(raw, 0.0f);
+                    }
                 }
 #pragma unroll
                 for (int c = 0; c < 3; ++c) {
@@ -110,7 +226,10 @@ namespace lfs::training::kernels {
             const float* __restrict__ grad_image,
             const float* __restrict__ alpha,
             float* __restrict__ grad_coeffs,
-            const bool allow_negative_recovery) {
+            const bool allow_negative_recovery,
+            const SkyResidualGrid residual,
+            float* __restrict__ grad_residual,
+            float* __restrict__ residual_hits) {
             constexpr int K = sky::num_coeffs(Degree);
             constexpr int V = 3 * K;
             __shared__ float shared_coeffs[V];
@@ -127,9 +246,14 @@ namespace lfs::training::kernels {
             for (int i = 0; i < V; ++i)
                 acc[i] = 0.0f;
 
+            const bool has_res = (residual.res_rgb != nullptr && residual.width > 0 &&
+                                  residual.height > 0 && residual.strength > 0.0f);
+            const bool learn_res = has_res && grad_residual != nullptr && residual_hits != nullptr;
             const size_t n = static_cast<size_t>(camera.width) * static_cast<size_t>(camera.height);
             const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
             for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride) {
+                if (mask.sky_fg_bwd_mask != nullptr && mask.sky_fg_bwd_mask[idx] != 0u)
+                    continue;
                 const float open_share = 1.0f - kept_share(mask, idx);
                 if (!(open_share > 0.0f))
                     continue;
@@ -143,12 +267,18 @@ namespace lfs::training::kernels {
                     photo_g[c] = photo_w * grad_image[static_cast<size_t>(c) * n + idx];
                 if (photo_g[0] == 0.0f && photo_g[1] == 0.0f && photo_g[2] == 0.0f)
                     continue;
+                float dir[3];
                 float basis[K];
-                pixel_basis<Degree>(camera, shared_w2c, idx, basis);
+                pixel_dir_and_basis<Degree>(camera, shared_w2c, idx, dir, basis);
+                ResBilinearTap tap{};
+                if (has_res)
+                    tap = compute_sky_res_tap(residual, dir[0], dir[1], dir[2]);
                 float g[3];
 #pragma unroll
                 for (int c = 0; c < 3; ++c) {
-                    const float raw_c = sky_channel<Degree>(shared_coeffs, basis, c);
+                    float raw_c = sky_channel<Degree>(shared_coeffs, basis, c);
+                    if (tap.gate > 0.0f)
+                        raw_c = fmaf(tap.gate, eval_sky_res_channel(residual.res_rgb, tap, c), raw_c);
                     g[c] = (raw_c > 0.0f || (allow_negative_recovery && photo_g[c] < 0.0f)) ? photo_g[c] : 0.0f;
                 }
 #pragma unroll
@@ -156,6 +286,34 @@ namespace lfs::training::kernels {
 #pragma unroll
                     for (int c = 0; c < 3; ++c)
                         acc[3 * k + c] = fmaf(g[c], basis[k], acc[3 * k + c]);
+                }
+                if (learn_res && tap.gate > 0.0f && photo_w > 0.35f) {
+                    const float h00 = photo_w * tap.gate * tap.w00;
+                    const float h10 = photo_w * tap.gate * tap.w10;
+                    const float h01 = photo_w * tap.gate * tap.w01;
+                    const float h11 = photo_w * tap.gate * tap.w11;
+                    if (h00 > 0.0f)
+                        atomicAdd(&residual_hits[tap.i00], h00);
+                    if (h10 > 0.0f)
+                        atomicAdd(&residual_hits[tap.i10], h10);
+                    if (h01 > 0.0f)
+                        atomicAdd(&residual_hits[tap.i01], h01);
+                    if (h11 > 0.0f)
+                        atomicAdd(&residual_hits[tap.i11], h11);
+#pragma unroll
+                    for (int c = 0; c < 3; ++c) {
+                        const float gc = g[c] * tap.gate;
+                        if (gc != 0.0f) {
+                            if (tap.w00 > 0.0f)
+                                atomicAdd(&grad_residual[tap.i00 * 3 + c], gc * tap.w00);
+                            if (tap.w10 > 0.0f)
+                                atomicAdd(&grad_residual[tap.i10 * 3 + c], gc * tap.w10);
+                            if (tap.w01 > 0.0f)
+                                atomicAdd(&grad_residual[tap.i01 * 3 + c], gc * tap.w01);
+                            if (tap.w11 > 0.0f)
+                                atomicAdd(&grad_residual[tap.i11 * 3 + c], gc * tap.w11);
+                        }
+                    }
                 }
             }
 
@@ -263,9 +421,9 @@ namespace lfs::training::kernels {
             return static_cast<int>(std::min<size_t>((pixels + kThreads - 1) / kThreads, static_cast<size_t>(cap)));
         }
 
-        using ForwardKernel = void (*)(const float*, BackgroundShCamera, BackgroundShMask, const float*, float*);
+        using ForwardKernel = void (*)(const float*, BackgroundShCamera, BackgroundShMask, const float*, SkyResidualGrid, float*);
         using BackwardKernel = void (*)(const float*, BackgroundShCamera, BackgroundShMask, const float*, const float*,
-                                        float*, bool);
+                                        float*, bool, SkyResidualGrid, float*, float*);
 
         constexpr ForwardKernel kForwardKernels[] = {
             background_sh_forward_kernel<0>, background_sh_forward_kernel<1>, background_sh_forward_kernel<2>,
@@ -276,6 +434,620 @@ namespace lfs::training::kernels {
         static_assert(sizeof(kForwardKernels) / sizeof(kForwardKernels[0]) == sky::kMaxDegree + 1);
         static_assert(sizeof(kBackwardKernels) / sizeof(kBackwardKernels[0]) == sky::kMaxDegree + 1);
 
+        // Pre-pass: accumulate anisotropic TV gradient into grad[p] from read-only state before Adam
+        // mutates state in place, avoiding cross-block read/write races on neighbor texels.
+        __global__ void __launch_bounds__(kThreads) background_sh_res_tv_grad_kernel(
+            const float* __restrict__ state,
+            float* __restrict__ grad,
+            const float* __restrict__ hits,
+            const int W,
+            const int H,
+            const SkyResidualAdam adam) {
+            const size_t n_tex = static_cast<size_t>(W) * static_cast<size_t>(H);
+            const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (idx >= n_tex)
+                return;
+            if (hits[idx] < adam.min_hits)
+                return;
+
+            const int x = static_cast<int>(idx % static_cast<size_t>(W));
+            const int y = static_cast<int>(idx / static_cast<size_t>(W));
+            const int xl = (x + W - 1) % W;
+            const int xr = (x + 1) % W;
+            const int yd = max(0, y - 1);
+            const int yu = min(H - 1, y + 1);
+
+            const float el_span = fmaxf(kHalfPiF - adam.el_min, 1e-4f);
+            const float el = adam.el_min + (static_cast<float>(y) / fmaxf(static_cast<float>(H - 1), 1.0f)) * el_span;
+            const float inv_cos = 1.0f / fmaxf(cosf(el), 0.12f);
+
+            const size_t il = (static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(xl)) * 3u;
+            const size_t ir = (static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(xr)) * 3u;
+            const size_t id = (static_cast<size_t>(yd) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 3u;
+            const size_t iu = (static_cast<size_t>(yu) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 3u;
+
+            float rc[3], rl[3], rr[3], rd[3], ru[3];
+#pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                rc[c] = state[idx * 3u + c];
+                rl[c] = state[il + c];
+                rr[c] = state[ir + c];
+                rd[c] = state[id + c];
+                ru[c] = state[iu + c];
+            }
+
+            const float eps2 = adam.tv_eps * adam.tv_eps;
+            float n2_l = 0.0f, n2_r = 0.0f, n2_d = 0.0f, n2_u = 0.0f;
+#pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                const float dl = (rc[c] - rl[c]) * inv_cos;
+                const float dr = (rc[c] - rr[c]) * inv_cos;
+                const float dd = rc[c] - rd[c];
+                const float du = rc[c] - ru[c];
+                n2_l += dl * dl;
+                n2_r += dr * dr;
+                n2_d += dd * dd;
+                n2_u += du * du;
+            }
+            const float wl = rsqrtf(n2_l + eps2) * inv_cos;
+            const float wr = rsqrtf(n2_r + eps2) * inv_cos;
+            const float wd = (y > 0) ? rsqrtf(n2_d + eps2) : 0.0f;
+            const float wu = (y + 1 < H) ? rsqrtf(n2_u + eps2) : 0.0f;
+#pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                const size_t p = idx * 3u + static_cast<size_t>(c);
+                const float g_tv =
+                    adam.lambda_tv * (wl * (rc[c] - rl[c]) + wr * (rc[c] - rr[c]) +
+                                      wd * (rc[c] - rd[c]) + wu * (rc[c] - ru[c]));
+                grad[p] += g_tv;
+            }
+        }
+
+        __global__ void __launch_bounds__(kThreads) background_sh_res_adam_kernel(
+            float* __restrict__ state,
+            float* __restrict__ grad,
+            float* __restrict__ hits,
+            const int W,
+            const int H,
+            const SkyResidualAdam adam) {
+            const size_t n_tex = static_cast<size_t>(W) * static_cast<size_t>(H);
+            const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (idx >= n_tex)
+                return;
+
+            const size_t stride_state = n_tex * 3u;
+            const float hit = hits[idx];
+            hits[idx] = 0.0f;
+
+            if (hit < adam.min_hits) {
+                for (int c = 0; c < 3; ++c) {
+                    const size_t p = idx * 3u + static_cast<size_t>(c);
+                    state[p] *= adam.unhit_decay;
+                    grad[p] = 0.0f;
+                }
+                return;
+            }
+
+            float* const exp_avg = state + stride_state;
+            float* const exp_avg_sq = state + 2u * stride_state;
+#pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                const size_t p = idx * 3u + static_cast<size_t>(c);
+                const float rc = state[p];
+                const float g = grad[p] + adam.lambda_l2 * rc;
+                grad[p] = 0.0f;
+                if (!isfinite(g))
+                    continue;
+                const float m = adam.beta1 * exp_avg[p] + (1.0f - adam.beta1) * g;
+                const float v = adam.beta2 * exp_avg_sq[p] + (1.0f - adam.beta2) * g * g;
+                exp_avg[p] = m;
+                exp_avg_sq[p] = v;
+                const float updated =
+                    rc - adam.lr * (m * adam.bias_correction1_rcp) /
+                             (sqrtf(v) * adam.bias_correction2_sqrt_rcp + adam.eps);
+                if (isfinite(updated))
+                    state[p] = fminf(fmaxf(updated, -1.5f), 4.0f);
+            }
+        }
+
+        __global__ void __launch_bounds__(kThreads) bake_sky_residual_kernel(
+            const SkyResidualGrid res,
+            float* __restrict__ out_baked) {
+            const size_t n_tex = static_cast<size_t>(res.width) * static_cast<size_t>(res.height);
+            const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (idx >= n_tex)
+                return;
+            const int x = static_cast<int>(idx % static_cast<size_t>(res.width));
+            const int y = static_cast<int>(idx / static_cast<size_t>(res.width));
+            const float el_span = fmaxf(kHalfPiF - res.el_min, 1e-4f);
+            const float el = res.el_min + (static_cast<float>(y) / fmaxf(static_cast<float>(res.height - 1), 1.0f)) * el_span;
+            const float az = (static_cast<float>(x) + 0.5f) / static_cast<float>(res.width) * (2.0f * kPiF) - kPiF;
+            const float w_el = smoothstep_f(-0.02f, 0.06f, el);
+            float w_prior = 1.0f;
+            if (res.prior_p != nullptr && res.prior_az_bins > 0 && res.prior_el_bins > 0) {
+                const float p_val = sample_prior_p_bilinear(res.prior_p, res.prior_az_bins, res.prior_el_bins, az, el);
+                w_prior = smoothstep_f(0.10f, 0.35f, p_val);
+                // Match compute_sky_res_tap: allow high-elevation clouds/sun even where parallax prior is sparse.
+                w_prior = fmaxf(w_prior, smoothstep_f(0.16f, 0.26f, el));
+            }
+            const float gate = res.strength * w_el * w_prior;
+#pragma unroll
+            for (int c = 0; c < 3; ++c)
+                out_baked[idx * 3u + c] = gate * res.res_rgb[idx * 3u + c];
+        }
+
+        template <int Degree>
+        __global__ void __launch_bounds__(kThreads) classify_sfm_sky_raw_kernel(
+            const float* __restrict__ coeffs,
+            const BackgroundShCamera camera,
+            const SfmSkyPriorGrid prior,
+            const SkyResidualGrid residual,
+            const float* __restrict__ photo_chw,
+            uint8_t* __restrict__ raw_state_out,
+            uint8_t* __restrict__ clear_sky_out) {
+            constexpr int K = sky::num_coeffs(Degree);
+            __shared__ float shared_coeffs[3 * K];
+            __shared__ float shared_w2c[12];
+            for (int i = threadIdx.x; i < 3 * K; i += blockDim.x)
+                shared_coeffs[i] = coeffs[i];
+            for (int i = threadIdx.x; i < 12; i += blockDim.x)
+                shared_w2c[i] = camera.world_to_camera[i];
+            __syncthreads();
+
+            const bool has_res = (residual.res_rgb != nullptr && residual.width > 0 &&
+                                  residual.height > 0 && residual.strength > 0.0f);
+            const bool res_active = has_res && residual.strength > 0.25f;
+            const int W = camera.width;
+            const int H = camera.height;
+            const size_t n = static_cast<size_t>(W) * static_cast<size_t>(H);
+            const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
+            for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride) {
+                const int x = static_cast<int>(idx % static_cast<size_t>(W));
+                const int y = static_cast<int>(idx / static_cast<size_t>(W));
+
+                float cam[3];
+                sky::camera_ray<float>(camera.model, x, y, W, H, camera.fx, camera.fy, camera.cx, camera.cy, cam);
+                float w[3];
+                sky::world_direction<float>(shared_w2c, cam, w);
+                const float inv_n = rsqrtf(fmaxf(w[0] * w[0] + w[1] * w[1] + w[2] * w[2], 1e-20f));
+                const float wx = w[0] * inv_n;
+                const float wy = w[1] * inv_n;
+                const float wz = w[2] * inv_n;
+
+                const float elev_sin = wx * prior.u[0] + wy * prior.u[1] + wz * prior.u[2];
+                if (elev_sin <= 0.0f) {
+                    raw_state_out[idx] = 255u;
+                    clear_sky_out[idx] = 0u;
+                    continue;
+                }
+
+                const float e1_proj = wx * prior.e1[0] + wy * prior.e1[1] + wz * prior.e1[2];
+                const float e2_proj = wx * prior.e2[0] + wy * prior.e2[1] + wz * prior.e2[2];
+                const float el = asinf(fminf(fmaxf(elev_sin, -1.0f), 1.0f));
+                const float az = atan2f(e2_proj, e1_proj);
+                const int iel = max(0, min(prior.el_bins - 1,
+                                           static_cast<int>(floorf((el + 0.5f * kPiF) / kPiF * static_cast<float>(prior.el_bins)))));
+                const int iaz = max(0, min(prior.az_bins - 1,
+                                           static_cast<int>(floorf((az + kPiF) / (2.0f * kPiF) * static_cast<float>(prior.az_bins)))));
+
+                // Query azimuthal neighborhood at the exact elevation bin (NO downward de=-1 bleed onto
+                // mountains or low valley fog beneath the horizon).
+                float p_max = 0.0f;
+                float p_sum = 0.0f;
+                float mu_r = 0.0f, mu_g = 0.0f, mu_b = 0.0f;
+                for (int da = -1; da <= 1; ++da) {
+                    const int na = (iaz + da + prior.az_bins) % prior.az_bins;
+                    const int b = iel * prior.az_bins + na;
+                    const float pb = prior.p_sky[b];
+                    if (pb > p_max)
+                        p_max = pb;
+                    if (pb > 0.0f) {
+                        p_sum += pb;
+                        mu_r += pb * prior.rgb_sky[b * 3 + 0];
+                        mu_g += pb * prior.rgb_sky[b * 3 + 1];
+                        mu_b += pb * prior.rgb_sky[b * 3 + 2];
+                    }
+                }
+                if (p_max <= 0.05f) {
+                    // Direction was never parallax-verified as sky (e.g., valley fog, low mountains, buildings).
+                    raw_state_out[idx] = 255u;
+                    clear_sky_out[idx] = 0u;
+                    continue;
+                }
+                const float inv_ps = 1.0f / fmaxf(p_sum, 1e-6f);
+                mu_r *= inv_ps;
+                mu_g *= inv_ps;
+                mu_b *= inv_ps;
+
+                // Evaluate current full sky color (SH3 + gated residual map) for this ray direction.
+                float basis[K];
+                sky::eval_basis<Degree, float>(wx, wy, wz, basis);
+                float bg_r = sky_channel<Degree>(shared_coeffs, basis, 0);
+                float bg_g = sky_channel<Degree>(shared_coeffs, basis, 1);
+                float bg_b = sky_channel<Degree>(shared_coeffs, basis, 2);
+                if (has_res) {
+                    const ResBilinearTap tap = compute_sky_res_tap(residual, wx, wy, wz);
+                    if (tap.gate > 0.0f) {
+                        bg_r = fmaf(tap.gate, eval_sky_res_channel(residual.res_rgb, tap, 0), bg_r);
+                        bg_g = fmaf(tap.gate, eval_sky_res_channel(residual.res_rgb, tap, 1), bg_g);
+                        bg_b = fmaf(tap.gate, eval_sky_res_channel(residual.res_rgb, tap, 2), bg_b);
+                    }
+                }
+                bg_r = fmaxf(bg_r, 0.0f);
+                bg_g = fmaxf(bg_g, 0.0f);
+                bg_b = fmaxf(bg_b, 0.0f);
+
+                // Local RGB value & smoothness (3x3 + 2px central gradient magnitude).
+                const float r = photo_chw[idx];
+                const float g = photo_chw[n + idx];
+                const float b = photo_chw[2 * n + idx];
+                const float lum = fmaxf(r, fmaxf(g, b));
+                const float cmin = fminf(r, fminf(g, b));
+
+                float max_grad_sq = 0.0f;
+                const int xm = max(0, x - 1);
+                const int xp = min(W - 1, x + 1);
+                const int ym = max(0, y - 1);
+                const int yp = min(H - 1, y + 1);
+                {
+                    const size_t il = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(xm);
+                    const size_t ir = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(xp);
+                    const float dxr = 0.5f * (photo_chw[ir] - photo_chw[il]);
+                    const float dxg = 0.5f * (photo_chw[n + ir] - photo_chw[n + il]);
+                    const float dxb = 0.5f * (photo_chw[2 * n + ir] - photo_chw[2 * n + il]);
+                    const size_t iu = static_cast<size_t>(ym) * static_cast<size_t>(W) + static_cast<size_t>(x);
+                    const size_t id = static_cast<size_t>(yp) * static_cast<size_t>(W) + static_cast<size_t>(x);
+                    const float dyr = 0.5f * (photo_chw[id] - photo_chw[iu]);
+                    const float dyg = 0.5f * (photo_chw[n + id] - photo_chw[n + iu]);
+                    const float dyb = 0.5f * (photo_chw[2 * n + id] - photo_chw[2 * n + iu]);
+                    max_grad_sq = (dxr * dxr + dxg * dxg + dxb * dxb + dyr * dyr + dyg * dyg + dyb * dyb) / 3.0f;
+                }
+                if (x >= 2 && x + 2 < W && y >= 2 && y + 2 < H) {
+                    const size_t il2 = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x - 2);
+                    const size_t ir2 = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x + 2);
+                    const float dr2 = 0.5f * (photo_chw[ir2] - photo_chw[il2]);
+                    const float dg2 = 0.5f * (photo_chw[n + ir2] - photo_chw[n + il2]);
+                    const float db2 = 0.5f * (photo_chw[2 * n + ir2] - photo_chw[2 * n + il2]);
+                    const size_t iu2 = static_cast<size_t>(y - 2) * static_cast<size_t>(W) + static_cast<size_t>(x);
+                    const size_t id2 = static_cast<size_t>(y + 2) * static_cast<size_t>(W) + static_cast<size_t>(x);
+                    const float vr2 = 0.5f * (photo_chw[id2] - photo_chw[iu2]);
+                    const float vg2 = 0.5f * (photo_chw[n + id2] - photo_chw[n + iu2]);
+                    const float vb2 = 0.5f * (photo_chw[2 * n + id2] - photo_chw[2 * n + iu2]);
+                    const float g2 = (dr2 * dr2 + dg2 * dg2 + db2 * db2 + vr2 * vr2 + vg2 * vg2 + vb2 * vb2) / 3.0f;
+                    max_grad_sq = fmaxf(max_grad_sq, 0.5f * g2);
+                }
+
+                const float diff_mu = sqrtf(((r - mu_r) * (r - mu_r) + (g - mu_g) * (g - mu_g) + (b - mu_b) * (b - mu_b)) / 3.0f);
+                const float diff_bg = sqrtf(((r - bg_r) * (r - bg_r) + (g - bg_g) * (g - bg_g) + (b - bg_b) * (b - bg_b)) / 3.0f);
+                const float mu_lum = fmaxf(mu_r, fmaxf(mu_g, mu_b));
+
+                // Saturated solar disk / bright aureole above horizon inside parallax-verified sky bin.
+                const bool is_sat_sky = (elev_sin > 0.04f && p_max > 0.20f && lum >= 0.92f && cmin >= 0.82f);
+                // Smooth sky matching parallax prior or current sky model and not much darker than sky prior.
+                const bool is_smooth = (max_grad_sq < 0.018f * 0.018f);
+                const bool color_ok = (fminf(diff_mu, diff_bg) < 0.22f) && (lum >= 0.72f * mu_lum);
+                // High-elevation cirrus/cumulus clouds in open sky: once R_sky is active, absorb them
+                // (including moving clouds where multi-view variance lowered p_max below 0.25 and crisp
+                // white-cloud-to-blue-sky edges) onto the infinity skysphere instead of blocking R_sky or
+                // growing floating 3D cloud splats. Color neutrality (r-b < 0.10) + luminance floor protect FG.
+                const bool is_high_cloud =
+                    (((elev_sin > 0.08f && p_max > 0.08f) || elev_sin > 0.18f) &&
+                     lum >= 0.60f && cmin >= 0.45f && (r - b) < 0.10f && max_grad_sq < 0.20f * 0.20f);
+
+                if (is_sat_sky || (elev_sin > 0.015f && is_smooth && color_ok)) {
+                    raw_state_out[idx] = 0u; // OPEN_SKY
+                    clear_sky_out[idx] = (is_sat_sky || (is_smooth && diff_bg < (res_active ? 0.18f : 0.12f))) ? 1u : 0u;
+                } else if (is_high_cloud) {
+                    if (res_active) {
+                        raw_state_out[idx] = 0u;
+                        clear_sky_out[idx] = (p_max > 0.15f || elev_sin > 0.18f || diff_bg < 0.32f) ? 1u : 0u;
+                    } else {
+                        raw_state_out[idx] = 128u;
+                        clear_sky_out[idx] = 0u;
+                    }
+                } else {
+                    raw_state_out[idx] = 255u; // FG (mountains, buildings, bicycles, trees, ground)
+                    clear_sky_out[idx] = 0u;
+                }
+            }
+        }
+
+        // Top-down column scan: any low-elevation pixel sitting strictly underneath a thick solid FG
+        // band (>= 16 px, e.g., mountain ridges above valley fog/cloud sea) cannot be open infinity sky.
+        // Thin bicycle bars/spokes (< 16 px) and high-elevation arches (elev_sin >= 0.08) stay unaffected.
+        __global__ void __launch_bounds__(kThreads) seal_below_mountains_column_kernel(
+            const BackgroundShCamera camera,
+            const SfmSkyPriorGrid prior,
+            uint8_t* __restrict__ raw_state,
+            uint8_t* __restrict__ clear_sky) {
+            __shared__ float shared_w2c[12];
+            if (threadIdx.x < 12)
+                shared_w2c[threadIdx.x] = camera.world_to_camera[threadIdx.x];
+            __syncthreads();
+
+            const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+            const int W = camera.width;
+            const int H = camera.height;
+            if (x >= W || H <= 1)
+                return;
+
+            auto ray_elev = [&](const int py) -> float {
+                float cam[3];
+                sky::camera_ray<float>(camera.model, x, py, W, H, camera.fx, camera.fy, camera.cx, camera.cy, cam);
+                float w[3];
+                sky::world_direction<float>(shared_w2c, cam, w);
+                const float inv_n = rsqrtf(fmaxf(w[0] * w[0] + w[1] * w[1] + w[2] * w[2], 1e-20f));
+                return (w[0] * prior.u[0] + w[1] * prior.u[1] + w[2] * prior.u[2]) * inv_n;
+            };
+
+            const bool top_down = (ray_elev(0) >= ray_elev(H - 1));
+            const int y_start = top_down ? 0 : (H - 1);
+            const int y_step = top_down ? 1 : -1;
+
+            int consec_fg = 0;
+            bool below_thick_fg = false;
+            for (int step = 0; step < H; ++step) {
+                const int y = y_start + step * y_step;
+                const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
+                const uint8_t st = raw_state[idx];
+                if (st == 255u) {
+                    if (++consec_fg >= 16)
+                        below_thick_fg = true;
+                } else {
+                    consec_fg = 0;
+                    if (below_thick_fg && ray_elev(y) < 0.08f) {
+                        raw_state[idx] = 255u;
+                        clear_sky[idx] = 0u;
+                    }
+                }
+            }
+        }
+
+        __global__ void __launch_bounds__(kThreads) finalize_sfm_sky_masks_kernel(
+            const uint8_t* __restrict__ raw_state,
+            const uint8_t* __restrict__ clear_sky,
+            uint8_t* __restrict__ fg_seal_out,
+            uint8_t* __restrict__ fg_bwd_out,
+            float* __restrict__ seal_depth_out,
+            const int W,
+            const int H) {
+            const size_t n = static_cast<size_t>(W) * static_cast<size_t>(H);
+            const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
+            for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride) {
+                const int x = static_cast<int>(idx % static_cast<size_t>(W));
+                const int y = static_cast<int>(idx / static_cast<size_t>(W));
+
+                const uint8_t c = raw_state[idx];
+                bool fg_eroded = (c == 255u);
+                bool any_non_sky = (c != 0u);
+                const int y0 = max(0, y - 2);
+                const int y1 = min(H - 1, y + 2);
+                const int x0 = max(0, x - 2);
+                const int x1 = min(W - 1, x + 2);
+                for (int ny = y0; ny <= y1 && (fg_eroded || !any_non_sky); ++ny) {
+                    const size_t row = static_cast<size_t>(ny) * static_cast<size_t>(W);
+                    for (int nx = x0; nx <= x1; ++nx) {
+                        const uint8_t v = raw_state[row + static_cast<size_t>(nx)];
+                        if (v != 255u)
+                            fg_eroded = false;
+                        if (v != 0u)
+                            any_non_sky = true;
+                    }
+                }
+
+                fg_seal_out[idx] = fg_eroded ? 255u : 0u;
+                fg_bwd_out[idx] = any_non_sky ? 255u : 0u;
+
+                if (fg_eroded) {
+                    seal_depth_out[idx] = -1.0f;
+                } else if (!any_non_sky && clear_sky[idx] != 0u) {
+                    bool clear_eroded = true;
+                    const int cy0 = max(0, y - 3);
+                    const int cy1 = min(H - 1, y + 3);
+                    const int cx0 = max(0, x - 3);
+                    const int cx1 = min(W - 1, x + 3);
+                    for (int ny = cy0; ny <= cy1 && clear_eroded; ++ny) {
+                        const size_t row = static_cast<size_t>(ny) * static_cast<size_t>(W);
+                        for (int nx = cx0; nx <= cx1; ++nx) {
+                            if (clear_sky[row + static_cast<size_t>(nx)] == 0u) {
+                                clear_eroded = false;
+                                break;
+                            }
+                        }
+                    }
+                    seal_depth_out[idx] = clear_eroded ? -2.0f : 0.0f;
+                } else {
+                    seal_depth_out[idx] = 0.0f;
+                }
+            }
+        }
+
+        __global__ void __launch_bounds__(kThreads) accumulate_sky_floater_votes_kernel(
+            const float* __restrict__ means,
+            const float* __restrict__ raw_opacities,
+            const uint8_t* __restrict__ zone_flags,
+            const int zone_flags_n,
+            const bool* __restrict__ core_mask,
+            const int core_mask_n,
+            const size_t num_splats,
+            const BackgroundShCamera camera,
+            const float* __restrict__ seal_depth,
+            const uint8_t* __restrict__ fg_bwd,
+            const float* __restrict__ rendered_alpha,
+            const float* __restrict__ rendered_depth,
+            const float3 cam_center,
+            const float3 cap_center,
+            const float min_cap_radius2,
+            const float3 up_axis,
+            uint32_t* __restrict__ vis_cnt,
+            uint32_t* __restrict__ sky_cnt,
+            uint32_t* __restrict__ fg_cnt) {
+            __shared__ float s_w2c[12];
+            if (threadIdx.x < 12)
+                s_w2c[threadIdx.x] = camera.world_to_camera[threadIdx.x];
+            __syncthreads();
+
+            const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i >= num_splats)
+                return;
+            if (raw_opacities[i] <= -4.6f) // op <= 0.01 already dead
+                return;
+            if (core_mask != nullptr && i < static_cast<size_t>(core_mask_n) && core_mask[i])
+                return;
+            if (zone_flags != nullptr && i < static_cast<size_t>(zone_flags_n) && (zone_flags[i] & 3u) == 0u)
+                return; // A_solid LiDAR surface is never a sky floater
+
+            const float mx = means[i * 3u + 0u];
+            const float my = means[i * 3u + 1u];
+            const float mz = means[i * 3u + 2u];
+            if (!isfinite(mx) || !isfinite(my) || !isfinite(mz))
+                return;
+
+            if (min_cap_radius2 > 0.0f) {
+                const float dx = mx - cap_center.x;
+                const float dy = my - cap_center.y;
+                const float dz = mz - cap_center.z;
+                if (dx * dx + dy * dy + dz * dz < min_cap_radius2)
+                    return;
+            }
+
+            const float vx = mx - cam_center.x;
+            const float vy = my - cam_center.y;
+            const float vz = mz - cam_center.z;
+            const float dist2 = vx * vx + vy * vy + vz * vz;
+            if (!(dist2 > 0.25f))
+                return;
+            const float el_sin = (vx * up_axis.x + vy * up_axis.y + vz * up_axis.z) * rsqrtf(dist2);
+            if (el_sin <= 0.04f)
+                return;
+
+            const float cx_cam = s_w2c[0] * mx + s_w2c[1] * my + s_w2c[2] * mz + s_w2c[3];
+            const float cy_cam = s_w2c[4] * mx + s_w2c[5] * my + s_w2c[6] * mz + s_w2c[7];
+            const float cz_cam = s_w2c[8] * mx + s_w2c[9] * my + s_w2c[10] * mz + s_w2c[11];
+            if (!(cz_cam > 0.5f))
+                return;
+
+            const float inv_z = 1.0f / cz_cam;
+            const int px = static_cast<int>(floorf(camera.fx * cx_cam * inv_z + camera.cx));
+            const int py = static_cast<int>(floorf(camera.fy * cy_cam * inv_z + camera.cy));
+            if (px < 2 || px >= camera.width - 2 || py < 2 || py >= camera.height - 2)
+                return;
+
+            const size_t pidx = static_cast<size_t>(py) * static_cast<size_t>(camera.width) + static_cast<size_t>(px);
+            if (rendered_alpha != nullptr && rendered_depth != nullptr) {
+                const float ra = rendered_alpha[pidx];
+                if (ra > 0.50f) {
+                    const float rd = rendered_depth[pidx] / ra;
+                    if (isfinite(rd) && rd > 0.1f && cz_cam > 1.35f * rd + 0.5f)
+                        return; // occluded behind nearer foreground geometry
+                }
+            }
+            vis_cnt[i] += 1u;
+            if (fg_bwd[pidx] != 0u) {
+                fg_cnt[i] += 1u;
+            } else if (seal_depth[pidx] < -1.5f) {
+                sky_cnt[i] += 1u;
+            }
+        }
+
+        template <int Degree>
+        __global__ void __launch_bounds__(kThreads) suppress_sky_floaters_kernel(
+            const float* __restrict__ means,
+            const float* __restrict__ sh0,
+            float* __restrict__ raw_opacities,
+            const uint32_t* __restrict__ vis_cnt,
+            const uint32_t* __restrict__ sky_cnt,
+            const uint32_t* __restrict__ fg_cnt,
+            const size_t num_splats,
+            const float* __restrict__ coeffs,
+            const SkyResidualGrid residual,
+            const float3 cap_center,
+            const int min_vis,
+            const float min_sky_ratio,
+            const float far_uncond_r2,
+            uint32_t* __restrict__ out_killed_count) {
+            constexpr int K = sky::num_coeffs(Degree);
+            __shared__ float shared_coeffs[3 * K];
+            for (int t = threadIdx.x; t < 3 * K; t += blockDim.x)
+                shared_coeffs[t] = coeffs[t];
+            __syncthreads();
+
+            const bool has_res = (residual.res_rgb != nullptr && residual.width > 0 &&
+                                  residual.height > 0 && residual.strength > 0.0f);
+            const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i >= num_splats)
+                return;
+
+            const int v = static_cast<int>(vis_cnt[i]);
+            if (v < min_vis || fg_cnt[i] != 0u)
+                return;
+            if (static_cast<float>(sky_cnt[i]) < min_sky_ratio * static_cast<float>(v))
+                return;
+
+            // Direction from scene center to splat -> compare against sky model (protects dark wires/antennas).
+            const float dx = means[i * 3u + 0u] - cap_center.x;
+            const float dy = means[i * 3u + 1u] - cap_center.y;
+            const float dz = means[i * 3u + 2u] - cap_center.z;
+            const float dist2 = dx * dx + dy * dy + dz * dz;
+            const bool is_far_uncond = (far_uncond_r2 > 0.0f && dist2 > far_uncond_r2);
+            if (!is_far_uncond) {
+                constexpr float kShC0 = 0.28209479177387814f;
+                const float r = fminf(fmaxf(0.5f + kShC0 * sh0[i * 3u + 0u], 0.0f), 1.5f);
+                const float g = fminf(fmaxf(0.5f + kShC0 * sh0[i * 3u + 1u], 0.0f), 1.5f);
+                const float b = fminf(fmaxf(0.5f + kShC0 * sh0[i * 3u + 2u], 0.0f), 1.5f);
+                const float lum = fmaxf(r, fmaxf(g, b));
+                const float cmin = fminf(r, fminf(g, b));
+                const float sat = (lum > 1e-4f) ? ((lum - cmin) / lum) : 0.0f;
+
+                const float inv_n = rsqrtf(fmaxf(dist2, 1e-12f));
+                const float wx = dx * inv_n;
+                const float wy = dy * inv_n;
+                const float wz = dz * inv_n;
+
+                float basis[K];
+                sky::eval_basis<Degree, float>(wx, wy, wz, basis);
+                float bg_r = sky_channel<Degree>(shared_coeffs, basis, 0);
+                float bg_g = sky_channel<Degree>(shared_coeffs, basis, 1);
+                float bg_b = sky_channel<Degree>(shared_coeffs, basis, 2);
+                if (has_res) {
+                    const ResBilinearTap tap = compute_sky_res_tap(residual, wx, wy, wz);
+                    if (tap.gate > 0.0f) {
+                        bg_r = fmaf(tap.gate, eval_sky_res_channel(residual.res_rgb, tap, 0), bg_r);
+                        bg_g = fmaf(tap.gate, eval_sky_res_channel(residual.res_rgb, tap, 1), bg_g);
+                        bg_b = fmaf(tap.gate, eval_sky_res_channel(residual.res_rgb, tap, 2), bg_b);
+                    }
+                }
+                bg_r = fmaxf(bg_r, 0.0f);
+                bg_g = fmaxf(bg_g, 0.0f);
+                bg_b = fmaxf(bg_b, 0.0f);
+
+                const float diff_bg =
+                    sqrtf(((r - bg_r) * (r - bg_r) + (g - bg_g) * (g - bg_g) + (b - bg_b) * (b - bg_b)) / 3.0f);
+                const bool sky_colored = (diff_bg < 0.30f) || (lum > 0.65f && sat < 0.25f);
+                if (!sky_colored)
+                    return;
+            }
+
+            raw_opacities[i] = -10.0f;
+            if (out_killed_count != nullptr)
+                atomicAdd(out_killed_count, 1u);
+        }
+
+        using ClassifySfmKernel = void (*)(const float*, BackgroundShCamera, SfmSkyPriorGrid, SkyResidualGrid,
+                                           const float*, uint8_t*, uint8_t*);
+        constexpr ClassifySfmKernel kClassifySfmKernels[] = {
+            classify_sfm_sky_raw_kernel<0>, classify_sfm_sky_raw_kernel<1>,
+            classify_sfm_sky_raw_kernel<2>, classify_sfm_sky_raw_kernel<3>};
+        static_assert(std::size(kClassifySfmKernels) == sky::kMaxDegree + 1);
+
+        using SuppressSkyKernel = void (*)(const float*, const float*, float*, const uint32_t*, const uint32_t*,
+                                           const uint32_t*, size_t, const float*, SkyResidualGrid, float3, int, float,
+                                           float, uint32_t*);
+        constexpr SuppressSkyKernel kSuppressSkyKernels[] = {
+            suppress_sky_floaters_kernel<0>, suppress_sky_floaters_kernel<1>,
+            suppress_sky_floaters_kernel<2>, suppress_sky_floaters_kernel<3>};
+        static_assert(std::size(kSuppressSkyKernels) == sky::kMaxDegree + 1);
+
     } // namespace
 
     void launch_background_sh_forward(
@@ -285,14 +1057,16 @@ namespace lfs::training::kernels {
         const BackgroundShMask& mask,
         const float* kept_background,
         float* out,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        const SkyResidualGrid* residual) {
         check_inputs(coeffs, degree, camera);
         LFS_ASSERT_MSG(out != nullptr, "sky output must not be null");
         LFS_ASSERT_MSG((mask.mask_f32 == nullptr && mask.mask_u8 == nullptr) || kept_background != nullptr,
                        "a masked sky needs the background of its kept pixels");
         stream = resolve_stream(stream);
+        const SkyResidualGrid res = residual ? *residual : SkyResidualGrid{};
         const int blocks = blocks_for(camera, kMaxForwardBlocks);
-        kForwardKernels[degree]<<<blocks, kThreads, 0, stream>>>(coeffs, camera, mask, kept_background, out);
+        kForwardKernels[degree]<<<blocks, kThreads, 0, stream>>>(coeffs, camera, mask, kept_background, res, out);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.forward");
     }
 
@@ -305,14 +1079,19 @@ namespace lfs::training::kernels {
         const float* alpha,
         float* grad_coeffs,
         const bool allow_negative_recovery,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        const SkyResidualGrid* residual,
+        float* grad_residual,
+        float* residual_hits) {
         check_inputs(coeffs, degree, camera);
         LFS_ASSERT_MSG(grad_image != nullptr && alpha != nullptr, "sky backward needs the image gradient and alpha");
         LFS_ASSERT_MSG(grad_coeffs != nullptr, "sky coefficient gradient must not be null");
         stream = resolve_stream(stream);
+        const SkyResidualGrid res = residual ? *residual : SkyResidualGrid{};
         const int blocks = blocks_for(camera, kMaxBackwardBlocks);
         kBackwardKernels[degree]<<<blocks, kThreads, 0, stream>>>(
-            coeffs, camera, mask, grad_image, alpha, grad_coeffs, allow_negative_recovery);
+            coeffs, camera, mask, grad_image, alpha, grad_coeffs, allow_negative_recovery, res, grad_residual,
+            residual_hits);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.backward");
     }
 
@@ -329,6 +1108,140 @@ namespace lfs::training::kernels {
         stream = resolve_stream(stream);
         background_sh_adam_kernel<<<1, 64, 0, stream>>>(state, grad, c_init, y_sphere, num_coeffs, adam);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.adam");
+    }
+
+    void launch_background_sh_res_adam(
+        float* state,
+        float* grad,
+        float* hits,
+        const int width,
+        const int height,
+        const SkyResidualAdam& adam,
+        cudaStream_t stream) {
+        LFS_ASSERT_MSG(state != nullptr && grad != nullptr && hits != nullptr,
+                       "sky residual Adam buffers must not be null");
+        if (width <= 0 || height <= 0)
+            return;
+        stream = resolve_stream(stream);
+        const size_t n_tex = static_cast<size_t>(width) * static_cast<size_t>(height);
+        const int blocks = static_cast<int>((n_tex + kThreads - 1) / kThreads);
+        background_sh_res_tv_grad_kernel<<<blocks, kThreads, 0, stream>>>(state, grad, hits, width, height, adam);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.res_tv_grad");
+        background_sh_res_adam_kernel<<<blocks, kThreads, 0, stream>>>(state, grad, hits, width, height, adam);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.res_adam");
+    }
+
+    void launch_bake_sky_residual(
+        const SkyResidualGrid& residual,
+        float* out_baked,
+        cudaStream_t stream) {
+        if (residual.res_rgb == nullptr || out_baked == nullptr || residual.width <= 0 || residual.height <= 0)
+            return;
+        stream = resolve_stream(stream);
+        const size_t n_tex = static_cast<size_t>(residual.width) * static_cast<size_t>(residual.height);
+        const int blocks = static_cast<int>((n_tex + kThreads - 1) / kThreads);
+        bake_sky_residual_kernel<<<blocks, kThreads, 0, stream>>>(residual, out_baked);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.bake_residual");
+    }
+
+    void launch_build_sfm_sky_masks(
+        const float* coeffs,
+        const int degree,
+        const BackgroundShCamera& camera,
+        const SfmSkyPriorGrid& prior,
+        const float* photo_chw,
+        uint8_t* raw_scratch,
+        uint8_t* clear_scratch,
+        uint8_t* fg_seal_out,
+        uint8_t* fg_bwd_out,
+        float* seal_depth_out,
+        cudaStream_t stream,
+        const SkyResidualGrid* residual) {
+        check_inputs(coeffs, degree, camera);
+        LFS_ASSERT_MSG(prior.p_sky != nullptr && prior.rgb_sky != nullptr && prior.az_bins > 0 && prior.el_bins > 0,
+                       "SfM sky prior grid must not be null or empty");
+        LFS_ASSERT_MSG(photo_chw != nullptr && raw_scratch != nullptr && clear_scratch != nullptr &&
+                           fg_seal_out != nullptr && fg_bwd_out != nullptr && seal_depth_out != nullptr,
+                       "SfM sky mask buffers must not be null");
+        stream = resolve_stream(stream);
+        const SkyResidualGrid res = residual ? *residual : SkyResidualGrid{};
+        const int blocks = blocks_for(camera, kMaxForwardBlocks);
+        kClassifySfmKernels[degree]<<<blocks, kThreads, 0, stream>>>(
+            coeffs, camera, prior, res, photo_chw, raw_scratch, clear_scratch);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.sfm_sky_classify");
+        const int col_blocks = (camera.width + kThreads - 1) / kThreads;
+        seal_below_mountains_column_kernel<<<col_blocks, kThreads, 0, stream>>>(
+            camera, prior, raw_scratch, clear_scratch);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.sfm_sky_seal_valley");
+        finalize_sfm_sky_masks_kernel<<<blocks, kThreads, 0, stream>>>(
+            raw_scratch, clear_scratch, fg_seal_out, fg_bwd_out, seal_depth_out, camera.width, camera.height);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.sfm_sky_finalize");
+    }
+
+    void launch_accumulate_sky_floater_votes(
+        const float* means,
+        const float* raw_opacities,
+        const uint8_t* zone_flags,
+        const int zone_flags_n,
+        const bool* core_mask,
+        const int core_mask_n,
+        const size_t num_splats,
+        const BackgroundShCamera& camera,
+        const float* seal_depth,
+        const uint8_t* fg_bwd,
+        const float* rendered_alpha,
+        const float* rendered_depth,
+        const float cam_center[3],
+        const float cap_center[3],
+        const float min_cap_radius,
+        const float up_axis[3],
+        uint32_t* vis_cnt,
+        uint32_t* sky_cnt,
+        uint32_t* fg_cnt,
+        cudaStream_t stream) {
+        if (num_splats == 0 || camera.model != sky::kModelPinhole || means == nullptr || raw_opacities == nullptr ||
+            seal_depth == nullptr || fg_bwd == nullptr || vis_cnt == nullptr || sky_cnt == nullptr || fg_cnt == nullptr)
+            return;
+        stream = resolve_stream(stream);
+        const int blocks = static_cast<int>((num_splats + kThreads - 1) / kThreads);
+        accumulate_sky_floater_votes_kernel<<<blocks, kThreads, 0, stream>>>(
+            means, raw_opacities, zone_flags, zone_flags_n, core_mask, core_mask_n, num_splats, camera, seal_depth,
+            fg_bwd, rendered_alpha, rendered_depth, make_float3(cam_center[0], cam_center[1], cam_center[2]),
+            make_float3(cap_center[0], cap_center[1], cap_center[2]), min_cap_radius * min_cap_radius,
+            make_float3(up_axis[0], up_axis[1], up_axis[2]), vis_cnt, sky_cnt, fg_cnt);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.sky_floater_votes");
+    }
+
+    void launch_suppress_sky_floaters(
+        const float* means,
+        const float* sh0,
+        float* raw_opacities,
+        const uint32_t* vis_cnt,
+        const uint32_t* sky_cnt,
+        const uint32_t* fg_cnt,
+        const size_t num_splats,
+        const float* coeffs,
+        const int degree,
+        const SkyResidualGrid* residual,
+        const float cap_center[3],
+        const int min_vis,
+        const float min_sky_ratio,
+        const float far_uncond_radius,
+        uint32_t* out_killed_count,
+        cudaStream_t stream) {
+        if (num_splats == 0 || means == nullptr || sh0 == nullptr || raw_opacities == nullptr ||
+            vis_cnt == nullptr || sky_cnt == nullptr || fg_cnt == nullptr || coeffs == nullptr)
+            return;
+        LFS_ASSERT_MSG(degree >= 0 && degree <= sky::kMaxDegree, "sky degree must be within 0..3");
+        stream = resolve_stream(stream);
+        const SkyResidualGrid res = residual ? *residual : SkyResidualGrid{};
+        const int blocks = static_cast<int>((num_splats + kThreads - 1) / kThreads);
+        const float far_r2 = (far_uncond_radius > 0.0f) ? (far_uncond_radius * far_uncond_radius) : 0.0f;
+        kSuppressSkyKernels[degree]<<<blocks, kThreads, 0, stream>>>(
+            means, sh0, raw_opacities, vis_cnt, sky_cnt, fg_cnt, num_splats, coeffs, res,
+            make_float3(cap_center[0], cap_center[1], cap_center[2]), min_vis, min_sky_ratio, far_r2,
+            out_killed_count);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.suppress_sky_floaters");
     }
 
 } // namespace lfs::training::kernels

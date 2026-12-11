@@ -3680,3 +3680,146 @@ TEST(MRNFStrategyTest, DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbor
     EXPECT_EQ(splat_data.deleted().cpu().to_vector_bool(),
               (std::vector<bool>{true, true, false, false, false, false, false, true}));
 }
+
+TEST(MRNFStrategyTest, CellCoverageGuardProtectsOccupiedCellsAndAllowsFloaters) {
+    const auto raw_of = [](const float a) { return std::log(a / (1.0f - a)); };
+    // 8 splats across 2 cells (one at origin, one 500m away to verify 21-bit packed cell keys):
+    // Cell A (0,0,0):
+    //   0, 1: opaque raw-support surfels (at floor K=2 -> NEITHER may be evicted)
+    //   2:    off-surface floater (!raw_support) in Cell A -> MUST be accepted
+    //   3:    transparent raw-support splat (op=0.05 < 0.15) in Cell A -> MUST be accepted
+    // Cell B (500, 0, 0):
+    //   4, 5, 6, 7: 4 opaque raw-support surfels (s_tan=0.05m -> area ~0.00785 m^2 each)
+    //               With min_cell_count=2 and min_cell_area_m2=0.00736 (1.15 * 0.08^2),
+    //               at most 2 of 4 may be accepted so >= 2 survive!
+    constexpr size_t n = 8;
+    const float ls_tan = std::log(0.05f);
+    const float ls_nrm = std::log(0.004f);
+    const std::vector<float> means_h = {
+        0.02f,
+        0.02f,
+        0.02f,
+        0.03f,
+        0.03f,
+        0.02f,
+        0.02f,
+        0.02f,
+        0.03f,
+        0.03f,
+        0.02f,
+        0.02f,
+        500.02f,
+        0.02f,
+        0.02f,
+        500.03f,
+        0.02f,
+        0.02f,
+        500.02f,
+        0.03f,
+        0.02f,
+        500.03f,
+        0.03f,
+        0.02f,
+    };
+    std::vector<float> scales_h;
+    scales_h.reserve(n * 3);
+    for (size_t i = 0; i < n; ++i) {
+        scales_h.push_back(ls_tan);
+        scales_h.push_back(ls_tan);
+        scales_h.push_back(ls_nrm);
+    }
+    const std::vector<float> op_h = {
+        raw_of(0.95f),
+        raw_of(0.95f),
+        raw_of(0.95f),
+        raw_of(0.05f),
+        raw_of(0.95f),
+        raw_of(0.95f),
+        raw_of(0.95f),
+        raw_of(0.95f),
+    };
+    const std::vector<bool> raw_sup_h = {true, true, false, true, true, true, true, true};
+    const std::vector<bool> free_h(n, false);
+    const std::vector<bool> pruned_h(n, false);
+
+    const Tensor means = Tensor::from_vector(means_h, {n, 3}, Device::CUDA);
+    const Tensor log_scales = Tensor::from_vector(scales_h, {n, 3}, Device::CUDA);
+    const Tensor raw_op = Tensor::from_vector(op_h, {n}, Device::CUDA);
+    const Tensor raw_sup = Tensor::from_vector(raw_sup_h, {n}, Device::CUDA);
+    const Tensor free_mask = Tensor::from_vector(free_h, {n}, Device::CUDA);
+    const Tensor pruned = Tensor::from_vector(pruned_h, {n}, Device::CUDA);
+
+    // Candidate victims: all 8 rows in order.
+    Tensor cands_cpu = Tensor::empty({n}, Device::CPU, DataType::Int64);
+    for (size_t i = 0; i < n; ++i)
+        cands_cpu.ptr<int64_t>()[i] = static_cast<int64_t>(i);
+    const Tensor cands = cands_cpu.cuda();
+    Tensor accepted = Tensor::zeros({n}, Device::CUDA, DataType::Bool);
+
+    mrnf_strategy::launch_filter_victims_by_cell_coverage(
+        means.ptr<float>(), log_scales.ptr<float>(), raw_op.ptr<float>(),
+        raw_sup.ptr<bool>(), free_mask.ptr<bool>(), pruned.ptr<bool>(),
+        n, cands.ptr<int64_t>(), n,
+        /*cell_size=*/0.08f, /*min_cell_count=*/2, /*min_cell_area_m2=*/1.15f * 0.08f * 0.08f,
+        accepted.ptr<bool>());
+    cudaDeviceSynchronize();
+
+    const auto acc_h = accepted.cpu().to_vector_bool();
+    // Cell A: rows 0 & 1 MUST be protected (at K=2 floor); rows 2 (floater) & 3 (transparent) accepted.
+    EXPECT_FALSE(acc_h[0]);
+    EXPECT_FALSE(acc_h[1]);
+    EXPECT_TRUE(acc_h[2]);
+    EXPECT_TRUE(acc_h[3]);
+
+    // Cell B (500m away): at most 2 of 4 accepted so >= 2 opaque surfels always survive!
+    int cell_b_accepted = 0;
+    for (size_t i = 4; i < 8; ++i)
+        cell_b_accepted += acc_h[i] ? 1 : 0;
+    EXPECT_EQ(cell_b_accepted, 2);
+}
+
+TEST(MRNFStrategyTest, ReplaceLowestOpacityWithSeedsResetsPerRowStrategyState) {
+    const auto raw_of = [](const float a) { return std::log(a / (1.0f - a)); };
+    constexpr size_t n = 8;
+    auto splat_data = create_mrnf_test_splat_data(static_cast<int>(n), 0);
+    std::vector<float> o_host(n, raw_of(0.85f));
+    o_host[2] = raw_of(0.01f); // low-opacity victim
+    splat_data.opacity_raw().copy_(Tensor::from_vector(o_host, {n, 1}, Device::CUDA));
+
+    MRNF strategy(splat_data);
+    auto opt = vanilla_mrnf_params();
+    opt.max_cap = static_cast<int>(n);
+    strategy.initialize(opt);
+    strategy.ensure_peak_rows();
+    strategy._blend_peak.copy_(Tensor::full({n}, 0.005f, Device::CUDA));
+    strategy._renders.copy_(Tensor::full({n}, 50.0f, Device::CUDA));
+    strategy._exchange_windows = 7;
+    strategy._exchange_birth = Tensor::zeros({n}, Device::CUDA);
+    strategy._exchange_importance_sum = Tensor::full({n}, 12.0f, Device::CUDA);
+    strategy._exchange_view_count = Tensor::full({n}, 9.0f, Device::CUDA);
+    strategy.set_raw_support_mask(Tensor::ones({n}, Device::CUDA, DataType::Bool));
+    strategy.set_flat_class_mask(Tensor::ones({n}, Device::CUDA, DataType::Bool));
+
+    const std::vector<float> means = {1.0f, 2.0f, 3.0f};
+    const std::vector<float> colors = {0.4f, 0.5f, 0.6f};
+    const std::vector<float> log_scales = {-3.0f};
+    const size_t inserted = strategy.replace_lowest_opacity_with_seeds(means, colors, log_scales, /*opacity=*/0.25f);
+    ASSERT_EQ(inserted, 1u);
+
+    const auto peaks = strategy._blend_peak.cpu().to_vector();
+    const auto renders = strategy._renders.cpu().to_vector();
+    const auto births = strategy._exchange_birth.cpu().to_vector();
+    const auto imp = strategy._exchange_importance_sum.cpu().to_vector();
+    const auto views = strategy._exchange_view_count.cpu().to_vector();
+    const auto raw_sup = strategy._raw_support_mask.cpu().to_vector_bool();
+    const auto flat_cls = strategy._flat_class_mask.cpu().to_vector_bool();
+    EXPECT_FLOAT_EQ(peaks[2], 1.0f);
+    EXPECT_FLOAT_EQ(renders[2], 0.0f);
+    EXPECT_FLOAT_EQ(births[2], 7.0f);
+    EXPECT_FLOAT_EQ(imp[2], 0.0f);
+    EXPECT_FLOAT_EQ(views[2], 0.0f);
+    EXPECT_FALSE(raw_sup[2]);
+    EXPECT_FALSE(flat_cls[2]);
+    EXPECT_TRUE(raw_sup[0]);
+    EXPECT_TRUE(flat_cls[0]);
+}

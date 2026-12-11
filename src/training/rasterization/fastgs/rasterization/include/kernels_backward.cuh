@@ -60,10 +60,13 @@ namespace fast_lfs::rasterization::kernels::backward {
         const float opacity_compensation,
         const float boost_k = 6000.0f) {
         const float o_eff = opacity_compensation * op;
+        constexpr float kOpaquePivot = 0.30f;
+        if (o_eff >= kOpaquePivot)
+            return 0.0f;
         const float vis_area = fminf(vis_w / fmaxf(o_eff, 1.0f / 255.0f), 1.0f);
-        const float one_minus_oe = fmaxf(1.0f - o_eff, 0.0f);
-        const float area_boost = 1.0f + boost_k * vis_area * one_minus_oe;
-        return weight * vis_area * area_boost * vis_w * (one_minus_oe * one_minus_oe) * (1.0f - op);
+        const float u = (kOpaquePivot - o_eff) / kOpaquePivot;
+        const float area_boost = 1.0f + (0.25f * boost_k) * vis_area * u;
+        return weight * vis_area * area_boost * vis_w * (u * u) * (1.0f - op);
     }
 
     __device__ __forceinline__ void decode_splat_zone_entropy(
@@ -225,11 +228,11 @@ namespace fast_lfs::rasterization::kernels::backward {
         if (!is_porous) {
             if (sky_px_w <= 0.0f)
                 return 0.0f;
-            // SfM legacy path (no LiDAR zone or foreground render masks): protect the foreground
-            // capture volume and opaque multi-layer surfaces (e.g. white bicycles, snowfields)
-            // while keeping full weight on isolated floaters in open sky.
+            // SfM path (no LiDAR zone flags): always protect the foreground capture volume
+            // (e.g. white bicycles, sculptures) from sky-nullspace erosion, and when no per-pixel
+            // fg_render_mask is provided also gate by open transmittance.
             float sfm_gate = 1.0f;
-            if (zone_flags == nullptr && fg_render_mask == nullptr) {
+            if (zone_flags == nullptr) {
                 if (sky_cap_radius > 0.0f) {
                     const float cx = mean3d.x - sky_cap_center.x;
                     const float cy = mean3d.y - sky_cap_center.y;
@@ -241,7 +244,8 @@ namespace fast_lfs::rasterization::kernels::backward {
                         return 0.0f;
                     sfm_gate *= w_cap;
                 }
-                if (sky_render_alpha != nullptr && sky_render_alpha_w > 0 && sky_render_alpha_h > 0) {
+                if (fg_render_mask == nullptr && sky_render_alpha != nullptr &&
+                    sky_render_alpha_w > 0 && sky_render_alpha_h > 0) {
                     const int px = static_cast<int>(floorf(mean2d.x));
                     const int py = static_cast<int>(floorf(mean2d.y));
                     if (px >= 0 && px < sky_render_alpha_w && py >= 0 && py < sky_render_alpha_h) {
@@ -3646,6 +3650,8 @@ namespace fast_lfs::rasterization::kernels::backward {
         float solid_front_margin = 0.0f;
         float solid_back_margin = 0.0f;
         float solid_coef = 0.0f;
+        bool solid_unrestricted = false;
+        float sky_carve_coef = 0.0f;
         float final_T = 0.0f;
         if (in_bounds) {
             const uint p = pixel_y * width + pixel_x;
@@ -3744,20 +3750,43 @@ namespace fast_lfs::rasterization::kernels::backward {
 
             if (lidar_solid_weight > 0.0f && lidar_solid_depth_map != nullptr &&
                 grad_opacity_helper != nullptr && radial_ok) {
-                const float z_s = to_cam_z(lidar_solid_depth_map[p], 0.25f, pixel_x, pixel_y);
+                const float raw_sd = lidar_solid_depth_map[p];
                 const float a_p = alpha_map[p];
-                if (z_s > 0.25f && isfinite(a_p) && a_p < 0.99f) {
-                    const float deficit = fmaxf(0.99f - a_p, 0.0f);
-                    const float psi_prime = fminf(deficit * 50.0f, 1.0f); // Huber toe delta0 = 0.02
-                    solid_depth = z_s;
-                    solid_front_margin = fmaxf(0.05f, 0.02f * z_s);
-                    solid_back_margin = fmaxf(0.06f, 0.025f * z_s);
-                    solid_coef = (lidar_solid_weight * inv_hw) * psi_prime;
-                    final_T = fmaxf(1.0f - a_p, 0.0f);
+                if (isfinite(raw_sd) && isfinite(a_p)) {
+                    constexpr float kTargetTransmittance = 0.005f;
+                    constexpr float kLogTargetT = -5.298317366548036f; // ln(0.005)
+                    if (raw_sd > 0.25f) {
+                        const float z_s = to_cam_z(raw_sd, 0.25f, pixel_x, pixel_y);
+                        if (z_s > 0.25f && a_p < 1.0f - kTargetTransmittance) {
+                            const float log_excess = logf(fmaxf(1.0f - a_p, 1e-5f)) - kLogTargetT;
+                            const float psi_prime = fminf(fmaxf(log_excess, 0.0f) * 4.0f, 1.0f);
+                            solid_depth = z_s;
+                            solid_front_margin = fmaxf(0.05f, 0.02f * z_s);
+                            solid_back_margin = fmaxf(0.06f, 0.025f * z_s);
+                            solid_coef = (0.15f * lidar_solid_weight * inv_hw) * psi_prime;
+                            final_T = fmaxf(1.0f - a_p, 0.0f);
+                        }
+                    } else if (raw_sd < -0.5f && raw_sd > -1.5f) {
+                        // Sentinel -1.0f: eroded sealed foreground pixel without measured solid depth
+                        // (grazing ground, LiDAR shadows, water, dark alcoves, far buildings, SfM FG).
+                        if (a_p < 1.0f - kTargetTransmittance) {
+                            const float log_excess = logf(fmaxf(1.0f - a_p, 1e-5f)) - kLogTargetT;
+                            const float psi_prime = fminf(fmaxf(log_excess, 0.0f) * 4.0f, 1.0f);
+                            solid_unrestricted = true;
+                            solid_coef = (0.12f * lidar_solid_weight * inv_hw) * psi_prime;
+                            final_T = fmaxf(1.0f - a_p, 0.0f);
+                        }
+                    } else if (raw_sd < -1.5f) {
+                        // Sentinel -2.0f: eroded verified clear OPEN_SKY pixel -> dual carve A_p -> 0.
+                        if (a_p > 0.005f) {
+                            sky_carve_coef = (1.0f * lidar_solid_weight * inv_hw) * a_p;
+                            final_T = fmaxf(1.0f - a_p, 0.0f);
+                        }
+                    }
                 }
             }
 
-            live = (inv_tau_sq_scaled > 0.0f) || (los_scale > 0.0f) || (solid_coef > 0.0f);
+            live = (inv_tau_sq_scaled > 0.0f) || (los_scale > 0.0f) || (solid_coef > 0.0f) || (sky_carve_coef > 0.0f);
         }
         if (__syncthreads_count(live) == 0)
             return;
@@ -3838,11 +3867,20 @@ namespace fast_lfs::rasterization::kernels::backward {
                                     }
                                 }
                                 if (solid_coef > 0.0f && unclamped < config::max_fragment_alpha) {
-                                    const float dz_s = s_depth[j] - solid_depth;
-                                    if (dz_s >= -solid_front_margin && dz_s <= solid_back_margin) {
-                                        const float t_excl = fminf(final_T / fmaxf(1.0f - a, 1e-4f), 1.0f);
-                                        go -= solid_coef * t_excl * (a / o_comp);
+                                    bool in_band = solid_unrestricted;
+                                    if (!in_band) {
+                                        const float dz_s = s_depth[j] - solid_depth;
+                                        in_band = (dz_s >= -solid_front_margin && dz_s <= solid_back_margin);
                                     }
+                                    if (in_band) {
+                                        const float inv_one_minus_a = 1.0f / fmaxf(1.0f - a, 0.05f);
+                                        go -= solid_coef * inv_one_minus_a * (a / o_comp);
+                                    }
+                                }
+                                if (sky_carve_coef > 0.0f && s_no_los[j] == 0u) {
+                                    const float t_excl = fminf(final_T / fmaxf(1.0f - a, 1e-4f), 1.0f);
+                                    const float sky_vis = fmaxf(t_excl, transmittance);
+                                    go += sky_carve_coef * sky_vis * (a / o_comp);
                                 }
                                 transmittance *= (1.0f - a);
                                 if (transmittance < config::transmittance_threshold)

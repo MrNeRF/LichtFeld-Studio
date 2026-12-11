@@ -834,7 +834,9 @@ namespace lfs::core {
         const SkyboxSHSnapshot& snapshot, const SplatData* reference_model, const SkyboxShellOptions& options) {
         if (!skybox_snapshot_is_non_black(snapshot))
             return nullptr;
-        const auto mesh = build_unit_icosphere(options.subdivisions);
+        const bool has_res = snapshot.has_residual();
+        const int eff_subdiv = (has_res && options.subdivisions == 5) ? 6 : options.subdivisions;
+        const auto mesh = build_unit_icosphere(eff_subdiv);
         const glm::vec3 up = normalized_up_axis(snapshot.up_axis);
         std::vector<glm::vec3> vertices;
         if (options.min_elevation_sin > -1.0f) {
@@ -875,7 +877,28 @@ namespace lfs::core {
             means_vec[i * 3 + 1] = p.y;
             means_vec[i * 3 + 2] = p.z;
 
-            const auto rgb = eval_skybox_sh_rgb(snapshot, u.x, u.y, u.z);
+            std::array<float, 3> rgb = eval_skybox_sh_rgb(snapshot, u.x, u.y, u.z);
+            if (has_res) {
+                const glm::vec3 ref = std::abs(u.y) < 0.9f ? glm::vec3(0.0f, 1.0f, 0.0f) : glm::vec3(1.0f, 0.0f, 0.0f);
+                const glm::vec3 t1 = glm::normalize(glm::cross(ref, u));
+                const glm::vec3 t2 = glm::cross(u, t1);
+                const float jitter = 0.35f * mesh.mean_edge_length;
+                const glm::vec3 dirs[4] = {
+                    glm::normalize(u + jitter * t1),
+                    glm::normalize(u - jitter * t1),
+                    glm::normalize(u + jitter * t2),
+                    glm::normalize(u - jitter * t2),
+                };
+                for (int c = 0; c < 3; ++c)
+                    rgb[c] *= 2.0f;
+                for (const auto& d : dirs) {
+                    const auto s = eval_skybox_sh_rgb(snapshot, d.x, d.y, d.z);
+                    for (int c = 0; c < 3; ++c)
+                        rgb[c] += s[c];
+                }
+                for (int c = 0; c < 3; ++c)
+                    rgb[c] *= (1.0f / 6.0f);
+            }
             for (int c = 0; c < 3; ++c) {
                 const float cv = (std::isfinite(rgb[c]) && rgb[c] > 0.0f) ? rgb[c] : 0.0f;
                 sh0_vec[i * 3 + c] = (cv - kSkyboxShColorOffset) / kShC0;

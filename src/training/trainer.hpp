@@ -1245,6 +1245,17 @@ namespace lfs::training {
         core::Tensor lidar_behind_porous_mask_;
         core::Tensor lidar_solid_only_mask_;
         core::Tensor lidar_solid_depth_buffer_;
+        core::Tensor lidar_seal_depth_buffer_;
+        core::Tensor sfm_fg_seal_mask_;
+        core::Tensor sfm_fg_bwd_mask_;
+        core::Tensor sfm_seal_depth_buffer_;
+        core::Tensor sky_vote_vis_;
+        core::Tensor sky_vote_sky_;
+        core::Tensor sky_vote_fg_;
+        int sky_vote_views_ = 0;
+        std::vector<float> pending_void_means_;
+        std::vector<float> pending_void_colors_;
+        std::vector<float> pending_void_log_scales_;
 
         // Pre-allocated SSIM-map workspace for densification error maps.
         lfs::training::kernels::SSIMMapWorkspace densification_ssim_workspace_;

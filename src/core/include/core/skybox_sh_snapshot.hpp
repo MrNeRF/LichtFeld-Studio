@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <vector>
 
 #if defined(__CUDACC__)
 #define LFS_SH_HD __host__ __device__ __forceinline__
@@ -61,11 +63,23 @@ namespace lfs::core {
         std::array<float, 3> up_axis{0.0f, -1.0f, 0.0f};    // Unit scene up axis in training data world space
         std::array<float, 3> shell_center{0.0f, 0.0f, 0.0f};
         float shell_radius = 0.0f; // > 0 pins the materialized shell sphere (matches finalized pruning bounds)
+        // Optional high-resolution upper-hemisphere directional sky residual map (gated G(d) * R_sky(d)).
+        int res_width = 0;
+        int res_height = 0;
+        float res_el_min = -0.04f;
+        std::array<float, 3> res_e1{1.0f, 0.0f, 0.0f};
+        std::array<float, 3> res_e2{0.0f, 0.0f, 1.0f};
+        std::array<float, 3> res_u{0.0f, -1.0f, 0.0f};
+        std::vector<float> res_rgb; // [res_height * res_width * 3] row-major
+
+        [[nodiscard]] bool has_residual() const noexcept {
+            return res_width > 0 && res_height > 0 &&
+                   res_rgb.size() == static_cast<size_t>(res_width) * static_cast<size_t>(res_height) * 3u;
+        }
     };
 
-    // Host/device evaluation of raw SH skybox coeffs [K, 3] in training data world space, rectified at 0.
-    // Accumulates directly without a local basis array so CUDA callers stay register-only (LOCAL:0 STACK:0).
-    LFS_SH_HD void eval_skybox_sh_rgb_raw(
+    // Host/device evaluation of raw SH skybox coeffs [K, 3] in training data world space, unclamped.
+    LFS_SH_HD void eval_skybox_sh_rgb_unclamped(
         const float* coeffs,
         const int degree_in,
         const float x,
@@ -107,20 +121,77 @@ namespace lfs::core {
                 add_term(15, -0.5900435899266435f * x * (xx - 3.0f * yy));
             }
         }
-        out_rgb[0] = r > 0.0f ? r : 0.0f;
-        out_rgb[1] = g > 0.0f ? g : 0.0f;
-        out_rgb[2] = b > 0.0f ? b : 0.0f;
+        out_rgb[0] = r;
+        out_rgb[1] = g;
+        out_rgb[2] = b;
     }
 
-    // Evaluates the learned SH skybox in training data world space for a unit direction (x, y, z).
+    // Host/device evaluation of raw SH skybox coeffs [K, 3] in training data world space, rectified at 0.
+    // Accumulates directly without a local basis array so CUDA callers stay register-only (LOCAL:0 STACK:0).
+    LFS_SH_HD void eval_skybox_sh_rgb_raw(
+        const float* coeffs,
+        const int degree_in,
+        const float x,
+        const float y,
+        const float z,
+        float out_rgb[3]) noexcept {
+        eval_skybox_sh_rgb_unclamped(coeffs, degree_in, x, y, z, out_rgb);
+        out_rgb[0] = out_rgb[0] > 0.0f ? out_rgb[0] : 0.0f;
+        out_rgb[1] = out_rgb[1] > 0.0f ? out_rgb[1] : 0.0f;
+        out_rgb[2] = out_rgb[2] > 0.0f ? out_rgb[2] : 0.0f;
+    }
+
+    // Evaluates the learned SH skybox (+ optional upper-hemisphere residual map) in training data world space.
     [[nodiscard]] inline std::array<float, 3> eval_skybox_sh_rgb(
         const SkyboxSHSnapshot& snapshot,
         const float x,
         const float y,
         const float z) noexcept {
         float rgb[3];
-        eval_skybox_sh_rgb_raw(snapshot.coeffs.data(), snapshot.degree, x, y, z, rgb);
-        return {rgb[0], rgb[1], rgb[2]};
+        eval_skybox_sh_rgb_unclamped(snapshot.coeffs.data(), snapshot.degree, x, y, z, rgb);
+        if (snapshot.has_residual()) {
+            constexpr float kPi = 3.14159265358979323846f;
+            constexpr float kHalfPi = 0.5f * kPi;
+            const float sin_el = std::clamp(
+                x * snapshot.res_u[0] + y * snapshot.res_u[1] + z * snapshot.res_u[2], -1.0f, 1.0f);
+            const float el = std::asin(sin_el);
+            if (el >= snapshot.res_el_min) {
+                const float ex = x * snapshot.res_e1[0] + y * snapshot.res_e1[1] + z * snapshot.res_e1[2];
+                const float ey = x * snapshot.res_e2[0] + y * snapshot.res_e2[1] + z * snapshot.res_e2[2];
+                const float az = std::atan2(ey, ex);
+                const int W = snapshot.res_width;
+                const int H = snapshot.res_height;
+                const float el_span = std::max(kHalfPi - snapshot.res_el_min, 1e-4f);
+                const float u_f = (az + kPi) / (2.0f * kPi) * static_cast<float>(W) - 0.5f;
+                const float v_f = std::clamp(
+                    (el - snapshot.res_el_min) / el_span * static_cast<float>(H - 1),
+                    0.0f, static_cast<float>(H - 1));
+                const int x0_raw = static_cast<int>(std::floor(u_f));
+                const float fx = u_f - static_cast<float>(x0_raw);
+                const int x0 = ((x0_raw % W) + W) % W;
+                const int x1 = (x0 + 1) % W;
+                const int y0 = std::clamp(static_cast<int>(std::floor(v_f)), 0, H - 1);
+                const int y1 = std::min(y0 + 1, H - 1);
+                const float fy = v_f - static_cast<float>(y0);
+                const float w00 = (1.0f - fx) * (1.0f - fy);
+                const float w10 = fx * (1.0f - fy);
+                const float w01 = (1.0f - fx) * fy;
+                const float w11 = fx * fy;
+                const size_t i00 = (static_cast<size_t>(y0) * static_cast<size_t>(W) + static_cast<size_t>(x0)) * 3u;
+                const size_t i10 = (static_cast<size_t>(y0) * static_cast<size_t>(W) + static_cast<size_t>(x1)) * 3u;
+                const size_t i01 = (static_cast<size_t>(y1) * static_cast<size_t>(W) + static_cast<size_t>(x0)) * 3u;
+                const size_t i11 = (static_cast<size_t>(y1) * static_cast<size_t>(W) + static_cast<size_t>(x1)) * 3u;
+                for (int c = 0; c < 3; ++c) {
+                    rgb[c] += w00 * snapshot.res_rgb[i00 + c] + w10 * snapshot.res_rgb[i10 + c] +
+                              w01 * snapshot.res_rgb[i01 + c] + w11 * snapshot.res_rgb[i11 + c];
+                }
+            }
+        }
+        return {
+            rgb[0] > 0.0f ? rgb[0] : 0.0f,
+            rgb[1] > 0.0f ? rgb[1] : 0.0f,
+            rgb[2] > 0.0f ? rgb[2] : 0.0f,
+        };
     }
 
 } // namespace lfs::core
