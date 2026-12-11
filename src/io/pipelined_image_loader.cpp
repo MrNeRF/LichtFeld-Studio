@@ -836,7 +836,9 @@ namespace lfs::io {
         spill_writer_thread_ = std::thread([this] { spill_writer_thread_func(); });
         decoded_frame_ring_ = std::make_shared<DecodedFrameRing>(
             config_.decode_frame_ring_capacity, &running_);
-        decoded_frame_ring_->set_capacity(adaptive_target_ + 2);
+        current_ring_capacity_ = std::clamp<size_t>(
+            adaptive_target_ + 2, 4, config_.decode_frame_ring_capacity);
+        decoded_frame_ring_->set_capacity(current_ring_capacity_);
         if (nvcodec_available) {
             decode_hwc_workspace_.resize(config_.jpeg_batch_size);
         }
@@ -1143,6 +1145,22 @@ namespace lfs::io {
         return std::nullopt;
     }
 
+    void PipelinedImageLoader::release_ready_image(ReadyImage& image) {
+        if (image.depth_ready_event) {
+            log_cuda_error_if_failed(cudaEventDestroy(image.depth_ready_event), "cudaEventDestroy");
+            image.depth_ready_event = nullptr;
+        }
+        if (image.normal_ready_event) {
+            log_cuda_error_if_failed(cudaEventDestroy(image.normal_ready_event), "cudaEventDestroy");
+            image.normal_ready_event = nullptr;
+        }
+        image.tensor = lfs::core::Tensor();
+        image.mask.reset();
+        image.depth.reset();
+        image.normal.reset();
+        image.decoded_frame_leases.clear();
+    }
+
     size_t PipelinedImageLoader::ready_count() const {
         return output_queue_.size();
     }
@@ -1168,19 +1186,38 @@ namespace lfs::io {
 
     void PipelinedImageLoader::observe_training_iteration(const double train_ms,
                                                           const double dl_wait_ms,
-                                                          const std::size_t iter) {
+                                                          const std::size_t iter,
+                                                          const std::size_t outstanding) {
         if (train_ms <= 0.0)
             return;
         constexpr double alpha = 0.2;
         std::lock_guard<std::mutex> lock(adaptive_mutex_);
+        const size_t active_outstanding =
+            std::max(in_flight_.load(std::memory_order_relaxed), outstanding);
+        const auto apply_safe_ring_capacity = [&](const size_t target) {
+            if (!decoded_frame_ring_)
+                return;
+            const size_t safe_cap = std::clamp<size_t>(
+                std::max(target, active_outstanding) + 2,
+                4,
+                config_.decode_frame_ring_capacity);
+            if (safe_cap != current_ring_capacity_) {
+                current_ring_capacity_ = safe_cap;
+                decoded_frame_ring_->set_capacity(current_ring_capacity_);
+            }
+        };
         train_latency_ema_ms_ = train_latency_ema_ms_ <= 0.0
                                     ? train_ms
                                     : (1.0 - alpha) * train_latency_ema_ms_ + alpha * train_ms;
         adaptive_wait_sum_ms_ += std::max(0.0, dl_wait_ms);
         ++adaptive_wait_samples_;
-        adaptive_occupancy_ = in_flight_.load(std::memory_order_relaxed);
-        if (iter % 64 != 0)
+        adaptive_occupancy_ = active_outstanding;
+        if (iter % 64 != 0) {
+            if (current_ring_capacity_ > adaptive_target_ + 2) {
+                apply_safe_ring_capacity(adaptive_target_);
+            }
             return;
+        }
 
         const double window_dl_wait_ms = adaptive_wait_samples_ > 0
                                              ? adaptive_wait_sum_ms_ /
@@ -1216,13 +1253,14 @@ namespace lfs::io {
         }
         if (next != adaptive_target_) {
             adaptive_target_ = next;
-            if (decoded_frame_ring_)
-                decoded_frame_ring_->set_capacity(next + 2);
+            apply_safe_ring_capacity(adaptive_target_);
             LOG_DEBUG("[PipelinedImageLoader] adaptive prefetch target={} occupancy={} decode_ema={:.3f}ms train_ema={:.3f}ms",
                       adaptive_target_,
                       adaptive_occupancy_,
                       decode_latency_ema_ms_,
                       train_latency_ema_ms_);
+        } else if (current_ring_capacity_ > adaptive_target_ + 2) {
+            apply_safe_ring_capacity(adaptive_target_);
         }
     }
 

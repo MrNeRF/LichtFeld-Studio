@@ -288,9 +288,14 @@ namespace lfs::io {
         // uploads it. One image waits in host memory; nothing is allocated on the device ahead of that call.
         void decode_ahead(const std::filesystem::path& path, const LoadParams& params);
 
+        static void release_ready_image(ReadyImage& image);
+
         size_t ready_count() const;
         size_t in_flight_count() const;
-        void observe_training_iteration(double train_ms, double dl_wait_ms, std::size_t iter);
+        void observe_training_iteration(double train_ms,
+                                        double dl_wait_ms,
+                                        std::size_t iter,
+                                        std::size_t outstanding = 0);
         void record_decode_latency(double decode_ms);
         [[nodiscard]] size_t adaptive_prefetch_target() const;
         void clear();
@@ -686,6 +691,7 @@ namespace lfs::io {
         size_t adaptive_wait_samples_ = 0;
         size_t adaptive_target_ = config::DEFAULT_PREFETCH_COUNT;
         size_t adaptive_max_target_ = 12;
+        size_t current_ring_capacity_ = DECODE_FRAME_RING_CAPACITY;
         size_t adaptive_low_recommendation_windows_ = 0;
         size_t adaptive_growth_cooldown_windows_ = 0;
         size_t adaptive_occupancy_ = 0;

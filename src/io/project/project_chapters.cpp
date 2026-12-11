@@ -3429,6 +3429,7 @@ namespace lfs::io::project {
                 {"timelapse_every", value.timelapse_every},
                 {"max_width", value.max_width},
                 {"min_track_length", value.min_track_length},
+                {"dataloader_seed", value.dataloader_seed},
                 {"invert_masks", value.invert_masks},
                 {"mask_threshold", value.mask_threshold},
                 {"centralize_dataset", value.centralize_dataset},
@@ -3461,6 +3462,8 @@ namespace lfs::io::project {
                 required<int>(value, "max_width", "PRMS", "dataset");
             auto min_track =
                 required<int>(value, "min_track_length", "PRMS", "dataset");
+            auto dataloader_seed =
+                optional<int>(value, "dataloader_seed", "PRMS", "dataset");
             auto invert =
                 required<bool>(value, "invert_masks", "PRMS", "dataset");
             auto threshold =
@@ -3471,8 +3474,8 @@ namespace lfs::io::project {
             const auto loading = value.find("loading_params");
             if (auto error =
                     first_error(images, resize, test_every, timelapse_images,
-                                timelapse_every, max_width, min_track, invert,
-                                threshold, centralize, colmap_from_scene)) {
+                                timelapse_every, max_width, min_track, dataloader_seed,
+                                invert, threshold, centralize, colmap_from_scene)) {
                 return std::move(*error);
             }
             if (loading == value.end() || !loading->is_object()) {
@@ -3502,6 +3505,7 @@ namespace lfs::io::project {
             result.timelapse_every = *timelapse_every;
             result.max_width = *max_width;
             result.min_track_length = *min_track;
+            result.dataloader_seed = dataloader_seed->value_or(result.dataloader_seed);
             result.colmap_from_scene = colmap_from_scene->value_or(false);
             result.invert_masks = *invert;
             result.mask_threshold = *threshold;

@@ -3029,6 +3029,13 @@ class DatasetParams:
     def min_track_length(self, arg: int, /) -> None: ...
 
     @property
+    def dataloader_seed(self) -> int:
+        """Seed controlling training image shuffle order"""
+
+    @dataloader_seed.setter
+    def dataloader_seed(self, arg: int, /) -> None: ...
+
+    @property
     def use_cpu_cache(self) -> bool:
         """Cache images in CPU memory"""
 

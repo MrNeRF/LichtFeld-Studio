@@ -241,6 +241,12 @@ namespace lfs::python {
             [](const DatasetConfig& c) { return c.min_track_length; },
             [](DatasetConfig& c, int v) { c.min_track_length = v; });
 
+        add_int(
+            "dataloader_seed", "Dataloader Seed", 42, 0, std::numeric_limits<int>::max(),
+            "Seed controlling training image shuffle order", false,
+            [](const DatasetConfig& c) { return c.dataloader_seed; },
+            [](DatasetConfig& c, int v) { c.dataloader_seed = v; });
+
         add_bool(
             "use_cpu_cache", "CPU Cache", true, "Cache images in CPU memory", false,
             [](const DatasetConfig& c) { return c.loading_params.use_cpu_memory; },
@@ -1515,6 +1521,17 @@ namespace lfs::python {
                     modify_dataset(self, [v](auto& c) { c.min_track_length = v; });
                 },
                 "Minimum COLMAP sparse point track length; 0 disables filtering")
+            .def_prop_rw(
+                "dataloader_seed",
+                [](const PyDatasetConfig& self) { return self.params().dataloader_seed; },
+                [](PyDatasetConfig& self, int v) {
+                    if (!self.can_edit())
+                        throw std::runtime_error("Cannot edit dataset params during training");
+                    if (v < 0)
+                        throw std::invalid_argument("dataloader_seed must be non-negative");
+                    modify_dataset(self, [v](auto& c) { c.dataloader_seed = v; });
+                },
+                "Seed controlling training image shuffle order")
             .def_prop_rw(
                 "use_cpu_cache",
                 [](const PyDatasetConfig& self) { return self.params().loading_params.use_cpu_memory; },

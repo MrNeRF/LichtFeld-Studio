@@ -3133,3 +3133,61 @@ def test_training_profile_selector_switches_sfm_and_lidar_and_refreshes_ui(
     assert profile_pos > strategy_pos
     assert '<option value="sfm"' in rml
     assert '<option value="lidar"' in rml
+
+
+def test_dataloader_seed_panel_binding_stepping_and_locales(
+    training_panel_module, monkeypatch
+):
+    module = training_panel_module
+    dataset = _DatasetStub()
+    dataset.dataloader_seed = 42
+    monkeypatch.setattr(module.lf, "dataset_params", lambda: dataset)
+
+    panel = module.TrainingPanel()
+    panel._handle = _HandleStub()
+
+    # Initial canonical text buffer reflects dataset.dataloader_seed.
+    assert panel._canonical_text_buf_value("dataloader_seed_str") == "42"
+
+    # Committing valid integer updates dataset and buffer; negative values revert.
+    panel._text_bufs["dataloader_seed_str"] = "1337"
+    panel._commit_number_input_key("dataloader_seed_str")
+    assert dataset.dataloader_seed == 1337
+    assert panel._text_bufs["dataloader_seed_str"] == "1337"
+
+    panel._text_bufs["dataloader_seed_str"] = "-7"
+    panel._commit_number_input_key("dataloader_seed_str")
+    assert dataset.dataloader_seed == 1337
+    assert panel._text_bufs["dataloader_seed_str"] == "1337"
+
+    # Zero is a valid seed and stepping down clamps at zero.
+    panel._text_bufs["dataloader_seed_str"] = "0"
+    panel._commit_number_input_key("dataloader_seed_str")
+    assert dataset.dataloader_seed == 0
+    panel._apply_num_step("dataloader_seed", -1)
+    assert dataset.dataloader_seed == 0
+    panel._apply_num_step("dataloader_seed", 1)
+    assert dataset.dataloader_seed == 1
+    assert panel._text_bufs["dataloader_seed_str"] == "1"
+
+    # External dataset.dataloader_seed change syncs text buffer.
+    dataset.dataloader_seed = 2026
+    panel._sync_text_bufs({"dataset.dataloader_seed"})
+    assert panel._text_bufs["dataloader_seed_str"] == "2026"
+
+    # Training RML and every bundled locale expose dataloader_seed label & tooltip.
+    project_root = Path(__file__).parent.parent.parent
+    rml = (
+        project_root / "src" / "visualizer" / "gui" / "rmlui" / "resources" / "training.rml"
+    ).read_text(encoding="utf-8")
+    assert 'data-value="dataloader_seed_str"' in rml
+    assert "num_step('dataloader_seed', -1)" in rml
+    assert "num_step('dataloader_seed', 1)" in rml
+
+    locales_dir = project_root / "src" / "visualizer" / "gui" / "resources" / "locales"
+    locale_files = sorted(locales_dir.glob("*.json"))
+    assert len(locale_files) >= 10
+    for locale_path in locale_files:
+        data = json.loads(locale_path.read_text(encoding="utf-8"))
+        assert data["training"]["dataset.dataloader_seed"]
+        assert data["training"]["tooltip.dataloader_seed"]

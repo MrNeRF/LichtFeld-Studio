@@ -582,6 +582,7 @@ namespace lfs::core {
             int timelapse_every = 50;
             int max_width = 3840;
             int min_track_length = 0;
+            int dataloader_seed = 42;
             // SLAM handoff cameras have no disk COLMAP model to write back.
             bool colmap_from_scene = false;
             LoadingParams loading_params;

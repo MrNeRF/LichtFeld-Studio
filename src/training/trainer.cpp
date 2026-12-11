@@ -4475,6 +4475,11 @@ namespace lfs::training {
                         return std::unexpected(std::string(expanded.error().user_message()));
                 }
 
+                // Put cameras into a canonical name-based order before dataset
+                // creation so a given dataloader seed visits matching cameras
+                // in the exact same order across runs and across frames.
+                sort_cameras_for_deterministic_sampling(source_cameras);
+
                 if (params.optimization.holds_out_eval_images()) {
                     for (const auto& camera : source_cameras) {
                         switch (camera->split()) {
@@ -13059,11 +13064,11 @@ namespace lfs::training {
                 pipelined_config.decoder_pool_size != JPEG_HOT_DECODER_POOL_SIZE)
                 image_decoder_warmup_ = {};
 
-            // Keep the camera stream stable across checkpoint resume.  The
-            // loader is intentionally rebuilt after the checkpoint is loaded;
-            // replaying the same seeded permutations from the saved iteration
-            // prevents sidecar losses from seeing a different camera sequence.
-            constexpr std::uint64_t TRAINING_SAMPLER_SEED = 0x4c46535f73616d70ULL;
+            // Keep the camera stream deterministic across runs, frames, and
+            // checkpoint resume using the configured dataset/dataloader seed.
+            const std::uint64_t dataloader_seed =
+                static_cast<std::uint64_t>(std::max(0, params_.dataset.dataloader_seed));
+            LOG_INFO("Training dataloader seed: {}", dataloader_seed);
             std::shared_ptr<const std::vector<std::vector<size_t>>> camera_groups;
             std::vector<double> capture_times;
             if (temporal_range_) {
@@ -13097,7 +13102,7 @@ namespace lfs::training {
                 train_dataset_,
                 pipelined_config,
                 aux_pipeline_config,
-                TRAINING_SAMPLER_SEED,
+                dataloader_seed,
                 static_cast<size_t>(next_iter - 1),
                 camera_groups);
             auto active_image_loader_guard = makeScopeGuard([this]() {
@@ -13205,6 +13210,7 @@ namespace lfs::training {
                 auto& example = *example_opt;
                 camera_batch.size = example.camera_batch_size;
                 cam = example.data.camera;
+                LOG_TRACE("Training step {}: camera='{}' uid={}", iter, cam->image_name(), cam->uid());
                 if (camera_groups && camera_batch.completed == 0) {
                     const auto frame = std::ranges::lower_bound(capture_times, cam->capture_seconds().value());
                     active_temporal_seconds_.store(*cam->capture_seconds(), std::memory_order_relaxed);

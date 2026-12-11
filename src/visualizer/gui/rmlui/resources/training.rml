@@ -423,6 +423,12 @@
             <button class="num-step-btn" data-event-mousedown="num_step('max_width', -1)">-</button>
             <button class="num-step-btn" data-event-mousedown="num_step('max_width', 1)">+</button>
           </div>
+          <div class="setting-row" data-tooltip="training.tooltip.dataloader_seed" data-if="!pv_search_active">
+            <span class="prop-label">{{label_dataloader_seed}}</span>
+            <input type="text" class="number-input" data-value="dataloader_seed_str" />
+            <button class="num-step-btn" data-event-mousedown="num_step('dataloader_seed', -1)">-</button>
+            <button class="num-step-btn" data-event-mousedown="num_step('dataloader_seed', 1)">+</button>
+          </div>
           <div class="setting-row" data-tooltip="training.tooltip.cpu_cache" data-if="!pv_search_active">
             <span class="prop-label">{{label_cpu_cache}}</span>
             <input type="checkbox" data-checked="use_cpu_cache" />
