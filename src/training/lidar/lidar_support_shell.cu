@@ -751,6 +751,7 @@ namespace lfs::training {
             const bool allow_distant_sky,
             const bool project_surface,
             const float max_flatness_ratio,
+            const bool floater_only_mode,
             uint8_t* __restrict__ adam_means_packed,
             float* __restrict__ adam_means_bounds,
             uint8_t* __restrict__ adam_scaling_packed,
@@ -773,8 +774,9 @@ namespace lfs::training {
                           !(deleted_mask != nullptr && i < deleted_size && deleted_mask[i]);
             bool kill = false;
             float mx = 0.0f, my = 0.0f, mz = 0.0f;
+            float raw_op = -10.0f;
             if (active) {
-                const float raw_op = raw_opacities[i];
+                raw_op = raw_opacities[i];
                 if (!isfinite(raw_op) || raw_op <= -9.5f) {
                     active = false;
                 } else {
@@ -1244,24 +1246,71 @@ namespace lfs::training {
                                 }
                             }
                         }
-                        if (!keep && has_up_axis && coarse_table != nullptr && coarse_mask > 0) {
-                            const float el_sin =
-                                ((mx - near_cx) * up_x + (my - near_cy) * up_y + (mz - near_cz) * up_z) * inv_d;
-                            if (el_sin <= -0.18f && el_sin >= -0.98f) {
-                                // Downward ground/cobblestone LiDAR dropout strictly inside measured
-                                // coarse LiDAR context (>10 deg below camera, never mid-air smoke).
-                                const int32_t gcx = static_cast<int32_t>(floorf(mx * inv_coarse_voxel));
-                                const int32_t gcy = static_cast<int32_t>(floorf(my * inv_coarse_voxel));
-                                const int32_t gcz = static_cast<int32_t>(floorf(mz * inv_coarse_voxel));
-                                if (voxel_hash_contains_3x3x3(coarse_table, coarse_mask, gcx, gcy, gcz)) {
-                                    keep = true;
-                                    near_shadow_kept = true;
+                    }
+                    // Detect translucent mist/haze hovering 10-65cm directly above measured non-porous
+                    // horizontal LiDAR ground (e.g. operator-feet mask shadow over grass). Water puddles
+                    // have no solid LiDAR ground underneath, grass blades sit inside in_fine/<=10cm, and
+                    // opaque objects/bushes have raw_op >= logit(0.70) or kSolidPorous/in_fine support.
+                    bool ground_hover_puff = false;
+                    if (!keep && near_zone && !own_is_transient && !coarse_planar_off_plane &&
+                        has_up_axis && !raw_own_ok && raw_op < 0.847298f &&
+                        fine_payload_idx != nullptr && fine_surfel_pos != nullptr &&
+                        fine_surfel_nrm != nullptr && fine_solid != nullptr) {
+                        const float max_gtang = fmaxf(1.5f * fine_voxel_size, 0.16f);
+                        const float max_gtang2 = max_gtang * max_gtang;
+                        constexpr float kGroundProbeSteps[5] = {0.12f, 0.22f, 0.34f, 0.46f, 0.58f};
+                        for (int s_idx = 0; s_idx < 5 && !ground_hover_puff; ++s_idx) {
+                            const float step = kGroundProbeSteps[s_idx];
+                            const float qx = mx - step * up_x;
+                            const float qy = my - step * up_y;
+                            const float qz = mz - step * up_z;
+                            const int32_t qix = static_cast<int32_t>(floorf(qx * inv_fine_voxel));
+                            const int32_t qiy = static_cast<int32_t>(floorf(qy * inv_fine_voxel));
+                            const int32_t qiz = static_cast<int32_t>(floorf(qz * inv_fine_voxel));
+                            const int64_t gslot =
+                                voxel_hash_lookup_slot(fine_table, fine_mask, pack_voxel_key(qix, qiy, qiz));
+                            if (gslot < 0)
+                                continue;
+                            const int32_t gvid = fine_payload_idx[gslot];
+                            if (gvid < 0 || fine_solid[gvid] == kSolidPorous ||
+                                fine_solid[gvid] == kSolidTransient)
+                                continue;
+                            const float4 gn = fine_surfel_nrm[gvid];
+                            const float gn2 = gn.x * gn.x + gn.y * gn.y + gn.z * gn.z;
+                            if (!isfinite(gn2) || gn2 <= 0.5f)
+                                continue;
+                            const float inv_gn = rsqrtf(gn2);
+                            const float gdot_up = fabsf((gn.x * up_x + gn.y * up_y + gn.z * up_z) * inv_gn);
+                            if (gdot_up < 0.65f)
+                                continue;
+                            const float4 gp = fine_surfel_pos[gvid];
+                            const float vx = mx - gp.x;
+                            const float vy = my - gp.y;
+                            const float vz = mz - gp.z;
+                            const float h_up = vx * up_x + vy * up_y + vz * up_z;
+                            if (h_up > 0.10f && h_up <= 0.65f) {
+                                const float d_horiz2 = fmaxf(0.0f, vx * vx + vy * vy + vz * vz - h_up * h_up);
+                                if (d_horiz2 <= max_gtang2) {
+                                    ground_hover_puff = true;
                                 }
                             }
                         }
                     }
                     if (!keep && near_zone && !own_is_transient && !coarse_planar_off_plane &&
-                        visual_table != nullptr && visual_mask > 0) {
+                        !ground_hover_puff && has_up_axis && d_cam2 >= 1.0f) {
+                        const float el_sin =
+                            ((mx - near_cx) * up_x + (my - near_cy) * up_y + (mz - near_cz) * up_z) *
+                            rsqrtf(d_cam2);
+                        if (el_sin <= -0.18f && el_sin >= -0.98f) {
+                            // Below-camera water / dark-ground LiDAR dropout (>10 deg below
+                            // camera, outside the 1m camera corridor). Translucent puffs hovering
+                            // 10-65cm above measured solid ground are excluded via ground_hover_puff.
+                            keep = true;
+                            near_shadow_kept = true;
+                        }
+                    }
+                    if (!keep && near_zone && !own_is_transient && !coarse_planar_off_plane &&
+                        !ground_hover_puff && visual_table != nullptr && visual_mask > 0) {
                         const int32_t vx = static_cast<int32_t>(floorf(mx * inv_coarse_voxel));
                         const int32_t vy = static_cast<int32_t>(floorf(my * inv_coarse_voxel));
                         const int32_t vz = static_cast<int32_t>(floorf(mz * inv_coarse_voxel));
@@ -1271,11 +1320,108 @@ namespace lfs::training {
                         }
                     }
                     if (!keep) {
-                        kill = true;
+                        if (!floater_only_mode || own_is_transient || coarse_planar_off_plane) {
+                            kill = true;
+                        } else {
+                            // Phase 2 floater-only release: keep unmeasured surfaces (water, glass,
+                            // dark stone, overhangs) while still hard-killing mid-air puffs hovering
+                            // 12-65cm directly in front of a measured non-horizontal planar wall or
+                            // translucent ground-hover mist 10-65cm above measured horizontal ground.
+                            bool fine_front_puff = ground_hover_puff;
+                            if (near_zone && !raw_own_ok && fine_payload_idx != nullptr &&
+                                fine_surfel_pos != nullptr && fine_surfel_nrm != nullptr &&
+                                fine_solid != nullptr) {
+                                const float max_tang = fmaxf(1.5f * fine_voxel_size, 0.15f);
+                                const float max_tang2 = max_tang * max_tang;
+                                for (int32_t dz = -1; dz <= 1 && !fine_front_puff; ++dz) {
+                                    for (int32_t dy = -1; dy <= 1 && !fine_front_puff; ++dy) {
+                                        for (int32_t dx = -1; dx <= 1; ++dx) {
+                                            const int64_t slot = voxel_hash_lookup_slot(
+                                                fine_table, fine_mask, pack_voxel_key(fx + dx, fy + dy, fz + dz));
+                                            if (slot < 0)
+                                                continue;
+                                            const int32_t vid = fine_payload_idx[slot];
+                                            if (vid < 0 || fine_solid[vid] == kSolidPorous ||
+                                                fine_solid[vid] == kSolidTransient)
+                                                continue;
+                                            const float4 fn = fine_surfel_nrm[vid];
+                                            if (!isfinite(fn.w) || fn.w < 0.70f)
+                                                continue;
+                                            const float fn2 = fn.x * fn.x + fn.y * fn.y + fn.z * fn.z;
+                                            if (!isfinite(fn2) || fn2 <= 0.5f)
+                                                continue;
+                                            const float inv_fn = rsqrtf(fn2);
+                                            const float nx = fn.x * inv_fn;
+                                            const float ny = fn.y * inv_fn;
+                                            const float nz = fn.z * inv_fn;
+                                            if (has_up_axis &&
+                                                fabsf(nx * up_x + ny * up_y + nz * up_z) >= 0.70f)
+                                                continue;
+                                            const float4 fp = fine_surfel_pos[vid];
+                                            const float vx = mx - fp.x;
+                                            const float vy = my - fp.y;
+                                            const float vz = mz - fp.z;
+                                            const float dn = vx * nx + vy * ny + vz * nz;
+                                            const float puff_dn = oriented_normals ? dn : fabsf(dn);
+                                            if (puff_dn > 0.12f && puff_dn <= 0.65f) {
+                                                const float d_tang2 =
+                                                    fmaxf(0.0f, vx * vx + vy * vy + vz * vz - dn * dn);
+                                                if (d_tang2 <= max_tang2) {
+                                                    fine_front_puff = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (!fine_front_puff && near_zone && !raw_own_ok &&
+                                coarse_table != nullptr && coarse_mask > 0 &&
+                                coarse_payload_idx != nullptr && coarse_surfel_pos != nullptr &&
+                                coarse_surfel_nrm != nullptr) {
+                                const int32_t cx = static_cast<int32_t>(floorf(mx * inv_coarse_voxel));
+                                const int32_t cy = static_cast<int32_t>(floorf(my * inv_coarse_voxel));
+                                const int32_t cz = static_cast<int32_t>(floorf(mz * inv_coarse_voxel));
+                                float best_near_cd2 = 1e30f;
+                                const int32_t ncid = query_nearest_surfel(
+                                    coarse_table, coarse_payload_idx, coarse_surfel_pos, coarse_mask,
+                                    cx, cy, cz, mx, my, mz, best_near_cd2);
+                                if (ncid >= 0 && isfinite(coarse_surfel_nrm[ncid].w) &&
+                                    coarse_surfel_nrm[ncid].w >= 0.70f) {
+                                    const float4 cn = coarse_surfel_nrm[ncid];
+                                    const float cn2 = cn.x * cn.x + cn.y * cn.y + cn.z * cn.z;
+                                    if (isfinite(cn2) && cn2 > 0.5f) {
+                                        const float inv_cn = rsqrtf(cn2);
+                                        const float nx = cn.x * inv_cn;
+                                        const float ny = cn.y * inv_cn;
+                                        const float nz = cn.z * inv_cn;
+                                        const bool is_horiz =
+                                            has_up_axis &&
+                                            fabsf(nx * up_x + ny * up_y + nz * up_z) >= 0.70f;
+                                        if (!is_horiz) {
+                                            const float4 cp = coarse_surfel_pos[ncid];
+                                            const float dn = (mx - cp.x) * nx + (my - cp.y) * ny + (mz - cp.z) * nz;
+                                            const float puff_dn = oriented_normals ? dn : fabsf(dn);
+                                            const float d_tang2 = fmaxf(0.0f, best_near_cd2 - dn * dn);
+                                            const float max_ctang = fmaxf(1.25f * coarse_voxel_size, 0.35f);
+                                            if (puff_dn > 0.14f && puff_dn <= 0.65f &&
+                                                d_tang2 <= max_ctang * max_ctang) {
+                                                fine_front_puff = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (fine_front_puff) {
+                                kill = true;
+                            } else {
+                                beyond = true;
+                            }
+                        }
                     }
                 }
 
-                if (!kill && (ivy_shadow_kept || near_shadow_kept)) {
+                if (!floater_only_mode && !kill && (ivy_shadow_kept || near_shadow_kept)) {
                     if (scaling_raw != nullptr) {
                         const float d_cam = sqrtf(fmaxf(d_cam2, 1.0f));
                         const float shadow_cap = ivy_shadow_kept
@@ -1290,7 +1436,7 @@ namespace lfs::training {
                             }
                         }
                     }
-                } else if (!kill && bridge_candidate) {
+                } else if (!floater_only_mode && !kill && bridge_candidate) {
                     // Planar bridge projection: keep within +-2.5cm of the bridged wall plane,
                     // cap tangent scale at full wall_cap (no polka dots), and align normal inside 25 deg.
                     const float wall_cap = fminf(fmaxf(1.75f * fine_voxel_size, 0.095f), 0.108f);
@@ -1317,7 +1463,7 @@ namespace lfs::training {
                         means_ny = bridge_ny;
                         means_nz = bridge_nz;
                     }
-                } else if (!kill && near_zone && in_fine) {
+                } else if (!floater_only_mode && !kill && near_zone && in_fine) {
                     const bool raw_ok = has_raw_subvoxel_support(
                         fine_table, fine_payload_idx, fine_subvoxel_mask, fine_mask, inv_fine_voxel, mx, my, mz);
                     // 1) Near-field smooth Euclidean overhang shrink + strict off-surface smoke scale cap:
@@ -1335,16 +1481,19 @@ namespace lfs::training {
                                 ? fine_surfel_pos[best_vid].w
                                 : fine_voxel_size;
                         const bool is_volumetric_porous = is_fine_porous && active_line.w <= 0.0f;
+                        const bool is_below_camera_ground =
+                            has_up_axis && d_cam2 >= 1.0f &&
+                            (((mx - near_cx) * up_x + (my - near_cy) * up_y + (mz - near_cz) * up_z) *
+                             rsqrtf(d_cam2)) <= -0.18f;
                         const float wall_cap =
                             is_volumetric_porous
                                 ? (raw_ok
-                                       ? fminf(fmaxf(0.85f * fine_voxel_size, 0.032f), 0.045f)
-                                       : (porous_nb_count >= 4
-                                              ? fminf(fmaxf(0.55f * sp_w_ref, 0.016f), 0.025f)
-                                              : fminf(fmaxf(0.42f * sp_w_ref, 0.014f), 0.020f)))
-                                : ((raw_ok || on_planar_surface || in_fine_solid_band)
+                                       ? fminf(fmaxf(1.35f * fine_voxel_size, 0.075f), 0.095f)
+                                       : fminf(fmaxf(1.05f * fine_voxel_size, 0.055f), 0.075f))
+                                : ((raw_ok || on_planar_surface || in_fine_solid_band || is_below_camera_ground)
                                        ? fminf(fmaxf(1.75f * fine_voxel_size, 0.095f), 0.108f)
                                        : fminf(fmaxf(0.55f * sp_w_ref, 0.018f), 0.025f));
+                        const bool skip_endpoint_shrink = is_volumetric_porous || is_below_camera_ground;
                         const float s_floor = fminf(wall_cap, fmaxf(0.55f * sp_w_ref, edge_cap));
                         float gate_floor = s_floor;
                         if (active_line.w > 0.0f) {
@@ -1438,7 +1587,7 @@ namespace lfs::training {
                                         continue;
                                     float s_try = fminf(s_orig, s_cap_axis);
                                     bool shrunk = (s_try < s_orig);
-                                    if (s_try > s_floor_axis && !endpoints_in(a, s_try)) {
+                                    if (!skip_endpoint_shrink && s_try > s_floor_axis && !endpoints_in(a, s_try)) {
                                         shrunk = true;
                                         bool ok = false;
                                         for (int k = 0; k < 4; ++k) {
@@ -1650,7 +1799,7 @@ namespace lfs::training {
                             means_nz = worst_nz;
                         }
                     }
-                } else if (!kill && beyond) {
+                } else if (!kill && beyond && (!floater_only_mode || d_cam2 > mid_field_r2)) {
                     // Zone B screen-footprint anisotropic angular cap: bounds unanchored Zone-B splats
                     // proportionally to camera distance (~7 px angular footprint, <= 2.5m perp / 3.5m
                     // max axis) so distant 40-150m facades/trees keep natural scale without fog domes.
@@ -1702,7 +1851,7 @@ namespace lfs::training {
                             }
                         }
                     }
-                } else if (!kill && !near_zone && !distant_sky_kept &&
+                } else if (!floater_only_mode && !kill && !near_zone && !distant_sky_kept &&
                            scaling_raw != nullptr && rotations_raw != nullptr &&
                            coarse_table != nullptr && coarse_mask > 0) {
                     // Mid/far-field smooth overhang shrink & max-scale clamp on LiDAR-anchored surfels:
@@ -1835,9 +1984,10 @@ namespace lfs::training {
                 }
 
                 // 3) Q4: Flatness enforcement strictly on verified SOLID planar surfels ONLY
-                //    (never flattening porous iron bars/foliage/bicycles or Zone-B distant buildings!).
+                //    (never flattening porous iron bars/foliage/bicycles or Zone-B distant buildings,
+                //    and fully released in Phase 2 floater_only_mode so MRNF attains full 3D sharpness).
                 is_planar_surfel =
-                    !kill && !beyond && !distant_sky_kept &&
+                    !floater_only_mode && !kill && !beyond && !distant_sky_kept &&
                     (bridge_candidate ||
                      (!is_fine_porous && best_vid >= 0 && fine_surfel_nrm != nullptr &&
                       isfinite(fine_surfel_nrm[best_vid].w) && fine_surfel_nrm[best_vid].w >= 0.65f) ||
@@ -2628,7 +2778,8 @@ namespace lfs::training {
                                                       const bool readback_count,
                                                       const ShellAdamState& adam_state,
                                                       const float max_flatness_ratio,
-                                                      const std::array<float, 3> up_axis) {
+                                                      const std::array<float, 3> up_axis,
+                                                      const bool floater_only_mode) {
         if ((fine_hash_mask_ == 0 && corridor_count_ == 0) ||
             !means.is_valid() || !raw_opacities.is_valid() || means.shape()[0] == 0) {
             return 0;
@@ -2804,6 +2955,7 @@ namespace lfs::training {
             allow_distant_sky,
             project_surface,
             max_flatness_ratio,
+            floater_only_mode,
             adam_means_packed, adam_means_bounds,
             adam_scaling_packed, adam_scaling_bounds,
             adam_rot_packed, adam_rot_bounds,

@@ -3708,8 +3708,8 @@ namespace fast_lfs::rasterization::kernels::backward {
                         if (lidar_los_weight > 0.0f && grad_opacity_helper != nullptr) {
                             if (all5_valid && (d_max - d_near <= fmaxf(0.15f, 0.08f * d_near))) {
                                 los_depth = d_near;
-                                los_margin = fmaxf(0.05f, 0.02f * d_near);
-                                inv_los_sigma = 1.0f / fmaxf(0.05f, 0.025f * d_near);
+                                los_margin = fmaxf(0.09f, 0.035f * d_near);
+                                inv_los_sigma = 1.0f / fmaxf(0.08f, 0.035f * d_near);
                                 los_scale = lidar_los_weight * inv_hw;
                             } else if (z_c - d_near > fmaxf(0.50f, 0.15f * d_near)) {
                                 // F4: center ray hits a far wall behind a foreground bar whose neighbor tap

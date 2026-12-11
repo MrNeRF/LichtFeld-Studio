@@ -144,6 +144,7 @@ set(TRAINING_NEW_SOURCES
         lidar/lidar_solid_field.cu
         lidar/lidar_support_shell.cu
         lidar/lidar_freespace_carving.cu
+        lidar/lidar_moge_fusion.cu
         noise_infill.cpp
         normal_auto_generate.cpp
         vram_ledger.cpp

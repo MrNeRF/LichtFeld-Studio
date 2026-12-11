@@ -321,9 +321,26 @@ namespace lfs::training {
             // column/parapet edge voxels never earn an 18cm smoke bubble.
             const bool in_vol_porous = fine_volumetric_porous_interior(
                 fine_table, fine_payload_idx, fine_surfel_pos, fine_solid, fine_surfel_line,
-                fine_mask, inv_fine_voxel, px_w, py_w, pz_w, 0.065f * 0.065f, 2);
-            const float margin = in_vol_porous ? fmaxf(0.18f, 0.06f * d_near) : fmaxf(0.045f, 0.022f * d_near);
-            const float surf_band = in_vol_porous ? fmaxf(0.18f, 0.06f * d_near) : fmaxf(0.060f, 0.028f * d_near);
+                fine_mask, inv_fine_voxel, px_w, py_w, pz_w, 0.12f * 0.12f, 2);
+            bool hit_is_verified_solid = (lidar_solid_depth == nullptr);
+            if (lidar_solid_depth != nullptr) {
+                const size_t pidx = static_cast<size_t>(py) * static_cast<size_t>(cam.width) + static_cast<size_t>(px);
+                const float ds = lidar_solid_depth[pidx];
+                hit_is_verified_solid =
+                    (ds > 0.5f && isfinite(ds) && fabsf(ds - d_near) <= fmaxf(0.10f, 0.04f * d_near));
+            }
+            // Reserve the wide 22cm / 7% cushion strictly for splats genuinely INSIDE volumetric
+            // porous foliage (hedges, ivy, bushes, trees). Floating empty-air haze above uneven
+            // grass or non-planar ground (!in_vol_porous && !hit_is_verified_solid) keeps a tight
+            // 8.5cm / 3.5% margin so rough grass stays hole-free while 10-50cm ground mist is carved.
+            const float margin =
+                in_vol_porous ? fmaxf(0.22f, 0.07f * d_near)
+                              : (hit_is_verified_solid ? fmaxf(0.055f, 0.025f * d_near)
+                                                       : fmaxf(0.085f, 0.035f * d_near));
+            const float surf_band =
+                in_vol_porous ? fmaxf(0.18f, 0.06f * d_near)
+                              : (hit_is_verified_solid ? fmaxf(0.060f, 0.028f * d_near)
+                                                       : fmaxf(0.070f, 0.030f * d_near));
             const bool mid_air_between_bar_and_wall =
                 (d_center > d_near + fmaxf(0.50f, 0.15f * d_near)) &&
                 (d_splat > d_near + fmaxf(0.18f, 0.05f * d_near)) &&
@@ -505,7 +522,8 @@ namespace lfs::training {
                     soft_suppress = true;
                     reason = 4;
                 } else if (outside_lidar_core && s == 0 && raw_op < -0.200671f &&
-                           (is_zone_b_supported ? (v >= 2) : (v >= 2 || (occ >= min_hidden_occ && open == 0)))) {
+                           (is_zone_b_supported ? (v >= min_violations)
+                                                : (v >= min_violations || (occ >= min_hidden_occ && open == 0)))) {
                     // F2: Mid-air translucent puff kill outside LiDAR core (op < 0.45):
                     // kill on real free-space violations (v >= 2) or purely hidden behind-wall puffs
                     // (occ >= min_hidden_occ && open == 0), without murdering distant street-end buildings/vans
@@ -660,7 +678,9 @@ namespace lfs::training {
                                                          core::Tensor* scaling_raw,
                                                          const core::Tensor* rotations_raw,
                                                          const std::array<float, 3> up_axis,
-                                                         const bool enable_virtual_raised) {
+                                                         const bool enable_virtual_raised,
+                                                         const bool carve_opaque,
+                                                         const float max_logit_to_suppress) {
         if (count_ == 0 || cameras.empty() || !means.is_valid() || !raw_opacities.is_valid() ||
             means.shape()[0] == 0 || max_views <= 0 || max_sweep_dim < 32) {
             return 0;
@@ -783,9 +803,9 @@ namespace lfs::training {
                 uy = -1.0f;
                 uz = 0.0f;
             }
-            constexpr int kVirtW = 768;
-            constexpr int kVirtH = 384;
-            constexpr size_t kMaxVirtAnchors = 40;
+            constexpr int kVirtW = 512;
+            constexpr int kVirtH = 256;
+            constexpr size_t kMaxVirtAnchors = 20;
             ensure_sweep_buffers(kVirtW, kVirtH, stream);
             if (!sweep_depth_.is_valid() || sweep_depth_.ndim() != 2 ||
                 sweep_depth_.shape()[0] != static_cast<size_t>(kVirtH) ||
@@ -903,8 +923,8 @@ namespace lfs::training {
             num_splats,
             min_viol_clamped,
             min_hidden_occ,
-            /*max_logit_to_suppress=*/10.0f,
-            /*carve_opaque=*/true,
+            /*max_logit_to_suppress=*/max_logit_to_suppress,
+            /*carve_opaque=*/carve_opaque,
             /*carve_hidden_and_haze=*/enable_virtual_raised,
             /*track_reason_counts=*/true,
             logit_penalty,

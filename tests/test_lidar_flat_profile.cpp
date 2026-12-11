@@ -11,6 +11,7 @@
 #include "losses/mask_loss.hpp"
 #include "training/kernels/densification_kernels.hpp"
 #include "training/kernels/mrnf_kernels.hpp"
+#include "training/lidar/lidar_moge_fusion.hpp"
 #include "training/lidar_prior_projector.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/rasterization/fast_rasterizer.hpp"
@@ -588,22 +589,26 @@ namespace {
         EXPECT_TRUE(lidar.flat_init);
         EXPECT_GT(lidar.max_flatness_ratio, 0.0f);
         EXPECT_LT(lidar.max_flatness_ratio, 1.0f);
-        EXPECT_FLOAT_EQ(lidar.means_noise_weight, 0.0f);
-        EXPECT_LT(lidar.means_lr, base_defaults.means_lr);
-        EXPECT_LT(lidar.rotation_lr, base_defaults.rotation_lr);
+        EXPECT_FLOAT_EQ(lidar.means_noise_weight, 6.0f);
+        EXPECT_FLOAT_EQ(lidar.means_lr, base_defaults.means_lr);
+        EXPECT_FLOAT_EQ(lidar.rotation_lr, base_defaults.rotation_lr);
+        EXPECT_FLOAT_EQ(lidar.scale_reg, base_defaults.scale_reg);
+        EXPECT_FLOAT_EQ(lidar.opacity_decay, base_defaults.opacity_decay);
+        EXPECT_FLOAT_EQ(lidar.scale_decay, base_defaults.scale_decay);
         EXPECT_EQ(lidar.sh_degree, 3);
-        EXPECT_EQ(lidar.sh_degree_interval, 1000u);
+        EXPECT_EQ(lidar.sh_degree_interval, 1u);
         EXPECT_FLOAT_EQ(lidar.sh_rest_reg, 0.375f);
         EXPECT_FLOAT_EQ(lidar.vis_opacity_entropy_reg, 0.95f);
         EXPECT_FLOAT_EQ(lidar.depth_coherence_reg, 0.06f);
         EXPECT_FLOAT_EQ(lidar.grow_fraction, -1.0f);
-        EXPECT_FLOAT_EQ(lidar.thin_structure_weight, 0.75f);
+        EXPECT_FLOAT_EQ(lidar.thin_structure_weight, base_defaults.thin_structure_weight);
         EXPECT_TRUE(lidar.use_lidar_priors);
         EXPECT_TRUE(lidar.lidar_solid_field);
-        EXPECT_FLOAT_EQ(lidar.lidar_solid_opacity, 0.40f);
+        EXPECT_FLOAT_EQ(lidar.lidar_solid_opacity, 0.35f);
         EXPECT_TRUE(lidar.use_depth_loss);
         EXPECT_EQ(lidar.depth_loss_mode, "metric");
         EXPECT_TRUE(lidar.use_normal_loss);
+        EXPECT_FLOAT_EQ(lidar.normal_end_fraction, 0.45f);
         EXPECT_EQ(lidar.bg_mode, param::BackgroundMode::Skysphere);
         EXPECT_FLOAT_EQ(lidar.sky_nullspace_reg, 0.03f);
         EXPECT_TRUE(lidar.validate().empty()) << lidar.validate();
@@ -612,18 +617,18 @@ namespace {
         EXPECT_EQ(json.at("depth_loss_mode"), "ssi-depth");
         EXPECT_EQ(json.at("depth_loss_mode_v2"), "metric");
         EXPECT_EQ(json.at("lidar_solid_field"), true);
-        EXPECT_NEAR(json.at("lidar_solid_opacity").get<float>(), 0.40f, 1e-6f);
+        EXPECT_NEAR(json.at("lidar_solid_opacity").get<float>(), 0.35f, 1e-6f);
         const auto restored = param::OptimizationParameters::from_json(json);
         EXPECT_EQ(restored.training_profile, "lidar");
         EXPECT_EQ(restored.flat_init, lidar.flat_init);
         EXPECT_FLOAT_EQ(restored.flat_init_ratio, lidar.flat_init_ratio);
         EXPECT_FLOAT_EQ(restored.max_flatness_ratio, lidar.max_flatness_ratio);
-        EXPECT_FLOAT_EQ(restored.means_noise_weight, 0.0f);
+        EXPECT_FLOAT_EQ(restored.means_noise_weight, 6.0f);
         EXPECT_FLOAT_EQ(restored.means_lr, lidar.means_lr);
         EXPECT_EQ(restored.use_lidar_priors, lidar.use_lidar_priors);
         EXPECT_TRUE(restored.lidar_solid_field);
-        EXPECT_FLOAT_EQ(restored.lidar_solid_opacity, 0.40f);
-        EXPECT_FLOAT_EQ(restored.thin_structure_weight, 0.75f);
+        EXPECT_FLOAT_EQ(restored.lidar_solid_opacity, 0.35f);
+        EXPECT_FLOAT_EQ(restored.thin_structure_weight, base_defaults.thin_structure_weight);
         EXPECT_EQ(restored.depth_loss_mode, "metric");
         EXPECT_EQ(restored.bg_mode, param::BackgroundMode::Skysphere);
         EXPECT_FLOAT_EQ(restored.sky_nullspace_reg, 0.03f);
@@ -2484,7 +2489,7 @@ namespace {
 
         const auto lidar = OptimizationParameters::lidar_defaults(kStrategyMRNF);
         EXPECT_TRUE(lidar.lidar_solid_field);
-        EXPECT_NEAR(lidar.lidar_solid_opacity, 0.40f, 1e-6f);
+        EXPECT_NEAR(lidar.lidar_solid_opacity, 0.35f, 1e-6f);
 
         auto reverted = lidar;
         reverted.apply_training_profile(kTrainingProfileDefault);
@@ -3298,15 +3303,19 @@ namespace {
         // 1) Profile isolation: --profile lidar has v8k defaults; --profile default stays untouched.
         lfs::core::param::OptimizationParameters lidar_p;
         lidar_p.apply_training_profile("lidar");
-        EXPECT_FLOAT_EQ(lidar_p.init_opacity, 0.60f);
-        EXPECT_FLOAT_EQ(lidar_p.opacity_decay, 0.0025f);
-        EXPECT_FLOAT_EQ(lidar_p.scale_decay, 0.0012f);
-        EXPECT_FLOAT_EQ(lidar_p.depth_loss_weight, 0.10f);
-        EXPECT_FLOAT_EQ(lidar_p.normal_loss_weight, 0.015f);
+        const auto mrnf_p = lfs::core::param::OptimizationParameters::mrnf_defaults();
+        EXPECT_FLOAT_EQ(lidar_p.init_opacity, mrnf_p.init_opacity);
+        EXPECT_FLOAT_EQ(lidar_p.opacity_decay, mrnf_p.opacity_decay);
+        EXPECT_FLOAT_EQ(lidar_p.scale_decay, mrnf_p.scale_decay);
+        EXPECT_FLOAT_EQ(lidar_p.scale_reg, mrnf_p.scale_reg);
+        EXPECT_FLOAT_EQ(lidar_p.depth_loss_weight, 0.08f);
+        EXPECT_FLOAT_EQ(lidar_p.normal_loss_weight, 0.012f);
         EXPECT_FLOAT_EQ(lidar_p.normal_consistency_weight, 0.002f);
+        EXPECT_FLOAT_EQ(lidar_p.normal_end_fraction, 0.45f);
         EXPECT_FLOAT_EQ(lidar_p.depth_coherence_reg, 0.06f);
         EXPECT_EQ(lidar_p.start_refine, 0);
         EXPECT_EQ(lidar_p.sh_degree, 3);
+        EXPECT_EQ(lidar_p.sh_degree_interval, 1u);
 
         lfs::core::param::OptimizationParameters def_p;
         def_p.apply_training_profile("default");
@@ -3801,6 +3810,322 @@ namespace {
         // 5) Eroded depth-less FG interior (24, 24): sealed (255) and tagged -1.0f.
         EXPECT_EQ(seal_h.ptr<uint8_t>()[24 * W + 24], 255u);
         EXPECT_FLOAT_EQ(depth_h[24 * W + 24], -1.0f);
+    }
+
+    TEST(LidarFlatProfileTest, LidarMonoDepthFusionPreservesLidarFillsBlindSpotsAndGatesEdgesAndSky) {
+        constexpr int H = 64;
+        constexpr int W = 64;
+        std::vector<float> lidar_h(H * W, 0.0f);
+        std::vector<float> mono_h(H * W, 0.0f);
+
+        for (int y = 16; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const float t = 0.15f + 0.70f * static_cast<float>(y - 16) / static_cast<float>(H - 16);
+                mono_h[y * W + x] = t;
+                if (x < 32) {
+                    // LiDAR-covered left half: exact linear mapping d = 2.0 + 18.0 * t
+                    lidar_h[y * W + x] = 2.0f + 18.0f * t;
+                }
+            }
+        }
+        // Inject a sharp depth discontinuity step inside the right blind-spot half around x = 48.
+        for (int y = 24; y < 56; ++y) {
+            for (int x = 48; x < 56; ++x) {
+                mono_h[y * W + x] = 0.90f;
+            }
+        }
+
+        const Tensor lidar_d = Tensor::from_vector(lidar_h, {static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA);
+        const Tensor mono_d = Tensor::from_vector(mono_h, {static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA);
+
+        const LidarMonoDepthFusionConfig cfg{};
+        const auto anchor = fit_lidar_mono_depth_anchor(lidar_d, mono_d, cfg);
+        ASSERT_TRUE(anchor.valid);
+        EXPECT_GT(std::fabs(anchor.corr), 0.99f);
+        EXPECT_GE(anchor.samples, cfg.min_anchor_inliers);
+
+        Tensor fused_d, fused_w;
+        fuse_lidar_mono_depth(lidar_d, mono_d, nullptr, anchor, fused_d, fused_w, cfg);
+        cudaDeviceSynchronize();
+
+        const auto fd = fused_d.cpu().to_vector();
+        const auto fw = fused_w.cpu().to_vector();
+
+        // 1) Sky stays unsupervised (0, 0).
+        EXPECT_FLOAT_EQ(fd[8 * W + 40], 0.0f);
+        EXPECT_FLOAT_EQ(fw[8 * W + 40], 0.0f);
+
+        // 2) LiDAR-covered pixel keeps exact LiDAR depth at full weight 1.0.
+        EXPECT_FLOAT_EQ(fd[40 * W + 16], lidar_h[40 * W + 16]);
+        EXPECT_FLOAT_EQ(fw[40 * W + 16], 1.0f);
+
+        // 3) Smooth interior blind-spot pixel (40, 40) gets calibrated metric depth & downweighted confidence.
+        const float expected_d = 2.0f + 18.0f * mono_h[40 * W + 40];
+        EXPECT_NEAR(fd[40 * W + 40], expected_d, 0.05f);
+        EXPECT_GT(fw[40 * W + 40], 0.05f);
+        EXPECT_LE(fw[40 * W + 40], cfg.mono_weight_scale + 1e-5f);
+
+        // 4) Sky-border pixel within sky_erode_radius=2 (y=17, x=40) is rejected.
+        EXPECT_FLOAT_EQ(fd[17 * W + 40], 0.0f);
+        EXPECT_FLOAT_EQ(fw[17 * W + 40], 0.0f);
+
+        // 5) Depth-discontinuity edge pixel (y=40, x=48) is rejected.
+        EXPECT_FLOAT_EQ(fd[40 * W + 48], 0.0f);
+        EXPECT_FLOAT_EQ(fw[40 * W + 48], 0.0f);
+    }
+
+    TEST(LidarFlatProfileTest, LidarMonoNormalFusionPreservesLidarFillsBlindSpotsAndChecksAlignment) {
+        constexpr int H = 32;
+        constexpr int W = 32;
+        constexpr size_t N = H * W;
+        std::vector<float> lidar_n(3 * N, 0.0f);
+        std::vector<float> mono_n(3 * N, 0.0f);
+        std::vector<float> flipped_n(3 * N, 0.0f);
+        std::vector<float> mono_d(N, 0.5f);
+
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const size_t idx = static_cast<size_t>(y) * W + x;
+                if (y < 6) {
+                    mono_d[idx] = 0.0f; // sky
+                    continue;
+                }
+                if (x < 16) {
+                    // LiDAR planar normal = (0, 0, -1), mono normal slightly tilted.
+                    lidar_n[2 * N + idx] = -1.0f;
+                    mono_n[0 * N + idx] = 0.1f;
+                    mono_n[2 * N + idx] = -0.995f;
+                    flipped_n[2 * N + idx] = 1.0f;
+                } else {
+                    // LiDAR non-planar (0,0,0), mono normal = (0.6, 0, -0.8).
+                    mono_n[0 * N + idx] = 0.6f;
+                    mono_n[2 * N + idx] = -0.8f;
+                }
+            }
+        }
+        // Depth edge at x = 24.
+        for (int y = 10; y < 28; ++y) {
+            mono_d[y * W + 24] = 0.9f;
+        }
+
+        const Tensor ln = Tensor::from_vector(lidar_n, {3, static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA);
+        const Tensor mn = Tensor::from_vector(mono_n, {3, static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA);
+        const Tensor fn = Tensor::from_vector(flipped_n, {3, static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA);
+        const Tensor md = Tensor::from_vector(mono_d, {static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA);
+
+        const auto [cos_ok, count_ok] = measure_lidar_mono_normal_alignment(ln, mn);
+        EXPECT_GT(count_ok, 100);
+        EXPECT_GT(cos_ok, 0.95f);
+
+        const auto [cos_bad, count_bad] = measure_lidar_mono_normal_alignment(ln, fn);
+        EXPECT_GT(count_bad, 100);
+        EXPECT_LT(cos_bad, -0.95f);
+
+        const LidarMonoNormalFusionConfig cfg{};
+        Tensor fused_n, fused_w;
+        fuse_lidar_mono_normals(ln, mn, md, nullptr, fused_n, fused_w, cfg);
+        cudaDeviceSynchronize();
+
+        const auto out_n = fused_n.cpu().to_vector();
+        const auto out_w = fused_w.cpu().to_vector();
+
+        // LiDAR pixel keeps exact LiDAR normal (0, 0, -1) at weight 1.0.
+        const size_t idx_lidar = 16 * W + 8;
+        EXPECT_FLOAT_EQ(out_n[0 * N + idx_lidar], 0.0f);
+        EXPECT_FLOAT_EQ(out_n[2 * N + idx_lidar], -1.0f);
+        EXPECT_FLOAT_EQ(out_w[idx_lidar], 1.0f);
+
+        // Smooth blind-spot pixel (16, 20) gets unit mono normal at mono_weight_scale.
+        const size_t idx_blind = 16 * W + 20;
+        EXPECT_NEAR(out_n[0 * N + idx_blind], 0.6f, 1e-4f);
+        EXPECT_NEAR(out_n[2 * N + idx_blind], -0.8f, 1e-4f);
+        EXPECT_FLOAT_EQ(out_w[idx_blind], cfg.mono_weight_scale);
+
+        // Depth-edge pixel (16, 24) and sky pixel (2, 20) are masked out.
+        EXPECT_FLOAT_EQ(out_w[16 * W + 24], 0.0f);
+        EXPECT_FLOAT_EQ(out_w[2 * W + 20], 0.0f);
+    }
+
+    TEST(LidarFlatProfileTest, LidarMonoFusionMasksIgnoreRegionsAndErodesMonoHalosWhileKeepingLidar) {
+        constexpr int H = 96;
+        constexpr int W = 96;
+        constexpr size_t N = H * W;
+        std::vector<float> lidar_h(N, 0.0f);
+        std::vector<float> mono_h(N, 0.0f);
+        std::vector<float> weight_h(N, 1.0f);
+
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const size_t idx = static_cast<size_t>(y) * W + x;
+                const float t = 0.20f + 0.60f * static_cast<float>(y) / static_cast<float>(H);
+                mono_h[idx] = t;
+                if (x < 48) {
+                    lidar_h[idx] = 2.0f + 15.0f * t;
+                }
+            }
+        }
+        // Simulate a masked close foreground distractor (e.g. operator hand) in [64..95, 64..95]
+        // plus corrupt near-depth MoGe bleed inside the masked region AND on a LiDAR-overlapping
+        // masked strip [20..44, 64..95].
+        for (int y = 64; y < H; ++y) {
+            for (int x = 20; x < W; ++x) {
+                weight_h[y * W + x] = 0.0f;
+                mono_h[y * W + x] = 0.02f; // severe near-depth outlier if unmasked!
+            }
+        }
+
+        const Tensor lidar_d = Tensor::from_vector(lidar_h, {static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA);
+        const Tensor mono_d = Tensor::from_vector(mono_h, {static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA);
+        const Tensor base_w = Tensor::from_vector(weight_h, {static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA);
+
+        LidarMonoDepthFusionConfig cfg{};
+        cfg.mask_erode_radius = 12;
+        const auto anchor = fit_lidar_mono_depth_anchor(lidar_d, mono_d, cfg, nullptr, base_w.ptr<float>());
+        ASSERT_TRUE(anchor.valid);
+        EXPECT_GT(std::fabs(anchor.corr), 0.99f);
+
+        Tensor fused_d, fused_w;
+        fuse_lidar_mono_depth(lidar_d, mono_d, base_w.ptr<float>(), anchor, fused_d, fused_w, cfg);
+        cudaDeviceSynchronize();
+        const auto fd = fused_d.cpu().to_vector();
+        const auto fw = fused_w.cpu().to_vector();
+
+        // 1) Masked pixels get zero weight (even where LiDAR is present!).
+        EXPECT_FLOAT_EQ(fw[80 * W + 30], 0.0f);
+        EXPECT_FLOAT_EQ(fw[80 * W + 80], 0.0f);
+
+        // 2) Unmasked MoGe blind-spot pixel inside the 12px halo band (y=58, x=75, 6px above mask)
+        //    is suppressed so MoGe receptive-field halos cannot bleed into adjacent ground.
+        EXPECT_FLOAT_EQ(fw[58 * W + 75], 0.0f);
+
+        // 3) Unmasked LiDAR pixel right next to the mask (y=62, x=30, 2px above mask) KEEPS exact
+        //    LiDAR depth at full weight 1.0 (only MoGe fallback is eroded!).
+        EXPECT_FLOAT_EQ(fd[62 * W + 30], lidar_h[62 * W + 30]);
+        EXPECT_FLOAT_EQ(fw[62 * W + 30], 1.0f);
+
+        // 4) Unmasked MoGe blind-spot pixel far from mask (y=20, x=75) keeps calibrated MoGe depth.
+        EXPECT_GT(fw[20 * W + 75], 0.05f);
+        EXPECT_NEAR(fd[20 * W + 75], 2.0f + 15.0f * mono_h[20 * W + 75], 0.08f);
+    }
+
+    TEST(LidarFlatProfileTest, RefineSkyBwdMaskWithMonoDepthMarksInteriorDistantWallNotSkyBorder) {
+        constexpr int H = 32;
+        constexpr int W = 32;
+        std::vector<float> mono_d(H * W, 0.0f);
+        std::vector<uint8_t> fg_bwd(H * W, 0u);
+        // Bottom half (y >= 16) is a distant building with valid mono_depth > 0.
+        for (int y = 16; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                mono_d[y * W + x] = 0.8f;
+            }
+        }
+        const Tensor md = Tensor::from_vector(mono_d, {static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA);
+        Tensor mask = make_u8_cuda_tensor(fg_bwd, {static_cast<size_t>(H), static_cast<size_t>(W)});
+
+        refine_sky_bwd_mask_with_mono_depth(md, mask, /*erode_radius=*/2);
+        cudaDeviceSynchronize();
+
+        const auto out = mask.cpu();
+        const uint8_t* p = out.ptr<uint8_t>();
+        EXPECT_EQ(p[8 * W + 16], 0u);    // true open sky stays 0
+        EXPECT_EQ(p[16 * W + 16], 0u);   // border row within erode_radius=2 stays 0
+        EXPECT_EQ(p[17 * W + 16], 0u);   // border row within erode_radius=2 stays 0
+        EXPECT_EQ(p[20 * W + 16], 255u); // interior distant wall becomes foreground (255)
+    }
+
+    TEST(LidarFlatProfileTest, WaterDropoutSurvivesAndFloaterOnlyModePreservesMrnfFreedomWhileKillingFloaters) {
+        // Planar vertical wall at z = 4.0m (facing camera at origin, normal (0, 0, -1), up = (0, -1, 0)).
+        // Open canal water sits at (x = 0, y = +1.5m [below camera], z = 2.5m) with ZERO LiDAR hits.
+        std::vector<float> pts;
+        std::vector<float> nrms;
+        for (int iy = -20; iy <= 20; ++iy) {
+            for (int ix = -20; ix <= 20; ++ix) {
+                pts.push_back(static_cast<float>(ix) * 0.08f);
+                pts.push_back(static_cast<float>(iy) * 0.08f);
+                pts.push_back(4.0f);
+                nrms.push_back(0.0f);
+                nrms.push_back(0.0f);
+                nrms.push_back(-1.0f);
+            }
+        }
+        const size_t n_pts = pts.size() / 3;
+        const Tensor pc = Tensor::from_vector(pts, {n_pts, 3}, Device::CUDA);
+        const Tensor pn = Tensor::from_vector(nrms, {n_pts, 3}, Device::CUDA);
+
+        LidarPriorProjector proj;
+        ASSERT_TRUE(proj.initialize(pc, pn));
+        auto cam = std::make_shared<Camera>(make_pinhole_camera(128, 128, 120.0f, 120.0f, 64.0f, 64.0f));
+        std::vector<std::shared_ptr<Camera>> cams = {cam};
+        ASSERT_EQ(proj.set_camera_corridor(cams, 0.70f, 0.80f, 0.25f, 0.10f), 1u);
+
+        // 5 test splats:
+        // 0: Open-water splat below camera (0, +1.5, 2.5) -> el_sin = -0.51, d = 2.91m, NO LiDAR voxels!
+        // 1: Camera-corridor floater (0, 0, 0.25) -> inside camera bubble!
+        // 2: Front-of-wall puff (0, 0, 3.70) -> 30cm strictly in front of planar wall at z=4.0!
+        // 3: Wall splat shifted 2.5cm by SLAM drift (0, 0, 3.975) with 3D isotropic scale (0.04, 0.04, 0.04)
+        // 4: Unmeasured glass/overhang at eye level (2.5, 0.0, 3.0) -> outside wall voxels
+        const std::vector<float> init_means = {
+            0.0f, 1.5f, 2.5f,
+            0.0f, 0.0f, 0.25f,
+            0.0f, 0.0f, 3.70f,
+            0.0f, 0.0f, 3.975f,
+            2.5f, 0.0f, 3.0f};
+        const std::vector<float> init_op(5, 2.0f);
+        const std::vector<float> init_sc = {
+            std::log(0.06f), std::log(0.06f), std::log(0.02f),
+            std::log(0.03f), std::log(0.03f), std::log(0.03f),
+            std::log(0.04f), std::log(0.04f), std::log(0.04f),
+            std::log(0.04f), std::log(0.04f), std::log(0.04f),
+            std::log(0.05f), std::log(0.05f), std::log(0.03f)};
+        std::vector<float> init_rot(5 * 4, 0.0f);
+        for (int k = 0; k < 5; ++k)
+            init_rot[k * 4 + 0] = 1.0f;
+
+        // Phase 1 (floater_only_mode = false): open water MUST survive even with zero LiDAR voxels!
+        {
+            Tensor m = Tensor::from_vector(init_means, {5, 3}, Device::CUDA);
+            Tensor op = Tensor::from_vector(init_op, {5, 1}, Device::CUDA);
+            Tensor sc = Tensor::from_vector(init_sc, {5, 3}, Device::CUDA);
+            Tensor rt = Tensor::from_vector(init_rot, {5, 4}, Device::CUDA);
+            Tensor fr = Tensor::zeros_bool({5}, Device::CUDA);
+            Tensor dl = Tensor::zeros_bool({5}, Device::CUDA);
+            (void)proj.enforce_support_shell(
+                m, op, sc, rt, fr, dl, false, nullptr, true, true, {}, 0.08f, {0.0f, -1.0f, 0.0f}, false);
+            cudaDeviceSynchronize();
+            const auto op_h = op.cpu().to_vector();
+            EXPECT_GT(op_h[0], 1.5f);  // Open canal water SURVIVES Phase 1!
+            EXPECT_LE(op_h[1], -9.5f); // Camera-corridor floater KILLED
+            EXPECT_LE(op_h[2], -9.5f); // Front-of-wall puff KILLED
+            EXPECT_GT(op_h[3], 1.5f);  // Wall splat survives
+        }
+
+        // Phase 2 (floater_only_mode = true): water, unmeasured glass, and 3D wall splat keep FULL freedom
+        // (zero position/scale/flatness clamping), while camera-corridor & front-of-wall puffs are STILL KILLED!
+        {
+            Tensor m = Tensor::from_vector(init_means, {5, 3}, Device::CUDA);
+            Tensor op = Tensor::from_vector(init_op, {5, 1}, Device::CUDA);
+            Tensor sc = Tensor::from_vector(init_sc, {5, 3}, Device::CUDA);
+            Tensor rt = Tensor::from_vector(init_rot, {5, 4}, Device::CUDA);
+            Tensor fr = Tensor::zeros_bool({5}, Device::CUDA);
+            Tensor dl = Tensor::zeros_bool({5}, Device::CUDA);
+            const size_t killed = proj.enforce_support_shell(
+                m, op, sc, rt, fr, dl, false, nullptr, false, true, {}, 0.0f, {0.0f, -1.0f, 0.0f}, true);
+            cudaDeviceSynchronize();
+            EXPECT_EQ(killed, 2u);
+            const auto op_h = op.cpu().to_vector();
+            const auto m_h = m.cpu().to_vector();
+            const auto sc_h = sc.cpu().to_vector();
+            const auto flat_h = proj.flat_class_mask().cpu();
+            EXPECT_GT(op_h[0], 1.5f);  // Open canal water survives
+            EXPECT_LE(op_h[1], -9.5f); // Camera-corridor floater KILLED
+            EXPECT_LE(op_h[2], -9.5f); // 30cm front-of-wall puff KILLED
+            EXPECT_GT(op_h[3], 1.5f);  // Wall splat survives
+            EXPECT_GT(op_h[4], 1.5f);  // Unmeasured glass/overhang survives in Phase 2!
+            // Wall splat position & 3D scale are NOT clamped in Phase 2, and flat_class_mask is released:
+            EXPECT_NEAR(m_h[3 * 3 + 2], 3.975f, 1e-6f);
+            EXPECT_NEAR(std::exp(sc_h[3 * 3 + 2]), 0.04f, 1e-5f);
+            EXPECT_FALSE(flat_h.ptr<bool>()[3]);
+        }
     }
 
 } // namespace

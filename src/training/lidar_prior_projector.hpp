@@ -163,6 +163,10 @@ namespace lfs::training {
         // - When `max_flatness_ratio` is in (0, 1), planar surfels are flattened to `max_flatness_ratio`
         //   while non-planar regions (foliage, carvings) keep a relaxed ratio so 3D detail stays crisp.
         // - Pass `readback_count = false` on hot periodic training calls for zero-sync GPU execution.
+        // - When `floater_only_mode` is true (Phase 2 MRNF release), camera-corridor bubbles,
+        //   transient sky ghosts, and front-of-wall puffs are still hard-killed while unmeasured
+        //   surfaces (water, glass, overhangs) and planar positions/scales/flatness are released
+        //   to full 3D MRNF freedom.
         size_t enforce_support_shell(core::Tensor& means,
                                      core::Tensor& raw_opacities,
                                      core::Tensor& scaling_raw,
@@ -175,7 +179,8 @@ namespace lfs::training {
                                      bool readback_count = false,
                                      const ShellAdamState& adam_state = {},
                                      float max_flatness_ratio = 0.0f,
-                                     std::array<float, 3> up_axis = {0.0f, 0.0f, 0.0f});
+                                     std::array<float, 3> up_axis = {0.0f, 0.0f, 0.0f},
+                                     bool floater_only_mode = false);
 
         // Registers verified 3D visual-only Zone-B support points (from SLAM visual landmarks)
         // into the separate 0.25m visual support hash.
@@ -248,7 +253,9 @@ namespace lfs::training {
                                         core::Tensor* scaling_raw = nullptr,
                                         const core::Tensor* rotations_raw = nullptr,
                                         std::array<float, 3> up_axis = {0.0f, -1.0f, 0.0f},
-                                        bool enable_virtual_raised = false);
+                                        bool enable_virtual_raised = false,
+                                        bool carve_opaque = true,
+                                        float max_logit_to_suppress = 10.0f);
 
         void reset_freespace_counters(cudaStream_t stream = nullptr);
 

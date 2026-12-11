@@ -648,16 +648,19 @@ namespace lfs::training::kernels {
                         mu_b += pb * prior.rgb_sky[b * 3 + 2];
                     }
                 }
-                if (p_max <= 0.05f) {
-                    // Direction was never parallax-verified as sky (e.g., valley fog, low mountains, buildings).
+                const bool has_prior_bin = (p_max > 0.05f);
+                if (!has_prior_bin && elev_sin <= 0.10f) {
+                    // Low-elevation direction never parallax-verified as sky (valley fog, low mountains, buildings).
                     raw_state_out[idx] = 255u;
                     clear_sky_out[idx] = 0u;
                     continue;
                 }
-                const float inv_ps = 1.0f / fmaxf(p_sum, 1e-6f);
-                mu_r *= inv_ps;
-                mu_g *= inv_ps;
-                mu_b *= inv_ps;
+                if (has_prior_bin) {
+                    const float inv_ps = 1.0f / fmaxf(p_sum, 1e-6f);
+                    mu_r *= inv_ps;
+                    mu_g *= inv_ps;
+                    mu_b *= inv_ps;
+                }
 
                 // Evaluate current full sky color (SH3 + gated residual map) for this ray direction.
                 float basis[K];
@@ -717,14 +720,31 @@ namespace lfs::training::kernels {
                     max_grad_sq = fmaxf(max_grad_sq, 0.5f * g2);
                 }
 
-                const float diff_mu = sqrtf(((r - mu_r) * (r - mu_r) + (g - mu_g) * (g - mu_g) + (b - mu_b) * (b - mu_b)) / 3.0f);
                 const float diff_bg = sqrtf(((r - bg_r) * (r - bg_r) + (g - bg_g) * (g - bg_g) + (b - bg_b) * (b - bg_b)) / 3.0f);
+                const bool is_smooth = (max_grad_sq < 0.018f * 0.018f);
+
+                if (!has_prior_bin) {
+                    // High-elevation (>~6 deg) smooth bright overcast/canyon sky missed by the sparse parallax
+                    // prior (e.g. deep moats/streets): match against the learned sky dome so we don't seal
+                    // open sky with random B/W noise and grow collapsing white sky-cloud sheets.
+                    const bool neutral_bright_sky =
+                        (lum >= 0.65f && (lum - cmin) <= 0.22f * lum && (r - b) < 0.10f);
+                    if (is_smooth && neutral_bright_sky && diff_bg < 0.22f) {
+                        raw_state_out[idx] = 0u;
+                        clear_sky_out[idx] = (diff_bg < 0.15f) ? 1u : 0u;
+                    } else {
+                        raw_state_out[idx] = 255u;
+                        clear_sky_out[idx] = 0u;
+                    }
+                    continue;
+                }
+
+                const float diff_mu = sqrtf(((r - mu_r) * (r - mu_r) + (g - mu_g) * (g - mu_g) + (b - mu_b) * (b - mu_b)) / 3.0f);
                 const float mu_lum = fmaxf(mu_r, fmaxf(mu_g, mu_b));
 
                 // Saturated solar disk / bright aureole above horizon inside parallax-verified sky bin.
                 const bool is_sat_sky = (elev_sin > 0.04f && p_max > 0.20f && lum >= 0.92f && cmin >= 0.82f);
                 // Smooth sky matching parallax prior or current sky model and not much darker than sky prior.
-                const bool is_smooth = (max_grad_sq < 0.018f * 0.018f);
                 const bool color_ok = (fminf(diff_mu, diff_bg) < 0.22f) && (lum >= 0.72f * mu_lum);
                 // High-elevation cirrus/cumulus clouds in open sky: once R_sky is active, absorb them
                 // (including moving clouds where multi-view variance lowered p_max below 0.25 and crisp

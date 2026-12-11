@@ -831,8 +831,14 @@ namespace lfs::training {
         [[nodiscard]] lfs::Status fit_model_inside_skybox(int terminal_iteration);
         void initialize_lidar_priors(bool want_depth_priors, bool want_normal_priors);
         void clear_lidar_buffers();
+        static constexpr int kLidarPriorStride = 4;
+        [[nodiscard]] bool lidar_surface_clamp_active(int iter) const;
+        [[nodiscard]] bool lidar_depth_prior_active(int iter) const;
+        [[nodiscard]] bool lidar_prior_step_due(int iter) const;
+        [[nodiscard]] float effective_lidar_flatness_ratio(int iter, float configured_ratio) const;
         size_t enforce_lidar_support_shell(
             const lfs::core::param::OptimizationParameters& step_params,
+            int iter,
             bool readback_count = false);
         // Whether the camera stands inside the crop box (host pose, no device read).
         [[nodiscard]] bool cropbox_contains_camera(const lfs::core::Camera& camera) const;
@@ -1055,6 +1061,7 @@ namespace lfs::training {
         int pipelined_prior_target_height_ = 0;
         bool pipelined_depth_own_size_ = false;
         bool pipelined_normal_own_size_ = false;
+        std::optional<bool> pipelined_prior_step_hint_ = std::nullopt;
 
         // Bilateral grid for appearance modeling (optional)
         std::unique_ptr<BilateralGrid> bilateral_grid_;
@@ -1240,6 +1247,15 @@ namespace lfs::training {
         int last_freespace_sweep_iter_ = 0;
         core::Tensor lidar_depth_buffer_;
         core::Tensor lidar_normal_buffer_;
+        core::Tensor lidar_fused_depth_buffer_;
+        core::Tensor lidar_fused_depth_weight_;
+        core::Tensor lidar_fused_normal_buffer_;
+        core::Tensor lidar_fused_normal_weight_;
+        std::unordered_map<int, lfs::training::kernels::DepthAnchor> lidar_mono_depth_anchors_;
+        std::unordered_map<int, int> lidar_mono_depth_anchor_attempts_;
+        int lidar_mono_depth_anchors_accepted_ = 0;
+        int lidar_mono_depth_anchors_rejected_ = 0;
+        std::optional<bool> lidar_mono_normals_aligned_;
         core::Tensor lidar_fg_mask_;
         core::Tensor lidar_fg_bwd_mask_;
         core::Tensor lidar_behind_porous_mask_;
