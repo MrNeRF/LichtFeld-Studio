@@ -612,6 +612,7 @@ TEST(CameraPoseOffsetsTest, TableAndExportUseTheScenePhotograph) {
     const auto overlapping_output = slam_staging / "cameras_refined";
     EXPECT_FALSE(write_scene_cameras_colmap(scene, slam_staging, overlapping_output, true));
     EXPECT_FALSE(std::filesystem::exists(overlapping_output));
+    ASSERT_TRUE(std::filesystem::create_directory(slam_output.parent_path()));
     const auto written_slam = write_scene_cameras_colmap(scene, slam_staging, slam_output, true);
     ASSERT_TRUE(written_slam) << lfs::format_for_developer(written_slam.error());
     EXPECT_TRUE(std::filesystem::is_regular_file(slam_output / "cameras.bin"));

@@ -209,6 +209,6 @@ namespace lfs::training {
         const lfs::core::Scene& scene,
         const std::filesystem::path& dataset_path,
         const std::filesystem::path& output_sparse_path,
-        bool from_slam_handoff = false);
+        bool colmap_from_scene = false);
 
 } // namespace lfs::training

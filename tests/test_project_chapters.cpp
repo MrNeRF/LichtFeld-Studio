@@ -544,9 +544,8 @@ namespace {
 
         snapshot.dataset.colmap_from_scene = false;
         ASSERT_TRUE(parsed.set_snapshot(snapshot));
-        EXPECT_FALSE(require_result(parsed.snapshot()).dataset.colmap_from_scene);
-
-        EXPECT_TRUE(require_result(parsed.dom().remove("dataset.colmap_from_scene")));
+        EXPECT_FALSE(parsed.dom().get_json("dataset.colmap_from_scene").has_value());
+        EXPECT_FALSE(snapshot.dataset.to_json().contains("colmap_from_scene"));
         auto legacy_chapter = require_result(ParametersChapter::from_bytes(parsed.to_bytes()));
         EXPECT_FALSE(require_result(legacy_chapter.snapshot()).dataset.colmap_from_scene);
     }

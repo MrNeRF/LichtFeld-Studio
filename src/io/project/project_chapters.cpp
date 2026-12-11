@@ -3421,7 +3421,7 @@ namespace lfs::io::project {
         }
 
         Json dataset_json(const lfs::core::param::DatasetConfig& value) {
-            return Json{
+            Json result{
                 {"images", value.images},
                 {"resize_factor", value.resize_factor},
                 {"test_every", value.test_every},
@@ -3429,12 +3429,14 @@ namespace lfs::io::project {
                 {"timelapse_every", value.timelapse_every},
                 {"max_width", value.max_width},
                 {"min_track_length", value.min_track_length},
-                {"colmap_from_scene", value.colmap_from_scene},
                 {"invert_masks", value.invert_masks},
                 {"mask_threshold", value.mask_threshold},
                 {"centralize_dataset", value.centralize_dataset},
                 {"loading_params", ordered_json_from(value.loading_params.to_json())},
             };
+            if (value.colmap_from_scene)
+                result["colmap_from_scene"] = true;
+            return result;
         }
 
         lfs::Result<lfs::core::param::DatasetConfig> parse_dataset_json(
@@ -3830,6 +3832,8 @@ namespace lfs::io::project {
             merged.erase("ppisp_sidecar_path");
             merged.erase("config_file");
             merged.erase("headless");
+            if (path == "dataset" && !known.contains("colmap_from_scene"))
+                merged.erase("colmap_from_scene");
             return dom_.set_json(path, std::move(merged));
         };
         if (auto result =
