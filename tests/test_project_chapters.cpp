@@ -1297,14 +1297,15 @@ namespace {
         snapshot.mcmc_current.iterations = 1234;
         snapshot.dataset.images = "images_4";
         snapshot.dataset.test_every = 8;
+        snapshot.dataset.dataloader_seed = 123;
         snapshot.dataset.loading_params.use_cpu_memory = false;
 
-        // As parsed from: --headless -o out --images images --test-every 4
+        // As parsed from: --headless -o out --images images --test-every 4 --dataloader-seed 999
         lfs::core::param::TrainingParameters params;
         params.optimization.headless = true;
         params.dataset.output_path = "out";
         params.dataset.output_path_explicit = true;
-        params.overrides.dataset_json = R"({"images":"images","test_every":4})";
+        params.overrides.dataset_json = R"({"images":"images","test_every":4,"dataloader_seed":999})";
 
         adopt_project_training_parameters(params, snapshot, "/data/scene", "images_4", {}, {});
 
@@ -1317,6 +1318,7 @@ namespace {
         // Explicit CLI dataset flags win over stored values.
         EXPECT_EQ(params.dataset.images, "images");
         EXPECT_EQ(params.dataset.test_every, 4);
+        EXPECT_EQ(params.dataset.dataloader_seed, 999);
         // Resolved dataset location and CLI output location are kept.
         EXPECT_EQ(params.dataset.data_path, std::filesystem::path("/data/scene"));
         EXPECT_EQ(params.dataset.output_path, std::filesystem::path("out"));

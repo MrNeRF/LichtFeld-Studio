@@ -3963,3 +3963,44 @@ TEST(SlamCliProgressTest, ComputesMonotonicPhaseProgressAndFormatsStages) {
     EXPECT_NEAR(lfs::app::computeSlamCliProgress(snap, p, true), 0.98f, 1e-4f);
     EXPECT_FLOAT_EQ(lfs::app::computeSlamCliProgress(snap, p, false), 1.0f);
 }
+
+TEST(ArgumentParserTest, DataloaderSeedParsedValidatedAndSerialized) {
+    {
+        const char* argv[]{"LichtFeld-Studio"};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_EQ((*parsed)->dataset.dataloader_seed, 42);
+        EXPECT_FALSE((*parsed)->overrides.has_dataset_key("dataloader_seed"));
+    }
+
+    {
+        const char* argv[]{"LichtFeld-Studio", "--dataloader-seed", "0"};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_EQ((*parsed)->dataset.dataloader_seed, 0);
+        EXPECT_TRUE((*parsed)->overrides.has_dataset_key("dataloader_seed"));
+    }
+
+    {
+        const char* argv[]{"LichtFeld-Studio", "--dataset-seed", "1337"};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_EQ((*parsed)->dataset.dataloader_seed, 1337);
+        EXPECT_TRUE((*parsed)->overrides.has_dataset_key("dataloader_seed"));
+    }
+
+    {
+        const char* argv[]{"LichtFeld-Studio", "--dataloader-seed", "-5"};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        EXPECT_FALSE(parsed);
+    }
+
+    // DatasetConfig JSON round-trip and legacy default fallback.
+    lfs::core::param::DatasetConfig cfg;
+    cfg.dataloader_seed = 777;
+    auto json = cfg.to_json();
+    EXPECT_EQ(json.at("dataloader_seed").get<int>(), 777);
+    EXPECT_EQ(lfs::core::param::DatasetConfig::from_json(json).dataloader_seed, 777);
+    json.erase("dataloader_seed");
+    EXPECT_EQ(lfs::core::param::DatasetConfig::from_json(json).dataloader_seed, 42);
+}

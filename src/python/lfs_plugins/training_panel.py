@@ -509,6 +509,9 @@ class TrainingPanel(Panel):
             "label_resize_factor", lambda: tr("training.dataset.resize_factor")
         )
         model.bind_func("label_max_width", lambda: tr("training.dataset.max_width"))
+        model.bind_func(
+            "label_dataloader_seed", lambda: tr("training.dataset.dataloader_seed")
+        )
         model.bind_func("label_cpu_cache", lambda: tr("training.dataset.cpu_cache"))
         model.bind_func(
             "label_use_16bit_color", lambda: tr("training.dataset.use_16bit_color")
@@ -1072,6 +1075,22 @@ class TrainingPanel(Panel):
 
         model.bind("max_width_str", max_width_getter, max_width_setter)
 
+        self._text_bufs["dataloader_seed_str"] = None
+
+        def dataloader_seed_getter():
+            if self._text_bufs["dataloader_seed_str"] is None:
+                self._text_bufs["dataloader_seed_str"] = (
+                    str(getattr(d(), "dataloader_seed", 42))
+                    if d() and d().has_params()
+                    else "42"
+                )
+            return self._text_bufs["dataloader_seed_str"]
+
+        def dataloader_seed_setter(v):
+            self._text_bufs["dataloader_seed_str"] = str(v)
+
+        model.bind("dataloader_seed_str", dataloader_seed_getter, dataloader_seed_setter)
+
         self._text_bufs["test_every_str"] = None
 
         def test_every_getter():
@@ -1152,6 +1171,13 @@ class TrainingPanel(Panel):
         if key == "max_width_str":
             return f"{d.max_width:,}" if d and d.has_params() else ""
 
+        if key == "dataloader_seed_str":
+            return (
+                str(getattr(d, "dataloader_seed", 42))
+                if d and d.has_params()
+                else "42"
+            )
+
         if key == "eval_mask_spec_str":
             return p.eval_mask if p and p.has_params() else ""
 
@@ -1183,6 +1209,8 @@ class TrainingPanel(Panel):
                 self._set_ppisp_activation_step(buf_val)
             elif prop == "max_width":
                 self._set_max_width(buf_val)
+            elif prop == "dataloader_seed":
+                self._set_dataloader_seed(buf_val)
             elif prop == "eval_mask_spec":
                 self._set_eval_mask_spec(buf_val)
             elif prop == "test_every":
@@ -1222,6 +1250,7 @@ class TrainingPanel(Panel):
         manual_fields = {
             "ppisp_activation_step_str": "optimization.ppisp_controller_activation_step",
             "max_width_str": "dataset.max_width",
+            "dataloader_seed_str": "dataset.dataloader_seed",
             "test_every_str": "dataset.test_every",
             "eval_mask_spec_str": "optimization.eval_mask",
             "new_step_str": None,
@@ -2359,6 +2388,19 @@ class TrainingPanel(Panel):
             return False
         return False
 
+    def _set_dataloader_seed(self, val_str):
+        d = lf.dataset_params()
+        if not d or not d.has_params():
+            return False
+        try:
+            val = int(_parse_num(str(val_str), int))
+            if 0 <= val <= 2147483647:
+                d.dataloader_seed = val
+                return True
+        except (ValueError, TypeError, RuntimeError):
+            return False
+        return False
+
     def _active_camera_count(self):
         get_scene = getattr(lf, "get_scene", None)
         if not callable(get_scene):
@@ -2695,6 +2737,16 @@ class TrainingPanel(Panel):
             self._text_bufs["max_width_str"] = f"{new_val:,}"
             if self._handle:
                 self._handle.dirty("max_width_str")
+        elif prop == "dataloader_seed":
+            d = lf.dataset_params()
+            if not d or not d.has_params():
+                return
+            current = int(getattr(d, "dataloader_seed", 42))
+            new_val = max(0, min(2147483647, current + direction))
+            d.dataloader_seed = new_val
+            self._text_bufs["dataloader_seed_str"] = str(new_val)
+            if self._handle:
+                self._handle.dirty("dataloader_seed_str")
         elif prop == "test_every":
             d = lf.dataset_params()
             if not d or not d.has_params():

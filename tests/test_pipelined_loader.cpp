@@ -1158,3 +1158,168 @@ TEST_F(PipelinedImageLoaderTest, ImmediateCpuDecodeStaysOnTheCallerStream) {
     EXPECT_LT(elapsed, std::chrono::seconds(2));
     EXPECT_EQ(loaded, expected);
 }
+
+TEST(PipelinedLoaderSampler, DeliversExactSeededOrderUnderParallelDecode) {
+    const lfs::test::licht::TemporaryDirectory directory("lfs-ordered-seeded-loader");
+    const auto empty = Tensor::zeros({0}, Device::CPU);
+
+    constexpr size_t kNumCameras = 16;
+    std::vector<std::shared_ptr<Camera>> cameras;
+    cameras.reserve(kNumCameras);
+    for (size_t i = 0; i < kNumCameras; ++i) {
+        // Mix small JPEGs and larger PNGs so parallel IO + cold workers finish
+        // out of sequence_id order unless PipelinedDataLoader reorders them.
+        const bool large_png = (i % 3 == 0);
+        const auto name = std::format("Cam{:03}_000001.{}", i + 1, large_png ? "png" : "jpg");
+        const auto path = directory.path / name;
+        const int side = large_png ? 256 : 16;
+        if (large_png) {
+            std::vector<uint8_t> pixels(static_cast<size_t>(side) * side * 3, static_cast<uint8_t>(i * 15));
+            ASSERT_TRUE(save_png(path, pixels.data(), side, side, 3, 8, 1));
+        } else {
+            save_image(path, Tensor::full({3, static_cast<size_t>(side), static_cast<size_t>(side)},
+                                          static_cast<float>(i) / 16.0f, Device::CPU));
+        }
+        cameras.push_back(std::make_shared<Camera>(
+            Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+            1.f, 1.f, .5f, .5f, empty, empty, CameraModelType::PINHOLE,
+            name, path, std::filesystem::path{}, side, side, static_cast<int>(i)));
+    }
+
+    auto make_config = [] {
+        PipelinedLoaderConfig cfg;
+        cfg.io_threads = 4;
+        cfg.cold_process_threads = 4;
+        cfg.prefetch_count = 8;
+        cfg.output_queue_size = 2; // Deliberately smaller than prefetch_count to test backpressure
+        cfg.use_gpu_jpeg_decode = false;
+        return cfg;
+    };
+
+    auto collect_names = [&](const uint64_t seed, const size_t steps, const size_t offset = 0) {
+        auto dataset = std::make_shared<lfs::training::CameraDataset>(
+            cameras, lfs::training::DatasetConfig{});
+        auto loader = lfs::training::create_infinite_pipelined_dataloader(
+            dataset, make_config(), {}, seed, offset);
+        std::vector<std::string> names;
+        names.reserve(steps);
+        for (size_t step = 0; step < steps; ++step) {
+            auto ex = loader->next();
+            EXPECT_TRUE(ex.has_value()) << "step=" << step;
+            if (!ex)
+                break;
+            names.push_back(ex->data.camera->image_name());
+            loader->observe_training_iteration(1.0, 0.0, step + 1);
+        }
+        return names;
+    };
+
+    constexpr size_t kSteps = kNumCameras * 3;
+    const auto run1 = collect_names(123, kSteps);
+    const auto run2 = collect_names(123, kSteps);
+    const auto run_diff_seed = collect_names(999, kSteps);
+
+    ASSERT_EQ(run1.size(), kSteps);
+    EXPECT_EQ(run1, run2);
+    EXPECT_NE(run1, run_diff_seed);
+
+    // Must match the exact InfiniteRandomSampler sequence step-for-step.
+    lfs::training::InfiniteRandomSampler expected_sampler(kNumCameras, 123, 0);
+    for (size_t step = 0; step < kSteps; ++step) {
+        const auto idx = expected_sampler.next(1);
+        ASSERT_TRUE(idx.has_value());
+        EXPECT_EQ(run1[step], cameras[idx->front()]->image_name()) << "diverged at step " << step;
+    }
+
+    // Resume from mid-stream offset must match the uninterrupted tail exactly.
+    constexpr size_t kResumeOffset = 19;
+    const auto resumed = collect_names(123, kSteps - kResumeOffset, kResumeOffset);
+    ASSERT_EQ(resumed.size(), kSteps - kResumeOffset);
+    for (size_t i = 0; i < resumed.size(); ++i) {
+        EXPECT_EQ(resumed[i], run1[kResumeOffset + i]) << "resume diverged at offset " << i;
+    }
+
+    // restart() must deliver the newly seeded sequence cleanly from step 0 of the new sampler.
+    {
+        auto dataset = std::make_shared<lfs::training::CameraDataset>(
+            cameras, lfs::training::DatasetConfig{});
+        auto loader = lfs::training::create_infinite_pipelined_dataloader(
+            dataset, make_config(), {}, 123, 0);
+        for (size_t step = 0; step < 5; ++step) {
+            auto ex = loader->next();
+            ASSERT_TRUE(ex.has_value());
+            EXPECT_EQ(ex->data.camera->image_name(), run1[step]);
+        }
+        loader->restart(lfs::training::InfiniteRandomSampler(kNumCameras, 999, 0));
+        for (size_t step = 0; step < kNumCameras; ++step) {
+            auto ex = loader->next();
+            ASSERT_TRUE(ex.has_value());
+            EXPECT_EQ(ex->data.camera->image_name(), run_diff_seed[step]) << "restart diverged at step " << step;
+        }
+    }
+}
+
+TEST(PipelinedLoaderSampler, DifferentFramesWithDifferentInputOrdersYieldSameCameraOrder) {
+    const lfs::test::licht::TemporaryDirectory frame_a_dir("lfs-frame-a-order");
+    const lfs::test::licht::TemporaryDirectory frame_b_dir("lfs-frame-b-order");
+    const auto empty = Tensor::zeros({0}, Device::CPU);
+
+    constexpr size_t kNumCameras = 12;
+    std::vector<std::shared_ptr<Camera>> frame_a_cameras;
+    std::vector<std::shared_ptr<Camera>> frame_b_cameras;
+
+    // Frame A lists cameras in ascending order with UIDs 0..11.
+    for (size_t i = 0; i < kNumCameras; ++i) {
+        const auto name = std::format("Cam{:03}_000001.jpg", i + 1);
+        const auto path = frame_a_dir.path / name;
+        save_image(path, Tensor::full({3, 16, 16}, 0.2f, Device::CPU));
+        frame_a_cameras.push_back(std::make_shared<Camera>(
+            Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+            1.f, 1.f, .5f, .5f, empty, empty, CameraModelType::PINHOLE,
+            name, path, std::filesystem::path{}, 16, 16, static_cast<int>(i)));
+    }
+
+    // Frame B lists the same cameras in a scrambled order with completely different UIDs
+    // and different image file contents/sizes.
+    const std::array<size_t, kNumCameras> scrambled{7, 2, 11, 0, 5, 9, 1, 10, 3, 8, 4, 6};
+    for (size_t pos = 0; pos < kNumCameras; ++pos) {
+        const size_t cam_num = scrambled[pos];
+        const auto name = std::format("Cam{:03}_000001.jpg", cam_num + 1);
+        const auto path = frame_b_dir.path / name;
+        const int side = (pos % 2 == 0) ? 32 : 16;
+        save_image(path, Tensor::full({3, static_cast<size_t>(side), static_cast<size_t>(side)}, 0.8f, Device::CPU));
+        frame_b_cameras.push_back(std::make_shared<Camera>(
+            Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+            1.f, 1.f, .5f, .5f, empty, empty, CameraModelType::PINHOLE,
+            name, path, std::filesystem::path{}, side, side, static_cast<int>(100 + pos)));
+    }
+
+    lfs::training::sort_cameras_for_deterministic_sampling(frame_a_cameras);
+    lfs::training::sort_cameras_for_deterministic_sampling(frame_b_cameras);
+
+    PipelinedLoaderConfig cfg;
+    cfg.io_threads = 4;
+    cfg.cold_process_threads = 4;
+    cfg.prefetch_count = 6;
+    cfg.output_queue_size = 2;
+    cfg.use_gpu_jpeg_decode = false;
+
+    for (const uint64_t seed : {0ULL, 42ULL, 2026ULL}) {
+        SCOPED_TRACE(seed);
+        auto ds_a = std::make_shared<lfs::training::CameraDataset>(
+            frame_a_cameras, lfs::training::DatasetConfig{});
+        auto ds_b = std::make_shared<lfs::training::CameraDataset>(
+            frame_b_cameras, lfs::training::DatasetConfig{});
+        auto loader_a = lfs::training::create_infinite_pipelined_dataloader(ds_a, cfg, {}, seed, 0);
+        auto loader_b = lfs::training::create_infinite_pipelined_dataloader(ds_b, cfg, {}, seed, 0);
+
+        for (size_t step = 0; step < kNumCameras * 3; ++step) {
+            const auto ex_a = loader_a->next();
+            const auto ex_b = loader_b->next();
+            ASSERT_TRUE(ex_a.has_value());
+            ASSERT_TRUE(ex_b.has_value());
+            EXPECT_EQ(ex_a->data.camera->image_name(), ex_b->data.camera->image_name())
+                << "Frame A and Frame B diverged at step " << step;
+        }
+    }
+}

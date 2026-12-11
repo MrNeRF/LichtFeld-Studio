@@ -251,6 +251,8 @@ namespace lfs::core {
                     return error;
                 if (auto error = check("min_track_length", "integer", is_json_int32))
                     return error;
+                if (auto error = check("dataloader_seed", "integer", is_json_int32))
+                    return error;
                 if (auto error = check("test_every", "integer", is_json_int32))
                     return error;
                 if (auto error = check("timelapse_images", "array of strings", [](const auto& v) { return v.is_array() && std::ranges::all_of(v, [](const auto& item) { return item.is_string(); }); }))
@@ -535,6 +537,8 @@ namespace lfs::core {
                     dataset.max_width = j["max_width"].get<int>();
                 if (j.contains("min_track_length"))
                     dataset.min_track_length = j["min_track_length"].get<int>();
+                if (j.contains("dataloader_seed"))
+                    dataset.dataloader_seed = j["dataloader_seed"].get<int>();
                 if (j.contains("test_every"))
                     dataset.test_every = j["test_every"].get<int>();
                 if (j.contains("timelapse_images"))
@@ -1472,6 +1476,8 @@ namespace lfs::core {
                 return std::format("max_width must be nonnegative (got {})", max_width);
             if (min_track_length < 0)
                 return std::format("min_track_length must be nonnegative (got {})", min_track_length);
+            if (dataloader_seed < 0)
+                return std::format("dataloader_seed must be nonnegative (got {})", dataloader_seed);
             if (!std::isfinite(mask_threshold) || mask_threshold < 0.0f || mask_threshold > 1.0f)
                 return std::format("dataset mask_threshold must be finite and within [0, 1] (got {})", mask_threshold);
             if (!std::isfinite(loading_params.min_cpu_free_memory_ratio) ||
@@ -2057,6 +2063,7 @@ namespace lfs::core {
             json["timelapse_every"] = timelapse_every;
             json["max_width"] = max_width;
             json["min_track_length"] = min_track_length;
+            json["dataloader_seed"] = dataloader_seed;
             if (colmap_from_scene)
                 json["colmap_from_scene"] = true;
             json["loading_params"] = loading_params.to_json();
@@ -2079,6 +2086,9 @@ namespace lfs::core {
             dataset.max_width = j.at("max_width").get<int>();
             if (j.contains("min_track_length")) {
                 dataset.min_track_length = j["min_track_length"].get<int>();
+            }
+            if (j.contains("dataloader_seed")) {
+                dataset.dataloader_seed = j["dataloader_seed"].get<int>();
             }
             dataset.colmap_from_scene = j.value("colmap_from_scene", false);
             dataset.test_every = j.at("test_every").get<int>();

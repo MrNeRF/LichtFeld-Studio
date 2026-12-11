@@ -912,6 +912,7 @@ namespace {
                                                                 {"8", 8}});
             ::args::ValueFlag<int> max_width(dataset_group, "max_width", "Max width of images in px; 0 disables the cap (default: 3840)", {"max-width"});
             ::args::ValueFlag<int> min_track_length(dataset_group, "min_track_length", "Minimum point track length for COLMAP sparse point import; 0 disables filtering", {"min-track-length"});
+            ::args::ValueFlag<int> dataloader_seed(dataset_group, "seed", "Seed controlling training image shuffle order (non-negative integer, default: 42)", {"dataloader-seed", "dataset-seed"});
             ::args::Flag no_cpu_cache(dataset_group, "no_cpu_cache", "Disable CPU memory caching (default: enabled)", {"no-cpu-cache"});
             ::args::Flag use_16bit(dataset_group, "use_16bit", "Train with 16-bit color images (HDR); caches losslessly as JPEG 2000 (default: 8-bit)", {"use-16bit"});
             ::args::ValueFlag<float> sharpen_amount(dataset_group, "amount", "Sharpen training images once as they are loaded and cached, 0 to 5: 0 = off, 0.25-0.5 = subtle, 1 = strong. Only brightness is sharpened; evaluation and the GT view keep the original photos (default: 0)", {"sharpen-amount"});
@@ -1649,6 +1650,12 @@ namespace {
                     return std::unexpected("ERROR: --min-track-length must be 0 or greater");
                 }
             }
+            if (dataloader_seed) {
+                int seed = ::args::get(dataloader_seed);
+                if (seed < 0) {
+                    return std::unexpected("ERROR: --dataloader-seed must be 0 or greater");
+                }
+            }
             if (!valid_mcp_port(per_launch_mcp_port)) {
                 return std::unexpected(kMcpPortRangeError);
             }
@@ -1763,6 +1770,7 @@ namespace {
                                         max_width_val = max_width ? std::optional<int>(::args::get(max_width)) : std::optional<int>(3840),
                                         max_width_explicit = static_cast<bool>(max_width),
                                         min_track_length_val = cli_option_present({"--min-track-length"}) ? std::optional<int>(::args::get(min_track_length)) : std::optional<int>(),
+                                        dataloader_seed_val = cli_option_present({"--dataloader-seed", "--dataset-seed"}) ? std::optional<int>(::args::get(dataloader_seed)) : std::optional<int>(),
                                         no_cpu_cache_flag = static_cast<bool>(no_cpu_cache),
                                         use_16bit_flag = static_cast<bool>(use_16bit),
                                         sharpen_kernel_val = cli_option_present({"--sharpen-kernel"}) ? std::optional<lfs::core::SharpenKernel>(::args::get(sharpen_kernel)) : std::optional<lfs::core::SharpenKernel>(),
@@ -1964,6 +1972,8 @@ namespace {
                 note_ds("max_width", max_width_explicit);
                 setVal(min_track_length_val, ds.min_track_length);
                 note_ds("min_track_length", min_track_length_val.has_value());
+                setVal(dataloader_seed_val, ds.dataloader_seed);
+                note_ds("dataloader_seed", dataloader_seed_val.has_value());
                 if (no_cpu_cache_flag)
                     ds.loading_params.use_cpu_memory = false;
                 setFlag(use_16bit_flag, ds.loading_params.use_16bit_color);

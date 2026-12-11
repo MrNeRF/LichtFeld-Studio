@@ -390,6 +390,8 @@ namespace lfs::vis {
             dataset_config_.images = ds.images;
         if (ds.test_every > 0)
             dataset_config_.test_every = ds.test_every;
+        if (ds.dataloader_seed >= 0)
+            dataset_config_.dataloader_seed = ds.dataloader_seed;
         dataset_config_.loading_params = ds.loading_params;
         dataset_config_.timelapse_images = ds.timelapse_images;
         dataset_config_.timelapse_every = ds.timelapse_every;
