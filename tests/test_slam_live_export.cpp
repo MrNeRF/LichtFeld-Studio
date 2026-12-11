@@ -1,6 +1,5 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
-#include "licht_test_support.hpp"
 #include "../src/io/formats/colmap.hpp"
 #include "../src/slam/colmap_export.hpp"
 #include "../src/slam/depth.hpp"
@@ -12,6 +11,7 @@
 #include "../src/slam/rig_depth_schedule.hpp"
 #include "../src/slam/sparse_point_buffer.hpp"
 #include "../src/slam/tracker.hpp"
+#include "licht_test_support.hpp"
 #include <Eigen/Geometry>
 #include <algorithm>
 #include <array>
