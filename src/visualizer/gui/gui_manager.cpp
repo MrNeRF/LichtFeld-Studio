@@ -9743,17 +9743,46 @@ namespace lfs::vis::gui {
                 if (asyncTasks().deferUntilSceneReplacement([event = std::move(event)] { event.emit(); }))
                     return;
             }
+            const std::vector<std::filesystem::path> video_paths =
+                !e.paths.empty() ? e.paths : std::vector<std::filesystem::path>{e.path};
+            if (video_paths.empty() || video_paths.front().empty())
+                return;
             const std::string extract = LOC("video_extractor.title");
             const std::string track = LOC("slam.panel_title");
             core::ModalRequest request;
-            request.title = LOC("file_drop.open_video");
-            request.body_rml = escapeRmlText(core::path_to_utf8(e.path.filename()));
+            request.title = video_paths.size() > 1
+                                ? LOCF("file_drop.open_videos", video_paths.size())
+                                : LOC("file_drop.open_video");
+            if (video_paths.size() == 1) {
+                request.body_rml = escapeRmlText(core::path_to_utf8(video_paths.front().filename()));
+            } else {
+                constexpr std::size_t MAX_DISPLAY = 5;
+                const std::size_t display_count = std::min(video_paths.size(), MAX_DISPLAY);
+                std::string body;
+                for (std::size_t i = 0; i < display_count; ++i) {
+                    body += std::format("<div class=\"content-row\">{}</div>",
+                                        escapeRmlText(core::path_to_utf8(video_paths[i].filename())));
+                }
+                if (video_paths.size() > MAX_DISPLAY) {
+                    body += std::format("<div class=\"content-row\">{}</div>",
+                                        escapeRmlText(LOCF("file_drop.and_more_videos", video_paths.size() - MAX_DISPLAY)));
+                }
+                request.body_rml = std::move(body);
+            }
             request.buttons = {{extract, "primary"}, {track, "secondary"}, {LOC("common.cancel"), "secondary"}};
-            request.on_result = [path = e.path, extract, track](const core::ModalResult& result) {
-                if (result.button_label == extract)
-                    cmd::ShowVideoExtractor{.video_path = path}.emit();
-                else if (result.button_label == track)
-                    cmd::OpenSlamCapture{.path = path}.emit();
+            request.on_result = [video_paths, extract, track](const core::ModalResult& result) {
+                const auto primary = video_paths.front();
+                if (result.button_label == extract) {
+                    cmd::ShowVideoExtractor{
+                        .video_path = primary,
+                        .video_paths = video_paths.size() > 1 ? video_paths : std::vector<std::filesystem::path>{}}
+                        .emit();
+                } else if (result.button_label == track) {
+                    cmd::OpenSlamCapture{
+                        .path = primary,
+                        .paths = video_paths.size() > 1 ? video_paths : std::vector<std::filesystem::path>{}}
+                        .emit();
+                }
             };
             enqueueModal(std::move(request));
         });
@@ -9766,9 +9795,18 @@ namespace lfs::vis::gui {
                 LOG_ERROR("Video extractor widget is not available");
                 return;
             }
-            if (!video_widget_->openVideoPath(e.video_path)) {
-                LOG_WARN("Failed to open dropped video in extractor: {}",
-                         lfs::core::path_to_utf8(e.video_path));
+            const std::vector<std::filesystem::path> video_paths =
+                !e.video_paths.empty() ? e.video_paths : std::vector<std::filesystem::path>{e.video_path};
+            if (video_paths.size() > 1) {
+                if (!video_widget_->openVideoPaths(video_paths)) {
+                    LOG_WARN("Failed to open {} dropped videos in extractor (first: {})",
+                             video_paths.size(), lfs::core::path_to_utf8(video_paths.front()));
+                }
+            } else if (!video_paths.empty() && !video_paths.front().empty()) {
+                if (!video_widget_->openVideoPath(video_paths.front())) {
+                    LOG_WARN("Failed to open dropped video in extractor: {}",
+                             lfs::core::path_to_utf8(video_paths.front()));
+                }
             }
         });
 

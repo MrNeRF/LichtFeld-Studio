@@ -79,6 +79,7 @@ namespace lfs::gui {
 
         [[nodiscard]] bool isVideoPlaying() const override;
         [[nodiscard]] bool openVideoPath(const std::filesystem::path& path) override;
+        [[nodiscard]] bool openVideoPaths(const std::vector<std::filesystem::path>& paths) override;
         void shutdown() override;
         void suspendInput() override;
         [[nodiscard]] bool supportsDirectDraw() const override { return true; }

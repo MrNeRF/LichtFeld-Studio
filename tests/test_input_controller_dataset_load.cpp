@@ -339,17 +339,34 @@ namespace lfs::vis {
         EXPECT_NE(failure->error.find("Supported formats"), std::string::npos);
     }
 
-    TEST_F(InputControllerDatasetLoadTest, TwoVideosOpenMultiVideoSlamCapture) {
+    TEST_F(InputControllerDatasetLoadTest, TwoVideosRequestActionChoice) {
+        expectNoImmediateVideoAction();
         Viewport viewport(200, 200);
         InputController controller(nullptr, viewport);
-        std::vector<core::events::cmd::OpenSlamCapture> opened;
+        std::vector<core::events::cmd::ChooseVideoDropAction> choices;
         std::optional<core::events::state::FileDropFailed> failure;
-        core::events::cmd::OpenSlamCapture::when([&](const auto& e) { opened.push_back(e); });
+        core::events::cmd::ChooseVideoDropAction::when([&](const auto& e) { choices.push_back(e); });
         core::events::state::FileDropFailed::when([&](const auto& e) { failure = e; });
         const auto first = std::filesystem::temp_directory_path() / "drop_first.mp4";
         const auto second = std::filesystem::temp_directory_path() / "drop_second.MOV";
         controller.handleFileDrop({lfs::core::path_to_utf8(second), lfs::core::path_to_utf8(first)});
         EXPECT_FALSE(failure.has_value());
+        ASSERT_EQ(choices.size(), 1u);
+        EXPECT_EQ(choices.front().path, first);
+        EXPECT_EQ(choices.front().paths, (std::vector<std::filesystem::path>{first, second}));
+    }
+
+    TEST_F(InputControllerDatasetLoadTest, MultipleInsvVideosOpenSlamCaptureDirectly) {
+        Viewport viewport(200, 200);
+        InputController controller(nullptr, viewport);
+        std::vector<core::events::cmd::OpenSlamCapture> opened;
+        bool choice_requested = false;
+        core::events::cmd::OpenSlamCapture::when([&](const auto& e) { opened.push_back(e); });
+        core::events::cmd::ChooseVideoDropAction::when([&](const auto&) { choice_requested = true; });
+        const auto first = std::filesystem::temp_directory_path() / "rig_0.insv";
+        const auto second = std::filesystem::temp_directory_path() / "rig_1.insv";
+        controller.handleFileDrop({lfs::core::path_to_utf8(second), lfs::core::path_to_utf8(first)});
+        EXPECT_FALSE(choice_requested);
         ASSERT_EQ(opened.size(), 1u);
         EXPECT_EQ(opened.front().path, first);
         EXPECT_EQ(opened.front().paths, (std::vector<std::filesystem::path>{first, second}));

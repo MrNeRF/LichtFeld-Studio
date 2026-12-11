@@ -2250,6 +2250,30 @@ namespace {
         EXPECT_EQ(params[1].output_dir, output_root / "dropped");
     }
 
+    TEST_F(VideoExtractorNamingUiTest, DroppedMultipleVideosOpenInBatch) {
+        TempDir temp("batch_multi_drop");
+        const auto first = temp.path / "first.mp4";
+        const auto second = temp.path / "second.mp4";
+        const auto output_root = temp.path / "output";
+        ASSERT_TRUE(writeProbedVideoWithRate(first, "mp4", AV_CODEC_ID_MPEG4, 4, 0, 30, 1));
+        ASSERT_TRUE(writeProbedVideoWithRate(second, "mp4", AV_CODEC_ID_MPEG4, 4, 0, 30, 1));
+
+        ASSERT_TRUE(dialog->openVideoPaths({first, second}));
+        ASSERT_TRUE(NamingAccess::waitForBatchProbes(*dialog));
+        EXPECT_EQ(NamingAccess::batchItemCount(*dialog), 2u);
+        EXPECT_TRUE(NamingAccess::outputPath(*dialog).empty());
+
+        NamingAccess::outputRoot(*dialog, output_root);
+        std::vector<lfs::gui::VideoExtractionParams> params;
+        std::string error;
+        ASSERT_TRUE(NamingAccess::buildBatch(*dialog, params, error)) << error;
+        ASSERT_EQ(params.size(), 2u);
+        EXPECT_EQ(params[0].video_path, first.lexically_normal());
+        EXPECT_EQ(params[1].video_path, second.lexically_normal());
+        EXPECT_EQ(params[0].output_dir, output_root / "first");
+        EXPECT_EQ(params[1].output_dir, output_root / "second");
+    }
+
     TEST_F(VideoExtractorNamingUiTest, SecondBrowseSelectionPromotesTheExistingVideoToABatch) {
         TempDir temp("batch_second_browse");
         const auto first = temp.path / "clip.mp4";

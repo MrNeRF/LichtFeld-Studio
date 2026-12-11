@@ -132,8 +132,6 @@ class CaptureRailPanel(Panel):
         b("suggestion_pending", lambda: st().suggestion is not None and not st().suggestion_accepted)
         b("suggestion_text", self._suggestion_text)
         b("suggestion_hint", self._suggestion_hint)
-        b("export_frames_busy", lambda: st().loading or st().export_frames_future is not None)
-        b("export_frames_status", lambda: st().export_frames_status)
 
         # Stage 3: Unified Mask
         b("mask_busy", lambda: st().sam.busy or st()._active_range_job is not None)
@@ -232,7 +230,6 @@ class CaptureRailPanel(Panel):
             "reset_range": lambda: st().reset_range(),
             "accept_suggestion": lambda: st().accept_suggestion(),
             "restore_span": lambda: st().restore_excluded(),
-            "export_frames": lambda: st().export_frames(),
             "start_slam": lambda: st().start_slam(),
             "pause_slam": lambda: st().pause_slam(),
             "stop_slam": lambda: st().stop_slam(),

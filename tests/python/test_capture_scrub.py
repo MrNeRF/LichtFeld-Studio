@@ -805,7 +805,6 @@ def test_late_preview_cloud_ignored_while_slam_session_active():
     done_job.result.return_value = ("pts", "cols", (0.0, 1.0))
     studio._jobs = {"cloud": done_job}
     studio._preview_analysis = None
-    studio.export_frames_future = None
     studio._show_device_preview = Mock()
     studio.session = object()  # active SLAM session
 

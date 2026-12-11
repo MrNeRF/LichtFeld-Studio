@@ -1097,29 +1097,18 @@ def test_capture_reset_starts_analysis_for_replacement_before_stale_job_finishes
     assert ctrl._preview_analysis is None
 
 
-def test_capture_replacement_blocks_export_and_edits(capture_modules, monkeypatch):
+def test_capture_replacement_blocks_edits_and_omits_range_frame_export(capture_modules):
     ctrl = capture_modules.controller.CaptureController()
     ctrl.source = Mock()
     ctrl.capture_range = Mock()
     ctrl.loading = True
     ctrl.set_in(1.0)
     ctrl.clear_sam()
-    ctrl.export_frames("output")
 
     ctrl.capture_range.set_in.assert_not_called()
-    ctrl.source.export_frames.assert_not_called()
-    assert ctrl.export_frames_future is None
-
-    ctrl.loading = False
-    ctrl.pool = Mock()
-
-    def choose_folder():
-        ctrl.source = Mock()
-        return "output"
-
-    monkeypatch.setattr(capture_modules.lf.ui, "open_folder_dialog", choose_folder, raising=False)
-    ctrl.export_frames()
-    ctrl.pool.submit.assert_not_called()
+    assert not hasattr(ctrl, "export_frames")
+    rail_rml = (ROOT / "src/visualizer/gui/rmlui/resources/capture_rail.rml").read_text(encoding="utf-8")
+    assert "export_frames" not in rail_rml
 
 
 def test_capture_discard_confirmation_is_bound_to_source(capture_modules, monkeypatch):

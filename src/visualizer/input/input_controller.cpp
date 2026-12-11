@@ -3454,6 +3454,26 @@ namespace lfs::vis {
 
             auto bundle = lfs::core::classify_slam_capture_drop(dropped_paths);
             if (bundle.is_clean_slam_drop()) {
+                const bool all_plain_videos =
+                    !bundle.videos.empty() &&
+                    bundle.mcap_paths.empty() &&
+                    bundle.image_sequence_dirs.empty() &&
+                    !bundle.has_auxiliary_slam_inputs() &&
+                    std::ranges::all_of(dropped_paths, [](const std::filesystem::path& p) {
+                        std::error_code ec;
+                        if (lfs::core::native_fs::is_directory(p, ec))
+                            return false;
+                        return lfs::io::video::is_supported_video_extension(
+                            lfs::core::path_to_utf8(p.extension()));
+                    });
+                if (all_plain_videos && !gui::PanelRegistry::instance().is_panel_enabled("lfs.slam")) {
+                    const auto primary = bundle.videos.front();
+                    cmd::ChooseVideoDropAction{
+                        .path = primary,
+                        .paths = std::move(bundle.videos)}
+                        .emit();
+                    return;
+                }
                 std::filesystem::path primary;
                 std::vector<std::filesystem::path> capture_paths;
                 if (!bundle.videos.empty()) {

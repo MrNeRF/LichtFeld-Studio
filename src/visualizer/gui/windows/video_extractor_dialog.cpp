@@ -367,6 +367,14 @@ namespace lfs::gui {
         return openVideo(path);
     }
 
+    bool VideoExtractorDialog::openVideoPaths(const std::vector<std::filesystem::path>& paths) {
+        if (paths.empty())
+            return false;
+        if (paths.size() == 1)
+            return openVideoPath(paths.front());
+        return addBatchVideos(paths);
+    }
+
     void VideoExtractorDialog::preloadDirect(const float w, const float h,
                                              const lfs::vis::gui::PanelDrawContext& ctx,
                                              const float clip_y_min,

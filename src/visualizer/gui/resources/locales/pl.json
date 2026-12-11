@@ -1863,6 +1863,8 @@
   },
   "file_drop": {
     "open_video": "Otwórz film",
+    "open_videos": "Otwórz filmy ({})",
+    "and_more_videos": "... i jeszcze {}",
     "drop_video_project_separately": "Upuszczaj filmy i projekty osobno. Wymienione elementy nie zostały otwarte.",
     "supported_formats_detail": "Obsługiwane formaty: .licht, .ply, .sog, .ssog, lod-meta.json, .spz, .rad, .usd, .usda, .usdc, .usdz, .obj, .fbx, .gltf, .glb, .stl, .dae, .hdr, .exr, .json, .resume, {}, .insv, .osv, .mcap lub katalogi zestawów danych/nagrań",
     "blocked_during_training": "Zatrzymaj trening przed załadowaniem nowej sceny.",
@@ -4358,8 +4360,6 @@
     "stop_slam": "Zatrzymaj SLAM",
     "train_3dgs": "Trenuj 3DGS",
     "exporting_scene": "Przygotowywanie sceny do trenowania…",
-    "export_frames": "Export frames…",
-    "export_frames_done": "Exported frames",
     "range_in": "In",
     "range_out": "Out",
     "range_exclude": "Exclude (X)",

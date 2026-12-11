@@ -168,10 +168,6 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.suggestion_accepted = False
         self.density = "all"
 
-        # Stage 2 frame extraction
-        self.export_frames_future = None
-        self.export_frames_status = ""
-
         # Timeline dock state
         self.timeline_mode = "range"
         self.timeline_visible = True
@@ -442,7 +438,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         return {"circle": is_fisheye, "rim": is_fisheye, "operator": False}
 
     def source_change_blocked(self) -> bool:
-        return (self.loading or self._people_range is not None or self.export_frames_future is not None or self.slam_phase in ("starting", "running", "finishing")
+        return (self.loading or self._people_range is not None or self.slam_phase in ("starting", "running", "finishing")
                 or self.handoff_phase in ("exporting", "loading", "settling"))
 
     def _confirm_source_change(self, action) -> None:
@@ -1032,17 +1028,6 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 elif not self.loading:
                     self._start_preview_analysis()
 
-        if self.export_frames_future is not None and self.export_frames_future.done():
-            fut, self.export_frames_future = self.export_frames_future, None
-            try:
-                res = fut.result()
-                n = int(res.get("written_frames", 0))
-                out = res.get("output_dir", "")
-                self.export_frames_status = f"Exported {n:,} frames to {out}"
-            except Exception as error:
-                self.export_frames_status = f"Frame export failed: {error}"
-            changed = True
-
         return changed
 
     def _show_device_preview(self, pos_t: lf.Tensor, col_t: lf.Tensor, bounds) -> None:
@@ -1554,21 +1539,6 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def kept_set(self) -> set[int]:
         return set(self.kept_indices())
-
-    def export_frames(self, output_dir: str | None = None) -> None:
-        src = self.source
-        if self.loading or src is None or self.export_frames_future is not None:
-            return
-        if not output_dir:
-            output_dir = lf.ui.open_folder_dialog()
-        if not output_dir or self.loading or self.source is not src or self.export_frames_future is not None:
-            return
-        rng = self._copy_capture_range()
-        self.export_frames_status = "Exporting frames…"
-        fut = self.pool.submit(src.export_frames, rng, str(output_dir), "jpg", 95)
-        fut.add_done_callback(lambda _f: lf.ui.request_redraw())
-        self.export_frames_future = fut
-        self.touch()
 
     def _copy_capture_range(self):
         rng = lf.capture.CaptureRange()
@@ -2457,7 +2427,6 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             or self._active_range_job is not None
             or self.slam_phase in ("starting", "running", "finishing")
             or self.handoff_phase in ("exporting", "loading", "settling")
-            or self.export_frames_future is not None
             or self._proposal_future is not None
         )
         if busy:

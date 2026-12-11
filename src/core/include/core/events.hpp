@@ -81,8 +81,8 @@ namespace lfs::core {
             EVENT(ImportColmapCameras, std::filesystem::path sparse_path;);
             EVENT(LoadConfigFile, std::filesystem::path path;);
             EVENT(ShowNewProjectDialog, std::filesystem::path source_path;);
-            EVENT(ChooseVideoDropAction, std::filesystem::path path;);
-            EVENT(ShowVideoExtractor, std::filesystem::path video_path;);
+            EVENT(ChooseVideoDropAction, std::filesystem::path path; std::vector<std::filesystem::path> paths = {};);
+            EVENT(ShowVideoExtractor, std::filesystem::path video_path; std::vector<std::filesystem::path> video_paths = {};);
             EVENT(OpenSlamCapture, std::filesystem::path path; bool auto_start = false; std::vector<std::filesystem::path> paths = {}; std::filesystem::path calibration_path = {}; std::vector<std::filesystem::path> mask_paths = {};);
             EVENT(ShowResumeCheckpointPopup, std::filesystem::path checkpoint_path;);
             EVENT(NewProject, bool discard_changes = false; bool stop_training = false;);
