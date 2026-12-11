@@ -18,6 +18,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <format>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -1101,13 +1102,11 @@ namespace lfs::core {
             const auto better = [](const Candidate& a, const Candidate& b) {
                 return a.score == b.score ? a.row < b.row : a.score > b.score;
             };
-            std::vector<Candidate> candidates;
-            candidates.reserve(input.size());
-            std::vector<float> live_opacity;
-            live_opacity.reserve(input.size());
-            // Clip -1 has its own slot for rows active throughout playback.
-            std::vector<std::optional<Candidate>> clip_best(timeline ? timeline->clips.size() + 1 : 0);
+            // Slot zero holds rows that are active throughout playback.
+            std::vector<std::vector<Candidate>> clips(timeline ? timeline->clips.size() + 1 : 1);
+            size_t live_count = 0;
             const auto collect = [&](const size_t first, const size_t count, const int clip) {
+                auto& candidates = clips[static_cast<size_t>(clip + 1)];
                 for (size_t row = first; row < first + count; ++row) {
                     if (!deleted.empty() && deleted[row])
                         continue;
@@ -1119,14 +1118,8 @@ namespace lfs::core {
                     float score = std::log(std::max(alpha, kMinProb)) + std::max({x + y, x + z, y + z});
                     if (!std::isfinite(score))
                         score = -std::numeric_limits<float>::infinity();
-                    const Candidate candidate{row, alpha, score};
-                    candidates.push_back(candidate);
-                    live_opacity.push_back(std::isfinite(alpha) ? alpha : 0.0f);
-                    if (timeline) {
-                        auto& best = clip_best[static_cast<size_t>(clip + 1)];
-                        if (!best || better(candidate, *best))
-                            best = candidate;
-                    }
+                    candidates.push_back({row, alpha, score});
+                    ++live_count;
                 }
             };
             if (timeline) {
@@ -1138,31 +1131,49 @@ namespace lfs::core {
             } else {
                 collect(0, input.size(), -1);
             }
-            if (candidates.empty())
+            if (live_count == 0)
                 throw std::invalid_argument("Splat simplify: input has no visible gaussians");
 
-            const auto target = static_cast<size_t>(target_count_for(static_cast<int>(candidates.size()), options.ratio));
-            const float threshold = std::min(options.opacity_prune_threshold, median_of(std::move(live_opacity)));
+            const auto target = static_cast<size_t>(target_count_for(static_cast<int>(live_count), options.ratio));
+            const auto populated = static_cast<size_t>(std::ranges::count_if(clips, [](const auto& c) { return !c.empty(); }));
+            if (populated > target)
+                throw std::invalid_argument(std::format("Splat simplify: target {} is below the minimum {} for the populated playback groups", target, populated));
+
+            // Give each populated clip one row. Apportion the remaining quota by
+            // live rows using cumulative rounding so the quotas sum to target.
+            const uint64_t remaining = target - populated;
+            const uint64_t capacity = live_count - populated;
+            uint64_t cumulative = 0;
+            uint64_t allocated = 0;
             std::vector<bool> keep(input.size(), false);
-            size_t kept = 0;
-            for (const auto& best : clip_best) {
-                if (best) {
-                    keep[best->row] = true;
-                    ++kept;
-                }
+            std::vector<float> opacities;
+            for (auto& candidates : clips) {
+                if (candidates.empty())
+                    continue;
+
+                cumulative += candidates.size() - 1;
+                const uint64_t next = capacity == 0 ? 0 : (cumulative * remaining + capacity / 2) / capacity;
+                const auto quota = static_cast<size_t>(1 + next - allocated);
+                allocated = next;
+
+                opacities.clear();
+                opacities.reserve(candidates.size());
+                for (const auto& c : candidates)
+                    opacities.push_back(std::isfinite(c.alpha) ? c.alpha : 0.0f);
+                const float threshold = std::min(options.opacity_prune_threshold, median_of(opacities));
+                const auto best = std::ranges::max_element(candidates, [&](const Candidate& a, const Candidate& b) {
+                    return better(b, a);
+                });
+                keep[best->row] = true;
+                std::erase_if(candidates, [&](const Candidate& c) {
+                    return keep[c.row] || !(c.alpha >= threshold);
+                });
+                const size_t take = std::min(quota - 1, candidates.size());
+                if (take > 0 && take < candidates.size())
+                    std::nth_element(candidates.begin(), candidates.begin() + take, candidates.end(), better);
+                for (size_t i = 0; i < take; ++i)
+                    keep[candidates[i].row] = true;
             }
-            if (kept > target)
-                throw std::invalid_argument("Splat simplify: target is smaller than the number of populated playback clips");
-            std::erase_if(candidates, [&](const Candidate& c) {
-                return keep[c.row] || !(c.alpha >= threshold);
-            });
-            const size_t take = std::min(target - kept, candidates.size());
-            if (take > 0 && take < candidates.size())
-                std::nth_element(candidates.begin(), candidates.begin() + take, candidates.end(), better);
-            for (size_t i = 0; i < take; ++i)
-                keep[candidates[i].row] = true;
-            if (kept + take == 0)
-                throw std::invalid_argument("Splat simplify: input has no visible gaussians");
 
             if (!report_progress(progress, 0.85f, "Pruning opacity"))
                 return {};

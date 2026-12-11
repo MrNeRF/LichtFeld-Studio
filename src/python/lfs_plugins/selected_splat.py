@@ -19,17 +19,24 @@ def active_splat_node(*, allow_sequence_frame=False):
     node_type_enum = getattr(getattr(lf, "scene", None), "NodeType", None)
     if (allow_sequence_frame and node_type_enum is not None
             and node.type == getattr(node_type_enum, "PLY_SEQUENCE", None)):
-        if not node.visible:
+        if not scene.is_node_effectively_visible(node.id):
             return None, "", 0
-        # The player keeps the displayed frame visible and hides cached neighbours.
-        frames = (scene.get_node_by_id(child) for child in node.children)
-        node = next((frame for frame in frames
-                     if frame is not None and frame.type == node_type_enum.SPLAT and frame.visible), None)
+        # The player keeps only the displayed frame visible. Keep the scene
+        # scan native instead of resolving every sequence child through Python.
+        sequence_id = node.id
+        node = next((frame for frame in scene.get_visible_nodes()
+                     if frame.parent_id == sequence_id and frame.type == node_type_enum.SPLAT), None)
         if node is None:
             return None, "", 0
         selected_name = str(node.name)
     if node_type_enum is not None and getattr(node, "type", None) != node_type_enum.SPLAT:
         return None, "", 0
+
+    if allow_sequence_frame and node_type_enum is not None:
+        parent = scene.get_node_by_id(node.parent_id)
+        if (parent is not None and parent.type == node_type_enum.PLY_SEQUENCE
+                and not scene.is_node_effectively_visible(node.id)):
+            return None, "", 0
 
     try:
         splat = node.splat_data()

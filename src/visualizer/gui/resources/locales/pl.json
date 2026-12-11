@@ -2724,7 +2724,7 @@
     "lod_cone_outer_degrees": "Kąt zewnętrzny stożka",
     "lod_debug_mode": "Kolory debugowania",
     "section_simplify": "Uproszczenie splatów",
-    "simplify_temporal_hint": "Zachowuje ruch pozostałych funkcji Gaussa i co najmniej jedną funkcję w każdym klipie, który je zawiera.",
+    "simplify_temporal_hint": "Zachowuje ruch pozostałych Gaussów oraz co najmniej jednego Gaussa w każdym klipie, który je zawiera.",
     "simplify_source": "Źródło",
     "simplify_select_source": "Wybierz węzeł splat",
     "simplify_target": "Cel",

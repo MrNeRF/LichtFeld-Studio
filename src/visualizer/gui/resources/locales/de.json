@@ -2724,7 +2724,7 @@
     "lod_cone_outer_degrees": "Kegel-Außenwinkel",
     "lod_debug_mode": "Debug-Farben",
     "section_simplify": "Splat-Vereinfachung",
-    "simplify_temporal_hint": "Die verbleibenden Gaußschen Primitive behalten ihre Bewegung. Jeder belegte Clip behält mindestens ein Primitiv.",
+    "simplify_temporal_hint": "Die verbleibenden Gaussians behalten ihre Bewegung. Jeder belegte Clip behält mindestens einen Gaussian.",
     "simplify_source": "Quelle",
     "simplify_select_source": "Wählen Sie einen Splat-Knoten aus",
     "simplify_target": "Ziel",

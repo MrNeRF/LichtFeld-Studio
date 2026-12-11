@@ -25,7 +25,7 @@ class _HandleStub:
 
 def _make_splat_node(node_type, name, visible_count):
     splat = SimpleNamespace(visible_count=lambda: visible_count)
-    return SimpleNamespace(type=node_type, name=name, splat_data=lambda: splat)
+    return SimpleNamespace(type=node_type, name=name, id=0, parent_id=-1, splat_data=lambda: splat)
 
 
 def _install_lf_stub(monkeypatch):
@@ -58,6 +58,16 @@ def _install_lf_stub(monkeypatch):
 
         def get_node_by_id(self, node_id):
             return state.nodes.get(node_id)
+
+        def is_node_effectively_visible(self, node_id):
+            node = self.get_node_by_id(node_id)
+            return node is None or (
+                node.visible and self.is_node_effectively_visible(node.parent_id))
+
+        def get_visible_nodes(self):
+            return [node for key, node in state.nodes.items()
+                    if isinstance(key, int) and node.type == node_type.SPLAT
+                    and self.is_node_effectively_visible(key)]
 
     lf_stub = ModuleType("lichtfeld")
     lf_stub.scene = SimpleNamespace(NodeType=node_type)
@@ -293,12 +303,26 @@ def test_simplify_uses_the_displayed_sequence_frame(rendering_panel_module):
     from lichtfeld import scene
     state.selected_name = "Sequence"
     state.nodes["Sequence"] = SimpleNamespace(
-        type=scene.NodeType.PLY_SEQUENCE, visible=True, children=[1, 2])
+        type=scene.NodeType.PLY_SEQUENCE, visible=True, id=3, parent_id=-1)
+    state.nodes[3] = state.nodes['Sequence']
     state.nodes[1] = _make_splat_node(scene.NodeType.SPLAT, "hidden", 100)
     state.nodes[1].visible = False
     state.nodes[2] = _make_splat_node(scene.NodeType.SPLAT, "displayed", 200)
     state.nodes[2].visible = True
+    for frame_id in (1, 2):
+        state.nodes[frame_id].id = frame_id
+        state.nodes[frame_id].parent_id = 3
+        state.nodes[state.nodes[frame_id].name] = state.nodes[frame_id]
     panel = module.SplatSimplifyPanel()
     panel._refresh_simplify_source(force=True)
     panel._start_simplify()
     assert state.simplify_calls[0][0] == "displayed"
+
+    state.selected_name = "hidden"
+    panel._refresh_simplify_source(force=True)
+    assert not panel._can_run_simplify()
+
+    state.selected_name = "Sequence"
+    state.nodes[3].visible = False
+    panel._refresh_simplify_source(force=True)
+    assert not panel._can_run_simplify()

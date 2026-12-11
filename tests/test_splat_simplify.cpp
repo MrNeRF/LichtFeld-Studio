@@ -1140,7 +1140,7 @@ TEST(SplatSimplify, TemporalReductionKeepsTrajectoryAndClipIdentity) {
     auto source = make_test_splat({.means = {0, 0, 0, 1, 0, 0, 2, 0, 0, 3, 0, 0, 4, 0, 0},
                                    .scaling_raw = std::vector<double>(15, 0.0),
                                    .rotation_raw = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0},
-                                   .opacity_raw = {9, 3, 2, 1, 0}},
+                                   .opacity_raw = {9, 1, 0, 3, 2}},
                                   0);
     using namespace lfs::core;
     auto rows = std::make_shared<std::vector<TemporalSplatRow>>(5);
@@ -1172,6 +1172,12 @@ TEST(SplatSimplify, TemporalReductionKeepsTrajectoryAndClipIdentity) {
     EXPECT_EQ(output.playback_timeline->groups[1].clip, 1);
     EXPECT_EQ(source->size(), 5);
     EXPECT_EQ(source->temporal_rows, rows);
+
+    const auto apportioned = simplify_splats(*source, {.ratio = 0.75});
+    ASSERT_TRUE(apportioned) << apportioned.error();
+    ASSERT_TRUE((*apportioned)->playback_timeline);
+    EXPECT_EQ((*apportioned)->playback_timeline->groups[0].rows, 2);
+    EXPECT_EQ((*apportioned)->playback_timeline->groups[1].rows, 1);
 
     EXPECT_FALSE(simplify_splats(*source, {.ratio = 0.25}));
     EXPECT_FALSE(simplify_splats_with_history(*source, {.ratio = 0.5}));

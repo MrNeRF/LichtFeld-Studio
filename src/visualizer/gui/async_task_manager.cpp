@@ -4638,8 +4638,7 @@ namespace lfs::vis::gui {
                      !scene.isNodeEffectivelyVisible(node->id)))
                     return std::unexpected(LOC("scene.temporal_operation_unavailable"));
 
-                const auto input_count = static_cast<int64_t>(
-                    node->model->has_temporal_motion() ? node->model->visible_count() : node->model->size());
+                const auto input_count = static_cast<int64_t>(node->model->visible_count());
                 const auto target_count = std::clamp<int64_t>(
                     static_cast<int64_t>(std::ceil(std::clamp(options.ratio, 0.0, 1.0) * static_cast<double>(input_count))),
                     int64_t{1},
@@ -4655,6 +4654,16 @@ namespace lfs::vis::gui {
 
         if (!capture) {
             LOG_ERROR("Splat simplify capture failed: {}", capture.error());
+            const auto stage = LOC(lichtfeld::Strings::Runtime::TASK_FAILED);
+            if (beginJob(splat_simplify_state_.job, JobType::SplatSimplify, stage)) {
+                {
+                    const std::lock_guard lock(splat_simplify_state_.mutex);
+                    splat_simplify_state_.source_name = source_name;
+                    splat_simplify_state_.output_name.clear();
+                }
+                jobs_.failed(splat_simplify_state_.job, capture.error(), stage);
+                publishSplatSimplifyState();
+            }
             return;
         }
 
