@@ -1108,7 +1108,7 @@ namespace {
     TEST(ParameterManagerTest, CliDataloaderSeedPropagatesToDatasetConfig) {
         for (const int seed : {0, 42, 2026}) {
             const auto seed_str = std::to_string(seed);
-            const char* argv[]{"LichtFeld-Studio", "--dataloader-seed", seed_str.c_str()};
+            const char* argv[]{"LichtFeld-Studio", "--seed", seed_str.c_str()};
             const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
             ASSERT_TRUE(parsed) << parsed.error();
 

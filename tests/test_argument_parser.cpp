@@ -3974,7 +3974,7 @@ TEST(ArgumentParserTest, DataloaderSeedParsedValidatedAndSerialized) {
     }
 
     {
-        const char* argv[]{"LichtFeld-Studio", "--dataloader-seed", "0"};
+        const char* argv[]{"LichtFeld-Studio", "--seed", "0"};
         const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
         ASSERT_TRUE(parsed) << parsed.error();
         EXPECT_EQ((*parsed)->dataset.dataloader_seed, 0);
@@ -3982,7 +3982,7 @@ TEST(ArgumentParserTest, DataloaderSeedParsedValidatedAndSerialized) {
     }
 
     {
-        const char* argv[]{"LichtFeld-Studio", "--dataset-seed", "1337"};
+        const char* argv[]{"LichtFeld-Studio", "--seed", "1337"};
         const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
         ASSERT_TRUE(parsed) << parsed.error();
         EXPECT_EQ((*parsed)->dataset.dataloader_seed, 1337);
@@ -3990,7 +3990,7 @@ TEST(ArgumentParserTest, DataloaderSeedParsedValidatedAndSerialized) {
     }
 
     {
-        const char* argv[]{"LichtFeld-Studio", "--dataloader-seed", "-5"};
+        const char* argv[]{"LichtFeld-Studio", "--seed", "-5"};
         const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
         EXPECT_FALSE(parsed);
     }

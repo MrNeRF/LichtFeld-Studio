@@ -1300,7 +1300,7 @@ namespace {
         snapshot.dataset.dataloader_seed = 123;
         snapshot.dataset.loading_params.use_cpu_memory = false;
 
-        // As parsed from: --headless -o out --images images --test-every 4 --dataloader-seed 999
+        // As parsed from: --headless -o out --images images --test-every 4 --seed 999
         lfs::core::param::TrainingParameters params;
         params.optimization.headless = true;
         params.dataset.output_path = "out";
