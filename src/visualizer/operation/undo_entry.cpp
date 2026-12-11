@@ -3944,7 +3944,23 @@ namespace lfs::vis::op {
           after_(std::move(after)),
           expected_topology_(
               captureTopologyProof(
-                  scene.getScene(), &after_)) {}
+                  scene.getScene(), &after_)) {
+        retainRemovedPlySources();
+    }
+
+    void SceneGraphPatchEntry::retainRemovedPlySources() {
+        removed_ply_sources_.clear();
+        auto* const gui = services().sceneOrNull() == &scene_ ? services().guiOrNull() : nullptr;
+        if (before_.roots.empty() || !gui || !gui->sequencerUI().hasAppendedPlySources())
+            return;
+
+        // A removed source stays registered only while this patch can restore its node.
+        auto& sequencer = gui->sequencerUI();
+        for (const auto& uuid : uuidsToRemove(after_, before_)) {
+            if (auto owner = sequencer.retainAppendedPlySource(uuid))
+                removed_ply_sources_.push_back(std::move(owner));
+        }
+    }
 
     void SceneGraphPatchEntry::applyState(const SceneGraphStateSnapshot& desired,
                                           const SceneGraphStateSnapshot& current) {
@@ -4114,6 +4130,8 @@ namespace lfs::vis::op {
     }
 
     void SceneGraphPatchEntry::redo() {
+        // The source may have been recreated by an earlier redo.
+        retainRemovedPlySources();
         applyState(after_, before_);
     }
 

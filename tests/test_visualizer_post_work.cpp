@@ -2987,9 +2987,44 @@ namespace lfs::vis {
         ASSERT_TRUE(op::undoHistory().undo().success); // Undo duplicate.
         const auto replacement = scene_manager.duplicateNodeTree(scene.getNodeIdByUuid(original_uuid));
         ASSERT_FALSE(replacement.empty());
-        EXPECT_NE(scene.getNode(replacement)->uuid, copy_uuid);
+        const auto replacement_uuid = scene.getNode(replacement)->uuid;
+        EXPECT_NE(replacement_uuid, copy_uuid);
         EXPECT_EQ(op::undoHistory().redoCount(), 0u);
         EXPECT_EQ(sequencer.ply_player_.sources_.size(), 1u);
+
+        ASSERT_TRUE(scene_manager.removeNodesByIdsWithResult({scene.getNodeIdByUuid(replacement_uuid)}, false));
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_EQ(scene.getNodeByUuid(replacement_uuid), nullptr);
+        ASSERT_TRUE(sequencer.ply_player_.sources_.contains(replacement_uuid));
+        EXPECT_TRUE(sequencer.ply_player_.sources_.at(replacement_uuid).detached);
+        ASSERT_TRUE(op::undoHistory().undo().success); // Undo delete.
+        ASSERT_TRUE(op::undoHistory().undo().success); // Undo duplicate.
+        EXPECT_FALSE(sequencer.ply_player_.sources_.contains(replacement_uuid));
+        ASSERT_TRUE(op::undoHistory().redo().success); // Redo duplicate with a new stream.
+        ASSERT_TRUE(sequencer.applyPlySourceTransport(replacement_uuid, {.frame = 1u}));
+        ASSERT_TRUE(waitUntil([&] {
+            sequencer.tickPlaybackBeforeSceneRender();
+            const auto status = nlohmann::json::parse(sequencer.plyPlayerStatusJson());
+            return status["displayed_frame"] == 1 && status["sources"][0]["displayed_frame"] == 1;
+        }));
+        ASSERT_TRUE(op::undoHistory().redo().success); // Redo delete on the replacement stream.
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_EQ(scene.getNodeByUuid(replacement_uuid), nullptr);
+        ASSERT_TRUE(sequencer.ply_player_.sources_.contains(replacement_uuid));
+        ASSERT_TRUE(op::undoHistory().undo().success);
+        EXPECT_TRUE(sequencer.applyPlySourceTransport(replacement_uuid, {.frame = 1u}));
+        ASSERT_TRUE(op::undoHistory().redo().success);
+        sequencer.tickPlaybackBeforeSceneRender();
+        ASSERT_TRUE(sequencer.ply_player_.sources_.contains(replacement_uuid));
+        ASSERT_TRUE(scene_manager.renameNode(scene.getNodeIdByUuid(original_uuid), "retained original"));
+        const size_t undo_budget = op::undoHistory().maxBytes();
+        op::undoHistory().setMaxBytes(1);
+        op::undoHistory().setMaxBytes(undo_budget);
+        EXPECT_EQ(op::undoHistory().undoCount(), 1u);
+        EXPECT_TRUE(sequencer.plySequenceStreamHasWork());
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_TRUE(sequencer.ply_player_.sources_.empty());
+        EXPECT_EQ(sequencer.numberedPlyClips().size(), 1u);
     }
 
     TEST_F(SequencerFrameDemandTest, DropChoicePreservesSingleImportAndSelectsOnlyOneGroup) {

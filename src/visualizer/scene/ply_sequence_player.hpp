@@ -46,6 +46,8 @@ namespace lfs::vis {
         bool appendSource(PlySequenceClip clip, lfs::io::SplatTensorAllocator allocator,
                           const core::Scene* restored_scene = nullptr);
         void removeAppendedSource(const core::Uuid& uuid);
+        [[nodiscard]] bool hasAppendedSources() const { return !sources_.empty(); }
+        [[nodiscard]] std::shared_ptr<const core::Uuid> retainAppendedSource(const core::Uuid& uuid);
         [[nodiscard]] std::vector<const PlySequenceClip*> appendedClips() const;
         [[nodiscard]] const PlySequenceClip* appendedClip(const core::Uuid& uuid) const;
         [[nodiscard]] std::optional<size_t> appendedDisplayedFrame(const core::Uuid& uuid) const;
@@ -175,6 +177,7 @@ namespace lfs::vis {
             std::unique_ptr<PlySequencePlayer> stream;
             std::optional<lfs::io::SplatTensorAllocator> deferred_allocator;
             bool detached = false;
+            std::weak_ptr<const core::Uuid> history_owner;
         };
         void startAppendedSource(Source& source, lfs::io::SplatTensorAllocator allocator,
                                  const core::Scene* restored_scene);

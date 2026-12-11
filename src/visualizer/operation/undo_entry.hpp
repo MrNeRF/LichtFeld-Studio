@@ -659,6 +659,7 @@ namespace lfs::vis::op {
     private:
         void applyState(const SceneGraphStateSnapshot& desired,
                         const SceneGraphStateSnapshot& current);
+        void retainRemovedPlySources();
 
         SceneManager& scene_;
         std::string name_;
@@ -666,6 +667,7 @@ namespace lfs::vis::op {
         SceneGraphStateSnapshot after_;
         SceneTopologyProof expected_topology_;
         std::unordered_map<lfs::core::Uuid, PendingHydratedPayload> pending_hydration_nodes_;
+        std::vector<std::shared_ptr<const lfs::core::Uuid>> removed_ply_sources_;
     };
 
 } // namespace lfs::vis::op

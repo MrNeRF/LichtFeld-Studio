@@ -90,6 +90,10 @@ namespace lfs::vis {
             [[nodiscard]] std::vector<const PlySequenceClip*> numberedPlyClips() const;
             bool restoreAppendedPlyClip(PlySequenceClip clip);
             void removeAppendedPlyClip(const core::Uuid& uuid);
+            [[nodiscard]] bool hasAppendedPlySources() const { return ply_player_.hasAppendedSources(); }
+            [[nodiscard]] std::shared_ptr<const core::Uuid> retainAppendedPlySource(const core::Uuid& uuid) {
+                return ply_player_.retainAppendedSource(uuid);
+            }
             void restorePrimaryPlyStream();
             void resetNumberedPlyStreams();
             [[nodiscard]] lfs::Result<bool> preparePlySequenceExportFrame(size_t frame);

@@ -304,7 +304,8 @@ namespace lfs::vis {
 
     bool PlySequencePlayer::hasWork() const {
         if (std::any_of(sources_.begin(), sources_.end(), [](const auto& source) {
-                return !source.second.detached && source.second.stream->hasWork();
+                return source.second.detached ? source.second.history_owner.expired()
+                                              : source.second.stream->hasWork();
             }))
             return true;
         std::lock_guard lock(mutex_);
@@ -1071,6 +1072,18 @@ namespace lfs::vis {
             updateBudgetShares();
     }
 
+    std::shared_ptr<const core::Uuid> PlySequencePlayer::retainAppendedSource(const core::Uuid& uuid) {
+        const auto it = sources_.find(uuid);
+        if (it == sources_.end())
+            return {};
+        auto owner = it->second.history_owner.lock();
+        if (!owner) {
+            owner = std::make_shared<const core::Uuid>(uuid);
+            it->second.history_owner = owner;
+        }
+        return owner;
+    }
+
     std::vector<const PlySequenceClip*> PlySequencePlayer::appendedClips() const {
         std::vector<const PlySequenceClip*> clips;
         clips.reserve(sources_.size());
@@ -1107,8 +1120,15 @@ namespace lfs::vis {
     void PlySequencePlayer::tickSources(SceneManager& scene, RenderingManager* rendering, const bool hydration_pending,
                                         const std::function<SourceRequest(const PlySequenceClip&)>& request) {
         bool budget_changed = false;
-        for (auto& [uuid, source] : sources_) {
+        for (auto it = sources_.begin(); it != sources_.end();) {
+            auto& [uuid, source] = *it;
             const bool missing = scene.getScene().getNodeIdByUuid(uuid) == core::NULL_NODE;
+            if (missing && source.history_owner.expired()) {
+                it = sources_.erase(it);
+                budget_changed = true;
+                continue;
+            }
+            ++it;
             if (source.detached != missing) {
                 source.detached = missing;
                 budget_changed = true;
