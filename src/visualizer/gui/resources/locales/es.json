@@ -123,6 +123,7 @@
   "project.temporal_capture_external": "Los conjuntos de datos de captura temporal deben permanecer externos.",
   "scene.remove_temporal_camera_group": "Elimina el grupo de cámaras para quitar sus observaciones temporales.",
   "scene.simplify_sequence_frame_unavailable": "No hay ningún fotograma visible de la secuencia PLY disponible para simplificar.",
+  "scene.simplify_temporal_motion_unavailable": "Los datos de movimiento de este splat no están disponibles para la simplificación.",
   "scene.temporal_operation_unavailable": "Esta operación no está disponible para splats temporales.",
   "vr.enter_failed": "No se pudo entrar en RV. {}",
   "vr.stopped": "La RV se detuvo. {}",

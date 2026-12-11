@@ -123,6 +123,7 @@
   "project.temporal_capture_external": "시간별 촬영 데이터 세트는 프로젝트 외부에 보관해야 합니다.",
   "scene.remove_temporal_camera_group": "시간별 관측 데이터를 삭제하려면 카메라 그룹을 삭제하세요.",
   "scene.simplify_sequence_frame_unavailable": "간소화할 수 있는 표시 중인 PLY 시퀀스 프레임이 없습니다.",
+  "scene.simplify_temporal_motion_unavailable": "이 스플랫을 간소화하는 데 필요한 모션 데이터를 사용할 수 없습니다.",
   "scene.temporal_operation_unavailable": "시간에 따라 변하는 스플랫에는 이 작업을 사용할 수 없습니다.",
   "vr.enter_failed": "VR에 들어갈 수 없습니다. {}",
   "vr.stopped": "VR이 중지되었습니다. {}",

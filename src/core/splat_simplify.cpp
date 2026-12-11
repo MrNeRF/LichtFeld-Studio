@@ -419,14 +419,15 @@ namespace lfs::core {
             }
         }
 
-        [[nodiscard]] float median_of(std::vector<float> values) {
+        [[nodiscard]] float median_in_place(std::vector<float>& values) {
             if (values.empty())
                 return 0.0f;
-            std::sort(values.begin(), values.end());
-            const size_t mid = values.size() / 2;
+
+            const auto upper = values.begin() + static_cast<ptrdiff_t>(values.size() / 2);
+            std::nth_element(values.begin(), upper, values.end());
             if ((values.size() & 1U) != 0U)
-                return values[mid];
-            return 0.5f * (values[mid - 1] + values[mid]);
+                return *upper;
+            return 0.5f * (*std::max_element(values.begin(), upper) + *upper);
         }
 
         [[nodiscard]] NativeRows prune_by_opacity(const NativeRows& input,
@@ -435,7 +436,8 @@ namespace lfs::core {
             if (input.count == 0)
                 return input;
 
-            const float median_alpha = median_of(input.opacity);
+            auto opacities = input.opacity;
+            const float median_alpha = median_in_place(opacities);
             const float threshold = std::min(requested_threshold, median_alpha);
 
             std::vector<int> keep_idx;
@@ -1160,7 +1162,7 @@ namespace lfs::core {
                 opacities.reserve(candidates.size());
                 for (const auto& c : candidates)
                     opacities.push_back(std::isfinite(c.alpha) ? c.alpha : 0.0f);
-                const float threshold = std::min(options.opacity_prune_threshold, median_of(opacities));
+                const float threshold = std::min(options.opacity_prune_threshold, median_in_place(opacities));
                 const auto best = std::ranges::max_element(candidates, [&](const Candidate& a, const Candidate& b) {
                     return better(b, a);
                 });

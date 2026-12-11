@@ -123,6 +123,7 @@
   "project.temporal_capture_external": "時系列の撮影データセットはプロジェクトの外部に保存する必要があります。",
   "scene.remove_temporal_camera_group": "時系列の観測データを削除するには、カメラグループを削除してください。",
   "scene.simplify_sequence_frame_unavailable": "簡略化できる表示中のPLYシーケンスのフレームがありません。",
+  "scene.simplify_temporal_motion_unavailable": "このスプラットの簡略化に必要なモーションデータを利用できません。",
   "scene.temporal_operation_unavailable": "時間変化するスプラットにはこの操作を使用できません。",
   "vr.enter_failed": "VR に入れませんでした。{}",
   "vr.stopped": "VR を終了しました。{}",

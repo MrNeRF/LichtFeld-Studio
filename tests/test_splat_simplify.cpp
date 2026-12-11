@@ -1179,6 +1179,10 @@ TEST(SplatSimplify, TemporalReductionKeepsTrajectoryAndClipIdentity) {
     EXPECT_EQ((*apportioned)->playback_timeline->groups[0].rows, 2);
     EXPECT_EQ((*apportioned)->playback_timeline->groups[1].rows, 1);
 
+    const auto pruned = simplify_splats(*source, {.ratio = 1.0, .opacity_prune_threshold = 0.99f});
+    ASSERT_TRUE(pruned) << pruned.error();
+    EXPECT_EQ((*pruned)->means_raw().cpu().to_vector(), output.means_raw().cpu().to_vector());
+
     EXPECT_FALSE(simplify_splats(*source, {.ratio = 0.25}));
     EXPECT_FALSE(simplify_splats_with_history(*source, {.ratio = 0.5}));
     const auto cancelled = simplify_splats(*source, {.ratio = 0.5},

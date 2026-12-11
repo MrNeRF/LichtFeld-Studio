@@ -4645,7 +4645,7 @@ namespace lfs::vis::gui {
                 if (parent && parent->type == core::NodeType::PLY_SEQUENCE && !scene.isNodeEffectivelyVisible(node->id))
                     return std::unexpected(LOC("scene.simplify_sequence_frame_unavailable"));
                 if (node->model->temporal_time_range && !node->model->has_temporal_motion())
-                    return std::unexpected(LOC("scene.temporal_operation_unavailable"));
+                    return std::unexpected(LOC("scene.simplify_temporal_motion_unavailable"));
 
                 const auto input_count = static_cast<int64_t>(node->model->visible_count());
                 const auto target_count = std::clamp<int64_t>(

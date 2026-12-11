@@ -123,6 +123,7 @@
   "project.temporal_capture_external": "Zbiory danych z rejestracji w czasie muszą pozostać poza projektem.",
   "scene.remove_temporal_camera_group": "Usuń grupę kamer, aby usunąć jej obserwacje zarejestrowane w kolejnych chwilach.",
   "scene.simplify_sequence_frame_unavailable": "Brak widocznej klatki sekwencji PLY do uproszczenia.",
+  "scene.simplify_temporal_motion_unavailable": "Dane ruchu tego splata są niedostępne na potrzeby uproszczenia.",
   "scene.temporal_operation_unavailable": "Ta operacja jest niedostępna dla splatów czasowych.",
   "vr.enter_failed": "Nie udało się włączyć VR. {}",
   "vr.stopped": "VR zostało zatrzymane. {}",

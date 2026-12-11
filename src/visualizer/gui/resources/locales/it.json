@@ -123,6 +123,7 @@
   "project.temporal_capture_external": "I dataset di acquisizione temporale devono restare esterni al progetto.",
   "scene.remove_temporal_camera_group": "Per rimuovere le osservazioni nel tempo, elimina il gruppo di camere.",
   "scene.simplify_sequence_frame_unavailable": "Nessun fotogramma visibile della sequenza PLY è disponibile per la semplificazione.",
+  "scene.simplify_temporal_motion_unavailable": "I dati di movimento di questo splat non sono disponibili per la semplificazione.",
   "scene.temporal_operation_unavailable": "Questa operazione non è disponibile per gli splat temporali.",
   "vr.enter_failed": "Impossibile entrare in VR. {}",
   "vr.stopped": "La VR si è interrotta. {}",
