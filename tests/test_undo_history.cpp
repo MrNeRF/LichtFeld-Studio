@@ -1984,11 +1984,18 @@ TEST_F(UndoHistoryTest, MixedTemporalGaussianClipboardPreservesMotionAndUndoesAs
     auto& scene = scene_manager->getScene();
     const auto moving_id = scene.addSplat("moving", std::move(moving));
     ASSERT_NE(moving_id, lfs::core::NULL_NODE);
-    const auto still_id = scene.addSplat("still", make_linear_test_splat(2));
+    auto still = make_linear_test_splat(3);
+    still->lod_tree = std::make_unique<lfs::core::SplatLodTree>();
+    still->lod_tree->child_count = {2, 0, 0};
+    still->lod_tree->child_start = {1, 0, 0};
+    still->lod_tree->lod_level = {1, 0, 0};
+    still->lod_tree->centers = {{0, 0, 0}, {1, 0, 0}, {2, 0, 0}};
+    still->lod_tree->sizes = {4, 1, 1};
+    const auto still_id = scene.addSplat("still", std::move(still));
     ASSERT_NE(still_id, lfs::core::NULL_NODE);
     const auto transform = glm::scale(glm::translate(glm::mat4(1.0f), glm::vec3(7, 0, 0)), glm::vec3(2, 1, 1));
     scene.setNodeTransform(moving_id, transform);
-    scene.setSelectionMask(std::make_shared<Tensor>(make_uint8_mask({0, 1, 0, 1, 0})));
+    scene.setSelectionMask(std::make_shared<Tensor>(make_uint8_mask({0, 1, 0, 1, 1, 1})));
 
     ASSERT_TRUE(scene_manager->copySelectedGaussians());
     scene.setNodeTransform(moving_id, glm::mat4(1.0f));
@@ -2008,7 +2015,8 @@ TEST_F(UndoHistoryTest, MixedTemporalGaussianClipboardPreservesMotionAndUndoesAs
         EXPECT_EQ(scene.getNodeTransform(animated->id), transform);
         EXPECT_EQ(mean_x_values(*animated->model), (std::vector<float>{1.0f}));
         EXPECT_FALSE(static_node->model->has_temporal_motion());
-        EXPECT_EQ(static_node->model->size(), 1u);
+        EXPECT_FALSE(static_node->model->lod_tree);
+        EXPECT_EQ(mean_x_values(*static_node->model), (std::vector<float>{1.0f, 2.0f}));
     };
     check_paste();
     ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);

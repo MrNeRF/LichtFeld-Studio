@@ -7186,8 +7186,22 @@ namespace lfs::vis {
             std::vector<ClipboardEntry> entries;
             entries.reserve(chunks_with_transforms.size());
             for (const auto& [chunk, transform] : chunks_with_transforms) {
-                entries.push_back({.data = cloneSplatDataToCpu(*chunk), .transform = transform});
+                LOG_TIMER("SceneManager::copySelectedGaussians.copy_to_cpu");
+                if (!chunk->lod_tree || !chunk->lod_tree->has_tree()) {
+                    entries.push_back({.data = cloneSplatDataToCpu(*chunk), .transform = transform});
+                    continue;
+                }
+
+                auto leaves = lfs::core::extract_lod_leaves(*chunk);
+                if (!leaves) {
+                    LOG_WARN("Cannot copy Gaussians from LOD hierarchy: {}", leaves.error().detail());
+                    return false;
+                }
+                if (leaves->size() != 0)
+                    entries.push_back({.data = cloneSplatDataToCpu(*leaves), .transform = transform});
             }
+            if (entries.empty())
+                return false;
             clipboard_ = std::move(entries);
             clipboard_kind_ = ClipboardKind::Gaussians;
             return true;
