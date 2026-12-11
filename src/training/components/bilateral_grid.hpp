@@ -50,6 +50,11 @@ namespace lfs::training {
                       int total_iterations, Config config = {},
                       BilateralGridParameterization parameterization =
                           BilateralGridParameterization::Affine);
+        ~BilateralGrid();
+        BilateralGrid(const BilateralGrid&) = delete;
+        BilateralGrid& operator=(const BilateralGrid&) = delete;
+        BilateralGrid(BilateralGrid&& other) noexcept;
+        BilateralGrid& operator=(BilateralGrid&& other) noexcept;
 
         /// Forward pass: apply color correction
         lfs::core::Tensor apply(const lfs::core::Tensor& rgb, int image_idx);
@@ -135,6 +140,11 @@ namespace lfs::training {
         void set_projection_state(const lfs::core::Tensor& mean);
         [[nodiscard]] size_t slice_elements() const;
         void allocate_resident_slots();
+        void destroy_dma_events() noexcept;
+        void commit_pending_writeback(int slot) const;
+        void materialize_all_host_grids() const;
+        [[nodiscard]] float* staging_h2d_slice(int slot, int component) const;
+        [[nodiscard]] float* staging_d2h_slice(int slot, int component) const;
         // Device slot holding image_idx, uploading its grid and Adam moments on a miss.
         [[nodiscard]] int resident_slot(int image_idx);
         [[nodiscard]] float* device_slice(lfs::core::Tensor& resident, int slot) const;
@@ -145,22 +155,35 @@ namespace lfs::training {
         void drop_resident();
         lfs::core::Tensor channel_mean_of_image(int image_idx);
 
-        // Per-image grids and Adam moments [N, C, L, H, W] live in pinned host
-        // memory; only the images being trained are staged on the device. Each
-        // step touches one image, so VRAM stays independent of the image count.
+        // Per-image grids and Adam moments [N, C, L, H, W] live in demand-paged
+        // pageable host memory; only kResidentSlots slices are staged on the device
+        // and transferred via small pinned staging buffers so multi-thousand-view
+        // runs never pin gigabytes of non-swappable Shmem.
         static constexpr int kResidentSlots = 2;
         struct ResidentSlot {
             int image = -1;
             bool dirty = false;
             uint64_t last_use = 0;
         };
+        struct SlotDmaState {
+            cudaEvent_t h2d_done = nullptr;
+            cudaEvent_t d2h_done = nullptr;
+            bool h2d_pending = false;
+            int d2h_pending_image = -1;
+        };
         lfs::core::Tensor grids_;
         lfs::core::Tensor exp_avg_;
         lfs::core::Tensor exp_avg_sq_;
-        lfs::core::Tensor resident_grids_; // [kResidentSlots, C, L, H, W]
+        mutable std::vector<uint8_t> grid_materialized_;
+        mutable std::vector<uint8_t> moments_materialized_;
+        lfs::core::Tensor staging_h2d_;            // pinned [kResidentSlots * 3, slice_elements]
+        lfs::core::Tensor staging_d2h_;            // pinned [kResidentSlots * 3, slice_elements]
+        lfs::core::Tensor identity_grid_template_; // CUDA [C, L, H, W] for Affine untouched slots
+        lfs::core::Tensor resident_grids_;         // [kResidentSlots, C, L, H, W]
         lfs::core::Tensor resident_exp_avg_;
         lfs::core::Tensor resident_exp_avg_sq_;
         mutable std::array<ResidentSlot, kResidentSlots> slots_{};
+        mutable std::array<SlotDmaState, kResidentSlots> dma_{};
         uint64_t slot_clock_ = 0;
         // Stream of the latest slice copy; the legacy default stream is a null handle.
         mutable std::optional<cudaStream_t> copy_stream_;

@@ -1395,6 +1395,7 @@ namespace lfs::io {
         cudaSetDevice(impl_->device_id);
 
         using namespace lfs::core;
+        const CUDAStreamGuard stream_guard(static_cast<cudaStream_t>(cuda_stream));
         Tensor image_tensor_aux;
         if (is_grayscale) {
             image_tensor_aux = Tensor::empty(
@@ -1944,7 +1945,8 @@ namespace lfs::io {
     std::vector<uint8_t> NvCodecImageLoader::encode_to_jpeg(
         const lfs::core::Tensor& image,
         const int quality,
-        void* cuda_stream) {
+        void* cuda_stream,
+        const bool chroma_444) {
 
         using namespace lfs::core;
 
@@ -2017,6 +2019,9 @@ namespace lfs::io {
         nvimgcodecImageInfo_t output_info{};
         output_info.struct_type = NVIMGCODEC_STRUCTURE_TYPE_IMAGE_INFO;
         output_info.struct_size = sizeof(nvimgcodecImageInfo_t);
+        if (chroma_444) {
+            output_info.chroma_subsampling = NVIMGCODEC_SAMPLING_444;
+        }
         std::snprintf(output_info.codec_name, sizeof(output_info.codec_name), "%s", "jpeg");
 
         nvimgcodecCodeStream_t code_stream = nullptr;
@@ -2247,6 +2252,7 @@ namespace lfs::io {
         const uint32_t width = static_cast<uint32_t>(shape[1]);
         constexpr uint32_t channels = 1;
 
+        const CUDAStreamGuard stream_guard(static_cast<cudaStream_t>(cuda_stream));
         const Tensor hw_float = image.contiguous();
         Tensor encoded = eight_bit
                              ? (hw_float.dtype() == DataType::UInt8 ? hw_float : (hw_float * 255.0f).clamp(0.0f, 255.0f).to(DataType::UInt8))

@@ -137,9 +137,32 @@ namespace lfs::io {
             return transform;
         }
 
-        constexpr double HOST_FREE_RAM_EVICTION_RATIO = 0.10;
+        void log_cuda_error_if_failed(const cudaError_t err, const char* const op) {
+            if (err != cudaSuccess) {
+                LOG_WARN("[PipelinedImageLoader] {} failed: {}", op, cudaGetErrorString(err));
+            }
+        }
+
+        // Reserve at least 25% of host RAM and 35% of swap so Linux never swaps out
+        // cached blobs or triggers earlyoom (default 10% MemAvailable + 10% SwapFree).
+        // When run spilling is active, keep the anonymous RAM LRU compact (12.5% of RAM)
+        // so spilled blobs sit in OS file page cache (reclaimable with zero swap I/O).
+        constexpr double HOST_FREE_RAM_EVICTION_RATIO = 0.25;
         constexpr double HOST_FREE_RAM_RELIEF_HYSTERESIS_RATIO = 0.05;
+        constexpr double HOST_FREE_SWAP_EVICTION_RATIO = 0.35;
+        constexpr double AUTO_CACHE_RAM_RATIO_WITH_SPILL = 0.125;
+        constexpr double AUTO_CACHE_RAM_RATIO_NO_SPILL = 0.50;
         constexpr std::chrono::milliseconds HOST_MEMORY_CHECK_INTERVAL{500};
+        constexpr std::chrono::milliseconds PUT_RAM_SAMPLE_INTERVAL{250};
+        constexpr size_t MIN_INCREMENTAL_SPILL_BYTES = size_t{128} << 20;
+        constexpr size_t MAX_ASYNC_RELIEF_BURST_BYTES = size_t{512} << 20;
+        constexpr size_t SWAP_PRESSURE_RELIEF_BYTES = size_t{256} << 20;
+        constexpr size_t MAX_SPILL_QUEUE_BYTES = size_t{512} << 20;
+        constexpr size_t SPACE_CHECK_BYTES_INTERVAL = size_t{256} << 20;
+        constexpr std::chrono::seconds SPACE_CHECK_TIME_INTERVAL{2};
+        constexpr size_t MALLOC_TRIM_BYTES_INTERVAL = size_t{64} << 20;
+        constexpr size_t MALLOC_TRIM_DRAIN_MIN_BYTES = size_t{16} << 20;
+        constexpr int VIEW_NORMAL_CACHE_JPEG_QUALITY = 97;
 
         void return_freed_heap_to_os() {
 #ifdef __GLIBC__
@@ -763,20 +786,6 @@ namespace lfs::io {
         }
         config_.decode_frame_ring_capacity = std::clamp<size_t>(
             config_.decode_frame_ring_capacity, 4, DECODE_FRAME_RING_CAPACITY);
-        if (config_.max_cache_bytes == 0)
-            config_.max_cache_bytes = static_cast<size_t>(
-                static_cast<double>(get_total_physical_memory()) * 0.90);
-        {
-            std::lock_guard<std::mutex> lock(adaptive_mutex_);
-            adaptive_max_target_ = config_.decode_frame_ring_capacity - 2;
-            adaptive_target_ = std::clamp<size_t>(
-                config_.prefetch_count, 2, adaptive_max_target_);
-        }
-
-        ledger_.reserve(std::max(config_.prefetch_count, config_.output_queue_size) * 2);
-
-        const bool nvcodec_available = use_nvcodec();
-
         {
             const auto base = run_spill_base();
             std::error_code ec;
@@ -792,8 +801,39 @@ namespace lfs::io {
                 run_spill_folder_.clear();
             }
         }
+        if (config_.max_cache_bytes == 0) {
+            const auto mem = get_host_memory_snapshot();
+            const size_t total = mem.total_ram;
+            const size_t available = mem.available_ram;
+            const size_t min_free = static_cast<size_t>(
+                static_cast<double>(total) * HOST_FREE_RAM_EVICTION_RATIO);
+            const size_t headroom = available > min_free ? (available - min_free) : 0;
+            const bool spill_enabled = !run_spill_folder_.empty();
+            const double cap_ratio = spill_enabled ? AUTO_CACHE_RAM_RATIO_WITH_SPILL
+                                                   : AUTO_CACHE_RAM_RATIO_NO_SPILL;
+            const size_t ratio_cap = static_cast<size_t>(static_cast<double>(total) * cap_ratio);
+            config_.max_cache_bytes = std::max<size_t>(
+                size_t{256} << 20,
+                std::min(ratio_cap, headroom));
+            LOG_INFO("[PipelinedImageLoader] Auto RAM cache cap: {:.2f} GiB (available {:.2f} GiB, reserve {:.2f} GiB, spill={})",
+                     static_cast<double>(config_.max_cache_bytes) / double(1ull << 30),
+                     static_cast<double>(available) / double(1ull << 30),
+                     static_cast<double>(min_free) / double(1ull << 30),
+                     spill_enabled ? "on" : "off");
+        }
+        {
+            std::lock_guard<std::mutex> lock(adaptive_mutex_);
+            adaptive_max_target_ = config_.decode_frame_ring_capacity - 2;
+            adaptive_target_ = std::clamp<size_t>(
+                config_.prefetch_count, 2, adaptive_max_target_);
+        }
+
+        ledger_.reserve(std::max(config_.prefetch_count, config_.output_queue_size) * 2);
+
+        const bool nvcodec_available = use_nvcodec();
 
         running_ = true;
+        spill_writer_thread_ = std::thread([this] { spill_writer_thread_func(); });
         decoded_frame_ring_ = std::make_shared<DecodedFrameRing>(
             config_.decode_frame_ring_capacity, &running_);
         decoded_frame_ring_->set_capacity(adaptive_target_ + 2);
@@ -880,21 +920,32 @@ namespace lfs::io {
             if (t.joinable())
                 t.join();
         }
+        {
+            std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
+            spill_writer_stop_ = true;
+            spill_write_queue_.clear();
+            inflight_spills_.clear();
+            spill_queued_bytes_ = 0;
+        }
+        spill_writer_cv_.notify_all();
+        if (spill_writer_thread_.joinable()) {
+            spill_writer_thread_.join();
+        }
 
         // Queue and pairing entries may own tensors homed on decode_stream_.
         // Retire them while that stream is still valid; member destruction is
         // too late because shutdown destroys the stream first.
         clear();
 
-        cudaDeviceSynchronize();
+        log_cuda_error_if_failed(cudaDeviceSynchronize(), "cudaDeviceSynchronize");
         if (decode_stream_) {
             lfs::core::CudaMemoryPool::instance().release_stream(decode_stream_);
-            cudaStreamDestroy(decode_stream_);
+            log_cuda_error_if_failed(cudaStreamDestroy(decode_stream_), "cudaStreamDestroy(decode)");
             decode_stream_ = nullptr;
         }
         if (sidecar_stream_) {
             lfs::core::CudaMemoryPool::instance().release_stream(sidecar_stream_);
-            cudaStreamDestroy(sidecar_stream_);
+            log_cuda_error_if_failed(cudaStreamDestroy(sidecar_stream_), "cudaStreamDestroy(sidecar)");
             sidecar_stream_ = nullptr;
         }
         if (nvcodec_retained_) {
@@ -1663,11 +1714,13 @@ namespace lfs::io {
                                                    const SidecarCacheFormat kind,
                                                    void* cuda_stream) {
         // Cache hits go to the hot queue, which only the GPU decode thread drains.
-        if (item.params.skip_blob_cache || !use_nvcodec())
+        if (item.params.skip_blob_cache || item.skip_sidecar_cache || !use_nvcodec())
             return;
         const bool raw = kind == SidecarCacheFormat::DepthFloat || kind == SidecarCacheFormat::NormalSamplesFloat ||
                          kind == SidecarCacheFormat::NormalSamples8;
-        if (!raw && !jpeg2k_cache_available_.load(std::memory_order_relaxed)) {
+        const bool jpeg_view_normal =
+            kind == SidecarCacheFormat::Normal && item.undistort && lfs::core::is_view(*item.undistort);
+        if (!raw && !jpeg_view_normal && !jpeg2k_cache_available_.load(std::memory_order_relaxed)) {
             return;
         }
 
@@ -1677,8 +1730,9 @@ namespace lfs::io {
             // lossless HT J2K or raw, and cached visits repeat the first visit's
             // decode-side transform exactly. Resized priors are stored after their
             // resize/undistort/prior transforms: depth [H,W] quantized as round(v*65535),
-            // normals [3,H,W] in [-1,1] mapped to HWC [0,1] as (n+1)/2 before the same
-            // u16 quantization, which hot decode reverses with <= 1/65535 loss.
+            // single-view normals [3,H,W] in [-1,1] mapped to HWC [0,1] as (n+1)/2 as 16-bit
+            // J2K (<= 1/65535 loss), and multi-view pinhole face normals (5x-6x view count)
+            // as 4:4:4 JPEG Q97 (~30x smaller on disk, ~5x faster hardware NVJPEG decode).
             if (raw) {
                 if (kind != SidecarCacheFormat::DepthFloat && (tensor.ndim() != 3 || tensor.shape()[2] != 3)) {
                     throw std::runtime_error("Normal sample cache expects [H,W,3] tensor");
@@ -1708,6 +1762,8 @@ namespace lfs::io {
                 if (tensor.ndim() != 3 || tensor.shape()[0] != 3) {
                     throw std::runtime_error("Normal sidecar cache expects [3,H,W] tensor");
                 }
+                const auto stream = static_cast<cudaStream_t>(cuda_stream);
+                const lfs::core::CUDAStreamGuard stream_guard(stream);
                 const size_t height = tensor.shape()[1];
                 const size_t width = tensor.shape()[2];
                 auto hwc = lfs::core::Tensor::empty(
@@ -1715,15 +1771,23 @@ namespace lfs::io {
                     lfs::core::Device::CUDA,
                     lfs::core::DataType::Float32);
                 cuda::launch_normal_chw_to_jpeg2k_hwc(
-                    tensor.ptr<float>(), hwc.ptr<float>(), height, width,
-                    static_cast<cudaStream_t>(cuda_stream));
-                bytes = nvcodec.encode_to_jpeg2k(hwc, RgbLayout::HWC, cuda_stream);
+                    tensor.ptr<float>(), hwc.ptr<float>(), height, width, stream);
+                if (jpeg_view_normal) {
+                    auto hwc_u8 = (hwc * 255.0f + 0.5f)
+                                      .clamp(0.0f, 255.0f)
+                                      .to(lfs::core::DataType::UInt8)
+                                      .contiguous();
+                    bytes = nvcodec.encode_to_jpeg(
+                        hwc_u8, VIEW_NORMAL_CACHE_JPEG_QUALITY, cuda_stream, /*chroma_444=*/true);
+                } else {
+                    bytes = nvcodec.encode_to_jpeg2k(hwc, RgbLayout::HWC, cuda_stream);
+                }
             }
             put_in_jpeg_cache(item.cache_key, std::make_shared<std::vector<uint8_t>>(std::move(bytes)));
         } catch (...) {
             const auto message = describe_current_exception("non-standard nvImageCodec exception");
-            if (raw) {
-                LOG_DEBUG("[PipelinedImageLoader] Float sidecar cache write skipped for {}: {}",
+            if (raw || jpeg_view_normal) {
+                LOG_DEBUG("[PipelinedImageLoader] Sidecar cache write skipped for {}: {}",
                           lfs::core::path_to_utf8(item.path), message);
             } else if (jpeg2k_cache_available_.exchange(false)) {
                 LOG_ERROR("[PipelinedImageLoader] JPEG 2000 sidecar cache encode unavailable ({}); "
@@ -1751,6 +1815,19 @@ namespace lfs::io {
             return finish_cached_sidecar(item, decode_raw_normal_cache(bytes, lfs::core::DataType::Float32, stream), stream);
         if (item.is_normal && is_raw_normal_cache(bytes, U8_NORMAL_MAGIC))
             return finish_cached_sidecar(item, decode_raw_normal_cache(bytes, lfs::core::DataType::UInt8, stream), stream);
+        if (item.is_normal && is_jpeg_data(bytes)) {
+            const lfs::core::CUDAStreamGuard stream_guard(stream);
+            auto decoded = nvcodec.load_image_from_memory_gpu(
+                bytes, 1, 0, cuda_stream, DecodeFormat::RGB, false);
+            if (!decoded.is_valid() || decoded.ndim() != 3 || decoded.shape()[0] != 3) {
+                throw std::runtime_error("Decoded JPEG normal sidecar cache is not [3,H,W]");
+            }
+            decoded = decoded.mul(2.0f).sub(1.0f).contiguous();
+            decoded.set_stream(stream);
+            return lfs::core::resize_normal_prior(
+                decoded, static_cast<int>(decoded.shape()[1]),
+                static_cast<int>(decoded.shape()[2]), stream);
+        }
         // J2K: 8-bit depth decodes to UInt8, 16-bit samples to Float32 [0,1].
         auto sidecar = finish_cached_sidecar(
             item, nvcodec.decode_jpeg2k_16bit_from_memory_gpu(bytes, cuda_stream, false, true), stream);
@@ -1815,15 +1892,15 @@ namespace lfs::io {
             create_err != cudaSuccess) {
             LOG_WARN("[PipelinedImageLoader] sidecar event creation failed: {}",
                      cudaGetErrorString(create_err));
-            cudaStreamSynchronize(stream);
+            log_cuda_error_if_failed(cudaStreamSynchronize(stream), "cudaStreamSynchronize");
             return nullptr;
         }
         if (const cudaError_t record_err = cudaEventRecord(event, stream);
             record_err != cudaSuccess) {
             LOG_WARN("[PipelinedImageLoader] sidecar event record failed: {}",
                      cudaGetErrorString(record_err));
-            cudaEventDestroy(event);
-            cudaStreamSynchronize(stream);
+            log_cuda_error_if_failed(cudaEventDestroy(event), "cudaEventDestroy");
+            log_cuda_error_if_failed(cudaStreamSynchronize(stream), "cudaStreamSynchronize");
             return nullptr;
         }
         return event;
@@ -1861,11 +1938,14 @@ namespace lfs::io {
         {
             std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
             if (const auto it = jpeg_cache_.find(cache_key); it != jpeg_cache_.end()) {
-                it->second.last_access = std::chrono::steady_clock::now();
+                jpeg_lru_.splice(jpeg_lru_.begin(), jpeg_lru_, it->second.lru_it);
+                return it->second.data;
+            }
+            if (const auto it = inflight_spills_.find(cache_key); it != inflight_spills_.end()) {
                 return it->second.data;
             }
             if (const auto it = spill_cache_.find(cache_key); it != spill_cache_.end()) {
-                it->second.last_access = std::chrono::steady_clock::now();
+                spill_lru_.splice(spill_lru_.begin(), spill_lru_, it->second.lru_it);
                 spill_path = it->second.path;
             }
         }
@@ -1877,12 +1957,20 @@ namespace lfs::io {
         } catch (const std::exception& e) {
             LOG_WARN("[PipelinedImageLoader] Run spill read failed for {}: {}",
                      lfs::core::path_to_utf8(spill_path), e.what());
-            std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
-            if (const auto it = spill_cache_.find(cache_key); it != spill_cache_.end()) {
-                spill_cache_bytes_ -= it->second.size_bytes;
+            std::filesystem::path remove_path;
+            {
+                std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
+                if (const auto it = spill_cache_.find(cache_key);
+                    it != spill_cache_.end() && it->second.path == spill_path) {
+                    spill_cache_bytes_ -= it->second.size_bytes;
+                    remove_path = std::move(it->second.path);
+                    spill_lru_.erase(it->second.lru_it);
+                    spill_cache_.erase(it);
+                }
+            }
+            if (!remove_path.empty()) {
                 std::error_code ec;
-                lfs::core::native_fs::remove(it->second.path, ec);
-                spill_cache_.erase(it);
+                lfs::core::native_fs::remove(remove_path, ec);
             }
             return nullptr;
         }
@@ -1891,26 +1979,48 @@ namespace lfs::io {
     void PipelinedImageLoader::put_in_jpeg_cache(const std::string& cache_key, std::shared_ptr<std::vector<uint8_t>> data) {
         if (!data)
             return;
+        if (data->capacity() > data->size() + 4096) {
+            data->shrink_to_fit();
+        }
         const size_t size = data->size();
+        std::filesystem::path stale_spill_path;
+        bool wake_writer = false;
+        bool need_sync_drain = false;
         {
             std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
             if (const auto it = jpeg_cache_.find(cache_key); it != jpeg_cache_.end()) {
                 jpeg_cache_bytes_ -= it->second.size_bytes;
+                jpeg_lru_.erase(it->second.lru_it);
                 jpeg_cache_.erase(it);
             }
+            inflight_spills_.erase(cache_key);
             if (const auto it = spill_cache_.find(cache_key); it != spill_cache_.end()) {
                 spill_cache_bytes_ -= it->second.size_bytes;
-                std::error_code ec;
-                lfs::core::native_fs::remove(it->second.path, ec);
+                stale_spill_path = std::move(it->second.path);
+                spill_lru_.erase(it->second.lru_it);
                 spill_cache_.erase(it);
             }
-            evict_jpeg_cache_if_needed(size);
+            const size_t queued_before = spill_write_queue_.size();
+            evict_jpeg_cache_if_needed_locked(size);
             if (size > config_.max_cache_bytes) {
-                spill_cache_entry_locked(cache_key, data);
+                enqueue_spill_entry_locked(cache_key, std::move(data), false);
+                need_sync_drain = true;
             } else {
-                jpeg_cache_[cache_key] = JpegCacheEntry{data, std::chrono::steady_clock::now(), size};
+                jpeg_lru_.push_front(cache_key);
+                jpeg_cache_[cache_key] = JpegCacheEntry{std::move(data), jpeg_lru_.begin(), size};
                 jpeg_cache_bytes_ += size;
             }
+            wake_writer = spill_write_queue_.size() > queued_before;
+        }
+        if (!stale_spill_path.empty()) {
+            std::error_code ec;
+            lfs::core::native_fs::remove(stale_spill_path, ec);
+        }
+        if (wake_writer) {
+            spill_writer_cv_.notify_one();
+        }
+        if (need_sync_drain) {
+            drain_spill_writer();
         }
     }
 
@@ -1919,44 +2029,266 @@ namespace lfs::io {
     }
 
     void PipelinedImageLoader::invalidate_cache_entry(const std::string& cache_key) {
-        std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
-        if (const auto it = jpeg_cache_.find(cache_key); it != jpeg_cache_.end()) {
-            jpeg_cache_bytes_ -= it->second.size_bytes;
-            jpeg_cache_.erase(it);
+        std::filesystem::path stale_spill_path;
+        {
+            std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
+            if (const auto it = jpeg_cache_.find(cache_key); it != jpeg_cache_.end()) {
+                jpeg_cache_bytes_ -= it->second.size_bytes;
+                jpeg_lru_.erase(it->second.lru_it);
+                jpeg_cache_.erase(it);
+            }
+            inflight_spills_.erase(cache_key);
+            if (const auto it = spill_cache_.find(cache_key); it != spill_cache_.end()) {
+                spill_cache_bytes_ -= it->second.size_bytes;
+                stale_spill_path = std::move(it->second.path);
+                spill_lru_.erase(it->second.lru_it);
+                spill_cache_.erase(it);
+            }
         }
-        if (const auto it = spill_cache_.find(cache_key); it != spill_cache_.end()) {
-            spill_cache_bytes_ -= it->second.size_bytes;
+        if (!stale_spill_path.empty()) {
             std::error_code ec;
-            lfs::core::native_fs::remove(it->second.path, ec);
-            spill_cache_.erase(it);
+            lfs::core::native_fs::remove(stale_spill_path, ec);
         }
     }
 
-    void PipelinedImageLoader::evict_jpeg_cache_if_needed(size_t required_bytes) {
+    void PipelinedImageLoader::evict_jpeg_cache_if_needed_locked(size_t required_bytes) {
         size_t target = config_.max_cache_bytes;
-        const size_t available = get_available_physical_memory();
-        const size_t min_free = static_cast<size_t>(get_total_physical_memory() * HOST_FREE_RAM_EVICTION_RATIO);
+        const size_t total = get_total_physical_memory();
+        const size_t min_free = static_cast<size_t>(total * HOST_FREE_RAM_EVICTION_RATIO);
 
-        if (available < min_free + required_bytes) {
-            target = std::min(target, jpeg_cache_bytes_.load() / 2);
+        const std::int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count();
+        size_t available = cached_available_ram_bytes_.load(std::memory_order_relaxed);
+        size_t total_swap = cached_total_swap_bytes_.load(std::memory_order_relaxed);
+        size_t free_swap = cached_free_swap_bytes_.load(std::memory_order_relaxed);
+        std::int64_t due = next_put_ram_sample_ns_.load(std::memory_order_relaxed);
+        if (available == 0 || now >= due) {
+            const auto snap = get_host_memory_snapshot();
+            available = snap.available_ram;
+            total_swap = snap.total_swap;
+            free_swap = snap.free_swap;
+            cached_available_ram_bytes_.store(available, std::memory_order_relaxed);
+            cached_total_swap_bytes_.store(total_swap, std::memory_order_relaxed);
+            cached_free_swap_bytes_.store(free_swap, std::memory_order_relaxed);
+            next_put_ram_sample_ns_.store(
+                now + std::chrono::nanoseconds(PUT_RAM_SAMPLE_INTERVAL).count(),
+                std::memory_order_relaxed);
         }
 
-        spill_least_recent_until_locked(target > required_bytes ? target - required_bytes : 0);
+        const size_t cached = jpeg_cache_bytes_.load(std::memory_order_relaxed);
+        const bool swap_pressure =
+            total_swap > 0 &&
+            free_swap < static_cast<size_t>(static_cast<double>(total_swap) * HOST_FREE_SWAP_EVICTION_RATIO);
+        if (cached > 0 && (available < min_free + required_bytes || swap_pressure)) {
+            const size_t ram_deficit = available < min_free + required_bytes
+                                           ? (min_free + required_bytes) - available
+                                           : 0;
+            const size_t desired_relief =
+                swap_pressure ? std::max(ram_deficit + MIN_INCREMENTAL_SPILL_BYTES, SWAP_PRESSURE_RELIEF_BYTES)
+                              : (ram_deficit + MIN_INCREMENTAL_SPILL_BYTES);
+            const size_t relief = std::min(
+                cached,
+                std::clamp(desired_relief,
+                           MIN_INCREMENTAL_SPILL_BYTES,
+                           MAX_ASYNC_RELIEF_BURST_BYTES));
+            target = std::min(target, cached > relief ? cached - relief : 0);
+        }
+
+        enqueue_lru_spills_locked(
+            target > required_bytes ? target - required_bytes : 0,
+            /*allow_drop_if_backlogged=*/true);
     }
 
-    size_t PipelinedImageLoader::spill_least_recent_until_locked(const size_t cached_bytes_target) {
+    void PipelinedImageLoader::enqueue_spill_entry_locked(
+        const std::string& cache_key,
+        std::shared_ptr<std::vector<uint8_t>> data,
+        const bool allow_drop_if_backlogged) {
+        if (!data || run_spill_folder_.empty() || spill_writer_stop_)
+            return;
+        const size_t size = data->size();
+        if (config_.max_spill_bytes > 0 && size > config_.max_spill_bytes)
+            return;
+        if (allow_drop_if_backlogged && spill_queued_bytes_ >= MAX_SPILL_QUEUE_BYTES)
+            return;
+        const std::uint64_t gen = ++spill_generation_;
+        inflight_spills_[cache_key] = PendingSpillEntry{data, gen, size};
+        spill_write_queue_.push_back(SpillWriteTask{cache_key, std::move(data), gen});
+        spill_queued_bytes_ += size;
+    }
+
+    size_t PipelinedImageLoader::enqueue_lru_spills_locked(
+        const size_t cached_bytes_target,
+        const bool allow_drop_if_backlogged) {
         size_t released = 0;
-        while (jpeg_cache_bytes_ > cached_bytes_target && !jpeg_cache_.empty()) {
-            const auto oldest = std::ranges::min_element(
-                jpeg_cache_, {}, [](const auto& entry) { return entry.second.last_access; });
-            const auto key = oldest->first;
-            const auto data = oldest->second.data;
-            jpeg_cache_bytes_ -= oldest->second.size_bytes;
-            released += oldest->second.size_bytes;
-            jpeg_cache_.erase(oldest);
-            spill_cache_entry_locked(key, data);
+        while (jpeg_cache_bytes_ > cached_bytes_target && !jpeg_lru_.empty()) {
+            const std::string key = std::move(jpeg_lru_.back());
+            jpeg_lru_.pop_back();
+            const auto it = jpeg_cache_.find(key);
+            if (it == jpeg_cache_.end())
+                continue;
+            auto data = std::move(it->second.data);
+            const size_t entry_bytes = it->second.size_bytes;
+            jpeg_cache_bytes_ -= entry_bytes;
+            released += entry_bytes;
+            jpeg_cache_.erase(it);
+            enqueue_spill_entry_locked(key, std::move(data), allow_drop_if_backlogged);
         }
         return released;
+    }
+
+    void PipelinedImageLoader::drain_spill_writer() {
+        std::unique_lock<std::mutex> lock(jpeg_cache_mutex_);
+        spill_drain_cv_.wait(lock, [this] {
+            return spill_writer_stop_ || (spill_write_queue_.empty() && !spill_writer_active_);
+        });
+    }
+
+    void PipelinedImageLoader::spill_writer_thread_func() {
+        std::uintmax_t cached_free_bytes = 0;
+        bool has_cached_free = false;
+        size_t bytes_since_space_check = 0;
+        auto next_space_check = std::chrono::steady_clock::time_point::min();
+        size_t bytes_since_trim = 0;
+
+        while (true) {
+            SpillWriteTask task;
+            std::filesystem::path spill_folder;
+            std::uint64_t seq = 0;
+            {
+                std::unique_lock<std::mutex> lock(jpeg_cache_mutex_);
+                spill_writer_cv_.wait(lock, [this] {
+                    return spill_writer_stop_ || !spill_write_queue_.empty();
+                });
+                if (spill_writer_stop_) {
+                    spill_writer_active_ = false;
+                    spill_drain_cv_.notify_all();
+                    return;
+                }
+                task = std::move(spill_write_queue_.front());
+                spill_write_queue_.pop_front();
+                spill_writer_active_ = true;
+                spill_folder = run_spill_folder_;
+                seq = ++spill_sequence_;
+            }
+
+            const size_t data_size = task.data ? task.data->size() : 0;
+            bool wrote_file = false;
+            std::filesystem::path written_path;
+
+            if (task.data && !spill_folder.empty()) {
+                const auto now = std::chrono::steady_clock::now();
+                const bool near_floor =
+                    !has_cached_free ||
+                    cached_free_bytes < config_.min_spill_free_bytes ||
+                    (cached_free_bytes - config_.min_spill_free_bytes) < (SPACE_CHECK_BYTES_INTERVAL + data_size);
+                if (near_floor || bytes_since_space_check >= SPACE_CHECK_BYTES_INTERVAL || now >= next_space_check) {
+                    std::error_code space_error;
+                    const auto space = lfs::core::native_fs::space(spill_folder, space_error);
+                    if (space_error) {
+                        has_cached_free = false;
+                        cached_free_bytes = 0;
+                        if (!spill_floor_reported_) {
+                            LOG_WARN("[PipelinedImageLoader] Run spill stopped in {} ({}); evicted images are decoded again",
+                                     lfs::core::path_to_utf8(spill_folder), space_error.message());
+                            spill_floor_reported_ = true;
+                        }
+                    } else {
+                        cached_free_bytes = space.available;
+                        has_cached_free = true;
+                        bytes_since_space_check = 0;
+                        next_space_check = now + SPACE_CHECK_TIME_INTERVAL;
+                    }
+                }
+
+                if (has_cached_free &&
+                    cached_free_bytes >= config_.min_spill_free_bytes &&
+                    cached_free_bytes - config_.min_spill_free_bytes >= data_size) {
+                    written_path = spill_folder / ("blob_" + std::to_string(seq) + ".bin");
+                    std::ofstream file;
+                    if (!lfs::core::open_file_for_write(written_path, std::ios::binary, file)) {
+                        LOG_WARN("[PipelinedImageLoader] Failed to open run spill: {}",
+                                 lfs::core::path_to_utf8(written_path));
+                    } else {
+                        file.write(reinterpret_cast<const char*>(task.data->data()),
+                                   static_cast<std::streamsize>(data_size));
+                        if (!file.good()) {
+                            LOG_WARN("[PipelinedImageLoader] Failed to write run spill: {}",
+                                     lfs::core::path_to_utf8(written_path));
+                            file.close();
+                            std::error_code ec;
+                            lfs::core::native_fs::remove(written_path, ec);
+                        } else {
+                            wrote_file = true;
+                            cached_free_bytes -= data_size;
+                            bytes_since_space_check += data_size;
+                        }
+                    }
+                } else if (has_cached_free && !spill_floor_reported_) {
+                    LOG_WARN("[PipelinedImageLoader] Run spill stopped in {} ({:.1f} GiB free); evicted images are decoded again",
+                             lfs::core::path_to_utf8(spill_folder),
+                             static_cast<double>(cached_free_bytes) / double(1ull << 30));
+                    spill_floor_reported_ = true;
+                }
+            }
+
+            // Release the host RAM buffer BEFORE re-locking so the allocator can reuse it immediately.
+            task.data.reset();
+            bytes_since_trim += data_size;
+
+            bool queue_drained = false;
+            std::vector<std::filesystem::path> stale_files;
+            {
+                std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
+                spill_queued_bytes_ = spill_queued_bytes_ >= data_size ? (spill_queued_bytes_ - data_size) : 0;
+                bool committed = false;
+                if (const auto it = inflight_spills_.find(task.key);
+                    it != inflight_spills_.end() && it->second.generation == task.generation) {
+                    inflight_spills_.erase(it);
+                    if (wrote_file && !spill_writer_stop_) {
+                        if (const auto old = spill_cache_.find(task.key); old != spill_cache_.end()) {
+                            spill_cache_bytes_ -= old->second.size_bytes;
+                            stale_files.push_back(std::move(old->second.path));
+                            spill_lru_.erase(old->second.lru_it);
+                            spill_cache_.erase(old);
+                        }
+                        spill_lru_.push_front(task.key);
+                        spill_cache_[task.key] = SpillCacheEntry{std::move(written_path), spill_lru_.begin(), data_size};
+                        spill_cache_bytes_ += data_size;
+                        committed = true;
+                    }
+                }
+                if (wrote_file && !committed) {
+                    stale_files.push_back(std::move(written_path));
+                }
+                if (config_.max_spill_bytes > 0) {
+                    while (spill_cache_bytes_ > config_.max_spill_bytes && !spill_lru_.empty()) {
+                        const std::string oldest_key = std::move(spill_lru_.back());
+                        spill_lru_.pop_back();
+                        if (const auto old = spill_cache_.find(oldest_key); old != spill_cache_.end()) {
+                            spill_cache_bytes_ -= old->second.size_bytes;
+                            stale_files.push_back(std::move(old->second.path));
+                            spill_cache_.erase(old);
+                        }
+                    }
+                }
+                if (spill_write_queue_.empty()) {
+                    spill_writer_active_ = false;
+                    queue_drained = true;
+                    spill_drain_cv_.notify_all();
+                }
+            }
+
+            for (const auto& path : stale_files) {
+                std::error_code ec;
+                lfs::core::native_fs::remove(path, ec);
+            }
+            if (bytes_since_trim >= MALLOC_TRIM_BYTES_INTERVAL ||
+                (queue_drained && bytes_since_trim >= MALLOC_TRIM_DRAIN_MIN_BYTES)) {
+                return_freed_heap_to_os();
+                bytes_since_trim = 0;
+            }
+        }
     }
 
     size_t PipelinedImageLoader::release_host_cache(const size_t bytes) {
@@ -1964,9 +2296,11 @@ namespace lfs::io {
         {
             std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
             const size_t cached = jpeg_cache_bytes_.load();
-            released = spill_least_recent_until_locked(cached > bytes ? cached - bytes : 0);
+            released = enqueue_lru_spills_locked(cached > bytes ? cached - bytes : 0, false);
         }
         if (released > 0) {
+            spill_writer_cv_.notify_one();
+            drain_spill_writer();
             return_freed_heap_to_os();
             LOG_INFO("[PipelinedImageLoader] Moved {:.1f} MiB of cached images from RAM to the run spill "
                      "to free host memory",
@@ -1989,48 +2323,40 @@ namespace lfs::io {
         if (jpeg_cache_bytes_.load(std::memory_order_relaxed) == 0)
             return;
 
-        const size_t total = get_total_physical_memory();
+        const auto snap = get_host_memory_snapshot();
+        const size_t total = snap.total_ram;
         const auto min_free = static_cast<size_t>(total * HOST_FREE_RAM_EVICTION_RATIO);
-        const size_t available = get_available_physical_memory();
-        if (available >= min_free)
+        const size_t available = snap.available_ram;
+        cached_available_ram_bytes_.store(available, std::memory_order_relaxed);
+        cached_total_swap_bytes_.store(snap.total_swap, std::memory_order_relaxed);
+        cached_free_swap_bytes_.store(snap.free_swap, std::memory_order_relaxed);
+        next_put_ram_sample_ns_.store(
+            now + std::chrono::nanoseconds(PUT_RAM_SAMPLE_INTERVAL).count(),
+            std::memory_order_relaxed);
+        const bool swap_pressure =
+            snap.total_swap > 0 &&
+            snap.free_swap < static_cast<size_t>(static_cast<double>(snap.total_swap) * HOST_FREE_SWAP_EVICTION_RATIO);
+        if (available >= min_free && !swap_pressure)
             return;
-        release_host_cache(min_free - available +
-                           static_cast<size_t>(total * HOST_FREE_RAM_RELIEF_HYSTERESIS_RATIO));
-    }
 
-    void PipelinedImageLoader::spill_cache_entry_locked(
-        const std::string& cache_key,
-        const std::shared_ptr<std::vector<uint8_t>>& data) {
-        if (!data || run_spill_folder_.empty())
-            return;
-        std::error_code space_error;
-        const auto space = lfs::core::native_fs::space(run_spill_folder_, space_error);
-        if (space_error || space.available < config_.min_spill_free_bytes ||
-            space.available - config_.min_spill_free_bytes < data->size()) {
-            if (!spill_floor_reported_) {
-                LOG_WARN("[PipelinedImageLoader] Run spill stopped in {} ({}); evicted images are decoded again",
-                         lfs::core::path_to_utf8(run_spill_folder_),
-                         space_error ? space_error.message()
-                                     : std::format("{:.1f} GiB free", static_cast<double>(space.available) / double(1ull << 30)));
-                spill_floor_reported_ = true;
-            }
-            return;
+        const size_t ram_deficit = available < min_free ? (min_free - available) : 0;
+        const size_t base_relief =
+            ram_deficit + static_cast<size_t>(total * HOST_FREE_RAM_RELIEF_HYSTERESIS_RATIO);
+        const size_t relief = std::clamp(
+            swap_pressure ? std::max(base_relief, SWAP_PRESSURE_RELIEF_BYTES) : base_relief,
+            MIN_INCREMENTAL_SPILL_BYTES,
+            MAX_ASYNC_RELIEF_BURST_BYTES);
+        size_t enqueued = 0;
+        {
+            std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
+            const size_t cached = jpeg_cache_bytes_.load();
+            enqueued = enqueue_lru_spills_locked(cached > relief ? cached - relief : 0, true);
         }
-
-        const auto path = run_spill_folder_ /
-                          ("blob_" + std::to_string(++spill_sequence_) + ".bin");
-        std::ofstream file;
-        if (!lfs::core::open_file_for_write(path, std::ios::binary, file)) {
-            LOG_WARN("[PipelinedImageLoader] Failed to open run spill: {}", lfs::core::path_to_utf8(path));
-            return;
+        if (enqueued > 0) {
+            spill_writer_cv_.notify_one();
+            LOG_DEBUG("[PipelinedImageLoader] Queued {:.1f} MiB of cached images for async run spill",
+                      static_cast<double>(enqueued) / (1024.0 * 1024.0));
         }
-        file.write(reinterpret_cast<const char*>(data->data()), static_cast<std::streamsize>(data->size()));
-        if (!file.good()) {
-            LOG_WARN("[PipelinedImageLoader] Failed to write run spill: {}", lfs::core::path_to_utf8(path));
-            return;
-        }
-        spill_cache_[cache_key] = SpillCacheEntry{path, std::chrono::steady_clock::now(), data->size()};
-        spill_cache_bytes_ += data->size();
     }
 
     void PipelinedImageLoader::cleanup_run_spill_directory() {
@@ -2045,6 +2371,10 @@ namespace lfs::io {
         run_spill_folder_.clear();
         std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
         spill_cache_.clear();
+        spill_lru_.clear();
+        inflight_spills_.clear();
+        spill_write_queue_.clear();
+        spill_queued_bytes_ = 0;
         spill_cache_bytes_ = 0;
     }
 
@@ -2241,7 +2571,7 @@ namespace lfs::io {
 
     void PipelinedImageLoader::destroy_sidecar_ready_event(cudaEvent_t& event) {
         if (event) {
-            cudaEventDestroy(event);
+            log_cuda_error_if_failed(cudaEventDestroy(event), "cudaEventDestroy");
             event = nullptr;
         }
     }
@@ -2456,7 +2786,7 @@ namespace lfs::io {
         if (sidecar_ready_event) {
             CUevent_st*& slot = depth ? pair.depth_ready_event : pair.normal_ready_event;
             if (slot) {
-                cudaEventDestroy(slot);
+                log_cuda_error_if_failed(cudaEventDestroy(slot), "cudaEventDestroy");
             }
             slot = sidecar_ready_event;
         }
@@ -2493,9 +2823,12 @@ namespace lfs::io {
                 depth_result.aux_target_width = request.aux_target_width;
                 depth_result.aux_target_height = request.aux_target_height;
                 depth_result.prior_own_size = request.depth_own_size && !request.undistort;
+                depth_result.skip_sidecar_cache = request.skip_sidecar_cache;
                 depth_result.cache_key = make_sidecar_key(depth_result, SidecarCacheFormat::Depth);
                 const bool gpu_decode = use_nvcodec();
-                if (auto cached = gpu_decode ? load_cached_jpeg_blob(depth_result.cache_key, depth_result.params) : nullptr) {
+                if (auto cached = (gpu_decode && !depth_result.skip_sidecar_cache)
+                                      ? load_cached_jpeg_blob(depth_result.cache_key, depth_result.params)
+                                      : nullptr) {
                     depth_result.jpeg_data = std::move(cached);
                     depth_result.is_cache_hit = true;
                     hot_queue_.push(std::move(depth_result));
@@ -2537,9 +2870,12 @@ namespace lfs::io {
                 normal_result.aux_target_width = request.aux_target_width;
                 normal_result.aux_target_height = request.aux_target_height;
                 normal_result.prior_own_size = request.normal_own_size && !request.undistort;
+                normal_result.skip_sidecar_cache = request.skip_sidecar_cache;
                 normal_result.cache_key = make_sidecar_key(normal_result, SidecarCacheFormat::Normal);
                 const bool gpu_decode = use_nvcodec();
-                if (auto cached = gpu_decode ? load_cached_jpeg_blob(normal_result.cache_key, normal_result.params) : nullptr) {
+                if (auto cached = (gpu_decode && !normal_result.skip_sidecar_cache)
+                                      ? load_cached_jpeg_blob(normal_result.cache_key, normal_result.params)
+                                      : nullptr) {
                     normal_result.jpeg_data = std::move(cached);
                     normal_result.is_cache_hit = true;
                     hot_queue_.push(std::move(normal_result));
@@ -2698,6 +3034,10 @@ namespace lfs::io {
                         std::lock_guard<std::mutex> lock(stats_mutex_);
                         ++stats_.hot_path_hits;
                     } else {
+                        if (!result.is_original_jpeg) {
+                            // CPU decode reads directly from path; do not retain unused file bytes in cold_queue_.
+                            std::vector<uint8_t>().swap(result.raw_bytes);
+                        }
                         result.needs_processing = true;
                         if (result.fill_masked_rgb && result.rgb_mask_path && !result.rgb_mask)
                             cold_rgb = std::move(result);
@@ -2739,10 +3079,16 @@ namespace lfs::io {
                                             "file does not exist or is not a regular file", lock);
                     } else {
                         if (gpu_decode) {
-                            mask_result.raw_bytes = read_file(*request.mask_path);
-                            mask_result.is_original_jpeg = is_jpeg_data(mask_result.raw_bytes);
-                            std::lock_guard<std::mutex> lock(stats_mutex_);
-                            stats_.total_bytes_read += mask_result.raw_bytes.size();
+                            auto mask_ext = lfs::core::path_to_utf8(request.mask_path->extension());
+                            std::transform(mask_ext.begin(), mask_ext.end(), mask_ext.begin(), [](unsigned char ch) {
+                                return static_cast<char>(std::tolower(ch));
+                            });
+                            if (mask_ext != ".tif" && mask_ext != ".tiff") {
+                                mask_result.raw_bytes = read_file(*request.mask_path);
+                                mask_result.is_original_jpeg = is_jpeg_data(mask_result.raw_bytes);
+                                std::lock_guard<std::mutex> lock(stats_mutex_);
+                                stats_.total_bytes_read += mask_result.raw_bytes.size();
+                            }
                         }
                         mask_result.is_cache_hit = false;
 
@@ -3181,24 +3527,27 @@ namespace lfs::io {
                 auto nvcodec = use_nvcodec() ? acquire_nvcodec_loader(config_.decoder_pool_size) : nullptr;
 
                 if (item.alpha_as_mask) {
+                    const cudaStream_t alpha_stream = sidecar_stream;
+                    const lfs::core::CUDAStreamGuard stream_guard(alpha_stream);
+                    item.params.cuda_stream = alpha_stream;
                     const MaskedImageFill fill{.alpha = true, .invert = item.alpha_mask_params.invert, .threshold = item.alpha_mask_params.threshold, .keep_high_band = item.mask_keep_high_band};
                     const auto rgba = load_rgba_image_cpu_decoded(
                         item.path,
                         item.undistort ? 1 : item.params.resize_factor,
                         item.undistort ? 0 : item.params.max_width,
-                        nullptr,
+                        alpha_stream,
                         config_.use_16bit_color, !item.alpha_is_transparency, item.fill_masked_rgb ? &fill : nullptr);
                     const size_t H = rgba.shape()[1];
                     const size_t W = rgba.shape()[2];
                     auto rgb = rgba.slice(0, 0, 3).contiguous();
                     auto alpha = rgba.slice(0, 3, 4).squeeze(0).contiguous();
-                    rgb.sync_to_stream(nullptr);
-                    alpha.sync_to_stream(nullptr);
+                    rgb.sync_to_stream(alpha_stream);
+                    alpha.sync_to_stream(alpha_stream);
                     if (item.params.output_uint8) {
                         auto rgb_uint8 = lfs::core::Tensor::empty(
                             rgb.shape(), lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
                         cuda::launch_float32_chw_to_uint8_chw(
-                            rgb.ptr<float>(), rgb_uint8.ptr<uint8_t>(), H, W, 3, nullptr);
+                            rgb.ptr<float>(), rgb_uint8.ptr<uint8_t>(), H, W, 3, alpha_stream);
                         rgb = std::move(rgb_uint8);
                     }
 
@@ -3209,7 +3558,7 @@ namespace lfs::io {
                             item.params.max_width);
                         apply_requested_undistort(rgb, item.params);
                         const UndistortSlotGuard slot;
-                        alpha = lfs::core::undistort_mask_area(alpha, scaled, nullptr);
+                        alpha = lfs::core::undistort_mask_area(alpha, scaled, alpha_stream);
                     }
                     apply_requested_sharpen(rgb, item.params);
 
@@ -3221,24 +3570,24 @@ namespace lfs::io {
                             alpha.shape(), lfs::core::Device::CUDA, lfs::core::DataType::Float16);
                         cuda::launch_float32_hwc_to_uint16_hwc(
                             alpha.ptr<float>(), reinterpret_cast<uint16_t*>(alpha_u16.data_ptr()),
-                            alpha_h, alpha_w, 1, nullptr);
+                            alpha_h, alpha_w, 1, alpha_stream);
                         if (item.alpha_is_transparency) {
                             cuda::launch_uint16_hwc_to_float32_hwc(
                                 reinterpret_cast<const uint16_t*>(alpha_u16.data_ptr()), alpha.ptr<float>(),
-                                alpha_h, alpha_w, 1, nullptr);
+                                alpha_h, alpha_w, 1, alpha_stream);
                         } else {
                             lfs::core::cuda::normalize_mask_u16(
                                 reinterpret_cast<const uint16_t*>(alpha_u16.data_ptr()), alpha.ptr<float>(),
-                                alpha_h * alpha_w, nullptr);
+                                alpha_h * alpha_w, alpha_stream);
                         }
                     }
 
                     if (!item.params.skip_blob_cache && nvcodec) {
                         try {
-                            write_derived_cache(*nvcodec, rgb, item.cache_key, nullptr, item.params);
+                            write_derived_cache(*nvcodec, rgb, item.cache_key, alpha_stream, item.params);
 
                             const auto alpha_key = make_mask_cache_key(item.path, item.params) + (item.alpha_is_transparency ? "_transparency" : "");
-                            auto alpha_jpeg = nvcodec->encode_grayscale_to_jpeg2k(alpha, nullptr, true, false);
+                            auto alpha_jpeg = nvcodec->encode_grayscale_to_jpeg2k(alpha, alpha_stream, true, false);
                             put_in_jpeg_cache(alpha_key,
                                               std::make_shared<std::vector<uint8_t>>(std::move(alpha_jpeg)));
                         } catch (...) {
@@ -3249,16 +3598,21 @@ namespace lfs::io {
                     const size_t alpha_h = alpha.shape()[0];
                     const size_t alpha_w = alpha.shape()[1];
                     if (item.alpha_mask_params.invert)
-                        cuda::launch_mask_invert(alpha_ptr, alpha_h, alpha_w, nullptr);
+                        cuda::launch_mask_invert(alpha_ptr, alpha_h, alpha_w, alpha_stream);
                     if (item.alpha_mask_params.threshold > 0)
-                        cuda::launch_mask_threshold(alpha_ptr, alpha_h, alpha_w, item.alpha_mask_params.threshold, nullptr);
+                        cuda::launch_mask_threshold(alpha_ptr, alpha_h, alpha_w, item.alpha_mask_params.threshold, alpha_stream);
                     alpha = process_mask(std::move(alpha), item.alpha_mask_params.threshold);
+                    rgb.set_stream(alpha_stream);
+                    alpha.set_stream(alpha_stream);
+                    if (alpha_stream) {
+                        log_cuda_error_if_failed(cudaStreamSynchronize(alpha_stream), "cudaStreamSynchronize(alpha)");
+                    }
 
                     try_complete_pair(item.sequence_id, item.loader_generation,
-                                      std::move(rgb), std::move(alpha), nullptr);
+                                      std::move(rgb), std::move(alpha), alpha_stream);
 
                 } else if (item.is_mask || item.is_depth) {
-                    const cudaStream_t aux_stream = item.is_depth ? sidecar_stream : nullptr;
+                    const cudaStream_t aux_stream = sidecar_stream;
                     const lfs::core::CUDAStreamGuard stream_guard(aux_stream);
                     lfs::core::Tensor aux_tensor;
                     lfs::core::Tensor depth_samples_u8; // an 8-bit depth file's samples, for the cache
@@ -3278,16 +3632,31 @@ namespace lfs::io {
                     // Depth sidecars keep their first-touch 16-bit PNG precision by
                     // decoding with stb before the processed tensor is transcoded.
                     if (nvcodec && !item.is_depth && !explicit_tiff_mask) {
-                        try {
-                            const NvcodecSlotGuard slot;
-                            aux_tensor = nvcodec->load_image_gpu(
-                                item.path,
-                                item.undistort || item.mask_source_promise ? 1 : item.params.resize_factor,
-                                item.undistort || item.mask_source_promise ? 0 : item.params.max_width,
-                                aux_stream, item.is_mask ? DecodeFormat::Mask : DecodeFormat::Grayscale);
-                            used_gpu = true;
-                        } catch (...) {
+                        const bool is_png = item.raw_bytes.size() >= 4 &&
+                                            item.raw_bytes[0] == 0x89 && item.raw_bytes[1] == 0x50 &&
+                                            item.raw_bytes[2] == 0x4E && item.raw_bytes[3] == 0x47;
+                        const bool is_webp = item.raw_bytes.size() >= 12 &&
+                                             item.raw_bytes[0] == 'R' && item.raw_bytes[1] == 'I' &&
+                                             item.raw_bytes[2] == 'F' && item.raw_bytes[3] == 'F' &&
+                                             item.raw_bytes[8] == 'W' && item.raw_bytes[9] == 'E' &&
+                                             item.raw_bytes[10] == 'B' && item.raw_bytes[11] == 'P';
+                        if (!is_png && !is_webp) {
+                            try {
+                                const NvcodecSlotGuard slot;
+                                const int rf = item.undistort || item.mask_source_promise ? 1 : item.params.resize_factor;
+                                const int mw = item.undistort || item.mask_source_promise ? 0 : item.params.max_width;
+                                const auto fmt = item.is_mask ? DecodeFormat::Mask : DecodeFormat::Grayscale;
+                                if (!item.raw_bytes.empty()) {
+                                    aux_tensor = nvcodec->load_image_from_memory_gpu(
+                                        item.raw_bytes, rf, mw, aux_stream, fmt);
+                                } else {
+                                    aux_tensor = nvcodec->load_image_gpu(item.path, rf, mw, aux_stream, fmt);
+                                }
+                                used_gpu = true;
+                            } catch (...) {
+                            }
                         }
+                        std::vector<uint8_t>().swap(item.raw_bytes);
                     }
 
                     if (!used_gpu && item.is_mask) {
@@ -3429,7 +3798,7 @@ namespace lfs::io {
                         item.mask_source_promise->set_value(mask_bytes);
                     if (cache_mask) {
                         try {
-                            auto jpeg_bytes = nvcodec->encode_grayscale_to_jpeg2k(mask_bytes, nullptr, true, true);
+                            auto jpeg_bytes = nvcodec->encode_grayscale_to_jpeg2k(mask_bytes, aux_stream, true, true);
                             put_in_jpeg_cache(item.cache_key,
                                               std::make_shared<std::vector<uint8_t>>(std::move(jpeg_bytes)));
                         } catch (...) {
@@ -3450,6 +3819,10 @@ namespace lfs::io {
                             cuda::launch_mask_threshold(mask_ptr, mask_h, mask_w, item.mask_params.threshold, aux_stream);
                         }
                         aux_tensor = process_mask(std::move(aux_tensor), item.mask_params.threshold);
+                        aux_tensor.set_stream(aux_stream);
+                        if (aux_stream) {
+                            log_cuda_error_if_failed(cudaStreamSynchronize(aux_stream), "cudaStreamSynchronize(aux)");
+                        }
                     } else {
                         if (!item.prior_own_size && item.aux_target_width > 0 && item.aux_target_height > 0 &&
                             aux_tensor.ndim() == 2 &&
@@ -3462,7 +3835,7 @@ namespace lfs::io {
                     }
                     if (item.is_mask) {
                         try_complete_pair(item.sequence_id, item.loader_generation,
-                                          std::nullopt, std::move(aux_tensor), nullptr);
+                                          std::nullopt, std::move(aux_tensor), aux_stream);
                     } else {
                         if (nvcodec) {
                             if (depth_samples_u8.is_valid())
@@ -3626,6 +3999,12 @@ namespace lfs::io {
                         ready_event);
 
                 } else {
+                    const cudaStream_t rgb_stream =
+                        item.params.cuda_stream
+                            ? static_cast<cudaStream_t>(item.params.cuda_stream)
+                            : sidecar_stream;
+                    const lfs::core::CUDAStreamGuard stream_guard(rgb_stream);
+                    item.params.cuda_stream = rgb_stream;
                     std::optional<MaskedImageFill> fill;
                     if (item.fill_masked_rgb && (item.rgb_mask_path || item.rgb_mask)) {
                         lfs::core::Tensor mask;
@@ -3641,13 +4020,16 @@ namespace lfs::io {
                             if (nvcodec && !tiff_sidecar) {
                                 try {
                                     const NvcodecSlotGuard slot;
-                                    mask = nvcodec->load_image_gpu(*item.rgb_mask_path, 1, 0, nullptr, DecodeFormat::Mask);
+                                    mask = nvcodec->load_image_gpu(*item.rgb_mask_path, 1, 0, rgb_stream, DecodeFormat::Mask);
                                 } catch (...) {
                                     LOG_DEBUG("Mask GPU decode unavailable for image fill; using CPU grayscale");
                                 }
                             }
-                            if (!mask.is_valid())
-                                mask = load_mask_image_cpu_decoded(*item.rgb_mask_path, {}).squeeze(0);
+                            if (!mask.is_valid()) {
+                                LoadParams cpu_mask_params;
+                                cpu_mask_params.cuda_stream = rgb_stream;
+                                mask = load_mask_image_cpu_decoded(*item.rgb_mask_path, cpu_mask_params).squeeze(0);
+                            }
                         }
                         if (from_sidecar && tiff_sidecar && mask.dtype() == lfs::core::DataType::Float32)
                             mask = lfs::core::cuda::mask_values_to_byte_grid(mask);
@@ -3660,26 +4042,28 @@ namespace lfs::io {
                     if (nvcodec && item.is_original_jpeg) {
                         try {
                             const NvcodecSlotGuard slot;
-                            if (item.undistort) {
+                            const int rf = item.undistort ? 1 : item.params.resize_factor;
+                            const int mw = item.undistort ? 0 : item.params.max_width;
+                            if (!item.raw_bytes.empty()) {
                                 decoded = nvcodec->load_image_from_memory_gpu(
-                                    read_file(item.path), 1, 0, nullptr,
+                                    item.raw_bytes, rf, mw, rgb_stream,
+                                    DecodeFormat::RGB, item.params.output_uint8, item.params.masked_fill);
+                            } else if (item.undistort) {
+                                decoded = nvcodec->load_image_from_memory_gpu(
+                                    read_file(item.path), 1, 0, rgb_stream,
                                     DecodeFormat::RGB, item.params.output_uint8, item.params.masked_fill);
                             } else {
                                 decoded = nvcodec->load_image_gpu(
-                                    item.path,
-                                    item.params.resize_factor,
-                                    item.params.max_width,
-                                    nullptr, DecodeFormat::RGB, item.params.output_uint8, item.params.masked_fill);
+                                    item.path, rf, mw, rgb_stream,
+                                    DecodeFormat::RGB, item.params.output_uint8, item.params.masked_fill);
                             }
                             used_gpu = true;
                         } catch (...) {
                         }
+                        std::vector<uint8_t>().swap(item.raw_bytes);
                     }
 
                     if (!used_gpu) {
-                        if (!item.params.cuda_stream && sidecar_stream) {
-                            item.params.cuda_stream = sidecar_stream;
-                        }
                         decoded = decode_file_on_cpu(item.path, item.params);
                     }
 
@@ -3687,13 +4071,15 @@ namespace lfs::io {
                     apply_requested_sharpen(decoded, item.params);
 
                     if (nvcodec) {
-                        write_derived_cache(*nvcodec, decoded, item.cache_key,
-                                            used_gpu ? nullptr : static_cast<cudaStream_t>(item.params.cuda_stream),
-                                            item.params);
+                        write_derived_cache(*nvcodec, decoded, item.cache_key, rgb_stream, item.params);
+                    }
+                    decoded.set_stream(rgb_stream);
+                    if (rgb_stream && !item.undistort) {
+                        log_cuda_error_if_failed(cudaStreamSynchronize(rgb_stream), "cudaStreamSynchronize(rgb)");
                     }
 
                     try_complete_pair(item.sequence_id, item.loader_generation,
-                                      std::move(decoded), std::nullopt, nullptr);
+                                      std::move(decoded), std::nullopt, rgb_stream);
                 }
 
             } catch (...) {

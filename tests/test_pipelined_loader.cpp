@@ -418,6 +418,64 @@ TEST_F(PipelinedImageLoaderTest, ReleaseHostCacheNeverSpillsBelowTheFreeSpaceFlo
         EXPECT_EQ(load(paths.size() + i, paths[i]), first_pass[i]) << paths[i];
 }
 
+// Verifies that max_spill_bytes enforces a hard ceiling on run-spill disk usage via LRU eviction
+// and actually unlinks evicted blobs while evicted keys cleanly fall back to source decode.
+TEST_F(PipelinedImageLoaderTest, MaxSpillBytesEvictsOldestBlobsFromDisk) {
+    std::vector<std::filesystem::path> paths;
+    for (const auto& entry : std::filesystem::directory_iterator(image_path_.parent_path())) {
+        if (entry.path().extension() == ".JPG")
+            paths.push_back(entry.path());
+    }
+    std::ranges::sort(paths);
+    ASSERT_GE(paths.size(), 3u);
+    paths.resize(3);
+
+    const size_t s0 = static_cast<size_t>(std::filesystem::file_size(paths[0]));
+    const size_t s1 = static_cast<size_t>(std::filesystem::file_size(paths[1]));
+    const size_t s2 = static_cast<size_t>(std::filesystem::file_size(paths[2]));
+    const size_t max_two = std::max({s0 + s1, s1 + s2, s0 + s2});
+    const size_t all_three = s0 + s1 + s2;
+    ASSERT_LT(max_two, all_three);
+
+    auto settings = config();
+    settings.max_cache_bytes = 1;
+    settings.min_spill_free_bytes = 0;
+    settings.max_spill_bytes = max_two;
+    PipelinedImageLoader loader(settings);
+
+    const auto load = [&loader](const size_t sequence_id, const std::filesystem::path& path) {
+        ImageRequest input;
+        input.sequence_id = sequence_id;
+        input.path = path;
+        input.params.resize_factor = 1;
+        input.params.max_width = 0;
+        input.params.output_uint8 = true;
+        loader.prefetch({input});
+        const auto ready = loader.get();
+        EXPECT_TRUE(ready.error.empty()) << ready.error;
+        return ready.tensor.to(DataType::Float32).cpu().to_vector();
+    };
+
+    std::vector<std::vector<float>> first_pass;
+    for (size_t i = 0; i < paths.size(); ++i)
+        first_pass.push_back(load(i, paths[i]));
+
+    const auto stats = loader.get_stats();
+    EXPECT_LE(stats.spill_cache_bytes, settings.max_spill_bytes);
+    EXPECT_LE(stats.spill_cache_entries, 2u);
+    EXPECT_GT(stats.spill_cache_entries, 0u);
+
+    size_t disk_files = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(loader.run_spill_directory())) {
+        if (entry.is_regular_file())
+            ++disk_files;
+    }
+    EXPECT_EQ(disk_files, stats.spill_cache_entries);
+
+    // Re-loading the evicted oldest entry still produces identical pixels via fallback decode.
+    EXPECT_EQ(load(10, paths[0]), first_pass[0]);
+}
+
 TEST_F(PipelinedImageLoaderTest, TrainingStartupOnlyPrefetchesBoundedBatch) {
     const auto empty = Tensor::zeros({0}, Device::CPU);
     const auto camera = std::make_shared<Camera>(

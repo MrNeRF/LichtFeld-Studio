@@ -222,6 +222,10 @@ namespace lfs::training {
         int prior_target_height = 0;
         bool depth_own_size = false;
         bool normal_own_size = false;
+        // When sidecar prefetching is strided, tags whether this example was
+        // selected as a prior step so Trainer stays aligned even when decode
+        // completions arrive out of order.
+        std::optional<bool> prior_step_hint = std::nullopt;
     };
 
     /// Camera dataset configuration
@@ -399,6 +403,14 @@ namespace lfs::training {
         bool use_alpha_as_mask = false; // Extract alpha channel from RGBA as mask
         bool fill_masked_rgb = false;
         bool mask_keep_high_band = false;
+        // Optional iteration-aligned sidecar prefetch throttling (defaults keep every step enabled).
+        size_t prior_initial_iter = 0;
+        size_t depth_stride = 1;
+        size_t depth_end_iter = 0; // 0 = unbounded
+        size_t normal_stride = 1;
+        size_t normal_start_iter = 0;
+        size_t normal_end_iter = 0; // 0 = unbounded
+        bool skip_sidecar_cache = false;
     };
 
     // A depth or normal prior travels at its own size only when that size is known, the camera is not
@@ -503,7 +515,8 @@ namespace lfs::training {
                     LOG_ERROR("[PipelinedDataLoader] Unknown sequence_id: {}", ready.sequence_id);
                     return std::nullopt;
                 }
-                const size_t camera_idx = it->second;
+                const PendingRequestMeta pending_meta = it->second;
+                const size_t camera_idx = pending_meta.camera_idx;
                 sequence_to_camera_.erase(it);
 
                 auto& cam = dataset_->get_cameras()[camera_idx];
@@ -521,6 +534,7 @@ namespace lfs::training {
                     std::vector<std::shared_ptr<void>>>(std::move(ready.decoded_frame_leases));
                 example.prior_target_width = ready.prior_target_width;
                 example.prior_target_height = ready.prior_target_height;
+                example.prior_step_hint = pending_meta.prior_step_hint;
                 ready.depth_ready_event = nullptr;
                 ready.normal_ready_event = nullptr;
 
@@ -545,7 +559,7 @@ namespace lfs::training {
                 if (ready.depth && ready.depth->is_valid()) {
                     example.depth = std::move(*ready.depth);
                     example.depth_own_size = ready.depth_own_size;
-                } else if (aux_config_.load_depths && cam->has_depth()) {
+                } else if (pending_meta.requested_depth && aux_config_.load_depths && cam->has_depth()) {
                     auto depth = cam->load_and_get_depth(
                         dataset_->get_resize_factor(),
                         dataset_->get_max_width());
@@ -572,6 +586,7 @@ namespace lfs::training {
             prefetch_group_.clear();
             prefetch_group_index_ = 0;
             next_sequence_id_ = 0;
+            total_prefetched_ = 0;
             prefetch_next_batch();
         }
 
@@ -606,7 +621,9 @@ namespace lfs::training {
 
     private:
         lfs::io::ImageRequest make_request(const size_t camera_idx,
-                                           const size_t seq_id) const {
+                                           const size_t seq_id,
+                                           const size_t approx_iter,
+                                           std::optional<bool>& prior_step_hint_out) const {
             auto& cam = dataset_->get_cameras()[camera_idx];
             lfs::io::ImageRequest request;
             request.sequence_id = seq_id;
@@ -644,15 +661,29 @@ namespace lfs::training {
                 request.alpha_mask_params.invert = aux_config_.invert_masks;
                 request.alpha_mask_params.threshold = aux_config_.mask_threshold;
             }
-            if (aux_config_.load_depths && cam->has_depth()) {
+            const size_t prior_stride = std::max(aux_config_.depth_stride, aux_config_.normal_stride);
+            const bool prior_step_selected =
+                (prior_stride <= 1) || ((approx_iter % prior_stride) == 0);
+            prior_step_hint_out =
+                (prior_stride > 1) ? std::optional<bool>(prior_step_selected) : std::nullopt;
+            const bool want_depth_this_step =
+                aux_config_.load_depths && prior_step_selected &&
+                (aux_config_.depth_end_iter == 0 || approx_iter < aux_config_.depth_end_iter);
+            const bool want_normal_this_step =
+                aux_config_.load_normals && prior_step_selected &&
+                approx_iter >= aux_config_.normal_start_iter &&
+                (aux_config_.normal_end_iter == 0 || approx_iter < aux_config_.normal_end_iter);
+            if (want_depth_this_step && cam->has_depth()) {
                 request.depth_path = cam->depth_path();
                 request.depth_own_size = prior_keeps_own_size(*cam, cam->depth_prior_size(),
                                                               request.aux_target_width, request.aux_target_height);
+                request.skip_sidecar_cache = aux_config_.skip_sidecar_cache;
             }
-            if (aux_config_.load_normals && cam->has_normal()) {
+            if (want_normal_this_step && cam->has_normal()) {
                 request.normal_path = cam->normal_path();
                 request.normal_own_size = prior_keeps_own_size(*cam, cam->normal_prior_size(),
                                                                request.aux_target_width, request.aux_target_height);
+                request.skip_sidecar_cache = aux_config_.skip_sidecar_cache;
                 request.normal_flip_yz = aux_config_.normal_flip_yz;
                 request.normal_srgb = aux_config_.normal_srgb;
                 const auto rotation = camera_idx < aux_config_.normal_rotation_by_source.size()
@@ -684,11 +715,23 @@ namespace lfs::training {
                 const size_t local_idx = prefetch_group_[prefetch_group_index_++];
                 const size_t camera_idx = dataset_->local_to_source(local_idx);
                 const size_t seq_id = next_sequence_id_++;
-                sequence_to_camera_[seq_id] = camera_idx;
-                auto request = make_request(camera_idx, seq_id);
+                const size_t approx_iter = aux_config_.prior_initial_iter + (++total_prefetched_);
+                std::optional<bool> prior_step_hint;
+                auto request = make_request(camera_idx, seq_id, approx_iter, prior_step_hint);
+                sequence_to_camera_[seq_id] = PendingRequestMeta{
+                    .camera_idx = camera_idx,
+                    .requested_depth = request.depth_path.has_value(),
+                    .prior_step_hint = prior_step_hint,
+                };
                 loader_->prefetch({request});
             }
         }
+
+        struct PendingRequestMeta {
+            size_t camera_idx = 0;
+            bool requested_depth = false;
+            std::optional<bool> prior_step_hint = std::nullopt;
+        };
 
         std::shared_ptr<CameraDataset> dataset_;
         Sampler sampler_;
@@ -698,8 +741,9 @@ namespace lfs::training {
         PipelinedAuxiliaryImageConfig aux_config_;
         std::shared_ptr<lfs::io::PipelinedImageLoader> loader_;
 
-        std::unordered_map<size_t, size_t> sequence_to_camera_;
+        std::unordered_map<size_t, PendingRequestMeta> sequence_to_camera_;
         size_t next_sequence_id_ = 0;
+        size_t total_prefetched_ = 0;
 
         bool shutdown_ = false;
     };

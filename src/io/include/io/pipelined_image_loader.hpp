@@ -14,8 +14,10 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <future>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -43,6 +45,7 @@ namespace lfs::io {
         constexpr size_t DEFAULT_COLD_THREADS = 2;
         constexpr size_t DEFAULT_MAX_CACHE_BYTES = 0;
         constexpr int DEFAULT_JPEG_QUALITY = 95;
+        constexpr size_t DEFAULT_MAX_SPILL_BYTES = size_t{16} << 30;
         constexpr std::uintmax_t DEFAULT_MIN_SPILL_FREE_BYTES = std::uintmax_t{20} << 30;
         constexpr int DEFAULT_BATCH_TIMEOUT_MS = 3;
         constexpr int DEFAULT_OUTPUT_TIMEOUT_MS = 50;
@@ -84,6 +87,8 @@ namespace lfs::io {
         size_t cold_process_threads = config::DEFAULT_COLD_THREADS;
         size_t max_cache_bytes = config::DEFAULT_MAX_CACHE_BYTES;
         int cache_jpeg_quality = config::DEFAULT_JPEG_QUALITY;
+        // Maximum total size of on-disk run-spill blobs (0 = unbounded, still bounded by min_spill_free_bytes).
+        size_t max_spill_bytes = config::DEFAULT_MAX_SPILL_BYTES;
         // A run spill never takes its volume below this much free space; an image it cannot spill is decoded again.
         std::uintmax_t min_spill_free_bytes = config::DEFAULT_MIN_SPILL_FREE_BYTES;
         std::chrono::milliseconds batch_collect_timeout{config::DEFAULT_BATCH_TIMEOUT_MS};
@@ -135,6 +140,8 @@ namespace lfs::io {
         // always resize.
         bool depth_own_size = false;
         bool normal_own_size = false;
+        // Skip encoding/caching depth and normal sidecars when expected visits per view are <= 1.
+        bool skip_sidecar_cache = false;
         MaskParams mask_params;
         bool extract_alpha_as_mask = false;
         bool alpha_is_transparency = false;
@@ -326,6 +333,7 @@ namespace lfs::io {
             MaskParams alpha_mask_params;
             bool fill_masked_rgb = true;
             bool mask_keep_high_band = false;
+            bool skip_sidecar_cache = false;
             std::optional<std::filesystem::path> rgb_mask_path;
             std::optional<lfs::core::Tensor> rgb_mask;
             // Cold RGB and its sidecar share the decoded source mask. The sidecar
@@ -541,11 +549,14 @@ namespace lfs::io {
         void put_in_jpeg_cache(const std::string& cache_key, std::shared_ptr<std::vector<uint8_t>> data);
         void put_in_jpeg_cache(const std::string& cache_key, std::vector<uint8_t>&& data);
         void invalidate_cache_entry(const std::string& cache_key);
-        void evict_jpeg_cache_if_needed(size_t required_bytes);
-        size_t spill_least_recent_until_locked(size_t cached_bytes_target);
+        void evict_jpeg_cache_if_needed_locked(size_t required_bytes);
+        size_t enqueue_lru_spills_locked(size_t cached_bytes_target, bool allow_drop_if_backlogged);
+        void enqueue_spill_entry_locked(const std::string& cache_key,
+                                        std::shared_ptr<std::vector<uint8_t>> data,
+                                        bool allow_drop_if_backlogged);
+        void drain_spill_writer();
+        void spill_writer_thread_func();
         void relieve_host_memory_pressure();
-        void spill_cache_entry_locked(const std::string& cache_key,
-                                      const std::shared_ptr<std::vector<uint8_t>>& data);
         void cleanup_run_spill_directory();
         static void cleanup_stale_run_spill_directories();
 
@@ -614,20 +625,45 @@ namespace lfs::io {
 
         struct JpegCacheEntry {
             std::shared_ptr<std::vector<uint8_t>> data;
-            std::chrono::steady_clock::time_point last_access;
+            std::list<std::string>::iterator lru_it;
             size_t size_bytes;
         };
+        std::list<std::string> jpeg_lru_;
         std::unordered_map<std::string, JpegCacheEntry> jpeg_cache_;
         mutable std::mutex jpeg_cache_mutex_;
         std::atomic<size_t> jpeg_cache_bytes_{0};
         std::atomic<std::int64_t> next_host_memory_check_ns_{0};
+        std::atomic<std::int64_t> next_put_ram_sample_ns_{0};
+        std::atomic<size_t> cached_available_ram_bytes_{0};
+        std::atomic<size_t> cached_total_swap_bytes_{0};
+        std::atomic<size_t> cached_free_swap_bytes_{0};
 
         struct SpillCacheEntry {
             std::filesystem::path path;
-            std::chrono::steady_clock::time_point last_access;
+            std::list<std::string>::iterator lru_it;
             size_t size_bytes = 0;
         };
+        struct PendingSpillEntry {
+            std::shared_ptr<std::vector<uint8_t>> data;
+            std::uint64_t generation = 0;
+            size_t size_bytes = 0;
+        };
+        struct SpillWriteTask {
+            std::string key;
+            std::shared_ptr<std::vector<uint8_t>> data;
+            std::uint64_t generation = 0;
+        };
+        std::list<std::string> spill_lru_;
         std::unordered_map<std::string, SpillCacheEntry> spill_cache_;
+        std::unordered_map<std::string, PendingSpillEntry> inflight_spills_;
+        std::deque<SpillWriteTask> spill_write_queue_;
+        std::condition_variable spill_writer_cv_;
+        std::condition_variable spill_drain_cv_;
+        std::thread spill_writer_thread_;
+        bool spill_writer_stop_ = false;
+        bool spill_writer_active_ = false;
+        size_t spill_queued_bytes_ = 0;
+        std::uint64_t spill_generation_ = 0;
         std::filesystem::path run_spill_folder_;
         size_t spill_cache_bytes_ = 0;
         std::uint64_t spill_sequence_ = 0;

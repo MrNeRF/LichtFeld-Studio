@@ -436,8 +436,10 @@ namespace lfs::core {
                             PinnedMemoryAllocator::instance().deallocate(p, s);
                     });
                 } else {
-                    // Use regular malloc for CPU memory
-                    ptr = std::malloc(bytes);
+                    // Use calloc for pageable host allocations: for large buffers glibc
+                    // backs calloc with zero-filled anonymous mmap pages (zero physical
+                    // faults until written, identical syscall cost to malloc).
+                    ptr = std::calloc(1, bytes);
                     if (!ptr) {
                         throw std::runtime_error(std::format(
                             "Out of memory: failed to allocate {} bytes ({:.2f} GB) of CPU memory.",

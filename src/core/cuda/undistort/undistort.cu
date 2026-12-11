@@ -40,7 +40,6 @@ namespace lfs::core {
         constexpr int AREA_QUADRATURE = 8;
         // Bound on area samples per axis of a panorama face pixel near a pole, where the columns converge.
         constexpr int MAX_POLAR_QUADRATURE = 64;
-        constexpr int LANCZOS_RADIUS = 3;
         constexpr int OUTPUT_TILE_ROWS = 256;
         constexpr float MIN_SIGNED_WEIGHT_RATIO = 1.0e-4f;
         constexpr float EVALUATION_MIN_COVERAGE = 0.999f;
@@ -107,20 +106,140 @@ namespace lfs::core {
             return src[nearest_y * stride + nearest_x];
         }
 
-        __device__ float lanczos3_weight(const float value) {
-            const float absolute_value = fabsf(value);
-            if (absolute_value >= static_cast<float>(LANCZOS_RADIUS))
-                return 0.0f;
-            if (absolute_value < 1.0e-6f)
-                return 1.0f;
-            constexpr float PI = 3.14159265358979323846f;
-            const float pi_value = PI * value;
-            return sinf(pi_value) / pi_value *
-                   (sinf(pi_value / static_cast<float>(LANCZOS_RADIUS)) /
-                    (pi_value / static_cast<float>(LANCZOS_RADIUS)));
+        __device__ __forceinline__ void lanczos3_weights(const float frac, float w[6]) {
+            if (frac < 1.0e-6f) {
+                w[0] = 0.0f;
+                w[1] = 0.0f;
+                w[2] = 1.0f;
+                w[3] = 0.0f;
+                w[4] = 0.0f;
+                w[5] = 0.0f;
+                return;
+            }
+            if (frac >= 1.0f - 1.0e-6f) {
+                w[0] = 0.0f;
+                w[1] = 0.0f;
+                w[2] = 0.0f;
+                w[3] = 1.0f;
+                w[4] = 0.0f;
+                w[5] = 0.0f;
+                return;
+            }
+            constexpr float PI_OVER_3 = 1.04719755119659774615f;
+            constexpr float SQRT3_OVER_2 = 0.86602540378443864676f;
+            constexpr float THREE_OVER_PI2 = 0.30396355092701331433f;
+
+            // Exact trig identities for integer shifts k in {-2, -1, 0, 1, 2, 3}:
+            // sin(pi*(f-k)) = (-1)^k * sin(pi*f), and sin(pi*f) = 3*s - 4*s^3 for s = sin(pi/3*f).
+            float s, c;
+            sincosf(PI_OVER_3 * frac, &s, &c);
+            const float s_pi = s * (3.0f - 4.0f * s * s);
+            const float scale = THREE_OVER_PI2 * s_pi;
+
+            const float n0 = scale * (SQRT3_OVER_2 * c - 0.5f * s);
+            const float n1 = scale * (-(SQRT3_OVER_2 * c + 0.5f * s));
+            const float n2 = scale * s;
+
+            const float d0 = frac + 2.0f;
+            const float d1 = frac + 1.0f;
+            const float d2 = frac;
+            const float d3 = frac - 1.0f;
+            const float d4 = frac - 2.0f;
+            const float d5 = frac - 3.0f;
+
+            w[0] = n0 / (d0 * d0);
+            w[1] = n1 / (d1 * d1);
+            w[2] = n2 / (d2 * d2);
+            w[3] = n0 / (d3 * d3);
+            w[4] = n1 / (d4 * d4);
+            w[5] = n2 / (d5 * d5);
         }
 
-        __device__ bool lanczos3_sample(
+        __device__ __forceinline__ int quadrature_count_for_span(
+            const float span, const bool cap_polar) {
+            if (!isfinite(span) || span <= 1.15f)
+                return 2; // 2-point Gauss-Legendre (exact to degree 3)
+            if (span <= 2.25f)
+                return 3; // 3-point Gauss-Legendre (exact to degree 5)
+            int q = max(4, static_cast<int>(ceilf(span)));
+            if (cap_polar)
+                q = min(q, MAX_POLAR_QUADRATURE);
+            return q;
+        }
+
+        __device__ __forceinline__ void quadrature_node(
+            const int q, const int idx, float& pos, float& weight) {
+            if (q == 2) {
+                constexpr float GL2_OFF = 0.28867513459481288225f; // 1 / (2 * sqrt(3))
+                pos = (idx == 0) ? (0.5f - GL2_OFF) : (0.5f + GL2_OFF);
+                weight = 0.5f;
+                return;
+            }
+            if (q == 3) {
+                constexpr float GL3_OFF = 0.38729833462074168852f; // sqrt(3/5) / 2
+                if (idx == 0) {
+                    pos = 0.5f - GL3_OFF;
+                    weight = 5.0f / 18.0f;
+                } else if (idx == 1) {
+                    pos = 0.5f;
+                    weight = 8.0f / 18.0f;
+                } else {
+                    pos = 0.5f + GL3_OFF;
+                    weight = 5.0f / 18.0f;
+                }
+                return;
+            }
+            const float inv_q = 1.0f / static_cast<float>(q);
+            pos = (static_cast<float>(idx) + 0.5f) * inv_q;
+            weight = inv_q;
+        }
+
+        __device__ __forceinline__ void pixel_source_span(
+            const int ox, const int oy, const UndistortParams& params, const bool panorama,
+            float& span_x, float& span_y) {
+            const float fx = static_cast<float>(ox);
+            const float fy = static_cast<float>(oy);
+            const float2 s_l = source_position(fx, fy + 0.5f, params);
+            const float2 s_r = source_position(fx + 1.0f, fy + 0.5f, params);
+            const float2 s_t = source_position(fx + 0.5f, fy, params);
+            const float2 s_b = source_position(fx + 0.5f, fy + 1.0f, params);
+            float dxx = s_r.x - s_l.x;
+            const float dxy = s_r.y - s_l.y;
+            float dyx = s_b.x - s_t.x;
+            const float dyy = s_b.y - s_t.y;
+            if (panorama) {
+                const float src_w = static_cast<float>(params.src_width);
+                const float half_w = 0.5f * src_w;
+                if (dxx > half_w)
+                    dxx -= src_w;
+                else if (dxx < -half_w)
+                    dxx += src_w;
+                if (dyx > half_w)
+                    dyx -= src_w;
+                else if (dyx < -half_w)
+                    dyx += src_w;
+            }
+            span_x = hypotf(dxx, dxy);
+            span_y = hypotf(dyx, dyy);
+            if (panorama) {
+                // Near a panorama pole a face pixel spans 1 / cos(latitude) columns even if
+                // edge midpoints straddle the pole; keep the exact latitude floor on longitude.
+                const float nx = (fx + 0.5f - params.dst_cx) / params.dst_fx;
+                const float ny = (fy + 0.5f - params.dst_cy) / params.dst_fy;
+                const auto* r = params.view_rotation;
+                const float x = r[0] * nx + r[1] * ny + r[2];
+                const float y = r[3] * nx + r[4] * ny + r[5];
+                const float z = r[6] * nx + r[7] * ny + r[8];
+                const float cos_latitude = hypotf(x, z) / sqrtf(x * x + y * y + z * z);
+                const float columns = fmaxf(params.src_fx / params.dst_fx, params.src_fy / params.dst_fy) /
+                                      fmaxf(cos_latitude, 1.0f / MAX_POLAR_QUADRATURE);
+                span_x = fmaxf(span_x, columns);
+                if (cos_latitude < 0.25f)
+                    span_y = fmaxf(span_y, columns);
+            }
+        }
+
+        __device__ __forceinline__ bool lanczos3_sample(
             const float* __restrict__ src,
             const int width, const int height, const int channels,
             const float sx, const float sy,
@@ -129,16 +248,106 @@ namespace lfs::core {
             const int base_y = static_cast<int>(floorf(sy));
             float weights_x[6];
             float weights_y[6];
-            for (int i = 0; i < 6; ++i) {
-                weights_x[i] = lanczos3_weight(sx - static_cast<float>(base_x + i - 2));
-                weights_y[i] = lanczos3_weight(sy - static_cast<float>(base_y + i - 2));
+            lanczos3_weights(sx - static_cast<float>(base_x), weights_x);
+            lanczos3_weights(sy - static_cast<float>(base_y), weights_y);
+
+            const int plane = width * height;
+            if (base_x >= 2 && base_x + 3 < width && base_y >= 2 && base_y + 3 < height) {
+                float sum_wx = 0.0f;
+                float sum_wy = 0.0f;
+                float abs_wx = 0.0f;
+                float abs_wy = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 6; ++i) {
+                    sum_wx += weights_x[i];
+                    sum_wy += weights_y[i];
+                    abs_wx += fabsf(weights_x[i]);
+                    abs_wy += fabsf(weights_y[i]);
+                }
+                const float signed_inside = sum_wx * sum_wy;
+                const float abs_total = abs_wx * abs_wy;
+                absolute_inside = abs_total;
+                absolute_full = abs_total;
+
+                if (fabsf(signed_inside) > MIN_SIGNED_WEIGHT_RATIO * abs_total) {
+                    const float inv_wx = 1.0f / sum_wx;
+                    const float inv_wy = 1.0f / sum_wy;
+#pragma unroll
+                    for (int i = 0; i < 6; ++i) {
+                        weights_x[i] *= inv_wx;
+                        weights_y[i] *= inv_wy;
+                    }
+                    const int start_x = base_x - 2;
+                    const int start_y = base_y - 2;
+                    if (channels == 3) {
+                        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
+                        const float* __restrict__ p0 = src + start_y * width + start_x;
+                        const float* __restrict__ p1 = p0 + plane;
+                        const float* __restrict__ p2 = p1 + plane;
+#pragma unroll
+                        for (int j = 0; j < 6; ++j) {
+                            float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f;
+#pragma unroll
+                            for (int i = 0; i < 6; ++i) {
+                                const float wx = weights_x[i];
+                                r0 = fmaf(wx, __ldg(p0 + i), r0);
+                                r1 = fmaf(wx, __ldg(p1 + i), r1);
+                                r2 = fmaf(wx, __ldg(p2 + i), r2);
+                            }
+                            const float wy = weights_y[j];
+                            acc0 = fmaf(wy, r0, acc0);
+                            acc1 = fmaf(wy, r1, acc1);
+                            acc2 = fmaf(wy, r2, acc2);
+                            p0 += width;
+                            p1 += width;
+                            p2 += width;
+                        }
+                        values[0] = acc0;
+                        values[1] = acc1;
+                        values[2] = acc2;
+                        return true;
+                    }
+                    if (channels == 1) {
+                        float acc0 = 0.0f;
+                        const float* __restrict__ p0 = src + start_y * width + start_x;
+#pragma unroll
+                        for (int j = 0; j < 6; ++j) {
+                            float r0 = 0.0f;
+#pragma unroll
+                            for (int i = 0; i < 6; ++i) {
+                                r0 = fmaf(weights_x[i], __ldg(p0 + i), r0);
+                            }
+                            acc0 = fmaf(weights_y[j], r0, acc0);
+                            p0 += width;
+                        }
+                        values[0] = acc0;
+                        return true;
+                    }
+                    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    for (int j = 0; j < 6; ++j) {
+                        float row_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                        const int row_base = (start_y + j) * width + start_x;
+#pragma unroll
+                        for (int i = 0; i < 6; ++i) {
+                            const float wx = weights_x[i];
+                            const int idx = row_base + i;
+                            for (int channel = 0; channel < channels; ++channel)
+                                row_acc[channel] = fmaf(wx, __ldg(src + channel * plane + idx), row_acc[channel]);
+                        }
+                        const float wy = weights_y[j];
+                        for (int channel = 0; channel < channels; ++channel)
+                            acc[channel] = fmaf(wy, row_acc[channel], acc[channel]);
+                    }
+                    for (int channel = 0; channel < channels; ++channel)
+                        values[channel] = acc[channel];
+                    return true;
+                }
             }
 
             float weighted[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             float signed_inside = 0.0f;
             absolute_inside = 0.0f;
             absolute_full = 0.0f;
-            const int plane = width * height;
             for (int j = 0; j < 6; ++j) {
                 for (int i = 0; i < 6; ++i) {
                     int x = base_x + i - 2;
@@ -151,7 +360,7 @@ namespace lfs::core {
                     absolute_inside += fabsf(weight);
                     const int index = y * width + x;
                     for (int channel = 0; channel < channels; ++channel)
-                        weighted[channel] += src[channel * plane + index] * weight;
+                        weighted[channel] += __ldg(src + channel * plane + index) * weight;
                 }
             }
 
@@ -181,30 +390,60 @@ namespace lfs::core {
             if (ox >= params.dst_width || oy >= params.dst_height)
                 return;
 
+            const bool panorama = params.model_type == CameraModelType::EQUIRECTANGULAR;
             float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            for (int qy = 0; qy < quadrature; ++qy) {
-                for (int qx = 0; qx < quadrature; ++qx) {
-                    const float pixel_x = static_cast<float>(ox) +
-                                          (static_cast<float>(qx) + 0.5f) / quadrature;
-                    const float pixel_y = static_cast<float>(oy) +
-                                          (static_cast<float>(qy) + 0.5f) / quadrature;
-                    const float2 source = source_position(pixel_x, pixel_y, params);
-                    float sample[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                    float absolute_inside = 0.0f;
-                    float absolute_full = 0.0f;
-                    (void)lanczos3_sample(
-                        src, params.src_width, params.src_height, channels,
-                        source.x, source.y, sample, absolute_inside, absolute_full, params.model_type == CameraModelType::EQUIRECTANGULAR);
-                    for (int channel = 0; channel < channels; ++channel)
-                        result[channel] += sample[channel];
+            if (is_view(params)) {
+                float span_x = 1.0f;
+                float span_y = 1.0f;
+                pixel_source_span(ox, oy, params, panorama, span_x, span_y);
+                const int qx_count = quadrature_count_for_span(span_x, panorama);
+                const int qy_count = quadrature_count_for_span(span_y, panorama);
+                for (int qy = 0; qy < qy_count; ++qy) {
+                    float off_y, wy;
+                    quadrature_node(qy_count, qy, off_y, wy);
+                    const float pixel_y = static_cast<float>(oy) + off_y;
+                    for (int qx = 0; qx < qx_count; ++qx) {
+                        float off_x, wx;
+                        quadrature_node(qx_count, qx, off_x, wx);
+                        const float pixel_x = static_cast<float>(ox) + off_x;
+                        const float2 source = source_position(pixel_x, pixel_y, params);
+                        float sample[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                        float absolute_inside = 0.0f;
+                        float absolute_full = 0.0f;
+                        (void)lanczos3_sample(
+                            src, params.src_width, params.src_height, channels,
+                            source.x, source.y, sample, absolute_inside, absolute_full, panorama);
+                        const float qw = wx * wy;
+                        for (int channel = 0; channel < channels; ++channel)
+                            result[channel] = fmaf(sample[channel], qw, result[channel]);
+                    }
                 }
+            } else {
+                const float inv_q = 1.0f / static_cast<float>(quadrature);
+                for (int qy = 0; qy < quadrature; ++qy) {
+                    const float pixel_y = static_cast<float>(oy) + (static_cast<float>(qy) + 0.5f) * inv_q;
+                    for (int qx = 0; qx < quadrature; ++qx) {
+                        const float pixel_x = static_cast<float>(ox) + (static_cast<float>(qx) + 0.5f) * inv_q;
+                        const float2 source = source_position(pixel_x, pixel_y, params);
+                        float sample[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                        float absolute_inside = 0.0f;
+                        float absolute_full = 0.0f;
+                        (void)lanczos3_sample(
+                            src, params.src_width, params.src_height, channels,
+                            source.x, source.y, sample, absolute_inside, absolute_full, false);
+                        for (int channel = 0; channel < channels; ++channel)
+                            result[channel] += sample[channel];
+                    }
+                }
+                const float inverse_samples = inv_q * inv_q;
+                for (int channel = 0; channel < channels; ++channel)
+                    result[channel] *= inverse_samples;
             }
 
             const int output_index = oy * params.dst_width + ox;
             const int output_plane = params.dst_width * params.dst_height;
-            const float inverse_samples = 1.0f / static_cast<float>(quadrature * quadrature);
             for (int channel = 0; channel < channels; ++channel)
-                dst[channel * output_plane + output_index] = result[channel] * inverse_samples;
+                dst[channel * output_plane + output_index] = result[channel];
         }
 
         struct RadialBranch {
@@ -505,11 +744,11 @@ namespace lfs::core {
             float absolute_full_sum = 0.0f;
             bool converged = true;
             for (int qy = 0; qy < AREA_QUADRATURE && converged; ++qy) {
+                const float pixel_y = static_cast<float>(oy) +
+                                      (static_cast<float>(qy) + 0.5f) / AREA_QUADRATURE;
                 for (int qx = 0; qx < AREA_QUADRATURE; ++qx) {
                     const float pixel_x = static_cast<float>(ox) +
                                           (static_cast<float>(qx) + 0.5f) / AREA_QUADRATURE;
-                    const float pixel_y = static_cast<float>(oy) +
-                                          (static_cast<float>(qy) + 0.5f) / AREA_QUADRATURE;
                     const float xd = (pixel_x - params.src_cx) / params.src_fx;
                     const float yd = (pixel_y - params.src_cy) / params.src_fy;
                     float ux, uy;
@@ -563,6 +802,47 @@ namespace lfs::core {
             NORMAL
         };
 
+        __device__ __forceinline__ void accumulate_bilinear_multichannel(
+            const float* __restrict__ src,
+            const int width, const int height, const int input_plane,
+            const int channels, const float sx, const float sy,
+            const float qw, const bool panorama, float* result) {
+            const int x0 = static_cast<int>(floorf(sx));
+            const int y0 = static_cast<int>(floorf(sy));
+            if (x0 >= 0 && x0 + 1 < width && y0 >= 0 && y0 + 1 < height) {
+                const float fx = sx - static_cast<float>(x0);
+                const float fy = sy - static_cast<float>(y0);
+                const float w00 = (1.0f - fx) * (1.0f - fy);
+                const float w10 = fx * (1.0f - fy);
+                const float w01 = (1.0f - fx) * fy;
+                const float w11 = fx * fy;
+                const int idx00 = y0 * width + x0;
+                const int idx01 = idx00 + width;
+                for (int channel = 0; channel < channels; ++channel) {
+                    const float* __restrict__ plane = src + channel * input_plane;
+                    const float s00 = __ldg(plane + idx00);
+                    const float s10 = __ldg(plane + idx00 + 1);
+                    const float s01 = __ldg(plane + idx01);
+                    const float s11 = __ldg(plane + idx01 + 1);
+                    if (isfinite(s00) && isfinite(s10) && isfinite(s01) && isfinite(s11)) {
+                        const float val = fmaf(w00, s00, fmaf(w10, s10, fmaf(w01, s01, w11 * s11)));
+                        result[channel] = fmaf(val, qw, result[channel]);
+                    } else {
+                        result[channel] = fmaf(
+                            bilinear_sample_renormalized(plane, width, height, width, sx, sy, false, panorama),
+                            qw, result[channel]);
+                    }
+                }
+                return;
+            }
+            for (int channel = 0; channel < channels; ++channel) {
+                result[channel] = fmaf(
+                    bilinear_sample_renormalized(
+                        src + channel * input_plane, width, height, width, sx, sy, false, panorama),
+                    qw, result[channel]);
+            }
+        }
+
         __global__ void __launch_bounds__(BLOCK_DIM* BLOCK_DIM)
             undistort_area_kernel(
                 const float* __restrict__ src,
@@ -570,7 +850,7 @@ namespace lfs::core {
                 const int channels,
                 const AreaFilterMode mode,
                 const int output_y_offset,
-                const int quadrature,
+                const int /*quadrature_unused*/,
                 const UndistortParams params) {
             const int ox = blockIdx.x * BLOCK_DIM + threadIdx.x;
             const int oy = output_y_offset + blockIdx.y * BLOCK_DIM + threadIdx.y;
@@ -578,30 +858,21 @@ namespace lfs::core {
                 return;
 
             const bool panorama = params.model_type == CameraModelType::EQUIRECTANGULAR;
-            int samples = quadrature;
-            if (panorama) {
-                // A face pixel spans 1 / cos(latitude) as many panorama columns as rows, so it takes that many more
-                // samples per axis to keep one per column it covers.
-                const float nx = (static_cast<float>(ox) + 0.5f - params.dst_cx) / params.dst_fx;
-                const float ny = (static_cast<float>(oy) + 0.5f - params.dst_cy) / params.dst_fy;
-                const auto* r = params.view_rotation;
-                const float x = r[0] * nx + r[1] * ny + r[2];
-                const float y = r[3] * nx + r[4] * ny + r[5];
-                const float z = r[6] * nx + r[7] * ny + r[8];
-                const float cos_latitude = hypotf(x, z) / sqrtf(x * x + y * y + z * z);
-                const float columns = fmaxf(params.src_fx / params.dst_fx, params.src_fy / params.dst_fy) /
-                                      fmaxf(cos_latitude, 1.0f / MAX_POLAR_QUADRATURE);
-                samples = max(quadrature, min(MAX_POLAR_QUADRATURE, static_cast<int>(ceilf(columns))));
-            }
+            float span_x = 1.0f;
+            float span_y = 1.0f;
+            pixel_source_span(ox, oy, params, panorama, span_x, span_y);
+            const int qx_count = quadrature_count_for_span(span_x, panorama);
+            const int qy_count = quadrature_count_for_span(span_y, panorama);
+
             float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             float valid_samples = 0.0f;
             const int input_plane = params.src_width * params.src_height;
-            for (int qy = 0; qy < samples; ++qy) {
-                for (int qx = 0; qx < samples; ++qx) {
-                    const float pixel_x = static_cast<float>(ox) +
-                                          (static_cast<float>(qx) + 0.5f) / samples;
-                    const float pixel_y = static_cast<float>(oy) +
-                                          (static_cast<float>(qy) + 0.5f) / samples;
+            const float inv_qx = 1.0f / static_cast<float>(qx_count);
+            const float inv_qy = 1.0f / static_cast<float>(qy_count);
+            for (int qy = 0; qy < qy_count; ++qy) {
+                const float pixel_y = static_cast<float>(oy) + (static_cast<float>(qy) + 0.5f) * inv_qy;
+                for (int qx = 0; qx < qx_count; ++qx) {
+                    const float pixel_x = static_cast<float>(ox) + (static_cast<float>(qx) + 0.5f) * inv_qx;
                     const float2 source = source_position(pixel_x, pixel_y, params);
                     if (mode == AreaFilterMode::DEPTH) {
                         const float sample = bilinear_sample_renormalized(
@@ -612,12 +883,9 @@ namespace lfs::core {
                             valid_samples += 1.0f;
                         }
                     } else {
-                        for (int channel = 0; channel < channels; ++channel) {
-                            result[channel] += bilinear_sample_renormalized(
-                                src + channel * input_plane,
-                                params.src_width, params.src_height, params.src_width,
-                                source.x, source.y, false, panorama);
-                        }
+                        accumulate_bilinear_multichannel(
+                            src, params.src_width, params.src_height, input_plane,
+                            channels, source.x, source.y, 1.0f, panorama, result);
                         valid_samples += 1.0f;
                     }
                 }
@@ -666,11 +934,11 @@ namespace lfs::core {
             const int input_plane = params.dst_width * params.dst_height;
             bool converged = true;
             for (int qy = 0; qy < AREA_QUADRATURE && converged; ++qy) {
+                const float pixel_y = static_cast<float>(oy) +
+                                      (static_cast<float>(qy) + 0.5f) / AREA_QUADRATURE;
                 for (int qx = 0; qx < AREA_QUADRATURE; ++qx) {
                     const float pixel_x = static_cast<float>(ox) +
                                           (static_cast<float>(qx) + 0.5f) / AREA_QUADRATURE;
-                    const float pixel_y = static_cast<float>(oy) +
-                                          (static_cast<float>(qy) + 0.5f) / AREA_QUADRATURE;
                     const float xd = (pixel_x - params.src_cx) / params.src_fx;
                     const float yd = (pixel_y - params.src_cy) / params.src_fy;
                     float ux, uy;
@@ -689,12 +957,9 @@ namespace lfs::core {
                             valid_samples += 1.0f;
                         }
                     } else {
-                        for (int channel = 0; channel < channels; ++channel) {
-                            result[channel] += bilinear_sample_renormalized(
-                                src + channel * input_plane,
-                                params.dst_width, params.dst_height, params.dst_width,
-                                sx, sy);
-                        }
+                        accumulate_bilinear_multichannel(
+                            src, params.dst_width, params.dst_height, input_plane,
+                            channels, sx, sy, 1.0f, false, result);
                         valid_samples += 1.0f;
                     }
                 }

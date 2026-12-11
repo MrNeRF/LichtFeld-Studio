@@ -25,8 +25,16 @@ namespace lfs::io {
     struct MaskedImageFill;
 
     // Memory info
+    struct HostMemorySnapshot {
+        std::size_t total_ram = 0;
+        std::size_t available_ram = 0;
+        std::size_t total_swap = 0;
+        std::size_t free_swap = 0;
+    };
+
     std::size_t get_total_physical_memory();
     std::size_t get_available_physical_memory();
+    HostMemorySnapshot get_host_memory_snapshot();
     double get_memory_usage_ratio();
 
     // Constants

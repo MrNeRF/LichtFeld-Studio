@@ -101,7 +101,8 @@ namespace {
         const auto gout_cont = grad_output.contiguous();
         const int h = chw ? static_cast<int>(image.shape()[1]) : static_cast<int>(image.shape()[0]);
         const int w = chw ? static_cast<int>(image.shape()[2]) : static_cast<int>(image.shape()[1]);
-        reference(grid.grids().ptr<float>(),
+        const auto grid_cuda = grid.grids().cuda().contiguous();
+        reference(grid_cuda.ptr<float>(),
                   rgb_cont.ptr<float>(),
                   gout_cont.ptr<float>(),
                   grad_grid_ref.ptr<float>(),
@@ -375,7 +376,8 @@ namespace {
 
                     auto ref_grid = Tensor::zeros(grid.grad_slice().shape(), Device::CUDA);
                     auto ref_rgb = Tensor::empty(image.shape(), Device::CUDA);
-                    variant.reference(grid.grids().ptr<float>(), image.ptr<float>(), gout.ptr<float>(),
+                    const auto grid_cuda = grid.grids().cuda().contiguous();
+                    variant.reference(grid_cuda.ptr<float>(), image.ptr<float>(), gout.ptr<float>(),
                                       ref_grid.ptr<float>(), ref_rgb.ptr<float>(),
                                       grid.grid_guidance(), grid.grid_height(), grid.grid_width(),
                                       size.h, size.w, grid.shared_offset().ptr<float>(), nullptr);
@@ -436,8 +438,9 @@ namespace {
                     const auto gout = make_grad(image.shape(), 23);
                     auto grad_grid = Tensor::zeros(grid.grad_slice().shape(), Device::CUDA);
                     auto grad_rgb = Tensor::empty(image.shape(), Device::CUDA);
+                    const auto grid_cuda = grid.grids().cuda().contiguous();
                     const auto launch = [&]() {
-                        variant.launch(grid.grids().ptr<float>(), image.ptr<float>(), gout.ptr<float>(),
+                        variant.launch(grid_cuda.ptr<float>(), image.ptr<float>(), gout.ptr<float>(),
                                        grad_grid.ptr<float>(), grad_rgb.ptr<float>(),
                                        grid.grid_guidance(), grid.grid_height(), grid.grid_width(),
                                        size.h, size.w, grid.shared_offset().ptr<float>(), nullptr);

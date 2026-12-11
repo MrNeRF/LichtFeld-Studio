@@ -2,12 +2,14 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "components/bilateral_grid.hpp"
+#include "core/pinned_memory_allocator.hpp"
 #include "core/tensor.hpp"
 #include "tensor_hardening_test_utils.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <gtest/gtest.h>
+#include <sstream>
 #include <vector>
 
 namespace {
@@ -181,6 +183,55 @@ namespace {
         // Clamp at z<=0 makes the VJP piecewise; float32 FD at the kink is a few
         // parts in 1e-2, so allow a slightly looser floor than the smooth case.
         check_finite_difference(grid, image, 3e-2f, 5e-3f);
+    }
+
+    TEST_F(BilateralGridExposureChromaTest, LargeGridUsesPageableStorageAndSurvivesEvictionRoundTrip) {
+        auto& pinned = lfs::core::PinnedMemoryAllocator::instance();
+        const size_t pinned_before = pinned.get_stats().allocated_bytes;
+
+        // 512 * 9 * 8 * 16 * 16 * 4 * 3 = 108 MiB of grid + Adam state.
+        // Only the small kResidentSlots staging ring should be pinned.
+        BilateralGrid grid(512, 16, 16, 8, 100, {}, BilateralGridParameterization::ExposureChroma);
+        const size_t pinned_after_ctor = pinned.get_stats().allocated_bytes;
+        EXPECT_LT(pinned_after_ctor > pinned_before ? pinned_after_ctor - pinned_before : 0u,
+                  size_t{4} << 20);
+
+        const auto image = random_image({3, 16, 16}, 5.0f);
+        const auto target = random_image({3, 16, 16}, 9.0f);
+        // Step more distinct images than kResidentSlots (2), revisiting images immediately after eviction.
+        const std::vector<int> visit_order = {0, 7, 42, 0, 7, 511, 42, 0, 511};
+        for (const int idx : visit_order) {
+            const auto out = grid.apply(image, idx);
+            const auto grad = (out - target) * 2.0f;
+            grid.zero_grad();
+            (void)grid.backward(image, grad, idx);
+            grid.step_image(idx, 0.01f);
+        }
+
+        // Snapshot outputs after interleaved evictions, then round-trip serialize/deserialize.
+        std::vector<std::vector<float>> before_outputs;
+        for (const int idx : {0, 7, 42, 511, 100}) {
+            before_outputs.push_back(cpu_copy(grid.apply(image, idx)));
+        }
+
+        std::stringstream ss(std::ios::in | std::ios::out | std::ios::binary);
+        grid.serialize(ss);
+
+        BilateralGrid restored(1, 1, 1, 1, 1, {}, BilateralGridParameterization::ExposureChroma);
+        const size_t pinned_before_deser = pinned.get_stats().allocated_bytes;
+        restored.deserialize(ss);
+        const size_t pinned_after_deser = pinned.get_stats().allocated_bytes;
+        EXPECT_LT(pinned_after_deser > pinned_before_deser ? pinned_after_deser - pinned_before_deser : 0u,
+                  size_t{4} << 20);
+
+        const std::array<int, 5> check_ids = {0, 7, 42, 511, 100};
+        for (size_t i = 0; i < check_ids.size(); ++i) {
+            const auto after = cpu_copy(restored.apply(image, check_ids[i]));
+            ASSERT_EQ(after.size(), before_outputs[i].size());
+            for (size_t j = 0; j < after.size(); ++j) {
+                EXPECT_NEAR(after[j], before_outputs[i][j], 1e-6f) << "idx=" << check_ids[i];
+            }
+        }
     }
 
 } // namespace

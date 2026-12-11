@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <nvtx3/nvToolsExt.h>
 #include <span>
@@ -248,19 +249,13 @@ namespace lfs::training {
         const size_t guidance = static_cast<size_t>(grid_L);
         const size_t height = static_cast<size_t>(grid_H);
         const size_t width = static_cast<size_t>(grid_W);
-        grids_ = lfs::core::Tensor::zeros({n, c, guidance, height, width}, lfs::core::Device::CPU);
-        if (parameterization_ == BilateralGridParameterization::Affine) {
-            // Identity affine transform: diagonal entries of the 3x4 matrix are one.
-            const size_t spatial = guidance * height * width;
-            float* const data = grids_.ptr<float>();
-            for (size_t image = 0; image < n; ++image) {
-                for (const size_t channel : {size_t{0}, size_t{5}, size_t{10}}) {
-                    std::fill_n(data + (image * c + channel) * spatial, spatial, 1.0f);
-                }
-            }
-        }
-        exp_avg_ = lfs::core::Tensor::zeros(grids_.shape(), lfs::core::Device::CPU);
-        exp_avg_sq_ = lfs::core::Tensor::zeros(grids_.shape(), lfs::core::Device::CPU);
+        // Demand-paged zero-initialized pageable host storage (calloc-backed):
+        // untouched slots consume zero physical RAM and never pin gigabytes of cudaHostAlloc Shmem.
+        grids_ = lfs::core::Tensor::empty_pageable_host({n, c, guidance, height, width});
+        exp_avg_ = lfs::core::Tensor::empty_pageable_host(grids_.shape());
+        exp_avg_sq_ = lfs::core::Tensor::empty_pageable_host(grids_.shape());
+        grid_materialized_.assign(n, 0);
+        moments_materialized_.assign(n, 0);
         allocate_resident_slots();
         slice_grad_ = lfs::core::Tensor::zeros(
             {c, guidance, height, width}, lfs::core::Device::CUDA);
@@ -278,6 +273,93 @@ namespace lfs::training {
 
         LOG_DEBUG("BilateralGrid: {}x{}x{} for {} images, C={}, lr={:.2e}",
                   grid_W, grid_H, grid_L, num_images, channels_, config.lr);
+    }
+
+    BilateralGrid::~BilateralGrid() {
+        destroy_dma_events();
+    }
+
+    BilateralGrid::BilateralGrid(BilateralGrid&& other) noexcept
+        : grids_(std::move(other.grids_)),
+          exp_avg_(std::move(other.exp_avg_)),
+          exp_avg_sq_(std::move(other.exp_avg_sq_)),
+          grid_materialized_(std::move(other.grid_materialized_)),
+          moments_materialized_(std::move(other.moments_materialized_)),
+          staging_h2d_(std::move(other.staging_h2d_)),
+          staging_d2h_(std::move(other.staging_d2h_)),
+          identity_grid_template_(std::move(other.identity_grid_template_)),
+          resident_grids_(std::move(other.resident_grids_)),
+          resident_exp_avg_(std::move(other.resident_exp_avg_)),
+          resident_exp_avg_sq_(std::move(other.resident_exp_avg_sq_)),
+          slots_(other.slots_),
+          dma_(other.dma_),
+          slot_clock_(other.slot_clock_),
+          copy_stream_(other.copy_stream_),
+          slice_grad_(std::move(other.slice_grad_)),
+          tv_temp_buffer_(std::move(other.tv_temp_buffer_)),
+          tv_loss_scalar_(std::move(other.tv_loss_scalar_)),
+          identity_mean_(std::move(other.identity_mean_)),
+          shared_offset_(std::move(other.shared_offset_)),
+          channel_sum_(std::move(other.channel_sum_)),
+          config_(other.config_),
+          step_(other.step_),
+          last_step_(std::move(other.last_step_)),
+          current_lr_(other.current_lr_),
+          initial_lr_(other.initial_lr_),
+          total_iterations_(other.total_iterations_),
+          num_images_(other.num_images_),
+          grid_width_(other.grid_width_),
+          grid_height_(other.grid_height_),
+          grid_guidance_(other.grid_guidance_),
+          channels_(other.channels_),
+          parameterization_(other.parameterization_) {
+        other.slots_ = {};
+        other.dma_ = {};
+        other.copy_stream_.reset();
+    }
+
+    BilateralGrid& BilateralGrid::operator=(BilateralGrid&& other) noexcept {
+        if (this == &other) {
+            return *this;
+        }
+        destroy_dma_events();
+        grids_ = std::move(other.grids_);
+        exp_avg_ = std::move(other.exp_avg_);
+        exp_avg_sq_ = std::move(other.exp_avg_sq_);
+        grid_materialized_ = std::move(other.grid_materialized_);
+        moments_materialized_ = std::move(other.moments_materialized_);
+        staging_h2d_ = std::move(other.staging_h2d_);
+        staging_d2h_ = std::move(other.staging_d2h_);
+        identity_grid_template_ = std::move(other.identity_grid_template_);
+        resident_grids_ = std::move(other.resident_grids_);
+        resident_exp_avg_ = std::move(other.resident_exp_avg_);
+        resident_exp_avg_sq_ = std::move(other.resident_exp_avg_sq_);
+        slots_ = other.slots_;
+        dma_ = other.dma_;
+        slot_clock_ = other.slot_clock_;
+        copy_stream_ = other.copy_stream_;
+        slice_grad_ = std::move(other.slice_grad_);
+        tv_temp_buffer_ = std::move(other.tv_temp_buffer_);
+        tv_loss_scalar_ = std::move(other.tv_loss_scalar_);
+        identity_mean_ = std::move(other.identity_mean_);
+        shared_offset_ = std::move(other.shared_offset_);
+        channel_sum_ = std::move(other.channel_sum_);
+        config_ = other.config_;
+        step_ = other.step_;
+        last_step_ = std::move(other.last_step_);
+        current_lr_ = other.current_lr_;
+        initial_lr_ = other.initial_lr_;
+        total_iterations_ = other.total_iterations_;
+        num_images_ = other.num_images_;
+        grid_width_ = other.grid_width_;
+        grid_height_ = other.grid_height_;
+        grid_guidance_ = other.grid_guidance_;
+        channels_ = other.channels_;
+        parameterization_ = other.parameterization_;
+        other.slots_ = {};
+        other.dma_ = {};
+        other.copy_stream_.reset();
+        return *this;
     }
 
     lfs::core::Tensor BilateralGrid::apply(const lfs::core::Tensor& rgb, int image_idx) {
@@ -545,8 +627,42 @@ namespace lfs::training {
 
     void BilateralGrid::rebuild_projection_state() {
         flush_resident();
-        const int dataset_axes[] = {0, 2, 3, 4};
-        set_projection_state(grids_.mean(std::span<const int>(dataset_axes), false).cuda());
+        const size_t spatial = static_cast<size_t>(grid_guidance_) *
+                               static_cast<size_t>(grid_height_) *
+                               static_cast<size_t>(grid_width_);
+        const size_t elems = slice_elements();
+        std::vector<double> channel_sums(static_cast<size_t>(channels_), 0.0);
+        const float* const base = grids_.ptr<float>();
+        size_t unmaterialized_count = 0;
+        for (int img = 0; img < num_images_; ++img) {
+            if (!grid_materialized_[static_cast<size_t>(img)]) {
+                ++unmaterialized_count;
+                continue;
+            }
+            const float* const img_ptr = base + static_cast<size_t>(img) * elems;
+            for (int c = 0; c < channels_; ++c) {
+                const float* const ch_ptr = img_ptr + static_cast<size_t>(c) * spatial;
+                double sum = 0.0;
+                for (size_t k = 0; k < spatial; ++k) {
+                    sum += static_cast<double>(ch_ptr[k]);
+                }
+                channel_sums[static_cast<size_t>(c)] += sum;
+            }
+        }
+        if (parameterization_ == BilateralGridParameterization::Affine && unmaterialized_count > 0) {
+            const double unmat_spatial =
+                static_cast<double>(unmaterialized_count) * static_cast<double>(spatial);
+            channel_sums[0] += unmat_spatial;
+            channel_sums[5] += unmat_spatial;
+            channel_sums[10] += unmat_spatial;
+        }
+        const double denom = static_cast<double>(num_images_) * static_cast<double>(spatial);
+        std::vector<float> means(static_cast<size_t>(channels_), 0.0f);
+        for (int c = 0; c < channels_; ++c) {
+            means[static_cast<size_t>(c)] = static_cast<float>(channel_sums[static_cast<size_t>(c)] / denom);
+        }
+        set_projection_state(lfs::core::Tensor::from_vector(
+            means, {static_cast<size_t>(channels_)}, lfs::core::Device::CUDA));
     }
 
     void BilateralGrid::set_projection_state(const lfs::core::Tensor& mean) {
@@ -564,7 +680,41 @@ namespace lfs::training {
                static_cast<size_t>(grid_width_);
     }
 
+    void BilateralGrid::destroy_dma_events() noexcept {
+        for (auto& state : dma_) {
+            if (state.h2d_done) {
+                if (state.h2d_pending) {
+                    const cudaError_t err = cudaEventSynchronize(state.h2d_done);
+                    if (err != cudaSuccess) {
+                        (void)cudaGetLastError();
+                    }
+                    state.h2d_pending = false;
+                }
+                const cudaError_t err = cudaEventDestroy(state.h2d_done);
+                if (err != cudaSuccess) {
+                    (void)cudaGetLastError();
+                }
+                state.h2d_done = nullptr;
+            }
+            if (state.d2h_done) {
+                if (state.d2h_pending_image >= 0) {
+                    const cudaError_t err = cudaEventSynchronize(state.d2h_done);
+                    if (err != cudaSuccess) {
+                        (void)cudaGetLastError();
+                    }
+                    state.d2h_pending_image = -1;
+                }
+                const cudaError_t err = cudaEventDestroy(state.d2h_done);
+                if (err != cudaSuccess) {
+                    (void)cudaGetLastError();
+                }
+                state.d2h_done = nullptr;
+            }
+        }
+    }
+
     void BilateralGrid::allocate_resident_slots() {
+        destroy_dma_events();
         const lfs::core::TensorShape shape{
             static_cast<size_t>(kResidentSlots), static_cast<size_t>(channels_),
             static_cast<size_t>(grid_guidance_), static_cast<size_t>(grid_height_),
@@ -572,8 +722,91 @@ namespace lfs::training {
         resident_grids_ = lfs::core::Tensor::empty(shape, lfs::core::Device::CUDA);
         resident_exp_avg_ = lfs::core::Tensor::empty(shape, lfs::core::Device::CUDA);
         resident_exp_avg_sq_ = lfs::core::Tensor::empty(shape, lfs::core::Device::CUDA);
+
+        const size_t elems = slice_elements();
+        const lfs::core::TensorShape staging_shape{static_cast<size_t>(kResidentSlots * 3), elems};
+        staging_h2d_ = lfs::core::Tensor::empty(
+            staging_shape, lfs::core::Device::CPU, lfs::core::DataType::Float32, /*use_pinned=*/true);
+        staging_d2h_ = lfs::core::Tensor::empty(
+            staging_shape, lfs::core::Device::CPU, lfs::core::DataType::Float32, /*use_pinned=*/true);
+
+        if (parameterization_ == BilateralGridParameterization::Affine) {
+            std::vector<float> identity_slice(elems, 0.0f);
+            const size_t spatial = static_cast<size_t>(grid_guidance_) *
+                                   static_cast<size_t>(grid_height_) *
+                                   static_cast<size_t>(grid_width_);
+            for (const size_t channel : {size_t{0}, size_t{5}, size_t{10}}) {
+                std::fill_n(identity_slice.data() + channel * spatial, spatial, 1.0f);
+            }
+            identity_grid_template_ = lfs::core::Tensor::from_vector(
+                identity_slice,
+                {static_cast<size_t>(channels_), static_cast<size_t>(grid_guidance_),
+                 static_cast<size_t>(grid_height_), static_cast<size_t>(grid_width_)},
+                lfs::core::Device::CUDA);
+        } else {
+            identity_grid_template_ = {};
+        }
+
+        for (auto& state : dma_) {
+            state = {};
+            LFS_CUDA_CHECK(cudaEventCreateWithFlags(&state.h2d_done, cudaEventDisableTiming));
+            LFS_CUDA_CHECK(cudaEventCreateWithFlags(&state.d2h_done, cudaEventDisableTiming));
+        }
+
         slots_ = {};
         slot_clock_ = 0;
+        copy_stream_.reset();
+    }
+
+    float* BilateralGrid::staging_h2d_slice(const int slot, const int component) const {
+        return const_cast<lfs::core::Tensor&>(staging_h2d_).ptr<float>() +
+               static_cast<size_t>(slot * 3 + component) * slice_elements();
+    }
+
+    float* BilateralGrid::staging_d2h_slice(const int slot, const int component) const {
+        return const_cast<lfs::core::Tensor&>(staging_d2h_).ptr<float>() +
+               static_cast<size_t>(slot * 3 + component) * slice_elements();
+    }
+
+    void BilateralGrid::commit_pending_writeback(const int slot) const {
+        auto& dma = dma_[static_cast<size_t>(slot)];
+        if (dma.d2h_pending_image < 0) {
+            return;
+        }
+        LFS_CUDA_CHECK(cudaEventSynchronize(dma.d2h_done));
+        auto& self = const_cast<BilateralGrid&>(*this);
+        const int img = dma.d2h_pending_image;
+        const size_t elems = slice_elements();
+        const size_t bytes = elems * sizeof(float);
+        const size_t host_offset = static_cast<size_t>(img) * elems;
+        std::memcpy(self.grids_.ptr<float>() + host_offset, staging_d2h_slice(slot, 0), bytes);
+        std::memcpy(self.exp_avg_.ptr<float>() + host_offset, staging_d2h_slice(slot, 1), bytes);
+        std::memcpy(self.exp_avg_sq_.ptr<float>() + host_offset, staging_d2h_slice(slot, 2), bytes);
+        grid_materialized_[static_cast<size_t>(img)] = 1;
+        moments_materialized_[static_cast<size_t>(img)] = 1;
+        dma.d2h_pending_image = -1;
+    }
+
+    void BilateralGrid::materialize_all_host_grids() const {
+        if (parameterization_ != BilateralGridParameterization::Affine) {
+            return;
+        }
+        auto& self = const_cast<BilateralGrid&>(*this);
+        const size_t spatial = static_cast<size_t>(grid_guidance_) *
+                               static_cast<size_t>(grid_height_) *
+                               static_cast<size_t>(grid_width_);
+        const size_t c = static_cast<size_t>(channels_);
+        float* const data = self.grids_.ptr<float>();
+        for (int image = 0; image < num_images_; ++image) {
+            auto& mat = grid_materialized_[static_cast<size_t>(image)];
+            if (mat) {
+                continue;
+            }
+            for (const size_t channel : {size_t{0}, size_t{5}, size_t{10}}) {
+                std::fill_n(data + (static_cast<size_t>(image) * c + channel) * spatial, spatial, 1.0f);
+            }
+            mat = 1;
+        }
     }
 
     float* BilateralGrid::device_slice(lfs::core::Tensor& resident, const int slot) const {
@@ -592,6 +825,13 @@ namespace lfs::training {
                 victim = s;
             }
         }
+        // If this image was recently evicted from another slot and its D2H staging copy
+        // has not been committed to pageable host memory yet, commit it before reading.
+        for (int s = 0; s < kResidentSlots; ++s) {
+            if (dma_[static_cast<size_t>(s)].d2h_pending_image == image_idx) {
+                commit_pending_writeback(s);
+            }
+        }
         write_back(static_cast<int>(victim));
 
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
@@ -600,19 +840,52 @@ namespace lfs::training {
         }
         copy_stream_ = stream;
         const size_t elements = slice_elements();
+        const size_t bytes = elements * sizeof(float);
         const size_t host_offset = static_cast<size_t>(image_idx) * elements;
-        const std::array<std::pair<lfs::core::Tensor*, lfs::core::Tensor*>, 3> tensors{{
-            {&grids_, &resident_grids_},
-            {&exp_avg_, &resident_exp_avg_},
-            {&exp_avg_sq_, &resident_exp_avg_sq_},
-        }};
-        for (const auto& [host, device] : tensors) {
-            LFS_CUDA_CHECK(cudaMemcpyAsync(device_slice(*device, static_cast<int>(victim)),
-                                           host->ptr<float>() + host_offset, elements * sizeof(float),
-                                           cudaMemcpyHostToDevice, stream));
+        const int v = static_cast<int>(victim);
+        const bool grid_mat = grid_materialized_[static_cast<size_t>(image_idx)] != 0;
+        const bool moments_mat = moments_materialized_[static_cast<size_t>(image_idx)] != 0;
+
+        auto& dma = dma_[victim];
+        if ((grid_mat || moments_mat) && dma.h2d_pending) {
+            LFS_CUDA_CHECK(cudaEventSynchronize(dma.h2d_done));
+            dma.h2d_pending = false;
         }
+
+        if (grid_mat) {
+            float* const staged = staging_h2d_slice(v, 0);
+            std::memcpy(staged, grids_.ptr<float>() + host_offset, bytes);
+            LFS_CUDA_CHECK(cudaMemcpyAsync(
+                device_slice(resident_grids_, v), staged, bytes, cudaMemcpyHostToDevice, stream));
+        } else if (parameterization_ == BilateralGridParameterization::Affine) {
+            LFS_CUDA_CHECK(cudaMemcpyAsync(
+                device_slice(resident_grids_, v), identity_grid_template_.ptr<float>(),
+                bytes, cudaMemcpyDeviceToDevice, stream));
+        } else {
+            LFS_CUDA_CHECK(cudaMemsetAsync(device_slice(resident_grids_, v), 0, bytes, stream));
+        }
+
+        if (moments_mat) {
+            float* const staged_avg = staging_h2d_slice(v, 1);
+            float* const staged_avg_sq = staging_h2d_slice(v, 2);
+            std::memcpy(staged_avg, exp_avg_.ptr<float>() + host_offset, bytes);
+            std::memcpy(staged_avg_sq, exp_avg_sq_.ptr<float>() + host_offset, bytes);
+            LFS_CUDA_CHECK(cudaMemcpyAsync(
+                device_slice(resident_exp_avg_, v), staged_avg, bytes, cudaMemcpyHostToDevice, stream));
+            LFS_CUDA_CHECK(cudaMemcpyAsync(
+                device_slice(resident_exp_avg_sq_, v), staged_avg_sq, bytes, cudaMemcpyHostToDevice, stream));
+        } else {
+            LFS_CUDA_CHECK(cudaMemsetAsync(device_slice(resident_exp_avg_, v), 0, bytes, stream));
+            LFS_CUDA_CHECK(cudaMemsetAsync(device_slice(resident_exp_avg_sq_, v), 0, bytes, stream));
+        }
+
+        if (grid_mat || moments_mat) {
+            LFS_CUDA_CHECK(cudaEventRecord(dma.h2d_done, stream));
+            dma.h2d_pending = true;
+        }
+
         slots_[victim] = {.image = image_idx, .dirty = false, .last_use = ++slot_clock_};
-        return static_cast<int>(victim);
+        return v;
     }
 
     void BilateralGrid::write_back(const int slot) const {
@@ -620,30 +893,35 @@ namespace lfs::training {
         if (state.image < 0 || !state.dirty) {
             return;
         }
+        commit_pending_writeback(slot);
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
         if (copy_stream_ && *copy_stream_ != stream) {
             LFS_CUDA_CHECK(cudaStreamSynchronize(*copy_stream_));
         }
         copy_stream_ = stream;
         auto& self = const_cast<BilateralGrid&>(*this);
-        const size_t elements = slice_elements();
-        const size_t host_offset = static_cast<size_t>(state.image) * elements;
-        const std::array<std::pair<lfs::core::Tensor*, lfs::core::Tensor*>, 3> tensors{{
-            {&self.grids_, &self.resident_grids_},
-            {&self.exp_avg_, &self.resident_exp_avg_},
-            {&self.exp_avg_sq_, &self.resident_exp_avg_sq_},
-        }};
-        for (const auto& [host, device] : tensors) {
-            LFS_CUDA_CHECK(cudaMemcpyAsync(host->ptr<float>() + host_offset,
-                                           device_slice(*device, slot), elements * sizeof(float),
-                                           cudaMemcpyDeviceToHost, stream));
-        }
+        const size_t bytes = slice_elements() * sizeof(float);
+        LFS_CUDA_CHECK(cudaMemcpyAsync(
+            staging_d2h_slice(slot, 0), device_slice(self.resident_grids_, slot),
+            bytes, cudaMemcpyDeviceToHost, stream));
+        LFS_CUDA_CHECK(cudaMemcpyAsync(
+            staging_d2h_slice(slot, 1), device_slice(self.resident_exp_avg_, slot),
+            bytes, cudaMemcpyDeviceToHost, stream));
+        LFS_CUDA_CHECK(cudaMemcpyAsync(
+            staging_d2h_slice(slot, 2), device_slice(self.resident_exp_avg_sq_, slot),
+            bytes, cudaMemcpyDeviceToHost, stream));
+        auto& dma = dma_[static_cast<size_t>(slot)];
+        LFS_CUDA_CHECK(cudaEventRecord(dma.d2h_done, stream));
+        dma.d2h_pending_image = state.image;
         state.dirty = false;
     }
 
     void BilateralGrid::flush_resident() const {
         for (int s = 0; s < kResidentSlots; ++s) {
             write_back(s);
+        }
+        for (int s = 0; s < kResidentSlots; ++s) {
+            commit_pending_writeback(s);
         }
         if (copy_stream_) {
             LFS_CUDA_CHECK(cudaStreamSynchronize(*copy_stream_));
@@ -657,11 +935,14 @@ namespace lfs::training {
 
     lfs::core::Tensor& BilateralGrid::grids() {
         drop_resident();
+        materialize_all_host_grids();
+        grid_materialized_.assign(static_cast<size_t>(num_images_), 1);
         return grids_;
     }
 
     const lfs::core::Tensor& BilateralGrid::grids() const {
         flush_resident();
+        materialize_all_host_grids();
         return grids_;
     }
 
@@ -745,6 +1026,7 @@ namespace lfs::training {
         os.write(reinterpret_cast<const char*>(&total_iterations_), sizeof(total_iterations_));
 
         flush_resident();
+        materialize_all_host_grids();
         os << grids_ << exp_avg_ << exp_avg_sq_;
         assert(last_step_.size() == static_cast<size_t>(num_images_));
         const size_t last_step_bytes = last_step_.size() * sizeof(int64_t);
@@ -822,7 +1104,9 @@ namespace lfs::training {
         }
 
         lfs::core::Tensor grids, exp_avg, exp_avg_sq;
-        is >> grids >> exp_avg >> exp_avg_sq;
+        lfs::core::serialization_detail::read_serialized_tensor(is, grids, /*use_pinned=*/false);
+        lfs::core::serialization_detail::read_serialized_tensor(is, exp_avg, /*use_pinned=*/false);
+        lfs::core::serialization_detail::read_serialized_tensor(is, exp_avg_sq, /*use_pinned=*/false);
 
         std::vector<int64_t> last_step(static_cast<size_t>(num_images), 0);
         if (version >= 3) {
@@ -844,9 +1128,11 @@ namespace lfs::training {
             throw std::runtime_error("Invalid BilateralGrid checkpoint tensor schema");
         }
 
-        grids = grids.cpu();
-        exp_avg = exp_avg.cpu();
-        exp_avg_sq = exp_avg_sq.cpu();
+        // read_serialized_tensor already produces contiguous unpinned CPU tensors;
+        // do not call .cpu() because Tensor::cpu() clones into pinned memory.
+        assert(grids.device() == lfs::core::Device::CPU);
+        assert(exp_avg.device() == lfs::core::Device::CPU);
+        assert(exp_avg_sq.device() == lfs::core::Device::CPU);
 
         const size_t spatial = static_cast<size_t>(grid_guidance) * static_cast<size_t>(grid_height) *
                                static_cast<size_t>(grid_width);
@@ -872,6 +1158,8 @@ namespace lfs::training {
         grids_ = std::move(grids);
         exp_avg_ = std::move(exp_avg);
         exp_avg_sq_ = std::move(exp_avg_sq);
+        grid_materialized_.assign(static_cast<size_t>(num_images), 1);
+        moments_materialized_.assign(static_cast<size_t>(num_images), 1);
         slice_grad_ = std::move(slice_grad);
         tv_temp_buffer_ = std::move(tv_temp_buffer);
         tv_loss_scalar_ = std::move(tv_loss_scalar);
@@ -892,10 +1180,16 @@ namespace lfs::training {
         std::swap(grids_, loaded.grids_);
         std::swap(exp_avg_, loaded.exp_avg_);
         std::swap(exp_avg_sq_, loaded.exp_avg_sq_);
+        std::swap(grid_materialized_, loaded.grid_materialized_);
+        std::swap(moments_materialized_, loaded.moments_materialized_);
+        std::swap(staging_h2d_, loaded.staging_h2d_);
+        std::swap(staging_d2h_, loaded.staging_d2h_);
+        std::swap(identity_grid_template_, loaded.identity_grid_template_);
         std::swap(resident_grids_, loaded.resident_grids_);
         std::swap(resident_exp_avg_, loaded.resident_exp_avg_);
         std::swap(resident_exp_avg_sq_, loaded.resident_exp_avg_sq_);
         std::swap(slots_, loaded.slots_);
+        std::swap(dma_, loaded.dma_);
         std::swap(slot_clock_, loaded.slot_clock_);
         std::swap(copy_stream_, loaded.copy_stream_);
         std::swap(slice_grad_, loaded.slice_grad_);

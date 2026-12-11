@@ -499,3 +499,124 @@ INSTANTIATE_TEST_SUITE_P(Formats, PipelinedDepthDecode,
                                                               DepthEncoding::Tiff8, DepthEncoding::Tiff16,
                                                               DepthEncoding::TiffFloat),
                                             ::testing::Bool(), ::testing::Bool()));
+
+// Multi-view pinhole face normals (is_view) cache as compact 4:4:4 JPEG instead of 16-bit J2K
+// so large 5x/6x fisheye/panorama datasets stay tiny in RAM and spill while keeping unit normals.
+TEST(PipelinedImageLoaderSidecarJpeg2k, MultiViewNormalCacheUsesCompactJpegAndPreservesUnitNormals) {
+    int device_count = 0;
+    ASSERT_EQ(cudaGetDeviceCount(&device_count), cudaSuccess);
+    ASSERT_GT(device_count, 0);
+    ASSERT_TRUE(lfs::io::NvCodecImageLoader::is_available());
+
+    const auto temp_dir = fs::temp_directory_path() /
+                          ("lfs_view_normal_jpeg_" +
+                           std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(temp_dir);
+    struct DirCleanup {
+        fs::path path;
+        ~DirCleanup() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } cleanup{temp_dir};
+
+    constexpr int W = 256;
+    constexpr int H = 256;
+    std::vector<uint8_t> rgb(static_cast<size_t>(W) * H * 3, 128u);
+    std::vector<uint16_t> normal_u16(static_cast<size_t>(W) * H * 3);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const float u = (static_cast<float>(x) / static_cast<float>(W - 1)) * 2.0f - 1.0f;
+            const float v = (static_cast<float>(y) / static_cast<float>(H - 1)) * 2.0f - 1.0f;
+            const float nx = 0.4f * u;
+            const float ny = 0.4f * v;
+            const float nz = std::sqrt(std::max(0.0f, 1.0f - nx * nx - ny * ny));
+            const size_t idx = (static_cast<size_t>(y) * W + x) * 3;
+            normal_u16[idx + 0] = static_cast<uint16_t>(std::lround((nx * 0.5f + 0.5f) * 65535.0f));
+            normal_u16[idx + 1] = static_cast<uint16_t>(std::lround((ny * 0.5f + 0.5f) * 65535.0f));
+            normal_u16[idx + 2] = static_cast<uint16_t>(std::lround((nz * 0.5f + 0.5f) * 65535.0f));
+        }
+    }
+    const auto rgb_path = temp_dir / "img.png";
+    const auto normal_path = temp_dir / "normal.png";
+    ASSERT_TRUE(lfs::core::save_png(rgb_path, rgb.data(), W, H, 3, 8, 1));
+    ASSERT_TRUE(lfs::core::save_png(normal_path, normal_u16.data(), W, H, 3, 16, 1));
+
+    lfs::core::UndistortParams view{};
+    view.src_fx = view.src_fy = 128.0f;
+    view.src_cx = view.src_cy = 128.0f;
+    view.dst_fx = view.dst_fy = 128.0f;
+    view.dst_cx = view.dst_cy = 128.0f;
+    view.src_width = view.dst_width = W;
+    view.src_height = view.dst_height = H;
+    view.model_type = lfs::core::CameraModelType::FISHEYE;
+    view.view = true;
+    view.view_rotation[0] = 1.0f;
+    view.view_rotation[4] = 1.0f;
+    view.view_rotation[8] = 1.0f;
+    ASSERT_TRUE(lfs::core::is_view(view));
+
+    lfs::io::PipelinedLoaderConfig config;
+    config.io_threads = 1;
+    config.cold_process_threads = 1;
+    config.decoder_pool_size = 1;
+    config.output_queue_size = 2;
+    config.prefetch_count = 2;
+    config.max_cache_bytes = 64ULL << 20;
+
+    lfs::io::PipelinedImageLoader loader(config);
+    lfs::io::ImageRequest req;
+    req.sequence_id = 1;
+    req.path = rgb_path;
+    req.normal_path = normal_path;
+    req.undistort = &view;
+    req.params.undistort = &view;
+    req.aux_target_width = W;
+    req.aux_target_height = H;
+
+    const auto fetch = [&](const size_t seq) {
+        req.sequence_id = seq;
+        loader.prefetch({req});
+        auto ready = loader.try_get_for(std::chrono::seconds(20));
+        EXPECT_TRUE(ready.has_value());
+        EXPECT_TRUE(ready && ready->normal.has_value());
+        if (ready && ready->normal_ready_event) {
+            EXPECT_EQ(cudaEventSynchronize(ready->normal_ready_event), cudaSuccess);
+            EXPECT_EQ(cudaEventDestroy(ready->normal_ready_event), cudaSuccess);
+            ready->normal_ready_event = nullptr;
+        }
+        return ready->normal->cpu().to_vector();
+    };
+
+    const auto cold = fetch(1);
+    const auto stats_cold = loader.get_stats();
+    // Smooth 256x256 RGB + normal JPEG cache must stay tiny (< 32 KiB total vs ~200+ KiB 16-bit J2K).
+    EXPECT_LT(stats_cold.jpeg_cache_bytes, size_t{64 * 1024});
+
+    ASSERT_TRUE(fs::remove(normal_path));
+    const auto hot = fetch(2);
+    ASSERT_EQ(cold.size(), hot.size());
+    const size_t plane = static_cast<size_t>(W) * H;
+    double cos_sum = 0.0;
+    size_t valid = 0;
+    double min_cos = 1.0;
+    for (size_t i = 0; i < plane; ++i) {
+        const float cx = cold[i], cy = cold[plane + i], cz = cold[2 * plane + i];
+        const float hx = hot[i], hy = hot[plane + i], hz = hot[2 * plane + i];
+        const float cn = std::sqrt(cx * cx + cy * cy + cz * cz);
+        const float hn = std::sqrt(hx * hx + hy * hy + hz * hz);
+        if (cn > 0.5f) {
+            EXPECT_NEAR(hn, 1.0f, 1e-4f);
+            const double c = static_cast<double>(cx * hx + cy * hy + cz * hz) / (cn * hn);
+            min_cos = std::min(min_cos, c);
+            cos_sum += c;
+            ++valid;
+        }
+    }
+    ASSERT_GT(valid, plane / 2);
+    // 4:4:4 JPEG Q97 keeps mean normal cosine error well under 1.15 deg (cos > 0.9998)
+    // and worst-pixel error under 3.2 deg (min_cos > 0.9985) while shrinking disk cache ~30x.
+    EXPECT_GT(cos_sum / static_cast<double>(valid), 0.9998)
+        << "valid=" << valid << "/" << plane << " min_cos=" << min_cos;
+    EXPECT_GT(min_cos, 0.9985);
+}
