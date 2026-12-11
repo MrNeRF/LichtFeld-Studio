@@ -1642,7 +1642,21 @@ namespace lfs::training {
 
                 auto cameras = data.cameras;
                 const bool hold_out = params.optimization.holds_out_eval_images();
-                const int test_every = params.dataset.test_every;
+                int test_every = std::max(1, params.dataset.test_every);
+                if (hold_out && !params.overrides.has_dataset_key("test_every") &&
+                    cameras.size() > 512) {
+                    constexpr size_t kDefaultMaxAutoEvalImages = 64;
+                    const int auto_stride = static_cast<int>(
+                        (cameras.size() + kDefaultMaxAutoEvalImages - 1) /
+                        kDefaultMaxAutoEvalImages);
+                    if (auto_stride > test_every) {
+                        LOG_INFO("Large dataset ({} photos): auto-scaling default test_every {} -> {} (~{} eval images; pass --test-every to override)",
+                                 cameras.size(), test_every, auto_stride,
+                                 (cameras.size() + static_cast<size_t>(auto_stride) - 1) /
+                                     static_cast<size_t>(auto_stride));
+                        test_every = auto_stride;
+                    }
+                }
                 if (hold_out && !params.resume_checkpoint) {
                     std::sort(cameras.begin(), cameras.end(), [](const auto& lhs, const auto& rhs) {
                         if (lhs->image_name() != rhs->image_name())
@@ -1655,7 +1669,7 @@ namespace lfs::training {
                 size_t val_count = 0;
                 size_t mask_count = 0;
                 for (size_t i = 0; i < cameras.size(); ++i) {
-                    const bool is_eval = hold_out && (i % test_every) == 0;
+                    const bool is_eval = hold_out && (i % static_cast<size_t>(test_every)) == 0;
                     cameras[i]->set_split(is_eval ? lfs::core::CameraSplit::Eval : lfs::core::CameraSplit::Train);
                     if (is_eval) {
                         val_count++;
@@ -2207,7 +2221,21 @@ namespace lfs::training {
 
                 auto cameras = data.cameras;
                 const bool hold_out = params.optimization.holds_out_eval_images();
-                const int test_every = params.dataset.test_every;
+                int test_every = std::max(1, params.dataset.test_every);
+                if (hold_out && !params.overrides.has_dataset_key("test_every") &&
+                    cameras.size() > 512) {
+                    constexpr size_t kDefaultMaxAutoEvalImages = 64;
+                    const int auto_stride = static_cast<int>(
+                        (cameras.size() + kDefaultMaxAutoEvalImages - 1) /
+                        kDefaultMaxAutoEvalImages);
+                    if (auto_stride > test_every) {
+                        LOG_INFO("Large dataset ({} photos): auto-scaling default test_every {} -> {} (~{} eval images; pass --test-every to override)",
+                                 cameras.size(), test_every, auto_stride,
+                                 (cameras.size() + static_cast<size_t>(auto_stride) - 1) /
+                                     static_cast<size_t>(auto_stride));
+                        test_every = auto_stride;
+                    }
+                }
                 if (hold_out && !params.resume_checkpoint) {
                     std::sort(cameras.begin(), cameras.end(), [](const auto& lhs, const auto& rhs) {
                         if (lhs->image_name() != rhs->image_name())
@@ -2218,7 +2246,7 @@ namespace lfs::training {
 
                 size_t train_count = 0, val_count = 0, mask_count = 0;
                 for (size_t i = 0; i < cameras.size(); ++i) {
-                    const bool is_val = hold_out && (i % test_every) == 0;
+                    const bool is_val = hold_out && (i % static_cast<size_t>(test_every)) == 0;
                     cameras[i]->set_split(is_val ? lfs::core::CameraSplit::Eval : lfs::core::CameraSplit::Train);
                     is_val ? ++val_count : ++train_count;
                     if (cameras[i]->has_mask())
