@@ -1066,6 +1066,11 @@ namespace lfs::vis {
         source.stream->startStream(std::move(paths), std::move(allocator), true, false, restored_scene, &source.clip);
     }
 
+    void PlySequencePlayer::removeAppendedSource(const core::Uuid& uuid) {
+        if (sources_.erase(uuid) != 0)
+            updateBudgetShares();
+    }
+
     std::vector<const PlySequenceClip*> PlySequencePlayer::appendedClips() const {
         std::vector<const PlySequenceClip*> clips;
         clips.reserve(sources_.size());

@@ -390,6 +390,92 @@ namespace lfs::vis {
                    parent && parent->type == core::NodeType::PLY_SEQUENCE;
         }
 
+        bool registerDuplicatedPlyClips(gui::SequencerUIManager& sequencer, const std::vector<PlySequenceClip>& clips) {
+            size_t registered = 0;
+            try {
+                for (; registered < clips.size(); ++registered) {
+                    if (!sequencer.restoreAppendedPlyClip(clips[registered]))
+                        break;
+                }
+            } catch (...) {
+                for (size_t i = 0; i < registered; ++i)
+                    sequencer.removeAppendedPlyClip(clips[i].node_uuid);
+                throw;
+            }
+            if (registered == clips.size())
+                return true;
+            for (size_t i = 0; i < registered; ++i)
+                sequencer.removeAppendedPlyClip(clips[i].node_uuid);
+            return false;
+        }
+
+        class DuplicatePlySequenceEntry final : public op::SceneGraphPatchEntry {
+        public:
+            DuplicatePlySequenceEntry(SceneManager& scene,
+                                      op::SceneGraphStateSnapshot before,
+                                      op::SceneGraphStateSnapshot after,
+                                      std::vector<PlySequenceClip> clips)
+                : SceneGraphPatchEntry(scene, "Duplicate Node", std::move(before), std::move(after)),
+                  scene_(scene),
+                  clips_(std::move(clips)) {
+                clip_bytes_ = clips_.capacity() * sizeof(PlySequenceClip);
+                const auto string_bytes = [](const auto& value) {
+                    return value.capacity() * sizeof(typename std::decay_t<decltype(value)>::value_type);
+                };
+                for (const auto& clip : clips_) {
+                    clip_bytes_ += string_bytes(clip.directory.native()) + string_bytes(clip.node_name);
+                    clip_bytes_ += clip.frames.capacity() * sizeof(PlySequenceFrame);
+                    for (const auto& frame : clip.frames)
+                        clip_bytes_ += string_bytes(frame.path.native()) + string_bytes(frame.node_name);
+                }
+            }
+
+            void undo() override {
+                auto& sequencer = requireSequencer();
+                SceneGraphPatchEntry::undo();
+                unregisterClips(sequencer);
+            }
+
+            void redo() override {
+                auto& sequencer = requireSequencer();
+                if (!registerDuplicatedPlyClips(sequencer, clips_))
+                    throw op::HistoryCorruptionError("Could not restore duplicated PLY playback sources");
+                try {
+                    SceneGraphPatchEntry::redo();
+                } catch (...) {
+                    unregisterClips(sequencer);
+                    throw;
+                }
+            }
+
+            [[nodiscard]] size_t estimatedBytes() const override {
+                return SceneGraphPatchEntry::estimatedBytes() + clip_bytes_;
+            }
+
+            [[nodiscard]] op::UndoMemoryBreakdown memoryBreakdown() const override {
+                auto memory = SceneGraphPatchEntry::memoryBreakdown();
+                memory.cpu_bytes += clip_bytes_;
+                return memory;
+            }
+
+        private:
+            gui::SequencerUIManager& requireSequencer() const {
+                auto* gui = services().sceneOrNull() == &scene_ ? services().guiOrNull() : nullptr;
+                if (!gui)
+                    throw op::HistoryStaleEntryError("The duplicated PLY sequences no longer have a player");
+                return gui->sequencerUI();
+            }
+
+            void unregisterClips(gui::SequencerUIManager& sequencer) const {
+                for (const auto& clip : clips_)
+                    sequencer.removeAppendedPlyClip(clip.node_uuid);
+            }
+
+            SceneManager& scene_;
+            std::vector<PlySequenceClip> clips_;
+            size_t clip_bytes_ = 0;
+        };
+
         // Keep exact resident values on the CPU: reflecting again is not an
         // inverse in floating point, and quantized SH must retain its codes/bounds.
         class MirrorUndoEntry final : public op::UndoEntry {
@@ -6529,6 +6615,21 @@ namespace lfs::vis {
         auto* const gui = services().sceneOrNull() == this ? services().guiOrNull() : nullptr;
         auto* const sequencer = gui ? &gui->sequencerUI() : nullptr;
         const auto clips = sequencer ? sequencer->numberedPlyClips() : std::vector<const PlySequenceClip*>{};
+        const auto find_clip = [&](const core::NodeId container) -> const PlySequenceClip* {
+            const auto it = std::ranges::find_if(clips, [&](const PlySequenceClip* candidate) {
+                return resolvePlySequenceNode(scene_, candidate->node_uuid, candidate->node_name).value_or(core::NULL_NODE) == container;
+            });
+            return it == clips.end() ? nullptr : *it;
+        };
+        std::unordered_set<core::NodeId> streamed_frames;
+        if (const auto* parent = scene_.getNodeById(src->parent_id);
+            src->type == core::NodeType::SPLAT && parent && parent->type == core::NodeType::PLY_SEQUENCE) {
+            if (const auto* clip = find_clip(parent->id);
+                clip && std::ranges::any_of(clip->frames, [&](const PlySequenceFrame& frame) {
+                    return resolvePlySequenceNode(scene_, frame.node_uuid, frame.node_name).value_or(core::NULL_NODE) == id;
+                }))
+                streamed_frames.insert(id);
+        }
         struct SequenceSource {
             core::NodeId container;
             const PlySequenceClip* clip;
@@ -6542,14 +6643,12 @@ namespace lfs::vis {
             if (!node)
                 continue;
             if (node->type == core::NodeType::PLY_SEQUENCE) {
-                const auto clip = std::ranges::find_if(clips, [&](const PlySequenceClip* candidate) {
-                    return resolvePlySequenceNode(scene_, candidate->node_uuid, candidate->node_name).value_or(core::NULL_NODE) == node->id;
-                });
-                if (clip == clips.end() || (*clip)->frames.empty()) {
+                const auto* clip = find_clip(node->id);
+                if (!clip || clip->frames.empty()) {
                     LOG_WARN("Cannot duplicate PLY sequence '{}': its playback source is missing", node->name);
                     return {};
                 }
-                SequenceSource source{node->id, *clip, {}};
+                SequenceSource source{node->id, clip, {}};
                 source.frames.reserve(source.clip->frames.size());
                 for (const auto& frame : source.clip->frames) {
                     const auto resolved = resolvePlySequenceNode(scene_, frame.node_uuid, frame.node_name);
@@ -6560,6 +6659,7 @@ namespace lfs::vis {
                         return {};
                     }
                     source.frames.push_back(child->id);
+                    streamed_frames.insert(child->id);
                 }
                 sequences.push_back(std::move(source));
             }
@@ -6573,7 +6673,7 @@ namespace lfs::vis {
         auto history_before = op::SceneGraphPatchEntry::captureStateByIds(
             *this, clips.empty() ? scene_.getRootNodes() : std::vector<core::NodeId>{}, history_options);
         std::unordered_map<core::NodeId, core::NodeId> duplicated_nodes;
-        const std::string new_name = scene_.duplicateNode(node_name, sequences.empty() ? nullptr : &duplicated_nodes);
+        const std::string new_name = scene_.duplicateNode(node_name, sequences.empty() ? nullptr : &duplicated_nodes, streamed_frames);
         if (new_name.empty())
             return {};
 
@@ -6609,6 +6709,8 @@ namespace lfs::vis {
                 scene_.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
             }
         }
+        std::vector<PlySequenceClip> duplicated_clips;
+        duplicated_clips.reserve(sequences.size());
         for (const auto& source : sequences) {
             const auto* container = scene_.getNodeById(duplicated_nodes.at(source.container));
             PlySequenceClip clip = *source.clip;
@@ -6621,12 +6723,13 @@ namespace lfs::vis {
                 frame.node_uuid = copy->uuid;
                 setPlyPath(copy->uuid, frame.path);
             }
-            if (!sequencer->restoreAppendedPlyClip(std::move(clip))) {
-                LOG_ERROR("Failed to register duplicated PLY sequence '{}'", container->name);
-                if (const auto cleanup = removeNodeImpl(scene_.getNodeIdByName(new_name), false, HistoryMode::Skip); !cleanup)
-                    LOG_ERROR("Failed to clean up duplicated node '{}': {}", new_name, cleanup.error());
-                return {};
-            }
+            duplicated_clips.push_back(std::move(clip));
+        }
+        if (!duplicated_clips.empty() && !registerDuplicatedPlyClips(*sequencer, duplicated_clips)) {
+            LOG_ERROR("Failed to register duplicated playback sources for '{}'", new_name);
+            if (const auto cleanup = removeNodeImpl(scene_.getNodeIdByName(new_name), false, HistoryMode::Skip); !cleanup)
+                LOG_ERROR("Failed to clean up duplicated node '{}': {}", new_name, cleanup.error());
+            return {};
         }
         selection_.invalidateNodeMask();
 
@@ -6661,10 +6764,16 @@ namespace lfs::vis {
         emit_added(new_name, parent ? parent->name : std::string{});
         std::vector<core::Uuid> duplicated_payload_uuids;
         collectSubtreeUuids(scene_, scene_.getNodeIdByName(new_name), duplicated_payload_uuids);
-        pushSceneGraphHistoryEntryByIds(*this, "Duplicate Node", std::move(history_before),
-                                        clips.empty() ? scene_.getRootNodes()
-                                                      : std::vector{duplicated_id},
-                                        history_options, duplicated_payload_uuids);
+        if (duplicated_clips.empty()) {
+            pushSceneGraphHistoryEntryByIds(*this, "Duplicate Node", std::move(history_before),
+                                            clips.empty() ? scene_.getRootNodes() : std::vector{duplicated_id},
+                                            history_options, duplicated_payload_uuids);
+        } else {
+            history_options.payload_uuids = std::move(duplicated_payload_uuids);
+            auto history_after = op::SceneGraphPatchEntry::captureStateByIds(*this, {duplicated_id}, history_options);
+            op::undoHistory().push(std::make_unique<DuplicatePlySequenceEntry>(
+                *this, std::move(history_before), std::move(history_after), std::move(duplicated_clips)));
+        }
         return new_name;
     }
 

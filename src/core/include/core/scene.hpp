@@ -481,7 +481,9 @@ namespace lfs::core {
         [[nodiscard]] bool reparent(NodeId node, NodeId new_parent);
         [[nodiscard]] bool moveNode(NodeId node, NodeId new_parent, int index);
         // Numbered sequences require the caller's node map to attach their playback source.
-        [[nodiscard]] std::string duplicateNode(const std::string& name, std::unordered_map<NodeId, NodeId>* duplicated_nodes = nullptr);
+        [[nodiscard]] std::string duplicateNode(const std::string& name,
+                                                std::unordered_map<NodeId, NodeId>* duplicated_nodes = nullptr,
+                                                const std::unordered_set<NodeId>& streamed_frames = {});
         [[nodiscard]] std::string mergeGroup(NodeId group_id);
         [[nodiscard]] std::string mergeGroup(std::string group_name);
         [[nodiscard]] const glm::mat4& getWorldTransform(NodeId node) const;

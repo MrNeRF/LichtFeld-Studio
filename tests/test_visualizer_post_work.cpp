@@ -2917,6 +2917,12 @@ namespace lfs::vis {
         const auto original_positions = original_frame->model->means_raw().to_vector();
         EXPECT_TRUE(original_frame->payload_diverged);
 
+        auto extra = lfs::test::licht::make_splat(5);
+        extra->temporal_rows = std::make_shared<const std::vector<core::TemporalSplatRow>>(5);
+        extra->temporal_time_range = core::TemporalSplatTimeRange{0.0, 1.0};
+        const auto extra_id = scene.addSplat("extra", std::move(extra));
+        ASSERT_TRUE(scene_manager.reparentNode(extra_id, scene.getNodeIdByUuid(original_uuid)));
+
         const auto name = scene_manager.duplicateNodeTree(scene.getNodeIdByUuid(original_uuid));
         ASSERT_FALSE(name.empty());
         const auto copy_uuid = scene.getNode(name)->uuid;
@@ -2924,6 +2930,11 @@ namespace lfs::vis {
         ASSERT_EQ(clips.size(), 2u);
         const auto& copy = *clips[1];
         ASSERT_EQ(copy.node_uuid, copy_uuid);
+        const auto* extra_copy = scene.getNode("extra_copy");
+        ASSERT_NE(extra_copy, nullptr);
+        ASSERT_NE(extra_copy->model, nullptr);
+        EXPECT_TRUE(extra_copy->model->has_temporal_motion());
+        EXPECT_EQ(extra_copy->parent_id, scene.getNodeIdByUuid(copy_uuid));
         EXPECT_FLOAT_EQ(copy.fps, original.fps);
         ASSERT_EQ(copy.frames.size(), original.frames.size());
         for (size_t i = 0; i < copy.frames.size(); ++i) {
@@ -2946,7 +2957,9 @@ namespace lfs::vis {
         ASSERT_TRUE(op::undoHistory().undo().success);
         sequencer.tickPlaybackBeforeSceneRender();
         EXPECT_EQ(scene.getNodeByUuid(copy_uuid), nullptr);
+        EXPECT_FALSE(sequencer.ply_player_.sources_.contains(copy_uuid));
         ASSERT_TRUE(op::undoHistory().redo().success);
+        EXPECT_TRUE(sequencer.ply_player_.sources_.contains(copy_uuid));
         ASSERT_NE(scene.getNodeByUuid(copy_uuid), nullptr);
         const auto* restored_frame = scene.getNodeByUuid(copy_frame_uuid);
         ASSERT_NE(restored_frame, nullptr);
@@ -2958,7 +2971,7 @@ namespace lfs::vis {
             sequencer.tickPlaybackBeforeSceneRender();
             return scene.isNodeEffectivelyVisible(scene.getNodeIdByUuid(copy_frame_uuid));
         }));
-        scene_manager.selectNode(scene.getNodeIdByUuid(copy_uuid));
+        scene_manager.selectNode(scene.getNodeIdByUuid(copy_frame_uuid));
         ASSERT_TRUE(scene_manager.executeMirror(core::MirrorAxis::X));
         const auto mirrored = scene.getNodeByUuid(copy_frame_uuid)->model->means_raw().to_vector();
         EXPECT_NE(mirrored, original_positions);
@@ -2969,6 +2982,14 @@ namespace lfs::vis {
         EXPECT_EQ(scene.getNodeByUuid(copy_frame_uuid)->model->means_raw().to_vector(), mirrored);
         EXPECT_EQ(scene.getNodeByUuid(original_frame_uuid)->model->means_raw().to_vector(), original_positions);
         EXPECT_EQ(sequencer.plySourceTransport(original_uuid)->requested_frame, 1u);
+
+        ASSERT_TRUE(op::undoHistory().undo().success); // Undo mirror.
+        ASSERT_TRUE(op::undoHistory().undo().success); // Undo duplicate.
+        const auto replacement = scene_manager.duplicateNodeTree(scene.getNodeIdByUuid(original_uuid));
+        ASSERT_FALSE(replacement.empty());
+        EXPECT_NE(scene.getNode(replacement)->uuid, copy_uuid);
+        EXPECT_EQ(op::undoHistory().redoCount(), 0u);
+        EXPECT_EQ(sequencer.ply_player_.sources_.size(), 1u);
     }
 
     TEST_F(SequencerFrameDemandTest, DropChoicePreservesSingleImportAndSelectsOnlyOneGroup) {

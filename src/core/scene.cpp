@@ -5336,7 +5336,9 @@ namespace lfs::core {
         }
     }
 
-    std::string Scene::duplicateNode(const std::string& name, std::unordered_map<NodeId, NodeId>* duplicated_nodes) {
+    std::string Scene::duplicateNode(const std::string& name,
+                                     std::unordered_map<NodeId, NodeId>* duplicated_nodes,
+                                     const std::unordered_set<NodeId>& streamed_frames) {
         const auto* src_node = getNode(name);
         if (!src_node)
             return "";
@@ -5426,9 +5428,7 @@ namespace lfs::core {
             }
 
             const std::string new_name = generate_unique_name(src_name_copy);
-            const auto* destination_parent = getNodeById(parent_id);
-            const bool sequence_frame = src_type == NodeType::SPLAT && destination_parent &&
-                                        destination_parent->type == NodeType::PLY_SEQUENCE;
+            const bool sequence_frame = streamed_frames.contains(src_id) && src_id != src_node->id;
 
             NodeId new_id = NULL_NODE;
             if (src_type == NodeType::GROUP) {
@@ -5561,8 +5561,7 @@ namespace lfs::core {
         const NodeId src_id = src_node->id;
         const NodeId src_parent_id = src_node->parent_id;
         const auto* src_parent = getNodeById(src_parent_id);
-        const bool duplicate_as_still = src_parent && src_parent->type == NodeType::PLY_SEQUENCE &&
-                                        src_node->type == NodeType::SPLAT;
+        const bool duplicate_as_still = src_parent && streamed_frames.contains(src_id);
         const glm::mat4 parent_transform = duplicate_as_still ? src_parent->local_transform.get() : glm::mat4{1.0f};
         const NodeId result_id = duplicate_as_still
                                      ? duplicate_recursive(src_id, src_parent->parent_id, &parent_transform, src_parent->visible)
