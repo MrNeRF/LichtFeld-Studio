@@ -4336,6 +4336,7 @@ namespace lfs::vis {
         if (data_loader_) {
             data_loader_->setParameters({});
         }
+        python::bump_scene_generation();
 
         pending_view_paths_.clear();
         pending_dataset_path_.clear();
