@@ -4364,7 +4364,7 @@
     "continue_slam": "Continue to SLAM",
     "start_slam": "Start SLAM",
     "stop_slam": "Arresta SLAM",
-    "train_3dgs": "Addestra 3DGS",
+    "prepare_training": "Prepara per il training",
     "exporting_scene": "Preparazione della scena per l’addestramento…",
     "export_frames": "Export frames…",
     "export_frames_done": "Exported frames",

@@ -939,7 +939,7 @@ class CaptureRailPanel(Panel):
         s = controller_mod.get()
         if s.handoff_phase in ("exporting", "loading", "settling"):
             return lf.ui.tr("capture.exporting_scene")
-        return lf.ui.tr("capture.train_3dgs")
+        return lf.ui.tr("capture.prepare_training")
 
     @staticmethod
     def _export_note() -> str:

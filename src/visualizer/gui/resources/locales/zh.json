@@ -4364,7 +4364,7 @@
     "continue_slam": "Continue to SLAM",
     "start_slam": "Start SLAM",
     "stop_slam": "停止 SLAM",
-    "train_3dgs": "训练 3DGS",
+    "prepare_training": "准备训练",
     "exporting_scene": "正在准备训练场景…",
     "export_frames": "Export frames…",
     "export_frames_done": "Exported frames",
