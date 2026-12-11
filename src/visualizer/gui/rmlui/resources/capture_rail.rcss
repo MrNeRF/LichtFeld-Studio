@@ -125,5 +125,7 @@ body { width: 100%; height: 100%; }
 .cs-clip-slots { display: flex; flex-direction: column; flex-shrink: 0; gap: 3dp; }
 .cs-clip-slot .cs-clip-row { position: relative; }
 .cs-clip-row.is-dragged { z-index: 1; }
-.cs-clip-grip:active, .cs-clip-slots.is-reordering .cs-clip-slot { cursor: grabbing; }
+.cs-clip-grip:active,
+.cs-clip-slots.is-reordering,
+.cs-clip-slots.is-reordering .cs-clip-slot { cursor: grabbing; }
 .cs-clip-slots.is-reordering .cs-clip-row { pointer-events: none; }

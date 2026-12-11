@@ -1252,6 +1252,46 @@ def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_exp
     assert submitted[0][1][0] == str(explicit_dir)
 
 
+def test_capture_clip_drag_previews_order_and_restores_it_on_cancel(capture_modules, monkeypatch):
+    state = SimpleNamespace(
+        source=object(),
+        clips=[{"path": path} for path in ("a.mov", "b.mov", "c.mov")],
+        can_reorder_videos=lambda: True,
+        move_video=Mock(),
+    )
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: state)
+    panel = capture_modules.rail.CaptureRailPanel()
+    container = Mock()
+    elements = {"cs-clip-slots": container}
+    for i, top in enumerate((100.0, 130.0, 160.0)):
+        elements[f"cs-clip-slot-{i}"] = SimpleNamespace(absolute_top=top)
+        elements[f"cs-clip-{i}"] = Mock(absolute_top=top)
+        elements[f"cs-clip-idx-{i}"] = Mock()
+    panel._doc = SimpleNamespace(get_element_by_id=elements.get)
+
+    start = SimpleNamespace(get_parameter={"mouse_y": "110"}.get)
+    move = SimpleNamespace(get_parameter={"mouse_y": "148"}.get)
+    panel._start_clip_drag(start, 0)
+    container.set_class.assert_called_with("is-reordering", True)
+    elements["cs-clip-0"].set_class.assert_called_with("is-dragged", True)
+
+    panel._move_clip_drag(move)
+    elements["cs-clip-0"].set_property.assert_called_with("top", "38px")
+    panel._preview_clip_drop(2)
+    for i, offset in enumerate(("38px", "-30px", "-30px")):
+        elements[f"cs-clip-{i}"].set_property.assert_called_with("top", offset)
+    for i, number in enumerate(("3", "1", "2")):
+        elements[f"cs-clip-idx-{i}"].set_inner_rml.assert_called_with(number)
+
+    panel._end_clip_drag(None)
+    container.set_class.assert_called_with("is-reordering", False)
+    for i in range(3):
+        elements[f"cs-clip-{i}"].remove_property.assert_called_with("top")
+        elements[f"cs-clip-{i}"].set_class.assert_called_with("is-dragged", False)
+        elements[f"cs-clip-idx-{i}"].set_inner_rml.assert_called_with(str(i + 1))
+    state.move_video.assert_not_called()
+
+
 def test_capture_reorder_grips_survive_stage_roundtrip_and_cancel_clears_focus(capture_modules, tmp_path, monkeypatch):
     ctrl_mod = capture_modules.controller
     rail_mod = capture_modules.rail
