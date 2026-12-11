@@ -477,6 +477,7 @@ namespace lfs::vis::op {
         // A missing allowlist preserves the legacy FULL capture behavior. An
         // engaged allowlist captures payloads only for these node UUIDs.
         std::optional<std::vector<lfs::core::Uuid>> payload_uuids = std::nullopt;
+        bool capture_splat_payload_on_cpu = false;
     };
 
     struct CameraMaskAssetSnapshot {
@@ -543,6 +544,9 @@ namespace lfs::vis::op {
         std::shared_ptr<lfs::core::Tensor> selection_slice;
         std::unique_ptr<lfs::core::SplatData> model;
         std::shared_ptr<const lfs::core::SplatData> shared_model;
+        // A mask-only snapshot borrows the other state's immutable model.
+        // An engaged invalid tensor represents the absence of a deleted mask.
+        std::optional<lfs::core::Tensor> deleted_mask_override;
         std::shared_ptr<lfs::core::PointCloud> point_cloud;
         std::shared_ptr<lfs::core::MeshData> mesh;
         std::shared_ptr<const lfs::core::CollisionVolume> collision;
