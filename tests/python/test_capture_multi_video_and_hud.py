@@ -1426,6 +1426,42 @@ def test_capture_video_drop_and_recents_append_to_active_source(capture_modules,
     assert args[-2:] == (True, None)
 
 
+@pytest.mark.parametrize("from_recents", [False, True])
+def test_capture_can_add_videos_to_extraction_in_occupied_project(capture_modules, monkeypatch, from_recents):
+    from concurrent.futures import Future
+
+    lf = capture_modules.lf
+    monkeypatch.setattr(lf, "has_scene", lambda: True)
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = active = object()
+    ctrl.source_kind = "video"
+    ctrl.stage = 2
+    ctrl.video_paths = [str(Path("first.mp4").resolve())]
+    ctrl.mask_presets = ctrl._default_mask_presets(ctrl.is_fisheye)
+    ctrl._open_source = Mock()
+    capture = importlib.import_module(capture_modules.controller.__package__)
+    if from_recents:
+        classify = Mock()
+        monkeypatch.setattr(lf, "slam", SimpleNamespace(classify_capture_drop=classify), raising=False)
+        monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+        probe = Future()
+        ctrl.pool = Mock()
+        ctrl.pool.submit.return_value = probe
+        capture_modules.rail.CaptureRailPanel()._open_recent("second.mp4")
+        ctrl.pool.submit.assert_called_once_with(classify, ["second.mp4"])
+        probe.set_result(dict(videos=["second.mp4"], mcap=[], image_sequences=[], calibration="",
+                              masks=[], is_clean_slam_drop=True))
+        assert ctrl._poll_jobs()
+    else:
+        monkeypatch.setattr(capture, "pick_capture_paths", lambda: ["second.mp4"])
+        ctrl.add_videos()
+
+    ctrl._open_source.assert_called_once()
+    assert ctrl._open_source.call_args.args[0] == tuple(str(Path(p).resolve()) for p in ("first.mp4", "second.mp4"))
+    assert ctrl.source is active
+    assert not ctrl.error
+
+
 def test_capture_mixed_append_drop_reuses_classification(capture_modules, monkeypatch, tmp_path):
     ctrl = capture_modules.controller.CaptureController()
     ctrl.source = active = object()

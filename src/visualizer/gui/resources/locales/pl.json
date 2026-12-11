@@ -4482,7 +4482,7 @@
     "folder_no_videos": "Ten folder nie zawiera obsługiwanych filmów.",
     "capture_requires_new_project": "Utwórz nowy projekt przed wczytaniem źródła w module przechwytywania. Następnie wybierz źródło ponownie.",
     "err_slam_prepared_project_open": "Aby uruchomić SLAM, wybierz Plik → Nowy projekt. W razie potrzeby zapisz najpierw bieżący projekt. Nowy projekt usuwa zakres i maski przechwytywania.",
-    "err_slam_project_open": "Zamknij bieżący projekt przed uruchomieniem SLAM. W razie potrzeby najpierw zapisz zmiany.",
+    "err_slam_project_open": "Aby uruchomić SLAM, wybierz Plik → Nowy projekt. W razie potrzeby zapisz najpierw bieżący projekt.",
     "err_slam_empty_range": "Uwzględnij w zakresie co najmniej jedną klatkę przed uruchomieniem SLAM.",
     "err_activate_failed": "Wczytano nagranie, ale przygotowanie się nie powiodło: {error}",
     "err_frame_preview_unavailable": "Podgląd klatki jest niedostępny. Wybierz inną klatkę.",

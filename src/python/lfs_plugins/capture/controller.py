@@ -661,9 +661,6 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         # Allow dropping calibration JSON and/or mask files onto an already-loaded Capture session
         # without resetting the active video list.
         has_primary = bool(path) if not isinstance(path, (list, tuple)) else any(str(p).strip() for p in path)
-        # Extract Video Frames enters at Range and does not require SLAM.
-        if has_primary and (initial_stage == 1 or auto_start) and self._confirm_capture_project():
-            return
         if not has_primary and self.capture_path:
             if self.source_change_blocked():
                 self.error = lf.ui.tr("capture.err_source_busy")
@@ -687,6 +684,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             if (bundle and bundle["videos"] and bundle["is_clean_slam_drop"] and
                     not (bundle["mcap"] or bundle["image_sequences"] or bundle["calibration"] or bundle["masks"])):
                 self.append_videos(bundle["videos"])
+                return
+            # Video list edits reopen the composite source. Extract Video Frames
+            # enters at Range. Neither operation requires starting SLAM.
+            requires_project = auto_start or (initial_stage == 1 and not video_paths_only)
+            if has_primary and requires_project and self._confirm_capture_project():
                 return
             if on_commit is not None:
                 self._confirm_source_change(
