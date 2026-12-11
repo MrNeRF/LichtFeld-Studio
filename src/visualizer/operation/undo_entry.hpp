@@ -81,6 +81,7 @@ namespace lfs::vis::op {
         bool consolidated = false;
         std::size_t consolidated_extent = 0;
         bool scoped = false;
+        bool ignore_stream_residency = false;
 
         friend bool operator==(
             const SceneTopologyProof&,
