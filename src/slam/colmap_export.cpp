@@ -23,11 +23,11 @@
 #include <format>
 #include <glm/gtc/quaternion.hpp>
 #include <io/atomic_output.hpp>
+#include <io/cache_image_loader.hpp>
 #include <io/colmap_writer.hpp>
 #include <io/exporter.hpp>
 #include <limits>
 #include <map>
-#include <memory>
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
@@ -2971,21 +2971,16 @@ namespace lfs::slam {
         }
         void undistortExportedImage(const std::filesystem::path& path,
                                     const core::UndistortParams& params, const bool mask) {
-            auto [data, width, height, channels] = core::load_image(path);
-            const std::unique_ptr<unsigned char, decltype(&core::free_image)> pixels(data, core::free_image);
-            if (!pixels || width != params.src_width || height != params.src_height || channels < 1 || channels > 4)
+            const auto input = mask ? io::load_mask_image_cpu_decoded(path, {})
+                                    : io::load_rgb_image_cpu_decoded(path, {});
+            if (input.shape()[1] != size_t(params.src_height) || input.shape()[2] != size_t(params.src_width))
                 throw std::runtime_error("Image does not match the COLMAP camera grid: " + core::path_to_utf8(path));
 
-            auto packed = core::Tensor::empty({size_t(height), size_t(width), size_t(channels)},
-                                              core::Device::CPU, core::DataType::UInt8);
-            std::copy_n(pixels.get(), size_t(width) * size_t(height) * size_t(channels), packed.ptr<uint8_t>());
-            auto input = packed.to(core::Device::CUDA).to(core::DataType::Float32).permute({2, 0, 1}).contiguous();
             auto output = mask ? core::undistort_mask_area(input, params, input.stream())
                                : core::undistort_image(input, params, input.stream());
-            const auto result = output.clamp(0.0f, 255.0f).to(core::DataType::UInt8).permute({1, 2, 0});
             // Staged originals can be hard links. Publish the replacement as a new file.
             io::ScopedAtomicOutputFile staged(path, io::AtomicOutputTempName::PreserveExtension);
-            core::save_image_u8(staged.temp_path(), result);
+            core::save_image(staged.temp_path(), std::move(output));
             if (auto committed = staged.commit(); !committed)
                 throw std::runtime_error(committed.error().format());
         }

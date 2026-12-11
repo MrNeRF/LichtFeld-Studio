@@ -9,7 +9,7 @@ import os
 import shutil
 import time
 from itertools import count
-from pathlib import Path
+from _lfs_path_io import Path
 from typing import Any
 
 import lichtfeld as lf

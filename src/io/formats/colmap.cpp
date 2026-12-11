@@ -34,8 +34,8 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
-#include <ranges>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <sstream>
 #include <stdexcept>

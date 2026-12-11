@@ -942,9 +942,10 @@ TEST(SlamColmapExport, TextExportUndistortsImagesAndMasksWithoutChangingOriginal
         GTEST_SKIP() << "CUDA device unavailable";
 
     const auto root = fs::temp_directory_path() / std::format(
-        "lfs_slam_rectified_export_{}", std::chrono::steady_clock::now().time_since_epoch().count());
+                                                      "lfs_slam_rectified_export_{}", std::chrono::steady_clock::now().time_since_epoch().count());
     fs::create_directories(root);
     const auto original = root / "frame.png";
+    const auto second = root / "frame2.png";
     const auto mask = root / "mask.png";
     constexpr int width = 80;
     constexpr int height = 60;
@@ -952,6 +953,7 @@ TEST(SlamColmapExport, TextExportUndistortsImagesAndMasksWithoutChangingOriginal
     std::vector<uint8_t> alpha(width * height, 255);
     std::fill_n(alpha.begin(), width * 10, 0);
     ASSERT_TRUE(core::save_png(original, rgb.data(), width, height, 3, 8, 1));
+    ASSERT_TRUE(core::save_png(second, rgb.data(), width, height, 3, 8, 1));
     ASSERT_TRUE(core::save_png(mask, alpha.data(), width, height, 1, 8, 1));
 
     slam::Snapshot state;
@@ -970,7 +972,11 @@ TEST(SlamColmapExport, TextExportUndistortsImagesAndMasksWithoutChangingOriginal
     camera.image_width = width;
     camera.image_height = height;
     camera.rotation = glm::dmat3(1.0);
-    state.cameras = {camera};
+    auto second_camera = camera;
+    second_camera.id = 2;
+    second_camera.source_image_path = second;
+    second_camera.center = glm::dvec3(0.1, 0.0, 0.0);
+    state.cameras = {camera, second_camera};
 
     const auto out = root / "out";
     ASSERT_NO_THROW(slam::exportColmapDataset(state, out, 100, {}, nullptr, {.binary = false, .undistort = true}));
@@ -981,6 +987,7 @@ TEST(SlamColmapExport, TextExportUndistortsImagesAndMasksWithoutChangingOriginal
     std::ifstream cameras(sparse / "cameras.txt");
     std::string line;
     while (std::getline(cameras, line) && line.starts_with('#')) {}
+    cameras.close();
     std::istringstream camera_record(line);
     int id = 0;
     int rectified_width = 0;

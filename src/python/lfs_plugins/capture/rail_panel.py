@@ -829,6 +829,8 @@ class CaptureRailPanel(Panel):
     @staticmethod
     def _sum5() -> str:
         s = controller_mod.get()
+        if s.dataset_export_only and s.handoff_phase == "exporting":
+            return lf.ui.tr("capture.dataset_exporting")
         if s.handoff_phase == "handed_off":
             return "Training tab active"
         if s.handoff_phase in ("exporting", "loading", "settling"):
@@ -921,7 +923,7 @@ class CaptureRailPanel(Panel):
             cams = int(s.handoff_counts.get("cameras", 0))
             masks = int(s.handoff_counts.get("masks", 0))
             return f"Loaded {cams:,} cameras · {masks:,} masks · Mask Mode enabled"
-        return "Exports poses, colorized cloud & unified masks, then opens the Training tab."
+        return ""
 
     @staticmethod
     def _timeline_tooltip() -> str:

@@ -438,9 +438,7 @@ namespace lfs::python {
                         nb::gil_scoped_release release;
                         session.exportColmap(path, max_points, sel, {.binary = binary, .undistort = undistort});
                     }
-                    return core::path_to_utf8(path); }, nb::arg("output_dir"), nb::arg("max_points") = size_t(4000000), nb::arg("frame_selection") = nb::none(),
-                   nb::kw_only(), nb::arg("binary") = true, nb::arg("undistort") = false,
-                   "Export a COLMAP dataset with optional image and mask undistortion.")
+                    return core::path_to_utf8(path); }, nb::arg("output_dir"), nb::arg("max_points") = size_t(4000000), nb::arg("frame_selection") = nb::none(), nb::kw_only(), nb::arg("binary") = true, nb::arg("undistort") = false, "Export a COLMAP dataset with optional image and mask undistortion.")
             .def("handoff_to_scene", [](const slam::Session& session, const std::string& image_cache_dir, const size_t max_points, const std::optional<nb::dict>& frame_selection) {
                     auto* sm = get_scene_manager();
                     if (!sm)
