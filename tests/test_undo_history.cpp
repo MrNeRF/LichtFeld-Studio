@@ -1991,6 +1991,8 @@ TEST_F(UndoHistoryTest, MixedTemporalGaussianClipboardPreservesMotionAndUndoesAs
     still->lod_tree->lod_level = {1, 0, 0};
     still->lod_tree->centers = {{0, 0, 0}, {1, 0, 0}, {2, 0, 0}};
     still->lod_tree->sizes = {4, 1, 1};
+    still->lod_tree->lod_opacity_encoded = true;
+    still->opacity_raw() = Tensor::full({3, 1}, 0.25f, still->means_raw().device());
     const auto still_id = scene.addSplat("still", std::move(still));
     ASSERT_NE(still_id, lfs::core::NULL_NODE);
     const auto transform = glm::scale(glm::translate(glm::mat4(1.0f), glm::vec3(7, 0, 0)), glm::vec3(2, 1, 1));
@@ -2017,6 +2019,10 @@ TEST_F(UndoHistoryTest, MixedTemporalGaussianClipboardPreservesMotionAndUndoesAs
         EXPECT_FALSE(static_node->model->has_temporal_motion());
         EXPECT_FALSE(static_node->model->lod_tree);
         EXPECT_EQ(mean_x_values(*static_node->model), (std::vector<float>{1.0f, 2.0f}));
+        const auto opacity = static_node->model->get_opacity().cpu().to_vector();
+        ASSERT_EQ(opacity.size(), 2u);
+        EXPECT_NEAR(opacity[0], 0.25f, 1e-6f);
+        EXPECT_NEAR(opacity[1], 0.25f, 1e-6f);
     };
     check_paste();
     ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
@@ -2024,6 +2030,18 @@ TEST_F(UndoHistoryTest, MixedTemporalGaussianClipboardPreservesMotionAndUndoesAs
     EXPECT_EQ(scene.getNode(pasted[1]), nullptr);
     ASSERT_TRUE(lfs::vis::op::undoHistory().redo().success);
     check_paste();
+
+    ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
+    scene.setSelectionMask(std::make_shared<Tensor>(make_uint8_mask({0, 1, 0, 0, 1, 0})));
+    ASSERT_TRUE(scene_manager->copySelectedGaussians());
+    const auto partial = scene_manager->pasteGaussians();
+    ASSERT_EQ(partial.size(), 2u);
+    const auto* partial_static = scene.getNode(partial[1]);
+    ASSERT_TRUE(partial_static && partial_static->model);
+    EXPECT_EQ(mean_x_values(*partial_static->model), (std::vector<float>{1.0f}));
+    const auto opacity = partial_static->model->get_opacity().cpu().to_vector();
+    ASSERT_EQ(opacity.size(), 1u);
+    EXPECT_NEAR(opacity.front(), 0.25f, 1e-6f);
 }
 
 TEST_F(UndoHistoryTest, NodeCopyWithAllRowsDeletedProducesNoClipboard) {

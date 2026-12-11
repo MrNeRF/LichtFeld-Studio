@@ -7122,6 +7122,11 @@ namespace lfs::vis {
             if (extracted->size() == 0)
                 return;
 
+            // Partial extraction drops the LOD tree. Restore the ordinary splat's
+            // logit-space opacity before the clipboard loses the RAD encoding.
+            if (src.lod_tree && src.lod_tree->lod_opacity_encoded && !extracted->lod_tree)
+                extracted->opacity_raw() = extracted->opacity_raw().logit();
+
             chunks_with_transforms.emplace_back(extracted.get(), world_transform);
             owned_chunks.push_back(std::move(extracted));
         };
