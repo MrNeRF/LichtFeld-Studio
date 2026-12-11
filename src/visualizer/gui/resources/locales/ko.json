@@ -4480,7 +4480,7 @@
     "add_video_folder": "폴더에서 동영상 추가…",
     "clear_source": "소스 제거",
     "folder_no_videos": "이 폴더에 지원되는 동영상이 없습니다.",
-    "err_slam_project_open": "현재 프로젝트를 저장하거나 닫은 다음 빈 장면에서 SLAM을 시작하세요.",
+    "err_slam_project_open": "SLAM을 시작하기 전에 현재 프로젝트를 닫으세요. 필요한 경우 먼저 작업을 저장하세요.",
     "err_activate_failed": "캡처를 불러왔지만 준비에 실패했습니다: {error}",
     "err_frame_preview_unavailable": "프레임 미리 보기를 표시할 수 없습니다. 다른 프레임을 선택해 보세요.",
     "err_preview_unavailable": "Device preview unavailable: {error}",

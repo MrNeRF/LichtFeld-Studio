@@ -994,19 +994,20 @@ def test_point_size_and_capture_locale_keys_present_in_all_locales():
         )
 
 
-@pytest.mark.parametrize("training, project, nodes", [
-    (True, False, ()),
-    (False, True, ()),
-    (False, False, ("Imported dataset",)),
-    (False, False, ("Capture preview", "Trained splat")),
+@pytest.mark.parametrize("training, project, training_data, nodes", [
+    (True, False, False, ()),
+    (False, True, False, ()),
+    (False, False, False, ("Imported dataset",)),
+    (False, False, False, ("Capture preview", "Trained splat")),
+    (False, False, True, ("Capture preview",)),
 ])
-def test_capture_blocks_start_in_an_occupied_project(capture_modules, training, project, nodes):
+def test_capture_blocks_start_in_an_occupied_project(capture_modules, training, project, training_data, nodes):
     lf = capture_modules.lf
     lf.is_training_active = lambda: training
     lf.project_has_path = lambda: project
     lf.has_scene = lambda: bool(nodes)
     lf.get_scene = lambda: SimpleNamespace(
-        has_training_data=lambda: False,
+        has_training_data=lambda: training_data,
         get_nodes=lambda: [SimpleNamespace(name=name) for name in nodes],
     )
     lf.slam = SimpleNamespace(Session=Mock(), ScenePublisher=Mock())

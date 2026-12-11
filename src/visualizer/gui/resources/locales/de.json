@@ -4480,7 +4480,7 @@
     "add_video_folder": "Videos aus Ordner hinzufügen…",
     "clear_source": "Quelle entfernen",
     "folder_no_videos": "Dieser Ordner enthält keine unterstützten Videos.",
-    "err_slam_project_open": "Speichere oder schließe das aktuelle Projekt und starte SLAM dann in einer leeren Szene.",
+    "err_slam_project_open": "Schließe das aktuelle Projekt, bevor du SLAM startest. Speichere bei Bedarf zuerst deine Arbeit.",
     "err_activate_failed": "Aufnahme geladen, aber die Einrichtung ist fehlgeschlagen: {error}",
     "err_frame_preview_unavailable": "Keine Vorschau für dieses Einzelbild verfügbar. Wähle ein anderes Einzelbild.",
     "err_preview_unavailable": "Device preview unavailable: {error}",

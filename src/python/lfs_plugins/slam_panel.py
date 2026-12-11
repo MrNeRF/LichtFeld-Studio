@@ -13,9 +13,8 @@ from time import monotonic, monotonic_ns
 
 import lichtfeld as lf
 
-from .training_confirm import slam_project_blocked
-
 from .panels import panel_class
+from .training_confirm import slam_project_blocked
 from .types import Panel
 
 __lfs_panel_classes__ = ["SlamPanel"]
