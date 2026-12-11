@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import errno
 import importlib
 import json
 import sys
@@ -122,10 +123,11 @@ def test_colmap_export_falls_back_only_when_the_default_parent_is_unwritable(
     requested = tmp_path / "read-only" / "dataset"
     work_root = tmp_path / "work"
     temporary_directory = handoff.TemporaryDirectory
+    staging_error = PermissionError(errno.EACCES, "read-only source")
 
     def open_staging(*args, **kwargs):
         if kwargs["dir"] == requested.parent:
-            raise PermissionError("read-only source")
+            raise staging_error
         return temporary_directory(*args, **kwargs)
 
     monkeypatch.setattr(handoff, "TemporaryDirectory", open_staging)
@@ -143,6 +145,12 @@ def test_colmap_export_falls_back_only_when_the_default_parent_is_unwritable(
     actual = publish(session, requested, None, binary=True, undistort=False, allow_work_root=True)
     assert Path(actual) == work_root / "exports" / "dataset"
     assert (Path(actual) / "sparse").is_dir()
+
+    staging_error = OSError(errno.ENAMETOOLONG, "path too long")
+    session.export_colmap.reset_mock()
+    with pytest.raises(OSError, match="path too long"):
+        publish(session, requested, None, binary=True, undistort=False, allow_work_root=True)
+    session.export_colmap.assert_not_called()
 
 
 def test_explicit_colmap_export_rejects_an_existing_destination(capture_modules, tmp_path):

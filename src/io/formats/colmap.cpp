@@ -4768,8 +4768,13 @@ namespace lfs::io {
         const std::span<const ColmapBinaryCameraRecord> cameras,
         const std::span<const ColmapBinaryImageRecord> images,
         const std::span<const ColmapBinaryPoint3DRecord> points) {
-        const auto entries = cameras | std::views::transform([](const auto& camera) {
-                                 return std::pair<uint32_t, const ColmapBinaryCameraRecord&>{camera.camera_id, camera};
+        std::vector<const ColmapBinaryCameraRecord*> ordered_cameras;
+        ordered_cameras.reserve(cameras.size());
+        for (const auto& camera : cameras)
+            ordered_cameras.push_back(&camera);
+        std::ranges::sort(ordered_cameras, {}, [](const auto* camera) { return camera->camera_id; });
+        const auto entries = ordered_cameras | std::views::transform([](const auto* camera) {
+                                 return std::pair<uint32_t, const ColmapBinaryCameraRecord&>{camera->camera_id, *camera};
                              });
         write_cameras_text_file(directory / "cameras.txt", entries);
         write_images_text_file(directory / "images.txt", images);

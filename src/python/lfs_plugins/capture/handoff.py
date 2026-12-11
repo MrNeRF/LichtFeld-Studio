@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import errno
 import math
 import os
 import shutil
@@ -557,8 +558,8 @@ class SlamHandoffMixin:
             try:
                 requested.parent.mkdir(parents=True, exist_ok=True)
                 temp = cleanup.enter_context(TemporaryDirectory(prefix=".lfs-colmap-", dir=requested.parent))
-            except OSError:
-                if not allow_work_root:
+            except OSError as error:
+                if not allow_work_root or not (isinstance(error, PermissionError) or error.errno == errno.EROFS):
                     raise
                 requested = Path(_work_root()) / "exports" / requested.name
                 requested.parent.mkdir(parents=True, exist_ok=True)

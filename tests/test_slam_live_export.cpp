@@ -1,5 +1,6 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "licht_test_support.hpp"
 #include "../src/io/formats/colmap.hpp"
 #include "../src/slam/colmap_export.hpp"
 #include "../src/slam/depth.hpp"
@@ -942,9 +943,8 @@ TEST(SlamColmapExport, TextExportUndistortsImagesAndMasksWithoutChangingOriginal
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
         GTEST_SKIP() << "CUDA device unavailable";
 
-    const auto root = fs::temp_directory_path() / std::format(
-                                                      "lfs_slam_rectified_export_{}", std::chrono::steady_clock::now().time_since_epoch().count());
-    fs::create_directories(root);
+    const test::licht::TemporaryDirectory temporary("lfs-slam-rectified-export");
+    const auto& root = temporary.path;
     const auto original = root / "frame.png";
     const auto second = root / "frame2.png";
     const auto mask = root / "mask.png";
@@ -1028,7 +1028,6 @@ TEST(SlamColmapExport, TextExportUndistortsImagesAndMasksWithoutChangingOriginal
     const auto rejected = root / "rejected";
     EXPECT_THROW(slam::exportColmapDataset(state, rejected, 100, {}, nullptr, {.undistort = true}), std::runtime_error);
     EXPECT_FALSE(fs::exists(rejected));
-    fs::remove_all(root);
 }
 
 TEST(SlamColmapExport, DisplayRotationExportsUprightImagesPosesAndExactReprojection) {
