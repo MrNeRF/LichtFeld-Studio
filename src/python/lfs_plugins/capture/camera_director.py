@@ -89,8 +89,7 @@ def _work_root() -> str:
     return d
 
 
-def _default_export_dir(capture_path: str) -> str:
-    override = os.environ.get("LFS_CAPTURE_EXPORT_DIR", "").strip()
+def _capture_dataset_location(capture_path: str) -> tuple[Path, str]:
     p = Path(capture_path)
     if p.is_file() and p.suffix.lower() == ".mcap":
         capture_root = p.parent.parent if p.parent.name == "data" else p.parent
@@ -102,20 +101,7 @@ def _default_export_dir(capture_path: str) -> str:
     else:
         dataset_name = f"{p.stem}_capture_dataset"
         target_parent = p.parent
-
-    if override:
-        base = Path(override) / dataset_name
-        base.mkdir(parents=True, exist_ok=True)
-        return str(base)
-
-    candidate = target_parent / dataset_name
-    try:
-        candidate.mkdir(parents=True, exist_ok=True)
-        return str(candidate)
-    except OSError:
-        fallback = Path(_work_root()) / "exports" / dataset_name
-        fallback.mkdir(parents=True, exist_ok=True)
-        return str(fallback)
+    return target_parent, dataset_name
 
 
 class CameraDirector:

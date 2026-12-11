@@ -22,6 +22,8 @@
 #include <filesystem>
 #include <format>
 #include <glm/gtc/quaternion.hpp>
+#include <io/atomic_output.hpp>
+#include <io/cache_image_loader.hpp>
 #include <io/colmap_writer.hpp>
 #include <io/exporter.hpp>
 #include <limits>
@@ -144,6 +146,16 @@ namespace lfs::slam {
             int rotate_cw_turns = 0;
             core::Tensor valid_mask;
         };
+
+        using ExportUndistortion = std::vector<std::optional<core::UndistortParams>>;
+        ExportUndistortion planExportUndistortion(const std::vector<io::ColmapBinaryCameraRecord>& cameras);
+
+        void undistortExportedDataset(
+            const std::filesystem::path& images_dir,
+            const std::filesystem::path& masks_dir,
+            const std::vector<ColmapImage>& images,
+            const ExportUndistortion& maps,
+            std::vector<io::ColmapBinaryCameraRecord>& cameras);
 
         struct ColmapPoint3D {
             uint64_t id = 0;
@@ -1704,7 +1716,8 @@ namespace lfs::slam {
                              const std::filesystem::path& output_dir,
                              const size_t max_points,
                              const DatasetFrameSelectionOptions& frame_selection,
-                             std::unordered_map<uint32_t, float>* sharpness_cache) {
+                             std::unordered_map<uint32_t, float>* sharpness_cache,
+                             const DatasetExportOptions& options) {
         if (output_dir.empty())
             throw std::invalid_argument("COLMAP export output directory is empty");
 
@@ -2008,6 +2021,7 @@ namespace lfs::slam {
                 "Cannot export COLMAP dataset: only {} valid keyframe image(s) available (need at least 2)",
                 images.size()));
 
+        const auto undistortion = options.undistort ? planExportUndistortion(cameras) : ExportUndistortion{};
         const auto images_dir = output_dir / "images";
         const auto masks_dir = output_dir / "masks";
         const auto sparse_dir = output_dir / "sparse" / "0";
@@ -2676,8 +2690,8 @@ namespace lfs::slam {
             }
         }
 
-        if (const auto res = io::write_colmap_cameras_binary(sparse_dir / "cameras.bin", cameras); !res)
-            throw std::runtime_error(res.error().format());
+        if (!undistortion.empty())
+            undistortExportedDataset(images_dir, masks_dir, images, undistortion, cameras);
 
         std::vector<io::ColmapBinaryImageRecord> image_records;
         image_records.reserve(images.size());
@@ -2690,9 +2704,6 @@ namespace lfs::slam {
                 .name = img.name,
             });
         }
-        if (const auto res = io::write_colmap_images_binary(sparse_dir / "images.bin", image_records); !res)
-            throw std::runtime_error(res.error().format());
-
         std::vector<io::ColmapBinaryPoint3DRecord> point_records;
         point_records.reserve(exported_points.size());
         for (const auto& pt : exported_points) {
@@ -2703,8 +2714,16 @@ namespace lfs::slam {
                 .error = 0.0,
             });
         }
-        if (const auto res = io::write_colmap_points3D_binary(sparse_dir / "points3D.bin", point_records); !res)
-            throw std::runtime_error(res.error().format());
+        if (options.binary) {
+            if (const auto res = io::write_colmap_cameras_binary(sparse_dir / "cameras.bin", cameras); !res)
+                throw std::runtime_error(res.error().format());
+            if (const auto res = io::write_colmap_images_binary(sparse_dir / "images.bin", image_records); !res)
+                throw std::runtime_error(res.error().format());
+            if (const auto res = io::write_colmap_points3D_binary(sparse_dir / "points3D.bin", point_records); !res)
+                throw std::runtime_error(res.error().format());
+        } else {
+            io::write_colmap_sparse_text(sparse_dir, cameras, image_records, point_records);
+        }
 
         if (!exported_points.empty() && exported_any_normals) {
             savePointCloudPly(sparse_dir / "points3D.ply", exported_points, true);
@@ -2954,6 +2973,69 @@ namespace lfs::slam {
                 break;
             }
             return d;
+        }
+        void undistortExportedImage(const std::filesystem::path& path,
+                                    const core::UndistortParams& params, const bool mask) {
+            const auto input = mask ? io::load_mask_image_cpu_decoded(path, {})
+                                    : io::load_rgb_image_cpu_decoded(path, {});
+            if (input.shape()[1] != size_t(params.src_height) || input.shape()[2] != size_t(params.src_width))
+                throw std::runtime_error("Image does not match the COLMAP camera grid: " + core::path_to_utf8(path));
+
+            auto output = mask ? core::undistort_mask_area(input, params, input.stream())
+                               : core::undistort_image(input, params, input.stream());
+            // Staged originals can be hard links. Publish the replacement as a new file.
+            io::ScopedAtomicOutputFile staged(path, io::AtomicOutputTempName::PreserveExtension);
+            core::save_image(staged.temp_path(), std::move(output));
+            if (auto committed = staged.commit(); !committed)
+                throw std::runtime_error(committed.error().format());
+        }
+
+        ExportUndistortion planExportUndistortion(const std::vector<io::ColmapBinaryCameraRecord>& cameras) {
+            ExportUndistortion maps(cameras.size());
+            for (size_t i = 0; i < cameras.size(); ++i) {
+                const auto& camera = cameras[i];
+                if (camera.model_id == 0 || camera.model_id == 1)
+                    continue;
+                if (camera.model_id != 2 && camera.model_id != 3 && camera.model_id != 4 &&
+                    camera.model_id != 5 && camera.model_id != 6 && camera.model_id != 10)
+                    throw std::runtime_error(std::format("Cannot undistort COLMAP camera model {}", camera.model_id));
+
+                const auto lens = decodeColmapCameraParams(camera);
+                const auto params = core::compute_undistort_params(
+                    lens.fx, lens.fy, lens.cx, lens.cy, int(camera.width), int(camera.height),
+                    lens.radial, lens.tangential, lens.type);
+                if (params.crop_solve_failed)
+                    throw std::runtime_error(std::format("Cannot find a valid undistortion crop for camera {}", camera.camera_id));
+                maps[i] = params;
+            }
+            return maps;
+        }
+
+        void undistortExportedDataset(
+            const std::filesystem::path& images_dir,
+            const std::filesystem::path& masks_dir,
+            const std::vector<ColmapImage>& images,
+            const ExportUndistortion& maps,
+            std::vector<io::ColmapBinaryCameraRecord>& cameras) {
+            for (size_t i = 0; i < cameras.size(); ++i) {
+                if (const auto& params = maps[i]) {
+                    auto& camera = cameras[i];
+                    camera.model_id = 1; // PINHOLE
+                    camera.width = params->dst_width;
+                    camera.height = params->dst_height;
+                    camera.params = {params->dst_fx, params->dst_fy, params->dst_cx, params->dst_cy};
+                }
+            }
+
+            for (const auto& image : images) {
+                if (const auto& params = maps[image.camera_id - 1]) {
+                    const auto name = core::utf8_to_path(image.name);
+                    undistortExportedImage(images_dir / name, *params, false);
+                    const auto mask_path = masks_dir / name.stem().concat(".png");
+                    if (lfs::core::native_fs::is_regular_file(mask_path))
+                        undistortExportedImage(mask_path, *params, true);
+                }
+            }
         }
     } // namespace
 

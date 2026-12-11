@@ -4,15 +4,21 @@
 
 from __future__ import annotations
 
+import errno
 import math
 import os
 import shutil
 import time
+from concurrent.futures import CancelledError
+from contextlib import ExitStack
+from itertools import count
+from threading import Event
+from _lfs_path_io import Path, TemporaryDirectory
 from typing import Any
 
 import lichtfeld as lf
 
-from .camera_director import _default_export_dir
+from .camera_director import _capture_dataset_location, _work_root
 
 SLAM_STEPS = (
     ("Tracking", ("initializing", "tracking")),
@@ -37,11 +43,12 @@ class SlamHandoffMixin:
     def start_slam(self) -> None:
         if self.session is not None and self.snap.get("running"):
             return
-        if self.loading or self.source is None or self._people_range is not None:
+        if self.loading or self.source is None or self._people_range is not None or self.handoff_phase == "exporting":
             return
         self._stop_timeline_transport()
         self.sam.close()
         self.error = ""
+        self.exported_dataset_dir = ""
         # Drop any in-flight device preview cloud and remove existing preview nodes so an RGB
         # preview cloud never lingers underneath live SLAM LiDAR-height / color-mode clouds.
         pending_cloud = self._jobs.pop("cloud", None)
@@ -524,12 +531,90 @@ class SlamHandoffMixin:
             if solid_bg is not None:
                 params.bg_mode = solid_bg
 
+    def export_dataset(self) -> None:
+        if self.loading or self.slam_phase != "done" or self.handoff_phase not in ("ready", "error"):
+            return
+        parent = lf.ui.open_folder_dialog()
+        if not parent:
+            return
+
+        self.error = ""
+        self.exported_dataset_dir = ""
+        frame_sel = self.frame_selection_dict()
+        _, name = _capture_dataset_location(self.capture_path)
+        self._start_colmap_export(
+            Path(parent) / name, frame_sel,
+            binary=self.dataset_export_format == "bin", undistort=self.dataset_export_undistort, export_only=True,
+        )
+
+    @staticmethod
+    def _export_colmap_dataset(
+        session, requested: Path, frame_sel, *, binary: bool, undistort: bool, cancel: Event | None = None,
+        allow_work_root: bool = False, exact_path: bool = False,
+    ) -> str:
+        if cancel is not None and cancel.is_set():
+            raise CancelledError()
+        with ExitStack() as cleanup:
+            try:
+                requested.parent.mkdir(parents=True, exist_ok=True)
+                temp = cleanup.enter_context(TemporaryDirectory(prefix=".lfs-colmap-", dir=requested.parent))
+            except OSError as error:
+                if not allow_work_root or not (isinstance(error, PermissionError) or error.errno == errno.EROFS):
+                    raise
+                requested = Path(_work_root()) / "exports" / requested.name
+                requested.parent.mkdir(parents=True, exist_ok=True)
+                temp = cleanup.enter_context(TemporaryDirectory(prefix=".lfs-colmap-", dir=requested.parent))
+            if exact_path and requested.exists():
+                raise FileExistsError(str(requested))
+            staging = Path(temp)
+            session.export_colmap(str(staging), 4_000_000, frame_sel, binary=binary, undistort=undistort)
+            for index in count(1):
+                if cancel is not None and cancel.is_set():
+                    raise CancelledError()
+                target = requested if index == 1 else requested.with_name(f"{requested.name}_{index}")
+                try:
+                    target.mkdir()
+                except FileExistsError:
+                    if exact_path:
+                        raise
+                    continue
+                try:
+                    # Expose the sparse model only after all of its assets are present.
+                    for entry in sorted(staging.iterdir(), key=lambda entry: entry.name == "sparse"):
+                        if cancel is not None and cancel.is_set():
+                            raise CancelledError()
+                        entry.rename(target / entry.name)
+                except (OSError, CancelledError):
+                    shutil.rmtree(target)
+                    raise
+                return str(target)
+
+    def _start_colmap_export(
+        self, target: Path, frame_sel, *, binary: bool, undistort: bool, export_only: bool = False,
+        allow_work_root: bool = False, exact_path: bool = False,
+    ) -> None:
+        cancel = Event()
+        future = self.pool.submit(
+            self._export_colmap_dataset, self.session, target, frame_sel,
+            binary=binary, undistort=undistort, cancel=cancel,
+            allow_work_root=allow_work_root, exact_path=exact_path,
+        )
+        self.dataset_export_cancel = cancel
+        self.dataset_export_only = export_only
+        self.handoff_phase = "exporting"
+        self.status[5] = "running"
+        self.handoff_t = time.monotonic()
+        self.export_future = future
+        self.export_future.add_done_callback(lambda _f: lf.ui.request_redraw())
+        self.touch()
+
     def train(self, output_dir: str | None = None) -> None:
         if self.loading or self.slam_phase != "done" or self.handoff_phase not in ("ready", "error"):
             return
         # Ensure SAM preview worker is closed and polled down to idle before training begins.
         self.sam.close()
         self.error = ""
+        self.exported_dataset_dir = ""
         explicit_export = bool(output_dir or self._cli_output_path)
         frame_sel = self.frame_selection_dict() if hasattr(self, "frame_selection_dict") else None
         if not explicit_export and self.session is not None and callable(getattr(self.session, "handoff_to_scene", None)):
@@ -560,18 +645,16 @@ class SlamHandoffMixin:
                 if log is not None and callable(getattr(log, "info", None)):
                     log.info(f"Capture: in-memory SLAM handoff unavailable ({exc}); falling back to disk COLMAP export")
 
-        target = output_dir or self._cli_output_path or _default_export_dir(self.capture_path)
-        self.dataset_dir = str(target)
-        if os.path.isdir(self.dataset_dir):
-            shutil.rmtree(self.dataset_dir, ignore_errors=True)
-        os.makedirs(self.dataset_dir, exist_ok=True)
-        self.handoff_phase = "exporting"
-        self.status[5] = "running"
-        self.handoff_t = time.monotonic()
-        fut = self.pool.submit(self.session.export_colmap, self.dataset_dir, 4000000, frame_sel)
-        fut.add_done_callback(lambda _f: lf.ui.request_redraw())
-        self.export_future = fut
-        self.touch()
+        override = os.environ.get("LFS_CAPTURE_EXPORT_DIR", "").strip()
+        if explicit_export:
+            target = Path(output_dir or self._cli_output_path)
+        else:
+            parent, name = _capture_dataset_location(self.capture_path)
+            target = (Path(override) if override else parent) / name
+        self._start_colmap_export(
+            target, frame_sel, binary=True, undistort=False,
+            allow_work_root=not explicit_export and not override, exact_path=explicit_export,
+        )
 
     def open_training_tab(self) -> None:
         try:
@@ -582,14 +665,22 @@ class SlamHandoffMixin:
     def _poll_handoff(self) -> None:
         if self.handoff_phase == "exporting" and self.export_future is not None and self.export_future.done():
             fut, self.export_future = self.export_future, None
+            self.dataset_export_cancel = None
             try:
-                fut.result()
+                result = fut.result()
             except Exception as error:
                 self.handoff_phase = "error"
                 self.status[5] = "error"
                 self.error = lf.ui.tr("capture.err_export_failed").format(error=error)
                 self.touch()
                 return
+            if self.dataset_export_only:
+                self.exported_dataset_dir = str(result)
+                self.handoff_phase = "ready"
+                self.status[5] = "done"
+                self.touch()
+                return
+            self.dataset_dir = str(result)
             masks_dir = os.path.join(self.dataset_dir, "masks")
             has_masks = os.path.isdir(masks_dir) and any(os.scandir(masks_dir))
             self._configure_training_params_for_handoff(has_masks=has_masks)

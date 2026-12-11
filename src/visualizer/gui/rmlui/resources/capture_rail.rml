@@ -186,12 +186,12 @@
       </div>
     </div>
 
-    <!-- 5 · Train (clean handoff to LichtFeld Studio's regular Training tab) -->
+    <!-- 5 · Dataset export and training handoff -->
     <div class="cs-card" data-class-is-open="open5" data-class-is-done="done5" data-class-is-locked="locked5">
       <div class="cs-card-head" data-event-click="stage5">
         <span class="cs-num">5</span>
         <div class="cs-card-caption">
-          <span class="cs-card-title">@tr:capture.stage_train</span>
+          <span class="cs-card-title">@tr:capture.stage_dataset_export</span>
           <span class="cs-card-subline" data-if="!open5 &amp;&amp; sum5 != ''">{{sum5}}</span>
         </div>
         <span class="cs-dot" data-class-dot-done="done5" data-class-dot-busy="busy5" data-class-dot-ready="ready5"></span>
@@ -221,9 +221,22 @@
           </div>
           <span class="cs-readout" data-if="proposal_text != ''">{{proposal_text}}</span>
         </div>
-        <progress class="cs-step-progress" max="1" data-attr-value="handoff_progress" data-if="handoff_busy"></progress>
-        <span class="cs-slam-msg">{{handoff_text}}</span>
-        <button class="btn btn--primary cs-primary" data-if="!handed_off" data-event-click="train" data-attrif-disabled="!can_train">{{train_label}}</button>
+        <progress class="cs-step-progress" max="1" data-attr-value="handoff_progress" data-if="handoff_busy &amp;&amp; !dataset_exporting"></progress>
+        <div class="cs-dataset-export-activity" data-if="dataset_exporting" role="status">
+          <span class="cs-dataset-export-ring" aria-hidden="true"><progress direction="clockwise" start-edge="top" value="0.72"/></span>
+          <span class="cs-slam-msg">{{handoff_text}}</span>
+        </div>
+        <span class="cs-slam-msg" data-if="!dataset_exporting">{{handoff_text}}</span>
+        <div class="cs-visuals" data-if="can_train">
+          <label for="cs-dataset-format" class="cs-section-label">@tr:capture.dataset_export_format</label>
+          <select id="cs-dataset-format" class="control cs-full" data-value="dataset_export_format">
+            <option value="bin">@tr:capture.dataset_export_binary</option>
+            <option value="txt">@tr:capture.dataset_export_text</option>
+          </select>
+          <label><input type="checkbox" data-checked="dataset_export_undistort"/> <span>@tr:capture.dataset_export_undistort</span></label>
+        </div>
+        <button class="btn btn--primary cs-primary" data-if="!handed_off" data-event-click="export_dataset" data-attrif-disabled="!can_train">@tr:capture.export_dataset</button>
+        <button class="btn btn--secondary cs-primary" data-if="!handed_off &amp;&amp; !dataset_exporting" data-event-click="train" title="@tr:capture.prepare_training_hint" data-attrif-disabled="!can_train">{{train_label}}</button>
         <button class="btn btn--secondary cs-primary" data-if="handed_off" data-event-click="open_training_tab">@tr:capture.open_training_tab</button>
         <span class="cs-note" data-if="export_note != ''">{{export_note}}</span>
       </div>

@@ -199,6 +199,11 @@ class CaptureRailPanel(Panel):
         b("proposal_text", self._proposal_text)
         b("handoff_busy", lambda: st().handoff_phase in ("exporting", "loading", "settling"))
         b("handoff_progress", self._handoff_progress)
+        b("dataset_exporting", lambda: st().dataset_export_only and st().handoff_phase == "exporting")
+        model.bind("dataset_export_format", lambda: st().dataset_export_format,
+                   lambda v: setattr(st(), "dataset_export_format", "txt" if v == "txt" else "bin"))
+        model.bind("dataset_export_undistort", lambda: st().dataset_export_undistort,
+                   lambda v: setattr(st(), "dataset_export_undistort", bool(v)))
         b("handoff_text", self._handoff_text)
         b("can_train", lambda: not st().loading and st().slam_phase == "done" and st().handoff_phase in ("ready", "error"))
         b("train_label", self._train_label)
@@ -251,6 +256,7 @@ class CaptureRailPanel(Panel):
             "toggle_fs_sharp": lambda: st().toggle_frame_sel_sharp_only(),
             "toggle_fs_spatial": lambda: st().toggle_frame_sel_spatial(),
             "train": lambda: st().train(),
+            "export_dataset": lambda: st().export_dataset(),
             "open_training_tab": lambda: st().open_training_tab(),
         }
         for name, fn in events.items():
@@ -820,6 +826,8 @@ class CaptureRailPanel(Panel):
     @staticmethod
     def _sum5() -> str:
         s = controller_mod.get()
+        if s.dataset_export_only and s.handoff_phase == "exporting":
+            return lf.ui.tr("capture.dataset_exporting")
         if s.handoff_phase == "handed_off":
             return "Training tab active"
         if s.handoff_phase in ("exporting", "loading", "settling"):
@@ -901,6 +909,8 @@ class CaptureRailPanel(Panel):
     def _handoff_text() -> str:
         s = controller_mod.get()
         if s.handoff_phase == "exporting":
+            if s.dataset_export_only:
+                return lf.ui.tr("capture.dataset_exporting")
             return "Writing COLMAP dataset & unified masks…"
         if s.handoff_phase == "loading":
             return "Loading dataset & enabling Mask Mode…"
@@ -910,7 +920,7 @@ class CaptureRailPanel(Panel):
             cams = int(s.handoff_counts.get("cameras", 0))
             masks = int(s.handoff_counts.get("masks", 0))
             return f"Loaded {cams:,} cameras · {masks:,} masks · Mask Mode enabled"
-        return "Exports poses, colorized cloud & unified masks, then opens the Training tab."
+        return ""
 
     @staticmethod
     def _timeline_tooltip() -> str:
@@ -926,11 +936,13 @@ class CaptureRailPanel(Panel):
         s = controller_mod.get()
         if s.handoff_phase in ("exporting", "loading", "settling"):
             return lf.ui.tr("capture.exporting_scene")
-        return lf.ui.tr("capture.train_3dgs")
+        return lf.ui.tr("capture.prepare_training")
 
     @staticmethod
     def _export_note() -> str:
         s = controller_mod.get()
+        if s.exported_dataset_dir:
+            return lf.ui.tr("capture.dataset_exported").format(path=s.exported_dataset_dir)
         if s.dataset_dir:
             return f"Dataset: {s.dataset_dir}"
         return ""

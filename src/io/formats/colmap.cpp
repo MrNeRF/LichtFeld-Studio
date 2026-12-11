@@ -35,6 +35,7 @@
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -4178,7 +4179,7 @@ namespace lfs::io {
         }
     }
 
-    double mean_observations_per_image(const std::vector<ImageData>& images) {
+    double mean_observations_per_image(const auto& images) {
         if (images.empty()) {
             return 0.0;
         }
@@ -4189,7 +4190,7 @@ namespace lfs::io {
         return static_cast<double>(observations) / static_cast<double>(images.size());
     }
 
-    double mean_track_length(const std::vector<Point3DData>& points) {
+    double mean_track_length(const auto& points) {
         if (points.empty()) {
             return 0.0;
         }
@@ -4669,7 +4670,7 @@ namespace lfs::io {
     }
 
     void write_cameras_text_file(const fs::path& path,
-                                 const std::unordered_map<uint32_t, CameraDataIntermediate>& cameras) {
+                                 const auto& cameras) {
         std::ofstream stream(lfs::core::native_fs::native_path(path), std::ios::trunc);
         if (!stream.is_open()) {
             throw std::runtime_error("Failed to open " + lfs::core::path_to_utf8(path));
@@ -4679,21 +4680,20 @@ namespace lfs::io {
         stream << "# Camera list with one line of data per camera:\n";
         stream << "#   CAMERA_ID, MODEL, WIDTH, HEIGHT, PARAMS[]\n";
         stream << "# Number of cameras: " << cameras.size() << '\n';
-        for (const uint32_t camera_id : sorted_camera_ids(cameras)) {
-            const auto& camera = cameras.at(camera_id);
+        for (const auto& [camera_id, camera] : cameras) {
             stream << camera_id << ' '
                    << camera_model_name(camera.model_id) << ' '
                    << camera.width << ' '
                    << camera.height;
-            for (const float param : camera.params) {
-                stream << ' ' << static_cast<double>(param);
+            for (const auto param : camera.params) {
+                stream << ' ' << param;
             }
             stream << '\n';
         }
         finalize_colmap_output(stream, path);
     }
 
-    void write_images_text_file(const fs::path& path, const std::vector<ImageData>& images) {
+    void write_images_text_file(const fs::path& path, const auto& images) {
         std::ofstream stream(lfs::core::native_fs::native_path(path), std::ios::trunc);
         if (!stream.is_open()) {
             throw std::runtime_error("Failed to open " + lfs::core::path_to_utf8(path));
@@ -4708,11 +4708,11 @@ namespace lfs::io {
 
         for (const auto& image : images) {
             stream << image.image_id;
-            for (const float value : image.qvec) {
-                stream << ' ' << static_cast<double>(value);
+            for (const auto value : image.qvec) {
+                stream << ' ' << value;
             }
-            for (const float value : image.tvec) {
-                stream << ' ' << static_cast<double>(value);
+            for (const auto value : image.tvec) {
+                stream << ' ' << value;
             }
             stream << ' ' << image.camera_id << ' ' << image.name << '\n';
 
@@ -4728,7 +4728,7 @@ namespace lfs::io {
         finalize_colmap_output(stream, path);
     }
 
-    void write_points3D_text_file(const fs::path& path, const std::vector<Point3DData>& points) {
+    void write_points3D_text_file(const fs::path& path, const auto& points) {
         std::ofstream stream(lfs::core::native_fs::native_path(path), std::ios::trunc);
         if (!stream.is_open()) {
             throw std::runtime_error("Failed to open " + lfs::core::path_to_utf8(path));
@@ -4741,13 +4741,19 @@ namespace lfs::io {
                << ", mean track length: " << mean_track_length(points) << '\n';
 
         for (const auto& point : points) {
+            const auto& color = [&]() -> const auto& {
+                if constexpr (requires { point.rgb; })
+                    return point.rgb;
+                else
+                    return point.color;
+            }();
             stream << point.point3D_id << ' '
                    << point.xyz[0] << ' '
                    << point.xyz[1] << ' '
                    << point.xyz[2] << ' '
-                   << static_cast<int>(point.color[0]) << ' '
-                   << static_cast<int>(point.color[1]) << ' '
-                   << static_cast<int>(point.color[2]) << ' '
+                   << static_cast<int>(color[0]) << ' '
+                   << static_cast<int>(color[1]) << ' '
+                   << static_cast<int>(color[2]) << ' '
                    << point.error;
             for (const auto& track : point.track) {
                 stream << ' ' << track.image_id << ' ' << track.point2D_idx;
@@ -4755,6 +4761,24 @@ namespace lfs::io {
             stream << '\n';
         }
         finalize_colmap_output(stream, path);
+    }
+
+    void write_colmap_sparse_text(
+        const std::filesystem::path& directory,
+        const std::span<const ColmapBinaryCameraRecord> cameras,
+        const std::span<const ColmapBinaryImageRecord> images,
+        const std::span<const ColmapBinaryPoint3DRecord> points) {
+        std::vector<const ColmapBinaryCameraRecord*> ordered_cameras;
+        ordered_cameras.reserve(cameras.size());
+        for (const auto& camera : cameras)
+            ordered_cameras.push_back(&camera);
+        std::ranges::sort(ordered_cameras, {}, [](const auto* camera) { return camera->camera_id; });
+        const auto entries = ordered_cameras | std::views::transform([](const auto* camera) {
+                                 return std::pair<uint32_t, const ColmapBinaryCameraRecord&>{camera->camera_id, *camera};
+                             });
+        write_cameras_text_file(directory / "cameras.txt", entries);
+        write_images_text_file(directory / "images.txt", images);
+        write_points3D_text_file(directory / "points3D.txt", points);
     }
 
     void remove_obsolete_sparse_files(const fs::path& output_sparse_path, const bool wrote_binary) {
@@ -5567,7 +5591,11 @@ namespace lfs::io {
                 write_images_binary_file(staging_path / "images.bin", model.images);
                 write_points3D_binary_file(staging_path / "points3D.bin", model.points3D);
             } else {
-                write_cameras_text_file(staging_path / "cameras.txt", model.cameras);
+                const auto ids = sorted_camera_ids(model.cameras);
+                const auto entries = ids | std::views::transform([&](const uint32_t id) {
+                                         return std::pair<uint32_t, const CameraDataIntermediate&>{id, model.cameras.at(id)};
+                                     });
+                write_cameras_text_file(staging_path / "cameras.txt", entries);
                 write_images_text_file(staging_path / "images.txt", model.images);
                 write_points3D_text_file(staging_path / "points3D.txt", model.points3D);
             }

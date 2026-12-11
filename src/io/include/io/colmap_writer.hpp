@@ -65,4 +65,11 @@ namespace lfs::io {
         const std::filesystem::path& path,
         std::span<const ColmapBinaryPoint3DRecord> points);
 
+    // Write COLMAP text metadata into an existing sparse-model directory.
+    LFS_IO_API void write_colmap_sparse_text(
+        const std::filesystem::path& directory,
+        std::span<const ColmapBinaryCameraRecord> cameras,
+        std::span<const ColmapBinaryImageRecord> images,
+        std::span<const ColmapBinaryPoint3DRecord> points);
+
 } // namespace lfs::io

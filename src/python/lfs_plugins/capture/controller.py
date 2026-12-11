@@ -24,7 +24,6 @@ from . import preferences as prefs
 from .people import PeopleMaskingMixin
 from .camera_director import (
     CameraDirector,
-    _default_export_dir,
     _rgb255,
     _smooth,
     _work_root,
@@ -44,7 +43,7 @@ from .handoff import (
     SlamHandoffMixin,
 )
 
-STAGES = ("capture.stage_source", "capture.stage_range", "capture.stage_mask", "capture.stage_slam", "capture.stage_train")
+STAGES = ("capture.stage_source", "capture.stage_range", "capture.stage_mask", "capture.stage_slam", "capture.stage_dataset_export")
 MONO_FRAME_PREVIEW_MAX_DIM = 640
 _NATURAL_TOKEN_RE = re.compile(r"(\d+)")
 
@@ -115,6 +114,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             pass
 
     def reset(self) -> None:
+        export_cancel = getattr(self, "dataset_export_cancel", None)
+        if export_cancel is not None:
+            export_cancel.set()
         cloud = getattr(self, "_jobs", {}).get("cloud")
         if cloud is not None:
             cloud.cancel()
@@ -264,6 +266,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.handoff_phase = "locked"
         self.dataset_dir = ""
         self.export_future = None
+        self.dataset_export_cancel = None
+        self.dataset_export_only = False
+        self.dataset_export_format = "bin"
+        self.dataset_export_undistort = False
+        self.exported_dataset_dir = ""
         self.samples: list[dict[str, Any]] = []
         self.disabled_cameras: list[str] = []
         self.handoff_counts: dict[str, Any] = {}

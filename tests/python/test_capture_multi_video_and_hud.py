@@ -4,9 +4,11 @@
 
 from __future__ import annotations
 
+import errno
 import importlib
 import json
 import sys
+from concurrent.futures import CancelledError
 from pathlib import Path
 from threading import Event
 from types import ModuleType, SimpleNamespace
@@ -52,6 +54,186 @@ def capture_modules():
             rail=rail_mod,
             timeline=tl_mod,
         )
+
+
+def test_dataset_export_keeps_existing_folder_and_stays_in_capture(capture_modules, monkeypatch, tmp_path):
+    module = capture_modules.controller
+    studio = module.CaptureController()
+    studio.slam_phase = "done"
+    studio.handoff_phase = "ready"
+    studio.capture_path = str(tmp_path / "source.mp4")
+    studio.dataset_export_format = "txt"
+    studio.dataset_export_undistort = True
+    selection = {"sharp_only": True}
+    monkeypatch.setattr(studio, "frame_selection_dict", lambda: selection)
+    monkeypatch.setattr(module.lf.ui, "open_folder_dialog", lambda: str(tmp_path), raising=False)
+    monkeypatch.setattr(module.lf, "load_file", Mock(), raising=False)
+
+    existing = tmp_path / "source_capture_dataset"
+    existing.mkdir()
+    sentinel = existing / "keep.txt"
+    sentinel.write_text("unchanged", encoding="utf-8")
+    exported = existing.with_name(existing.name + "_2")
+    def write_dataset(path, *_args, **_kwargs):
+        (Path(path) / "sparse").mkdir()
+
+    export = Mock(side_effect=write_dataset)
+    studio.session = SimpleNamespace(export_colmap=export)
+    try:
+        studio.export_dataset()
+        assert studio.handoff_phase == "exporting"
+        assert studio.source_change_blocked()
+        studio.export_future.result(timeout=5)
+        studio._poll_handoff()
+    finally:
+        studio.pool.shutdown(wait=True)
+
+    assert export.call_count == 1
+    staging, point_budget, passed_selection = export.call_args.args
+    assert Path(staging).parent == tmp_path
+    assert not Path(staging).exists()
+    assert point_budget == 4_000_000 and passed_selection == selection
+    assert export.call_args.kwargs == {"binary": False, "undistort": True}
+    assert (exported / "sparse").is_dir()
+    assert studio.handoff_phase == "ready"
+    assert studio.exported_dataset_dir == str(exported)
+    assert sentinel.read_text(encoding="utf-8") == "unchanged"
+    assert not module.lf.load_file.called
+
+
+def test_colmap_export_failure_does_not_publish_a_partial_dataset(capture_modules, tmp_path):
+    module = capture_modules.controller
+    target = tmp_path / "capture"
+
+    def broken_export(path, *_args, **_kwargs):
+        (Path(path) / "images").mkdir()
+        raise RuntimeError("decoder failed")
+
+    session = SimpleNamespace(export_colmap=broken_export)
+    with pytest.raises(RuntimeError, match="decoder failed"):
+        module.CaptureController._export_colmap_dataset(session, target, None, binary=True, undistort=False)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_colmap_export_falls_back_only_when_the_default_parent_is_unwritable(
+    capture_modules, monkeypatch, tmp_path,
+):
+    handoff = sys.modules[capture_modules.controller.__package__ + ".handoff"]
+
+    requested = tmp_path / "read-only" / "dataset"
+    work_root = tmp_path / "work"
+    temporary_directory = handoff.TemporaryDirectory
+    staging_error = PermissionError(errno.EACCES, "read-only source")
+
+    def open_staging(*args, **kwargs):
+        if kwargs["dir"] == requested.parent:
+            raise staging_error
+        return temporary_directory(*args, **kwargs)
+
+    monkeypatch.setattr(handoff, "TemporaryDirectory", open_staging)
+    monkeypatch.setattr(handoff, "_work_root", lambda: str(work_root))
+
+    def export(path, *_args, **_kwargs):
+        (Path(path) / "sparse").mkdir()
+
+    session = SimpleNamespace(export_colmap=Mock(side_effect=export))
+    publish = capture_modules.controller.CaptureController._export_colmap_dataset
+    with pytest.raises(PermissionError, match="read-only source"):
+        publish(session, requested, None, binary=True, undistort=False, exact_path=True)
+    session.export_colmap.assert_not_called()
+
+    actual = publish(session, requested, None, binary=True, undistort=False, allow_work_root=True)
+    assert Path(actual) == work_root / "exports" / "dataset"
+    assert (Path(actual) / "sparse").is_dir()
+
+    staging_error = OSError(errno.ENAMETOOLONG, "path too long")
+    session.export_colmap.reset_mock()
+    with pytest.raises(OSError, match="path too long"):
+        publish(session, requested, None, binary=True, undistort=False, allow_work_root=True)
+    session.export_colmap.assert_not_called()
+
+
+def test_explicit_colmap_export_rejects_an_existing_destination(capture_modules, tmp_path):
+    target = tmp_path / "dataset"
+    target.mkdir()
+    original = target / "keep.txt"
+    original.write_text("unchanged", encoding="utf-8")
+    session = SimpleNamespace(export_colmap=Mock())
+    publish = capture_modules.controller.CaptureController._export_colmap_dataset
+    with pytest.raises(FileExistsError):
+        publish(session, target, None, binary=True, undistort=False, exact_path=True)
+    session.export_colmap.assert_not_called()
+    assert original.read_text(encoding="utf-8") == "unchanged"
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_reset_prevents_publication_of_a_pending_export(capture_modules, monkeypatch, tmp_path):
+    module = capture_modules.controller
+    studio = module.CaptureController()
+    studio.slam_phase = "done"
+    studio.handoff_phase = "ready"
+    studio.capture_path = str(tmp_path / "source.mp4")
+    monkeypatch.setattr(studio, "frame_selection_dict", lambda: None)
+    monkeypatch.setattr(module.lf.ui, "open_folder_dialog", lambda: str(tmp_path), raising=False)
+    started, release = Event(), Event()
+
+    def write_dataset(path, *_args, **_kwargs):
+        (Path(path) / "sparse").mkdir()
+        started.set()
+        assert release.wait(timeout=5)
+
+    studio.session = SimpleNamespace(export_colmap=write_dataset)
+    try:
+        studio.export_dataset()
+        future = studio.export_future
+        assert started.wait(timeout=5)
+        studio.reset()
+        release.set()
+        with pytest.raises(CancelledError):
+            future.result(timeout=5)
+    finally:
+        release.set()
+        studio.pool.shutdown(wait=True)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_training_disk_fallback_does_not_replace_an_export(capture_modules, monkeypatch, tmp_path):
+    module = capture_modules.controller
+    studio = module.CaptureController()
+    studio.slam_phase = "done"
+    studio.handoff_phase = "ready"
+    studio.capture_path = str(tmp_path / "source.mp4")
+    monkeypatch.delenv("LFS_CAPTURE_EXPORT_DIR", raising=False)
+    monkeypatch.setattr(studio, "_configure_training_params_for_handoff", Mock())
+    monkeypatch.setattr(studio, "_sync_timeline_dock", Mock())
+    monkeypatch.setattr(module.lf, "load_file", Mock(), raising=False)
+
+    existing = tmp_path / "source_capture_dataset"
+    existing.mkdir()
+    sentinel = existing / "keep.txt"
+    sentinel.write_text("unchanged", encoding="utf-8")
+    studio.exported_dataset_dir = str(existing)
+
+    def write_dataset(path, *_args, **_kwargs):
+        (Path(path) / "sparse").mkdir()
+
+    studio.session = SimpleNamespace(
+        handoff_to_scene=Mock(side_effect=RuntimeError("handoff failed")),
+        export_colmap=write_dataset,
+    )
+    try:
+        studio.train()
+        studio.export_future.result(timeout=5)
+        studio._poll_handoff()
+    finally:
+        studio.pool.shutdown(wait=True)
+
+    assert studio.handoff_phase == "loading"
+    assert studio.exported_dataset_dir == ""
+    assert Path(studio.dataset_dir) == existing.with_name(existing.name + "_2")
+    assert module.lf.load_file.call_args.args == (studio.dataset_dir,)
+    assert sentinel.read_text(encoding="utf-8") == "unchanged"
 
 
 def test_capture_empty_timeline_cannot_start_transport(capture_modules, monkeypatch):
@@ -1192,9 +1374,9 @@ def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_exp
             handoff_calls.append(True)
             return {"cameras": 12, "points": 5000, "masks": 4, "staging_root": str(tmp_path), "in_memory": True}
 
-        def export_colmap(self, out_dir):
+        def export_colmap(self, out_dir, *_args, **_kwargs):
             export_calls.append(out_dir)
-            return out_dir
+            (Path(out_dir) / "sparse").mkdir()
 
     fake_params = SimpleNamespace(
         has_params=lambda: True,
@@ -1232,13 +1414,18 @@ def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_exp
 
     # 2. Explicit output_dir still triggers disk COLMAP export cleanly.
     ctrl.handoff_phase = "ready"
-    submitted = []
-    ctrl.pool = SimpleNamespace(submit=lambda fn, *args: (submitted.append((fn, args)), SimpleNamespace(add_done_callback=lambda _cb: None))[1])
     explicit_dir = tmp_path / "explicit_colmap_out"
-    ctrl.train(output_dir=str(explicit_dir))
-    assert ctrl.handoff_phase == "exporting"
-    assert len(submitted) == 1
-    assert submitted[0][1][0] == str(explicit_dir)
+    try:
+        ctrl.train(output_dir=str(explicit_dir))
+        assert ctrl.handoff_phase == "exporting"
+        ctrl.export_future.result(timeout=5)
+        ctrl._poll_handoff()
+    finally:
+        ctrl.pool.shutdown(wait=True)
+
+    assert len(handoff_calls) == 1 and len(export_calls) == 1
+    assert (explicit_dir / "sparse").is_dir()
+    assert load_file_calls[0][0] == (str(explicit_dir),)
 
 
 def test_capture_clip_drag_previews_order_and_restores_it_on_cancel(capture_modules, monkeypatch):

@@ -646,6 +646,11 @@ namespace lfs::slam {
     void patchCovisibility(Snapshot& state, std::vector<CovisibilityKeyframe> changed,
                            const std::vector<uint64_t>& removed_pairs);
 
+    struct DatasetExportOptions {
+        bool binary = true;
+        bool undistort = false;
+    };
+
     struct DatasetFrameSelectionOptions {
         bool enabled = false;               // False preserves all keyframes (backward-compatible default).
         bool sharp_only = true;             // Drop frames below min_sharpness_ratio * median_sharpness.
@@ -692,7 +697,8 @@ namespace lfs::slam {
             bool use_tracked_trajectory = true) const;
         void exportColmap(const std::filesystem::path& output_dir,
                           size_t max_points = 4000000,
-                          const DatasetFrameSelectionOptions& frame_selection = {}) const;
+                          const DatasetFrameSelectionOptions& frame_selection = {},
+                          const DatasetExportOptions& options = {}) const;
 
         struct InMemoryDatasetResult {
             io::LoadResult load_result;
