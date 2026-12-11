@@ -18,7 +18,9 @@ namespace lfs::core {
 
     // Zero-copy native access to resident Metal or MoltenVK tensors. submit is read-only;
     // submitWrites names mutable outputs explicitly. Tensor work and native
-    // access are ordered by GPU events; no CPU completion wait.
+    // access are ordered by GPU events; no CPU completion wait. A command whose
+    // tensors are still being produced is enqueued and committed once they are
+    // ready; until then its status is MTLCommandBufferStatusEnqueued.
     // The caller must serialize model mutations while taking/submitting its snapshot,
     // exactly as for TensorVulkanInterop. This object does not acquire a scene lock.
     class LFS_CORE_API MetalTensorReader {
@@ -43,6 +45,10 @@ namespace lfs::core {
         // Callers must serialize inputs/outputs while taking this snapshot.
         [[nodiscard]] id<MTLCommandBuffer> submitWrites(std::span<const Tensor* const> inputs,
                                                         std::span<Tensor* const> outputs, const EncodeWrite& encode);
+        // Waits for a command this reader returned. Use it instead of
+        // -[MTLCommandBuffer waitUntilCompleted], which Metal's validation layer
+        // rejects while the command is not committed yet.
+        void waitUntilCompleted(id<MTLCommandBuffer> command) const;
 
     private:
         id<MTLCommandBuffer> submitAccess(std::span<const Tensor* const>, const Encode&, bool writes);

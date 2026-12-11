@@ -30,6 +30,7 @@
 #include <simd/simd.h>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -114,6 +115,21 @@ namespace lfs::vis {
                 if (native_ticket_serial.compare_exchange_weak(value, value + 1, std::memory_order_relaxed))
                     return (uint64_t{1} << 63) | (value + 1);
             }
+        }
+        // Waits in short steps. A frame command that still waits for the tensor work
+        // it reads has not started (MetalTensorReader), so only time after its commit
+        // counts toward the 5 s stall deadline.
+        template <typename WaitStep>
+        bool waitWhileDeferred(id<MTLCommandBuffer> command, WaitStep step) {
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!step()) {
+                const auto now = std::chrono::steady_clock::now();
+                if (command && command.status == MTLCommandBufferStatusEnqueued)
+                    deadline = now + std::chrono::seconds(5);
+                else if (now >= deadline)
+                    return false;
+            }
+            return true;
         }
 #ifdef LFS_GRAPHICS_VULKAN
         void check(VkResult r, const char* label) {
@@ -479,14 +495,16 @@ namespace lfs::vis {
                 vkDestroySemaphore(context->device(), completion, nullptr);
             }
         }
-        void wait(uint64_t value) const {
+        void wait(uint64_t value, id<MTLCommandBuffer> command = nil) const {
             if (!value)
                 return;
             VkSemaphoreWaitInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
             info.semaphoreCount = 1;
             info.pSemaphores = &completion;
             info.pValues = &value;
-            check(vkWaitSemaphores(context->device(), &info, 5000000000ull), "Native viewport completion");
+            VkResult result = VK_TIMEOUT;
+            (void)waitWhileDeferred(command, [&] { return (result = vkWaitSemaphores(context->device(), &info, 100'000'000ull)) != VK_TIMEOUT; });
+            check(result, "Native viewport completion");
         }
         void initialize(VulkanContext& ctx) {
             if (context) {
@@ -538,10 +556,10 @@ namespace lfs::vis {
                 selection_pager.reset();
             }
         }
-        void wait(uint64_t value) const {
+        void wait(uint64_t value, id<MTLCommandBuffer> command = nil) const {
             if (!value)
                 return;
-            if (![event waitUntilSignaledValue:value timeoutMS:5000])
+            if (!waitWhileDeferred(command, [&] { return [event waitUntilSignaledValue:value timeoutMS:100]; }))
                 throw std::runtime_error(std::format("Native viewport completion timed out after 5 s (value={}, signaled={})", value, event.signaledValue));
         }
         void initialize(MetalViewportPresentation& ctx) {
@@ -681,11 +699,11 @@ namespace lfs::vis {
             // A failed encode has no readable status. Replace it transactionally
             // too, so an admission/allocation failure cannot discard owned slots.
             if (frame && frame->command) {
-                wait(frame->producer_value);
+                wait(frame->producer_value, frame->command);
                 if (frame->command.status == MTLCommandBufferStatusError)
                     throw std::runtime_error(std::format("Metal command failed while acquiring a viewport frame (status={}, producer={}, consumer={}, error_code={}, error={})", long(frame->command.status), frame->producer_value, frame->consumer_serial, long(frame->command.error.code), frame->command.error.localizedDescription.UTF8String ?: "none"));
                 waitForConsumer(frame->consumer_serial);
-                [frame->command waitUntilCompleted];
+                reader.waitUntilCompleted(frame->command);
                 if (const auto status = frame->rasterStatus(); status.error) {
                     if (status.required_instances > std::numeric_limits<uint32_t>::max())
                         throw std::runtime_error(std::format("Metal viewport instance count exceeds 32-bit indexing (required={}, capacity={})", status.required_instances, capacity));
@@ -726,7 +744,7 @@ namespace lfs::vis {
             return f;
         }
         id<MTLBuffer> readTexture(Frame& f, Image& image, size_t bytes_per_pixel, glm::ivec2 pixel = {-1, -1}) const {
-            wait(f.producer_value);
+            wait(f.producer_value, f.command);
             if (f.command.status == MTLCommandBufferStatusError)
                 throw std::runtime_error(std::format("Metal command failed before texture readback (status={}, producer={}, extent={}x{}, error_code={}, error={})", long(f.command.status), f.producer_value, f.size.x, f.size.y, long(f.command.error.code), f.command.error.localizedDescription.UTF8String ?: "none"));
             auto queue = readback_queue;
@@ -1558,8 +1576,8 @@ namespace lfs::vis {
             auto* f = i.latestFrame(slot);
             if (!f || !f->float_color.is_valid())
                 return nativeError("Float color was not captured for this render target", ErrorCode::FailedPrecondition);
-            i.wait(f->producer_value);
-            [f->command waitUntilCompleted];
+            i.wait(f->producer_value, f->command);
+            i.reader.waitUntilCompleted(f->command);
             if (f->command.status == MTLCommandBufferStatusError)
                 return nativeError(std::format("Metal float color producer failed: {}", f->command.error.localizedDescription.UTF8String ?: "none"));
             if (f->rasterStatus().error)
@@ -1874,8 +1892,8 @@ namespace lfs::vis {
             auto frame = impl_->latestFrame(slot);
             if (!frame)
                 throw lfs::Exception(nativeError(std::format("Metal output slot is empty (target={})", slot.value), lfs::ErrorCode::FailedPrecondition));
-            impl_->wait(frame->producer_value);
-            [frame->command waitUntilCompleted];
+            impl_->wait(frame->producer_value, frame->command);
+            impl_->reader.waitUntilCompleted(frame->command);
             if (frame->command.status != MTLCommandBufferStatusCompleted)
                 throw std::runtime_error(std::format("Metal output command failed (target={}, command_status={}, error={})", slot.value, long(frame->command.status), frame->command.error.localizedDescription.UTF8String ?: "none"));
             if (frame->rad_bootstrap)

@@ -809,7 +809,7 @@ static void run(bool compare_vulkan) {
     // on the old blocking implementation. Never leave an intentionally hung queue.
     gate.signaledValue = 1;
     const auto async_points = pending_points.get();
-    [blocked_write waitUntilCompleted];
+    writer.waitUntilCompleted(blocked_write);
     require(async_points.has_value(), "Point async submission failed");
     require(returned_without_producer, "Point rendering blocked the CPU on an unfinished tensor producer");
     require(vis::vulkanSceneTimeline(async_points->completion_semaphore) != VK_NULL_HANDLE && async_points->completion_value != 0,

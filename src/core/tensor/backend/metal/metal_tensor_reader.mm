@@ -91,6 +91,7 @@ namespace lfs::core {
         uint64_t serial = 0;
         std::shared_ptr<std::atomic_bool> failed = std::make_shared<std::atomic_bool>(false);
         std::mutex mutex;
+        dispatch_queue_t committer; // commits commands whose inputs were still being produced
 #ifdef LFS_TENSOR_VULKAN
         std::shared_ptr<VulkanNativeAccess> vulkan;
 #endif
@@ -104,14 +105,23 @@ namespace lfs::core {
             impl_->queue = [impl_->context->device() newCommandQueue];
             impl_->producer = [impl_->context->device() newSharedEvent];
             impl_->consumer = [impl_->context->device() newSharedEvent];
-            if (!impl_->queue || !impl_->producer || !impl_->consumer)
-                throw std::runtime_error(std::format("Could not create Metal tensor reader queue/events (device={}, queue_present={}, producer_present={}, consumer_present={})", impl_->context->device().name.UTF8String, impl_->queue != nil, impl_->producer != nil, impl_->consumer != nil));
+            impl_->committer = dispatch_queue_create("lfs.metal-tensor-reader.commit", DISPATCH_QUEUE_SERIAL);
+            if (!impl_->queue || !impl_->producer || !impl_->consumer || !impl_->committer)
+                throw std::runtime_error(std::format("Could not create Metal tensor reader queue/events (device={}, queue_present={}, producer_present={}, consumer_present={}, committer_present={})", impl_->context->device().name.UTF8String, impl_->queue != nil, impl_->producer != nil, impl_->consumer != nil, impl_->committer != nil));
         } else {
             throw std::runtime_error(std::format("Resident Metal tensor access requires macOS 26 (os={})", NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String));
         }
     }
     MetalTensorReader::~MetalTensorReader() = default;
     id<MTLDevice> MetalTensorReader::device() const { return impl_->queue.device; }
+    void MetalTensorReader::waitUntilCompleted(id<MTLCommandBuffer> command) const {
+        if (!command)
+            return;
+        // A deferred command's commit is already queued on the committer.
+        if (command.status < MTLCommandBufferStatusCommitted)
+            dispatch_sync(impl_->committer, ^{});
+        [command waitUntilCompleted];
+    }
 
     id<MTLCommandBuffer> MetalTensorReader::submit(std::span<const Tensor* const> tensors, const Encode& encode) {
         return submitAccess(tensors, encode, false);
@@ -182,11 +192,9 @@ namespace lfs::core {
                 [command encodeWaitForEvent:impl_->producer value:ready];
 #ifdef LFS_TENSOR_VULKAN
             const auto vulkan = vulkan_uses.empty() ? nullptr : impl_->vulkan;
-            if (vulkan) {
-                const auto ready = vulkan->context->recorders().flush_storages(vulkan_uses);
-                if (ready)
-                    [command encodeWaitForEvent:vulkan->producer value:ready];
-            }
+            const uint64_t vulkan_ready = vulkan ? vulkan->context->recorders().flush_storages(vulkan_uses) : 0;
+            if (vulkan_ready)
+                [command encodeWaitForEvent:vulkan->producer value:vulkan_ready];
 #endif
             encode(command, views);
             const uint64_t done = ++impl_->serial;
@@ -218,7 +226,30 @@ namespace lfs::core {
 #endif
                 }
             }];
-            [command commit];
+            // Apple GPUs abort a command buffer that waits on an event for 5 s
+            // (kIOGPUCommandBufferCallbackErrorTimeout), and tensor work can queue for
+            // longer, e.g. while training undistorts full-resolution photos. Enqueueing
+            // fixes this command's place on the queue; it is committed once its inputs
+            // are ready, so its GPU waits pass at once and the caller does not block.
+            [command enqueue];
+            bool inputs_ready = impl_->producer.signaledValue >= ready;
+#ifdef LFS_TENSOR_VULKAN
+            inputs_ready = inputs_ready && (!vulkan_ready || vulkan->producer.signaledValue >= vulkan_ready);
+#endif
+            if (inputs_ready) {
+                [command commit];
+            } else {
+                dispatch_async(impl_->committer, ^{
+                    // Also returns when tensor work has failed; the command then
+                    // reports the failure through its own status.
+                    context->wait_completed(ready);
+#ifdef LFS_TENSOR_VULKAN
+                    while (vulkan_ready && ![vulkan->producer waitUntilSignaledValue:vulkan_ready timeoutMS:100] && !vulkan->context->dead()) {
+                    }
+#endif
+                    [command commit];
+                });
+            }
 #ifdef LFS_TENSOR_VULKAN
             if (vulkan)
                 (void)vulkan->context->recorders().wait_external(vulkan_uses, vulkan->consumer->semaphore, done, vulkan->consumer);
