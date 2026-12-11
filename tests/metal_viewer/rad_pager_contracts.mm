@@ -111,7 +111,7 @@ static void run() {
     const auto replacement = io::load_rad(rad, {.out_of_core = true, .preview_splats = 2048});
     require(bool(replacement), "RAD replacement load failed");
     pager.configure(*replacement, context.device(), nullptr, {.pool_splats = 6144, .fade_frames = 0});
-    [command waitUntilCompleted];
+    reader.waitUntilCompleted(command);
     require(command.status == MTLCommandBufferStatusCompleted, "RAD page consumer failed during generation replacement");
     const auto links = static_cast<const core::RadMetaLinksQ*>(snapshot.contents);
     const auto& expected = model.lod_tree->meta_view.links[2 * 2048];
@@ -221,7 +221,7 @@ static void run() {
                 [blit copyFromBuffer:views[n].buffer sourceOffset:views[n].offset toBuffer:copies[n] destinationOffset:0 size:views[n].bytes];
             [blit endEncoding];
         });
-        [readback waitUntilCompleted];
+        reader.waitUntilCompleted(readback);
         const auto* frames = static_cast<const core::radq::PageFrame*>(copies[0].contents);
         const auto* bounds = static_cast<const core::RadMetaBoundsQ*>(copies[1].contents);
         const auto* links = static_cast<const core::RadMetaLinksQ*>(copies[2].contents);

@@ -39,7 +39,7 @@ static void run(GpuBackend backend) {
         require(cpu.ptr<float>()[1] == float(iteration + 11), "Tensor mutation did not finish");
         view = Tensor{};
         source = Tensor{};
-        [command waitUntilCompleted];
+        reader.waitUntilCompleted(command);
         require(command.status == MTLCommandBufferStatusCompleted, "Native tensor consumer failed");
         const auto* values = static_cast<const float*>(snapshot.contents);
         for (size_t i = 0; i < count; ++i)
@@ -65,7 +65,7 @@ static void run(GpuBackend backend) {
         require(result.ptr<float>()[0] == 1.f && result.ptr<float>()[count + 1] == 1.f, "Native write overwrote slice borders");
         for (size_t n = 1; n <= count; ++n)
             require(result.ptr<float>()[n] == float(iteration + 11), "Native write-to-tensor read ordering differs");
-        [command waitUntilCompleted];
+        reader.waitUntilCompleted(command);
         require(command.status == MTLCommandBufferStatusCompleted, "Native tensor write failed");
     }
     {
@@ -90,7 +90,7 @@ static void run(GpuBackend backend) {
             [blit endEncoding];
         });
         large = {};
-        [command waitUntilCompleted];
+        reader.waitUntilCompleted(command);
         require(command.status == MTLCommandBufferStatusCompleted && *static_cast<const float*>(sample.contents) == 3.f, "Large native allocation/owner contract differs");
     }
     if (gpu_backend_available(GpuBackend::Vulkan)) {
@@ -110,7 +110,7 @@ static void run(GpuBackend backend) {
         });
         source.add_(4.f);
         require(output.add(2.f).cpu().ptr<float>()[count - 1] == 9.f, "Mixed native producer/consumer ordering differs");
-        [command waitUntilCompleted];
+        reader.waitUntilCompleted(command);
         require(command.status == MTLCommandBufferStatusCompleted, "Mixed native command failed");
     }
     Tensor cpu = Tensor::ones({3}, Device::CPU);
@@ -135,7 +135,7 @@ static void run(GpuBackend backend) {
     } catch (const std::runtime_error&) { failed = true; }
     require(failed, "Encoding error was swallowed");
     auto command = reader.submit(inputs, [](auto, auto) {});
-    [command waitUntilCompleted];
+    reader.waitUntilCompleted(command);
     require(command.status == MTLCommandBufferStatusCompleted, "Encoding failure poisoned the next submission");
     std::puts("Metal tensor access contracts passed: resident read/write views, offsets, GPU dependencies, mutations and encoding failure recovery.");
 }

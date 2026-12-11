@@ -642,17 +642,12 @@ namespace lfs::io {
             // Planar bytes avoid a second device image and a per-step GPU transpose.
             host = host_uint8_planar(owner.release(), height, width, channels, lfs::core::free_image);
         }
-        std::unique_lock<std::mutex> large_prepare_lock;
-        constexpr size_t LARGE_PORTABLE_SOURCE_BYTES = size_t{128} * 1024 * 1024;
-        if (params.undistort && host.bytes() > LARGE_PORTABLE_SOURCE_BYTES) {
-            large_prepare_lock = std::unique_lock(portable_large_prepare_mutex_);
-            if (!portable_large_prepare_logged_) {
-                LOG_INFO("{} image preparation: limiting large full-resolution GPU sources to one at a time (source {:.1f} MiB); CPU decoding and compressed prepared-image caching remain in RAM",
-                         config_.backend == lfs::core::GpuBackend::Vulkan ? "Vulkan" : "Metal",
-                         host.bytes() / (1024.0 * 1024.0));
-                portable_large_prepare_logged_ = true;
-            }
-        }
+        // One undistortion warp at a time: a full-resolution warp can keep the GPU busy
+        // for a second or more, and everything submitted later, the viewer's frames
+        // included, waits behind all queued warps. CPU decoding stays parallel.
+        std::unique_lock<std::mutex> warp_lock;
+        if (params.undistort)
+            warp_lock = std::unique_lock(portable_warp_mutex_);
         Tensor image = to_device(upload, host);
         if (!params.undistort && float_decode) {
             const auto [target_width, target_height] = lfs::core::resized_image_dimensions(static_cast<int>(image.shape()[2]), static_cast<int>(image.shape()[1]), params.resize_factor, params.max_width);
@@ -683,23 +678,22 @@ namespace lfs::io {
             }
         }
         image = image.contiguous();
+        if (warp_lock.owns_lock()) {
+            // Hold the permit until the warp and its full-resolution source retire
+            // (cache hits return above), and let the next warp start while this
+            // image is encoded for the cache.
+            lfs::core::TensorCompletion ready;
+            ready.include(image);
+            ready.wait();
+            upload.wait();
+            warp_lock.unlock();
+        }
         if (!prepared_key.empty()) {
             // PNG can expand incompressible UInt16 rows. Keep the staging bound,
             // but allow 25% encoded headroom for filter bytes, deflate and chunks.
             const size_t encoded_limit = cache_grid.is_valid() ? PORTABLE_PNG_CACHE_MAX_BYTES
                                                                : PORTABLE_CACHE_MAX_BYTES;
             cache_portable_prepared_image(prepared_key, cache_grid.is_valid() ? cache_grid : image, encoded_limit, lossless_cache);
-        }
-        if (params.undistort) {
-            if (large_prepare_lock.owns_lock()) {
-                // Keep the permit until the large GPU source can be retired.
-                lfs::core::TensorCompletion ready;
-                ready.include(image);
-                ready.wait();
-            }
-            // Settle the original upload on a miss, so an idle worker does not
-            // retain a full-resolution device source. Hits return above.
-            upload.wait();
         }
         return image;
     }

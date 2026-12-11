@@ -683,10 +683,8 @@ namespace lfs::io {
         // built) so 16-bit runs degrade to uncached decoding with a single error.
         std::atomic<bool> jpeg2k_cache_available_{true};
 
-        // Full-resolution float sources can dwarf the prepared image. Keep
-        // expensive portable preparation bounded while CPU decoding stays parallel.
-        mutable std::mutex portable_large_prepare_mutex_;
-        mutable bool portable_large_prepare_logged_ = false;
+        // Portable undistortion warps run one at a time (see decode_portable_rgb).
+        mutable std::mutex portable_warp_mutex_;
         std::atomic<bool> portable_cache_warning_logged_{false};
 
         mutable std::mutex stats_mutex_;
