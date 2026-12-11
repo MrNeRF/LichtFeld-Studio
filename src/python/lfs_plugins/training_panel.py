@@ -309,6 +309,7 @@ class TrainingPanel(Panel):
         self._psnr_tick_mid = ""
         self._psnr_tick_min = ""
         self._last_language_generation = -1
+        self._last_scene_generation = -1
         self._reactive_binding = PanelStateBinding()
         self._param_subscriptions = []
         self._params_subscription_generation = 0
@@ -1216,8 +1217,9 @@ class TrainingPanel(Panel):
         else:
             self._mark_text_buf_dirty(key)
 
-    def _sync_text_bufs(self, changed=None):
-        preserve_active = changed is not None
+    def _sync_text_bufs(self, changed=None, preserve_active=None):
+        if preserve_active is None:
+            preserve_active = changed is not None
         strategy_changed = changed is not None and "optimization.strategy" in changed
         manual_fields = {
             "ppisp_activation_step_str": "optimization.ppisp_controller_activation_step",
@@ -1748,6 +1750,12 @@ class TrainingPanel(Panel):
                 binding.publish()
             self._handle.dirty_all()
             self._sync_section_states()
+            dirty = True
+        scene_generation = RuntimeState.scene_generation.value
+        if scene_generation != self._last_scene_generation:
+            self._last_scene_generation = scene_generation
+            self._sync_text_bufs(None, True)
+            self._handle.dirty_all()
             dirty = True
         session = _training_session_state()
         session_key = (
