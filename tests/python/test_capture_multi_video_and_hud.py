@@ -25,6 +25,7 @@ def capture_modules():
     package = ModuleType("_capture_mv_test")
     package.__path__ = [str(ROOT / "src" / "python" / "lfs_plugins")]
     fake_lf = SimpleNamespace(
+        has_scene=lambda: False,
         ui=SimpleNamespace(
             Panel=object,
             PanelSpace=SimpleNamespace(VIEWPORT_OVERLAY=0),
@@ -53,7 +54,103 @@ def capture_modules():
             hud=hud_mod,
             rail=rail_mod,
             timeline=tl_mod,
+            legacy=importlib.import_module(f"{package.__name__}.slam_panel"),
         )
+
+
+def test_capture_device_preview_does_not_touch_occupied_scene(capture_modules, monkeypatch):
+    lf = capture_modules.lf
+    scene = SimpleNamespace(add_point_cloud=Mock(), remove_node=Mock())
+    monkeypatch.setattr(lf, "has_scene", lambda: True)
+    monkeypatch.setattr(lf, "get_scene", lambda: scene, raising=False)
+    monkeypatch.setattr(lf, "get_render_settings", Mock(), raising=False)
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = SimpleNamespace(has_preview_point_cloud=True, load_preview_point_cloud=Mock())
+    ctrl._start_preview_analysis = Mock()
+    ctrl.frame_bounds = Mock()
+    ctrl._start_background_analysis()
+    ctrl._show_device_preview(object(), object(), ((0, 0, 0), (1, 1, 1)))
+
+    assert "cloud" not in ctrl._jobs
+    ctrl.source.load_preview_point_cloud.assert_not_called()
+    ctrl._start_preview_analysis.assert_called_once()
+    scene.add_point_cloud.assert_not_called()
+    scene.remove_node.assert_not_called()
+    lf.get_render_settings.assert_not_called()
+    ctrl.frame_bounds.assert_not_called()
+
+
+@pytest.fixture
+def legacy_tracking(capture_modules, monkeypatch):
+    lf = capture_modules.lf
+    native_session = SimpleNamespace(snapshot=lambda *_: None, start=Mock())
+    publisher = SimpleNamespace(name="", publish=lambda *_: False, render_cache_stats=lambda: {})
+    monkeypatch.setattr(lf, "slam", SimpleNamespace(
+        Session=lambda: native_session, ScenePublisher=lambda: publisher,
+        RecordingPlayback=Mock, MOGE_PRODUCTION_TOKENS=1500,
+    ), raising=False)
+    panel = capture_modules.legacy.SlamPanel()
+    panel._video = "source.mp4"
+    panel._metadata = {"tracking_calibration_ready": True}
+    panel._update_viewport = lambda *_: False
+    panel._handle = SimpleNamespace(dirty_all=Mock())
+    return panel, native_session
+
+
+def test_legacy_tracking_rechecks_project_before_start_and_refreshes_when_closed(
+    capture_modules, legacy_tracking, monkeypatch,
+):
+    panel, session = legacy_tracking
+    lf = capture_modules.lf
+    monkeypatch.setattr(lf, "has_scene", lambda: True)
+    capture_modules.legacy.start_tracking()
+    session.start.assert_not_called()
+    assert panel._tracking_unavailable_reason() == "capture.err_slam_project_open"
+    panel.on_update(None)
+    panel._handle.dirty_all.reset_mock()
+
+    monkeypatch.setattr(lf, "has_scene", lambda: False)
+    assert panel.on_update(None)
+    panel._handle.dirty_all.assert_called_once()
+    assert panel._tracking_unavailable_reason() == ""
+    assert not panel.on_update(None)
+
+
+def test_legacy_tracking_restarts_only_with_its_own_subtree(
+    capture_modules, legacy_tracking, monkeypatch,
+):
+    panel, session = legacy_tracking
+    lf = capture_modules.lf
+    root = SimpleNamespace(id=1, uuid="owned", parent_id=-1, children=[2])
+    camera_group = SimpleNamespace(id=2, children=[3])
+    camera = SimpleNamespace(id=3, children=[])
+    nodes = [root, camera_group, camera]
+    scene = SimpleNamespace(
+        get_node=lambda name: root if name == "Camera Tracking" else None,
+        get_nodes=lambda: nodes,
+        has_training_data=lambda: True,
+    )
+    monkeypatch.setattr(lf, "has_scene", lambda: True)
+    monkeypatch.setattr(lf, "get_scene", lambda: scene, raising=False)
+    panel._published_root = ("Camera Tracking", "owned")
+
+    nodes.append(SimpleNamespace(id=4, children=[]))
+    capture_modules.legacy.start_tracking()
+    session.start.assert_not_called()
+    nodes.pop()
+    root.uuid = "replacement"
+    capture_modules.legacy.start_tracking()
+    session.start.assert_not_called()
+    root.uuid = "owned"
+    monkeypatch.setattr(lf, "project_has_path", lambda: True, raising=False)
+    capture_modules.legacy.start_tracking()
+    session.start.assert_not_called()
+    monkeypatch.setattr(lf, "project_has_path", lambda: False)
+
+    capture_modules.legacy.start_tracking()
+
+    session.start.assert_called_once()
+    assert panel._state["running"]
 
 
 def test_dataset_export_keeps_existing_folder_and_stays_in_capture(capture_modules, monkeypatch, tmp_path):
@@ -993,7 +1090,39 @@ def test_point_size_and_capture_locale_keys_present_in_all_locales():
         )
 
 
-def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_modules):
+@pytest.mark.parametrize("training, project, training_data, nodes", [
+    (True, False, False, ()),
+    (False, True, False, ()),
+    (False, False, False, ("Imported dataset",)),
+    (False, False, False, ("Capture preview", "Trained splat")),
+    (False, False, True, ("Capture preview",)),
+])
+def test_capture_blocks_start_in_an_occupied_project(capture_modules, training, project, training_data, nodes):
+    lf = capture_modules.lf
+    lf.is_training_active = lambda: training
+    lf.project_has_path = lambda: project
+    lf.has_scene = lambda: bool(nodes)
+    lf.get_scene = lambda: SimpleNamespace(
+        has_training_data=lambda: training_data,
+        get_nodes=lambda: [SimpleNamespace(name=name) for name in nodes],
+    )
+    lf.slam = SimpleNamespace(Session=Mock(), ScenePublisher=Mock())
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.preview_cloud = "Capture preview" in nodes
+    ctrl._stop_timeline_transport = Mock()
+
+    ctrl.start_slam()
+
+    assert ctrl.error == "capture.err_slam_project_open"
+    assert ctrl.session is None
+    ctrl._stop_timeline_transport.assert_not_called()
+    lf.slam.Session.assert_not_called()
+    lf.slam.ScenePublisher.assert_not_called()
+
+
+@pytest.mark.parametrize("preview_only", [False, True])
+def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_modules, preview_only):
     ctrl_mod = capture_modules.controller
     fake_lf = capture_modules.lf
 
@@ -1027,7 +1156,20 @@ def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_module
     ctrl.resolved_slam_path = "/tmp/sample.insv"
     ctrl.source = object()
     ctrl.build_mask_spec = lambda: None
+    if preview_only:
+        preview = SimpleNamespace(name="Capture preview")
+        scene = SimpleNamespace(
+            has_training_data=lambda: False,
+            get_nodes=lambda: [preview],
+            get_node=lambda name: preview if name == preview.name else None,
+            remove_node=Mock(),
+        )
+        fake_lf.has_scene = lambda: True
+        fake_lf.get_scene = lambda: scene
+        ctrl.preview_cloud = True
     ctrl.start_slam()
+    if preview_only:
+        scene.remove_node.assert_called_once_with("Capture preview")
 
     assert len(started_calls) == 1
     target, kwargs = started_calls[0]

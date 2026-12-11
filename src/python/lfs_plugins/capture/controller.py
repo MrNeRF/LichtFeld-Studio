@@ -19,6 +19,7 @@ from typing import Any
 import lichtfeld as lf
 
 from ..rml_keys import native_key
+from ..training_confirm import slam_project_blocked
 from . import masks as mk
 from . import preferences as prefs
 from .people import PeopleMaskingMixin
@@ -833,7 +834,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         src = self.source
         if src is None:
             return
-        if src.has_preview_point_cloud:
+        if src.has_preview_point_cloud and not self._project_blocks_capture():
             def _cloud_job():
                 res = src.load_preview_point_cloud(1)
                 if res is None:
@@ -1037,7 +1038,13 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
         return changed
 
+    def _project_blocks_capture(self) -> bool:
+        preview_nodes = (PREVIEW_NODE, PATH_NODE) if self.preview_cloud else ()
+        return slam_project_blocked(capture_preview_nodes=preview_nodes)
+
     def _show_device_preview(self, pos_t: lf.Tensor, col_t: lf.Tensor, bounds) -> None:
+        if self._project_blocks_capture():
+            return
         scene = lf.get_scene()
         if scene is None:
             return

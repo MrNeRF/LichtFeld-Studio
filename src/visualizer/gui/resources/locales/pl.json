@@ -4480,6 +4480,7 @@
     "add_video_folder": "Dodaj filmy z folderu…",
     "clear_source": "Usuń źródło",
     "folder_no_videos": "Ten folder nie zawiera obsługiwanych filmów.",
+    "err_slam_project_open": "Zamknij bieżący projekt przed uruchomieniem SLAM. W razie potrzeby najpierw zapisz zmiany.",
     "err_activate_failed": "Wczytano nagranie, ale przygotowanie się nie powiodło: {error}",
     "err_frame_preview_unavailable": "Podgląd klatki jest niedostępny. Wybierz inną klatkę.",
     "err_preview_unavailable": "Device preview unavailable: {error}",

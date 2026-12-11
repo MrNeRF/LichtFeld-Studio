@@ -14,6 +14,7 @@ from time import monotonic, monotonic_ns
 import lichtfeld as lf
 
 from .panels import panel_class
+from .training_confirm import slam_project_blocked
 from .types import Panel
 
 __lfs_panel_classes__ = ["SlamPanel"]
@@ -277,6 +278,8 @@ class SlamPanel(Panel):
         global _pending_video, _pending_videos, _pending_auto_start, _pending_output_path
         self._session = lf.slam.Session()
         self._publisher = lf.slam.ScenePublisher()
+        self._published_root = None
+        self._last_project_blocked = None
         self._texture = None
         self._playback = lf.slam.RecordingPlayback()
         self._playback_textures = [None, None]
@@ -619,6 +622,7 @@ class SlamPanel(Panel):
             self._metadata_executor = None
 
     def on_update(self, doc):
+        project_changed = self._refresh_project_availability()
         self._poll_export_3dgs()
         if self._clear_preview_decorators:
             for name in ("slam-preview", "slam-preview-right"):
@@ -710,6 +714,8 @@ class SlamPanel(Panel):
                 self._apply_render_settings()
             if state is not None or created or publish_dense:
                 self._published = self._publisher.render_cache_stats()
+                if published and self._published.get("root_uuid"):
+                    self._published_root = (self._publisher.name, self._published["root_uuid"])
         except Exception as error:
             self._error = str(error)
             self._request_session_stop()
@@ -718,7 +724,7 @@ class SlamPanel(Panel):
             if startup_busy:
                 self._dirty()
                 lf.ui.request_redraw_after(0.25)
-            return self._update_viewport(published) or metadata_changed or visuals_active or startup_busy
+            return self._update_viewport(published) or metadata_changed or visuals_active or startup_busy or project_changed
         if image is not None:
             if self._texture is None:
                 self._texture = lf.ui.DynamicTexture()
@@ -976,7 +982,8 @@ class SlamPanel(Panel):
             return
         unavailable = self._tracking_unavailable_reason()
         if unavailable:
-            self._error = unavailable
+            if unavailable != lf.ui.tr("capture.err_slam_project_open"):
+                self._error = unavailable
             self._dirty()
             return
         self._error = ""
@@ -1141,7 +1148,20 @@ class SlamPanel(Panel):
             self._error = str(error)
         self._dirty()
 
+    def _project_blocks_tracking(self):
+        return not self._state.get("running") and slam_project_blocked(publisher_root=self._published_root)
+
+    def _refresh_project_availability(self):
+        blocked = self._project_blocks_tracking()
+        if blocked == self._last_project_blocked:
+            return False
+        self._last_project_blocked = blocked
+        self._dirty()
+        return True
+
     def _tracking_unavailable_reason(self):
+        if self._project_blocks_tracking():
+            return lf.ui.tr("capture.err_slam_project_open")
         if not self._video:
             return "Choose a video to start tracking."
         if self._metadata_future is not None or self._metadata_pending is not None:
@@ -1472,11 +1492,7 @@ class SlamPanel(Panel):
             changed = True
         if auto_start_ready and self._auto_start_pending and not self._state.get("running", False):
             self._auto_start_pending = False
-            reason = self._tracking_unavailable_reason()
-            if not reason:
-                self._start()
-            else:
-                self._error = reason
+            self._start()
             changed = True
         if changed:
             self._dirty()

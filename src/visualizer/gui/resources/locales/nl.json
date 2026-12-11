@@ -4480,6 +4480,7 @@
     "add_video_folder": "Video’s uit map toevoegen…",
     "clear_source": "Bron verwijderen",
     "folder_no_videos": "Deze map bevat geen ondersteunde video’s.",
+    "err_slam_project_open": "Sluit het huidige project voordat je SLAM start. Sla zo nodig eerst je werk op.",
     "err_activate_failed": "Opname geladen, maar de voorbereiding is mislukt: {error}",
     "err_frame_preview_unavailable": "Voorbeeld van dit frame niet beschikbaar. Probeer een ander frame.",
     "err_preview_unavailable": "Device preview unavailable: {error}",
