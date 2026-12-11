@@ -538,9 +538,6 @@ namespace lfs::vis {
         };
         ClipboardKind clipboard_kind_ = ClipboardKind::None;
 
-        // Gaussian-level clipboard (selected Gaussians only)
-        std::unique_ptr<lfs::core::SplatData> gaussian_clipboard_;
-
         ClipboardEntry::HierarchyNode copyNodeHierarchy(const core::SceneNode* node);
         void pasteNodeHierarchy(const ClipboardEntry::HierarchyNode& src, core::NodeId parent_id);
 

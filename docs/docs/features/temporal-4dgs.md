@@ -42,6 +42,8 @@ Import or drop an Animated SOG (`.asog`) file to play it as one animated scene o
 
 ## Operations with temporal splats
 
+Copy and paste selected Gaussians to create a new splat with the selected trajectories and playback timing. When a selection spans multiple sources and includes a temporal splat, paste creates a separate node for each source and keeps their world transforms. One Undo reverses the paste. Copying Gaussians from a numbered PLY sequence uses the visible frame and creates a static splat.
+
 LichtFeld can render and play a temporal splat in the viewport. Several operations require a static splat and reject a temporal one:
 
 - **Collision generation** requires a static splat.
