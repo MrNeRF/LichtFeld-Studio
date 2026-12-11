@@ -250,10 +250,14 @@ class SplatLodHierarchy:
         allow_lossy_node_ids: bool = False,
         progress: Callable[[float, str], Any] | None = None,
     ) -> list[str]:
+        """Save levels that the native PLY writer can represent losslessly.
+
+        Temporal levels require binary PLY. Timelines requiring clip playback
+        cannot be written as PLY.
+        """
         import lichtfeld as lf
 
         root = Path(output_dir)
-        root.mkdir(parents=True, exist_ok=True)
 
         written_paths: list[str] = []
         start_index = 0 if include_level0 else 1
@@ -340,7 +344,13 @@ def build_splat_lod_hierarchy(
     min_points: int = 1,
     progress: Callable[[float, str], Any] | None = None,
 ) -> SplatLodHierarchy:
-    """Build a multi-level simplify hierarchy from a source splat or scene node."""
+    """Build a multi-level simplify hierarchy from a source splat or scene node.
+
+    Temporal levels retain existing trajectories. The underlying
+    ``simplify_splat_data_with_history`` call raises its target to one splat
+    per populated playback group when needed. The hierarchy stops when the
+    retained rows stop changing.
+    """
 
     import lichtfeld as lf
 
@@ -356,8 +366,6 @@ def build_splat_lod_hierarchy(
         raise ValueError("max_levels must be at least 1 when provided")
 
     source, source_node_name, source_node_id = _resolve_scene_source(source)
-    if getattr(source, "is_temporal", False):
-        raise ValueError(lf.ui.tr("scene.temporal_operation_unavailable"))
     source_num_points = int(source.num_points)
     source_visible_count = _visible_count(source)
     if source_visible_count <= 0:
@@ -477,6 +485,10 @@ def build_splat_lod_hierarchy(
                 new_merge_node_ids=new_merge_node_ids,
             )
         )
+        if int(tree.target_count) > target_count and getattr(source, "is_temporal", False):
+            # Compare with the native ratio rounding before inferring a group floor.
+            if int(tree.target_count) > _target_count_for(current_count, float(tree.requested_ratio), 1):
+                break
         target_lod_level += 1
 
     _call_progress(progress, 1.0, "Hierarchy complete")

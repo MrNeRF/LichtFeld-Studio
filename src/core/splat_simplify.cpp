@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <format>
@@ -94,8 +95,6 @@ namespace lfs::core {
         }
 
         [[nodiscard]] SplatSimplifyWorkset make_workset_from_input(const SplatData& input, const Device device) {
-            if (input.temporal_time_range || input.temporal_rows || input.playback_timeline)
-                throw std::invalid_argument("Splat simplification with a merge tree does not support temporal motion");
             const bool has_deleted = input.has_deleted_mask() && input.deleted().count_nonzero() > 0;
             const Tensor keep_mask = has_deleted ? input.deleted().logical_not() : Tensor{};
 
@@ -1076,7 +1075,10 @@ namespace lfs::core {
         }
 
         [[nodiscard]] std::unique_ptr<SplatData> simplify_temporal(
-            const SplatData& input, const SplatSimplifyOptions& options, const SplatSimplifyProgressCallback& progress) {
+            const SplatData& input,
+            const SplatSimplifyOptions& options,
+            const SplatSimplifyProgressCallback& progress,
+            SplatSimplifyMergeTree* history = nullptr) {
             if (!input.has_temporal_motion())
                 throw std::invalid_argument("Splat simplify: temporal motion is not materialized");
             const auto& timeline = input.playback_timeline;
@@ -1136,10 +1138,13 @@ namespace lfs::core {
             if (live_count == 0)
                 throw std::invalid_argument("Splat simplify: input has no visible gaussians");
 
-            const auto target = static_cast<size_t>(target_count_for(static_cast<int>(live_count), options.ratio));
+            const auto requested = static_cast<size_t>(target_count_for(static_cast<int>(live_count), options.ratio));
             const auto populated = static_cast<size_t>(std::ranges::count_if(clips, [](const auto& c) { return !c.empty(); }));
-            if (populated > target)
-                throw std::invalid_argument(std::format("Splat simplify: target {} is below the minimum {} for the populated playback groups", target, populated));
+            if (populated > requested && !history)
+                throw std::invalid_argument(std::format("Splat simplify: target {} is below the minimum {} for the populated playback groups", requested, populated));
+
+            // A hierarchy stops at the coarsest level with coverage of every group.
+            const auto target = std::max(requested, populated);
 
             // Give each populated clip one row. Apportion the remaining quota by
             // live rows using cumulative rounding so the quotas sum to target.
@@ -1147,6 +1152,7 @@ namespace lfs::core {
             const uint64_t capacity = live_count - populated;
             uint64_t cumulative = 0;
             uint64_t allocated = 0;
+            // Only candidates collected from live rows can set a mask entry.
             std::vector<bool> keep(input.size(), false);
             std::vector<float> opacities;
             for (auto& candidates : clips) {
@@ -1181,6 +1187,21 @@ namespace lfs::core {
                 return {};
             const auto mask = Tensor::from_vector(keep, {keep.size()}, input.means_raw().device());
             auto result = std::make_unique<SplatData>(extract_by_mask(input, mask));
+            if (history) {
+                *history = std::move(make_history_state(make_workset_from_input(input, Device::CPU),
+                                                        options, static_cast<int>(target))
+                                         .tree);
+                history->post_prune_count = static_cast<int>(result->size());
+                int32_t visible_index = 0;
+                for (size_t row = 0; row < keep.size(); ++row) {
+                    if (!deleted.empty() && deleted[row])
+                        continue;
+                    auto& ids = keep[row] ? history->final_roots : history->pruned_leaf_ids;
+                    ids.push_back(visible_index++);
+                }
+                assert(visible_index == history->leaf_count());
+                assert(history->final_roots.size() == result->size());
+            }
             if (!report_progress(progress, 1.0f, "Complete"))
                 return {};
             return result;
@@ -1352,6 +1373,13 @@ namespace lfs::core {
             if (!input.means_raw().is_valid() || input.size() == 0)
                 return std::unexpected("Splat simplify: input splat is empty");
 
+            if (input.temporal_time_range || input.temporal_rows || input.playback_timeline) {
+                SplatSimplifyResult out;
+                out.splat = simplify_temporal(input, options, progress, &out.merge_tree);
+                if (!out.splat)
+                    return std::unexpected("Cancelled");
+                return out;
+            }
             auto workset = make_workset_from_input(input, Device::CPU);
             SimplifyHistoryState history;
             auto result = simplify_workset(workset, options, std::move(progress), &history);
