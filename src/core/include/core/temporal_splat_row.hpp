@@ -29,9 +29,24 @@ namespace lfs::core {
     };
 
     using PackedTemporalSplatRow = std::array<float, std::tuple_size_v<TemporalSplatRow>>;
+    namespace temporal_row {
+        inline constexpr size_t motion_tag = 2;
+        inline constexpr size_t anchor = 3;
+        inline constexpr size_t twist_width = 6;
+        inline constexpr size_t linear_offset = 3;
+        inline constexpr size_t base_twist = anchor + 3;
+        inline constexpr size_t first_residual = base_twist + twist_width;
+        inline constexpr size_t row_width = std::tuple_size_v<TemporalSplatRow>;
+    } // namespace temporal_row
+
     inline constexpr double axial_quartic_motion_tag = 2.0;
     // Five scalar coefficients in linear slots. Angular slots keep the TRiGS layout.
-    inline constexpr std::array<size_t, 5> axial_quartic_slots{9, 10, 11, 15, 16};
+    inline constexpr std::array<size_t, 5> axial_quartic_slots{
+        temporal_row::base_twist + temporal_row::linear_offset,
+        temporal_row::base_twist + temporal_row::linear_offset + 1,
+        temporal_row::base_twist + temporal_row::linear_offset + 2,
+        temporal_row::first_residual + temporal_row::linear_offset,
+        temporal_row::first_residual + temporal_row::linear_offset + 1};
 
     template <typename Scalar>
     [[nodiscard]] inline bool valid_temporal_splat_row(const std::array<Scalar, 30>& row) {

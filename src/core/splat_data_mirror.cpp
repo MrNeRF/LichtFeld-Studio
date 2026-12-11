@@ -97,6 +97,13 @@ namespace lfs::core {
             return true;
         }();
 
+        Tensor selected_rows(const Tensor& mask, const size_t count, const Device device) {
+            if (!mask.is_valid() || mask.numel() != count) {
+                throw std::invalid_argument("Mirror selection mask must have one entry per Gaussian");
+            }
+            return mask.ne(0).reshape(TensorShape{count}).to(device).contiguous();
+        }
+
     } // namespace
 
     glm::vec3 compute_selection_center(const SplatData& splat_data, const Tensor& selection_mask) {
@@ -104,10 +111,7 @@ namespace lfs::core {
         if (!means.is_valid() || means.size(0) == 0)
             return glm::vec3(0.0f);
 
-        const auto selected = selection_mask.ne(0)
-                                  .reshape(TensorShape{means.size(0)})
-                                  .to(means.device())
-                                  .contiguous();
+        const auto selected = selected_rows(selection_mask, means.size(0), means.device());
         if (means.device() == Device::CUDA)
             return detail::selected_centroid_cuda(means.contiguous(), selected);
 
@@ -137,8 +141,8 @@ namespace lfs::core {
                           const glm::vec3& center) {
         LOG_TIMER("mirror_gaussians");
 
-        if (splat_data.has_temporal_motion() || splat_data.temporal_time_range.has_value()) {
-            throw std::invalid_argument("Mirroring animated splats is not supported");
+        if (splat_data.temporal_time_range && !splat_data.has_temporal_motion()) {
+            throw std::invalid_argument("Mirroring requires materialized temporal motion");
         }
 
         auto& means = splat_data.means();
@@ -147,17 +151,42 @@ namespace lfs::core {
 
         const int a = static_cast<int>(axis);
         const auto device = means.device();
-        ensure_cache(device);
-
-        const auto selected = selection_mask.ne(0);
+        const auto selected = selected_rows(selection_mask, means.size(0), device);
         if (selected.sum_scalar() == 0)
             return;
 
+        ensure_cache(device);
         auto indices = selected.nonzero();
         if (indices.ndim() == 2)
             indices = indices.squeeze(1);
         if (indices.dtype() != DataType::Int32)
             indices = indices.to(DataType::Int32);
+
+        std::shared_ptr<std::vector<TemporalSplatRow>> reflected_motion;
+        if (splat_data.has_temporal_motion()) {
+            // Snapshots and clipboard copies can share the immutable original.
+            reflected_motion = std::make_shared<std::vector<TemporalSplatRow>>(*splat_data.temporal_rows);
+            const bool all_rows = indices.numel() == reflected_motion->size();
+            const auto host_indices = all_rows ? Tensor{} : indices.cpu();
+            const auto* rows = all_rows ? nullptr : host_indices.ptr<int32_t>();
+            for (size_t i = 0; i < indices.numel(); ++i) {
+                auto& row = (*reflected_motion)[all_rows ? i : static_cast<size_t>(rows[i])];
+                row[temporal_row::anchor + a] = 2.0 * center[a] - row[temporal_row::anchor + a];
+                const bool quartic = row[temporal_row::motion_tag] == axial_quartic_motion_tag;
+                for (size_t twist = temporal_row::base_twist; twist < row.size(); twist += temporal_row::twist_width) {
+                    // Angular velocity is axial, so a reflection contributes an extra sign.
+                    for (int component = 0; component < 3; ++component)
+                        if (component != a)
+                            row[twist + component] *= -1.0;
+                    if (!quartic)
+                        row[twist + temporal_row::linear_offset + a] *= -1.0;
+                }
+                // The quartic coefficients are dot products of angular and linear vectors.
+                if (quartic)
+                    for (const auto slot : axial_quartic_slots)
+                        row[slot] *= -1.0;
+            }
+        }
 
         // Position: p' = p * mult + offset
         {
@@ -206,6 +235,8 @@ namespace lfs::core {
                 }
             }
         }
+        if (reflected_motion)
+            splat_data.temporal_rows = std::move(reflected_motion);
     }
 
 } // namespace lfs::core

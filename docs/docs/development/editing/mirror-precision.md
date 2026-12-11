@@ -25,3 +25,9 @@ This tested bound is not a universal guarantee for overflow, subnormal ranges,
 or every possible ill-conditioned point distribution. Exact restoration requires
 saved pre-mirror values; a second arithmetic reflection cannot reconstruct bits
 that were rounded away.
+
+For a temporal splat the same model-space plane reflects the selected rows'
+anchors and motion as well as their canonical Gaussian parameters. Clip timing
+and opacity schedules stay attached to their original rows. For a numbered PLY
+sequence the operation edits the displayed frame. Undo and redo retain the
+original and reflected motion with the corresponding geometry.

@@ -988,6 +988,9 @@ namespace lfs::training {
                     migrated._max_screen_share = std::move(max_screen_share);
                 }
                 migrated.set_frozen_ranges(std::move(frozen_ranges));
+                migrated.temporal_rows = std::move(model.temporal_rows);
+                migrated.temporal_time_range = model.temporal_time_range;
+                migrated.playback_timeline = std::move(model.playback_timeline);
                 model = std::move(migrated);
                 model.set_tensor_allocator(tensor_allocator);
                 if (capacity_ensure) {

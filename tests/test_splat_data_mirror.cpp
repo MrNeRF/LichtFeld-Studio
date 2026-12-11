@@ -3,6 +3,7 @@
 
 #include "core/splat_data.hpp"
 #include "core/splat_data_mirror.hpp"
+#include "core/temporal_motion.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/memory_pool.hpp"
@@ -196,13 +197,65 @@ TEST(MirrorPrecisionTest, CentroidRejectsMismatchedSelectionSize) {
     EXPECT_THROW((void)compute_selection_center(model, mask), std::exception);
 }
 
-TEST(MirrorPrecisionTest, RejectsTemporalSplatWithoutMutatingMeans) {
+TEST(MirrorPrecisionTest, MismatchedTemporalMaskLeavesGeometryAndMotionUnchanged) {
+    auto model = mirror_model({1, 2, 3, 3, 4, 5});
+    model.temporal_time_range = TemporalSplatTimeRange{0.0, 1.0};
+    model.temporal_rows = std::make_shared<std::vector<TemporalSplatRow>>(2);
+    const auto motion = model.temporal_rows;
+    const auto before = model.means().cpu().to_vector();
+    const auto mask = Tensor::from_vector({0.0f, 0.0f, 1.0f}, {3}, Device::CUDA);
+    EXPECT_THROW(mirror_gaussians(model, mask, MirrorAxis::X, glm::vec3(0.0f)), std::invalid_argument);
+    EXPECT_EQ(model.means().cpu().to_vector(), before);
+    EXPECT_EQ(model.temporal_rows, motion);
+}
+
+TEST(MirrorPrecisionTest, ReflectsSelectedTemporalPosesOnEveryAxis) {
+    for (const bool quartic : {false, true}) {
+        for (int axis = 0; axis < 3; ++axis) {
+            SCOPED_TRACE(axis);
+            SCOPED_TRACE(quartic);
+            const glm::dvec3 mean(1, 2, 3);
+            const glm::vec3 center(2, 3, 4);
+            auto model = mirror_model({1, 2, 3, 4, 5, 6});
+            auto rows = std::make_shared<std::vector<TemporalSplatRow>>(2);
+            auto& row = rows->front();
+            row[0] = 0.6;
+            row[2] = quartic ? axial_quartic_motion_tag : 0.0;
+            for (size_t i = 3; i < row.size(); ++i)
+                row[i] = 0.071 * static_cast<double>(i);
+            model.temporal_rows = rows;
+            model.temporal_time_range = TemporalSplatTimeRange{0.0, 2.0};
+            const auto mask = Tensor::from_vector({1.0f, 0.0f}, {2, 1}, Device::CUDA).to(DataType::UInt8);
+            mirror_gaussians(model, mask, static_cast<MirrorAxis>(axis), center);
+
+            auto reflected_mean = mean;
+            reflected_mean[axis] = 2.0 * center[axis] - mean[axis];
+            const glm::dquat identity(1, 0, 0, 0);
+            for (const double seconds : {0.0, 0.6, 1.0, 1.8}) {
+                const auto before = evaluate_temporal_motion(mean, identity, decode_temporal_motion_row(row), seconds);
+                const auto after = evaluate_temporal_motion(reflected_mean, identity,
+                                                            decode_temporal_motion_row(model.temporal_rows->front()), seconds);
+                auto expected = before.mean;
+                expected[axis] = 2.0 * center[axis] - expected[axis];
+                EXPECT_NEAR(glm::length(after.mean - expected), 0.0, 1e-10);
+                auto expected_rotation = before.rotation;
+                for (int component = 0; component < 3; ++component)
+                    if (component != axis)
+                        expected_rotation[component] *= -1.0;
+                EXPECT_NEAR(std::abs(glm::dot(after.rotation, expected_rotation)), 1.0, 1e-10);
+                EXPECT_DOUBLE_EQ(after.visibility, before.visibility);
+            }
+            EXPECT_EQ(model.temporal_rows->back(), rows->back());
+            mirror_gaussians(model, mask, static_cast<MirrorAxis>(axis), center);
+            for (size_t i = 0; i < row.size(); ++i)
+                EXPECT_NEAR(model.temporal_rows->front()[i], row[i], 1e-12);
+        }
+    }
+}
+
+TEST(MirrorPrecisionTest, RejectsUnmaterializedTemporalSplatWithoutMutatingMeans) {
     auto model = mirror_model({1, 2, 3, 4, 5, 6});
     model.temporal_time_range = TemporalSplatTimeRange{0.0, 2.0};
-    auto rows = std::make_shared<std::vector<TemporalSplatRow>>(2);
-    (*rows)[0][0] = 0.5;
-    (*rows)[1][0] = 1.5;
-    model.temporal_rows = std::move(rows);
     const auto before = model.means().cpu().to_vector();
     const auto mask = Tensor::ones({size_t{2}}, Device::CUDA, DataType::UInt8);
     EXPECT_THROW(mirror_gaussians(model, mask, MirrorAxis::X, {0, 0, 0}), std::invalid_argument);
