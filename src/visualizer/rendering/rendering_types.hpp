@@ -330,10 +330,10 @@ namespace lfs::vis {
         bool selection_outline_holes = true;
         glm::vec3 selection_outline_color{0.0f, 0.604f, 0.733f};
         bool isolate_selected_gaussians = false; // Viewport preview only.
-        bool desaturate_unselected = false;     // Desaturate unselected PLYs when one is selected
-        bool desaturate_cropping = false;       // Desaturate outside crop box/ellipsoid instead of hiding
-        bool hide_outside_depth_box = false;    // Hide gaussians outside the selection depth box
-        bool crop_filter_for_selection = false; // Use crop box/ellipsoid as selection filter
+        bool desaturate_unselected = false;      // Desaturate unselected PLYs when one is selected
+        bool desaturate_cropping = false;        // Desaturate outside crop box/ellipsoid instead of hiding
+        bool hide_outside_depth_box = false;     // Hide gaussians outside the selection depth box
+        bool crop_filter_for_selection = false;  // Use crop box/ellipsoid as selection filter
 
         // Appearance correction (PPISP)
         bool apply_appearance_correction = false;
