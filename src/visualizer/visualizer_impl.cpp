@@ -3609,6 +3609,20 @@ namespace lfs::vis {
 
         beginShutdown();
 
+        // Retire any in-flight Vulkan frames and detach VkSplat/viewport descriptors
+        // from CUDA external memory BEFORE hiding the window or destroying the trainer.
+        // Otherwise destroying Trainer/SplatData/GlobalArenaManager while a Vulkan frame
+        // is still executing causes VK_ERROR_DEVICE_LOST (-4) and a multi-second GPU reset.
+        if (gui_manager_) {
+            gui_manager_->shutdownVulkanViewportPass();
+        }
+        if (rendering_manager_) {
+            rendering_manager_->releaseSceneModelResources();
+        }
+        if (window_manager_) {
+            window_manager_->hideWindow();
+        }
+
         if (trainer_manager_) {
             trainer_manager_.reset();
         }
@@ -5285,6 +5299,13 @@ namespace lfs::vis {
     }
 
     void VisualizerImpl::handleTrainingCompleted([[maybe_unused]] const state::TrainingCompleted& event) {
+        if (!isOnViewerThread()) {
+            (void)postWork({
+                .run = [this, event] { handleTrainingCompleted(event); },
+                .cancel = {},
+            });
+            return;
+        }
         if (scene_manager_) {
             auto& scene = scene_manager_->getScene();
             if (const auto* model_node = scene.getNodeByUuid(scene.getTrainingModelNodeUuid());

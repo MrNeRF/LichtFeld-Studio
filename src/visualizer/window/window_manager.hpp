@@ -72,6 +72,7 @@ namespace lfs::vis {
         [[nodiscard]] bool resetPersistentWindowState();
 
         void showWindow();
+        void hideWindow();
         void updateWindowSize(const char* reason = "manual",
                               ResizeIntent intent = ResizeIntent::Exact);
         void pollEvents();
@@ -180,6 +181,7 @@ namespace lfs::vis {
         glm::ivec2 borderless_restore_pos_{0, 0};
         glm::ivec2 borderless_restore_size_{1280, 720};
         std::optional<PersistentWindowState> initial_window_state_;
+        std::optional<PersistentWindowState> hidden_window_state_;
         bool should_close_ = false;
 
         static void* callback_handler_;

@@ -651,6 +651,8 @@ namespace lfs::vis {
     }
 
     WindowManager::PersistentWindowState WindowManager::persistentWindowState() const {
+        if (hidden_window_state_)
+            return *hidden_window_state_;
         PersistentWindowState state;
         state.maximized = isMaximized();
         if (!window_)
@@ -905,10 +907,22 @@ namespace lfs::vis {
     }
 
     void WindowManager::showWindow() {
+        hidden_window_state_.reset();
         if (window_) {
             SDL_ShowWindow(window_);
             SDL_RaiseWindow(window_);
         }
+    }
+
+    void WindowManager::hideWindow() {
+        if (!window_) {
+            return;
+        }
+        if (!hidden_window_state_) {
+            hidden_window_state_ = persistentWindowState();
+        }
+        SDL_HideWindow(window_);
+        SDL_PumpEvents();
     }
 
     void WindowManager::updateWindowSize(const char* const reason, const ResizeIntent intent) {

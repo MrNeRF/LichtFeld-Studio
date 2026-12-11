@@ -168,29 +168,38 @@ namespace lfs::core {
         _FoVx = focal2fov(_focal_x, _camera_width);
         _FoVy = focal2fov(_focal_y, _camera_height);
 
-        // Non-blocking so image loading doesn't serialize with the legacy stream.
-        // On failure fall back to the default stream rather than a bad handle.
-        // log_cuda_teardown_failure is the frozen no-throw log-and-continue adapter.
-        const auto stream_create_site = LFS_SOURCE_SITE_CURRENT();
-        ::lfs::core::record_cuda_breadcrumb(
-            "cudaStreamCreateWithFlags(&_stream, cudaStreamNonBlocking)",
-            __FILE__, __LINE__, nullptr);
-        const auto stream_create_state = ::lfs::core::prepare_cuda_check(
-            "cudaStreamCreateWithFlags(&_stream, cudaStreamNonBlocking)",
-            stream_create_site, nullptr);
-        const cudaError_t stream_create_status =
-            cudaStreamCreateWithFlags(&_stream, cudaStreamNonBlocking);
-        const auto stream_create_completion =
-            ::lfs::core::complete_cuda_check(stream_create_status, stream_create_state);
-        if (stream_create_completion.effective_error != cudaSuccess) {
-            ::lfs::core::log_cuda_teardown_failure(
-                stream_create_status, stream_create_state, stream_create_completion,
-                "cudaStreamCreateWithFlags(&_stream, cudaStreamNonBlocking)",
-                "camera stream creation, falling back to default stream",
-                stream_create_site);
-            _stream = nullptr;
-        }
+        // Create _stream lazily on first synchronous fallback load so datasets with
+        // tens of thousands of pinhole views do not create/teardown tens of thousands
+        // of unused CUDA streams when PipelinedImageLoader is active.
+        _stream = nullptr;
     }
+
+    namespace {
+        void ensure_camera_stream(cudaStream_t& stream) {
+            if (stream != nullptr) {
+                return;
+            }
+            const auto stream_create_site = LFS_SOURCE_SITE_CURRENT();
+            ::lfs::core::record_cuda_breadcrumb(
+                "cudaStreamCreateWithFlags(&_stream, cudaStreamNonBlocking)",
+                __FILE__, __LINE__, nullptr);
+            const auto stream_create_state = ::lfs::core::prepare_cuda_check(
+                "cudaStreamCreateWithFlags(&_stream, cudaStreamNonBlocking)",
+                stream_create_site, nullptr);
+            const cudaError_t stream_create_status =
+                cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+            const auto stream_create_completion =
+                ::lfs::core::complete_cuda_check(stream_create_status, stream_create_state);
+            if (stream_create_completion.effective_error != cudaSuccess) {
+                ::lfs::core::log_cuda_teardown_failure(
+                    stream_create_status, stream_create_state, stream_create_completion,
+                    "cudaStreamCreateWithFlags(&_stream, cudaStreamNonBlocking)",
+                    "camera stream creation, falling back to default stream",
+                    stream_create_site);
+                stream = nullptr;
+            }
+        }
+    } // namespace
 
     std::shared_ptr<Camera> Camera::make_pinhole_view(const UndistortParams& params, const int uid,
                                                       const std::string& image_name) const {
@@ -437,29 +446,7 @@ namespace lfs::core {
         _undistort_prepared = other._undistort_prepared;
         _undistort_destination = other._undistort_destination;
         _undistort_params = other._undistort_params;
-
-        // Non-blocking so image loading doesn't serialize with the legacy stream.
-        // On failure fall back to the default stream rather than a bad handle.
-        // log_cuda_teardown_failure is the frozen no-throw log-and-continue adapter.
-        const auto stream_create_site = LFS_SOURCE_SITE_CURRENT();
-        ::lfs::core::record_cuda_breadcrumb(
-            "cudaStreamCreateWithFlags(&_stream, cudaStreamNonBlocking)",
-            __FILE__, __LINE__, nullptr);
-        const auto stream_create_state = ::lfs::core::prepare_cuda_check(
-            "cudaStreamCreateWithFlags(&_stream, cudaStreamNonBlocking)",
-            stream_create_site, nullptr);
-        const cudaError_t stream_create_status =
-            cudaStreamCreateWithFlags(&_stream, cudaStreamNonBlocking);
-        const auto stream_create_completion =
-            ::lfs::core::complete_cuda_check(stream_create_status, stream_create_state);
-        if (stream_create_completion.effective_error != cudaSuccess) {
-            ::lfs::core::log_cuda_teardown_failure(
-                stream_create_status, stream_create_state, stream_create_completion,
-                "cudaStreamCreateWithFlags(&_stream, cudaStreamNonBlocking)",
-                "camera stream creation, falling back to default stream",
-                stream_create_site);
-            _stream = nullptr;
-        }
+        _stream = nullptr;
     }
     Tensor Camera::K() const {
         // Create [1, 3, 3] zero matrix on same device as world_view_transform
@@ -500,6 +487,7 @@ namespace lfs::core {
                 lfs::core::path_to_utf8(_image_path)));
         }
 
+        ensure_camera_stream(_stream);
         const ImageLoadParams params{
             .path = _image_path,
             .resize_factor = resize_factor,
@@ -862,6 +850,7 @@ namespace lfs::core {
             raw = _in_memory_mask_raw;
             path = _mask_path;
             revision = _mask_revision;
+            ensure_camera_stream(_stream);
         }
         // The decode runs without the lock: it calls the installed image loader and, short of memory, the
         // pressure clients. A mask set meanwhile changes the revision, and this load then caches nothing.
@@ -948,6 +937,7 @@ namespace lfs::core {
         if (_depth_loaded && _cached_depth.is_valid()) {
             return _cached_depth;
         }
+        ensure_camera_stream(_stream);
         // Loading stays on this camera's stream so uploads, intermediates and their reuse are ordered.
         const CUDAStreamGuard stream_guard(_stream);
 
@@ -1030,6 +1020,7 @@ namespace lfs::core {
         if (_normal_loaded && _cached_normal.is_valid()) {
             return _cached_normal;
         }
+        ensure_camera_stream(_stream);
         // Loading stays on this camera's stream so uploads, intermediates and their reuse are ordered.
         const CUDAStreamGuard stream_guard(_stream);
 

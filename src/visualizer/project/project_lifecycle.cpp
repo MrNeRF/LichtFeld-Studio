@@ -888,15 +888,32 @@ namespace lfs::vis::project {
                     .on_stop_or_error = false,
                     .at_step_boundaries = true,
                 });
-                scene_manager.syncLearnedSkyboxNode();
-                if (auto* rendering = viewer.getRenderingManager()) {
-                    if (auto snap = trainer->skybox_snapshot();
-                        snap && trainer->skybox_active()) {
-                        rendering->setLearnedSkybox(std::move(snap), true, true);
-                    } else {
+                auto sync_restored_skybox = [&viewer]() {
+                    auto* sm = viewer.getSceneManager();
+                    auto* tm = viewer.getTrainerManager();
+                    if (!sm || !tm) {
+                        return;
+                    }
+                    sm->syncLearnedSkyboxNode();
+                    if (auto* rendering = viewer.getRenderingManager()) {
+                        if (const auto* active_trainer = tm->getTrainer();
+                            active_trainer && active_trainer->skybox_active()) {
+                            if (auto snap = active_trainer->skybox_snapshot()) {
+                                rendering->setLearnedSkybox(std::move(snap), true, true);
+                                return;
+                            }
+                        }
                         rendering->clearLearnedSkybox();
                         rendering->deactivateAutoSkyboxMode();
                     }
+                };
+                if (viewer.isOnViewerThread()) {
+                    sync_restored_skybox();
+                } else {
+                    viewer.postWork({
+                        .run = std::move(sync_restored_skybox),
+                        .cancel = {},
+                    });
                 }
             }
             LOG_INFO(

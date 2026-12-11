@@ -2051,7 +2051,11 @@ namespace lfs::vis {
                     auto& generation = app_store().render_settings_generation;
                     generation.set(generation.get() + 1);
                 } else if (skybox_changed) {
-                    markDirty(DirtyFlag::SPLATS | DirtyFlag::VIEWPORT, FrameReason::SettingsChange);
+                    if (trainer_manager->isTrainingActive()) {
+                        markDirty(DirtyFlag::SPLATS, FrameReason::TrainingPreview);
+                    } else {
+                        markDirty(DirtyFlag::SPLATS | DirtyFlag::VIEWPORT, FrameReason::SettingsChange);
+                    }
                 }
             }
         }

@@ -39,8 +39,8 @@ namespace lfs::training {
     class BackgroundSH;
 
     struct TrainingSnapshotServiceConfig {
-        std::size_t ring_slots = 3;
-        std::size_t band_bytes = 16ull * 1024 * 1024;
+        std::size_t ring_slots = 4;
+        std::size_t band_bytes = 32ull * 1024 * 1024;
         std::size_t calibration_bytes = 8ull * 1024 * 1024;
         int calibration_iterations = 4;
         // Stream snapshots directly through the pinned host ring by default so

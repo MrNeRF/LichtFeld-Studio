@@ -22,6 +22,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 
 namespace lfs::core {
     namespace {
@@ -65,7 +66,7 @@ namespace lfs::core {
         std::atomic<int> g_last_cuda_check_failure{cudaSuccess};
         thread_local uint64_t g_lfs_launch_watermark = 0;
         std::mutex g_cuda_address_ranges_mutex;
-        std::vector<RegisteredCudaAddressRange> g_live_cuda_address_ranges;
+        std::unordered_map<uint64_t, RegisteredCudaAddressRange> g_live_cuda_address_ranges;
         constexpr size_t CUDA_DEAD_ADDRESS_RANGE_CAPACITY = 32;
         constexpr size_t CUDA_ANNOTATION_BREADCRUMB_COUNT = 8;
         std::array<std::optional<DeadCudaAddressRange>, CUDA_DEAD_ADDRESS_RANGE_CAPACITY>
@@ -204,15 +205,15 @@ namespace lfs::core {
                 const uint64_t candidate = candidates[candidate_index];
                 const auto live = std::find_if(
                     g_live_cuda_address_ranges.begin(), g_live_cuda_address_ranges.end(),
-                    [candidate](const RegisteredCudaAddressRange& range) {
-                        return address_is_inside(candidate, range);
+                    [candidate](const auto& entry) {
+                        return address_is_inside(candidate, entry.second);
                     });
                 if (live != g_live_cuda_address_ranges.end()) {
                     annotations.push_back(CudaAddressAnnotation{
                         .candidate = candidate,
-                        .base = live->base,
-                        .bytes = live->bytes,
-                        .label = live->label,
+                        .base = live->second.base,
+                        .bytes = live->second.bytes,
+                        .label = live->second.label,
                     });
                     continue;
                 }
@@ -499,21 +500,17 @@ namespace lfs::core {
         }
         const uint64_t address = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(base));
         std::scoped_lock lock(g_cuda_address_ranges_mutex);
-        const auto existing = std::find_if(
-            g_live_cuda_address_ranges.begin(), g_live_cuda_address_ranges.end(),
-            [address](const RegisteredCudaAddressRange& range) {
-                return range.base == address;
+        auto [it, inserted] = g_live_cuda_address_ranges.try_emplace(
+            address,
+            RegisteredCudaAddressRange{
+                .base = address,
+                .bytes = bytes,
+                .label = std::move(label),
             });
-        if (existing != g_live_cuda_address_ranges.end()) {
-            existing->bytes = bytes;
-            existing->label = std::move(label);
-            return;
+        if (!inserted) {
+            it->second.bytes = bytes;
+            it->second.label = std::move(label);
         }
-        g_live_cuda_address_ranges.push_back(RegisteredCudaAddressRange{
-            .base = address,
-            .bytes = bytes,
-            .label = std::move(label),
-        });
     }
 
     void unregister_cuda_address_range(const void* base) {
@@ -522,16 +519,12 @@ namespace lfs::core {
         }
         const uint64_t address = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(base));
         std::scoped_lock lock(g_cuda_address_ranges_mutex);
-        const auto existing = std::find_if(
-            g_live_cuda_address_ranges.begin(), g_live_cuda_address_ranges.end(),
-            [address](const RegisteredCudaAddressRange& range) {
-                return range.base == address;
-            });
+        const auto existing = g_live_cuda_address_ranges.find(address);
         if (existing == g_live_cuda_address_ranges.end()) {
             return;
         }
 
-        RegisteredCudaAddressRange dead_range = std::move(*existing);
+        RegisteredCudaAddressRange dead_range = std::move(existing->second);
         g_live_cuda_address_ranges.erase(existing);
         g_dead_cuda_address_ranges[g_next_dead_cuda_address_range] = DeadCudaAddressRange{
             .range = std::move(dead_range),

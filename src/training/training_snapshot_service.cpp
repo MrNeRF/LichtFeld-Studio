@@ -961,9 +961,10 @@ namespace lfs::training {
                     require_cuda(
                         cudaEventCreateWithFlags(
                             &slot.d2h_complete,
-                            cudaEventDisableTiming),
+                            cudaEventDisableTiming | cudaEventBlockingSync),
                         "create snapshot band event");
                 }
+                start_copy_workers();
                 drain_thread = std::jthread(
                     [this](std::stop_token stop) {
                         drain_loop(stop);
@@ -1426,18 +1427,88 @@ namespace lfs::training {
             }
         }
 
+        struct CopyPiece {
+            std::byte* destination = nullptr;
+            const std::byte* source = nullptr;
+            std::size_t bytes = 0;
+        };
+
+        void start_copy_workers() {
+            if (!copy_workers_.empty()) {
+                return;
+            }
+            const std::size_t total_threads =
+                std::clamp<std::size_t>(std::thread::hardware_concurrency() / 3, 1, 6);
+            if (total_threads <= 1) {
+                return;
+            }
+            copy_stop_ = false;
+            const std::size_t helper_count = total_threads - 1;
+            copy_workers_.reserve(helper_count);
+            try {
+                for (std::size_t i = 0; i < helper_count; ++i) {
+                    copy_workers_.emplace_back([this] { copy_worker_loop(); });
+                }
+            } catch (const std::system_error&) {
+                // Fewer persistent helpers only slow the copy.
+            }
+        }
+
+        void stop_copy_workers() {
+            if (copy_workers_.empty()) {
+                return;
+            }
+            {
+                std::scoped_lock lock(copy_mutex_);
+                copy_stop_ = true;
+            }
+            copy_cv_.notify_all();
+            copy_workers_.clear();
+        }
+
+        void copy_worker_loop() {
+            std::uint64_t seen_generation = 0;
+            while (true) {
+                const std::vector<CopyPiece>* pieces = nullptr;
+                {
+                    std::unique_lock lock(copy_mutex_);
+                    copy_cv_.wait(lock, [&] {
+                        return copy_stop_ || copy_generation_ != seen_generation;
+                    });
+                    if (copy_stop_) {
+                        return;
+                    }
+                    seen_generation = copy_generation_;
+                    pieces = copy_pieces_;
+                }
+                if (pieces) {
+                    const std::size_t count = pieces->size();
+                    for (std::size_t index; (index = copy_next_index_.fetch_add(1, std::memory_order_relaxed)) < count;) {
+                        const auto& piece = (*pieces)[index];
+                        non_temporal_copy(piece.destination, piece.source, piece.bytes);
+                    }
+                }
+                bool notify_done = false;
+                {
+                    std::scoped_lock lock(copy_mutex_);
+                    if (copy_active_workers_ > 0) {
+                        --copy_active_workers_;
+                    }
+                    notify_done = (copy_active_workers_ == 0);
+                }
+                if (notify_done) {
+                    copy_done_cv_.notify_one();
+                }
+            }
+        }
+
         // The staging is fresh memory, so one copying thread is bound by
         // first-touch page faults at about a sixth of memory bandwidth.
         // While the ring is full the safe point waits on this copy.
-        static void copy_band_to_staging(
+        void copy_band_to_staging(
             const DrainTask& task,
             const std::byte* pinned) {
-            struct Piece {
-                std::byte* destination;
-                const std::byte* source;
-                std::size_t bytes;
-            };
-            std::vector<Piece> pieces;
+            std::vector<CopyPiece> pieces;
             for (const auto& segment : task.segments) {
                 for (std::size_t done = 0; done < segment.bytes;) {
                     const auto window = task.capture->staging->window(
@@ -1448,21 +1519,33 @@ namespace lfs::training {
                     done += bytes;
                 }
             }
-            std::atomic<std::size_t> next{0};
-            const auto copy = [&] {
-                for (std::size_t index; (index = next.fetch_add(1)) < pieces.size();)
-                    non_temporal_copy(pieces[index].destination, pieces[index].source, pieces[index].bytes);
-            };
-            static const std::size_t threads =
-                std::clamp<std::size_t>(std::thread::hardware_concurrency() / 3, 1, 8);
-            std::vector<std::jthread> helpers;
-            try {
-                for (std::size_t helper = 1; helper < std::min(threads, pieces.size()); ++helper)
-                    helpers.emplace_back(copy);
-            } catch (const std::system_error&) {
-                // Fewer helpers only slow the copy.
+            if (pieces.empty()) {
+                return;
             }
-            copy();
+            if (copy_workers_.empty() || pieces.size() <= 1) {
+                for (const auto& piece : pieces) {
+                    non_temporal_copy(piece.destination, piece.source, piece.bytes);
+                }
+                return;
+            }
+            {
+                std::scoped_lock lock(copy_mutex_);
+                copy_pieces_ = &pieces;
+                copy_next_index_.store(0, std::memory_order_relaxed);
+                copy_active_workers_ = copy_workers_.size();
+                ++copy_generation_;
+            }
+            copy_cv_.notify_all();
+            const std::size_t count = pieces.size();
+            for (std::size_t index; (index = copy_next_index_.fetch_add(1, std::memory_order_relaxed)) < count;) {
+                const auto& piece = pieces[index];
+                non_temporal_copy(piece.destination, piece.source, piece.bytes);
+            }
+            {
+                std::unique_lock lock(copy_mutex_);
+                copy_done_cv_.wait(lock, [&] { return copy_active_workers_ == 0; });
+                copy_pieces_ = nullptr;
+            }
         }
 
         void drain_loop(const std::stop_token stop) {
@@ -1768,6 +1851,7 @@ namespace lfs::training {
                 ring_condition.notify_all();
                 drain_thread.join();
             }
+            stop_copy_workers();
             if (device_scratch && d2h_stream) {
                 LFS_CUDA_LOG_TEARDOWN(
                     cudaStreamSynchronize(d2h_stream),
@@ -1809,6 +1893,15 @@ namespace lfs::training {
         std::deque<std::size_t> drain_queue;
         std::jthread drain_thread;
         std::jthread hold_issuer;
+        std::mutex copy_mutex_;
+        std::condition_variable copy_cv_;
+        std::condition_variable copy_done_cv_;
+        std::vector<std::jthread> copy_workers_;
+        const std::vector<CopyPiece>* copy_pieces_ = nullptr;
+        std::atomic<std::size_t> copy_next_index_{0};
+        std::size_t copy_active_workers_ = 0;
+        std::uint64_t copy_generation_ = 0;
+        bool copy_stop_ = false;
         double measured_bandwidth = 0.0;
 
         mutable std::mutex metrics_mutex;
@@ -2846,7 +2939,9 @@ namespace lfs::training {
                 pending->metrics.cold_path_ms <=
                 pending->metrics.rig_gate_ms;
             pending->pause_end = pause_end;
-            lfs::core::Tensor::trim_memory_pool();
+            constexpr std::size_t SNAPSHOT_TRIM_UNUSED_THRESHOLD = 64ULL << 20;
+            lfs::core::Tensor::trim_memory_pool_if_reserved_unused_exceeds(
+                SNAPSHOT_TRIM_UNUSED_THRESHOLD);
 
             if (held_bands.empty()) {
                 hold.reset();

@@ -14,9 +14,16 @@
 #include <chrono>
 #include <cstdlib>
 #include <limits>
+#include <unordered_map>
 
 namespace lfs::core {
     namespace {
+
+        // Protected by PinnedMemoryAllocator::mutex_. Tracks how many live
+        // allocated_blocks_ currently reference each non-null stream in their
+        // extra_streams vector so release_stream() is O(1) when a stream has
+        // no recorded pinned-block uses.
+        std::unordered_map<cudaStream_t, size_t> g_extra_stream_refs;
 
         constexpr size_t MIB = 1024ULL * 1024ULL;
         constexpr size_t DEFAULT_CACHE_LIMIT = 1024ULL * MIB;
@@ -450,6 +457,15 @@ namespace lfs::core {
 
             allocation = std::move(it->second);
             allocated_blocks_.erase(it);
+            for (const cudaStream_t extra : allocation.extra_streams) {
+                if (const auto ref_it = g_extra_stream_refs.find(extra); ref_it != g_extra_stream_refs.end()) {
+                    if (ref_it->second <= 1) {
+                        g_extra_stream_refs.erase(ref_it);
+                    } else {
+                        --ref_it->second;
+                    }
+                }
+            }
             stats_.allocated_bytes -= allocation.size;
             ++stats_.num_deallocs;
             publish_stats_locked();
@@ -531,6 +547,9 @@ namespace lfs::core {
         auto& streams = it->second.extra_streams;
         if (std::find(streams.begin(), streams.end(), stream) == streams.end()) {
             streams.push_back(stream);
+            if (stream != nullptr) {
+                ++g_extra_stream_refs[stream];
+            }
         }
     }
 
@@ -572,8 +591,11 @@ namespace lfs::core {
         }
 
         std::lock_guard lock(mutex_);
-        for (auto& [ptr, info] : allocated_blocks_) {
-            std::erase(info.extra_streams, stream);
+        if (const auto ref_it = g_extra_stream_refs.find(stream); ref_it != g_extra_stream_refs.end()) {
+            for (auto& [ptr, info] : allocated_blocks_) {
+                std::erase(info.extra_streams, stream);
+            }
+            g_extra_stream_refs.erase(ref_it);
         }
         retire_stream(stream);
     }
