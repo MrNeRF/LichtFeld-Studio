@@ -948,6 +948,7 @@ TEST(SlamColmapExport, TextExportUndistortsImagesAndMasksWithoutChangingOriginal
     const auto original = root / "frame.png";
     const auto second = root / "frame2.png";
     const auto mask = root / "mask.png";
+    const auto proxy_mask = root / "proxy.png";
     constexpr int width = 80;
     constexpr int height = 60;
     const std::vector<uint8_t> rgb(width * height * 3, 80);
@@ -956,6 +957,10 @@ TEST(SlamColmapExport, TextExportUndistortsImagesAndMasksWithoutChangingOriginal
     ASSERT_TRUE(core::save_png(original, rgb.data(), width, height, 3, 8, 1));
     ASSERT_TRUE(core::save_png(second, rgb.data(), width, height, 3, 8, 1));
     ASSERT_TRUE(core::save_png(mask, alpha.data(), width, height, 1, 8, 1));
+
+    std::vector<uint8_t> proxy_alpha((width / 2) * (height / 2), 255);
+    std::fill_n(proxy_alpha.begin(), (width / 2) * 5, 0);
+    ASSERT_TRUE(core::save_png(proxy_mask, proxy_alpha.data(), width / 2, height / 2, 1, 8, 1));
 
     slam::Snapshot state;
     state.image_width = width;
@@ -976,6 +981,7 @@ TEST(SlamColmapExport, TextExportUndistortsImagesAndMasksWithoutChangingOriginal
     auto second_camera = camera;
     second_camera.id = 2;
     second_camera.source_image_path = second;
+    second_camera.source_mask_path = proxy_mask;
     second_camera.center = glm::dvec3(0.1, 0.0, 0.0);
     state.cameras = {camera, second_camera};
 
@@ -1020,6 +1026,17 @@ TEST(SlamColmapExport, TextExportUndistortsImagesAndMasksWithoutChangingOriginal
     EXPECT_EQ(mask_channels, 1);
     EXPECT_FALSE(fs::equivalent(original, rectified));
     EXPECT_FALSE(fs::equivalent(mask, rectified_mask));
+    const auto rectified_proxy = out / "masks" / "frame2.png";
+    EXPECT_EQ(core::get_image_info(rectified_proxy), core::get_image_info(rectified_mask));
+    {
+        std::ifstream native_out(rectified_mask, std::ios::binary);
+        std::ifstream proxy_out(rectified_proxy, std::ios::binary);
+        ASSERT_TRUE(native_out && proxy_out);
+        EXPECT_TRUE(std::equal(std::istreambuf_iterator<char>(native_out), std::istreambuf_iterator<char>(),
+                               std::istreambuf_iterator<char>(proxy_out), std::istreambuf_iterator<char>()));
+    }
+    EXPECT_FALSE(fs::equivalent(proxy_mask, rectified_proxy));
+    EXPECT_EQ(core::get_image_info(proxy_mask), std::make_tuple(width / 2, height / 2, 1));
 
     state.cameras.front().colmap_model_id = 7; // FOV
     state.cameras.front().colmap_width = width;
