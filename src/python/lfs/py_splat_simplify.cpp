@@ -177,7 +177,9 @@ namespace lfs::python {
                     throw std::runtime_error("No scene available");
 
                 const auto* node = scene->getNode(source_name);
-                if (!node || node->type != core::NodeType::SPLAT || !node->model)
+                const bool is_sequence = node && node->type == core::NodeType::PLY_SEQUENCE;
+                const bool has_splat_model = node && node->type == core::NodeType::SPLAT && node->model;
+                if (!is_sequence && !has_splat_model)
                     throw std::runtime_error("No splat node named '" + source_name + "'");
 
                 if (invoke_splat_simplify_active())

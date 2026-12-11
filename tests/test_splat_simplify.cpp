@@ -1136,6 +1136,61 @@ TEST(SplatSimplify, RealPlySimplifyDoesNotUndershootRequestedTarget) {
     EXPECT_EQ((*result)->size(), target_count);
 }
 
+TEST(SplatSimplify, TemporalReductionKeepsTrajectoryAndClipIdentity) {
+    auto source = make_test_splat({.means = {0, 0, 0, 1, 0, 0, 2, 0, 0, 3, 0, 0, 4, 0, 0},
+                                   .scaling_raw = std::vector<double>(15, 0.0),
+                                   .rotation_raw = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0},
+                                   .opacity_raw = {9, 1, 0, 3, 2}},
+                                  0);
+    using namespace lfs::core;
+    auto rows = std::make_shared<std::vector<TemporalSplatRow>>(5);
+    for (size_t i = 0; i < rows->size(); ++i)
+        (*rows)[i][temporal_row::base_twist + temporal_row::linear_offset] = static_cast<double>(i);
+    source->temporal_rows = rows;
+    source->temporal_time_range = TemporalSplatTimeRange{0.0, 1.0};
+    auto timeline = std::make_shared<TemporalPlaybackTimeline>();
+    timeline->fps = 2.0;
+    timeline->frames = 3;
+    timeline->clips = {
+        {.active_start = 0, .active_end = 2, .core_start = 0, .core_end = 2},
+        {.active_start = 1, .active_end = 3, .core_start = 1, .core_end = 3}};
+    timeline->groups = {{.rows = 3, .clip = 0}, {.rows = 2, .clip = 1}};
+    source->playback_timeline = timeline;
+    source->soft_delete(Tensor::from_vector(
+        std::vector<bool>{true, false, false, false, false}, {5}, Device::CUDA));
+
+    const auto result = simplify_splats(*source, {.ratio = 0.5});
+    ASSERT_TRUE(result) << result.error();
+    const auto& output = **result;
+    ASSERT_TRUE(output.has_temporal_motion());
+    EXPECT_EQ(output.means_raw().cpu().to_vector(), (std::vector<float>{1, 0, 0, 3, 0, 0}));
+    EXPECT_EQ((*output.temporal_rows)[0], (*rows)[1]);
+    EXPECT_EQ((*output.temporal_rows)[1], (*rows)[3]);
+    ASSERT_TRUE(output.playback_timeline);
+    EXPECT_TRUE(output.playback_timeline->valid(2, 0.0, 1.0));
+    EXPECT_EQ(output.playback_timeline->groups[0].clip, 0);
+    EXPECT_EQ(output.playback_timeline->groups[1].clip, 1);
+    EXPECT_EQ(source->size(), 5);
+    EXPECT_EQ(source->temporal_rows, rows);
+
+    const auto apportioned = simplify_splats(*source, {.ratio = 0.75});
+    ASSERT_TRUE(apportioned) << apportioned.error();
+    ASSERT_TRUE((*apportioned)->playback_timeline);
+    EXPECT_EQ((*apportioned)->playback_timeline->groups[0].rows, 2);
+    EXPECT_EQ((*apportioned)->playback_timeline->groups[1].rows, 1);
+
+    const auto pruned = simplify_splats(*source, {.ratio = 1.0, .opacity_prune_threshold = 0.99f});
+    ASSERT_TRUE(pruned) << pruned.error();
+    EXPECT_EQ((*pruned)->means_raw().cpu().to_vector(), output.means_raw().cpu().to_vector());
+
+    EXPECT_FALSE(simplify_splats(*source, {.ratio = 0.25}));
+    EXPECT_FALSE(simplify_splats_with_history(*source, {.ratio = 0.5}));
+    const auto cancelled = simplify_splats(*source, {.ratio = 0.5},
+                                           [](float progress, const std::string&) { return progress < 0.8f; });
+    ASSERT_FALSE(cancelled);
+    EXPECT_EQ(cancelled.error(), "Cancelled");
+}
+
 TEST(SplatSimplify, Q16DeletedMaskPreservesCanonicalSH) {
     using lfs::training::sh_value::apply_shN_value_quant;
 

@@ -8,6 +8,8 @@
 #include "core/cuda/sh_layout.cuh"
 #include "core/logger.hpp"
 #include "core/splat_data.hpp"
+#include "core/splat_data_transform.hpp"
+#include "core/temporal_playback.hpp"
 
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
@@ -16,8 +18,10 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <format>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -90,8 +94,8 @@ namespace lfs::core {
         }
 
         [[nodiscard]] SplatSimplifyWorkset make_workset_from_input(const SplatData& input, const Device device) {
-            if (input.temporal_time_range.has_value())
-                throw std::invalid_argument("Splat simplification cannot preserve temporal motion");
+            if (input.temporal_time_range || input.temporal_rows || input.playback_timeline)
+                throw std::invalid_argument("Splat simplification with a merge tree does not support temporal motion");
             const bool has_deleted = input.has_deleted_mask() && input.deleted().count_nonzero() > 0;
             const Tensor keep_mask = has_deleted ? input.deleted().logical_not() : Tensor{};
 
@@ -415,14 +419,15 @@ namespace lfs::core {
             }
         }
 
-        [[nodiscard]] float median_of(std::vector<float> values) {
+        [[nodiscard]] float median_in_place(std::vector<float>& values) {
             if (values.empty())
                 return 0.0f;
-            std::sort(values.begin(), values.end());
-            const size_t mid = values.size() / 2;
+
+            const auto upper = values.begin() + static_cast<ptrdiff_t>(values.size() / 2);
+            std::nth_element(values.begin(), upper, values.end());
             if ((values.size() & 1U) != 0U)
-                return values[mid];
-            return 0.5f * (values[mid - 1] + values[mid]);
+                return *upper;
+            return 0.5f * (*std::max_element(values.begin(), upper) + *upper);
         }
 
         [[nodiscard]] NativeRows prune_by_opacity(const NativeRows& input,
@@ -431,7 +436,8 @@ namespace lfs::core {
             if (input.count == 0)
                 return input;
 
-            const float median_alpha = median_of(input.opacity);
+            auto opacities = input.opacity;
+            const float median_alpha = median_in_place(opacities);
             const float threshold = std::min(requested_threshold, median_alpha);
 
             std::vector<int> keep_idx;
@@ -1069,6 +1075,117 @@ namespace lfs::core {
                 std::max(1, input_count));
         }
 
+        [[nodiscard]] std::unique_ptr<SplatData> simplify_temporal(
+            const SplatData& input, const SplatSimplifyOptions& options, const SplatSimplifyProgressCallback& progress) {
+            if (!input.has_temporal_motion())
+                throw std::invalid_argument("Splat simplify: temporal motion is not materialized");
+            const auto& timeline = input.playback_timeline;
+            if (timeline && !timeline->valid(input.size(), input.temporal_time_range->first_seconds,
+                                             input.temporal_time_range->last_seconds))
+                throw std::invalid_argument("Splat simplify: invalid temporal playback timeline");
+            if (input.size() > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+                !std::isfinite(options.ratio) || !std::isfinite(options.opacity_prune_threshold))
+                throw std::invalid_argument("Splat simplify: invalid temporal row count or options");
+            if (!report_progress(progress, 0.0f, "Pruning opacity"))
+                return {};
+
+            const auto alphas = input.get_opacity().cpu().to_vector();
+            const auto scales = input.scaling_raw().cpu().to_vector();
+            const auto deleted = input.has_deleted_mask() ? input.deleted().cpu().to_vector_bool() : std::vector<bool>{};
+            if (alphas.size() != input.size() || scales.size() != input.size() * 3 ||
+                (!deleted.empty() && deleted.size() != input.size()))
+                throw std::invalid_argument("Splat simplify: inconsistent temporal tensor sizes");
+
+            struct Candidate {
+                size_t row;
+                float alpha;
+                float score;
+            };
+            const auto better = [](const Candidate& a, const Candidate& b) {
+                return a.score == b.score ? a.row < b.row : a.score > b.score;
+            };
+            // Slot zero holds rows that are active throughout playback.
+            std::vector<std::vector<Candidate>> clips(timeline ? timeline->clips.size() + 1 : 1);
+            size_t live_count = 0;
+            const auto collect = [&](const size_t first, const size_t count, const int clip) {
+                auto& candidates = clips[static_cast<size_t>(clip + 1)];
+                for (size_t row = first; row < first + count; ++row) {
+                    if (!deleted.empty() && deleted[row])
+                        continue;
+                    const float x = scales[row * 3];
+                    const float y = scales[row * 3 + 1];
+                    const float z = scales[row * 3 + 2];
+                    const float alpha = alphas[row];
+                    // Rank by opacity times projected area in log space.
+                    float score = std::log(std::max(alpha, kMinProb)) + std::max({x + y, x + z, y + z});
+                    if (!std::isfinite(score))
+                        score = -std::numeric_limits<float>::infinity();
+                    candidates.push_back({row, alpha, score});
+                    ++live_count;
+                }
+            };
+            if (timeline) {
+                size_t first = 0;
+                for (const auto& group : timeline->groups) {
+                    collect(first, group.rows, group.clip);
+                    first += group.rows;
+                }
+            } else {
+                collect(0, input.size(), -1);
+            }
+            if (live_count == 0)
+                throw std::invalid_argument("Splat simplify: input has no visible gaussians");
+
+            const auto target = static_cast<size_t>(target_count_for(static_cast<int>(live_count), options.ratio));
+            const auto populated = static_cast<size_t>(std::ranges::count_if(clips, [](const auto& c) { return !c.empty(); }));
+            if (populated > target)
+                throw std::invalid_argument(std::format("Splat simplify: target {} is below the minimum {} for the populated playback groups", target, populated));
+
+            // Give each populated clip one row. Apportion the remaining quota by
+            // live rows using cumulative rounding so the quotas sum to target.
+            const uint64_t remaining = target - populated;
+            const uint64_t capacity = live_count - populated;
+            uint64_t cumulative = 0;
+            uint64_t allocated = 0;
+            std::vector<bool> keep(input.size(), false);
+            std::vector<float> opacities;
+            for (auto& candidates : clips) {
+                if (candidates.empty())
+                    continue;
+
+                cumulative += candidates.size() - 1;
+                const uint64_t next = capacity == 0 ? 0 : (cumulative * remaining + capacity / 2) / capacity;
+                const auto quota = static_cast<size_t>(1 + next - allocated);
+                allocated = next;
+
+                opacities.clear();
+                opacities.reserve(candidates.size());
+                for (const auto& c : candidates)
+                    opacities.push_back(std::isfinite(c.alpha) ? c.alpha : 0.0f);
+                const float threshold = std::min(options.opacity_prune_threshold, median_in_place(opacities));
+                const auto best = std::ranges::max_element(candidates, [&](const Candidate& a, const Candidate& b) {
+                    return better(b, a);
+                });
+                keep[best->row] = true;
+                std::erase_if(candidates, [&](const Candidate& c) {
+                    return keep[c.row] || !(c.alpha >= threshold);
+                });
+                const size_t take = std::min(quota - 1, candidates.size());
+                if (take > 0 && take < candidates.size())
+                    std::nth_element(candidates.begin(), candidates.begin() + take, candidates.end(), better);
+                for (size_t i = 0; i < take; ++i)
+                    keep[candidates[i].row] = true;
+            }
+
+            if (!report_progress(progress, 0.85f, "Pruning opacity"))
+                return {};
+            const auto mask = Tensor::from_vector(keep, {keep.size()}, input.means_raw().device());
+            auto result = std::make_unique<SplatData>(extract_by_mask(input, mask));
+            if (!report_progress(progress, 1.0f, "Complete"))
+                return {};
+            return result;
+        }
+
         [[nodiscard]] float progress_for_count(const int input_count, const int target_count, const int current_count) {
             if (input_count <= target_count)
                 return 0.95f;
@@ -1208,6 +1325,13 @@ namespace lfs::core {
         try {
             if (!input.means_raw().is_valid() || input.size() == 0)
                 return std::unexpected("Splat simplify: input splat is empty");
+
+            if (input.temporal_time_range || input.temporal_rows || input.playback_timeline) {
+                auto result = simplify_temporal(input, options, progress);
+                if (!result)
+                    return std::unexpected("Cancelled");
+                return result;
+            }
 
             auto workset = make_workset_from_input(input, Device::CPU);
             auto result = simplify_workset(workset, options, std::move(progress));
