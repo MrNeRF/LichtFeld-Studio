@@ -78,6 +78,63 @@ def transfer_metrics(speed, remaining):
     return gallery_tr("gallery.status.metrics", prefix="", speed=format_size(speed), remaining=duration)
 
 
+_PROCESSING_STAGE_BY_MESSAGE = {
+    "Waiting for the portal": "queued",
+    "Assembling upload": "assembling",
+    "Checking scene": "validating",
+    "Publishing scene": "publishing",
+    "Preparing viewing copy": "preparing_download",
+}
+
+_PROCESSING_STAGES = frozenset(_PROCESSING_STAGE_BY_MESSAGE.values())
+
+
+def processing_detail(job):
+    stage = job.get("processingStage") or _PROCESSING_STAGE_BY_MESSAGE.get(job.get("message", ""))
+    if job.get("kind") == "download":
+        stage = "preparing_download"
+    if stage in _PROCESSING_STAGES:
+        return tr("processing." + stage)
+    return tr("processing.default")
+
+
+def transfer_bytes_label(job, phase, done, total):
+    if job.get("settingsOnly", False) or job.get("batchQueued"):
+        return ""
+    status = job.get("status", "queued")
+    if status == "completed":
+        return format_size(total) if total > 0 else ""
+    if status == "canceled":
+        return format_size(done) if done > 0 else ""
+    if phase == "processing":
+        if total <= 0:
+            return ""
+        if job.get("kind") == "download":
+            return format_size(total)
+        if 0 < done < total:
+            return tr("bytes", done=format_size(done), total=format_size(total))
+        return tr("uploaded_bytes", size=format_size(total))
+    if phase == "preparing":
+        if total <= 0:
+            return ""
+        if done <= 0:
+            return format_size(total)
+        return tr("bytes", done=format_size(done), total=format_size(total))
+    return tr("bytes", done=format_size(done), total=format_size(total))
+
+
+def _completed_scene_id(job, snapshot):
+    if job.get("status") != "completed" or job.get("kind", "upload") == "download":
+        return ""
+    result = job.get("result")
+    if isinstance(result, dict) and result.get("id"):
+        return str(result["id"])
+    link = (snapshot.get("links") or {}).get(job.get("project", ""))
+    if isinstance(link, dict) and link.get("sceneId"):
+        return str(link["sceneId"])
+    return ""
+
+
 def transfer_rows(snapshot, history_limit=30):
     from .gallery_actions import gallery_actions
     pending, history = [], []
@@ -89,20 +146,23 @@ def transfer_rows(snapshot, history_limit=30):
         phase = transfer_phase(job)
         progress = 100 if status == "completed" else min(100, 100 * done / max(1, total))
         indeterminate = status == "running" and (phase in ("preparing", "processing") or total <= 0)
-        settings_only = job.get("settingsOnly", False)
         phase_label = tr("phase." + phase)
         if status == "running" and not indeterminate:
             phase_label = gallery_tr("gallery.status.progress", prefix="", stage=phase_label, percent=int(progress))
+        detail = gallery_tr("info.prepare_again") if job.get("requiresPreparation") else job.get("transferDetail", "")
+        if phase == "processing" and not detail and not job.get("needsAttention"):
+            detail = processing_detail(job)
         row = {"id": job["id"], "title": job.get("metadata", {}).get("title", "") or tr("title"),
                "direction": "↓" if job.get("kind") == "download" else "↑", "status": status,
-               "bytes": ("" if settings_only else format_size(total) if status == "completed" else format_size(done) if status == "canceled"
-                         else "" if job.get("batchQueued") else tr("bytes", done=format_size(done), total=format_size(total))),
+               "bytes": transfer_bytes_label(job, phase, done, total),
                "phase": phase_label,
                "reason": localize_message(job.get("message", "")) if phase in ("error", "conflict", "paused", "interrupted") else "",
-               "detail": gallery_tr("info.prepare_again") if job.get("requiresPreparation") else job.get("transferDetail", ""),
+               "detail": detail,
                "requiresPreparation": bool(job.get("requiresPreparation")),
                "progress": progress, "progress_width": f"{35 if indeterminate else progress:.1f}%",
                "indeterminate": indeterminate,
+               "pause_label": tr("action.stop_waiting") if phase == "processing" else tr("action.pause"),
+               "can_open": bool(_completed_scene_id(job, snapshot)),
                "can_pause": status == "running",
                "can_resume": status in ("paused", "error", "queued") and job.get("retryable") is not False
                              and not job.get("batchQueued") and not snapshot.get("busy"),
@@ -158,6 +218,7 @@ def transfer_rows(snapshot, history_limit=30):
             "can_pause": False, "can_resume": False, "can_cancel": False})
     rows = pending + list(reversed(history))[:history_limit]
     for row in rows:
-        for key, default in (("action", ""), ("action_label", ""), ("can_resolve", False), ("can_recover", False), ("can_undo", False), ("project", "")):
+        for key, default in (("action", ""), ("action_label", ""), ("can_resolve", False), ("can_recover", False),
+                             ("can_undo", False), ("can_open", False), ("pause_label", tr("action.pause")), ("project", "")):
             row.setdefault(key, default)
     return rows
