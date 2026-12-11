@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <format>
@@ -1151,6 +1152,7 @@ namespace lfs::core {
             const uint64_t capacity = live_count - populated;
             uint64_t cumulative = 0;
             uint64_t allocated = 0;
+            // Only candidates collected from live rows can set a mask entry.
             std::vector<bool> keep(input.size(), false);
             std::vector<float> opacities;
             for (auto& candidates : clips) {
@@ -1197,6 +1199,8 @@ namespace lfs::core {
                     auto& ids = keep[row] ? history->final_roots : history->pruned_leaf_ids;
                     ids.push_back(visible_index++);
                 }
+                assert(visible_index == history->leaf_count());
+                assert(history->final_roots.size() == result->size());
             }
             if (!report_progress(progress, 1.0f, "Complete"))
                 return {};

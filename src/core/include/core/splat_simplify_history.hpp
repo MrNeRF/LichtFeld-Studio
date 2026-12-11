@@ -50,8 +50,9 @@ namespace lfs::core {
         SplatSimplifyMergeTree merge_tree;
     };
 
-    // For temporal inputs, target_count is raised to one visible row per
-    // populated playback group when the requested ratio would remove a group.
+    // The history variant raises a temporal target_count to one visible row
+    // per populated playback group. Standalone simplify_splats rejects a
+    // target below this minimum.
     LFS_CORE_API std::expected<SplatSimplifyResult, std::string> simplify_splats_with_history(
         const SplatData& input,
         const SplatSimplifyOptions& options = {},

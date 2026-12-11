@@ -485,6 +485,10 @@ def build_splat_lod_hierarchy(
                 new_merge_node_ids=new_merge_node_ids,
             )
         )
+        if int(tree.target_count) > target_count and getattr(source, "is_temporal", False):
+            # Compare with the native ratio rounding before inferring a group floor.
+            if int(tree.target_count) > _target_count_for(current_count, float(tree.requested_ratio), 1):
+                break
         target_lod_level += 1
 
     _call_progress(progress, 1.0, "Hierarchy complete")
