@@ -5562,6 +5562,26 @@ namespace lfs::vis {
         EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::IndependentDual);
     }
 
+    TEST_F(RenderingManagerEventsTest, GroundTruthModeChangesPublishRenderSettings) {
+        SceneManager scene_manager;
+        addDatasetCameraWithImage(scene_manager);
+        services().set(&scene_manager);
+        RenderingManager manager;
+        auto settings = manager.getSettings();
+        settings.show_camera_frustums = false;
+        manager.updateSettings(settings);
+
+        const auto before_enter = app_store().render_settings_generation.get();
+        lfs::core::events::cmd::ToggleGTComparison{}.emit();
+        ASSERT_TRUE(manager.isGTComparisonActive());
+        EXPECT_GT(app_store().render_settings_generation.get(), before_enter);
+
+        const auto before_exit = app_store().render_settings_generation.get();
+        lfs::core::events::state::SceneCleared{}.emit();
+        EXPECT_FALSE(manager.isGTComparisonActive());
+        EXPECT_GT(app_store().render_settings_generation.get(), before_exit);
+    }
+
     TEST_F(RenderingManagerEventsTest, RejectedNodeComparisonPreservesGroundTruthView) {
         SceneManager scene_manager;
         addDatasetCameraWithImage(scene_manager);
