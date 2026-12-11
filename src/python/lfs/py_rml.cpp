@@ -1269,8 +1269,7 @@ namespace lfs::python {
                 auto* destination = dynamic_cast<vis::gui::PanoramaPreviewElement*>(element.raw());
                 const auto* origin = dynamic_cast<vis::gui::PanoramaPreviewElement*>(source.raw());
                 if (destination && origin)
-                    destination->copyViewFrom(*origin);
-            })
+                    destination->copyViewFrom(*origin); })
             .def("query_selector_all", &PyRmlElement::query_selector_all)
             .def("query_selector", &PyRmlElement::query_selector)
             .def("parent", &PyRmlElement::parent)
@@ -1278,17 +1277,14 @@ namespace lfs::python {
             .def("num_children", &PyRmlElement::num_children)
             .def("append_child", &PyRmlElement::append_child, nb::arg("tag_name"))
             .def("append_child", &PyRmlElement::append_child_element, nb::arg("child"))
-            .def("insert_before", &PyRmlElement::insert_before, nb::arg("tag_name"),
-                 nb::arg("ref_child"))
-            .def("insert_before", &PyRmlElement::insert_before_element, nb::arg("child"),
-                 nb::arg("ref_child"))
+            .def("insert_before", &PyRmlElement::insert_before, nb::arg("tag_name"), nb::arg("ref_child"))
+            .def("insert_before", &PyRmlElement::insert_before_element, nb::arg("child"), nb::arg("ref_child"))
             .def("remove_child", &PyRmlElement::remove_child)
             .def("set_inner_rml", &PyRmlElement::set_inner_rml)
             .def("get_inner_rml", &PyRmlElement::get_inner_rml)
             .def("set_text", &PyRmlElement::set_text)
             .def("set_attribute", &PyRmlElement::set_attribute)
-            .def("get_attribute", &PyRmlElement::get_attribute, nb::arg("name"),
-                 nb::arg("default_val") = "")
+            .def("get_attribute", &PyRmlElement::get_attribute, nb::arg("name"), nb::arg("default_val") = "")
             .def("has_attribute", &PyRmlElement::has_attribute)
             .def("remove_attribute", &PyRmlElement::remove_attribute)
             .def("set_class", &PyRmlElement::set_class)
@@ -1298,18 +1294,13 @@ namespace lfs::python {
             .def("set_property", &PyRmlElement::set_property)
             .def("remove_property", &PyRmlElement::remove_property)
             .def("get_property", &PyRmlElement::get_property)
-            .def("measure_text", &PyRmlElement::measure_text, nb::arg("text"),
-                 "Measure text in pixels using this element's current font and scale")
-            .def("animate", &PyRmlElement::animate, nb::arg("property"),
-                 nb::arg("target_value"), nb::arg("duration"),
-                 nb::arg("tween") = "quadratic-out", nb::arg("start_value") = nb::none(),
-                 nb::arg("remove_on_complete") = false)
+            .def("measure_text", &PyRmlElement::measure_text, nb::arg("text"), "Measure text in pixels using this element's current font and scale")
+            .def("animate", &PyRmlElement::animate, nb::arg("property"), nb::arg("target_value"), nb::arg("duration"), nb::arg("tween") = "quadratic-out", nb::arg("start_value") = nb::none(), nb::arg("remove_on_complete") = false)
             .def("add_event_listener", &PyRmlElement::add_event_listener)
             .def("set_id", &PyRmlElement::set_id)
             .def_prop_rw("id", &PyRmlElement::id, &PyRmlElement::set_id)
             .def_prop_ro("tag_name", &PyRmlElement::tag_name)
-            .def_prop_rw("scroll_left", &PyRmlElement::scroll_left,
-                         &PyRmlElement::set_scroll_left)
+            .def_prop_rw("scroll_left", &PyRmlElement::scroll_left, &PyRmlElement::set_scroll_left)
             .def_prop_rw("scroll_top", &PyRmlElement::scroll_top, &PyRmlElement::set_scroll_top)
             .def_prop_ro("scroll_width", &PyRmlElement::scroll_width)
             .def_prop_ro("scroll_height", &PyRmlElement::scroll_height)
@@ -1321,14 +1312,12 @@ namespace lfs::python {
             .def_prop_ro("absolute_height", &PyRmlElement::absolute_height)
             .def_prop_ro("offset_top", &PyRmlElement::offset_top)
             .def_prop_ro("offset_height", &PyRmlElement::offset_height)
-            .def("scroll_into_view", &PyRmlElement::scroll_into_view,
-                 nb::arg("align_top") = true)
+            .def("scroll_into_view", &PyRmlElement::scroll_into_view, nb::arg("align_top") = true)
             .def("focus", &PyRmlElement::focus)
             .def("blur", &PyRmlElement::blur)
             .def("select", &PyRmlElement::select)
             .def("set_selection_range", &PyRmlElement::set_selection_range)
-            .def("submit", &PyRmlElement::submit, nb::arg("name") = "",
-                 nb::arg("value") = "");
+            .def("submit", &PyRmlElement::submit, nb::arg("name") = "", nb::arg("value") = "");
 
         nb::class_<PyRmlDocument, PyRmlElement>(rml, "RmlDocument")
             .def("create_element", &PyRmlDocument::create_element)
