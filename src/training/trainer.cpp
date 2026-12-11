@@ -3291,8 +3291,9 @@ namespace lfs::training {
         }
     };
 
-    Trainer::Trainer(lfs::core::Scene& scene)
-        : scene_(&scene) {
+    Trainer::Trainer(lfs::core::Scene& scene, const bool from_slam_handoff)
+        : scene_(&scene),
+          from_slam_handoff_(from_slam_handoff) {
         LFS_ASSERT_MSG(scene.hasTrainingData(), "Scene has no cameras");
         project_uuid_ = lfs::core::generate_uuid_v4();
         project_snapshot_service_ =
@@ -12902,7 +12903,8 @@ namespace lfs::training {
                     LOG_ERROR("Pose refinement table: {}", lfs::format_for_developer(written.error()));
                 if (scene_) {
                     if (auto written = write_scene_cameras_colmap(*scene_, params_.dataset.data_path,
-                                                                  output / "cameras_refined");
+                                                                  output / "cameras_refined",
+                                                                  from_slam_handoff_);
                         !written)
                         LOG_WARN("Refined cameras not written as COLMAP files: {}",
                                  lfs::format_for_developer(written.error()));

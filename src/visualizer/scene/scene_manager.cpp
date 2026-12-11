@@ -3474,10 +3474,11 @@ namespace lfs::vis {
             };
 
             std::optional<InMemoryDatasetBackup> captured_backup;
+            const bool from_slam_handoff = load_result.loader_used == "slam_in_memory";
             const bool retain_in_memory_backup =
                 !params.temporal_training &&
                 std::holds_alternative<lfs::io::LoadedScene>(load_result.data) &&
-                (load_result.loader_used == "slam_in_memory" ||
+                (from_slam_handoff ||
                  (!path.empty() && !lfs::io::Loader::isDatasetPath(path)));
             if (retain_in_memory_backup) {
                 const auto& loaded_scene = std::get<lfs::io::LoadedScene>(load_result.data);
@@ -3555,7 +3556,7 @@ namespace lfs::vis {
             if (scene_.hasTrainingData(dataset_params.temporal_training)) {
                 if (dataset_params.temporal_training)
                     dataset_params.apply_temporal_defaults();
-                auto trainer = std::make_unique<lfs::training::Trainer>(scene_);
+                auto trainer = std::make_unique<lfs::training::Trainer>(scene_, from_slam_handoff);
                 trainer->setParams(dataset_params);
 
                 if (!services().trainerOrNull()) {
