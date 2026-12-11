@@ -41,6 +41,13 @@ namespace lfs::rendering::exportpp {
         float rotation[9];             // camera rotation, glm::mat3 memory order (column-major)
         float skybox_world_to_data[9]; // visualizer -> data world basis, column-major
         float coeffs[48];              // [K, 3] row-major SH coefficients
+        const float* res_rgb = nullptr;
+        int res_width = 0;
+        int res_height = 0;
+        float res_el_min = -0.04f;
+        float res_e1[3] = {1.0f, 0.0f, 0.0f};
+        float res_e2[3] = {0.0f, 0.0f, 1.0f};
+        float res_u[3] = {0.0f, -1.0f, 0.0f};
         int degree = 3;
         int full_width = 0;
         int full_height = 0;

@@ -74,8 +74,10 @@ namespace lfs::training {
             lfs::core::Tensor values_cpu; // [3, K, 3] CPU Float32 contiguous
             lfs::core::Tensor c_init_cpu; // [K, 3] CPU Float32 contiguous
             std::array<float, 3> up_axis{0.0f, -1.0f, 0.0f};
-            // Optional v2 directional sky residual map fields.
+            // Optional v2/v3 directional sky residual map & parallax sky prior fields.
             std::int64_t res_step = 0;
+            std::int64_t res_warmup_start = 0;
+            std::int64_t res_warmup_ramp = 0;
             int res_width = 0;
             int res_height = 0;
             float res_el_min = -0.04f;
@@ -83,8 +85,10 @@ namespace lfs::training {
             std::array<float, 3> res_e1{1.0f, 0.0f, 0.0f};
             std::array<float, 3> res_e2{0.0f, 0.0f, 1.0f};
             std::array<float, 3> res_u{0.0f, -1.0f, 0.0f};
-            lfs::core::Tensor res_state_cpu; // optional [3, H, W, 3] CPU Float32
-            lfs::core::Tensor res_baked_cpu; // optional [H, W, 3] CPU Float32 (for fast snapshot load)
+            lfs::core::Tensor res_state_cpu;     // optional [3, H, W, 3] CPU Float32
+            lfs::core::Tensor res_baked_cpu;     // optional [H, W, 3] CPU Float32 (for fast snapshot load)
+            lfs::core::Tensor sky_prior_p_cpu;   // optional [el_bins, az_bins] CPU Float32
+            lfs::core::Tensor sky_prior_rgb_cpu; // optional [el_bins, az_bins, 3] CPU Float32
         };
 
         struct State {
@@ -97,6 +101,8 @@ namespace lfs::training {
             std::array<float, 3> up_axis{0.0f, -1.0f, 0.0f};
             bool closed_black = false;
             std::int64_t res_step = 0;
+            std::int64_t res_warmup_start = 0;
+            std::int64_t res_warmup_ramp = 0;
             int res_width = 0;
             int res_height = 0;
             float res_el_min = -0.04f;
@@ -105,6 +111,10 @@ namespace lfs::training {
             std::array<float, 3> res_e2{0.0f, 0.0f, 1.0f};
             std::array<float, 3> res_u{0.0f, -1.0f, 0.0f};
             lfs::core::Tensor res_state; // optional [3, H, W, 3] CUDA
+            lfs::core::Tensor sky_prior_p;
+            lfs::core::Tensor sky_prior_rgb;
+            std::vector<float> sky_prior_p_cpu;
+            std::vector<float> sky_prior_rgb_cpu;
         };
 
         explicit BackgroundSH(int degree = kMaxDegree, BackgroundSHConfig config = {});

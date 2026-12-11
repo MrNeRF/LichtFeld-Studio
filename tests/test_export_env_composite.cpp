@@ -483,4 +483,85 @@ namespace {
         }
     }
 
+    TEST(ExportEnvCompositeSkyboxTest, SkyboxBandAndRgbaFloatIncludeHighResResidualMap) {
+        lfs::core::SkyboxSHSnapshot sky{};
+        sky.degree = 1;
+        sky.revision = 42;
+        constexpr float inv_c0 = 1.0f / 0.28209479177387814f;
+        sky.coeffs[0] = (0.35f - 0.5f) * inv_c0;
+        sky.coeffs[1] = (0.45f - 0.5f) * inv_c0;
+        sky.coeffs[2] = (0.55f - 0.5f) * inv_c0;
+        sky.res_width = 64;
+        sky.res_height = 32;
+        sky.res_el_min = -0.04f;
+        sky.res_e1 = {1.0f, 0.0f, 0.0f};
+        sky.res_e2 = {0.0f, 0.0f, 1.0f};
+        sky.res_u = {0.0f, 1.0f, 0.0f};
+        sky.res_rgb.resize(static_cast<size_t>(sky.res_width * sky.res_height * 3));
+        for (int y = 0; y < sky.res_height; ++y) {
+            for (int x = 0; x < sky.res_width; ++x) {
+                const size_t idx = (static_cast<size_t>(y) * sky.res_width + x) * 3u;
+                sky.res_rgb[idx + 0] = 0.30f * std::sin(static_cast<float>(x) * 0.2f);
+                sky.res_rgb[idx + 1] = 0.25f * static_cast<float>(y) / static_cast<float>(sky.res_height - 1);
+                sky.res_rgb[idx + 2] = 0.20f * std::cos(static_cast<float>(x) * 0.15f);
+            }
+        }
+        ASSERT_TRUE(sky.has_residual());
+
+        const auto rgb_host = makeRgbChw();
+        const std::vector<float> alpha_host(static_cast<size_t>(HEIGHT) * WIDTH, 0.0f);
+        const size_t plane = static_cast<size_t>(HEIGHT) * WIDTH;
+        std::vector<float> rgba_hwc(plane * 4u, 0.0f);
+        const Tensor rgb_gpu = Tensor::from_vector(rgb_host, {3, HEIGHT, WIDTH}, lfs::core::Device::CUDA);
+        const Tensor alpha_gpu = Tensor::from_vector(alpha_host, {HEIGHT, WIDTH}, lfs::core::Device::CUDA);
+        const Tensor rgba_gpu = Tensor::from_vector(rgba_hwc, {HEIGHT, WIDTH, 4}, lfs::core::Device::CUDA);
+
+        auto params = makeParams(false);
+        Tensor band_out;
+        ASSERT_TRUE(lfs::rendering::compositeSkyboxBand(sky, params, rgb_gpu, alpha_gpu, band_out).has_value());
+        auto float_out = lfs::rendering::compositeSkyboxOverRgbaFloat(sky, params, rgba_gpu, false);
+        ASSERT_TRUE(float_out.has_value()) << float_out.error();
+
+        const auto band_cpu = band_out.cpu();
+        const auto float_cpu = float_out->cpu();
+        const uint8_t* bp = band_cpu.ptr<uint8_t>();
+        const float* fp = float_cpu.ptr<float>();
+
+        const float exposure_factor = std::exp2(params.exposure);
+        const float rot_rad = glm::radians(params.rotation_degrees);
+        int max_u8_diff = 0;
+        float max_f_diff = 0.0f;
+        int residual_active_pixels = 0;
+        for (int y = 0; y < HEIGHT; ++y) {
+            for (int x = 0; x < WIDTH; ++x) {
+                auto dir = envmath::environmentWorldDirection(
+                    static_cast<float>(x), static_cast<float>(y),
+                    static_cast<float>(WIDTH), static_cast<float>(HEIGHT),
+                    false, params.focal_x, params.focal_y, params.center_x, params.center_y,
+                    &params.camera_rotation[0][0], false);
+                dir = envmath::rotateAroundY(dir, rot_rad);
+                const glm::vec3 data_dir = glm::normalize(
+                    params.skybox_world_to_data * glm::vec3(dir.x, dir.y, dir.z));
+                const auto sky_rgb = lfs::core::eval_skybox_sh_rgb(sky, data_dir.x, data_dir.y, data_dir.z);
+                float sh_only[3];
+                lfs::core::eval_skybox_sh_rgb_raw(sky.coeffs.data(), sky.degree, data_dir.x, data_dir.y, data_dir.z,
+                                                  sh_only);
+                if (std::abs(sky_rgb[0] - sh_only[0]) > 0.05f || std::abs(sky_rgb[1] - sh_only[1]) > 0.05f) {
+                    ++residual_active_pixels;
+                }
+                const size_t idx = static_cast<size_t>(y) * WIDTH + x;
+                for (int c = 0; c < 3; ++c) {
+                    const float ref_f = std::max(sky_rgb[c] * exposure_factor, 0.0f);
+                    max_f_diff = std::max(max_f_diff, std::abs(fp[idx * 3u + c] - ref_f));
+                    max_u8_diff = std::max(
+                        max_u8_diff, std::abs(static_cast<int>(bp[idx * 3u + c]) - static_cast<int>(quantizeU8(ref_f))));
+                }
+            }
+        }
+        EXPECT_GT(residual_active_pixels, 100);
+        EXPECT_LE(max_u8_diff, 1);
+        EXPECT_LT(max_f_diff, 1e-4f);
+        lfs::rendering::releaseCudaEnvironmentMapCache();
+    }
+
 } // namespace

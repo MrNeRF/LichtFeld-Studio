@@ -4586,19 +4586,19 @@ namespace lfs::training {
                                          suppressed, model.size());
                             }
                         }
-                        if (strategy_) {
-                            const float min_blob_sky_dist =
-                                params_.optimization.use_lidar_priors
-                                    ? std::max(18.0f, 1.2f * sky_capture_radius_)
-                                    : std::max(30.0f, 4.0f * sky_capture_radius_);
-                            strategy_->set_blob_seed_reject_filter(
-                                [this, min_blob_sky_dist](const float pos[3], const float rgb[3]) {
-                                    return skybox_ && !skybox_->is_closed_black() &&
-                                           skybox_->is_sky_prior_point(pos, rgb, sky_capture_center_,
-                                                                       min_blob_sky_dist);
-                                });
-                        }
                     }
+                }
+                if (strategy_) {
+                    const float min_blob_sky_dist =
+                        params_.optimization.use_lidar_priors
+                            ? std::max(18.0f, 1.2f * sky_capture_radius_)
+                            : std::max(30.0f, 4.0f * sky_capture_radius_);
+                    strategy_->set_blob_seed_reject_filter(
+                        [this, min_blob_sky_dist](const float pos[3], const float rgb[3]) {
+                            return skybox_ && !skybox_->is_closed_black() &&
+                                   skybox_->is_sky_prior_point(pos, rgb, sky_capture_center_,
+                                                               min_blob_sky_dist);
+                        });
                 }
                 skybox_state_.store(SkyboxState::Active, std::memory_order_release);
                 publish_skybox_snapshot();
@@ -9944,9 +9944,9 @@ namespace lfs::training {
                                     const float* gp_f32 = gt_is_u8 ? nullptr : gt_cpu.ptr<float>();
                                     const uint8_t* gp_u8 = gt_is_u8 ? gt_cpu.ptr<uint8_t>() : nullptr;
                                     const auto [fx, fy, cx, cy] = cam->get_intrinsics();
-                                    const auto R_cpu = cam->R().cpu().contiguous();
+                                    const auto W2C_cpu = cam->world_view_transform().cpu().contiguous();
                                     const auto C_cpu = cam->cam_position().cpu().contiguous();
-                                    const float* Rm = R_cpu.ptr<float>();
+                                    const float* W2C = W2C_cpu.ptr<float>();
                                     const float* Cc = C_cpu.ptr<float>();
                                     const size_t n_pix = static_cast<size_t>(vw) * static_cast<size_t>(vh);
                                     constexpr int kDirs[8][2] = {
@@ -10002,9 +10002,9 @@ namespace lfs::training {
                                         const float rx = (static_cast<float>(x) + 0.5f - cx) / fx;
                                         const float ry = (static_cast<float>(y) + 0.5f - cy) / fy;
                                         const float rz = 1.0f;
-                                        const float wx = Rm[0] * rx + Rm[3] * ry + Rm[6] * rz;
-                                        const float wy = Rm[1] * rx + Rm[4] * ry + Rm[7] * rz;
-                                        const float wz = Rm[2] * rx + Rm[5] * ry + Rm[8] * rz;
+                                        const float wx = W2C[0] * rx + W2C[4] * ry + W2C[8] * rz;
+                                        const float wy = W2C[1] * rx + W2C[5] * ry + W2C[9] * rz;
+                                        const float wz = W2C[2] * rx + W2C[6] * ry + W2C[10] * rz;
                                         pending_void_means_.push_back(Cc[0] + d_seed * wx);
                                         pending_void_means_.push_back(Cc[1] + d_seed * wy);
                                         pending_void_means_.push_back(Cc[2] + d_seed * wz);
@@ -10354,7 +10354,8 @@ namespace lfs::training {
                             }
                         } else if (run_fastgs_gaussian_backward && !lidar_priors_active_ && sfm_seal_labels_valid &&
                                    !in_popspa && !in_sparsification &&
-                                   cam->camera_model_type() == lfs::core::CameraModelType::PINHOLE &&
+                                   (cam->is_undistort_prepared() ||
+                                    cam->camera_model_type() == lfs::core::CameraModelType::PINHOLE) &&
                                    sfm_seal_depth_buffer_.is_valid() && output.alpha.is_valid()) {
                             constexpr int kSfmSealStartIter = 1500;
                             constexpr int kSfmSealFullIter = 4500;

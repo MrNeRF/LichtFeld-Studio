@@ -2899,6 +2899,40 @@ namespace lfs::training {
             shN_all = Tensor::zeros({req, sh_rest, 3}, dev);
         }
 
+        auto reset_seed_row_state = [&](const Tensor& idx) {
+            if (!idx.is_valid() || idx.numel() == 0)
+                return;
+            const size_t cnt = static_cast<size_t>(idx.numel());
+            if (_refine_weight_max.is_valid() && static_cast<size_t>(_refine_weight_max.numel()) == n) {
+                _refine_weight_max.index_put_(idx, Tensor::zeros({cnt}, dev));
+            }
+            if (_blend_peak.is_valid() && static_cast<size_t>(_blend_peak.numel()) == n) {
+                flush_blend_peak_scale();
+                _blend_peak.index_put_(idx, Tensor::ones({cnt}, dev));
+            }
+            if (_renders.is_valid() && static_cast<size_t>(_renders.numel()) == n) {
+                _renders.index_put_(idx, Tensor::zeros({cnt}, dev));
+            }
+            if (_raw_support_mask.is_valid() && static_cast<size_t>(_raw_support_mask.numel()) == n &&
+                _raw_support_mask.dtype() == DataType::Bool) {
+                _raw_support_mask.index_put_(idx, Tensor::zeros_bool({cnt}, dev));
+            }
+            if (_flat_class_mask.is_valid() && static_cast<size_t>(_flat_class_mask.numel()) == n &&
+                _flat_class_mask.dtype() == DataType::Bool) {
+                _flat_class_mask.index_put_(idx, Tensor::zeros_bool({cnt}, dev));
+            }
+            if (_exchange_birth.is_valid() && static_cast<size_t>(_exchange_birth.numel()) == n) {
+                _exchange_birth.index_put_(
+                    idx, Tensor::full({cnt}, static_cast<float>(_exchange_windows), dev));
+            }
+            if (_exchange_importance_sum.is_valid() && static_cast<size_t>(_exchange_importance_sum.numel()) == n) {
+                _exchange_importance_sum.index_put_(idx, Tensor::zeros({cnt}, dev));
+            }
+            if (_exchange_view_count.is_valid() && static_cast<size_t>(_exchange_view_count.numel()) == n) {
+                _exchange_view_count.index_put_(idx, Tensor::zeros({cnt}, dev));
+            }
+        };
+
         // First reuse any already-free slots in _free_mask so we avoid overwriting live splats when possible.
         size_t total_inserted = 0;
         if (_free_mask.is_valid() && free_count() > 0) {
@@ -2907,10 +2941,7 @@ namespace lfs::training {
                 pos_all, rot_all, scl_all, sh0_all, shN_all, opa_flat_all, static_cast<int64_t>(req), &shn_batch);
             shn_batch.flush();
             total_inserted = req - static_cast<size_t>(rem);
-            if (filled_idx.is_valid() && filled_idx.numel() > 0 &&
-                _refine_weight_max.is_valid() && static_cast<size_t>(_refine_weight_max.numel()) == n) {
-                _refine_weight_max.index_put_(filled_idx, Tensor::zeros({static_cast<size_t>(filled_idx.numel())}, dev));
-            }
+            reset_seed_row_state(filled_idx);
         }
 
         const size_t remaining = req - total_inserted;
@@ -2980,34 +3011,7 @@ namespace lfs::training {
                                      ray_depth::kUnobserved, dev));
                 }
                 clear_rendered_support(target_idx);
-                if (_refine_weight_max.is_valid() && static_cast<size_t>(_refine_weight_max.numel()) == n) {
-                    _refine_weight_max.index_put_(target_idx, Tensor::zeros({count}, dev));
-                }
-                if (_blend_peak.is_valid() && static_cast<size_t>(_blend_peak.numel()) == n) {
-                    flush_blend_peak_scale();
-                    _blend_peak.index_put_(target_idx, Tensor::ones({count}, dev));
-                }
-                if (_renders.is_valid() && static_cast<size_t>(_renders.numel()) == n) {
-                    _renders.index_put_(target_idx, Tensor::zeros({count}, dev));
-                }
-                if (_raw_support_mask.is_valid() && static_cast<size_t>(_raw_support_mask.numel()) == n &&
-                    _raw_support_mask.dtype() == DataType::Bool) {
-                    _raw_support_mask.index_put_(target_idx, Tensor::zeros_bool({count}, dev));
-                }
-                if (_flat_class_mask.is_valid() && static_cast<size_t>(_flat_class_mask.numel()) == n &&
-                    _flat_class_mask.dtype() == DataType::Bool) {
-                    _flat_class_mask.index_put_(target_idx, Tensor::zeros_bool({count}, dev));
-                }
-                if (_exchange_birth.is_valid() && static_cast<size_t>(_exchange_birth.numel()) == n) {
-                    _exchange_birth.index_put_(
-                        target_idx, Tensor::full({count}, static_cast<float>(_exchange_windows), dev));
-                }
-                if (_exchange_importance_sum.is_valid() && static_cast<size_t>(_exchange_importance_sum.numel()) == n) {
-                    _exchange_importance_sum.index_put_(target_idx, Tensor::zeros({count}, dev));
-                }
-                if (_exchange_view_count.is_valid() && static_cast<size_t>(_exchange_view_count.numel()) == n) {
-                    _exchange_view_count.index_put_(target_idx, Tensor::zeros({count}, dev));
-                }
+                reset_seed_row_state(target_idx);
                 total_inserted += count;
             }
         }

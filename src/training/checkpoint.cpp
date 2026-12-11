@@ -291,7 +291,9 @@ namespace lfs::training {
         }
 
         BackgroundSH::DecodedRecord read_skybox_record_block(std::istream& file, const uint64_t file_size) {
-            constexpr uint64_t kMaxSkyboxBlockBytes = 4096;
+            // Version 1 SH3-only blocks are ~1 KiB; version 2/3 blocks with directional sky residual maps
+            // (up to 4096x2048 float32 Adam state + baked snapshot + parallax prior) can be up to ~400 MiB.
+            constexpr uint64_t kMaxSkyboxBlockBytes = 512ULL * 1024ULL * 1024ULL;
             uint64_t bytes = 0;
             lfs::core::serialization_detail::read_exact(file, &bytes, sizeof(bytes), "sky background length");
             const auto start = file.tellg();

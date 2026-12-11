@@ -6059,4 +6059,116 @@ namespace {
         }
     }
 
+    TEST(CheckpointSkyboxTest, RoundTripsFullResolutionResidualMapAndSkyPriorMidAndPreWarmup) {
+        using lfs::core::param::BackgroundMode;
+        SkyboxCheckpoints fixture;
+
+        // Build a synthetic outdoor parallax prior so has_sky_prior() is true.
+        std::vector<lfs::training::ParallaxViewInput> views;
+        constexpr int kW = 48, kH = 36, kViews = 16;
+        const double fx = 0.75 * kW, fy = 0.75 * kW, cx = 0.5 * kW, cy = 0.5 * kH;
+        for (int i = 0; i < kViews; ++i) {
+            const double ang = 2.0 * 3.14159265358979323846 * i / kViews;
+            const glm::dvec3 eye(10.0 * std::cos(ang), -1.0, 10.0 * std::sin(ang));
+            const glm::dvec3 target(eye.x - std::cos(ang + 0.35), eye.y + 0.05, eye.z - std::sin(ang + 0.35));
+            const glm::dvec3 fwd = glm::normalize(target - eye);
+            const glm::dvec3 right = glm::normalize(glm::cross(fwd, glm::dvec3(0.0, -1.0, 0.0)));
+            const glm::dvec3 down = glm::cross(fwd, right);
+            lfs::training::ParallaxViewInput v;
+            v.width = kW;
+            v.height = kH;
+            v.fx = fx;
+            v.fy = fy;
+            v.cx = cx;
+            v.cy = cy;
+            v.rotation_w2c = {
+                right.x, right.y, right.z,
+                down.x, down.y, down.z,
+                fwd.x, fwd.y, fwd.z};
+            v.cam_center = {eye.x, eye.y, eye.z};
+            v.rgb_hwc.resize(static_cast<size_t>(kW * kH * 3));
+            for (int y = 0; y < kH; ++y) {
+                for (int x = 0; x < kW; ++x) {
+                    const double cdx = (x + 0.5 - cx) / fx;
+                    const double cdy = (y + 0.5 - cy) / fy;
+                    const glm::dvec3 d = glm::normalize(glm::dvec3(
+                        v.rotation_w2c[0] * cdx + v.rotation_w2c[3] * cdy + v.rotation_w2c[6],
+                        v.rotation_w2c[1] * cdx + v.rotation_w2c[4] * cdy + v.rotation_w2c[7],
+                        v.rotation_w2c[2] * cdx + v.rotation_w2c[5] * cdy + v.rotation_w2c[8]));
+                    const double el = std::clamp(-d.y, 0.0, 1.0);
+                    const double tex = 0.07 * (((x ^ y) & 1) ? 1.0 : -1.0);
+                    const glm::dvec3 rgb =
+                        (-d.y > 0.08) ? glm::dvec3(0.84 - 0.22 * el + 0.04 * d.x, 0.86 - 0.08 * el, 0.90 + 0.06 * el)
+                                      : glm::dvec3(0.20 + tex, 0.24 + tex, 0.18 + tex);
+                    const size_t idx = (static_cast<size_t>(y) * kW + x) * 3u;
+                    v.rgb_hwc[idx + 0] = static_cast<float>(std::clamp(rgb.r, 0.0, 1.0));
+                    v.rgb_hwc[idx + 1] = static_cast<float>(std::clamp(rgb.g, 0.0, 1.0));
+                    v.rgb_hwc[idx + 2] = static_cast<float>(std::clamp(rgb.b, 0.0, 1.0));
+                }
+            }
+            views.push_back(std::move(v));
+        }
+
+        // 1) Pre-warmup checkpoint: step=1 < warmup_start=400 -> residual_strength()==0,
+        //    yet full 1024x256 residual config (~9 MB) + sky prior MUST survive checkpoint round-trip.
+        lfs::training::BackgroundSH pre_sky(3);
+        ASSERT_FALSE(pre_sky.fit_parallax_prior_from_views(views).closed_scene);
+        ASSERT_TRUE(pre_sky.has_sky_prior());
+        pre_sky.enable_residual_map(/*use_prior_gate=*/true, /*width=*/1024, /*height=*/256,
+                                    /*warmup_start_step=*/400, /*warmup_ramp_steps=*/600);
+        pre_sky.zero_grad();
+        pre_sky.step(); // step_=1
+        ASSERT_FLOAT_EQ(pre_sky.residual_strength(), 0.0f);
+
+        const auto pre_bytes = fixture.write_with(false, BackgroundMode::Skysphere, &pre_sky);
+        ASSERT_GT(pre_bytes.size(), 9u * 1024u * 1024u); // Regression guard: exceeds legacy 4096-byte cap!
+        lfs::training::BackgroundSH pre_restored(0);
+        ASSERT_TRUE(fixture.load_with(pre_bytes, nullptr, &pre_restored).iteration.has_value());
+        EXPECT_EQ(pre_restored.step_count(), 1);
+        EXPECT_TRUE(pre_restored.has_residual_map());
+        EXPECT_TRUE(pre_restored.has_sky_prior());
+        EXPECT_FLOAT_EQ(pre_restored.residual_strength(), 0.0f);
+
+        // Fast snapshot before warmup has no active baked residual yet, and still loads cleanly.
+        {
+            const auto hdr = checkpoint_header_of(pre_bytes);
+            std::istringstream snap_in(pre_bytes, std::ios::binary);
+            const auto snap = lfs::training::load_checkpoint_skybox(snap_in, pre_bytes.size(), hdr);
+            ASSERT_TRUE(snap.has_value());
+            EXPECT_FALSE(snap->has_residual());
+        }
+
+        // 2) Mid-ramp checkpoint: warmup_start=2, warmup_ramp=6, step=5 -> strength == 0.5 exactly.
+        //    Must preserve exact 1024x256 residual (~12.6 MB block), mid-ramp strength (no jump to 1.0),
+        //    sky prior, AND fast snapshot with has_residual()==true.
+        lfs::training::BackgroundSH mid_sky(3);
+        ASSERT_FALSE(mid_sky.fit_parallax_prior_from_views(views).closed_scene);
+        mid_sky.enable_residual_map(/*use_prior_gate=*/true, /*width=*/1024, /*height=*/256,
+                                    /*warmup_start_step=*/2, /*warmup_ramp_steps=*/6);
+        for (int s = 0; s < 5; ++s) {
+            mid_sky.zero_grad();
+            mid_sky.step();
+        }
+        ASSERT_NEAR(mid_sky.residual_strength(), 0.5f, 1e-6f);
+
+        const auto mid_bytes = fixture.write_with(false, BackgroundMode::Skysphere, &mid_sky);
+        ASSERT_GT(mid_bytes.size(), 12u * 1024u * 1024u);
+        lfs::training::BackgroundSH mid_restored(0);
+        ASSERT_TRUE(fixture.load_with(mid_bytes, nullptr, &mid_restored).iteration.has_value());
+        EXPECT_EQ(mid_restored.step_count(), 5);
+        EXPECT_TRUE(mid_restored.has_residual_map());
+        EXPECT_TRUE(mid_restored.has_sky_prior());
+        EXPECT_NEAR(mid_restored.residual_strength(), 0.5f, 1e-6f);
+
+        {
+            const auto hdr = checkpoint_header_of(mid_bytes);
+            std::istringstream snap_in(mid_bytes, std::ios::binary);
+            const auto snap = lfs::training::load_checkpoint_skybox(snap_in, mid_bytes.size(), hdr);
+            ASSERT_TRUE(snap.has_value());
+            EXPECT_TRUE(snap->has_residual());
+            EXPECT_EQ(snap->res_width, 1024);
+            EXPECT_EQ(snap->res_height, 256);
+        }
+    }
+
 } // namespace

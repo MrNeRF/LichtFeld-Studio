@@ -141,6 +141,66 @@ namespace lfs::core {
         out_rgb[2] = out_rgb[2] > 0.0f ? out_rgb[2] : 0.0f;
     }
 
+    // Host/device evaluation of raw SH skybox coeffs [K, 3] (+ optional upper-hemisphere baked residual map)
+    // in training data world space, rectified at 0.
+    LFS_SH_HD void eval_skybox_sh_rgb_with_residual_raw(
+        const float* coeffs,
+        const int degree_in,
+        const float* res_rgb,
+        const int res_width,
+        const int res_height,
+        const float res_el_min,
+        const float res_e1[3],
+        const float res_e2[3],
+        const float res_u[3],
+        const float x,
+        const float y,
+        const float z,
+        float out_rgb[3]) noexcept {
+        eval_skybox_sh_rgb_unclamped(coeffs, degree_in, x, y, z, out_rgb);
+        if (res_rgb != nullptr && res_width > 0 && res_height > 0) {
+            constexpr float kPi = 3.14159265358979323846f;
+            constexpr float kHalfPi = 0.5f * kPi;
+            float sin_el = x * res_u[0] + y * res_u[1] + z * res_u[2];
+            sin_el = sin_el < -1.0f ? -1.0f : (sin_el > 1.0f ? 1.0f : sin_el);
+            const float el = asinf(sin_el);
+            if (el >= res_el_min) {
+                const float ex = x * res_e1[0] + y * res_e1[1] + z * res_e1[2];
+                const float ey = x * res_e2[0] + y * res_e2[1] + z * res_e2[2];
+                const float az = atan2f(ey, ex);
+                const float el_span = (kHalfPi - res_el_min) > 1e-4f ? (kHalfPi - res_el_min) : 1e-4f;
+                const float u_f = (az + kPi) / (2.0f * kPi) * static_cast<float>(res_width) - 0.5f;
+                const float max_v = static_cast<float>(res_height - 1);
+                float v_f = (el - res_el_min) / el_span * max_v;
+                v_f = v_f < 0.0f ? 0.0f : (v_f > max_v ? max_v : v_f);
+                const int x0_raw = static_cast<int>(floorf(u_f));
+                const float fx = u_f - static_cast<float>(x0_raw);
+                const int x0 = ((x0_raw % res_width) + res_width) % res_width;
+                const int x1 = (x0 + 1) % res_width;
+                int y0 = static_cast<int>(floorf(v_f));
+                y0 = y0 < 0 ? 0 : (y0 >= res_height ? res_height - 1 : y0);
+                const int y1 = (y0 + 1 < res_height) ? (y0 + 1) : (res_height - 1);
+                const float fy = v_f - static_cast<float>(y0);
+                const float w00 = (1.0f - fx) * (1.0f - fy);
+                const float w10 = fx * (1.0f - fy);
+                const float w01 = (1.0f - fx) * fy;
+                const float w11 = fx * fy;
+                const size_t W = static_cast<size_t>(res_width);
+                const size_t i00 = (static_cast<size_t>(y0) * W + static_cast<size_t>(x0)) * 3u;
+                const size_t i10 = (static_cast<size_t>(y0) * W + static_cast<size_t>(x1)) * 3u;
+                const size_t i01 = (static_cast<size_t>(y1) * W + static_cast<size_t>(x0)) * 3u;
+                const size_t i11 = (static_cast<size_t>(y1) * W + static_cast<size_t>(x1)) * 3u;
+                for (int c = 0; c < 3; ++c) {
+                    out_rgb[c] += w00 * res_rgb[i00 + c] + w10 * res_rgb[i10 + c] +
+                                  w01 * res_rgb[i01 + c] + w11 * res_rgb[i11 + c];
+                }
+            }
+        }
+        out_rgb[0] = out_rgb[0] > 0.0f ? out_rgb[0] : 0.0f;
+        out_rgb[1] = out_rgb[1] > 0.0f ? out_rgb[1] : 0.0f;
+        out_rgb[2] = out_rgb[2] > 0.0f ? out_rgb[2] : 0.0f;
+    }
+
     // Evaluates the learned SH skybox (+ optional upper-hemisphere residual map) in training data world space.
     [[nodiscard]] inline std::array<float, 3> eval_skybox_sh_rgb(
         const SkyboxSHSnapshot& snapshot,
@@ -148,50 +208,13 @@ namespace lfs::core {
         const float y,
         const float z) noexcept {
         float rgb[3];
-        eval_skybox_sh_rgb_unclamped(snapshot.coeffs.data(), snapshot.degree, x, y, z, rgb);
-        if (snapshot.has_residual()) {
-            constexpr float kPi = 3.14159265358979323846f;
-            constexpr float kHalfPi = 0.5f * kPi;
-            const float sin_el = std::clamp(
-                x * snapshot.res_u[0] + y * snapshot.res_u[1] + z * snapshot.res_u[2], -1.0f, 1.0f);
-            const float el = std::asin(sin_el);
-            if (el >= snapshot.res_el_min) {
-                const float ex = x * snapshot.res_e1[0] + y * snapshot.res_e1[1] + z * snapshot.res_e1[2];
-                const float ey = x * snapshot.res_e2[0] + y * snapshot.res_e2[1] + z * snapshot.res_e2[2];
-                const float az = std::atan2(ey, ex);
-                const int W = snapshot.res_width;
-                const int H = snapshot.res_height;
-                const float el_span = std::max(kHalfPi - snapshot.res_el_min, 1e-4f);
-                const float u_f = (az + kPi) / (2.0f * kPi) * static_cast<float>(W) - 0.5f;
-                const float v_f = std::clamp(
-                    (el - snapshot.res_el_min) / el_span * static_cast<float>(H - 1),
-                    0.0f, static_cast<float>(H - 1));
-                const int x0_raw = static_cast<int>(std::floor(u_f));
-                const float fx = u_f - static_cast<float>(x0_raw);
-                const int x0 = ((x0_raw % W) + W) % W;
-                const int x1 = (x0 + 1) % W;
-                const int y0 = std::clamp(static_cast<int>(std::floor(v_f)), 0, H - 1);
-                const int y1 = std::min(y0 + 1, H - 1);
-                const float fy = v_f - static_cast<float>(y0);
-                const float w00 = (1.0f - fx) * (1.0f - fy);
-                const float w10 = fx * (1.0f - fy);
-                const float w01 = (1.0f - fx) * fy;
-                const float w11 = fx * fy;
-                const size_t i00 = (static_cast<size_t>(y0) * static_cast<size_t>(W) + static_cast<size_t>(x0)) * 3u;
-                const size_t i10 = (static_cast<size_t>(y0) * static_cast<size_t>(W) + static_cast<size_t>(x1)) * 3u;
-                const size_t i01 = (static_cast<size_t>(y1) * static_cast<size_t>(W) + static_cast<size_t>(x0)) * 3u;
-                const size_t i11 = (static_cast<size_t>(y1) * static_cast<size_t>(W) + static_cast<size_t>(x1)) * 3u;
-                for (int c = 0; c < 3; ++c) {
-                    rgb[c] += w00 * snapshot.res_rgb[i00 + c] + w10 * snapshot.res_rgb[i10 + c] +
-                              w01 * snapshot.res_rgb[i01 + c] + w11 * snapshot.res_rgb[i11 + c];
-                }
-            }
-        }
-        return {
-            rgb[0] > 0.0f ? rgb[0] : 0.0f,
-            rgb[1] > 0.0f ? rgb[1] : 0.0f,
-            rgb[2] > 0.0f ? rgb[2] : 0.0f,
-        };
+        eval_skybox_sh_rgb_with_residual_raw(
+            snapshot.coeffs.data(), snapshot.degree,
+            snapshot.has_residual() ? snapshot.res_rgb.data() : nullptr,
+            snapshot.res_width, snapshot.res_height, snapshot.res_el_min,
+            snapshot.res_e1.data(), snapshot.res_e2.data(), snapshot.res_u.data(),
+            x, y, z, rgb);
+        return {rgb[0], rgb[1], rgb[2]};
     }
 
 } // namespace lfs::core

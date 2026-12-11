@@ -43,6 +43,98 @@ namespace lfs::rendering {
             return cache;
         }
 
+        struct SkyboxResidualCudaCache {
+            std::mutex mutex;
+            std::uint64_t revision = 0;
+            std::uint64_t content_hash = 0;
+            int width = 0;
+            int height = 0;
+            std::shared_ptr<const lfs::core::Tensor> res_gpu;
+        };
+
+        [[nodiscard]] SkyboxResidualCudaCache& skyboxResidualCudaCache() {
+            static SkyboxResidualCudaCache cache;
+            return cache;
+        }
+
+        [[nodiscard]] std::uint64_t hashSkyboxResidual(const lfs::core::SkyboxSHSnapshot& skybox) noexcept {
+            std::uint64_t h = 14695981039346656037ULL;
+            auto mix = [&](const std::uint64_t v) {
+                h ^= v;
+                h *= 1099511628211ULL;
+            };
+            mix(static_cast<std::uint64_t>(skybox.res_width));
+            mix(static_cast<std::uint64_t>(skybox.res_height));
+            const size_t n = skybox.res_rgb.size();
+            mix(static_cast<std::uint64_t>(n));
+            const size_t step = std::max<size_t>(1u, n / 256u);
+            for (size_t i = 0; i < n; i += step) {
+                std::uint32_t bits = 0;
+                std::memcpy(&bits, &skybox.res_rgb[i], sizeof(bits));
+                mix(bits);
+            }
+            if (n > 0) {
+                std::uint32_t bits = 0;
+                std::memcpy(&bits, &skybox.res_rgb[n - 1], sizeof(bits));
+                mix(bits);
+            }
+            return h;
+        }
+
+        [[nodiscard]] ExportResult<std::shared_ptr<const lfs::core::Tensor>> getOrUploadSkyboxResidual(
+            const lfs::core::SkyboxSHSnapshot& skybox,
+            const cudaStream_t execution_stream) {
+            if (!skybox.has_residual()) {
+                return std::shared_ptr<const lfs::core::Tensor>{};
+            }
+            const std::uint64_t hash = hashSkyboxResidual(skybox);
+            auto& cache = skyboxResidualCudaCache();
+            std::lock_guard lock(cache.mutex);
+            if (cache.res_gpu && cache.res_gpu->is_valid() &&
+                cache.width == skybox.res_width && cache.height == skybox.res_height &&
+                cache.content_hash == hash &&
+                (skybox.revision == 0 || cache.revision == skybox.revision)) {
+                return cache.res_gpu;
+            }
+            auto uploaded = std::make_shared<lfs::core::Tensor>();
+            {
+                lfs::core::CUDAStreamGuard guard(execution_stream);
+                *uploaded = lfs::core::Tensor::from_vector(
+                    skybox.res_rgb,
+                    {static_cast<size_t>(skybox.res_height), static_cast<size_t>(skybox.res_width), size_t{3}},
+                    lfs::core::Device::CUDA);
+            }
+            if (!uploaded->is_valid()) {
+                return std::unexpected("failed to upload skybox residual map to CUDA");
+            }
+            const cudaError_t sync_status = cudaStreamSynchronize(execution_stream);
+            if (sync_status != cudaSuccess) {
+                return std::unexpected(std::format("failed to synchronize skybox residual upload: {} ({})",
+                                                   cudaGetErrorName(sync_status),
+                                                   cudaGetErrorString(sync_status)));
+            }
+            cache.revision = skybox.revision;
+            cache.content_hash = hash;
+            cache.width = skybox.res_width;
+            cache.height = skybox.res_height;
+            cache.res_gpu = uploaded;
+            return cache.res_gpu;
+        }
+
+        void populateSkyboxResidualParams(exportpp::SkyboxCompositeParams& device_params,
+                                          const lfs::core::SkyboxSHSnapshot& skybox,
+                                          const lfs::core::Tensor* const res_gpu) {
+            if (res_gpu != nullptr && res_gpu->is_valid() && skybox.has_residual()) {
+                device_params.res_rgb = res_gpu->ptr<float>();
+                device_params.res_width = skybox.res_width;
+                device_params.res_height = skybox.res_height;
+                device_params.res_el_min = skybox.res_el_min;
+                std::memcpy(device_params.res_e1, skybox.res_e1.data(), sizeof(device_params.res_e1));
+                std::memcpy(device_params.res_e2, skybox.res_e2.data(), sizeof(device_params.res_e2));
+                std::memcpy(device_params.res_u, skybox.res_u.data(), sizeof(device_params.res_u));
+            }
+        }
+
         [[nodiscard]] ExportResult<void> validateBandU8Hwc(const lfs::core::Tensor& band, const char* const what) {
             if (!band.is_valid() || band.device() != lfs::core::Device::CUDA ||
                 band.dtype() != lfs::core::DataType::UInt8 || band.ndim() != 3 || !band.is_contiguous() ||
@@ -135,10 +227,21 @@ namespace lfs::rendering {
     }
 
     void releaseCudaEnvironmentMapCache() {
-        auto& cache = cudaEnvironmentMapCache();
-        std::lock_guard lock(cache.mutex);
-        cache.map.reset();
-        cache.path.clear();
+        {
+            auto& cache = cudaEnvironmentMapCache();
+            std::lock_guard lock(cache.mutex);
+            cache.map.reset();
+            cache.path.clear();
+        }
+        {
+            auto& cache = skyboxResidualCudaCache();
+            std::lock_guard lock(cache.mutex);
+            cache.res_gpu.reset();
+            cache.revision = 0;
+            cache.content_hash = 0;
+            cache.width = 0;
+            cache.height = 0;
+        }
     }
 
     void releaseEnvironmentMapCaches() {
@@ -348,6 +451,14 @@ namespace lfs::rendering {
         device_params.env_rot_sin = std::sin(env_rot_rad);
 
         const cudaStream_t execution_stream = resolveExportStream(stream);
+        auto res_gpu = getOrUploadSkyboxResidual(skybox, execution_stream);
+        if (!res_gpu) {
+            return std::unexpected(res_gpu.error());
+        }
+        if (*res_gpu) {
+            (*res_gpu)->record_stream(execution_stream);
+        }
+        populateSkyboxResidualParams(device_params, skybox, res_gpu->get());
         rgb_chw.sync_to_stream(execution_stream);
         alpha.sync_to_stream(execution_stream);
         band_u8_hwc_out.set_stream(execution_stream);
@@ -420,6 +531,14 @@ namespace lfs::rendering {
         device_params.env_rot_sin = std::sin(env_rot_rad);
 
         const cudaStream_t execution_stream = resolveExportStream(stream);
+        auto res_gpu = getOrUploadSkyboxResidual(skybox, execution_stream);
+        if (!res_gpu) {
+            return std::unexpected(res_gpu.error());
+        }
+        if (*res_gpu) {
+            (*res_gpu)->record_stream(execution_stream);
+        }
+        populateSkyboxResidualParams(device_params, skybox, res_gpu->get());
         src_cuda.sync_to_stream(execution_stream);
         rgb_out.set_stream(execution_stream);
         if (auto status = launchStatus(

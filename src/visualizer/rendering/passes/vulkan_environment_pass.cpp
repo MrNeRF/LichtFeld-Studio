@@ -110,7 +110,8 @@ namespace lfs::vis {
             VmaAllocation skybox_ubo_alloc = VK_NULL_HANDLE;
             bool skybox_ready = false;
             bool skybox_uploaded = false;
-            lfs::core::SkyboxSHSnapshot uploaded_skybox{};
+            int uploaded_skybox_degree = -1;
+            std::array<float, lfs::core::kSkyboxShMaxCoeffs * 3> uploaded_skybox_coeffs{};
         };
         std::vector<FrameDescriptor> frame_descriptors;
         VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
@@ -129,6 +130,7 @@ namespace lfs::vis {
         bool load_failed_for_path = false;
         bool loaded_from_skybox = false;
         std::uint64_t uploaded_skybox_tex_revision = 0;
+        std::uint64_t uploaded_skybox_tex_hash = 0;
         bool skybox_tex_ready = false;
 
         ~Impl() { destroy(); }
@@ -524,8 +526,8 @@ namespace lfs::vis {
                 return false;
             }
             if (descriptor.skybox_uploaded &&
-                descriptor.uploaded_skybox.degree == snap.degree &&
-                descriptor.uploaded_skybox.coeffs == snap.coeffs) {
+                descriptor.uploaded_skybox_degree == snap.degree &&
+                descriptor.uploaded_skybox_coeffs == snap.coeffs) {
                 return true;
             }
             SkyboxShUbo ubo{};
@@ -549,7 +551,8 @@ namespace lfs::vis {
             if (fr != VK_SUCCESS) {
                 return reportVkFailure("vmaFlushAllocation(skybox_ubo)", fr, "Skybox SH uniform flush failed");
             }
-            descriptor.uploaded_skybox = snap;
+            descriptor.uploaded_skybox_degree = snap.degree;
+            descriptor.uploaded_skybox_coeffs = snap.coeffs;
             descriptor.skybox_uploaded = true;
             return true;
         }
@@ -1080,12 +1083,44 @@ namespace lfs::vis {
             return true;
         }
 
+        [[nodiscard]] static std::uint64_t skyboxResidualFingerprint(const lfs::core::SkyboxSHSnapshot& snap) noexcept {
+            std::uint64_t h = 14695981039346656037ULL;
+            auto mix = [&](const std::uint64_t v) {
+                h ^= v;
+                h *= 1099511628211ULL;
+            };
+            mix(static_cast<std::uint64_t>(snap.degree));
+            mix(static_cast<std::uint64_t>(snap.res_width));
+            mix(static_cast<std::uint64_t>(snap.res_height));
+            for (const float c : snap.coeffs) {
+                std::uint32_t bits = 0;
+                std::memcpy(&bits, &c, sizeof(bits));
+                mix(bits);
+            }
+            const std::size_t n = snap.res_rgb.size();
+            mix(static_cast<std::uint64_t>(n));
+            const std::size_t step = std::max<std::size_t>(1u, n / 256u);
+            for (std::size_t i = 0; i < n; i += step) {
+                std::uint32_t bits = 0;
+                std::memcpy(&bits, &snap.res_rgb[i], sizeof(bits));
+                mix(bits);
+            }
+            if (n > 0) {
+                std::uint32_t bits = 0;
+                std::memcpy(&bits, &snap.res_rgb[n - 1], sizeof(bits));
+                mix(bits);
+            }
+            return h;
+        }
+
         bool uploadSkyboxEquirectTexture(const lfs::core::SkyboxSHSnapshot& snap) {
             if (!snap.has_residual()) {
                 return false;
             }
+            const std::uint64_t fp = (snap.revision == 0) ? skyboxResidualFingerprint(snap) : 0;
             if (loaded_from_skybox && skybox_tex_ready && image != VK_NULL_HANDLE &&
-                uploaded_skybox_tex_revision == snap.revision && snap.revision != 0) {
+                ((snap.revision != 0 && uploaded_skybox_tex_revision == snap.revision) ||
+                 (snap.revision == 0 && uploaded_skybox_tex_revision == 0 && uploaded_skybox_tex_hash == fp))) {
                 return true;
             }
             if (!retireAndDestroyImage("skybox equirect residual upload")) {
@@ -1119,6 +1154,7 @@ namespace lfs::vis {
                 return false;
             }
             uploaded_skybox_tex_revision = snap.revision;
+            uploaded_skybox_tex_hash = fp;
             skybox_tex_ready = true;
             return true;
         }
@@ -1131,6 +1167,7 @@ namespace lfs::vis {
                 loaded_from_skybox = false;
                 skybox_tex_ready = false;
                 uploaded_skybox_tex_revision = 0;
+                uploaded_skybox_tex_hash = 0;
                 for (auto& fd : frame_descriptors) {
                     fd.skybox_ready = false;
                 }
@@ -1147,6 +1184,7 @@ namespace lfs::vis {
                     }
                     skybox_tex_ready = false;
                     uploaded_skybox_tex_revision = 0;
+                    uploaded_skybox_tex_hash = 0;
                     rebindImageView(descriptor, dummy_image_view);
                     descriptor.skybox_ready = uploadSkyboxShUbo(descriptor, *params.skybox_sh);
                 }

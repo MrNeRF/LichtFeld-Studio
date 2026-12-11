@@ -40,6 +40,7 @@ namespace lfs::training {
 
         constexpr std::uint32_t kFormatVersion = 1;
         constexpr std::uint32_t kFormatVersionWithResidual = 2;
+        constexpr std::uint32_t kFormatVersionWithResidualAndPrior = 3;
         constexpr double kPi = 3.14159265358979323846;
         constexpr double kShC0 = 0.28209479177387814;
         constexpr std::array<float, 3> kDefaultUpAxis{0.0f, -1.0f, 0.0f};
@@ -1341,8 +1342,8 @@ namespace lfs::training {
         Tensor photo_in;
         if (photo_chw.dtype() == DataType::UInt8) {
             photo_chw.sync_to_stream(stream);
+            const lfs::core::CUDAStreamGuard stream_guard(stream);
             photo_in = photo_chw.to(DataType::Float32).mul_(1.0f / 255.0f).contiguous();
-            photo_in.set_stream(stream);
         } else {
             photo_in = contiguous_on(photo_chw, stream);
         }
@@ -1636,10 +1637,10 @@ namespace lfs::training {
         res_step_ = 0;
         res_warmup_start_ = 0;
         res_warmup_ramp_ = 0;
-        res_el_min_ = -0.05f;
+        res_el_min_ = -0.04f;
         sky_frame_e1_ = {1.0f, 0.0f, 0.0f};
         sky_frame_e2_ = {0.0f, 0.0f, 1.0f};
-        sky_frame_u_ = {0.0f, 1.0f, 0.0f};
+        sky_frame_u_ = kDefaultUpAxis;
         res_state_ = {};
         res_grad_ = {};
         res_hits_ = {};
@@ -1700,8 +1701,10 @@ namespace lfs::training {
     }
 
     void BackgroundSH::serialize(std::ostream& os) const {
-        const bool with_res = has_residual_map() && (residual_strength() > 0.0f);
-        write_value(os, with_res ? kFormatVersionWithResidual : kFormatVersion);
+        const bool has_res = has_residual_map();
+        const bool has_prior = has_sky_prior();
+        const bool write_v3 = has_res || has_prior;
+        write_value(os, write_v3 ? kFormatVersionWithResidualAndPrior : kFormatVersion);
         write_value(os, static_cast<std::int32_t>(degree_));
         write_value(os, static_cast<std::int64_t>(step_));
         os << values_;
@@ -1709,31 +1712,46 @@ namespace lfs::training {
         write_value(os, up_axis_[0]);
         write_value(os, up_axis_[1]);
         write_value(os, up_axis_[2]);
-        if (with_res) {
-            write_value(os, res_step_);
-            write_value(os, static_cast<std::int32_t>(res_width_));
-            write_value(os, static_cast<std::int32_t>(res_height_));
-            write_value(os, res_el_min_);
-            write_value(os, static_cast<std::uint8_t>(res_use_prior_gate_ ? 1u : 0u));
+        if (write_v3) {
+            write_value(os, static_cast<std::uint8_t>(has_res ? 1u : 0u));
+            write_value(os, static_cast<std::uint8_t>(has_prior ? 1u : 0u));
             for (float v : sky_frame_e1_)
                 write_value(os, v);
             for (float v : sky_frame_e2_)
                 write_value(os, v);
             for (float v : sky_frame_u_)
                 write_value(os, v);
-            os << res_state_;
-            lfs::core::SkyboxSHSnapshot tmp_snap{};
-            bake_residual_to_snapshot(tmp_snap);
-            const auto h = static_cast<size_t>(res_height_);
-            const auto w = static_cast<size_t>(res_width_);
-            const Tensor baked_cpu = Tensor::from_vector(tmp_snap.res_rgb, {h, w, 3}, Device::CPU);
-            os << baked_cpu;
+            if (has_res) {
+                write_value(os, res_step_);
+                write_value(os, res_warmup_start_);
+                write_value(os, res_warmup_ramp_);
+                write_value(os, static_cast<std::int32_t>(res_width_));
+                write_value(os, static_cast<std::int32_t>(res_height_));
+                write_value(os, res_el_min_);
+                write_value(os, static_cast<std::uint8_t>(res_use_prior_gate_ ? 1u : 0u));
+                os << res_state_;
+                const bool has_baked = residual_strength() > 0.0f;
+                write_value(os, static_cast<std::uint8_t>(has_baked ? 1u : 0u));
+                if (has_baked) {
+                    lfs::core::SkyboxSHSnapshot tmp_snap{};
+                    bake_residual_to_snapshot(tmp_snap);
+                    const auto h = static_cast<size_t>(res_height_);
+                    const auto w = static_cast<size_t>(res_width_);
+                    const Tensor baked_cpu = Tensor::from_vector(tmp_snap.res_rgb, {h, w, 3}, Device::CPU);
+                    os << baked_cpu;
+                }
+            }
+            if (has_prior) {
+                os << sky_prior_p_;
+                os << sky_prior_rgb_;
+            }
         }
     }
 
     BackgroundSH::DecodedRecord BackgroundSH::deserialize_record(std::istream& is) {
         const auto version = read_value<std::uint32_t>(is, "sky format version");
-        if (version != kFormatVersion && version != kFormatVersionWithResidual)
+        if (version != kFormatVersion && version != kFormatVersionWithResidual &&
+            version != kFormatVersionWithResidualAndPrior)
             throw std::runtime_error("unsupported sky format version " + std::to_string(version));
         const auto degree = read_value<std::int32_t>(is, "sky degree");
         if (degree < 0 || degree > kMaxDegree)
@@ -1823,6 +1841,69 @@ namespace lfs::training {
             }
             rec.res_state_cpu = res_state.cpu().contiguous();
             rec.res_baked_cpu = res_baked.cpu().contiguous();
+        } else if (version == kFormatVersionWithResidualAndPrior) {
+            const bool has_res = read_value<std::uint8_t>(is, "sky has_res") != 0u;
+            const bool has_prior = read_value<std::uint8_t>(is, "sky has_prior") != 0u;
+            for (float& v : rec.res_e1)
+                v = read_value<float>(is, "sky res e1");
+            for (float& v : rec.res_e2)
+                v = read_value<float>(is, "sky res e2");
+            for (float& v : rec.res_u)
+                v = read_value<float>(is, "sky res u");
+            if (!std::isfinite(rec.res_e1[0]) || !std::isfinite(rec.res_e1[1]) || !std::isfinite(rec.res_e1[2]) ||
+                !std::isfinite(rec.res_e2[0]) || !std::isfinite(rec.res_e2[1]) || !std::isfinite(rec.res_e2[2]) ||
+                !std::isfinite(rec.res_u[0]) || !std::isfinite(rec.res_u[1]) || !std::isfinite(rec.res_u[2])) {
+                throw std::runtime_error("sky frame basis is non-finite");
+            }
+            if (has_res) {
+                rec.res_step = read_value<std::int64_t>(is, "sky res step");
+                rec.res_warmup_start = read_value<std::int64_t>(is, "sky res warmup_start");
+                rec.res_warmup_ramp = read_value<std::int64_t>(is, "sky res warmup_ramp");
+                rec.res_width = read_value<std::int32_t>(is, "sky res width");
+                rec.res_height = read_value<std::int32_t>(is, "sky res height");
+                rec.res_el_min = read_value<float>(is, "sky res el_min");
+                rec.res_use_prior_gate = read_value<std::uint8_t>(is, "sky res prior_gate") != 0u;
+                Tensor res_state;
+                is >> res_state;
+                const bool has_baked = read_value<std::uint8_t>(is, "sky res has_baked") != 0u;
+                Tensor res_baked;
+                if (has_baked) {
+                    is >> res_baked;
+                }
+                if (!is || rec.res_step < 0 || rec.res_warmup_start < 0 || rec.res_warmup_ramp < 0 ||
+                    !std::isfinite(rec.res_el_min) ||
+                    rec.res_width <= 0 || rec.res_height <= 0 ||
+                    rec.res_width > 4096 || rec.res_height > 2048 ||
+                    res_state.dtype() != DataType::Float32 ||
+                    res_state.shape() != lfs::core::TensorShape{3, static_cast<size_t>(rec.res_height),
+                                                                static_cast<size_t>(rec.res_width), 3}) {
+                    throw std::runtime_error("sky residual map block is invalid or truncated");
+                }
+                rec.res_state_cpu = res_state.cpu().contiguous();
+                if (has_baked) {
+                    if (res_baked.dtype() != DataType::Float32 ||
+                        res_baked.shape() != lfs::core::TensorShape{static_cast<size_t>(rec.res_height),
+                                                                    static_cast<size_t>(rec.res_width), 3}) {
+                        throw std::runtime_error("sky baked residual block is invalid or truncated");
+                    }
+                    rec.res_baked_cpu = res_baked.cpu().contiguous();
+                }
+            }
+            if (has_prior) {
+                Tensor prior_p, prior_rgb;
+                is >> prior_p;
+                is >> prior_rgb;
+                if (!is || prior_p.dtype() != DataType::Float32 ||
+                    prior_p.shape() != lfs::core::TensorShape{static_cast<size_t>(kParallaxElBins),
+                                                              static_cast<size_t>(kParallaxAzBins)} ||
+                    prior_rgb.dtype() != DataType::Float32 ||
+                    prior_rgb.shape() != lfs::core::TensorShape{static_cast<size_t>(kParallaxElBins),
+                                                                static_cast<size_t>(kParallaxAzBins), 3}) {
+                    throw std::runtime_error("sky parallax prior block is invalid or truncated");
+                }
+                rec.sky_prior_p_cpu = prior_p.cpu().contiguous();
+                rec.sky_prior_rgb_cpu = prior_rgb.cpu().contiguous();
+            }
         }
         return rec;
     }
@@ -1843,17 +1924,27 @@ namespace lfs::training {
                                : Tensor::zeros({k, 3}, Device::CUDA, DataType::Float32),
                  .y_sphere = build_sphere_floor_basis(record.degree, up),
                  .up_axis = up,
-                 .closed_black = closed};
+                 .closed_black = closed,
+                 .res_e1 = record.res_e1,
+                 .res_e2 = record.res_e2,
+                 .res_u = record.res_u};
         if (record.res_state_cpu.is_valid() && record.res_width > 0 && record.res_height > 0) {
             st.res_step = record.res_step;
+            st.res_warmup_start = record.res_warmup_start;
+            st.res_warmup_ramp = record.res_warmup_ramp;
             st.res_width = record.res_width;
             st.res_height = record.res_height;
             st.res_el_min = record.res_el_min;
             st.res_use_prior_gate = record.res_use_prior_gate;
-            st.res_e1 = record.res_e1;
-            st.res_e2 = record.res_e2;
-            st.res_u = record.res_u;
             st.res_state = record.res_state_cpu.cuda().contiguous();
+        }
+        if (record.sky_prior_p_cpu.is_valid() && record.sky_prior_rgb_cpu.is_valid()) {
+            const float* pp = record.sky_prior_p_cpu.ptr<float>();
+            const float* pr = record.sky_prior_rgb_cpu.ptr<float>();
+            st.sky_prior_p_cpu.assign(pp, pp + record.sky_prior_p_cpu.numel());
+            st.sky_prior_rgb_cpu.assign(pr, pr + record.sky_prior_rgb_cpu.numel());
+            st.sky_prior_p = record.sky_prior_p_cpu.cuda().contiguous();
+            st.sky_prior_rgb = record.sky_prior_rgb_cpu.cuda().contiguous();
         }
         return st;
     }
@@ -1877,20 +1968,38 @@ namespace lfs::training {
                         ? std::move(state.y_sphere)
                         : build_sphere_floor_basis(degree_, up_axis_);
         closed_black_ = state.closed_black;
-        if (state.res_state.is_valid() && state.res_width > 0 && state.res_height > 0 && !closed_black_) {
+        const bool has_res_state = state.res_state.is_valid() && state.res_width > 0 && state.res_height > 0 && !closed_black_;
+        const bool has_prior_state = state.sky_prior_p.is_valid() && state.sky_prior_rgb.is_valid() && !closed_black_;
+        if (has_res_state || has_prior_state) {
+            sky_frame_e1_ = state.res_e1;
+            sky_frame_e2_ = state.res_e2;
+            sky_frame_u_ = state.res_u;
+        } else {
+            const auto frame = build_up_frame({up_axis_[0], up_axis_[1], up_axis_[2]});
+            sky_frame_e1_ = {static_cast<float>(frame.e1.x), static_cast<float>(frame.e1.y), static_cast<float>(frame.e1.z)};
+            sky_frame_e2_ = {static_cast<float>(frame.e2.x), static_cast<float>(frame.e2.y), static_cast<float>(frame.e2.z)};
+            sky_frame_u_ = {static_cast<float>(frame.u.x), static_cast<float>(frame.u.y), static_cast<float>(frame.u.z)};
+        }
+        if (has_prior_state) {
+            sky_prior_p_ = std::move(state.sky_prior_p);
+            sky_prior_rgb_ = std::move(state.sky_prior_rgb);
+            sky_prior_p_cpu_ = std::move(state.sky_prior_p_cpu);
+            sky_prior_rgb_cpu_ = std::move(state.sky_prior_rgb_cpu);
+        } else {
+            sky_prior_p_ = {};
+            sky_prior_rgb_ = {};
+            sky_prior_p_cpu_.clear();
+            sky_prior_rgb_cpu_.clear();
+        }
+        if (has_res_state) {
             res_enabled_ = true;
             res_use_prior_gate_ = state.res_use_prior_gate;
             res_width_ = state.res_width;
             res_height_ = state.res_height;
             res_el_min_ = state.res_el_min;
             res_step_ = state.res_step;
-            if (res_step_ > 0) {
-                res_warmup_start_ = 0;
-                res_warmup_ramp_ = 0;
-            }
-            sky_frame_e1_ = state.res_e1;
-            sky_frame_e2_ = state.res_e2;
-            sky_frame_u_ = state.res_u;
+            res_warmup_start_ = std::max<std::int64_t>(0, state.res_warmup_start);
+            res_warmup_ramp_ = std::max<std::int64_t>(0, state.res_warmup_ramp);
             res_state_ = std::move(state.res_state);
             const auto h = static_cast<size_t>(res_height_);
             const auto w = static_cast<size_t>(res_width_);
@@ -1898,9 +2007,12 @@ namespace lfs::training {
             res_hits_ = Tensor::zeros({h, w}, Device::CUDA, DataType::Float32);
         } else {
             res_enabled_ = false;
+            res_use_prior_gate_ = false;
             res_width_ = 0;
             res_height_ = 0;
             res_step_ = 0;
+            res_warmup_start_ = 0;
+            res_warmup_ramp_ = 0;
             res_state_ = {};
             res_grad_ = {};
             res_hits_ = {};

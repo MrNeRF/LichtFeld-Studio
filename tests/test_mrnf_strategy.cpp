@@ -3799,12 +3799,19 @@ TEST(MRNFStrategyTest, ReplaceLowestOpacityWithSeedsResetsPerRowStrategyState) {
     strategy._exchange_view_count = Tensor::full({n}, 9.0f, Device::CUDA);
     strategy.set_raw_support_mask(Tensor::ones({n}, Device::CUDA, DataType::Bool));
     strategy.set_flat_class_mask(Tensor::ones({n}, Device::CUDA, DataType::Bool));
+    // Also mark row 5 as a freed slot in _free_mask so BOTH the free-slot reuse path AND the
+    // low-opacity recycle path are exercised and verified for full per-row state reset.
+    {
+        std::vector<bool> free_h(n, false);
+        free_h[5] = true;
+        strategy._free_mask = Tensor::from_vector(free_h, {n}, Device::CUDA);
+    }
 
-    const std::vector<float> means = {1.0f, 2.0f, 3.0f};
-    const std::vector<float> colors = {0.4f, 0.5f, 0.6f};
-    const std::vector<float> log_scales = {-3.0f};
+    const std::vector<float> means = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+    const std::vector<float> colors = {0.4f, 0.5f, 0.6f, 0.2f, 0.3f, 0.4f};
+    const std::vector<float> log_scales = {-3.0f, -2.5f};
     const size_t inserted = strategy.replace_lowest_opacity_with_seeds(means, colors, log_scales, /*opacity=*/0.25f);
-    ASSERT_EQ(inserted, 1u);
+    ASSERT_EQ(inserted, 2u);
 
     const auto peaks = strategy._blend_peak.cpu().to_vector();
     const auto renders = strategy._renders.cpu().to_vector();
@@ -3813,13 +3820,15 @@ TEST(MRNFStrategyTest, ReplaceLowestOpacityWithSeedsResetsPerRowStrategyState) {
     const auto views = strategy._exchange_view_count.cpu().to_vector();
     const auto raw_sup = strategy._raw_support_mask.cpu().to_vector_bool();
     const auto flat_cls = strategy._flat_class_mask.cpu().to_vector_bool();
-    EXPECT_FLOAT_EQ(peaks[2], 1.0f);
-    EXPECT_FLOAT_EQ(renders[2], 0.0f);
-    EXPECT_FLOAT_EQ(births[2], 7.0f);
-    EXPECT_FLOAT_EQ(imp[2], 0.0f);
-    EXPECT_FLOAT_EQ(views[2], 0.0f);
-    EXPECT_FALSE(raw_sup[2]);
-    EXPECT_FALSE(flat_cls[2]);
+    for (const size_t row : {size_t{2}, size_t{5}}) {
+        EXPECT_FLOAT_EQ(peaks[row], 1.0f) << "row=" << row;
+        EXPECT_FLOAT_EQ(renders[row], 0.0f) << "row=" << row;
+        EXPECT_FLOAT_EQ(births[row], 7.0f) << "row=" << row;
+        EXPECT_FLOAT_EQ(imp[row], 0.0f) << "row=" << row;
+        EXPECT_FLOAT_EQ(views[row], 0.0f) << "row=" << row;
+        EXPECT_FALSE(raw_sup[row]) << "row=" << row;
+        EXPECT_FALSE(flat_cls[row]) << "row=" << row;
+    }
     EXPECT_TRUE(raw_sup[0]);
     EXPECT_TRUE(flat_cls[0]);
 }

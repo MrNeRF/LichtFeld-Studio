@@ -1507,8 +1507,8 @@ namespace lfs::training {
         core::Tensor photo_c;
         if (photo_chw.dtype() == core::DataType::UInt8) {
             photo_chw.sync_to_stream(stream);
+            const core::CUDAStreamGuard stream_guard(stream);
             photo_c = photo_chw.to(core::DataType::Float32).mul_(1.0f / 255.0f).contiguous();
-            photo_c.set_stream(stream);
         } else {
             photo_c = photo_chw.is_contiguous() ? photo_chw : photo_chw.contiguous();
             photo_c.sync_to_stream(stream);
@@ -1795,8 +1795,8 @@ namespace lfs::training {
             photo_chw.shape()[1] == H && photo_chw.shape()[2] == W) {
             if (photo_chw.dtype() == core::DataType::UInt8) {
                 photo_chw.sync_to_stream(stream);
+                const core::CUDAStreamGuard stream_guard(stream);
                 photo_c = photo_chw.to(core::DataType::Float32).mul_(1.0f / 255.0f).contiguous();
-                photo_c.set_stream(stream);
             } else {
                 photo_c = photo_chw.is_contiguous() ? photo_chw : photo_chw.contiguous();
                 photo_c.sync_to_stream(stream);

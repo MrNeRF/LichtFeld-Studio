@@ -118,7 +118,9 @@ namespace lfs::rendering::exportpp {
                 m[2] * dir.x + m[5] * dir.y + m[8] * dir.z,
             });
             float sky_rgb[3];
-            lfs::core::eval_skybox_sh_rgb_raw(p.coeffs, p.degree, data_dir.x, data_dir.y, data_dir.z, sky_rgb);
+            lfs::core::eval_skybox_sh_rgb_with_residual_raw(
+                p.coeffs, p.degree, p.res_rgb, p.res_width, p.res_height, p.res_el_min,
+                p.res_e1, p.res_e2, p.res_u, data_dir.x, data_dir.y, data_dir.z, sky_rgb);
             const envmath::Vec3 background{
                 fmaxf(sky_rgb[0] * p.exposure_factor, 0.0f),
                 fmaxf(sky_rgb[1] * p.exposure_factor, 0.0f),
@@ -163,7 +165,9 @@ namespace lfs::rendering::exportpp {
                 m[2] * dir.x + m[5] * dir.y + m[8] * dir.z,
             });
             float sky_rgb[3];
-            lfs::core::eval_skybox_sh_rgb_raw(p.coeffs, p.degree, data_dir.x, data_dir.y, data_dir.z, sky_rgb);
+            lfs::core::eval_skybox_sh_rgb_with_residual_raw(
+                p.coeffs, p.degree, p.res_rgb, p.res_width, p.res_height, p.res_el_min,
+                p.res_e1, p.res_e2, p.res_u, data_dir.x, data_dir.y, data_dir.z, sky_rgb);
             const envmath::Vec3 background{
                 fmaxf(sky_rgb[0] * p.exposure_factor, 0.0f),
                 fmaxf(sky_rgb[1] * p.exposure_factor, 0.0f),
