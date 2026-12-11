@@ -1654,9 +1654,9 @@ namespace lfs::vis {
         }
         if (result.render_settings_changed) {
             markDirty(DirtyFlag::OVERLAY, lfs::vis::FrameReason::Overlay);
-            auto& render_settings_generation = app_store().render_settings_generation;
-            render_settings_generation.set(render_settings_generation.get() + 1);
         }
+        auto& render_settings_generation = app_store().render_settings_generation;
+        render_settings_generation.set(render_settings_generation.get() + 1);
     }
 
     Viewport& RenderingManager::resolveFocusedViewport(Viewport& primary_viewport) {
