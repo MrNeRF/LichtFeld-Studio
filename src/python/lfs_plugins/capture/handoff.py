@@ -32,9 +32,6 @@ PREVIEW_NODE = "Capture preview"
 PATH_NODE = "Capture path"
 TRAIN_ITERATIONS = 30000
 
-DOCK_HEIGHT_RANGE = 260.0
-DOCK_HEIGHT_MATCH = 290.0
-
 
 class SlamHandoffMixin:
     """Mixin providing Stage 4 live SLAM monitoring and Stage 5 training handoff for CaptureController."""
@@ -494,9 +491,6 @@ class SlamHandoffMixin:
                 lf.ui.set_panel_enabled("lfs.capture_timeline", True)
                 lf.ui.set_bottom_dock_collapsed(False)
                 lf.ui.activate_bottom_dock_tab("lfs.capture_timeline")
-                target_h = DOCK_HEIGHT_MATCH if self.timeline_mode == "match" else DOCK_HEIGHT_RANGE
-                lf.ui.set_bottom_dock_height(target_h, 180)
-                self._applied_dock_height = target_h
             else:
                 lf.ui.set_bottom_dock_collapsed(True)
         except Exception as error:

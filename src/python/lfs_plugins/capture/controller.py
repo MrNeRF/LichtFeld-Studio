@@ -34,8 +34,6 @@ from .camera_director import (
     fmt_clock,
 )
 from .handoff import (
-    DOCK_HEIGHT_MATCH,
-    DOCK_HEIGHT_RANGE,
     PATH_NODE,
     PREVIEW_NODE,
     SCENE_PUBLISH_INTERVAL_S,
@@ -175,7 +173,6 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.timeline_mode = "range"
         self.timeline_visible = True
         self._applied_timeline: bool | None = None
-        self._applied_dock_height: float | None = None
         self.lanes_rev = 0
         self.range_rev = 0
         self.wells_rev = 0
@@ -802,9 +799,6 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             lf.ui.set_bottom_dock_collapsed(False)
             lf.ui.activate_bottom_dock_tab("lfs.capture_timeline")
             self._applied_timeline = True
-            if self.source is None:
-                lf.ui.set_bottom_dock_height(DOCK_HEIGHT_RANGE, 0)
-                self._applied_dock_height = DOCK_HEIGHT_RANGE
         except Exception:
             pass
 
@@ -1202,17 +1196,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def set_timeline_mode(self, mode: str) -> None:
         if mode != self.timeline_mode:
-            match_layout_changed = (self.timeline_mode == "match") != (mode == "match")
             self.timeline_mode = mode
             self.wells_rev += 1
-            target_h = DOCK_HEIGHT_MATCH if mode == "match" else DOCK_HEIGHT_RANGE
-            if (match_layout_changed and self.timeline_visible
-                    and self._applied_dock_height != target_h):
-                self._applied_dock_height = target_h
-                try:
-                    lf.ui.set_bottom_dock_height(target_h, 220)
-                except Exception:
-                    pass
             self.touch()
 
     # ------------------------------------------------------------------ Stage 2: Range & Frame Seek

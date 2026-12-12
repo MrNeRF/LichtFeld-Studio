@@ -132,6 +132,8 @@ class CaptureTimelinePanel(Panel):
         b("empty_text", lambda: "Indexing capture frames…" if st().capture_path else "Open a capture in the Capture tab")
         b("lens0_label", lambda: self._lens_label(0))
         b("lens1_label", lambda: self._lens_label(1))
+        b("film0_size", lambda: self._film_size(st(), 0))
+        b("film1_size", lambda: self._film_size(st(), 1))
         b("show_foot", lambda: _show_well_footer(st()))
         b("lens0_foot", lambda: self._lens_foot(0))
         b("lens1_foot", lambda: self._lens_foot(1))
@@ -1768,6 +1770,14 @@ class CaptureTimelinePanel(Panel):
         lim = cls._tr("capture.fit_limit", "limit")
         val = f"{thresh:.0f} {unit}" if unit == "cm" else f"{thresh:.1f} {unit}"
         return f"{lim} {val}"
+
+    @staticmethod
+    def _film_size(s, lens: int) -> str:
+        if lens >= len(s.lenses):
+            return ""
+        metadata = s.lenses[lens]
+        width, height = metadata.get("width", 0), metadata.get("height", 0)
+        return f"{width} × {height}" if width and height else ""
 
     @staticmethod
     def _lens_label(lens: int) -> str:

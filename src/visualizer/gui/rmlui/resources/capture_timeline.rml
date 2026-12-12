@@ -104,11 +104,11 @@
       <div class="cs-stack">
         <div class="cs-tracks">
           <div class="cs-lane cs-lane-film" data-if="show_film">
-            <span class="cs-lab cs-lab-progress" data-class-pending="film_pending"><span class="cs-spinner" data-if="film_pending" data-class-is-spinning="film_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span><span>@tr:capture.lane_lens1</span></span>
+            <span class="cs-lab cs-lab-progress" data-class-pending="film_pending"><span class="cs-spinner" data-if="film_pending" data-class-is-spinning="film_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span><span>@tr:capture.lane_lens1</span><span class="cs-film-meta" data-if="film0_size != ''">{{film0_size}}</span></span>
             <div id="cs-tex-film" class="cs-tex"></div>
           </div>
           <div class="cs-lane cs-lane-film" data-if="show_film2">
-            <span class="cs-lab cs-lab-progress" data-class-pending="film_pending"><span class="cs-spinner" data-if="film_pending" data-class-is-spinning="film_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span><span>@tr:capture.lane_lens2</span></span>
+            <span class="cs-lab cs-lab-progress" data-class-pending="film_pending"><span class="cs-spinner" data-if="film_pending" data-class-is-spinning="film_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span><span>@tr:capture.lane_lens2</span><span class="cs-film-meta" data-if="film1_size != ''">{{film1_size}}</span></span>
             <div id="cs-tex-film2" class="cs-tex"></div>
           </div>
           <div class="cs-lane cs-lane-slam-loops" data-if="show_slam_lane">

@@ -45,8 +45,10 @@ body.docked-panel #content-wrap { padding: 0 16dp; overflow: hidden; height: 100
 .cs-tex-wrap { position: relative; display: flex; flex: 1 1 0; min-width: 0; height: 100%; overflow: hidden; }
 .cs-tex-wrap > .cs-tex { width: 100%; height: 100%; }
 .cs-track-overlay { position: absolute; left: 84dp; right: 0; top: 0; bottom: 0; }
-.cs-lane-film { flex: 1 1 0; min-height: 10dp; }
-.cs-lane-film .cs-lab { display: flex; align-items: center; }
+.cs-lane-film { flex: 1 1 0; min-height: 10dp; max-height: 72dp; }
+.cs-lane-film .cs-lab { display: flex; flex-direction: column; justify-content: center; }
+.cs-film-meta { display: block; font-size: 9.5dp; font-weight: normal; }
+.cs-dock--short .cs-film-meta { display: none; }
 .cs-lane-film .cs-tex { border-bottom-width: 1dp; }
 .cs-lane-motion { height: 28dp; line-height: 28dp; }
 .cs-lane-sharp { height: 18dp; line-height: 18dp; }
@@ -85,13 +87,14 @@ body.docked-panel #content-wrap { padding: 0 16dp; overflow: hidden; height: 100
 .cs-dock--match .cs-wells { flex-direction: column; gap: 6dp; align-items: stretch; }
 .cs-dock--match .cs-well { flex: 1 1 0; width: 100%; height: auto; min-height: 0; }
 .cs-dock--match .cs-well-img { width: 100%; height: 100%; }
-.cs-dock--match .cs-lane-slam-loops { flex: 28 1 0; min-height: 48dp; }
-.cs-dock--match .cs-lane-motion { flex: 36 1 0; height: auto; line-height: 1.2; min-height: 50dp; }
-.cs-dock--match .cs-lane-slam-fit { flex: 36 1 0; min-height: 50dp; }
+.cs-dock--match .cs-lane-slam-loops { flex: 28 1 0; min-height: 0; }
+.cs-dock--match .cs-lane-motion { flex: 36 1 0; height: auto; line-height: 1.2; min-height: 0; }
+.cs-dock--match .cs-lane-slam-fit { flex: 36 1 0; min-height: 0; }
 
 /* Block-layout gutter with block children prevents RmlUI flex-span text clipping. */
 .cs-gut { display: block; flex: 0 0 118dp; width: 118dp; box-sizing: border-box; padding: 3dp 8dp 2dp 10dp; border-right-width: 1dp; border-bottom-width: 1dp; overflow: hidden; }
 .cs-gut-title, .cs-gut-val, .cs-gut-sub { display: block; white-space: nowrap; overflow: hidden; }
+.cs-dock--short .cs-gut-sub { display: none; }
 .cs-gut-title { font-size: 11dp; font-weight: 600; line-height: 13dp; }
 .cs-gut-val { font-size: 14.5dp; font-weight: 600; line-height: 17dp; }
 .cs-gut-sub { font-size: 10dp; line-height: 12dp; }
