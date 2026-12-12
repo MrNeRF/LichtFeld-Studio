@@ -109,6 +109,7 @@ namespace lfs::vis::gui {
                               bool show_secondary = false,
                               float secondary_x = 0.0f,
                               float secondary_width = 0.0f);
+        void setDockCorners(bool left_available, bool left_extended, bool right_available, bool right_extended);
         void setSideDocks(bool left_visible, bool left_collapsed, bool right_visible, bool right_collapsed,
                           bool bottom_visible = false, bool bottom_collapsed = false);
         void setSplitDividerOverlay(SplitDividerOverlayState state);
@@ -158,6 +159,10 @@ namespace lfs::vis::gui {
             void ProcessEvent(Rml::Event& event) override;
         } side_dock_listener_;
         void applySideDocks();
+        bool left_corner_available_ = false;
+        bool right_corner_available_ = false;
+        bool left_corner_extended_ = false;
+        bool right_corner_extended_ = false;
         bool left_dock_available_ = false;
         bool left_dock_collapsed_ = false;
         bool right_dock_available_ = false;

@@ -7652,13 +7652,14 @@ namespace lfs::vis::gui {
 
             const ScreenState shell_screen{.work_pos = {0.0f, panel_y}, .work_size = {screen_w, panel_h}};
             const auto left = panel_layout_.computeLeftDockLayout(show_main_panel_, ui_hidden_, shell_screen);
+            const float left_h = panel_layout_.computeSideDockHeight(true, show_main_panel_, ui_hidden_, shell_screen);
             const bool dragging = panel_layout_.isLeftDockResizing() && frame_input.mouse_down[0];
             const bool over_left_edge =
-                PanelLayoutManager::leftDockResizeHovered(left, frame_input, panel_y, panel_h);
+                PanelLayoutManager::leftDockResizeHovered(left, frame_input, panel_y, left_h);
             if (!block_underlay_input && left.panel_width > 0.0f && (dragging || over_left_edge)) {
                 // Paint inside the dock separator; the pointer band also extends into the viewport.
                 shell_regions.left_resize = {left.edge_min_x, panel_y,
-                                             left.panel_x + left.panel_width - left.edge_min_x, panel_h};
+                                             left.panel_x + left.panel_width - left.edge_min_x, left_h};
                 shell_regions.left_resize_active = dragging;
             }
             rml_shell_frame_.render(shell_regions);
@@ -7787,7 +7788,11 @@ namespace lfs::vis::gui {
         const bool left_dock_rendered = panel_layout_.willRenderLeftDock(show_main_panel_, ui_hidden_, screen);
         const float bottom_dock_reserved_height =
             panel_layout_.computeBottomDockReservedHeight(show_main_panel_, ui_hidden_, screen);
+        const bool extend_left = panel_layout_.bottomDockExtendsTo(true);
+        const bool extend_right = panel_layout_.bottomDockExtendsTo(false);
         const bool ui_layout_changed =
+            extend_left != last_ui_layout_extend_left_ ||
+            extend_right != last_ui_layout_extend_right_ ||
             std::abs(screen.work_pos.x - last_ui_layout_work_pos_.x) > 0.5f ||
             std::abs(screen.work_pos.y - last_ui_layout_work_pos_.y) > 0.5f ||
             std::abs(screen.work_size.x - last_ui_layout_work_size_.x) > 0.5f ||
@@ -7843,6 +7848,8 @@ namespace lfs::vis::gui {
             last_ui_layout_scene_ratio_ = panel_layout_.getScenePanelRatio();
             last_ui_layout_python_console_w_ = panel_layout_.getPythonConsoleWidth();
             last_ui_layout_bottom_dock_h_ = bottom_dock_reserved_height;
+            last_ui_layout_extend_left_ = extend_left;
+            last_ui_layout_extend_right_ = extend_right;
             last_ui_layout_left_dock_w_ = panel_layout_.getLeftDockWidth();
             last_ui_layout_left_collapsed_ = panel_layout_.isLeftDockCollapsed();
             last_ui_layout_right_rendered_ = rightDockRendered();
@@ -7874,7 +7881,7 @@ namespace lfs::vis::gui {
         if (rightDockRendered()) {
             LOG_TIMER_THRESHOLD("gui_render.panel_setup.rml_right_panel", 0.25);
             const float rpw = panel_layout_.getRightPanelWidth();
-            const float ph = screen.work_size.y;
+            const float ph = panel_layout_.computeSideDockHeight(false, show_main_panel_, ui_hidden_, screen);
             const float splitter_h = PanelLayoutManager::SPLITTER_H * current_ui_scale_;
             const float tab_bar_w = PanelLayoutManager::RIGHT_TAB_BAR_W * current_ui_scale_;
             const float avail_h = ph - 16.0f;
@@ -8148,7 +8155,7 @@ namespace lfs::vis::gui {
 
         // ── Left Dock ─────────────────────────────────────────────
         auto left_dock_layout = panel_layout_.computeLeftDockLayout(show_main_panel_, ui_hidden_, screen);
-        const float left_dock_h = screen.work_size.y;
+        const float left_dock_h = panel_layout_.computeSideDockHeight(true, show_main_panel_, ui_hidden_, screen);
         const bool pointer_over_left_dock =
             left_dock_layout.panel_width > 0.0f &&
             pointInRect(panel_input.mouse_x, panel_input.mouse_y,
@@ -8317,6 +8324,8 @@ namespace lfs::vis::gui {
             panel_layout_.isRightDockCollapsed(),
             dock_controls_available && panel_layout_.isBottomDockVisible(),
             panel_layout_.isBottomDockCollapsed());
+        rml_viewport_overlay_.setDockCorners(bottom_dock_reserved_height > 0.0f && left_dock_rendered, extend_left,
+                                             bottom_dock_reserved_height > 0.0f && rightDockRendered(), extend_right);
         RmlViewportOverlay::SplitDividerOverlayState split_divider_state;
         if (auto* const rendering = viewer_ ? viewer_->getRenderingManager() : nullptr;
             rendering && rendering->isSplitViewActive()) {
@@ -9585,7 +9594,9 @@ namespace lfs::vis::gui {
             PanelLayoutManager::RIGHT_PANEL_RESIZE_EDGE_HALF_WIDTH * current_ui_scale_;
         return x >= panel_x - strip_half_w && x < panel_x + strip_half_w &&
                y >= last_ui_layout_work_pos_.y &&
-               y < last_ui_layout_work_pos_.y + last_ui_layout_work_size_.y;
+               y < last_ui_layout_work_pos_.y + panel_layout_.computeSideDockHeight(
+                                                    false, show_main_panel_, ui_hidden_,
+                                                    {.work_pos = last_ui_layout_work_pos_, .work_size = last_ui_layout_work_size_});
     }
 
     GuiHitTestResult GuiManager::hitTestPointer(const double x, const double y) const {
@@ -9850,6 +9861,16 @@ namespace lfs::vis::gui {
 
         ui::RevealPanel::when([this](const auto& event) {
             revealPanel(event.id);
+        });
+
+        ui::ToggleBottomDockCorner::when([this](const auto& event) {
+            if (!viewer_ || !show_main_panel_ || ui_hidden_ || !panel_layout_.isBottomDockExpanded() ||
+                last_ui_layout_bottom_dock_h_ <= 0.0f ||
+                !(event.left ? last_ui_layout_left_dock_rendered_ : rightDockRendered()))
+                return;
+            panel_layout_.toggleBottomDockCorner(event.left);
+            viewer_->projectMarkSessionChapterCommitted("GUIL");
+            lfs::python::request_redraw();
         });
 
         ui::ToggleSideDock::when([this](const auto& event) {

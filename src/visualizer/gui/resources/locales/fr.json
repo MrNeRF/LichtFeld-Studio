@@ -3191,6 +3191,10 @@
     }
   },
   "ui": {
+    "bottom_dock_extend_left": "Étendre le panneau inférieur vers la gauche",
+    "bottom_dock_extend_right": "Étendre le panneau inférieur vers la droite",
+    "bottom_dock_restore_left": "Étendre le panneau gauche vers le bas",
+    "bottom_dock_restore_right": "Étendre le panneau droit vers le bas",
     "near": "Proche",
     "far": "Éloigné",
     "color": "Couleur",

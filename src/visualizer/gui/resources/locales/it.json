@@ -3204,6 +3204,10 @@
     }
   },
   "ui": {
+    "bottom_dock_extend_left": "Estendi il dock inferiore a sinistra",
+    "bottom_dock_extend_right": "Estendi il dock inferiore a destra",
+    "bottom_dock_restore_left": "Estendi il dock sinistro verso il basso",
+    "bottom_dock_restore_right": "Estendi il dock destro verso il basso",
     "near": "Vicino",
     "far": "Lontano",
     "color": "Colore",

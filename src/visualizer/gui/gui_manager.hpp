@@ -552,6 +552,8 @@ namespace lfs::vis {
             float last_ui_layout_scene_ratio_ = -1.0f;
             float last_ui_layout_python_console_w_ = -1.0f;
             float last_ui_layout_bottom_dock_h_ = -1.0f;
+            bool last_ui_layout_extend_left_ = false;
+            bool last_ui_layout_extend_right_ = false;
             float last_ui_layout_left_dock_w_ = -1.0f;
             bool last_ui_layout_left_collapsed_ = false;
             bool last_ui_layout_right_rendered_ = false;

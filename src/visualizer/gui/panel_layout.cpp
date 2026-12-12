@@ -78,6 +78,8 @@ namespace lfs::vis::gui {
             .left_dock_collapsed = left_dock_collapsed_,
             .right_dock_collapsed = right_dock_collapsed_,
             .bottom_dock_collapsed = bottom_dock_collapsed_,
+            .bottom_dock_extend_left = bottom_dock_extend_left_,
+            .bottom_dock_extend_right = bottom_dock_extend_right_,
             .show_sequencer = show_sequencer_,
             .active_tab_id = active_tab_id_,
             .bottom_dock_active_tab_id = bottom_dock_active_tab_id_,
@@ -104,6 +106,8 @@ namespace lfs::vis::gui {
         setSideDockCollapsed(lfs::core::SideDock::Left, state.left_dock_collapsed);
         setSideDockCollapsed(lfs::core::SideDock::Right, state.right_dock_collapsed);
         setSideDockCollapsed(lfs::core::SideDock::Bottom, state.bottom_dock_collapsed);
+        bottom_dock_extend_left_ = state.bottom_dock_extend_left;
+        bottom_dock_extend_right_ = state.bottom_dock_extend_right;
         setShowSequencer(state.show_sequencer);
         active_tab_id_ = state.active_tab_id;
         setBottomDockActiveTab(state.bottom_dock_active_tab_id);
@@ -230,7 +234,7 @@ namespace lfs::vis::gui {
         }
 
         const float dpi = lfs::python::get_shared_dpi_scale();
-        const float panel_h = screen.work_size.y;
+        const float panel_h = computeSideDockHeight(false, show_main_panel, ui_hidden, screen);
         const float bottom_dock_h = computeBottomDockReservedHeight(show_main_panel, ui_hidden, screen);
         const float max_w = maxRightPanelWidth(show_main_panel, ui_hidden, screen);
         const float min_w = std::min(RIGHT_PANEL_MIN_VISIBLE_WIDTH * dpi, max_w);
@@ -268,7 +272,7 @@ namespace lfs::vis::gui {
 
         if (python_console_visible) {
             LOG_TIMER_THRESHOLD("gui_render.panel_layout.right_panel.python_console", 0.25);
-            renderDockedPythonConsole(ctx, console_x, std::max(0.0f, panel_h - bottom_dock_h),
+            renderDockedPythonConsole(ctx, console_x, std::max(0.0f, screen.work_size.y - bottom_dock_h),
                                       masked_panel_input, screen);
         } else {
             python_console_hovering_edge_ = false;
@@ -495,7 +499,7 @@ namespace lfs::vis::gui {
         }
 
         const float dpi = lfs::python::get_shared_dpi_scale();
-        const float panel_h = screen.work_size.y;
+        const float panel_h = computeSideDockHeight(false, show_main_panel, ui_hidden, screen);
         const float bottom_dock_h = computeBottomDockReservedHeight(show_main_panel, ui_hidden, screen);
         const float max_w = maxRightPanelWidth(show_main_panel, ui_hidden, screen);
         const float min_w = std::min(RIGHT_PANEL_MIN_VISIBLE_WIDTH * dpi, max_w);
@@ -512,7 +516,7 @@ namespace lfs::vis::gui {
 
         if (python_console_visible) {
             LOG_TIMER_THRESHOLD("gui_render.panel_layout.right_panel.python_console", 0.25);
-            renderDockedPythonConsole(ctx, console_x, std::max(0.0f, panel_h - bottom_dock_h),
+            renderDockedPythonConsole(ctx, console_x, std::max(0.0f, screen.work_size.y - bottom_dock_h),
                                       input, screen);
         } else {
             python_console_hovering_edge_ = false;
@@ -886,7 +890,7 @@ namespace lfs::vis::gui {
         }
 
         const float dpi = lfs::python::get_shared_dpi_scale();
-        const float panel_h = screen.work_size.y;
+        const float panel_h = computeSideDockHeight(true, show_main_panel, ui_hidden, screen);
         const float max_panel_w = maxLeftDockPanelWidth(show_main_panel, ui_hidden, screen);
 
         const float min_panel_w = std::min(LEFT_DOCK_MIN_WIDTH * dpi, max_panel_w);
@@ -993,7 +997,7 @@ namespace lfs::vis::gui {
         }
 
         const float dpi = lfs::python::get_shared_dpi_scale();
-        const float panel_h = screen.work_size.y;
+        const float panel_h = computeSideDockHeight(true, show_main_panel, ui_hidden, screen);
         const float max_panel_w = maxLeftDockPanelWidth(show_main_panel, ui_hidden, screen);
 
         const float min_panel_w = std::min(LEFT_DOCK_MIN_WIDTH * dpi, max_panel_w);
@@ -1163,14 +1167,28 @@ namespace lfs::vis::gui {
         const bool ui_hidden,
         const ScreenState& screen) const {
         const bool docked_ui_visible = show_main_panel && !ui_hidden;
-        const float left_w = docked_ui_visible
+        // The first bottom-dock render must use the saved width before it publishes visibility.
+        const bool corners_enabled = !bottom_dock_collapsed_;
+        const float left_w = docked_ui_visible && !(corners_enabled && bottom_dock_extend_left_)
                                  ? computeLeftDockReservedWidth(show_main_panel, ui_hidden, screen)
                                  : 0.0f;
-        const float right_w = docked_ui_visible ? getRightPanelWidth() : 0.0f;
+        const float right_w = docked_ui_visible && !(corners_enabled && bottom_dock_extend_right_) ? getRightPanelWidth() : 0.0f;
         return {
             .x = screen.work_pos.x + left_w,
             .width = std::max(0.0f, screen.work_size.x - left_w - right_w),
         };
+    }
+
+    void PanelLayoutManager::toggleBottomDockCorner(const bool left) {
+        auto& extended = left ? bottom_dock_extend_left_ : bottom_dock_extend_right_;
+        extended = !extended;
+    }
+
+    float PanelLayoutManager::computeSideDockHeight(const bool left, const bool show_main_panel,
+                                                    const bool ui_hidden, const ScreenState& screen) const {
+        return screen.work_size.y - (bottomDockExtendsTo(left)
+                                         ? computeBottomDockReservedHeight(show_main_panel, ui_hidden, screen)
+                                         : 0.0f);
     }
 
     float PanelLayoutManager::computeBottomDockReservedHeight(const bool show_main_panel,
