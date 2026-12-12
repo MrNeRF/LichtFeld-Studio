@@ -666,36 +666,22 @@ class SlamHandoffMixin:
         self.sam.close()
         self.error = ""
         self.exported_dataset_dir = ""
+        self._handoff_scene_generation = lf.slam._scene_epoch()
         explicit_export = bool(output_dir or self._cli_output_path)
         frame_sel = self.frame_selection_dict() if hasattr(self, "frame_selection_dict") else None
-        if not explicit_export and self.session is not None and callable(getattr(self.session, "handoff_to_scene", None)):
-            # Fast zero-copy in-memory SLAM -> 3DGS handoff skipping disk COLMAP round-trip.
-            try:
-                self._configure_training_params_for_handoff(has_masks=False)
-                try:
-                    res = self.session.handoff_to_scene(frame_selection=frame_sel) or {}
-                except TypeError:
-                    res = self.session.handoff_to_scene() or {}
-                mask_count = int(res.get("masks", 0) or 0)
-                if mask_count > 0:
-                    params = lf.optimization_params()
-                    if params and params.has_params():
-                        params.mask_mode = lf.MaskMode.IGNORE
-                self.dataset_dir = str(res.get("staging_root", "") or "")
-                self.handoff_counts["masks"] = mask_count
-                self.handoff_counts["in_memory"] = True
-                self.status[5] = "running"
-                self.timeline_visible = False
-                self._sync_timeline_dock(force=True)
-                self.handoff_phase = "loading"
-                self.handoff_t = time.monotonic()
-                self.touch()
-                return
-            except Exception as exc:
-                log = getattr(lf, "log", None)
-                if log is not None and callable(getattr(log, "info", None)):
-                    log.info(f"Capture: in-memory SLAM handoff unavailable ({exc}); falling back to disk COLMAP export")
+        prepare = getattr(self.session, "_prepare_handoff", None)
+        if not explicit_export and callable(prepare):
+            self._handoff_frame_selection = frame_sel
+            self.handoff_future = self.pool.submit(prepare, frame_sel, self._handoff_scene_generation)
+            self.handoff_future.add_done_callback(lambda _f: lf.ui.request_redraw())
+            self.handoff_phase = "loading"
+            self.status[5] = "running"
+            self.touch()
+            return
+        self._export_for_training(output_dir, frame_sel)
 
+    def _export_for_training(self, output_dir, frame_sel) -> None:
+        explicit_export = bool(output_dir or self._cli_output_path)
         override = os.environ.get("LFS_CAPTURE_EXPORT_DIR", "").strip()
         if explicit_export:
             target = Path(output_dir or self._cli_output_path)
@@ -713,13 +699,64 @@ class SlamHandoffMixin:
         except Exception:
             pass
 
+    def _handoff_scene_stale(self) -> bool:
+        return (self._handoff_scene_generation is not None
+                and lf.slam._scene_epoch() != self._handoff_scene_generation)
+
+    def _discard_stale_handoff(self) -> None:
+        if self.handoff_future is not None:
+            self.handoff_future.cancel()
+            self.handoff_future = None
+        if self.dataset_export_cancel is not None:
+            self.dataset_export_cancel.set()
+            self.dataset_export_cancel = None
+        self.export_future = None
+        self.dataset_export_progress = self._shown_export_progress = None
+        self._handoff_frame_selection = None
+        self._handoff_scene_generation = None
+        self.handoff_phase = self.status[5] = "ready"
+        self.touch()
+
     def _poll_handoff(self) -> None:
+        if self._handoff_scene_stale():
+            self._discard_stale_handoff()
+            return
+        if self.handoff_future is not None:
+            if not self.handoff_future.done():
+                return
+            future, self.handoff_future = self.handoff_future, None
+            frame_sel, self._handoff_frame_selection = self._handoff_frame_selection, None
+            try:
+                apply_dataset = future.result()
+                self._configure_training_params_for_handoff(has_masks=False)
+                result = apply_dataset()
+            except Exception as exc:
+                log = getattr(lf, "log", None)
+                if log is not None:
+                    log.info(f"Capture: in-memory SLAM handoff unavailable ({exc}); falling back to disk COLMAP export")
+                # A failed scene apply may have cleared the old scene itself.
+                self._handoff_scene_generation = lf.slam._scene_epoch()
+                self._export_for_training(None, frame_sel)
+                return
+            if result is None:
+                self._discard_stale_handoff()
+                return
+            self._handoff_scene_generation = None
+            self.dataset_dir = str(result["staging_root"])
+            self.handoff_counts["masks"] = int(result["masks"])
+            self.handoff_counts["in_memory"] = True
+            self.timeline_visible = False
+            self._sync_timeline_dock(force=True)
+            self.handoff_t = time.monotonic()
+            self.touch()
+            return
         if self.handoff_phase == "exporting" and self.export_future is not None and self.export_future.done():
             fut, self.export_future = self.export_future, None
             self.dataset_export_cancel = None
             try:
                 result = fut.result()
             except Exception as error:
+                self._handoff_scene_generation = None
                 self.handoff_phase = "error"
                 self.status[5] = "error"
                 self.error = lf.ui.tr("capture.err_export_failed").format(error=error)
@@ -731,6 +768,7 @@ class SlamHandoffMixin:
                 self.status[5] = "done"
                 self.touch()
                 return
+            self._handoff_scene_generation = None
             self.dataset_dir = str(result)
             masks_dir = os.path.join(self.dataset_dir, "masks")
             has_masks = os.path.isdir(masks_dir) and any(os.scandir(masks_dir))

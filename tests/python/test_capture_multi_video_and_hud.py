@@ -26,6 +26,7 @@ def capture_modules():
     package.__path__ = [str(ROOT / "src" / "python" / "lfs_plugins")]
     fake_lf = SimpleNamespace(
         has_scene=lambda: False,
+        slam=SimpleNamespace(_scene_epoch=lambda: 1),
         ui=SimpleNamespace(
             Panel=object,
             PanelSpace=SimpleNamespace(VIEWPORT_OVERLAY=0),
@@ -404,15 +405,22 @@ def test_training_disk_fallback_does_not_replace_an_export(capture_modules, monk
     sentinel.write_text("unchanged", encoding="utf-8")
     studio.exported_dataset_dir = str(existing)
 
-    def write_dataset(path, *_args, **_kwargs):
+    selection = {"sharp_only": True}
+    monkeypatch.setattr(studio, "frame_selection_dict", lambda: selection)
+
+    def write_dataset(path, _budget, frame_selection, **_kwargs):
+        assert frame_selection == selection
         (Path(path) / "sparse").mkdir()
 
     studio.session = SimpleNamespace(
-        handoff_to_scene=Mock(side_effect=RuntimeError("handoff failed")),
+        _prepare_handoff=Mock(side_effect=RuntimeError("handoff failed")),
         export_colmap=write_dataset,
     )
     try:
         studio.train()
+        assert studio.handoff_future.exception(timeout=5) is not None
+        monkeypatch.setattr(studio, "frame_selection_dict", lambda: {"sharp_only": False})
+        studio._poll_handoff()
         studio.export_future.result(timeout=5)
         studio._poll_handoff()
     finally:
@@ -423,6 +431,66 @@ def test_training_disk_fallback_does_not_replace_an_export(capture_modules, monk
     assert Path(studio.dataset_dir) == existing.with_name(existing.name + "_2")
     assert module.lf.load_file.call_args.args == (studio.dataset_dir,)
     assert sentinel.read_text(encoding="utf-8") == "unchanged"
+
+
+def test_training_disk_fallback_accepts_scene_clear_by_apply(capture_modules, monkeypatch, tmp_path):
+    lf = capture_modules.lf
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    ctrl.capture_path = str(tmp_path / "source.mp4")
+    monkeypatch.delenv("LFS_CAPTURE_EXPORT_DIR", raising=False)
+    monkeypatch.setattr(ctrl, "_configure_training_params_for_handoff", Mock())
+    monkeypatch.setattr(ctrl, "_sync_timeline_dock", Mock())
+    monkeypatch.setattr(lf, "load_file", Mock(), raising=False)
+
+    def rejected_apply():
+        monkeypatch.setattr(lf.slam, "_scene_epoch", lambda: 2)
+        raise RuntimeError("Apply failed after clearing scene")
+
+    ctrl.session = SimpleNamespace(
+        _prepare_handoff=Mock(return_value=rejected_apply),
+        export_colmap=lambda path, *_args, **_kwargs: (Path(path) / "sparse").mkdir(),
+    )
+    try:
+        ctrl.train()
+        ctrl.handoff_future.result(timeout=5)
+        ctrl._poll_handoff()
+        assert ctrl.handoff_phase == "exporting"
+        ctrl.export_future.result(timeout=5)
+        ctrl._poll_handoff()
+    finally:
+        ctrl.pool.shutdown(wait=True)
+
+    lf.load_file.assert_called_once()
+    assert ctrl.handoff_phase == "loading"
+    assert ctrl.session is not None
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_training_handoff_ignores_result_after_scene_switch(capture_modules, monkeypatch, fails):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    apply_dataset = Mock()
+    prepare = Mock(return_value=apply_dataset, side_effect=RuntimeError("prepare failed") if fails else None)
+    export = Mock()
+    ctrl.session = SimpleNamespace(_prepare_handoff=prepare, export_colmap=export)
+    try:
+        ctrl.train()
+        pending = ctrl.handoff_future
+        pending.exception(timeout=5)
+        monkeypatch.setattr(capture_modules.lf.slam, "_scene_epoch", lambda: 2)
+        ctrl._poll_handoff()
+    finally:
+        ctrl.pool.shutdown(wait=True)
+    prepare.assert_called_once()
+    assert prepare.call_args.args[1] == 1
+    apply_dataset.assert_not_called()
+    export.assert_not_called()
+    assert ctrl.handoff_phase == "ready"
+    assert ctrl.handoff_future is None
+    assert ctrl.session is not None
 
 
 def test_capture_empty_timeline_cannot_start_transport(capture_modules, monkeypatch):
@@ -1789,9 +1857,13 @@ def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_exp
     load_file_calls = []
 
     class FakeSession:
-        def handoff_to_scene(self):
-            handoff_calls.append(True)
-            return {"cameras": 12, "points": 5000, "masks": 4, "staging_root": str(tmp_path), "in_memory": True}
+        def _prepare_handoff(self, _frame_selection, _scene_generation):
+            def apply():
+                handoff_calls.append(True)
+                fake_params.mask_mode = "ignore"
+                return {"cameras": 12, "points": 5000, "masks": 4, "staging_root": str(tmp_path), "in_memory": True}
+
+            return apply
 
         def export_colmap(self, out_dir, *_args, **_kwargs):
             export_calls.append(out_dir)
@@ -1823,6 +1895,9 @@ def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_exp
 
     # 1. Default train() uses zero-copy in-memory handoff (no disk COLMAP export or load_file!).
     ctrl.train()
+    ctrl.handoff_future.result(timeout=5)
+    assert not handoff_calls
+    ctrl._poll_handoff()
     assert len(handoff_calls) == 1
     assert len(export_calls) == 0
     assert len(load_file_calls) == 0

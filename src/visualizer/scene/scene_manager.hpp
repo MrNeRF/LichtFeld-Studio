@@ -258,7 +258,8 @@ namespace lfs::vis {
         std::expected<void, std::string> applyLoadedDataset(
             const std::filesystem::path& path,
             const lfs::core::param::TrainingParameters& params,
-            lfs::io::LoadResult&& load_result);
+            lfs::io::LoadResult&& load_result,
+            bool* storage_adopted = nullptr);
 
         void loadCheckpointForTraining(const std::filesystem::path& path,
                                        const lfs::core::param::TrainingParameters& params);

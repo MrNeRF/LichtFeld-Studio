@@ -3630,7 +3630,8 @@ namespace lfs::vis {
     std::expected<void, std::string> SceneManager::applyLoadedDataset(
         const std::filesystem::path& path,
         const lfs::core::param::TrainingParameters& params,
-        lfs::io::LoadResult&& load_result) {
+        lfs::io::LoadResult&& load_result,
+        bool* const storage_adopted) {
         LOG_TIMER("SceneManager::applyLoadedDataset");
 
         try {
@@ -3708,6 +3709,9 @@ namespace lfs::vis {
                 std::lock_guard<std::mutex> lock(state_mutex_);
                 in_memory_dataset_backup_ = std::move(captured_backup);
             }
+
+            if (storage_adopted)
+                *storage_adopted = true;
 
             auto dataset_params = params;
             dataset_params.dataset.data_path = path;
