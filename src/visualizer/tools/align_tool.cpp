@@ -126,15 +126,16 @@ namespace lfs::vis::tools {
                                 const op::ModelAlignmentOperator& alignment, SplitViewPanelId panel, float label_size) {
             const auto& points = alignment.pointState().getPickedPoints();
             const auto selected = alignment.pointState().getSelectedPoint();
-            const auto& slots = alignment.pairColorSlots();
-            for (size_t i = 0; i < points.size(); ++i) {
-                const auto side = alignment.pendingPairOnRight() && i + 1 == points.size() ? 1u : i % 2;
-                if (splitViewPanelIndex(panel) != side)
+            const auto side = splitViewPanelIndex(panel);
+            for (const auto& pair : alignment.pairs()) {
+                const auto point = pair.endpoints[side];
+                if (!point)
                     continue;
-                const auto pair = i / 2;
-                const auto color = alignmentPairColor(pair < slots.size() ? slots[pair] : pair);
-                drawPointMarker(overlay, projection, points[i], selected && *selected / 2 == static_cast<int>(pair),
-                                color, label_size, std::to_string(pair + 1), true);
+                const bool highlighted = selected &&
+                                         (pair.endpoints[0] == static_cast<size_t>(*selected) ||
+                                          pair.endpoints[1] == static_cast<size_t>(*selected));
+                drawPointMarker(overlay, projection, points[*point], highlighted, alignmentPairColor(pair.slot),
+                                label_size, std::to_string(pair.slot + 1), true);
             }
         }
 
@@ -318,7 +319,10 @@ namespace lfs::vis::tools {
             // Role labels use RmlUi dp. Reserve space at the same UI scale.
             const float role_label_space = 32.0f * getThemeDpiScale();
             const auto& point_state = operation->pointState();
-            const bool pending_right = operation->pendingPairOnRight();
+            const auto complete = operation->completePairCount();
+            const auto unmatched = operation->pairs().size() - complete;
+            const auto progress = unmatched ? LOCF("align.pair_progress_unmatched", complete, unmatched)
+                                            : LOCF("align.pair_progress", complete);
             if (!alignment->preview) {
                 for (const auto panel : {SplitViewPanelId::Left, SplitViewPanelId::Right}) {
                     const auto projection = pointPickOverlayFrame(*tool_context_, panel).panel;
@@ -333,28 +337,28 @@ namespace lfs::vis::tools {
                         const auto& info = frame.panel.info;
                         const lfs::rendering::ScreenOverlayRenderer::ScopedClipRect pane_clip(
                             *overlay, {info.x, info.y}, {info.x + info.width, info.y + info.height});
-                        drawPointPickPreview(*overlay, frame.panel, *point,
-                                             alignmentPairColor(operation->nextPointColorSlot()), label_size,
-                                             std::to_string(count / 2 + 1));
+                        const auto slot = operation->nextPointColorSlot(info.panel);
+                        drawPointPickPreview(*overlay, frame.panel, *point, alignmentPairColor(slot),
+                                             label_size, std::to_string(slot + 1));
                     }
                 }
-                const auto next = count % 2 && !pending_right ? SplitViewPanelId::Right : SplitViewPanelId::Left;
-                auto projection = pointPickOverlayFrame(*tool_context_, next).panel;
+                auto projection = pointPickOverlayFrame(*tool_context_, SplitViewPanelId::Left).panel;
                 projection.info.height -= role_label_space;
-                const char* hint = pending_right                        ? "align.pair_match_left"
-                                   : count % 2 != 0                     ? "align.pair_mobile"
-                                   : op::hasEnoughAlignmentPairs(count) ? "align.pair_ready"
-                                                                        : "align.pair_start_either";
-                drawPointPickHud(*overlay, projection, LOC(hint),
-                                 LOCF("align.pair_progress", count / 2),
-                                 point_state.getStatusMessage(),
-                                 count ? LOCF("align.pair_edit_help",
-                                              pointPickShortcut(input::Action::DELETE_SELECTED),
-                                              pointPickShortcut(input::Action::UNDO),
-                                              pointPickShortcut(input::Action::CANCEL_POLYGON))
-                                 : operation->canUndoPointEdit()
-                                     ? LOCF("align.pair_recover_help", pointPickShortcut(input::Action::UNDO))
-                                     : std::string{});
+                const auto hint = complete >= 3 ? "align.pair_ready" : "align.pair_start_either";
+                auto help = count ? LOCF("align.pair_edit_help",
+                                         pointPickShortcut(input::Action::DELETE_SELECTED),
+                                         pointPickShortcut(input::Action::UNDO),
+                                         pointPickShortcut(input::Action::CANCEL_POLYGON))
+                            : operation->canUndoPointEdit()
+                                ? LOCF("align.pair_recover_help", pointPickShortcut(input::Action::UNDO))
+                                : std::string{};
+                if (unmatched > 1) {
+                    const auto previous = pointPickShortcut(input::Action::ALIGN_PREVIOUS_PAIR);
+                    const auto next = pointPickShortcut(input::Action::ALIGN_NEXT_PAIR);
+                    if (!previous.empty() && !next.empty())
+                        help += "\n" + LOCF("align.pair_choose_help", previous, next);
+                }
+                drawPointPickHud(*overlay, projection, LOC(hint), progress, point_state.getStatusMessage(), help);
             } else {
                 auto projection = pointPickOverlayFrame(
                                       *tool_context_, alignment->compositePanel().value_or(SplitViewPanelId::Right))
@@ -371,7 +375,7 @@ namespace lfs::vis::tools {
                 }
                 projection.info.height -= role_label_space;
                 drawPointPickHud(*overlay, projection, LOC("align.pair_preview"),
-                                 LOCF("align.pair_progress", picked_points.size() / 2),
+                                 progress,
                                  &operation->feedback().summary);
             }
             return;

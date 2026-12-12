@@ -106,6 +106,8 @@ namespace lfs::python {
 
         // Expose Action enum
         nb::enum_<Action>(keymap, "Action")
+            .value("ALIGN_PREVIOUS_PAIR", Action::ALIGN_PREVIOUS_PAIR)
+            .value("ALIGN_NEXT_PAIR", Action::ALIGN_NEXT_PAIR)
             .value("EDITOR_TOGGLE_KIND", Action::EDITOR_TOGGLE_KIND)
             .value("EDITOR_RUN", Action::EDITOR_RUN)
             .value("EDITOR_STOP", Action::EDITOR_STOP)

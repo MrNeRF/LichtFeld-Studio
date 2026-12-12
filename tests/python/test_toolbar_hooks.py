@@ -2829,7 +2829,7 @@ def test_model_alignment_replaces_active_tool_controls_and_refreshes_on_preview(
     def state(linked=False, mode="separate", swap=True, delete=False, undo=False):
         return SimpleNamespace(active=True, preview=lf.ui.get_align_preview(), can_apply=lf.ui.can_apply_align(),
                                linked=linked, display_mode=mode, can_swap_roles=swap,
-                               can_delete_pair=delete, can_undo=undo)
+                               can_delete_pair=delete, can_undo=undo, has_pairs=delete)
 
     lf.ui.get_model_alignment_state = lambda: state()
     lf.ui.set_model_alignment_display = lambda mode: calls.append(mode)
@@ -2851,12 +2851,30 @@ def test_model_alignment_replaces_active_tool_controls_and_refreshes_on_preview(
     assert "align-apply" not in picking
     assert not picking["model-alignment-delete"]["enabled"]
     assert [record["button_id"] for record in snapshot["align_action_buttons"]
-            if record["separator_before"]] == ["align-clear", "model-alignment-cancel"]
+            if record["separator_before"]] == ["align-pairs", "model-alignment-cancel"]
     selection_signature = controller._toolbar_signature(None)
     lf.ui.get_model_alignment_state = lambda: state(delete=True, undo=True)
     assert controller._toolbar_signature(None) != selection_signature
     selected = {record["button_id"]: record for record in controller._gizmo.snapshot()["align_action_buttons"]}
     assert selected["model-alignment-delete"]["enabled"]
+    assert not picking["align-pairs"]["enabled"]
+    assert selected["align-pairs"]["enabled"]
+    lf.ui.tr = lambda key: {
+        "align.pair_menu_complete": "Pair {0} complete",
+        "align.pair_menu_unmatched": "Pair {0} needs a match",
+    }.get(key, key)
+    lf.ui.get_model_alignment_pairs = lambda: [(1, True), (7, False)]
+    lf.ui.get_mouse_screen_pos = lambda: (100, 200)
+    lf.ui.select_model_alignment_pair = lambda number: calls.append(number)
+
+    def choose_unmatched(items, x, y, callback):
+        assert (x, y) == (100, 200)
+        assert [item["label"] for item in items] == ["Pair 1 complete", "Pair 7 needs a match"]
+        callback(items[1]["action"])
+
+    lf.ui.show_context_menu = choose_unmatched
+    controller._on_toolbar_action(None, None, ["model_alignment_pairs", ""])
+    assert calls.pop() == 7
     lf.ui.get_model_alignment_state = lambda: state()
     signature = controller._toolbar_signature(None)
 

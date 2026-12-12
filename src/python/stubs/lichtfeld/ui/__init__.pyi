@@ -2499,6 +2499,9 @@ class ModelAlignmentState:
     def can_swap_roles(self) -> bool: ...
 
     @property
+    def has_pairs(self) -> bool: ...
+
+    @property
     def can_delete_pair(self) -> bool: ...
 
     @property
@@ -2506,6 +2509,12 @@ class ModelAlignmentState:
 
 def get_model_alignment_state() -> ModelAlignmentState:
     """Current model alignment controls with named fields"""
+
+def get_model_alignment_pairs() -> list[tuple[int, bool]]:
+    """Get alignment pair numbers and whether both endpoints are placed"""
+
+def select_model_alignment_pair(arg: int, /) -> None:
+    """Select a numbered alignment pair"""
 
 def swap_model_alignment_roles() -> None:
     """Swap reference and moving model before picking points"""

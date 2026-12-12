@@ -90,43 +90,51 @@ namespace lfs::vis::op {
         }
         edits_.clear();
         feedback_ = {};
-        return PointPickOperator::invoke(ctx, props);
+        const auto result = PointPickOperator::invoke(ctx, props);
+        // The scene graph command starts the session without a viewport press.
+        press_active_ = false;
+        return result;
     }
     void ModelAlignmentOperator::cancel(OperatorContext& ctx) {
         edits_.clear();
         PointPickOperator::cancel(ctx);
         end();
     }
+    const ModelAlignmentOperator::Pair* ModelAlignmentOperator::pairForPoint(const size_t index) const {
+        for (const auto& pair : pairs()) {
+            if (pair.endpoints[0] == index || pair.endpoints[1] == index)
+                return &pair;
+        }
+        return nullptr;
+    }
+
     bool ModelAlignmentOperator::acceptsPointSample(const PointSample& sample, std::optional<int> index) const {
-        const bool incomplete = picked_points_.size() % 2 != 0;
         if (!index)
-            return !incomplete || sample.panel == (pendingPairOnRight() ? SplitViewPanelId::Left : SplitViewPanelId::Right);
-        if (incomplete && static_cast<size_t>(*index) + 1 == picked_points_.size())
-            return sample.panel == (pendingPairOnRight() ? SplitViewPanelId::Right : SplitViewPanelId::Left);
-        const bool right = *index % 2 != 0;
-        return sample.panel == (right ? SplitViewPanelId::Right : SplitViewPanelId::Left);
+            return true;
+        const auto* pair = pairForPoint(static_cast<size_t>(*index));
+        return pair && pair->endpoints[splitViewPanelIndex(sample.panel)] == static_cast<size_t>(*index);
+    }
+
+    size_t ModelAlignmentOperator::completePairCount() const {
+        return std::count_if(pairs().begin(), pairs().end(), [](const Pair& pair) { return pair.complete(); });
     }
 
     std::optional<glm::mat4> ModelAlignmentOperator::computePairPreviewTransform() const {
-        if (!hasEnoughAlignmentPairs(picked_points_.size()))
-            return std::nullopt;
         std::vector<glm::dvec3> source, target;
-        source.reserve(picked_points_.size() / 2);
-        target.reserve(picked_points_.size() / 2);
-        for (size_t i = 0; i < picked_points_.size(); i += 2) {
-            target.emplace_back(picked_points_[i]);
-            source.emplace_back(picked_points_[i + 1]);
+        for (const auto& pair : pairs()) {
+            if (!pair.complete())
+                continue;
+            target.emplace_back(picked_points_[*pair.endpoints[0]]);
+            source.emplace_back(picked_points_[*pair.endpoints[1]]);
         }
+        if (source.size() < 3)
+            return std::nullopt;
         const auto fit = computePairAlignment(source, target, true);
         return fit ? std::optional<glm::mat4>(glm::mat4(*fit)) : std::nullopt;
     }
 
     void ModelAlignmentOperator::reportPairFitFailure() const {
-        const auto count = picked_points_.size();
-        setStatus(hasEnoughAlignmentPairs(count) ? "align.pair_degenerate"
-                  : count % 2 != 0               ? "align.pair_finish"
-                                                 : "align.pair_incomplete",
-                  3.0);
+        setStatus(completePairCount() >= 3 ? "align.pair_degenerate" : "align.pair_incomplete", 3.0);
     }
 
     void ModelAlignmentOperator::publishPairPreviewFeedback(const glm::mat4& transform) {
@@ -135,9 +143,13 @@ namespace lfs::vis::op {
         double largest_squared_error = 0.0;
         double squared_coordinate_scale = 0.0;
         size_t largest_error_index = 0;
-        for (size_t i = 0; i < points.size(); i += 2) {
+        size_t largest_error_slot = 0;
+        for (const auto& pair : pairs()) {
+            if (!pair.complete())
+                continue;
+            const size_t i = *pair.endpoints[0];
             const glm::dvec3 reference(points[i]);
-            const glm::dvec3 mobile(transform * glm::vec4(points[i + 1], 1.0f));
+            const glm::dvec3 mobile(transform * glm::vec4(points[*pair.endpoints[1]], 1.0f));
             const auto delta = reference - mobile;
             const double error = glm::dot(delta, delta);
             squared_error += error;
@@ -146,9 +158,10 @@ namespace lfs::vis::op {
             if (error > largest_squared_error) {
                 largest_squared_error = error;
                 largest_error_index = i;
+                largest_error_slot = pair.slot;
             }
         }
-        const auto pair_count = points.size() / 2;
+        const auto pair_count = completePairCount();
         const double mean_squared_error = squared_error / static_cast<double>(pair_count);
         // Suppress ties and residuals at the precision of the viewport coordinates.
         constexpr double float_tolerance = 8.0 * std::numeric_limits<float>::epsilon();
@@ -158,7 +171,7 @@ namespace lfs::vis::op {
         const auto rms = std::sqrt(mean_squared_error);
         feedback_ = {
             .focus = distinct ? std::optional{static_cast<int>(largest_error_index)} : std::nullopt,
-            .summary = distinct ? LOCF("align.pair_fit_worst", scale, rms, largest_error_index / 2 + 1)
+            .summary = distinct ? LOCF("align.pair_fit_worst", scale, rms, largest_error_slot + 1)
                                 : LOCF("align.pair_fit", scale, rms),
         };
     }
@@ -178,37 +191,105 @@ namespace lfs::vis::op {
         pair_edit_ = std::move(edit.pair);
         syncPickedPointsToServices();
     }
-    size_t ModelAlignmentOperator::nextPointColorSlot() const {
-        if (picked_points_.size() % 2 != 0)
-            return pair_edit_.colors.back();
+    const ModelAlignmentOperator::Pair* ModelAlignmentOperator::targetPair(const SplitViewPanelId panel) const {
+        const auto side = splitViewPanelIndex(panel);
+        const Pair* first = nullptr;
+        for (const auto& pair : pairs()) {
+            if (pair.endpoints[side])
+                continue;
+            if (pair.slot == pair_edit_.target_slot)
+                return &pair;
+            if (!first || pair.slot < first->slot)
+                first = &pair;
+        }
+        return first;
+    }
+
+    size_t ModelAlignmentOperator::nextPointColorSlot(const SplitViewPanelId panel) const {
+        if (const auto* pair = targetPair(panel))
+            return pair->slot;
         size_t slot = 0;
-        while (std::find(pair_edit_.colors.begin(), pair_edit_.colors.end(), slot) != pair_edit_.colors.end())
+        for (const auto& pair : pairs()) {
+            if (pair.slot != slot)
+                break;
             ++slot;
+        }
         return slot;
     }
 
-    void ModelAlignmentOperator::appendPickedPoint(const PointSample& sample) {
-        const bool completes_right_first = pair_edit_.pending_right;
-        if (picked_points_.size() % 2 == 0)
-            pair_edit_.colors.push_back(nextPointColorSlot());
-        PointPickOperator::appendPickedPoint(sample);
-        if (completes_right_first) {
-            std::iter_swap(picked_points_.end() - 2, picked_points_.end() - 1);
-            --*selected_point_;
-        }
-        pair_edit_.pending_right = picked_points_.size() % 2 != 0 && sample.panel == SplitViewPanelId::Right;
+    void ModelAlignmentOperator::pointSelected(const size_t index) {
+        if (const auto* pair = pending_pick_ ? nullptr : pairForPoint(index))
+            pair_edit_.target_slot = pair->slot;
     }
-    void ModelAlignmentOperator::erasePickedPoint(size_t index, bool selected) {
-        const size_t first = selected ? index - index % 2 : index;
-        if (selected || index % 2 == 0) {
-            const auto pair = first / 2;
-            if (pair < pair_edit_.colors.size())
-                pair_edit_.colors.erase(pair_edit_.colors.begin() + pair);
+
+    void ModelAlignmentOperator::selectPair(const size_t slot) {
+        if (!session_ || press_active_ || pending_pick_ || pointEditingBlocked())
+            return;
+        const auto pair = std::ranges::find(pairs(), slot, &Pair::slot);
+        if (pair == pairs().end())
+            return;
+        const auto index = pair->endpoints[0] ? *pair->endpoints[0] : *pair->endpoints[1];
+        selected_point_ = static_cast<int>(index);
+        pointSelected(index);
+        syncPickedPointsToServices();
+    }
+
+    void ModelAlignmentOperator::cyclePair(const SplitViewPanelId panel, const int direction) {
+        const auto* current = targetPair(panel);
+        if (!current || press_active_ || pending_pick_ || pointEditingBlocked())
+            return;
+        const auto side = splitViewPanelIndex(panel);
+        const Pair* next = nullptr;
+        const Pair* wrap = nullptr;
+        for (const auto& pair : pairs()) {
+            if (pair.endpoints[side])
+                continue;
+            const auto before = [direction](size_t a, size_t b) { return direction > 0 ? a < b : a > b; };
+            if (!wrap || before(pair.slot, wrap->slot))
+                wrap = &pair;
+            if (before(current->slot, pair.slot) && (!next || before(pair.slot, next->slot)))
+                next = &pair;
         }
-        if (!selected || first + 1 == picked_points_.size())
-            pair_edit_.pending_right = false;
-        const auto last = std::min(picked_points_.size(), first + (selected ? 2u : 1u));
-        picked_points_.erase(picked_points_.begin() + first, picked_points_.begin() + last);
+        selectPair((next ? next : wrap)->slot);
+    }
+
+    void ModelAlignmentOperator::appendPickedPoint(const PointSample& sample) {
+        const auto slot = nextPointColorSlot(sample.panel);
+        auto& all = pair_edit_.pairs;
+        auto pair = std::ranges::lower_bound(all, slot, {}, &Pair::slot);
+        if (pair == all.end() || pair->slot != slot)
+            pair = all.insert(pair, Pair{slot, {}});
+        pair->endpoints[splitViewPanelIndex(sample.panel)] = picked_points_.size();
+        if (pair->complete())
+            pair_edit_.target_slot.reset();
+        PointPickOperator::appendPickedPoint(sample);
+    }
+
+    void ModelAlignmentOperator::erasePickedPoint(const size_t index, const bool selected) {
+        auto& all = pair_edit_.pairs;
+        const auto* pair = pairForPoint(index);
+        if (!pair)
+            return;
+        auto removed = pair->endpoints;
+        if (!selected)
+            removed[removed[0] == index ? 1 : 0].reset();
+        if (removed[0] && removed[1] && *removed[0] < *removed[1])
+            std::swap(removed[0], removed[1]);
+        for (const auto point : removed) {
+            if (!point)
+                continue;
+            picked_points_.erase(picked_points_.begin() + *point);
+            for (auto& entry : all) {
+                for (auto& endpoint : entry.endpoints) {
+                    if (endpoint == point)
+                        endpoint.reset();
+                    else if (endpoint && *endpoint > *point)
+                        --*endpoint;
+                }
+            }
+        }
+        std::erase_if(all, [](const Pair& entry) { return !entry.endpoints[0] && !entry.endpoints[1]; });
+        pair_edit_.target_slot.reset();
     }
     std::optional<OperatorResult> ModelAlignmentOperator::prepareModal(OperatorContext& ctx) {
         auto* renderer = services().renderingOrNull();
@@ -263,6 +344,22 @@ namespace lfs::vis::op {
     }
 
     OperatorResult ModelAlignmentOperator::handleToolAction(OperatorContext& ctx, const input::Action action) {
+        if (action == input::Action::ALIGN_PREVIOUS_PAIR || action == input::Action::ALIGN_NEXT_PAIR) {
+            if (pointEditingBlocked() || !session_)
+                return OperatorResult::PASS_THROUGH;
+            const auto* event = ctx.event();
+            const auto* input = event ? event->as<ActionEvent>() : nullptr;
+            const auto* renderer = services().renderingOrNull();
+            const auto* gui = services().guiOrNull();
+            if (!input || !renderer || !gui)
+                return OperatorResult::PASS_THROUGH;
+            const auto panel = renderer->resolveViewerPanel(*session_->primary_viewport, gui->getViewportPos(),
+                                                            gui->getViewportSize(), glm::vec2(input->position));
+            if (!panel || !panel->valid())
+                return OperatorResult::PASS_THROUGH;
+            cyclePair(panel->panel, action == input::Action::ALIGN_NEXT_PAIR ? 1 : -1);
+            return OperatorResult::RUNNING_MODAL;
+        }
         if (blocksSceneAction(action))
             return OperatorResult::RUNNING_MODAL;
         if (action == input::Action::REDO)
@@ -474,8 +571,9 @@ namespace lfs::vis::op {
         if (!session_)
             return result;
         result.active = true;
+        result.has_pairs = !pairs().empty();
         result.preview = session_->preview.has_value();
-        result.can_apply = hasEnoughAlignmentPairs(picked_points_.size());
+        result.can_apply = completePairCount() >= 3;
         result.linked = session_->linked && session_->display_mode != ModelAlignmentDisplayMode::Wipe;
         result.display_mode = session_->display_mode;
         const auto* manager = services().sceneOrNull();

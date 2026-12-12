@@ -876,8 +876,14 @@ namespace lfs::vis::op {
             operation_.syncPickedPointsToServices();
         }
 
+        void choosePairAtPoint(const size_t index) {
+            operation_.pointSelected(index);
+        }
+
         void addPairPoint(const glm::vec3 point) {
-            operation_.picked_points_.push_back(point);
+            const auto selected = operation_.selected_point_;
+            operation_.appendPickedPoint({.world = point, .panel = operation_.picked_points_.size() % 2 ? SplitViewPanelId::Right : SplitViewPanelId::Left});
+            operation_.selected_point_ = selected;
             operation_.syncPickedPointsToServices();
         }
 
@@ -903,8 +909,9 @@ namespace lfs::vis::op {
             ASSERT_EQ(operation_.invoke(*context_, properties), OperatorResult::RUNNING_MODAL);
             ASSERT_TRUE(operation_.session());
             if (with_points) {
-                operation_.picked_points_ = {{0, 0, 0}, {0, 0, 0}, {2, 0, 0}, {1, 0, 0}, {0, 2, 0}, {0, 1, 0}};
-                operation_.syncPickedPointsToServices();
+                for (const glm::vec3 point : {glm::vec3(0), glm::vec3(0), glm::vec3(2, 0, 0),
+                                              glm::vec3(1, 0, 0), glm::vec3(0, 2, 0), glm::vec3(0, 1, 0)})
+                    addPairPoint(point);
             }
         }
 
@@ -1311,8 +1318,11 @@ namespace lfs::vis::op {
         ASSERT_FALSE(HasFatalFailure());
         const auto original = manager_->getNodeTransform("mobile");
         addPairPoint({0, 0, 3});
-        EXPECT_EQ(action(PointPickState::UiAction::Apply), OperatorResult::RUNNING_MODAL);
+        action(PointPickState::UiAction::TogglePreview);
+        ASSERT_TRUE(previewEnabled());
+        EXPECT_NEAR(glm::length(glm::vec3((*operation_.session()->preview)[0])), 2.0f, 1e-5f);
         EXPECT_EQ(manager_->getNodeTransform("mobile"), original);
+        action(PointPickState::UiAction::TogglePreview);
 
         addPairPoint({0, 0, 1});
         action(PointPickState::UiAction::TogglePreview);
@@ -1327,6 +1337,35 @@ namespace lfs::vis::op {
         EXPECT_EQ(action(PointPickState::UiAction::Apply), OperatorResult::FINISHED);
         EXPECT_NEAR(glm::length(glm::vec3(manager_->getNodeTransform("mobile")[0])), 2.0f, 1e-5f);
         EXPECT_EQ(undoHistory().undoCount(), 1u);
+    }
+
+    TEST_F(ModelAlignmentTest, CompletesPointsPlacedOnOneSideInChosenOrder) {
+        pair_rendering_ = std::make_unique<RenderingManager>();
+        startPairAlignment(*pair_rendering_, false);
+        ASSERT_FALSE(HasFatalFailure());
+        const std::array points{glm::vec3(0), glm::vec3(1, 0, 0), glm::vec3(0, 1, 0), glm::vec3(0, 0, 1)};
+        using enum SplitViewPanelId;
+        for (const auto point : points)
+            ASSERT_TRUE(sample(2.0f * point, Left));
+        EXPECT_EQ(operation_.completePairCount(), 0u);
+        EXPECT_EQ(operation_.nextPointColorSlot(Right), 0u);
+        operation_.cyclePair(Right, -1);
+        EXPECT_EQ(operation_.nextPointColorSlot(Right), 3u);
+        ASSERT_TRUE(sample(points[3], Right));
+        ASSERT_TRUE(sample(points[0], Right));
+        choosePairAtPoint(2);
+        EXPECT_EQ(operation_.nextPointColorSlot(Right), 2u);
+        ASSERT_TRUE(sample(points[2], Right));
+        ASSERT_TRUE(operation_.state().can_apply);
+        EXPECT_EQ(operation_.completePairCount(), 3u);
+        EXPECT_FALSE(sample(points[2], Left, 6));
+        EXPECT_EQ(bound(input::Action::UNDO), OperatorResult::RUNNING_MODAL);
+        EXPECT_EQ(operation_.completePairCount(), 2u);
+        EXPECT_EQ(operation_.nextPointColorSlot(Right), 2u);
+        ASSERT_TRUE(sample(points[2], Right));
+        ASSERT_TRUE(sample(points[1], Right));
+        EXPECT_EQ(action(PointPickState::UiAction::Apply), OperatorResult::FINISHED);
+        EXPECT_NEAR(glm::length(glm::vec3(manager_->getNodeTransform("mobile")[0])), 2.0f, 1e-5f);
     }
 
     TEST_F(ModelAlignmentTest, ExternalMobileEditSupersedesThePreview) {
@@ -1391,13 +1430,13 @@ namespace lfs::vis::op {
             return operators().dispatchModalEvent({.type = ModalEvent::Type::ACTION,
                                                    .data = ActionEvent{.action = input::Action::UNDO}});
         };
-        const auto first_preview_slot = active->nextPointColorSlot();
+        const auto first_preview_slot = active->nextPointColorSlot(SplitViewPanelId::Left);
         ASSERT_TRUE(sample({0, 0, 0}, SplitViewPanelId::Right));
-        EXPECT_TRUE(active->pendingPairOnRight());
-        EXPECT_EQ(active->nextPointColorSlot(), first_preview_slot);
+        EXPECT_FALSE(active->pairs().back().endpoints[0]);
+        EXPECT_EQ(active->nextPointColorSlot(SplitViewPanelId::Left), first_preview_slot);
         ASSERT_TRUE(sample({1, 0, 0}, SplitViewPanelId::Left));
-        EXPECT_EQ(active->pairColorSlots().back(), first_preview_slot);
-        EXPECT_EQ(active->pointState().getPickedPoints().front(), glm::vec3(1, 0, 0));
+        EXPECT_EQ(active->pairs().back().slot, first_preview_slot);
+        EXPECT_EQ(active->pointState().getPickedPoints()[*active->pairs().front().endpoints[0]], glm::vec3(1, 0, 0));
         EXPECT_FALSE(undoHistory().canUndo());
         EXPECT_FALSE(operators().poll(BuiltinOp::Undo));
         EXPECT_FALSE(operators().poll(BuiltinOp::Redo));
@@ -1405,18 +1444,24 @@ namespace lfs::vis::op {
         EXPECT_FALSE(undoHistory().redo().success);
         EXPECT_EQ(undo(), OperatorResult::RUNNING_MODAL);
         EXPECT_EQ(active->pointState().getPickedPoints().size(), 1u);
-        EXPECT_TRUE(active->pendingPairOnRight());
+        EXPECT_FALSE(active->pairs().back().endpoints[0]);
         EXPECT_EQ(undo(), OperatorResult::RUNNING_MODAL);
         EXPECT_TRUE(active->pointState().getPickedPoints().empty());
         for (auto point : {glm::vec3(0), glm::vec3(1, 0, 0), glm::vec3(0, 1, 0)}) {
-            const auto preview_slot = active->nextPointColorSlot();
+            const auto preview_slot = active->nextPointColorSlot(SplitViewPanelId::Left);
             ASSERT_TRUE(sample(point * 2.0f, SplitViewPanelId::Left));
-            EXPECT_EQ(active->nextPointColorSlot(), preview_slot);
+            EXPECT_EQ(active->nextPointColorSlot(SplitViewPanelId::Right), preview_slot);
             ASSERT_TRUE(sample(point, SplitViewPanelId::Right));
-            EXPECT_EQ(active->pairColorSlots().back(), preview_slot);
+            EXPECT_EQ(active->pairs().back().slot, preview_slot);
         }
         const auto points = active->pointState().getPickedPoints();
-        const auto colors = active->pairColorSlots();
+        const auto color_slots = [&] {
+            std::vector<size_t> slots;
+            for (const auto& pair : active->pairs())
+                slots.push_back(pair.slot);
+            return slots;
+        };
+        const auto colors = color_slots();
         ASSERT_TRUE(sampleFor(*active, {3, 0, 0}, SplitViewPanelId::Left, 2));
         ASSERT_TRUE(sampleFor(*active, {4, 0, 0}, SplitViewPanelId::Left, 2));
         EXPECT_EQ(undo(), OperatorResult::RUNNING_MODAL);
@@ -1425,11 +1470,11 @@ namespace lfs::vis::op {
         active->pointState().requestUiAction(PointPickState::UiAction::DeleteSelected);
         EXPECT_EQ(operators().dispatchModalEvent({}), OperatorResult::RUNNING_MODAL);
         EXPECT_EQ(active->pointState().getPickedPoints().size(), 4u);
-        EXPECT_EQ(active->pairColorSlots(), (std::vector<size_t>{colors[0], colors[2]}));
-        EXPECT_EQ(active->nextPointColorSlot(), colors[1]);
+        EXPECT_EQ(color_slots(), (std::vector<size_t>{colors[0], colors[2]}));
+        EXPECT_EQ(active->nextPointColorSlot(SplitViewPanelId::Left), colors[1]);
         EXPECT_EQ(undo(), OperatorResult::RUNNING_MODAL);
         EXPECT_EQ(active->pointState().getPickedPoints(), points);
-        EXPECT_EQ(active->pairColorSlots(), colors);
+        EXPECT_EQ(color_slots(), colors);
         active->pointState().requestUiAction(PointPickState::UiAction::Clear);
         EXPECT_EQ(operators().dispatchModalEvent({}), OperatorResult::RUNNING_MODAL);
         EXPECT_TRUE(active->pointState().getPickedPoints().empty());

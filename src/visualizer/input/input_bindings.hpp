@@ -205,6 +205,8 @@ namespace lfs::vis::input {
         CAPTURE_MASK_BRUSH,
         CAPTURE_MASK_ERASE,
         CAPTURE_EXCLUDE_SPAN,
+        ALIGN_PREVIOUS_PAIR,
+        ALIGN_NEXT_PAIR,
     };
 
     enum class ShortcutScope : uint8_t {
