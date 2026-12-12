@@ -161,9 +161,7 @@ namespace lfs::python {
 
     void register_slam(nb::module_& module) {
         module.def("_scene_epoch", &slamSceneEpoch);
-        module.def("_validate_work_directory", [](const std::string& path) {
-            (void)validateSlamWorkDirectory(path);
-        }, nb::arg("path"));
+        module.def("_validate_work_directory", [](const std::string& path) { (void)validateSlamWorkDirectory(path); }, nb::arg("path"));
         module.attr("MOGE_PRODUCTION_TOKENS") = lfs::core::nn::models::kMogeProductionTokens;
         module.def(
             "inspect_recording",
