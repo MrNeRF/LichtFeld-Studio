@@ -5601,13 +5601,13 @@ namespace lfs::core {
 
         const bool group_visible = group_node->visible;
         const auto splats = collectGroupMergeInputs(*this, group_id);
-        if (splats.empty()) {
-            LOG_WARN("Cannot merge '{}': no compatible splats in the group", group_name);
+        if (!splats) {
+            LOG_WARN("Cannot merge '{}': {}", group_name, splats.error());
             return {};
         }
         const auto removal_plan = planGroupMergeRemoval(*this, group_id);
         const NodeId parent_id = group_node->parent_id;
-        auto merged = mergeSplatsWithTransforms(splats, MergeStorageMode::CloneGroupPlayback);
+        auto merged = mergeSplatsWithTransforms(*splats, MergeStorageMode::CloneGroupPlayback);
         if (!merged) {
             return "";
         }
@@ -5640,7 +5640,7 @@ namespace lfs::core {
         const MergeStorageMode storage_mode,
         const int sh_degree_limit) {
         if (splats.empty() ||
-            (storage_mode == MergeStorageMode::CloneGroupPlayback && !hasCompatibleGroupMergePlayback(splats))) {
+            (storage_mode == MergeStorageMode::CloneGroupPlayback && !validateGroupMergePlayback(splats))) {
             return nullptr;
         }
 
@@ -5848,7 +5848,7 @@ namespace lfs::core {
 
         std::shared_ptr<std::vector<TemporalSplatRow>> motion;
         std::shared_ptr<TemporalPlaybackTimeline> playback;
-        bool has_surviving_motion = false;
+        size_t motion_capacity = 0;
         if (temporal != splats.end()) {
             motion = std::make_shared<std::vector<TemporalSplatRow>>();
             const auto timed = std::ranges::find_if(splats, [](const auto& entry) { return entry.first->playback_timeline != nullptr; });
@@ -5860,15 +5860,19 @@ namespace lfs::core {
                 playback->opacity_cutoff = source.opacity_cutoff;
             }
         }
-        const auto append_playback = [&](const SplatData& piece) {
+        const auto append_playback = [&](const SplatData& piece, const size_t row_offset) {
             if (!motion)
                 return;
+            TemporalSplatRow still{};
+            still[temporal_row::motion_tag] = 1.0;
             if (piece.temporal_rows) {
-                has_surviving_motion = true;
+                // Materialize the static prefix only when the first animated row survives.
+                if (motion->empty()) {
+                    motion->reserve(motion_capacity);
+                    motion->resize(row_offset, still);
+                }
                 motion->insert(motion->end(), piece.temporal_rows->begin(), piece.temporal_rows->end());
-            } else {
-                TemporalSplatRow still{};
-                still[temporal_row::motion_tag] = 1.0;
+            } else if (!motion->empty()) {
                 motion->insert(motion->end(), piece.size(), still);
             }
             if (!playback)
@@ -5883,7 +5887,7 @@ namespace lfs::core {
             }
         };
         const auto finish_merge = [&](std::unique_ptr<SplatData> result) {
-            if (has_surviving_motion) {
+            if (motion && !motion->empty()) {
                 result->temporal_rows = std::move(motion);
                 result->temporal_time_range = temporal->first->temporal_time_range;
                 if (playback && !playback->clips.empty())
@@ -5947,7 +5951,7 @@ namespace lfs::core {
                 return nullptr;
             }
             if (motion)
-                motion->reserve(total_visible);
+                motion_capacity = total_visible;
 
             const auto dst_layout_rest = sh_rest_coefficients_for_degree(max_storage_sh);
             lfs::core::Tensor means = lfs::core::Tensor::empty({total_visible, 3}, device);
@@ -5971,7 +5975,7 @@ namespace lfs::core {
                     continue;
                 }
                 ensure_float_swizzled_shN(*piece);
-                append_playback(*piece);
+                append_playback(*piece, offset);
                 const size_t visible = static_cast<size_t>(piece->size());
 
                 means.slice(0, offset, offset + visible).copy_from(piece->means_raw());
@@ -6034,7 +6038,7 @@ namespace lfs::core {
             for (const auto& [model, _] : splats) {
                 total_rows += model->has_deleted_mask() ? model->visible_count() : model->size();
             }
-            motion->reserve(total_rows);
+            motion_capacity = total_rows;
         }
 
         for (const auto& [model, world_transform] : splats) {
@@ -6053,7 +6057,7 @@ namespace lfs::core {
 
             // Translation/scale-only transforms leave q16 SH in place; decode here.
             ensure_float_swizzled_shN(*transformed);
-            append_playback(*transformed);
+            append_playback(*transformed, total_count);
 
             means_list.push_back(transformed->means_raw().clone());
             sh0_list.push_back(transformed->sh0_raw().clone());

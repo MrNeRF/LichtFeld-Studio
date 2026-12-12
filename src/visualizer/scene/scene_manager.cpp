@@ -6809,8 +6809,8 @@ namespace lfs::vis {
         }
 
         const auto splats = core::collectGroupMergeInputs(scene_, group_id);
-        if (splats.empty()) {
-            LOG_WARN("Cannot merge '{}': no compatible splats in the group", group_name);
+        if (!splats) {
+            LOG_WARN("Cannot merge '{}': {}", group_name, splats.error());
             return {};
         }
 
@@ -6865,7 +6865,7 @@ namespace lfs::vis {
 
         std::unique_ptr<core::SplatData> merged_model;
         try {
-            merged_model = core::Scene::mergeSplatsWithTransforms(splats, core::Scene::MergeStorageMode::CloneGroupPlayback);
+            merged_model = core::Scene::mergeSplatsWithTransforms(*splats, core::Scene::MergeStorageMode::CloneGroupPlayback);
         } catch (const core::MemoryAllocationError& error) {
             LOG_ERROR("Failed to merge group '{}': {}", group_name, error.what());
             try {
@@ -6962,7 +6962,12 @@ namespace lfs::vis {
                                             scene_.getRootNodes(), history_options_with_payload);
             return {};
         }
-        assert(scene_.getNodeById(merged_id));
+        const auto* merged_node = scene_.getNodeById(merged_id);
+        assert(merged_node);
+        if (merged_node->model && merged_node->model->has_temporal_motion()) {
+            if (auto* gui = services().sceneOrNull() == this ? services().guiOrNull() : nullptr)
+                gui->sequencerUI().transferMergedTemporalPreview(uuids_to_remove, merged_node->uuid);
+        }
         selection_.invalidateNodeMask();
 
         emit_removed_events();

@@ -3111,7 +3111,18 @@ namespace lfs::vis {
         const auto still_uuid = scene.getNodeById(still)->uuid;
         const auto second_uuid = scene.getNodeById(second)->uuid;
 
+        auto& sequencer = viewer.getGuiManager()->sequencerUI();
+        manager.selectNode("Second");
+        sequencer.tickPlaybackBeforeSceneRender();
+        ASSERT_TRUE(sequencer.applyPlySourceTransport(first_uuid, {.frame = 3}));
+        ASSERT_TRUE(sequencer.applyPlySourceTransport(second_uuid, {.frame = 37, .fps = 48.0f, .reverse = true}));
         ASSERT_EQ(manager.mergeGroupNode(group), "Group");
+        sequencer.tickPlaybackBeforeSceneRender();
+        const auto transport = sequencer.plySourceTransport(scene.getNode("Group")->uuid);
+        ASSERT_TRUE(transport);
+        EXPECT_EQ(transport->requested_frame, 37u);
+        EXPECT_FLOAT_EQ(transport->fps, 48.0f);
+        EXPECT_TRUE(transport->reverse);
         const auto verify = [&] {
             const auto* node = scene.getNode("Group");
             ASSERT_NE(node, nullptr);
@@ -3171,6 +3182,25 @@ namespace lfs::vis {
         EXPECT_EQ(scene.getNodeById(group)->children, order);
         EXPECT_FALSE(op::undoHistory().canUndo());
 
+        auto& second_model = *scene.getNodeById(order.back())->model;
+        second_model.temporal_time_range->last_seconds = 1.0;
+        auto pose = glm::mat4(1.0f);
+        pose[0].x = 2.0f;
+        scene.setNodeTransform(order.back(), pose);
+        EXPECT_TRUE(manager.mergeGroupNode(group).empty());
+        scene.setNodeTransform(order.back(), glm::mat4(1.0f));
+        auto timeline = std::make_shared<core::TemporalPlaybackTimeline>();
+        timeline->fps = 2.0;
+        timeline->frames = 3;
+        timeline->opacity_cutoff = 0.05;
+        timeline->clips.push_back({0, 3, 0, 3, 0, 0, 0, true});
+        timeline->groups.push_back({1, 0});
+        ASSERT_TRUE(timeline->valid(1, 0.0, 1.0));
+        second_model.playback_timeline = timeline;
+        EXPECT_TRUE(manager.mergeGroupNode(group).empty());
+        EXPECT_EQ(scene.getNodeById(group)->children, order);
+        EXPECT_FALSE(op::undoHistory().canUndo());
+
         const auto other = scene.addGroup("Sequence group");
         const auto sequence = scene.addPlySequence("Sequence", other, 3);
         scene.addSplat("Resident", lfs::test::licht::make_splat(1), sequence);
@@ -3178,6 +3208,30 @@ namespace lfs::vis {
         EXPECT_TRUE(scene.mergeGroup(other).empty());
         EXPECT_EQ(scene.getNodeById(sequence)->children.size(), 1u);
         EXPECT_FALSE(op::undoHistory().canUndo());
+    }
+
+    TEST_F(SequencerFrameDemandTest, MergeGroupPreservesStaticPrefixAndUnclippedMotion) {
+        VisualizerImpl viewer(projectOptions());
+        auto& scene = viewer.getSceneManager()->getScene();
+        const auto group = scene.addGroup("Group");
+        scene.addSplat("Background", lfs::test::licht::make_splat(3), group);
+        auto temporal = lfs::test::licht::make_splat(1);
+        temporal->temporal_time_range = core::TemporalSplatTimeRange{0.0, 1.0};
+        auto motion = std::make_shared<std::vector<core::TemporalSplatRow>>(1);
+        motion->front()[0] = 0.75;
+        temporal->temporal_rows = motion;
+        scene.addSplat("Animated", std::move(temporal), group);
+        ASSERT_EQ(scene.mergeGroup(group), "Group");
+        const auto* node = scene.getNode("Group");
+        ASSERT_NE(node, nullptr);
+        ASSERT_NE(node->model, nullptr);
+        ASSERT_TRUE(node->model->has_temporal_motion());
+        const auto& rows = *node->model->temporal_rows;
+        ASSERT_EQ(rows.size(), 4u);
+        for (size_t i = 0; i < 3; ++i)
+            EXPECT_DOUBLE_EQ(rows[i][core::temporal_row::motion_tag], 1.0);
+        EXPECT_EQ(rows.back(), motion->front());
+        EXPECT_FALSE(node->model->playback_timeline);
     }
 
     TEST_F(SequencerFrameDemandTest, MergeGroupWithOnlyDeletedMotionProducesStaticSplat) {

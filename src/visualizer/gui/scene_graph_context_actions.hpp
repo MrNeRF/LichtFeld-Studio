@@ -35,7 +35,7 @@ namespace lfs::vis::gui {
     }
 
     [[nodiscard]] inline bool showGroupMergeAction(const core::Scene& scene, const core::NodeId id) {
-        return !core::collectGroupMergeInputs(scene, id).empty();
+        return core::collectGroupMergeInputs(scene, id).has_value();
     }
 
 } // namespace lfs::vis::gui

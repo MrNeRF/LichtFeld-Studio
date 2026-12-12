@@ -1250,6 +1250,33 @@ namespace lfs::vis::gui {
                (trainer && trainer->isRunning());
     }
 
+    void SequencerUIManager::transferMergedTemporalPreview(const std::vector<core::Uuid>& sources, const core::Uuid& merged) {
+        // Prefer the active source, then an independent preview, then the first saved position.
+        std::optional<core::Uuid> source;
+        for (const auto& uuid : sources) {
+            if (uuid == temporal_target_) {
+                source = uuid;
+                break;
+            }
+            if (!source && temporal_positions_.contains(uuid))
+                source = uuid;
+            if (source_previews_.contains(uuid) && (!source || !source_previews_.contains(*source)))
+                source = uuid;
+        }
+        if (!source)
+            return;
+
+        if (auto position = temporal_positions_.extract(*source)) {
+            position.key() = merged;
+            temporal_positions_.insert(std::move(position));
+        }
+        if (auto preview = source_previews_.extract(*source)) {
+            preview.key() = merged;
+            source_previews_.insert(std::move(preview));
+        }
+        ++source_transport_revision_;
+    }
+
     void SequencerUIManager::yieldSourceToTimeline(const core::Uuid& uuid) {
         if (auto preview = source_previews_.find(uuid);
             preview != source_previews_.end() && preview->second.owns_playhead) {

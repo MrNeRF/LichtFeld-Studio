@@ -6,59 +6,68 @@
 #include "core/scene.hpp"
 #include "core/splat_data_transform.hpp"
 
+#include <expected>
 #include <limits>
 
 namespace lfs::core {
 
     using GroupMergeInputs = std::vector<std::pair<const SplatData*, glm::mat4>>;
 
-    [[nodiscard]] inline bool hasCompatibleGroupMergePlayback(const GroupMergeInputs& inputs) {
+    [[nodiscard]] inline std::expected<void, const char*> validateGroupMergePlayback(const GroupMergeInputs& inputs) {
         const TemporalSplatTimeRange* range = nullptr;
         const TemporalPlaybackTimeline* timeline = nullptr;
         bool has_unclipped_motion = false;
         size_t clip_count = 0;
         for (const auto& [model, pose] : inputs) {
             if (!model)
-                return false;
+                return std::unexpected("missing splat model");
             if (!model->temporal_time_range && !model->temporal_rows && !model->playback_timeline)
                 continue;
-            if (!model->has_temporal_motion() || !model->temporal_time_range->valid() ||
-                !supports_temporal_splat_transform(pose) || model->lod_tree)
-                return false;
+            if (!model->has_temporal_motion() || !model->temporal_time_range->valid())
+                return std::unexpected("incomplete temporal motion or invalid time range");
+            if (!supports_temporal_splat_transform(pose))
+                return std::unexpected("unsupported temporal transform");
+            if (model->lod_tree)
+                return std::unexpected("temporal LOD model");
             const auto& time = *model->temporal_time_range;
             if (range && (range->first_seconds != time.first_seconds || range->last_seconds != time.last_seconds))
-                return false;
+                return std::unexpected("different time ranges");
             range = &time;
             if (const auto& clip = model->playback_timeline) {
                 if (!clip->valid(model->size(), time.first_seconds, time.last_seconds) ||
                     clip->clips.size() > static_cast<size_t>(std::numeric_limits<int>::max()) - clip_count ||
                     (timeline && (timeline->fps != clip->fps || timeline->frames != clip->frames ||
                                   timeline->opacity_cutoff != clip->opacity_cutoff)))
-                    return false;
+                    return std::unexpected("invalid or incompatible clip timing or opacity cutoff");
                 clip_count += clip->clips.size();
                 timeline = clip.get();
             } else {
                 has_unclipped_motion = true;
             }
         }
-        return !has_unclipped_motion || !timeline || timeline->opacity_cutoff == 0.0;
+        if (has_unclipped_motion && timeline && timeline->opacity_cutoff != 0.0)
+            return std::unexpected("unclipped motion would inherit an opacity cutoff");
+        return {};
     }
 
-    [[nodiscard]] inline GroupMergeInputs collectGroupMergeInputs(const Scene& scene, const NodeId group) {
+    [[nodiscard]] inline std::expected<GroupMergeInputs, const char*> collectGroupMergeInputs(const Scene& scene, const NodeId group) {
         const auto* root = scene.getNodeById(group);
         if (!root || root->type != NodeType::GROUP)
-            return {};
+            return std::unexpected("expected a group");
 
         for (auto parent = scene.getNodeById(root->parent_id); parent; parent = scene.getNodeById(parent->parent_id)) {
             if (parent->type == NodeType::PLY_SEQUENCE)
-                return {};
+                return std::unexpected("group belongs to a numbered sequence");
         }
 
         GroupMergeInputs inputs;
+        const char* rejection = nullptr;
         const auto visit = [&](const auto& self, const SceneNode& node, const glm::mat4& parent) -> bool {
             // Resident frames are only a subset of a numbered source.
-            if (node.type == NodeType::PLY_SEQUENCE || node.locked)
+            if (node.type == NodeType::PLY_SEQUENCE || node.locked) {
+                rejection = node.locked ? "locked node" : "group contains a numbered sequence";
                 return false;
+            }
             const auto pose = parent * node.local_transform.get();
             if (node.type == NodeType::SPLAT && node.model)
                 inputs.emplace_back(node.model.get(), pose);
@@ -68,8 +77,12 @@ namespace lfs::core {
             }
             return true;
         };
-        if (!visit(visit, *root, glm::mat4(1.0f)) || !hasCompatibleGroupMergePlayback(inputs))
-            return {};
+        if (!visit(visit, *root, glm::mat4(1.0f)))
+            return std::unexpected(rejection);
+        if (inputs.empty())
+            return std::unexpected("group contains no splats");
+        if (const auto valid = validateGroupMergePlayback(inputs); !valid)
+            return std::unexpected(valid.error());
         return inputs;
     }
 
