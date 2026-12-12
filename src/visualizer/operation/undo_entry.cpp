@@ -1967,6 +1967,8 @@ namespace lfs::vis::op {
             const bool ignore_stream_residency = false) {
             SceneTopologyProof proof;
             proof.scoped = scope && scope->scoped_topology;
+            proof.ignore_stream_residency = ignore_stream_residency ||
+                                            (scope && scope->preserve_stream_frame_visibility);
             proof.training_model_uuid =
                 documentTrainingModelUuid(scene);
             proof.consolidated =
@@ -2018,11 +2020,16 @@ namespace lfs::vis::op {
 
                 switch (node->type) {
                 case lfs::core::NodeType::SPLAT:
-                    // Frame residency can change between a graph operation and its undo.
-                    // A geometry edit still changes the proof via payload_diverged.
-                    if ((proof.scoped || ignore_stream_residency) && parent && parent->type == lfs::core::NodeType::PLY_SEQUENCE &&
-                        !node->payload_diverged)
-                        break;
+                    if (parent && parent->type == lfs::core::NodeType::PLY_SEQUENCE) {
+                        // Which frame is on screen is transport state. Edited payload
+                        // extents still participate in the per-node proof.
+                        if (proof.ignore_stream_residency && scene.isNodeEffectivelyVisible(node->id)) {
+                            proof.consolidated_extent -= std::min(
+                                proof.consolidated_extent, node->gaussian_count.load(std::memory_order_acquire));
+                        }
+                        if ((proof.scoped || proof.ignore_stream_residency) && !node->payload_diverged)
+                            break;
+                    }
                     item.primary_extent =
                         node->model
                             ? static_cast<std::size_t>(
@@ -2119,7 +2126,7 @@ namespace lfs::vis::op {
             const TopologyProofDepth depth = TopologyProofDepth::Payload,
             const std::unordered_map<lfs::core::Uuid, PendingHydratedPayload>* hydrated_nodes = nullptr) {
             SceneTopologyProof current =
-                captureTopologyProof(scene, nullptr, recorded.scoped);
+                captureTopologyProof(scene, nullptr, recorded.scoped || recorded.ignore_stream_residency);
             if (hydrated_nodes) {
                 for (auto& actual : current.nodes) {
                     const auto pending = hydrated_nodes->find(actual.uuid);
@@ -3937,7 +3944,23 @@ namespace lfs::vis::op {
           after_(std::move(after)),
           expected_topology_(
               captureTopologyProof(
-                  scene.getScene(), &after_)) {}
+                  scene.getScene(), &after_)) {
+        retainRemovedPlySources();
+    }
+
+    void SceneGraphPatchEntry::retainRemovedPlySources() {
+        removed_ply_sources_.clear();
+        auto* const gui = services().sceneOrNull() == &scene_ ? services().guiOrNull() : nullptr;
+        if (before_.roots.empty() || !gui || !gui->sequencerUI().hasAppendedPlySources())
+            return;
+
+        // A removed source stays registered only while this patch can restore its node.
+        auto& sequencer = gui->sequencerUI();
+        for (const auto& uuid : uuidsToRemove(after_, before_)) {
+            if (auto owner = sequencer.retainAppendedPlySource(uuid))
+                removed_ply_sources_.push_back(std::move(owner));
+        }
+    }
 
     void SceneGraphPatchEntry::applyState(const SceneGraphStateSnapshot& desired,
                                           const SceneGraphStateSnapshot& current) {
@@ -4107,6 +4130,8 @@ namespace lfs::vis::op {
     }
 
     void SceneGraphPatchEntry::redo() {
+        // The source may have been recreated by an earlier redo.
+        retainRemovedPlySources();
         applyState(after_, before_);
     }
 

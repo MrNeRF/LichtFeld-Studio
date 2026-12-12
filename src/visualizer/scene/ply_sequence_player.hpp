@@ -30,6 +30,7 @@ namespace lfs::vis {
     class SequencerFrameDemandTest;
     class SequencerFrameDemandTest_PropagatesPlaybackStreamAndPreviewDemand_Test;
     class SequencerFrameDemandTest_ReportsFrameFailureUntilSuccessfulRetry_Test;
+    class SequencerFrameDemandTest_DuplicateNumberedSourceKeepsFramesAndHistoryIndependent_Test;
     class SequencerFrameDemandTest_ExportUsesExactFrameAndRestoresPlayback_Test;
 
     // Owns streaming, residency and presentation for the active PLY source.
@@ -44,6 +45,9 @@ namespace lfs::vis {
         void restorePrimary(const PlySequenceClip& clip, SceneManager& scene, bool loop);
         bool appendSource(PlySequenceClip clip, lfs::io::SplatTensorAllocator allocator,
                           const core::Scene* restored_scene = nullptr);
+        void removeAppendedSource(const core::Uuid& uuid);
+        [[nodiscard]] bool hasAppendedSources() const { return !sources_.empty(); }
+        [[nodiscard]] std::shared_ptr<const core::Uuid> retainAppendedSource(const core::Uuid& uuid);
         [[nodiscard]] std::vector<const PlySequenceClip*> appendedClips() const;
         [[nodiscard]] const PlySequenceClip* appendedClip(const core::Uuid& uuid) const;
         [[nodiscard]] std::optional<size_t> appendedDisplayedFrame(const core::Uuid& uuid) const;
@@ -122,6 +126,7 @@ namespace lfs::vis {
         friend class SequencerFrameDemandTest;
         friend class SequencerFrameDemandTest_PropagatesPlaybackStreamAndPreviewDemand_Test;
         friend class SequencerFrameDemandTest_ReportsFrameFailureUntilSuccessfulRetry_Test;
+        friend class SequencerFrameDemandTest_DuplicateNumberedSourceKeepsFramesAndHistoryIndependent_Test;
         friend class SequencerFrameDemandTest_ExportUsesExactFrameAndRestoresPlayback_Test;
 
         [[nodiscard]] std::deque<PlyStreamResult> takeCompletions();
@@ -172,6 +177,7 @@ namespace lfs::vis {
             std::unique_ptr<PlySequencePlayer> stream;
             std::optional<lfs::io::SplatTensorAllocator> deferred_allocator;
             bool detached = false;
+            std::weak_ptr<const core::Uuid> history_owner;
         };
         void startAppendedSource(Source& source, lfs::io::SplatTensorAllocator allocator,
                                  const core::Scene* restored_scene);

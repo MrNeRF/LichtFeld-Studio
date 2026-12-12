@@ -2858,6 +2858,175 @@ namespace lfs::vis {
         EXPECT_TRUE(manager.applyPlySourceTransport(second_uuid, {.frame = 0u}));
     }
 
+    TEST_F(SequencerFrameDemandTest, DuplicateTemporalSourceHasAnIndependentPlayhead) {
+        VisualizerImpl viewer(projectOptions());
+        auto& scene_manager = *viewer.getSceneManager();
+        auto& scene = scene_manager.getScene();
+        auto& sequencer = viewer.getGuiManager()->sequencerUI();
+        auto model = lfs::test::licht::make_splat(2);
+        model->temporal_rows = std::make_shared<const std::vector<core::TemporalSplatRow>>(2);
+        model->temporal_time_range = core::TemporalSplatTimeRange{2.0, 3.0};
+        const auto original_id = scene.addSplat("temporal", std::move(model));
+        const auto original_uuid = scene.getNodeUuid(original_id);
+        ASSERT_TRUE(sequencer.applyPlySourceTransport(original_uuid, {.frame = 7u}));
+
+        const auto name = scene_manager.duplicateNodeTree(original_id);
+        ASSERT_FALSE(name.empty());
+        const auto* copy = scene.getNode(name);
+        ASSERT_NE(copy, nullptr);
+        const auto copy_uuid = copy->uuid;
+        ASSERT_NE(copy->model, nullptr);
+        EXPECT_TRUE(copy->model->has_temporal_motion());
+        EXPECT_NE(copy->model->means_raw().data_ptr(),
+                  scene.getNodeByUuid(original_uuid)->model->means_raw().data_ptr());
+        const auto playing = sequencer.applyPlySourceTransport(copy_uuid, {.frame = 3u, .toggle = true});
+        ASSERT_TRUE(playing && playing->playing);
+        EXPECT_FALSE(sequencer.plySourceTransport(original_uuid)->playing);
+        const auto paused = sequencer.applyPlySourceTransport(copy_uuid, {.toggle = true});
+        ASSERT_TRUE(paused && !paused->playing);
+        EXPECT_EQ(sequencer.plySourceTransport(original_uuid)->requested_frame, 7u);
+        EXPECT_EQ(sequencer.plySourceTransport(copy_uuid)->requested_frame, 3u);
+    }
+
+    TEST_F(SequencerFrameDemandTest, DuplicateNumberedSourceKeepsFramesAndHistoryIndependent) {
+        const auto directory = temporary_.path / "numbered";
+        ASSERT_TRUE(std::filesystem::create_directory(directory));
+        const auto model = lfs::test::licht::make_splat(2);
+        for (size_t frame = 0; frame < 3; ++frame) {
+            const auto path = directory / std::format("frame_{}.ply", frame);
+            ASSERT_TRUE(io::save_ply(*model, {.output_path = path, .binary = true, .async = false}));
+        }
+
+        VisualizerImpl viewer(projectOptions());
+        auto& scene_manager = *viewer.getSceneManager();
+        auto& scene = scene_manager.getScene();
+        auto& sequencer = viewer.getGuiManager()->sequencerUI();
+        ASSERT_TRUE(sequencer.loadPlySequenceFromDirectory(directory, 18.0f, true));
+        const auto& original = *sequencer.controller().plySequence();
+        const auto original_uuid = original.node_uuid;
+        ASSERT_TRUE(sequencer.applyPlySourceTransport(original_uuid, {.frame = 1u}));
+        ASSERT_TRUE(waitUntil([&] {
+            sequencer.tickPlaybackBeforeSceneRender();
+            return nlohmann::json::parse(sequencer.plyPlayerStatusJson())["displayed_frame"] == 1;
+        }));
+        const auto original_frame_uuid = original.frames[1].node_uuid;
+        const auto* original_frame = scene.getNodeByUuid(original_frame_uuid);
+        ASSERT_NE(original_frame->model, nullptr);
+        scene_manager.selectNode(scene.getNodeIdByUuid(original_uuid));
+        ASSERT_TRUE(scene_manager.executeMirror(core::MirrorAxis::X));
+        const auto original_positions = original_frame->model->means_raw().to_vector();
+        EXPECT_TRUE(original_frame->payload_diverged);
+
+        auto extra = lfs::test::licht::make_splat(5);
+        extra->temporal_rows = std::make_shared<const std::vector<core::TemporalSplatRow>>(5);
+        extra->temporal_time_range = core::TemporalSplatTimeRange{0.0, 1.0};
+        const auto extra_id = scene.addSplat("extra", std::move(extra));
+        ASSERT_TRUE(scene_manager.reparentNode(extra_id, scene.getNodeIdByUuid(original_uuid)));
+
+        const auto name = scene_manager.duplicateNodeTree(scene.getNodeIdByUuid(original_uuid));
+        ASSERT_FALSE(name.empty());
+        const auto copy_uuid = scene.getNode(name)->uuid;
+        const auto clips = sequencer.numberedPlyClips();
+        ASSERT_EQ(clips.size(), 2u);
+        const auto& copy = *clips[1];
+        ASSERT_EQ(copy.node_uuid, copy_uuid);
+        const auto* extra_copy = scene.getNode("extra_copy");
+        ASSERT_NE(extra_copy, nullptr);
+        ASSERT_NE(extra_copy->model, nullptr);
+        EXPECT_TRUE(extra_copy->model->has_temporal_motion());
+        EXPECT_EQ(extra_copy->parent_id, scene.getNodeIdByUuid(copy_uuid));
+        EXPECT_FLOAT_EQ(copy.fps, original.fps);
+        ASSERT_EQ(copy.frames.size(), original.frames.size());
+        for (size_t i = 0; i < copy.frames.size(); ++i) {
+            EXPECT_NE(copy.frames[i].node_uuid, original.frames[i].node_uuid);
+            EXPECT_EQ(copy.frames[i].path, original.frames[i].path);
+        }
+        const auto copy_frame_uuid = copy.frames[1].node_uuid;
+        const auto* copy_frame = scene.getNodeByUuid(copy_frame_uuid);
+        ASSERT_NE(copy_frame->model, nullptr);
+        EXPECT_NE(copy_frame->model->means_raw().data_ptr(), original_frame->model->means_raw().data_ptr());
+        EXPECT_EQ(copy_frame->model->means_raw().to_vector(), original_positions);
+        EXPECT_EQ(scene.getNodeByUuid(copy.frames[2].node_uuid)->model, nullptr);
+
+        ASSERT_TRUE(sequencer.applyPlySourceTransport(copy_uuid, {.frame = 2u}));
+        ASSERT_TRUE(waitUntil([&] {
+            sequencer.tickPlaybackBeforeSceneRender();
+            const auto status = nlohmann::json::parse(sequencer.plyPlayerStatusJson());
+            return status["displayed_frame"] == 1 && status["sources"][0]["displayed_frame"] == 2;
+        }));
+        ASSERT_TRUE(op::undoHistory().undo().success);
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_EQ(scene.getNodeByUuid(copy_uuid), nullptr);
+        EXPECT_FALSE(sequencer.ply_player_.sources_.contains(copy_uuid));
+        ASSERT_TRUE(op::undoHistory().redo().success);
+        EXPECT_TRUE(sequencer.ply_player_.sources_.contains(copy_uuid));
+        ASSERT_NE(scene.getNodeByUuid(copy_uuid), nullptr);
+        const auto* restored_frame = scene.getNodeByUuid(copy_frame_uuid);
+        ASSERT_NE(restored_frame, nullptr);
+        ASSERT_NE(restored_frame->model, nullptr);
+        EXPECT_EQ(restored_frame->model->means_raw().to_vector(), original_positions);
+
+        ASSERT_TRUE(sequencer.applyPlySourceTransport(copy_uuid, {.frame = 1u}));
+        ASSERT_TRUE(waitUntil([&] {
+            sequencer.tickPlaybackBeforeSceneRender();
+            return scene.isNodeEffectivelyVisible(scene.getNodeIdByUuid(copy_frame_uuid));
+        }));
+        scene_manager.selectNode(scene.getNodeIdByUuid(copy_frame_uuid));
+        ASSERT_TRUE(scene_manager.executeMirror(core::MirrorAxis::X));
+        const auto mirrored = scene.getNodeByUuid(copy_frame_uuid)->model->means_raw().to_vector();
+        EXPECT_NE(mirrored, original_positions);
+        EXPECT_EQ(scene.getNodeByUuid(original_frame_uuid)->model->means_raw().to_vector(), original_positions);
+        ASSERT_TRUE(op::undoHistory().undo().success);
+        EXPECT_EQ(scene.getNodeByUuid(copy_frame_uuid)->model->means_raw().to_vector(), original_positions);
+        ASSERT_TRUE(op::undoHistory().redo().success);
+        EXPECT_EQ(scene.getNodeByUuid(copy_frame_uuid)->model->means_raw().to_vector(), mirrored);
+        EXPECT_EQ(scene.getNodeByUuid(original_frame_uuid)->model->means_raw().to_vector(), original_positions);
+        EXPECT_EQ(sequencer.plySourceTransport(original_uuid)->requested_frame, 1u);
+
+        ASSERT_TRUE(op::undoHistory().undo().success); // Undo mirror.
+        ASSERT_TRUE(op::undoHistory().undo().success); // Undo duplicate.
+        const auto replacement = scene_manager.duplicateNodeTree(scene.getNodeIdByUuid(original_uuid));
+        ASSERT_FALSE(replacement.empty());
+        const auto replacement_uuid = scene.getNode(replacement)->uuid;
+        EXPECT_NE(replacement_uuid, copy_uuid);
+        EXPECT_EQ(op::undoHistory().redoCount(), 0u);
+        EXPECT_EQ(sequencer.ply_player_.sources_.size(), 1u);
+
+        ASSERT_TRUE(scene_manager.removeNodesByIdsWithResult({scene.getNodeIdByUuid(replacement_uuid)}, false));
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_EQ(scene.getNodeByUuid(replacement_uuid), nullptr);
+        ASSERT_TRUE(sequencer.ply_player_.sources_.contains(replacement_uuid));
+        EXPECT_TRUE(sequencer.ply_player_.sources_.at(replacement_uuid).detached);
+        ASSERT_TRUE(op::undoHistory().undo().success); // Undo delete.
+        ASSERT_TRUE(op::undoHistory().undo().success); // Undo duplicate.
+        EXPECT_FALSE(sequencer.ply_player_.sources_.contains(replacement_uuid));
+        ASSERT_TRUE(op::undoHistory().redo().success); // Redo duplicate with a new stream.
+        ASSERT_TRUE(sequencer.applyPlySourceTransport(replacement_uuid, {.frame = 1u}));
+        ASSERT_TRUE(waitUntil([&] {
+            sequencer.tickPlaybackBeforeSceneRender();
+            const auto status = nlohmann::json::parse(sequencer.plyPlayerStatusJson());
+            return status["displayed_frame"] == 1 && status["sources"][0]["displayed_frame"] == 1;
+        }));
+        ASSERT_TRUE(op::undoHistory().redo().success); // Redo delete on the replacement stream.
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_EQ(scene.getNodeByUuid(replacement_uuid), nullptr);
+        ASSERT_TRUE(sequencer.ply_player_.sources_.contains(replacement_uuid));
+        ASSERT_TRUE(op::undoHistory().undo().success);
+        EXPECT_TRUE(sequencer.applyPlySourceTransport(replacement_uuid, {.frame = 1u}));
+        ASSERT_TRUE(op::undoHistory().redo().success);
+        sequencer.tickPlaybackBeforeSceneRender();
+        ASSERT_TRUE(sequencer.ply_player_.sources_.contains(replacement_uuid));
+        ASSERT_TRUE(scene_manager.renameNode(scene.getNodeIdByUuid(original_uuid), "retained original"));
+        const size_t undo_budget = op::undoHistory().maxBytes();
+        op::undoHistory().setMaxBytes(1);
+        op::undoHistory().setMaxBytes(undo_budget);
+        EXPECT_EQ(op::undoHistory().undoCount(), 1u);
+        EXPECT_TRUE(sequencer.plySequenceStreamHasWork());
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_TRUE(sequencer.ply_player_.sources_.empty());
+        EXPECT_EQ(sequencer.numberedPlyClips().size(), 1u);
+    }
+
     TEST_F(SequencerFrameDemandTest, DropChoicePreservesSingleImportAndSelectsOnlyOneGroup) {
         const auto directory = temporary_.path / "sequence-choice";
         ASSERT_TRUE(std::filesystem::create_directory(directory));

@@ -56,6 +56,7 @@ namespace lfs::vis {
     class SequencerFrameDemandTest_NumberedPlyDropsUseTheSharedSequenceImporter_Test;
     class SequencerFrameDemandTest_ReportsFrameFailureUntilSuccessfulRetry_Test;
 
+    class SequencerFrameDemandTest_DuplicateNumberedSourceKeepsFramesAndHistoryIndependent_Test;
     class SequencerFrameDemandTest_ExportUsesExactFrameAndRestoresPlayback_Test;
     class SequencerFrameDemandTest_CameraFollowSettlesAfterPlaybackStops_Test;
     class SequencerPanelClockTest_PreservesIdleTimeForGestures_Test;
@@ -88,6 +89,11 @@ namespace lfs::vis {
             // False means the exact frame is still streaming; never export a fallback.
             [[nodiscard]] std::vector<const PlySequenceClip*> numberedPlyClips() const;
             bool restoreAppendedPlyClip(PlySequenceClip clip);
+            void removeAppendedPlyClip(const core::Uuid& uuid);
+            [[nodiscard]] bool hasAppendedPlySources() const { return ply_player_.hasAppendedSources(); }
+            [[nodiscard]] std::shared_ptr<const core::Uuid> retainAppendedPlySource(const core::Uuid& uuid) {
+                return ply_player_.retainAppendedSource(uuid);
+            }
             void restorePrimaryPlyStream();
             void resetNumberedPlyStreams();
             [[nodiscard]] lfs::Result<bool> preparePlySequenceExportFrame(size_t frame);
@@ -133,6 +139,7 @@ namespace lfs::vis {
             friend class lfs::vis::SequencerFrameDemandTest_NumberedPlyDropsUseTheSharedSequenceImporter_Test;
             friend class lfs::vis::SequencerFrameDemandTest_ReportsFrameFailureUntilSuccessfulRetry_Test;
 
+            friend class lfs::vis::SequencerFrameDemandTest_DuplicateNumberedSourceKeepsFramesAndHistoryIndependent_Test;
             friend class lfs::vis::SequencerFrameDemandTest_ExportUsesExactFrameAndRestoresPlayback_Test;
             friend class lfs::vis::SequencerFrameDemandTest_CameraFollowSettlesAfterPlaybackStops_Test;
             friend class lfs::vis::SequencerPanelClockTest_PreservesIdleTimeForGestures_Test;

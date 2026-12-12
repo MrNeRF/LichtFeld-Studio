@@ -81,6 +81,7 @@ namespace lfs::vis::op {
         bool consolidated = false;
         std::size_t consolidated_extent = 0;
         bool scoped = false;
+        bool ignore_stream_residency = false;
 
         friend bool operator==(
             const SceneTopologyProof&,
@@ -658,6 +659,7 @@ namespace lfs::vis::op {
     private:
         void applyState(const SceneGraphStateSnapshot& desired,
                         const SceneGraphStateSnapshot& current);
+        void retainRemovedPlySources();
 
         SceneManager& scene_;
         std::string name_;
@@ -665,6 +667,7 @@ namespace lfs::vis::op {
         SceneGraphStateSnapshot after_;
         SceneTopologyProof expected_topology_;
         std::unordered_map<lfs::core::Uuid, PendingHydratedPayload> pending_hydration_nodes_;
+        std::vector<std::shared_ptr<const lfs::core::Uuid>> removed_ply_sources_;
     };
 
 } // namespace lfs::vis::op

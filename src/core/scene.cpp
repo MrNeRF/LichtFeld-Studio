@@ -5336,7 +5336,9 @@ namespace lfs::core {
         }
     }
 
-    std::string Scene::duplicateNode(const std::string& name) {
+    std::string Scene::duplicateNode(const std::string& name,
+                                     std::unordered_map<NodeId, NodeId>* duplicated_nodes,
+                                     const std::unordered_set<NodeId>& streamed_frames) {
         const auto* src_node = getNode(name);
         if (!src_node)
             return "";
@@ -5355,6 +5357,8 @@ namespace lfs::core {
                 LOG_WARN("Cannot duplicate '{}': node is locked", current->name);
                 return "";
             }
+            if (current->type == NodeType::PLY_SEQUENCE && !duplicated_nodes)
+                return {};
             if (current->type == NodeType::SPLAT &&
                 current->gaussian_count.load(std::memory_order_acquire) > 0) {
                 duplicates_splat_range = true;
@@ -5424,6 +5428,7 @@ namespace lfs::core {
             }
 
             const std::string new_name = generate_unique_name(src_name_copy);
+            const bool sequence_frame = streamed_frames.contains(src_id) && src_id != src_node->id;
 
             NodeId new_id = NULL_NODE;
             if (src_type == NodeType::GROUP) {
@@ -5432,6 +5437,16 @@ namespace lfs::core {
                 new_id = addKeyframeGroup(new_name, parent_id);
             } else if (src_type == NodeType::PLY_SEQUENCE) {
                 new_id = addPlySequence(new_name, parent_id, src->gaussian_count.load(std::memory_order_acquire));
+            } else if (sequence_frame) {
+                // Source-backed frames remain lazy unless they carry edits or a selection.
+                const bool edited = src->payload_diverged || (src->model && src->model->has_deleted_mask());
+                if (src->model && (edited || (selection_slices && selection_slices->contains(src_uuid)))) {
+                    new_id = addSplat(new_name, std::make_unique<SplatData>(src->model->clone()), parent_id);
+                    if (edited)
+                        markPayloadDiverged(new_id);
+                } else {
+                    new_id = addSplatPlaceholder(new_name, parent_id);
+                }
             } else if (src_type == NodeType::KEYFRAME && src->keyframe) {
                 new_id = addKeyframe(new_name, parent_id, std::make_unique<KeyframeData>(*src->keyframe));
             } else if (src_type == NodeType::CROPBOX) {
@@ -5493,7 +5508,9 @@ namespace lfs::core {
                 const auto* src_for_model = getNodeById(src_id);
                 if (src_for_model && src_for_model->model) {
                     const auto& model = *src_for_model->model;
-                    auto cloned = mergeSplatsWithTransforms({{&model, glm::mat4{1.0f}}}, MergeStorageMode::Clone);
+                    auto cloned = model.has_temporal_motion()
+                                      ? std::make_unique<SplatData>(model.clone())
+                                      : mergeSplatsWithTransforms({{&model, glm::mat4{1.0f}}}, MergeStorageMode::Clone);
                     if (cloned) {
                         new_id = addSplat(new_name, std::move(cloned), parent_id);
                         markPayloadDiverged(new_id);
@@ -5513,14 +5530,17 @@ namespace lfs::core {
                 return NULL_NODE;
             }
 
+            if (duplicated_nodes)
+                duplicated_nodes->emplace(src_id, new_id);
+
             if (src_type == NodeType::SPLAT && selection_slices) {
                 const auto source_slice = selection_slices->find(src_uuid);
                 if (source_slice != selection_slices->end()) {
                     const auto* duplicated = getNodeById(new_id);
                     assert(duplicated && !duplicated->uuid.is_nil());
                     const auto& source_model = *getNodeById(src_id)->model;
-                    // Match the live-row order used by the model clone.
-                    auto cloned_slice = source_model.has_deleted_mask()
+                    // The static merge compacts masks. Exact clones retain the original row order.
+                    auto cloned_slice = !sequence_frame && !source_model.has_temporal_motion() && source_model.has_deleted_mask()
                                             ? source_slice->second.index_select(
                                                   0, source_model.deleted().logical_not().to(source_slice->second.device()))
                                             : source_slice->second.clone();
@@ -5540,7 +5560,12 @@ namespace lfs::core {
 
         const NodeId src_id = src_node->id;
         const NodeId src_parent_id = src_node->parent_id;
-        const NodeId result_id = duplicate_recursive(src_id, src_parent_id, nullptr, true);
+        const auto* src_parent = getNodeById(src_parent_id);
+        const bool duplicate_as_still = src_parent && streamed_frames.contains(src_id);
+        const glm::mat4 parent_transform = duplicate_as_still ? src_parent->local_transform.get() : glm::mat4{1.0f};
+        const NodeId result_id = duplicate_as_still
+                                     ? duplicate_recursive(src_id, src_parent->parent_id, &parent_transform, src_parent->visible)
+                                     : duplicate_recursive(src_id, src_parent_id, nullptr, true);
         if (result_id == NULL_NODE) {
             return "";
         }

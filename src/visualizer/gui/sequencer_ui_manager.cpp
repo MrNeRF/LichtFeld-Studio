@@ -1492,6 +1492,12 @@ namespace lfs::vis::gui {
                                                    &manager->getScene());
     }
 
+    void SequencerUIManager::removeAppendedPlyClip(const core::Uuid& uuid) {
+        ply_player_.removeAppendedSource(uuid);
+        source_previews_.erase(uuid);
+        ++source_transport_revision_;
+    }
+
     void SequencerUIManager::resetNumberedPlyStreams() {
         stopPlySequenceStreaming();
         source_previews_.clear();
