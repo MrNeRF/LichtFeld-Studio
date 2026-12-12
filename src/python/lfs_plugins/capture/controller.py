@@ -113,6 +113,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             pass
 
     def reset(self) -> None:
+        pending_handoff = getattr(self, "handoff_future", None)
+        if pending_handoff is not None:
+            pending_handoff.cancel()
         export_cancel = getattr(self, "dataset_export_cancel", None)
         if export_cancel is not None:
             export_cancel.set()
@@ -268,6 +271,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.handoff_phase = "locked"
         self.dataset_dir = ""
         self.export_future = None
+        self.handoff_future = None
+        self._handoff_frame_selection = None
+        self._handoff_scene_generation = None
         self.dataset_export_cancel = None
         self.dataset_export_only = False
         self.dataset_export_format = "bin"
@@ -2499,6 +2505,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 self.touch()
             return
         self._last_tick = now
+
+        if self._handoff_scene_stale():
+            self._discard_stale_handoff()
+            return
 
         changed = self._poll_jobs()
         changed |= self._poll_frame_decode()

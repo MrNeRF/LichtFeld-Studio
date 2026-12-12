@@ -22,6 +22,55 @@
 
 namespace lfs::python {
     namespace {
+        uint64_t slamSceneEpoch() {
+            const auto* scene = get_application_scene();
+            return scene ? scene->replacementEpoch() : 0;
+        }
+
+        struct PreparedSlamHandoff {
+            std::optional<slam::Session::InMemoryDatasetResult> dataset;
+            std::filesystem::path owned_cache;
+            bool handed_to_scene = false;
+
+            ~PreparedSlamHandoff() {
+                dataset.reset();
+                if (!handed_to_scene && !owned_cache.empty()) {
+                    std::error_code error;
+                    core::native_fs::remove_all(owned_cache, error);
+                }
+            }
+        };
+
+        nb::dict applySlamHandoff(slam::Session::InMemoryDatasetResult built, bool* storage_adopted = nullptr) {
+            auto* sm = get_scene_manager();
+            if (!sm)
+                throw std::runtime_error("No active SceneManager available for in-memory SLAM handoff");
+            core::param::TrainingParameters train_params;
+            if (auto* pm = get_parameter_manager()) {
+                auto& active = pm->getActiveParams();
+                if (built.mask_count > 0 && active.mask_mode == core::param::MaskMode::None) {
+                    active.mask_mode = core::param::MaskMode::Ignore;
+                }
+                train_params.optimization = active;
+            } else if (built.mask_count > 0) {
+                train_params.optimization.mask_mode = core::param::MaskMode::Ignore;
+            }
+            train_params.dataset.data_path = built.staging_root;
+            train_params.dataset.min_track_length = 0;
+            if (auto applied = sm->applyLoadedDataset(
+                    built.staging_root, train_params, std::move(built.load_result), storage_adopted);
+                !applied) {
+                throw std::runtime_error(applied.error());
+            }
+            nb::dict out;
+            out["cameras"] = built.camera_count;
+            out["points"] = built.point_count;
+            out["masks"] = built.mask_count;
+            out["staging_root"] = core::path_to_utf8(built.staging_root);
+            out["in_memory"] = true;
+            return out;
+        }
+
         nb::list covisibilityToPython(const std::vector<slam::CovisibilityKeyframe>& rows) {
             nb::list result;
             for (const auto& row : rows) {
@@ -100,6 +149,7 @@ namespace lfs::python {
     } // namespace
 
     void register_slam(nb::module_& module) {
+        module.def("_scene_epoch", &slamSceneEpoch);
         module.attr("MOGE_PRODUCTION_TOKENS") = lfs::core::nn::models::kMogeProductionTokens;
         module.def(
             "inspect_recording",
@@ -440,9 +490,6 @@ namespace lfs::python {
                     }
                     return core::path_to_utf8(path); }, nb::arg("output_dir"), nb::arg("max_points") = size_t(4000000), nb::arg("frame_selection") = nb::none(), nb::kw_only(), nb::arg("binary") = true, nb::arg("undistort") = false, "Export a COLMAP dataset with optional image and mask undistortion.")
             .def("handoff_to_scene", [](const slam::Session& session, const std::string& image_cache_dir, const size_t max_points, const std::optional<nb::dict>& frame_selection) {
-                    auto* sm = get_scene_manager();
-                    if (!sm)
-                        throw std::runtime_error("No active SceneManager available for in-memory SLAM handoff");
                     const auto cache_path = image_cache_dir.empty()
                                                 ? std::filesystem::path{}
                                                 : core::utf8_to_path(image_cache_dir);
@@ -452,30 +499,31 @@ namespace lfs::python {
                         nb::gil_scoped_release release;
                         built = session.buildInMemoryDataset(cache_path, max_points, sel);
                     }
-                    core::param::TrainingParameters train_params;
-                    if (auto* pm = get_parameter_manager()) {
-                        auto& active = pm->getActiveParams();
-                        if (built.mask_count > 0 && active.mask_mode == core::param::MaskMode::None) {
-                            active.mask_mode = core::param::MaskMode::Ignore;
-                        }
-                        train_params.optimization = active;
-                    } else if (built.mask_count > 0) {
-                        train_params.optimization.mask_mode = core::param::MaskMode::Ignore;
+                    return applySlamHandoff(std::move(built)); }, nb::arg("image_cache_dir") = "", nb::arg("max_points") = size_t(0), nb::arg("frame_selection") = nb::none(), "Zero-copy in-memory SLAM -> 3DGS scene handoff skipping disk COLMAP round-trip.")
+            .def("_prepare_handoff", [](const slam::Session& session, const std::optional<nb::dict>& frame_selection, uint64_t scene_generation) {
+                    const auto selection = parseFrameSelection(frame_selection);
+                    auto prepared = std::make_shared<PreparedSlamHandoff>();
+                    {
+                        nb::gil_scoped_release release;
+                        auto cache = core::native_fs::temp_directory_path() /
+                                     ("lichtfeld_slam_handoff_" + core::generate_uuid_v4().to_string());
+                        if (!core::native_fs::create_directory(cache))
+                            throw std::runtime_error("Could not reserve the SLAM handoff cache");
+                        prepared->owned_cache = std::move(cache);
+                        prepared->dataset.emplace(session.buildInMemoryDataset(prepared->owned_cache, 0, selection));
                     }
-                    train_params.dataset.data_path = built.staging_root;
-                    train_params.dataset.min_track_length = 0;
-                    if (auto applied = sm->applyLoadedDataset(
-                            built.staging_root, train_params, std::move(built.load_result));
-                        !applied) {
-                        throw std::runtime_error(applied.error());
-                    }
-                    nb::dict out;
-                    out["cameras"] = built.camera_count;
-                    out["points"] = built.point_count;
-                    out["masks"] = built.mask_count;
-                    out["staging_root"] = core::path_to_utf8(built.staging_root);
-                    out["in_memory"] = true;
-                    return out; }, nb::arg("image_cache_dir") = "", nb::arg("max_points") = size_t(0), nb::arg("frame_selection") = nb::none(), "Zero-copy in-memory SLAM -> 3DGS scene handoff skipping disk COLMAP round-trip.")
+                    return nb::cpp_function([prepared, scene_generation]() -> nb::object {
+                        if (slamSceneEpoch() != scene_generation)
+                            return nb::none();
+                        if (!prepared->dataset)
+                            throw std::runtime_error("SLAM handoff already consumed");
+                        auto built = std::move(*prepared->dataset);
+                        prepared->dataset.reset();
+                        auto* storage_adopted = built.staging_root == prepared->owned_cache
+                                                    ? &prepared->handed_to_scene
+                                                    : nullptr;
+                        return applySlamHandoff(std::move(built), storage_adopted);
+                    }); }, nb::arg("frame_selection"), nb::arg("scene_generation"))
             .def("trajectory", [](const slam::Session& session) {
                     nb::list result;
                     for (const auto& camera : session.snapshot()->trajectorySamples()) {
