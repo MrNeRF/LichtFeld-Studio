@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Quiet 2-line viewport HUD for Capture (lfs.capture_hud)."""
+"""Capture viewport HUD for Capture (lfs.capture_hud)."""
 
 from __future__ import annotations
 
@@ -15,8 +15,24 @@ def _rgba(c, a: float = 1.0) -> tuple[float, float, float, float]:
     return (float(c[0]), float(c[1]), float(c[2]), a)
 
 
+def _fit_text(ui, text: str, width: float) -> str:
+    if ui.calc_text_size(text)[0] <= width:
+        return text
+    suffix = "..."
+    if ui.calc_text_size(suffix)[0] > width:
+        return ""
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if ui.calc_text_size(text[:mid] + suffix)[0] <= width:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo].rstrip() + suffix
+
+
 class CaptureHudOverlay(lf.ui.Panel):
-    """Viewport overlay showing 2-line capture/SLAM telemetry and collapsed Timeline T pill."""
+    """Viewport overlay showing capture/SLAM telemetry and collapsed Timeline T pill."""
 
     id = "lfs.capture_hud"
     label = "capture.hud_label"
@@ -38,21 +54,27 @@ class CaptureHudOverlay(lf.ui.Panel):
         line1, line2 = self._lines(s)
         badge = self._badge(s)
         pad = 10.0
-        bw, bh = ui.calc_text_size(badge)
-        w1 = ui.calc_text_size(line1)[0]
-        w2 = ui.calc_text_size(line2)[0] if line2 else 0.0
-        box_w = max(bw + 14.0 + w1, w2) + 2.0 * pad + 4.0
-        box_h = (bh * (2 if line2 else 1)) + 2.0 * pad + (6.0 if line2 else 0.0)
         X, Y = x0 + 62.0, y0 + 12.0
-        ui.draw_rect_rounded_filled(X, Y, X + box_w, Y + box_h, (0.055, 0.063, 0.078, 0.90), 6.0)
-        ui.draw_rect_rounded(X, Y, X + box_w, Y + box_h, _rgba(pal["border"], 0.55), 6.0, 1.0)
-        bx, by = X + pad, Y + pad
-        ui.draw_rect_rounded_filled(bx - 4.0, by - 2.0, bx + bw + 4.0, by + bh + 2.0, _rgba(pal["primary"], 0.22), 4.0)
-        ui.draw_text(bx, by, badge, _rgba(pal["primary"], 1.0))
-        live = s.slam_phase in ("starting", "running", "finishing", "done")
-        ui.draw_text(bx + bw + 14.0, by, line1, _rgba(pal["text"], 1.0 if live else 0.86))
-        if line2:
-            ui.draw_text(bx, by + bh + 6.0, line2, _rgba(pal["text_dim"], 1.0))
+        available = vw - 62.0 - 3.0 * pad
+        _, line_height = ui.calc_text_size(badge)
+        if available > 0.0 and line_height > 0.0:
+            live = s.slam_phase in ("starting", "running", "finishing", "done")
+            rows = [
+                (badge, _rgba(pal["primary"])),
+                (line1, _rgba(pal["text"], 1.0 if live else 0.86)),
+                (line2, _rgba(pal["text_dim"])),
+            ]
+            rows = [(_fit_text(ui, content, available), color) for content, color in rows if content]
+            rows = [(content, color) for content, color in rows if content]
+            stride = line_height + 4.0
+            rows = rows[:max(0, int((vh - 12.0 - 2.0 * pad + 4.0) / stride))]
+            if rows:
+                box_w = max(ui.calc_text_size(content)[0] for content, _ in rows) + 2.0 * pad
+                box_h = len(rows) * stride - 4.0 + 2.0 * pad
+                ui.draw_rect_rounded_filled(X, Y, X + box_w, Y + box_h, (0.055, 0.063, 0.078, 0.90), 6.0)
+                ui.draw_rect_rounded(X, Y, X + box_w, Y + box_h, _rgba(pal["border"], 0.55), 6.0, 1.0)
+                for i, (content, color) in enumerate(rows):
+                    ui.draw_text(X + pad, Y + pad + i * stride, content, color)
 
         # Quiet bottom-center pill when the timeline dock is collapsed
         if lf.ui.is_bottom_dock_collapsed() or not s.timeline_visible:

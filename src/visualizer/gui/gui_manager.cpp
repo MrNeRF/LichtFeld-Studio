@@ -5761,7 +5761,11 @@ namespace lfs::vis::gui {
         } catch (const std::exception& e) {
             LOG_WARN("Overlay font atlas: failed to resolve regular font path: {}", e.what());
         }
-        lfs::rendering::ScreenOverlayRenderer::setTextMeasureFn(&measureOverlayText);
+        // The Python extension and the visualizer both link the renderer statically.
+        // Store the metric provider on the same renderer used to draw the text.
+        if (auto* const rendering = viewer_ ? viewer_->getRenderingManager() : nullptr) {
+            rendering->getScreenOverlayRenderer()->setTextMeasureFn(&measureOverlayText);
+        }
     }
 
     void GuiManager::applyUiScale(float scale) {
@@ -6485,7 +6489,9 @@ namespace lfs::vis::gui {
 
         drag_drop_.shutdown();
         destroyCustomCursors();
-        lfs::rendering::ScreenOverlayRenderer::setTextMeasureFn({});
+        if (auto* const rendering = viewer_ ? viewer_->getRenderingManager() : nullptr) {
+            rendering->getScreenOverlayRenderer()->setTextMeasureFn({});
+        }
         g_overlay_atlas = {};
         // The process-wide camera cache owns device-local atlas pages. Dataset
         // camera thumbnails can span several pages, so release all of them while

@@ -63,7 +63,7 @@ namespace lfs::rendering {
 
     class ScreenOverlayRenderer {
     public:
-        static void setTextMeasureFn(TextMeasureFn fn);
+        void setTextMeasureFn(TextMeasureFn fn);
 
         void beginFrame();
         void endFrame();
@@ -115,6 +115,7 @@ namespace lfs::rendering {
         std::optional<OverlayClipRect> currentClip() const;
 
         std::optional<SurfaceHoverOverlay> surface_hover_;
+        TextMeasureFn text_measure_;
         bool frame_active_ = false;
         std::vector<OverlayCommand> commands_;
         std::vector<OverlayClipRect> clip_stack_;

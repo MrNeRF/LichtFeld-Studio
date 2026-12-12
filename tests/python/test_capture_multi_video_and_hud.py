@@ -594,6 +594,38 @@ def test_capture_timeline_visibility_hide_closes_transport(capture_modules, monk
     state.request_frame_decode.assert_called_once_with(7)
 
 
+@pytest.mark.parametrize("scale", [1.0, 1.5])
+def test_device_hud_contains_text_in_narrow_viewport(capture_modules, monkeypatch, scale):
+    module = capture_modules.hud
+    panel = module.CaptureHudOverlay()
+    colors = dict.fromkeys(("border", "primary", "text", "text_dim"), (1, 1, 1))
+    state = SimpleNamespace(
+        capture_path="capture.mcap", handoff_phase="ready", slam_phase="ready",
+        source_kind="tersus_mcap", metadata={}, palette=lambda: colors, timeline_visible=True,
+    )
+    monkeypatch.setattr(module.controller_mod, "get", lambda: state)
+    monkeypatch.setattr(module.lf.ui, "is_bottom_dock_collapsed", lambda: False, raising=False)
+    monkeypatch.setattr(panel, "_lines", lambda _: (
+        "Device preview  |  not yet refined", "colorized-realtime.las  6.3 M points  |  236 m path",
+    ))
+    text = []
+    plate = []
+    measure = lambda value: (len(value) * 7 * scale, 16 * scale)
+    ui = SimpleNamespace(
+        get_viewport_pos=lambda: (0, 0), get_viewport_size=lambda: (350, 160),
+        calc_text_size=measure, draw_rect_rounded_filled=lambda *args: plate.append(args),
+        draw_rect_rounded=lambda *args: None,
+        draw_text=lambda x, y, value, _color: text.append((x, y, value)),
+    )
+    panel.draw(ui)
+    assert len(plate) == 1
+    assert len(text) == 3
+    assert plate[0][2] <= 350
+    assert all(x + measure(value)[0] <= plate[0][2] for x, _, value in text)
+    assert all(b[1] >= a[1] + measure(a[2])[1] for a, b in zip(text, text[1:]))
+    assert text[-1][2].endswith("...")
+
+
 def test_hud_reads_live_kf_and_loops_without_timeline_or_shown_state(capture_modules):
     hud = capture_modules.hud.CaptureHudOverlay
     ctrl = capture_modules.controller.CaptureController()
