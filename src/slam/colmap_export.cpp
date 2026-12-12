@@ -156,7 +156,8 @@ namespace lfs::slam {
             const std::filesystem::path& masks_dir,
             const std::vector<ColmapImage>& images,
             const ExportUndistortion& maps,
-            std::vector<io::ColmapBinaryCameraRecord>& cameras);
+            std::vector<io::ColmapBinaryCameraRecord>& cameras,
+            const DatasetExportProgress& progress);
 
         struct ColmapPoint3D {
             uint64_t id = 0;
@@ -1719,6 +1720,12 @@ namespace lfs::slam {
                              const DatasetFrameSelectionOptions& frame_selection,
                              std::unordered_map<uint32_t, float>* sharpness_cache,
                              const DatasetExportOptions& options) {
+        const auto report = [&](DatasetExportPhase phase, size_t done = 0, size_t total = 0) {
+            if (options.progress)
+                options.progress(phase, done, total);
+        };
+        report(DatasetExportPhase::Preparing);
+
         if (output_dir.empty())
             throw std::invalid_argument("COLMAP export output directory is empty");
 
@@ -2060,6 +2067,8 @@ namespace lfs::slam {
             std::vector<size_t> indices;
         };
         std::map<std::pair<std::string, int>, VideoExtractGroup> video_extract_groups;
+        size_t materialized = 0;
+        report(DatasetExportPhase::Images, 0, images.size());
         std::vector<uint8_t> image_materialized(images.size(), 0);
         for (size_t idx = 0; idx < images.size(); ++idx) {
             const auto& img = images[idx];
@@ -2070,6 +2079,7 @@ namespace lfs::slam {
                 else
                     stageImageFile(img.source_image_path, dest);
                 image_materialized[idx] = 1;
+                report(DatasetExportPhase::Images, ++materialized, images.size());
                 continue;
             }
             const auto& cam = cameras[img.camera_id - 1];
@@ -2096,6 +2106,7 @@ namespace lfs::slam {
                 else
                     stageImageFile(img.staged_path, dest);
                 image_materialized[idx] = 1;
+                report(DatasetExportPhase::Images, ++materialized, images.size());
             } else if (sample_have_video) {
                 const auto group_key = std::make_pair(core::path_to_utf8(img.source_video_path), img.video_stream_index);
                 auto& group = video_extract_groups[group_key];
@@ -2132,6 +2143,7 @@ namespace lfs::slam {
                                                   ? rotateImageU8Clockwise(rgb_cpu, images[idx].rotate_cw_turns)
                                                   : rgb_cpu;
                         writer.push(images_dir / core::utf8_to_path(images[idx].name), oriented);
+                        report(DatasetExportPhase::Images, ++materialized, images.size());
                     });
             }
             writer.finish();
@@ -2163,7 +2175,13 @@ namespace lfs::slam {
         // else cache generated mask PNGs per shared immutable valid-mask buffer.
         std::unordered_map<const void*, std::filesystem::path> mask_cache;
         bool created_masks_dir = false;
+        const bool report_masks = options.progress && std::any_of(images.begin(), images.end(), [](const ColmapImage& img) {
+                                      return !img.source_mask_path.empty() || img.valid_mask.is_valid();
+                                  });
+        size_t checked_masks = 0;
         for (const auto& img : images) {
+            if (report_masks)
+                report(DatasetExportPhase::Masks, checked_masks++, images.size());
             const auto mask_name = core::utf8_to_path(img.name).stem().concat(".png");
             if (!img.source_mask_path.empty() && file_exists(img.source_mask_path)) {
                 if (!created_masks_dir) {
@@ -2290,6 +2308,7 @@ namespace lfs::slam {
             }
         }
 
+        report(DatasetExportPhase::Preparing);
         std::vector<ColmapPoint3D> exported_points;
         const bool use_depth = state.depth_points.is_valid() && state.depth_points.ndim() == 2 &&
                                state.depth_points.shape()[1] == 3 && state.depth_points.shape()[0] >= 1000;
@@ -2692,8 +2711,9 @@ namespace lfs::slam {
         }
 
         if (!undistortion.empty())
-            undistortExportedDataset(images_dir, masks_dir, images, undistortion, cameras);
+            undistortExportedDataset(images_dir, masks_dir, images, undistortion, cameras, options.progress);
 
+        report(DatasetExportPhase::Writing);
         std::vector<io::ColmapBinaryImageRecord> image_records;
         image_records.reserve(images.size());
         for (const auto& img : images) {
@@ -3022,7 +3042,8 @@ namespace lfs::slam {
             const std::filesystem::path& masks_dir,
             const std::vector<ColmapImage>& images,
             const ExportUndistortion& maps,
-            std::vector<io::ColmapBinaryCameraRecord>& cameras) {
+            std::vector<io::ColmapBinaryCameraRecord>& cameras,
+            const DatasetExportProgress& progress) {
             for (size_t i = 0; i < cameras.size(); ++i) {
                 if (const auto& params = maps[i]) {
                     auto& camera = cameras[i];
@@ -3033,6 +3054,13 @@ namespace lfs::slam {
                 }
             }
 
+            const auto requires_undistortion = [&](const ColmapImage& image) {
+                return maps[image.camera_id - 1].has_value();
+            };
+            const size_t total = std::count_if(images.begin(), images.end(), requires_undistortion);
+            size_t done = 0;
+            if (progress && total)
+                progress(DatasetExportPhase::Undistort, 0, total);
             for (const auto& image : images) {
                 if (const auto& params = maps[image.camera_id - 1]) {
                     const auto name = core::utf8_to_path(image.name);
@@ -3040,6 +3068,8 @@ namespace lfs::slam {
                     const auto mask_path = masks_dir / name.stem().concat(".png");
                     if (lfs::core::native_fs::is_regular_file(mask_path))
                         undistortExportedImage(mask_path, *params, true);
+                    if (progress)
+                        progress(DatasetExportPhase::Undistort, ++done, total);
                 }
             }
         }

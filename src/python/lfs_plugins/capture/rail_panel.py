@@ -202,6 +202,7 @@ class CaptureRailPanel(Panel):
         b("proposal_text", self._proposal_text)
         b("handoff_busy", lambda: st().handoff_phase in ("exporting", "loading", "settling"))
         b("handoff_progress", self._handoff_progress)
+        b("export_in_progress", lambda: st().handoff_phase == "exporting")
         b("dataset_exporting", lambda: st().dataset_export_only and st().handoff_phase == "exporting")
         model.bind("dataset_export_format", lambda: st().dataset_export_format,
                    lambda v: setattr(st(), "dataset_export_format", "txt" if v == "txt" else "bin"))
@@ -908,15 +909,22 @@ class CaptureRailPanel(Panel):
     @staticmethod
     def _handoff_progress() -> str:
         s = controller_mod.get()
-        return {"exporting": "0.35", "loading": "0.70", "settling": "0.90"}.get(s.handoff_phase, "0")
+        return {"loading": "0.70", "settling": "0.90"}.get(s.handoff_phase, "0")
 
     @staticmethod
     def _handoff_text() -> str:
         s = controller_mod.get()
         if s.handoff_phase == "exporting":
-            if s.dataset_export_only:
-                return lf.ui.tr("capture.dataset_exporting")
-            return "Writing COLMAP dataset & unified masks…"
+            phase, completed, total = getattr(s, "_shown_export_progress", None) or (0, 0, 0)
+            phases = (
+                "runtime.export_preparing_data",
+                "capture.dataset_exporting",
+                "capture.stage_mask",
+                "capture.dataset_export_undistort",
+                "runtime.export_writing_colmap",
+            )
+            label = lf.ui.tr(phases[phase] if 0 <= phase < len(phases) else phases[0])
+            return f"{label} · {completed:,} / {total:,}" if total else label
         if s.handoff_phase == "loading":
             return "Loading dataset & enabling Mask Mode…"
         if s.handoff_phase == "settling":

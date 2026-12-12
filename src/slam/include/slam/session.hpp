@@ -646,9 +646,17 @@ namespace lfs::slam {
     void patchCovisibility(Snapshot& state, std::vector<CovisibilityKeyframe> changed,
                            const std::vector<uint64_t>& removed_pairs);
 
+    enum class DatasetExportPhase { Preparing,
+                                    Images,
+                                    Masks,
+                                    Undistort,
+                                    Writing };
+    using DatasetExportProgress = std::function<void(DatasetExportPhase, size_t, size_t)>;
+
     struct DatasetExportOptions {
         bool binary = true;
         bool undistort = false;
+        DatasetExportProgress progress;
     };
 
     struct DatasetFrameSelectionOptions {

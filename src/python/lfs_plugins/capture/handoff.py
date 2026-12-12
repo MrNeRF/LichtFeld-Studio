@@ -601,7 +601,7 @@ class SlamHandoffMixin:
     @staticmethod
     def _export_colmap_dataset(
         session, requested: Path, frame_sel, *, binary: bool, undistort: bool, cancel: Event | None = None,
-        allow_work_root: bool = False, exact_path: bool = False,
+        allow_work_root: bool = False, exact_path: bool = False, progress=None,
     ) -> str:
         if cancel is not None and cancel.is_set():
             raise CancelledError()
@@ -618,7 +618,8 @@ class SlamHandoffMixin:
             if exact_path and requested.exists():
                 raise FileExistsError(str(requested))
             staging = Path(temp)
-            session.export_colmap(str(staging), 4_000_000, frame_sel, binary=binary, undistort=undistort)
+            kwargs = {"progress": progress} if progress is not None else {}
+            session.export_colmap(str(staging), 4_000_000, frame_sel, binary=binary, undistort=undistort, **kwargs)
             for index in count(1):
                 if cancel is not None and cancel.is_set():
                     raise CancelledError()
@@ -645,12 +646,19 @@ class SlamHandoffMixin:
         allow_work_root: bool = False, exact_path: bool = False,
     ) -> None:
         cancel = Event()
+        progress_state = [None]
+
+        def report(phase, completed, total):
+            progress_state[0] = (phase, completed, total)
+
         future = self.pool.submit(
             self._export_colmap_dataset, self.session, target, frame_sel,
             binary=binary, undistort=undistort, cancel=cancel,
-            allow_work_root=allow_work_root, exact_path=exact_path,
+            allow_work_root=allow_work_root, exact_path=exact_path, progress=report,
         )
         self.dataset_export_cancel = cancel
+        self.dataset_export_progress = progress_state
+        self._shown_export_progress = None
         self.dataset_export_only = export_only
         self.handoff_phase = "exporting"
         self.status[5] = "running"
@@ -750,9 +758,15 @@ class SlamHandoffMixin:
             self.handoff_t = time.monotonic()
             self.touch()
             return
+        if self.dataset_export_progress is not None:
+            current_progress = self.dataset_export_progress[0]
+            if current_progress != self._shown_export_progress:
+                self._shown_export_progress = current_progress
+                self.touch()
         if self.handoff_phase == "exporting" and self.export_future is not None and self.export_future.done():
             fut, self.export_future = self.export_future, None
             self.dataset_export_cancel = None
+            self.dataset_export_progress = self._shown_export_progress = None
             try:
                 result = fut.result()
             except Exception as error:

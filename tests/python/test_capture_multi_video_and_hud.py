@@ -283,12 +283,25 @@ def test_dataset_export_keeps_existing_folder_and_stays_in_capture(capture_modul
     assert Path(staging).parent == tmp_path
     assert not Path(staging).exists()
     assert point_budget == 4_000_000 and passed_selection == selection
-    assert export.call_args.kwargs == {"binary": False, "undistort": True}
+    assert export.call_args.kwargs["binary"] is False
+    assert export.call_args.kwargs["undistort"] is True
+    assert callable(export.call_args.kwargs["progress"])
     assert (exported / "sparse").is_dir()
     assert studio.handoff_phase == "ready"
     assert studio.exported_dataset_dir == str(exported)
     assert sentinel.read_text(encoding="utf-8") == "unchanged"
     assert not module.lf.load_file.called
+
+
+def test_dataset_export_shows_current_phase_and_completed_count(capture_modules, monkeypatch):
+    state = SimpleNamespace(handoff_phase="exporting", _shown_export_progress=(2, 15, 20))
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: state)
+    panel = capture_modules.rail.CaptureRailPanel
+    assert panel._handoff_progress() == "0"
+    assert panel._handoff_text().startswith("capture.stage_mask")
+    assert panel._handoff_text().endswith("15 / 20")
+    state._shown_export_progress = (4, 0, 0)
+    assert panel._handoff_text() == "runtime.export_writing_colmap"
 
 
 def test_colmap_export_failure_does_not_publish_a_partial_dataset(capture_modules, tmp_path):
