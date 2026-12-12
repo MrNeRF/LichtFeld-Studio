@@ -701,6 +701,7 @@ namespace lfs::core {
         enum class MergeStorageMode {
             Clone,
             BorrowSingleIdentity,
+            CloneGroupPlayback,
         };
 
         [[nodiscard]] static std::unique_ptr<lfs::core::SplatData> mergeSplatsWithTransforms(

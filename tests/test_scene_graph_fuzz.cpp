@@ -378,9 +378,11 @@ namespace {
         const auto group = scene.addGroup("mixed_temporal");
         const auto animated = scene.addSplat("animated", make_temporal(0.0f), group);
         EXPECT_TRUE(lfs::vis::gui::showGroupMergeAction(scene, group));
-        const auto sibling = scene.addSplat("static_sibling", make_cpu_splat(2, 2.0f), group);
+        auto incompatible = make_temporal(2.0f);
+        incompatible->temporal_time_range->last_seconds = 4.0;
+        const auto sibling = scene.addSplat("incompatible_sibling", std::move(incompatible), group);
         ASSERT_NE(sibling, lfs::core::NULL_NODE);
-        // Mixed temporal group hides merge action and rejects mergeGroupNode without throwing.
+        // Incompatible playback clocks are rejected before the scene is modified.
         EXPECT_FALSE(lfs::vis::gui::showGroupMergeAction(scene, group));
         EXPECT_NO_THROW({
             const auto merged = manager_->mergeGroupNode("mixed_temporal");

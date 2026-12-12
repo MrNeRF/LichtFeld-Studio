@@ -6808,6 +6808,10 @@ namespace lfs::vis {
             return {};
         }
 
+        const auto splats = core::collectGroupMergeInputs(scene_, group_id);
+        if (splats.empty())
+            return {};
+
         const auto removal_impact = classifyTrainingRemovalImpact(group_id);
         if (const auto allowed = validateNodeRemoval(group_id, removal_impact); !allowed) {
             LOG_WARN("Cannot merge '{}': {}", group_name, allowed.error());
@@ -6857,24 +6861,9 @@ namespace lfs::vis {
         auto history_before = op::SceneGraphPatchEntry::captureStateByIds(
             *this, scene_.getRootNodes(), history_options_with_payload);
 
-        std::vector<std::pair<const core::SplatData*, glm::mat4>> splats;
-        splats.reserve(scene_.getNodes().size());
-        const std::function<void(core::NodeId, const glm::mat4&)> collect_splats = [&](const core::NodeId id, const glm::mat4& parent_transform) {
-            const auto* const node = scene_.getNodeById(id);
-            if (!node)
-                return;
-            const glm::mat4 transform = parent_transform * node->local_transform.get();
-            if (node->type == core::NodeType::SPLAT && node->model) {
-                splats.emplace_back(node->model.get(), transform);
-            }
-            for (const core::NodeId child_id : node->children)
-                collect_splats(child_id, transform);
-        };
-        collect_splats(group_id, glm::mat4{1.f});
-
         std::unique_ptr<core::SplatData> merged_model;
         try {
-            merged_model = core::Scene::mergeSplatsWithTransforms(splats);
+            merged_model = core::Scene::mergeSplatsWithTransforms(splats, core::Scene::MergeStorageMode::CloneGroupPlayback);
         } catch (const core::MemoryAllocationError& error) {
             LOG_ERROR("Failed to merge group '{}': {}", group_name, error.what());
             try {
