@@ -33,7 +33,7 @@ def test_mask_gesture_does_not_follow_the_playhead(gesture, capture_timeline):
         source=object(), loading=False, frame=1, displayed=(1, "frame", None), stage=3,
         timeline_mode="mask", slam_phase="ready", mask_tool="paint" if gesture == "brush" else "box",
         wells_rev=0, brush_start=Mock(), brush_to=Mock(), brush_end=Mock(), mask_box=Mock(),
-        touch=Mock(), mask_edit_locked=lambda: False,
+        touch=Mock(), mask_edit_locked=lambda: False, mask_frame_is_kept=lambda _: True,
     )
     module.controller_mod.get = lambda: studio
     panel = module.CaptureTimelinePanel()
@@ -121,6 +121,7 @@ def test_capture_scrub_handles_result_after_navigation(switch_source, stage):
         studio.touch = Mock()
         studio.source.nearest_frame = lambda *_: 0
         studio.duration = 1.0
+        studio.timeline_mode = "range"
         studio.seek(0.0)
         studio._drain_frame_decode()
         assert studio._poll_frame_decode()
@@ -242,6 +243,7 @@ def test_capture_brush_ends_stroke_before_editing_a_different_frame(lf):
     from lfs_plugins.capture.controller import CaptureController
 
     studio = CaptureController()
+    studio.frame_count, studio.frame_times = 2, [0.0, 1.0]
     studio.paint_scope = "frame"
     studio.mask_tool = "paint"
     studio.mask_presets["circle"] = False
@@ -298,6 +300,7 @@ def test_capture_eraser_on_empty_clip_does_not_create_mask_edit(lf):
     from lfs_plugins.capture.controller import CaptureController
 
     studio = CaptureController()
+    studio.frame_count, studio.frame_times = 1, [0.0]
     studio.clips = [{}, {}]
     studio.source = SimpleNamespace(clip_index_for_frame=lambda _frame: 0)
     studio.paint_scope = "static"

@@ -122,7 +122,7 @@
               <span class="cs-lane-empty" data-if="!loops_has_any">@tr:capture.loops_empty</span>
             </div>
           </div>
-          <div class="cs-lane cs-lane-motion" data-if="show_motion">
+          <div class="cs-lane cs-lane-motion" data-class-review-motion="!match_mode" data-if="show_motion">
             <span class="cs-lab cs-lab--detail" data-if="!match_mode"><span>@tr:capture.lane_motion</span><span class="cs-lane-meta" data-if="motion_detail != ''">{{motion_detail}}</span></span>
             <div class="cs-gut" data-if="match_mode">
               <div class="cs-gut-title">@tr:capture.lane_speed</div>

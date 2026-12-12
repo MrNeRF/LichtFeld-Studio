@@ -74,7 +74,7 @@ body.docked-panel #content-wrap { padding: 0 16dp; overflow: hidden; height: 100
 
 .cs-dock--short .cs-transport { height: 22dp; gap: 5dp; }
 .cs-dock--short .cs-axis { height: 14dp; line-height: 14dp; font-size: 9.5dp; }
-.cs-dock--short .cs-lane-motion, .cs-dock--short .cs-lane-sharp { display: none; }
+.cs-dock--short .review-motion, .cs-dock--short .cs-lane-sharp { display: none; }
 .cs-dock--minimal .cs-lane-film { display: none; }
 
 /* Variant B Match Mode: stacked flow tiles on left (~22%) + full-height readable telemetry timeline on right (~78%). */

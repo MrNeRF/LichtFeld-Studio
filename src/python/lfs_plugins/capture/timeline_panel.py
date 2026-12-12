@@ -319,7 +319,10 @@ class CaptureTimelinePanel(Panel):
             end = self._view(s)[1] if s.timeline_mode == "mask" else s.range_out
             if nxt >= end:
                 self._playing = False
-            s.seek(min(nxt, end))
+            target = min(nxt, end)
+            if s.timeline_mode == "mask":
+                target = self._mask_playback_time(s, target, s.active_clip_index())
+            s.seek(target)
             if self._playing:
                 self._request_update()
         if self._awaiting_exact and (
@@ -1363,7 +1366,8 @@ class CaptureTimelinePanel(Panel):
         s = controller_mod.get()
         if s.loading:
             return
-        if s.mask_edit_locked() or s.timeline_mode != "mask" or s.stage != 3 or s.slam_phase != "ready":
+        if (s.mask_edit_locked() or s.timeline_mode != "mask" or s.stage != 3
+                or s.slam_phase != "ready" or not s.mask_frame_is_kept(s.frame)):
             return
         uv = self._well_norm(lens, event, image)
         if uv is None:
@@ -1566,6 +1570,14 @@ class CaptureTimelinePanel(Panel):
                 return max(float(clips[idx]["start_time"]), clip_in)
         return None
 
+    @staticmethod
+    def _mask_playback_time(s, timestamp, clip_index) -> float:
+        frame = s.source.nearest_frame(0, timestamp)
+        if s.mask_frame_is_kept(frame):
+            return timestamp
+        target = s.mask_review_frame(frame, clip_index, direction=1)
+        return s.frame_times[target] if target is not None else timestamp
+
     def _poll_transport(self, s):
         snapshot = self._transport.snapshot()
         if self._awaiting_exact:
@@ -1586,8 +1598,8 @@ class CaptureTimelinePanel(Panel):
                 return
         if not snapshot.lens_count:
             return
-        self._transport_snapshot = snapshot
         if not self._playing:
+            self._transport_snapshot = snapshot
             return
         self._request_update()
         clip = s.clips[self._transport_clip]
@@ -1605,10 +1617,19 @@ class CaptureTimelinePanel(Panel):
         _, clip_out, trimmed_out = window
         stop_time = clip_out if trimmed_out else float(s.range_out)
         if timestamp >= stop_time:
-            self._playing = False
-            self._transport.pause()
-            s.seek(stop_time, decode_preview=False)
-            self._finish_transport_preview(s)
+            next_start = (self._next_playable_clip_start(s, self._transport_clip + 1)
+                          if s.timeline_mode == "mask" else None)
+            if next_start is not None:
+                self._seek_transport(s, next_start)
+            else:
+                self._playing = False
+                self._transport.pause()
+                s.seek(stop_time, decode_preview=False)
+                self._finish_transport_preview(s)
+        elif s.timeline_mode == "mask" and (
+            (target := self._mask_playback_time(s, timestamp, self._transport_clip)) != timestamp
+        ):
+            self._seek_transport(s, target)
         elif snapshot.finished:
             next_start = self._next_playable_clip_start(s, self._transport_clip + 1)
             if next_start is not None:
@@ -1617,11 +1638,11 @@ class CaptureTimelinePanel(Panel):
                 self._playing = False
                 s.seek(min(timestamp, clip_out), decode_preview=False)
                 self._finish_transport_preview(s)
-        elif timestamp != s.playhead:
-            # Clamp slightly past-end VFR estimates to the transport clip so
-            # on_update does not tear down playback before snapshot.finished.
-            clamped = min(timestamp, clip_out) if not snapshot.finished else timestamp
-            s.seek(clamped, decode_preview=False)
+        else:
+            self._transport_snapshot = snapshot
+            if timestamp != s.playhead:
+                # The transport clock can slightly overshoot the last sample.
+                s.seek(min(timestamp, clip_out), decode_preview=False)
 
     def _scrub_to(self, s, seconds):
         if not self._uses_transport(s):
@@ -1652,9 +1673,9 @@ class CaptureTimelinePanel(Panel):
         if not self._can_transport(s):
             return
         if s.timeline_mode == "mask":
-            first, stop = s.mask_review_span()
-            frame = max(first, min(stop - 1, s.frame + delta))
-            s.seek(s.frame_times[frame])
+            frame = s.mask_review_frame(s.frame + delta, s.active_clip_index(), direction=delta)
+            if frame is not None:
+                s.seek(s.frame_times[frame])
         else:
             s.step(delta)
 
@@ -1677,6 +1698,8 @@ class CaptureTimelinePanel(Panel):
                     clip_in, clip_out, trimmed_out = window
                     limit = clip_out if trimmed_out else float(s.range_out)
                     start = max(clip_in, s.playhead) if s.playhead < limit else clip_in
+                    if s.timeline_mode == "mask":
+                        start = self._mask_playback_time(s, start, s.active_clip_index())
                 self._seek_transport(s, start)
             elif self._transport is not None:
                 self._transport.pause()

@@ -72,7 +72,8 @@ class PeopleMaskingMixin:
         return bool(self.stage == 3 and self.slam_phase == "ready" and self.source is not None
                     and not self.loading and not self.sam.busy and self._active_range_job is None
                     and self._stroke is None and self.people_proposal is None
-                    and 1 <= self.lens_count <= 2 and self.displayed[0] == self.frame)
+                    and 1 <= self.lens_count <= 2 and self.displayed[0] == self.frame
+                    and self.mask_frame_is_kept(self.frame))
 
     def find_people(self) -> None:
         if not self.can_find_people():
@@ -95,7 +96,8 @@ class PeopleMaskingMixin:
 
     def _people_context_matches(self, proposal: PeopleProposal) -> bool:
         return (self.source is proposal.source and self.frame == proposal.frame
-                and self.stage == 3 and self.slam_phase == "ready" and not self.loading)
+                and self.stage == 3 and self.slam_phase == "ready" and not self.loading
+                and self.mask_frame_is_kept(proposal.frame))
 
     def _submit_people_lens(self, proposal: PeopleProposal) -> None:
         if self.people_proposal is not proposal:

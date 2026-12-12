@@ -105,7 +105,7 @@ class LaneRenderer:
         return 0 if v < 0 else (w - 1 if v >= w else v)
 
     def _excluded_cols(self, studio, w: int, view=None) -> list[int]:
-        if studio.stage != 2:
+        if studio.stage not in (2, 3):
             return [0] * w
         t0, t1 = view if view is not None else (0.0, studio.duration)
         d = max(1e-6, t1 - t0)
