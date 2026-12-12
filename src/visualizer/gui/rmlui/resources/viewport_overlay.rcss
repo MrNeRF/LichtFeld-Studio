@@ -2411,7 +2411,8 @@ body {
 .gamepad-indicator-panel { font-size: 11dp; }
 .gamepad-indicator-status { margin-left: 13dp; font-size: 11dp; max-width: 280dp; }
 
-#viewport-content.has-left-dock-corner .gamepad-navigation-indicator { bottom: 28dp; }
+#viewport-content.has-left-dock-corner .gamepad-navigation-indicator,
+#viewport-content.has-right-dock-corner .viewport-transfer-queue { bottom: 28dp; }
 .gamepad-navigation-indicator.hidden { display: none; }
 
 .viewport-render-mode-select { min-width: 86dp; }

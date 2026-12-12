@@ -644,8 +644,10 @@ namespace lfs::vis::gui {
                 element->SetAttribute("aria-label", std::string(LOC(key)));
             }
         };
-        if (auto* content = document_->GetElementById("viewport-content"))
+        if (auto* content = document_->GetElementById("viewport-content")) {
             content->SetClass("has-left-dock-corner", left_corner_available_);
+            content->SetClass("has-right-dock-corner", right_corner_available_);
+        }
         apply_corner("bottom-dock-corner-left", left_corner_available_, left_corner_extended_,
                      "ui.bottom_dock_extend_left", "ui.bottom_dock_restore_left");
         apply_corner("bottom-dock-corner-right", right_corner_available_, right_corner_extended_,
