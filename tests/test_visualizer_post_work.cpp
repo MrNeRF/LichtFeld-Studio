@@ -3083,6 +3083,8 @@ namespace lfs::vis {
             auto motion = std::make_shared<std::vector<core::TemporalSplatRow>>(2);
             (*motion)[0][0] = start;
             (*motion)[1][0] = start + 0.5;
+            (*motion)[0][core::temporal_row::anchor] = 1.0;
+            (*motion)[0][core::temporal_row::base_twist + core::temporal_row::linear_offset] = 1.0;
             splat->temporal_rows = std::move(motion);
             auto timeline = std::make_shared<core::TemporalPlaybackTimeline>();
             timeline->fps = 2.0;
@@ -3099,6 +3101,9 @@ namespace lfs::vis {
         const auto still = scene.addSplat("Static", lfs::test::licht::make_splat(1), group);
         const auto second = scene.addSplat("Second", make_animated(3.0, 7.0), group);
         auto pose = glm::mat4(1.0f);
+        pose[0] = glm::vec4(0.0f, 2.0f, 0.0f, 0.0f);
+        pose[1] = glm::vec4(-2.0f, 0.0f, 0.0f, 0.0f);
+        pose[2].z = 2.0f;
         pose[3].x = 2.0f;
         scene.setNodeTransform(second, pose);
         const auto children = scene.getNodeById(group)->children;
@@ -3120,6 +3125,8 @@ namespace lfs::vis {
             EXPECT_DOUBLE_EQ(rows[2][0], 3.0);
             EXPECT_DOUBLE_EQ(rows[3][0], 3.5);
             EXPECT_DOUBLE_EQ(rows[2][core::temporal_row::anchor], 2.0);
+            EXPECT_DOUBLE_EQ(rows[2][core::temporal_row::anchor + 1], 2.0);
+            EXPECT_DOUBLE_EQ(rows[2][core::temporal_row::base_twist + core::temporal_row::linear_offset + 1], 2.0);
             ASSERT_NE(model.playback_timeline, nullptr);
             const auto& timeline = *model.playback_timeline;
             EXPECT_TRUE(timeline.valid(4, 0.0, 3.0));
@@ -3136,7 +3143,12 @@ namespace lfs::vis {
         ASSERT_TRUE(op::undoHistory().undo().success);
         EXPECT_NE(scene.getNodeByUuid(first_uuid), nullptr);
         EXPECT_NE(scene.getNodeByUuid(still_uuid), nullptr);
-        EXPECT_NE(scene.getNodeByUuid(second_uuid), nullptr);
+        const auto* restored_second = scene.getNodeByUuid(second_uuid);
+        ASSERT_NE(restored_second, nullptr);
+        EXPECT_EQ(restored_second->local_transform.get(), pose);
+        ASSERT_NE(restored_second->model, nullptr);
+        ASSERT_TRUE(restored_second->model->has_temporal_motion());
+        EXPECT_DOUBLE_EQ(restored_second->model->temporal_rows->at(0)[core::temporal_row::anchor], 1.0);
         EXPECT_EQ(scene.getNode("Group")->children.size(), children.size());
         ASSERT_TRUE(op::undoHistory().redo().success);
         ASSERT_NO_FATAL_FAILURE(verify());
@@ -3166,6 +3178,25 @@ namespace lfs::vis {
         EXPECT_TRUE(scene.mergeGroup(other).empty());
         EXPECT_EQ(scene.getNodeById(sequence)->children.size(), 1u);
         EXPECT_FALSE(op::undoHistory().canUndo());
+    }
+
+    TEST_F(SequencerFrameDemandTest, MergeGroupWithOnlyDeletedMotionProducesStaticSplat) {
+        VisualizerImpl viewer(projectOptions());
+        auto& scene = viewer.getSceneManager()->getScene();
+        const auto group = scene.addGroup("Group");
+        auto temporal = lfs::test::licht::make_splat(1);
+        temporal->temporal_time_range = core::TemporalSplatTimeRange{0.0, 1.0};
+        temporal->temporal_rows = std::make_shared<const std::vector<core::TemporalSplatRow>>(1);
+        temporal->soft_delete(core::Tensor::from_vector({1.f}, {1}, core::Device::CPU).ne(0));
+        scene.addSplat("Deleted temporal", std::move(temporal), group);
+        scene.addSplat("Static", lfs::test::licht::make_splat(1), group);
+
+        ASSERT_EQ(scene.mergeGroup(group), "Group");
+        const auto* merged = scene.getNode("Group");
+        ASSERT_NE(merged, nullptr);
+        ASSERT_NE(merged->model, nullptr);
+        EXPECT_EQ(merged->model->size(), 1u);
+        EXPECT_FALSE(merged->model->has_temporal_motion());
     }
 
     TEST_F(SequencerFrameDemandTest, DropChoicePreservesSingleImportAndSelectsOnlyOneGroup) {

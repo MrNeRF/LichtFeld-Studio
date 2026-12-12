@@ -6,6 +6,8 @@
 #include "core/scene.hpp"
 #include "core/splat_data_transform.hpp"
 
+#include <limits>
+
 namespace lfs::core {
 
     using GroupMergeInputs = std::vector<std::pair<const SplatData*, glm::mat4>>;
@@ -29,7 +31,7 @@ namespace lfs::core {
             range = &time;
             if (const auto& clip = model->playback_timeline) {
                 if (!clip->valid(model->size(), time.first_seconds, time.last_seconds) ||
-                    clip->clips.size() > static_cast<size_t>(INT32_MAX) - clip_count ||
+                    clip->clips.size() > static_cast<size_t>(std::numeric_limits<int>::max()) - clip_count ||
                     (timeline && (timeline->fps != clip->fps || timeline->frames != clip->frames ||
                                   timeline->opacity_cutoff != clip->opacity_cutoff)))
                     return false;

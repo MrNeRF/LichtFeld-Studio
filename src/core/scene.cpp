@@ -5601,8 +5601,10 @@ namespace lfs::core {
 
         const bool group_visible = group_node->visible;
         const auto splats = collectGroupMergeInputs(*this, group_id);
-        if (splats.empty())
+        if (splats.empty()) {
+            LOG_WARN("Cannot merge '{}': no compatible splats in the group", group_name);
             return {};
+        }
         const auto removal_plan = planGroupMergeRemoval(*this, group_id);
         const NodeId parent_id = group_node->parent_id;
         auto merged = mergeSplatsWithTransforms(splats, MergeStorageMode::CloneGroupPlayback);
@@ -5846,6 +5848,7 @@ namespace lfs::core {
 
         std::shared_ptr<std::vector<TemporalSplatRow>> motion;
         std::shared_ptr<TemporalPlaybackTimeline> playback;
+        bool has_surviving_motion = false;
         if (temporal != splats.end()) {
             motion = std::make_shared<std::vector<TemporalSplatRow>>();
             const auto timed = std::ranges::find_if(splats, [](const auto& entry) { return entry.first->playback_timeline != nullptr; });
@@ -5861,6 +5864,7 @@ namespace lfs::core {
             if (!motion)
                 return;
             if (piece.temporal_rows) {
+                has_surviving_motion = true;
                 motion->insert(motion->end(), piece.temporal_rows->begin(), piece.temporal_rows->end());
             } else {
                 TemporalSplatRow still{};
@@ -5879,7 +5883,7 @@ namespace lfs::core {
             }
         };
         const auto finish_merge = [&](std::unique_ptr<SplatData> result) {
-            if (motion) {
+            if (has_surviving_motion) {
                 result->temporal_rows = std::move(motion);
                 result->temporal_time_range = temporal->first->temporal_time_range;
                 if (playback && !playback->clips.empty())
@@ -5942,6 +5946,8 @@ namespace lfs::core {
             if (total_visible == 0) {
                 return nullptr;
             }
+            if (motion)
+                motion->reserve(total_visible);
 
             const auto dst_layout_rest = sh_rest_coefficients_for_degree(max_storage_sh);
             lfs::core::Tensor means = lfs::core::Tensor::empty({total_visible, 3}, device);
@@ -6023,6 +6029,13 @@ namespace lfs::core {
 
         float total_scale = 0.0f;
         size_t total_count = 0;
+        if (motion) {
+            size_t total_rows = 0;
+            for (const auto& [model, _] : splats) {
+                total_rows += model->has_deleted_mask() ? model->visible_count() : model->size();
+            }
+            motion->reserve(total_rows);
+        }
 
         for (const auto& [model, world_transform] : splats) {
             auto transformed = clone_filtered_swizzled(*model);

@@ -6809,8 +6809,10 @@ namespace lfs::vis {
         }
 
         const auto splats = core::collectGroupMergeInputs(scene_, group_id);
-        if (splats.empty())
+        if (splats.empty()) {
+            LOG_WARN("Cannot merge '{}': no compatible splats in the group", group_name);
             return {};
+        }
 
         const auto removal_impact = classifyTrainingRemovalImpact(group_id);
         if (const auto allowed = validateNodeRemoval(group_id, removal_impact); !allowed) {
