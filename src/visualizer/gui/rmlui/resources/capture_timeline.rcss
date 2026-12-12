@@ -38,15 +38,16 @@ body.docked-panel #content-wrap { padding: 0 16dp; overflow: hidden; height: 100
 .cs-suggest-chip { display: inline-block; font-size: 11dp; font-weight: 600; padding: 1dp 10dp; border-width: 1dp; cursor: pointer; transition: background-color 0.12s quadratic-out; }
 
 .cs-stack { position: relative; display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; margin-top: 3dp; border-width: 1dp; overflow: hidden; }
-.cs-tracks { position: relative; display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; overflow: hidden; border-bottom-width: 1dp; }
-.cs-lane { display: flex; flex-direction: row; align-items: stretch; flex: 0 0 auto; }
+.cs-tracks { position: relative; display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; overflow: hidden; }
+.cs-lane { display: flex; flex-direction: row; align-items: stretch; flex: 0 0 auto; box-sizing: border-box; border-bottom-width: 1dp; }
 .cs-tex { display: block; flex: 1 1 0; min-width: 0; overflow: hidden; }
 .cs-tex-wrap { position: relative; display: flex; flex: 1 1 0; min-width: 0; height: 100%; box-sizing: border-box; overflow: hidden; }
 .cs-tex-wrap > .cs-tex { width: 100%; height: 100%; }
 .cs-gutter-rule { position: absolute; z-index: 2; left: 118dp; margin-left: -1dp; top: 0; bottom: 0; width: 1dp; pointer-events: none; }
+/* The ruler rule sits on the last row's edge when the tracks fill the dock. */
+.cs-axis-rule { position: absolute; z-index: 2; left: 0; right: 0; bottom: 0; height: 1dp; pointer-events: none; }
 .cs-track-overlay { position: absolute; left: 118dp; right: 0; top: 0; bottom: 0; }
 .cs-lane-film { flex: 3 1 16dp; min-height: 10dp; max-height: 72dp; }
-.cs-lane > .cs-tex, .cs-lane > .cs-tex-wrap { border-bottom-width: 1dp; }
 .cs-lane-motion, .cs-lane-sharp, .cs-lane-mask, .cs-lane-range { flex: 1 1 28dp; min-height: 13dp; }
 .cs-dock--short .cs-lane-mask, .cs-dock--short .cs-lane-range { flex-basis: 13dp; }
 .cs-playhead { position: absolute; z-index: 3; top: -3dp; bottom: 0; width: 2dp; left: 0; margin-left: -1dp; }
@@ -83,13 +84,16 @@ body.docked-panel #content-wrap { padding: 0 16dp; overflow: hidden; height: 100
 .cs-dock--match .cs-lane-slam-fit { flex: 36 1 0; min-height: 0; }
 
 /* Block-layout gutter with block children prevents RmlUI flex-span text clipping. */
-.cs-gut { display: block; flex: 0 0 118dp; width: 118dp; box-sizing: border-box; padding: 3dp 8dp 2dp 10dp; border-bottom-width: 1dp; overflow: hidden; }
+.cs-gut { display: block; flex: 0 0 118dp; width: 118dp; box-sizing: border-box; padding: 3dp 8dp 2dp 10dp; overflow: hidden; }
 .cs-gut-title, .cs-gut-val, .cs-gut-sub { display: block; white-space: nowrap; overflow: hidden; }
 .cs-gut--review { display: flex; flex-direction: column; justify-content: center; padding-top: 0; padding-bottom: 0; }
-.cs-dock--short .cs-gut-sub { display: none; }
+.cs-dock--compact .cs-gut-sub { display: none; }
 .cs-gut-title { font-size: 11dp; font-weight: 600; line-height: 13dp; }
 .cs-gut-val { font-size: 14.5dp; font-weight: 600; line-height: 17dp; }
 .cs-gut-sub { font-size: 10dp; line-height: 12dp; }
+.cs-dock--short .cs-gut { padding-top: 0; padding-bottom: 0; }
+.cs-dock--short .cs-gut-title { font-size: 10dp; line-height: 10dp; }
+.cs-dock--short .cs-gut-val { font-size: 11dp; line-height: 12dp; }
 
 /* Left lens tile top & bottom scrims */
 .cs-match-top { position: absolute; left: 0; right: 0; top: 0; height: 22dp; z-index: 3; display: flex; flex-direction: row; align-items: center; justify-content: space-between; padding: 0 6dp; box-sizing: border-box; pointer-events: none; }

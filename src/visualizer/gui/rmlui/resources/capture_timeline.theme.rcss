@@ -15,7 +15,7 @@
 .cs-inset { background-color: @{alpha(surface,0.96)}; border-width: 1dp; border-color: @{warning}; border-radius: @{radius.control}dp; }
 .cs-inset-label { color: @{warning}; }
 .cs-stack { background-color: @{background}; border-color: @{border}; border-radius: @{radius.control}dp; }
-.cs-tracks, .cs-lane > .cs-tex, .cs-lane > .cs-tex-wrap { border-bottom-color: @{border}; }
+.cs-lane { border-bottom-color: @{border}; }
 .cs-axis { color: @{alpha(text,0.72)}; }
 .cs-playhead { background-color: @{primary}; }
 .cs-playhead-cap { background-color: @{primary}; border-radius: @{radius.control}dp; }
@@ -62,8 +62,8 @@
 .cs-step-arrow { color: @{alpha(text_dim,0.42)}; }
 
 /* Telemetry stack & block gutters */
-.cs-gut { background-color: @{surface}; border-bottom-color: @{border}; }
-.cs-gutter-rule { background-color: @{border}; }
+.cs-gut { background-color: @{surface}; }
+.cs-gutter-rule, .cs-axis-rule { background-color: @{border}; }
 .cs-gut-title { color: @{alpha(text,0.78)}; }
 .cs-gut-val { color: @{text}; }
 .cs-gut-val.is-primary { color: @{primary}; }

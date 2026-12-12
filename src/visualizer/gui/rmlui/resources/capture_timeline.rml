@@ -170,6 +170,7 @@
               <span class="cs-inset-label">{{inset_text}}</span>
             </div>
           </div>
+          <div class="cs-axis-rule"></div>
         </div>
         <div id="cs-axis" class="cs-axis"></div>
         <div class="cs-gutter-rule"></div>
