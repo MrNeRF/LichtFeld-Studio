@@ -147,6 +147,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.frame_times: list[float] = []
         self.odometry: dict[str, Any] | None = None
         self.sharpness: list[float] = []
+        self.sharpness_progress = (0, 0)
         self.report: dict[str, Any] = {}
         self.error = ""
         self.loading = False
@@ -887,14 +888,24 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         frame_count = src.frame_count(0)
         stride = max(1, frame_count // 48)
         self.sharpness = [math.nan] * frame_count
+        self.sharpness_progress = (0, 0)
         spans = tuple(
             (int(clip["start_frame"]), min(frame_count, int(clip["start_frame"]) + int(clip["frame_count"])))
             for clip in self.clips
         ) or ((0, frame_count),)
 
-        def _publish_sharpness(first, scores):
+        indices = []
+        if is_video:
+            for start, stop in spans:
+                if start < stop:
+                    indices.extend(range(start, stop, stride))
+                    if indices[-1] != stop - 1:
+                        indices.append(stop - 1)
+
+        def _publish_sharpness(first, scores, completed=0):
             if self.source is src:
                 self.sharpness[first:first + len(scores)] = scores
+                self.sharpness_progress = (completed, len(indices))
                 self.lanes_rev += 1
                 self.touch(rail=False)
 
@@ -916,15 +927,12 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                     scores = src.compute_sharpness(0, 160, stride)
                     self.post(lambda: _publish_sharpness(0, scores))
                 return
-            for start, stop in spans:
-                indices = list(range(start, stop, stride))
-                if indices and indices[-1] != stop - 1:
-                    indices.append(stop - 1)
-                for index in indices:
-                    if self.source is not src:
-                        return
-                    score = src.compute_sharpness(0, 160, 1, index, index + 1)
-                    self.post(lambda index=index, score=score: _publish_sharpness(index, score))
+            for completed, index in enumerate(indices, 1):
+                if self.source is not src:
+                    return
+                score = src.compute_sharpness(0, 160, 1, index, index + 1)
+                self.post(lambda index=index, score=score, completed=completed:
+                          _publish_sharpness(index, score, completed))
 
         afut = self.pool.submit(_analysis_job)
         afut.add_done_callback(lambda _f: lf.ui.request_redraw())

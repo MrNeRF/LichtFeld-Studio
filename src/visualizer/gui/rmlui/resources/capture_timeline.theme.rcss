@@ -17,7 +17,7 @@
 .cs-stack { background-color: @{background}; border-color: @{border}; border-radius: @{radius.control}dp; }
 .cs-lab { background-color: @{surface}; color: @{alpha(text,0.78)}; }
 .cs-lab, .cs-lane-film .cs-tex { border-color: @{border}; }
-.cs-film-meta { color: @{text_dim}; }
+.cs-lane-meta { color: @{text_dim}; }
 .cs-axis { color: @{alpha(text,0.72)}; }
 .cs-playhead { background-color: @{primary}; }
 .cs-playhead-cap { background-color: @{primary}; border-radius: @{radius.control}dp; }

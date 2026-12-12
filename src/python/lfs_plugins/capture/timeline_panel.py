@@ -32,6 +32,7 @@ class CaptureTimelinePanel(Panel):
 
     def __init__(self):
         self._handle = None
+        self._mask_lane_detail = ""
         self._doc = None
         self._tex = {}
         self._tex_src = {}
@@ -167,6 +168,10 @@ class CaptureTimelinePanel(Panel):
         b("show_motion", lambda: bool(st().odometry and st().odometry.get("times_s")))
         b("film_pending", lambda: self._film_job is not None)
         b("sharp_pending", lambda: st().sharpness_pending)
+        b("sharp_detail", lambda: self._sharp_detail(st()))
+        b("range_detail", lambda: self._range_detail(st()))
+        b("mask_detail", lambda: self._mask_lane_detail)
+        b("motion_detail", lambda: self._motion_detail(st()))
         b("preview_pending", lambda: (
             st().timeline_mode != "match" and (
                 st().loading or self._awaiting_exact or (
@@ -904,6 +909,7 @@ class CaptureTimelinePanel(Panel):
                 el.remove_property("decorator")
         self._tex_src.clear()
         self._lane_keys.clear()
+        self._set_mask_lane_detail("")
         self._lane_last_ts_paint.clear()
         self._fit_thresh_top = None
         self._inset_key = None
@@ -966,7 +972,10 @@ class CaptureTimelinePanel(Panel):
             elif lane == "sharp":
                 key = (w, h, s.range_rev, s.lanes_rev)
             elif lane == "mask":
-                key = (w, h, s.range_rev, s.lanes_rev, s.tracked_mask_count(), len(s.mask_range_coverage_entries()))
+                coverage = s.mask_range_coverage_entries()
+                found = sum(bool(entry.get("found")) for entry in coverage)
+                self._set_mask_lane_detail(f"{found}/{len(coverage)}" if coverage else "")
+                key = (w, h, s.range_rev, s.lanes_rev, s.tracked_mask_count(), len(coverage))
             elif lane == "range":
                 key = (w, h, s.range_rev, s.timeline_mode)
             elif lane == "slam_loops":
@@ -998,7 +1007,7 @@ class CaptureTimelinePanel(Panel):
             elif lane == "sharp":
                 tensor = R.sharpness(s, w, h, view)
             elif lane == "mask":
-                tensor = R.mask_lane(s, w, h, view)
+                tensor = R.mask_lane(s, w, h, view, coverage)
             elif lane == "range":
                 tensor = R.range_lane(s, w, h, show_handles=(s.timeline_mode == "range"), view=view)
             elif lane == "slam_loops":
@@ -1770,6 +1779,37 @@ class CaptureTimelinePanel(Panel):
         lim = cls._tr("capture.fit_limit", "limit")
         val = f"{thresh:.0f} {unit}" if unit == "cm" else f"{thresh:.1f} {unit}"
         return f"{lim} {val}"
+
+    def _set_mask_lane_detail(self, value: str) -> None:
+        if value != self._mask_lane_detail:
+            self._mask_lane_detail = value
+            if self._handle is not None:
+                self._handle.dirty("mask_detail")
+
+    @staticmethod
+    def _sharp_detail(s) -> str:
+        completed, total = s.sharpness_progress
+        return f"{completed * 100 // total}%" if s.sharpness_pending and total else ""
+
+    @staticmethod
+    def _range_detail(s) -> str:
+        if not s.frame_count:
+            return ""
+        span = s.review_clip_span()
+        if span is not None:
+            kept = s.clip_kept_frames(span)
+            if kept is None:
+                return lf.ui.tr("capture.clip_excluded")
+            origin = s.frame_times[span[0]]
+            start, end = s.frame_times[kept[0]] - origin, s.frame_times[kept[1] - 1] - origin
+        else:
+            start, end = s.range_in, s.range_out
+        return f"{controller_mod.fmt_clock(start)}–{controller_mod.fmt_clock(end)}"
+
+    @staticmethod
+    def _motion_detail(s) -> str:
+        speed = lanes_mod.LaneRenderer.speed_at(s, s.playhead)
+        return f"{speed:.1f} m/s" if speed is not None else ""
 
     @staticmethod
     def _film_size(s, lens: int) -> str:

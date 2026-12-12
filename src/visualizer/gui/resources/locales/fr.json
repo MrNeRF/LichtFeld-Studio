@@ -4482,6 +4482,7 @@
     "lane_lens1": "Objectif 1",
     "lane_lens2": "Objectif 2",
     "lane_motion": "Motion",
+    "lane_mask_coverage": "Images avec masque suivi / images analysées",
     "lane_sharpness": "Sharpness",
     "lane_mask": "Mask",
     "lane_range": "Range",

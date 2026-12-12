@@ -4482,6 +4482,7 @@
     "lane_lens1": "Lens 1",
     "lane_lens2": "Lens 2",
     "lane_motion": "Motion",
+    "lane_mask_coverage": "Frames met gevolgde maskers / geanalyseerde frames",
     "lane_sharpness": "Sharpness",
     "lane_mask": "Mask",
     "lane_range": "Range",

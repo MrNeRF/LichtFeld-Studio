@@ -4482,6 +4482,7 @@
     "lane_lens1": "렌즈 1",
     "lane_lens2": "렌즈 2",
     "lane_motion": "Motion",
+    "lane_mask_coverage": "마스크 추적에 성공한 프레임 / 분석한 프레임",
     "lane_sharpness": "Sharpness",
     "lane_mask": "Mask",
     "lane_range": "Range",
