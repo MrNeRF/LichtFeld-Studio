@@ -1979,10 +1979,17 @@ namespace lfs::vis::op {
             const auto nodes = scene.getNodes();
             std::unordered_set<lfs::core::Uuid> scoped_uuids;
             if (proof.scoped) {
+                std::vector<const SceneGraphNodeSnapshot*> ordered_roots;
+                ordered_roots.reserve(scope->roots.size());
                 for (const auto& root : scope->roots) {
                     collectSnapshotUuids(root, scoped_uuids);
-                    proof.roots.push_back(root.uuid);
+                    ordered_roots.push_back(&root);
                 }
+                // Root IDs may arrive in selection or traversal order. The proof
+                // compares each sibling group in its recorded scene order.
+                std::ranges::stable_sort(ordered_roots, {}, &SceneGraphNodeSnapshot::order_index);
+                for (const auto* root : ordered_roots)
+                    proof.roots.push_back(root->uuid);
             } else {
                 proof.roots.reserve(scene.getRootNodes().size());
                 for (const auto root_id : scene.getRootNodes()) {
