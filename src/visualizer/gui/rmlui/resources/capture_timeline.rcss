@@ -38,7 +38,7 @@ body.docked-panel #content-wrap { padding: 0 16dp; overflow: hidden; height: 100
 .cs-suggest-chip { display: inline-block; font-size: 11dp; font-weight: 600; padding: 1dp 10dp; border-width: 1dp; cursor: pointer; transition: background-color 0.12s quadratic-out; }
 
 .cs-stack { position: relative; display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; margin-top: 3dp; border-width: 1dp; overflow: hidden; }
-.cs-tracks { position: relative; display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; overflow: hidden; }
+.cs-tracks { position: relative; display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; overflow: hidden; border-bottom-width: 1dp; }
 .cs-lane { display: flex; flex-direction: row; align-items: stretch; flex: 0 0 auto; }
 .cs-tex { display: block; flex: 1 1 0; min-width: 0; overflow: hidden; }
 .cs-tex-wrap { position: relative; display: flex; flex: 1 1 0; min-width: 0; height: 100%; box-sizing: border-box; overflow: hidden; }

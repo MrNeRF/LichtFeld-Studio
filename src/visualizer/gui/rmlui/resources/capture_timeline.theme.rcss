@@ -15,7 +15,7 @@
 .cs-inset { background-color: @{alpha(surface,0.96)}; border-width: 1dp; border-color: @{warning}; border-radius: @{radius.control}dp; }
 .cs-inset-label { color: @{warning}; }
 .cs-stack { background-color: @{background}; border-color: @{border}; border-radius: @{radius.control}dp; }
-.cs-lane > .cs-tex, .cs-lane > .cs-tex-wrap { border-bottom-color: @{border}; }
+.cs-tracks, .cs-lane > .cs-tex, .cs-lane > .cs-tex-wrap { border-bottom-color: @{border}; }
 .cs-axis { color: @{alpha(text,0.72)}; }
 .cs-playhead { background-color: @{primary}; }
 .cs-playhead-cap { background-color: @{primary}; border-radius: @{radius.control}dp; }
