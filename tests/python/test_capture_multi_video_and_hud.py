@@ -757,6 +757,8 @@ def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_module
     src_b = SimpleNamespace(read_preview=Mock(return_value=None))
     s = SimpleNamespace(
         source=src_a,
+        timeline_mode="range",
+        clips=[],
         source_kind="images",
         loading=False,
         lens_count=2,
@@ -781,6 +783,45 @@ def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_module
     assert "film" not in panel._lane_keys
     assert canceled.is_set()
     assert s.pool.submit.call_count == 2
+
+
+def test_mask_timeline_uses_kept_clip_bounds_for_clock_filmstrip_and_playback(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+    ctrl.source = SimpleNamespace(nearest_frame=lambda _, time: round(time),
+                                  clip_index_for_frame=lambda frame: frame // 10)
+    ctrl.frame_times = list(range(20))
+    ctrl.frame_count = 20
+    ctrl.duration = 20
+    ctrl.clips = [
+        {"path": "excluded.mp4", "start_frame": 0, "frame_count": 10},
+        {"path": "kept.mp4", "start_frame": 10, "frame_count": 10},
+    ]
+    ctrl.capture_range = SimpleNamespace(is_time_kept=lambda time: 12 <= time <= 16)
+    ctrl.request_frame_decode = Mock()
+    ctrl._update_coverage = Mock()
+    ctrl.status[2] = ctrl.status[3] = "ready"
+    panel._film_clips = {"kept.mp4": "fingerprint"}
+
+    ctrl.open_stage(3)
+
+    assert ctrl.frame == 12
+    assert panel._view(ctrl) == (12, 16)
+    assert panel._time_text() == "00:00.0 / 00:04.0"
+    assert panel._clip_playback_window(ctrl, 0) is None
+    assert panel._clip_playback_window(ctrl, 1) == (12, 16, True)
+    first_key, start, end = panel._film_sampling_view(ctrl)
+    assert (start, end) == (12, 16)
+
+    ctrl.capture_range.is_time_kept = lambda time: 13 <= time <= 17
+    ctrl.range_rev += 1
+    second_key, start, end = panel._film_sampling_view(ctrl)
+    assert (start, end) == (13, 17)
+    assert second_key != first_key
+
+    ctrl.open_stage(2)
+    assert panel._view(ctrl) == (10, 19)
 
 
 def test_timeline_filmstrip_reuses_surviving_clip_after_removal(capture_modules, tmp_path):

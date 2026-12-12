@@ -176,6 +176,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self._applied_timeline: bool | None = None
         self.lanes_rev = 0
         self.range_rev = 0
+        self._mask_review_spans = {}
+        self._mask_review_revision = -1
         self.wells_rev = 0
         self.paint_rev = [0, 0]
         self.frame_preview_revision = 0
@@ -543,6 +545,16 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         while first < stop and not self.capture_range.is_time_kept(self.frame_times[stop - 1]):
             stop -= 1
         return (first, stop) if first < stop else None
+
+    def mask_review_span(self, index=None):
+        index = self.active_clip_index() if index is None else index
+        if self._mask_review_revision != self.range_rev:
+            self._mask_review_spans.clear()
+            self._mask_review_revision = self.range_rev
+        if index not in self._mask_review_spans:
+            span = self._clip_span(index) if self.clips else (0, len(self.frame_times))
+            self._mask_review_spans[index] = self.clip_kept_frames(span) if span is not None else None
+        return self._mask_review_spans[index]
 
     def _frame_boundary(self, index):
         if index <= 0:
@@ -1193,7 +1205,15 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             self.cancel_people()
         self.stage = n
         if n == 3:
+            if prev != n:
+                self._stop_timeline_transport()
             self.set_timeline_mode("mask")
+            span = self.mask_review_span()
+            if span is None:
+                span = next((span for i in range(len(self.clips))
+                             if (span := self.mask_review_span(i)) is not None), None)
+            if span is not None and not span[0] <= self.frame < span[1]:
+                self.seek(self.frame_times[max(span[0], min(span[1] - 1, self.frame))])
         elif n in (1, 2):
             self.set_timeline_mode("range")
         elif n == 4 and self.slam_phase in ("starting", "running"):

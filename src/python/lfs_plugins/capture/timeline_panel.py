@@ -154,8 +154,8 @@ class CaptureTimelinePanel(Panel):
         b("capture_phase", lambda: st().stage_title())
         b("time_text", self._time_text)
         b("show_clip_selector", lambda: self._local_clip(st()) and not st().loading)
-        b("can_clip_back", lambda: st().active_clip_index() > 0)
-        b("can_clip_fwd", lambda: st().active_clip_index() + 1 < len(st().clips))
+        b("can_clip_back", lambda: self._adjacent_clip(st(), -1) is not None)
+        b("can_clip_fwd", lambda: self._adjacent_clip(st(), 1) is not None)
         b("clip_number", lambda: f"{st().active_clip_index() + 1}/{len(st().clips)}")
         b("show_kept", lambda: st().timeline_mode != "match" and st().frame_count > 0)
         b("kept_text", self._kept_text)
@@ -316,9 +316,10 @@ class CaptureTimelinePanel(Panel):
             dt = min(0.1, now - self._play_last)
             self._play_last = now
             nxt = s.playhead + dt * 6.0
-            if nxt >= s.range_out:
+            end = self._view(s)[1] if s.timeline_mode == "mask" else s.range_out
+            if nxt >= end:
                 self._playing = False
-            s.seek(min(nxt, s.range_out))
+            s.seek(min(nxt, end))
             if self._playing:
                 self._request_update()
         if self._awaiting_exact and (
@@ -350,7 +351,7 @@ class CaptureTimelinePanel(Panel):
         self.update_brush_cursors(doc, "cs-img-", s)
         if self.expanded_preview is not None:
             self.expanded_preview.sync()
-        if s.source is None:
+        if s.source is None or (s.timeline_mode == "mask" and s.mask_review_span() is None):
             self._reset_film()
             return self._clear_timeline(doc)
         lanes_changed = self._update_lanes(doc, s)
@@ -729,11 +730,16 @@ class CaptureTimelinePanel(Panel):
             fingerprint = self._film_clips.get(clip["path"])
             span = s._clip_span(index)
             if fingerprint is not None and span is not None:
+                origin = span[0]
+                if s.timeline_mode == "mask":
+                    span = s.mask_review_span(index)
+                    if span is None:
+                        return (None, start, end), start, end
                 first, stop = span
                 start, end = s.frame_times[first], s.frame_times[stop - 1]
                 # Samples are evenly spaced inside this clip. A composite offset
                 # change must not invalidate them when another clip is removed.
-                return (fingerprint, stop - first, round(end - start, 9)), start, end
+                return (fingerprint, first - origin, stop - origin, round(end - start, 9)), start, end
         return (None, start, end), start, end
 
     @staticmethod
@@ -956,7 +962,8 @@ class CaptureTimelinePanel(Panel):
             if lane in ("film", "film2"):
                 lens = int(lane == "film2")
                 if lens == 0:
-                    span = s.review_clip_span() if self._local_clip(s) else None
+                    span = (s.mask_review_span() if s.timeline_mode == "mask"
+                            else s.review_clip_span() if self._local_clip(s) else None)
                     frame_count = span[1] - span[0] if span is not None else s.frame_count
                     film_rows = self._ensure_film(s, min(frame_count, 64))
                     film_slots = self._film_slots(film_rows, w, h, s.lenses[0] if s.lenses else {})
@@ -1150,6 +1157,9 @@ class CaptureTimelinePanel(Panel):
 
     @classmethod
     def _view(cls, s):
+        if s.timeline_mode == "mask":
+            span = s.mask_review_span()
+            return (s.frame_times[span[0]], s.frame_times[span[1] - 1]) if span else (0.0, 0.0)
         if cls._local_clip(s):
             span = s.review_clip_span()
             if span is not None:
@@ -1157,12 +1167,27 @@ class CaptureTimelinePanel(Panel):
                 return s.frame_times[first], s.frame_times[stop - 1]
         return 0.0, s.duration
 
+    @staticmethod
+    def _adjacent_clip(s, delta):
+        index = s.active_clip_index() + delta
+        while 0 <= index < len(s.clips):
+            if s.timeline_mode != "mask" or s.mask_review_span(index) is not None:
+                return index
+            index += delta
+        return None
+
     def _switch_clip(self, s, delta):
         if s.loading or not self._local_clip(s):
             return
-        index = s.active_clip_index() + delta
-        if 0 <= index < len(s.clips):
-            self._scrub_to(s, float(s.clips[index]["start_time"]))
+        index = self._adjacent_clip(s, delta)
+        if index is None:
+            return
+        if s.timeline_mode == "mask":
+            first, _ = s.mask_review_span(index)
+            start = s.frame_times[first]
+        else:
+            start = float(s.clips[index]["start_time"])
+        self._scrub_to(s, start)
 
     def _range_handle_at(self, s, t, y, width):
         if s.timeline_mode != "range" or s.stage != 2 or self._doc is None:
@@ -1258,7 +1283,7 @@ class CaptureTimelinePanel(Panel):
 
     def _on_lane_down(self, event):
         s = controller_mod.get()
-        if s.loading or s.frame_count <= 0 or s.timeline_mode == "match":
+        if not self._can_transport(s) or s.timeline_mode == "match":
             return
         t, y, width = self._lane_time(event)
         handle = self._range_handle_at(s, t, y, width)
@@ -1505,6 +1530,12 @@ class CaptureTimelinePanel(Panel):
 
     @staticmethod
     def _clip_playback_window(s, clip_index=None):
+        if s.timeline_mode == "mask":
+            span = s.mask_review_span(clip_index)
+            if span is None:
+                return None
+            first, stop = span
+            return float(s.frame_times[first]), float(s.frame_times[stop - 1]), True
         review_span = getattr(s, "review_clip_span", None)
         frame_times = getattr(s, "frame_times", None)
         if review_span is not None and frame_times:
@@ -1613,11 +1644,18 @@ class CaptureTimelinePanel(Panel):
 
     @staticmethod
     def _can_transport(s):
-        return not s.loading and s.source is not None and s.frame_count > 0
+        return (not s.loading and s.source is not None and s.frame_count > 0
+                and (s.timeline_mode != "mask" or s.mask_review_span() is not None))
 
     def _step_frame(self, delta):
         s = controller_mod.get()
-        if self._can_transport(s):
+        if not self._can_transport(s):
+            return
+        if s.timeline_mode == "mask":
+            first, stop = s.mask_review_span()
+            frame = max(first, min(stop - 1, s.frame + delta))
+            s.seek(s.frame_times[frame])
+        else:
             s.step(delta)
 
     def _toggle_play(self):
