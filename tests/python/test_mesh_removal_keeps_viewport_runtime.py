@@ -24,7 +24,24 @@ def test_removing_only_mesh_keeps_splats_visible(tmp_path, duplicate):
                           "lf.set_node_visualizer_world_transform('generated', "
                           "[1.,0.,0.,0., 0.,1.,0.,0., 0.,0.,1.,0., 0.,0.,0.,1.], "
                           "record_history=False)")
-        _editor(endpoint, MESH_CODE)
+        # Mesh preparation may run on the editor worker, but the live scene
+        # and its undo history must not change during a viewer callback.
+        _editor(endpoint, """import threading
+busy = threading.Event()
+finished = threading.Event()
+observed = []
+def inspect_nodes():
+    busy.set()
+    finished.wait(.25)
+    observed.append(any(n.name == 'QA_mesh' for n in lf.get_scene().get_nodes()))
+
+lf.ui.schedule_on_ui_thread(inspect_nodes)
+assert busy.wait(5)
+""" + MESH_CODE + """
+finished.set()
+assert observed == [False], "Mesh was inserted while the viewer was busy"
+assert lf.get_scene().get_node("QA_mesh").id == node
+""")
         _tool(endpoint, "render_settings_set", {
             "show_grid": False, "show_coord_axes": False, "show_pivot": False,
             "render_scale": 1., "raster_backend": "3dgs",
