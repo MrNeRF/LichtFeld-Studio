@@ -18,6 +18,7 @@ from typing import Any
 
 import lichtfeld as lf
 
+from . import preferences as capture_prefs
 from .camera_director import _capture_dataset_location, _work_root
 
 SLAM_STEPS = (
@@ -54,6 +55,19 @@ class SlamHandoffMixin:
                 and not self.loading and self.source is not None
                 and self._people_range is None and self.handoff_phase != "exporting")
 
+    def slam_work_directory(self) -> str:
+        return self.slam_work_directory_override or capture_prefs.slam_work_directory()
+
+    def choose_slam_work_directory(self, reset: bool = False) -> None:
+        if not self.can_start_slam():
+            return
+        path = "" if reset else lf.ui.open_folder_dialog(
+            lf.ui.tr("capture.slam_work_directory"), self.slam_work_directory(),
+        )
+        if reset or path:
+            self.slam_work_directory_override = path
+            self.touch()
+
     def start_slam(self) -> None:
         if not self.can_start_slam():
             return
@@ -75,6 +89,38 @@ class SlamHandoffMixin:
                 self.error = lf.ui.tr("capture.err_slam_empty_range")
                 self.touch()
                 return
+        work_directory = self.slam_work_directory()
+        mask_spec = self.build_mask_spec()
+        session = lf.slam.Session()
+        vpaths = list(getattr(self, "video_paths", []) or [])
+        calib_path = str(getattr(self, "calibration_path", "") or "")
+        slam_target = self.resolved_slam_path or self.capture_path
+        start_kwargs: dict[str, Any] = {
+            "fps": float(getattr(self, "slam_fps", 30.0) or 30.0),
+            "save_camera_images": True,
+            "capture_range": self.capture_range,
+            "capture_masks": mask_spec,
+            "bulk_publish_interval": SLAM_BULK_PUBLISH_INTERVAL_S,
+        }
+        if work_directory:
+            start_kwargs["work_directory"] = work_directory
+        if calib_path:
+            start_kwargs["calibration"] = calib_path
+        if len(vpaths) > 1:
+            start_kwargs["videos"] = vpaths
+            slam_target = vpaths[0]
+            if self._excluded_clips:
+                # The range and masks use Capture's original clip order.
+                start_kwargs["auto_order_clips"] = False
+            if start_time is not None:
+                start_kwargs["start_time"] = start_time
+        try:
+            if work_directory:
+                lf.slam._validate_work_directory(work_directory)
+        except Exception as error:
+            self.error = lf.ui.tr("capture.err_slam_start_failed").format(error=error)
+            self.touch()
+            return
         self._stop_timeline_transport()
         self.sam.close()
         self.error = ""
@@ -90,9 +136,14 @@ class SlamHandoffMixin:
                 if scene is not None and scene.get_node(name) is not None:
                     scene.remove_node(name)
             self.preview_cloud = False
-        mask_spec = self.build_mask_spec()
+        try:
+            session.start(slam_target, **start_kwargs)
+        except Exception as error:
+            self.error = lf.ui.tr("capture.err_slam_start_failed").format(error=error)
+            self.touch()
+            return
         self.slam_stop_future = None
-        self.session = lf.slam.Session()
+        self.session = session
         self.publisher = lf.slam.ScenePublisher()
         try:
             self.publisher.set_color_mode(self.color_mode)
@@ -101,27 +152,6 @@ class SlamHandoffMixin:
         except Exception:
             pass
 
-        vpaths = list(getattr(self, "video_paths", []) or [])
-        calib_path = str(getattr(self, "calibration_path", "") or "")
-        slam_target = self.resolved_slam_path or self.capture_path
-        start_kwargs: dict[str, Any] = {
-            "fps": float(getattr(self, "slam_fps", 30.0) or 30.0),
-            "save_camera_images": True,
-            "capture_range": self.capture_range,
-            "capture_masks": mask_spec,
-            "bulk_publish_interval": SLAM_BULK_PUBLISH_INTERVAL_S,
-        }
-        if calib_path:
-            start_kwargs["calibration"] = calib_path
-        if len(vpaths) > 1:
-            start_kwargs["videos"] = vpaths
-            slam_target = vpaths[0]
-            if self._excluded_clips:
-                # The range and masks use Capture's original clip order.
-                start_kwargs["auto_order_clips"] = False
-            if start_time is not None:
-                start_kwargs["start_time"] = start_time
-        self.session.start(slam_target, **start_kwargs)
         self.slam_phase = "starting"
         self.snap = {}
         self.frame_proposal = None

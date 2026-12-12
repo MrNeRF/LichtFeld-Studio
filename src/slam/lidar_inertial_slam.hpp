@@ -19,9 +19,8 @@ namespace lfs::slam {
     // runs optional LiDAR-anchored visual refinement, and populates calibrated camera views
     // for downstream COLMAP / 3DGS export.
     //
-    // If options.camera_image_directory is empty and camera frames are staged, a unique
-    // per-run temporary directory is created and returned via owned_temp_dir (caller owns
-    // cleanup after any export completes). Never writes into the input capture directory.
+    // Stage frames in the configured run storage when provided. Otherwise return the
+    // generated temporary directory through owned_temp_dir for caller cleanup.
     void runLidarInertialSession(
         const Options& options,
         const RecordingMetadata& metadata,

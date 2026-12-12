@@ -259,6 +259,9 @@ class PreferencesPanel(Panel):
         model.bind("native_floating_windows", lf.ui.get_native_floating_windows,
                    lambda value: lf.ui.set_native_floating_windows(bool(value)))
         from .capture import preferences as capture_prefs
+        model.bind_func("slam_work_directory", capture_prefs.slam_work_directory)
+        model.bind_event("browse_slam_work_directory", lambda *_: self._choose_slam_work_directory())
+        model.bind_event("reset_slam_work_directory", lambda *_: self._choose_slam_work_directory(reset=True))
         model.bind("use_legacy_capture_windows", capture_prefs.use_legacy_windows,
                    lambda value: capture_prefs.set_use_legacy_windows(bool(value)))
         model.bind(
@@ -1314,6 +1317,16 @@ class PreferencesPanel(Panel):
         self._notify_project_manager_preferences_changed()
         self._refresh_selection()
 
+    def _choose_slam_work_directory(self, reset=False):
+        from .capture import preferences as capture_prefs
+
+        directory = "" if reset else lf.ui.open_folder_dialog(
+            lf.ui.tr("capture.slam_work_directory"), capture_prefs.slam_work_directory(),
+        )
+        if reset or directory:
+            capture_prefs.set_slam_work_directory(directory)
+            self._handle.dirty("slam_work_directory")
+
     def _on_browse_project_location(self, _handle, _event, _args):
         start = self._project_location or lf.ui.get_default_project_location()
         chosen = lf.ui.open_folder_dialog(
@@ -1989,6 +2002,7 @@ class PreferencesPanel(Panel):
             lf.ui.set_native_floating_windows(False)
             from .capture import preferences as capture_prefs
             capture_prefs.set_use_legacy_windows(False)
+            capture_prefs.set_slam_work_directory("")
             if not self._mcp_safe_mode:
                 lf.ui.set_scene_graph_selection_markers(False)
                 lf.ui.set_splat_drag_preferences({"format": "ply", "sh_degree": 3, "up_axis": -2})
@@ -2019,6 +2033,7 @@ class PreferencesPanel(Panel):
             self._handle.dirty("mask_overlay_color_idx")
             self._handle.dirty("native_floating_windows")
             self._handle.dirty("use_legacy_capture_windows")
+            self._handle.dirty("slam_work_directory")
             self._handle.dirty("scene_upscaler_idx")
             self._handle.dirty("scene_upscaler_preset_idx")
             self._handle.dirty("scene_upscaler_has_preset")
