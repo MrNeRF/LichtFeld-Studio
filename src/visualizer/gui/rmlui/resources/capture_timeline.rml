@@ -101,7 +101,7 @@
         <span class="cs-suggest-chip" data-if="show_chip" data-event-click="accept_suggestion">{{chip_text}}</span>
         <span class="cs-tdim" data-if="!show_chip && !match_mode">{{right_text}}</span>
       </div>
-      <div class="cs-stack" data-class-has-film="show_film" data-class-has-second-film="show_film2" data-class-has-range="show_range" data-class-has-mask="show_mask_lane">
+      <div class="cs-stack">
         <div class="cs-tracks">
           <div class="cs-lane cs-lane-film" data-if="show_film">
             <span class="cs-lab cs-lab-progress" data-class-pending="film_pending"><span class="cs-spinner" data-if="film_pending" data-class-is-spinning="film_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span><span>@tr:capture.lane_lens1</span></span>
