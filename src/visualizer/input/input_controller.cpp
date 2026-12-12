@@ -980,11 +980,10 @@ namespace lfs::vis {
 
         constexpr float SPLITTER_HIT_HALF_WIDTH = 12.0f;
         const float content_left = viewport_bounds_.x + content_bounds.x;
-        const float content_top = viewport_bounds_.y + content_bounds.y;
         return x >= content_left &&
                x < content_left + content_bounds.width &&
-               y >= content_top &&
-               y < content_top + content_bounds.height &&
+               y >= viewport_bounds_.y &&
+               y < viewport_bounds_.y + viewport_bounds_.height &&
                std::abs(x - *cached_split_divider_screen_x_) < SPLITTER_HIT_HALF_WIDTH;
     }
 

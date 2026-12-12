@@ -8368,9 +8368,9 @@ namespace lfs::vis::gui {
                                  std::round(t.viewport.border_size * current_ui_scale_ * 4.0f));
                     split_divider_state.visible = true;
                     split_divider_state.x = std::round((*divider_x - screen.work_pos.x) - divider_width * 0.5f);
-                    split_divider_state.y = content_bounds.y;
+                    // The split follows the image horizontally, but its handle spans the viewport.
                     split_divider_state.width = divider_width;
-                    split_divider_state.height = content_bounds.height;
+                    split_divider_state.height = viewport_layout_.size.y;
                     auto info = rendering->getSplitViewInfo();
                     if (alignment) {
                         const auto& scene = viewer_->getSceneManager()->getScene();

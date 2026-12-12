@@ -9,6 +9,7 @@ from contextlib import nullcontext
 import pytest
 
 from runtime_test_app import isolated_app
+from test_api_camera_project_runtime import _editor
 from test_render_capture_camera import _capture
 from test_render_capture_environment import _splat_fixture
 from test_render_on_demand_idle import _initialize, _tool
@@ -17,11 +18,7 @@ pytestmark = [pytest.mark.gpu, pytest.mark.integration]
 
 
 def _python(endpoint, code):
-    result = _tool(endpoint, "editor_run", {
-        "code": "import lichtfeld as lf\n" + code, "show_console": False,
-        "wait_for_completion": True, "timeout_ms": 20000,
-    })
-    assert result.get("success", True), result
+    return _editor(endpoint, "import lichtfeld as lf\n" + code)
 
 
 def _image(endpoint):
@@ -89,6 +86,24 @@ def comparison(tmp_path_factory):
                 "assert lf.ui.is_gt_comparison_active()")
         _settings(endpoint, point_cloud_mode=False, environment_mode=0, show_grid=False)
         yield endpoint
+
+
+def test_gt_divider_spans_letterbox_bars(comparison, tmp_path):
+    from viewer_mesh_test_support import viewport_image
+
+    # Move clear of the GT toolbar. Use the actual window, since the divider
+    # is an overlay and must stay out of the reference pixels.
+    try:
+        _settings(comparison, split_position=0.7)
+        view = viewport_image(comparison, tmp_path, "gt-divider", require_green=False)
+        margin = (view.height - view.width * 410 / 618) / 2
+        if margin < 8:
+            pytest.skip("This window has no horizontal letterbox bars")
+        x = round(view.width * 0.7)
+        for y in (round(margin / 2), view.height - 5):
+            assert view.getpixel((x, y)) != view.getpixel((x - 16, y))
+    finally:
+        _settings(comparison, split_position=0.5)
 
 
 @pytest.mark.parametrize("scale", [1.0, 0.5, 0.25])
