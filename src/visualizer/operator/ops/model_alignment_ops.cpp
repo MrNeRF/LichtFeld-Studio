@@ -116,7 +116,7 @@ namespace lfs::vis::op {
     }
 
     size_t ModelAlignmentOperator::completePairCount() const {
-        return std::count_if(pairs().begin(), pairs().end(), [](const Pair& pair) { return pair.complete(); });
+        return static_cast<size_t>(std::ranges::count_if(pairs(), &Pair::complete));
     }
 
     std::optional<glm::mat4> ModelAlignmentOperator::computePairPreviewTransform() const {
@@ -234,10 +234,10 @@ namespace lfs::vis::op {
         syncPickedPointsToServices();
     }
 
-    void ModelAlignmentOperator::cyclePair(const SplitViewPanelId panel, const int direction) {
+    bool ModelAlignmentOperator::cyclePair(const SplitViewPanelId panel, const int direction) {
         const auto* current = targetPair(panel);
         if (!current || press_active_ || pending_pick_ || pointEditingBlocked())
-            return;
+            return false;
         const auto side = splitViewPanelIndex(panel);
         const Pair* next = nullptr;
         const Pair* wrap = nullptr;
@@ -250,7 +250,11 @@ namespace lfs::vis::op {
             if (before(current->slot, pair.slot) && (!next || before(pair.slot, next->slot)))
                 next = &pair;
         }
-        selectPair((next ? next : wrap)->slot);
+        const auto* destination = next ? next : wrap;
+        if (destination == current)
+            return false;
+        selectPair(destination->slot);
+        return true;
     }
 
     void ModelAlignmentOperator::appendPickedPoint(const PointSample& sample) {
@@ -353,12 +357,15 @@ namespace lfs::vis::op {
             const auto* gui = services().guiOrNull();
             if (!input || !renderer || !gui)
                 return OperatorResult::PASS_THROUGH;
+            const auto position = glm::vec2(input->position);
             const auto panel = renderer->resolveViewerPanel(*session_->primary_viewport, gui->getViewportPos(),
-                                                            gui->getViewportSize(), glm::vec2(input->position));
-            if (!panel || !panel->valid())
+                                                            gui->getViewportSize(), position);
+            if (!panel || !panel->valid() || position.x < panel->x || position.y < panel->y ||
+                position.x >= panel->x + panel->width || position.y >= panel->y + panel->height)
                 return OperatorResult::PASS_THROUGH;
-            cyclePair(panel->panel, action == input::Action::ALIGN_NEXT_PAIR ? 1 : -1);
-            return OperatorResult::RUNNING_MODAL;
+            return cyclePair(panel->panel, action == input::Action::ALIGN_NEXT_PAIR ? 1 : -1)
+                       ? OperatorResult::RUNNING_MODAL
+                       : OperatorResult::PASS_THROUGH;
         }
         if (blocksSceneAction(action))
             return OperatorResult::RUNNING_MODAL;

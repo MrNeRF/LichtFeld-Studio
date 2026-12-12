@@ -4788,7 +4788,6 @@ namespace lfs::python {
                                                     if (const auto* alignment = vis::op::ModelAlignmentOperator::active()) {
                                                         for (const auto& pair : alignment->pairs())
                                                             pairs.emplace_back(pair.slot + 1, pair.complete());
-                                                        std::ranges::sort(pairs);
                                                     }
                                                     return pairs;
                                                 },
@@ -4796,7 +4795,7 @@ namespace lfs::python {
         m.def("select_model_alignment_pair", [](size_t number) { invoke_on_viewer([number] {
                                                                      if (auto* alignment = vis::op::ModelAlignmentOperator::active(); alignment && number > 0)
                                                                          alignment->selectPair(number - 1);
-                                                                 }); }, "Select a numbered alignment pair");
+                                                                 }); }, nb::arg("number"), "Select a numbered alignment pair");
         m.def("swap_model_alignment_roles", [] { invoke_on_viewer([] {
                                                      auto* alignment = vis::op::ModelAlignmentOperator::active();
                                                      const auto* scene = vis::services().sceneOrNull();

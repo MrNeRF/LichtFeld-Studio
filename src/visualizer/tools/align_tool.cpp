@@ -342,9 +342,22 @@ namespace lfs::vis::tools {
                                              label_size, std::to_string(slot + 1));
                     }
                 }
-                auto projection = pointPickOverlayFrame(*tool_context_, SplitViewPanelId::Left).panel;
+                const auto left = SplitViewPanelId::Left;
+                const auto right = SplitViewPanelId::Right;
+                auto hint_panel = left;
+                std::string hint = LOC(complete >= 3 ? "align.pair_ready" : "align.pair_start_either");
+                const auto* target = operation->targetPair(left);
+                if (!target) {
+                    hint_panel = right;
+                    target = operation->targetPair(right);
+                }
+                if (target) {
+                    hint = LOCF(hint_panel == left ? "align.pair_match_left" : "align.pair_mobile", target->slot + 1);
+                } else {
+                    hint_panel = left;
+                }
+                auto projection = pointPickOverlayFrame(*tool_context_, hint_panel).panel;
                 projection.info.height -= role_label_space;
-                const auto hint = complete >= 3 ? "align.pair_ready" : "align.pair_start_either";
                 auto help = count ? LOCF("align.pair_edit_help",
                                          pointPickShortcut(input::Action::DELETE_SELECTED),
                                          pointPickShortcut(input::Action::UNDO),
@@ -352,13 +365,14 @@ namespace lfs::vis::tools {
                             : operation->canUndoPointEdit()
                                 ? LOCF("align.pair_recover_help", pointPickShortcut(input::Action::UNDO))
                                 : std::string{};
-                if (unmatched > 1) {
+                const auto side = splitViewPanelIndex(hint_panel);
+                if (std::ranges::count_if(operation->pairs(), [side](const auto& pair) { return !pair.endpoints[side]; }) > 1) {
                     const auto previous = pointPickShortcut(input::Action::ALIGN_PREVIOUS_PAIR);
                     const auto next = pointPickShortcut(input::Action::ALIGN_NEXT_PAIR);
                     if (!previous.empty() && !next.empty())
                         help += "\n" + LOCF("align.pair_choose_help", previous, next);
                 }
-                drawPointPickHud(*overlay, projection, LOC(hint), progress, point_state.getStatusMessage(), help);
+                drawPointPickHud(*overlay, projection, hint, progress, point_state.getStatusMessage(), help);
             } else {
                 auto projection = pointPickOverlayFrame(
                                       *tool_context_, alignment->compositePanel().value_or(SplitViewPanelId::Right))

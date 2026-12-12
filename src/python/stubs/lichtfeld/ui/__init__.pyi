@@ -2513,7 +2513,7 @@ def get_model_alignment_state() -> ModelAlignmentState:
 def get_model_alignment_pairs() -> list[tuple[int, bool]]:
     """Get alignment pair numbers and whether both endpoints are placed"""
 
-def select_model_alignment_pair(arg: int, /) -> None:
+def select_model_alignment_pair(number: int) -> None:
     """Select a numbered alignment pair"""
 
 def swap_model_alignment_roles() -> None:

@@ -2219,7 +2219,11 @@ namespace lfs::vis {
         const bool pair_cycle = bound_action == input::Action::ALIGN_PREVIOUS_PAIR ||
                                 bound_action == input::Action::ALIGN_NEXT_PAIR;
         const auto* alignment = pair_cycle ? op::modelAlignmentSession() : nullptr;
-        if (pair_cycle && (over_gui_hover || gui_keyboard_focus || !alignment || alignment->preview)) {
+        if (pair_cycle) {
+            if (action == input::ACTION_PRESS && !over_gui_hover && !gui_keyboard_focus &&
+                alignment && !alignment->preview && dispatchActionToModal(bound_action, mods, mx, my)) {
+                return;
+            }
             bound_action = bindings_.getActionForShortcut(input::ToolMode::GLOBAL, physical_key, logical_key, mods,
                                                           printed_punctuation, shift_needed_for_printed_key,
                                                           &binding_repeats);

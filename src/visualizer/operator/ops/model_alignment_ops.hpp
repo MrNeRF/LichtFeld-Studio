@@ -81,7 +81,7 @@ namespace lfs::vis::op {
         const std::vector<Pair>& pairs() const { return pair_edit_.pairs; }
         size_t completePairCount() const;
         size_t nextPointColorSlot(SplitViewPanelId panel) const;
-        void cyclePair(SplitViewPanelId panel, int direction);
+        [[nodiscard]] const Pair* targetPair(SplitViewPanelId panel) const;
         void selectPair(size_t slot);
         struct PreviewFeedback {
             std::optional<int> focus;
@@ -120,8 +120,8 @@ namespace lfs::vis::op {
         };
         std::vector<PointEdit> edits_;
         bool supportsPointEditing() const override { return true; }
+        [[nodiscard]] bool cyclePair(SplitViewPanelId panel, int direction);
         const Pair* pairForPoint(size_t index) const;
-        const Pair* targetPair(SplitViewPanelId panel) const;
         void pointSelected(size_t index) override;
         void pointsWillChange() override;
         void undoPointEdit();

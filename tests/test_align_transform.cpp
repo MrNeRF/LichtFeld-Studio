@@ -24,6 +24,7 @@
 #include <limits>
 
 #include "gui/gizmo_manager.hpp"
+#include "gui/gui_manager.hpp"
 #include "gui/ui_context.hpp"
 #include "licht_test_support.hpp"
 #include "tools/align_tool.hpp"
@@ -140,6 +141,11 @@ namespace lfs::vis {
         manager->selectNodes({"moving", "reference"});
         EXPECT_EQ(op::operators().invoke(op::BuiltinOp::ModelAlignment).status, op::OperatorResult::RUNNING_MODAL);
         ASSERT_TRUE(op::operators().isModal(op::BuiltinOp::ModelAlignment));
+        EXPECT_EQ(op::operators().dispatchModalEvent({.type = op::ModalEvent::Type::MOUSE_BUTTON,
+                                                      .data = MouseButtonEvent{.button = 0, .action = input::ACTION_RELEASE, .position = {50, 50}}}),
+                  op::OperatorResult::PASS_THROUGH);
+        ASSERT_NE(op::ModelAlignmentOperator::active(), nullptr);
+        EXPECT_TRUE(op::ModelAlignmentOperator::active()->pairs().empty());
         const auto pinned = op::operators().activeCppModal(op::BuiltinOp::ModelAlignment);
         ASSERT_NE(pinned, nullptr);
         ASSERT_NE(op::ModelAlignmentOperator::active(), nullptr);
@@ -876,6 +882,11 @@ namespace lfs::vis::op {
             operation_.syncPickedPointsToServices();
         }
 
+        void setPairViewport(gui::GuiManager& gui) {
+            gui.viewport_layout_ = {.pos = {0, 0}, .size = {800, 600}};
+            services().set(&gui);
+        }
+
         void choosePairAtPoint(const size_t index) {
             operation_.pointSelected(index);
         }
@@ -1340,6 +1351,10 @@ namespace lfs::vis::op {
     }
 
     TEST_F(ModelAlignmentTest, CompletesPointsPlacedOnOneSideInChosenOrder) {
+        ViewerOptions options;
+        options.show_startup_overlay = false;
+        VisualizerImpl viewer(options);
+        services().set(manager_.get());
         pair_rendering_ = std::make_unique<RenderingManager>();
         startPairAlignment(*pair_rendering_, false);
         ASSERT_FALSE(HasFatalFailure());
@@ -1349,7 +1364,14 @@ namespace lfs::vis::op {
             ASSERT_TRUE(sample(2.0f * point, Left));
         EXPECT_EQ(operation_.completePairCount(), 0u);
         EXPECT_EQ(operation_.nextPointColorSlot(Right), 0u);
-        operation_.cyclePair(Right, -1);
+        setPairViewport(*viewer.getGuiManager());
+        const auto cycle = [&](const glm::dvec2 position) {
+            return send({.type = ModalEvent::Type::ACTION,
+                         .data = ActionEvent{.action = input::Action::ALIGN_PREVIOUS_PAIR, .position = position}});
+        };
+        EXPECT_EQ(cycle({-10, 300}), OperatorResult::PASS_THROUGH);
+        EXPECT_EQ(cycle({100, 300}), OperatorResult::PASS_THROUGH);
+        EXPECT_EQ(cycle({600, 300}), OperatorResult::RUNNING_MODAL);
         EXPECT_EQ(operation_.nextPointColorSlot(Right), 3u);
         ASSERT_TRUE(sample(points[3], Right));
         ASSERT_TRUE(sample(points[0], Right));

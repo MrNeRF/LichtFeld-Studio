@@ -5,10 +5,6 @@ import enum
 
 
 class Action(enum.Enum):
-    ALIGN_PREVIOUS_PAIR = 118
-
-    ALIGN_NEXT_PAIR = 119
-
     EDITOR_TOGGLE_KIND = 104
 
     EDITOR_RUN = 105
@@ -224,6 +220,10 @@ class Action(enum.Enum):
     REMOVE_LAST_POINT = 94
 
     APPLY_ALIGNMENT = 95
+
+    ALIGN_PREVIOUS_PAIR = 118
+
+    ALIGN_NEXT_PAIR = 119
 
     INSERT_CROP_POLYGON_VERTEX = 96
 
