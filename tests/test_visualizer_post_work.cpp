@@ -3027,6 +3027,51 @@ namespace lfs::vis {
         EXPECT_EQ(sequencer.numberedPlyClips().size(), 1u);
     }
 
+    TEST_F(SequencerFrameDemandTest, MirrorUndoPreservesStreamedSiblingOrder) {
+        VisualizerImpl viewer(projectOptions());
+        auto& manager = *viewer.getSceneManager();
+        auto& scene = manager.getScene();
+        const auto group = scene.addPlySequence("Sequence", core::NULL_NODE, 2);
+        const auto frame = scene.addSplat("Current frame", lfs::test::licht::make_splat(2), group);
+        const auto hidden = scene.addSplat("Hidden frame", lfs::test::licht::make_splat(2), group);
+        auto temporal = lfs::test::licht::make_splat(3);
+        temporal->temporal_rows = std::make_shared<const std::vector<core::TemporalSplatRow>>(3);
+        temporal->temporal_time_range = core::TemporalSplatTimeRange{0.0, 1.0};
+        const auto extra = scene.addSplat("Temporal child", std::move(temporal), group);
+        scene.setNodeVisibility(hidden, false);
+        manager.selectNode(group);
+        const auto children = scene.getNodeById(group)->children;
+        const auto positions = [&](const core::NodeId id) {
+            return scene.getNodeById(id)->model->means_raw().to_vector();
+        };
+        const auto before_frame = positions(frame);
+        const auto before_extra = positions(extra);
+        const auto before_hidden = positions(hidden);
+
+        ASSERT_TRUE(manager.executeMirror(core::MirrorAxis::X));
+        const auto mirrored_frame = positions(frame);
+        const auto mirrored_extra = positions(extra);
+        EXPECT_NE(mirrored_frame, before_frame);
+        EXPECT_NE(mirrored_extra, before_extra);
+        ASSERT_TRUE(op::undoHistory().undo().success);
+        EXPECT_EQ(positions(frame), before_frame);
+        EXPECT_EQ(positions(extra), before_extra);
+        EXPECT_EQ(scene.getNodeById(group)->children, children);
+
+        ASSERT_TRUE(op::undoHistory().redo().success);
+        EXPECT_EQ(positions(frame), mirrored_frame);
+        EXPECT_EQ(positions(extra), mirrored_extra);
+        EXPECT_EQ(positions(hidden), before_hidden);
+        EXPECT_EQ(scene.getNodeById(group)->children, children);
+
+        // A genuine out-of-band reorder must still invalidate the proof.
+        ASSERT_TRUE(scene.moveNode(extra, group, 0));
+        EXPECT_FALSE(op::undoHistory().undo().success);
+        EXPECT_EQ(scene.getNodeById(group)->children.front(), extra);
+        EXPECT_EQ(positions(frame), mirrored_frame);
+        EXPECT_EQ(positions(extra), mirrored_extra);
+    }
+
     TEST_F(SequencerFrameDemandTest, DropChoicePreservesSingleImportAndSelectsOnlyOneGroup) {
         const auto directory = temporary_.path / "sequence-choice";
         ASSERT_TRUE(std::filesystem::create_directory(directory));
