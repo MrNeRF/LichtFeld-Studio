@@ -15,7 +15,6 @@
 #include <core/slam_capture_path.hpp>
 #include <core/user_paths.hpp>
 #include <core/uuid.hpp>
-#include <event_bridge/localization_manager.hpp>
 #include <io/capture_range.hpp>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/shared_ptr.h>
