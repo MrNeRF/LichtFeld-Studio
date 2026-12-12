@@ -102,6 +102,8 @@ class KeymapBindingsSection:
         "align": [
             lf.keymap.Action.APPLY_ALIGNMENT,
             lf.keymap.Action.REMOVE_LAST_POINT,
+            lf.keymap.Action.ALIGN_PREVIOUS_PAIR,
+            lf.keymap.Action.ALIGN_NEXT_PAIR,
         ],
         "node_picking": [
             lf.keymap.Action.NODE_PICK,

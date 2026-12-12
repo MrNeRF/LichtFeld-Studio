@@ -32,6 +32,7 @@ namespace lfs::vis::op {
         struct PointSample;
         virtual bool acceptsPointSample(const PointSample&, std::optional<int>) const { return true; }
         virtual bool supportsPointEditing() const { return false; }
+        virtual void pointSelected(size_t) {}
         virtual void pointsWillChange() {}
         virtual void pointsCleared() {}
         virtual void appendPickedPoint(const PointSample& sample);

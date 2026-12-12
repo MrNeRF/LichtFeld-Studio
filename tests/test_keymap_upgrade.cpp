@@ -98,16 +98,22 @@ namespace lfs::vis::input {
             EXPECT_EQ(upgraded.getActionForKey(ToolMode::ALIGN, KEY_BACKSPACE, 0), Action::REMOVE_LAST_POINT);
             EXPECT_EQ(upgraded.getActionForKey(ToolMode::ALIGN, KEY_ENTER, 0), Action::APPLY_ALIGNMENT);
             EXPECT_EQ(upgraded.getActionForKey(ToolMode::ALIGN, KEY_KP_ENTER, 0), Action::APPLY_ALIGNMENT);
+            EXPECT_EQ(upgraded.getActionForKey(ToolMode::ALIGN, KEY_PAGE_UP, 0), Action::ALIGN_PREVIOUS_PAIR);
+            EXPECT_EQ(upgraded.getActionForKey(ToolMode::ALIGN, KEY_PAGE_DOWN, 0), Action::ALIGN_NEXT_PAIR);
             EXPECT_EQ(upgraded.getActionForKey(ToolMode::ALIGN, KEY_DELETE, 0), Action::DELETE_SELECTED);
             EXPECT_EQ(upgraded.getActionForKey(ToolMode::ALIGN, KEY_ESCAPE, 0), Action::CANCEL_POLYGON);
             EXPECT_EQ(upgraded.getActionForKey(ToolMode::SELECTION, KEY_ENTER, 0), Action::CONFIRM_POLYGON);
             EXPECT_EQ(upgraded.getActionForKey(ToolMode::CROP_BOX, KEY_ENTER, 0), Action::APPLY_CROP_BOX);
             upgraded.setBinding(ToolMode::ALIGN, Action::REMOVE_LAST_POINT, KeyTrigger{KEY_F9});
+            upgraded.clearBinding(ToolMode::ALIGN, Action::ALIGN_NEXT_PAIR);
+            upgraded.setBinding(ToolMode::ALIGN, Action::ALIGN_NEXT_PAIR, KeyTrigger{KEY_F10});
             ASSERT_TRUE(upgraded.saveProfileToFile(path));
             InputBindings reloaded;
             ASSERT_TRUE(reloaded.loadProfileFromFile(path));
             EXPECT_EQ(reloaded.getActionForKey(ToolMode::ALIGN, KEY_F9, 0), Action::REMOVE_LAST_POINT);
             EXPECT_EQ(reloaded.getActionForKey(ToolMode::ALIGN, KEY_BACKSPACE, 0), Action::NONE);
+            EXPECT_EQ(reloaded.getActionForKey(ToolMode::ALIGN, KEY_F10, 0), Action::ALIGN_NEXT_PAIR);
+            EXPECT_EQ(reloaded.getActionForKey(ToolMode::ALIGN, KEY_PAGE_DOWN, 0), Action::NONE);
             fs::remove(path);
         }
 

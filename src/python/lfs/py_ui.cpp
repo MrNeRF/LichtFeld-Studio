@@ -79,6 +79,8 @@
 #include <RmlUi/Core/ElementDocument.h>
 #include <nanobind/stl/array.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
+#include <nanobind/stl/vector.h>
 #include <stdexcept>
 #include <typeinfo>
 
@@ -4772,6 +4774,7 @@ namespace lfs::python {
             .def_ro("linked", &vis::op::ModelAlignmentState::linked)
             .def_ro("display_mode", &vis::op::ModelAlignmentState::display_mode)
             .def_ro("can_swap_roles", &vis::op::ModelAlignmentState::can_swap_roles)
+            .def_ro("has_pairs", &vis::op::ModelAlignmentState::has_pairs)
             .def_ro("can_delete_pair", &vis::op::ModelAlignmentState::can_delete_pair)
             .def_ro("can_undo", &vis::op::ModelAlignmentState::can_undo);
         m.def("get_model_alignment_state", [] {
@@ -4780,6 +4783,19 @@ namespace lfs::python {
                 const auto* alignment = vis::op::ModelAlignmentOperator::active();
                 return alignment ? alignment->state() : vis::op::ModelAlignmentState{};
             }, vis::op::ModelAlignmentState{}); }, "Current model alignment controls with named fields");
+        m.def("get_model_alignment_pairs", [] { return invoke_on_viewer([] {
+                                                    std::vector<std::pair<size_t, bool>> pairs;
+                                                    if (const auto* alignment = vis::op::ModelAlignmentOperator::active()) {
+                                                        for (const auto& pair : alignment->pairs())
+                                                            pairs.emplace_back(pair.slot + 1, pair.complete());
+                                                    }
+                                                    return pairs;
+                                                },
+                                                                        std::vector<std::pair<size_t, bool>>{}); }, "Get alignment pair numbers and whether both endpoints are placed");
+        m.def("select_model_alignment_pair", [](size_t number) { invoke_on_viewer([number] {
+                                                                     if (auto* alignment = vis::op::ModelAlignmentOperator::active(); alignment && number > 0)
+                                                                         alignment->selectPair(number - 1);
+                                                                 }); }, nb::arg("number"), "Select a numbered alignment pair");
         m.def("swap_model_alignment_roles", [] { invoke_on_viewer([] {
                                                      auto* alignment = vis::op::ModelAlignmentOperator::active();
                                                      const auto* scene = vis::services().sceneOrNull();

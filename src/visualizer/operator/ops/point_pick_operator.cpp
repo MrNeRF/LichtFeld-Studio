@@ -243,6 +243,7 @@ namespace lfs::vis::op {
                 // Click on existing marker: select only.
                 if (press_point_index_) {
                     selected_point_ = press_point_index_;
+                    pointSelected(static_cast<size_t>(*selected_point_));
                     state_.setSelectedPoint(selected_point_);
                     if (services().renderingOrNull()) {
                         services().renderingOrNull()->markDirty(DirtyFlag::OVERLAY, lfs::vis::FrameReason::Overlay);
@@ -254,6 +255,7 @@ namespace lfs::vis::op {
                 // Click near a marker (release may differ slightly): select.
                 if (const auto hit = hitTestPoint(press_pos_.x, press_pos_.y)) {
                     selected_point_ = hit;
+                    pointSelected(static_cast<size_t>(*selected_point_));
                     state_.setSelectedPoint(selected_point_);
                     if (services().renderingOrNull()) {
                         services().renderingOrNull()->markDirty(DirtyFlag::OVERLAY, lfs::vis::FrameReason::Overlay);

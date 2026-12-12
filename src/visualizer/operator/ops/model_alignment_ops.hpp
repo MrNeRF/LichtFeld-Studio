@@ -22,6 +22,7 @@ namespace lfs::vis::op {
         ModelAlignmentDisplayMode display_mode = ModelAlignmentDisplayMode::Separate;
         bool can_swap_roles = false;
         bool can_delete_pair = false;
+        bool has_pairs = false;
         bool can_undo = false;
     };
 
@@ -72,14 +73,21 @@ namespace lfs::vis::op {
         PointPickState& pointState() { return point_state_; }
         const PointPickState& pointState() const { return point_state_; }
         bool canUndoPointEdit() const { return !edits_.empty(); }
-        bool pendingPairOnRight() const { return pair_edit_.pending_right; }
+        struct Pair {
+            size_t slot;
+            std::array<std::optional<size_t>, 2> endpoints;
+            bool complete() const { return endpoints[0] && endpoints[1]; }
+        };
+        const std::vector<Pair>& pairs() const { return pair_edit_.pairs; }
+        size_t completePairCount() const;
+        size_t nextPointColorSlot(SplitViewPanelId panel) const;
+        [[nodiscard]] const Pair* targetPair(SplitViewPanelId panel) const;
+        void selectPair(size_t slot);
         struct PreviewFeedback {
             std::optional<int> focus;
             std::string summary;
         };
         const PreviewFeedback& feedback() const { return feedback_; }
-        const std::vector<size_t>& pairColorSlots() const { return pair_edit_.colors; }
-        [[nodiscard]] size_t nextPointColorSlot() const;
         static bool canBegin(const core::Scene&, const core::SceneNode&, const core::SceneNode&);
         bool begin(Viewport&, const core::Scene&, const core::SceneNode&, const core::SceneNode&);
         void end();
@@ -101,8 +109,8 @@ namespace lfs::vis::op {
         static std::weak_ptr<const Session> published_session_;
         void publishSavedView();
         struct PairEdit {
-            bool pending_right = false;
-            std::vector<size_t> colors;
+            std::vector<Pair> pairs;
+            std::optional<size_t> target_slot;
         } pair_edit_;
         struct PointEdit {
             std::vector<glm::vec3> points;
@@ -112,6 +120,9 @@ namespace lfs::vis::op {
         };
         std::vector<PointEdit> edits_;
         bool supportsPointEditing() const override { return true; }
+        [[nodiscard]] bool cyclePair(SplitViewPanelId panel, int direction);
+        const Pair* pairForPoint(size_t index) const;
+        void pointSelected(size_t index) override;
         void pointsWillChange() override;
         void undoPointEdit();
         void pointsCleared() override { pair_edit_ = {}; }
@@ -136,7 +147,6 @@ namespace lfs::vis::op {
         const auto* op = ModelAlignmentOperator::active();
         return op ? op->session() : nullptr;
     }
-    inline constexpr bool hasEnoughAlignmentPairs(size_t count) { return count >= 6 && count % 2 == 0; }
     [[nodiscard]] LFS_VIS_API std::optional<glm::dmat4> computePairAlignment(
         std::span<const glm::dvec3> source, std::span<const glm::dvec3> reference, bool adjust_scale);
 } // namespace lfs::vis::op
