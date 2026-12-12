@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "py_slam.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "py_slam_playback.hpp"
 #include "py_slam_scene.hpp"
 #include "py_tensor.hpp"
