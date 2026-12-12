@@ -345,8 +345,10 @@ namespace lfs::slam {
         for (const auto& cam : cap.cameras)
             rig_cals.push_back(cam.toRigLensCalibration());
 
-        // Per-run staging directory (never inside the user's capture folder).
-        std::filesystem::path stage_dir = options.camera_image_directory;
+        // Use the configured per-run directory or create owned temporary storage.
+        std::filesystem::path stage_dir = options.camera_image_directory.empty()
+                                              ? options.work_directory
+                                              : options.camera_image_directory;
         std::filesystem::path created_temp_dir;
         auto ensureStageDir = [&]() -> const std::filesystem::path& {
             if (stage_dir.empty()) {

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+from functools import lru_cache
 from _lfs_path_io import Path, logical_path
 from typing import Any
 
@@ -43,7 +44,9 @@ def read_preferences() -> dict[str, Any]:
         str(p) for p in data.get("recent_captures", [])
         if isinstance(p, str) and p.strip()
     ]
+    directory = data.get("slam_work_directory")
     result = {
+        "slam_work_directory": directory if isinstance(directory, str) else "",
         "use_legacy_windows": bool(data.get("use_legacy_windows", False)),
         "recent_captures": recent[:MAX_RECENT_CAPTURES],
     }
@@ -84,3 +87,19 @@ def record_recent_capture(path: str) -> None:
     items.insert(0, norm)
     prefs["recent_captures"] = items[:MAX_RECENT_CAPTURES]
     _save_preferences(prefs)
+
+
+@lru_cache(maxsize=1)
+def _load_slam_work_directory(_settings_file: Path) -> str:
+    return read_preferences()["slam_work_directory"]
+
+
+def slam_work_directory() -> str:
+    return _load_slam_work_directory(_settings_path())
+
+
+def set_slam_work_directory(directory: str) -> None:
+    prefs = read_preferences()
+    prefs["slam_work_directory"] = directory
+    _save_preferences(prefs)
+    _load_slam_work_directory.cache_clear()

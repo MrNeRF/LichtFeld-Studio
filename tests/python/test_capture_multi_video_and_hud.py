@@ -1433,9 +1433,44 @@ def test_capture_does_not_start_slam_without_kept_frames_after_skipping_first_cl
     capture_modules.lf.slam.Session.assert_not_called()
 
 
+def test_capture_invalid_work_directory_does_not_start_or_tear_down(capture_modules, monkeypatch, tmp_path):
+    lf = capture_modules.lf
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.capture_path = str(tmp_path / "source.insv")
+    ctrl.slam_work_directory_override = str(tmp_path / "missing")
+    ctrl.build_mask_spec = Mock(return_value=None)
+    ctrl._project_blocks_capture = Mock(return_value=False)
+    ctrl._stop_timeline_transport = Mock()
+    ctrl.sam.close = Mock()
+    start = Mock()
+    validate = Mock(side_effect=RuntimeError("Working directory does not exist"))
+    monkeypatch.setattr(lf, "slam", SimpleNamespace(Session=lambda: SimpleNamespace(start=start),
+                                                     _validate_work_directory=validate))
+    ctrl.start_slam()
+    validate.assert_called_once_with(ctrl.slam_work_directory_override)
+    start.assert_not_called()
+    ctrl._stop_timeline_transport.assert_not_called()
+    ctrl.sam.close.assert_not_called()
+    assert ctrl.session is None and ctrl.slam_phase == "ready"
+    assert ctrl.error
+
+
+def test_slam_work_directory_persistence_and_cache(tmp_path, monkeypatch, capture_modules):
+    prefs = capture_modules.controller.prefs
+    monkeypatch.setattr(prefs, "_settings_path", lambda: tmp_path / "capture.json")
+    assert prefs.slam_work_directory() == ""
+    prefs.set_slam_work_directory(str(tmp_path))
+    assert prefs.slam_work_directory() == str(tmp_path)
+    assert prefs.read_preferences()["slam_work_directory"] == str(tmp_path)
+    prefs.set_slam_work_directory("")
+    assert prefs.slam_work_directory() == ""
+    assert prefs.read_preferences()["slam_work_directory"] == ""
+
+
 @pytest.mark.parametrize("excluded", [(), (1,), (0, 1)])
 @pytest.mark.parametrize("preview_only", [False, True])
-def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_modules, excluded, preview_only):
+def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_modules, excluded, preview_only, tmp_path):
     ctrl_mod = capture_modules.controller
     fake_lf = capture_modules.lf
 
@@ -1457,7 +1492,8 @@ def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_module
         def set_visual_options(self, _):
             pass
 
-    fake_lf.slam = SimpleNamespace(Session=FakeSession, ScenePublisher=FakePublisher)
+    fake_lf.slam = SimpleNamespace(Session=FakeSession, ScenePublisher=FakePublisher,
+                                     _validate_work_directory=Mock())
     fake_lf.capture.CaptureMaskSpec = lambda: SimpleNamespace()
     fake_lf.ui.set_panel_enabled = lambda *_: None
     fake_lf.ui.set_bottom_dock_collapsed = lambda *_: None
@@ -1469,6 +1505,7 @@ def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_module
     ctrl.resolved_slam_path = "/tmp/sample.insv"
     ctrl.source = object()
     ctrl.build_mask_spec = lambda: None
+    ctrl.slam_work_directory_override = str(tmp_path)
     if preview_only:
         preview = SimpleNamespace(name="Capture preview")
         scene = SimpleNamespace(
@@ -1492,6 +1529,8 @@ def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_module
     assert len(started_calls) == 1
     target, kwargs = started_calls[0]
     assert target == "/tmp/sample.insv"
+    fake_lf.slam._validate_work_directory.assert_called_once_with(str(tmp_path))
+    assert kwargs["work_directory"] == str(tmp_path)
     assert kwargs["bulk_publish_interval"] == pytest.approx(2.0)
     assert kwargs["videos"] == ctrl.video_paths
     assert kwargs["capture_range"] is ctrl.capture_range

@@ -147,6 +147,8 @@ class CaptureRailPanel(Panel):
         b("slam_running", lambda: st().slam_in_progress())
         b("can_pause_slam", lambda: st().can_pause_slam())
         b("can_stop_slam", lambda: st().can_stop_slam())
+        b("slam_work_directory", lambda: st().slam_work_directory() if st().stage == 4 else "")
+        b("slam_work_directory_overridden", lambda: bool(st().slam_work_directory_override))
         b("can_start_slam", lambda: st().can_start_slam())
         for i in range(4):
             b(f"step{i}_on", lambda i=i: st().slam_phase not in ("done", "ready") and (
@@ -239,6 +241,8 @@ class CaptureRailPanel(Panel):
             "reset_range": lambda: st().reset_range(),
             "accept_suggestion": lambda: st().accept_suggestion(),
             "restore_span": lambda: st().restore_excluded(),
+            "browse_slam_work_directory": lambda: st().choose_slam_work_directory(),
+            "reset_slam_work_directory": lambda: st().choose_slam_work_directory(reset=True),
             "start_slam": lambda: st().start_slam(),
             "pause_slam": lambda: st().pause_slam(),
             "stop_slam": lambda: st().stop_slam(),

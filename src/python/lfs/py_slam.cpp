@@ -9,10 +9,12 @@
 #include "visualizer/scene/scene_manager.hpp"
 #include <chrono>
 #include <cmath>
+#include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
 #include <core/slam_capture_path.hpp>
 #include <core/user_paths.hpp>
 #include <core/uuid.hpp>
+#include <event_bridge/localization_manager.hpp>
 #include <io/capture_range.hpp>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/shared_ptr.h>
@@ -26,6 +28,14 @@ namespace lfs::python {
         uint64_t slamSceneEpoch() {
             const auto* scene = get_application_scene();
             return scene ? scene->replacementEpoch() : 0;
+        }
+
+        std::filesystem::path validateSlamWorkDirectory(const std::string& value) {
+            const auto root = core::utf8_to_path(value);
+            std::error_code error;
+            if (!root.is_absolute() || !core::native_fs::is_directory(root, error))
+                throw std::runtime_error(LOCF("capture.err_slam_work_directory", value));
+            return root;
         }
 
         struct PreparedSlamHandoff {
@@ -151,6 +161,9 @@ namespace lfs::python {
 
     void register_slam(nb::module_& module) {
         module.def("_scene_epoch", &slamSceneEpoch);
+        module.def("_validate_work_directory", [](const std::string& path) {
+            (void)validateSlamWorkDirectory(path);
+        }, nb::arg("path"));
         module.attr("MOGE_PRODUCTION_TOKENS") = lfs::core::nn::models::kMogeProductionTokens;
         module.def(
             "inspect_recording",
@@ -287,7 +300,8 @@ namespace lfs::python {
                    double bulk_publish_interval,
                    int parallel_submap_workers,
                    bool auto_order_clips,
-                   bool auto_dynamic_mask) {
+                   bool auto_dynamic_mask,
+                   const std::string& work_directory) {
                     if (!std::isfinite(final_sparse_ba_budget_seconds) || final_sparse_ba_budget_seconds < 0)
                         throw std::invalid_argument(
                             "final_sparse_ba_budget_seconds must be finite and nonnegative (0 disables final sparse BA)");
@@ -380,10 +394,19 @@ namespace lfs::python {
                     options.capture_masks = std::move(capture_masks);
                     options.on_update = [] { request_redraw(); };
 
-                    const auto paths = core::UserPaths::resolve();
-                    if (!paths)
-                        throw std::runtime_error("Cannot resolve camera image storage");
-                    options.camera_image_directory = paths->dataDir() / "slam" / core::generate_uuid_v4().to_string();
+                    const auto run_id = core::generate_uuid_v4().to_string();
+                    if (work_directory.empty()) {
+                        const auto paths = core::UserPaths::resolve();
+                        if (!paths)
+                            throw std::runtime_error("Cannot resolve camera image storage");
+                        options.camera_image_directory = paths->dataDir() / "slam" / run_id;
+                    } else {
+                        const auto root = validateSlamWorkDirectory(work_directory);
+                        // Capture discovery skips dot-prefixed directories. The chosen root
+                        // may itself contain the source image sequence.
+                        options.work_directory = root / (".lfs-slam-" + run_id);
+                        options.camera_image_directory = options.work_directory / "images";
+                    }
                     if (depth_detail && !no_dense)
                         options.depth_weights = lfs::core::nn::models::defaultMogeWeightsPath();
 
@@ -432,7 +455,8 @@ namespace lfs::python {
                 nb::arg("bulk_publish_interval") = 0.2,
                 nb::arg("parallel_submap_workers") = 0,
                 nb::arg("auto_order_clips") = true,
-                nb::arg("auto_dynamic_mask") = false)
+                nb::arg("auto_dynamic_mask") = false,
+                nb::arg("work_directory") = "")
             .def("gravity_alignment", [](const slam::Session& session) {
                 const auto snapshot = session.snapshot();
                 const auto& g = snapshot->gravity_alignment;

@@ -79,6 +79,7 @@ namespace lfs::slam {
         std::filesystem::path video;
         std::vector<std::filesystem::path> videos; // Optional explicit multi-video list (N >= 1); falls back to `video` when empty.
         std::filesystem::path calibration;
+        std::filesystem::path work_directory;                       // Optional per-run directory for Capture working files.
         std::filesystem::path camera_image_directory;               // Persistent GUI camera images; empty for headless tracking.
         std::filesystem::path depth_weights;                        // MoGe-3 .lfw weights for monocular and dual-fisheye rig depth.
         int depth_tokens = core::nn::models::kMogeProductionTokens; // Requested MoGe patch-token budget.

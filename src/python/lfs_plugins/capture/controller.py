@@ -224,6 +224,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.slam_fps: float = 30.0
         self.slam_phase = "ready"
         self.slam_stop_future = None
+        self.slam_work_directory_override = ""
         self.slam_revision = -1
         self.next_publish = 0.0
         self.match_images: list[Any] = [None, None]

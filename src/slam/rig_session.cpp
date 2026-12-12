@@ -914,8 +914,10 @@ namespace lfs::slam {
             }
             if (liveDepthInventoryEnabled(options)) {
                 depth_projector = std::make_unique<RigDepthProjector>(cameras, options.rig_face_size);
-                depth_rgb_directory = lfs::core::native_fs::temp_directory_path() /
-                                      std::format("lfs_slam_depth_rgb_{:x}", reinterpret_cast<uintptr_t>(this));
+                depth_rgb_directory = options.work_directory.empty()
+                                          ? lfs::core::native_fs::temp_directory_path() /
+                                                std::format("lfs_slam_depth_rgb_{:x}", reinterpret_cast<uintptr_t>(this))
+                                          : options.work_directory / "depth_rgb";
                 lfs::core::native_fs::create_directories(depth_rgb_directory);
                 persist_worker = std::jthread([this] { persistLoop(); });
             }
