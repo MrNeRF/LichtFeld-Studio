@@ -1180,6 +1180,16 @@ namespace lfs::vis::gui {
         };
     }
 
+    bool PanelLayoutManager::isPositionOverBottomDockResizeEdge(
+        const float x, const float y, const bool show_main_panel,
+        const bool ui_hidden, const ScreenState& screen) const {
+        const float height = computeBottomDockReservedHeight(show_main_panel, ui_hidden, screen);
+        return height > 0.0f &&
+               computeBottomDockHorizontalLayout(show_main_panel, ui_hidden, screen)
+                   .containsResizePointer(x, y, screen.work_pos.y + screen.work_size.y - height,
+                                          lfs::python::get_shared_dpi_scale());
+    }
+
     void PanelLayoutManager::toggleBottomDockCorner(const lfs::core::SideDock side) {
         if (side == lfs::core::SideDock::Left)
             bottom_dock_extend_left_ = !bottom_dock_extend_left_;

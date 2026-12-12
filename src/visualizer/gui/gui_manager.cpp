@@ -7655,6 +7655,9 @@ namespace lfs::vis::gui {
             const float left_h = panel_layout_.computeSideDockHeight(lfs::core::SideDock::Left, show_main_panel_, ui_hidden_, shell_screen);
             const bool dragging = panel_layout_.isLeftDockResizing() && frame_input.mouse_down[0];
             const bool over_left_edge =
+                !panel_layout_.isBottomDockResizing() &&
+                !panel_layout_.isPositionOverBottomDockResizeEdge(
+                    frame_input.mouse_x, frame_input.mouse_y, show_main_panel_, ui_hidden_, shell_screen) &&
                 PanelLayoutManager::leftDockResizeHovered(left, frame_input, panel_y, left_h);
             if (!block_underlay_input && left.panel_width > 0.0f && (dragging || over_left_edge)) {
                 // Paint inside the dock separator; the pointer band also extends into the viewport.
@@ -7864,6 +7867,113 @@ namespace lfs::vis::gui {
             last_ui_layout_panel_visibility_revision_ = reg.visibility_revision();
         }
 
+        // Resolve bottom dock visibility and resize before laying out either side.
+        const bool right_resize_active = rml_right_panel_.isResizeInteractionActive();
+        const bool side_resize_active = right_resize_active ||
+                                        (panel_layout_.isResizeInteractionActive() && !panel_layout_.isBottomDockResizing());
+        PanelInputState masked_bottom_input;
+        if (side_resize_active)
+            masked_bottom_input = maskPointerInputForUnderlay(panel_input);
+        const auto& bottom_input = side_resize_active ? masked_bottom_input : panel_input;
+        const float bottom_dock_h = bottom_dock_reserved_height;
+        const auto bottom_dock_layout = panel_layout_.computeBottomDockHorizontalLayout(
+            show_main_panel_, ui_hidden_, screen);
+        const float bottom_dock_x = bottom_dock_layout.x;
+        const float bottom_dock_w = bottom_dock_layout.width;
+        const float bottom_dock_y =
+            screen.work_pos.y + screen.work_size.y - bottom_dock_h;
+        const float bottom_dock_grip_h = PanelLayoutManager::DOCK_GRIP_H * current_ui_scale_;
+        const bool pointer_over_bottom_dock =
+            panel_layout_.isBottomDockVisible() &&
+            pointInRect(bottom_input.mouse_x, bottom_input.mouse_y,
+                        glm::vec2{bottom_dock_x, bottom_dock_y},
+                        glm::vec2{bottom_dock_w, bottom_dock_h});
+        const bool pointer_over_bottom_dock_edge =
+            panel_layout_.isBottomDockExpanded() &&
+            bottom_dock_layout.containsResizePointer(bottom_input.mouse_x, bottom_input.mouse_y,
+                                                     bottom_dock_y, current_ui_scale_);
+        const bool pointer_targets_bottom_dock =
+            pointer_over_bottom_dock || pointer_over_bottom_dock_edge;
+        if (pointer_targets_bottom_dock &&
+            (hasMouseButtonClicked(sdl_input) || hasMouseButtonDown(sdl_input))) {
+            bottom_dock_pointer_live_capture_ = true;
+        }
+        const bool panel_layout_resize_active = panel_layout_.isResizingPanel();
+        const bool bottom_dock_pointer_activity =
+            hasPointerActivity(sdl_input) &&
+            (pointer_targets_bottom_dock || bottom_dock_pointer_live_capture_ ||
+             panel_layout_resize_active);
+        const bool bottom_dock_input_activity =
+            bottom_dock_pointer_activity ||
+            hasKeyboardActivity(sdl_input);
+        const auto make_bottom_dock_chrome = [&](const float height) {
+            return BottomDockLayout{
+                .pos = {bottom_dock_x, screen.work_pos.y + screen.work_size.y - height},
+                .size = {bottom_dock_w, height},
+                .grip_h = bottom_dock_grip_h,
+                .tab_bar_h = PanelLayoutManager::TAB_BAR_H * current_ui_scale_,
+                .separator_h = current_ui_scale_,
+            };
+        };
+        const auto bottom_dock_active_before_input = panel_layout_.getBottomDockActiveTab();
+        rml_bottom_dock_.setVisible(panel_layout_.isBottomDockExpanded());
+        if (panel_layout_.isBottomDockExpanded()) {
+            const auto bottom_dock_rml_layout = make_bottom_dock_chrome(bottom_dock_h);
+            if (reg.isPositionOverFloatingPanel(bottom_input.mouse_x, bottom_input.mouse_y))
+                rml_bottom_dock_.processInput(bottom_dock_rml_layout, maskInputForBlockedUi(bottom_input));
+            else
+                rml_bottom_dock_.processInput(bottom_dock_rml_layout, bottom_input);
+            if (rml_bottom_dock_.wantsInput())
+                guiFocusState().want_capture_mouse = true;
+            if (rml_bottom_dock_.wantsKeyboard())
+                guiFocusState().want_capture_keyboard = true;
+        }
+        const bool bottom_dock_active_tab_changed =
+            bottom_dock_active_before_input != panel_layout_.getBottomDockActiveTab();
+        const bool bottom_dock_requires_live_layout =
+            ui_layout_changed || panel_layout_resize_active || bottom_dock_animating ||
+            bottom_dock_registry_needs_animation || sequencer_ui_.needsAnimationFrame() ||
+            bottom_dock_input_activity || rml_bottom_dock_.needsAnimationFrame() ||
+            bottom_dock_active_tab_changed;
+        if (block_underlay_input || !bottom_dock_requires_live_layout) {
+            panel_layout_.renderBottomDockCached(draw_ctx, show_main_panel_, ui_hidden_,
+                                                 bottom_input, screen);
+        } else {
+            panel_layout_.renderBottomDock(draw_ctx, show_main_panel_, ui_hidden_,
+                                           bottom_input, screen);
+        }
+        rml_bottom_dock_.setVisible(panel_layout_.isBottomDockExpanded());
+        std::vector<TabSnapshot> bottom_dock_tab_snaps;
+        const auto& bottom_dock_tabs = panel_layout_.bottomDockTabs();
+        bottom_dock_tab_snaps.reserve(bottom_dock_tabs.size());
+        for (const auto& tab : bottom_dock_tabs) {
+            bottom_dock_tab_snaps.push_back({
+                .id = tab.id,
+                .label = tab.label,
+                .dom_id = makeRmlTabDomId(tab.id),
+                .closeable = true,
+            });
+        }
+        if (panel_layout_.isBottomDockExpanded()) {
+            // Resize input can change the height this frame; draw at the new edge.
+            auto bottom_dock_rml_layout = make_bottom_dock_chrome(
+                panel_layout_.computeBottomDockReservedHeight(show_main_panel_, ui_hidden_, screen));
+            bottom_dock_rml_layout.grip_hovered = panel_layout_.isBottomDockHoveringEdge();
+            bottom_dock_rml_layout.grip_active = panel_layout_.isBottomDockResizing();
+            rml_bottom_dock_.render(bottom_dock_rml_layout, bottom_dock_tab_snaps,
+                                    panel_layout_.getBottomDockActiveTab(),
+                                    bottom_input.screen_x, bottom_input.screen_y,
+                                    bottom_input.screen_w, bottom_input.screen_h);
+        }
+        if (!hasMouseButtonDown(sdl_input))
+            bottom_dock_pointer_live_capture_ = false;
+
+        const bool bottom_owns_resize = panel_layout_.isBottomDockHoveringEdge() ||
+                                        panel_layout_.isBottomDockResizing();
+        PanelInputState masked_side_input;
+        if (bottom_owns_resize)
+            masked_side_input = maskPointerInputForUnderlay(panel_input);
+        const auto& side_input = bottom_owns_resize ? masked_side_input : panel_input;
         bool right_panel_requires_live_layout = false;
         bool right_panel_active_tab_changed = false;
         bool right_panel_was_dirty = false;
@@ -7896,21 +8006,21 @@ namespace lfs::vis::gui {
             const float right_panel_edge_grab_w =
                 PanelLayoutManager::RIGHT_PANEL_RESIZE_EDGE_HALF_WIDTH * current_ui_scale_;
             const bool pointer_over_right_panel =
-                pointInRect(panel_input.mouse_x, panel_input.mouse_y,
+                pointInRect(side_input.mouse_x, side_input.mouse_y,
                             rp_layout.pos, rp_layout.size);
             const bool pointer_over_right_panel_edge =
-                panel_input.mouse_x >= rp_layout.pos.x - right_panel_edge_grab_w &&
-                panel_input.mouse_x < rp_layout.pos.x + right_panel_edge_grab_w &&
-                panel_input.mouse_y >= rp_layout.pos.y &&
-                panel_input.mouse_y < rp_layout.pos.y + rp_layout.size.y;
+                side_input.mouse_x >= rp_layout.pos.x - right_panel_edge_grab_w &&
+                side_input.mouse_x < rp_layout.pos.x + right_panel_edge_grab_w &&
+                side_input.mouse_y >= rp_layout.pos.y &&
+                side_input.mouse_y < rp_layout.pos.y + rp_layout.size.y;
             const bool float_blocks_rp = has_floating_panels &&
-                                         reg.isPositionOverFloatingPanel(panel_input.mouse_x, panel_input.mouse_y);
+                                         reg.isPositionOverFloatingPanel(side_input.mouse_x, side_input.mouse_y);
             // Keep a viewport drag captured by the viewport when it crosses
             // the resize edge, rather than starting panel hover or resize UI.
             const bool viewport_pointer_captured =
                 hasMouseButtonDown(sdl_input) && window_manager &&
                 window_manager->inputRouter().state().pointer_capture == input::InputTarget::Viewport &&
-                !(panel_input.mouse_clicked[0] && pointer_over_right_panel_edge);
+                !(side_input.mouse_clicked[0] && pointer_over_right_panel_edge);
             right_panel_resize_edge_was_hovered_ = !float_blocks_rp && !viewport_pointer_captured &&
                                                    pointer_over_right_panel_edge;
             constexpr float RIGHT_PANEL_PAD = 8.0f;
@@ -7922,32 +8032,20 @@ namespace lfs::vis::gui {
             const float tab_content_h = std::max(0.0f, content_top + avail_h - tab_content_y);
             right_panel_pointer_over_scene_header =
                 !pointer_over_right_panel_edge &&
-                pointInRect(panel_input.mouse_x, panel_input.mouse_y,
+                pointInRect(side_input.mouse_x, side_input.mouse_y,
                             glm::vec2{content_x, content_top},
                             glm::vec2{content_w, scene_h});
             right_panel_pointer_over_active_tab =
                 !pointer_over_right_panel_edge &&
-                pointInRect(panel_input.mouse_x, panel_input.mouse_y,
+                pointInRect(side_input.mouse_x, side_input.mouse_y,
                             glm::vec2{content_x + tab_bar_w, tab_content_y},
                             glm::vec2{std::max(0.0f, content_w - tab_bar_w), tab_content_h});
 
             if ((float_blocks_rp || viewport_pointer_captured) &&
-                !rml_right_panel_.isResizeInteractionActive()) {
-                PanelInputState masked_input = panel_input;
-                masked_input.mouse_x = -1.0e9f;
-                masked_input.mouse_y = -1.0e9f;
-                for (auto& v : masked_input.mouse_clicked)
-                    v = false;
-                for (auto& v : masked_input.mouse_released)
-                    v = false;
-                for (auto& v : masked_input.mouse_down)
-                    v = false;
-                masked_input.mouse_wheel = 0;
-                masked_input.mouse_wheel_x = 0;
-                masked_input.mouse_button_events.clear();
-                rml_right_panel_.processInput(rp_layout, masked_input);
+                !right_resize_active) {
+                rml_right_panel_.processInput(rp_layout, maskPointerInputForUnderlay(side_input));
             } else {
-                rml_right_panel_.processInput(rp_layout, panel_input);
+                rml_right_panel_.processInput(rp_layout, side_input);
             }
 
             // Unload after the click dispatch returns: unloading unregisters the plugin's panels.
@@ -7963,7 +8061,7 @@ namespace lfs::vis::gui {
                     LOG_WARN("Closing sidebar tab '{}' did not unload its plugin", id);
             }
 
-            if (rml_right_panel_.wantsInput() && !float_blocks_rp && !viewport_pointer_captured)
+            if (rml_right_panel_.wantsInput() && !float_blocks_rp && !viewport_pointer_captured && !bottom_owns_resize)
                 guiFocusState().want_capture_mouse = true;
             if (rml_right_panel_.wantsKeyboard())
                 guiFocusState().want_capture_keyboard = true;
@@ -8037,8 +8135,8 @@ namespace lfs::vis::gui {
                 right_panel_scene_header_live || right_panel_active_tab_live;
 
             rml_right_panel_.render(rp_layout, tab_snaps, panel_layout_.getActiveTab(),
-                                    panel_input.screen_x, panel_input.screen_y,
-                                    panel_input.screen_w, panel_input.screen_h);
+                                    side_input.screen_x, side_input.screen_y,
+                                    side_input.screen_w, side_input.screen_h);
         } else {
             right_panel_pointer_live_capture_ = false;
             right_panel_pointer_capture_region_ = RightPanelPointerRegion::None;
@@ -8050,123 +8148,30 @@ namespace lfs::vis::gui {
         }
         if (block_underlay_input || !right_panel_requires_live_layout) {
             panel_layout_.renderRightPanelCached(ctx, draw_ctx, show_main_panel_, ui_hidden_,
-                                                 window_states_, focus_panel_name_, panel_input, screen);
+                                                 window_states_, focus_panel_name_, side_input, screen);
         } else {
             panel_layout_.renderRightPanel(ctx, draw_ctx, show_main_panel_, ui_hidden_,
-                                           window_states_, focus_panel_name_, panel_input, screen,
+                                           window_states_, focus_panel_name_, side_input, screen,
                                            {
                                                .scene_header_live = right_panel_scene_header_live,
                                                .active_tab_live = right_panel_active_tab_live,
                                            });
         }
 
-        const float bottom_dock_h = bottom_dock_reserved_height;
-        const auto bottom_dock_layout = panel_layout_.computeBottomDockHorizontalLayout(
-            show_main_panel_, ui_hidden_, screen);
-        const float bottom_dock_x = bottom_dock_layout.x;
-        const float bottom_dock_w = bottom_dock_layout.width;
-        const float bottom_dock_y =
-            screen.work_pos.y + screen.work_size.y - bottom_dock_h;
-        const float bottom_dock_grip_h = PanelLayoutManager::DOCK_GRIP_H * current_ui_scale_;
-        const bool pointer_over_bottom_dock =
-            panel_layout_.isBottomDockVisible() &&
-            pointInRect(panel_input.mouse_x, panel_input.mouse_y,
-                        glm::vec2{bottom_dock_x, bottom_dock_y},
-                        glm::vec2{bottom_dock_w, bottom_dock_h});
-        const bool pointer_over_bottom_dock_edge =
-            panel_layout_.isBottomDockExpanded() &&
-            bottom_dock_layout.containsResizePointer(panel_input.mouse_x, panel_input.mouse_y,
-                                                     bottom_dock_y, current_ui_scale_);
-        const bool pointer_targets_bottom_dock =
-            pointer_over_bottom_dock || pointer_over_bottom_dock_edge;
-        if (pointer_targets_bottom_dock &&
-            (hasMouseButtonClicked(sdl_input) || hasMouseButtonDown(sdl_input))) {
-            bottom_dock_pointer_live_capture_ = true;
-        }
-        const bool panel_layout_resize_active = panel_layout_.isResizingPanel();
-        const bool bottom_dock_pointer_activity =
-            hasPointerActivity(sdl_input) &&
-            (pointer_targets_bottom_dock || bottom_dock_pointer_live_capture_ ||
-             panel_layout_resize_active);
-        const bool bottom_dock_input_activity =
-            bottom_dock_pointer_activity ||
-            hasKeyboardActivity(sdl_input);
-        const auto make_bottom_dock_chrome = [&](const float height) {
-            return BottomDockLayout{
-                .pos = {bottom_dock_x, screen.work_pos.y + screen.work_size.y - height},
-                .size = {bottom_dock_w, height},
-                .grip_h = bottom_dock_grip_h,
-                .tab_bar_h = PanelLayoutManager::TAB_BAR_H * current_ui_scale_,
-                .separator_h = current_ui_scale_,
-            };
-        };
-        const auto bottom_dock_active_before_input = panel_layout_.getBottomDockActiveTab();
-        rml_bottom_dock_.setVisible(panel_layout_.isBottomDockExpanded());
-        if (panel_layout_.isBottomDockExpanded()) {
-            const auto bottom_dock_rml_layout = make_bottom_dock_chrome(bottom_dock_h);
-            if (reg.isPositionOverFloatingPanel(panel_input.mouse_x, panel_input.mouse_y))
-                rml_bottom_dock_.processInput(bottom_dock_rml_layout, maskInputForBlockedUi(panel_input));
-            else
-                rml_bottom_dock_.processInput(bottom_dock_rml_layout, panel_input);
-            if (rml_bottom_dock_.wantsInput())
-                guiFocusState().want_capture_mouse = true;
-            if (rml_bottom_dock_.wantsKeyboard())
-                guiFocusState().want_capture_keyboard = true;
-        }
-        const bool bottom_dock_active_tab_changed =
-            bottom_dock_active_before_input != panel_layout_.getBottomDockActiveTab();
-        const bool bottom_dock_requires_live_layout =
-            ui_layout_changed || panel_layout_resize_active || bottom_dock_animating ||
-            bottom_dock_registry_needs_animation || sequencer_ui_.needsAnimationFrame() ||
-            bottom_dock_input_activity || rml_bottom_dock_.needsAnimationFrame() ||
-            bottom_dock_active_tab_changed;
-        if (block_underlay_input || !bottom_dock_requires_live_layout) {
-            panel_layout_.renderBottomDockCached(draw_ctx, show_main_panel_, ui_hidden_,
-                                                 panel_input, screen);
-        } else {
-            panel_layout_.renderBottomDock(draw_ctx, show_main_panel_, ui_hidden_,
-                                           panel_input, screen);
-        }
-        rml_bottom_dock_.setVisible(panel_layout_.isBottomDockExpanded());
-        std::vector<TabSnapshot> bottom_dock_tab_snaps;
-        const auto& bottom_dock_tabs = panel_layout_.bottomDockTabs();
-        bottom_dock_tab_snaps.reserve(bottom_dock_tabs.size());
-        for (const auto& tab : bottom_dock_tabs) {
-            bottom_dock_tab_snaps.push_back({
-                .id = tab.id,
-                .label = tab.label,
-                .dom_id = makeRmlTabDomId(tab.id),
-                .closeable = true,
-            });
-        }
-        if (panel_layout_.isBottomDockExpanded()) {
-            // Resize input can change the height this frame; draw at the new edge.
-            auto bottom_dock_rml_layout = make_bottom_dock_chrome(
-                panel_layout_.computeBottomDockReservedHeight(show_main_panel_, ui_hidden_, screen));
-            bottom_dock_rml_layout.grip_hovered = panel_layout_.isBottomDockHoveringEdge();
-            bottom_dock_rml_layout.grip_active = panel_layout_.isBottomDockResizing();
-            rml_bottom_dock_.render(bottom_dock_rml_layout, bottom_dock_tab_snaps,
-                                    panel_layout_.getBottomDockActiveTab(),
-                                    panel_input.screen_x, panel_input.screen_y,
-                                    panel_input.screen_w, panel_input.screen_h);
-        }
-        if (!hasMouseButtonDown(sdl_input))
-            bottom_dock_pointer_live_capture_ = false;
-
         // ── Left Dock ─────────────────────────────────────────────
         auto left_dock_layout = panel_layout_.computeLeftDockLayout(show_main_panel_, ui_hidden_, screen);
         const float left_dock_h = panel_layout_.computeSideDockHeight(lfs::core::SideDock::Left, show_main_panel_, ui_hidden_, screen);
         const bool pointer_over_left_dock =
             left_dock_layout.panel_width > 0.0f &&
-            pointInRect(panel_input.mouse_x, panel_input.mouse_y,
+            pointInRect(side_input.mouse_x, side_input.mouse_y,
                         glm::vec2{left_dock_layout.panel_x, screen.work_pos.y},
                         glm::vec2{left_dock_layout.panel_width, left_dock_h});
         const bool pointer_over_left_dock_edge =
             left_dock_layout.panel_width > 0.0f &&
-            panel_input.mouse_x >= left_dock_layout.edge_min_x &&
-            panel_input.mouse_x < left_dock_layout.edge_max_x &&
-            panel_input.mouse_y >= screen.work_pos.y &&
-            panel_input.mouse_y < screen.work_pos.y + left_dock_h;
+            side_input.mouse_x >= left_dock_layout.edge_min_x &&
+            side_input.mouse_x < left_dock_layout.edge_max_x &&
+            side_input.mouse_y >= screen.work_pos.y &&
+            side_input.mouse_y < screen.work_pos.y + left_dock_h;
         const bool pointer_targets_left_dock =
             pointer_over_left_dock || pointer_over_left_dock_edge;
         if (pointer_targets_left_dock &&
@@ -8186,10 +8191,10 @@ namespace lfs::vis::gui {
             left_dock_input_activity;
         if (block_underlay_input || !left_dock_requires_live_layout) {
             panel_layout_.renderLeftDockCached(draw_ctx, show_main_panel_, ui_hidden_,
-                                               panel_input, screen);
+                                               side_input, screen);
         } else {
             panel_layout_.renderLeftDock(draw_ctx, show_main_panel_, ui_hidden_,
-                                         panel_input, screen);
+                                         side_input, screen);
         }
         if (!hasMouseButtonDown(sdl_input))
             left_dock_pointer_live_capture_ = false;
@@ -8324,8 +8329,9 @@ namespace lfs::vis::gui {
             panel_layout_.isRightDockCollapsed(),
             dock_controls_available && panel_layout_.isBottomDockVisible(),
             panel_layout_.isBottomDockCollapsed());
-        rml_viewport_overlay_.setDockCorners(bottom_dock_reserved_height > 0.0f && left_dock_rendered, extend_left,
-                                             bottom_dock_reserved_height > 0.0f && rightDockRendered(), extend_right);
+        const bool bottom_dock_expanded = panel_layout_.isBottomDockExpanded();
+        rml_viewport_overlay_.setDockCorners(bottom_dock_expanded && left_dock_rendered, extend_left,
+                                             bottom_dock_expanded && rightDockRendered(), extend_right);
         RmlViewportOverlay::SplitDividerOverlayState split_divider_state;
         if (auto* const rendering = viewer_ ? viewer_->getRenderingManager() : nullptr;
             rendering && rendering->isSplitViewActive()) {
@@ -9626,9 +9632,12 @@ namespace lfs::vis::gui {
             return {.blocks_pointer = true, .takes_keyboard_focus = true};
         }
 
-        // Match the resize edge geometry used by the panel before routing a
-        // press, without treating hover or wheel input as panel interaction.
-        if (isPositionOverRightPanelResizeEdge(x, y))
+        // Keep resize presses out of the viewport, including the part of the
+        // bottom edge that extends into either side dock.
+        if (isPositionOverRightPanelResizeEdge(x, y) ||
+            panel_layout_.isPositionOverBottomDockResizeEdge(
+                static_cast<float>(x), static_cast<float>(y), show_main_panel_, ui_hidden_,
+                {.work_pos = last_ui_layout_work_pos_, .work_size = last_ui_layout_work_size_}))
             return {.blocks_mouse_button = true};
 
         return {};
@@ -9865,7 +9874,6 @@ namespace lfs::vis::gui {
 
         ui::ToggleBottomDockCorner::when([this](const auto& event) {
             if (!viewer_ || !show_main_panel_ || ui_hidden_ || !panel_layout_.isBottomDockExpanded() ||
-                last_ui_layout_bottom_dock_h_ <= 0.0f ||
                 !(event.side == lfs::core::SideDock::Left ? last_ui_layout_left_dock_rendered_
                                                           : event.side == lfs::core::SideDock::Right && rightDockRendered()))
                 return;
@@ -10192,11 +10200,10 @@ namespace lfs::vis::gui {
             return true;
         }
 
-        const auto bottom_tabs = panel_layout_.bottomDockTabBarRect();
         if (panel_layout_.isBottomDockHoveringEdge() ||
-            (panel_layout_.isBottomDockExpanded() &&
-             DockHorizontalLayout{bottom_tabs.x, bottom_tabs.width}.containsResizePointer(
-                 mouse_x, mouse_y, panel_layout_.bottomDockTopY(), current_ui_scale_))) {
+            panel_layout_.isPositionOverBottomDockResizeEdge(
+                mouse_x, mouse_y, show_main_panel_, ui_hidden_,
+                {.work_pos = last_ui_layout_work_pos_, .work_size = last_ui_layout_work_size_})) {
             return true;
         }
 

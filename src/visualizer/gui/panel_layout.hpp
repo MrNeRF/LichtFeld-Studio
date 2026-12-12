@@ -147,6 +147,8 @@ namespace lfs::vis::gui {
                                              const ScreenState& screen) const;
         DockHorizontalLayout computeBottomDockHorizontalLayout(
             bool show_main_panel, bool ui_hidden, const ScreenState& screen) const;
+        bool isPositionOverBottomDockResizeEdge(float x, float y, bool show_main_panel,
+                                                bool ui_hidden, const ScreenState& screen) const;
         LeftDockLayout computeLeftDockLayout(
             bool show_main_panel, bool ui_hidden, const ScreenState& screen) const;
 
