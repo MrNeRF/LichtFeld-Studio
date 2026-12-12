@@ -1,6 +1,6 @@
 """Native calibrated camera tracking"""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import overload
 
 import lichtfeld
@@ -52,8 +52,10 @@ class Session:
         Propose sharp, spatially distinct frames post-hoc for 3DGS dataset creation (defaults to ~6 fps Auto target, capped at 300).
         """
 
-    def export_colmap(self, output_dir: str, max_points: int = 4000000, frame_selection: dict | None = None, *, binary: bool = True, undistort: bool = False) -> str:
-        """Export a COLMAP dataset with optional image and mask undistortion."""
+    def export_colmap(self, output_dir: str, max_points: int = 4000000, frame_selection: dict | None = None, *, binary: bool = True, undistort: bool = False, progress: Callable | None = None) -> str:
+        """
+        Export a COLMAP dataset with optional image and mask undistortion and progress(phase, completed, total). Phases: 0 preparation, 1 images, 2 masks, 3 undistortion, 4 sparse model.
+        """
 
     def handoff_to_scene(self, image_cache_dir: str = '', max_points: int = 0, frame_selection: dict | None = None) -> dict:
         """

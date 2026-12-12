@@ -7,6 +7,7 @@
 #include "python/python_runtime.hpp"
 #include "visualizer/core/parameter_manager.hpp"
 #include "visualizer/scene/scene_manager.hpp"
+#include <chrono>
 #include <cmath>
 #include <core/path_utils.hpp>
 #include <core/slam_capture_path.hpp>
@@ -481,14 +482,29 @@ namespace lfs::python {
                         ids.append(id);
                     out["selected_camera_ids"] = std::move(ids);
                     return out; }, nb::arg("sharp_only") = true, nb::arg("min_sharpness_ratio") = 0.80f, nb::arg("spatial_select") = true, nb::arg("max_overlap_pct") = 70.0f, nb::arg("target_max_frames") = size_t(0), nb::arg("default_export_fps") = 6.0f, nb::arg("use_tracked_trajectory") = true, "Propose sharp, spatially distinct frames post-hoc for 3DGS dataset creation (defaults to ~6 fps Auto target, capped at 300).")
-            .def("export_colmap", [](const slam::Session& session, const std::string& output_dir, size_t max_points, const std::optional<nb::dict>& frame_selection, const bool binary, const bool undistort) {
+            .def("export_colmap", [](const slam::Session& session, const std::string& output_dir, size_t max_points, const std::optional<nb::dict>& frame_selection, const bool binary, const bool undistort, const std::optional<nb::callable>& progress) {
                     const auto path = core::utf8_to_path(output_dir);
                     const auto sel = parseFrameSelection(frame_selection);
+                    slam::DatasetExportOptions options{.binary = binary, .undistort = undistort};
+                    if (progress) {
+                        options.progress = [&, last_phase = std::optional<slam::DatasetExportPhase>{},
+                                            last_update = std::chrono::steady_clock::time_point{}](
+                                               slam::DatasetExportPhase phase, size_t done, size_t total) mutable {
+                            const auto now = std::chrono::steady_clock::now();
+                            if (phase == last_phase && done != total &&
+                                now - last_update < std::chrono::milliseconds(100))
+                                return;
+                            last_phase = phase;
+                            last_update = now;
+                            nb::gil_scoped_acquire acquire;
+                            (*progress)(static_cast<int>(phase), done, total);
+                        };
+                    }
                     {
                         nb::gil_scoped_release release;
-                        session.exportColmap(path, max_points, sel, {.binary = binary, .undistort = undistort});
+                        session.exportColmap(path, max_points, sel, options);
                     }
-                    return core::path_to_utf8(path); }, nb::arg("output_dir"), nb::arg("max_points") = size_t(4000000), nb::arg("frame_selection") = nb::none(), nb::kw_only(), nb::arg("binary") = true, nb::arg("undistort") = false, "Export a COLMAP dataset with optional image and mask undistortion.")
+                    return core::path_to_utf8(path); }, nb::arg("output_dir"), nb::arg("max_points") = size_t(4000000), nb::arg("frame_selection") = nb::none(), nb::kw_only(), nb::arg("binary") = true, nb::arg("undistort") = false, nb::arg("progress") = nb::none(), "Export a COLMAP dataset with optional image and mask undistortion and progress(phase, completed, total). Phases: 0 preparation, 1 images, 2 masks, 3 undistortion, 4 sparse model.")
             .def("handoff_to_scene", [](const slam::Session& session, const std::string& image_cache_dir, const size_t max_points, const std::optional<nb::dict>& frame_selection) {
                     const auto cache_path = image_cache_dir.empty()
                                                 ? std::filesystem::path{}
