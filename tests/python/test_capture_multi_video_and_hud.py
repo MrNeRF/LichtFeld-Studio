@@ -35,7 +35,7 @@ def capture_modules():
             open_slam_capture_file_dialog=Mock(return_value=""),
             open_video_file_dialog=Mock(return_value=""),
         ),
-        capture=SimpleNamespace(CaptureRange=lambda: SimpleNamespace(clip_density=[])),
+        capture=SimpleNamespace(CaptureRange=lambda: SimpleNamespace(clip_density=[], is_time_kept=lambda _: True)),
     )
     modules = {
         package.__name__: package,
@@ -446,17 +446,22 @@ def test_capture_source_edits_preserve_external_masks_indexed_by_frame(capture_m
                                        mask_paths=[static_mask], video_paths_only=True)
 
 
-def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_modules, monkeypatch):
+@pytest.mark.parametrize("mode", ["range", "mask"])
+def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_modules, monkeypatch, mode):
     transport = Mock()
     transport.has_pending_seek.return_value = False
     transport.snapshot.return_value = SimpleNamespace(revision=0)
     capture_modules.lf.slam = SimpleNamespace(RecordingPlayback=lambda: transport)
     state = SimpleNamespace(
-        source=object(),
+        source=SimpleNamespace(nearest_frame=lambda *_: 0),
         loading=False,
         source_kind="video",
-        timeline_mode="range",
-        stage=2,
+        timeline_mode=mode,
+        stage=3 if mode == "mask" else 2,
+        slam_phase="ready",
+        frame_times=[0.0, 1.9, 2.0, 3.0],
+        mask_review_span=lambda index=None: (0, 2) if index in (None, 0) else (2, 4),
+        mask_frame_is_kept=lambda _: True,
         playhead=0.5,
         range_in=0.0,
         range_out=3.0,
@@ -478,7 +483,7 @@ def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_mod
     transport.play.assert_called_once()
 
     transport.snapshot.return_value = SimpleNamespace(
-        error="", loading=False, lens_count=1, timestamp=1.9, finished=True, revision=1,
+        error="", loading=False, lens_count=1, timestamp=1.9, finished=mode == "range", revision=1,
     )
     panel._poll_transport(state)
     transport.open.assert_called_with("b.mp4", width=320, allow_proxy=True)
@@ -757,6 +762,8 @@ def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_module
     src_b = SimpleNamespace(read_preview=Mock(return_value=None))
     s = SimpleNamespace(
         source=src_a,
+        timeline_mode="range",
+        clips=[],
         source_kind="images",
         loading=False,
         lens_count=2,
@@ -781,6 +788,63 @@ def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_module
     assert "film" not in panel._lane_keys
     assert canceled.is_set()
     assert s.pool.submit.call_count == 2
+
+
+def test_mask_timeline_uses_kept_clip_bounds_for_clock_filmstrip_and_playback(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+    ctrl.source = SimpleNamespace(nearest_frame=lambda _, time: round(time),
+                                  clip_index_for_frame=lambda frame: frame // 10,
+                                  select_frames=lambda rng: [i for i in range(20)
+                                                             if rng.in_time <= i <= rng.out_time
+                                                             and i not in rng.excluded_spans])
+    ctrl.frame_times = list(range(20))
+    ctrl.frame_count = 20
+    ctrl.duration = 20
+    ctrl.clips = [
+        {"path": "excluded.mp4", "start_frame": 0, "frame_count": 10},
+        {"path": "kept.mp4", "start_frame": 10, "frame_count": 10},
+    ]
+    ctrl.capture_range = SimpleNamespace(
+        in_time=12, out_time=16, excluded_spans=[14],
+        is_time_kept=lambda time: 12 <= time <= 16 and time != 14,
+    )
+    ctrl.request_frame_decode = Mock()
+    ctrl._update_coverage = Mock()
+    ctrl.status[2] = ctrl.status[3] = "ready"
+    panel._film_clips = {"kept.mp4": "fingerprint"}
+
+    ctrl.open_stage(3)
+
+    assert ctrl.frame == 12
+    assert panel._view(ctrl) == (12, 16)
+    assert panel._time_text() == "00:00.0 / 00:04.0"
+    assert panel._clip_playback_window(ctrl, 0) is None
+    assert panel._clip_playback_window(ctrl, 1) == (12, 16, True)
+    first_key, start, end = panel._film_sampling_view(ctrl)
+    assert (start, end) == (12, 16)
+
+    ctrl.seek(14)
+    assert ctrl.frame == 13
+    panel._step_frame(1)
+    assert ctrl.frame == 15
+    panel._step_frame(-1)
+    assert ctrl.frame == 13
+    assert panel._mask_playback_time(ctrl, 14, 1) == 15
+    ctrl.frame = 14
+    ctrl.mask_tool = "sam"
+    ctrl.mask_click(0, 0.3, 0.4)
+    assert not ctrl.sam_points
+
+    ctrl.capture_range.in_time, ctrl.capture_range.out_time = 13, 17
+    ctrl.range_rev += 1
+    second_key, start, end = panel._film_sampling_view(ctrl)
+    assert (start, end) == (13, 17)
+    assert second_key != first_key
+
+    ctrl.open_stage(2)
+    assert panel._view(ctrl) == (10, 19)
 
 
 def test_timeline_filmstrip_reuses_surviving_clip_after_removal(capture_modules, tmp_path):

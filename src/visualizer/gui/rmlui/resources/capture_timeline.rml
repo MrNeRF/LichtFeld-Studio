@@ -101,14 +101,14 @@
         <span class="cs-suggest-chip" data-if="show_chip" data-event-click="accept_suggestion">{{chip_text}}</span>
         <span class="cs-tdim" data-if="!show_chip && !match_mode">{{right_text}}</span>
       </div>
-      <div class="cs-stack" data-class-has-film="show_film" data-class-has-second-film="show_film2" data-class-has-range="show_range" data-class-has-mask="show_mask_lane">
+      <div class="cs-stack">
         <div class="cs-tracks">
           <div class="cs-lane cs-lane-film" data-if="show_film">
-            <span class="cs-lab cs-lab-progress" data-class-pending="film_pending"><span class="cs-spinner" data-if="film_pending" data-class-is-spinning="film_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span><span>@tr:capture.lane_lens1</span></span>
+            <span class="cs-gut cs-gut--review cs-lab-progress" data-class-pending="film_pending"><span class="cs-spinner" data-if="film_pending" data-class-is-spinning="film_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span><span class="cs-gut-title">@tr:capture.lane_lens1</span><span class="cs-gut-sub" data-if="film0_size != ''">{{film0_size}}</span></span>
             <div id="cs-tex-film" class="cs-tex"></div>
           </div>
           <div class="cs-lane cs-lane-film" data-if="show_film2">
-            <span class="cs-lab cs-lab-progress" data-class-pending="film_pending"><span class="cs-spinner" data-if="film_pending" data-class-is-spinning="film_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span><span>@tr:capture.lane_lens2</span></span>
+            <span class="cs-gut cs-gut--review cs-lab-progress" data-class-pending="film_pending"><span class="cs-spinner" data-if="film_pending" data-class-is-spinning="film_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span><span class="cs-gut-title">@tr:capture.lane_lens2</span><span class="cs-gut-sub" data-if="film1_size != ''">{{film1_size}}</span></span>
             <div id="cs-tex-film2" class="cs-tex"></div>
           </div>
           <div class="cs-lane cs-lane-slam-loops" data-if="show_slam_lane">
@@ -122,8 +122,8 @@
               <span class="cs-lane-empty" data-if="!loops_has_any">@tr:capture.loops_empty</span>
             </div>
           </div>
-          <div class="cs-lane cs-lane-motion" data-if="show_motion">
-            <span class="cs-lab" data-if="!match_mode">@tr:capture.lane_motion</span>
+          <div class="cs-lane cs-lane-motion" data-class-review-motion="!match_mode" data-if="show_motion">
+            <span class="cs-gut cs-gut--review" data-if="!match_mode"><span class="cs-gut-title">@tr:capture.lane_motion</span><span class="cs-gut-sub" data-if="motion_detail != ''">{{motion_detail}}</span></span>
             <div class="cs-gut" data-if="match_mode">
               <div class="cs-gut-title">@tr:capture.lane_speed</div>
               <div class="cs-gut-val is-primary">{{speed_now}}</div>
@@ -136,15 +136,15 @@
             </div>
           </div>
           <div class="cs-lane cs-lane-sharp" data-if="show_sharp">
-            <span class="cs-lab cs-lab-progress" data-class-pending="sharp_pending"><span class="cs-spinner" data-if="sharp_pending" data-class-is-spinning="sharp_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span><span>@tr:capture.lane_sharpness</span></span>
+            <span class="cs-gut cs-gut--review cs-lab-progress" data-class-pending="sharp_pending"><span class="cs-spinner" data-if="sharp_pending" data-class-is-spinning="sharp_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span><span class="cs-gut-title">@tr:capture.lane_sharpness</span><span class="cs-gut-sub" data-if="sharp_detail != ''">{{sharp_detail}}</span></span>
             <div id="cs-tex-sharp" class="cs-tex"></div>
           </div>
           <div class="cs-lane cs-lane-mask" data-if="show_mask_lane">
-            <span class="cs-lab">@tr:capture.lane_mask</span>
+            <span class="cs-gut cs-gut--review"><span class="cs-gut-title">@tr:capture.lane_mask</span><span class="cs-gut-sub" data-if="mask_detail != ''" title="@tr:capture.lane_mask_coverage">{{mask_detail}}</span></span>
             <div id="cs-tex-mask" class="cs-tex"></div>
           </div>
           <div class="cs-lane cs-lane-range" data-if="show_range">
-            <span class="cs-lab">@tr:capture.lane_range</span>
+            <span class="cs-gut cs-gut--review"><span class="cs-gut-title">@tr:capture.lane_range</span><span class="cs-gut-sub" data-if="range_detail != ''">{{range_detail}}</span></span>
             <div id="cs-tex-range" class="cs-tex"></div>
           </div>
           <div class="cs-lane cs-lane-slam-fit" data-if="show_slam_lane">
@@ -170,8 +170,10 @@
               <span class="cs-inset-label">{{inset_text}}</span>
             </div>
           </div>
+          <div class="cs-axis-rule"></div>
         </div>
         <div id="cs-axis" class="cs-axis"></div>
+        <div class="cs-gutter-rule"></div>
       </div>
       <span class="cs-status" data-if="!match_mode">{{status_text}}</span>
     </div>

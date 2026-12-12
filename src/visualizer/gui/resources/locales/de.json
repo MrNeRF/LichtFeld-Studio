@@ -4488,6 +4488,7 @@
     "lane_lens1": "Objektiv 1",
     "lane_lens2": "Objektiv 2",
     "lane_motion": "Motion",
+    "lane_mask_coverage": "Frames mit erkannter Maske / analysierte Frames",
     "lane_sharpness": "Sharpness",
     "lane_mask": "Mask",
     "lane_range": "Range",

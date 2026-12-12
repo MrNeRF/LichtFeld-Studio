@@ -4488,6 +4488,7 @@
     "lane_lens1": "Obiektyw 1",
     "lane_lens2": "Obiektyw 2",
     "lane_motion": "Motion",
+    "lane_mask_coverage": "Klatki z wykrytą maską / przeanalizowane klatki",
     "lane_sharpness": "Sharpness",
     "lane_mask": "Mask",
     "lane_range": "Range",

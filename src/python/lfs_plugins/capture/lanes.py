@@ -105,7 +105,7 @@ class LaneRenderer:
         return 0 if v < 0 else (w - 1 if v >= w else v)
 
     def _excluded_cols(self, studio, w: int, view=None) -> list[int]:
-        if studio.stage != 2:
+        if studio.stage not in (2, 3):
             return [0] * w
         t0, t1 = view if view is not None else (0.0, studio.duration)
         d = max(1e-6, t1 - t0)
@@ -249,13 +249,12 @@ class LaneRenderer:
         self._dim_excluded(buf, studio, w, h, 0.55, view)
         return lf.capture.tensor_from_bytes(bytes(buf), [h, w, 4])
 
-    def mask_lane(self, studio, w: int, h: int, view=None) -> lf.Tensor:
+    def mask_lane(self, studio, w: int, h: int, view, cov_entries) -> lf.Tensor:
         buf = self._canvas(w, h)
         t0, t1 = view if view is not None else (0.0, studio.duration)
         d = max(1e-6, t1 - t0)
         if studio.has_static_paint():
             self._fill_rect(buf, w, h, 0, max(0, h - 4), w, max(0, h - 1), self.warning, 0.55)
-        cov_entries = studio.mask_range_coverage_entries()
         if cov_entries:
             bar_w = max(2, int(round(w / max(1, len(studio.frame_times)))) + 1)
             for item in cov_entries:
@@ -552,13 +551,20 @@ class LaneRenderer:
         return max(2.0, math.ceil(p98 * 1.15 * 2.0) / 2.0)
 
     @staticmethod
-    def speed_at_and_peak(studio, ts: float) -> tuple[float | None, float]:
-        odo = getattr(studio, "odometry", None)
+    def speed_at(studio, ts: float) -> float | None:
+        odo = studio.odometry
         if not odo or not odo.get("times_s") or not odo.get("speeds_mps"):
+            return None
+        return float(_interp1d(odo["times_s"], odo["speeds_mps"], ts))
+
+    @classmethod
+    def speed_at_and_peak(cls, studio, ts: float) -> tuple[float | None, float]:
+        cur = cls.speed_at(studio, ts)
+        if cur is None:
             return None, 0.0
+        odo = studio.odometry
         times = odo["times_s"]
         speeds = odo["speeds_mps"]
-        cur = _interp1d(times, speeds, ts) if ts > 0.0 else speeds[0]
         if ts > 0.0:
             end_i = min(len(speeds), max(1, bisect.bisect_right(times, ts)))
             peak = max(speeds[:end_i])

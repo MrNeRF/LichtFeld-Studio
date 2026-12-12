@@ -33,7 +33,7 @@ def test_mask_gesture_does_not_follow_the_playhead(gesture, capture_timeline):
         source=object(), loading=False, frame=1, displayed=(1, "frame", None), stage=3,
         timeline_mode="mask", slam_phase="ready", mask_tool="paint" if gesture == "brush" else "box",
         wells_rev=0, brush_start=Mock(), brush_to=Mock(), brush_end=Mock(), mask_box=Mock(),
-        touch=Mock(), mask_edit_locked=lambda: False,
+        touch=Mock(), mask_edit_locked=lambda: False, mask_frame_is_kept=lambda _: True,
     )
     module.controller_mod.get = lambda: studio
     panel = module.CaptureTimelinePanel()
@@ -121,6 +121,7 @@ def test_capture_scrub_handles_result_after_navigation(switch_source, stage):
         studio.touch = Mock()
         studio.source.nearest_frame = lambda *_: 0
         studio.duration = 1.0
+        studio.timeline_mode = "range"
         studio.seek(0.0)
         studio._drain_frame_decode()
         assert studio._poll_frame_decode()
@@ -242,6 +243,7 @@ def test_capture_brush_ends_stroke_before_editing_a_different_frame(lf):
     from lfs_plugins.capture.controller import CaptureController
 
     studio = CaptureController()
+    studio.frame_count, studio.frame_times = 2, [0.0, 1.0]
     studio.paint_scope = "frame"
     studio.mask_tool = "paint"
     studio.mask_presets["circle"] = False
@@ -298,6 +300,7 @@ def test_capture_eraser_on_empty_clip_does_not_create_mask_edit(lf):
     from lfs_plugins.capture.controller import CaptureController
 
     studio = CaptureController()
+    studio.frame_count, studio.frame_times = 1, [0.0]
     studio.clips = [{}, {}]
     studio.source = SimpleNamespace(clip_index_for_frame=lambda _frame: 0)
     studio.paint_scope = "static"
@@ -310,6 +313,47 @@ def test_capture_eraser_on_empty_clip_does_not_create_mask_edit(lf):
 
     assert studio.clip_paint == {}
     studio._record_mask_edit.assert_not_called()
+
+
+@pytest.mark.parametrize("phase", ["done", "stopped", "error"])
+def test_mask_frame_playback_continues_to_next_kept_clip(capture_timeline, phase):
+    panel = capture_timeline.CaptureTimelinePanel()
+    spans = [(0, 2), None, (2, 3)]
+    studio = SimpleNamespace(
+        source=object(), source_kind="video", loading=False, timeline_mode="mask",
+        stage=3, slam_phase=phase, frame_count=3, frame_times=[0.0, 1.0, 4.0],
+        range_out=4.0, playhead=0.9,
+        clips=[{"start_time": 0.0}, {"start_time": 2.0}, {"start_time": 4.0}],
+    )
+    studio.active_clip_index = lambda: 0 if studio.playhead < 4.0 else 2
+    studio.mask_review_span = lambda i=None: spans[studio.active_clip_index() if i is None else i]
+    studio.seek = Mock(side_effect=lambda time: setattr(studio, "playhead", time))
+    assert not panel._uses_transport(studio)
+    panel._playing = True
+    panel._advance_frame_playback(studio, 0.1)
+    studio.seek.assert_called_once_with(4.0)
+    assert panel._playing
+
+    panel._advance_frame_playback(studio, 0.1)
+    assert studio.playhead == 4.0
+    assert not panel._playing
+
+
+def test_empty_mask_view_preserves_completed_filmstrip_cache(capture_timeline):
+    panel = capture_timeline.CaptureTimelinePanel()
+    studio = SimpleNamespace(
+        source=object(), loading=False, timeline_mode="mask", stage=3, frame_count=10,
+        mask_review_span=lambda: None,
+    )
+    capture_timeline.controller_mod.get = lambda: studio
+    panel._film_source = studio.source
+    panel._film_cache["range"] = ("tiles", 8)
+    panel._layout = panel._update_wells = panel.update_brush_cursors = Mock()
+    panel._sync_review_quality = Mock()
+    doc = SimpleNamespace(get_element_by_id=lambda _: None)
+
+    assert not panel.on_update(doc)
+    assert panel._film_cache["range"] == ("tiles", 8)
 
 
 def test_capture_timeline_skips_unchanged_playhead_and_inset(capture_timeline):
@@ -327,6 +371,7 @@ def test_capture_timeline_skips_unchanged_playhead_and_inset(capture_timeline):
     studio = SimpleNamespace(
         source=object(), loading=False, timeline_mode="mask", stage=3, frame_count=10, duration=10.0, playhead=0.0, suggestion_accepted=False, clips=[],
         brush_cursor=None, displayed=(0, None, None), frame=0,
+        frame_times=list(range(11)), mask_review_span=lambda: (0, 11),
     )
     capture_timeline.controller_mod.get = lambda: studio
 
@@ -439,7 +484,7 @@ def test_capture_mask_scrub_uses_proxy_without_editing_the_preview(capture_timel
     studio = SimpleNamespace(
         loading=False, source=SimpleNamespace(nearest_frame=lambda _lens, timestamp: round(timestamp * 25)),
         source_kind="video", stage=3, timeline_mode="mask", slam_phase="ready", playhead=2.0, frame=50,
-        frame_count=51, frame_times=[i / 25 for i in range(51)],
+        frame_count=51, frame_times=[i / 25 for i in range(51)], mask_review_span=lambda: (0, 51),
         clips=[{"path": "clip.insv", "start_time": 0.0}], active_clip_index=lambda: 0,
         displayed=(50, preview, None), frame_preview_revision=0,
         seek=Mock(), request_frame_decode=Mock(),

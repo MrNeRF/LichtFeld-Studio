@@ -19,7 +19,7 @@ body.docked-panel #content-wrap { padding: 0 16dp; overflow: hidden; height: 100
 .cs-legend span { min-width: 0; flex: 1 1 0; overflow: hidden; text-overflow: ellipsis; }
 .cs-legend .cs-spacer { display: none; }
 .cs-lanes { display: flex; flex-direction: column; flex: 1 1 0; min-width: 0; height: 100%; overflow: hidden; }
-.cs-transport { display: flex; flex-direction: row; align-items: center; gap: 5dp; height: 22dp; flex-shrink: 0; white-space: nowrap; overflow: hidden; }
+.cs-transport { display: flex; flex-direction: row; align-items: center; gap: 7dp; height: 30dp; flex-shrink: 0; white-space: nowrap; overflow: hidden; }
 .cs-tbtn, .cs-panorama-toggle { display: flex; align-items: center; justify-content: center; width: 23dp; height: 20dp; box-sizing: border-box; padding: 0; line-height: 18dp; font-size: 9dp; flex-shrink: 0; }
 .cs-step-icon { width: 12dp; height: 12dp; }
 .cs-clip-arrow-back { transform: rotate(90deg); }
@@ -37,36 +37,25 @@ body.docked-panel #content-wrap { padding: 0 16dp; overflow: hidden; height: 100
 .cs-state-dot { display: block; width: 8dp; height: 8dp; flex-shrink: 0; }
 .cs-suggest-chip { display: inline-block; font-size: 11dp; font-weight: 600; padding: 1dp 10dp; border-width: 1dp; cursor: pointer; transition: background-color 0.12s quadratic-out; }
 
-.cs-stack { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; margin-top: 3dp; border-width: 1dp; overflow: hidden; }
-.cs-stack.has-film { max-height: 118dp; }
-.cs-stack.has-film.has-range { max-height: 153dp; }
-.cs-stack.has-film.has-mask { max-height: 134dp; }
-.cs-stack.has-second-film { max-height: 191dp; }
-.cs-stack.has-second-film.has-range { max-height: 226dp; }
-.cs-stack.has-second-film.has-mask { max-height: 207dp; }
-.cs-tracks { position: relative; display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; gap: 1dp; overflow: hidden; }
-.cs-lane { display: flex; flex-direction: row; align-items: stretch; flex: 0 0 auto; }
-.cs-lab { display: block; width: 62dp; box-sizing: border-box; flex-shrink: 0; font-size: 10dp; text-align: right; padding-right: 7dp; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cs-stack { position: relative; display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; margin-top: 3dp; border-width: 1dp; overflow: hidden; }
+.cs-tracks { position: relative; display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; overflow: hidden; }
+.cs-lane { display: flex; flex-direction: row; align-items: stretch; flex: 0 0 auto; box-sizing: border-box; border-bottom-width: 1dp; }
 .cs-tex { display: block; flex: 1 1 0; min-width: 0; overflow: hidden; }
-.cs-tex-wrap { position: relative; display: flex; flex: 1 1 0; min-width: 0; height: 100%; overflow: hidden; }
+.cs-tex-wrap { position: relative; display: flex; flex: 1 1 0; min-width: 0; height: 100%; box-sizing: border-box; overflow: hidden; }
 .cs-tex-wrap > .cs-tex { width: 100%; height: 100%; }
-.cs-track-overlay { position: absolute; left: 62dp; right: 0; top: 0; bottom: 0; }
-.cs-lane-film { flex: 2 1 42dp; min-height: 10dp; max-height: 72dp; }
-.cs-lane-film .cs-lab { align-self: center; }
-.cs-lane-motion { height: 28dp; line-height: 28dp; }
-.cs-lane-sharp { height: 18dp; line-height: 18dp; }
-.cs-lane-mask { height: 15dp; line-height: 15dp; }
-.cs-lane-range { height: 16dp; line-height: 16dp; }
-.cs-lane-slam { height: 15dp; line-height: 15dp; }
-.cs-dock--compact .cs-lane-motion, .cs-dock--compact .cs-lane-sharp,
-.cs-dock--compact .cs-lane-mask, .cs-dock--compact .cs-lane-range,
-.cs-dock--compact .cs-lane-slam { height: 12dp; line-height: 12dp; }
+.cs-gutter-rule { position: absolute; z-index: 2; left: 118dp; margin-left: -1dp; top: 0; bottom: 0; width: 1dp; pointer-events: none; }
+/* The ruler rule sits on the last row's edge when the tracks fill the dock. */
+.cs-axis-rule { position: absolute; z-index: 2; left: 0; right: 0; bottom: 0; height: 1dp; pointer-events: none; }
+.cs-track-overlay { position: absolute; left: 118dp; right: 0; top: 0; bottom: 0; }
+.cs-lane-film { flex: 3 1 16dp; min-height: 10dp; max-height: 72dp; }
+.cs-lane-motion, .cs-lane-sharp, .cs-lane-mask, .cs-lane-range { flex: 1 1 28dp; min-height: 13dp; }
+.cs-dock--short .cs-lane-mask, .cs-dock--short .cs-lane-range { flex-basis: 13dp; }
 .cs-playhead { position: absolute; z-index: 3; top: -3dp; bottom: 0; width: 2dp; left: 0; margin-left: -1dp; }
 .cs-playhead-cap { position: absolute; left: -4dp; top: 0; width: 10dp; height: 6dp; }
 .cs-hit { position: absolute; z-index: 4; left: 0; right: 0; top: 0; bottom: 0; cursor: pointer; }
-.cs-axis { position: relative; overflow: hidden; display: block; height: 14dp; line-height: 14dp; margin: 2dp 0 0 62dp; font-size: 9.5dp; flex-shrink: 0; }
+.cs-axis { position: relative; overflow: hidden; display: block; height: 20dp; line-height: 20dp; margin: 0 0 0 118dp; font-size: 11dp; flex-shrink: 0; }
 .cs-tick { position: absolute; top: 0; width: 1dp; height: 4dp; }
-.cs-tick-l { position: absolute; top: 1dp; white-space: nowrap; }
+.cs-tick-l { position: absolute; top: 2dp; white-space: nowrap; }
 .cs-inset { display: none; position: absolute; z-index: 5; right: 4dp; top: 0; width: 46%; height: 62dp; padding: 3dp; pointer-events: none; }
 .cs-inset-tex { display: block; width: 100%; height: 42dp; }
 .cs-inset-label { display: block; font-size: 10.5dp; height: 14dp; line-height: 14dp; margin-top: 2dp; white-space: nowrap; }
@@ -74,7 +63,9 @@ body.docked-panel #content-wrap { padding: 0 16dp; overflow: hidden; height: 100
 
 .cs-dock--compact .cs-legend, .cs-dock--compact .cs-status, .cs-dock--compact .cs-well-foot { display: none; }
 
-.cs-dock--short .cs-lane-motion, .cs-dock--short .cs-lane-sharp { display: none; }
+.cs-dock--short .cs-transport { height: 22dp; gap: 5dp; }
+.cs-dock--short .cs-axis { height: 14dp; line-height: 14dp; font-size: 9.5dp; }
+.cs-dock--short .review-motion, .cs-dock--short .cs-lane-sharp { display: none; }
 .cs-dock--minimal .cs-lane-film { display: none; }
 
 /* Variant B Match Mode: stacked flow tiles on left (~22%) + full-height readable telemetry timeline on right (~78%). */
@@ -88,19 +79,21 @@ body.docked-panel #content-wrap { padding: 0 16dp; overflow: hidden; height: 100
 .cs-dock--match .cs-wells { flex-direction: column; gap: 6dp; align-items: stretch; }
 .cs-dock--match .cs-well { flex: 1 1 0; width: 100%; height: auto; min-height: 0; }
 .cs-dock--match .cs-well-img { width: 100%; height: 100%; }
-.cs-dock--match .cs-stack { max-height: none; border-width: 1dp; }
-.cs-dock--match .cs-tracks { gap: 0; }
-.cs-dock--match .cs-lane-slam-loops { flex: 28 1 0; min-height: 48dp; }
-.cs-dock--match .cs-lane-motion { flex: 36 1 0; height: auto; line-height: 1.2; min-height: 50dp; }
-.cs-dock--match .cs-lane-slam-fit { flex: 36 1 0; min-height: 50dp; }
+.cs-dock--match .cs-lane-slam-loops { flex: 28 1 0; min-height: 0; }
+.cs-dock--match .cs-lane-motion { flex: 36 1 0; height: auto; line-height: 1.2; min-height: 0; }
+.cs-dock--match .cs-lane-slam-fit { flex: 36 1 0; min-height: 0; }
 
 /* Block-layout gutter with block children prevents RmlUI flex-span text clipping. */
-.cs-gut { display: block; flex: 0 0 118dp; width: 118dp; box-sizing: border-box; padding: 3dp 8dp 2dp 10dp; border-right-width: 1dp; border-bottom-width: 1dp; overflow: hidden; }
+.cs-gut { display: block; flex: 0 0 118dp; width: 118dp; box-sizing: border-box; padding: 3dp 8dp 2dp 10dp; overflow: hidden; }
 .cs-gut-title, .cs-gut-val, .cs-gut-sub { display: block; white-space: nowrap; overflow: hidden; }
+.cs-gut--review { display: flex; flex-direction: column; justify-content: center; padding-top: 0; padding-bottom: 0; }
+.cs-dock--compact .cs-gut-sub { display: none; }
 .cs-gut-title { font-size: 11dp; font-weight: 600; line-height: 13dp; }
 .cs-gut-val { font-size: 14.5dp; font-weight: 600; line-height: 17dp; }
 .cs-gut-sub { font-size: 10dp; line-height: 12dp; }
-.cs-dock--match .cs-track-overlay { left: 118dp; }
+.cs-dock--short .cs-gut { padding-top: 0; padding-bottom: 0; }
+.cs-dock--short .cs-gut-title { font-size: 10dp; line-height: 10dp; }
+.cs-dock--short .cs-gut-val { font-size: 11dp; line-height: 12dp; }
 
 /* Left lens tile top & bottom scrims */
 .cs-match-top { position: absolute; left: 0; right: 0; top: 0; height: 22dp; z-index: 3; display: flex; flex-direction: row; align-items: center; justify-content: space-between; padding: 0 6dp; box-sizing: border-box; pointer-events: none; }
@@ -130,9 +123,6 @@ body.docked-panel #content-wrap { padding: 0 16dp; overflow: hidden; height: 100
 .cs-hover-line { display: none; position: absolute; z-index: 3; top: 0; bottom: 0; width: 1dp; pointer-events: none; }
 .cs-hover-chip { display: none; position: absolute; z-index: 6; top: 4dp; height: 22dp; line-height: 18dp; padding: 1dp 8dp; font-size: 11.5dp; white-space: nowrap; pointer-events: none; border-width: 1dp; box-sizing: border-box; }
 .cs-axis-chip { position: absolute; top: 1dp; height: 18dp; line-height: 18dp; padding: 0 6dp; font-size: 11dp; font-weight: 600; white-space: nowrap; z-index: 4; }
-.cs-dock--match .cs-axis { height: 20dp; line-height: 20dp; margin: 0 0 0 118dp; font-size: 11dp; }
-.cs-dock--match .cs-tick { height: 4dp; }
-.cs-dock--match .cs-tick-l { top: 2dp; }
 
 .cs-lab-progress { position: relative; }
 .cs-lab-progress.pending { padding-left: 12dp; }

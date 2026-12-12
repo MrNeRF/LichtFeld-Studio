@@ -4488,6 +4488,7 @@
     "lane_lens1": "レンズ 1",
     "lane_lens2": "レンズ 2",
     "lane_motion": "Motion",
+    "lane_mask_coverage": "マスクを追跡できたフレーム数 / 解析したフレーム数",
     "lane_sharpness": "Sharpness",
     "lane_mask": "Mask",
     "lane_range": "Range",

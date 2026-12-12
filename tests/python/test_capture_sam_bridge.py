@@ -317,6 +317,7 @@ def test_people_proposal_is_applied_to_both_lenses_in_one_edit(lf):
     from lfs_plugins.capture.people import PeopleProposal
 
     studio = capture.CaptureController()
+    studio.frame_count, studio.frame_times = 6, list(range(6))
     studio.source = object()
     studio.stage, studio.frame, studio.slam_phase = 3, 4, "ready"
     studio._lens_shape = lambda _lens: (2, 2)
@@ -458,6 +459,7 @@ def test_find_people_submits_two_lenses_and_clears_review_on_seek(lf, monkeypatc
     from lfs_plugins.capture import controller as capture, people
 
     studio = capture.CaptureController()
+    studio.frame_times = [0.0, 1.0]
     studio.stage, studio.slam_phase = 3, "ready"
     studio.frame_count, studio.lens_count, studio.duration = 2, 2, 1.0
     studio.source = types.SimpleNamespace(nearest_frame=lambda *_args: 1)
