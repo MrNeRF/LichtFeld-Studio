@@ -315,16 +315,7 @@ class CaptureTimelinePanel(Panel):
             now = time.monotonic()
             dt = min(0.1, now - self._play_last)
             self._play_last = now
-            nxt = s.playhead + dt * 6.0
-            end = self._view(s)[1] if s.timeline_mode == "mask" else s.range_out
-            if nxt >= end:
-                self._playing = False
-            target = min(nxt, end)
-            if s.timeline_mode == "mask":
-                target = self._mask_playback_time(s, target, s.active_clip_index())
-            s.seek(target)
-            if self._playing:
-                self._request_update()
+            self._advance_frame_playback(s, dt)
         if self._awaiting_exact and (
             s.frame_preview_failed or (s.displayed[0] == s.frame
                 and s.frame_preview_revision != self._exact_preview_revision)
@@ -354,8 +345,16 @@ class CaptureTimelinePanel(Panel):
         self.update_brush_cursors(doc, "cs-img-", s)
         if self.expanded_preview is not None:
             self.expanded_preview.sync()
-        if s.source is None or (s.timeline_mode == "mask" and s.mask_review_span() is None):
+        if s.source is None:
             self._reset_film()
+            return self._clear_timeline(doc)
+        if s.timeline_mode == "mask" and s.mask_review_span() is None:
+            if self._film_source is not s.source:
+                self._sync_film_source(s)
+            elif self._film_job is not None:
+                self._cancel_film_work()
+                self._film_view = None
+                self._film_n = 0
             return self._clear_timeline(doc)
         lanes_changed = self._update_lanes(doc, s)
         self._update_inset(doc, s)
@@ -1566,9 +1565,24 @@ class CaptureTimelinePanel(Panel):
             if window is None:
                 continue
             clip_in, clip_out, _ = window
-            if clip_in <= clip_out and clip_in < s.range_out:
+            if clip_in <= clip_out and (s.timeline_mode == "mask" or clip_in < s.range_out):
                 return max(float(clips[idx]["start_time"]), clip_in)
         return None
+
+    def _advance_frame_playback(self, s, dt):
+        target = s.playhead + dt * 6.0
+        mask = s.timeline_mode == "mask"
+        end = self._view(s)[1] if mask else s.range_out
+        if target >= end:
+            next_start = (self._next_playable_clip_start(s, s.active_clip_index() + 1)
+                          if mask else None)
+            self._playing = next_start is not None
+            target = next_start if self._playing else end
+        elif mask:
+            target = self._mask_playback_time(s, target, s.active_clip_index())
+        s.seek(target)
+        if self._playing:
+            self._request_update()
 
     @staticmethod
     def _mask_playback_time(s, timestamp, clip_index) -> float:
