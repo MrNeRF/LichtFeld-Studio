@@ -341,6 +341,8 @@ def preferences_panel_module(monkeypatch, tmp_path):
             APPLY_CROP_BOX=SimpleNamespace(name="APPLY_CROP_BOX", value=37),
             REMOVE_LAST_POINT=SimpleNamespace(name="REMOVE_LAST_POINT", value=94),
             APPLY_ALIGNMENT=SimpleNamespace(name="APPLY_ALIGNMENT", value=95),
+            ALIGN_PREVIOUS_PAIR=SimpleNamespace(name="ALIGN_PREVIOUS_PAIR", value=118),
+            ALIGN_NEXT_PAIR=SimpleNamespace(name="ALIGN_NEXT_PAIR", value=119),
             INSERT_CROP_POLYGON_VERTEX=SimpleNamespace(name="INSERT_CROP_POLYGON_VERTEX", value=96),
             REMOVE_CROP_POLYGON_VERTEX=SimpleNamespace(name="REMOVE_CROP_POLYGON_VERTEX", value=97),
             NODE_PICK=SimpleNamespace(name="NODE_PICK", value=38),
