@@ -5,7 +5,7 @@
 .cs-legend { color: @{text_dim}; }
 .cs-time, .cs-tv, .cs-state { color: @{text}; }
 .cs-kept { color: @{primary}; }
-.cs-tk, .cs-tdim, .cs-lab, .cs-axis, .cs-status { color: @{text_dim}; }
+.cs-tk, .cs-tdim, .cs-axis, .cs-status { color: @{text_dim}; }
 .cs-tsep { background-color: @{alpha(border,0.7)}; }
 .cs-state-dot { border-radius: @{radius.round}dp; background-color: @{text_dim}; }
 .cs-state-dot.is-live { background-color: @{primary}; }
@@ -15,9 +15,7 @@
 .cs-inset { background-color: @{alpha(surface,0.96)}; border-width: 1dp; border-color: @{warning}; border-radius: @{radius.control}dp; }
 .cs-inset-label { color: @{warning}; }
 .cs-stack { background-color: @{background}; border-color: @{border}; border-radius: @{radius.control}dp; }
-.cs-lab { background-color: @{surface}; color: @{alpha(text,0.78)}; }
-.cs-lab, .cs-lane-film .cs-tex { border-color: @{border}; }
-.cs-lane-meta { color: @{text_dim}; }
+.cs-lane > .cs-tex, .cs-lane > .cs-tex-wrap { border-bottom-color: @{border}; }
 .cs-axis { color: @{alpha(text,0.72)}; }
 .cs-playhead { background-color: @{primary}; }
 .cs-playhead-cap { background-color: @{primary}; border-radius: @{radius.control}dp; }
@@ -34,7 +32,6 @@
 .cs-match-clock { color: @{text}; }
 .cs-phase-sub { color: @{alpha(text,0.74)}; }
 
-.cs-dock--match .cs-well { background-color: #0b0d12; border-color: @{border}; }
 .cs-dock--match .cs-well.is-degraded { border-color: @{warning}; }
 .cs-dock--match .cs-well.is-ref { border-color: @{warning}; }
 .cs-match-top { background-color: rgba(10, 13, 18, 178); }
@@ -65,8 +62,8 @@
 .cs-step-arrow { color: @{alpha(text_dim,0.42)}; }
 
 /* Telemetry stack & block gutters */
-.cs-dock--match .cs-stack { background-color: #101217; border-color: @{border}; }
-.cs-gut { background-color: #13161d; border-right-color: @{border}; border-bottom-color: @{border}; }
+.cs-gut { background-color: @{surface}; border-bottom-color: @{border}; }
+.cs-gutter-rule { background-color: @{border}; }
 .cs-gut-title { color: @{alpha(text,0.78)}; }
 .cs-gut-val { color: @{text}; }
 .cs-gut-val.is-primary { color: @{primary}; }
@@ -75,7 +72,6 @@
 .cs-gut-val.is-bad, .cs-gut-sub.is-bad { color: @{error}; }
 .cs-gut-sub { color: @{text_dim}; }
 
-.cs-dock--match .cs-axis { background-color: #101217; color: @{alpha(text,0.72)}; }
 .cs-lane-empty { color: @{alpha(text,0.45)}; }
 .cs-scale-label, .cs-scale-zero { color: @{alpha(text,0.62)}; }
 .cs-thresh-pill { color: @{warning}; background-color: #101217; border-color: @{warning}; border-radius: 3dp; }
