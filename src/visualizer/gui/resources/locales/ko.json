@@ -3193,6 +3193,10 @@
     }
   },
   "ui": {
+    "bottom_dock_extend_left": "하단 도크를 왼쪽으로 확장",
+    "bottom_dock_extend_right": "하단 도크를 오른쪽으로 확장",
+    "bottom_dock_restore_left": "왼쪽 도크를 아래로 확장",
+    "bottom_dock_restore_right": "오른쪽 도크를 아래로 확장",
     "near": "가까이",
     "far": "멀리",
     "color": "색상",

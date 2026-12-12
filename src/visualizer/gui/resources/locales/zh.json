@@ -3193,6 +3193,10 @@
     }
   },
   "ui": {
+    "bottom_dock_extend_left": "向左扩展底部停靠区",
+    "bottom_dock_extend_right": "向右扩展底部停靠区",
+    "bottom_dock_restore_left": "向下扩展左侧停靠区",
+    "bottom_dock_restore_right": "向下扩展右侧停靠区",
     "near": "近端",
     "far": "远端",
     "color": "颜色",

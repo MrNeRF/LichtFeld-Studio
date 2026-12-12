@@ -350,7 +350,10 @@ namespace lfs::vis::gui {
             return false;
 
         LOG_TIMER_THRESHOLD("gui_render.rml_viewport_overlay.render.builtin_document_sync", 0.25);
-        const bool dirty = lfs::python::sync_viewport_overlay_document(document_);
+        const bool language_changed = dock_label_language_generation_ != lfs::vis::app_store().language_generation.get();
+        if (language_changed)
+            applySideDocks();
+        const bool dirty = lfs::python::sync_viewport_overlay_document(document_) || language_changed;
         document_sync_dirty_ = false;
         if (dirty) {
             toolbar_rail_layout_dirty_ = true;
@@ -567,7 +570,8 @@ namespace lfs::vis::gui {
     void RmlViewportOverlay::SideDockListener::ProcessEvent(Rml::Event& event) {
         auto* target = event.GetTargetElement();
         while (target && target->GetId() != "left-side-dock-toggle" && target->GetId() != "right-side-dock-toggle" &&
-               target->GetId() != "bottom-dock-toggle")
+               target->GetId() != "bottom-dock-toggle" && target->GetId() != "bottom-dock-corner-left" &&
+               target->GetId() != "bottom-dock-corner-right")
             target = target->GetParentNode();
         if (!target)
             return;
@@ -576,6 +580,14 @@ namespace lfs::vis::gui {
             if (!target->IsPseudoClassSet("focus-visible") ||
                 (key != Rml::Input::KI_RETURN && key != Rml::Input::KI_SPACE))
                 return;
+        }
+        const auto& id = target->GetId();
+        if (id == "bottom-dock-corner-left" || id == "bottom-dock-corner-right") {
+            lfs::core::events::ui::ToggleBottomDockCorner{
+                .side = id == "bottom-dock-corner-left" ? lfs::core::SideDock::Left : lfs::core::SideDock::Right}
+                .emit();
+            event.StopPropagation();
+            return;
         }
         const auto side = target->GetId() == "bottom-dock-toggle"       ? lfs::core::SideDock::Bottom
                           : target->GetId() == "right-side-dock-toggle" ? lfs::core::SideDock::Right
@@ -601,9 +613,23 @@ namespace lfs::vis::gui {
         markRenderNeeded(RenderReason::ToolbarLayout);
     }
 
+    void RmlViewportOverlay::setDockCorners(const bool left_available, const bool left_extended,
+                                            const bool right_available, const bool right_extended) {
+        if (left_corner_available_ == left_available && left_corner_extended_ == left_extended &&
+            right_corner_available_ == right_available && right_corner_extended_ == right_extended)
+            return;
+        left_corner_available_ = left_available;
+        left_corner_extended_ = left_extended;
+        right_corner_available_ = right_available;
+        right_corner_extended_ = right_extended;
+        applySideDocks();
+        markRenderNeeded(RenderReason::ToolbarLayout);
+    }
+
     void RmlViewportOverlay::applySideDocks() {
         if (!document_)
             return;
+        dock_label_language_generation_ = lfs::vis::app_store().language_generation.get();
         const auto apply = [&](const char* id, const bool available, const bool collapsed) {
             if (auto* element = document_->GetElementById(id)) {
                 element->SetClass("hidden", !available);
@@ -614,6 +640,24 @@ namespace lfs::vis::gui {
         apply("left-side-dock-toggle", left_dock_available_, left_dock_collapsed_);
         apply("right-side-dock-toggle", right_dock_available_, right_dock_collapsed_);
         apply("bottom-dock-toggle", bottom_dock_available_, bottom_dock_collapsed_);
+        const auto apply_corner = [&](const char* id, const bool available, const bool extended,
+                                      const char* extend_key, const char* restore_key) {
+            if (auto* element = document_->GetElementById(id)) {
+                const auto* key = extended ? restore_key : extend_key;
+                element->SetClass("hidden", !available);
+                element->SetClass("corner-extended", extended);
+                element->SetAttribute("data-tooltip", key);
+                element->SetAttribute("aria-label", std::string(LOC(key)));
+            }
+        };
+        if (auto* content = document_->GetElementById("viewport-content")) {
+            content->SetClass("has-left-dock-corner", left_corner_available_);
+            content->SetClass("has-right-dock-corner", right_corner_available_);
+        }
+        apply_corner("bottom-dock-corner-left", left_corner_available_, left_corner_extended_,
+                     "ui.bottom_dock_extend_left", "ui.bottom_dock_restore_left");
+        apply_corner("bottom-dock-corner-right", right_corner_available_, right_corner_extended_,
+                     "ui.bottom_dock_extend_right", "ui.bottom_dock_restore_right");
     }
 
     void RmlViewportOverlay::setToolbarPanels(const float primary_x,

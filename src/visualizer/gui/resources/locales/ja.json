@@ -3193,6 +3193,10 @@
     }
   },
   "ui": {
+    "bottom_dock_extend_left": "下部ドックを左に広げる",
+    "bottom_dock_extend_right": "下部ドックを右に広げる",
+    "bottom_dock_restore_left": "左ドックを下に広げる",
+    "bottom_dock_restore_right": "右ドックを下に広げる",
     "near": "近距離",
     "far": "遠距離",
     "color": "カラー",

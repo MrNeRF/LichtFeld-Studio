@@ -356,6 +356,7 @@ namespace lfs::core {
             EVENT(FocusTrainingPanel, );
             EVENT(ToggleUI, );
             EVENT(ToggleSideDock, SideDock side;);
+            EVENT(ToggleBottomDockCorner, SideDock side;);
             EVENT(RevealPanel, std::string id;);
             EVENT(ToggleFullscreen, );
             EVENT(ToggleVramHud, );

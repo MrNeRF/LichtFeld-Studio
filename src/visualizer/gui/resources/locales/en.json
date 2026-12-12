@@ -3205,6 +3205,10 @@
     }
   },
   "ui": {
+    "bottom_dock_extend_left": "Extend bottom dock to the left",
+    "bottom_dock_extend_right": "Extend bottom dock to the right",
+    "bottom_dock_restore_left": "Extend left dock down",
+    "bottom_dock_restore_right": "Extend right dock down",
     "near": "Near",
     "far": "Far",
     "color": "Color",

@@ -3193,6 +3193,10 @@
     }
   },
   "ui": {
+    "bottom_dock_extend_left": "Rozszerz dolny dok w lewo",
+    "bottom_dock_extend_right": "Rozszerz dolny dok w prawo",
+    "bottom_dock_restore_left": "Rozszerz lewy dok w dół",
+    "bottom_dock_restore_right": "Rozszerz prawy dok w dół",
     "near": "Blisko",
     "far": "Daleko",
     "color": "Kolor",

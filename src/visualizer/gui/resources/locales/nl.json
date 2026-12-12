@@ -3193,6 +3193,10 @@
     }
   },
   "ui": {
+    "bottom_dock_extend_left": "Onderste dock naar links uitbreiden",
+    "bottom_dock_extend_right": "Onderste dock naar rechts uitbreiden",
+    "bottom_dock_restore_left": "Linkerdock naar beneden uitbreiden",
+    "bottom_dock_restore_right": "Rechterdock naar beneden uitbreiden",
     "near": "Dichtbij",
     "far": "Ver",
     "color": "Kleur",

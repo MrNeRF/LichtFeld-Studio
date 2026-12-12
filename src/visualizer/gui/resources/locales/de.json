@@ -3193,6 +3193,10 @@
     }
   },
   "ui": {
+    "bottom_dock_extend_left": "Unteres Dock nach links erweitern",
+    "bottom_dock_extend_right": "Unteres Dock nach rechts erweitern",
+    "bottom_dock_restore_left": "Linkes Dock nach unten erweitern",
+    "bottom_dock_restore_right": "Rechtes Dock nach unten erweitern",
     "near": "Nah",
     "far": "Fern",
     "color": "Farbe",

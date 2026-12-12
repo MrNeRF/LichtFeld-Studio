@@ -14,6 +14,12 @@
     <button id="bottom-dock-toggle" data-tooltip="input_settings.action.toggle_bottom_dock" class="btn side-dock-toggle bottom hidden">
         <span class="side-dock-grip"></span><span class="dock-collapse-arrow">⌄</span><span class="dock-expand-arrow">⌃</span>
     </button>
+    <button id="bottom-dock-corner-left" class="btn side-dock-toggle dock-corner left hidden">
+        <span class="side-dock-grip"></span><span class="corner-outward">‹</span><span class="corner-down">⌄</span>
+    </button>
+    <button id="bottom-dock-corner-right" class="btn side-dock-toggle dock-corner right hidden">
+        <span class="side-dock-grip"></span><span class="corner-outward">›</span><span class="corner-down">⌄</span>
+    </button>
     <div id="gamepad-navigation-indicator" class="comparison-name gamepad-navigation-indicator hidden">
         <div class="gamepad-indicator-heading">
             <span class="gamepad-indicator-dot"></span>

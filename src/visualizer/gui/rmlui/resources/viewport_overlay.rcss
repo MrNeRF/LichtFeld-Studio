@@ -2411,6 +2411,8 @@ body {
 .gamepad-indicator-panel { font-size: 11dp; }
 .gamepad-indicator-status { margin-left: 13dp; font-size: 11dp; max-width: 280dp; }
 
+#viewport-content.has-left-dock-corner .gamepad-navigation-indicator,
+#viewport-content.has-right-dock-corner .viewport-transfer-queue { bottom: 28dp; }
 .gamepad-navigation-indicator.hidden { display: none; }
 
 .viewport-render-mode-select { min-width: 86dp; }
@@ -2457,6 +2459,23 @@ body {
     height: 14dp;
 }
 .side-dock-toggle.bottom .side-dock-grip { width: 16dp; height: 2dp; }
+
+.side-dock-toggle.dock-corner {
+    top: auto;
+    bottom: 6dp;
+    margin-top: 0;
+    width: 22dp;
+    height: 18dp;
+}
+.dock-corner .side-dock-grip { width: 6dp; height: 2dp; }
+.dock-corner .corner-outward,
+.dock-corner .corner-down { display: none; }
+.dock-corner:hover .corner-outward,
+.dock-corner:focus-visible .corner-outward { display: inline; }
+.dock-corner.corner-extended:hover .corner-outward,
+.dock-corner.corner-extended:focus-visible .corner-outward { display: none; }
+.dock-corner.corner-extended:hover .corner-down,
+.dock-corner.corner-extended:focus-visible .corner-down { display: inline; }
 
 #ply-source-transport {
     position: absolute;

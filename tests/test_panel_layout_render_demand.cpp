@@ -741,6 +741,94 @@ TEST_F(PanelLayoutRenderDemandTest, BottomDockStartsAfterVisibleLeftDock) {
     EXPECT_FLOAT_EQ(bottom->last_cached_width, viewport.size.x);
 }
 
+TEST_F(PanelLayoutRenderDemandTest, BottomDockCornersShareTheSameBoundaryAsTheSideDocks) {
+    using namespace lfs::vis::gui;
+    auto bottom = registerPanel("test.bottom.corners", PanelSpace::BottomDock, 20.0f);
+    registerPanel("test.left.corners", PanelSpace::LeftDock, 100.0f);
+    PanelLayoutManager layout;
+    UIContext ui;
+    PanelDrawContext ctx{.ui = &ui};
+    PanelInputState input;
+    const auto s = screen();
+    layout.renderBottomDock(ctx, true, false, input, s);
+    const auto original = layout.computeBottomDockHorizontalLayout(true, false, s);
+    const float h = layout.computeBottomDockReservedHeight(true, false, s);
+    ASSERT_GT(h, 0.0f);
+    ASSERT_GT(original.x, s.work_pos.x);
+
+    layout.toggleBottomDockCorner(lfs::core::SideDock::Left);
+    layout.renderBottomDock(ctx, true, false, input, s);
+    EXPECT_FLOAT_EQ(bottom->last_draw_x, s.work_pos.x);
+    EXPECT_FLOAT_EQ(bottom->last_draw_x + bottom->last_draw_width, original.x + original.width);
+    EXPECT_FLOAT_EQ(layout.computeSideDockHeight(lfs::core::SideDock::Left, true, false, s), s.work_size.y - h);
+    EXPECT_FLOAT_EQ(layout.computeSideDockHeight(lfs::core::SideDock::Right, true, false, s), s.work_size.y);
+
+    layout.toggleBottomDockCorner(lfs::core::SideDock::Right);
+    layout.renderBottomDockCached(ctx, true, false, input, s);
+    EXPECT_FLOAT_EQ(bottom->last_cached_width, s.work_size.x);
+    EXPECT_FLOAT_EQ(layout.computeSideDockHeight(lfs::core::SideDock::Right, true, false, s), s.work_size.y - h);
+
+    layout.setSideDockCollapsed(lfs::core::SideDock::Bottom, true);
+    EXPECT_FLOAT_EQ(layout.computeSideDockHeight(lfs::core::SideDock::Left, true, false, s), s.work_size.y);
+    EXPECT_FLOAT_EQ(layout.computeSideDockHeight(lfs::core::SideDock::Right, true, false, s), s.work_size.y);
+
+    PanelLayoutManager restored;
+    restored.applyProjectState(layout.captureProjectState());
+    restored.setSideDockCollapsed(lfs::core::SideDock::Bottom, false);
+    restored.renderBottomDock(ctx, true, false, input, s);
+    EXPECT_FLOAT_EQ(bottom->last_draw_width, s.work_size.x);
+    EXPECT_FLOAT_EQ(restored.computeSideDockHeight(lfs::core::SideDock::Right, true, false, s),
+                    restored.bottomDockTopY() - s.work_pos.y);
+    restored.toggleBottomDockCorner(lfs::core::SideDock::Left);
+    restored.renderBottomDock(ctx, true, false, input, s);
+    EXPECT_FLOAT_EQ(bottom->last_draw_x, original.x);
+    EXPECT_FLOAT_EQ(bottom->last_draw_x + bottom->last_draw_width, s.work_pos.x + s.work_size.x);
+}
+
+TEST_F(PanelLayoutRenderDemandTest, BottomDockOwnsResizeAtExtendedLeftCorner) {
+    using namespace lfs::vis::gui;
+    registerPanel("test.bottom.corner_resize", PanelSpace::BottomDock, 20.0f);
+    registerPanel("test.left.corner_resize", PanelSpace::LeftDock, 100.0f);
+    PanelLayoutManager layout;
+    UIContext ui;
+    PanelDrawContext ctx{.ui = &ui};
+    PanelInputState input;
+    const auto s = screen();
+    layout.toggleBottomDockCorner(lfs::core::SideDock::Left);
+    layout.renderBottomDock(ctx, true, false, input, s);
+    const auto left = layout.computeLeftDockLayout(true, false, s);
+    ASSERT_GT(left.panel_width, 0.0f);
+    ASSERT_GT(layout.bottomDockTopY(), 0.0f);
+
+    input.mouse_x = left.panel_x + left.panel_width;
+    input.mouse_y = layout.bottomDockTopY() - 1.0f;
+    input.mouse_clicked[0] = true;
+    input.mouse_down[0] = true;
+    layout.renderBottomDock(ctx, true, false, input, s);
+    layout.renderLeftDock(ctx, true, false, input, s);
+    EXPECT_TRUE(layout.isBottomDockResizing());
+    EXPECT_FALSE(layout.isLeftDockResizing());
+}
+
+TEST_F(PanelLayoutRenderDemandTest, BottomDockResizeEdgeReachesIntoExtendedRightCorner) {
+    using namespace lfs::vis::gui;
+    registerPanel("test.bottom.right_corner_resize", PanelSpace::BottomDock, 20.0f);
+    PanelLayoutManager layout;
+    UIContext ui;
+    const PanelDrawContext ctx{.ui = &ui};
+    const auto s = screen();
+    layout.renderBottomDock(ctx, true, false, {}, s);
+    const float right_edge = s.work_pos.x + s.work_size.x - layout.getRightPanelWidth();
+    const float y = layout.bottomDockTopY() - 1.0f;
+    ASSERT_GT(y, 0.0f);
+    EXPECT_FALSE(layout.isPositionOverBottomDockResizeEdge(right_edge + 1.0f, y, true, false, s));
+    layout.toggleBottomDockCorner(lfs::core::SideDock::Right);
+    EXPECT_TRUE(layout.isPositionOverBottomDockResizeEdge(right_edge + 1.0f, y, true, false, s));
+    EXPECT_FALSE(layout.isPositionOverBottomDockResizeEdge(right_edge + 1.0f, y - 10.0f, true, false, s));
+    layout.setSideDockCollapsed(lfs::core::SideDock::Bottom, true);
+    EXPECT_FALSE(layout.isPositionOverBottomDockResizeEdge(right_edge + 1.0f, y, true, false, s));
+}
+
 TEST_F(PanelLayoutRenderDemandTest, LeftDockReservationAppliesOnTheFramePanelBecomesVisible) {
     using namespace lfs::vis::gui;
 
