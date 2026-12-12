@@ -58,6 +58,55 @@ def capture_modules():
         )
 
 
+def test_capture_locks_preparation_and_sends_one_stop_while_slam_is_active(capture_modules):
+    from concurrent.futures import Future
+
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.stage = 4
+    ctrl.slam_phase = "starting"
+    ctrl.session = Mock()
+    ctrl.pool = Mock()
+    ctrl.pool.submit.return_value = Future()
+    ctrl.status.update({1: "done", 2: "done", 3: "done"})
+
+    for stage in (1, 2, 3):
+        assert ctrl.capture_stage_locked(stage)
+        ctrl.open_stage(stage)
+        assert ctrl.stage == 4
+
+    ctrl.pause_slam()
+    ctrl.session.pause.assert_not_called()
+    ctrl.stop_slam()
+    ctrl.stop_slam()
+    ctrl.pool.submit.assert_called_once_with(ctrl.session.stop)
+    assert not ctrl.can_pause_slam()
+    assert not ctrl.can_stop_slam()
+    ctrl.slam_phase = "stopped"
+    assert not ctrl.can_start_slam()
+
+    ctrl.slam_stop_future.set_result(None)
+    assert ctrl._poll_slam_stop()
+    assert not ctrl.capture_stage_locked(2)
+
+
+def test_capture_pause_uses_live_session_state(capture_modules):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.slam_phase = "running"
+    ctrl.session = Mock()
+    ctrl.session.snapshot.side_effect = [
+        {"running": True, "paused": False},
+        {"running": True, "paused": True},
+    ]
+    ctrl.pause_slam()
+    ctrl.pause_slam()
+    assert [call.args for call in ctrl.session.pause.call_args_list] == [(True,), (False,)]
+
+    ctrl.slam_phase = "finishing"
+    ctrl.pause_slam()
+    assert ctrl.session.pause.call_count == 2
+
+
 def test_capture_source_prompts_before_preparation_in_an_occupied_project(capture_modules, monkeypatch):
     lf = capture_modules.lf
     monkeypatch.setattr(lf, "has_scene", lambda: True)

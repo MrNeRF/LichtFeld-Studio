@@ -115,6 +115,5 @@ def reset_for_new_project() -> None:
     from . import controller as controller_mod
 
     st = controller_mod.get()
-    if st.session is not None and st.snap.get("running"):
-        st.stop_slam()
+    st.stop_slam()
     st.close_capture()

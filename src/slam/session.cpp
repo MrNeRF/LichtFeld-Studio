@@ -1801,6 +1801,17 @@ namespace lfs::slam {
                 releaseSiftMatcherGpuCache();
                 releaseLearnedDepthRefineGpuCache();
                 state.running = false;
+                if (stop.stop_requested() && state.phase != SlamPhase::Stopped &&
+                    state.phase != SlamPhase::Finished && state.phase != SlamPhase::Error) {
+                    state.phase = SlamPhase::Stopped;
+                    state.state = "Stopped";
+                    state.message = "Tracking stopped";
+                    state.error.clear();
+                    state.preview = {};
+                    state.preview_right = {};
+                    state.preview_ref = {};
+                    state.preview_ref_right = {};
+                }
                 {
                     std::lock_guard lock(mutex);
                     paused = false;
@@ -2472,8 +2483,8 @@ namespace lfs::slam {
                 if (!state.frames && !stop.stop_requested())
                     state.message = "Video contains no decoded frames";
             } catch (const std::exception& error) {
-                LOG_ERROR("SLAM tracking session failed: {}", error.what());
                 if (!stop.stop_requested()) {
+                    LOG_ERROR("SLAM tracking session failed: {}", error.what());
                     state.preview = {};
                     state.preview_right = {};
                     state.preview_ref = {};
@@ -2482,6 +2493,8 @@ namespace lfs::slam {
                     state.state = "Error";
                     state.error = error.what();
                     state.message = "Tracking could not continue";
+                } else {
+                    LOG_DEBUG("SLAM tracking exited after stop request: {}", error.what());
                 }
             }
             finish_run();

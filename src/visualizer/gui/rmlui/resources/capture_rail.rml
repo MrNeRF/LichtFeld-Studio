@@ -13,8 +13,8 @@
     </div>
 
     <!-- 1 · Source -->
-    <div class="cs-card" data-class-is-open="open1" data-class-is-done="done1">
-      <div class="cs-card-head" data-event-click="stage1">
+    <div class="cs-card" data-class-is-open="open1" data-class-is-done="done1" data-class-is-locked="locked1">
+      <div class="cs-card-head" data-event-click="stage1" data-attr-aria-disabled="locked1 ? 'true' : 'false'">
         <span class="cs-num">1</span>
         <div class="cs-card-caption">
           <span class="cs-card-title">@tr:capture.stage_source</span>
@@ -77,7 +77,7 @@
 
     <!-- 2 · Range -->
     <div class="cs-card" data-class-is-open="open2" data-class-is-done="done2" data-class-is-locked="locked2">
-      <div class="cs-card-head" data-event-click="stage2">
+      <div class="cs-card-head" data-event-click="stage2" data-attr-aria-disabled="locked2 ? 'true' : 'false'">
         <span class="cs-num">2</span>
         <div class="cs-card-caption">
           <span class="cs-card-title">@tr:capture.stage_range</span>
@@ -110,7 +110,7 @@
 
     <!-- 3 · Mask -->
     <div class="cs-card" data-class-is-open="open3" data-class-is-done="done3" data-class-is-locked="locked3">
-      <div class="cs-card-head" data-event-click="stage3">
+      <div class="cs-card-head" data-event-click="stage3" data-attr-aria-disabled="locked3 ? 'true' : 'false'">
         <span class="cs-num">3</span>
         <div class="cs-card-caption">
           <span class="cs-card-title">@tr:capture.stage_mask</span>
@@ -151,12 +151,12 @@
           <div class="cs-stage-slider-head"><label class="cs-k" for="cs-slam-fps">@tr:capture.slam_fps</label><span class="cs-v cs-alpha-v">{{slam_fps_text}}</span></div>
           <input type="range" id="cs-slam-fps" class="cs-alpha" min="1" max="60" step="1" data-value="slam_fps"/>
         </div>
-        <button class="btn btn--primary cs-primary" data-if="!slam_started" data-event-click="start_slam" data-attrif-disabled="people_range_running">@tr:capture.start_slam</button>
+        <button class="btn btn--primary cs-primary" data-if="!slam_started" data-event-click="start_slam" data-attrif-disabled="!can_start_slam">@tr:capture.start_slam</button>
         <div class="cs-btn-row cs-slam-toolbar" data-if="slam_started">
           <button type="button" class="btn btn--secondary cs-source-action" data-if="slam_running"
-                  data-event-click="pause_slam" data-attr-title="pause_label" data-attr-aria-label="pause_label"><img data-attr-src="pause_icon"/></button>
+                  data-attrif-disabled="!can_pause_slam" data-event-click="pause_slam" data-attr-title="pause_label" data-attr-aria-label="pause_label"><img data-attr-src="pause_icon"/></button>
           <button type="button" class="btn btn--secondary cs-source-action" data-if="slam_running"
-                  data-event-click="stop_slam" data-attr-title="stop_slam_label" data-attr-aria-label="stop_slam_label"><img src="../icon/sequencer/stop.png"/></button>
+                  data-attrif-disabled="!can_stop_slam" data-event-click="stop_slam" data-attr-title="stop_slam_label" data-attr-aria-label="stop_slam_label"><img src="../icon/sequencer/stop.png"/></button>
           <button type="button" class="btn btn--secondary cs-source-action cs-slam-view-action" data-event-click="toggle_visuals"
                   data-class-is-on="show_visuals" data-attr-aria-expanded="show_visuals ? 'true' : 'false'" aria-controls="cs-slam-visuals"
                   data-attr-title="visuals_btn" data-attr-aria-label="visuals_btn"><img src="../icon/layout-grid.png"/></button>

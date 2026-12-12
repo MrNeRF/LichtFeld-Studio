@@ -37,10 +37,25 @@ class SlamHandoffMixin:
     """Mixin providing Stage 4 live SLAM monitoring and Stage 5 training handoff for CaptureController."""
 
     # ------------------------------------------------------------------ Stage 4: SLAM
+    def slam_stopping(self) -> bool:
+        return self.slam_stop_future is not None and not self.slam_stop_future.done()
+
+    def slam_in_progress(self) -> bool:
+        return self.slam_phase in ("starting", "running", "finishing") or self.slam_stopping()
+
+    def can_pause_slam(self) -> bool:
+        return self.session is not None and self.slam_phase == "running" and self.slam_stop_future is None
+
+    def can_stop_slam(self) -> bool:
+        return self.session is not None and self.slam_in_progress() and self.slam_stop_future is None
+
+    def can_start_slam(self) -> bool:
+        return (not self.slam_in_progress() and self.slam_phase == "ready"
+                and not self.loading and self.source is not None
+                and self._people_range is None and self.handoff_phase != "exporting")
+
     def start_slam(self) -> None:
-        if self.session is not None and self.snap.get("running"):
-            return
-        if self.loading or self.source is None or self._people_range is not None or self.handoff_phase == "exporting":
+        if not self.can_start_slam():
             return
         if self._project_blocks_capture():
             self.error = lf.ui.tr("capture.err_slam_prepared_project_open")
@@ -76,6 +91,7 @@ class SlamHandoffMixin:
                     scene.remove_node(name)
             self.preview_cloud = False
         mask_spec = self.build_mask_spec()
+        self.slam_stop_future = None
         self.session = lf.slam.Session()
         self.publisher = lf.slam.ScenePublisher()
         try:
@@ -107,6 +123,7 @@ class SlamHandoffMixin:
                 start_kwargs["start_time"] = start_time
         self.session.start(slam_target, **start_kwargs)
         self.slam_phase = "starting"
+        self.snap = {}
         self.frame_proposal = None
         self._proposal_future = None
         self.slam_t0 = time.monotonic()
@@ -141,13 +158,30 @@ class SlamHandoffMixin:
         self.touch()
 
     def pause_slam(self) -> None:
-        if self.session is not None and self.snap.get("running"):
-            self.session.pause(not self.snap.get("paused", False))
+        if not self.can_pause_slam():
+            return
+        state = self.session.snapshot()
+        if state and state.get("running"):
+            self.session.pause(not state.get("paused", False))
             self.touch()
 
     def stop_slam(self) -> None:
-        if self.session is not None and self.snap.get("running"):
-            self.pool.submit(self.session.stop)
+        if not self.can_stop_slam():
+            return
+        self.slam_stop_future = self.pool.submit(self.session.stop)
+        self.slam_stop_future.add_done_callback(lambda _future: lf.ui.request_redraw())
+        self.touch()
+
+    def _poll_slam_stop(self) -> bool:
+        future = self.slam_stop_future
+        if future is None or not future.done():
+            return False
+        self.slam_stop_future = None
+        try:
+            future.result()
+        except Exception as error:
+            self.error = str(error)
+        return True
 
     def set_color_mode(self, mode: str) -> None:
         if mode not in ("live_rgb", "rgb", "lidar"):

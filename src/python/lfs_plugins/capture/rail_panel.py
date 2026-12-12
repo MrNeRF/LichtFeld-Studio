@@ -89,9 +89,9 @@ class CaptureRailPanel(Panel):
         b("ready", lambda: st().status[1] == "done" and not st().loading)
         for n in range(1, 6):
             idx = str(n)
-            b("open" + idx, lambda n=n: st().stage == n and st().status[n] != "locked")
+            b("open" + idx, lambda n=n: st().stage == n and not st().capture_stage_locked(n))
             b("done" + idx, lambda n=n: st().status[n] == "done")
-            b("locked" + idx, lambda n=n: st().status[n] == "locked")
+            b("locked" + idx, lambda n=n: st().capture_stage_locked(n))
             b("ready" + idx, lambda n=n: st().status[n] == "ready")
         b("busy1", lambda: st().loading)
         b("error1", lambda: st().status[1] == "error")
@@ -144,7 +144,10 @@ class CaptureRailPanel(Panel):
         model.bind("slam_fps", lambda: st().slam_fps, lambda v: st().set_slam_fps(float(v)))
         b("slam_fps_text", lambda: f"{int(round(st().slam_fps))} fps")
         b("slam_started", lambda: st().slam_phase != "ready")
-        b("slam_running", lambda: st().slam_phase in ("starting", "running", "finishing"))
+        b("slam_running", lambda: st().slam_in_progress())
+        b("can_pause_slam", lambda: st().can_pause_slam())
+        b("can_stop_slam", lambda: st().can_stop_slam())
+        b("can_start_slam", lambda: st().can_start_slam())
         for i in range(4):
             b(f"step{i}_on", lambda i=i: st().slam_phase not in ("done", "ready") and (
                 st().slam_step_index() == i
@@ -798,6 +801,8 @@ class CaptureRailPanel(Panel):
     @staticmethod
     def _slam_msg() -> str:
         s = controller_mod.get()
+        if s.slam_stopping():
+            return lf.ui.tr("runtime.task_cancelling")
         if s.slam_phase == "done":
             return _fmt_ba(str(s.snap.get("final_ba_status") or "Finished"))
         if str(s.snap.get("state", "")).lower() in ("draining depth", "adding depth"):

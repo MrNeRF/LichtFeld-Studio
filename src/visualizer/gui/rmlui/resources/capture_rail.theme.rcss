@@ -7,7 +7,6 @@
 
 .cs-card { background-color: @{surface}; border-color: @{border}; border-radius: @{radius.surface}dp; }
 .cs-card.is-open { border-color: @{primary}; background-color: @{blend(surface,primary,0.05)}; }
-.cs-card.is-locked .cs-card-title, .cs-card.is-locked .cs-num { color: @{alpha(text_dim,0.55)}; }
 .cs-card-head:hover { background-color: @{alpha(surface_bright,0.55)}; }
 .cs-card-title { color: @{text}; }
 .cs-num { color: @{text_dim}; border-color: @{border}; border-radius: @{radius.round}dp; }
@@ -15,6 +14,10 @@
 .cs-card.is-done .cs-num { color: @{success}; border-color: @{success}; }
 .cs-card.is-open.is-done .cs-num { color: @{text}; background-color: @{primary}; border-color: @{primary}; }
 
+.cs-card.is-locked .cs-card-head:hover { background-color: transparent; }
+.cs-card.is-locked .cs-card-title, .cs-card.is-locked .cs-card-subline,
+.cs-card.is-locked .cs-num { color: @{alpha(text_dim,0.55)}; }
+.cs-card.is-locked .cs-num { border-color: @{border}; }
 .cs-dot { border-radius: @{radius.round}dp; border-color: @{border}; }
 .cs-dot.dot-ready { background-color: transparent; border-color: @{border}; }
 .cs-card.is-open .cs-dot { background-color: @{primary}; border-color: @{primary}; }
