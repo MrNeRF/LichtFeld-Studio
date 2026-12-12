@@ -802,11 +802,6 @@ namespace lfs::python {
                               std::optional<PyTensor> colors,
                               std::optional<PyTensor> normals,
                               const int32_t parent) {
-        std::optional<vis::op::SceneGraphStateSnapshot> history_before;
-        if (auto* const scene_manager = get_scene_manager()) {
-            history_before = vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {name});
-        }
-
         const auto& verts = vertices.tensor();
         const auto& idx = indices.tensor();
         assert(verts.shape().rank() == 2 && verts.shape()[1] == 3);
@@ -831,23 +826,30 @@ namespace lfs::python {
             mesh->compute_normals();
         }
 
-        const int32_t node_id = scene_->addMesh(name, std::move(mesh), parent);
-        if (node_id == core::NULL_NODE) {
-            return core::NULL_NODE;
-        }
+        return scene_access(scene_, "python.scene.add_mesh", [&] {
+            std::optional<vis::op::SceneGraphStateSnapshot> history_before;
+            if (auto* const scene_manager = get_scene_manager()) {
+                history_before = vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {name});
+            }
 
-        if (auto* const scene_manager = get_scene_manager()) {
-            ensure_scene_manager_content_type(*scene_manager, vis::SceneManager::ContentType::SplatFiles);
-            const auto* const added = scene_->getNodeById(node_id);
-            const std::string added_name = added ? added->name : name;
-            vis::op::undoHistory().push(std::make_unique<vis::op::SceneGraphPatchEntry>(
-                *scene_manager,
-                "Add Mesh",
-                std::move(*history_before),
-                vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {added_name})));
-        }
+            const int32_t node_id = scene_->addMesh(name, std::move(mesh), parent);
+            if (node_id == core::NULL_NODE) {
+                return core::NULL_NODE;
+            }
 
-        return node_id;
+            if (auto* const scene_manager = get_scene_manager()) {
+                ensure_scene_manager_content_type(*scene_manager, vis::SceneManager::ContentType::SplatFiles);
+                const auto* const added = scene_->getNodeById(node_id);
+                const std::string added_name = added ? added->name : name;
+                vis::op::undoHistory().push(std::make_unique<vis::op::SceneGraphPatchEntry>(
+                    *scene_manager,
+                    "Add Mesh",
+                    std::move(*history_before),
+                    vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {added_name})));
+            }
+
+            return node_id;
+        });
     }
 
     int32_t PyScene::add_camera_group(const std::string& name, const int32_t parent, const size_t camera_count) {
