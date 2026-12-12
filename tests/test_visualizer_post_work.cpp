@@ -3072,6 +3072,187 @@ namespace lfs::vis {
         EXPECT_EQ(positions(extra), mirrored_extra);
     }
 
+    TEST_F(SequencerFrameDemandTest, MergeGroupPreservesSharedPlaybackAndUndo) {
+        VisualizerImpl viewer(projectOptions());
+        auto& manager = *viewer.getSceneManager();
+        auto& scene = manager.getScene();
+        const auto group = scene.addGroup("Group");
+        const auto make_animated = [](const double start, const double end) {
+            auto splat = lfs::test::licht::make_splat(2);
+            splat->temporal_time_range = core::TemporalSplatTimeRange{0.0, 3.0};
+            auto motion = std::make_shared<std::vector<core::TemporalSplatRow>>(2);
+            (*motion)[0][0] = start;
+            (*motion)[1][0] = start + 0.5;
+            (*motion)[0][core::temporal_row::anchor] = 1.0;
+            (*motion)[0][core::temporal_row::base_twist + core::temporal_row::linear_offset] = 1.0;
+            splat->temporal_rows = std::move(motion);
+            auto timeline = std::make_shared<core::TemporalPlaybackTimeline>();
+            timeline->fps = 2.0;
+            timeline->frames = 7;
+            timeline->opacity_cutoff = 0.05;
+            timeline->clips.push_back({start, end, start, end - 1.0, 0, 0, 1, true});
+            timeline->groups.push_back({2, 0});
+            splat->playback_timeline = std::move(timeline);
+            return splat;
+        };
+        auto first_model = make_animated(0.0, 5.0);
+        first_model->soft_delete(core::Tensor::from_vector({0.f, 1.f}, {2}, core::Device::CPU).ne(0));
+        const auto first = scene.addSplat("First", std::move(first_model), group);
+        const auto still = scene.addSplat("Static", lfs::test::licht::make_splat(1), group);
+        const auto second = scene.addSplat("Second", make_animated(3.0, 7.0), group);
+        auto pose = glm::mat4(1.0f);
+        pose[0] = glm::vec4(0.0f, 2.0f, 0.0f, 0.0f);
+        pose[1] = glm::vec4(-2.0f, 0.0f, 0.0f, 0.0f);
+        pose[2].z = 2.0f;
+        pose[3].x = 2.0f;
+        scene.setNodeTransform(second, pose);
+        const auto children = scene.getNodeById(group)->children;
+        const auto first_uuid = scene.getNodeById(first)->uuid;
+        const auto still_uuid = scene.getNodeById(still)->uuid;
+        const auto second_uuid = scene.getNodeById(second)->uuid;
+
+        auto& sequencer = viewer.getGuiManager()->sequencerUI();
+        manager.selectNode("Second");
+        sequencer.tickPlaybackBeforeSceneRender();
+        ASSERT_TRUE(sequencer.applyPlySourceTransport(first_uuid, {.frame = 3}));
+        ASSERT_TRUE(sequencer.applyPlySourceTransport(second_uuid, {.frame = 37, .fps = 48.0f, .reverse = true}));
+        ASSERT_EQ(manager.mergeGroupNode(group), "Group");
+        sequencer.tickPlaybackBeforeSceneRender();
+        const auto transport = sequencer.plySourceTransport(scene.getNode("Group")->uuid);
+        ASSERT_TRUE(transport);
+        EXPECT_EQ(transport->requested_frame, 37u);
+        EXPECT_FLOAT_EQ(transport->fps, 48.0f);
+        EXPECT_TRUE(transport->reverse);
+        const auto verify = [&] {
+            const auto* node = scene.getNode("Group");
+            ASSERT_NE(node, nullptr);
+            ASSERT_NE(node->model, nullptr);
+            const auto& model = *node->model;
+            ASSERT_TRUE(model.has_temporal_motion());
+            EXPECT_EQ(model.size(), 4u);
+            const auto& rows = *model.temporal_rows;
+            EXPECT_DOUBLE_EQ(rows[0][0], 0.0);
+            EXPECT_DOUBLE_EQ(rows[1][core::temporal_row::motion_tag], 1.0);
+            EXPECT_DOUBLE_EQ(rows[2][0], 3.0);
+            EXPECT_DOUBLE_EQ(rows[3][0], 3.5);
+            EXPECT_DOUBLE_EQ(rows[2][core::temporal_row::anchor], 2.0);
+            EXPECT_DOUBLE_EQ(rows[2][core::temporal_row::anchor + 1], 2.0);
+            EXPECT_DOUBLE_EQ(rows[2][core::temporal_row::base_twist + core::temporal_row::linear_offset + 1], 2.0);
+            ASSERT_NE(model.playback_timeline, nullptr);
+            const auto& timeline = *model.playback_timeline;
+            EXPECT_TRUE(timeline.valid(4, 0.0, 3.0));
+            ASSERT_EQ(timeline.clips.size(), 2u);
+            EXPECT_DOUBLE_EQ(timeline.clips[0].opacity(4.5), 0.5);
+            EXPECT_DOUBLE_EQ(timeline.clips[1].opacity(2.0), 0.0);
+            ASSERT_EQ(timeline.groups.size(), 3u);
+            EXPECT_EQ(timeline.groups[0].rows, 1u);
+            EXPECT_EQ(timeline.groups[0].clip, 0);
+            EXPECT_EQ(timeline.groups[1].clip, -1);
+            EXPECT_EQ(timeline.groups[2].clip, 1);
+        };
+        ASSERT_NO_FATAL_FAILURE(verify());
+        ASSERT_TRUE(op::undoHistory().undo().success);
+        EXPECT_NE(scene.getNodeByUuid(first_uuid), nullptr);
+        EXPECT_NE(scene.getNodeByUuid(still_uuid), nullptr);
+        const auto* restored_second = scene.getNodeByUuid(second_uuid);
+        ASSERT_NE(restored_second, nullptr);
+        EXPECT_EQ(restored_second->local_transform.get(), pose);
+        ASSERT_NE(restored_second->model, nullptr);
+        ASSERT_TRUE(restored_second->model->has_temporal_motion());
+        EXPECT_DOUBLE_EQ(restored_second->model->temporal_rows->at(0)[core::temporal_row::anchor], 1.0);
+        EXPECT_EQ(scene.getNode("Group")->children.size(), children.size());
+        ASSERT_TRUE(op::undoHistory().redo().success);
+        ASSERT_NO_FATAL_FAILURE(verify());
+    }
+
+    TEST_F(SequencerFrameDemandTest, MergeGroupRejectsDifferentClocksAndNumberedSources) {
+        VisualizerImpl viewer(projectOptions());
+        auto& manager = *viewer.getSceneManager();
+        auto& scene = manager.getScene();
+        const auto group = scene.addGroup("Group");
+        for (const auto& [name, last] : {std::pair{"First", 1.0}, std::pair{"Second", 2.0}}) {
+            auto splat = lfs::test::licht::make_splat(1);
+            splat->temporal_rows = std::make_shared<const std::vector<core::TemporalSplatRow>>(1);
+            splat->temporal_time_range = core::TemporalSplatTimeRange{0.0, last};
+            scene.addSplat(name, std::move(splat), group);
+        }
+        const auto order = scene.getNodeById(group)->children;
+        EXPECT_TRUE(manager.mergeGroupNode(group).empty());
+        EXPECT_TRUE(scene.mergeGroup(group).empty());
+        EXPECT_EQ(scene.getNodeById(group)->children, order);
+        EXPECT_FALSE(op::undoHistory().canUndo());
+
+        auto& second_model = *scene.getNodeById(order.back())->model;
+        second_model.temporal_time_range->last_seconds = 1.0;
+        auto pose = glm::mat4(1.0f);
+        pose[0].x = 2.0f;
+        scene.setNodeTransform(order.back(), pose);
+        EXPECT_TRUE(manager.mergeGroupNode(group).empty());
+        scene.setNodeTransform(order.back(), glm::mat4(1.0f));
+        auto timeline = std::make_shared<core::TemporalPlaybackTimeline>();
+        timeline->fps = 2.0;
+        timeline->frames = 3;
+        timeline->opacity_cutoff = 0.05;
+        timeline->clips.push_back({0, 3, 0, 3, 0, 0, 0, true});
+        timeline->groups.push_back({1, 0});
+        ASSERT_TRUE(timeline->valid(1, 0.0, 1.0));
+        second_model.playback_timeline = timeline;
+        EXPECT_TRUE(manager.mergeGroupNode(group).empty());
+        EXPECT_EQ(scene.getNodeById(group)->children, order);
+        EXPECT_FALSE(op::undoHistory().canUndo());
+
+        const auto other = scene.addGroup("Sequence group");
+        const auto sequence = scene.addPlySequence("Sequence", other, 3);
+        scene.addSplat("Resident", lfs::test::licht::make_splat(1), sequence);
+        EXPECT_TRUE(manager.mergeGroupNode(other).empty());
+        EXPECT_TRUE(scene.mergeGroup(other).empty());
+        EXPECT_EQ(scene.getNodeById(sequence)->children.size(), 1u);
+        EXPECT_FALSE(op::undoHistory().canUndo());
+    }
+
+    TEST_F(SequencerFrameDemandTest, MergeGroupPreservesStaticPrefixAndUnclippedMotion) {
+        VisualizerImpl viewer(projectOptions());
+        auto& scene = viewer.getSceneManager()->getScene();
+        const auto group = scene.addGroup("Group");
+        scene.addSplat("Background", lfs::test::licht::make_splat(3), group);
+        auto temporal = lfs::test::licht::make_splat(1);
+        temporal->temporal_time_range = core::TemporalSplatTimeRange{0.0, 1.0};
+        auto motion = std::make_shared<std::vector<core::TemporalSplatRow>>(1);
+        motion->front()[0] = 0.75;
+        temporal->temporal_rows = motion;
+        scene.addSplat("Animated", std::move(temporal), group);
+        ASSERT_EQ(scene.mergeGroup(group), "Group");
+        const auto* node = scene.getNode("Group");
+        ASSERT_NE(node, nullptr);
+        ASSERT_NE(node->model, nullptr);
+        ASSERT_TRUE(node->model->has_temporal_motion());
+        const auto& rows = *node->model->temporal_rows;
+        ASSERT_EQ(rows.size(), 4u);
+        for (size_t i = 0; i < 3; ++i)
+            EXPECT_DOUBLE_EQ(rows[i][core::temporal_row::motion_tag], 1.0);
+        EXPECT_EQ(rows.back(), motion->front());
+        EXPECT_FALSE(node->model->playback_timeline);
+    }
+
+    TEST_F(SequencerFrameDemandTest, MergeGroupWithOnlyDeletedMotionProducesStaticSplat) {
+        VisualizerImpl viewer(projectOptions());
+        auto& scene = viewer.getSceneManager()->getScene();
+        const auto group = scene.addGroup("Group");
+        auto temporal = lfs::test::licht::make_splat(1);
+        temporal->temporal_time_range = core::TemporalSplatTimeRange{0.0, 1.0};
+        temporal->temporal_rows = std::make_shared<const std::vector<core::TemporalSplatRow>>(1);
+        temporal->soft_delete(core::Tensor::from_vector({1.f}, {1}, core::Device::CPU).ne(0));
+        scene.addSplat("Deleted temporal", std::move(temporal), group);
+        scene.addSplat("Static", lfs::test::licht::make_splat(1), group);
+
+        ASSERT_EQ(scene.mergeGroup(group), "Group");
+        const auto* merged = scene.getNode("Group");
+        ASSERT_NE(merged, nullptr);
+        ASSERT_NE(merged->model, nullptr);
+        EXPECT_EQ(merged->model->size(), 1u);
+        EXPECT_FALSE(merged->model->has_temporal_motion());
+    }
+
     TEST_F(SequencerFrameDemandTest, DropChoicePreservesSingleImportAndSelectsOnlyOneGroup) {
         const auto directory = temporary_.path / "sequence-choice";
         ASSERT_TRUE(std::filesystem::create_directory(directory));

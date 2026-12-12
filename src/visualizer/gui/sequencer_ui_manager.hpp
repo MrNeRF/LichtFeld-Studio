@@ -85,6 +85,7 @@ namespace lfs::vis {
 
             void destroyGraphicsResources();
             void tickPlaybackBeforeSceneRender();
+            void transferMergedTemporalPreview(const std::vector<core::Uuid>& sources, const core::Uuid& merged);
             [[nodiscard]] bool scrubToTime(float time, bool update_camera);
             // False means the exact frame is still streaming; never export a fallback.
             [[nodiscard]] std::vector<const PlySequenceClip*> numberedPlyClips() const;
