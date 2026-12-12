@@ -288,6 +288,18 @@ namespace {
                         bar_pos.y + bar_size.y <= rail_pos.y || bar_pos.y >= rail_pos.y + rail_size.y);
             EXPECT_LE(bar_pos.y + bar_size.y, 668 * 1.5f);
             expectClearOfGizmo();
+
+            auto* content = document_->GetElementById("viewport-content");
+            for (const auto* corner : {"has-left-dock-corner", "has-right-dock-corner"}) {
+                SCOPED_TRACE(classes);
+                SCOPED_TRACE(corner);
+                content->SetClass(corner, true);
+                context_->Update();
+                EXPECT_LE(top() + panel()->GetBox().GetSize(Rml::BoxArea::Border).y, (668 - 28) * 1.5f);
+                content->SetClass(corner, false);
+                context_->Update();
+                EXPECT_FLOAT_EQ(top(), bar_pos.y);
+            }
         }
     }
 

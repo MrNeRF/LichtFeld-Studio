@@ -98,6 +98,8 @@ namespace lfs::vis::gui {
         bool left_dock_collapsed = false;
         bool right_dock_collapsed = false;
         bool bottom_dock_collapsed = false;
+        bool bottom_dock_extend_left = false;
+        bool bottom_dock_extend_right = false;
         bool show_sequencer = false;
         std::string active_tab_id;
         std::string bottom_dock_active_tab_id;
@@ -145,6 +147,8 @@ namespace lfs::vis::gui {
                                              const ScreenState& screen) const;
         DockHorizontalLayout computeBottomDockHorizontalLayout(
             bool show_main_panel, bool ui_hidden, const ScreenState& screen) const;
+        bool isPositionOverBottomDockResizeEdge(float x, float y, bool show_main_panel,
+                                                bool ui_hidden, const ScreenState& screen) const;
         LeftDockLayout computeLeftDockLayout(
             bool show_main_panel, bool ui_hidden, const ScreenState& screen) const;
 
@@ -181,6 +185,12 @@ namespace lfs::vis::gui {
         [[nodiscard]] bool isBottomDockAnimating() const noexcept { return bottom_dock_animating_; }
         bool tickBottomDockAnimation();
         bool isLeftDockResizing() const { return left_dock_resizing_; }
+        bool bottomDockExtendsTo(lfs::core::SideDock side) const {
+            return side == lfs::core::SideDock::Left ? bottom_dock_extend_left_
+                                                     : side == lfs::core::SideDock::Right && bottom_dock_extend_right_;
+        }
+        void toggleBottomDockCorner(lfs::core::SideDock side);
+        float computeSideDockHeight(lfs::core::SideDock side, bool show_main_panel, bool ui_hidden, const ScreenState& screen) const;
         bool isBottomDockCollapsed() const { return bottom_dock_collapsed_; }
         bool isBottomDockVisible() const { return bottom_dock_visible_; }
         bool isBottomDockExpanded() const { return bottom_dock_visible_ && !bottom_dock_collapsed_; }
@@ -259,6 +269,8 @@ namespace lfs::vis::gui {
         ResizeDrag bottom_dock_drag_{};
         bool bottom_dock_visible_ = false;
         bool bottom_dock_collapsed_ = false;
+        bool bottom_dock_extend_left_ = false;
+        bool bottom_dock_extend_right_ = false;
         float bottom_dock_top_y_ = -1.0f;
 
         float left_dock_width_ = 320.0f;

@@ -1721,6 +1721,8 @@ namespace lfs::vis::project {
                     optional_field("left_dock_collapsed", &gui::PanelLayoutProjectState::left_dock_collapsed),
                     optional_field("right_dock_collapsed", &gui::PanelLayoutProjectState::right_dock_collapsed),
                     optional_field("bottom_dock_collapsed", &gui::PanelLayoutProjectState::bottom_dock_collapsed),
+                    optional_field("bottom_dock_extend_left", &gui::PanelLayoutProjectState::bottom_dock_extend_left),
+                    optional_field("bottom_dock_extend_right", &gui::PanelLayoutProjectState::bottom_dock_extend_right),
                     optional_field("sequencer_visible", &gui::PanelLayoutProjectState::show_sequencer),
                     optional_field("bottom_dock_active_tab", &gui::PanelLayoutProjectState::bottom_dock_active_tab_id),
                     optional_field("tab_scroll_offset", &gui::PanelLayoutProjectState::tab_scroll_offset),
@@ -3387,6 +3389,8 @@ namespace lfs::vis::project {
             layout.left_dock_collapsed = false;
             layout.right_dock_collapsed = false;
             layout.bottom_dock_collapsed = false;
+            layout.bottom_dock_extend_left = false;
+            layout.bottom_dock_extend_right = false;
             (void)read_fields(
                 fixed,
                 layout,
