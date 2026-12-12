@@ -159,6 +159,7 @@ namespace lfs::vis::gui {
             void ProcessEvent(Rml::Event& event) override;
         } side_dock_listener_;
         void applySideDocks();
+        std::uint64_t dock_label_language_generation_ = 0;
         bool left_corner_available_ = false;
         bool right_corner_available_ = false;
         bool left_corner_extended_ = false;

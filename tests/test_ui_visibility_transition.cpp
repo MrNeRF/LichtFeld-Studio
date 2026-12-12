@@ -242,8 +242,8 @@ namespace lfs::vis {
         EXPECT_TRUE(layout.isLeftDockCollapsed());
         EXPECT_TRUE(layout.isRightDockCollapsed());
         EXPECT_TRUE(layout.isBottomDockCollapsed());
-        EXPECT_TRUE(layout.bottomDockExtendsTo(true));
-        EXPECT_FALSE(layout.bottomDockExtendsTo(false));
+        EXPECT_TRUE(layout.bottomDockExtendsTo(lfs::core::SideDock::Left));
+        EXPECT_FALSE(layout.bottomDockExtendsTo(lfs::core::SideDock::Right));
         EXPECT_FLOAT_EQ(layout.captureProjectState().left_dock_width, 290.0f);
         EXPECT_FLOAT_EQ(layout.captureProjectState().right_panel_width, 370.0f);
         fixed.erase("left_dock_collapsed");
@@ -256,8 +256,8 @@ namespace lfs::vis {
         EXPECT_FALSE(layout.isLeftDockCollapsed());
         EXPECT_FALSE(layout.isRightDockCollapsed());
         EXPECT_FALSE(layout.isBottomDockCollapsed());
-        EXPECT_FALSE(layout.bottomDockExtendsTo(true));
-        EXPECT_FALSE(layout.bottomDockExtendsTo(false));
+        EXPECT_FALSE(layout.bottomDockExtendsTo(lfs::core::SideDock::Left));
+        EXPECT_FALSE(layout.bottomDockExtendsTo(lfs::core::SideDock::Right));
     }
 
     TEST_F(UiVisibilityTransitionTest, UiVisibilityFinishesWithoutWaitingForFullscreenGuard) {

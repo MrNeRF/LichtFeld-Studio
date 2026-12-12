@@ -183,11 +183,12 @@ namespace lfs::vis::gui {
         [[nodiscard]] bool isBottomDockAnimating() const noexcept { return bottom_dock_animating_; }
         bool tickBottomDockAnimation();
         bool isLeftDockResizing() const { return left_dock_resizing_; }
-        bool bottomDockExtendsTo(const bool left) const {
-            return left ? bottom_dock_extend_left_ : bottom_dock_extend_right_;
+        bool bottomDockExtendsTo(lfs::core::SideDock side) const {
+            return side == lfs::core::SideDock::Left ? bottom_dock_extend_left_
+                                                     : side == lfs::core::SideDock::Right && bottom_dock_extend_right_;
         }
-        void toggleBottomDockCorner(bool left);
-        float computeSideDockHeight(bool left, bool show_main_panel, bool ui_hidden, const ScreenState& screen) const;
+        void toggleBottomDockCorner(lfs::core::SideDock side);
+        float computeSideDockHeight(lfs::core::SideDock side, bool show_main_panel, bool ui_hidden, const ScreenState& screen) const;
         bool isBottomDockCollapsed() const { return bottom_dock_collapsed_; }
         bool isBottomDockVisible() const { return bottom_dock_visible_; }
         bool isBottomDockExpanded() const { return bottom_dock_visible_ && !bottom_dock_collapsed_; }

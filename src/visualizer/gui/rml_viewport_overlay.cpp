@@ -350,7 +350,10 @@ namespace lfs::vis::gui {
             return false;
 
         LOG_TIMER_THRESHOLD("gui_render.rml_viewport_overlay.render.builtin_document_sync", 0.25);
-        const bool dirty = lfs::python::sync_viewport_overlay_document(document_);
+        const bool language_changed = dock_label_language_generation_ != lfs::vis::app_store().language_generation.get();
+        if (language_changed)
+            applySideDocks();
+        const bool dirty = lfs::python::sync_viewport_overlay_document(document_) || language_changed;
         document_sync_dirty_ = false;
         if (dirty) {
             toolbar_rail_layout_dirty_ = true;
@@ -580,7 +583,9 @@ namespace lfs::vis::gui {
         }
         const auto& id = target->GetId();
         if (id == "bottom-dock-corner-left" || id == "bottom-dock-corner-right") {
-            lfs::core::events::ui::ToggleBottomDockCorner{.left = id == "bottom-dock-corner-left"}.emit();
+            lfs::core::events::ui::ToggleBottomDockCorner{
+                .side = id == "bottom-dock-corner-left" ? lfs::core::SideDock::Left : lfs::core::SideDock::Right}
+                .emit();
             event.StopPropagation();
             return;
         }
@@ -624,6 +629,7 @@ namespace lfs::vis::gui {
     void RmlViewportOverlay::applySideDocks() {
         if (!document_)
             return;
+        dock_label_language_generation_ = lfs::vis::app_store().language_generation.get();
         const auto apply = [&](const char* id, const bool available, const bool collapsed) {
             if (auto* element = document_->GetElementById(id)) {
                 element->SetClass("hidden", !available);
