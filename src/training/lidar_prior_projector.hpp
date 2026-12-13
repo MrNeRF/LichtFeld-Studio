@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cuda_runtime.h>
+#include <functional>
 #include <memory>
 #include <span>
 #include <vector>
@@ -229,8 +230,13 @@ namespace lfs::training {
         [[nodiscard]] const core::Tensor& solid_band_mask() const noexcept { return solid_band_mask_; }
         [[nodiscard]] const core::Tensor& bridge_candidate_mask() const noexcept { return bridge_candidate_mask_; }
         [[nodiscard]] const core::Tensor& flat_class_mask() const noexcept { return flat_class_mask_; }
+        [[nodiscard]] const core::Tensor& planar_surfel_mask() const noexcept { return planar_surfel_mask_; }
         [[nodiscard]] const core::Tensor& zone_b_supported_mask() const noexcept { return zone_b_supported_mask_; }
         [[nodiscard]] const core::Tensor& splat_zone_flags() const noexcept { return splat_zone_flags_; }
+
+        // Visits every contiguous per-splat classification mask whose row count matches `expected_n`
+        // (used by Morton reordering so per-splat masks stay aligned with permuted rows).
+        void for_each_splat_mask(const std::function<void(core::Tensor&)>& visit, size_t expected_n);
         [[nodiscard]] const core::Tensor& point_solid_mask() const noexcept { return point_solid_; }
         [[nodiscard]] static int scaled_max_splat_px(int base_max_splat_px, float f_eff) noexcept;
         [[nodiscard]] static int scaled_erosion_px(float f_eff) noexcept;
@@ -387,7 +393,8 @@ namespace lfs::training {
         core::Tensor raw_support_mask_;      // [N] bool
         core::Tensor solid_band_mask_;       // [N] bool (measured fine SOLID surfels only)
         core::Tensor bridge_candidate_mask_; // [N] bool (near-zone planar dropout bridge surfels)
-        core::Tensor flat_class_mask_;       // [N] bool (planar SOLID surfels eligible for 0.08 flatness & surfel split)
+        core::Tensor flat_class_mask_;       // [N] bool (Phase-1 planar SOLID surfels eligible for 0.08 flatness & surfel split)
+        core::Tensor planar_surfel_mask_;    // [N] bool (persistent verified planar LiDAR surfels across Phase 1 & 2)
         core::Tensor zone_b_supported_mask_; // [N] bool (live Zone-B splats anchored by visual support hash)
         core::Tensor splat_zone_flags_;      // [N] uint8 (bits 0-1: zone cls 0=Asolid,1=Aporous,2=Bsupp,3=Bunsupp; bits 2-7: step_q)
 

@@ -639,7 +639,12 @@ namespace lfs::training {
                 return 0.0f;
             }
             constexpr float kWaferRatioMultiplier = 2.5f;
-            return std::clamp(1.0f / (kWaferRatioMultiplier * max_elongation_ratio), 0.0f, 0.5f);
+            float ratio = std::clamp(1.0f / (kWaferRatioMultiplier * max_elongation_ratio), 0.0f, 0.5f);
+            if (planarity_gated_flatness &&
+                std::isfinite(max_flatness_ratio) && max_flatness_ratio > 0.0f && max_flatness_ratio < 1.0f) {
+                ratio = std::min(ratio, max_flatness_ratio);
+            }
+            return ratio;
         }
 
         void enforce_model_elongation(
@@ -2751,7 +2756,12 @@ namespace lfs::training {
         }
         const auto res = morton::apply_morton_reorder(
             model, &strategy_->get_optimizer(), nullptr,
-            [this](const morton::RowVisitor& visit) { strategy_->for_each_gaussian_row(visit); });
+            [this, n](const morton::RowVisitor& visit) {
+                strategy_->for_each_gaussian_row(visit);
+                if (lidar_prior_projector_) {
+                    lidar_prior_projector_->for_each_splat_mask(visit, n);
+                }
+            });
         if (res.applied) {
             last_morton_size_ = n;
             last_morton_iter_ = iter;
@@ -3068,7 +3078,7 @@ namespace lfs::training {
                     params_.optimization.max_elongation_ratio,
                     params_.optimization.max_flatness_ratio,
                     sky_planarity_gated),
-                sky_planarity_gated ? &lidar_prior_projector_->flat_class_mask() : nullptr,
+                sky_planarity_gated ? &lidar_prior_projector_->planar_surfel_mask() : nullptr,
                 sky_planarity_gated);
             if (skybox_ && !skybox_->is_closed_black() && sky_vote_views_ >= 16 &&
                 sky_vote_vis_.is_valid() && sky_vote_vis_.numel() == static_cast<size_t>(model.size())) {
@@ -9268,7 +9278,7 @@ namespace lfs::training {
                             step_params.max_elongation_ratio,
                             step_params.max_flatness_ratio,
                             planarity_gated_flatness),
-                        planarity_gated_flatness ? &lidar_prior_projector_->flat_class_mask() : nullptr,
+                        planarity_gated_flatness ? &lidar_prior_projector_->planar_surfel_mask() : nullptr,
                         planarity_gated_flatness);
                     fastgs_strategy_hooks_at_start = true;
 
@@ -12251,7 +12261,7 @@ namespace lfs::training {
                                     step_params.max_elongation_ratio,
                                     step_params.max_flatness_ratio,
                                     planarity_gated_flatness),
-                                planarity_gated_flatness ? &lidar_prior_projector_->flat_class_mask() : nullptr,
+                                planarity_gated_flatness ? &lidar_prior_projector_->planar_surfel_mask() : nullptr,
                                 planarity_gated_flatness);
                             maybe_morton_reorder(iter);
                         }
@@ -12272,6 +12282,8 @@ namespace lfs::training {
                                 lidar_priors_active_ && lidar_prior_projector_ && lidar_prior_projector_->has_support_shell();
                             const lfs::core::Tensor* step_flat_mask =
                                 planarity_gated_flatness ? &lidar_prior_projector_->flat_class_mask() : nullptr;
+                            const lfs::core::Tensor* step_planar_mask =
+                                planarity_gated_flatness ? &lidar_prior_projector_->planar_surfel_mask() : nullptr;
                             if (in_popspa) {
                                 if (auto projected = popspa_controller_.after_backward(model.opacity_raw()); !projected)
                                     return std::move(projected).error();
@@ -12287,7 +12299,7 @@ namespace lfs::training {
                                         step_params.max_elongation_ratio,
                                         step_params.max_flatness_ratio,
                                         planarity_gated_flatness),
-                                    step_flat_mask,
+                                    step_planar_mask,
                                     planarity_gated_flatness);
                                 if (auto advanced = popspa_controller_.finish_optimization_step(); !advanced)
                                     return std::move(advanced).error();
@@ -12317,7 +12329,7 @@ namespace lfs::training {
                                         step_params.max_elongation_ratio,
                                         step_params.max_flatness_ratio,
                                         planarity_gated_flatness),
-                                    step_flat_mask,
+                                    step_planar_mask,
                                     planarity_gated_flatness);
                                 if (skybox_grad_accumulated && skybox_) {
                                     nvtxRangePush("skybox_step");
@@ -12781,6 +12793,15 @@ namespace lfs::training {
                 effective_lidar_flatness_ratio(iteration, params_.optimization.max_flatness_ratio),
                 training_stream_,
                 planarity_gated_flatness ? &lidar_prior_projector_->flat_class_mask() : nullptr,
+                planarity_gated_flatness);
+            enforce_model_elongation(
+                strategy_->get_model(), &strategy_->get_optimizer(),
+                params_.optimization.max_elongation_ratio, training_stream_,
+                nonplanar_min_thickness_ratio(
+                    params_.optimization.max_elongation_ratio,
+                    params_.optimization.max_flatness_ratio,
+                    planarity_gated_flatness),
+                planarity_gated_flatness ? &lidar_prior_projector_->planar_surfel_mask() : nullptr,
                 planarity_gated_flatness);
         }
         return evaluator_->evaluate(iteration, strategy_->get_model(), val_dataset_, background_, image_loader,

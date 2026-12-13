@@ -765,6 +765,7 @@ namespace lfs::training {
             bool* __restrict__ solid_band_mask_out,
             bool* __restrict__ bridge_candidate_mask_out,
             bool* __restrict__ flat_class_mask_out,
+            bool* __restrict__ planar_surfel_mask_out,
             bool* __restrict__ zone_b_supported_mask_out,
             uint8_t* __restrict__ splat_zone_flags_out,
             int32_t* __restrict__ out_count) {
@@ -865,6 +866,7 @@ namespace lfs::training {
             bool in_fine = false;
             bool is_fine_porous = false;
             bool is_planar_surfel = false;
+            bool geom_planar_surfel = false;
             int porous_nb_count = 0;
             float bridge_dn = 0.0f;
             float bridge_nx = 0.0f, bridge_ny = 0.0f, bridge_nz = 0.0f;
@@ -1986,13 +1988,16 @@ namespace lfs::training {
                 // 3) Q4: Flatness enforcement strictly on verified SOLID planar surfels ONLY
                 //    (never flattening porous iron bars/foliage/bicycles or Zone-B distant buildings,
                 //    and fully released in Phase 2 floater_only_mode so MRNF attains full 3D sharpness).
-                is_planar_surfel =
-                    !floater_only_mode && !kill && !beyond && !distant_sky_kept &&
+                //    `geom_planar_surfel` persists across Phase 1 and Phase 2 so the non-planar
+                //    wafer thickness floor keeps skipping verified planar LiDAR walls/cobblestones.
+                geom_planar_surfel =
+                    !kill && !beyond && !distant_sky_kept &&
                     (bridge_candidate ||
                      (!is_fine_porous && best_vid >= 0 && fine_surfel_nrm != nullptr &&
                       isfinite(fine_surfel_nrm[best_vid].w) && fine_surfel_nrm[best_vid].w >= 0.65f) ||
                      (!in_fine && !is_fine_porous && best_cid >= 0 && coarse_surfel_nrm != nullptr &&
                       isfinite(coarse_surfel_nrm[best_cid].w) && coarse_surfel_nrm[best_cid].w >= 0.65f));
+                is_planar_surfel = !floater_only_mode && geom_planar_surfel;
                 if (is_planar_surfel &&
                     max_flatness_ratio > 0.0f && max_flatness_ratio < 1.0f && scaling_raw != nullptr) {
                     const float ls0 = scaling_raw[i * 3 + 0];
@@ -2092,6 +2097,9 @@ namespace lfs::training {
                 }
                 if (flat_class_mask_out != nullptr) {
                     flat_class_mask_out[i] = (active && is_planar_surfel);
+                }
+                if (planar_surfel_mask_out != nullptr) {
+                    planar_surfel_mask_out[i] = (active && geom_planar_surfel);
                 }
                 if (zone_b_supported_mask_out != nullptr) {
                     zone_b_supported_mask_out[i] =
@@ -2255,6 +2263,7 @@ namespace lfs::training {
         visual_points_ = core::Tensor{};
         visual_voxel_keys_ = core::Tensor{};
         zone_b_supported_mask_ = core::Tensor{};
+        planar_surfel_mask_ = core::Tensor{};
         splat_zone_flags_ = core::Tensor{};
         fine_hash_mask_ = 0;
         num_fine_surfels_ = 0;
@@ -2908,6 +2917,9 @@ namespace lfs::training {
         if (!flat_class_mask_.is_valid() || flat_class_mask_.numel() != num_splats) {
             flat_class_mask_ = core::Tensor::zeros_bool({num_splats}, core::Device::CUDA);
         }
+        if (!planar_surfel_mask_.is_valid() || planar_surfel_mask_.numel() != num_splats) {
+            planar_surfel_mask_ = core::Tensor::zeros_bool({num_splats}, core::Device::CUDA);
+        }
         if (!zone_b_supported_mask_.is_valid() || zone_b_supported_mask_.numel() != num_splats) {
             zone_b_supported_mask_ = core::Tensor::zeros_bool({num_splats}, core::Device::CUDA);
         }
@@ -2919,6 +2931,7 @@ namespace lfs::training {
         solid_band_mask_.set_stream(stream);
         bridge_candidate_mask_.set_stream(stream);
         flat_class_mask_.set_stream(stream);
+        planar_surfel_mask_.set_stream(stream);
         zone_b_supported_mask_.set_stream(stream);
         splat_zone_flags_.set_stream(stream);
 
@@ -2965,6 +2978,7 @@ namespace lfs::training {
             solid_band_mask_.ptr<bool>(),
             bridge_candidate_mask_.ptr<bool>(),
             flat_class_mask_.ptr<bool>(),
+            planar_surfel_mask_.ptr<bool>(),
             zone_b_supported_mask_.ptr<bool>(),
             splat_zone_flags_.ptr<uint8_t>(),
             fs_count_dev_.ptr<int32_t>());
@@ -2978,6 +2992,22 @@ namespace lfs::training {
                                        cudaMemcpyDeviceToHost, stream));
         LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
         return static_cast<size_t>(std::max<int32_t>(0, count_host));
+    }
+
+    void LidarPriorProjector::for_each_splat_mask(
+        const std::function<void(core::Tensor&)>& visit,
+        const size_t expected_n) {
+        if (!visit || expected_n == 0) {
+            return;
+        }
+        for (auto* mask : {&lidar_core_mask_, &raw_support_mask_, &solid_band_mask_,
+                           &bridge_candidate_mask_, &flat_class_mask_, &planar_surfel_mask_,
+                           &zone_b_supported_mask_, &splat_zone_flags_}) {
+            if (mask->is_valid() && mask->ndim() == 1 && mask->numel() == expected_n &&
+                mask->is_contiguous()) {
+                visit(*mask);
+            }
+        }
     }
 
 } // namespace lfs::training

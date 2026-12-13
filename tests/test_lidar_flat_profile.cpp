@@ -4122,10 +4122,56 @@ namespace {
             EXPECT_LE(op_h[2], -9.5f); // 30cm front-of-wall puff KILLED
             EXPECT_GT(op_h[3], 1.5f);  // Wall splat survives
             EXPECT_GT(op_h[4], 1.5f);  // Unmeasured glass/overhang survives in Phase 2!
-            // Wall splat position & 3D scale are NOT clamped in Phase 2, and flat_class_mask is released:
+            // Wall splat position & 3D scale are NOT clamped in Phase 2, and flat_class_mask is released,
+            // while planar_surfel_mask stays TRUE on verified planar LiDAR surfels (row 3) and FALSE on
+            // non-planar / unmeasured rows (rows 0, 4) so the wafer floor keeps skipping planar walls.
             EXPECT_NEAR(m_h[3 * 3 + 2], 3.975f, 1e-6f);
             EXPECT_NEAR(std::exp(sc_h[3 * 3 + 2]), 0.04f, 1e-5f);
             EXPECT_FALSE(flat_h.ptr<bool>()[3]);
+            const auto planar_h = proj.planar_surfel_mask().cpu();
+            ASSERT_EQ(planar_h.numel(), 5u);
+            EXPECT_FALSE(planar_h.ptr<bool>()[0]);
+            EXPECT_FALSE(planar_h.ptr<bool>()[1]);
+            EXPECT_FALSE(planar_h.ptr<bool>()[2]);
+            EXPECT_TRUE(planar_h.ptr<bool>()[3]);
+            EXPECT_FALSE(planar_h.ptr<bool>()[4]);
+
+            // Applying the 0.08 wafer floor with planar_surfel_mask in Phase 2 floors non-planar
+            // rows (0, 4) while keeping the flat planar LiDAR wall surfel (row 3 at 0.03) untouched.
+            const std::vector<float> wafer_sc = {
+                std::log(0.10f), std::log(0.10f), std::log(1e-10f), // 0: non-planar water wafer -> floored to 0.008
+                std::log(0.10f), std::log(0.10f), std::log(1e-10f), // 1: killed
+                std::log(0.10f), std::log(0.10f), std::log(1e-10f), // 2: killed
+                std::log(0.10f), std::log(0.10f), std::log(0.003f), // 3: planar wall surfel (0.03) -> preserved!
+                std::log(0.10f), std::log(0.10f), std::log(1e-10f), // 4: unmeasured overhang wafer -> floored to 0.008
+            };
+            Tensor wsc = Tensor::from_vector(wafer_sc, {5, 3}, Device::CUDA);
+            kernels::launch_enforce_elongation_scales(
+                wsc.ptr<float>(), fr.ptr<bool>(), 5, dl.ptr<bool>(), 5, 5, 5.0f,
+                nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+                0.08f, proj.planar_surfel_mask().ptr<bool>(), proj.planar_surfel_mask().numel());
+            cudaDeviceSynchronize();
+            const auto wsc_h = wsc.cpu().to_vector();
+            EXPECT_NEAR(std::exp(wsc_h[0 * 3 + 2]), 0.008f, 1e-6f);
+            EXPECT_FLOAT_EQ(wsc_h[3 * 3 + 2], wafer_sc[3 * 3 + 2]);
+            EXPECT_NEAR(std::exp(wsc_h[4 * 3 + 2]), 0.008f, 1e-6f);
+
+            // Verify for_each_splat_mask visits planar_surfel_mask_ when row count matches and skips otherwise.
+            size_t visited_match = 0;
+            bool saw_planar = false;
+            proj.for_each_splat_mask(
+                [&](Tensor& mask) {
+                    ++visited_match;
+                    if (mask.data_ptr() == proj.planar_surfel_mask().data_ptr()) {
+                        saw_planar = true;
+                    }
+                },
+                5u);
+            EXPECT_GE(visited_match, 6u);
+            EXPECT_TRUE(saw_planar);
+            size_t visited_mismatch = 0;
+            proj.for_each_splat_mask([&](Tensor&) { ++visited_mismatch; }, 4u);
+            EXPECT_EQ(visited_mismatch, 0u);
         }
     }
 
