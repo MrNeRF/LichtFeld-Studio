@@ -4805,6 +4805,12 @@ namespace lfs::vis {
             }
         } else if (has_visible_gaussian_model && hasRenderableGaussians(model)) {
             auto request = buildViewportRenderRequest(frame_ctx, render_size);
+            // HiGS preview depth can use a macro-tile batch's representative
+            // depth at the opacity crossing. A lens needs the per-pixel result.
+            if (context.on_screen && scene_manager && !lfs::rendering::isGutBackend(frame_settings.raster_backend) &&
+                viewportDepthOfFieldActive(frame_settings, scene_manager->hasDataset())) {
+                request.require_exact_depth = true;
+            }
             request.raster_backend =
                 lfs::rendering::normalizeViewerRasterBackend(request.raster_backend, request.gut);
             request.gut = lfs::rendering::isGutBackend(request.raster_backend);

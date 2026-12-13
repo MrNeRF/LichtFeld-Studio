@@ -81,7 +81,10 @@ void main() {
     const mat2 rotate = mat2(cos(golden_angle), sin(golden_angle),
                              -sin(golden_angle), cos(golden_angle));
     vec2 direction = vec2(cos(0.5 * golden_angle), sin(0.5 * golden_angle));
-    float near_limit = clamp(-signed_circle(1.0 / pc.optics.z), 0.0, limit);
+    // Keep the tap positions fixed through a focus pull. Each tap represents
+    // an area of the search disk, so filter its edge over that footprint.
+    float near_limit = min(pc.optics.y / pc.optics.z, limit);
+    float footprint = max(0.75, near_limit / sqrt(float(taps)));
     for (int i = 0; i < taps; ++i) {
         vec2 disk = sqrt((float(i) + 0.5) / float(taps)) * direction;
         direction = rotate * direction;
@@ -107,7 +110,7 @@ void main() {
         float source_coc = signed_circle(reciprocal_depth(source));
         float radius = clamp(-source_coc, 0.0, limit);
         float distance_px = length(vec2(source - p));
-        float coverage = smoothstep(distance_px - 0.75, distance_px + 0.75, radius) *
+        float coverage = smoothstep(distance_px - footprint, distance_px + footprint, radius) *
                          smoothstep(0.5, 2.0, radius) *
                          smoothstep(0.5, 2.5, center_coc - source_coc);
         if (coverage > 0.0) {
