@@ -491,15 +491,18 @@ namespace lfs::app {
 
             // Meshes are composited after the offscreen splat image. Read the
             // scene before viewport overlays whenever that pass contributes.
-            const bool has_mesh = rendering_manager->hasVulkanMeshItems();
-            if (!has_mesh) {
+            const auto* const scene = viewer_impl->getSceneManager();
+            const bool composed_scene = rendering_manager->hasVulkanMeshItems() ||
+                                        (scene && vis::RenderingManager::viewportDepthOfFieldActive(
+                                                      rendering_manager->getSettings(), scene->hasDataset()));
+            if (!composed_scene) {
                 if (auto image = rendering_manager->captureViewportImage(); image && image->is_valid())
                     return mcp::encode_render_tensor_to_base64(*image, width, height);
             }
 
             // GPU-only scenes also have no offscreen image to read back.
             return capture_viewport_from_window(viewer_impl, *rendering_manager, width, height,
-                                                has_mesh);
+                                                composed_scene);
         }
 
         std::expected<std::string, std::string> capture_full_window_to_base64(

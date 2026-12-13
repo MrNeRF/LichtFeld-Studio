@@ -63,6 +63,7 @@ LOD_BUDGET_FALLBACK_MAX = 5_000_000
 LOD_BUDGET_HARD_MAX = 500_000_000
 
 BOOL_PROPS = [
+    "depth_of_field",
     "selection_outline_holes",
     "show_coord_axes", "show_pivot", "show_grid", "show_camera_frustums", "hide_disabled_camera_frustums",
     "point_cloud_mode", "selection_outline", "desaturate_unselected", "desaturate_cropping", "hide_outside_depth_box",
@@ -73,6 +74,7 @@ BOOL_PROPS = [
 ]
 
 SLIDER_PROPS = [
+    "aperture_fstop", "focus_distance", "lens_scene_units_per_meter",
     "stochastic_max_frames",
     "selection_outline_opacity", "selection_outline_width", "selection_outline_threshold",
     "axes_size", "grid_opacity", "collision_preview_opacity", "camera_frustum_scale", "voxel_size",
@@ -86,6 +88,9 @@ SLIDER_PROPS = [
 ]
 
 SCRUB_FIELD_DEFS = {
+    "aperture_fstop": ScrubFieldSpec(0.7, 64.0, 0.1, "%.1f", logarithmic=True),
+    "focus_distance": ScrubFieldSpec(0.01, 100000.0, 0.01, "%.2f", logarithmic=True),
+    "lens_scene_units_per_meter": ScrubFieldSpec(0.001, 1000.0, 0.001, "%.3f", logarithmic=True),
     "stochastic_max_frames": ScrubFieldSpec(1, 1024, 1, "%d", data_type=int),
     "selection_outline_opacity": ScrubFieldSpec(0, 1, 0.01, "%.2f"),
     "selection_outline_width": ScrubFieldSpec(1, 12, 0.01, "%.2f"),
@@ -159,6 +164,7 @@ COLOR_PROPS = [
 ]
 
 SECTION_NAMES = (
+    "depth_of_field",
     "viewport",
     "quality",
     "quality_advanced",
@@ -174,6 +180,10 @@ SECTION_NAMES = (
 )
 
 LOCALE_KEY = {
+    "depth_of_field": "main_panel.depth_of_field",
+    "aperture_fstop": "main_panel.aperture_fstop",
+    "focus_distance": "main_panel.focus_distance",
+    "lens_scene_units_per_meter": "main_panel.lens_scene_units_per_meter",
     "selection_outline_opacity": "main_panel.selection_outline_opacity",
     "selection_outline_width": "main_panel.selection_outline_width",
     "selection_outline_threshold": "main_panel.selection_outline_threshold",

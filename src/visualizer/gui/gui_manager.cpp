@@ -6778,6 +6778,16 @@ namespace lfs::vis::gui {
             // run after params.split_view is populated (split stitching is gated on
             // params.split_view.enabled).
             rendering_manager->bindViewportInteropParams(params, frame_slot, export_locked);
+            const auto* const scene = viewer_->getSceneManager();
+            if (!export_locked && scene) {
+                const auto lens = rendering_manager->getSettings();
+                if (RenderingManager::viewportDepthOfFieldActive(lens, scene->hasDataset())) {
+                    params.camera_dof = {lens.focus_distance,
+                                         lens.focal_length_mm * lens.lens_scene_units_per_meter /
+                                             (2000.0f * lens.aperture_fstop),
+                                         lens.focal_length_mm};
+                }
+            }
         }
 
         // Use the same window-relative snapshot as cursor selection and hit tests.
@@ -9023,6 +9033,7 @@ namespace lfs::vis::gui {
                 {
                     LOG_TIMER_THRESHOLD("gui_render.buildVulkanViewportParams", 0.25);
                     viewport_params = buildVulkanViewportParams(frame.extent, frame.frame_slot);
+                    viewport_params.camera_effects_frame = &frame;
                 }
                 if (auto* const window_manager = viewer_ ? viewer_->getWindowManager() : nullptr) {
                     const auto& input = window_manager->frameInput();
@@ -9048,7 +9059,7 @@ namespace lfs::vis::gui {
                         VulkanContext* context;
                         const VulkanContext::Frame* frame;
                     } scene_capture_context{vulkan_context, &frame};
-                    const bool capture_armed = !viewport_params.mesh_items.empty() && viewer_ &&
+                    const bool capture_armed = viewport_params.needsComposedSceneCapture() && viewer_ &&
                                                viewer_->hasActiveSceneCaptureJob();
                     if (capture_armed) {
                         vulkan_context->requestSceneCapture();

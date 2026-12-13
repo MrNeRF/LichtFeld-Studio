@@ -307,6 +307,10 @@ namespace lfs::vis {
 
         // Core rendering settings
         float focal_length_mm = lfs::rendering::DEFAULT_FOCAL_LENGTH_MM;
+        bool depth_of_field = false;
+        float focus_distance = 5.0f;
+        float aperture_fstop = 4.0f;
+        float lens_scene_units_per_meter = 1.0f;
         float scaling_modifier = 1.0f;
         bool antialiasing = false;
         bool mip_filter = false;

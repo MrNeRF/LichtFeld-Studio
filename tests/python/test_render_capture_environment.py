@@ -65,6 +65,62 @@ def _difference(first, second):
     return max(ImageStat.Stat(ImageChops.difference(first, second)).mean)
 
 
+@pytest.mark.parametrize("backend", ["3dgs", "3dgut"])
+def test_camera_postprocess_focus_and_diagnostic_bypass(tmp_path, backend):
+    model = tmp_path / "focus-plane.ply"
+    _splat_fixture(model)
+    with isolated_app(tmp_path) as endpoint:
+        _tool(endpoint, "scene_load_ply", {"path": str(model)})
+        job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+        assert job["success"], job
+        _assert_camera_postprocess(endpoint, backend, tmp_path)
+
+
+def _assert_camera_postprocess(endpoint, backend, tmp_path):
+    from PIL import ImageFilter, ImageStat
+    _editor(endpoint, f"""import lichtfeld as lf
+lf.set_camera((0, 0, 2), (0, 0, 0))
+s = lf.get_render_settings()
+s.raster_backend = {backend!r}
+s.show_grid = False
+s.show_pivot = False
+s.show_coord_axes = False
+s.focal_length_mm = 35
+s.lens_scene_units_per_meter = 5
+s.aperture_fstop = 1.4
+s.focus_distance = 2
+s.depth_of_field = False
+""")
+    # The disabled capture can use the splat-only image. For sharpness
+    # compare two focus distances through the same composed capture path.
+    initial_capture = _image(endpoint)
+    _editor(endpoint, "lf.get_render_settings().depth_of_field = True")
+    focused_capture = _image(endpoint)
+    assert _difference(focused_capture, _image(endpoint)) == 0
+    _editor(endpoint, "lf.get_render_settings().focus_distance = 0.6")
+    defocused_capture = _image(endpoint)
+    focused_capture.save(tmp_path / "focused.png")
+    defocused_capture.save(tmp_path / "defocused.png")
+    width, height = focused_capture.size
+    region = (width // 4, height // 4, 3 * width // 4, 3 * height // 4)
+
+    def edge_energy(image):
+        return ImageStat.Stat(image.convert("L").filter(ImageFilter.FIND_EDGES).crop(region)).mean[0]
+
+    assert edge_energy(focused_capture) > edge_energy(defocused_capture) * 1.1
+    assert _difference(defocused_capture, _image(endpoint).convert("RGB")) == 0
+
+    _editor(endpoint, "lf.get_render_settings().depth_of_field = False")
+    assert _difference(initial_capture, _image(endpoint).convert("RGB")) == 0
+
+    _settings(endpoint, depth_view=True)
+    diagnostics = _image(endpoint).convert("RGB")
+    _editor(endpoint, "lf.get_render_settings().depth_of_field = True")
+    assert _difference(diagnostics, _image(endpoint).convert("RGB")) == 0
+    _editor(endpoint, "lf.get_render_settings().depth_of_field = False")
+    _settings(endpoint, depth_view=False)
+
+
 def test_standalone_ppisp_resets_manual_color_in_free_view(tmp_path):
     from PIL import Image
 

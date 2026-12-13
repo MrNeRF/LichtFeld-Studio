@@ -23,6 +23,7 @@ class ScrubFieldSpec:
     fmt: str
     data_type: type = float
     pixels_per_step: float = 12.0
+    logarithmic: bool = False
 
 
 @dataclass
@@ -449,9 +450,16 @@ class ScrubFieldController:
         state.drag_last_mouse_x = mouse_x
         accelerated = event.get_bool_parameter("shift_key", False) or event.get_bool_parameter("ctrl_key", False)
         factor = 10.0 if accelerated else 1.0
-        state.drag_value += delta_x * (state.spec.max_value - state.spec.min_value) / width * factor
-        state.drag_value = max(state.spec.min_value, min(state.spec.max_value, state.drag_value))
-        value = self._snap_value(state.spec, state.drag_value)
+        spec = state.spec
+        if spec.logarithmic and spec.min_value > 0.0:
+            lower, upper = math.log(spec.min_value), math.log(spec.max_value)
+            # Spread seven decades over several field widths to keep nearby focus easy to adjust.
+            position = math.log(state.drag_value) + delta_x * (upper - lower) * factor / (3.0 * width)
+            state.drag_value = math.exp(max(lower, min(upper, position)))
+        else:
+            state.drag_value += delta_x * (spec.max_value - spec.min_value) / width * factor
+        state.drag_value = max(spec.min_value, min(spec.max_value, state.drag_value))
+        value = self._snap_value(spec, state.drag_value)
         self._apply_value(state, value)
 
     def _apply_value(self, state: _ScrubFieldState, value: float) -> None:
@@ -517,9 +525,10 @@ class ScrubFieldController:
         span = spec.max_value - spec.min_value
         if abs(span) < 1.0e-9:
             return 100.0
-        t = (float(value) - spec.min_value) / span
-        t = max(0.0, min(1.0, t))
-        return t * 100.0
+        value = max(spec.min_value, min(spec.max_value, value))
+        if spec.logarithmic and spec.min_value > 0.0:
+            return 100.0 * math.log(value / spec.min_value) / math.log(spec.max_value / spec.min_value)
+        return 100.0 * (value - spec.min_value) / span
 
     @staticmethod
     def _format_value(spec: ScrubFieldSpec, value: float) -> str:

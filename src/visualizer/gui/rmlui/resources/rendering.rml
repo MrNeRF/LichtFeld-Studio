@@ -30,6 +30,41 @@
           <input type="checkbox" data-checked="equirectangular" />
         </label>
       </div>
+      <div class="setting-row setting-row--aligned" data-tooltip="tooltip.depth_of_field">
+        <span class="setting-row__label-col" data-reset-prop="depth_of_field">{{label_depth_of_field}}</span>
+        <label class="setting-row__control-col setting-row__control-col--checkbox">
+          <input type="checkbox" data-checked="depth_of_field" />
+        </label>
+      </div>
+    </div>
+    <div class="section-header text-accent" id="hdr-depth-of-field" data-if="depth_of_field" data-event-click="toggle_section('depth_of_field')">
+      <span class="section-arrow text-accent" id="arrow-depth-of-field">▶</span>
+      <span class="text-accent">{{label_depth_of_field}}</span>
+    </div>
+    <div class="section-content collapsed" id="sec-depth-of-field" data-if="depth_of_field">
+      <div>
+        <div class="setting-row setting-row--aligned" data-tooltip="tooltip.aperture_fstop">
+          <span class="setting-row__label-col" data-reset-prop="aperture_fstop">{{label_aperture_fstop}}</span>
+          <div class="setting-row__control-col setting-row__control-col--slider">
+            <input type="range" class="setting-slider" data-value="aperture_fstop" min="0.7" max="64" step="0.1" />
+            <span class="slider-value">{{aperture_fstop | format_float(1)}}</span>
+          </div>
+        </div>
+        <div class="setting-row setting-row--aligned" data-tooltip="tooltip.focus_distance">
+          <span class="setting-row__label-col" data-reset-prop="focus_distance">{{label_focus_distance}}</span>
+          <div class="setting-row__control-col setting-row__control-col--slider">
+            <input type="range" class="setting-slider" data-value="focus_distance" min="0.01" max="100000" step="0.01" />
+            <span class="slider-value">{{focus_distance | format_float(2)}}</span>
+          </div>
+        </div>
+        <div class="setting-row setting-row--aligned" data-tooltip="tooltip.lens_scene_units_per_meter">
+          <span class="setting-row__label-col" data-reset-prop="lens_scene_units_per_meter">{{label_lens_scene_units_per_meter}}</span>
+          <div class="setting-row__control-col setting-row__control-col--slider">
+            <input type="range" class="setting-slider" data-value="lens_scene_units_per_meter" min="0.001" max="1000" step="0.001" />
+            <span class="slider-value">{{lens_scene_units_per_meter | format_float(3)}}</span>
+          </div>
+        </div>
+      </div>
     </div>
     <div class="section-header text-accent" id="hdr-quality" data-event-click="toggle_section('quality')">
       <span class="section-arrow text-accent" id="arrow-quality">▶</span>

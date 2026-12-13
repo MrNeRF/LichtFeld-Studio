@@ -321,6 +321,9 @@ namespace lfs::vis {
         [[nodiscard]] bool sceneCaptureRequested() const noexcept {
             return scene_capture_requested_.load(std::memory_order_acquire);
         }
+        [[nodiscard]] VkImageView sceneDepthSampleView(const Frame& frame);
+        void copyComposedSceneColor(const Frame& frame, VkRect2D rect, VkImage destination);
+        void transitionSceneDepthForSampling(const Frame& frame, bool sampling);
         [[nodiscard]] LFS_VIS_API bool recordSceneCapture(VkCommandBuffer command_buffer,
                                                           const Frame& frame);
         [[nodiscard]] LFS_VIS_API std::expected<WindowCapture, std::string> captureAndEndActiveFrameRgba(
@@ -463,7 +466,9 @@ namespace lfs::vis {
             VkImage image = VK_NULL_HANDLE;
             VmaAllocation allocation = VK_NULL_HANDLE;
             VkImageView view = VK_NULL_HANDLE;
+            VkImageView depth_sample_view = VK_NULL_HANDLE;
         };
+        bool depth_sampling_supported_ = false;
 
         bool createInstance();
         bool createSurface(SDL_Window* window);

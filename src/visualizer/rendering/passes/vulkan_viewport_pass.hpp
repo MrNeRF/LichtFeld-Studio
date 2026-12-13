@@ -7,6 +7,7 @@
 #include "core/export.hpp"
 #include "rendering/scene_upscaler_registry.hpp"
 #include "rendering/screen_overlay_renderer.hpp"
+#include "vulkan_camera_effects_pass.hpp"
 #include "vulkan_depth_blit_pass.hpp"
 #include "vulkan_environment_pass.hpp"
 #include "vulkan_mesh_pass.hpp"
@@ -190,6 +191,11 @@ namespace lfs::vis {
         std::vector<VulkanMeshViewportPanel> mesh_panels;
         // Set only for a requested scene capture. Invoked after scene geometry and
         // before world/UI overlays are recorded into the window.
+        CameraDepthOfField camera_dof;
+        const VulkanContext::Frame* camera_effects_frame = nullptr;
+        [[nodiscard]] bool needsComposedSceneCapture() const {
+            return !mesh_items.empty() || (camera_effects_frame && camera_dof.pupil_radius > 0.0f);
+        }
         bool (*record_scene_capture)(void*, VkCommandBuffer) = nullptr;
         void* scene_capture_context = nullptr;
 

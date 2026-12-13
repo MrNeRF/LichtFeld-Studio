@@ -1471,6 +1471,31 @@ namespace {
         EXPECT_TRUE(renderSettingsFromProjectJson(written));
     }
 
+    TEST(P5SessionChapterTest, DepthOfFieldRoundTripsWithoutLeakingIntoOlderProjects) {
+        lfs::vis::RenderSettings settings;
+        settings.depth_of_field = true;
+        settings.aperture_fstop = 2.8f;
+        settings.focus_distance = 13.0f;
+        settings.lens_scene_units_per_meter = 5.0f;
+        auto json = renderSettingsToProjectJson(settings);
+        auto restored = renderSettingsFromProjectJson(json);
+        ASSERT_TRUE(restored);
+        EXPECT_TRUE(restored->depth_of_field);
+        EXPECT_FLOAT_EQ(restored->aperture_fstop, 2.8f);
+        EXPECT_FLOAT_EQ(restored->focus_distance, 13.0f);
+        EXPECT_FLOAT_EQ(restored->lens_scene_units_per_meter, 5.0f);
+
+        for (const auto* key : {"depth_of_field", "aperture_fstop", "focus_distance", "lens_scene_units_per_meter"})
+            json.erase(key);
+        restored = renderSettingsFromProjectJson(json, settings);
+        ASSERT_TRUE(restored);
+        const lfs::vis::RenderSettings defaults;
+        EXPECT_FALSE(restored->depth_of_field);
+        EXPECT_FLOAT_EQ(restored->aperture_fstop, defaults.aperture_fstop);
+        EXPECT_FLOAT_EQ(restored->focus_distance, defaults.focus_distance);
+        EXPECT_FLOAT_EQ(restored->lens_scene_units_per_meter, defaults.lens_scene_units_per_meter);
+    }
+
     TEST(P5SessionChapterTest,
          GalleryColorSettingsPersistAndOldProjectsKeepTheirAppearance) {
         lfs::vis::RenderSettings settings;

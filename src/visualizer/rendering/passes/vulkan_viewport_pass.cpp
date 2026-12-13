@@ -245,6 +245,7 @@ namespace lfs::vis {
         VulkanMeshPass mesh_pass;
         VulkanEnvironmentPass environment_pass;
         VulkanDepthBlitPass depth_blit_pass;
+        VulkanCameraEffectsPass camera_effects_pass;
         VulkanDepthBlitPass split_depth_blit_pass;
         VulkanSplitViewPass split_view_pass;
 
@@ -428,9 +429,25 @@ namespace lfs::vis {
                     recordMeshPass(c.cmd, rect_of(c), p);
                 });
             addGraphPass(
+                "camera_depth_of_field", P::Geometry,
+                [this](const VulkanViewportPassParams& p) {
+                    return p.camera_effects_frame && p.camera_dof.pupil_radius > 0.0f &&
+                           (!p.mesh_items.empty() || depth_blit_pass.hasDepth(p.frame_slot));
+                },
+                [this](const ViewportRecordContext& c, const VulkanViewportPassParams& p) {
+                    camera_effects_pass.record(
+                        *context, *p.camera_effects_frame, {{c.rect_x, c.rect_y}, {c.rect_w, c.rect_h}},
+                        p.camera_dof, p.depth_blit, depth_blit_pass.depthView(c.frame_slot),
+                        [this](auto shader, auto descriptors, const auto& push, auto& layout, auto& pipeline) {
+                            return createPipeline(viewport_shaders::kScreenQuadVertSpv, shader, "camera_dof", descriptors, &push,
+                                                  false, PipelineVertexLayout::ScreenQuad, layout, pipeline,
+                                                  VK_NULL_HANDLE, false, false);
+                        });
+                });
+            addGraphPass(
                 "scene_capture", P::Geometry,
                 [](const VulkanViewportPassParams& p) {
-                    return !p.mesh_items.empty() && p.record_scene_capture != nullptr;
+                    return p.needsComposedSceneCapture() && p.record_scene_capture != nullptr;
                 },
                 [](const ViewportRecordContext& c, const VulkanViewportPassParams& p) {
                     (void)p.record_scene_capture(p.scene_capture_context, c.cmd);
@@ -1390,7 +1407,8 @@ namespace lfs::vis {
                                           VkPipelineLayout& pipeline_layout,
                                           VkPipeline& pipeline,
                                           VkDescriptorSetLayout extra_descriptor_layout = VK_NULL_HANDLE,
-                                          bool depth_test = false) {
+                                          bool depth_test = false,
+                                          bool has_depth_attachment = true) {
             if (push_constant) {
                 VkPhysicalDeviceProperties properties{};
                 vkGetPhysicalDeviceProperties(context->physicalDevice(), &properties);
@@ -1593,8 +1611,8 @@ namespace lfs::vis {
             rendering_info.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
             rendering_info.colorAttachmentCount = 1;
             rendering_info.pColorAttachmentFormats = &color_format;
-            rendering_info.depthAttachmentFormat = depth_stencil_format;
-            rendering_info.stencilAttachmentFormat = depth_stencil_format;
+            rendering_info.depthAttachmentFormat = has_depth_attachment ? depth_stencil_format : VK_FORMAT_UNDEFINED;
+            rendering_info.stencilAttachmentFormat = rendering_info.depthAttachmentFormat;
 
             VkGraphicsPipelineCreateInfo pipeline_info{};
             pipeline_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -2991,6 +3009,7 @@ namespace lfs::vis {
                                  context->lastError());
                     }
                 }
+                camera_effects_pass.shutdown();
                 scene_image_uploader.shutdown();
                 mesh_pass.shutdown();
                 environment_pass.shutdown();
