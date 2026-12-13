@@ -374,7 +374,7 @@ namespace lfs::training::mrnf_strategy {
 
         float log_soft_elongation = 0.0f;
         if (std::isfinite(max_elongation_ratio) && max_elongation_ratio > 1.0f) {
-            const float soft_ratio = std::min(3.0f, 1.0f + 0.6f * (max_elongation_ratio - 1.0f));
+            const float soft_ratio = 1.0f + 0.5f * (max_elongation_ratio - 1.0f);
             log_soft_elongation = std::log(soft_ratio);
         }
 

@@ -106,7 +106,7 @@ namespace lfs::training::mrnf_strategy {
      * @param reach [N] — optional per-row factor; a row with r < 1 takes opacity_decay x r and scale_decay x r
      *        (r <= 0 leaves it as it is), r >= 1 decays as without it
      * @param max_elongation_ratio — when > 1, softly pulls only the longest log-scale axis toward
-     *        s_mid + log(min(3.0, 1 + 0.6 * (R - 1))) by 12% * r of excess; leaves s_mid/s_min untouched
+     *        s_mid + log(1 + 0.5 * (R - 1)) by 12% * r of excess; leaves s_mid/s_min untouched
      *        and leaves hard clamping + outward Adam momentum clamping to launch_enforce_elongation_scales
      */
     void launch_mrnf_decay(

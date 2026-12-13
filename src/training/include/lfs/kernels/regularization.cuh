@@ -72,6 +72,8 @@ namespace lfs::training::kernels {
         uint8_t* adam_scaling_packed = nullptr,
         float* adam_scaling_bounds = nullptr,
         float* adam_scaling_exp_avg_fp32 = nullptr,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        const bool* skip_mask = nullptr,
+        size_t skip_size = 0);
 
 } // namespace lfs::training::kernels

@@ -734,6 +734,8 @@ namespace lfs::core {
             reset_every = iterations + 1;
             opacity_decay = scale_decay = 0.0f;
             opacity_reg = scale_reg = 0.0f;
+            max_flatness_ratio = 0.0f;
+            max_elongation_ratio = 0.0f;
             const auto share = [this](const double fraction) {
                 return static_cast<int>(std::lround(static_cast<double>(iterations) * fraction));
             };

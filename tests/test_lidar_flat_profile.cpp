@@ -4224,7 +4224,8 @@ namespace {
         // - Row 2 (block 0): normal 2:1 splat with negative m              -> completely untouched.
         // - Row 3 (block 0): frozen needle on axis 0 with negative m[0]    -> scale & moments untouched.
         // - Row 4 (block 0): deleted needle on axis 0 with negative m[0]   -> scale & moments untouched.
-        // - Row 299 (tail block 1): needle on axis 2 with negative m[2]    -> clamped to m[2]=0 safely without OOB.
+        // - Row 5 (block 0): crop-frozen skip_mask needle with negative m  -> scale & moments untouched.
+        // - Row 299 (tail block 1): needle on axis 2 with negative m[2]    -> clamped to m[2]>=0 safely without OOB.
         constexpr size_t N = 300;
         constexpr size_t kBlocks = (N + joint_adam::kBlockSize - 1) / joint_adam::kBlockSize;
         constexpr float R = 4.0f;
@@ -4235,16 +4236,20 @@ namespace {
         init_sc[2 * 3 + 0] = std::log(0.04f);   // row 2: 2:1 normal
         init_sc[3 * 3 + 0] = std::log(0.30f);   // row 3: frozen needle
         init_sc[4 * 3 + 0] = std::log(0.30f);   // row 4: deleted needle
+        init_sc[5 * 3 + 0] = std::log(0.30f);   // row 5: skip_mask needle (cropbox_lr_scale == 0)
         init_sc[299 * 3 + 2] = std::log(0.30f); // row 299 (tail): max_ax = 2
 
         Tensor frozen = Tensor::empty({N}, Device::CPU, DataType::Bool);
         Tensor deleted = Tensor::empty({N}, Device::CPU, DataType::Bool);
+        Tensor skip = Tensor::empty({N}, Device::CPU, DataType::Bool);
         for (size_t i = 0; i < N; ++i) {
             frozen.ptr<bool>()[i] = (i == 3);
             deleted.ptr<bool>()[i] = (i == 4);
+            skip.ptr<bool>()[i] = (i == 5);
         }
         frozen = frozen.cuda();
         deleted = deleted.cuda();
+        skip = skip.cuda();
 
         std::vector<float> m_init(N * 3, 0.0f);
         std::vector<float> v_init(N * 3, 1e-4f);
@@ -4255,6 +4260,7 @@ namespace {
         m_init[2 * 3 + 0] = -0.06f;
         m_init[3 * 3 + 0] = -0.08f; // frozen -> must survive
         m_init[4 * 3 + 0] = -0.09f; // deleted -> must survive
+        m_init[5 * 3 + 0] = -0.085f; // skip_mask -> must survive
         m_init[299 * 3 + 2] = -0.07f;
         m_init[299 * 3 + 0] = -0.02f;
 
@@ -4264,8 +4270,9 @@ namespace {
             Tensor fp32_m = Tensor::from_vector(m_init, {N, 3}, Device::CUDA);
             kernels::launch_enforce_elongation_scales(
                 sc.ptr<float>(), frozen.ptr<bool>(), N, deleted.ptr<bool>(), N, N, R,
-                nullptr, nullptr, fp32_m.ptr<float>());
+                nullptr, nullptr, fp32_m.ptr<float>(), nullptr, skip.ptr<bool>(), N);
             cudaDeviceSynchronize();
+            const auto sc_out = sc.cpu().to_vector();
             const auto m_out = fp32_m.cpu().to_vector();
             EXPECT_FLOAT_EQ(m_out[0 * 3 + 0], 0.0f);
             EXPECT_FLOAT_EQ(m_out[0 * 3 + 1], -0.03f);
@@ -4274,6 +4281,8 @@ namespace {
             EXPECT_FLOAT_EQ(m_out[2 * 3 + 0], -0.06f);
             EXPECT_FLOAT_EQ(m_out[3 * 3 + 0], -0.08f);
             EXPECT_FLOAT_EQ(m_out[4 * 3 + 0], -0.09f);
+            EXPECT_FLOAT_EQ(m_out[5 * 3 + 0], -0.085f);
+            EXPECT_FLOAT_EQ(sc_out[5 * 3 + 0], init_sc[5 * 3 + 0]);
             EXPECT_FLOAT_EQ(m_out[299 * 3 + 2], 0.0f);
             EXPECT_FLOAT_EQ(m_out[299 * 3 + 0], -0.02f);
         }
@@ -4294,6 +4303,7 @@ namespace {
                 m_case[2 * 3 + 0] = -0.06f;
                 m_case[3 * 3 + 0] = -0.08f; // frozen -> survives
                 m_case[4 * 3 + 0] = -0.09f; // deleted -> survives
+                m_case[5 * 3 + 0] = -0.085f; // skip_mask -> survives
                 m_case[299 * 3 + 2] = -0.07f;
                 m_case[299 * 3 + 0] = -0.025f;
             }
@@ -4353,13 +4363,26 @@ namespace {
             Tensor bounds = Tensor::from_vector(bounds_h, {kBlocks, 4}, Device::CUDA);
             kernels::launch_enforce_elongation_scales(
                 sc.ptr<float>(), frozen.ptr<bool>(), N, deleted.ptr<bool>(), N, N, R,
-                packed.ptr<uint8_t>(), bounds.ptr<float>(), nullptr);
+                packed.ptr<uint8_t>(), bounds.ptr<float>(), nullptr, nullptr, skip.ptr<bool>(), N);
             cudaDeviceSynchronize();
 
             const auto packed_out = packed.cpu();
             const auto bounds_out = bounds.cpu().to_vector();
             const auto* p16_in = reinterpret_cast<const uint16_t*>(packed_h.data());
             const auto* p16_out = reinterpret_cast<const uint16_t*>(packed_out.ptr<uint8_t>());
+
+            // Repeating the clamp on already-clamped scales/moments must be bit-exact idempotent.
+            Tensor sc_repeat = Tensor::from_vector(init_sc, {N, 3}, Device::CUDA);
+            kernels::launch_enforce_elongation_scales(
+                sc_repeat.ptr<float>(), frozen.ptr<bool>(), N, deleted.ptr<bool>(), N, N, R,
+                packed.ptr<uint8_t>(), bounds.ptr<float>(), nullptr, nullptr, skip.ptr<bool>(), N);
+            cudaDeviceSynchronize();
+            const auto packed_repeat = packed.cpu();
+            const auto bounds_repeat = bounds.cpu().to_vector();
+            EXPECT_EQ(std::memcmp(packed_out.ptr<uint8_t>(), packed_repeat.ptr<uint8_t>(), packed_h.size()), 0);
+            for (size_t k = 0; k < bounds_out.size(); ++k) {
+                EXPECT_FLOAT_EQ(bounds_repeat[k], bounds_out[k]);
+            }
 
             if (mode == 0 || mode == 1) {
                 // Fast path MUST preserve block bounds and EVERY untouched 16-bit lane bit-for-bit!
@@ -4404,17 +4427,25 @@ namespace {
             const auto [m20, v20] = decode_mv(2, 0);
             const auto [m30, v30] = decode_mv(3, 0);
             const auto [m40, v40] = decode_mv(4, 0);
+            const auto [m50, v50] = decode_mv(5, 0);
             const auto [m299_2, v299_2] = decode_mv(299, 2);
             const auto [m299_0, v299_0] = decode_mv(299, 0);
 
+            // Clamped outward momentum must be strictly non-negative (>= 0) across all modes (including GUT tight bounds).
+            EXPECT_GE(m00, 0.0f);
             EXPECT_NEAR(m00, 0.0f, 1e-4f);
             EXPECT_NEAR(v00, 1e-4f, 1e-6f);
             EXPECT_NEAR(m01, m_case[0 * 3 + 1], 2e-4f);
             EXPECT_NEAR(m02, m_case[0 * 3 + 2], 2e-4f);
+            if (mode == 2) {
+                EXPECT_GE(m11, 0.0f);
+            }
             EXPECT_NEAR(m11, mode == 2 ? 0.0f : 0.04f, 2e-4f);
             EXPECT_NEAR(m20, -0.06f, 2e-4f);
             EXPECT_NEAR(m30, -0.08f, 2e-4f);
             EXPECT_NEAR(m40, -0.09f, 2e-4f);
+            EXPECT_NEAR(m50, -0.085f, 2e-4f);
+            EXPECT_GE(m299_2, 0.0f);
             EXPECT_NEAR(m299_2, 0.0f, 1e-4f);
             EXPECT_NEAR(v299_2, 1e-4f, 1e-6f);
             EXPECT_NEAR(m299_0, m_case[299 * 3 + 0], 2e-4f);
@@ -4433,22 +4464,74 @@ namespace {
                 EXPECT_FLOAT_EQ(b, 0.0f);
             }
         }
+
+        // 4) Sub-kEpsDevice span bracketing zero (-1e-16, +1e-16): must rebound safely to non-negative u.
+        {
+            constexpr size_t M = 4;
+            std::vector<float> sc_h = {
+                std::log(0.30f), std::log(0.02f), std::log(0.02f),
+                std::log(0.02f), std::log(0.02f), std::log(0.02f),
+                std::log(0.02f), std::log(0.02f), std::log(0.02f),
+                std::log(0.02f), std::log(0.02f), std::log(0.02f),
+            };
+            std::vector<uint8_t> pk_h(M * 3 * 4, 0);
+            auto* p16 = reinterpret_cast<uint16_t*>(pk_h.data());
+            // Set row 0 axis 0 to u_q = 0 (u = -1e-16 < 0) and non-zero variance (s_q = 65535 -> s_max = 10.0).
+            p16[0 * 2 + 0] = 0;
+            p16[0 * 2 + 1] = 65535;
+            std::vector<float> bd_h = {-1e-16f, 1e-16f, 0.0f, 10.0f};
+            Tensor sc = Tensor::from_vector(sc_h, {M, 3}, Device::CUDA);
+            Tensor pk = make_u8_cuda_tensor(pk_h, {pk_h.size()});
+            Tensor bd = Tensor::from_vector(bd_h, {1, 4}, Device::CUDA);
+            kernels::launch_enforce_elongation_scales(
+                sc.ptr<float>(), nullptr, 0, nullptr, 0, M, R,
+                pk.ptr<uint8_t>(), bd.ptr<float>(), nullptr);
+            cudaDeviceSynchronize();
+            const auto pk_out = pk.cpu();
+            const auto bd_out = bd.cpu().to_vector();
+            const auto* q_out = reinterpret_cast<const uint16_t*>(pk_out.ptr<uint8_t>());
+            const float u_dec = bd_out[0] + (bd_out[1] - bd_out[0]) * (static_cast<float>(q_out[0]) / 65535.0f);
+            EXPECT_TRUE(std::isfinite(u_dec));
+            EXPECT_GE(u_dec, 0.0f);
+        }
+
+        // 5) Non-finite bounds must return safely without crashing or producing NaN scales.
+        {
+            constexpr size_t M = 4;
+            std::vector<float> sc_h = {
+                std::log(0.30f), std::log(0.02f), std::log(0.02f),
+                std::log(0.02f), std::log(0.02f), std::log(0.02f),
+                std::log(0.02f), std::log(0.02f), std::log(0.02f),
+                std::log(0.02f), std::log(0.02f), std::log(0.02f),
+            };
+            std::vector<uint8_t> pk_h(M * 3 * 4, 0);
+            std::vector<float> bd_h = {std::numeric_limits<float>::quiet_NaN(), 1.0f, 0.0f, 1.0f};
+            Tensor sc = Tensor::from_vector(sc_h, {M, 3}, Device::CUDA);
+            Tensor pk = make_u8_cuda_tensor(pk_h, {pk_h.size()});
+            Tensor bd = Tensor::from_vector(bd_h, {1, 4}, Device::CUDA);
+            kernels::launch_enforce_elongation_scales(
+                sc.ptr<float>(), nullptr, 0, nullptr, 0, M, R,
+                pk.ptr<uint8_t>(), bd.ptr<float>(), nullptr);
+            cudaDeviceSynchronize();
+            const auto sc_out = sc.cpu().to_vector();
+            EXPECT_NEAR(sc_out[0], std::log(0.02f) + std::log(R), 1e-6f);
+        }
     }
 
     TEST(ElongationCapTest, MrnfDecayAppliesSoftAnisotropicPullWithoutInflatingMid) {
-        // Verify BOTH R = 2.0 (R_soft = 1.6 < 3.0) and R = 5.0 (R_soft = 3.0):
+        // Verify R = 2.0 (R_soft = 1.5), R = 5.0 (R_soft = 3.0), and R = 15.0 (R_soft = 8.0, no hidden 3.0 cap):
         // mrnf_decay applies ONLY the 12% soft pull (leaving s_max > R for extreme needles),
         // so the subsequent enforce_elongation_scales still detects s_max > cap and zeroes outward momentum.
-        for (const float R : {2.0f, 5.0f}) {
+        for (const float R : {2.0f, 5.0f, 15.0f}) {
             SCOPED_TRACE("R=" + std::to_string(R));
-            const float soft_ratio = std::min(3.0f, 1.0f + 0.6f * (R - 1.0f));
+            const float soft_ratio = 1.0f + 0.5f * (R - 1.0f);
             constexpr size_t N = 4;
             const std::vector<float> init_op(N, 1.0f);
             const std::vector<float> init_sc = {
                 std::log(0.02f * (soft_ratio * 0.8f)), std::log(0.02f), std::log(0.01f), // 0: below R_soft
                 std::log(0.02f * (soft_ratio * 1.2f)), std::log(0.02f), std::log(0.01f), // 1: between R_soft and R
-                std::log(0.40f), std::log(0.02f), std::log(0.01f),                       // 2: severe 20:1 needle
-                std::log(0.40f), std::log(0.02f), std::log(0.01f),                       // 3: frozen 20:1 needle
+                std::log(0.02f * (R * 3.0f)), std::log(0.02f), std::log(0.01f),          // 2: severe 3*R needle
+                std::log(0.02f * (R * 3.0f)), std::log(0.02f), std::log(0.01f),          // 3: frozen 3*R needle
             };
             Tensor op = Tensor::from_vector(init_op, {N}, Device::CUDA);
             Tensor sc = Tensor::from_vector(init_sc, {N, 3}, Device::CUDA);
@@ -4468,7 +4551,7 @@ namespace {
             const float exp_mid = std::log(0.02f * iso_factor);
             const float exp_min = std::log(0.01f * iso_factor);
 
-            // Row 0: below R_soft -> exact isotropic decay, ratio unchanged.
+            // Row 0: below R_soft -> exact isotropic decay, ratio unchanged (e.g. 6.4:1 stays untouched at R=15).
             EXPECT_NEAR(out[0 * 3 + 0], std::log(std::exp(init_sc[0]) * iso_factor), 1e-6f);
             EXPECT_NEAR(out[0 * 3 + 1], exp_mid, 1e-6f);
             EXPECT_NEAR(out[0 * 3 + 2], exp_min, 1e-6f);
@@ -4481,8 +4564,8 @@ namespace {
             const float soft_cap = exp_mid + std::log(soft_ratio);
             EXPECT_NEAR(out[1 * 3 + 0], iso_smax1 - 0.12f * (iso_smax1 - soft_cap), 1e-5f);
 
-            // Row 2: 20:1 -> soft pull ONLY (NOT hard-clamped by decay!), so s_max stays > exp_mid + log(R).
-            const float iso_smax2 = std::log(0.40f * iso_factor);
+            // Row 2: 3*R -> soft pull ONLY (NOT hard-clamped by decay!), so s_max stays > exp_mid + log(R).
+            const float iso_smax2 = std::log(0.02f * (R * 3.0f) * iso_factor);
             const float expected_smax2 = iso_smax2 - 0.12f * (iso_smax2 - soft_cap);
             EXPECT_NEAR(out[2 * 3 + 0], expected_smax2, 1e-5f);
             EXPECT_GT(out[2 * 3 + 0], exp_mid + std::log(R));

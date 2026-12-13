@@ -284,3 +284,51 @@ TEST_P(ColorsOnlyTraining, KeepsGeometryAndRowOrderAndTrainsColors) {
 }
 
 INSTANTIATE_TEST_SUITE_P(ColorsOnly, ColorsOnlyTraining, testing::Bool());
+
+TEST(ColorsOnlyElongation, PreservesElongatedScalesBitForBitUnderMrnfDefaults) {
+    const lfs::test::licht::TemporaryDirectory temp("colors-only-elongated");
+
+    lfs::core::param::TrainingParameters params;
+    params.dataset.data_path = temp.path / "dataset";
+    std::filesystem::copy(std::filesystem::path(PROJECT_ROOT_PATH) / "tests/fixtures/holdout_exposure",
+                          params.dataset.data_path, std::filesystem::copy_options::recursive);
+    params.dataset.output_path = temp.path / "output";
+    params.no_download = true;
+    auto& opt = params.optimization;
+    opt = lfs::core::param::OptimizationParameters::mrnf_defaults();
+    ASSERT_GT(opt.max_elongation_ratio, 1.0f);
+    opt.iterations = 10;
+    opt.max_cap = 64;
+    opt.sh_degree = 1;
+    opt.headless = true;
+    opt.enable_eval = false;
+    opt.save_steps.clear();
+    opt.colors_only = true;
+
+    lfs::core::Scene scene;
+    ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene));
+    ASSERT_TRUE(lfs::training::initializeTrainingModel(params, scene));
+    auto* init_model = scene.getTrainingModel();
+    ASSERT_NE(init_model, nullptr);
+    ASSERT_GT(init_model->size(), 0);
+    // Inject a 15:1 needle splat (exceeds MRNF default max_elongation_ratio = 5.0); colors-only must preserve it.
+    auto sc_cpu = init_model->scaling_raw().cpu().contiguous();
+    sc_cpu.ptr<float>()[0] = std::log(0.30f);
+    sc_cpu.ptr<float>()[1] = std::log(0.02f);
+    sc_cpu.ptr<float>()[2] = std::log(0.02f);
+    init_model->scaling_raw() = sc_cpu.to(init_model->scaling_raw().device()).contiguous();
+
+    lfs::training::Trainer trainer(scene);
+    ASSERT_TRUE(trainer.initialize(params));
+
+    const auto& model = trainer.get_strategy().get_model();
+    const auto scales_before = capture_tensor_bytes(model.scaling_raw());
+    const auto sh0_before = capture_tensor_bytes(model.sh0());
+    const auto trained = trainer.train();
+    ASSERT_TRUE(trained) << lfs::format_for_developer(trained.error());
+
+    expect_tensor_bytes_equal(scales_before, trainer.get_strategy().get_model().scaling_raw(),
+                              "Colors-only must preserve elongated scales bit-for-bit");
+    EXPECT_NE(capture_tensor_bytes(trainer.get_strategy().get_model().sh0()).bytes, sh0_before.bytes);
+    trainer.shutdown();
+}

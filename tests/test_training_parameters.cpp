@@ -1298,7 +1298,8 @@ TEST_F(TrainingParametersTest, ColorsOnlyFreezesGeometryAndKeepsTheColorSchedule
     EXPECT_FALSE(params.enable_sparsity);
     EXPECT_EQ(params.resolved_total_iterations(), 1500);
     for (const float rate : {params.means_lr, params.means_lr_end, params.scaling_lr, params.scaling_lr_end,
-                             params.rotation_lr, params.opacity_lr, params.opacity_decay, params.scale_decay})
+                             params.rotation_lr, params.opacity_lr, params.opacity_decay, params.scale_decay,
+                             params.max_flatness_ratio, params.max_elongation_ratio})
         EXPECT_EQ(rate, 0.0f);
     EXPECT_EQ(params.start_refine, 0u);
     EXPECT_EQ(params.stop_refine, 0u);
@@ -1348,4 +1349,12 @@ TEST_F(TrainingParametersTest, MaxElongationRatioJsonLegacyFallbackValidationAnd
         mcmc.apply_training_profile(profile);
         EXPECT_FLOAT_EQ(mcmc.max_elongation_ratio, 0.0f) << profile;
     }
+
+    // colors-only geometry freeze must disable both flatness and elongation caps even on LiDAR defaults.
+    auto lidar_frozen = OptimizationParameters::lidar_defaults();
+    ASSERT_GT(lidar_frozen.max_flatness_ratio, 0.0f);
+    ASSERT_GT(lidar_frozen.max_elongation_ratio, 1.0f);
+    lidar_frozen.freeze_all_but_colors();
+    EXPECT_FLOAT_EQ(lidar_frozen.max_flatness_ratio, 0.0f);
+    EXPECT_FLOAT_EQ(lidar_frozen.max_elongation_ratio, 0.0f);
 }

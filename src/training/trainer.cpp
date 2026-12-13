@@ -639,9 +639,10 @@ namespace lfs::training {
             if (!scaling.is_valid() || scaling.ndim() != 2 || scaling.size(1) != 3) {
                 return;
             }
-            LFS_ASSERT(scaling.device() == lfs::core::Device::CUDA &&
-                       scaling.dtype() == lfs::core::DataType::Float32 && scaling.is_contiguous());
             const auto n = static_cast<size_t>(model.size());
+            LFS_ASSERT(scaling.size(0) == n &&
+                       scaling.device() == lfs::core::Device::CUDA &&
+                       scaling.dtype() == lfs::core::DataType::Float32 && scaling.is_contiguous());
             const lfs::core::CUDAStreamGuard guard(stream);
             scaling.sync_to_stream(stream);
 
@@ -672,9 +673,23 @@ namespace lfs::training {
                     } else {
                         deleted_cuda = deleted.cuda().contiguous();
                         deleted_cuda.sync_to_stream(stream);
+                        deleted_cuda.set_stream(stream);
                         deleted_ptr = deleted_cuda.ptr<bool>();
                         deleted_size = deleted_cuda.numel();
                     }
+                }
+            }
+
+            const bool* crop_frozen_ptr = nullptr;
+            size_t crop_frozen_size = 0;
+            if (optimizer != nullptr && optimizer->cropbox_lr_scale() == 0.0f) {
+                const auto& crop_mask = optimizer->crop_damping_mask();
+                if (crop_mask.is_valid() && crop_mask.numel() > 0 &&
+                    crop_mask.device() == lfs::core::Device::CUDA &&
+                    crop_mask.dtype() == lfs::core::DataType::Bool && crop_mask.is_contiguous()) {
+                    crop_mask.sync_to_stream(stream);
+                    crop_frozen_ptr = crop_mask.ptr<bool>();
+                    crop_frozen_size = crop_mask.numel();
                 }
             }
 
@@ -725,7 +740,9 @@ namespace lfs::training {
                 adam_packed,
                 adam_bounds,
                 adam_exp_avg_fp32,
-                stream);
+                stream,
+                crop_frozen_ptr,
+                crop_frozen_size);
             scaling.set_stream(stream);
         }
 
@@ -9187,13 +9204,13 @@ namespace lfs::training {
                         training_stream_,
                         planarity_gated_flatness ? &lidar_prior_projector_->flat_class_mask() : nullptr,
                         planarity_gated_flatness);
-                    enforce_model_elongation(
-                        model, &strategy_->get_optimizer(),
-                        step_params.max_elongation_ratio, training_stream_);
                     maybe_morton_reorder(iter);
                     if (need_exclusive && lidar_priors_active_ && lidar_prior_projector_ && refining && iter >= 200) {
                         (void)enforce_lidar_support_shell(step_params, iter, /*readback_count=*/false);
                     }
+                    enforce_model_elongation(
+                        model, &strategy_->get_optimizer(),
+                        step_params.max_elongation_ratio, training_stream_);
                     fastgs_strategy_hooks_at_start = true;
 
                     if (static_cast<size_t>(model.size()) != model_size_before) {
@@ -12165,12 +12182,12 @@ namespace lfs::training {
                                 training_stream_,
                                 planarity_gated_flatness ? &lidar_prior_projector_->flat_class_mask() : nullptr,
                                 planarity_gated_flatness);
-                            enforce_model_elongation(
-                                model, &strategy_->get_optimizer(),
-                                step_params.max_elongation_ratio, training_stream_);
                             if (lidar_priors_active_ && lidar_prior_projector_ && refining && iter >= 200) {
                                 (void)enforce_lidar_support_shell(step_params, iter, /*readback_count=*/false);
                             }
+                            enforce_model_elongation(
+                                model, &strategy_->get_optimizer(),
+                                step_params.max_elongation_ratio, training_stream_);
                             maybe_morton_reorder(iter);
                         }
                         if (!fastgs_path && !in_popspa) {
@@ -12212,9 +12229,6 @@ namespace lfs::training {
                                         model, commit_flatness, training_stream_,
                                         step_flat_mask, planarity_gated_flatness);
                                 }
-                                enforce_model_elongation(
-                                    model, &strategy_->get_optimizer(),
-                                    step_params.max_elongation_ratio, training_stream_);
                                 if (lidar_priors_active_ && lidar_prior_projector_ &&
                                     step_params.lidar_solid_field && lidar_prior_projector_->has_solid_field() &&
                                     (iter == 3000 || iter == 5500)) {
@@ -12225,6 +12239,9 @@ namespace lfs::training {
                                      iter == get_total_iterations())) {
                                     (void)enforce_lidar_support_shell(step_params, iter, /*readback_count=*/false);
                                 }
+                                enforce_model_elongation(
+                                    model, &strategy_->get_optimizer(),
+                                    step_params.max_elongation_ratio, training_stream_);
                                 if (skybox_grad_accumulated && skybox_) {
                                     nvtxRangePush("skybox_step");
                                     skybox_->step();

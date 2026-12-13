@@ -231,6 +231,8 @@ namespace lfs::training::kernels {
 
             const int bidx = static_cast<int>(blockIdx.x);
             const float4 old_mm = *reinterpret_cast<const float4*>(bounds + 4 * bidx);
+            if (!isfinite(old_mm.x) || !isfinite(old_mm.y) || !isfinite(old_mm.z) || !isfinite(old_mm.w))
+                return;
             const bool old_all_zero =
                 (old_mm.x == 0.0f && old_mm.y == 0.0f && old_mm.z == 0.0f && old_mm.w == 0.0f);
             if (old_all_zero)
@@ -256,14 +258,23 @@ namespace lfs::training::kernels {
             if (!__syncthreads_or(changed_mask != 0u))
                 return;
 
-            // Fast path: when old_mm already brackets u=0 (both FastGS zero-exact and typical GUT tight bounds),
-            // zero ONLY the u_q lane of the clamped axis, keeping variance, other axes, and all neighbors bit-exact.
-            const bool zero_in_u_bounds = (old_mm.y > old_mm.x && old_mm.x <= 0.0f && 0.0f <= old_mm.y);
+            // Fast path: when old_mm already brackets u=0 with non-degenerate span (both FastGS zero-exact
+            // and typical GUT tight bounds), clamp ONLY the u_q lane of the clamped axis, keeping variance,
+            // other axes, and all neighbors bit-exact.
+            const float u_span = old_mm.y - old_mm.x;
+            const bool zero_in_u_bounds =
+                (u_span >= lfs::training::joint_adam::kEpsDevice && old_mm.x <= 0.0f && 0.0f <= old_mm.y);
             if (zero_in_u_bounds) {
                 if (in_range && changed_mask != 0u) {
-                    const float inv_u = 1.0f / fmaxf(old_mm.y - old_mm.x, lfs::training::joint_adam::kEpsDevice);
-                    const uint16_t u0_q = static_cast<uint16_t>(
+                    const float inv_u = 1.0f / u_span;
+                    uint16_t u0_q = static_cast<uint16_t>(
                         fminf(fmaxf(roundf(C::kQMax * (-old_mm.x) * inv_u), 0.0f), C::kQMax));
+                    // Guarantee decoded u >= 0.0f (strictly non-outward and idempotent) even when tight
+                    // bounds do not have an exact zero codepoint.
+                    const float u_dec = old_mm.x + u_span * (static_cast<float>(u0_q) * C::kInvQMax);
+                    if (u_dec < 0.0f && u0_q < 65535u) {
+                        ++u0_q;
+                    }
                     auto* const p16 = reinterpret_cast<uint16_t*>(packed);
 #pragma unroll
                     for (int a = 0; a < 3; ++a) {
@@ -312,10 +323,20 @@ namespace lfs::training::kernels {
             const float inv_u = 1.0f / fmaxf(new_mm.y - new_mm.x, lfs::training::joint_adam::kEpsDevice);
             const float inv_s = 1.0f / fmaxf(new_mm.w - new_mm.z, lfs::training::joint_adam::kEpsDevice);
             if (in_range) {
+                auto* const p16 = reinterpret_cast<uint16_t*>(packed);
+                const float new_u_span = new_mm.y - new_mm.x;
 #pragma unroll
                 for (int a = 0; a < 3; ++a) {
-                    C::encode_us(packed, static_cast<int64_t>(prim) * 3 + a,
+                    const int64_t cell = static_cast<int64_t>(prim) * 3 + a;
+                    C::encode_us(packed, cell,
                                  us_u[a], us_s[a], new_mm.x, new_mm.z, inv_u, inv_s);
+                    if (changed_mask & (1u << a)) {
+                        const uint16_t u_q = p16[cell * 2 + 0];
+                        const float u_dec = new_mm.x + new_u_span * (static_cast<float>(u_q) * C::kInvQMax);
+                        if (u_dec < 0.0f && u_q < 65535u) {
+                            p16[cell * 2 + 0] = static_cast<uint16_t>(u_q + 1u);
+                        }
+                    }
                 }
             }
             __syncthreads();
@@ -327,6 +348,8 @@ namespace lfs::training::kernels {
             const size_t frozen_size,
             const bool* __restrict__ deleted_mask,
             const size_t deleted_size,
+            const bool* __restrict__ skip_mask,
+            const size_t skip_size,
             const size_t n,
             const float log_max_ratio,
             uint8_t* __restrict__ adam_packed,
@@ -338,7 +361,8 @@ namespace lfs::training::kernels {
             uint32_t clamped_mask = 0u;
             if (i < n &&
                 !(frozen_mask != nullptr && i < frozen_size && frozen_mask[i]) &&
-                !(deleted_mask != nullptr && i < deleted_size && deleted_mask[i])) {
+                !(deleted_mask != nullptr && i < deleted_size && deleted_mask[i]) &&
+                !(skip_mask != nullptr && i < skip_size && skip_mask[i])) {
                 float* const s = scaling + i * 3;
                 const float s0 = s[0];
                 const float s1 = s[1];
@@ -395,7 +419,9 @@ namespace lfs::training::kernels {
         uint8_t* adam_scaling_packed,
         float* adam_scaling_bounds,
         float* adam_scaling_exp_avg_fp32,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        const bool* skip_mask,
+        const size_t skip_size) {
         if (scaling_raw == nullptr || n == 0 ||
             !std::isfinite(max_elongation_ratio) || !(max_elongation_ratio > 1.0f)) {
             return;
@@ -409,6 +435,8 @@ namespace lfs::training::kernels {
             frozen_size,
             deleted_mask,
             deleted_size,
+            skip_mask,
+            skip_size,
             n,
             std::log(max_elongation_ratio),
             adam_scaling_packed,
