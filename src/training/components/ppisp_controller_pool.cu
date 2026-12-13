@@ -304,6 +304,15 @@ namespace lfs::training {
 
         last_predict_camera_ = camera_idx;
 
+        // The pool may have been created on the loader stream. Tensor operations
+        // launch on the input tensor's stream, so the dense layers must follow
+        // the pooled feature copy on the stream used by this prediction.
+        const cudaStream_t predict_stream = lfs::core::getCurrentCUDAStream();
+        for (auto* buffer : {&buf_pool2_, &fc_input_buffer_, &buf_fc1_, &buf_fc2_, &buf_fc3_, &buf_output_}) {
+            if (buffer->stream() != predict_stream)
+                buffer->set_stream(predict_stream);
+        }
+
         // Allocate correctly-sized intermediate tensors (cheap GPU allocations)
         const size_t pool_h = H / POOL_STRIDE;
         const size_t pool_w = W / POOL_STRIDE;
@@ -321,10 +330,6 @@ namespace lfs::training {
         conv3_out.adaptive_avg_pool2d_out(POOL2_SIZE, POOL2_SIZE, buf_pool2_);
 
         auto flat = buf_pool2_.flatten(1);
-        // Resolve the current stream — under the GUI metrics guard this runs on
-        // the non-blocking metrics stream, where a legacy-stream copy would be
-        // unordered with the conv/linear ops that consume fc_input_buffer_.
-        const cudaStream_t predict_stream = lfs::core::getCurrentCUDAStream();
         cudaMemcpyAsync(fc_input_buffer_.ptr<float>(), flat.ptr<float>(), CNN_FLAT_DIM * sizeof(float),
                         cudaMemcpyDeviceToDevice, predict_stream);
         if (exposure_prior != 1.0f) {

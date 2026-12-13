@@ -6,10 +6,13 @@
 #include "components/ppisp_file.hpp"
 #include "core/parameters.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
+#include "core/tensor/internal/memory_pool.hpp"
 #include "ppisp_fixture.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cuda_runtime.h>
 #include <filesystem>
 #include <format>
 #include <gtest/gtest.h>
@@ -129,6 +132,29 @@ namespace {
         constexpr float rel_tol = 1e-4f;
         EXPECT_TRUE(vectors_close(full_before, full_after, abs_tol, rel_tol));
         EXPECT_TRUE(vectors_close(small_before, small_after, abs_tol, rel_tol));
+    }
+
+    TEST(PPISPControllerPoolTest, PredictFollowsTheViewportStreamAndReturnsToTheLoaderStream) {
+        cudaStream_t viewport = nullptr;
+        ASSERT_EQ(cudaStreamCreateWithFlags(&viewport, cudaStreamNonBlocking), cudaSuccess);
+        {
+            PPISPControllerPool controller(1, 64);
+            update_controller(controller, 0, 0.1f, 0.01f, 3);
+            const auto reference = controller.predict(0, make_controller_input(0.2f)).cpu().to_vector();
+            const auto other = controller.predict(0, make_controller_input(0.8f)).cpu().to_vector();
+            EXPECT_FALSE(vectors_close(reference, other, 1e-7f));
+            {
+                const lfs::core::CUDAStreamGuard guard(viewport);
+                const auto result = controller.predict(0, make_controller_input(0.2f));
+                EXPECT_EQ(result.stream(), viewport);
+                EXPECT_TRUE(vectors_close(reference, result.cpu().to_vector(), 1e-4f, 1e-4f));
+            }
+            const auto restored = controller.predict(0, make_controller_input(0.8f));
+            EXPECT_EQ(restored.stream(), lfs::core::getCurrentCUDAStream());
+            EXPECT_TRUE(vectors_close(other, restored.cpu().to_vector(), 1e-4f, 1e-4f));
+        }
+        lfs::core::CudaMemoryPool::instance().release_stream(viewport);
+        EXPECT_EQ(cudaStreamDestroy(viewport), cudaSuccess);
     }
 
     TEST_F(PPISPSidecarTest, SaveLoadWithMetadataSupportsRemappedImport) {
