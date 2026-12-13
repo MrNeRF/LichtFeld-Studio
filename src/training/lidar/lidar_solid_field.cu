@@ -1925,11 +1925,11 @@ namespace lfs::training {
     } // namespace
 
     void LidarPriorProjector::apply_ignore_mask_to_sky_and_seal_maps(const core::Tensor& mask,
-                                                                      const bool segment_and_ignore,
-                                                                      core::Tensor* fg_bwd_mask,
-                                                                      core::Tensor* seal_depth,
-                                                                      core::Tensor* solid_depth,
-                                                                      cudaStream_t stream) {
+                                                                     const bool segment_and_ignore,
+                                                                     core::Tensor* fg_bwd_mask,
+                                                                     core::Tensor* seal_depth,
+                                                                     core::Tensor* solid_depth,
+                                                                     cudaStream_t stream) {
         if (!mask.is_valid() || mask.numel() == 0)
             return;
         stream = stream ? stream : core::getCurrentCUDAStream();

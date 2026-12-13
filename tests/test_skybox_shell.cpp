@@ -610,12 +610,36 @@ namespace {
         Face project_on(const Dir d, const int f) noexcept {
             float s = 0.0f, t = 0.0f, a = 0.0f;
             switch (f) {
-            case 0: s = -d.z; t = -d.y; a = d.x; break;
-            case 1: s = d.z; t = -d.y; a = -d.x; break;
-            case 2: s = d.x; t = d.z; a = d.y; break;
-            case 3: s = d.x; t = -d.z; a = -d.y; break;
-            case 4: s = d.x; t = -d.y; a = d.z; break;
-            default: s = -d.x; t = -d.y; a = -d.z; break;
+            case 0:
+                s = -d.z;
+                t = -d.y;
+                a = d.x;
+                break;
+            case 1:
+                s = d.z;
+                t = -d.y;
+                a = -d.x;
+                break;
+            case 2:
+                s = d.x;
+                t = d.z;
+                a = d.y;
+                break;
+            case 3:
+                s = d.x;
+                t = -d.z;
+                a = -d.y;
+                break;
+            case 4:
+                s = d.x;
+                t = -d.y;
+                a = d.z;
+                break;
+            default:
+                s = -d.x;
+                t = -d.y;
+                a = -d.z;
+                break;
             }
             const float k = 0.5f / std::max(1.0e-12f, a);
             return {f, 0.5f + k * s, 0.5f + k * t};

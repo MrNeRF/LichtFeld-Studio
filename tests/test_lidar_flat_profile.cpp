@@ -4196,13 +4196,13 @@ namespace {
         const float R = 4.5f;
         const float logR = std::log(R);
         const std::vector<float> init_sc = {
-            std::log(0.20f), std::log(0.02f), std::log(0.002f), // 0: max_ax=0 (10:1 -> clamp to 4.5:1)
-            std::log(0.01f), std::log(0.30f), std::log(0.02f),  // 1: max_ax=1 (15:1 -> clamp to 4.5:1)
-            std::log(0.005f), std::log(0.02f), std::log(0.40f), // 2: max_ax=2 (20:1 -> clamp to 4.5:1)
-            std::log(0.06f), std::log(0.02f), std::log(0.005f), // 3: normal 3:1 -> untouched
-            std::log(0.10f), std::log(0.10f), std::log(0.005f), // 4: flat disc 1:1 -> untouched
-            std::log(0.50f), std::log(0.02f), std::log(0.02f),  // 5: frozen 25:1 -> untouched
-            std::log(0.50f), std::log(0.02f), std::log(0.02f),  // 6: deleted 25:1 -> untouched
+            std::log(0.20f), std::log(0.02f), std::log(0.002f),                        // 0: max_ax=0 (10:1 -> clamp to 4.5:1)
+            std::log(0.01f), std::log(0.30f), std::log(0.02f),                         // 1: max_ax=1 (15:1 -> clamp to 4.5:1)
+            std::log(0.005f), std::log(0.02f), std::log(0.40f),                        // 2: max_ax=2 (20:1 -> clamp to 4.5:1)
+            std::log(0.06f), std::log(0.02f), std::log(0.005f),                        // 3: normal 3:1 -> untouched
+            std::log(0.10f), std::log(0.10f), std::log(0.005f),                        // 4: flat disc 1:1 -> untouched
+            std::log(0.50f), std::log(0.02f), std::log(0.02f),                         // 5: frozen 25:1 -> untouched
+            std::log(0.50f), std::log(0.02f), std::log(0.02f),                         // 6: deleted 25:1 -> untouched
             std::numeric_limits<float>::quiet_NaN(), std::log(0.02f), std::log(0.02f), // 7: non-finite -> skipped
         };
         const std::vector<uint8_t> frozen_u8 = {0, 0, 0, 0, 0, 1, 0, 0};
@@ -4319,8 +4319,8 @@ namespace {
         m_init[0 * 3 + 2] = 0.02f;
         m_init[1 * 3 + 1] = 0.04f; // positive (inward) -> must survive
         m_init[2 * 3 + 0] = -0.06f;
-        m_init[3 * 3 + 0] = -0.08f; // frozen -> must survive
-        m_init[4 * 3 + 0] = -0.09f; // deleted -> must survive
+        m_init[3 * 3 + 0] = -0.08f;  // frozen -> must survive
+        m_init[4 * 3 + 0] = -0.09f;  // deleted -> must survive
         m_init[5 * 3 + 0] = -0.085f; // skip_mask -> must survive
         m_init[299 * 3 + 2] = -0.07f;
         m_init[299 * 3 + 0] = -0.02f;
@@ -4362,8 +4362,8 @@ namespace {
                 m_case[0 * 3 + 2] = -0.01f;
                 m_case[1 * 3 + 1] = -0.015f; // clamped in all-negative mode too
                 m_case[2 * 3 + 0] = -0.06f;
-                m_case[3 * 3 + 0] = -0.08f; // frozen -> survives
-                m_case[4 * 3 + 0] = -0.09f; // deleted -> survives
+                m_case[3 * 3 + 0] = -0.08f;  // frozen -> survives
+                m_case[4 * 3 + 0] = -0.09f;  // deleted -> survives
                 m_case[5 * 3 + 0] = -0.085f; // skip_mask -> survives
                 m_case[299 * 3 + 2] = -0.07f;
                 m_case[299 * 3 + 0] = -0.025f;
@@ -4530,10 +4530,18 @@ namespace {
         {
             constexpr size_t M = 4;
             std::vector<float> sc_h = {
-                std::log(0.30f), std::log(0.02f), std::log(0.02f),
-                std::log(0.02f), std::log(0.02f), std::log(0.02f),
-                std::log(0.02f), std::log(0.02f), std::log(0.02f),
-                std::log(0.02f), std::log(0.02f), std::log(0.02f),
+                std::log(0.30f),
+                std::log(0.02f),
+                std::log(0.02f),
+                std::log(0.02f),
+                std::log(0.02f),
+                std::log(0.02f),
+                std::log(0.02f),
+                std::log(0.02f),
+                std::log(0.02f),
+                std::log(0.02f),
+                std::log(0.02f),
+                std::log(0.02f),
             };
             std::vector<uint8_t> pk_h(M * 3 * 4, 0);
             auto* p16 = reinterpret_cast<uint16_t*>(pk_h.data());
@@ -4560,10 +4568,18 @@ namespace {
         {
             constexpr size_t M = 4;
             std::vector<float> sc_h = {
-                std::log(0.30f), std::log(0.02f), std::log(0.02f),
-                std::log(0.02f), std::log(0.02f), std::log(0.02f),
-                std::log(0.02f), std::log(0.02f), std::log(0.02f),
-                std::log(0.02f), std::log(0.02f), std::log(0.02f),
+                std::log(0.30f),
+                std::log(0.02f),
+                std::log(0.02f),
+                std::log(0.02f),
+                std::log(0.02f),
+                std::log(0.02f),
+                std::log(0.02f),
+                std::log(0.02f),
+                std::log(0.02f),
+                std::log(0.02f),
+                std::log(0.02f),
+                std::log(0.02f),
             };
             std::vector<uint8_t> pk_h(M * 3 * 4, 0);
             std::vector<float> bd_h = {std::numeric_limits<float>::quiet_NaN(), 1.0f, 0.0f, 1.0f};
@@ -4662,15 +4678,15 @@ namespace {
         const float logMin = std::log(kMinThick);
 
         const std::vector<float> init_sc = {
-            std::log(1e-12f), std::log(0.10f), std::log(0.10f), // 0: min_ax=0 paper wafer -> floor to 0.01
-            std::log(0.10f), std::log(1e-8f), std::log(0.10f),  // 1: min_ax=1 paper wafer -> floor to 0.01
-            std::log(0.10f), std::log(0.10f), std::log(0.002f), // 2: min_ax=2 thin wafer (0.02) -> floor to 0.01
-            std::log(0.80f), std::log(0.10f), std::log(1e-10f), // 3: BOTH needle (8:1) AND wafer -> cap max & floor min
-            std::log(0.08f), std::log(0.02f), std::log(0.02f),  // 4: cylindrical wire (4:1, s_min/s_mid=1) -> untouched
-            std::log(0.80f), std::log(0.10f), std::log(0.005f), // 5: flat_skip_mask=true (planar surfel + needle): cap max, keep flat 0.05!
-            std::log(0.10f), std::log(0.10f), std::log(1e-10f), // 6: frozen wafer -> untouched
-            std::log(0.10f), std::log(0.10f), std::log(1e-10f), // 7: deleted wafer -> untouched
-            std::log(0.10f), std::log(0.10f), std::log(1e-10f), // 8: skip_mask (crop-damped) wafer -> untouched
+            std::log(1e-12f), std::log(0.10f), std::log(0.10f),                         // 0: min_ax=0 paper wafer -> floor to 0.01
+            std::log(0.10f), std::log(1e-8f), std::log(0.10f),                          // 1: min_ax=1 paper wafer -> floor to 0.01
+            std::log(0.10f), std::log(0.10f), std::log(0.002f),                         // 2: min_ax=2 thin wafer (0.02) -> floor to 0.01
+            std::log(0.80f), std::log(0.10f), std::log(1e-10f),                         // 3: BOTH needle (8:1) AND wafer -> cap max & floor min
+            std::log(0.08f), std::log(0.02f), std::log(0.02f),                          // 4: cylindrical wire (4:1, s_min/s_mid=1) -> untouched
+            std::log(0.80f), std::log(0.10f), std::log(0.005f),                         // 5: flat_skip_mask=true (planar surfel + needle): cap max, keep flat 0.05!
+            std::log(0.10f), std::log(0.10f), std::log(1e-10f),                         // 6: frozen wafer -> untouched
+            std::log(0.10f), std::log(0.10f), std::log(1e-10f),                         // 7: deleted wafer -> untouched
+            std::log(0.10f), std::log(0.10f), std::log(1e-10f),                         // 8: skip_mask (crop-damped) wafer -> untouched
             std::log(0.10f), std::numeric_limits<float>::quiet_NaN(), std::log(1e-10f), // 9: NaN -> skipped
         };
         constexpr size_t M = 10;
@@ -4767,12 +4783,12 @@ namespace {
         constexpr size_t N = 300;
         constexpr size_t kBlocks = (N + joint_adam::kBlockSize - 1) / joint_adam::kBlockSize;
         std::vector<float> w_sc(N * 3, std::log(0.10f));
-        w_sc[0 * 3 + 2] = std::log(1e-9f);    // row 0: wafer on axis 2, positive m[2] (outward) -> clamped to <= 0
-        w_sc[1 * 3 + 1] = std::log(1e-9f);    // row 1: wafer on axis 1, negative m[1] (inward)  -> preserved (< 0)
-        w_sc[2 * 3 + 0] = std::log(0.80f);    // row 2: BOTH needle (ax 0, m<0) AND wafer (ax 2, m>0)
+        w_sc[0 * 3 + 2] = std::log(1e-9f); // row 0: wafer on axis 2, positive m[2] (outward) -> clamped to <= 0
+        w_sc[1 * 3 + 1] = std::log(1e-9f); // row 1: wafer on axis 1, negative m[1] (inward)  -> preserved (< 0)
+        w_sc[2 * 3 + 0] = std::log(0.80f); // row 2: BOTH needle (ax 0, m<0) AND wafer (ax 2, m>0)
         w_sc[2 * 3 + 2] = std::log(1e-9f);
-        w_sc[3 * 3 + 2] = std::log(1e-9f);    // row 3: flat_skip_mask=true -> scale & moment untouched
-        w_sc[299 * 3 + 0] = std::log(1e-9f);  // row 299 (tail block): wafer on axis 0, positive m[0] -> clamped to <= 0
+        w_sc[3 * 3 + 2] = std::log(1e-9f);   // row 3: flat_skip_mask=true -> scale & moment untouched
+        w_sc[299 * 3 + 0] = std::log(1e-9f); // row 299 (tail block): wafer on axis 0, positive m[0] -> clamped to <= 0
 
         Tensor fskip_n = Tensor::empty({N}, Device::CPU, DataType::Bool);
         for (size_t i = 0; i < N; ++i)
@@ -5101,21 +5117,33 @@ namespace {
         ASSERT_EQ(proj.set_camera_corridor(cams, 0.70f, 0.80f, 0.25f, 0.10f), 1u);
 
         const std::vector<float> init_means = {
-            0.0f, 0.80f, 2.0f,   // row 0: directly below cam (el_sin=-1.0 < -0.98, !near_shadow_kept), off-surface, 45cm -> KILLED
-            0.3f, 0.80f, 2.0f,   // row 1: off-surface 22cm -> survives, capped to 0.08m
-            0.0f, 0.00f, 2.0f,   // row 2: on-surface 43cm -> survives, capped to 0.10m
-            0.2f, 0.00f, 2.0f,   // row 3: on-surface 4cm -> untouched
-            0.0f, -2.0f, 14.0f,  // row 4: far-field (>6m) anchored surface -> untouched
-            1.5f, 0.80f, 2.0f,   // row 5: near_shadow_kept (el_sin=-0.838 in [-0.98,-0.18], d_cam=2.75m), 50cm -> CAPPED (not killed!)
+            0.0f, 0.80f, 2.0f,  // row 0: directly below cam (el_sin=-1.0 < -0.98, !near_shadow_kept), off-surface, 45cm -> KILLED
+            0.3f, 0.80f, 2.0f,  // row 1: off-surface 22cm -> survives, capped to 0.08m
+            0.0f, 0.00f, 2.0f,  // row 2: on-surface 43cm -> survives, capped to 0.10m
+            0.2f, 0.00f, 2.0f,  // row 3: on-surface 4cm -> untouched
+            0.0f, -2.0f, 14.0f, // row 4: far-field (>6m) anchored surface -> untouched
+            1.5f, 0.80f, 2.0f,  // row 5: near_shadow_kept (el_sin=-0.838 in [-0.98,-0.18], d_cam=2.75m), 50cm -> CAPPED (not killed!)
         };
         const std::vector<float> init_op(6, 3.0f);
         const std::vector<float> init_sc = {
-            std::log(0.45f), std::log(0.30f), std::log(0.03f),
-            std::log(0.22f), std::log(0.15f), std::log(0.03f),
-            std::log(0.43f), std::log(0.28f), std::log(0.02f),
-            std::log(0.04f), std::log(0.02f), std::log(0.01f),
-            std::log(0.60f), std::log(0.40f), std::log(0.10f),
-            std::log(0.50f), std::log(0.35f), std::log(0.02f),
+            std::log(0.45f),
+            std::log(0.30f),
+            std::log(0.03f),
+            std::log(0.22f),
+            std::log(0.15f),
+            std::log(0.03f),
+            std::log(0.43f),
+            std::log(0.28f),
+            std::log(0.02f),
+            std::log(0.04f),
+            std::log(0.02f),
+            std::log(0.01f),
+            std::log(0.60f),
+            std::log(0.40f),
+            std::log(0.10f),
+            std::log(0.50f),
+            std::log(0.35f),
+            std::log(0.02f),
         };
         std::vector<float> init_rot(6 * 4, 0.0f);
         for (int k = 0; k < 6; ++k)

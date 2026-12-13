@@ -3759,7 +3759,7 @@ namespace fast_lfs::rasterization::kernels::backward {
             }
 
             constexpr float kTargetTransmittance = 0.005f;
-            constexpr float kLogTargetT = -5.298317366548036f; // ln(0.005)
+            constexpr float kLogTargetT = -5.298317366548036f;   // ln(0.005)
             constexpr float kBandTargetTau = 3.912023005428146f; // -ln(0.02)
             if (lidar_solid_weight > 0.0f && lidar_solid_depth_map != nullptr &&
                 grad_opacity_helper != nullptr && radial_ok) {
