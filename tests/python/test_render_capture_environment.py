@@ -109,6 +109,14 @@ s.depth_of_field = False
 
     assert edge_energy(focused_capture) > edge_energy(defocused_capture) * 1.1
     assert _difference(defocused_capture, _image(endpoint).convert("RGB")) == 0
+    # The same setting gives the same frame whether focus approached it from
+    # the near or far side. Exercise both signs of the circle of confusion.
+    _editor(endpoint, "lf.get_render_settings().focus_distance = 1.2")
+    intermediate = _image(endpoint)
+    _editor(endpoint, "lf.get_render_settings().focus_distance = 4.0")
+    assert _difference(intermediate, _image(endpoint)) > 0
+    _editor(endpoint, "lf.get_render_settings().focus_distance = 1.2")
+    assert _difference(intermediate, _image(endpoint)) == 0
 
     _editor(endpoint, "lf.get_render_settings().depth_of_field = False")
     assert _difference(initial_capture, _image(endpoint).convert("RGB")) == 0
