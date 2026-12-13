@@ -469,6 +469,26 @@ namespace lfs::vis::input {
             return true;
         }
 
+        // Snapshot data is immutable and shared across profile versions. Reuse
+        // the canonical binding identities instead of cloning and serializing
+        // each historical binding on every legacy profile load.
+        [[nodiscard]] const std::vector<std::vector<std::string>>& historicalBindingKeys() {
+            static const auto keys = [] {
+                std::vector<std::vector<std::string>> result;
+                const auto& data = historicalKeymapDefaults().at("data");
+                result.reserve(data.size());
+                for (const auto& snapshot : data) {
+                    const auto& bindings = snapshot.at("bindings");
+                    auto& keys_for_snapshot = result.emplace_back();
+                    keys_for_snapshot.reserve(bindings.size());
+                    for (const auto& binding : bindings)
+                        keys_for_snapshot.push_back(bindingKey(binding));
+                }
+                return result;
+            }();
+            return keys;
+        }
+
         struct HistoricalProfileMatch {
             std::set<std::string> keys, stale_keys, malformed_default_keys;
             std::set<std::pair<int, int>> stale_actions;
@@ -516,6 +536,8 @@ namespace lfs::vis::input {
                     }
                 }
                 const auto hasInvalidRecordFor = [&](const nlohmann::json& candidate) {
+                    if (malformed_default_ids.empty())
+                        return false;
                     const auto mode = candidate.value("mode", 0);
                     const auto action = candidate.value("action", 0);
                     const auto description = toLowerCopy(
@@ -526,21 +548,25 @@ namespace lfs::vis::input {
                                                           description);
                 };
                 const auto& historical = historicalKeymapDefaults();
+                const auto& keys_by_snapshot = historicalBindingKeys();
+                const std::vector<std::string>* matched_keys = nullptr;
                 for (const auto& snapshot : historical["profiles"]) {
                     if (snapshot.at("version").get<int>() != version)
                         continue;
-                    const auto& snapshot_data = historical["data"].at(
-                        snapshot.at("data").get<size_t>());
+                    const auto data_index = snapshot.at("data").get<size_t>();
+                    const auto& snapshot_data = historical["data"].at(data_index);
+                    const auto& candidate_keys = keys_by_snapshot.at(data_index);
                     const auto& candidate = snapshot_data["bindings"];
                     size_t matches = 0;
-                    for (const auto& b : candidate)
-                        matches += stored_keys.contains(bindingKey(b)) || hasInvalidRecordFor(b);
+                    for (size_t i = 0; i < candidate.size(); ++i)
+                        matches += stored_keys.contains(candidate_keys[i]) || hasInvalidRecordFor(candidate[i]);
                     const size_t difference = candidate.size() + stored_keys.size() - 2 * matches;
                     if (matches > best_matches ||
                         (matches == best_matches && difference < best_difference)) {
                         best_matches = matches;
                         best_difference = difference;
                         historical_bindings = candidate;
+                        matched_keys = &candidate_keys;
                         historical_action_symbols = snapshot_data.value("actions", nlohmann::json::object());
                     }
                 }
@@ -551,10 +577,10 @@ namespace lfs::vis::input {
                      best_matches * 2 < historical_bindings.size())) {
                     historical_bindings = nlohmann::json::array();
                 } else {
-                    for (const auto& old : historical_bindings) {
-                        if (hasInvalidRecordFor(old)) {
-                            stored_keys.insert(bindingKey(old));
-                            malformed_default_keys.insert(bindingKey(old));
+                    for (size_t i = 0; i < historical_bindings.size(); ++i) {
+                        if (hasInvalidRecordFor(historical_bindings[i])) {
+                            stored_keys.insert((*matched_keys)[i]);
+                            malformed_default_keys.insert((*matched_keys)[i]);
                         }
                     }
                     for (auto it = historical_action_symbols.begin();
@@ -563,8 +589,8 @@ namespace lfs::vis::input {
                             historical_actions.emplace(std::stoi(it.key()), *mapped);
                     }
                     const auto current_defaults = detail::defaultProfile().bindings;
+                    historical_keys.insert(matched_keys->begin(), matched_keys->end());
                     for (const auto& b : historical_bindings) {
-                        historical_keys.insert(bindingKey(b));
                         const auto old_mode = static_cast<ToolMode>(b.value("mode", 0));
                         const auto old_description = toLowerCopy(b.value("description", ""));
                         std::optional<Action> named_default;
@@ -584,16 +610,18 @@ namespace lfs::vis::input {
                         else if (const auto mapped = findActionBySymbol(b.value("action_symbol", "")))
                             historical_actions.try_emplace(old_id, *mapped);
                     }
-                    for (const auto& snapshot : historicalKeymapDefaults()["profiles"]) {
+                    for (const auto& snapshot : historical["profiles"]) {
                         if (snapshot.at("version").get<int>() >= version)
                             continue;
                         // Earlier loaders could resave old defaults with a newer version.
                         // Only discard residues with a shifted action ID or a mode
                         // binding now inherited globally; keep ambiguous rebinds.
-                        const auto& prior_profile = historicalKeymapDefaults()["data"].at(
-                            snapshot.at("data").get<size_t>());
-                        for (const auto& old : prior_profile["bindings"]) {
-                            const auto key = bindingKey(old);
+                        const auto data_index = snapshot.at("data").get<size_t>();
+                        const auto& prior_bindings = historical["data"].at(data_index)["bindings"];
+                        const auto& prior_keys = keys_by_snapshot.at(data_index);
+                        for (size_t i = 0; i < prior_bindings.size(); ++i) {
+                            const auto& old = prior_bindings[i];
+                            const auto& key = prior_keys[i];
                             if (historical_keys.contains(key) || !stored_keys.contains(key))
                                 continue;
                             const auto action = findActionBySymbol(old.value("action_symbol", ""));
