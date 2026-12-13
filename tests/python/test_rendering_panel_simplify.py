@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Regression tests for the retained splat simplify controls in the rendering panel."""
 
+import math
 from enum import IntEnum
 from importlib import import_module
 from pathlib import Path
@@ -327,3 +328,22 @@ def test_simplify_uses_the_displayed_sequence_frame(rendering_panel_module):
     state.nodes[3].visible = False
     panel._refresh_simplify_source(force=True)
     assert not panel._can_run_simplify()
+
+
+def test_rendering_panel_simplify_ratio_keeps_exact_target_count(rendering_panel_module):
+    module, state = rendering_panel_module
+    panel = module.SplatSimplifyPanel()
+    panel._handle = _HandleStub()
+
+    state.selected_name = "Dense"
+    state.nodes["Dense"] = _make_splat_node(module.lf.scene.NodeType.SPLAT, "Dense", 600_000)
+    assert panel._refresh_simplify_source(force=True) is True
+
+    panel._set_scrub_value("simplify_target", 3)
+    panel._start_simplify()
+
+    # Native target_count_for (src/core/splat_simplify.cpp) computes
+    # ceil(double(input_count) * ratio) in IEEE double, the same expression as below.
+    # The native module is not importable in this test, so this mirrors that formula.
+    (_name, kwargs), = state.simplify_calls
+    assert math.ceil(float(600_000) * kwargs["ratio"]) == 3
