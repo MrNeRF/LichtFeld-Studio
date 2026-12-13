@@ -1260,6 +1260,8 @@ namespace lfs::core {
                 return std::format("flat_init_tangent_scale must be positive (got {})", flat_init_tangent_scale);
             if (!std::isfinite(max_flatness_ratio) || max_flatness_ratio < 0.0f || max_flatness_ratio >= 1.0f)
                 return std::format("max_flatness_ratio must be in [0, 1) (got {})", max_flatness_ratio);
+            if (!std::isfinite(max_elongation_ratio) || max_elongation_ratio < 0.0f || max_elongation_ratio > 100.0f)
+                return std::format("max_elongation_ratio must be in [0, 100] (<= 1 disables, got {})", max_elongation_ratio);
             if (normal_loss_space != NormalLossSpace::Auto &&
                 normal_loss_space != NormalLossSpace::CameraOpenCV &&
                 normal_loss_space != NormalLossSpace::CameraOpenGL &&
@@ -1562,6 +1564,7 @@ namespace lfs::core {
             p.scale_reg = 0.01f;
             p.scale_reg_decay_power = 0.4f;
             p.erank_reg = 0.001f;
+            p.max_elongation_ratio = 5.0f;
             p.dc_reg = 0.001f;
             p.sh_rest_reg = 0.375f;
             p.vis_opacity_entropy_reg = 0.9f;
@@ -1632,6 +1635,7 @@ namespace lfs::core {
                 flat_init_ratio = 0.06f;
                 flat_init_tangent_scale = 1.0f;
                 max_flatness_ratio = 0.08f;
+                max_elongation_ratio = base.max_elongation_ratio;
                 init_opacity = base.init_opacity;
                 opacity_decay = base.opacity_decay;
                 scale_decay = base.scale_decay;
@@ -1675,6 +1679,7 @@ namespace lfs::core {
                 flat_init_ratio = base.flat_init_ratio;
                 flat_init_tangent_scale = base.flat_init_tangent_scale;
                 max_flatness_ratio = base.max_flatness_ratio;
+                max_elongation_ratio = base.max_elongation_ratio;
                 init_opacity = base.init_opacity;
                 opacity_decay = base.opacity_decay;
                 scale_decay = base.scale_decay;
@@ -1746,6 +1751,10 @@ namespace lfs::core {
             // they belong to trained without it and keeps it off when resumed.
             if (!json.contains("calibration_correction"))
                 params.calibration_correction = false;
+            // Parameters stored without this key were saved before elongation capping existed; keep it off on
+            // resume and evaluation so older MRNF projects are not silently mutated.
+            if (!json.contains("max_elongation_ratio"))
+                params.max_elongation_ratio = 0.0f;
             return params;
         }
 

@@ -84,6 +84,7 @@ NUMBER_PROPS = (
     "flat_init_ratio",
     "flat_init_tangent_scale",
     "max_flatness_ratio",
+    "max_elongation_ratio",
     "lidar_solid_opacity",
     "init_num_pts",
     "init_extent",
@@ -329,6 +330,7 @@ INIT_RUNS = (
         "flat_init_ratio",
         "flat_init_tangent_scale",
         "max_flatness_ratio",
+        "max_elongation_ratio",
         "random",
     ),
     _run(

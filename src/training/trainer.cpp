@@ -54,6 +54,7 @@
 #include "io/splat_chapter.hpp"
 #include "kernels/densification_kernels.hpp"
 #include "kernels/image_kernels.hpp"
+#include "lfs/kernels/regularization.cuh"
 #include "lfs/kernels/ssim.cuh"
 #include "lfs/training/joint_adam_codec.hpp"
 #include "lfs/training/live_model_mutation_guard.hpp"
@@ -624,6 +625,108 @@ namespace lfs::training {
             constexpr float kMinPlanarLogThickness = -6.5022902f; // log(0.0015f)
             lfs::core::cuda::enforce_flat_scales(
                 model.scaling_raw(), frozen_mask, max_flatness_ratio, kMinPlanarLogThickness, active_mask);
+        }
+
+        void enforce_model_elongation(
+            lfs::core::SplatData& model,
+            AdamOptimizer* optimizer,
+            const float max_elongation_ratio,
+            const cudaStream_t stream) {
+            if (!std::isfinite(max_elongation_ratio) || !(max_elongation_ratio > 1.0f) || model.size() == 0) {
+                return;
+            }
+            auto& scaling = model.scaling_raw();
+            if (!scaling.is_valid() || scaling.ndim() != 2 || scaling.size(1) != 3) {
+                return;
+            }
+            LFS_ASSERT(scaling.device() == lfs::core::Device::CUDA &&
+                       scaling.dtype() == lfs::core::DataType::Float32 && scaling.is_contiguous());
+            const auto n = static_cast<size_t>(model.size());
+            const lfs::core::CUDAStreamGuard guard(stream);
+            scaling.sync_to_stream(stream);
+
+            lfs::core::Tensor frozen_mask;
+            const bool* frozen_ptr = nullptr;
+            size_t frozen_size = 0;
+            if (model.has_frozen_ranges()) {
+                frozen_mask = make_frozen_mask(model, n, scaling.device());
+                if (frozen_mask.is_valid() && frozen_mask.numel() > 0 &&
+                    frozen_mask.device() == lfs::core::Device::CUDA &&
+                    frozen_mask.dtype() == lfs::core::DataType::Bool && frozen_mask.is_contiguous()) {
+                    frozen_mask.sync_to_stream(stream);
+                    frozen_ptr = frozen_mask.ptr<bool>();
+                    frozen_size = frozen_mask.numel();
+                }
+            }
+
+            lfs::core::Tensor deleted_cuda;
+            const bool* deleted_ptr = nullptr;
+            size_t deleted_size = 0;
+            if (model.has_deleted_mask()) {
+                const auto& deleted = model.deleted();
+                if (deleted.is_valid() && deleted.numel() > 0 && deleted.dtype() == lfs::core::DataType::Bool) {
+                    if (deleted.device() == lfs::core::Device::CUDA && deleted.is_contiguous()) {
+                        deleted.sync_to_stream(stream);
+                        deleted_ptr = deleted.ptr<bool>();
+                        deleted_size = deleted.numel();
+                    } else {
+                        deleted_cuda = deleted.cuda().contiguous();
+                        deleted_cuda.sync_to_stream(stream);
+                        deleted_ptr = deleted_cuda.ptr<bool>();
+                        deleted_size = deleted_cuda.numel();
+                    }
+                }
+            }
+
+            uint8_t* adam_packed = nullptr;
+            float* adam_bounds = nullptr;
+            float* adam_exp_avg_fp32 = nullptr;
+            if (optimizer != nullptr && !optimizer->moments_on_host()) {
+                if (AdamParamState* st = optimizer->get_state_mutable(ParamType::Scaling);
+                    st && st->size == n && st->exp_avg.is_valid() &&
+                    st->exp_avg.device() == lfs::core::Device::CUDA && st->exp_avg.is_contiguous()) {
+                    const size_t needed_blocks =
+                        (n + static_cast<size_t>(lfs::training::joint_adam::kBlockSize) - 1) /
+                        static_cast<size_t>(lfs::training::joint_adam::kBlockSize);
+                    if (st->is_joint() && st->joint_bits == 16 &&
+                        st->exp_avg.dtype() == lfs::core::DataType::UInt8 &&
+                        st->exp_avg.numel() >= n * 3 * 4 &&
+                        st->joint_bounds.is_valid() &&
+                        st->joint_bounds.device() == lfs::core::Device::CUDA &&
+                        st->joint_bounds.dtype() == lfs::core::DataType::Float32 &&
+                        st->joint_bounds.is_contiguous() &&
+                        st->joint_bounds.ndim() == 2 &&
+                        st->joint_bounds.shape()[0] >= needed_blocks &&
+                        st->joint_bounds.shape()[1] == 4) {
+                        st->exp_avg.sync_to_stream(stream);
+                        st->joint_bounds.sync_to_stream(stream);
+                        st->exp_avg.set_stream(stream);
+                        st->joint_bounds.set_stream(stream);
+                        adam_packed = st->exp_avg.ptr<uint8_t>();
+                        adam_bounds = st->joint_bounds.ptr<float>();
+                    } else if (!st->is_joint() &&
+                               st->exp_avg.dtype() == lfs::core::DataType::Float32 &&
+                               st->exp_avg.numel() >= n * 3) {
+                        st->exp_avg.sync_to_stream(stream);
+                        st->exp_avg.set_stream(stream);
+                        adam_exp_avg_fp32 = st->exp_avg.ptr<float>();
+                    }
+                }
+            }
+
+            lfs::training::kernels::launch_enforce_elongation_scales(
+                scaling.ptr<float>(),
+                frozen_ptr,
+                frozen_size,
+                deleted_ptr,
+                deleted_size,
+                n,
+                max_elongation_ratio,
+                adam_packed,
+                adam_bounds,
+                adam_exp_avg_fp32,
+                stream);
+            scaling.set_stream(stream);
         }
 
         void sanitize_model_live_rotations(
@@ -2894,6 +2997,9 @@ namespace lfs::training {
             if (params_.optimization.use_lidar_priors) {
                 sanitize_model_live_rotations(model, training_stream_);
             }
+            enforce_model_elongation(
+                model, &strategy_->get_optimizer(),
+                params_.optimization.max_elongation_ratio, training_stream_);
             if (skybox_ && !skybox_->is_closed_black() && sky_vote_views_ >= 16 &&
                 sky_vote_vis_.is_valid() && sky_vote_vis_.numel() == static_cast<size_t>(model.size())) {
                 const float far_uncond_r = lidar_priors_active_ ? 0.0f : (6.0f * sky_capture_radius_);
@@ -9081,6 +9187,9 @@ namespace lfs::training {
                         training_stream_,
                         planarity_gated_flatness ? &lidar_prior_projector_->flat_class_mask() : nullptr,
                         planarity_gated_flatness);
+                    enforce_model_elongation(
+                        model, &strategy_->get_optimizer(),
+                        step_params.max_elongation_ratio, training_stream_);
                     maybe_morton_reorder(iter);
                     if (need_exclusive && lidar_priors_active_ && lidar_prior_projector_ && refining && iter >= 200) {
                         (void)enforce_lidar_support_shell(step_params, iter, /*readback_count=*/false);
@@ -12056,6 +12165,9 @@ namespace lfs::training {
                                 training_stream_,
                                 planarity_gated_flatness ? &lidar_prior_projector_->flat_class_mask() : nullptr,
                                 planarity_gated_flatness);
+                            enforce_model_elongation(
+                                model, &strategy_->get_optimizer(),
+                                step_params.max_elongation_ratio, training_stream_);
                             if (lidar_priors_active_ && lidar_prior_projector_ && refining && iter >= 200) {
                                 (void)enforce_lidar_support_shell(step_params, iter, /*readback_count=*/false);
                             }
@@ -12086,6 +12198,9 @@ namespace lfs::training {
                                 enforce_model_flatness(
                                     model, commit_flatness, training_stream_,
                                     step_flat_mask, planarity_gated_flatness);
+                                enforce_model_elongation(
+                                    model, &gaussian_optimizer,
+                                    step_params.max_elongation_ratio, training_stream_);
                                 if (auto advanced = popspa_controller_.finish_optimization_step(); !advanced)
                                     return std::move(advanced).error();
                                 popspa_completed_iteration_.store(iter, std::memory_order_release);
@@ -12097,6 +12212,9 @@ namespace lfs::training {
                                         model, commit_flatness, training_stream_,
                                         step_flat_mask, planarity_gated_flatness);
                                 }
+                                enforce_model_elongation(
+                                    model, &strategy_->get_optimizer(),
+                                    step_params.max_elongation_ratio, training_stream_);
                                 if (lidar_priors_active_ && lidar_prior_projector_ &&
                                     step_params.lidar_solid_field && lidar_prior_projector_->has_solid_field() &&
                                     (iter == 3000 || iter == 5500)) {

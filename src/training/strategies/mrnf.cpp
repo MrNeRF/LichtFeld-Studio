@@ -2505,7 +2505,8 @@ namespace lfs::training {
             _params->opacity_decay_rendered_only && !_params->gut ? _rendered_count.ptr<float>() : nullptr,
             reach.is_valid() ? reach.ptr<float>() : nullptr,
             opaque_preserving_decay,
-            scale_decay_rendered_only);
+            scale_decay_rendered_only,
+            _params->max_elongation_ratio);
     }
 
     void MRNF::enforce_max_cap() {

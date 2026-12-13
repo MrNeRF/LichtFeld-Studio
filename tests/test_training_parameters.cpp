@@ -1310,3 +1310,42 @@ TEST_F(TrainingParametersTest, ColorsOnlyFreezesGeometryAndKeepsTheColorSchedule
     EXPECT_EQ(params.late_lr_anneal, late_lr_anneal);
     EXPECT_TRUE(params.validate().empty()) << params.validate();
 }
+
+TEST_F(TrainingParametersTest, MaxElongationRatioJsonLegacyFallbackValidationAndProfiles) {
+    // Projects saved before max_elongation_ratio existed omit the key; deserializing must keep it off
+    // so older MRNF checkpoints/projects are not silently altered on resume.
+    auto legacy_json = OptimizationParameters::mrnf_defaults().to_json();
+    ASSERT_TRUE(legacy_json.contains("max_elongation_ratio"));
+    EXPECT_FLOAT_EQ(legacy_json.at("max_elongation_ratio").get<float>(), 5.0f);
+    legacy_json.erase("max_elongation_ratio");
+    const auto restored_legacy = OptimizationParameters::from_json(legacy_json);
+    EXPECT_FLOAT_EQ(restored_legacy.max_elongation_ratio, 0.0f);
+    EXPECT_TRUE(restored_legacy.validate().empty()) << restored_legacy.validate();
+
+    // Explicit values in [0, 100] (including <= 1 disabled values) round-trip and validate cleanly.
+    for (const float ok : {0.0f, 0.5f, 1.0f, 5.0f, 100.0f}) {
+        auto p = OptimizationParameters::mrnf_defaults();
+        p.max_elongation_ratio = ok;
+        EXPECT_TRUE(p.validate().empty()) << ok << ": " << p.validate();
+        const auto rt = OptimizationParameters::from_json(p.to_json());
+        EXPECT_FLOAT_EQ(rt.max_elongation_ratio, ok);
+    }
+    for (const float bad : {-0.1f, 100.1f, std::numeric_limits<float>::infinity(),
+                            std::numeric_limits<float>::quiet_NaN()}) {
+        auto p = OptimizationParameters::mrnf_defaults();
+        p.max_elongation_ratio = bad;
+        EXPECT_FALSE(p.validate().empty()) << bad;
+    }
+
+    // LiDAR and SfM profiles inherit strategy defaults for max_elongation_ratio.
+    for (const auto* profile : {"lidar", "sfm"}) {
+        auto mrnf = OptimizationParameters::mrnf_defaults();
+        mrnf.apply_training_profile(profile);
+        EXPECT_FLOAT_EQ(mrnf.max_elongation_ratio, OptimizationParameters::mrnf_defaults().max_elongation_ratio)
+            << profile;
+
+        auto mcmc = OptimizationParameters::mcmc_defaults();
+        mcmc.apply_training_profile(profile);
+        EXPECT_FLOAT_EQ(mcmc.max_elongation_ratio, 0.0f) << profile;
+    }
+}

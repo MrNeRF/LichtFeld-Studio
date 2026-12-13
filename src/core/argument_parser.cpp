@@ -101,6 +101,7 @@ namespace lfs::core::args {
             OptimizationCliBinding{"--flat-init-ratio", "flat_init_ratio", Float},
             OptimizationCliBinding{"--flat-init-tangent-scale", "flat_init_tangent_scale", Float},
             OptimizationCliBinding{"--max-flatness-ratio", "max_flatness_ratio", Float},
+            OptimizationCliBinding{"--max-elongation-ratio", "max_elongation_ratio", Float},
             OptimizationCliBinding{"--use-lidar-priors", "use_lidar_priors", Bool},
             OptimizationCliBinding{"--lidar-solid-field", "lidar_solid_field", Bool},
             OptimizationCliBinding{"--no-lidar-solid-field", "lidar_solid_field", Bool},
@@ -973,6 +974,7 @@ namespace {
             ::args::ValueFlag<float> flat_init_ratio(mask_group, "flat_init_ratio", lfs::core::args::optimization_cli_help("--flat-init-ratio"), {"flat-init-ratio"});
             ::args::ValueFlag<float> flat_init_tangent_scale(mask_group, "flat_init_tangent_scale", lfs::core::args::optimization_cli_help("--flat-init-tangent-scale"), {"flat-init-tangent-scale"});
             ::args::ValueFlag<float> max_flatness_ratio(mask_group, "max_flatness_ratio", lfs::core::args::optimization_cli_help("--max-flatness-ratio"), {"max-flatness-ratio"});
+            ::args::ValueFlag<float> max_elongation_ratio(mask_group, "max_elongation_ratio", lfs::core::args::optimization_cli_help("--max-elongation-ratio"), {"max-elongation-ratio"});
             ::args::Flag use_lidar_priors(mask_group, "use_lidar_priors", lfs::core::args::optimization_cli_help("--use-lidar-priors"), {"use-lidar-priors"});
 
             // =============================================================================
@@ -1838,6 +1840,7 @@ namespace {
                                         flat_init_ratio_val = cli_option_present({"--flat-init-ratio"}) ? std::optional<float>(::args::get(flat_init_ratio)) : std::optional<float>(),
                                         flat_init_tangent_scale_val = cli_option_present({"--flat-init-tangent-scale"}) ? std::optional<float>(::args::get(flat_init_tangent_scale)) : std::optional<float>(),
                                         max_flatness_ratio_val = cli_option_present({"--max-flatness-ratio"}) ? std::optional<float>(::args::get(max_flatness_ratio)) : std::optional<float>(),
+                                        max_elongation_ratio_val = cli_option_present({"--max-elongation-ratio"}) ? std::optional<float>(::args::get(max_elongation_ratio)) : std::optional<float>(),
                                         use_lidar_priors_flag = bool(use_lidar_priors),
                                         // Python scripts
                                         python_scripts_val = cli_option_present({"--python-script"}) ? std::optional<std::vector<std::string>>(::args::get(python_scripts)) : std::optional<std::vector<std::string>>(),
@@ -2166,6 +2169,7 @@ namespace {
                 setVal(flat_init_ratio_val, opt.flat_init_ratio);
                 setVal(flat_init_tangent_scale_val, opt.flat_init_tangent_scale);
                 setVal(max_flatness_ratio_val, opt.max_flatness_ratio);
+                setVal(max_elongation_ratio_val, opt.max_elongation_ratio);
                 setFlag(use_lidar_priors_flag, opt.use_lidar_priors);
                 // Also propagate to dataset config for loading
                 ds.invert_masks = opt.invert_masks;
@@ -2273,6 +2277,7 @@ namespace {
                 note_opt("flat_init_ratio", flat_init_ratio_val.has_value());
                 note_opt("flat_init_tangent_scale", flat_init_tangent_scale_val.has_value());
                 note_opt("max_flatness_ratio", max_flatness_ratio_val.has_value());
+                note_opt("max_elongation_ratio", max_elongation_ratio_val.has_value());
                 note_opt("use_lidar_priors", use_lidar_priors_flag);
                 note_opt("lidar_solid_field", lidar_solid_field_flag || no_lidar_solid_field_flag);
                 note_opt("lidar_solid_opacity", lidar_solid_opacity_val.has_value());

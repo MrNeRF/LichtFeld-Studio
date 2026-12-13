@@ -2674,7 +2674,8 @@ class OptimizationParams:
     def ppisp_freeze_gaussians(self, arg: bool, /) -> None: ...
 
     @property
-    def export_sky_shell(self) -> bool: ...
+    def export_sky_shell(self) -> bool:
+        """Export the learned skysphere as a separate Gaussian shell"""
 
     @export_sky_shell.setter
     def export_sky_shell(self, arg: bool, /) -> None: ...
@@ -2805,6 +2806,15 @@ class OptimizationParams:
 
     @max_flatness_ratio.setter
     def max_flatness_ratio(self, arg: float, /) -> None: ...
+
+    @property
+    def max_elongation_ratio(self) -> float:
+        """
+        Upper cap on s_max/s_mid elongation ratio enforced during training to tame needle-shaped Gaussians (<= 1 disables)
+        """
+
+    @max_elongation_ratio.setter
+    def max_elongation_ratio(self, arg: float, /) -> None: ...
 
     @property
     def use_lidar_priors(self) -> bool:

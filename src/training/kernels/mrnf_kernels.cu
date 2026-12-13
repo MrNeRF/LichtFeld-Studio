@@ -265,7 +265,8 @@ namespace lfs::training::mrnf_strategy {
         float train_t,
         size_t N,
         const float* __restrict__ rendered_count,
-        const float* __restrict__ reach) {
+        const float* __restrict__ reach,
+        float log_soft_elongation) {
 
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
@@ -316,10 +317,40 @@ namespace lfs::training::mrnf_strategy {
             }
             return 1.0f - eff_scale_decay * t_shrink;
         }();
+        float ls[3];
+#pragma unroll
         for (int d = 0; d < 3; ++d) {
             const float scale = expf(log_scales[idx * 3 + d]) * decay_factor;
-            log_scales[idx * 3 + d] = logf(fmaxf(scale, 1e-12f));
+            ls[d] = logf(fmaxf(scale, 1e-12f));
         }
+        if (log_soft_elongation > 0.0f && isfinite(ls[0]) && isfinite(ls[1]) && isfinite(ls[2])) {
+            int max_ax = 0;
+            float s_max = ls[0];
+            float s_a = ls[1];
+            float s_b = ls[2];
+            if (ls[1] > s_max) {
+                max_ax = 1;
+                s_max = ls[1];
+                s_a = ls[0];
+                s_b = ls[2];
+            }
+            if (ls[2] > s_max) {
+                max_ax = 2;
+                s_max = ls[2];
+                s_a = ls[0];
+                s_b = ls[1];
+            }
+            const float s_mid = fmaxf(s_a, s_b);
+            const float soft_cap = s_mid + log_soft_elongation;
+            if (s_max > soft_cap) {
+                // Soft decoupled pull on s_max only; hard cap and outward Adam momentum clamp run in trainer.
+                constexpr float kSoftPullFrac = 0.12f;
+                ls[max_ax] = s_max - (kSoftPullFrac * r) * (s_max - soft_cap);
+            }
+        }
+        log_scales[idx * 3 + 0] = ls[0];
+        log_scales[idx * 3 + 1] = ls[1];
+        log_scales[idx * 3 + 2] = ls[2];
     }
 
     void launch_mrnf_decay(
@@ -335,10 +366,17 @@ namespace lfs::training::mrnf_strategy {
         const float* rendered_count,
         const float* reach,
         const bool opaque_preserving,
-        const bool scale_decay_rendered_only) {
+        const bool scale_decay_rendered_only,
+        const float max_elongation_ratio) {
 
         if (N == 0)
             return;
+
+        float log_soft_elongation = 0.0f;
+        if (std::isfinite(max_elongation_ratio) && max_elongation_ratio > 1.0f) {
+            const float soft_ratio = std::min(3.0f, 1.0f + 0.6f * (max_elongation_ratio - 1.0f));
+            log_soft_elongation = std::log(soft_ratio);
+        }
 
         constexpr int threads = 256;
         const int blocks = static_cast<int>((N + threads - 1) / threads);
@@ -349,24 +387,28 @@ namespace lfs::training::mrnf_strategy {
                 if (scale_decay_rendered_only) {
                     mrnf_decay_kernel<true, true, true><<<blocks, threads, 0, s>>>(
                         raw_opacities, log_scales, frozen_mask, frozen_mask_size,
-                        opacity_decay, scale_decay, train_t, N, rendered_count, reach);
+                        opacity_decay, scale_decay, train_t, N, rendered_count, reach,
+                        log_soft_elongation);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 } else {
                     mrnf_decay_kernel<true, true, false><<<blocks, threads, 0, s>>>(
                         raw_opacities, log_scales, frozen_mask, frozen_mask_size,
-                        opacity_decay, scale_decay, train_t, N, rendered_count, reach);
+                        opacity_decay, scale_decay, train_t, N, rendered_count, reach,
+                        log_soft_elongation);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 }
             } else {
                 if (scale_decay_rendered_only) {
                     mrnf_decay_kernel<true, false, true><<<blocks, threads, 0, s>>>(
                         raw_opacities, log_scales, frozen_mask, frozen_mask_size,
-                        opacity_decay, scale_decay, train_t, N, rendered_count, reach);
+                        opacity_decay, scale_decay, train_t, N, rendered_count, reach,
+                        log_soft_elongation);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 } else {
                     mrnf_decay_kernel<true, false, false><<<blocks, threads, 0, s>>>(
                         raw_opacities, log_scales, frozen_mask, frozen_mask_size,
-                        opacity_decay, scale_decay, train_t, N, rendered_count, reach);
+                        opacity_decay, scale_decay, train_t, N, rendered_count, reach,
+                        log_soft_elongation);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 }
             }
@@ -374,12 +416,14 @@ namespace lfs::training::mrnf_strategy {
             if (opaque_preserving) {
                 mrnf_decay_kernel<false, true, false><<<blocks, threads, 0, s>>>(
                     raw_opacities, log_scales, frozen_mask, frozen_mask_size,
-                    opacity_decay, scale_decay, train_t, N, nullptr, reach);
+                    opacity_decay, scale_decay, train_t, N, nullptr, reach,
+                    log_soft_elongation);
                 LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_without_rendered_count");
             } else {
                 mrnf_decay_kernel<false, false, false><<<blocks, threads, 0, s>>>(
                     raw_opacities, log_scales, frozen_mask, frozen_mask_size,
-                    opacity_decay, scale_decay, train_t, N, nullptr, reach);
+                    opacity_decay, scale_decay, train_t, N, nullptr, reach,
+                    log_soft_elongation);
                 LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_without_rendered_count");
             }
         }

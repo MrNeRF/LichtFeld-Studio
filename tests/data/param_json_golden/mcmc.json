@@ -69,6 +69,7 @@
   "mask_opacity_penalty_weight": 1.0,
   "mask_threshold": 0.5,
   "max_cap": 1000000,
+  "max_elongation_ratio": 0.0,
   "max_flatness_ratio": 0.0,
   "max_screen_share": 0.30000001192092896,
   "means_lr": 1.5999999959603883e-05,

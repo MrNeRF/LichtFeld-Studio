@@ -952,6 +952,7 @@
       "export_sky_shell": "学習した天空球を独立したガウシアンシェルとして書き出します。",
       "lidar_solid_opacity": "Band-restricted opacity completeness weight on verified LiDAR solid surfaces (0 disables).",
       "max_flatness_ratio": "Hard upper bound on s_min / s_mid enforced after optimization and refinement steps to keep Gaussians flat along surfaces (0 disables).",
+      "max_elongation_ratio": "Upper bound on s_max / s_mid enforced after optimization and refinement steps to tame needle-shaped Gaussians without inflating s_mid (<= 1 disables).",
       "flat_init": "Initializes Gaussians as flat surfels aligned to point-cloud surface normals (or GPU kNN PCA normals if unoriented).",
       "flat_init_ratio": "Initial normal-to-tangent thickness ratio when Flat Surfel Init is enabled.",
       "flat_init_tangent_scale": "Tangent disk radius multiplier relative to local kNN point spacing when Flat Surfel Init is enabled."
@@ -2239,6 +2240,7 @@
     "lidar_solid_field": "  LiDAR Solid Field:",
     "lidar_solid_opacity": "  LiDAR Solid Opacity:",
     "max_flatness_ratio": "  Max Flatness Ratio:",
+    "max_elongation_ratio": "  Max Elongation Ratio:",
     "flat_init": "Flat Surfel Init:",
     "flat_init_ratio": "  Flat Init Ratio:",
     "flat_init_tangent_scale": "  Tangent Scale:"
