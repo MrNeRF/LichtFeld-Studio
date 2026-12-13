@@ -1566,7 +1566,7 @@ namespace lfs::core {
             p.scale_reg = 0.01f;
             p.scale_reg_decay_power = 0.4f;
             p.erank_reg = 0.001f;
-            p.max_elongation_ratio = 5.0f;
+            p.max_elongation_ratio = 25.0f;
             p.dc_reg = 0.001f;
             p.sh_rest_reg = 0.375f;
             p.vis_opacity_entropy_reg = 0.9f;
@@ -1637,7 +1637,7 @@ namespace lfs::core {
                 flat_init_ratio = 0.06f;
                 flat_init_tangent_scale = 1.0f;
                 max_flatness_ratio = 0.08f;
-                max_elongation_ratio = base.max_elongation_ratio;
+                max_elongation_ratio = is_mrnf ? 5.0f : base.max_elongation_ratio;
                 init_opacity = base.init_opacity;
                 opacity_decay = base.opacity_decay;
                 scale_decay = base.scale_decay;

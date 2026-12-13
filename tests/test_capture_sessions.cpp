@@ -311,9 +311,10 @@ TEST(ColorsOnlyElongation, PreservesElongatedScalesBitForBitUnderMrnfDefaults) {
     auto* init_model = scene.getTrainingModel();
     ASSERT_NE(init_model, nullptr);
     ASSERT_GE(init_model->size(), 2);
-    // Inject a 15:1 needle splat (row 0) and a paper-wafer splat (row 1); colors-only must preserve both bit-for-bit.
+    // Inject a 40:1 needle splat (row 0, exceeding the 25:1 SfM default) and a paper-wafer splat (row 1);
+    // colors-only must preserve both bit-for-bit.
     auto sc_cpu = init_model->scaling_raw().cpu().contiguous();
-    sc_cpu.ptr<float>()[0] = std::log(0.30f);
+    sc_cpu.ptr<float>()[0] = std::log(0.80f);
     sc_cpu.ptr<float>()[1] = std::log(0.02f);
     sc_cpu.ptr<float>()[2] = std::log(0.02f);
     sc_cpu.ptr<float>()[3] = std::log(0.10f);

@@ -590,6 +590,8 @@ namespace {
         EXPECT_TRUE(lidar.flat_init);
         EXPECT_GT(lidar.max_flatness_ratio, 0.0f);
         EXPECT_LT(lidar.max_flatness_ratio, 1.0f);
+        EXPECT_FLOAT_EQ(lidar.max_elongation_ratio, 5.0f);
+        EXPECT_FLOAT_EQ(base_defaults.max_elongation_ratio, 25.0f);
         EXPECT_FLOAT_EQ(lidar.means_noise_weight, 6.0f);
         EXPECT_FLOAT_EQ(lidar.means_lr, base_defaults.means_lr);
         EXPECT_FLOAT_EQ(lidar.rotation_lr, base_defaults.rotation_lr);
@@ -624,6 +626,7 @@ namespace {
         EXPECT_EQ(restored.flat_init, lidar.flat_init);
         EXPECT_FLOAT_EQ(restored.flat_init_ratio, lidar.flat_init_ratio);
         EXPECT_FLOAT_EQ(restored.max_flatness_ratio, lidar.max_flatness_ratio);
+        EXPECT_FLOAT_EQ(restored.max_elongation_ratio, 5.0f);
         EXPECT_FLOAT_EQ(restored.means_noise_weight, 6.0f);
         EXPECT_FLOAT_EQ(restored.means_lr, lidar.means_lr);
         EXPECT_EQ(restored.use_lidar_priors, lidar.use_lidar_priors);
@@ -651,6 +654,7 @@ namespace {
         EXPECT_EQ(toggled.bg_mode, base_defaults.bg_mode);
         EXPECT_FLOAT_EQ(toggled.sky_nullspace_reg, base_defaults.sky_nullspace_reg);
         EXPECT_FLOAT_EQ(toggled.max_flatness_ratio, 0.0f);
+        EXPECT_FLOAT_EQ(toggled.max_elongation_ratio, base_defaults.max_elongation_ratio);
         EXPECT_FLOAT_EQ(toggled.means_noise_weight, base_defaults.means_noise_weight);
         EXPECT_FLOAT_EQ(toggled.means_lr, base_defaults.means_lr);
         EXPECT_FLOAT_EQ(toggled.rotation_lr, base_defaults.rotation_lr);
@@ -4923,6 +4927,29 @@ namespace {
             EXPECT_NEAR(m299_0, 0.0f, 1e-4f);
             EXPECT_NEAR(v299_0, 1e-4f, 1e-6f);
         }
+    }
+
+    TEST(ElongationCapTest, NonPlanarMinThicknessRatioPinsLidarAndSfmValues) {
+        using lfs::training::kernels::nonplanar_min_thickness_ratio;
+
+        // Disabled when elongation cap is off or invalid.
+        EXPECT_FLOAT_EQ(nonplanar_min_thickness_ratio(0.0f, 0.0f, false), 0.0f);
+        EXPECT_FLOAT_EQ(nonplanar_min_thickness_ratio(1.0f, 0.08f, true), 0.0f);
+        EXPECT_FLOAT_EQ(nonplanar_min_thickness_ratio(std::numeric_limits<float>::quiet_NaN(), 0.08f, true), 0.0f);
+
+        // Global (non-planarity-gated) max_flatness_ratio disables the lower floor to avoid conflicting bounds.
+        EXPECT_FLOAT_EQ(nonplanar_min_thickness_ratio(5.0f, 0.08f, false), 0.0f);
+        EXPECT_FLOAT_EQ(nonplanar_min_thickness_ratio(25.0f, 0.08f, false), 0.0f);
+
+        // Planarity-gated LiDAR profile pins the non-planar floor to max_flatness_ratio (0.08),
+        // decoupled from max_elongation_ratio.
+        EXPECT_NEAR(nonplanar_min_thickness_ratio(5.0f, 0.08f, true), 0.08f, 1e-6f);
+        EXPECT_NEAR(nonplanar_min_thickness_ratio(25.0f, 0.08f, true), 0.08f, 1e-6f);
+
+        // Un-gated SfM uses the gentle 1 / (2.5 * R) non-degenerate wafer floor:
+        // 0.016 at the SfM MRNF default R = 25.0, 0.08 at R = 5.0.
+        EXPECT_NEAR(nonplanar_min_thickness_ratio(25.0f, 0.0f, false), 0.016f, 1e-6f);
+        EXPECT_NEAR(nonplanar_min_thickness_ratio(5.0f, 0.0f, false), 0.08f, 1e-6f);
     }
 
 } // namespace

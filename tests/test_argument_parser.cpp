@@ -2384,10 +2384,10 @@ TEST(ArgumentParserTest, MaxElongationRatioFlagDefaultsValidationAndJson) {
     const auto out = make_test_path("lfs_arg_parser_elongation_output");
     EXPECT_FLOAT_EQ(lfs::core::param::OptimizationParameters::mcmc_defaults().max_elongation_ratio, 0.0f);
     EXPECT_FLOAT_EQ(lfs::core::param::OptimizationParameters::igs_plus_defaults().max_elongation_ratio, 0.0f);
-    EXPECT_GT(lfs::core::param::OptimizationParameters::mrnf_defaults().max_elongation_ratio, 1.0f);
-    EXPECT_FLOAT_EQ(
-        lfs::core::param::OptimizationParameters::lidar_defaults().max_elongation_ratio,
-        lfs::core::param::OptimizationParameters::mrnf_defaults().max_elongation_ratio);
+    EXPECT_FLOAT_EQ(lfs::core::param::OptimizationParameters::mrnf_defaults().max_elongation_ratio, 25.0f);
+    EXPECT_FLOAT_EQ(lfs::core::param::OptimizationParameters::lidar_defaults().max_elongation_ratio, 5.0f);
+    EXPECT_FLOAT_EQ(lfs::core::param::OptimizationParameters::lidar_defaults("mcmc").max_elongation_ratio, 0.0f);
+    EXPECT_FLOAT_EQ(lfs::core::param::OptimizationParameters::lidar_defaults("igs+").max_elongation_ratio, 0.0f);
 
     const auto parse = [&](const std::vector<const char*>& flags) {
         std::vector<const char*> argv = {"LichtFeld-Studio", "--headless", "--data-path", data.c_str(),

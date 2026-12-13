@@ -631,20 +631,8 @@ namespace lfs::training {
             const float max_elongation_ratio,
             const float max_flatness_ratio,
             const bool planarity_gated_flatness) {
-            if (!std::isfinite(max_elongation_ratio) || !(max_elongation_ratio > 1.0f)) {
-                return 0.0f;
-            }
-            if (!planarity_gated_flatness &&
-                std::isfinite(max_flatness_ratio) && max_flatness_ratio > 0.0f && max_flatness_ratio < 1.0f) {
-                return 0.0f;
-            }
-            constexpr float kWaferRatioMultiplier = 2.5f;
-            float ratio = std::clamp(1.0f / (kWaferRatioMultiplier * max_elongation_ratio), 0.0f, 0.5f);
-            if (planarity_gated_flatness &&
-                std::isfinite(max_flatness_ratio) && max_flatness_ratio > 0.0f && max_flatness_ratio < 1.0f) {
-                ratio = std::min(ratio, max_flatness_ratio);
-            }
-            return ratio;
+            return lfs::training::kernels::nonplanar_min_thickness_ratio(
+                max_elongation_ratio, max_flatness_ratio, planarity_gated_flatness);
         }
 
         void enforce_model_elongation(
