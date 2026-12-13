@@ -1264,6 +1264,7 @@ namespace lfs::training {
         core::Tensor lidar_behind_porous_mask_;
         core::Tensor lidar_solid_only_mask_;
         core::Tensor lidar_solid_depth_buffer_;
+        core::Tensor lidar_band_depth_buffer_;
         core::Tensor lidar_seal_depth_buffer_;
         core::Tensor sfm_fg_seal_mask_;
         core::Tensor sfm_fg_bwd_mask_;

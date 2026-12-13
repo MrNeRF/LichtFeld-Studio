@@ -301,6 +301,17 @@ namespace lfs::training {
                                   int tile_y_offset = 0,
                                   const core::Tensor& photo_chw = {});
 
+        // Projects ONLY eroded interior SOLID surface depth ([H, W] Float32; 0 elsewhere),
+        // bit-identical to `project_solid_labels`'s `solid_depth_out`, without splatting porous
+        // or visual-barrier points or modifying foreground/sky label masks.
+        bool project_solid_depth_only(const core::Camera& cam,
+                                      int width,
+                                      int height,
+                                      core::Tensor& solid_depth_out,
+                                      cudaStream_t stream = nullptr,
+                                      int tile_x_offset = 0,
+                                      int tile_y_offset = 0);
+
         // Adds `gamma * (1 - alpha)` into [H, W] float32 `error_map` wherever `solid_depth > 0.25f`
         // or `fg_render_mask == 254` (enclosed solid dropout hole) so MRNF grows into dark/black-bg holes.
         static void add_solid_hole_error_boost(const core::Tensor& rendered_alpha,

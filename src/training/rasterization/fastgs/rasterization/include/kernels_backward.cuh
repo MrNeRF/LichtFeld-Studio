@@ -3656,7 +3656,6 @@ namespace fast_lfs::rasterization::kernels::backward {
         bool want_band_scan = false;
         float band_target_tau = 0.0f;
         float band_base_coef = 0.0f;
-        float solid_log_excess_total = 0.0f;
         float sky_carve_coef = 0.0f;
         float final_T = 0.0f;
         if (in_bounds) {
@@ -3768,11 +3767,9 @@ namespace fast_lfs::rasterization::kernels::backward {
                             solid_depth = z_s;
                             solid_front_margin = fmaxf(0.08f, 0.025f * z_s);
                             solid_back_margin = fmaxf(0.10f, 0.030f * z_s);
-                            if (a_p < 1.0f - kTargetTransmittance) {
-                                solid_log_excess_total = fmaxf(logf(fmaxf(1.0f - a_p, 1e-5f)) - kLogTargetT, 0.0f);
-                            }
                             // Evaluate front-surface band optical depth (T_band = exp(-band_tau) <= 0.02)
-                            // even when an opaque rear wall saturates total pixel alpha a_p -> 1.0.
+                            // even when an opaque rear wall saturates total pixel alpha a_p -> 1.0,
+                            // while stopping cleanly at 98% so rough grass & single walls avoid 0.9999 pancakes.
                             want_band_scan = true;
                             band_target_tau = kBandTargetTau;
                             band_base_coef = 0.15f * lidar_solid_weight * inv_hw;
@@ -3810,9 +3807,6 @@ namespace fast_lfs::rasterization::kernels::backward {
                         solid_unrestricted = false;
                         solid_coef = 0.0f;
                         sky_carve_coef = 0.0f;
-                        if (a_p < 1.0f - kTargetTransmittance) {
-                            solid_log_excess_total = fmaxf(logf(fmaxf(1.0f - a_p, 1e-5f)) - kLogTargetT, 0.0f);
-                        }
                         want_band_scan = true;
                         band_target_tau = kBandTargetTau;
                         band_base_coef = 0.15f * lidar_band_weight * inv_hw;
@@ -3843,7 +3837,8 @@ namespace fast_lfs::rasterization::kernels::backward {
         // optical depth band_tau = sum_{z in [z_s - front_m, z_s + back_m]} -log(1 - a_i) and
         // transmittance front_T strictly in front of the band, exiting early once z > z_s + back_m
         // or band_tau reaches band_target_tau.
-        if (__syncthreads_count(want_band_scan) > 0) {
+        if ((lidar_solid_depth_map != nullptr || lidar_band_depth_map != nullptr) &&
+            __syncthreads_count(want_band_scan) > 0) {
             bool scan_live = want_band_scan;
             float scan_T = 1.0f;
             float front_T = 1.0f;
@@ -3895,7 +3890,8 @@ namespace fast_lfs::rasterization::kernels::backward {
                                             band_tau -= log1pf(-a);
                                         }
                                         scan_T *= (1.0f - a);
-                                        if (scan_T < config::transmittance_threshold || band_tau >= band_target_tau) {
+                                        if (front_T < 0.05f || scan_T < config::transmittance_threshold ||
+                                            band_tau >= band_target_tau) {
                                             scan_live = false;
                                         }
                                     }
@@ -3911,10 +3907,8 @@ namespace fast_lfs::rasterization::kernels::backward {
             }
 
             if (want_band_scan) {
-                const float log_excess_band =
-                    (front_T >= 0.05f) ? fmaxf(band_target_tau - band_tau, 0.0f) : 0.0f;
-                const float log_excess = fmaxf(solid_log_excess_total, log_excess_band);
-                if (log_excess > 0.0f) {
+                if (front_T >= 0.05f && band_tau < band_target_tau) {
+                    const float log_excess = band_target_tau - band_tau;
                     const float psi_prime = fminf(log_excess * 4.0f, 1.0f);
                     solid_coef = band_base_coef * psi_prime;
                 }

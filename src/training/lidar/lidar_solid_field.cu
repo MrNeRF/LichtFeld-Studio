@@ -31,8 +31,12 @@ namespace lfs::training {
             const int py = static_cast<int>(idx / static_cast<size_t>(cam.width));
             ray_lut[idx] = compute_unit_camera_ray(cam, px, py);
             zbuf_solid_u32[idx] = kFltMaxBits;
-            zbuf_porous_u32[idx] = kFltMaxBits;
-            zbuf_porous_far_u32[idx] = 0u;
+            if (zbuf_porous_u32 != nullptr) {
+                zbuf_porous_u32[idx] = kFltMaxBits;
+            }
+            if (zbuf_porous_far_u32 != nullptr) {
+                zbuf_porous_far_u32[idx] = 0u;
+            }
             if (visual_barrier_u8 != nullptr) {
                 visual_barrier_u8[idx] = 0u;
             }
@@ -105,6 +109,10 @@ namespace lfs::training {
             if (i >= num_points)
                 return;
 
+            const uint8_t pstate = point_solid[i];
+            if (pstate == kSolidTransient || (pstate == kSolidPorous && zbuf_porous_u32 == nullptr))
+                return;
+
             const float px_w = positions[i * 3 + 0];
             const float py_w = positions[i * 3 + 1];
             const float pz_w = positions[i * 3 + 2];
@@ -122,9 +130,6 @@ namespace lfs::training {
             if (!project_camera_point(cam, p_c, u, v))
                 return;
 
-            const uint8_t pstate = point_solid[i];
-            if (pstate == kSolidTransient)
-                return;
             const float proj_denom = (cam.model == static_cast<int>(::CameraModelType::PINHOLE))
                                          ? fmaxf(p_c.z, cam.min_depth)
                                          : dist_c;
@@ -301,7 +306,7 @@ namespace lfs::training {
 
             const uint32_t s_bits = zbuf_solid_u32[idx];
             const float d_solid = (s_bits == kFltMaxBits) ? 0.0f : __uint_as_float(s_bits);
-            const uint32_t p_bits = zbuf_porous_u32[idx];
+            const uint32_t p_bits = (zbuf_porous_u32 != nullptr) ? zbuf_porous_u32[idx] : kFltMaxBits;
             const float d_porous = (p_bits == kFltMaxBits) ? 0.0f : __uint_as_float(p_bits);
 
             bool has_all_solid_neighbors = (d_solid > 0.25f) && (min_h[idx] > 0.25f);
@@ -365,6 +370,10 @@ namespace lfs::training {
                 solid_interior = planar_ok;
             }
 
+            if (fg_render_mask_out == nullptr) {
+                solid_depth_out[idx] = solid_interior ? d_solid : 0.0f;
+                return;
+            }
             if (solid_interior) {
                 const bool behind_porous =
                     (d_porous > 0.25f) && (d_porous < d_solid - fmaxf(0.06f, 0.025f * d_solid));
@@ -1815,6 +1824,66 @@ namespace lfs::training {
             behind_porous_mask_out.ptr<uint8_t>(),
             solid_depth_out.ptr<float>());
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.solid_label_finalize");
+        return true;
+    }
+
+    bool LidarPriorProjector::project_solid_depth_only(const core::Camera& cam,
+                                                       const int width,
+                                                       const int height,
+                                                       core::Tensor& solid_depth_out,
+                                                       cudaStream_t stream,
+                                                       const int tile_x_offset,
+                                                       const int tile_y_offset) {
+        if (!has_solid_field() || !point_solid_.is_valid() || count_ == 0 || width <= 0 || height <= 0)
+            return false;
+        const float* w2c = cam.world_view_transform_ptr();
+        if (w2c == nullptr)
+            return false;
+
+        stream = stream ? stream : core::getCurrentCUDAStream();
+        ensure_work_buffers(width, height, stream);
+
+        const size_t H = static_cast<size_t>(height);
+        const size_t W = static_cast<size_t>(width);
+        const size_t num_pixels = H * W;
+        if (!solid_depth_out.is_valid() || solid_depth_out.ndim() != 2 ||
+            solid_depth_out.shape()[0] != H || solid_depth_out.shape()[1] != W ||
+            solid_depth_out.device() != core::Device::CUDA || solid_depth_out.dtype() != core::DataType::Float32) {
+            solid_depth_out = core::Tensor::empty({H, W}, core::Device::CUDA, core::DataType::Float32);
+        }
+        solid_depth_out.set_stream(stream);
+
+        const ProjectorCameraParams cp = build_camera_params(
+            cam, width, height, tile_x_offset, tile_y_offset, config_, /*oriented_normals=*/false);
+        const int pixel_blocks = static_cast<int>((num_pixels + kThreads - 1) / kThreads);
+        const int point_blocks = static_cast<int>((count_ + kThreads - 1) / kThreads);
+        auto* zbuf_solid = reinterpret_cast<uint32_t*>(zbuf_u32_.ptr<int32_t>());
+        auto* ray_ptr = reinterpret_cast<float4*>(ray_lut_.ptr<float>());
+
+        build_ray_lut_and_clear_solid_zbuf_kernel<<<pixel_blocks, kThreads, 0, stream>>>(
+            cp, ray_ptr, zbuf_solid, nullptr, nullptr, nullptr);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.solid_depth_clear");
+
+        splat_solid_and_porous_zbuf_kernel<<<point_blocks, kThreads, 0, stream>>>(
+            positions_.ptr<float>(), normals_.ptr<float>(), radii_.ptr<float>(),
+            planarity_.is_valid() ? planarity_.ptr<float>() : nullptr,
+            point_solid_.ptr<uint8_t>(), count_, w2c, cp, ray_ptr,
+            zbuf_solid, nullptr, nullptr);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.solid_depth_splat");
+
+        const int r_e = std::clamp(cp.erosion_px + 1, 2, 4);
+        solid_minmax_h_kernel<<<pixel_blocks, kThreads, 0, stream>>>(
+            zbuf_solid, solid_min_h_.ptr<float>(), solid_max_h_.ptr<float>(), width, height, r_e);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.solid_depth_minmax_h");
+
+        finalize_solid_labels_kernel<<<pixel_blocks, kThreads, 0, stream>>>(
+            zbuf_solid, nullptr, nullptr,
+            solid_min_h_.ptr<float>(), solid_max_h_.ptr<float>(),
+            ray_ptr, w2c, cp, r_e, /*r_hole=*/0, 0.0f, -1.0f, 0.0f,
+            nullptr, nullptr,
+            nullptr, nullptr, nullptr,
+            solid_depth_out.ptr<float>());
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.solid_depth_finalize");
         return true;
     }
 

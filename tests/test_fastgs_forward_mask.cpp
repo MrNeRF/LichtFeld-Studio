@@ -1649,31 +1649,56 @@ namespace {
         }
 
         // 2. Non-pancaking target T_band <= 0.02: two moderate 0.87 layers inside the forgiving rough-surface band
-        //    (at z=4.89m and z=5.14m -> T_band = 0.13^2 = 0.0169 < 0.02) plus an opaque rear wall -> exact ZERO grad.
+        //    (at z=4.89m and z=5.14m -> T_band = 0.13^2 = 0.0169 < 0.02) MUST receive exact ZERO grad both
+        //    with AND without an opaque rear wall (proving 98% target is NOT overridden by 99.5% total alpha!).
         {
-            auto rough_solid = make_test_splats(
+            auto rough_solid_with_rear = make_test_splats(
                 {{0.0f, 0.0f, kSolidZ - 0.11f}, {0.0f, 0.0f, kSolidZ + 0.14f}, {0.0f, 0.0f, 7.0f}},
                 {std::log(40.0f), std::log(40.0f), std::log(40.0f)},
                 {logit_f(0.87f), logit_f(0.87f), logit_f(0.995f)},
                 {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}});
-            const auto g = run_capture_backward(cam, rough_solid, ex, false, true);
+            const auto g = run_capture_backward(cam, rough_solid_with_rear, ex, false, true);
             EXPECT_EQ(g.opacity.ptr<float>()[0], 0.0f);
             EXPECT_EQ(g.opacity.ptr<float>()[1], 0.0f);
             EXPECT_EQ(g.opacity.ptr<float>()[2], 0.0f);
+
+            // 2b. Single-layer rough surface (NO rear wall): a_p = 1 - 0.0169 = 0.9831 < 0.995, yet
+            //     T_band = 0.0169 <= 0.02 -> MUST still receive exact ZERO grad (zero grass pancaking!).
+            auto rough_solid_no_rear = make_test_splats(
+                {{0.0f, 0.0f, kSolidZ - 0.11f}, {0.0f, 0.0f, kSolidZ + 0.14f}},
+                {std::log(40.0f), std::log(40.0f)},
+                {logit_f(0.87f), logit_f(0.87f)},
+                {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}});
+            const auto g_norear = run_capture_backward(cam, rough_solid_no_rear, ex, false, true);
+            ASSERT_LT(g_norear.alpha.ptr<float>()[W * H / 2], 0.99f);
+            EXPECT_EQ(g_norear.opacity.ptr<float>()[0], 0.0f);
+            EXPECT_EQ(g_norear.opacity.ptr<float>()[1], 0.0f);
         }
 
-        // 3. Opaque foreground occluder at z=3.0m (front_T = 0.03 < 0.05) in front of semi-transparent wall at z=5.0m
-        //    and opaque rear wall at z=7.0m -> band_tau must NOT falsely crank the occluded wall at z=5.0m.
+        // 3. Opaque foreground occluder at z=3.0m (front_T = 0.03 < 0.05) in front of semi-transparent wall at z=5.0m:
+        //    band_tau must NOT falsely crank the occluded wall at z=5.0m (both WITH and WITHOUT an opaque rear wall).
         {
-            auto occluded = make_test_splats(
+            auto occluded_with_rear = make_test_splats(
                 {{0.0f, 0.0f, 3.0f}, {0.0f, 0.0f, kSolidZ}, {0.0f, 0.0f, 7.0f}},
                 {std::log(40.0f), std::log(40.0f), std::log(40.0f)},
                 {logit_f(0.97f), logit_f(0.40f), logit_f(0.995f)},
                 {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}});
-            const auto g = run_capture_backward(cam, occluded, ex, false, true);
+            const auto g = run_capture_backward(cam, occluded_with_rear, ex, false, true);
             EXPECT_EQ(g.opacity.ptr<float>()[0], 0.0f);
             EXPECT_EQ(g.opacity.ptr<float>()[1], 0.0f);
             EXPECT_EQ(g.opacity.ptr<float>()[2], 0.0f);
+
+            // 3b. Same occluder WITHOUT rear wall (a_p = 1 - 0.03*0.60 = 0.982 < 0.995):
+            //     front_T < 0.05 guard MUST still prevent any gradient on the occluded wall!
+            auto occluded_no_rear = make_test_splats(
+                {{0.0f, 0.0f, 3.0f}, {0.0f, 0.0f, kSolidZ}},
+                {std::log(40.0f), std::log(40.0f)},
+                {logit_f(0.97f), logit_f(0.40f)},
+                {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}});
+            const auto g_norear = run_capture_backward(cam, occluded_no_rear, ex, false, true);
+            ASSERT_LT(g_norear.alpha.ptr<float>()[W * H / 2], 0.99f);
+            EXPECT_EQ(g_norear.opacity.ptr<float>()[0], 0.0f);
+            EXPECT_EQ(g_norear.opacity.ptr<float>()[1], 0.0f);
         }
 
         // 4. Separate lidar_band_depth_map alongside sentinel lidar_solid_depth_map (-1/-2/0, as in post-45% SfM
@@ -1717,6 +1742,50 @@ namespace {
             // Right unmeasured sky splat matches sentinel-only sky carving identically.
             EXPECT_GT(g_combo.opacity.ptr<float>()[2], 1e-4f);
             EXPECT_NEAR(g_combo.opacity.ptr<float>()[2], g_sky_only.opacity.ptr<float>()[2], 1e-6f);
+        }
+
+        // 5. Radial lidar_band_depth_map (multi-view undistorted pinhole sub-view): off-axis wall at
+        //    (x=2.0, y=0.0, z=5.0) has radial depth sqrt(2^2 + 5^2) = 5.385m (> z + back_margin = 5.15m).
+        //    With lidar_depth_is_radial=true and valid intrinsics, band_tau converts radial->z=5.0m and seals
+        //    the front wall while leaving the opaque rear wall at exact zero; with lidar_depth_is_radial=false,
+        //    the radial map would miss the z=5.0m front wall.
+        {
+            std::vector<float> radial_band_h(static_cast<size_t>(W * H), 0.0f);
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    const float rx = (static_cast<float>(x) + 0.5f - cx) / fx;
+                    const float ry = (static_cast<float>(y) + 0.5f - cy) / fy;
+                    radial_band_h[static_cast<size_t>(y * W + x)] =
+                        kSolidZ * std::sqrt(1.0f + rx * rx + ry * ry);
+                }
+            }
+            const Tensor radial_band = Tensor::from_vector(radial_band_h, {H, W}, Device::CUDA);
+
+            // Off-axis small splat at (2.0, 0.0, 5.0) projects near x = 16 + 32*(2/5) = 28.8 -> radial ~5.385m.
+            auto offaxis = make_test_splats(
+                {{2.0f, 0.0f, kSolidZ}, {0.0f, 0.0f, 7.0f}},
+                {std::log(0.18f), std::log(40.0f)},
+                {logit_f(0.45f), logit_f(0.995f)},
+                {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}});
+
+            FastGSFusedExtraGradients ex_rad;
+            ex_rad.lidar_band_depth_map = radial_band.ptr<float>();
+            ex_rad.lidar_band_weight = kWeight;
+            ex_rad.lidar_depth_is_radial = true;
+            ex_rad.lidar_ray_fx = fx;
+            ex_rad.lidar_ray_fy = fy;
+            ex_rad.lidar_ray_cx = cx;
+            ex_rad.lidar_ray_cy = cy;
+            ex_rad.value_only_geometry_grad = true;
+            const auto g_rad = run_capture_backward(cam, offaxis, ex_rad, false, true);
+            EXPECT_LT(g_rad.opacity.ptr<float>()[0], -1e-4f);
+            EXPECT_EQ(g_rad.opacity.ptr<float>()[1], 0.0f);
+
+            // Without radial conversion, raw radial 5.385m puts z=5.0m outside the 5.385 - 0.135 = 5.25m band.
+            FastGSFusedExtraGradients ex_nonrad = ex_rad;
+            ex_nonrad.lidar_depth_is_radial = false;
+            const auto g_nonrad = run_capture_backward(cam, offaxis, ex_nonrad, false, true);
+            EXPECT_EQ(g_nonrad.opacity.ptr<float>()[0], 0.0f);
         }
     }
 } // namespace

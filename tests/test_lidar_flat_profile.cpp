@@ -2340,6 +2340,17 @@ namespace {
         const auto p_cpu = behind_porous.cpu();
         const auto d_cpu = solid_depth.cpu();
 
+        // project_solid_depth_only must match project_solid_labels' solid_depth bit-for-bit across
+        // SOLID_CLEAN, SOLID_BEHIND_POROUS, POROUS foliage, and OPEN sky pixels.
+        Tensor solid_depth_only;
+        ASSERT_TRUE(proj.project_solid_depth_only(*cam, 128, 128, solid_depth_only));
+        cudaDeviceSynchronize();
+        const auto d_only_cpu = solid_depth_only.cpu();
+        ASSERT_EQ(d_only_cpu.numel(), d_cpu.numel());
+        EXPECT_EQ(std::memcmp(d_only_cpu.ptr<float>(), d_cpu.ptr<float>(),
+                              d_cpu.numel() * sizeof(float)),
+                  0);
+
         auto at_u8 = [](const Tensor& t, int x, int y) { return t.ptr<uint8_t>()[y * 128 + x]; };
         auto at_f32 = [](const Tensor& t, int x, int y) { return t.ptr<float>()[y * 128 + x]; };
 

@@ -3170,6 +3170,7 @@ namespace lfs::training {
         lidar_behind_porous_mask_ = {};
         lidar_solid_only_mask_ = {};
         lidar_solid_depth_buffer_ = {};
+        lidar_band_depth_buffer_ = {};
         lidar_seal_depth_buffer_ = {};
         sfm_fg_seal_mask_ = {};
         sfm_fg_bwd_mask_ = {};
@@ -8869,6 +8870,7 @@ namespace lfs::training {
                 bool lidar_solid_labels_valid = false;
                 bool sfm_seal_labels_valid = false;
                 bool closed_black_skybox = false;
+                bool has_external_skybox_mask = false;
                 const bool step_skybox_active = skybox_active();
                 if (step_skybox_active) {
                     LFS_VRAM_SCOPE("train.skybox_background");
@@ -8876,6 +8878,7 @@ namespace lfs::training {
                     // RGBA targets composited over solid background match held-out eval and avoid sky self-feedback.
                     if (!rgba_solid_composite) {
                         skybox_mask = skybox_segment_mask(*cam, step_params);
+                        has_external_skybox_mask = skybox_mask.has_value();
                         skybox_bwd_mask = skybox_mask;
                         auto& skybox = ensure_skybox();
                         if (!skybox_mask && skybox.is_closed_black()) {
@@ -10767,19 +10770,31 @@ namespace lfs::training {
                         }
 
                         // Continue front-surface band_tau completeness on measured eroded LiDAR walls
-                        // throughout late refinement and polish (after lidar_depth_prior_active ends at 45%)
-                        // without modifying sky classification or foreground sealing masks.
+                        // after lidar_depth_prior_active ends at 45% without modifying sky classification
+                        // or foreground sealing masks. When post-45% SfM sealing runs on iter % 2 == 0,
+                        // evaluate band_tau at the same stride-2 cadence (with stride-2 weight scaling
+                        // for identical step-averaged strength) so measured walls never receive unguarded
+                        // sky carving on iter % 4 == 2.
                         if (run_fastgs_gaussian_backward && !in_popspa && !in_sparsification &&
                             lidar_priors_active_ && lidar_prior_projector_ &&
+                            !lidar_depth_prior_active(iter) &&
+                            step_skybox_active && !rgba_solid_composite &&
+                            !closed_black_skybox && !has_external_skybox_mask &&
                             step_params.lidar_solid_field && lidar_prior_projector_->has_solid_field() &&
                             step_params.lidar_solid_opacity > 0.0f &&
                             !(lidar_solid_labels_valid && fused_extra_gradients.lidar_solid_weight > 0.0f) &&
-                            cam->camera_model_type() == lfs::core::CameraModelType::PINHOLE &&
+                            (cam->is_undistort_prepared() ||
+                             cam->camera_model_type() == lfs::core::CameraModelType::PINHOLE) &&
                             output.alpha.is_valid()) {
                             constexpr int kBandStartIter = 1500;
                             constexpr int kBandFullIter = 4500;
-                            constexpr int kBandStride = kLidarPriorStride;
-                            if (iter >= kBandStartIter && (iter % kBandStride == 0)) {
+                            const bool sfm_seal_this_iter =
+                                !lidar_solid_labels_valid && sfm_seal_labels_valid &&
+                                fused_extra_gradients.lidar_solid_depth_map != nullptr &&
+                                fused_extra_gradients.lidar_solid_weight > 0.0f;
+                            const int band_stride = sfm_seal_this_iter ? 2 : kLidarPriorStride;
+                            const bool band_due = sfm_seal_this_iter || (iter % kLidarPriorStride == 0);
+                            if (iter >= kBandStartIter && band_due) {
                                 const float band_ramp = std::clamp(
                                     static_cast<float>(iter - kBandStartIter) /
                                         static_cast<float>(kBandFullIter - kBandStartIter),
@@ -10790,49 +10805,51 @@ namespace lfs::training {
                                     const int proj_h = static_cast<int>(output.alpha.shape()[output.alpha.ndim() - 2]);
                                     const int proj_w = static_cast<int>(output.alpha.shape()[output.alpha.ndim() - 1]);
                                     const cudaStream_t proj_stream = output.alpha.stream();
-                                    if (lidar_solid_labels_valid) {
-                                        if (lidar_solid_depth_buffer_.is_valid()) {
-                                            if (tx == 0 && ty == 0 &&
-                                                lidar_solid_depth_buffer_.shape()[0] == static_cast<size_t>(proj_h) &&
-                                                lidar_solid_depth_buffer_.shape()[1] == static_cast<size_t>(proj_w)) {
-                                                lidar_band_depth_tile = lidar_solid_depth_buffer_;
-                                            } else if (tx >= 0 && ty >= 0 &&
-                                                       static_cast<size_t>(ty + proj_h) <= lidar_solid_depth_buffer_.shape()[0] &&
-                                                       static_cast<size_t>(tx + proj_w) <= lidar_solid_depth_buffer_.shape()[1]) {
-                                                lidar_band_depth_tile = lidar_solid_depth_buffer_
-                                                                            .slice(0, ty, ty + proj_h)
-                                                                            .slice(1, tx, tx + proj_w)
-                                                                            .contiguous();
+                                    const bool expect_radial =
+                                        cam->is_undistort_prepared() && lfs::core::is_view(cam->undistort_params());
+                                    const auto band_ray_grid = depth_prior_ray_grid(*cam, tx, ty);
+                                    const bool ray_grid_ok =
+                                        !expect_radial ||
+                                        (band_ray_grid && band_ray_grid->fx > 0.0f && band_ray_grid->fy > 0.0f);
+                                    if (ray_grid_ok) {
+                                        if (lidar_solid_labels_valid) {
+                                            if (lidar_solid_depth_buffer_.is_valid()) {
+                                                if (tx == 0 && ty == 0 &&
+                                                    lidar_solid_depth_buffer_.shape()[0] == static_cast<size_t>(proj_h) &&
+                                                    lidar_solid_depth_buffer_.shape()[1] == static_cast<size_t>(proj_w)) {
+                                                    lidar_band_depth_tile = lidar_solid_depth_buffer_;
+                                                } else if (tx >= 0 && ty >= 0 &&
+                                                           static_cast<size_t>(ty + proj_h) <= lidar_solid_depth_buffer_.shape()[0] &&
+                                                           static_cast<size_t>(tx + proj_w) <= lidar_solid_depth_buffer_.shape()[1]) {
+                                                    lidar_band_depth_tile = lidar_solid_depth_buffer_
+                                                                                .slice(0, ty, ty + proj_h)
+                                                                                .slice(1, tx, tx + proj_w)
+                                                                                .contiguous();
+                                                }
                                             }
+                                        } else if (lidar_prior_projector_->project_solid_depth_only(
+                                                       *cam, proj_w, proj_h, lidar_band_depth_buffer_,
+                                                       proj_stream, tx, ty)) {
+                                            lidar_band_depth_tile = lidar_band_depth_buffer_;
                                         }
-                                    } else {
-                                        const std::array<float, 3> sky_up =
-                                            skybox_ ? skybox_->up_axis() : std::array<float, 3>{0.0f, -1.0f, 0.0f};
-                                        if (lidar_prior_projector_->project_solid_labels(
-                                                *cam, proj_w, proj_h, sky_up,
-                                                lidar_fg_mask_, lidar_fg_bwd_mask_, lidar_behind_porous_mask_,
-                                                lidar_solid_depth_buffer_, proj_stream, tx, ty, {})) {
-                                            lidar_band_depth_tile = lidar_solid_depth_buffer_;
-                                        }
-                                    }
-                                    if (lidar_band_depth_tile.is_valid() &&
-                                        lidar_band_depth_tile.numel() == output.alpha.numel()) {
-                                        lidar_band_depth_tile.sync_to_stream(proj_stream);
-                                        fused_extra_gradients.lidar_band_depth_map =
-                                            lidar_band_depth_tile.ptr<float>();
-                                        const float view_w = temporal_fastgs ? view_weight : 1.0f;
-                                        fused_extra_gradients.lidar_band_weight =
-                                            step_params.lidar_solid_opacity * static_cast<float>(kBandStride) *
-                                            band_ramp * view_w;
-                                        const auto band_ray_grid = depth_prior_ray_grid(*cam, tx, ty);
-                                        if (band_ray_grid) {
-                                            fused_extra_gradients.lidar_depth_is_radial = true;
-                                            fused_extra_gradients.lidar_ray_fx = band_ray_grid->fx;
-                                            fused_extra_gradients.lidar_ray_fy = band_ray_grid->fy;
-                                            fused_extra_gradients.lidar_ray_cx = band_ray_grid->cx;
-                                            fused_extra_gradients.lidar_ray_cy = band_ray_grid->cy;
-                                        } else {
-                                            fused_extra_gradients.lidar_depth_is_radial = false;
+                                        if (lidar_band_depth_tile.is_valid() &&
+                                            lidar_band_depth_tile.numel() == output.alpha.numel()) {
+                                            lidar_band_depth_tile.sync_to_stream(proj_stream);
+                                            fused_extra_gradients.lidar_band_depth_map =
+                                                lidar_band_depth_tile.ptr<float>();
+                                            const float view_w = temporal_fastgs ? view_weight : 1.0f;
+                                            fused_extra_gradients.lidar_band_weight =
+                                                step_params.lidar_solid_opacity * static_cast<float>(band_stride) *
+                                                band_ramp * view_w;
+                                            if (expect_radial) {
+                                                fused_extra_gradients.lidar_depth_is_radial = true;
+                                                fused_extra_gradients.lidar_ray_fx = band_ray_grid->fx;
+                                                fused_extra_gradients.lidar_ray_fy = band_ray_grid->fy;
+                                                fused_extra_gradients.lidar_ray_cx = band_ray_grid->cx;
+                                                fused_extra_gradients.lidar_ray_cy = band_ray_grid->cy;
+                                            } else {
+                                                fused_extra_gradients.lidar_depth_is_radial = false;
+                                            }
                                         }
                                     }
                                 }
