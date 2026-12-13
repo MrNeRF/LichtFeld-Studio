@@ -2674,6 +2674,12 @@ class OptimizationParams:
     def ppisp_freeze_gaussians(self, arg: bool, /) -> None: ...
 
     @property
+    def export_sky_shell(self) -> bool: ...
+
+    @export_sky_shell.setter
+    def export_sky_shell(self, arg: bool, /) -> None: ...
+
+    @property
     def bg_mode(self) -> BackgroundMode:
         """Background rendering mode"""
 

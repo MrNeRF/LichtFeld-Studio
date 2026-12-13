@@ -2350,6 +2350,35 @@ TEST(ArgumentParserTest, TrainingParsesBackgroundModeSkybox) {
     EXPECT_FALSE(parsed_removed.has_value());
 }
 
+// Catches a default that drops the exported sky shell, an opt-out that does not reach the
+// trained parameters or their serialized form, and a parser that accepts both flags at once.
+TEST(ArgumentParserTest, ExportSkyShellDefaultsOnAndOptOutSurvivesSerialization) {
+    const auto data = make_test_path("lfs_arg_parser_export_shell_data");
+    const auto out = make_test_path("lfs_arg_parser_export_shell_output");
+    EXPECT_TRUE(lfs::core::param::OptimizationParameters{}.export_sky_shell);
+    const auto parse = [&](const std::vector<const char*>& flags) {
+        std::vector<const char*> argv = {"LichtFeld-Studio", "--headless", "--data-path", data.c_str(),
+                                         "--output-path", out.c_str(), "--bg-mode", "skysphere"};
+        argv.insert(argv.end(), flags.begin(), flags.end());
+        return lfs::core::args::parse_args_and_params(static_cast<int>(argv.size()), argv.data());
+    };
+    const std::pair<std::vector<const char*>, bool> cases[] = {
+        {{}, true},
+        {{"--export-sky-shell"}, true},
+        {{"--no-export-sky-shell"}, false}};
+    for (const auto& [flags, expected] : cases) {
+        const auto parsed = parse(flags);
+        ASSERT_TRUE(parsed) << parsed.error();
+        const auto& opt = (*parsed)->optimization;
+        EXPECT_EQ(opt.export_sky_shell, expected);
+        EXPECT_EQ(opt.to_json().at("export_sky_shell"), expected);
+    }
+    const auto conflict = parse({"--export-sky-shell", "--no-export-sky-shell"});
+    ASSERT_FALSE(conflict);
+    EXPECT_NE(conflict.error().find("mutually exclusive"), std::string::npos);
+    EXPECT_NE(lfs::core::args::optimization_cli_help("--no-export-sky-shell").find("Disable"), std::string::npos);
+}
+
 TEST(ArgumentParserTest, TrainingDepthCoherenceRegDefaultOverrideAndValidation) {
     const auto data_path = make_test_path("lfs_arg_parser_depth_coh_data");
     const auto output_path = make_test_path("lfs_arg_parser_depth_coh_output");

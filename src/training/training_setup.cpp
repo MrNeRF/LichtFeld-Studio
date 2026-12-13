@@ -2593,23 +2593,25 @@ namespace lfs::training {
         }
 
         std::unique_ptr<lfs::core::SplatData> skybox_shell;
-        std::optional<lfs::core::SplatData> skybox_pruned_model;
-        if (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere) {
+        std::optional<lfs::core::SplatData> skybox_fitted_model;
+        if (params.optimization.export_sky_shell &&
+            params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere) {
             if (const auto skybox = trainer.skybox_snapshot();
                 skybox && lfs::core::skybox_snapshot_is_non_black(*skybox)) {
                 try {
-                    lfs::core::SkyboxShellOptions shell_opts =
-                        params.optimization.use_lidar_priors
-                            ? lfs::core::make_lidar_skybox_shell_options()
-                            : lfs::core::SkyboxShellOptions{};
-                    const auto bounds = lfs::core::compute_skybox_shell_bounds(&model, shell_opts, skybox.get());
-                    shell_opts.center = bounds.center;
-                    shell_opts.radius = bounds.radius;
-                    shell_opts.auto_center = false;
+                    const auto shell_opts = trainer.export_shell_options();
                     skybox_shell = lfs::core::build_skybox_shell_splat_data(*skybox, &model, shell_opts);
                     if (skybox_shell) {
                         try {
-                            skybox_pruned_model = lfs::core::with_splats_inside_skybox(model, bounds);
+                            auto bounds = lfs::core::compute_skybox_shell_bounds_from_shell(*skybox_shell);
+                            if (!bounds) {
+                                LOG_WARN("Final export fell back to analytic skybox bounds after shell sphere fit failed");
+                                const auto fallback = lfs::core::compute_skybox_shell_bounds(&model, shell_opts, skybox.get());
+                                if (fallback.valid())
+                                    bounds = fallback;
+                            }
+                            if (bounds)
+                                skybox_fitted_model = lfs::core::with_splats_inside_skybox(model, *bounds);
                         } catch (const std::exception& e) {
                             LOG_ERROR("Final export keeps unfitted splats outside skybox: {}", e.what());
                         }
@@ -2617,11 +2619,11 @@ namespace lfs::training {
                 } catch (const std::exception& e) {
                     LOG_ERROR("Failed to prepare skybox background for export; continuing with model export: {}", e.what());
                     skybox_shell.reset();
-                    skybox_pruned_model.reset();
+                    skybox_fitted_model.reset();
                 }
             }
         }
-        const auto& export_model = skybox_pruned_model ? *skybox_pruned_model : model;
+        const auto& export_model = skybox_fitted_model ? *skybox_fitted_model : model;
 
         std::string failed;
         for (const auto format : params.export_formats) {

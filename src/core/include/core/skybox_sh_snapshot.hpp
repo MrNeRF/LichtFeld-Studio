@@ -161,14 +161,29 @@ namespace lfs::core {
         if (res_rgb != nullptr && res_width > 0 && res_height > 0) {
             constexpr float kPi = 3.14159265358979323846f;
             constexpr float kHalfPi = 0.5f * kPi;
+            constexpr float kNadirFadeSpan = 0.3420201433256687f; // sin(20 deg)
+            constexpr float kShC0 = 0.28209479177387814f;
             float sin_el = x * res_u[0] + y * res_u[1] + z * res_u[2];
             sin_el = sin_el < -1.0f ? -1.0f : (sin_el > 1.0f ? 1.0f : sin_el);
+            const float dc0 = coeffs[0] * kShC0 + kSkyboxShColorOffset;
+            const float dc1 = coeffs[1] * kShC0 + kSkyboxShColorOffset;
+            const float dc2 = coeffs[2] * kShC0 + kSkyboxShColorOffset;
+            const float dc_max = dc0 > dc1 ? (dc0 > dc2 ? dc0 : dc2) : (dc1 > dc2 ? dc1 : dc2);
+            const float nadir_grey = dc_max <= 0.0f ? 0.0f : (dc_max < 0.20f ? dc_max : 0.20f);
+            if (sin_el <= -kNadirFadeSpan) {
+                out_rgb[0] = out_rgb[1] = out_rgb[2] = nadir_grey;
+                return;
+            }
             const float el = asinf(sin_el);
-            constexpr float kLowerTaperSpan = 0.30f; // ~17 deg smooth fade below res_el_min
-            const float taper_min = res_el_min - kLowerTaperSpan;
+            // When the residual map reaches the horizon (res_el_min <= 0), keep res_fade = 1
+            // across [-20 deg, 0 deg] so the lower-hemisphere blend fades monotonically to nadir_grey
+            // without a mid-band bump from residual taper fighting the nadir blend.
+            constexpr float kLowerTaperSpan = 0.30f;
+            const float taper_top = res_el_min <= 0.0f ? -0.36f : res_el_min;
+            const float taper_min = taper_top - kLowerTaperSpan;
             if (el > taper_min) {
                 float res_fade = 1.0f;
-                if (el < res_el_min) {
+                if (el < taper_top) {
                     const float t = (el - taper_min) / kLowerTaperSpan;
                     res_fade = t * t * (3.0f - 2.0f * t);
                 }
@@ -202,6 +217,18 @@ namespace lfs::core {
                                               w01 * res_rgb[i01 + c] + w11 * res_rgb[i11 + c]);
                 }
             }
+            out_rgb[0] = out_rgb[0] > 0.0f ? out_rgb[0] : 0.0f;
+            out_rgb[1] = out_rgb[1] > 0.0f ? out_rgb[1] : 0.0f;
+            out_rgb[2] = out_rgb[2] > 0.0f ? out_rgb[2] : 0.0f;
+            if (sin_el < 0.0f) {
+                float a = 1.0f + sin_el / kNadirFadeSpan;
+                a = a < 0.0f ? 0.0f : (a > 1.0f ? 1.0f : a);
+                a = a * a * (3.0f - 2.0f * a);
+                for (int c = 0; c < 3; ++c) {
+                    out_rgb[c] = nadir_grey * (1.0f - a) + a * out_rgb[c];
+                }
+            }
+            return;
         }
         out_rgb[0] = out_rgb[0] > 0.0f ? out_rgb[0] : 0.0f;
         out_rgb[1] = out_rgb[1] > 0.0f ? out_rgb[1] : 0.0f;

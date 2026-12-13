@@ -4361,7 +4361,7 @@ namespace lfs::vis {
         std::unique_ptr<lfs::training::PPISP> ppisp;
         std::unique_ptr<lfs::training::PPISPControllerPool> controller_pool;
         std::shared_ptr<const lfs::core::SkyboxSHSnapshot> early_stop_skybox;
-        bool early_stop_skybox_use_lidar = false;
+        lfs::core::SkyboxShellOptions early_stop_shell_opts;
         auto* trainer_mgr = services().trainerOrNull();
         lfs::training::Trainer* trainer = nullptr;
         if (trainer_mgr) {
@@ -4383,8 +4383,10 @@ namespace lfs::vis {
                 controller_pool = trainer->takePPISPControllerPool();
             }
             if (trainer && trainer->skybox_active()) {
-                early_stop_skybox = trainer->skybox_snapshot();
-                early_stop_skybox_use_lidar = trainer->getParams().optimization.use_lidar_priors;
+                if (trainer->getParams().optimization.export_sky_shell) {
+                    early_stop_skybox = trainer->skybox_snapshot();
+                    early_stop_shell_opts = trainer->export_shell_options();
+                }
             }
         }
 
@@ -4507,19 +4509,11 @@ namespace lfs::vis {
         if (!has_preserved_background && early_stop_skybox &&
             lfs::core::skybox_snapshot_is_non_black(*early_stop_skybox)) {
             try {
-                lfs::core::SkyboxShellOptions shell_opts =
-                    early_stop_skybox_use_lidar
-                        ? lfs::core::make_lidar_skybox_shell_options()
-                        : lfs::core::SkyboxShellOptions{};
-                const auto bounds = lfs::core::compute_skybox_shell_bounds(
-                    splat_data.get(), shell_opts, early_stop_skybox.get());
-                shell_opts.center = bounds.center;
-                shell_opts.radius = bounds.radius;
-                shell_opts.auto_center = false;
-                if (auto bg_shell = lfs::core::build_skybox_shell_splat_data(*early_stop_skybox, splat_data.get(), shell_opts)) {
+                if (auto bg_shell = lfs::core::build_skybox_shell_splat_data(*early_stop_skybox, splat_data.get(), early_stop_shell_opts)) {
                     const auto splat_allocator = makeViewerSplatTensorAllocator();
                     try {
-                        if (auto inside = lfs::core::with_splats_inside_skybox(*splat_data, bounds)) {
+                        const auto bounds = lfs::core::compute_skybox_shell_bounds_from_shell(*bg_shell);
+                        if (auto inside = bounds ? lfs::core::with_splats_inside_skybox(*splat_data, *bounds) : std::nullopt) {
                             *splat_data = std::move(*inside);
                             if (splat_allocator && !lfs::io::splatTensorsRendererReady(*splat_data)) {
                                 if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*splat_data, splat_allocator); !migrated) {

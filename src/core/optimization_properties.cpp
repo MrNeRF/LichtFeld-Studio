@@ -1162,6 +1162,12 @@ namespace lfs::core::param {
             .tooltip("training.tooltip.undistort")
             .flags(PROP_NEEDS_RESTART)
             .all_strategies()
+            .bool_prop(&OptimizationParameters::export_sky_shell,
+                       "export_sky_shell", "Export sky shell", d.export_sky_shell,
+                       "Export the learned skysphere as a separate Gaussian shell")
+            .locale("training_params.export_sky_shell")
+            .tooltip("training.tooltip.export_sky_shell")
+            .all_strategies()
             .enum_prop(&OptimizationParameters::bg_mode,
                        "bg_mode", "Background Mode", d.bg_mode,
                        {{"SolidColor", BackgroundMode::SolidColor, "training.options.bg.color", "solid_color"},

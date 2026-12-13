@@ -40,6 +40,7 @@
     7000,
     30000
   ],
+  "export_sky_shell": true,
   "exposure_correction_grid_start_iter": 1000,
   "flat_init": false,
   "flat_init_ratio": 0.05000000074505806,

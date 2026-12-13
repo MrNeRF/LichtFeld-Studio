@@ -70,6 +70,8 @@ namespace lfs::core::args {
             OptimizationCliBinding{"--max-screen-share", "max_screen_share", Float},
             OptimizationCliBinding{"--screen-share-penalty", "screen_share_penalty", Float},
             OptimizationCliBinding{"--no-edge-map", "use_edge_map", Bool, true},
+            OptimizationCliBinding{"--export-sky-shell", "export_sky_shell", Bool},
+            OptimizationCliBinding{"--no-export-sky-shell", "export_sky_shell", Bool, true},
             OptimizationCliBinding{"--bg-mode", "bg_mode", Enum, false,
                                    "; values: solidcolor, modulation, image, random, skysphere", "solid_color", "solidcolor"},
             OptimizationCliBinding{"--random", "random", Bool},
@@ -879,6 +881,10 @@ namespace {
             ::args::Flag no_lidar_solid_field(training_group, "no_lidar_solid_field", lfs::core::args::optimization_cli_help("--no-lidar-solid-field"), {"no-lidar-solid-field"});
             ::args::ValueFlag<float> lidar_solid_opacity(training_group, "weight", lfs::core::args::optimization_cli_help("--lidar-solid-opacity"), {"lidar-solid-opacity"});
             ::args::Flag no_edge_map(training_group, "no_edge_map", lfs::core::args::optimization_cli_help("--no-edge-map"), {"no-edge-map"});
+            ::args::Flag export_sky_shell(training_group, "export-sky-shell",
+                                          lfs::core::args::optimization_cli_help("--export-sky-shell"), {"export-sky-shell"});
+            ::args::Flag no_export_sky_shell(training_group, "no-export-sky-shell",
+                                             lfs::core::args::optimization_cli_help("--no-export-sky-shell"), {"no-export-sky-shell"});
             ::args::ValueFlag<std::string> bg_mode(training_group, "mode", lfs::core::args::optimization_cli_help("--bg-mode"), {"bg-mode"});
             ::args::ValueFlag<std::string> bg_color(training_group, "color", "solidcolor background color as #RRGGBB or (R,G,B) with 0-255 channels (default: #000000)", {"bg-color"});
             ::args::ValueFlag<std::string> bg_image_path(training_group, "path", "Background image path (required when --bg-mode image)", {"bg-image-path"});
@@ -1138,6 +1144,9 @@ namespace {
 
             if (keep_all_checkpoints && no_keep_all_checkpoints) {
                 return std::unexpected("--keep-all-checkpoints and --no-keep-all-checkpoints are mutually exclusive");
+            }
+            if (export_sky_shell && no_export_sky_shell) {
+                return std::unexpected("--export-sky-shell and --no-export-sky-shell are mutually exclusive");
             }
 
             if (cli_option_present({"-i", "--iter"}) && cli_option_present({"--steps-scaler"})) {
@@ -1871,6 +1880,8 @@ namespace {
                                         keep_all_checkpoints_flag = bool(keep_all_checkpoints),
                                         no_keep_all_checkpoints_flag = bool(no_keep_all_checkpoints),
                                         session_colors_flag = bool(session_colors),
+                                        export_shell = bool(export_sky_shell),
+                                        no_export_shell = bool(no_export_sky_shell),
                                         bg_mode_val = parsed_bg_mode,
                                         bg_color_val = parsed_bg_color,
                                         bg_image_path_val = cli_option_present({"--bg-image-path"}) ? std::optional<std::string>(::args::get(bg_image_path)) : std::optional<std::string>(),
@@ -2087,6 +2098,10 @@ namespace {
                 if (no_keep_all_checkpoints_flag)
                     opt.keep_all_checkpoints = false;
                 setFlag(session_colors_flag, opt.session_colors);
+                if (export_shell)
+                    opt.export_sky_shell = true;
+                if (no_export_shell)
+                    opt.export_sky_shell = false;
                 if (bg_mode_val) {
                     opt.bg_mode = *bg_mode_val;
                     opt.bg_modulation = *bg_mode_val == lfs::core::param::BackgroundMode::Modulation;
@@ -2226,6 +2241,7 @@ namespace {
                 note_opt("enable_save_eval_images", no_save_eval_images_flag);
                 note_opt("keep_all_checkpoints", keep_all_checkpoints_flag || no_keep_all_checkpoints_flag);
                 note_opt("session_colors", session_colors_flag);
+                note_opt("export_sky_shell", export_shell || no_export_shell);
                 note_opt("bg_mode", bg_mode_val.has_value());
                 note_opt("bg_modulation", bg_mode_val.has_value());
                 note_opt("bg_color", bg_color_val.has_value());

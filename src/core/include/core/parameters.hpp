@@ -376,6 +376,7 @@ namespace lfs::core {
             bool mip_filter = false;
 
             // Background settings for training
+            bool export_sky_shell = true;
             BackgroundMode bg_mode = BackgroundMode::SolidColor; // Which background mode to use
             std::array<float, 3> bg_color = {0.0f, 0.0f, 0.0f};  // RGB background color [0-1]
             std::filesystem::path bg_image_path = {};            // Custom background image path

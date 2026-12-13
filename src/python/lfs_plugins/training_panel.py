@@ -613,6 +613,8 @@ class TrainingPanel(Panel):
             return False
 
         mask_mode = params.mask_mode.value
+        bg_mode = getattr(params, "bg_mode", None)
+        bg_mode_value = getattr(bg_mode, "value", bg_mode)
         conditions = {
             "dep_mask_mode": mask_mode != 0,
             "dep_mask_segment": mask_mode in (1, 3),
@@ -634,6 +636,7 @@ class TrainingPanel(Panel):
             "dep_eval_mask": params.enable_eval and bool(params.eval_mask),
             "dep_eval_mask_splat": params.enable_eval and params.eval_mask.startswith("splat:"),
             "dep_eval_green_infill": _green_infill_option_visible(params),
+            "dep_bg_skysphere": bg_mode_value == 4,
         }
         return bool(conditions.get(str(condition_id), True))
 
@@ -799,6 +802,10 @@ class TrainingPanel(Panel):
         model.bind_func(
             "dep_bg_image",
             lambda: p() is not None and p().has_params() and p().bg_mode.value == 2,
+        )
+        model.bind_func(
+            "dep_bg_skysphere",
+            lambda: p() is not None and p().has_params() and p().bg_mode.value == 4,
         )
         model.bind_func(
             "has_bg_clear",

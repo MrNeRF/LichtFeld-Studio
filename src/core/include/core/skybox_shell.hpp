@@ -60,7 +60,10 @@ namespace lfs::core {
 
     struct SkyboxShellOptions {
         int subdivisions = 5; // Icosphere subdivisions (5 -> 10,242 splats, ~2.1 deg spacing)
-        float radius = 0.0f;  // <= 0 auto-fits outside the reference model and inside the far plane
+        // Residual skies bake a detail-adaptive cube quadtree shell instead of the
+        // icosphere. Requests for subdivisions <= 4 always keep the small icosphere.
+        bool adaptive = true;
+        float radius = 0.0f; // Optional lower bound for compatibility export
         std::array<float, 3> center{0.0f, 0.0f, 0.0f};
         bool auto_center = true;         // Derive shell center from reference_model when available
         int max_sh_degree = 3;           // SH degree of the generated SplatData (shN stays zero)
@@ -70,6 +73,7 @@ namespace lfs::core {
         float min_elevation_sin = -1.0f; // Keep vertices with dot(u, up_axis) >= min_elevation_sin (-1 = full 4pi)
         float min_auto_radius = 25.0f;   // Minimum auto-fit shell radius when radius <= 0
         Device device = Device::CUDA;    // Target tensor device
+        float camera_extent = 0.f;       // Maximum camera distance from center
     };
 
     // Returns standard LiDAR skybox shell options (watertight 4pi sphere so open street vistas
@@ -99,7 +103,8 @@ namespace lfs::core {
 
     // Recovers the enclosing sphere (center, radius) from an existing spherical or hemispherical
     // skybox shell SplatData via least-squares sphere fitting. Returns std::nullopt if the splats
-    // do not form a valid spherical shell (e.g., < 12 vertices or high radial residual).
+    // do not form a valid spherical shell (e.g., < 12 vertices or high radial residual). For an
+    // adaptive shell this is the leaf sphere; its backing lattice does not enter the fit.
     [[nodiscard]] LFS_CORE_API std::optional<SkyboxShellBounds> compute_skybox_shell_bounds_from_shell(
         const SplatData& skybox_shell);
 
@@ -147,8 +152,11 @@ namespace lfs::core {
         const SkyboxShellBounds& bounds,
         const glm::mat4& model_to_skybox = glm::mat4{1.0f});
 
-    // Generates a spherical geodesic Gaussian shell around the scene colored analytically from the
-    // learned SH skybox. Returns nullptr when the skybox is black or invalid.
+    // Generates a Gaussian shell around the scene colored from the learned sky. Residual skies
+    // yield a 2:1-balanced cube quadtree that follows the sky's detail (at most ~190k SH0
+    // splats): tight leaves on the shell radius and a watertight base lattice at 1.25 times
+    // that radius behind them. SH-only skies yield a geodesic icosphere. Returns nullptr when
+    // the skybox is black or invalid.
     [[nodiscard]] LFS_CORE_API std::unique_ptr<SplatData> build_skybox_shell_splat_data(
         const SkyboxSHSnapshot& snapshot,
         const SplatData* reference_model = nullptr,

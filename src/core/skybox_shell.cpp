@@ -11,11 +11,15 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <limits>
+#include <queue>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -27,6 +31,27 @@ namespace lfs::core {
         constexpr float kMinAutoRadius = 25.0f;
         constexpr float kMaxAutoRadius = 15000.0f;
         constexpr size_t kMaxBoundsSamples = 65536;
+        constexpr double kMaxLowParallaxRadius = 2500.0;
+
+        constexpr int kAdaptiveBaseSide = 32;
+        constexpr int kAdaptiveMaxSide = 512;
+        constexpr size_t kAdaptiveLeafBudget = 140000;
+        constexpr float kAdaptiveDetailThreshold = 0.004f;
+        // Tangent sigmas in half-cell units. The leaves stay tight to keep their detail and let up
+        // to 6 % through where cells meet (9 % at the cube corners). The base lattice behind them
+        // is wide enough to be watertight by itself, also across level changes and cube seams.
+        constexpr double kAdaptiveOverlap = 1.3;
+        constexpr double kAdaptiveBackingOverlap = 2.1;
+        // Splats blend by view depth, not by distance. The backing lattice sits far enough out to
+        // sort behind every leaf it overlaps for fields of view up to about 100 degrees.
+        constexpr double kAdaptiveBackingRadius = 1.25;
+        constexpr double kAdaptiveNormalRatio = 0.02;
+        // Three cells meet at a cube corner instead of four; a small cap closes that vertex.
+        constexpr double kAdaptiveCornerCapScale = 0.6;
+        constexpr float kAdaptiveSkyWeight = 1.25f;
+        constexpr float kAdaptiveNadirWeight = 0.5f;
+        constexpr float kAdaptiveSkyElevationSin = -0.17f;
+        constexpr float kAdaptiveNadirElevationSin = -0.25f;
 
         struct IcosphereMesh {
             std::vector<glm::vec3> vertices;
@@ -117,20 +142,10 @@ namespace lfs::core {
             return glm::normalize(glm::quat_cast(glm::mat3(t1, glm::cross(n, t1), n)));
         }
 
-        [[nodiscard]] float fallback_auto_radius(const SplatData* ref) noexcept {
-            const float scale = ref ? ref->get_scene_scale() : 10.0f;
-            return std::clamp(std::max(scale * 8.0f, kMinAutoRadius), kMinAutoRadius, kMaxAutoRadius);
-        }
-
-        void compute_reference_bounds(const SplatData* ref, const SkyboxShellOptions& options,
-                                      glm::vec3& out_center, float& out_radius) {
-            out_center = glm::vec3(options.center[0], options.center[1], options.center[2]);
-            out_radius = options.radius;
-            if (!ref || ref->size() == 0 || !ref->means().is_valid()) {
-                if (out_radius <= 0.0f)
-                    out_radius = fallback_auto_radius(ref);
-                return;
-            }
+        [[nodiscard]] glm::vec3 compute_reference_center(const SplatData* ref, const SkyboxShellOptions& options) {
+            glm::vec3 out_center(options.center[0], options.center[1], options.center[2]);
+            if (!options.auto_center || !ref || ref->size() == 0 || !ref->means().is_valid())
+                return out_center;
 
             const Tensor means_cpu = ref->means().device() == Device::CPU ? ref->means().contiguous()
                                                                           : ref->means().cpu().contiguous();
@@ -141,7 +156,7 @@ namespace lfs::core {
             if (ref->has_deleted_mask()) {
                 deleted_cpu = ref->deleted().device() == Device::CPU ? ref->deleted().contiguous()
                                                                      : ref->deleted().cpu().contiguous();
-                if (deleted_cpu.numel() >= n)
+                if (deleted_cpu.numel() >= n && deleted_cpu.dtype() == DataType::Bool)
                     deleted_ptr = deleted_cpu.ptr<bool>();
             }
 
@@ -155,37 +170,18 @@ namespace lfs::core {
                 if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z))
                     pts.push_back(p);
             }
-            if (pts.empty()) {
-                if (out_radius <= 0.0f)
-                    out_radius = fallback_auto_radius(ref);
-                return;
-            }
-
-            auto percentile = [](std::vector<float>& vals, const double q) -> float {
-                const size_t idx = std::min(vals.size() - 1,
-                                            static_cast<size_t>(std::floor(q * static_cast<double>(vals.size() - 1))));
-                std::nth_element(vals.begin(), vals.begin() + static_cast<std::ptrdiff_t>(idx), vals.end());
-                return vals[idx];
-            };
+            if (pts.empty())
+                return out_center;
 
             std::vector<float> buf(pts.size());
-            if (options.auto_center) {
-                for (int axis = 0; axis < 3; ++axis) {
-                    for (size_t i = 0; i < pts.size(); ++i)
-                        buf[i] = pts[i][axis];
-                    out_center[axis] = percentile(buf, 0.5);
-                }
-            }
-            if (out_radius <= 0.0f) {
-                const float min_r = std::clamp(options.min_auto_radius, kMinAutoRadius, kMaxAutoRadius);
+            const size_t mid = pts.size() / 2;
+            for (int axis = 0; axis < 3; ++axis) {
                 for (size_t i = 0; i < pts.size(); ++i)
-                    buf[i] = glm::length(pts[i] - out_center);
-                const float p995 = percentile(buf, 0.995);
-                const float p999 = percentile(buf, 0.999);
-                const float raw_radius = std::max({p995 * 2.5f, p999 * 1.35f,
-                                                   std::max(ref->get_scene_scale(), 0.0f) * 8.0f, min_r});
-                out_radius = std::clamp(raw_radius, min_r, kMaxAutoRadius);
+                    buf[i] = pts[i][axis];
+                std::nth_element(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(mid), buf.end());
+                out_center[axis] = buf[mid];
             }
+            return out_center;
         }
 
         [[nodiscard]] glm::vec3 normalized_up_axis(const std::array<float, 3>& raw_up) noexcept {
@@ -383,6 +379,625 @@ namespace lfs::core {
             }
         }
 
+        namespace cube_math {
+            struct Dir {
+                float x, y, z;
+            };
+            struct Face {
+                int f;
+                float u, v;
+            };
+            struct Taps {
+                int count = 0;
+                int index[4]{};
+                float weight[4]{};
+                void add(const int i, const float w) noexcept {
+                    if (w <= 0.0f)
+                        return;
+                    for (int j = 0; j < count; ++j) {
+                        if (index[j] == i) {
+                            weight[j] += w;
+                            return;
+                        }
+                    }
+                    index[count] = i;
+                    weight[count++] = w;
+                }
+            };
+
+            [[nodiscard]] Dir unit(const Dir d) noexcept {
+                const float a = 1.0f / std::sqrt(std::max(1.0e-30f, d.x * d.x + d.y * d.y + d.z * d.z));
+                return {a * d.x, a * d.y, a * d.z};
+            }
+            [[nodiscard]] Dir direction(const int f, const float s, const float t) noexcept {
+                switch (f) {
+                case 0: return {1.0f, -t, -s};
+                case 1: return {-1.0f, -t, s};
+                case 2: return {s, 1.0f, t};
+                case 3: return {s, -1.0f, -t};
+                case 4: return {s, -t, 1.0f};
+                default: return {-s, -t, -1.0f};
+                }
+            }
+            [[nodiscard]] float st(const int x, const int n) noexcept {
+                return (2.0f * static_cast<float>(x) + 1.0f) / static_cast<float>(n) - 1.0f;
+            }
+            [[nodiscard]] Dir texel(const int i, const int n) noexcept {
+                return unit(direction(i / (n * n), st(i % n, n), st((i / n) % n, n)));
+            }
+            [[nodiscard]] Face project_on(const Dir d, const int f) noexcept {
+                float s = 0.0f, t = 0.0f, a = 0.0f;
+                switch (f) {
+                case 0:
+                    s = -d.z;
+                    t = -d.y;
+                    a = d.x;
+                    break;
+                case 1:
+                    s = d.z;
+                    t = -d.y;
+                    a = -d.x;
+                    break;
+                case 2:
+                    s = d.x;
+                    t = d.z;
+                    a = d.y;
+                    break;
+                case 3:
+                    s = d.x;
+                    t = -d.z;
+                    a = -d.y;
+                    break;
+                case 4:
+                    s = d.x;
+                    t = -d.y;
+                    a = d.z;
+                    break;
+                default:
+                    s = -d.x;
+                    t = -d.y;
+                    a = -d.z;
+                    break;
+                }
+                const float k = 0.5f / std::max(1.0e-12f, a);
+                return {f, 0.5f + k * s, 0.5f + k * t};
+            }
+            [[nodiscard]] Face project(const Dir d) noexcept {
+                const float x = std::fabs(d.x), y = std::fabs(d.y), z = std::fabs(d.z);
+                return project_on(d, x >= y && x >= z ? (d.x < 0.0f) : y >= z ? 2 + (d.y < 0.0f)
+                                                                              : 4 + (d.z < 0.0f));
+            }
+            [[nodiscard]] int coord(const float u, const int n) noexcept {
+                return u <= 0.0f ? 0 : (u >= 1.0f ? n - 1 : static_cast<int>(u * static_cast<float>(n)));
+            }
+            [[nodiscard]] int nearest(const Face p, const int n) noexcept {
+                return (p.f * n + coord(p.v, n)) * n + coord(p.u, n);
+            }
+            [[nodiscard]] float solid_angle(const float s, const float t) noexcept {
+                const float r = 1.0f + s * s + t * t;
+                return 1.0f / (r * std::sqrt(r));
+            }
+            [[nodiscard]] Taps reduction(const int parent, const int n) noexcept {
+                const int m = n / 2;
+                const int x = 2 * (parent % m);
+                const int y = 2 * (parent / m);
+                Taps taps{};
+                float sum = 0.0f;
+                for (int j = 0; j < 4; ++j) {
+                    const int u = x + (j & 1);
+                    const int v = y + (j >> 1);
+                    const float w = solid_angle(st(u, n), st(v, n));
+                    taps.add(v * n + u, w);
+                    sum += w;
+                }
+                for (int j = 0; j < taps.count; ++j)
+                    taps.weight[j] /= sum;
+                return taps;
+            }
+        } // namespace cube_math
+
+        struct SkyPyramid {
+            int base = 0;
+            // rgb[l][3 * ((face * n + y) * n + x)] with n = base << l.
+            std::vector<std::vector<float>> rgb;
+
+            [[nodiscard]] int side(const size_t level) const noexcept { return base << level; }
+            [[nodiscard]] size_t finest() const noexcept { return rgb.size() - 1; }
+        };
+
+        [[nodiscard]] glm::dvec3 cube_direction(const int face, const double s, const double t) noexcept {
+            const auto d = cube_math::direction(face, static_cast<float>(s), static_cast<float>(t));
+            return glm::normalize(glm::dvec3(d.x, d.y, d.z));
+        }
+
+        // Resamples a residual sky onto a solid-angle-weighted cube mip pyramid for quadtree refinement.
+        [[nodiscard]] std::optional<SkyPyramid> make_sky_pyramid(const SkyboxSHSnapshot& snapshot) {
+            if (!snapshot.has_residual())
+                return std::nullopt;
+
+            const int source_side =
+                static_cast<int>(std::bit_ceil(static_cast<unsigned>(std::max(snapshot.res_width / 4, 1))));
+            const int max_side = std::clamp(source_side, 64, kAdaptiveMaxSide);
+            SkyPyramid pyramid{.base = kAdaptiveBaseSide};
+            for (int n = kAdaptiveBaseSide; n <= max_side; n *= 2)
+                pyramid.rgb.emplace_back(18ull * n * n);
+
+            auto& top = pyramid.rgb.back();
+            for (int i = 0; i < 6 * max_side * max_side; ++i) {
+                const auto d = cube_math::texel(i, max_side);
+                const auto rgb = eval_skybox_sh_rgb(snapshot, d.x, d.y, d.z);
+                std::copy(rgb.begin(), rgb.end(), top.begin() + 3 * static_cast<size_t>(i));
+            }
+            for (size_t l = pyramid.finest(); l-- > 0;) {
+                const int n = pyramid.side(l);
+                const int child_n = 2 * n;
+                const auto& fine = pyramid.rgb[l + 1];
+                auto& coarse = pyramid.rgb[l];
+                for (int f = 0; f < 6; ++f) {
+                    for (int cell = 0; cell < n * n; ++cell) {
+                        const auto taps = cube_math::reduction(cell, child_n);
+                        float* const out = coarse.data() + 3 * (static_cast<size_t>(f) * n * n + cell);
+                        for (int j = 0; j < taps.count; ++j) {
+                            const float* const in =
+                                fine.data() + 3 * (static_cast<size_t>(f) * child_n * child_n + taps.index[j]);
+                            for (int c = 0; c < 3; ++c)
+                                out[c] += taps.weight[j] * in[c];
+                        }
+                    }
+                }
+            }
+            return pyramid;
+        }
+
+        struct ShellSplat {
+            glm::dvec3 direction{0.0};
+            glm::dvec3 axis1{0.0};
+            double extent1 = 0.0; // tangent half-extents on the unit sphere
+            double extent2 = 0.0;
+            bool backing = false;
+            std::array<float, 3> rgb{};
+        };
+
+        // Detail-adaptive cube quadtree over the sky pyramid. Leaves differ by at most one level
+        // from every edge and corner neighbor, also across cube seams.
+        class ShellQuadtree {
+        public:
+            ShellQuadtree(const SkyPyramid& pyramid, const glm::vec3& up, const float min_elevation_sin)
+                : pyramid_(pyramid),
+                  up_(up),
+                  min_elevation_sin_(min_elevation_sin),
+                  leaves_(6ull * pyramid.base * pyramid.base) {
+                const size_t finest = pyramid_.finest();
+                split_.resize(finest);
+                detail_.resize(finest);
+                for (size_t l = 0; l < finest; ++l) {
+                    const size_t cells = 6ull * pyramid_.side(l) * pyramid_.side(l);
+                    split_[l].assign(cells, 0);
+                    detail_[l].assign(cells, 0.0f);
+                }
+                compute_detail();
+            }
+
+            void refine(const size_t leaf_budget) {
+                for (int i = 0; !split_.empty() && i < 6 * pyramid_.base * pyramid_.base; ++i)
+                    enqueue(0, i);
+                while (!queue_.empty() && leaves_ < leaf_budget) {
+                    const auto [priority, level_key, cell_key] = queue_.top();
+                    queue_.pop();
+                    const size_t l = static_cast<size_t>(-level_key);
+                    const int cell = -cell_key;
+                    if (split_[l][cell])
+                        continue;
+                    split_node(l, cell);
+                    // A level change next to detail would let the coarser neighbor bleed over it,
+                    // so the ring around each detailed cell is refined with it.
+                    const int n = pyramid_.side(l);
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            const int m = neighbor(n, cell, dx, dy);
+                            if (m >= 0 && m != cell && !split_[l][m] && !below_cutoff(l, m))
+                                split_node(l, m);
+                        }
+                    }
+                }
+            }
+
+            [[nodiscard]] std::vector<ShellSplat> splats() const {
+                std::vector<ShellSplat> out;
+                out.reserve(leaves_ + 6ull * pyramid_.base * pyramid_.base + 8);
+                for (size_t l = 0; l <= pyramid_.finest(); ++l) {
+                    const int n = pyramid_.side(l);
+                    for (int cell = 0; cell < 6 * n * n; ++cell) {
+                        if (below_cutoff(l, cell))
+                            continue;
+                        if (is_leaf(l, cell))
+                            out.push_back(leaf_splat(l, cell));
+                    }
+                }
+                const int base = pyramid_.side(0);
+                for (int cell = 0; cell < 6 * base * base; ++cell) {
+                    if (below_cutoff(0, cell))
+                        continue;
+                    out.push_back(leaf_splat(0, cell));
+                    out.back().backing = true;
+                }
+                append_corner_caps(out);
+                return out;
+            }
+
+        private:
+            using QueueEntry = std::tuple<float, int, int>;
+
+            [[nodiscard]] static int neighbor(const int n, const int cell, const int dx, const int dy) noexcept {
+                const int f = cell / (n * n), y = (cell / n) % n, x = cell % n;
+                const int nx = x + dx, ny = y + dy;
+                const bool out_x = nx < 0 || nx >= n, out_y = ny < 0 || ny >= n;
+                if (!out_x && !out_y)
+                    return (f * n + ny) * n + nx;
+                if (out_x && out_y)
+                    return -1; // Three faces meet at a cube corner: no diagonal neighbor exists.
+                return cube_math::nearest(cube_math::project(cube_math::direction(f, cube_math::st(nx, n), cube_math::st(ny, n))), n);
+            }
+
+            [[nodiscard]] static int parent(const int n, const int cell) noexcept {
+                const int f = cell / (n * n), y = (cell / n) % n, x = cell % n, m = n / 2;
+                return (f * m + y / 2) * m + x / 2;
+            }
+
+            [[nodiscard]] static int child(const int n, const int cell, const int j) noexcept {
+                const int f = cell / (n * n), y = (cell / n) % n, x = cell % n, m = 2 * n;
+                return (f * m + 2 * y + (j >> 1)) * m + 2 * x + (j & 1);
+            }
+
+            [[nodiscard]] bool exists(const size_t l, const int cell) const noexcept {
+                return l == 0 || split_[l - 1][parent(pyramid_.side(l), cell)];
+            }
+
+            [[nodiscard]] bool is_leaf(const size_t l, const int cell) const noexcept {
+                return exists(l, cell) && (l == pyramid_.finest() || !split_[l][cell]);
+            }
+
+            [[nodiscard]] bool below_cutoff(const size_t l, const int cell) const noexcept {
+                if (min_elevation_sin_ <= -1.0f)
+                    return false;
+                const int n = pyramid_.side(l);
+                const int f = cell / (n * n), y = (cell / n) % n, x = cell % n;
+                const double h = 1.0 / n, sc = (2 * x + 1) * h - 1.0, tc = (2 * y + 1) * h - 1.0;
+                const glm::dvec3 up(up_);
+                double highest = glm::dot(cube_direction(f, sc, tc), up);
+                for (int j = 0; j < 4; ++j)
+                    highest = std::max(highest, glm::dot(cube_direction(f, sc + ((j & 1) ? h : -h),
+                                                                        tc + ((j >> 1) ? h : -h)),
+                                                         up));
+                return highest < min_elevation_sin_;
+            }
+
+            // Largest displayed color step between a node and anything it averages.
+            void compute_detail() {
+                for (size_t l = pyramid_.finest(); l-- > 0;) {
+                    const int n = pyramid_.side(l);
+                    const auto& own = pyramid_.rgb[l];
+                    const auto& fine = pyramid_.rgb[l + 1];
+                    for (int cell = 0; cell < 6 * n * n; ++cell) {
+                        float detail = 0.0f;
+                        for (int j = 0; j < 4; ++j) {
+                            const int c = child(n, cell, j);
+                            for (int ch = 0; ch < 3; ++ch)
+                                detail = std::max(detail, std::abs(std::clamp(own[3 * cell + ch], 0.0f, 1.0f) -
+                                                                   std::clamp(fine[3 * c + ch], 0.0f, 1.0f)));
+                            if (l + 1 < pyramid_.finest())
+                                detail = std::max(detail, detail_[l + 1][c]);
+                        }
+                        detail_[l][cell] = std::isfinite(detail) ? detail : 0.0f;
+                    }
+                }
+            }
+
+            void enqueue(const size_t l, const int cell) {
+                const float detail = detail_[l][cell];
+                if (detail < kAdaptiveDetailThreshold || below_cutoff(l, cell))
+                    return;
+                const int n = pyramid_.side(l);
+                const int f = cell / (n * n), y = (cell / n) % n, x = cell % n;
+                const float s = cube_math::st(x, n), t = cube_math::st(y, n);
+                const float elevation = static_cast<float>(glm::dot(cube_direction(f, s, t), glm::dvec3(up_)));
+                const float weight = elevation >= kAdaptiveSkyElevationSin
+                                         ? kAdaptiveSkyWeight
+                                         : (elevation < kAdaptiveNadirElevationSin ? kAdaptiveNadirWeight : 1.0f);
+                const float area = cube_math::solid_angle(s, t) * 4.0f / (static_cast<float>(n) * static_cast<float>(n));
+                // Negated keys make the max-heap pop equal priorities coarse-first in index order.
+                queue_.emplace(detail * weight * area, -static_cast<int>(l), -cell);
+            }
+
+            void split_node(const size_t l, const int cell) {
+                assert(exists(l, cell) && !split_[l][cell]);
+                split_[l][cell] = 1;
+                leaves_ += 3;
+                const int n = pyramid_.side(l);
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        if (const int m = neighbor(n, cell, dx, dy); m >= 0 && m != cell)
+                            ensure_exists(l, m);
+                    }
+                }
+                if (l + 1 < pyramid_.finest()) {
+                    for (int j = 0; j < 4; ++j)
+                        enqueue(l + 1, child(n, cell, j));
+                }
+            }
+
+            void ensure_exists(const size_t l, const int cell) {
+                if (l == 0)
+                    return;
+                const int p = parent(pyramid_.side(l), cell);
+                if (split_[l - 1][p])
+                    return;
+                ensure_exists(l - 1, p);
+                split_node(l - 1, p);
+            }
+
+            [[nodiscard]] ShellSplat leaf_splat(const size_t l, const int cell) const {
+                const int n = pyramid_.side(l);
+                const int f = cell / (n * n), y = (cell / n) % n, x = cell % n;
+                const double h = 1.0 / n, sc = (2 * x + 1) * h - 1.0, tc = (2 * y + 1) * h - 1.0;
+                const glm::dvec3 u = cube_direction(f, sc, tc);
+                glm::dvec3 vs = 0.5 * (cube_direction(f, sc + h, tc) - cube_direction(f, sc - h, tc));
+                glm::dvec3 vt = 0.5 * (cube_direction(f, sc, tc + h) - cube_direction(f, sc, tc - h));
+                vs -= glm::dot(vs, u) * u;
+                vt -= glm::dot(vt, u) * u;
+
+                // The cell is the parallelogram +-vs +-vt. Its covariance vs vs^T + vt vt^T, taken in
+                // the tangent basis (b1, b2), gives the ellipse axes even where the cell is skewed.
+                const glm::dvec3 b1 = glm::normalize(vs);
+                const glm::dvec3 b2 = glm::cross(u, b1);
+                const double sx = glm::length(vs), tx = glm::dot(vt, b1), ty = glm::dot(vt, b2);
+                const double a = sx * sx + tx * tx, b = tx * ty, c = ty * ty;
+                const double mean = 0.5 * (a + c), spread = std::hypot(0.5 * (a - c), b);
+                const double angle = 0.5 * std::atan2(2.0 * b, a - c);
+
+                ShellSplat splat;
+                splat.direction = u;
+                splat.axis1 = std::cos(angle) * b1 + std::sin(angle) * b2;
+                splat.extent1 = std::sqrt(mean + spread);
+                splat.extent2 = std::sqrt(std::max(mean - spread, 0.0));
+                const float* const rgb = pyramid_.rgb[l].data() + 3 * static_cast<size_t>(cell);
+                splat.rgb = {rgb[0], rgb[1], rgb[2]};
+                return splat;
+            }
+
+            void append_corner_caps(std::vector<ShellSplat>& out) const {
+                for (int corner = 0; corner < 8; ++corner) {
+                    const cube_math::Dir d{(corner & 1) ? 1.0f : -1.0f, (corner & 2) ? 1.0f : -1.0f, (corner & 4) ? 1.0f : -1.0f};
+                    const glm::dvec3 u = glm::normalize(glm::dvec3(d.x, d.y, d.z));
+                    if (glm::dot(u, glm::dvec3(up_)) < min_elevation_sin_)
+                        continue;
+                    ShellSplat cap;
+                    for (int axis = 0; axis < 3; ++axis) {
+                        const float along = axis == 0 ? d.x : (axis == 1 ? d.y : d.z);
+                        const int cell = cube_math::nearest(cube_math::project_on(d, axis * 2 + (along < 0.0f)), pyramid_.side(0));
+                        const ShellSplat base = leaf_splat(0, cell);
+                        for (int c = 0; c < 3; ++c)
+                            cap.rgb[c] += base.rgb[c] / 3.0f;
+                        cap.extent1 = cap.extent2 = kAdaptiveCornerCapScale * base.extent2;
+                    }
+                    cap.backing = true;
+                    cap.direction = u;
+                    cap.axis1 = glm::normalize(glm::cross(u, glm::dvec3(0.0, 0.0, 1.0)));
+                    out.push_back(cap);
+                }
+            }
+
+            const SkyPyramid& pyramid_;
+            glm::vec3 up_;
+            float min_elevation_sin_;
+            size_t leaves_;
+            std::vector<std::vector<uint8_t>> split_;
+            std::vector<std::vector<float>> detail_;
+            std::priority_queue<QueueEntry> queue_;
+        };
+
+        // Algebraic least-squares sphere fit in centroid-shifted coordinates q = p - mean_pt:
+        //   2 * d . q + w = |q|^2, where d = center - mean_pt and w = R^2 - |d|^2.
+        // Recovers the exact center for both full geodesic spheres and upper hemispheres.
+        [[nodiscard]] std::optional<glm::dvec3> fit_sphere_center(const std::vector<glm::dvec3>& pts) {
+            glm::dvec3 mean_pt(0.0);
+            for (const auto& p : pts)
+                mean_pt += p;
+            mean_pt /= static_cast<double>(pts.size());
+
+            double A[4][4]{};
+            double b[4]{};
+            for (const auto& p : pts) {
+                const glm::dvec3 q = p - mean_pt;
+                const double q2 = glm::dot(q, q);
+                const double row[4] = {2.0 * q.x, 2.0 * q.y, 2.0 * q.z, 1.0};
+                for (int r = 0; r < 4; ++r) {
+                    b[r] += row[r] * q2;
+                    for (int c = r; c < 4; ++c)
+                        A[r][c] += row[r] * row[c];
+                }
+            }
+            for (int r = 0; r < 4; ++r) {
+                for (int c = 0; c < r; ++c)
+                    A[r][c] = A[c][r];
+            }
+
+            // Gaussian elimination with partial pivoting.
+            for (int p = 0; p < 4; ++p) {
+                int best = p;
+                double best_abs = std::abs(A[p][p]);
+                for (int r = p + 1; r < 4; ++r) {
+                    const double v = std::abs(A[r][p]);
+                    if (v > best_abs) {
+                        best_abs = v;
+                        best = r;
+                    }
+                }
+                if (!std::isfinite(best_abs) || best_abs <= 1e-10)
+                    return std::nullopt;
+                if (best != p) {
+                    for (int c = p; c < 4; ++c)
+                        std::swap(A[p][c], A[best][c]);
+                    std::swap(b[p], b[best]);
+                }
+                const double inv_piv = 1.0 / A[p][p];
+                for (int r = p + 1; r < 4; ++r) {
+                    const double f = A[r][p] * inv_piv;
+                    for (int c = p; c < 4; ++c)
+                        A[r][c] -= f * A[p][c];
+                    b[r] -= f * b[p];
+                }
+            }
+            double x[4]{};
+            for (int r = 3; r >= 0; --r) {
+                double s = b[r];
+                for (int c = r + 1; c < 4; ++c)
+                    s -= A[r][c] * x[c];
+                x[r] = s / A[r][r];
+                if (!std::isfinite(x[r]))
+                    return std::nullopt;
+            }
+
+            const double r2 = x[3] + x[0] * x[0] + x[1] * x[1] + x[2] * x[2];
+            if (!std::isfinite(r2) || r2 <= 1e-6)
+                return std::nullopt;
+            return mean_pt + glm::dvec3(x[0], x[1], x[2]);
+        }
+
+        // Robust foreground reach from `center`: every ordinary row plus its 3-sigma footprint,
+        // with isolated floaters limited by the same tail margin as the reference bounds.
+        [[nodiscard]] std::optional<double> foreground_reach(const SplatData* reference_model, const glm::vec3& center) {
+            if (!reference_model || !reference_model->size())
+                return 0.0;
+            const auto means = reference_model->means().cpu().contiguous();
+            const auto scales = reference_model->scaling_raw().cpu().contiguous();
+            if (reference_model->has_deleted_mask()) {
+                const auto& del = reference_model->deleted();
+                if (!del.is_valid() || del.dtype() != DataType::Bool || del.ndim() != 1 ||
+                    static_cast<size_t>(del.numel()) != static_cast<size_t>(reference_model->size())) {
+                    LOG_WARN("Cannot export sky shell with an invalid deletion mask");
+                    return std::nullopt;
+                }
+            }
+            std::vector<double> reaches;
+            reaches.reserve(reference_model->size());
+            const auto deleted = reference_model->has_deleted_mask() ? reference_model->deleted().cpu().contiguous() : Tensor{};
+            for (size_t i = 0; i < size_t(reference_model->size()); ++i) {
+                if (deleted.is_valid() && deleted.ptr<bool>()[i])
+                    continue;
+                const float* p = means.ptr<float>() + 3 * i;
+                const float* s = scales.ptr<float>() + 3 * i;
+                if (!std::isfinite(s[0]) || !std::isfinite(s[1]) || !std::isfinite(s[2]))
+                    continue;
+                const double sigma = std::exp(double(std::max({s[0], s[1], s[2]})));
+                const double reach = std::hypot(double(p[0]) - center.x, double(p[1]) - center.y,
+                                                double(p[2]) - center.z) +
+                                     3. * sigma;
+                if (std::isfinite(reach))
+                    reaches.push_back(reach);
+            }
+            if (reaches.empty())
+                return 0.0;
+            const double maximum = *std::max_element(reaches.begin(), reaches.end());
+            const auto tail = reaches.begin() + static_cast<std::ptrdiff_t>(.999 * (reaches.size() - 1));
+            std::nth_element(reaches.begin(), tail, reaches.end());
+            return std::min(maximum, 1.35 * *tail);
+        }
+
+        // Shell radius outside every camera and the foreground reach. `normal_reach` is the radial
+        // 1-sigma thickness of the shell splats as a fraction of the radius. An automatic radius
+        // also moves far enough from the capture path to keep the sky's parallax low, and stays
+        // within kMaxAutoRadius so one misregistered camera cannot push the sky past the far plane.
+        [[nodiscard]] std::optional<float> shell_radius(const SkyboxShellOptions& options, const double extent,
+                                                        const double normal_reach) {
+            if (!(3. * normal_reach < 1.) || !std::isfinite(extent) || !std::isfinite(options.radius) ||
+                !std::isfinite(options.camera_extent) || options.camera_extent < 0.f ||
+                !std::isfinite(options.min_auto_radius))
+                return std::nullopt;
+            const double margin = 1.1 / (1. - 3. * normal_reach);
+            const double auto_radius = std::clamp(margin * std::max(extent, double(options.camera_extent)),
+                                                  double(kMinAutoRadius), double(kMaxAutoRadius));
+            float radius = std::max({options.radius, options.min_auto_radius, float(auto_radius)});
+            if (!(options.radius > 0.f)) {
+                // Keep low-parallax sky push bounded by kMaxLowParallaxRadius while preserving the
+                // 1.35 * extent clearance up to kMaxAutoRadius so the 0.82 R contraction trigger
+                // stays outside ordinary far geometry on large scenes.
+                const double low_parallax = std::min(20. * double(options.camera_extent), kMaxLowParallaxRadius);
+                const double fg_clearance = std::clamp(1.35 * extent, double(kMinAutoRadius), double(kMaxAutoRadius));
+                radius = std::max({radius, float(low_parallax), float(fg_clearance)});
+            }
+            if (!std::isfinite(radius) || radius <= 0.f)
+                return std::nullopt;
+            return radius;
+        }
+
+        [[nodiscard]] std::unique_ptr<SplatData> make_shell_splat_data(
+            const std::vector<float>& means, const std::vector<float>& sh0, const std::vector<float>& scaling,
+            const std::vector<float>& rotation, const float raw_opacity, const float radius,
+            const SplatData* reference_model, const SkyboxShellOptions& options) {
+            const size_t n = means.size() / 3;
+            const int sh_degree = std::clamp(reference_model ? reference_model->get_max_sh_degree() : options.max_sh_degree,
+                                             0, kSkyboxShMaxDegree);
+            const size_t sh_rest_coeffs = sh_degree > 0 ? static_cast<size_t>((sh_degree + 1) * (sh_degree + 1) - 1) : 0;
+            return std::make_unique<SplatData>(
+                sh_degree,
+                Tensor::from_vector(means, TensorShape({n, 3}), options.device),
+                Tensor::from_vector(sh0, TensorShape({n, 1, 3}), options.device),
+                Tensor::zeros(TensorShape({n, sh_rest_coeffs, 3}), options.device),
+                Tensor::from_vector(scaling, TensorShape({n, 3}), options.device),
+                Tensor::from_vector(rotation, TensorShape({n, 4}), options.device),
+                Tensor::full(TensorShape({n, 1}), raw_opacity, options.device),
+                reference_model ? reference_model->get_scene_scale() : radius,
+                SplatData::ShNLayout::Canonical);
+        }
+
+        [[nodiscard]] std::unique_ptr<SplatData> build_adaptive_shell(
+            const SkyPyramid& pyramid, const SkyboxSHSnapshot& snapshot, const SplatData* reference_model,
+            const SkyboxShellOptions& options, const glm::vec3& center, const double extent) {
+            ShellQuadtree tree(pyramid, normalized_up_axis(snapshot.up_axis), options.min_elevation_sin);
+            tree.refine(kAdaptiveLeafBudget);
+            const auto splats = tree.splats();
+            if (splats.empty())
+                return nullptr;
+
+            double widest = 0.0;
+            for (const auto& splat : splats)
+                widest = std::max(widest, splat.extent2);
+            const auto radius = shell_radius(options, extent, kAdaptiveNormalRatio * kAdaptiveOverlap * widest);
+            if (!radius)
+                return nullptr;
+
+            const size_t n = splats.size();
+            std::vector<float> means(n * 3), sh0(n * 3), scaling(n * 3), rotation(n * 4);
+            for (size_t i = 0; i < n; ++i) {
+                const auto& splat = splats[i];
+                const double r = *radius * (splat.backing ? kAdaptiveBackingRadius : 1.0);
+                const double overlap = splat.backing ? kAdaptiveBackingOverlap : kAdaptiveOverlap;
+                const glm::dvec3 p = glm::dvec3(center) + r * splat.direction;
+                const double sigma1 = std::max(overlap * r * splat.extent1, 1e-4);
+                const double sigma2 = std::max(overlap * r * splat.extent2, 1e-4);
+                const double sigma_n = std::max(kAdaptiveNormalRatio * std::min(sigma1, sigma2), 1e-5);
+                const glm::dvec3 axis2 = glm::cross(splat.direction, splat.axis1);
+                const glm::quat q = glm::normalize(glm::quat_cast(
+                    glm::mat3(glm::vec3(splat.axis1), glm::vec3(axis2), glm::vec3(splat.direction))));
+                for (int c = 0; c < 3; ++c) {
+                    means[i * 3 + c] = static_cast<float>(p[c]);
+                    const float cv = (std::isfinite(splat.rgb[c]) && splat.rgb[c] > 0.0f) ? splat.rgb[c] : 0.0f;
+                    sh0[i * 3 + c] = (cv - kSkyboxShColorOffset) / kShC0;
+                }
+                scaling[i * 3 + 0] = static_cast<float>(std::log(sigma1));
+                scaling[i * 3 + 1] = static_cast<float>(std::log(sigma2));
+                scaling[i * 3 + 2] = static_cast<float>(std::log(sigma_n));
+                rotation[i * 4 + 0] = q.w;
+                rotation[i * 4 + 1] = q.x;
+                rotation[i * 4 + 2] = q.y;
+                rotation[i * 4 + 3] = q.z;
+            }
+            const float clamped_op = std::clamp(options.opacity, 1e-4f, 1.0f - 1e-4f);
+            return make_shell_splat_data(means, sh0, scaling, rotation, std::log(clamped_op / (1.0f - clamped_op)),
+                                         *radius, reference_model, options);
+        }
+
     } // namespace
 
     bool skybox_snapshot_is_non_black(const SkyboxSHSnapshot& snapshot) noexcept {
@@ -414,12 +1029,31 @@ namespace lfs::core {
                 .radius = snapshot->shell_radius,
             };
         }
-        glm::vec3 center(0.0f);
-        float radius = 0.0f;
-        compute_reference_bounds(reference_model, options, center, radius);
+        const glm::vec3 center = compute_reference_center(reference_model, options);
+        if (!std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z))
+            return {};
+        const auto extent = foreground_reach(reference_model, center);
+        if (!extent)
+            return {};
+        const bool adaptive = options.adaptive && options.subdivisions > 4 && snapshot && snapshot->has_residual();
+        double normal_reach = 0.0;
+        if (adaptive) {
+            normal_reach = kAdaptiveNormalRatio * kAdaptiveOverlap / static_cast<double>(kAdaptiveBaseSide);
+        } else {
+            const int eff_subdiv = (snapshot && snapshot->has_residual() && options.subdivisions == 5)
+                                       ? 6
+                                       : options.subdivisions;
+            constexpr double kUnitIcosahedronEdge = 1.0514622242382672;
+            const double est_edge = kUnitIcosahedronEdge / static_cast<double>(1 << std::clamp(eff_subdiv, 0, 7));
+            normal_reach = std::clamp(options.normal_thickness, .001f, 1.f) *
+                           std::max(options.overlap_scale, .25f) * est_edge;
+        }
+        const auto fitted_radius = shell_radius(options, *extent, normal_reach);
+        if (!fitted_radius)
+            return {};
         return SkyboxShellBounds{
             .center = {center.x, center.y, center.z},
-            .radius = radius,
+            .radius = *fitted_radius,
         };
     }
 
@@ -445,101 +1079,65 @@ namespace lfs::core {
         const size_t stride = std::max<size_t>(1, n / kMaxBoundsSamples);
         std::vector<glm::dvec3> pts;
         pts.reserve((n + stride - 1) / stride);
-        glm::dvec3 mean_pt(0.0);
         for (size_t i = 0; i < n; i += stride) {
             if (deleted_ptr && deleted_ptr[i])
                 continue;
             const glm::dvec3 p(ptr[i * 3 + 0], ptr[i * 3 + 1], ptr[i * 3 + 2]);
-            if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z)) {
+            if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z))
                 pts.push_back(p);
-                mean_pt += p;
-            }
         }
         if (pts.size() < 12)
             return std::nullopt;
-        mean_pt /= static_cast<double>(pts.size());
 
-        // Algebraic least-squares sphere fit in centroid-shifted coordinates q = p - mean_pt:
-        //   2 * d . q + w = |q|^2, where d = center - mean_pt and w = R^2 - |d|^2.
-        // Recovers exact (center, radius) for both full geodesic spheres and upper hemispheres.
-        double A[4][4]{};
-        double b[4]{};
-        for (const auto& p : pts) {
-            const glm::dvec3 q = p - mean_pt;
-            const double q2 = glm::dot(q, q);
-            const double row[4] = {2.0 * q.x, 2.0 * q.y, 2.0 * q.z, 1.0};
-            for (int r = 0; r < 4; ++r) {
-                b[r] += row[r] * q2;
-                for (int c = r; c < 4; ++c)
-                    A[r][c] += row[r] * row[c];
-            }
-        }
-        for (int r = 0; r < 4; ++r) {
-            for (int c = 0; c < r; ++c)
-                A[r][c] = A[c][r];
-        }
-
-        // Gaussian elimination with partial pivoting.
-        for (int p = 0; p < 4; ++p) {
-            int best = p;
-            double best_abs = std::abs(A[p][p]);
-            for (int r = p + 1; r < 4; ++r) {
-                const double v = std::abs(A[r][p]);
-                if (v > best_abs) {
-                    best_abs = v;
-                    best = r;
-                }
-            }
-            if (!std::isfinite(best_abs) || best_abs <= 1e-10)
-                return std::nullopt;
-            if (best != p) {
-                for (int c = p; c < 4; ++c)
-                    std::swap(A[p][c], A[best][c]);
-                std::swap(b[p], b[best]);
-            }
-            const double inv_piv = 1.0 / A[p][p];
-            for (int r = p + 1; r < 4; ++r) {
-                const double f = A[r][p] * inv_piv;
-                for (int c = p; c < 4; ++c)
-                    A[r][c] -= f * A[p][c];
-                b[r] -= f * b[p];
-            }
-        }
-        double x[4]{};
-        for (int r = 3; r >= 0; --r) {
-            double s = b[r];
-            for (int c = r + 1; c < 4; ++c)
-                s -= A[r][c] * x[c];
-            x[r] = s / A[r][r];
-            if (!std::isfinite(x[r]))
-                return std::nullopt;
-        }
-
-        const glm::dvec3 center = mean_pt + glm::dvec3(x[0], x[1], x[2]);
-        const double r2 = x[3] + x[0] * x[0] + x[1] * x[1] + x[2] * x[2];
-        if (!std::isfinite(r2) || r2 <= 1e-6)
+        auto center = fit_sphere_center(pts);
+        if (!center)
             return std::nullopt;
 
         std::vector<double> dists(pts.size());
-        for (size_t i = 0; i < pts.size(); ++i)
-            dists[i] = glm::length(pts[i] - center);
-        const size_t mid = dists.size() / 2;
-        std::nth_element(dists.begin(), dists.begin() + static_cast<std::ptrdiff_t>(mid), dists.end());
-        const double radius = dists[mid];
+        const auto lower_quartile_distance = [&] {
+            for (size_t i = 0; i < pts.size(); ++i)
+                dists[i] = glm::length(pts[i] - *center);
+            std::vector<double> sorted = dists;
+            const auto quartile = sorted.begin() + static_cast<std::ptrdiff_t>(sorted.size() / 4);
+            std::nth_element(sorted.begin(), quartile, sorted.end());
+            return *quartile;
+        };
+        // An adaptive shell keeps its base lattice on a second, wider sphere, which biases the fit
+        // wherever the inner sphere is refined unevenly. The inner sphere holds at least half of
+        // the rows, so the fit is repeated on the rows around the lower-quartile radius.
+        double radius = lower_quartile_distance();
+        for (int pass = 0; pass < 2; ++pass) {
+            std::vector<glm::dvec3> inner;
+            inner.reserve(pts.size());
+            for (size_t i = 0; i < pts.size(); ++i)
+                if (std::abs(dists[i] - radius) <= 0.1 * radius)
+                    inner.push_back(pts[i]);
+            if (inner.size() == pts.size())
+                break;
+            if (inner.size() < 12)
+                return std::nullopt;
+            center = fit_sphere_center(inner);
+            if (!center)
+                return std::nullopt;
+            radius = lower_quartile_distance();
+        }
         if (!std::isfinite(radius) || radius <= 1e-3)
             return std::nullopt;
 
         // Verify the points actually lie on a spherical shell (rejects arbitrary non-spherical splats).
         std::vector<double> rel_errs(pts.size());
-        for (size_t i = 0; i < pts.size(); ++i)
-            rel_errs[i] = std::abs(dists[i] - radius) / radius;
+        for (size_t i = 0; i < pts.size(); ++i) {
+            rel_errs[i] = std::min(std::abs(dists[i] - radius),
+                                   std::abs(dists[i] / kAdaptiveBackingRadius - radius)) /
+                          radius;
+        }
         const size_t q90 = static_cast<size_t>(std::floor(0.90 * static_cast<double>(rel_errs.size() - 1)));
         std::nth_element(rel_errs.begin(), rel_errs.begin() + static_cast<std::ptrdiff_t>(q90), rel_errs.end());
         if (rel_errs[q90] > 0.02)
             return std::nullopt;
 
         return SkyboxShellBounds{
-            .center = {static_cast<float>(center.x), static_cast<float>(center.y), static_cast<float>(center.z)},
+            .center = {static_cast<float>(center->x), static_cast<float>(center->y), static_cast<float>(center->z)},
             .radius = static_cast<float>(radius),
         };
     }
@@ -834,9 +1432,10 @@ namespace lfs::core {
         const SkyboxSHSnapshot& snapshot, const SplatData* reference_model, const SkyboxShellOptions& options) {
         if (!skybox_snapshot_is_non_black(snapshot))
             return nullptr;
+        const auto pyramid = options.adaptive && options.subdivisions > 4 ? make_sky_pyramid(snapshot) : std::nullopt;
         const bool has_res = snapshot.has_residual();
         const int eff_subdiv = (has_res && options.subdivisions == 5) ? 6 : options.subdivisions;
-        const auto mesh = build_unit_icosphere(eff_subdiv);
+        const auto mesh = pyramid ? IcosphereMesh{} : build_unit_icosphere(eff_subdiv);
         const glm::vec3 up = normalized_up_axis(snapshot.up_axis);
         std::vector<glm::vec3> vertices;
         if (options.min_elevation_sin > -1.0f) {
@@ -849,26 +1448,38 @@ namespace lfs::core {
             vertices = mesh.vertices;
         }
         const size_t n = vertices.size();
-        if (n == 0)
+        if (n == 0 && !pyramid)
             return nullptr;
 
-        const SkyboxShellBounds bounds = compute_skybox_shell_bounds(reference_model, options, &snapshot);
-        const glm::vec3 center(bounds.center[0], bounds.center[1], bounds.center[2]);
-        const float radius = bounds.radius;
+        // The camera volume is a hard bound. Estimate foreground reach
+        // robustly so isolated floaters cannot ruin shell precision.
+        const glm::vec3 center = compute_reference_center(reference_model, options);
+        if (!std::isfinite(options.camera_extent) || options.camera_extent < 0.f || !std::isfinite(options.min_auto_radius) ||
+            !std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z))
+            return nullptr;
+        const auto extent = foreground_reach(reference_model, center);
+        if (!extent)
+            return nullptr;
+        if (pyramid)
+            return build_adaptive_shell(*pyramid, snapshot, reference_model, options, center, *extent);
+
+        const double k = std::clamp(options.normal_thickness, .001f, 1.f) *
+                         std::max(options.overlap_scale, .25f) * mesh.mean_edge_length;
+        const auto fitted_radius = shell_radius(options, *extent, k);
+        if (!fitted_radius)
+            return nullptr;
+        const float radius = *fitted_radius;
 
         const float sigma_t = std::max(std::max(options.overlap_scale, 0.25f) * radius * mesh.mean_edge_length, 1e-4f);
         const float sigma_n = std::max(std::clamp(options.normal_thickness, 1e-3f, 1.0f) * sigma_t, 1e-5f);
+        if (!std::isfinite(sigma_t) || !std::isfinite(sigma_n) || radius <= 3.f * sigma_n)
+            return nullptr;
         const float log_st = std::log(sigma_t);
         const float log_sn = std::log(sigma_n);
         const float clamped_op = std::clamp(options.opacity, 1e-4f, 1.0f - 1e-4f);
         const float raw_opacity = std::log(clamped_op / (1.0f - clamped_op));
 
-        const int sh_degree = std::clamp(reference_model ? reference_model->get_max_sh_degree() : options.max_sh_degree,
-                                         0, kSkyboxShMaxDegree);
-        const size_t sh_rest_coeffs = sh_degree > 0 ? static_cast<size_t>((sh_degree + 1) * (sh_degree + 1) - 1) : 0;
-
         std::vector<float> means_vec(n * 3), sh0_vec(n * 3), scaling_vec(n * 3), rotation_vec(n * 4);
-        std::vector<float> opacity_vec(n, raw_opacity);
 
         for (size_t i = 0; i < n; ++i) {
             const glm::vec3 u = vertices[i];
@@ -915,17 +1526,8 @@ namespace lfs::core {
             rotation_vec[i * 4 + 3] = q.z;
         }
 
-        const float scene_scale = reference_model ? reference_model->get_scene_scale() : radius;
-        return std::make_unique<SplatData>(
-            sh_degree,
-            Tensor::from_vector(means_vec, TensorShape({n, 3}), options.device),
-            Tensor::from_vector(sh0_vec, TensorShape({n, 1, 3}), options.device),
-            Tensor::zeros(TensorShape({n, sh_rest_coeffs, 3}), options.device),
-            Tensor::from_vector(scaling_vec, TensorShape({n, 3}), options.device),
-            Tensor::from_vector(rotation_vec, TensorShape({n, 4}), options.device),
-            Tensor::from_vector(opacity_vec, TensorShape({n, 1}), options.device),
-            scene_scale,
-            SplatData::ShNLayout::Canonical);
+        return make_shell_splat_data(means_vec, sh0_vec, scaling_vec, rotation_vec, raw_opacity, radius,
+                                     reference_model, options);
     }
 
     const SceneNode* find_skybox_background_node(const Scene& scene) noexcept {

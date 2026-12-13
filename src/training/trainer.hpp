@@ -487,6 +487,7 @@ namespace lfs::training {
         }
         // Thread-safe host snapshot of the learned skysphere coefficients for viewport rendering.
         [[nodiscard]] std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox_snapshot() const;
+        [[nodiscard]] lfs::core::SkyboxShellOptions export_shell_options() const;
         PPISP* getPPISP() const { return ppisp_.get(); }
         std::unique_ptr<PPISP> takePPISP() { return std::move(ppisp_); }
         std::unique_ptr<PPISPControllerPool> takePPISPControllerPool() { return std::move(ppisp_controller_pool_); }
@@ -1041,6 +1042,7 @@ namespace lfs::training {
         bool skybox_disable_nullspace_reg_ = false;
         std::array<float, 3> sky_capture_center_{0.0f, 0.0f, 0.0f};
         float sky_capture_radius_ = 0.0f;
+        float sky_camera_extent_ = 0.0f;
         lfs::core::Tensor skybox_bg_buffer_{};
         lfs::core::Tensor eval_skybox_bg_buffer_{};
         lfs::core::Tensor skybox_black_bg_{};

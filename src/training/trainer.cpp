@@ -2645,7 +2645,8 @@ namespace lfs::training {
                     .half_depth = region.max.z};
         }
 
-        lfs::Status stage_headless_skybox_view_default(lfs::io::project::ProjectDocument& document) {
+        lfs::Status stage_headless_skybox_view_default(lfs::io::project::ProjectDocument& document,
+                                                       const bool explicit_mode = false) {
             const auto existing_mode = document.view().dom().get<int>("render_settings.environment_mode");
             const auto existing_explicit = document.view().dom().get<bool>("render_settings.environment_mode_explicit");
             if ((existing_mode && *existing_mode != 0) || (existing_explicit && *existing_explicit))
@@ -2653,7 +2654,7 @@ namespace lfs::training {
             if (auto s = document.edit_view().dom().set("render_settings.environment_mode", 2); !s)
                 return lfs::Status::failure(std::move(s).error().with_context(
                     "stage default headless skybox view mode", LFS_SOURCE_SITE_CURRENT()));
-            if (auto s = document.edit_view().dom().set("render_settings.environment_mode_explicit", false); !s)
+            if (auto s = document.edit_view().dom().set("render_settings.environment_mode_explicit", explicit_mode); !s)
                 return lfs::Status::failure(std::move(s).error().with_context(
                     "stage default headless skybox view mode explicitness", LFS_SOURCE_SITE_CURRENT()));
             return {};
@@ -2908,12 +2909,6 @@ namespace lfs::training {
             }
         }
 
-        const lfs::core::SkyboxShellOptions shell_opts =
-            params_.optimization.use_lidar_priors
-                ? lfs::core::make_lidar_skybox_shell_options()
-                : lfs::core::SkyboxShellOptions{};
-        const auto bounds = lfs::core::compute_skybox_shell_bounds(&model, shell_opts);
-
         const auto nonfinite = lfs::core::skybox_nonfinite_mask(model);
         const size_t before_nonfinite = model.visible_count();
         const size_t nonfinite_count = nonfinite.is_valid() ? nonfinite.count_nonzero() : 0;
@@ -2932,6 +2927,14 @@ namespace lfs::training {
             }
             model.refresh_deleted_count();
             syncTrainingSceneTopology(scene_, model);
+        }
+
+        // Fit far outliers inside the skybox shell sphere regardless of export_sky_shell so an
+        // export toggle never mutates the trained model, and pin the bounds in the snapshot.
+        const auto bounds = lfs::core::compute_skybox_shell_bounds(&model, export_shell_options(), snap.get());
+        if (!bounds.valid()) {
+            publish_skybox_snapshot();
+            return {};
         }
 
         if (lfs::core::skybox_contraction_is_safe(model, bounds)) {
@@ -6786,15 +6789,12 @@ namespace lfs::training {
             skybox_active() &&
             skybox_ && !skybox_->is_closed_black();
         std::shared_ptr<lfs::io::project::SplatChapterPayload> skybox_shell_payload;
-        if (headless_default_skybox_view && !chapters->document_context && strategy_) {
+        if (checkpoint_params.optimization.export_sky_shell && headless_default_skybox_view &&
+            !chapters->document_context && strategy_) {
             if (const auto snap = skybox_snapshot();
                 snap && lfs::core::skybox_snapshot_is_non_black(*snap)) {
-                lfs::core::SkyboxShellOptions shell_opts =
-                    checkpoint_params.optimization.use_lidar_priors
-                        ? lfs::core::make_lidar_skybox_shell_options()
-                        : lfs::core::SkyboxShellOptions{};
                 if (auto shell = lfs::core::build_skybox_shell_splat_data(
-                        *snap, &strategy_->get_model(), shell_opts)) {
+                        *snap, &strategy_->get_model(), export_shell_options())) {
                     if (auto captured = lfs::io::project::SplatChapterPayload::capture(
                             *shell, lfs::io::project::SplatSourceKind::Generated, false)) {
                         skybox_shell_payload =
@@ -6952,6 +6952,7 @@ namespace lfs::training {
                  autosave_sequence,
                  retained_source,
                  keep_all_checkpoints = checkpoint_params.optimization.keep_all_checkpoints,
+                 export_sky_shell = checkpoint_params.optimization.export_sky_shell,
                  headless_default_skybox_view,
                  skybox_shell_payload,
                  extra_geometry,
@@ -7340,7 +7341,7 @@ namespace lfs::training {
                                     document_context
                                         ->metrics;
                             } else if (headless_default_skybox_view && !skybox_shell_payload) {
-                                if (auto s = stage_headless_skybox_view_default(*document); !s)
+                                if (auto s = stage_headless_skybox_view_default(*document, !export_sky_shell); !s)
                                     return s;
                             }
                             if (previous) {
@@ -8221,7 +8222,22 @@ namespace lfs::training {
         return false;
     }
 
+    lfs::core::SkyboxShellOptions Trainer::export_shell_options() const {
+        auto opts = params_.optimization.use_lidar_priors ? lfs::core::make_lidar_skybox_shell_options()
+                                                          : lfs::core::SkyboxShellOptions{};
+        opts.center = sky_capture_center_;
+        opts.auto_center = false;
+        opts.camera_extent = sky_camera_extent_;
+        // The sphere the foreground was fitted into stays the shell of every later export.
+        if (const auto snap = skybox_snapshot(); snap && snap->shell_radius > 0.0f) {
+            opts.center = snap->shell_center;
+            opts.radius = snap->shell_radius;
+        }
+        return opts;
+    }
+
     void Trainer::compute_sky_capture_volume() {
+        sky_camera_extent_ = 0.0f;
         sky_capture_center_ = {0.0f, 0.0f, 0.0f};
         sky_capture_radius_ = 0.0f;
         const float scene_scale = strategy_ ? strategy_->get_model().get_scene_scale() : 0.0f;
@@ -8266,6 +8282,7 @@ namespace lfs::training {
             const double dz = p[2] - cz;
             dists.push_back(static_cast<float>(std::sqrt(dx * dx + dy * dy + dz * dz)));
         }
+        sky_camera_extent_ = *std::max_element(dists.begin(), dists.end());
         const size_t p90_idx = std::min(dists.size() - 1,
                                         static_cast<size_t>(0.90 * static_cast<double>(dists.size() - 1)));
         std::nth_element(dists.begin(), dists.begin() + p90_idx, dists.end());
@@ -13817,12 +13834,17 @@ namespace lfs::training {
             }
             publish_skybox_snapshot(preserved_bounds);
             if (const auto snap = skybox_snapshot()) {
-                const auto zenith = lfs::core::eval_skybox_sh_rgb(*snap, 0.0f, -1.0f, 0.0f);
-                const auto nadir = lfs::core::eval_skybox_sh_rgb(*snap, 0.0f, 1.0f, 0.0f);
+                glm::vec3 up(snap->up_axis[0], snap->up_axis[1], snap->up_axis[2]);
+                const float up_len = glm::length(up);
+                up = (std::isfinite(up_len) && up_len > 1e-4f) ? (up / up_len) : glm::vec3(0.0f, -1.0f, 0.0f);
+                const glm::vec3 ref = std::abs(up.y) < 0.9f ? glm::vec3(0.0f, 1.0f, 0.0f) : glm::vec3(1.0f, 0.0f, 0.0f);
+                const glm::vec3 e1 = glm::normalize(glm::cross(ref, up));
+                const glm::vec3 e2 = glm::cross(up, e1);
+                const auto zenith = lfs::core::eval_skybox_sh_rgb(*snap, up.x, up.y, up.z);
+                const auto nadir = lfs::core::eval_skybox_sh_rgb(*snap, -up.x, -up.y, -up.z);
                 std::array<float, 3> horizon{};
-                for (const auto& d : std::array<std::array<float, 3>, 4>{
-                         {{1.0f, 0.0f, 0.0f}, {-1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, -1.0f}}}) {
-                    const auto r = lfs::core::eval_skybox_sh_rgb(*snap, d[0], d[1], d[2]);
+                for (const glm::vec3& d : {e1, -e1, e2, -e2}) {
+                    const auto r = lfs::core::eval_skybox_sh_rgb(*snap, d.x, d.y, d.z);
                     for (int c = 0; c < 3; ++c)
                         horizon[c] += 0.25f * r[c];
                 }

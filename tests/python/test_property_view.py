@@ -631,6 +631,10 @@ EXPECTED_CHECKBOX_ROWS = {
     "gut": ("training_params.gut", "training.tooltip.gut"),
     "undistort": ("training_params.undistort", "training.tooltip.undistort"),
     "mip_filter": ("training_params.mip_filter", "training.tooltip.mip_filter"),
+    "export_sky_shell": (
+        "training_params.export_sky_shell",
+        "training.tooltip.export_sky_shell",
+    ),
     "ppisp": ("training_params.ppisp", "training.tooltip.ppisp"),
     "ppisp_exposure_from_exif": (
         "training_params.ppisp_exposure_from_exif",
@@ -790,13 +794,13 @@ def test_full_migration_inventory_and_schema_are_exact(lf):
     assert property_view.NUMBER_PROPS == tuple(EXPECTED_NUMBER_ROWS)
     assert property_view.BOOL_PROPS == tuple(EXPECTED_CHECKBOX_ROWS)
     assert property_view.SELECT_PROPS == tuple(EXPECTED_SELECT_ROWS)
-    assert len(property_view.MIGRATED_PROP_IDS) == 94
-    assert len(set(property_view.MIGRATED_PROP_IDS)) == 94
+    assert len(property_view.MIGRATED_PROP_IDS) == 95
+    assert len(set(property_view.MIGRATED_PROP_IDS)) == 95
 
     group_info = lf.ui.property_group_info("optimization")
     resolved_runs = property_view.resolve_runs(group_info)
     rendered = tuple(prop for run in resolved_runs for prop in run.prop_ids)
-    assert len(EXPECTED_RENDERED_PROP_IDS) == 126
+    assert len(EXPECTED_RENDERED_PROP_IDS) == 127
     assert len(rendered) == len(set(rendered)) == len(EXPECTED_RENDERED_PROP_IDS)
     assert set(rendered) == EXPECTED_RENDERED_PROP_IDS
 
@@ -1584,3 +1588,17 @@ def test_run_templates_render_every_row_kind_they_contain():
                 or (len(kinds) == 1 and "row.kind" not in block and re.search(widget_of[kind], block))
                 for opening, block in blocks
             ), (run.id, kind)
+
+
+def test_export_sky_shell_row_is_conditional_checkbox_below_bg_mode():
+    run_ids = [run.id for run in property_view.RUNS]
+    bg_idx = run_ids.index("bg_mode")
+    assert run_ids[bg_idx + 1] == "bg_skysphere_shell"
+    shell_run = property_view.RUNS[bg_idx + 1]
+    assert shell_run.prop_ids == ("export_sky_shell",)
+    assert shell_run.visibility_condition_id == "dep_bg_skysphere"
+    assert "export_sky_shell" in property_view.BOOL_PROPS
+    rml = TRAINING_RML.read_text(encoding="utf-8")
+    assert 'data-if="dep_bg_skysphere"' in rml
+    ((_, shell_block),) = _run_template_blocks(rml, "bg_skysphere_shell")
+    assert '<input type="checkbox"' in shell_block
