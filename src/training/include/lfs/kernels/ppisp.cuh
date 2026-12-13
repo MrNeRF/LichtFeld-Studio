@@ -69,9 +69,17 @@ namespace lfs::training::kernels {
 
     // Fused vignetting regulariser. Layout [num_cameras, 3, 5]. Null grad or loss
     // skips that output. Grad is accumulated (+=). Caller zeros *loss if writing it.
+    // vig_magnitude weights mean(alpha^2) over all alphas of either sign.
     void launch_ppisp_vignetting_reg(const float* vignetting_params, float* vignetting_grad, float* loss,
                                      int num_cameras, float vig_center, float vig_channel, float vig_non_pos,
-                                     cudaStream_t stream = nullptr);
+                                     float vig_magnitude, cudaStream_t stream = nullptr);
+
+    // Adam on the vignetting group [num_cameras, 3, 5], then each channel's alphas are projected onto
+    // alpha <= 0 with falloff 1 + a0 r^2 + a1 r^4 + a2 r^6 >= min_falloff at r^2 = bound_r2.
+    void launch_ppisp_vignetting_step(float* params, float* exp_avg, float* exp_avg_sq, const float* grad,
+                                      int num_cameras, float lr, float beta1, float beta2, float bc1_rcp,
+                                      float bc2_sqrt_rcp, float eps, float bound_r2, float min_falloff,
+                                      cudaStream_t stream = nullptr);
 
     // Subtract per-vector mean of exposure [N] and colour [N, 8] in one launch.
     void launch_ppisp_project_mean(float* exposure_params, float* color_params, int num_frames,

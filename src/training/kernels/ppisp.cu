@@ -475,7 +475,7 @@ namespace lfs::training::kernels {
     // One thread owns one camera's 15 vignetting params so grad += needs no atomics.
     __global__ void ppisp_vignetting_reg_kernel(const float* __restrict__ vig, float* __restrict__ grad,
                                                 float* __restrict__ loss, int num_cameras, float w_center,
-                                                float w_channel, float w_non_pos) {
+                                                float w_channel, float w_non_pos, float w_magnitude) {
         using BlockReduce = cub::BlockReduce<float, PPISP_BLOCK_SIZE>;
         __shared__ typename BlockReduce::TempStorage temp;
 
@@ -512,6 +512,17 @@ namespace lfs::training::kernels {
                     }
                 }
             }
+            if (w_magnitude != 0.0f) {
+                const float s = w_magnitude * 2.0f * inv_non_pos;
+                for (int ch = 0; ch < 3; ++ch) {
+                    for (int a = 0; a < 3; ++a) {
+                        const float alpha = p[ch * 5 + 2 + a];
+                        local_loss += w_magnitude * alpha * alpha * inv_non_pos;
+                        if (g)
+                            g[ch * 5 + 2 + a] += s * alpha;
+                    }
+                }
+            }
             if (w_channel != 0.0f) {
                 const float s = w_channel * 2.0f * inv_channel;
                 for (int param = 0; param < 5; ++param) {
@@ -535,6 +546,34 @@ namespace lfs::training::kernels {
         const float block_loss = BlockReduce(temp).Sum(local_loss);
         if (loss && threadIdx.x == 0 && block_loss != 0.0f)
             atomicAdd(loss, block_loss);
+    }
+
+    // One thread owns one camera channel: Adam on its 5 params, then its alphas are projected onto
+    // alpha <= 0 with falloff(bound_r2) >= min_falloff. The uniform scale keeps the curve monotone.
+    __global__ void ppisp_vignetting_step_kernel(float* params, float* exp_avg, float* exp_avg_sq, const float* grad,
+                                                 int num_channels, float lr, float beta1, float beta2, float bc1_rcp,
+                                                 float bc2_sqrt_rcp, float eps, float bound_r2, float min_falloff) {
+        const int channel = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+        if (channel >= num_channels)
+            return;
+        const int base = channel * 5;
+        for (int k = 0; k < 5; ++k)
+            ppisp_adam_one(params, exp_avg, exp_avg_sq, grad, base + k, lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps);
+
+        float* const alpha = params + base + 2;
+        float darkening = 0.0f;
+        float radius_power = bound_r2;
+        for (int k = 0; k < 3; ++k) {
+            alpha[k] = fminf(alpha[k], 0.0f);
+            darkening -= alpha[k] * radius_power;
+            radius_power *= bound_r2;
+        }
+        const float max_darkening = 1.0f - min_falloff;
+        if (darkening > max_darkening) {
+            const float scale = max_darkening / darkening;
+            for (int k = 0; k < 3; ++k)
+                alpha[k] *= scale;
+        }
     }
 
     __global__ void ppisp_project_mean_kernel(float* __restrict__ exposure, float* __restrict__ color, int n) {
@@ -742,15 +781,31 @@ namespace lfs::training::kernels {
 
     void launch_ppisp_vignetting_reg(const float* vignetting_params, float* vignetting_grad, float* loss,
                                      int num_cameras, float vig_center, float vig_channel, float vig_non_pos,
-                                     cudaStream_t stream) {
+                                     float vig_magnitude, cudaStream_t stream) {
         if (num_cameras <= 0)
             return;
         stream = resolve_stream(stream);
         const int threads = PPISP_BLOCK_SIZE;
         const int blocks = divUp(num_cameras, threads);
         ppisp_vignetting_reg_kernel<<<blocks, threads, 0, stream>>>(
-            vignetting_params, vignetting_grad, loss, num_cameras, vig_center, vig_channel, vig_non_pos);
+            vignetting_params, vignetting_grad, loss, num_cameras, vig_center, vig_channel, vig_non_pos,
+            vig_magnitude);
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP vignetting reg kernel launch failed");
+    }
+
+    void launch_ppisp_vignetting_step(float* params, float* exp_avg, float* exp_avg_sq, const float* grad,
+                                      int num_cameras, float lr, float beta1, float beta2, float bc1_rcp,
+                                      float bc2_sqrt_rcp, float eps, float bound_r2, float min_falloff,
+                                      cudaStream_t stream) {
+        if (num_cameras <= 0)
+            return;
+        assert(bound_r2 > 0.0f && min_falloff > 0.0f && min_falloff <= 1.0f);
+        stream = resolve_stream(stream);
+        const int channels = num_cameras * 3;
+        ppisp_vignetting_step_kernel<<<divUp(channels, PPISP_BLOCK_SIZE), PPISP_BLOCK_SIZE, 0, stream>>>(
+            params, exp_avg, exp_avg_sq, grad, channels, lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps, bound_r2,
+            min_falloff);
+        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP vignetting step kernel launch failed");
     }
 
     void launch_ppisp_project_mean(float* exposure_params, float* color_params, int num_frames, cudaStream_t stream) {

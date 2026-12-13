@@ -111,6 +111,7 @@ namespace {
         constexpr float kCenter = 0.02f;
         constexpr float kChannel = 0.1f;
         constexpr float kNonPos = 0.01f;
+        constexpr float kMagnitude = 0.05f;
         std::vector<float> vig(static_cast<size_t>(kCameras) * 15);
         for (size_t i = 0; i < vig.size(); ++i) {
             vig[i] = 0.15f * std::sin(0.37f * static_cast<float>(i + 1)) - 0.04f;
@@ -122,7 +123,7 @@ namespace {
 
         lfs::training::kernels::launch_ppisp_vignetting_reg(
             vig_gpu.ptr<float>(), grad_gpu.ptr<float>(), loss_gpu.ptr<float>(),
-            kCameras, kCenter, kChannel, kNonPos, nullptr);
+            kCameras, kCenter, kChannel, kNonPos, kMagnitude, nullptr);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
         float expected_loss = 0.0f;
@@ -139,10 +140,13 @@ namespace {
                 expected_grad[base + 0] += kCenter * 2.0f * inv_center * cx;
                 expected_grad[base + 1] += kCenter * 2.0f * inv_center * cy;
                 for (int a = 0; a < 3; ++a) {
-                    if (vig[base + 2 + static_cast<size_t>(a)] > 0.0f) {
-                        expected_loss += kNonPos * vig[base + 2 + static_cast<size_t>(a)] * inv_non_pos;
+                    const float alpha = vig[base + 2 + static_cast<size_t>(a)];
+                    if (alpha > 0.0f) {
+                        expected_loss += kNonPos * alpha * inv_non_pos;
                         expected_grad[base + 2 + static_cast<size_t>(a)] += kNonPos * inv_non_pos;
                     }
+                    expected_loss += kMagnitude * alpha * alpha * inv_non_pos;
+                    expected_grad[base + 2 + static_cast<size_t>(a)] += kMagnitude * 2.0f * inv_non_pos * alpha;
                 }
             }
             for (int p = 0; p < 5; ++p) {
@@ -169,6 +173,193 @@ namespace {
         ASSERT_EQ(got_grad.size(), expected_grad.size());
         for (size_t i = 0; i < expected_grad.size(); ++i) {
             EXPECT_NEAR(got_grad[i], expected_grad[i], 1e-5f) << "grad index " << i;
+        }
+    }
+
+    float corner_falloff(const float* alpha) {
+        const float r2 = PPISP::kVignettingBoundR2;
+        return 1.0f + alpha[0] * r2 + alpha[1] * r2 * r2 + alpha[2] * r2 * r2 * r2;
+    }
+
+    // Catches a regulariser that only charges positive alphas: a negative runaway must cost more
+    // than a mild falloff, per unit of alpha, and be pulled back toward zero.
+    TEST_F(PPISPProjectionTest, VignettingMagnitudeRegResistsNegativeRunawayAndSparesMildFalloff) {
+        const std::vector<float> vig = {
+            0.0f, 0.0f, -0.60f, -0.57f, -0.17f,
+            0.0f, 0.0f, -0.60f, -0.57f, -0.17f,
+            0.0f, 0.0f, -0.60f, -0.57f, -0.17f,
+            0.0f, 0.0f, -0.05f, -0.02f, 0.0f,
+            0.0f, 0.0f, -0.05f, -0.02f, 0.0f,
+            0.0f, 0.0f, -0.05f, -0.02f, 0.0f};
+        const auto vig_gpu = Tensor::from_vector(vig, lfs::core::TensorShape({vig.size()}), Device::CUDA);
+        for (const float magnitude : {0.0f, 0.05f}) {
+            auto grad_gpu = Tensor::zeros({vig.size()}, Device::CUDA);
+            auto loss_gpu = Tensor::zeros({1}, Device::CUDA);
+            lfs::training::kernels::launch_ppisp_vignetting_reg(
+                vig_gpu.ptr<float>(), grad_gpu.ptr<float>(), loss_gpu.ptr<float>(), 2, 0.0f, 0.0f, 0.01f, magnitude,
+                nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto grad = cpu_copy(grad_gpu);
+            if (magnitude == 0.0f) {
+                for (const float g : grad)
+                    EXPECT_EQ(g, 0.0f);
+                EXPECT_EQ(cpu_copy(loss_gpu)[0], 0.0f);
+                continue;
+            }
+            const float scale = magnitude * 2.0f / 18.0f;
+            EXPECT_NEAR(grad[2], scale * -0.60f, 1e-7f);
+            EXPECT_NEAR(grad[3], scale * -0.57f, 1e-7f);
+            EXPECT_NEAR(grad[4], scale * -0.17f, 1e-7f);
+            EXPECT_NEAR(grad[15 + 2], scale * -0.05f, 1e-7f);
+            EXPECT_EQ(grad[15 + 4], 0.0f);
+            EXPECT_GT(grad[2] / grad[15 + 2], 11.9f);
+            const float expected = magnitude * 3.0f * (0.36f + 0.3249f + 0.0289f + 0.0025f + 0.0004f) / 18.0f;
+            EXPECT_NEAR(cpu_copy(loss_gpu)[0], expected, 1e-6f);
+        }
+    }
+
+    // Catches a missing or one-sided bound: a runaway darkening must land exactly on the corner
+    // floor with its shape kept, a brightening alpha must go to zero, a mild lens must not move.
+    TEST_F(PPISPProjectionTest, VignettingStepProjectsOntoMonotoneBoundedFalloff) {
+        std::vector<float> vig = {
+            0.01f, -0.02f, -0.72f, -0.49f, 0.0f,
+            0.01f, -0.02f, -0.60f, -0.57f, -0.17f,
+            0.01f, -0.02f, -0.10f, -0.05f, 0.0f,
+            0.01f, -0.02f, 0.30f, -0.40f, 0.20f,
+            0.01f, -0.02f, 0.25f, 0.10f, 0.05f,
+            0.01f, -0.02f, -3.0f, -3.0f, -3.0f};
+        auto vig_gpu = Tensor::from_vector(vig, lfs::core::TensorShape({vig.size()}), Device::CUDA);
+        auto zeros = [&] { return Tensor::zeros({vig.size()}, Device::CUDA); };
+        auto exp_avg = zeros(), exp_avg_sq = zeros(), grad = zeros();
+        lfs::training::kernels::launch_ppisp_vignetting_step(
+            vig_gpu.ptr<float>(), exp_avg.ptr<float>(), exp_avg_sq.ptr<float>(), grad.ptr<float>(), 2, 2e-3f, 0.9f,
+            0.999f, 10.0f, 31.6f, 1e-15f, PPISP::kVignettingBoundR2, PPISP::kVignettingMinFalloff, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto got = cpu_copy(vig_gpu);
+        for (int ch = 0; ch < 6; ++ch) {
+            const float* before = vig.data() + ch * 5;
+            const float* after = got.data() + ch * 5;
+            EXPECT_EQ(after[0], before[0]) << ch;
+            EXPECT_EQ(after[1], before[1]) << ch;
+            for (int k = 0; k < 3; ++k)
+                EXPECT_LE(after[2 + k], 0.0f) << ch << " " << k;
+            EXPECT_GE(corner_falloff(after + 2), PPISP::kVignettingMinFalloff - 1e-6f) << ch;
+        }
+        for (const int ch : {0, 1, 5}) {
+            const float* before = vig.data() + ch * 5;
+            const float* after = got.data() + ch * 5;
+            EXPECT_NEAR(corner_falloff(after + 2), PPISP::kVignettingMinFalloff, 1e-6f) << ch;
+            EXPECT_NEAR(after[3] * before[2], after[2] * before[3], 1e-6f) << ch;
+            EXPECT_NEAR(after[4] * before[2], after[2] * before[4], 1e-6f) << ch;
+        }
+        for (int k = 0; k < 3; ++k)
+            EXPECT_EQ(got[2 * 5 + 2 + k], vig[2 * 5 + 2 + k]) << k;
+        EXPECT_EQ(got[3 * 5 + 2], 0.0f);
+        EXPECT_EQ(got[3 * 5 + 3], -0.40f);
+        EXPECT_EQ(got[3 * 5 + 4], 0.0f);
+        for (int k = 0; k < 3; ++k)
+            EXPECT_EQ(got[4 * 5 + 2 + k], 0.0f) << k;
+    }
+
+    // Catches vignetting that trains before the geometry has formed, a first step inflated by the
+    // optimizer's global bias correction, and a darkening push that escapes the corner bound.
+    TEST_F(PPISPProjectionTest, VignettingHoldsAtIdentityUntilItsStartStepThenTrainsWithinTheBound) {
+        EXPECT_EQ(PPISP(30000).vignetting_start_step(), 2000);
+        EXPECT_EQ(PPISP(7000).vignetting_start_step(), 700);
+        EXPECT_EQ(PPISP(1000).vignetting_start_step(), 100);
+
+        PPISP::Config config{};
+        config.lr = 1e-2;
+        config.warmup_steps = 0;
+        config.train_crf = false;
+        config.exposure_mean = 0.0f;
+        config.color_mean = 0.0f;
+        config.crf_channel = 0.0f;
+        PPISP ppisp(1000, config);
+        ppisp.register_frame(0, 1);
+        ppisp.finalize();
+        const auto rgb = Tensor::full({3, 32, 32}, 0.5f, Device::CUDA);
+        const auto darken = Tensor::full({3, 32, 32}, 0.1f, Device::CUDA);
+        const auto step = [&] {
+            ppisp.zero_grad();
+            (void)ppisp.apply(rgb, 1, 0);
+            (void)ppisp.backward(rgb, darken, 1, 0);
+            (void)ppisp.reg_loss_gpu();
+            ppisp.reg_backward();
+            ppisp.optimizer_step();
+            ppisp.scheduler_step();
+        };
+        const auto start = ppisp.vignetting_start_step();
+        for (int64_t i = 0; i < start; ++i)
+            step();
+        ASSERT_EQ(ppisp.get_step(), start);
+        for (const float v : cpu_copy(ppisp.vignetting_params()))
+            ASSERT_EQ(v, 0.0f);
+        EXPECT_GT(std::abs(cpu_copy(ppisp.exposure_params())[0]), 1e-3f);
+
+        const double first_lr = ppisp.get_lr();
+        step();
+        const auto first = cpu_copy(ppisp.vignetting_params());
+        for (int ch = 0; ch < 3; ++ch) {
+            EXPECT_LT(first[ch * 5 + 2], 0.0f) << ch;
+            EXPECT_NEAR(first[ch * 5 + 2], -first_lr, 0.02 * first_lr) << ch;
+        }
+
+        for (int i = 0; i < 400; ++i)
+            step();
+        const auto trained = cpu_copy(ppisp.vignetting_params());
+        for (int ch = 0; ch < 3; ++ch) {
+            for (int k = 0; k < 3; ++k)
+                EXPECT_LE(trained[ch * 5 + 2 + k], 0.0f) << ch << " " << k;
+            EXPECT_NEAR(corner_falloff(trained.data() + ch * 5 + 2), PPISP::kVignettingMinFalloff, 1e-5f) << ch;
+        }
+
+        // At a late start the optimizer's own bias correction would triple the first step.
+        PPISP late(30000, config);
+        late.register_frame(0, 1);
+        late.finalize();
+        for (int64_t i = 0; i < late.vignetting_start_step(); ++i)
+            late.scheduler_step();
+        const double late_lr = late.get_lr();
+        late.zero_grad();
+        (void)late.apply(rgb, 1, 0);
+        (void)late.backward(rgb, darken, 1, 0);
+        late.optimizer_step();
+        const auto late_first = cpu_copy(late.vignetting_params());
+        for (int ch = 0; ch < 3; ++ch)
+            EXPECT_NEAR(late_first[ch * 5 + 2], -late_lr, 0.02 * late_lr) << ch;
+    }
+
+    // Catches the CPU regulariser path drifting from the fused one: both must charge the alpha
+    // magnitude once vignetting trains, and nothing while it is still held.
+    TEST_F(PPISPProjectionTest, VignettingRegularisersAgreeAcrossPathsAndStayOffWhileHeld) {
+        const std::vector<float> vig = {
+            0.01f, 0.02f, -0.60f, -0.57f, -0.17f,
+            0.01f, 0.02f, -0.60f, -0.57f, -0.17f,
+            0.01f, 0.02f, -0.60f, -0.57f, -0.17f};
+        float losses[2][2] = {};
+        for (const bool fused : {false, true}) {
+            PPISP::Config config{};
+            config.train_crf = false;
+            config.exposure_mean = fused ? 0.0f : 1.0f;
+            config.color_mean = 0.0f;
+            config.crf_channel = 0.0f;
+            config.vig_center = 0.0f;
+            config.vig_channel = 0.0f;
+            PPISP ppisp(1000, config);
+            ppisp.register_frame(0, 1);
+            ppisp.finalize();
+            Tensor params = ppisp.vignetting_params();
+            params.copy_from(Tensor::from_vector(vig, lfs::core::TensorShape({vig.size()}), Device::CUDA));
+            losses[fused][0] = cpu_copy(ppisp.reg_loss_gpu())[0];
+            for (int64_t i = 0; i < ppisp.vignetting_start_step(); ++i)
+                ppisp.scheduler_step();
+            losses[fused][1] = cpu_copy(ppisp.reg_loss_gpu())[0];
+        }
+        const float expected = PPISP::kVignettingMagnitudeRatio * 0.01f * 3.0f * (0.36f + 0.3249f + 0.0289f) / 9.0f;
+        for (const bool fused : {false, true}) {
+            EXPECT_EQ(losses[fused][0], 0.0f) << fused;
+            EXPECT_NEAR(losses[fused][1], expected, 1e-6f) << fused;
         }
     }
 

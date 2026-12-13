@@ -4,6 +4,7 @@
 #pragma once
 #include "core/tensor.hpp"
 #include "lfs/kernels/ppisp.cuh"
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <expected>
@@ -98,6 +99,19 @@ namespace lfs::training {
         [[nodiscard]] bool train_crf() const { return config_.train_crf; }
         void set_train_vignetting(bool train) { train_vignetting_ = train; }
         [[nodiscard]] bool train_vignetting() const { return train_vignetting_; }
+
+        /// L2 pull of the vignetting alphas toward identity, as a multiple of vig_non_pos: a mild real
+        /// falloff stays cheap, a runaway radial darkening does not.
+        static constexpr float kVignettingMagnitudeRatio = 5.0f;
+        /// After each step the alphas satisfy alpha <= 0 and falloff >= kVignettingMinFalloff at
+        /// r^2 = kVignettingBoundR2, the corner of a 3:2 frame.
+        static constexpr float kVignettingBoundR2 = 0.35f;
+        static constexpr float kVignettingMinFalloff = 0.80f;
+        /// Vignetting holds its value until this step, so it cannot explain the photometric error of
+        /// a scene whose geometry has not formed yet. Exposure and colour train from step 0.
+        [[nodiscard]] int64_t vignetting_start_step() const {
+            return std::min<int64_t>(2000, total_iterations_ / 10);
+        }
         void set_sparse_frame_adam(bool enabled) { config_.sparse_frame_adam = enabled; }
         [[nodiscard]] bool sparse_frame_adam() const { return config_.sparse_frame_adam; }
         void set_exposure_lr_scale(double scale) { config_.exposure_lr_scale = scale; }
@@ -291,6 +305,10 @@ namespace lfs::training {
             const double bc2 = 1.0 - std::pow(config_.beta2, step_ + 1);
             bc1_rcp = static_cast<float>(1.0 / bc1);
             bc2_sqrt_rcp = static_cast<float>(1.0 / std::sqrt(bc2));
+        }
+
+        [[nodiscard]] bool vignetting_steps() const {
+            return train_vignetting_ && step_ >= vignetting_start_step();
         }
 
         int translate_camera(int camera_id) const;

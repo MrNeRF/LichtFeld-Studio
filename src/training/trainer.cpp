@@ -1621,10 +1621,12 @@ namespace lfs::training {
             ppisp_->finalize();
 
             LOG_INFO("PPISP initialized: {} cameras (physical), {} frames (shared_photos={}), lr={:.2e}, warmup={}, "
-                     "sparse_adam={}, exp_lr_scale={:.1f}, color_lr_scale={:.1f}, train_crf={}, train_vignetting={}",
+                     "sparse_adam={}, exp_lr_scale={:.1f}, color_lr_scale={:.1f}, train_crf={}, train_vignetting={} "
+                     "(from step {}, falloff >= {:.2f} at r^2={:.2f})",
                      ppisp_->num_cameras(), ppisp_->num_frames(), lidar_exposure && has_multiview_undistort,
                      params_.optimization.ppisp_lr, config.warmup_steps, config.sparse_frame_adam,
-                     config.exposure_lr_scale, config.color_lr_scale, config.train_crf, ppisp_->train_vignetting());
+                     config.exposure_lr_scale, config.color_lr_scale, config.train_crf, ppisp_->train_vignetting(),
+                     ppisp_->vignetting_start_step(), PPISP::kVignettingMinFalloff, PPISP::kVignettingBoundR2);
 
             const bool resume = params_.resume_checkpoint.has_value() || params_.resume_project.has_value();
             if (params_.optimization.ppisp_exposure_from_exif && !resume) {
