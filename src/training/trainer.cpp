@@ -1561,20 +1561,19 @@ namespace lfs::training {
         try {
             const bool exposure_correction = params_.optimization.use_exposure_correction;
             const bool lidar_exposure = exposure_correction && params_.optimization.use_lidar_priors;
+            // The pinhole views of one photograph share its exposure and colour.
+            const bool has_multiview_undistort = has_multiview_undistort_views();
+            const bool shared_photos = lidar_exposure || has_multiview_undistort;
 
             std::vector<std::pair<int, int>> unique_frames;
             std::unordered_set<int> seen_frame_uids;
-            bool has_multiview_undistort = false;
             for (const auto& cam : train_dataset_->get_cameras()) {
                 if (!cam) {
                     continue;
                 }
-                const int fuid = lidar_exposure ? cam->photograph_uid() : cam->uid();
+                const int fuid = shared_photos ? cam->photograph_uid() : cam->uid();
                 if (seen_frame_uids.insert(fuid).second) {
                     unique_frames.emplace_back(fuid, cam->camera_id());
-                }
-                if (cam->is_undistort_prepared() && lfs::core::is_view(cam->undistort_params())) {
-                    has_multiview_undistort = true;
                 }
             }
 
@@ -1613,7 +1612,7 @@ namespace lfs::training {
             for (const auto& [fuid, cam_id] : unique_frames) {
                 ppisp_->register_frame(fuid, cam_id);
             }
-            if (lidar_exposure && has_multiview_undistort) {
+            if (has_multiview_undistort) {
                 // Multi-view undistortion splits each wide-FOV lens into off-axis pinhole cube faces.
                 // Radial image-centered vignetting on each face is physically invalid and causes edge darkening.
                 ppisp_->set_train_vignetting(false);
@@ -1623,7 +1622,7 @@ namespace lfs::training {
             LOG_INFO("PPISP initialized: {} cameras (physical), {} frames (shared_photos={}), lr={:.2e}, warmup={}, "
                      "sparse_adam={}, exp_lr_scale={:.1f}, color_lr_scale={:.1f}, train_crf={}, train_vignetting={} "
                      "(from step {}, falloff >= {:.2f} at r^2={:.2f})",
-                     ppisp_->num_cameras(), ppisp_->num_frames(), lidar_exposure && has_multiview_undistort,
+                     ppisp_->num_cameras(), ppisp_->num_frames(), shared_photos,
                      params_.optimization.ppisp_lr, config.warmup_steps, config.sparse_frame_adam,
                      config.exposure_lr_scale, config.color_lr_scale, config.train_crf, ppisp_->train_vignetting(),
                      ppisp_->vignetting_start_step(), PPISP::kVignettingMinFalloff, PPISP::kVignettingBoundR2);
@@ -14161,6 +14160,12 @@ namespace lfs::training {
         return ppisp_->apply_with_exposure(rgb_chw, camera_id, exposure);
     }
 
+    bool Trainer::has_multiview_undistort_views() const {
+        return train_dataset_ && std::ranges::any_of(train_dataset_->get_cameras(), [](const auto& cam) {
+                   return cam && cam->is_undistort_prepared() && lfs::core::is_view(cam->undistort_params());
+               });
+    }
+
     int Trainer::ppisp_frame_uid(const lfs::core::Camera& cam) const {
         if (ppisp_ && ppisp_->is_known_frame(cam.uid())) {
             return cam.uid();
@@ -14404,13 +14409,8 @@ namespace lfs::training {
                     ppisp_->set_color_lr_scale(std::clamp(nf / 150.0, 1.0, 6.0));
                 }
             }
-            if (lidar_exposure && train_dataset_) {
-                for (const auto& cam : train_dataset_->get_cameras()) {
-                    if (cam && cam->is_undistort_prepared() && lfs::core::is_view(cam->undistort_params())) {
-                        ppisp_->set_train_vignetting(false);
-                        break;
-                    }
-                }
+            if (has_multiview_undistort_views()) {
+                ppisp_->set_train_vignetting(false);
             }
             ppisp_exif_exposure_mean_ = ppisp_->exif_exposure_mean();
         }

@@ -48,6 +48,17 @@ namespace lfs::training {
         static std::unique_ptr<PPISP>& ppisp(Trainer& trainer) { return trainer.ppisp_; }
         static const std::unordered_map<int, int>& legacy(const Trainer& trainer) { return trainer.legacy_view_uids_; }
         static void adopt(Trainer& trainer) { trainer.adopt_legacy_view_uids(); }
+        static std::expected<void, std::string> init_ppisp(Trainer& trainer, const bool exposure_correction,
+                                                           const bool lidar_priors) {
+            trainer.params_.optimization.use_ppisp = !exposure_correction;
+            trainer.params_.optimization.use_exposure_correction = exposure_correction;
+            trainer.params_.optimization.use_lidar_priors = lidar_priors;
+            trainer.params_.optimization.ppisp_exposure_from_exif = false;
+            return trainer.initialize_ppisp();
+        }
+        static int frame_uid(const Trainer& trainer, const core::Camera& camera) {
+            return trainer.ppisp_frame_uid(camera);
+        }
         // Leaves the views of `photograph` out of the training set, as a held-out split does.
         static void hold_out(Trainer& trainer, const int photograph) {
             auto cameras = trainer.train_dataset_->get_cameras();
@@ -928,6 +939,59 @@ namespace {
             ASSERT_TRUE(ppisp->is_known_frame(cameras[i]->uid())) << cameras[i]->uid();
             EXPECT_EQ(ppisp->apply(rgb, cameras[i]->camera_id(), cameras[i]->uid()).cpu().to_vector(), colours[i])
                 << cameras[i]->uid();
+        }
+    }
+
+    // Views split from a wide-FOV or equirectangular photograph share one PPISP frame per source
+    // photograph and keep off-axis radial vignetting disabled even without LiDAR priors. Plain
+    // pinhole datasets keep per-view frames with vignetting enabled.
+    TEST(PanoramaViews, SplitViewsSharePPISPFramesAndDisableVignettingWithoutLidar) {
+        using lfs::training::TrainerViewIdTestAccess;
+        {
+            Scene scene;
+            std::vector<std::shared_ptr<Camera>> cameras;
+            for (const auto& [model, uid] : std::initializer_list<std::pair<CameraModelType, int>>{
+                     {CameraModelType::FISHEYE, 1},
+                     {CameraModelType::PINHOLE, 2},
+                     {CameraModelType::EQUIRECTANGULAR, 3}}) {
+                cameras.push_back(photograph(model, uid));
+                scene.addCamera(cameras.back()->image_name(), NULL_NODE, cameras.back());
+            }
+            lfs::training::Trainer trainer(scene);
+            ASSERT_NO_FATAL_FAILURE(TrainerViewIdTestAccess::train_through_views(trainer, cameras));
+            ASSERT_GT(cameras.size(), 3u);
+
+            const auto init = TrainerViewIdTestAccess::init_ppisp(trainer, /*exposure_correction=*/true,
+                                                                  /*lidar_priors=*/false);
+            ASSERT_TRUE(init.has_value()) << init.error();
+            const auto& ppisp = TrainerViewIdTestAccess::ppisp(trainer);
+            ASSERT_TRUE(ppisp);
+            EXPECT_EQ(ppisp->num_frames(), 3);
+            EXPECT_FALSE(ppisp->train_vignetting());
+            for (const auto& cam : cameras) {
+                const int fuid = TrainerViewIdTestAccess::frame_uid(trainer, *cam);
+                EXPECT_EQ(fuid, cam->photograph_uid());
+                EXPECT_TRUE(ppisp->is_known_frame(fuid));
+            }
+        }
+        {
+            Scene scene;
+            std::vector<std::shared_ptr<Camera>> cameras;
+            for (const int uid : {1, 2}) {
+                cameras.push_back(photograph(CameraModelType::PINHOLE, uid));
+                scene.addCamera(cameras.back()->image_name(), NULL_NODE, cameras.back());
+            }
+            lfs::training::Trainer trainer(scene);
+            ASSERT_NO_FATAL_FAILURE(TrainerViewIdTestAccess::train_through_views(trainer, cameras));
+            ASSERT_EQ(cameras.size(), 2u);
+
+            const auto init = TrainerViewIdTestAccess::init_ppisp(trainer, /*exposure_correction=*/true,
+                                                                  /*lidar_priors=*/false);
+            ASSERT_TRUE(init.has_value()) << init.error();
+            const auto& ppisp = TrainerViewIdTestAccess::ppisp(trainer);
+            ASSERT_TRUE(ppisp);
+            EXPECT_EQ(ppisp->num_frames(), 2);
+            EXPECT_TRUE(ppisp->train_vignetting());
         }
     }
 

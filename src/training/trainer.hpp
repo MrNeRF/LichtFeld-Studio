@@ -891,6 +891,7 @@ namespace lfs::training {
                                             HoldoutAppearanceCache* cache = nullptr) const;
         // PPISP camera index of a view: its training frame's camera, else its own camera when PPISP knows it, else 0.
         [[nodiscard]] int ppisp_camera_index(int camera_uid, int camera_id) const;
+        [[nodiscard]] bool has_multiview_undistort_views() const;
         [[nodiscard]] int ppisp_frame_uid(const lfs::core::Camera& cam) const;
         void log_eval_appearance() const;
         void evaluate_at(int iteration, std::stop_token stop_token = {});
