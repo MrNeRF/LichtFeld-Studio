@@ -649,13 +649,31 @@ namespace {
             if (auto* element = real_document->QuerySelector(std::format("[data-if='{}']", inactive)))
                 element->SetProperty("display", "none");
         lfs::vis::gui::ViewportDepthLayoutTestAccess::attach(overlay_, real_document);
-        const std::array cases{
-            std::pair{"transform-block", ".viewport-transform-panel"},
-            std::pair{"selection-block", ".viewport-transform-panel"},
-            std::pair{"depth-view-block", ".viewport-transform-panel"},
-            std::pair{"gt-compare-mode-block", ".viewport-transform-panel"},
-            std::pair{"viewport-export-block", ".viewport-transform-panel"},
+        struct PanelCase {
+            const char* id;
+            Rml::Element* block;
+            Rml::Element* panel;
+            Rml::ElementList controls;
         };
+        std::vector<PanelCase> cases;
+        for (const char* id : {"transform-block", "selection-block", "depth-view-block",
+                               "gt-compare-mode-block", "viewport-export-block"}) {
+            auto* block = real_document->GetElementById(id);
+            ASSERT_NE(block, nullptr) << id;
+            auto* panel = block->QuerySelector(".viewport-transform-panel");
+            ASSERT_NE(panel, nullptr) << id;
+            PanelCase item{id, block, panel, {}};
+            panel->QuerySelectorAll(item.controls, "button, input, select");
+            ASSERT_FALSE(item.controls.empty()) << id;
+            block->SetClass("hidden", true);
+            cases.push_back(std::move(item));
+        }
+        Rml::ElementList toolbar_controls;
+        real_document->QuerySelectorAll(toolbar_controls,
+                                        "#primary-utility-toolbar .icon-btn, #primary-utility-toolbar .toolbar-drag-handle, "
+                                        "#secondary-utility-toolbar .icon-btn, #secondary-utility-toolbar .toolbar-drag-handle");
+        ASSERT_FALSE(toolbar_controls.empty());
+        Rml::Element* visible_block = nullptr;
         const auto intersects = [](Rml::Element* a, Rml::Element* b) {
             const auto ap = a->GetAbsoluteOffset(Rml::BoxArea::Border), as = a->GetBox().GetSize(Rml::BoxArea::Border);
             const auto bp = b->GetAbsoluteOffset(Rml::BoxArea::Border), bs = b->GetBox().GetSize(Rml::BoxArea::Border);
@@ -690,17 +708,14 @@ namespace {
                         overlay_.setToolbarPanels(0, split ? half : width * scale, 5 * scale,
                                                   split, half, half);
                         lfs::vis::gui::ViewportDepthLayoutTestAccess::setToolbarPosition(overlay_, position);
-                        for (const auto& [id, selector] : cases) {
-                            auto* block = real_document->GetElementById(id);
-                            ASSERT_NE(block, nullptr);
-                            for (const auto& item : cases)
-                                real_document->GetElementById(item.first)->SetClass("hidden", item.first != id);
+                        for (const auto& [id, block, panel, controls] : cases) {
+                            if (visible_block)
+                                visible_block->SetClass("hidden", true);
                             block->SetClass("hidden", false);
+                            visible_block = block;
                             real_context_->Update();
                             if (lfs::vis::gui::ViewportDepthLayoutTestAccess::updateOverlayPanels(overlay_))
                                 real_context_->Update();
-                            auto* panel = block->QuerySelector(selector);
-                            ASSERT_NE(panel, nullptr);
                             EXPECT_FALSE(intersects(panel, primary)) << id;
                             if (!split && std::string(id) != "gt-compare-mode-block") {
                                 const auto p = panel->GetAbsoluteOffset(Rml::BoxArea::Border);
@@ -710,16 +725,11 @@ namespace {
                             }
                             if (split)
                                 EXPECT_FALSE(intersects(panel, secondary)) << id;
-                            Rml::ElementList controls;
-                            panel->QuerySelectorAll(controls, "button, input, select");
-                            ASSERT_FALSE(controls.empty()) << id;
                             for (auto* control : controls)
                                 if (control->IsVisible(true))
                                     hit(control);
                         }
-                        Rml::ElementList controls;
-                        real_document->QuerySelectorAll(controls, "#primary-utility-toolbar .icon-btn, #primary-utility-toolbar .toolbar-drag-handle, #secondary-utility-toolbar .icon-btn, #secondary-utility-toolbar .toolbar-drag-handle");
-                        for (auto* control : controls)
+                        for (auto* control : toolbar_controls)
                             if (control->IsVisible(true))
                                 hit(control);
                     }
