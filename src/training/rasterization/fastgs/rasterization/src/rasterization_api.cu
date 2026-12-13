@@ -661,6 +661,7 @@ namespace fast_lfs::rasterization {
             LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(depth_coherence.lidar_depth_map, "depth_coherence.lidar_depth_map");
             LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(depth_coherence.lidar_solid_depth_map, "depth_coherence.lidar_solid_depth_map");
             LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(depth_coherence.lidar_band_depth_map, "depth_coherence.lidar_band_depth_map");
+            LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(depth_coherence.valid_pixel_mask, "depth_coherence.valid_pixel_mask");
             LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(depth_coherence.lidar_solid_band_mask, "depth_coherence.lidar_solid_band_mask");
         } catch (const std::exception& e) {
             release_forward_context(forward_ctx);

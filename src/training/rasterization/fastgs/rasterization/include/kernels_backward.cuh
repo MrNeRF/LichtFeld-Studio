@@ -3598,15 +3598,18 @@ namespace fast_lfs::rasterization::kernels::backward {
         const float* __restrict__ lidar_depth_map,
         const float* __restrict__ lidar_solid_depth_map,
         const float* __restrict__ lidar_band_depth_map,
+        const float* __restrict__ valid_pixel_mask,
         const bool* __restrict__ lidar_solid_band_mask,
         const int lidar_solid_band_mask_n,
         float* __restrict__ grad_depth_helper,
         float* __restrict__ grad_opacity_helper,
+        float3* __restrict__ grad_conic_helper,
         std::uint8_t* __restrict__ primitive_touched,
         const float weight,
         const float lidar_los_weight,
         const float lidar_solid_weight,
         const float lidar_band_weight,
+        const float lidar_band_conic_scale,
         const bool lidar_depth_is_radial,
         const float lidar_ray_fx,
         const float lidar_ray_fy,
@@ -3658,7 +3661,9 @@ namespace fast_lfs::rasterization::kernels::backward {
         float band_base_coef = 0.0f;
         float sky_carve_coef = 0.0f;
         float final_T = 0.0f;
-        if (in_bounds) {
+        const bool pixel_active =
+            in_bounds && (valid_pixel_mask == nullptr || valid_pixel_mask[pixel_y * width + pixel_x] >= 0.5f);
+        if (pixel_active) {
             const uint p = pixel_y * width + pixel_x;
             const float inv_hw = 1.0f / (static_cast<float>(width) * static_cast<float>(height));
             const bool radial_ok = !lidar_depth_is_radial || (lidar_ray_fx > 1e-6f && lidar_ray_fy > 1e-6f);
@@ -3828,6 +3833,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         __shared__ float2 s_mean2d[kBatch];
         __shared__ float4 s_conic_op[kBatch];
         __shared__ float s_depth[kBatch];
+        __shared__ float s_conic_area_norm[kBatch];
         __shared__ unsigned char s_mask[kBatch];
         __shared__ unsigned char s_no_los[kBatch];
 
@@ -3928,8 +3934,15 @@ namespace fast_lfs::rasterization::kernels::backward {
                 const ProjectedRecord rec = projected[w_idx];
                 s_work_idx[threadIdx.x] = w_idx;
                 s_mean2d[threadIdx.x] = rec.geometry.mean2d;
-                s_conic_op[threadIdx.x] =
-                    make_float4(base2_conic(make_float3(rec.conic_opacity)), rec.conic_opacity.w);
+                const float3 raw_conic = make_float3(rec.conic_opacity);
+                const float det_nat = fmaxf(raw_conic.x * raw_conic.z - raw_conic.y * raw_conic.y, 0.0f);
+                // Screen-space 1-sigma ellipse area is 1 / sqrt(det_nat) = sigma_1 * sigma_2 (px^2).
+                // Dividing conic expansion by max(1, area_px2 / kRefAreaPx2) cancels the O(area_px2)
+                // pixel-count summation factor so tiny <= 2x2 px pinhole chips close at full strength
+                // while larger splats cannot enter sigma^2 positive-feedback pancake runaway on lawns.
+                constexpr float kBandConicRefAreaPx2 = 4.0f;
+                s_conic_area_norm[threadIdx.x] = fminf(1.0f, kBandConicRefAreaPx2 * sqrtf(det_nat));
+                s_conic_op[threadIdx.x] = make_float4(base2_conic(raw_conic), rec.conic_opacity.w);
                 s_depth[threadIdx.x] = primitive_depths[w_idx];
                 s_mask[threadIdx.x] =
                     (contributor_masks != nullptr) ? contributor_masks[fetch_idx] : static_cast<unsigned char>(0xffu);
@@ -3955,11 +3968,15 @@ namespace fast_lfs::rasterization::kernels::backward {
                         const int j = j_base + k;
                         float gz = 0.0f;
                         float go = 0.0f;
+                        float gcx = 0.0f;
+                        float gcy = 0.0f;
+                        float gcz = 0.0f;
                         if (live) {
                             const float4 co = s_conic_op[j];
                             const float3 conic = make_float3(co);
                             const float2 m2 = s_mean2d[j];
-                            const AlphaColumn col = AlphaColumn::at(conic, co.w, m2.x - center_x);
+                            const float dx = m2.x - center_x;
+                            const AlphaColumn col = AlphaColumn::at(conic, co.w, dx);
                             const float dy = (m2.y - center_y_pair) - dy_row_off;
                             const float unclamped = col.alpha(conic.z, dy);
                             if (alpha_accepted(unclamped)) {
@@ -3990,6 +4007,18 @@ namespace fast_lfs::rasterization::kernels::backward {
                                     if (in_band) {
                                         const float inv_one_minus_a = 1.0f / fmaxf(1.0f - a, 0.05f);
                                         go -= solid_coef * inv_one_minus_a * (a / o_comp);
+                                        if (want_band_scan && !solid_unrestricted &&
+                                            grad_conic_helper != nullptr && lidar_band_conic_scale > 0.0f) {
+                                            // Area-normalized analytical dL_band/d(conic) (exact when area_norm == 1,
+                                            // damped by 4*sqrt(det_nat) on large >2x2 px splats to prevent lawn
+                                            // pancakes; grad_conic.y halved to match blend_backward_subtile_cu &
+                                            // preprocess_backward_cu).
+                                            const float h_band = lidar_band_conic_scale * s_conic_area_norm[j] *
+                                                                 solid_coef * inv_one_minus_a * a;
+                                            gcx = 0.5f * h_band * dx * dx;
+                                            gcy = 0.5f * h_band * dx * dy;
+                                            gcz = 0.5f * h_band * dy * dy;
+                                        }
                                     }
                                 }
                                 if (sky_carve_coef > 0.0f && s_no_los[j] == 0u) {
@@ -4006,13 +4035,21 @@ namespace fast_lfs::rasterization::kernels::backward {
                         for (int off = 16; off > 0; off >>= 1) {
                             gz += __shfl_down_sync(0xffffffffu, gz, off);
                             go += __shfl_down_sync(0xffffffffu, go, off);
+                            gcx += __shfl_down_sync(0xffffffffu, gcx, off);
+                            gcy += __shfl_down_sync(0xffffffffu, gcy, off);
+                            gcz += __shfl_down_sync(0xffffffffu, gcz, off);
                         }
-                        if (lane == 0u && (gz != 0.0f || go != 0.0f)) {
+                        if (lane == 0u && (gz != 0.0f || go != 0.0f || gcx != 0.0f || gcy != 0.0f || gcz != 0.0f)) {
                             const uint w_idx = s_work_idx[j];
                             if (gz != 0.0f && grad_depth_helper != nullptr)
                                 atomicAdd(&grad_depth_helper[w_idx], gz);
                             if (go != 0.0f && grad_opacity_helper != nullptr)
                                 atomicAdd(&grad_opacity_helper[w_idx], go);
+                            if ((gcx != 0.0f || gcy != 0.0f || gcz != 0.0f) && grad_conic_helper != nullptr) {
+                                atomicAdd(&grad_conic_helper[w_idx].x, clamp_grad(gcx));
+                                atomicAdd(&grad_conic_helper[w_idx].y, clamp_grad(gcy));
+                                atomicAdd(&grad_conic_helper[w_idx].z, clamp_grad(gcz));
+                            }
                             if (primitive_touched != nullptr)
                                 primitive_touched[w_idx] = 1u;
                         }

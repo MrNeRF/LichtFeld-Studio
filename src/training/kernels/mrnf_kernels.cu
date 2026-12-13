@@ -266,13 +266,18 @@ namespace lfs::training::mrnf_strategy {
         size_t N,
         const float* __restrict__ rendered_count,
         const float* __restrict__ reach,
-        float log_soft_elongation) {
+        float log_soft_elongation,
+        const bool* __restrict__ planar_surfel_mask,
+        size_t planar_surfel_mask_size) {
 
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
             return;
         if (frozen_mask != nullptr && idx < frozen_mask_size && frozen_mask[idx])
             return;
+
+        const bool is_planar_wall =
+            (planar_surfel_mask != nullptr && idx < planar_surfel_mask_size && planar_surfel_mask[idx]);
 
         // Both decays scale by the row's reach (1 without one); reach 1 gives exactly the plain decay.
         const float r = reach != nullptr ? fminf(fmaxf(reach[idx], 0.0f), 1.0f) : 1.0f;
@@ -285,7 +290,12 @@ namespace lfs::training::mrnf_strategy {
             (opacity_delta != 0.0f || isinf(raw_opacities[idx]))) {
             const float op = d_sigmoid(raw_opacities[idx]);
             float eff_delta = opacity_delta;
-            if constexpr (OpaquePreserving) {
+            if (is_planar_wall) {
+                // Verified planar LiDAR walls: pure (1 - op)^2 relief stops o ~= 0.999
+                // wall surfels from eroding every refine while translucent haze still decays.
+                const float one_minus = fmaxf(1.0f - op, 0.0f);
+                eff_delta = opacity_delta * one_minus * one_minus;
+            } else if constexpr (OpaquePreserving) {
                 const float one_minus = fmaxf(1.0f - op, 0.0f);
                 if constexpr (ScaleRenderedOnly) {
                     // LiDAR surfel mode: preserve gentle recycling on stale high-opacity surfels
@@ -309,7 +319,13 @@ namespace lfs::training::mrnf_strategy {
 
         const float decay_factor = [&]() {
             float eff_scale_decay = scale_decay;
-            if constexpr (OpaquePreserving && ScaleRenderedOnly) {
+            if (is_planar_wall) {
+                // Verified planar LiDAR surfaces: soften scale decay on high-opacity surfels
+                // (35% floor vs 100%) to prevent wall pinhole erosion while retaining enough decay
+                // so flat lawns and paths still shrink and split into fine grass/leaf detail.
+                const float op_s = d_sigmoid(raw_opacities[idx]);
+                eff_scale_decay *= (0.35f + 0.65f * fmaxf(1.0f - op_s * op_s, 0.0f));
+            } else if constexpr (OpaquePreserving && ScaleRenderedOnly) {
                 // Protect solid opaque cobblestone/wall surfels from shrinking into micro-crack
                 // slivers while keeping strong scale decay on translucent floaters.
                 const float op_s = d_sigmoid(raw_opacities[idx]);
@@ -367,7 +383,9 @@ namespace lfs::training::mrnf_strategy {
         const float* reach,
         const bool opaque_preserving,
         const bool scale_decay_rendered_only,
-        const float max_elongation_ratio) {
+        const float max_elongation_ratio,
+        const bool* planar_surfel_mask,
+        size_t planar_surfel_mask_size) {
 
         if (N == 0)
             return;
@@ -388,13 +406,13 @@ namespace lfs::training::mrnf_strategy {
                     mrnf_decay_kernel<true, true, true><<<blocks, threads, 0, s>>>(
                         raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                         opacity_decay, scale_decay, train_t, N, rendered_count, reach,
-                        log_soft_elongation);
+                        log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 } else {
                     mrnf_decay_kernel<true, true, false><<<blocks, threads, 0, s>>>(
                         raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                         opacity_decay, scale_decay, train_t, N, rendered_count, reach,
-                        log_soft_elongation);
+                        log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 }
             } else {
@@ -402,13 +420,13 @@ namespace lfs::training::mrnf_strategy {
                     mrnf_decay_kernel<true, false, true><<<blocks, threads, 0, s>>>(
                         raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                         opacity_decay, scale_decay, train_t, N, rendered_count, reach,
-                        log_soft_elongation);
+                        log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 } else {
                     mrnf_decay_kernel<true, false, false><<<blocks, threads, 0, s>>>(
                         raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                         opacity_decay, scale_decay, train_t, N, rendered_count, reach,
-                        log_soft_elongation);
+                        log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 }
             }
@@ -417,13 +435,13 @@ namespace lfs::training::mrnf_strategy {
                 mrnf_decay_kernel<false, true, false><<<blocks, threads, 0, s>>>(
                     raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                     opacity_decay, scale_decay, train_t, N, nullptr, reach,
-                    log_soft_elongation);
+                    log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size);
                 LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_without_rendered_count");
             } else {
                 mrnf_decay_kernel<false, false, false><<<blocks, threads, 0, s>>>(
                     raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                     opacity_decay, scale_decay, train_t, N, nullptr, reach,
-                    log_soft_elongation);
+                    log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size);
                 LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_without_rendered_count");
             }
         }

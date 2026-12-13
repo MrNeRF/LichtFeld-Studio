@@ -24,6 +24,7 @@ namespace lfs::training::sh_value {
 }
 
 class MRNFStrategyTest_TemporalMotionFollowsReusedAppendedAndCompactedRows_Test;
+class MRNFStrategyTest_PlanarSurfelMaskAlignedAcrossSlotReuseRemoveCompactMortonAndDeserialize_Test;
 class MRNFStrategyTest_MortonReorderKeepsFarMaskPublished_Test;
 class MRNFStrategyTest_RefineOutOfVramIsUndoneToTheRowsItStartedFrom_Test;
 class MRNFStrategyTest_GrowthExchangeSkipsNewbornsUntilScored_Test;
@@ -147,6 +148,7 @@ namespace lfs::training {
         lfs::core::Tensor blend_peak_scratch(int iter) override;
         void set_raw_support_mask(lfs::core::Tensor mask) override { _raw_support_mask = std::move(mask); }
         void set_flat_class_mask(lfs::core::Tensor mask) override { _flat_class_mask = std::move(mask); }
+        void set_planar_surfel_mask(lfs::core::Tensor mask) override;
         size_t append_external_zone_b_seeds(const std::vector<float>& means,
                                             const std::vector<float>& colors,
                                             const std::vector<float>& log_scales) override;
@@ -211,8 +213,10 @@ namespace lfs::training {
         friend class ::MRNFStrategyTest_CheckpointSectionStaysReadableByOlderBuilds_Test;
         friend class ::MRNFStrategyTest_DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbornsAndWalls_Test;
         friend class ::MRNFStrategyTest_ReplaceLowestOpacityWithSeedsResetsPerRowStrategyState_Test;
+        friend class ::MRNFStrategyTest_PlanarSurfelMaskAlignedAcrossSlotReuseRemoveCompactMortonAndDeserialize_Test;
 
         void clear_rendered_support(const lfs::core::Tensor& indices);
+        void clear_planar_surfel_mask(const lfs::core::Tensor& indices);
         // Frees rows the way refine() prunes them: free mask, deleted mask, zero
         // quaternion (early exit in preprocessing) and fresh optimizer state.
         void soft_delete_rows(const lfs::core::Tensor& indices);
@@ -393,6 +397,7 @@ namespace lfs::training {
         float _covered_log_size_floor = std::numeric_limits<float>::infinity(); // log of the keep-covered size floor
         lfs::core::Tensor _raw_support_mask;                                    // [N] bool raw LiDAR sub-voxel mask
         lfs::core::Tensor _flat_class_mask;                                     // [N] bool planar SOLID surfel mask
+        lfs::core::Tensor _planar_surfel_mask;                                  // [N] bool persistent planar wall mask for decay relief
         std::function<bool(const float[3], const float[3])> _blob_seed_reject_fn;
 
         DensifyNScratch _densify_n_scratch;

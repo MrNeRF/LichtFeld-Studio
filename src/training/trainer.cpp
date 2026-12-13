@@ -3244,6 +3244,7 @@ namespace lfs::training {
             active_flatness, sky_up, floater_only);
         strategy_->set_raw_support_mask(lidar_prior_projector_->raw_support_mask());
         strategy_->set_flat_class_mask(lidar_prior_projector_->flat_class_mask());
+        strategy_->set_planar_surfel_mask(lidar_prior_projector_->planar_surfel_mask());
         return killed;
     }
 
@@ -8901,6 +8902,22 @@ namespace lfs::training {
                             const bool use_lidar_solid_sky_mask =
                                 lidar_priors_active_ && lidar_prior_projector_ &&
                                 (lidar_prior_step_due(iter) || !skybox.has_sky_prior());
+                            const auto load_ignore_mask_for_sky = [&]() -> lfs::core::Tensor {
+                                if (step_params.mask_mode != lfs::core::param::MaskMode::Ignore)
+                                    return {};
+                                if (!cam->has_mask() && !(step_params.use_alpha_as_mask && cam->has_alpha()))
+                                    return {};
+                                if (!composite_target_alpha_ && pipelined_mask_.is_valid() &&
+                                    pipelined_mask_.numel() > 0) {
+                                    return pipelined_mask_;
+                                }
+                                return cam->load_and_get_mask(
+                                    params_.dataset.resize_factor,
+                                    params_.dataset.max_width,
+                                    step_params.invert_masks,
+                                    step_params.mask_threshold,
+                                    /*binarize=*/true);
+                            };
                             if (!skybox_mask && use_lidar_solid_sky_mask) {
                                 // Use LiDAR foreground masks to isolate skybox backward updates (so walls,
                                 // foliage, and ground never pollute the SH3 sky dome) and seal ALL eroded
@@ -8943,6 +8960,12 @@ namespace lfs::training {
                                                 mono_sky_depth, lidar_fg_bwd_mask_, /*erode_radius=*/2, training_stream_);
                                         }
                                     }
+                                    if (const auto ignore_mask = load_ignore_mask_for_sky(); ignore_mask.is_valid()) {
+                                        LidarPriorProjector::apply_ignore_mask_to_sky_and_seal_maps(
+                                            ignore_mask, /*segment_and_ignore=*/false,
+                                            &lidar_fg_bwd_mask_, &lidar_seal_depth_buffer_,
+                                            &lidar_solid_depth_buffer_, training_stream_);
+                                    }
                                     if (sealing_bg_active &&
                                         lidar_solid_only_mask_.is_valid() && lidar_solid_only_mask_.numel() > 0) {
                                         skybox_mask = BackgroundSHMask{
@@ -8956,6 +8979,11 @@ namespace lfs::training {
                                 } else if (lidar_prior_projector_->build_foreground_sky_mask(
                                                *cam, cam->image_width(), cam->image_height(), skybox.up_axis(),
                                                lidar_fg_mask_, training_stream_, 0, 0, gt_image)) {
+                                    if (const auto ignore_mask = load_ignore_mask_for_sky(); ignore_mask.is_valid()) {
+                                        LidarPriorProjector::apply_ignore_mask_to_sky_and_seal_maps(
+                                            ignore_mask, /*segment_and_ignore=*/false,
+                                            &lidar_fg_mask_, nullptr, nullptr, training_stream_);
+                                    }
                                     skybox_bwd_mask = BackgroundSHMask{
                                         .mask = lidar_fg_mask_,
                                         .segment_and_ignore = false};
@@ -8966,6 +8994,11 @@ namespace lfs::training {
                                 // into BackgroundSH backward, and keep silhouettes/clouds clean over sky.
                                 if (skybox.build_sfm_sky_masks(
                                         *cam, gt_image, sfm_fg_seal_mask_, sfm_fg_bwd_mask_, sfm_seal_depth_buffer_)) {
+                                    if (const auto ignore_mask = load_ignore_mask_for_sky(); ignore_mask.is_valid()) {
+                                        LidarPriorProjector::apply_ignore_mask_to_sky_and_seal_maps(
+                                            ignore_mask, /*segment_and_ignore=*/false,
+                                            &sfm_fg_bwd_mask_, &sfm_seal_depth_buffer_, nullptr, training_stream_);
+                                    }
                                     if (sealing_bg_active) {
                                         skybox_mask = BackgroundSHMask{
                                             .mask = sfm_fg_seal_mask_,
@@ -10615,6 +10648,7 @@ namespace lfs::training {
                         bool lidar_priors_projected = false;
                         lfs::core::Tensor lidar_solid_depth_tile;
                         lfs::core::Tensor lidar_band_depth_tile;
+                        lfs::core::Tensor zconc_valid_mask_tile;
                         const bool lidar_depth_due = lidar_prior_step_due(iter);
                         if ((run_fastgs_gaussian_backward || run_gut_gaussian_backward) &&
                             lidar_priors_active_ && lidar_prior_projector_ &&
@@ -10852,6 +10886,70 @@ namespace lfs::training {
                                             }
                                         }
                                     }
+                                }
+                            }
+                        }
+
+                        // Enable conservative tangential gap-closing band_tau -> grad_conic strictly
+                        // on measured LiDAR solid wall pixels (never on sentinels, sky, or masked pixels).
+                        if (run_fastgs_gaussian_backward &&
+                            ((lidar_solid_labels_valid && fused_extra_gradients.lidar_solid_weight > 0.0f) ||
+                             fused_extra_gradients.lidar_band_weight > 0.0f)) {
+                            fused_extra_gradients.lidar_band_conic_scale = 0.5f;
+                        }
+
+                        // Mask-gate ALL zconc_backward terms (depth coherence, LiDAR LOS carving,
+                        // solid/band_tau sealing, and sky carving) on ignored pixels.
+                        if (run_fastgs_gaussian_backward && use_mask && mask_tile.is_valid() &&
+                            output.alpha.is_valid() &&
+                            (step_params.mask_mode == lfs::core::param::MaskMode::Ignore ||
+                             step_params.mask_mode == lfs::core::param::MaskMode::Segment ||
+                             step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore) &&
+                            (fused_extra_gradients.depth_coherence_reg_weight > 0.0f ||
+                             fused_extra_gradients.lidar_los_weight > 0.0f ||
+                             fused_extra_gradients.lidar_solid_weight > 0.0f ||
+                             fused_extra_gradients.lidar_band_weight > 0.0f)) {
+                            const int tx = fast_ctx ? fast_ctx->tile_x_offset : 0;
+                            const int ty = fast_ctx ? fast_ctx->tile_y_offset : 0;
+                            const int proj_h = static_cast<int>(output.alpha.shape()[output.alpha.ndim() - 2]);
+                            const int proj_w = static_cast<int>(output.alpha.shape()[output.alpha.ndim() - 1]);
+                            const cudaStream_t mask_stream = output.alpha.stream();
+                            lfs::core::Tensor m = mask_tile;
+                            if (m.ndim() == 3 && m.shape()[0] == 1)
+                                m = m.squeeze(0);
+                            if (m.ndim() == 2) {
+                                const lfs::core::CUDAStreamGuard guard(mask_stream);
+                                if (m.device() != lfs::core::Device::CUDA)
+                                    m = m.cuda();
+                                if (m.shape()[0] != static_cast<size_t>(proj_h) ||
+                                    m.shape()[1] != static_cast<size_t>(proj_w)) {
+                                    if (tx >= 0 && ty >= 0 &&
+                                        static_cast<size_t>(ty + proj_h) <= m.shape()[0] &&
+                                        static_cast<size_t>(tx + proj_w) <= m.shape()[1]) {
+                                        m = m.slice(0, ty, ty + proj_h).slice(1, tx, tx + proj_w);
+                                    } else {
+                                        m = {};
+                                    }
+                                }
+                                if (m.is_valid() && m.numel() == output.alpha.numel()) {
+                                    if (step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore) {
+                                        const float keep_min =
+                                            (m.dtype() == lfs::core::DataType::UInt8 ||
+                                             m.dtype() == lfs::core::DataType::Bool)
+                                                ? 250.0f
+                                                : lfs::training::kernels::kMaskKeepMin;
+                                        zconc_valid_mask_tile =
+                                            m.gt(keep_min).to(lfs::core::DataType::Float32).contiguous();
+                                    } else if (m.dtype() == lfs::core::DataType::UInt8 ||
+                                               m.dtype() == lfs::core::DataType::Bool) {
+                                        zconc_valid_mask_tile =
+                                            m.gt(0.0f).to(lfs::core::DataType::Float32).contiguous();
+                                    } else {
+                                        zconc_valid_mask_tile =
+                                            m.ge(0.5f).to(lfs::core::DataType::Float32).contiguous();
+                                    }
+                                    zconc_valid_mask_tile.sync_to_stream(mask_stream);
+                                    fused_extra_gradients.valid_pixel_mask = zconc_valid_mask_tile.ptr<float>();
                                 }
                             }
                         }
@@ -11543,6 +11641,7 @@ namespace lfs::training {
                         merge_depth_grad_buffers();
 
                         // 2) Extract error map from workspace's ssim_map
+                        lfs::core::Tensor saved_mask_for_error;
                         if (use_pixel_error_densification) {
                             LFS_VRAM_SCOPE("train.densification_error_map");
                             LOG_VRAM_DIFF("train.densification_error_map");
@@ -11634,20 +11733,20 @@ namespace lfs::training {
                                      mask_tile.dtype() == lfs::core::DataType::Bool)
                                         ? 250.0f
                                         : lfs::training::kernels::kMaskKeepMin;
-                                const auto mask_for_error =
+                                saved_mask_for_error =
                                     mask_tile.gt(keep_min).to(lfs::core::DataType::Float32);
-                                tile_error_map.mul_(mask_for_error);
+                                tile_error_map.mul_(saved_mask_for_error);
                             }
 
                             if (use_mask &&
                                 (step_params.mask_mode == lfs::core::param::MaskMode::Segment ||
                                  step_params.mask_mode == lfs::core::param::MaskMode::Ignore)) {
-                                const auto mask_for_error =
+                                saved_mask_for_error =
                                     (mask_tile.dtype() == lfs::core::DataType::UInt8 ||
                                      mask_tile.dtype() == lfs::core::DataType::Bool)
-                                        ? mask_tile.to(lfs::core::DataType::Float32)
+                                        ? mask_tile.gt(0.0f).to(lfs::core::DataType::Float32)
                                         : mask_tile;
-                                tile_error_map.mul_(mask_for_error);
+                                tile_error_map.mul_(saved_mask_for_error);
                             }
                         }
 
@@ -11664,6 +11763,10 @@ namespace lfs::training {
                                                                     params_.optimization.densify_structure_weight);
                         }
 
+                        const lfs::core::Tensor* boost_valid_mask =
+                            saved_mask_for_error.is_valid() ? &saved_mask_for_error : nullptr;
+                        const lfs::core::Tensor* boost_roi_weight =
+                            roi_weight.is_valid() ? &roi_weight : nullptr;
                         if (tile_error_map.is_valid() && lidar_solid_labels_valid &&
                             step_params.lidar_solid_field && step_params.lidar_solid_opacity > 0.0f &&
                             output.alpha.is_valid()) {
@@ -11672,14 +11775,16 @@ namespace lfs::training {
                             if (active_boost_depth.is_valid() && active_boost_depth.numel() == tile_error_map.numel()) {
                                 LidarPriorProjector::add_solid_hole_error_boost(
                                     output.alpha, active_boost_depth, lidar_fg_mask_,
-                                    tile_error_map, /*gamma=*/0.60f, tile_error_map.stream());
+                                    tile_error_map, /*gamma=*/0.60f, tile_error_map.stream(),
+                                    boost_valid_mask, boost_roi_weight);
                             }
                         } else if (tile_error_map.is_valid() && sfm_seal_labels_valid &&
                                    output.alpha.is_valid() && sfm_seal_depth_buffer_.is_valid() &&
                                    sfm_seal_depth_buffer_.numel() == tile_error_map.numel()) {
                             LidarPriorProjector::add_solid_hole_error_boost(
                                 output.alpha, sfm_seal_depth_buffer_, sfm_fg_seal_mask_,
-                                tile_error_map, /*gamma=*/0.50f, tile_error_map.stream());
+                                tile_error_map, /*gamma=*/0.50f, tile_error_map.stream(),
+                                boost_valid_mask, boost_roi_weight);
                         }
 
                         if (tile_error_map.is_valid() && core::param::is_mrnf_strategy(step_params.strategy) &&

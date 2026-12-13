@@ -643,12 +643,27 @@ namespace lfs::training {
             const float* __restrict__ alpha,
             const float* __restrict__ solid_depth,
             const uint8_t* __restrict__ fg_render_mask,
+            const float* __restrict__ valid_mask,
+            const float* __restrict__ roi_weight,
             float* __restrict__ error_map,
             const size_t num_pixels,
             const float gamma) {
             const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (idx >= num_pixels)
                 return;
+            float w = 1.0f;
+            if (valid_mask != nullptr) {
+                const float vm = valid_mask[idx];
+                if (!isfinite(vm) || !(vm > 0.0f))
+                    return;
+                w *= vm;
+            }
+            if (roi_weight != nullptr) {
+                const float rw = roi_weight[idx];
+                if (!isfinite(rw) || !(rw > 0.0f))
+                    return;
+                w *= rw;
+            }
             const float sd = (solid_depth != nullptr) ? solid_depth[idx] : 0.0f;
             const bool is_solid =
                 (isfinite(sd) && (sd > 0.25f || (sd < -0.5f && sd > -1.5f))) ||
@@ -659,7 +674,7 @@ namespace lfs::training {
             if (!isfinite(a) || a >= 0.995f)
                 return;
             const float t = fminf(1.0f, fmaxf(0.0f, 1.0f - a));
-            error_map[idx] += gamma * t;
+            error_map[idx] += w * gamma * t;
         }
 
         __global__ void build_ray_lut_and_clear_zbuf_kernel(
@@ -1263,7 +1278,9 @@ namespace lfs::training {
                                                          const core::Tensor& fg_render_mask,
                                                          core::Tensor& error_map,
                                                          const float gamma,
-                                                         cudaStream_t stream) {
+                                                         cudaStream_t stream,
+                                                         const core::Tensor* valid_mask,
+                                                         const core::Tensor* roi_weight) {
         if (!(gamma > 0.0f) || !rendered_alpha.is_valid() || !error_map.is_valid() ||
             error_map.dtype() != core::DataType::Float32 || error_map.numel() == 0) {
             return;
@@ -1295,9 +1312,32 @@ namespace lfs::training {
             solid_depth.sync_to_stream(stream);
         if (fg_ptr != nullptr)
             fg_render_mask.sync_to_stream(stream);
+
+        core::Tensor vm_c;
+        const float* vm_ptr = nullptr;
+        if (valid_mask != nullptr && valid_mask->is_valid() && valid_mask->numel() == num_pixels &&
+            valid_mask->dtype() == core::DataType::Float32 &&
+            valid_mask->device() == core::Device::CUDA) {
+            const core::CUDAStreamGuard guard(stream);
+            vm_c = valid_mask->is_contiguous() ? *valid_mask : valid_mask->contiguous();
+            vm_c.sync_to_stream(stream);
+            vm_ptr = vm_c.ptr<float>();
+        }
+        core::Tensor rw_c;
+        const float* rw_ptr = nullptr;
+        if (roi_weight != nullptr && roi_weight->is_valid() && roi_weight->numel() == num_pixels &&
+            roi_weight->dtype() == core::DataType::Float32 &&
+            roi_weight->device() == core::Device::CUDA) {
+            const core::CUDAStreamGuard guard(stream);
+            rw_c = roi_weight->is_contiguous() ? *roi_weight : roi_weight->contiguous();
+            rw_c.sync_to_stream(stream);
+            rw_ptr = rw_c.ptr<float>();
+        }
+
         const int blocks = static_cast<int>((num_pixels + kThreads - 1) / kThreads);
         add_solid_hole_error_boost_kernel<<<blocks, kThreads, 0, stream>>>(
-            alpha_2d.ptr<float>(), sd_ptr, fg_ptr, error_map.ptr<float>(), num_pixels, gamma);
+            alpha_2d.ptr<float>(), sd_ptr, fg_ptr, vm_ptr, rw_ptr,
+            error_map.ptr<float>(), num_pixels, gamma);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.solid_hole_error_boost");
     }
 

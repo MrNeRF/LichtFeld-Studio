@@ -214,6 +214,17 @@ namespace lfs::training {
                                                core::Tensor& out_seal_depth,
                                                cudaStream_t stream = nullptr);
 
+        // Gates per-view sky backward masks and seal/solid depth maps against an ignored-pixel
+        // user mask: on ignored pixels, sets fg_bwd_mask to 255 (blocks skybox backward, sky
+        // nullspace carving, and sky-floater votes) and zeroes seal_depth / solid_depth so
+        // ignored pixels never seal, sky-carve, or receive solid-hole error boosts.
+        static void apply_ignore_mask_to_sky_and_seal_maps(const core::Tensor& mask,
+                                                           bool segment_and_ignore,
+                                                           core::Tensor* fg_bwd_mask,
+                                                           core::Tensor* seal_depth,
+                                                           core::Tensor* solid_depth,
+                                                           cudaStream_t stream = nullptr);
+
         [[nodiscard]] bool has_support_shell() const noexcept { return fine_hash_mask_ > 0; }
         [[nodiscard]] size_t visual_support_point_count() const noexcept { return visual_point_count_; }
         [[nodiscard]] bool has_solid_field() const noexcept {
@@ -312,14 +323,17 @@ namespace lfs::training {
                                       int tile_x_offset = 0,
                                       int tile_y_offset = 0);
 
-        // Adds `gamma * (1 - alpha)` into [H, W] float32 `error_map` wherever `solid_depth > 0.25f`
-        // or `fg_render_mask == 254` (enclosed solid dropout hole) so MRNF grows into dark/black-bg holes.
+        // Adds `gamma * (1 - alpha) * valid_mask * roi_weight` into [H, W] float32 `error_map`
+        // wherever `solid_depth > 0.25f` or `fg_render_mask == 254` (enclosed solid dropout hole)
+        // so MRNF grows into dark/black-bg holes without weighting or squaring existing error values.
         static void add_solid_hole_error_boost(const core::Tensor& rendered_alpha,
                                                const core::Tensor& solid_depth,
                                                const core::Tensor& fg_render_mask,
                                                core::Tensor& error_map,
                                                float gamma = 0.25f,
-                                               cudaStream_t stream = nullptr);
+                                               cudaStream_t stream = nullptr,
+                                               const core::Tensor* valid_mask = nullptr,
+                                               const core::Tensor* roi_weight = nullptr);
 
     private:
         void build_support_shell(cudaStream_t stream,

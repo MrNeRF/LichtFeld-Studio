@@ -1224,7 +1224,7 @@ namespace lfs::training {
         for (auto* rows : {&_refine_weight_max, &_rendered_count, &_precomputed_edge_scores, &_edge_score_sum,
                            &_free_mask, &_exchange_importance_sum, &_exchange_birth,
                            &_exchange_view_count, &_exchange_window_views, &_far_field_mask,
-                           &_ray_depth_state, &_blend_peak, &_step_blend_peak, &_renders}) {
+                           &_planar_surfel_mask, &_ray_depth_state, &_blend_peak, &_step_blend_peak, &_renders}) {
             visit(*rows);
         }
         if (_temporal_motion)
@@ -2375,6 +2375,10 @@ namespace lfs::training {
             _ray_depth_state = Tensor();
         if (_rendered_count.is_valid() && _rendered_count.numel() > new_size)
             compact(_rendered_count);
+        if (_planar_surfel_mask.is_valid() && _planar_surfel_mask.numel() == old_size)
+            compact(_planar_surfel_mask);
+        else if (_planar_surfel_mask.is_valid())
+            _planar_surfel_mask = Tensor();
         auto& lazy_step = _optimizer->lazy_last_step_mutable();
         if (lazy_step.is_valid() && lazy_step.ndim() == 2 &&
             lazy_step.shape()[0] == old_size && lazy_step.shape()[1] == 2) {
@@ -2465,9 +2469,29 @@ namespace lfs::training {
             n, seed);
     }
 
+    void MRNF::set_planar_surfel_mask(lfs::core::Tensor mask) {
+        if (!mask.is_valid() || mask.numel() == 0 ||
+            mask.device() != lfs::core::Device::CUDA ||
+            mask.dtype() != lfs::core::DataType::Bool) {
+            _planar_surfel_mask = {};
+            return;
+        }
+        const lfs::core::CUDAStreamGuard guard(mask.stream());
+        _planar_surfel_mask = mask.is_contiguous() ? mask.clone() : mask.contiguous();
+    }
+
     void MRNF::clear_rendered_support(const lfs::core::Tensor& indices) {
         if (_rendered_count.is_valid() && indices.numel() > 0)
             _rendered_count.index_put_(indices, lfs::core::Tensor::zeros({indices.numel()}, _splat_data->means().device()));
+    }
+
+    void MRNF::clear_planar_surfel_mask(const lfs::core::Tensor& indices) {
+        if (_planar_surfel_mask.is_valid() && indices.numel() > 0 &&
+            _planar_surfel_mask.dtype() == lfs::core::DataType::Bool &&
+            _planar_surfel_mask.numel() == static_cast<size_t>(_splat_data->size())) {
+            _planar_surfel_mask.index_put_(
+                indices, lfs::core::Tensor::zeros_bool({indices.numel()}, _planar_surfel_mask.device()));
+        }
     }
 
     void MRNF::apply_decay(int iter) {
@@ -2490,9 +2514,18 @@ namespace lfs::training {
         const bool scale_decay_rendered_only =
             surfel_mode() && _params->opacity_decay_rendered_only && !_params->gut;
         // In LiDAR surfel mode, keep scale_decay_rendered_only (never shrink unrendered walls into
-        // pinholes) but disable opaque_preserving_decay so stale off-surface high-opacity floaters
-        // still decay and recycle cleanly instead of freezing at opacity > 0.90.
+        // pinholes) and grant verified planar wall surfels (_planar_surfel_mask) opaque/scale decay
+        // relief while keeping non-planar/floater decay full so stale floaters recycle cleanly.
         const bool opaque_preserving_decay = flat_ratio_set && !surfel_mode();
+        const bool use_planar_decay_mask =
+            surfel_mode() && _planar_surfel_mask.is_valid() &&
+            _planar_surfel_mask.device() == lfs::core::Device::CUDA &&
+            _planar_surfel_mask.dtype() == lfs::core::DataType::Bool &&
+            _planar_surfel_mask.is_contiguous() &&
+            _planar_surfel_mask.numel() == n;
+        if (use_planar_decay_mask) {
+            _planar_surfel_mask.sync_to_stream(lfs::core::getCurrentCUDAStream());
+        }
         mrnf_strategy::launch_mrnf_decay(
             _splat_data->opacity_raw().ptr<float>(),
             _splat_data->scaling_raw().ptr<float>(),
@@ -2506,7 +2539,9 @@ namespace lfs::training {
             reach.is_valid() ? reach.ptr<float>() : nullptr,
             opaque_preserving_decay,
             scale_decay_rendered_only,
-            _params->max_elongation_ratio);
+            _params->max_elongation_ratio,
+            use_planar_decay_mask ? _planar_surfel_mask.ptr<bool>() : nullptr,
+            use_planar_decay_mask ? _planar_surfel_mask.numel() : 0);
     }
 
     void MRNF::enforce_max_cap() {
@@ -2703,6 +2738,7 @@ namespace lfs::training {
                              ray_depth::kUnobserved, Device::CUDA));
 
         clear_rendered_support(target_indices);
+        clear_planar_surfel_mask(target_indices);
         set_deleted_mask_rows(*_splat_data, _free_mask, target_indices, false);
 
         return {target_indices, count - slots_to_fill};
@@ -2819,6 +2855,8 @@ namespace lfs::training {
             ensure(_rendered_count, DataType::Float32);
         ensure(_free_mask, DataType::Bool);
         ensure(_refine_weight_max, DataType::Float32);
+        if (_planar_surfel_mask.is_valid())
+            ensure(_planar_surfel_mask, DataType::Bool);
         if (_ray_depth_state.is_valid())
             ensure_ray_depth_rows(target_size);
     }
@@ -2923,6 +2961,10 @@ namespace lfs::training {
                 _flat_class_mask.dtype() == DataType::Bool) {
                 _flat_class_mask.index_put_(idx, Tensor::zeros_bool({cnt}, dev));
             }
+            if (_planar_surfel_mask.is_valid() && static_cast<size_t>(_planar_surfel_mask.numel()) == n &&
+                _planar_surfel_mask.dtype() == DataType::Bool) {
+                _planar_surfel_mask.index_put_(idx, Tensor::zeros_bool({cnt}, dev));
+            }
             if (_exchange_birth.is_valid() && static_cast<size_t>(_exchange_birth.numel()) == n) {
                 _exchange_birth.index_put_(
                     idx, Tensor::full({cnt}, static_cast<float>(_exchange_windows), dev));
@@ -3013,6 +3055,7 @@ namespace lfs::training {
                                      ray_depth::kUnobserved, dev));
                 }
                 clear_rendered_support(target_idx);
+                clear_planar_surfel_mask(target_idx);
                 reset_seed_row_state(target_idx);
                 total_inserted += count;
             }
@@ -3567,6 +3610,7 @@ namespace lfs::training {
         _splat_data->_densification_info.slice(0, 3, 4).zero_();
         _precomputed_edge_scores = lfs::core::Tensor();
         _edge_precompute_valid = false;
+        _planar_surfel_mask = lfs::core::Tensor();
 
         if (_splat_data->size() == 0 || active_count() == 0) {
             _bounds_valid = false;
@@ -3626,6 +3670,7 @@ namespace lfs::training {
         std::swap(_free_mask, source._free_mask);
         reset_exchange_state();
         std::swap(_far_field_mask, source._far_field_mask);
+        std::swap(_planar_surfel_mask, source._planar_surfel_mask);
         std::swap(_cam_centroid, source._cam_centroid);
         std::swap(_orbit_radius, source._orbit_radius);
         std::swap(_camera_hull_valid, source._camera_hull_valid);

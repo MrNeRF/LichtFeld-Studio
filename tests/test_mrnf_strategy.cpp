@@ -36,6 +36,7 @@ class MRNFStrategyTest_RetireQuotaTakesDeadThenLowestReachAndKeepsLargeCoveredSp
 class MRNFStrategyTest_SparseEdgeScoreAccumulationMatchesDense_Test;
 class MRNFStrategyTest_SparseStepStatsFoldMatchesDenseAcrossSteps_Test;
 class MRNFStrategyTest_CheckpointRoundTripPreservesPeakEvidenceAndSkyboxAfterSolid_Test;
+class MRNFStrategyTest_PlanarSurfelMaskAlignedAcrossSlotReuseRemoveCompactMortonAndDeserialize_Test;
 
 #include "core/camera.hpp"
 #include "core/cuda/memory_arena.hpp"
@@ -3831,4 +3832,110 @@ TEST(MRNFStrategyTest, ReplaceLowestOpacityWithSeedsResetsPerRowStrategyState) {
     }
     EXPECT_TRUE(raw_sup[0]);
     EXPECT_TRUE(flat_cls[0]);
+}
+
+TEST(MRNFStrategyTest, PlanarSurfelMaskAlignedAcrossSlotReuseRemoveCompactMortonAndDeserialize) {
+    const auto raw_of = [](const float a) { return std::log(a / (1.0f - a)); };
+    const auto sigmoid = [](const float x) { return 1.0f / (1.0f + std::exp(-x)); };
+    constexpr size_t n = 8;
+    auto splat_data = create_mrnf_test_splat_data(static_cast<int>(n), 0);
+    // Distinct coordinates so Morton reorder produces a non-trivial permutation we can verify via x-coord.
+    std::vector<float> means_h = {
+        7.0f, 0.0f, 0.0f, // row 0: planar
+        1.0f, 0.0f, 0.0f, // row 1: non-planar
+        5.0f, 0.0f, 0.0f, // row 2: low-opacity victim -> overwritten by seed
+        2.0f, 0.0f, 0.0f, // row 3: planar
+        6.0f, 0.0f, 0.0f, // row 4: removed via remove_gaussians
+        3.0f, 0.0f, 0.0f, // row 5: free slot -> overwritten by seed
+        0.0f, 0.0f, 0.0f, // row 6: non-planar
+        4.0f, 0.0f, 0.0f, // row 7: planar
+    };
+    splat_data.means().copy_(Tensor::from_vector(means_h, {n, 3}, Device::CUDA));
+    std::vector<float> o_host(n, raw_of(0.999f));
+    o_host[2] = raw_of(0.01f);
+    splat_data.opacity_raw().copy_(Tensor::from_vector(o_host, {n, 1}, Device::CUDA));
+    splat_data.scaling_raw().copy_(Tensor::full({n, 3}, std::log(0.10f), Device::CUDA));
+
+    MRNF strategy(splat_data);
+    auto opt = vanilla_mrnf_params();
+    opt.max_cap = static_cast<int>(n);
+    opt.flat_init = true;
+    opt.max_flatness_ratio = 0.08f;
+    opt.use_lidar_priors = true;
+    opt.opacity_decay = 0.04f;
+    opt.scale_decay = 0.10f;
+    opt.opacity_decay_rendered_only = false;
+    strategy.initialize(opt);
+
+    std::vector<bool> planar_init = {true, false, true, true, true, true, false, true};
+    strategy.set_planar_surfel_mask(Tensor::from_vector(planar_init, {n}, Device::CUDA));
+    {
+        std::vector<bool> free_h(n, false);
+        free_h[5] = true;
+        strategy._free_mask = Tensor::from_vector(free_h, {n}, Device::CUDA);
+    }
+
+    // 1. Seed replacement clears planar bit on both the recycled low-op row (2) and free slot (5).
+    const size_t inserted = strategy.replace_lowest_opacity_with_seeds(
+        {5.5f, 0.0f, 0.0f, 3.5f, 0.0f, 0.0f},
+        {0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f},
+        {-2.3f, -2.3f},
+        /*opacity=*/0.999f);
+    ASSERT_EQ(inserted, 2u);
+    {
+        const auto pm = strategy._planar_surfel_mask.cpu().to_vector_bool();
+        ASSERT_EQ(pm.size(), n);
+        EXPECT_TRUE(pm[0]);
+        EXPECT_FALSE(pm[1]);
+        EXPECT_FALSE(pm[2]); // overwritten victim cleared
+        EXPECT_TRUE(pm[3]);
+        EXPECT_TRUE(pm[4]);
+        EXPECT_FALSE(pm[5]); // overwritten free slot cleared
+        EXPECT_FALSE(pm[6]);
+        EXPECT_TRUE(pm[7]);
+    }
+
+    // 2. remove_gaussians (which calls compact_splats) preserves planar alignment on surviving rows.
+    std::vector<bool> rem_h(n, false);
+    rem_h[4] = true;
+    strategy.remove_gaussians(Tensor::from_vector(rem_h, {n}, Device::CUDA));
+    ASSERT_EQ(static_cast<size_t>(splat_data.size()), n - 1);
+    ASSERT_EQ(strategy._planar_surfel_mask.numel(), n - 1);
+
+    // 3. Morton reorder keeps _planar_surfel_mask aligned with each splat's x-coordinate.
+    const auto morton_res = morton::apply_morton_reorder(
+        splat_data, &strategy.get_optimizer(), nullptr,
+        [&](const morton::RowVisitor& visit) { strategy.for_each_gaussian_row(visit); });
+    ASSERT_TRUE(morton_res.applied);
+    const auto means_reordered = splat_data.means().cpu().to_vector();
+    const auto pm_reordered = strategy._planar_surfel_mask.cpu().to_vector_bool();
+    ASSERT_EQ(pm_reordered.size(), n - 1);
+    for (size_t i = 0; i < n - 1; ++i) {
+        const float x = means_reordered[i * 3 + 0];
+        const bool expected_planar = (std::fabs(x - 7.0f) < 1e-3f) ||
+                                     (std::fabs(x - 2.0f) < 1e-3f) ||
+                                     (std::fabs(x - 4.0f) < 1e-3f);
+        EXPECT_EQ(pm_reordered[i], expected_planar) << "row=" << i << " x=" << x;
+    }
+
+    // 4. apply_decay grants opaque-preserving relief ONLY on planar rows after Morton reorder.
+    splat_data.opacity_raw().copy_(Tensor::full({n - 1, 1}, raw_of(0.999f), Device::CUDA));
+    strategy.apply_decay(/*iter=*/100);
+    cudaDeviceSynchronize();
+    const auto op_after = splat_data.opacity_raw().cpu().to_vector();
+    for (size_t i = 0; i < n - 1; ++i) {
+        const float op = sigmoid(op_after[i]);
+        if (pm_reordered[i]) {
+            EXPECT_NEAR(op, 0.999f, 1e-4f) << "planar row=" << i;
+        } else {
+            EXPECT_LT(op, 0.97f) << "non-planar row=" << i;
+        }
+    }
+
+    // 5. deserialize() clears any stale _planar_surfel_mask.
+    std::stringstream ss;
+    strategy.serialize(ss);
+    ASSERT_TRUE(strategy._planar_surfel_mask.is_valid());
+    strategy.deserialize(ss);
+    EXPECT_FALSE(strategy._planar_surfel_mask.is_valid());
 }

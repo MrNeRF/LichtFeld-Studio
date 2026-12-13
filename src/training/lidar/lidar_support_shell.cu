@@ -2025,6 +2025,42 @@ namespace lfs::training {
                         }
                     }
                 }
+                // Phase-2 near-field bloat guard: after Phase-1 surface clamp ends, keep a
+                // lightweight distance-scaled safety ceiling within <= 6m of cameras so pure
+                // off-surface blobs (> 30cm radius, excluding near/ivy shadow-kept surfaces)
+                // are killed and near-path ground/wall pancakes cannot bloat into 30-100cm
+                // mushy smudges, while leaving sharp grass, foliage, masonry, and distant > 6m
+                // buildings completely untouched.
+                if (floater_only_mode && !kill && near_zone && num_near_cams > 0 && scaling_raw != nullptr) {
+                    const float ls0 = scaling_raw[i * 3 + 0];
+                    const float ls1 = scaling_raw[i * 3 + 1];
+                    const float ls2 = scaling_raw[i * 3 + 2];
+                    if (isfinite(ls0) && isfinite(ls1) && isfinite(ls2)) {
+                        const float d_cam = sqrtf(fmaxf(d_cam2_saved, 1e-4f));
+                        const float max_s = expf(fminf(fmaxf(ls0, fmaxf(ls1, ls2)), 4.0f));
+                        const bool off_surface_near = !in_fine && !bridge_candidate && !distant_sky_kept;
+                        if (off_surface_near && !near_shadow_kept && !ivy_shadow_kept && max_s > 0.30f) {
+                            kill = true;
+                        } else {
+                            const float s_cap = off_surface_near
+                                                    ? fminf(fmaxf(0.030f * d_cam, 0.08f), 0.14f)
+                                                    : fminf(fmaxf(0.035f * d_cam, 0.10f), 0.16f);
+                            const float log_s_cap = logf(s_cap);
+                            if (ls0 > log_s_cap) {
+                                scaling_raw[i * 3 + 0] = log_s_cap;
+                                scale_clamped_mask |= 1u;
+                            }
+                            if (ls1 > log_s_cap) {
+                                scaling_raw[i * 3 + 1] = log_s_cap;
+                                scale_clamped_mask |= 2u;
+                            }
+                            if (ls2 > log_s_cap) {
+                                scaling_raw[i * 3 + 2] = log_s_cap;
+                                scale_clamped_mask |= 4u;
+                            }
+                        }
+                    }
+                }
             }
 
             const bool live_unfrozen = (i < num_splats) &&
@@ -2099,7 +2135,7 @@ namespace lfs::training {
                     flat_class_mask_out[i] = (active && is_planar_surfel);
                 }
                 if (planar_surfel_mask_out != nullptr) {
-                    planar_surfel_mask_out[i] = (active && geom_planar_surfel);
+                    planar_surfel_mask_out[i] = (active && !kill && geom_planar_surfel);
                 }
                 if (zone_b_supported_mask_out != nullptr) {
                     zone_b_supported_mask_out[i] =

@@ -136,6 +136,9 @@ namespace lfs::training {
         // restricts coverage-conserving 2D surfel splitting to planar SOLID surfaces while
         // porous structures (bars, foliage) and Zone-B distant geometry use MRNF native 3D splits.
         virtual void set_flat_class_mask(lfs::core::Tensor /*mask*/) {}
+        // Optional per-splat persistent planar-surfel mask [N] bool across Phase 1 & 2:
+        // grants verified solid planar LiDAR wall surfels decay relief in MRNF decay.
+        virtual void set_planar_surfel_mask(lfs::core::Tensor /*mask*/) {}
         // Appends external Zone-B visual seed points (e.g. from sparse/0/points3D_visual.ply) using
         // the strategy's own allocator & optimizer-row invariants. Returns count added.
         virtual size_t append_external_zone_b_seeds(const std::vector<float>& /*means*/,

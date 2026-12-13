@@ -179,6 +179,8 @@ namespace lfs::training {
         float lidar_solid_weight = 0.0f;
         const float* lidar_band_depth_map = nullptr;
         float lidar_band_weight = 0.0f;
+        float lidar_band_conic_scale = 0.0f;
+        const float* valid_pixel_mask = nullptr;
         const bool* lidar_solid_band_mask = nullptr;
         int lidar_solid_band_mask_n = 0;
         bool lidar_depth_is_radial = false;

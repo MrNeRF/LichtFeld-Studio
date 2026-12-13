@@ -4963,4 +4963,254 @@ namespace {
         EXPECT_NEAR(nonplanar_min_thickness_ratio(5.0f, 0.0f, false), 0.08f, 1e-6f);
     }
 
+    TEST(LidarFlatProfileTest, IgnoreMaskGatesSkyAndSealMapsAcrossDtypes) {
+        constexpr size_t H = 4, W = 4;
+        constexpr size_t N = H * W;
+        auto check_case = [&](const Tensor& mask, const bool seg_and_ignore) {
+            Tensor fg_bwd = Tensor::zeros({H, W}, Device::CUDA, DataType::UInt8);
+            Tensor seal = Tensor::full({H, W}, -2.0f, Device::CUDA, DataType::Float32);
+            Tensor solid = Tensor::full({H, W}, 5.0f, Device::CUDA, DataType::Float32);
+
+            LidarPriorProjector::apply_ignore_mask_to_sky_and_seal_maps(
+                mask, seg_and_ignore, &fg_bwd, &seal, &solid, nullptr);
+            cudaDeviceSynchronize();
+
+            const auto fg_cpu = fg_bwd.cpu();
+            const auto seal_cpu = seal.cpu();
+            const auto solid_cpu = solid.cpu();
+            for (size_t i = 0; i < N; ++i) {
+                if (i < 8) {
+                    EXPECT_EQ(fg_cpu.ptr<uint8_t>()[i], 255u) << "i=" << i;
+                    EXPECT_FLOAT_EQ(seal_cpu.ptr<float>()[i], 0.0f) << "i=" << i;
+                    EXPECT_FLOAT_EQ(solid_cpu.ptr<float>()[i], 0.0f) << "i=" << i;
+                } else {
+                    EXPECT_EQ(fg_cpu.ptr<uint8_t>()[i], 0u) << "i=" << i;
+                    EXPECT_FLOAT_EQ(seal_cpu.ptr<float>()[i], -2.0f) << "i=" << i;
+                    EXPECT_FLOAT_EQ(solid_cpu.ptr<float>()[i], 5.0f) << "i=" << i;
+                }
+            }
+        };
+
+        std::vector<float> mf(N, 1.0f);
+        for (size_t i = 0; i < 8; ++i)
+            mf[i] = (i == 0) ? std::numeric_limits<float>::quiet_NaN() : 0.0f;
+        check_case(Tensor::from_vector(mf, {H, W}, Device::CUDA), false);
+
+        std::vector<uint8_t> mu(N, 255u);
+        for (size_t i = 0; i < 8; ++i)
+            mu[i] = 0u;
+        check_case(make_u8_cuda_tensor(mu, {H, W}), false);
+
+        std::vector<uint8_t> ms(N, 255u);
+        for (size_t i = 0; i < 4; ++i)
+            ms[i] = 0u;
+        for (size_t i = 4; i < 8; ++i)
+            ms[i] = 128u;
+        check_case(make_u8_cuda_tensor(ms, {H, W}), true);
+
+        Tensor mb = Tensor::empty({H, W}, Device::CPU, DataType::Bool);
+        for (size_t i = 0; i < N; ++i)
+            mb.ptr<bool>()[i] = (i >= 8);
+        check_case(mb.cuda(), false);
+    }
+
+    TEST(LidarFlatProfileTest, MrnfPlanarSurfelMaskGrantsDecayReliefOnlyOnPlanarWalls) {
+        const auto logit = [](float p) { return std::log(p / (1.0f - p)); };
+        const auto sigmoid = [](float x) { return 1.0f / (1.0f + std::exp(-x)); };
+        constexpr size_t N = 4;
+        const std::vector<float> init_op = {logit(0.999f), logit(0.20f), logit(0.999f), logit(0.50f)};
+        const std::vector<float> init_sc(N * 3, std::log(0.10f));
+        Tensor raw_op = Tensor::from_vector(init_op, {N, 1}, Device::CUDA);
+        Tensor log_s = Tensor::from_vector(init_sc, {N, 3}, Device::CUDA);
+        Tensor rendered = Tensor::full({N}, 1.0f, Device::CUDA);
+        Tensor frozen = Tensor::empty({N}, Device::CPU, DataType::Bool);
+        Tensor planar = Tensor::empty({N}, Device::CPU, DataType::Bool);
+        for (size_t i = 0; i < N; ++i) {
+            frozen.ptr<bool>()[i] = (i == 3);
+            planar.ptr<bool>()[i] = (i == 0 || i == 1 || i == 3);
+        }
+        frozen = frozen.cuda();
+        planar = planar.cuda();
+
+        constexpr float kOpDecay = 0.04f;
+        constexpr float kScDecay = 0.10f;
+        mrnf_strategy::launch_mrnf_decay(
+            raw_op.ptr<float>(), log_s.ptr<float>(),
+            frozen.ptr<bool>(), N,
+            kOpDecay, kScDecay, /*train_t=*/0.0f, N,
+            nullptr, rendered.ptr<float>(), nullptr,
+            /*opaque_preserving=*/false, /*scale_decay_rendered_only=*/true,
+            /*max_elongation_ratio=*/0.0f,
+            planar.ptr<bool>(), N);
+        cudaDeviceSynchronize();
+
+        const auto op_out = raw_op.cpu().to_vector();
+        const auto sc_out = log_s.cpu().to_vector();
+
+        const float op0 = sigmoid(op_out[0]);
+        EXPECT_NEAR(op0, 0.999f, 1e-5f);
+        const float expected_sc0 = 0.10f * (1.0f - kScDecay * (0.35f + 0.65f * (1.0f - op0 * op0)));
+        EXPECT_NEAR(std::exp(sc_out[0 * 3 + 0]), expected_sc0, 1e-5f);
+
+        const float op1 = sigmoid(op_out[1]);
+        EXPECT_NEAR(op1, 0.20f - kOpDecay * 0.80f * 0.80f, 1e-4f);
+        const float expected_sc1 = 0.10f * (1.0f - kScDecay * (0.35f + 0.65f * (1.0f - op1 * op1)));
+        EXPECT_NEAR(std::exp(sc_out[1 * 3 + 0]), expected_sc1, 1e-5f);
+
+        EXPECT_NEAR(sigmoid(op_out[2]), 0.999f - kOpDecay, 1e-4f);
+        EXPECT_NEAR(std::exp(sc_out[2 * 3 + 0]), 0.10f * (1.0f - kScDecay), 1e-5f);
+
+        EXPECT_FLOAT_EQ(op_out[3], init_op[3]);
+        EXPECT_FLOAT_EQ(sc_out[3 * 3 + 0], init_sc[3 * 3 + 0]);
+    }
+
+    TEST(LidarFlatProfileTest, Phase2NearFieldBloatGuardKillsOffSurfaceBlobsAndCapsPancakes) {
+        std::vector<float> pts;
+        std::vector<float> nrms;
+        for (int ix = -25; ix <= 25; ++ix) {
+            for (int iz = 0; iz <= 50; ++iz) {
+                pts.push_back(ix * 0.10f);
+                pts.push_back(0.0f);
+                pts.push_back(iz * 0.10f);
+                nrms.push_back(0.0f);
+                nrms.push_back(-1.0f);
+                nrms.push_back(0.0f);
+            }
+        }
+        // Far-field LiDAR wall cluster at z = 14m (d_cam = 12m > 6m near_zone) so row 4 is anchored
+        // on a distant building surface and must stay completely untouched by the near-field guard.
+        for (int ix = -2; ix <= 2; ++ix) {
+            for (int iy = -2; iy <= 2; ++iy) {
+                pts.push_back(ix * 0.25f);
+                pts.push_back(-2.0f + iy * 0.25f);
+                pts.push_back(14.0f);
+                nrms.push_back(0.0f);
+                nrms.push_back(0.0f);
+                nrms.push_back(-1.0f);
+            }
+        }
+        const size_t n_pts = pts.size() / 3;
+        LidarPriorProjector proj;
+        ASSERT_TRUE(proj.initialize(Tensor::from_vector(pts, {n_pts, 3}, Device::CUDA),
+                                    Tensor::from_vector(nrms, {n_pts, 3}, Device::CUDA)));
+        std::vector<std::shared_ptr<Camera>> cams;
+        Tensor T_cam = Tensor::from_vector({0.0f, 1.5f, -2.0f}, {3}, Device::CUDA); // C = (0, -1.5, 2.0)
+        cams.push_back(std::make_shared<Camera>(
+            Tensor::eye(3, Device::CUDA), T_cam, 400.0f, 400.0f, 320.0f, 240.0f,
+            Tensor{}, Tensor{}, CameraModelType::PINHOLE, "c0", "", std::filesystem::path{}, 640, 480, 0));
+        ASSERT_EQ(proj.set_camera_corridor(cams, 0.70f, 0.80f, 0.25f, 0.10f), 1u);
+
+        const std::vector<float> init_means = {
+            0.0f, 0.80f, 2.0f,   // row 0: directly below cam (el_sin=-1.0 < -0.98, !near_shadow_kept), off-surface, 45cm -> KILLED
+            0.3f, 0.80f, 2.0f,   // row 1: off-surface 22cm -> survives, capped to 0.08m
+            0.0f, 0.00f, 2.0f,   // row 2: on-surface 43cm -> survives, capped to 0.10m
+            0.2f, 0.00f, 2.0f,   // row 3: on-surface 4cm -> untouched
+            0.0f, -2.0f, 14.0f,  // row 4: far-field (>6m) anchored surface -> untouched
+            1.5f, 0.80f, 2.0f,   // row 5: near_shadow_kept (el_sin=-0.838 in [-0.98,-0.18], d_cam=2.75m), 50cm -> CAPPED (not killed!)
+        };
+        const std::vector<float> init_op(6, 3.0f);
+        const std::vector<float> init_sc = {
+            std::log(0.45f), std::log(0.30f), std::log(0.03f),
+            std::log(0.22f), std::log(0.15f), std::log(0.03f),
+            std::log(0.43f), std::log(0.28f), std::log(0.02f),
+            std::log(0.04f), std::log(0.02f), std::log(0.01f),
+            std::log(0.60f), std::log(0.40f), std::log(0.10f),
+            std::log(0.50f), std::log(0.35f), std::log(0.02f),
+        };
+        std::vector<float> init_rot(6 * 4, 0.0f);
+        for (int k = 0; k < 6; ++k)
+            init_rot[k * 4 + 0] = 1.0f;
+
+        Tensor m = Tensor::from_vector(init_means, {6, 3}, Device::CUDA);
+        Tensor op = Tensor::from_vector(init_op, {6, 1}, Device::CUDA);
+        Tensor sc = Tensor::from_vector(init_sc, {6, 3}, Device::CUDA);
+        Tensor rt = Tensor::from_vector(init_rot, {6, 4}, Device::CUDA);
+        Tensor fr = Tensor::zeros_bool({6}, Device::CUDA);
+        Tensor dl = Tensor::zeros_bool({6}, Device::CUDA);
+
+        const size_t killed = proj.enforce_support_shell(
+            m, op, sc, rt, fr, dl, false, nullptr, /*project_surface=*/false,
+            /*readback_count=*/true, {}, 0.0f, {0.0f, -1.0f, 0.0f}, /*floater_only_mode=*/true);
+        cudaDeviceSynchronize();
+
+        EXPECT_EQ(killed, 1u);
+        const auto op_h = op.cpu().to_vector();
+        const auto sc_h = sc.cpu().to_vector();
+        EXPECT_LE(op_h[0], -9.5f);
+        EXPECT_GT(op_h[1], 2.0f);
+        EXPECT_NEAR(std::exp(sc_h[1 * 3 + 0]), 0.08f, 1e-4f);
+        EXPECT_NEAR(std::exp(sc_h[1 * 3 + 1]), 0.08f, 1e-4f);
+        EXPECT_NEAR(std::exp(sc_h[1 * 3 + 2]), 0.03f, 1e-5f);
+        EXPECT_GT(op_h[2], 2.0f);
+        EXPECT_NEAR(std::exp(sc_h[2 * 3 + 0]), 0.10f, 1e-4f);
+        EXPECT_NEAR(std::exp(sc_h[2 * 3 + 1]), 0.10f, 1e-4f);
+        EXPECT_NEAR(std::exp(sc_h[2 * 3 + 2]), 0.02f, 1e-5f);
+        EXPECT_GT(op_h[3], 2.0f);
+        EXPECT_FLOAT_EQ(sc_h[3 * 3 + 0], init_sc[3 * 3 + 0]);
+        EXPECT_FLOAT_EQ(sc_h[3 * 3 + 1], init_sc[3 * 3 + 1]);
+        EXPECT_FLOAT_EQ(sc_h[3 * 3 + 2], init_sc[3 * 3 + 2]);
+        EXPECT_GT(op_h[4], 2.0f);
+        EXPECT_FLOAT_EQ(sc_h[4 * 3 + 0], init_sc[4 * 3 + 0]);
+        EXPECT_FLOAT_EQ(sc_h[4 * 3 + 1], init_sc[4 * 3 + 1]);
+        EXPECT_FLOAT_EQ(sc_h[4 * 3 + 2], init_sc[4 * 3 + 2]);
+        // Row 5 (near_shadow_kept below-camera dropout): must NOT be killed, only capped to 0.030 * d_cam.
+        const float d_cam5 = std::sqrt(1.5f * 1.5f + 2.3f * 2.3f);
+        const float expected_cap5 = std::clamp(0.030f * d_cam5, 0.08f, 0.14f);
+        EXPECT_GT(op_h[5], 2.0f);
+        EXPECT_NEAR(std::exp(sc_h[5 * 3 + 0]), expected_cap5, 1e-4f);
+        EXPECT_NEAR(std::exp(sc_h[5 * 3 + 1]), expected_cap5, 1e-4f);
+        EXPECT_NEAR(std::exp(sc_h[5 * 3 + 2]), 0.02f, 1e-5f);
+
+        // Without any camera anchors (num_near_cams == 0), the near-field bloat guard must not
+        // misclassify distant/off-surface splats as near-zone or kill/cap them.
+        LidarPriorProjector proj_no_cams;
+        ASSERT_TRUE(proj_no_cams.initialize(Tensor::from_vector(pts, {n_pts, 3}, Device::CUDA),
+                                            Tensor::from_vector(nrms, {n_pts, 3}, Device::CUDA)));
+        Tensor m0 = Tensor::from_vector({0.0f, 0.80f, 2.0f}, {1, 3}, Device::CUDA);
+        Tensor op0 = Tensor::from_vector({3.0f}, {1, 1}, Device::CUDA);
+        Tensor sc0 = Tensor::from_vector({std::log(0.45f), std::log(0.30f), std::log(0.03f)}, {1, 3}, Device::CUDA);
+        Tensor rt0 = Tensor::from_vector({1.0f, 0.0f, 0.0f, 0.0f}, {1, 4}, Device::CUDA);
+        Tensor fr0 = Tensor::zeros_bool({1}, Device::CUDA);
+        Tensor dl0 = Tensor::zeros_bool({1}, Device::CUDA);
+        const size_t killed_no_cams = proj_no_cams.enforce_support_shell(
+            m0, op0, sc0, rt0, fr0, dl0, false, nullptr, /*project_surface=*/false,
+            /*readback_count=*/true, {}, 0.0f, {0.0f, -1.0f, 0.0f}, /*floater_only_mode=*/true);
+        cudaDeviceSynchronize();
+        EXPECT_EQ(killed_no_cams, 0u);
+        EXPECT_GT(op0.cpu().to_vector()[0], 2.0f);
+        EXPECT_NEAR(std::exp(sc0.cpu().to_vector()[0]), 0.45f, 1e-4f);
+    }
+
+    TEST(LidarFlatProfileTest, SolidHoleErrorBoostWeightsOnlyIncrementWithoutSquaring) {
+        constexpr size_t H = 2, W = 2;
+        // Pre-weighted error_map values (already multiplied by valid_mask * roi_weight).
+        const std::vector<float> init_err = {0.0f, 0.40f, 0.80f, 0.20f};
+        const std::vector<float> alpha_h = {0.20f, 0.25f, 0.50f, 0.10f};
+        const std::vector<float> solid_h = {3.0f, 3.0f, 3.0f, 3.0f};
+        const std::vector<float> vmask_h = {0.0f, 0.50f, 1.0f, std::numeric_limits<float>::quiet_NaN()};
+        const std::vector<float> roi_h = {0.25f, 0.25f, 0.25f, 0.25f};
+
+        Tensor err = Tensor::from_vector(init_err, {H, W}, Device::CUDA);
+        Tensor alpha = Tensor::from_vector(alpha_h, {1, H, W}, Device::CUDA);
+        Tensor solid = Tensor::from_vector(solid_h, {H, W}, Device::CUDA);
+        Tensor fg = Tensor::zeros({H, W}, Device::CUDA, DataType::UInt8);
+        Tensor vmask = Tensor::from_vector(vmask_h, {H, W}, Device::CUDA);
+        Tensor roi = Tensor::from_vector(roi_h, {H, W}, Device::CUDA);
+
+        constexpr float kGamma = 0.60f;
+        LidarPriorProjector::add_solid_hole_error_boost(
+            alpha, solid, fg, err, kGamma, nullptr, &vmask, &roi);
+        cudaDeviceSynchronize();
+
+        const auto out = err.cpu().to_vector();
+        // Pixel 0 (valid_mask = 0): zero boost, existing error untouched.
+        EXPECT_FLOAT_EQ(out[0], 0.0f);
+        // Pixel 1 (valid_mask = 0.5, roi = 0.25): init_err NOT squared, boost scaled by 0.5 * 0.25.
+        EXPECT_NEAR(out[1], 0.40f + 0.50f * 0.25f * kGamma * (1.0f - 0.25f), 1e-6f);
+        // Pixel 2 (valid_mask = 1.0, roi = 0.25): init_err NOT squared, boost scaled by 1.0 * 0.25.
+        EXPECT_NEAR(out[2], 0.80f + 1.00f * 0.25f * kGamma * (1.0f - 0.50f), 1e-6f);
+        // Pixel 3 (valid_mask = NaN): zero boost, existing error untouched.
+        EXPECT_FLOAT_EQ(out[3], 0.20f);
+    }
+
 } // namespace

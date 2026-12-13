@@ -108,6 +108,10 @@ namespace lfs::training::mrnf_strategy {
      * @param max_elongation_ratio — when > 1, softly pulls only the longest log-scale axis toward
      *        s_mid + log(1 + 0.5 * (R - 1)) by 12% * r of excess; leaves s_mid/s_min untouched
      *        and leaves hard clamping + outward Adam momentum clamping to launch_enforce_elongation_scales
+     * @param planar_surfel_mask — optional [N] bool mask of verified solid planar LiDAR surfels;
+     *        when true on row idx, applies pure (1 - op)^2 opacity-decay relief and 0.35 + 0.65*(1 - op^2)
+     *        scale-decay relief while keeping non-planar/floater decay unchanged
+     * @param planar_surfel_mask_size — number of entries in planar_surfel_mask
      */
     void launch_mrnf_decay(
         float* raw_opacities,
@@ -123,7 +127,9 @@ namespace lfs::training::mrnf_strategy {
         const float* reach = nullptr,
         bool opaque_preserving = false,
         bool scale_decay_rendered_only = false,
-        float max_elongation_ratio = 0.0f);
+        float max_elongation_ratio = 0.0f,
+        const bool* planar_surfel_mask = nullptr,
+        size_t planar_surfel_mask_size = 0);
 
     /**
      * Compute percentile-based bounding box on GPU.

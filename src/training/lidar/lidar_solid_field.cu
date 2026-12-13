@@ -1887,4 +1887,129 @@ namespace lfs::training {
         return true;
     }
 
+    namespace {
+        __global__ void apply_ignore_mask_to_sky_and_seal_maps_kernel(
+            const float* __restrict__ mask_f32,
+            const uint8_t* __restrict__ mask_u8,
+            const bool* __restrict__ mask_bool,
+            const bool segment_and_ignore,
+            const size_t num_pixels,
+            uint8_t* __restrict__ fg_bwd_mask,
+            float* __restrict__ seal_depth,
+            float* __restrict__ solid_depth) {
+            const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (idx >= num_pixels)
+                return;
+            constexpr float kKeepMin = 250.5f / 255.0f;
+            bool ignored = false;
+            if (mask_f32 != nullptr) {
+                const float v = mask_f32[idx];
+                ignored = segment_and_ignore ? !(v > kKeepMin) : !(v >= 0.5f);
+            } else if (mask_u8 != nullptr) {
+                const uint8_t v = mask_u8[idx];
+                ignored = segment_and_ignore ? (v <= 250u) : (v == 0u);
+            } else if (mask_bool != nullptr) {
+                ignored = !mask_bool[idx];
+            } else {
+                return;
+            }
+            if (!ignored)
+                return;
+            if (fg_bwd_mask != nullptr)
+                fg_bwd_mask[idx] = 255u;
+            if (seal_depth != nullptr)
+                seal_depth[idx] = 0.0f;
+            if (solid_depth != nullptr)
+                solid_depth[idx] = 0.0f;
+        }
+    } // namespace
+
+    void LidarPriorProjector::apply_ignore_mask_to_sky_and_seal_maps(const core::Tensor& mask,
+                                                                      const bool segment_and_ignore,
+                                                                      core::Tensor* fg_bwd_mask,
+                                                                      core::Tensor* seal_depth,
+                                                                      core::Tensor* solid_depth,
+                                                                      cudaStream_t stream) {
+        if (!mask.is_valid() || mask.numel() == 0)
+            return;
+        stream = stream ? stream : core::getCurrentCUDAStream();
+        core::Tensor m = mask;
+        if (m.ndim() == 3 && m.shape()[0] == 1)
+            m = m.squeeze(0);
+        if (m.ndim() != 2) {
+            LOG_WARN("apply_ignore_mask_to_sky_and_seal_maps: ignoring mask with unsupported ndim=%zu",
+                     m.ndim());
+            return;
+        }
+        if (m.device() != core::Device::CUDA) {
+            const core::CUDAStreamGuard guard(stream);
+            m = m.cuda();
+        }
+        if (!m.is_contiguous()) {
+            const core::CUDAStreamGuard guard(stream);
+            m = m.contiguous();
+        }
+        m.sync_to_stream(stream);
+        const size_t H = m.shape()[0];
+        const size_t W = m.shape()[1];
+        const size_t num_pixels = H * W;
+        if (num_pixels == 0)
+            return;
+
+        uint8_t* fg_ptr = nullptr;
+        if (fg_bwd_mask != nullptr && fg_bwd_mask->is_valid()) {
+            if (fg_bwd_mask->device() == core::Device::CUDA &&
+                fg_bwd_mask->dtype() == core::DataType::UInt8 &&
+                fg_bwd_mask->is_contiguous() &&
+                fg_bwd_mask->ndim() == 2 &&
+                fg_bwd_mask->shape()[0] == H && fg_bwd_mask->shape()[1] == W) {
+                fg_bwd_mask->sync_to_stream(stream);
+                fg_ptr = fg_bwd_mask->ptr<uint8_t>();
+            } else {
+                LOG_WARN("apply_ignore_mask_to_sky_and_seal_maps: skipping fg_bwd_mask due to layout/shape mismatch");
+            }
+        }
+        float* seal_ptr = nullptr;
+        if (seal_depth != nullptr && seal_depth->is_valid()) {
+            if (seal_depth->device() == core::Device::CUDA &&
+                seal_depth->dtype() == core::DataType::Float32 &&
+                seal_depth->is_contiguous() &&
+                seal_depth->ndim() == 2 &&
+                seal_depth->shape()[0] == H && seal_depth->shape()[1] == W) {
+                seal_depth->sync_to_stream(stream);
+                seal_ptr = seal_depth->ptr<float>();
+            } else {
+                LOG_WARN("apply_ignore_mask_to_sky_and_seal_maps: skipping seal_depth due to layout/shape mismatch");
+            }
+        }
+        float* solid_ptr = nullptr;
+        if (solid_depth != nullptr && solid_depth->is_valid()) {
+            if (solid_depth->device() == core::Device::CUDA &&
+                solid_depth->dtype() == core::DataType::Float32 &&
+                solid_depth->is_contiguous() &&
+                solid_depth->ndim() == 2 &&
+                solid_depth->shape()[0] == H && solid_depth->shape()[1] == W) {
+                solid_depth->sync_to_stream(stream);
+                solid_ptr = solid_depth->ptr<float>();
+            } else {
+                LOG_WARN("apply_ignore_mask_to_sky_and_seal_maps: skipping solid_depth due to layout/shape mismatch");
+            }
+        }
+        if (fg_ptr == nullptr && seal_ptr == nullptr && solid_ptr == nullptr)
+            return;
+
+        const float* mf = (m.dtype() == core::DataType::Float32) ? m.ptr<float>() : nullptr;
+        const uint8_t* mu = (m.dtype() == core::DataType::UInt8) ? m.ptr<uint8_t>() : nullptr;
+        const bool* mb = (m.dtype() == core::DataType::Bool) ? m.ptr<bool>() : nullptr;
+        if (mf == nullptr && mu == nullptr && mb == nullptr) {
+            LOG_WARN("apply_ignore_mask_to_sky_and_seal_maps: skipping mask with unsupported dtype");
+            return;
+        }
+
+        const int blocks = static_cast<int>((num_pixels + kThreads - 1) / kThreads);
+        apply_ignore_mask_to_sky_and_seal_maps_kernel<<<blocks, kThreads, 0, stream>>>(
+            mf, mu, mb, segment_and_ignore, num_pixels, fg_ptr, seal_ptr, solid_ptr);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.apply_ignore_mask");
+    }
+
 } // namespace lfs::training
