@@ -248,7 +248,13 @@ class SplatSimplifyPanel(Panel):
     def _compute_simplify_ratio(self) -> float:
         if self._simplify_original_count <= 0:
             return 0.0
-        return float(self._compute_simplify_target_count()) / float(self._simplify_original_count)
+        target = self._compute_simplify_target_count()
+        ratio = float(target) / float(self._simplify_original_count)
+        # The native side keeps ceil(count * ratio) splats; rounding in the division can push
+        # the product just above the target (e.g. 600000 * (3 / 600000) -> 3.0000000000000004).
+        while ratio > 0.0 and math.ceil(self._simplify_original_count * ratio) > target:
+            ratio = math.nextafter(ratio, 0.0)
+        return ratio
 
     def _clamp_simplify_lod_base(self, value):
         try:
