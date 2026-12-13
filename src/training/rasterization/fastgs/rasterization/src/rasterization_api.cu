@@ -712,7 +712,8 @@ namespace fast_lfs::rasterization {
                 if (grad_depth_ptr != nullptr ||
                     (depth_coherence.weight > 0.0f && depth_coherence.depth_map != nullptr) ||
                     (depth_coherence.lidar_los_weight > 0.0f && depth_coherence.lidar_depth_map != nullptr) ||
-                    (depth_coherence.lidar_solid_weight > 0.0f && depth_coherence.lidar_solid_depth_map != nullptr))
+                    (depth_coherence.lidar_solid_weight > 0.0f && depth_coherence.lidar_solid_depth_map != nullptr) ||
+                    (depth_coherence.lidar_band_weight > 0.0f && depth_coherence.lidar_band_depth_map != nullptr))
                     grad_depth_helper = reinterpret_cast<float*>(take(sizeof(float)));
                 grad_opacity_helper = reinterpret_cast<float*>(take(sizeof(float)));
                 grad_color_helper = reinterpret_cast<float*>(take(3 * sizeof(float)));

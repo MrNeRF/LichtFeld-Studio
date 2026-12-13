@@ -1020,12 +1020,18 @@ namespace lfs::training {
             fused_extra_gradients.lidar_solid_weight < 0.0f) {
             throw std::runtime_error("LiDAR solid opacity weight must be finite and nonnegative");
         }
+        if (!std::isfinite(fused_extra_gradients.lidar_band_weight) ||
+            fused_extra_gradients.lidar_band_weight < 0.0f) {
+            throw std::runtime_error("LiDAR band opacity weight must be finite and nonnegative");
+        }
         const bool want_depth_coherence = fused_extra_gradients.depth_coherence_reg_weight > 0.0f;
         const bool want_lidar_los =
             fused_extra_gradients.lidar_los_weight > 0.0f && fused_extra_gradients.lidar_depth_map != nullptr;
         const bool want_lidar_solid =
             fused_extra_gradients.lidar_solid_weight > 0.0f && fused_extra_gradients.lidar_solid_depth_map != nullptr;
-        if (want_depth_coherence || want_lidar_los || want_lidar_solid) {
+        const bool want_lidar_band =
+            fused_extra_gradients.lidar_band_weight > 0.0f && fused_extra_gradients.lidar_band_depth_map != nullptr;
+        if (want_depth_coherence || want_lidar_los || want_lidar_solid || want_lidar_band) {
             if (want_depth_coherence &&
                 (!ctx.depth.is_valid() || ctx.depth.numel() < static_cast<size_t>(H) * static_cast<size_t>(W))) {
                 throw std::runtime_error("Depth coherence requires forward render_depth=true");
@@ -1041,6 +1047,8 @@ namespace lfs::training {
             depth_coherence.lidar_los_weight = fused_extra_gradients.lidar_los_weight;
             depth_coherence.lidar_solid_depth_map = fused_extra_gradients.lidar_solid_depth_map;
             depth_coherence.lidar_solid_weight = fused_extra_gradients.lidar_solid_weight;
+            depth_coherence.lidar_band_depth_map = fused_extra_gradients.lidar_band_depth_map;
+            depth_coherence.lidar_band_weight = fused_extra_gradients.lidar_band_weight;
             depth_coherence.lidar_solid_band_mask = fused_extra_gradients.lidar_solid_band_mask;
             depth_coherence.lidar_solid_band_mask_n = fused_extra_gradients.lidar_solid_band_mask_n;
             depth_coherence.lidar_depth_is_radial = fused_extra_gradients.lidar_depth_is_radial;

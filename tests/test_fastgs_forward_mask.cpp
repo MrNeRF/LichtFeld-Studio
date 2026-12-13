@@ -1573,4 +1573,150 @@ namespace {
             EXPECT_EQ(g_on.opacity.ptr<float>()[1], 0.0f);
         }
     }
+
+    TEST(FastGSForwardMaskTest, LidarSolidBandTauSealsFrontWallWithOpaqueRearAndRespectsFrontOccluder) {
+        constexpr int W = 32, H = 32;
+        constexpr float fx = 32.0f, fy = 32.0f, cx = 16.0f, cy = 16.0f;
+        const Tensor R = Tensor::eye(3, Device::CUDA);
+        const Tensor T = Tensor::zeros({3}, Device::CUDA);
+        Camera cam(R, T, fx, fy, cx, cy, Tensor{}, Tensor{}, CameraModelType::PINHOLE, "solid_band_tau", "", {}, W, H, 0);
+
+        constexpr float kSolidZ = 5.0f;
+        constexpr float kWeight = 2.0f;
+        const Tensor solid_depth = Tensor::full({H, W}, kSolidZ, Device::CUDA);
+        FastGSFusedExtraGradients ex;
+        ex.lidar_solid_depth_map = solid_depth.ptr<float>();
+        ex.lidar_solid_weight = kWeight;
+        ex.value_only_geometry_grad = true;
+
+        // 1. Semi-transparent front wall at z=5.0m (op=0.45 -> T_band=0.55) backed by opaque rear wall at z=7.0m
+        //    (total pixel alpha a_p >= 0.9999 > 0.995). Front wall MUST receive strong negative (sealing) gradient
+        //    matching finite difference on L_band(T_band, 0.02), while rear wall receives exact zero gradient.
+        {
+            auto make_two_wall = [&](const float raw_op_front) {
+                return make_test_splats(
+                    {{0.0f, 0.0f, kSolidZ}, {0.0f, 0.0f, 7.0f}, {0.0f, 0.0f, 7.05f}},
+                    {std::log(40.0f), std::log(40.0f), std::log(40.0f)},
+                    {raw_op_front, logit_f(0.995f), logit_f(0.995f)},
+                    {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}});
+            };
+            const float op_front = logit_f(0.45f);
+            auto model = make_two_wall(op_front);
+            const auto g = run_capture_backward(cam, model, ex, false, true);
+
+            // Verify total alpha really is saturated (>= 0.999) so total-alpha sealing alone would have done nothing.
+            for (int i = 0; i < W * H; ++i)
+                ASSERT_GT(g.alpha.ptr<float>()[i], 0.999f);
+
+            // Analytic vs exact finite difference of band loss (front splat alone has T_band = 1 - a_front).
+            auto eval_band_loss = [&](const float raw_op) -> double {
+                auto front_only = make_test_splats(
+                    {{0.0f, 0.0f, kSolidZ}}, {std::log(40.0f)}, {raw_op}, {{0.0f, 0.0f, 0.0f}});
+                Tensor bg = Tensor::zeros({3}, Device::CUDA);
+                auto fwd = fast_rasterize_forward(cam, front_only, bg, 0, 0, 0, 0, false, {}, false, true);
+                EXPECT_TRUE(fwd.has_value());
+                const auto a_cpu = fwd->first.alpha.cpu().contiguous();
+                const float* ap = a_cpu.ptr<float>();
+                constexpr double kTargetBandT = 0.02;
+                const double kLogTargetBandT = std::log(kTargetBandT);
+                constexpr double kDelta = 0.25;
+                double sum = 0.0;
+                for (int i = 0; i < W * H; ++i) {
+                    const double tau = -std::log1p(-static_cast<double>(ap[i]));
+                    const double log_excess = std::max(0.0, -tau - kLogTargetBandT);
+                    const double psi = (log_excess <= kDelta) ? (0.5 * log_excess * log_excess / kDelta)
+                                                              : (log_excess - 0.5 * kDelta);
+                    sum += psi;
+                }
+                fwd->second.release_forward_context();
+                return 0.15 * static_cast<double>(kWeight) * sum / static_cast<double>(W * H);
+            };
+            constexpr float kEps = 1e-3f;
+            const double fd_grad = (eval_band_loss(op_front + kEps) - eval_band_loss(op_front - kEps)) / (2.0 * kEps);
+            const double ana_grad = static_cast<double>(g.opacity.ptr<float>()[0]);
+            EXPECT_LT(ana_grad, -1e-2);
+            EXPECT_LT(std::abs(ana_grad - fd_grad) / std::max(std::abs(fd_grad), 1e-8), 2e-3);
+
+            // Rear wall splats receive exact zero opacity gradient; all geometry gradients remain exact zero.
+            EXPECT_EQ(g.opacity.ptr<float>()[1], 0.0f);
+            EXPECT_EQ(g.opacity.ptr<float>()[2], 0.0f);
+            for (size_t i = 0; i < g.means.numel(); ++i)
+                EXPECT_EQ(g.means.ptr<float>()[i], 0.0f);
+            for (size_t i = 0; i < g.scaling.numel(); ++i)
+                EXPECT_EQ(g.scaling.ptr<float>()[i], 0.0f);
+            for (size_t i = 0; i < g.rotation.numel(); ++i)
+                EXPECT_EQ(g.rotation.ptr<float>()[i], 0.0f);
+        }
+
+        // 2. Non-pancaking target T_band <= 0.02: two moderate 0.87 layers inside the forgiving rough-surface band
+        //    (at z=4.89m and z=5.14m -> T_band = 0.13^2 = 0.0169 < 0.02) plus an opaque rear wall -> exact ZERO grad.
+        {
+            auto rough_solid = make_test_splats(
+                {{0.0f, 0.0f, kSolidZ - 0.11f}, {0.0f, 0.0f, kSolidZ + 0.14f}, {0.0f, 0.0f, 7.0f}},
+                {std::log(40.0f), std::log(40.0f), std::log(40.0f)},
+                {logit_f(0.87f), logit_f(0.87f), logit_f(0.995f)},
+                {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}});
+            const auto g = run_capture_backward(cam, rough_solid, ex, false, true);
+            EXPECT_EQ(g.opacity.ptr<float>()[0], 0.0f);
+            EXPECT_EQ(g.opacity.ptr<float>()[1], 0.0f);
+            EXPECT_EQ(g.opacity.ptr<float>()[2], 0.0f);
+        }
+
+        // 3. Opaque foreground occluder at z=3.0m (front_T = 0.03 < 0.05) in front of semi-transparent wall at z=5.0m
+        //    and opaque rear wall at z=7.0m -> band_tau must NOT falsely crank the occluded wall at z=5.0m.
+        {
+            auto occluded = make_test_splats(
+                {{0.0f, 0.0f, 3.0f}, {0.0f, 0.0f, kSolidZ}, {0.0f, 0.0f, 7.0f}},
+                {std::log(40.0f), std::log(40.0f), std::log(40.0f)},
+                {logit_f(0.97f), logit_f(0.40f), logit_f(0.995f)},
+                {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}});
+            const auto g = run_capture_backward(cam, occluded, ex, false, true);
+            EXPECT_EQ(g.opacity.ptr<float>()[0], 0.0f);
+            EXPECT_EQ(g.opacity.ptr<float>()[1], 0.0f);
+            EXPECT_EQ(g.opacity.ptr<float>()[2], 0.0f);
+        }
+
+        // 4. Separate lidar_band_depth_map alongside sentinel lidar_solid_depth_map (-1/-2/0, as in post-45% SfM
+        //    sealing): seals measured front walls backed by an opaque rear wall, suppresses erroneous sky carve (-2)
+        //    on measured solid pixels, and leaves unmeasured (band_depth == 0) pixels identical to sentinel-only.
+        {
+            // Left half: measured LiDAR solid wall (band_depth = 5.0m) with sentinel -2.0f;
+            // Right half: unmeasured open sky (band_depth = 0.0f) with sentinel -2.0f.
+            std::vector<float> band_h(static_cast<size_t>(W * H), 0.0f);
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W / 2; ++x)
+                    band_h[static_cast<size_t>(y * W + x)] = kSolidZ;
+            const Tensor band_depth = Tensor::from_vector(band_h, {H, W}, Device::CUDA);
+            const Tensor sky_sentinels = Tensor::full({H, W}, -2.0f, Device::CUDA);
+
+            // Splat 0: left half front wall at z=5.0m (op=0.45) backed by opaque rear wall (splat 1 at z=7.0m);
+            // Splat 2: right half sky floater at z=5.0m (op=0.45) on unmeasured pixels -> still sky-carved (> 0).
+            auto model = make_test_splats(
+                {{-1.5f, 0.0f, kSolidZ}, {0.0f, 0.0f, 7.0f}, {1.5f, 0.0f, kSolidZ}},
+                {std::log(0.25f), std::log(40.0f), std::log(0.25f)},
+                {logit_f(0.45f), logit_f(0.995f), logit_f(0.45f)},
+                {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}});
+
+            FastGSFusedExtraGradients ex_combo;
+            ex_combo.lidar_solid_depth_map = sky_sentinels.ptr<float>();
+            ex_combo.lidar_solid_weight = 0.7f;
+            ex_combo.lidar_band_depth_map = band_depth.ptr<float>();
+            ex_combo.lidar_band_weight = kWeight;
+            ex_combo.value_only_geometry_grad = true;
+            const auto g_combo = run_capture_backward(cam, model, ex_combo, false, true);
+
+            FastGSFusedExtraGradients ex_sky_only;
+            ex_sky_only.lidar_solid_depth_map = sky_sentinels.ptr<float>();
+            ex_sky_only.lidar_solid_weight = 0.7f;
+            ex_sky_only.value_only_geometry_grad = true;
+            const auto g_sky_only = run_capture_backward(cam, model, ex_sky_only, false, true);
+
+            // Left measured wall splat gets sealing (< 0) instead of sky carving (> 0).
+            EXPECT_LT(g_combo.opacity.ptr<float>()[0], -1e-4f);
+            EXPECT_GT(g_sky_only.opacity.ptr<float>()[0], 1e-4f);
+            // Right unmeasured sky splat matches sentinel-only sky carving identically.
+            EXPECT_GT(g_combo.opacity.ptr<float>()[2], 1e-4f);
+            EXPECT_NEAR(g_combo.opacity.ptr<float>()[2], g_sky_only.opacity.ptr<float>()[2], 1e-6f);
+        }
+    }
 } // namespace

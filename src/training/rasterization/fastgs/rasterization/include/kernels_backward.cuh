@@ -3597,6 +3597,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         const float* __restrict__ alpha_map,
         const float* __restrict__ lidar_depth_map,
         const float* __restrict__ lidar_solid_depth_map,
+        const float* __restrict__ lidar_band_depth_map,
         const bool* __restrict__ lidar_solid_band_mask,
         const int lidar_solid_band_mask_n,
         float* __restrict__ grad_depth_helper,
@@ -3605,6 +3606,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         const float weight,
         const float lidar_los_weight,
         const float lidar_solid_weight,
+        const float lidar_band_weight,
         const bool lidar_depth_is_radial,
         const float lidar_ray_fx,
         const float lidar_ray_fy,
@@ -3651,6 +3653,10 @@ namespace fast_lfs::rasterization::kernels::backward {
         float solid_back_margin = 0.0f;
         float solid_coef = 0.0f;
         bool solid_unrestricted = false;
+        bool want_band_scan = false;
+        float band_target_tau = 0.0f;
+        float band_base_coef = 0.0f;
+        float solid_log_excess_total = 0.0f;
         float sky_carve_coef = 0.0f;
         float final_T = 0.0f;
         if (in_bounds) {
@@ -3748,22 +3754,28 @@ namespace fast_lfs::rasterization::kernels::backward {
                 }
             }
 
+            constexpr float kTargetTransmittance = 0.005f;
+            constexpr float kLogTargetT = -5.298317366548036f; // ln(0.005)
+            constexpr float kBandTargetTau = 3.912023005428146f; // -ln(0.02)
             if (lidar_solid_weight > 0.0f && lidar_solid_depth_map != nullptr &&
                 grad_opacity_helper != nullptr && radial_ok) {
                 const float raw_sd = lidar_solid_depth_map[p];
                 const float a_p = alpha_map[p];
                 if (isfinite(raw_sd) && isfinite(a_p)) {
-                    constexpr float kTargetTransmittance = 0.005f;
-                    constexpr float kLogTargetT = -5.298317366548036f; // ln(0.005)
                     if (raw_sd > 0.25f) {
                         const float z_s = to_cam_z(raw_sd, 0.25f, pixel_x, pixel_y);
-                        if (z_s > 0.25f && a_p < 1.0f - kTargetTransmittance) {
-                            const float log_excess = logf(fmaxf(1.0f - a_p, 1e-5f)) - kLogTargetT;
-                            const float psi_prime = fminf(fmaxf(log_excess, 0.0f) * 4.0f, 1.0f);
+                        if (z_s > 0.25f) {
                             solid_depth = z_s;
-                            solid_front_margin = fmaxf(0.05f, 0.02f * z_s);
-                            solid_back_margin = fmaxf(0.06f, 0.025f * z_s);
-                            solid_coef = (0.15f * lidar_solid_weight * inv_hw) * psi_prime;
+                            solid_front_margin = fmaxf(0.08f, 0.025f * z_s);
+                            solid_back_margin = fmaxf(0.10f, 0.030f * z_s);
+                            if (a_p < 1.0f - kTargetTransmittance) {
+                                solid_log_excess_total = fmaxf(logf(fmaxf(1.0f - a_p, 1e-5f)) - kLogTargetT, 0.0f);
+                            }
+                            // Evaluate front-surface band optical depth (T_band = exp(-band_tau) <= 0.02)
+                            // even when an opaque rear wall saturates total pixel alpha a_p -> 1.0.
+                            want_band_scan = true;
+                            band_target_tau = kBandTargetTau;
+                            band_base_coef = 0.15f * lidar_solid_weight * inv_hw;
                             final_T = fmaxf(1.0f - a_p, 0.0f);
                         }
                     } else if (raw_sd < -0.5f && raw_sd > -1.5f) {
@@ -3785,16 +3797,38 @@ namespace fast_lfs::rasterization::kernels::backward {
                     }
                 }
             }
+            if (!want_band_scan && lidar_band_weight > 0.0f && lidar_band_depth_map != nullptr &&
+                grad_opacity_helper != nullptr && radial_ok) {
+                const float raw_bd = lidar_band_depth_map[p];
+                const float a_p = alpha_map[p];
+                if (isfinite(raw_bd) && raw_bd > 0.25f && isfinite(a_p)) {
+                    const float z_s = to_cam_z(raw_bd, 0.25f, pixel_x, pixel_y);
+                    if (z_s > 0.25f) {
+                        solid_depth = z_s;
+                        solid_front_margin = fmaxf(0.08f, 0.025f * z_s);
+                        solid_back_margin = fmaxf(0.10f, 0.030f * z_s);
+                        solid_unrestricted = false;
+                        solid_coef = 0.0f;
+                        sky_carve_coef = 0.0f;
+                        if (a_p < 1.0f - kTargetTransmittance) {
+                            solid_log_excess_total = fmaxf(logf(fmaxf(1.0f - a_p, 1e-5f)) - kLogTargetT, 0.0f);
+                        }
+                        want_band_scan = true;
+                        band_target_tau = kBandTargetTau;
+                        band_base_coef = 0.15f * lidar_band_weight * inv_hw;
+                        final_T = fmaxf(1.0f - a_p, 0.0f);
+                    }
+                }
+            }
 
             live = (inv_tau_sq_scaled > 0.0f) || (los_scale > 0.0f) || (solid_coef > 0.0f) || (sky_carve_coef > 0.0f);
         }
-        if (__syncthreads_count(live) == 0)
+        if (__syncthreads_count(live || want_band_scan) == 0)
             return;
 
         const float center_x = __uint2float_rn(pixel_x) + 0.5f;
         const float center_y_pair = __uint2float_rn(pixel_y & ~1u) + 0.5f;
         const float dy_row_off = (pixel_y & 1u) ? 1.0f : 0.0f;
-        float transmittance = 1.0f;
 
         __shared__ uint s_work_idx[kBatch];
         __shared__ float2 s_mean2d[kBatch];
@@ -3804,6 +3838,93 @@ namespace fast_lfs::rasterization::kernels::backward {
         __shared__ unsigned char s_no_los[kBatch];
 
         const int n_points_total = static_cast<int>(tile_range.y - tile_range.x);
+
+        // Pass 1 (only on tiles with band-scanned solid pixels): accumulate front-surface band
+        // optical depth band_tau = sum_{z in [z_s - front_m, z_s + back_m]} -log(1 - a_i) and
+        // transmittance front_T strictly in front of the band, exiting early once z > z_s + back_m
+        // or band_tau reaches band_target_tau.
+        if (__syncthreads_count(want_band_scan) > 0) {
+            bool scan_live = want_band_scan;
+            float scan_T = 1.0f;
+            float front_T = 1.0f;
+            float band_tau = 0.0f;
+
+            for (int batch_base = 0; batch_base < n_points_total; batch_base += kBatch) {
+                const int current_batch = min(kBatch, n_points_total - batch_base);
+                if (static_cast<int>(threadIdx.x) < current_batch) {
+                    const uint fetch_idx = tile_range.x + static_cast<uint>(batch_base) + threadIdx.x;
+                    const uint prim_idx = sorted_primitive_indices[fetch_idx];
+                    const uint w_idx = primitive_work_indices[prim_idx];
+                    const ProjectedRecord rec = projected[w_idx];
+                    s_mean2d[threadIdx.x] = rec.geometry.mean2d;
+                    s_conic_op[threadIdx.x] =
+                        make_float4(base2_conic(make_float3(rec.conic_opacity)), rec.conic_opacity.w);
+                    s_depth[threadIdx.x] = primitive_depths[w_idx];
+                    s_mask[threadIdx.x] =
+                        (contributor_masks != nullptr) ? contributor_masks[fetch_idx] : static_cast<unsigned char>(0xffu);
+                } else {
+                    s_mask[threadIdx.x] = 0u;
+                }
+                __syncthreads();
+
+                if (__any_sync(0xffffffffu, scan_live)) {
+                    for (int j_base = 0; j_base < current_batch; j_base += 32) {
+                        const int j_test = j_base + static_cast<int>(lane);
+                        const unsigned m = (j_test < current_batch) ? static_cast<unsigned>(s_mask[j_test]) : 0u;
+                        unsigned mine = __ballot_sync(0xffffffffu, (m >> warp) & 1u);
+                        while (mine) {
+                            const int k = __ffs(mine) - 1;
+                            mine &= mine - 1u;
+                            const int j = j_base + k;
+                            if (scan_live) {
+                                const float dz_s = s_depth[j] - solid_depth;
+                                if (dz_s > solid_back_margin) {
+                                    scan_live = false;
+                                } else {
+                                    const float4 co = s_conic_op[j];
+                                    const float3 conic = make_float3(co);
+                                    const float2 m2 = s_mean2d[j];
+                                    const AlphaColumn col = AlphaColumn::at(conic, co.w, m2.x - center_x);
+                                    const float dy = (m2.y - center_y_pair) - dy_row_off;
+                                    const float unclamped = col.alpha(conic.z, dy);
+                                    if (alpha_accepted(unclamped)) {
+                                        const float a = clamped_alpha(unclamped);
+                                        if (dz_s < -solid_front_margin) {
+                                            front_T *= (1.0f - a);
+                                        } else {
+                                            band_tau -= log1pf(-a);
+                                        }
+                                        scan_T *= (1.0f - a);
+                                        if (scan_T < config::transmittance_threshold || band_tau >= band_target_tau) {
+                                            scan_live = false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (!__any_sync(0xffffffffu, scan_live))
+                            break;
+                    }
+                }
+                if (__syncthreads_count(scan_live) == 0)
+                    break;
+            }
+
+            if (want_band_scan) {
+                const float log_excess_band =
+                    (front_T >= 0.05f) ? fmaxf(band_target_tau - band_tau, 0.0f) : 0.0f;
+                const float log_excess = fmaxf(solid_log_excess_total, log_excess_band);
+                if (log_excess > 0.0f) {
+                    const float psi_prime = fminf(log_excess * 4.0f, 1.0f);
+                    solid_coef = band_base_coef * psi_prime;
+                }
+                live = live || (solid_coef > 0.0f);
+            }
+            if (__syncthreads_count(live) == 0)
+                return;
+        }
+
+        float transmittance = 1.0f;
         for (int batch_base = 0; batch_base < n_points_total; batch_base += kBatch) {
             const int current_batch = min(kBatch, n_points_total - batch_base);
             if (static_cast<int>(threadIdx.x) < current_batch) {

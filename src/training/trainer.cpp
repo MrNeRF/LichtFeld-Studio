@@ -10611,6 +10611,7 @@ namespace lfs::training {
 
                         bool lidar_priors_projected = false;
                         lfs::core::Tensor lidar_solid_depth_tile;
+                        lfs::core::Tensor lidar_band_depth_tile;
                         const bool lidar_depth_due = lidar_prior_step_due(iter);
                         if ((run_fastgs_gaussian_backward || run_gut_gaussian_backward) &&
                             lidar_priors_active_ && lidar_prior_projector_ &&
@@ -10760,6 +10761,79 @@ namespace lfs::training {
                                         fused_extra_gradients.lidar_solid_weight =
                                             0.35f * static_cast<float>(kSfmSealStride) * seal_ramp * view_w;
                                         fused_extra_gradients.lidar_depth_is_radial = false;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Continue front-surface band_tau completeness on measured eroded LiDAR walls
+                        // throughout late refinement and polish (after lidar_depth_prior_active ends at 45%)
+                        // without modifying sky classification or foreground sealing masks.
+                        if (run_fastgs_gaussian_backward && !in_popspa && !in_sparsification &&
+                            lidar_priors_active_ && lidar_prior_projector_ &&
+                            step_params.lidar_solid_field && lidar_prior_projector_->has_solid_field() &&
+                            step_params.lidar_solid_opacity > 0.0f &&
+                            !(lidar_solid_labels_valid && fused_extra_gradients.lidar_solid_weight > 0.0f) &&
+                            cam->camera_model_type() == lfs::core::CameraModelType::PINHOLE &&
+                            output.alpha.is_valid()) {
+                            constexpr int kBandStartIter = 1500;
+                            constexpr int kBandFullIter = 4500;
+                            constexpr int kBandStride = kLidarPriorStride;
+                            if (iter >= kBandStartIter && (iter % kBandStride == 0)) {
+                                const float band_ramp = std::clamp(
+                                    static_cast<float>(iter - kBandStartIter) /
+                                        static_cast<float>(kBandFullIter - kBandStartIter),
+                                    0.0f, 1.0f);
+                                if (band_ramp > 0.0f) {
+                                    const int tx = fast_ctx ? fast_ctx->tile_x_offset : 0;
+                                    const int ty = fast_ctx ? fast_ctx->tile_y_offset : 0;
+                                    const int proj_h = static_cast<int>(output.alpha.shape()[output.alpha.ndim() - 2]);
+                                    const int proj_w = static_cast<int>(output.alpha.shape()[output.alpha.ndim() - 1]);
+                                    const cudaStream_t proj_stream = output.alpha.stream();
+                                    if (lidar_solid_labels_valid) {
+                                        if (lidar_solid_depth_buffer_.is_valid()) {
+                                            if (tx == 0 && ty == 0 &&
+                                                lidar_solid_depth_buffer_.shape()[0] == static_cast<size_t>(proj_h) &&
+                                                lidar_solid_depth_buffer_.shape()[1] == static_cast<size_t>(proj_w)) {
+                                                lidar_band_depth_tile = lidar_solid_depth_buffer_;
+                                            } else if (tx >= 0 && ty >= 0 &&
+                                                       static_cast<size_t>(ty + proj_h) <= lidar_solid_depth_buffer_.shape()[0] &&
+                                                       static_cast<size_t>(tx + proj_w) <= lidar_solid_depth_buffer_.shape()[1]) {
+                                                lidar_band_depth_tile = lidar_solid_depth_buffer_
+                                                                            .slice(0, ty, ty + proj_h)
+                                                                            .slice(1, tx, tx + proj_w)
+                                                                            .contiguous();
+                                            }
+                                        }
+                                    } else {
+                                        const std::array<float, 3> sky_up =
+                                            skybox_ ? skybox_->up_axis() : std::array<float, 3>{0.0f, -1.0f, 0.0f};
+                                        if (lidar_prior_projector_->project_solid_labels(
+                                                *cam, proj_w, proj_h, sky_up,
+                                                lidar_fg_mask_, lidar_fg_bwd_mask_, lidar_behind_porous_mask_,
+                                                lidar_solid_depth_buffer_, proj_stream, tx, ty, {})) {
+                                            lidar_band_depth_tile = lidar_solid_depth_buffer_;
+                                        }
+                                    }
+                                    if (lidar_band_depth_tile.is_valid() &&
+                                        lidar_band_depth_tile.numel() == output.alpha.numel()) {
+                                        lidar_band_depth_tile.sync_to_stream(proj_stream);
+                                        fused_extra_gradients.lidar_band_depth_map =
+                                            lidar_band_depth_tile.ptr<float>();
+                                        const float view_w = temporal_fastgs ? view_weight : 1.0f;
+                                        fused_extra_gradients.lidar_band_weight =
+                                            step_params.lidar_solid_opacity * static_cast<float>(kBandStride) *
+                                            band_ramp * view_w;
+                                        const auto band_ray_grid = depth_prior_ray_grid(*cam, tx, ty);
+                                        if (band_ray_grid) {
+                                            fused_extra_gradients.lidar_depth_is_radial = true;
+                                            fused_extra_gradients.lidar_ray_fx = band_ray_grid->fx;
+                                            fused_extra_gradients.lidar_ray_fy = band_ray_grid->fy;
+                                            fused_extra_gradients.lidar_ray_cx = band_ray_grid->cx;
+                                            fused_extra_gradients.lidar_ray_cy = band_ray_grid->cy;
+                                        } else {
+                                            fused_extra_gradients.lidar_depth_is_radial = false;
+                                        }
                                     }
                                 }
                             }
