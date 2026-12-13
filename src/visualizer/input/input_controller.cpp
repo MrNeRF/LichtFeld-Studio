@@ -531,6 +531,7 @@ namespace lfs::vis {
             }
         });
         scene_cleared_handler_id_ = state::SceneCleared::when([this](const auto&) {
+            focus_pick_pending_ = false;
             suspendGamepadNavigation();
             clearViewportDragState();
             clearWasdMomentumViewport();
@@ -539,6 +540,7 @@ namespace lfs::vis {
             resetSplitPanelFocus();
         });
         scene_loaded_handler_id_ = state::SceneLoaded::when([this](const auto&) {
+            focus_pick_pending_ = false;
             suspendGamepadNavigation();
             clearViewportDragState();
             clearWasdMomentumViewport();
@@ -881,6 +883,8 @@ namespace lfs::vis {
     }
 
     void InputController::onWindowFocusLost() {
+        focus_pick_pending_ = false;
+        focus_pick_consumed_press_ = false;
         pauseGamepadNavigation();
         if (current_cursor_ != CursorType::Default) {
             SDL_SetCursor(SDL_GetDefaultCursor());
@@ -990,6 +994,16 @@ namespace lfs::vis {
     }
 
     // Core handlers
+    bool InputController::beginFocusPick() {
+        auto* const rendering = services().renderingOrNull();
+        const auto* const scene = services().sceneOrNull();
+        focus_pick_pending_ = !vr_viewing_ && !op::operators().hasModalOperator() &&
+                              rendering && scene && RenderingManager::viewportDepthOfFieldActive(rendering->getSettings(), scene->hasDataset());
+        if (focus_pick_pending_)
+            rendering->markDirty(DirtyFlag::OVERLAY, FrameReason::Overlay);
+        return focus_pick_pending_;
+    }
+
     void InputController::handleMouseButton(int button, int action, double x, double y) {
         if (vr_viewing_)
             return;
@@ -1016,6 +1030,34 @@ namespace lfs::vis {
                  button, action, x, y, static_cast<int>(drag_mode_));
         auto* gui = services().guiOrNull();
         const bool is_left_button = button == static_cast<int>(input::AppMouseButton::LEFT);
+        if (is_left_button && action == input::ACTION_RELEASE && std::exchange(focus_pick_consumed_press_, false))
+            return;
+        if (focus_pick_pending_ && is_left_button && action == input::ACTION_PRESS &&
+            input_router_ && input_router_->pointerTarget(x, y) == input::InputTarget::Viewport &&
+            isInViewport(x, y) && beginFocusPick()) {
+            auto* const rendering = services().renderingOrNull();
+            auto* const scene = services().sceneOrNull();
+            focus_pick_consumed_press_ = true;
+            auto point = unprojectScreenPoint(x, y, std::numeric_limits<float>::quiet_NaN(), true);
+            if (rendering->hasVulkanMeshItems()) {
+                const auto [origin, direction] = computePickRay(x, y);
+                if (const auto mesh = scene->pickMeshPointByRay(origin, direction);
+                    mesh && (!Viewport::isValidWorldPosition(point) ||
+                             glm::distance(origin, *mesh) < glm::distance(origin, point))) {
+                    point = *mesh;
+                }
+            }
+            if (Viewport::isValidWorldPosition(point)) {
+                auto settings = rendering->getSettings();
+                settings.focus_point_locked = true;
+                settings.focus_point = point;
+                rendering->updateSettings(settings, DirtyFlag::OVERLAY);
+                focus_pick_pending_ = false;
+                if (auto* const viewer = lfs::python::get_visualizer())
+                    viewer->projectMarkSessionChapterCommitted("VIEW");
+            }
+            return;
+        }
         // A left release ends a value drag wherever the hidden pointer is.
         if (action == input::ACTION_RELEASE && is_left_button)
             endValueDrag();
@@ -2076,6 +2118,10 @@ namespace lfs::vis {
         }
         if (physical_key == input::KEY_LEFT_ALT || physical_key == input::KEY_RIGHT_ALT) {
             key_alt_pressed_ = (action != input::ACTION_RELEASE);
+        }
+        if (action == input::ACTION_PRESS && logical_key == input::KEY_ESCAPE && focus_pick_pending_) {
+            focus_pick_pending_ = false;
+            return;
         }
         if (action == input::ACTION_PRESS && logical_key == input::KEY_ESCAPE && isValueDragActive()) {
             cancelValueDrag(true);
@@ -4566,7 +4612,8 @@ namespace lfs::vis {
         }
     }
 
-    glm::vec3 InputController::unprojectScreenPoint(double x, double y, float fallback_distance) const {
+    glm::vec3 InputController::unprojectScreenPoint(double x, double y, float fallback_distance,
+                                                    const bool use_visible_depth) const {
         auto* const rendering = services().renderingOrNull();
         const auto interaction = rendering
                                      ? rendering->resolveViewerPanel(
@@ -4595,7 +4642,9 @@ namespace lfs::vis {
         const int sample_y = static_cast<int>(local_y);
         float depth = -1.0f;
         const bool wipe = rendering->isSplitWipeActive();
-        if (wipe) {
+        if (use_visible_depth) {
+            depth = rendering->getDepthAtPixel(sample_x, sample_y, interaction->panel);
+        } else if (wipe) {
             // Wipe depth uses full viewport coordinates and one output slot per side.
             const glm::ivec2 rendered_size{interaction->render_width, interaction->render_height};
             const glm::ivec2 pixel{local_x * rendered_size.x / interaction->width,
@@ -4614,7 +4663,7 @@ namespace lfs::vis {
                     .panel = interaction->panel,
                 });
         }
-        if (depth <= 0.0f && !wipe) {
+        if (depth <= 0.0f && !wipe && !use_visible_depth) {
             depth = rendering->getDepthAtPixel(sample_x, sample_y, interaction->panel);
         }
 
@@ -4625,6 +4674,9 @@ namespace lfs::vis {
                 return world;
             }
         }
+
+        if (!std::isfinite(fallback_distance))
+            return glm::vec3(Viewport::INVALID_WORLD_POS);
 
         const glm::vec3 fallback_world =
             projection_viewport.unprojectPixel(

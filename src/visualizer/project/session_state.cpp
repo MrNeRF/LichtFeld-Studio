@@ -641,6 +641,9 @@ namespace lfs::vis::project {
                 optional_field("focus_distance", &RenderSettings::focus_distance),
                 optional_field("aperture_fstop", &RenderSettings::aperture_fstop),
                 optional_field("lens_scene_units_per_meter", &RenderSettings::lens_scene_units_per_meter),
+                optional_field("focus_point_locked", &RenderSettings::focus_point_locked),
+                optional_field("show_focus_point", &RenderSettings::show_focus_point),
+                optional_vec3_field("focus_point", &RenderSettings::focus_point),
                 required_field("scaling_modifier", &RenderSettings::scaling_modifier),
                 required_field("antialiasing", &RenderSettings::antialiasing),
                 required_field("mip_filter", &RenderSettings::mip_filter),
@@ -963,6 +966,9 @@ namespace lfs::vis::project {
         settings.aperture_fstop = defaults.aperture_fstop;
         settings.focus_distance = defaults.focus_distance;
         settings.lens_scene_units_per_meter = defaults.lens_scene_units_per_meter;
+        settings.focus_point_locked = defaults.focus_point_locked;
+        settings.show_focus_point = defaults.show_focus_point;
+        settings.focus_point = defaults.focus_point;
         if (auto status = read_fields(
                 json,
                 settings,

@@ -80,6 +80,7 @@ namespace lfs::vis {
         float focus_distance = 5.0f;
         float aperture_fstop = 4.0f;
         float lens_scene_units_per_meter = 1.0f;
+        bool show_focus_point = true;
         float scaling_modifier = 1.0f;
         bool antialiasing = false;
         bool mip_filter = false;

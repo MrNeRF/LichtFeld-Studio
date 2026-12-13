@@ -311,6 +311,18 @@ namespace lfs::vis {
         float focus_distance = 5.0f;
         float aperture_fstop = 4.0f;
         float lens_scene_units_per_meter = 1.0f;
+        bool focus_point_locked = false;
+        bool show_focus_point = true;
+        glm::vec3 focus_point{0.0f};
+
+        [[nodiscard]] float focusDistanceForView(const glm::mat4& view) const {
+            if (focus_point_locked) {
+                const float depth = -(view * glm::vec4(focus_point, 1.0f)).z;
+                if (std::isfinite(depth) && depth > 0.0f)
+                    return depth;
+            }
+            return focus_distance;
+        }
         float scaling_modifier = 1.0f;
         bool antialiasing = false;
         bool mip_filter = false;

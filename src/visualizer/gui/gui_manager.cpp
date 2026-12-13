@@ -4765,6 +4765,11 @@ namespace lfs::vis::gui {
                     rendering_manager.setPivotAnimationEndTime(
                         std::chrono::steady_clock::now() + std::chrono::milliseconds(remaining_ms));
                 }
+                if (scene_manager && settings.focus_point_locked && settings.show_focus_point &&
+                    RenderingManager::viewportDepthOfFieldActive(settings, scene_manager->hasDataset()) &&
+                    (panel.viewport->getViewMatrix() * glm::vec4(settings.focus_point, 1.0f)).z < 0.0f) {
+                    appendPivotShaderOverlay(params, panel, settings, settings.focus_point, 1.0f);
+                }
                 if (settings.show_pivot || pivot_animation_active) {
                     const float opacity = settings.show_pivot
                                               ? 1.0f
@@ -6662,6 +6667,14 @@ namespace lfs::vis::gui {
             const auto settings = rendering_manager->getSettings();
             params.scene_upscaler = sceneUpscalerBackendFromId(settings.scene_upscaler)
                                         .value_or(SceneUpscalerBackend::Native);
+            const auto* const scene = viewer_->getSceneManager();
+            if (!export_locked && scene &&
+                RenderingManager::viewportDepthOfFieldActive(settings, scene->hasDataset())) {
+                params.camera_dof = {settings.focusDistanceForView(viewer_->getViewport().getViewMatrix()),
+                                     settings.focal_length_mm * settings.lens_scene_units_per_meter /
+                                         (2000.0f * settings.aperture_fstop),
+                                     settings.focal_length_mm};
+            }
             params.background_color = settings.background_color;
             params.grid_enabled =
                 settings.show_grid &&
@@ -6778,16 +6791,6 @@ namespace lfs::vis::gui {
             // run after params.split_view is populated (split stitching is gated on
             // params.split_view.enabled).
             rendering_manager->bindViewportInteropParams(params, frame_slot, export_locked);
-            const auto* const scene = viewer_->getSceneManager();
-            if (!export_locked && scene) {
-                const auto lens = rendering_manager->getSettings();
-                if (RenderingManager::viewportDepthOfFieldActive(lens, scene->hasDataset())) {
-                    params.camera_dof = {lens.focus_distance,
-                                         lens.focal_length_mm * lens.lens_scene_units_per_meter /
-                                             (2000.0f * lens.aperture_fstop),
-                                         lens.focal_length_mm};
-                }
-            }
         }
 
         // Use the same window-relative snapshot as cursor selection and hit tests.

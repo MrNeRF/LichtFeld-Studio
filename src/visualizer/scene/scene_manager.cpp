@@ -2901,10 +2901,27 @@ namespace lfs::vis {
     } // namespace
 
     std::string SceneManager::pickNodeByRay(const glm::vec3& ray_origin, const glm::vec3& ray_dir) const {
+        return closestNodeRayHit(ray_origin, ray_dir, false).first;
+    }
+
+    std::optional<glm::vec3> SceneManager::pickMeshPointByRay(
+        const glm::vec3& ray_origin, const glm::vec3& ray_dir) const {
+        if (glm::dot(ray_dir, ray_dir) == 0.0f)
+            return std::nullopt;
+        const auto [name, distance] = closestNodeRayHit(ray_origin, ray_dir, true);
+        if (name.empty())
+            return std::nullopt;
+        return ray_origin + glm::normalize(ray_dir) * distance;
+    }
+
+    std::pair<std::string, float> SceneManager::closestNodeRayHit(
+        const glm::vec3& ray_origin, const glm::vec3& ray_dir, bool mesh_only) const {
         float closest_world_dist = std::numeric_limits<float>::max();
         std::string closest_name;
 
         for (const auto* node : scene_.getNodes()) {
+            if (mesh_only && (node->type != core::NodeType::MESH || !node->mesh))
+                continue;
             if (node->type != core::NodeType::SPLAT && node->type != core::NodeType::MESH && node->type != core::NodeType::POINTCLOUD)
                 continue;
             if (!scene_.isNodeEffectivelyVisible(node->id))
@@ -2957,7 +2974,7 @@ namespace lfs::vis {
                 }
             }
         }
-        return closest_name;
+        return {std::move(closest_name), closest_world_dist};
     }
 
     std::vector<std::string> SceneManager::pickNodesInScreenRect(

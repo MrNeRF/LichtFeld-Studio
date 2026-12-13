@@ -22,6 +22,7 @@ namespace lfs::vis {
         p.focus_distance = s.focus_distance;
         p.aperture_fstop = s.aperture_fstop;
         p.lens_scene_units_per_meter = s.lens_scene_units_per_meter;
+        p.show_focus_point = s.show_focus_point;
         p.scaling_modifier = s.scaling_modifier;
         p.antialiasing = s.antialiasing;
         p.mip_filter = s.mip_filter;
@@ -130,6 +131,7 @@ namespace lfs::vis {
         s.focus_distance = p.focus_distance;
         s.aperture_fstop = p.aperture_fstop;
         s.lens_scene_units_per_meter = p.lens_scene_units_per_meter;
+        s.show_focus_point = p.show_focus_point;
         s.scaling_modifier = p.scaling_modifier;
         s.antialiasing = p.antialiasing;
         s.mip_filter = p.mip_filter;

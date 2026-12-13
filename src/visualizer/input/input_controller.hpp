@@ -226,6 +226,8 @@ namespace lfs::vis {
         void handleFileDrop(const std::vector<std::string>& paths);
         void onWindowFocusLost();
         bool focusSelection();
+        [[nodiscard]] bool beginFocusPick();
+        [[nodiscard]] bool focusPickPending() const { return focus_pick_pending_; }
         bool frameVisibleNode(Viewport& viewport, const core::Scene& scene, const core::SceneNode& node,
                               const glm::mat4& preview_transform = glm::mat4(1.0f));
         // Moves the active viewport to its home.
@@ -307,7 +309,8 @@ namespace lfs::vis {
         void resetSplitPanelFocus();
         [[nodiscard]] Viewport& activeKeyboardViewport();
         [[nodiscard]] const Viewport& activeKeyboardViewport() const;
-        glm::vec3 unprojectScreenPoint(double x, double y, float fallback_distance = 5.0f) const;
+        glm::vec3 unprojectScreenPoint(double x, double y, float fallback_distance = 5.0f,
+                                       bool use_visible_depth = false) const;
         std::pair<glm::vec3, glm::vec3> computePickRay(double x, double y) const;
         input::ToolMode getCurrentToolMode() const;
         void clearViewportDragState();
@@ -344,6 +347,9 @@ namespace lfs::vis {
         std::shared_ptr<tools::SelectionTool> selection_tool_;
         ToolContext* tool_context_ = nullptr;
         Visualizer* viewer_ = nullptr;
+
+        bool focus_pick_pending_ = false;
+        bool focus_pick_consumed_press_ = false;
 
         // Viewport bounds for focus detection
         struct {

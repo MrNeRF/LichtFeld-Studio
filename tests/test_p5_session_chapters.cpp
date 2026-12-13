@@ -1477,6 +1477,9 @@ namespace {
         settings.aperture_fstop = 2.8f;
         settings.focus_distance = 13.0f;
         settings.lens_scene_units_per_meter = 5.0f;
+        settings.focus_point_locked = true;
+        settings.show_focus_point = false;
+        settings.focus_point = {2.0f, 4.0f, -8.0f};
         auto json = renderSettingsToProjectJson(settings);
         auto restored = renderSettingsFromProjectJson(json);
         ASSERT_TRUE(restored);
@@ -1484,13 +1487,21 @@ namespace {
         EXPECT_FLOAT_EQ(restored->aperture_fstop, 2.8f);
         EXPECT_FLOAT_EQ(restored->focus_distance, 13.0f);
         EXPECT_FLOAT_EQ(restored->lens_scene_units_per_meter, 5.0f);
+        EXPECT_TRUE(restored->focus_point_locked);
+        EXPECT_FALSE(restored->show_focus_point);
+        EXPECT_EQ(restored->focus_point, settings.focus_point);
+        EXPECT_FLOAT_EQ(restored->focusDistanceForView(glm::mat4(1.0f)), 8.0f);
 
-        for (const auto* key : {"depth_of_field", "aperture_fstop", "focus_distance", "lens_scene_units_per_meter"})
+        for (const auto* key : {"depth_of_field", "aperture_fstop", "focus_distance", "lens_scene_units_per_meter",
+                                "focus_point_locked", "show_focus_point", "focus_point"})
             json.erase(key);
         restored = renderSettingsFromProjectJson(json, settings);
         ASSERT_TRUE(restored);
         const lfs::vis::RenderSettings defaults;
         EXPECT_FALSE(restored->depth_of_field);
+        EXPECT_FALSE(restored->focus_point_locked);
+        EXPECT_TRUE(restored->show_focus_point);
+        EXPECT_FLOAT_EQ(restored->focusDistanceForView(glm::mat4(1.0f)), defaults.focus_distance);
         EXPECT_FLOAT_EQ(restored->aperture_fstop, defaults.aperture_fstop);
         EXPECT_FLOAT_EQ(restored->focus_distance, defaults.focus_distance);
         EXPECT_FLOAT_EQ(restored->lens_scene_units_per_meter, defaults.lens_scene_units_per_meter);
