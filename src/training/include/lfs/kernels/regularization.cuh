@@ -52,14 +52,18 @@ namespace lfs::training::kernels {
         cudaStream_t stream = nullptr);
 
     /**
-     * @brief Enforce upper cap on s_max / s_mid elongation ratio on log-scales.
+     * @brief Enforce upper cap on s_max / s_mid elongation ratio and optional lower floor
+     *        on s_min / s_mid thickness ratio for non-planar splats on log-scales.
      *
-     * Shrinks ONLY the longest log-scale axis s_max <= s_mid + log(max_elongation_ratio)
-     * without ever inflating s_mid or s_min. When a row is clamped, also clamps outward
-     * Adam first moment (m[max_ax] = max(m[max_ax], 0)) in either 16-bit joint packed
-     * moments or legacy FP32 exp_avg so momentum stops pushing into the cap.
+     * - Elongation cap (active when max_elongation_ratio > 1.0): shrinks ONLY the longest
+     *   log-scale axis s_max <= s_mid + log(max_elongation_ratio) without inflating s_mid
+     *   or s_min, and clamps outward Adam first moment (m[max_ax] = max(m[max_ax], 0)).
+     * - Non-planar thickness floor (active when min_thickness_ratio in (0, 1)): raises ONLY
+     *   the shortest log-scale axis s_min >= s_mid + log(min_thickness_ratio) for rows NOT
+     *   marked in flat_skip_mask (skipping planar LiDAR surfels), and clamps outward Adam
+     *   first moment (m[min_ax] = min(m[min_ax], 0)).
      *
-     * No-op if max_elongation_ratio <= 1.0 or non-finite or n == 0.
+     * No-op if neither bound is active or n == 0.
      */
     void launch_enforce_elongation_scales(
         float* scaling_raw,
@@ -74,6 +78,9 @@ namespace lfs::training::kernels {
         float* adam_scaling_exp_avg_fp32 = nullptr,
         cudaStream_t stream = nullptr,
         const bool* skip_mask = nullptr,
-        size_t skip_size = 0);
+        size_t skip_size = 0,
+        float min_thickness_ratio = 0.0f,
+        const bool* flat_skip_mask = nullptr,
+        size_t flat_skip_size = 0);
 
 } // namespace lfs::training::kernels

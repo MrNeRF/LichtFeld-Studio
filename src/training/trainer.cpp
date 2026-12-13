@@ -627,12 +627,36 @@ namespace lfs::training {
                 model.scaling_raw(), frozen_mask, max_flatness_ratio, kMinPlanarLogThickness, active_mask);
         }
 
+        [[nodiscard]] float nonplanar_min_thickness_ratio(
+            const float max_elongation_ratio,
+            const float max_flatness_ratio,
+            const bool planarity_gated_flatness) {
+            if (!std::isfinite(max_elongation_ratio) || !(max_elongation_ratio > 1.0f)) {
+                return 0.0f;
+            }
+            if (!planarity_gated_flatness &&
+                std::isfinite(max_flatness_ratio) && max_flatness_ratio > 0.0f && max_flatness_ratio < 1.0f) {
+                return 0.0f;
+            }
+            constexpr float kWaferRatioMultiplier = 2.5f;
+            return std::clamp(1.0f / (kWaferRatioMultiplier * max_elongation_ratio), 0.0f, 0.5f);
+        }
+
         void enforce_model_elongation(
             lfs::core::SplatData& model,
             AdamOptimizer* optimizer,
             const float max_elongation_ratio,
-            const cudaStream_t stream) {
-            if (!std::isfinite(max_elongation_ratio) || !(max_elongation_ratio > 1.0f) || model.size() == 0) {
+            const cudaStream_t stream,
+            const float min_thickness_ratio = 0.0f,
+            const lfs::core::Tensor* flat_class_mask = nullptr,
+            const bool require_flat_mask = false) {
+            const bool do_elongation =
+                std::isfinite(max_elongation_ratio) && max_elongation_ratio > 1.0f;
+            float active_min_thickness =
+                (std::isfinite(min_thickness_ratio) && min_thickness_ratio > 0.0f && min_thickness_ratio < 1.0f)
+                    ? min_thickness_ratio
+                    : 0.0f;
+            if ((!do_elongation && active_min_thickness <= 0.0f) || model.size() == 0) {
                 return;
             }
             auto& scaling = model.scaling_raw();
@@ -643,6 +667,24 @@ namespace lfs::training {
             LFS_ASSERT(scaling.size(0) == n &&
                        scaling.device() == lfs::core::Device::CUDA &&
                        scaling.dtype() == lfs::core::DataType::Float32 && scaling.is_contiguous());
+
+            const bool* flat_skip_ptr = nullptr;
+            size_t flat_skip_size = 0;
+            if (active_min_thickness > 0.0f) {
+                if (flat_class_mask != nullptr && flat_class_mask->is_valid() &&
+                    flat_class_mask->numel() == n &&
+                    flat_class_mask->device() == lfs::core::Device::CUDA &&
+                    flat_class_mask->dtype() == lfs::core::DataType::Bool && flat_class_mask->is_contiguous()) {
+                    flat_class_mask->sync_to_stream(stream);
+                    flat_skip_ptr = flat_class_mask->ptr<bool>();
+                    flat_skip_size = flat_class_mask->numel();
+                } else if (require_flat_mask) {
+                    active_min_thickness = 0.0f;
+                }
+            }
+            if (!do_elongation && active_min_thickness <= 0.0f) {
+                return;
+            }
             const lfs::core::CUDAStreamGuard guard(stream);
             scaling.sync_to_stream(stream);
 
@@ -742,7 +784,10 @@ namespace lfs::training {
                 adam_exp_avg_fp32,
                 stream,
                 crop_frozen_ptr,
-                crop_frozen_size);
+                crop_frozen_size,
+                active_min_thickness,
+                flat_skip_ptr,
+                flat_skip_size);
             scaling.set_stream(stream);
         }
 
@@ -3014,9 +3059,17 @@ namespace lfs::training {
             if (params_.optimization.use_lidar_priors) {
                 sanitize_model_live_rotations(model, training_stream_);
             }
+            const bool sky_planarity_gated =
+                lidar_priors_active_ && lidar_prior_projector_ && lidar_prior_projector_->has_support_shell();
             enforce_model_elongation(
                 model, &strategy_->get_optimizer(),
-                params_.optimization.max_elongation_ratio, training_stream_);
+                params_.optimization.max_elongation_ratio, training_stream_,
+                nonplanar_min_thickness_ratio(
+                    params_.optimization.max_elongation_ratio,
+                    params_.optimization.max_flatness_ratio,
+                    sky_planarity_gated),
+                sky_planarity_gated ? &lidar_prior_projector_->flat_class_mask() : nullptr,
+                sky_planarity_gated);
             if (skybox_ && !skybox_->is_closed_black() && sky_vote_views_ >= 16 &&
                 sky_vote_vis_.is_valid() && sky_vote_vis_.numel() == static_cast<size_t>(model.size())) {
                 const float far_uncond_r = lidar_priors_active_ ? 0.0f : (6.0f * sky_capture_radius_);
@@ -9210,7 +9263,13 @@ namespace lfs::training {
                     }
                     enforce_model_elongation(
                         model, &strategy_->get_optimizer(),
-                        step_params.max_elongation_ratio, training_stream_);
+                        step_params.max_elongation_ratio, training_stream_,
+                        nonplanar_min_thickness_ratio(
+                            step_params.max_elongation_ratio,
+                            step_params.max_flatness_ratio,
+                            planarity_gated_flatness),
+                        planarity_gated_flatness ? &lidar_prior_projector_->flat_class_mask() : nullptr,
+                        planarity_gated_flatness);
                     fastgs_strategy_hooks_at_start = true;
 
                     if (static_cast<size_t>(model.size()) != model_size_before) {
@@ -12187,7 +12246,13 @@ namespace lfs::training {
                             }
                             enforce_model_elongation(
                                 model, &strategy_->get_optimizer(),
-                                step_params.max_elongation_ratio, training_stream_);
+                                step_params.max_elongation_ratio, training_stream_,
+                                nonplanar_min_thickness_ratio(
+                                    step_params.max_elongation_ratio,
+                                    step_params.max_flatness_ratio,
+                                    planarity_gated_flatness),
+                                planarity_gated_flatness ? &lidar_prior_projector_->flat_class_mask() : nullptr,
+                                planarity_gated_flatness);
                             maybe_morton_reorder(iter);
                         }
                         if (!fastgs_path && !in_popspa) {
@@ -12217,7 +12282,13 @@ namespace lfs::training {
                                     step_flat_mask, planarity_gated_flatness);
                                 enforce_model_elongation(
                                     model, &gaussian_optimizer,
-                                    step_params.max_elongation_ratio, training_stream_);
+                                    step_params.max_elongation_ratio, training_stream_,
+                                    nonplanar_min_thickness_ratio(
+                                        step_params.max_elongation_ratio,
+                                        step_params.max_flatness_ratio,
+                                        planarity_gated_flatness),
+                                    step_flat_mask,
+                                    planarity_gated_flatness);
                                 if (auto advanced = popspa_controller_.finish_optimization_step(); !advanced)
                                     return std::move(advanced).error();
                                 popspa_completed_iteration_.store(iter, std::memory_order_release);
@@ -12241,7 +12312,13 @@ namespace lfs::training {
                                 }
                                 enforce_model_elongation(
                                     model, &strategy_->get_optimizer(),
-                                    step_params.max_elongation_ratio, training_stream_);
+                                    step_params.max_elongation_ratio, training_stream_,
+                                    nonplanar_min_thickness_ratio(
+                                        step_params.max_elongation_ratio,
+                                        step_params.max_flatness_ratio,
+                                        planarity_gated_flatness),
+                                    step_flat_mask,
+                                    planarity_gated_flatness);
                                 if (skybox_grad_accumulated && skybox_) {
                                     nvtxRangePush("skybox_step");
                                     skybox_->step();

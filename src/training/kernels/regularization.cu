@@ -207,7 +207,7 @@ namespace lfs::training::kernels {
     }
 
     // =============================================================================
-    // ELONGATION CAP (needle taming: clamp s_max <= s_mid * R without inflating s_mid)
+    // ELONGATION CAP & NON-PLANAR THICKNESS FLOOR
     // =============================================================================
 
     namespace {
@@ -217,10 +217,11 @@ namespace lfs::training::kernels {
             float* __restrict__ bounds,
             const size_t prim,
             const size_t num_splats,
-            const uint32_t clamped_mask) {
+            const uint32_t upper_clamped_mask,
+            const uint32_t lower_clamped_mask) {
             if (packed == nullptr || bounds == nullptr)
                 return;
-            if (!__syncthreads_or(clamped_mask != 0u))
+            if (!__syncthreads_or((upper_clamped_mask | lower_clamped_mask) != 0u))
                 return;
 
             using C = lfs::training::joint_adam::DeviceCodec<16>;
@@ -239,22 +240,30 @@ namespace lfs::training::kernels {
                 return;
 
             const bool in_range = prim < num_splats;
-            uint32_t changed_mask = 0u;
+            uint32_t upper_changed_mask = 0u;
+            uint32_t lower_changed_mask = 0u;
 
-            if (in_range && clamped_mask != 0u) {
+            if (in_range && (upper_clamped_mask | lower_clamped_mask) != 0u) {
 #pragma unroll
                 for (int a = 0; a < 3; ++a) {
-                    if (clamped_mask & (1u << a)) {
+                    const uint32_t bit = 1u << a;
+                    if ((upper_clamped_mask | lower_clamped_mask) & bit) {
                         const float2 raw_us = C::decode_us(packed, static_cast<int64_t>(prim) * 3 + a, old_mm);
                         const float sqrt_g2 = C::inverse_sqrt_g2(raw_us.y);
-                        // Negative first moment (u < 0 with non-zero variance) pushes log-scale up under param -= step.
-                        if (raw_us.x < 0.0f && sqrt_g2 * sqrt_g2 > 0.0f) {
-                            changed_mask |= (1u << a);
+                        if (sqrt_g2 * sqrt_g2 > 0.0f) {
+                            // Under param -= step: u < 0 pushes log-scale UP into the upper cap;
+                            // u > 0 pushes log-scale DOWN into the lower thickness floor.
+                            if ((upper_clamped_mask & bit) && raw_us.x < 0.0f) {
+                                upper_changed_mask |= bit;
+                            } else if ((lower_clamped_mask & bit) && raw_us.x > 0.0f) {
+                                lower_changed_mask |= bit;
+                            }
                         }
                     }
                 }
             }
 
+            const uint32_t changed_mask = upper_changed_mask | lower_changed_mask;
             if (!__syncthreads_or(changed_mask != 0u))
                 return;
 
@@ -267,27 +276,36 @@ namespace lfs::training::kernels {
             if (zero_in_u_bounds) {
                 if (in_range && changed_mask != 0u) {
                     const float inv_u = 1.0f / u_span;
-                    uint16_t u0_q = static_cast<uint16_t>(
+                    const uint16_t u0_q_base = static_cast<uint16_t>(
                         fminf(fmaxf(roundf(C::kQMax * (-old_mm.x) * inv_u), 0.0f), C::kQMax));
-                    // Guarantee decoded u >= 0.0f (strictly non-outward and idempotent) even when tight
+                    const float u_dec_base = old_mm.x + u_span * (static_cast<float>(u0_q_base) * C::kInvQMax);
+                    // Guarantee decoded u is strictly non-outward and idempotent even when tight
                     // bounds do not have an exact zero codepoint.
-                    const float u_dec = old_mm.x + u_span * (static_cast<float>(u0_q) * C::kInvQMax);
-                    if (u_dec < 0.0f && u0_q < 65535u) {
-                        ++u0_q;
+                    uint16_t u0_q_ge0 = u0_q_base;
+                    if (u_dec_base < 0.0f && u0_q_ge0 < 65535u) {
+                        ++u0_q_ge0;
+                    }
+                    uint16_t u0_q_le0 = u0_q_base;
+                    if (u_dec_base > 0.0f && u0_q_le0 > 0u) {
+                        --u0_q_le0;
                     }
                     auto* const p16 = reinterpret_cast<uint16_t*>(packed);
 #pragma unroll
                     for (int a = 0; a < 3; ++a) {
-                        if (changed_mask & (1u << a)) {
+                        const uint32_t bit = 1u << a;
+                        if (upper_changed_mask & bit) {
                             const int64_t cell = static_cast<int64_t>(prim) * 3 + a;
-                            p16[cell * 2 + 0] = u0_q;
+                            p16[cell * 2 + 0] = u0_q_ge0;
+                        } else if (lower_changed_mask & bit) {
+                            const int64_t cell = static_cast<int64_t>(prim) * 3 + a;
+                            p16[cell * 2 + 0] = u0_q_le0;
                         }
                     }
                 }
                 return;
             }
 
-            // Rebound path: tight bounds excluded u=0 (e.g. all-negative block) or degenerate u bounds.
+            // Rebound path: tight bounds excluded u=0 (e.g. all-negative or all-positive block) or degenerate u bounds.
             float us_u[3];
             float us_s[3];
             float local_max_u = 0.0f;
@@ -330,11 +348,18 @@ namespace lfs::training::kernels {
                     const int64_t cell = static_cast<int64_t>(prim) * 3 + a;
                     C::encode_us(packed, cell,
                                  us_u[a], us_s[a], new_mm.x, new_mm.z, inv_u, inv_s);
-                    if (changed_mask & (1u << a)) {
+                    const uint32_t bit = 1u << a;
+                    if (upper_changed_mask & bit) {
                         const uint16_t u_q = p16[cell * 2 + 0];
                         const float u_dec = new_mm.x + new_u_span * (static_cast<float>(u_q) * C::kInvQMax);
                         if (u_dec < 0.0f && u_q < 65535u) {
                             p16[cell * 2 + 0] = static_cast<uint16_t>(u_q + 1u);
+                        }
+                    } else if (lower_changed_mask & bit) {
+                        const uint16_t u_q = p16[cell * 2 + 0];
+                        const float u_dec = new_mm.x + new_u_span * (static_cast<float>(u_q) * C::kInvQMax);
+                        if (u_dec > 0.0f && u_q > 0u) {
+                            p16[cell * 2 + 0] = static_cast<uint16_t>(u_q - 1u);
                         }
                     }
                 }
@@ -350,15 +375,19 @@ namespace lfs::training::kernels {
             const size_t deleted_size,
             const bool* __restrict__ skip_mask,
             const size_t skip_size,
+            const bool* __restrict__ flat_skip_mask,
+            const size_t flat_skip_size,
             const size_t n,
             const float log_max_ratio,
+            const float log_min_thickness,
             uint8_t* __restrict__ adam_packed,
             float* __restrict__ adam_bounds,
             float* __restrict__ adam_exp_avg_fp32) {
             constexpr size_t kBS = static_cast<size_t>(lfs::training::joint_adam::kBlockSizeDevice);
             const size_t i = static_cast<size_t>(blockIdx.x) * kBS + threadIdx.x;
 
-            uint32_t clamped_mask = 0u;
+            uint32_t upper_clamped_mask = 0u;
+            uint32_t lower_clamped_mask = 0u;
             if (i < n &&
                 !(frozen_mask != nullptr && i < frozen_size && frozen_mask[i]) &&
                 !(deleted_mask != nullptr && i < deleted_size && deleted_mask[i]) &&
@@ -370,40 +399,65 @@ namespace lfs::training::kernels {
                 if (isfinite(s0) && isfinite(s1) && isfinite(s2)) {
                     int max_ax = 0;
                     float s_max = s0;
-                    float s_a = s1;
-                    float s_b = s2;
                     if (s1 > s_max) {
                         max_ax = 1;
                         s_max = s1;
-                        s_a = s0;
-                        s_b = s2;
                     }
                     if (s2 > s_max) {
                         max_ax = 2;
                         s_max = s2;
-                        s_a = s0;
-                        s_b = s1;
                     }
-                    const float s_mid = fmaxf(s_a, s_b);
-                    const float cap = s_mid + log_max_ratio;
-                    if (s_max > cap) {
-                        s[max_ax] = cap;
-                        clamped_mask = (1u << max_ax);
+                    int min_ax = 0;
+                    float s_min = s0;
+                    if (s1 < s_min) {
+                        min_ax = 1;
+                        s_min = s1;
+                    }
+                    if (s2 < s_min) {
+                        min_ax = 2;
+                        s_min = s2;
+                    }
+                    float s_mid = s_max;
+                    if (max_ax != min_ax) {
+                        const int mid_ax = 3 - max_ax - min_ax;
+                        s_mid = (mid_ax == 0) ? s0 : ((mid_ax == 1) ? s1 : s2);
+                    }
+                    if (log_max_ratio > 0.0f) {
+                        const float cap = s_mid + log_max_ratio;
+                        if (s_max > cap) {
+                            s[max_ax] = cap;
+                            upper_clamped_mask = (1u << max_ax);
+                        }
+                    }
+                    if (log_min_thickness < 0.0f &&
+                        !(flat_skip_mask != nullptr && i < flat_skip_size && flat_skip_mask[i])) {
+                        const float floor_val = s_mid + log_min_thickness;
+                        if (s_min < floor_val) {
+                            s[min_ax] = floor_val;
+                            lower_clamped_mask = (1u << min_ax);
+                        }
                     }
                 }
             }
 
-            if (adam_exp_avg_fp32 != nullptr && clamped_mask != 0u) {
+            if (adam_exp_avg_fp32 != nullptr && (upper_clamped_mask | lower_clamped_mask) != 0u) {
                 float* const m = adam_exp_avg_fp32 + i * 3;
-                if (clamped_mask & 1u)
+                if (upper_clamped_mask & 1u)
                     m[0] = fmaxf(m[0], 0.0f);
-                if (clamped_mask & 2u)
+                if (upper_clamped_mask & 2u)
                     m[1] = fmaxf(m[1], 0.0f);
-                if (clamped_mask & 4u)
+                if (upper_clamped_mask & 4u)
                     m[2] = fmaxf(m[2], 0.0f);
+                if (lower_clamped_mask & 1u)
+                    m[0] = fminf(m[0], 0.0f);
+                if (lower_clamped_mask & 2u)
+                    m[1] = fminf(m[1], 0.0f);
+                if (lower_clamped_mask & 4u)
+                    m[2] = fminf(m[2], 0.0f);
             }
 
-            clamp_joint16_scaling_outward_moments(adam_packed, adam_bounds, i, n, clamped_mask);
+            clamp_joint16_scaling_outward_moments(
+                adam_packed, adam_bounds, i, n, upper_clamped_mask, lower_clamped_mask);
         }
 
     } // namespace
@@ -421,9 +475,15 @@ namespace lfs::training::kernels {
         float* adam_scaling_exp_avg_fp32,
         cudaStream_t stream,
         const bool* skip_mask,
-        const size_t skip_size) {
-        if (scaling_raw == nullptr || n == 0 ||
-            !std::isfinite(max_elongation_ratio) || !(max_elongation_ratio > 1.0f)) {
+        const size_t skip_size,
+        const float min_thickness_ratio,
+        const bool* flat_skip_mask,
+        const size_t flat_skip_size) {
+        const bool do_elongation =
+            std::isfinite(max_elongation_ratio) && max_elongation_ratio > 1.0f;
+        const bool do_thickness =
+            std::isfinite(min_thickness_ratio) && min_thickness_ratio > 0.0f && min_thickness_ratio < 1.0f;
+        if (scaling_raw == nullptr || n == 0 || (!do_elongation && !do_thickness)) {
             return;
         }
         stream = resolve_stream(stream);
@@ -437,8 +497,11 @@ namespace lfs::training::kernels {
             deleted_size,
             skip_mask,
             skip_size,
+            flat_skip_mask,
+            flat_skip_size,
             n,
-            std::log(max_elongation_ratio),
+            do_elongation ? std::log(max_elongation_ratio) : 0.0f,
+            do_thickness ? std::log(min_thickness_ratio) : 0.0f,
             adam_scaling_packed,
             adam_scaling_bounds,
             adam_scaling_exp_avg_fp32);

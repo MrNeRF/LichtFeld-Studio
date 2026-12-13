@@ -310,12 +310,15 @@ TEST(ColorsOnlyElongation, PreservesElongatedScalesBitForBitUnderMrnfDefaults) {
     ASSERT_TRUE(lfs::training::initializeTrainingModel(params, scene));
     auto* init_model = scene.getTrainingModel();
     ASSERT_NE(init_model, nullptr);
-    ASSERT_GT(init_model->size(), 0);
-    // Inject a 15:1 needle splat (exceeds MRNF default max_elongation_ratio = 5.0); colors-only must preserve it.
+    ASSERT_GE(init_model->size(), 2);
+    // Inject a 15:1 needle splat (row 0) and a paper-wafer splat (row 1); colors-only must preserve both bit-for-bit.
     auto sc_cpu = init_model->scaling_raw().cpu().contiguous();
     sc_cpu.ptr<float>()[0] = std::log(0.30f);
     sc_cpu.ptr<float>()[1] = std::log(0.02f);
     sc_cpu.ptr<float>()[2] = std::log(0.02f);
+    sc_cpu.ptr<float>()[3] = std::log(0.10f);
+    sc_cpu.ptr<float>()[4] = std::log(0.10f);
+    sc_cpu.ptr<float>()[5] = std::log(1e-12f);
     init_model->scaling_raw() = sc_cpu.to(init_model->scaling_raw().device()).contiguous();
 
     lfs::training::Trainer trainer(scene);
