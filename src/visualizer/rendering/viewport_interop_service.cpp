@@ -52,6 +52,7 @@ namespace lfs::vis {
         // the renderer returns the same logical image (cache HIT) even though
         // it allocated a fresh Tensor pointer.
         std::uint64_t uploaded_source_generation = 0;
+        bool uploaded_flip_y = false;
     };
 
     struct ViewportInteropService::Channel {
@@ -959,6 +960,7 @@ namespace lfs::vis {
             }
             pending.unit->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             pending.target->uploaded_source_generation = pending.source_generation;
+            pending.target->uploaded_flip_y = pending.channel->flip_y;
             ++pending.target->generation;
             if (pending.channel->policy.publishes_published) {
                 publishFromTarget(*pending.channel, *pending.target);
@@ -997,14 +999,13 @@ namespace lfs::vis {
             params.external_scene_image_generation = external_scene_image_generation_;
         } else {
             // Tensor path: a successful cached bind below sets valid/alloc from the
-            // pooled unit. Until then the sampled fallback texture is tight, so the
-            // default must stay preserve-or-size, never the source bucket.
+            // pooled unit, including when a resize keeps the previous image.
             params.scene_image_alloc_size =
                 params.scene_image_alloc_size.x > 0 && params.scene_image_alloc_size.y > 0
                     ? params.scene_image_alloc_size
                     : params.scene_image_size;
         }
-        const auto bind_cached_interop_slot = [&](const std::size_t slot) -> bool {
+        const auto bind_cached_interop_slot = [&](const std::size_t slot, const bool allow_previous) -> bool {
             if (slot >= scene.targets.size()) {
                 return false;
             }
@@ -1012,7 +1013,6 @@ namespace lfs::vis {
             if (!target ||
                 !target->unit ||
                 !target->unit->interop.valid() ||
-                target->valid_size != params.scene_image_size ||
                 scene.source_generation == 0) {
                 return false;
             }
@@ -1020,17 +1020,20 @@ namespace lfs::vis {
             // upload, so a slot whose upload of the current content is queued is
             // bound in its post-upload state; otherwise every new image would
             // present without a scene image until a later frame re-binds it.
-            const bool upload_queued = std::ranges::any_of(
-                pending_frame_barriers_, [&](const PendingFrameBarrier& pending) {
-                    return pending.target == target.get() &&
-                           pending.source_generation == scene.source_generation;
-                });
-            if (!upload_queued &&
-                (target->unit->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
-                 target->uploaded_source_generation != scene.source_generation)) {
+            const bool size_matches = target->valid_size == params.scene_image_size;
+            const bool upload_queued = size_matches && std::ranges::any_of(
+                                                           pending_frame_barriers_, [&](const PendingFrameBarrier& pending) {
+                                                               return pending.target == target.get() &&
+                                                                      pending.source_generation == scene.source_generation;
+                                                           });
+            const bool uploaded = target->unit->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+                                  target->uploaded_source_generation != 0;
+            const bool current = size_matches && target->uploaded_source_generation == scene.source_generation;
+            if (!upload_queued && !(uploaded && (current || allow_previous))) {
                 return false;
             }
 
+            params.scene_image_flip_y = upload_queued || current ? scene.flip_y : target->uploaded_flip_y;
             params.external_scene_image = target->unit->image.image;
             params.external_scene_image_view = target->unit->image.view;
             params.external_scene_image_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -1040,20 +1043,23 @@ namespace lfs::vis {
             return true;
         };
         if (params.external_scene_image == VK_NULL_HANDLE) {
-            const bool bound_current_slot = bind_cached_interop_slot(frame_slot);
+            const bool bound_current_slot = bind_cached_interop_slot(frame_slot, false);
             if (!bound_current_slot && export_locked) {
                 // Export mode freezes the viewport and skips new CUDA/Vulkan interop uploads.
                 // Reuse any already-prepared slot so multi-buffered frames keep the same image.
                 for (std::size_t slot = 0; slot < scene.targets.size(); ++slot) {
-                    if (slot != frame_slot && bind_cached_interop_slot(slot)) {
+                    if (slot != frame_slot && bind_cached_interop_slot(slot, false)) {
                         break;
                     }
                 }
             }
-            params.preserve_scene_image_binding =
-                params.external_scene_image == VK_NULL_HANDLE &&
-                params.scene_image &&
-                resize_deferring;
+            if (params.external_scene_image == VK_NULL_HANDLE && resize_deferring) {
+                // Keep this slot's last completed upload while recreation is deferred.
+                // Its normal frame fence still protects the image from the next copy.
+                if (scene.disabled || !sourceOk(scene) || !bind_cached_interop_slot(frame_slot, true)) {
+                    params.scene_image.reset();
+                }
+            }
         }
 
         const auto& depth = channels_->depth_blit;

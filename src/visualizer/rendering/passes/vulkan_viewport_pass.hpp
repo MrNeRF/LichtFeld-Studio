@@ -144,7 +144,6 @@ namespace lfs::vis {
         // Interactive resize deliberately keeps the last complete interop image
         // until the render extent settles. Do not replace that binding with an
         // incompletely prepared image during the deferral window.
-        bool preserve_scene_image_binding = false;
         SceneUpscalerBackend scene_upscaler = SceneUpscalerBackend::Native;
 
         bool grid_enabled = false;
