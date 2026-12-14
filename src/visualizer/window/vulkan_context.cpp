@@ -1187,6 +1187,8 @@ namespace lfs::vis {
             }
         }
 
+        retireCaptureStaging(current_frame);
+
         uint32_t image_index = 0;
         bool acquire_suboptimal = false;
         if (image_available_.empty()) {
@@ -1758,6 +1760,14 @@ namespace lfs::vis {
         return true;
     }
 
+    void VulkanContext::retireCaptureStaging(const std::size_t frame_slot) {
+        auto& pending = capture_waiting_for_fence_[frame_slot];
+        if (pending.buffer != VK_NULL_HANDLE) {
+            vmaDestroyBuffer(allocator_, pending.buffer, pending.allocation);
+            pending = {};
+        }
+    }
+
     void VulkanContext::destroySceneCaptureStaging() {
         if (scene_capture_staging_.buffer != VK_NULL_HANDLE &&
             scene_capture_staging_.allocation != VK_NULL_HANDLE) {
@@ -1985,15 +1995,21 @@ namespace lfs::vis {
                                    &copy_region);
         }
 
+        const auto capture_slot = active_frame_index_;
+        const auto previous_submit = lastSuccessfulFrameSubmitSerial();
         if (!endFrame()) {
             const std::string error = last_error_.empty() ? "Vulkan frame submission failed during window capture"
                                                           : last_error_;
-            (void)deviceWaitIdle();
-            destroy_staging();
+            if (previous_submit == lastSuccessfulFrameSubmitSerial()) {
+                destroy_staging();
+            } else {
+                // Presentation can fail after the copy has been submitted.
+                capture_waiting_for_fence_[capture_slot] = {staging_buffer, staging_allocation};
+            }
             return std::unexpected(error);
         }
         if (!waitForSubmittedFrames()) {
-            destroy_staging();
+            capture_waiting_for_fence_[capture_slot] = {staging_buffer, staging_allocation};
             return std::unexpected(last_error_.empty() ? "Timed out waiting for window capture readback"
                                                        : last_error_);
         }
@@ -5335,6 +5351,9 @@ namespace lfs::vis {
         }
 
         destroySceneCaptureStaging();
+        for (std::size_t slot = 0; slot < capture_waiting_for_fence_.size(); ++slot) {
+            retireCaptureStaging(slot);
+        }
 
         for (DepthStencilResource& resource : depth_stencil_resources_) {
             const auto resource_index = static_cast<std::size_t>(&resource - depth_stencil_resources_.data());
