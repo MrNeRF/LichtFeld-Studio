@@ -68,6 +68,15 @@ namespace fast_lfs::rasterization {
         const float* valid_pixel_mask = nullptr;
         const bool* lidar_solid_band_mask = nullptr;
         int lidar_solid_band_mask_n = 0;
+        // Optional capture-volume protection for SfM sentinel (-2.0f) sky carving:
+        // when sky_carve_cap_radius > 0, splats inside [0, r] get 0 carve gradient and
+        // ramp smoothly over [r, 2*r] unless multi-view free-space evidence confirms
+        // them as sky-dominant floaters (sky >= 2 && sky > 2 * fg).
+        float3 sky_carve_cap_center = {0.0f, 0.0f, 0.0f};
+        float sky_carve_cap_radius = 0.0f;
+        const int* sfm_sky_vote_fg = nullptr;
+        const int* sfm_sky_vote_sky = nullptr;
+        int sfm_sky_vote_n = 0;
         bool lidar_depth_is_radial = false;
         float lidar_ray_fx = 0.0f;
         float lidar_ray_fy = 0.0f;

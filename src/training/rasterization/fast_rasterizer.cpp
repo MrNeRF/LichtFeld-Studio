@@ -1057,6 +1057,14 @@ namespace lfs::training {
             depth_coherence.valid_pixel_mask = fused_extra_gradients.valid_pixel_mask;
             depth_coherence.lidar_solid_band_mask = fused_extra_gradients.lidar_solid_band_mask;
             depth_coherence.lidar_solid_band_mask_n = fused_extra_gradients.lidar_solid_band_mask_n;
+            depth_coherence.sky_carve_cap_center = {
+                fused_extra_gradients.sky_carve_cap_center_x,
+                fused_extra_gradients.sky_carve_cap_center_y,
+                fused_extra_gradients.sky_carve_cap_center_z};
+            depth_coherence.sky_carve_cap_radius = fused_extra_gradients.sky_carve_cap_radius;
+            depth_coherence.sfm_sky_vote_fg = fused_extra_gradients.sfm_sky_vote_fg;
+            depth_coherence.sfm_sky_vote_sky = fused_extra_gradients.sfm_sky_vote_sky;
+            depth_coherence.sfm_sky_vote_n = fused_extra_gradients.sfm_sky_vote_n;
             depth_coherence.lidar_depth_is_radial = fused_extra_gradients.lidar_depth_is_radial;
             depth_coherence.lidar_ray_fx = fused_extra_gradients.lidar_ray_fx;
             depth_coherence.lidar_ray_fy = fused_extra_gradients.lidar_ray_fy;

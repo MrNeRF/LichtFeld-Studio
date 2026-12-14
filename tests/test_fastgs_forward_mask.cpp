@@ -1472,6 +1472,33 @@ namespace {
             const auto g_prot = run_capture_backward(cam, model, ex_sky, false, true);
             EXPECT_EQ(g_prot.opacity.ptr<float>()[0], 0.0f);
             EXPECT_GT(g_prot.opacity.ptr<float>()[1], 1e-5f);
+
+            // Capture-volume guard (SfM path): splats inside sky_carve_cap_radius get exact zero carve gradient
+            // even without lidar_solid_band_mask, while splats outside the capture radius still get carved.
+            FastGSFusedExtraGradients ex_cap;
+            ex_cap.lidar_solid_depth_map = sky_carve_map.ptr<float>();
+            ex_cap.lidar_solid_weight = kWeight;
+            ex_cap.value_only_geometry_grad = true;
+            ex_cap.sky_carve_cap_center_x = 0.0f;
+            ex_cap.sky_carve_cap_center_y = 0.0f;
+            ex_cap.sky_carve_cap_center_z = 0.0f;
+            ex_cap.sky_carve_cap_radius = 5.2f; // encloses splat 0 (5.0m) & splat 1 (3.55m), excludes splat 2 (6.53m)
+            const auto g_cap = run_capture_backward(cam, model, ex_cap, false, true);
+            EXPECT_EQ(g_cap.opacity.ptr<float>()[0], 0.0f);
+            EXPECT_EQ(g_cap.opacity.ptr<float>()[1], 0.0f);
+            EXPECT_GT(g_cap.opacity.ptr<float>()[2], 1e-6f);
+
+            // Confirmed multi-view free-space sky floater inside sky_carve_cap_radius (sky>=2 && sky>2*fg)
+            // gets carved, while verified surface splats stay strictly protected inside r_cap.
+            auto fg_votes = Tensor::from_vector(std::vector<int32_t>{4, 1, 0}, {3}, Device::CUDA);
+            auto sky_votes = Tensor::from_vector(std::vector<int32_t>{2, 4, 0}, {3}, Device::CUDA);
+            ex_cap.sfm_sky_vote_fg = fg_votes.ptr<int32_t>();
+            ex_cap.sfm_sky_vote_sky = sky_votes.ptr<int32_t>();
+            ex_cap.sfm_sky_vote_n = 3;
+            const auto g_voted = run_capture_backward(cam, model, ex_cap, false, true);
+            EXPECT_EQ(g_voted.opacity.ptr<float>()[0], 0.0f);
+            EXPECT_GT(g_voted.opacity.ptr<float>()[1], 1e-5f);
+            EXPECT_GT(g_voted.opacity.ptr<float>()[2], 1e-6f);
         }
 
         // 7. Zero-weight bit-identity check.

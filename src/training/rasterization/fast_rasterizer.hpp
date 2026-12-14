@@ -183,6 +183,13 @@ namespace lfs::training {
         const float* valid_pixel_mask = nullptr;
         const bool* lidar_solid_band_mask = nullptr;
         int lidar_solid_band_mask_n = 0;
+        float sky_carve_cap_center_x = 0.0f;
+        float sky_carve_cap_center_y = 0.0f;
+        float sky_carve_cap_center_z = 0.0f;
+        float sky_carve_cap_radius = 0.0f;
+        const int* sfm_sky_vote_fg = nullptr;
+        const int* sfm_sky_vote_sky = nullptr;
+        int sfm_sky_vote_n = 0;
         bool lidar_depth_is_radial = false;
         float lidar_ray_fx = 0.0f;
         float lidar_ray_fy = 0.0f;

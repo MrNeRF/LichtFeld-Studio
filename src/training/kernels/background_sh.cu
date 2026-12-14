@@ -745,22 +745,25 @@ namespace lfs::training::kernels {
                 // Saturated solar disk / bright aureole above horizon inside parallax-verified sky bin.
                 const bool is_sat_sky = (elev_sin > 0.04f && p_max > 0.20f && lum >= 0.92f && cmin >= 0.82f);
                 // Smooth sky matching parallax prior or current sky model and not much darker than sky prior.
-                const bool color_ok = (fminf(diff_mu, diff_bg) < 0.22f) && (lum >= 0.72f * mu_lum);
-                // High-elevation cirrus/cumulus clouds in open sky: once R_sky is active, absorb them
-                // (including moving clouds where multi-view variance lowered p_max below 0.25 and crisp
-                // white-cloud-to-blue-sky edges) onto the infinity skysphere instead of blocking R_sky or
-                // growing floating 3D cloud splats. Color neutrality (r-b < 0.10) + luminance floor protect FG.
+                // Require lum >= 0.82 * mu_lum and diff < 0.16 so sky-lit shaded white plaster walls and
+                // cool-tinted roofs/domes stay classified as FG instead of open sky.
+                const bool color_ok = (fminf(diff_mu, diff_bg) < 0.16f) && (lum >= 0.82f * mu_lum);
+                // High-elevation cirrus/cumulus clouds in open sky: require either parallax-verified sky
+                // support or genuinely bright neutral cloud white high above buildings (>20 deg), with
+                // moderate smoothness so textured bright walls never trigger sky absorption or carving.
                 const bool is_high_cloud =
-                    (((elev_sin > 0.08f && p_max > 0.08f) || elev_sin > 0.18f) &&
-                     lum >= 0.60f && cmin >= 0.45f && (r - b) < 0.10f && max_grad_sq < 0.20f * 0.20f);
+                    (((elev_sin > 0.08f && p_max > 0.15f) ||
+                      (elev_sin > 0.35f && lum >= 0.80f && cmin >= 0.72f && (lum - cmin) <= 0.15f)) &&
+                     lum >= 0.68f && cmin >= 0.58f && (r - b) < 0.10f && max_grad_sq < 0.06f * 0.06f);
 
                 if (is_sat_sky || (elev_sin > 0.015f && is_smooth && color_ok)) {
                     raw_state_out[idx] = 0u; // OPEN_SKY
-                    clear_sky_out[idx] = (is_sat_sky || (is_smooth && diff_bg < (res_active ? 0.18f : 0.12f))) ? 1u : 0u;
+                    clear_sky_out[idx] =
+                        (is_sat_sky || (p_max > 0.20f && is_smooth && diff_bg < (res_active ? 0.14f : 0.12f))) ? 1u : 0u;
                 } else if (is_high_cloud) {
                     if (res_active) {
-                        raw_state_out[idx] = 0u;
-                        clear_sky_out[idx] = (p_max > 0.15f || elev_sin > 0.18f || diff_bg < 0.32f) ? 1u : 0u;
+                        raw_state_out[idx] = (p_max > 0.15f) ? 0u : 128u;
+                        clear_sky_out[idx] = (p_max > 0.25f && is_smooth && diff_bg < 0.16f) ? 1u : 0u;
                     } else {
                         raw_state_out[idx] = 128u;
                         clear_sky_out[idx] = 0u;
@@ -1053,6 +1056,173 @@ namespace lfs::training::kernels {
                 atomicAdd(out_killed_count, 1u);
         }
 
+        template <int Degree>
+        __global__ void __launch_bounds__(kThreads) accumulate_sfm_sky_evidence_kernel(
+            const float* __restrict__ means,
+            const float* __restrict__ raw_opacities,
+            const size_t num_splats,
+            const BackgroundShCamera camera,
+            const float* __restrict__ coeffs,
+            const SkyResidualGrid residual,
+            const float* __restrict__ raw_render_chw,
+            const float* __restrict__ corr_render_chw,
+            const float* __restrict__ photo_chw,
+            const float* __restrict__ seal_depth,
+            const float* __restrict__ valid_mask,
+            const float* __restrict__ rendered_alpha,
+            const float* __restrict__ rendered_depth,
+            const float3 cam_center,
+            const float3 up_axis,
+            uint32_t* __restrict__ vis_cnt,
+            uint32_t* __restrict__ sky_cnt,
+            uint32_t* __restrict__ fg_cnt) {
+            constexpr int K = sky::num_coeffs(Degree);
+            __shared__ float s_w2c[12];
+            __shared__ float shared_coeffs[3 * K];
+            if (threadIdx.x < 12)
+                s_w2c[threadIdx.x] = camera.world_to_camera[threadIdx.x];
+            for (int t = threadIdx.x; t < 3 * K; t += blockDim.x)
+                shared_coeffs[t] = coeffs[t];
+            __syncthreads();
+
+            const bool has_res = (residual.res_rgb != nullptr && residual.width > 0 &&
+                                  residual.height > 0 && residual.strength > 0.0f);
+            const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i >= num_splats)
+                return;
+            if (raw_opacities[i] <= -4.6f)
+                return;
+
+            const float mx = means[i * 3u + 0u];
+            const float my = means[i * 3u + 1u];
+            const float mz = means[i * 3u + 2u];
+            if (!isfinite(mx) || !isfinite(my) || !isfinite(mz))
+                return;
+
+            const float vx = mx - cam_center.x;
+            const float vy = my - cam_center.y;
+            const float vz = mz - cam_center.z;
+            const float dist2 = vx * vx + vy * vy + vz * vz;
+            if (!(dist2 > 0.25f))
+                return;
+
+            const float cx_cam = s_w2c[0] * mx + s_w2c[1] * my + s_w2c[2] * mz + s_w2c[3];
+            const float cy_cam = s_w2c[4] * mx + s_w2c[5] * my + s_w2c[6] * mz + s_w2c[7];
+            const float cz_cam = s_w2c[8] * mx + s_w2c[9] * my + s_w2c[10] * mz + s_w2c[11];
+            if (!(cz_cam > 0.5f))
+                return;
+
+            const float inv_z = 1.0f / cz_cam;
+            const int px = static_cast<int>(floorf(camera.fx * cx_cam * inv_z + camera.cx));
+            const int py = static_cast<int>(floorf(camera.fy * cy_cam * inv_z + camera.cy));
+            if (px < 2 || px >= camera.width - 2 || py < 2 || py >= camera.height - 2)
+                return;
+
+            const size_t img_n = static_cast<size_t>(camera.width) * static_cast<size_t>(camera.height);
+            const size_t pidx = static_cast<size_t>(py) * static_cast<size_t>(camera.width) + static_cast<size_t>(px);
+            if (valid_mask != nullptr && valid_mask[pidx] <= 0.0f)
+                return; // masked-out / ignored pixel: abstain
+
+            // Universal occlusion culling on every pixel (including OPEN_SKY): never allow a
+            // misclassified front wall to vote against real surfaces behind it.
+            float rd = 0.0f;
+            bool has_surface = false;
+            if (rendered_alpha != nullptr && rendered_depth != nullptr) {
+                const float ra = rendered_alpha[pidx];
+                if (ra > 0.50f) {
+                    const float d = rendered_depth[pidx] / ra;
+                    if (isfinite(d) && d > 0.1f) {
+                        if (cz_cam > 1.25f * d + 0.5f)
+                            return;
+                        rd = d;
+                        has_surface = true;
+                    }
+                }
+            }
+
+            const float ir = photo_chw[pidx];
+            const float ig = photo_chw[img_n + pidx];
+            const float ib = photo_chw[2u * img_n + pidx];
+
+            const float inv_d = rsqrtf(dist2);
+            const float wx = vx * inv_d;
+            const float wy = vy * inv_d;
+            const float wz = vz * inv_d;
+            const float el_sin = wx * up_axis.x + wy * up_axis.y + wz * up_axis.z;
+            const bool is_open_sky = (seal_depth != nullptr && seal_depth[pidx] < -1.5f);
+
+            // Outcome A: above-horizon eroded OPEN_SKY ray where the pre-PPISP 3DGS render does not
+            // beat the unsealed skysphere S(w) by more than 5% RMS (exposure-invariant comparison).
+            if (el_sin > 0.04f && is_open_sky) {
+                float basis[K];
+                sky::eval_basis<Degree, float>(wx, wy, wz, basis);
+                float sr = sky_channel<Degree>(shared_coeffs, basis, 0);
+                float sg = sky_channel<Degree>(shared_coeffs, basis, 1);
+                float sb = sky_channel<Degree>(shared_coeffs, basis, 2);
+                if (has_res) {
+                    const ResBilinearTap tap = compute_sky_res_tap(residual, wx, wy, wz);
+                    if (tap.gate > 0.0f) {
+                        sr = fmaf(tap.gate, eval_sky_res_channel(residual.res_rgb, tap, 0), sr);
+                        sg = fmaf(tap.gate, eval_sky_res_channel(residual.res_rgb, tap, 1), sg);
+                        sb = fmaf(tap.gate, eval_sky_res_channel(residual.res_rgb, tap, 2), sb);
+                    }
+                }
+                sr = fmaxf(sr, 0.0f);
+                sg = fmaxf(sg, 0.0f);
+                sb = fmaxf(sb, 0.0f);
+                const float e_sky = ((ir - sr) * (ir - sr) + (ig - sg) * (ig - sg) + (ib - sb) * (ib - sb)) / 3.0f;
+                const float rr = raw_render_chw[pidx];
+                const float rg = raw_render_chw[img_n + pidx];
+                const float rb = raw_render_chw[2u * img_n + pidx];
+                const float e_raw = ((ir - rr) * (ir - rr) + (ig - rg) * (ig - rg) + (ib - rb) * (ib - rb)) / 3.0f;
+                constexpr float kSkyBeatMargin = 0.0025f; // 0.05^2 RMS
+                if (e_sky - e_raw <= kSkyBeatMargin) {
+                    vis_cnt[i] += 1u;
+                    sky_cnt[i] += 1u;
+                    return;
+                }
+            }
+
+            // Outcome B: verified physical surface support (splat lies on the rendered opaque surface
+            // AND the post-PPISP render photometrically matches the photo within 0.15 RMS).
+            if (has_surface && fabsf(cz_cam - rd) <= 0.25f * rd + 0.5f) {
+                const float cr = corr_render_chw[pidx];
+                const float cg = corr_render_chw[img_n + pidx];
+                const float cb = corr_render_chw[2u * img_n + pidx];
+                const float e_corr = ((ir - cr) * (ir - cr) + (ig - cg) * (ig - cg) + (ib - cb) * (ib - cb)) / 3.0f;
+                constexpr float kSurfaceMatchMse = 0.0225f; // 0.15^2 RMS
+                if (e_corr <= kSurfaceMatchMse) {
+                    vis_cnt[i] += 1u;
+                    fg_cnt[i] += 1u;
+                }
+            }
+        }
+
+        __global__ void __launch_bounds__(kThreads) suppress_sfm_sky_redundant_kernel(
+            float* __restrict__ raw_opacities,
+            const uint32_t* __restrict__ vis_cnt,
+            const uint32_t* __restrict__ sky_cnt,
+            const uint32_t* __restrict__ fg_cnt,
+            const size_t num_splats,
+            const int min_vis,
+            const int min_sky_hits,
+            const int min_sky_to_fg_ratio,
+            uint32_t* __restrict__ out_killed_count) {
+            const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i >= num_splats)
+                return;
+            if (raw_opacities[i] <= -4.6f)
+                return;
+            const int v = static_cast<int>(vis_cnt[i]);
+            const int s = static_cast<int>(sky_cnt[i]);
+            const int f = static_cast<int>(fg_cnt[i]);
+            if (v < min_vis || s < min_sky_hits || s < min_sky_to_fg_ratio * f)
+                return;
+            raw_opacities[i] = -10.0f;
+            if (out_killed_count != nullptr)
+                atomicAdd(out_killed_count, 1u);
+        }
+
         using ClassifySfmKernel = void (*)(const float*, BackgroundShCamera, SfmSkyPriorGrid, SkyResidualGrid,
                                            const float*, uint8_t*, uint8_t*);
         constexpr ClassifySfmKernel kClassifySfmKernels[] = {
@@ -1061,12 +1231,21 @@ namespace lfs::training::kernels {
         static_assert(sizeof(kClassifySfmKernels) / sizeof(kClassifySfmKernels[0]) == sky::kMaxDegree + 1);
 
         using SuppressSkyKernel = void (*)(const float*, const float*, float*, const uint32_t*, const uint32_t*,
-                                           const uint32_t*, size_t, const float*, SkyResidualGrid, float3, int, float,
-                                           float, uint32_t*);
+                                           const uint32_t*, size_t, const float*, SkyResidualGrid, float3,
+                                           int, float, float, uint32_t*);
         constexpr SuppressSkyKernel kSuppressSkyKernels[] = {
             suppress_sky_floaters_kernel<0>, suppress_sky_floaters_kernel<1>,
             suppress_sky_floaters_kernel<2>, suppress_sky_floaters_kernel<3>};
         static_assert(sizeof(kSuppressSkyKernels) / sizeof(kSuppressSkyKernels[0]) == sky::kMaxDegree + 1);
+
+        using SfmEvidenceKernel = void (*)(const float*, const float*, size_t, BackgroundShCamera, const float*,
+                                           SkyResidualGrid, const float*, const float*, const float*, const float*,
+                                           const float*, const float*, const float*, float3, float3,
+                                           uint32_t*, uint32_t*, uint32_t*);
+        constexpr SfmEvidenceKernel kSfmEvidenceKernels[] = {
+            accumulate_sfm_sky_evidence_kernel<0>, accumulate_sfm_sky_evidence_kernel<1>,
+            accumulate_sfm_sky_evidence_kernel<2>, accumulate_sfm_sky_evidence_kernel<3>};
+        static_assert(sizeof(kSfmEvidenceKernels) / sizeof(kSfmEvidenceKernels[0]) == sky::kMaxDegree + 1);
 
     } // namespace
 
@@ -1262,6 +1441,65 @@ namespace lfs::training::kernels {
             make_float3(cap_center[0], cap_center[1], cap_center[2]), min_vis, min_sky_ratio, far_r2,
             out_killed_count);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.suppress_sky_floaters");
+    }
+
+    void launch_accumulate_sfm_sky_evidence(
+        const float* means,
+        const float* raw_opacities,
+        const size_t num_splats,
+        const BackgroundShCamera& camera,
+        const float* coeffs,
+        const int degree,
+        const SkyResidualGrid* residual,
+        const float* raw_render_chw,
+        const float* corr_render_chw,
+        const float* photo_chw,
+        const float* seal_depth,
+        const float* valid_mask,
+        const float* rendered_alpha,
+        const float* rendered_depth,
+        const float cam_center[3],
+        const float up_axis[3],
+        uint32_t* vis_cnt,
+        uint32_t* sky_cnt,
+        uint32_t* fg_cnt,
+        cudaStream_t stream) {
+        if (num_splats == 0 || camera.model != sky::kModelPinhole || means == nullptr || raw_opacities == nullptr ||
+            coeffs == nullptr || raw_render_chw == nullptr || corr_render_chw == nullptr || photo_chw == nullptr ||
+            vis_cnt == nullptr || sky_cnt == nullptr || fg_cnt == nullptr)
+            return;
+        LFS_ASSERT_MSG(degree >= 0 && degree <= sky::kMaxDegree, "sky degree must be within 0..3");
+        stream = resolve_stream(stream);
+        const SkyResidualGrid res = residual ? *residual : SkyResidualGrid{};
+        const int blocks = static_cast<int>((num_splats + kThreads - 1) / kThreads);
+        kSfmEvidenceKernels[degree]<<<blocks, kThreads, 0, stream>>>(
+            means, raw_opacities, num_splats, camera, coeffs, res, raw_render_chw, corr_render_chw, photo_chw,
+            seal_depth, valid_mask, rendered_alpha, rendered_depth,
+            make_float3(cam_center[0], cam_center[1], cam_center[2]),
+            make_float3(up_axis[0], up_axis[1], up_axis[2]), vis_cnt, sky_cnt, fg_cnt);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.sfm_sky_evidence");
+    }
+
+    void launch_suppress_sfm_sky_redundant(
+        float* raw_opacities,
+        const uint32_t* vis_cnt,
+        const uint32_t* sky_cnt,
+        const uint32_t* fg_cnt,
+        const size_t num_splats,
+        const int min_vis,
+        const int min_sky_hits,
+        const int min_sky_to_fg_ratio,
+        uint32_t* out_killed_count,
+        cudaStream_t stream) {
+        if (num_splats == 0 || raw_opacities == nullptr || vis_cnt == nullptr || sky_cnt == nullptr ||
+            fg_cnt == nullptr)
+            return;
+        stream = resolve_stream(stream);
+        const int blocks = static_cast<int>((num_splats + kThreads - 1) / kThreads);
+        suppress_sfm_sky_redundant_kernel<<<blocks, kThreads, 0, stream>>>(
+            raw_opacities, vis_cnt, sky_cnt, fg_cnt, num_splats, min_vis, min_sky_hits, min_sky_to_fg_ratio,
+            out_killed_count);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.suppress_sfm_sky_redundant");
     }
 
 } // namespace lfs::training::kernels
