@@ -215,6 +215,32 @@ namespace lfs::training {
             float min_sky_ratio = 0.85f,
             float far_uncond_radius = 0.0f) const;
 
+        // Accumulates occlusion-culled multi-view free-space sky vs verified physical surface evidence.
+        void accumulate_sfm_sky_evidence(
+            const lfs::core::Tensor& means,
+            const lfs::core::Tensor& raw_opacities,
+            const lfs::core::Camera& camera,
+            const lfs::core::Tensor& raw_render_chw,
+            const lfs::core::Tensor& corr_render_chw,
+            const lfs::core::Tensor& photo_chw,
+            const lfs::core::Tensor& seal_depth,
+            const lfs::core::Tensor& valid_mask,
+            const lfs::core::Tensor& rendered_alpha,
+            const lfs::core::Tensor& rendered_depth,
+            lfs::core::Tensor& vis_cnt,
+            lfs::core::Tensor& sky_cnt,
+            lfs::core::Tensor& fg_cnt) const;
+
+        // Suppresses SfM splats whose multi-view free-space evidence decisively outweighs verified surface support.
+        [[nodiscard]] size_t suppress_sfm_sky_redundant(
+            lfs::core::Tensor& raw_opacities,
+            const lfs::core::Tensor& vis_cnt,
+            const lfs::core::Tensor& sky_cnt,
+            const lfs::core::Tensor& fg_cnt,
+            int min_vis = 4,
+            int min_sky_hits = 3,
+            int min_sky_to_fg_ratio = 3) const;
+
         [[nodiscard]] std::vector<float> coefficient_values() const;
         void set_coefficient_values(const std::vector<float>& coefficients);
         void set_prior_anchor(const std::vector<float>& c_init, const std::array<float, 3>& up_axis);

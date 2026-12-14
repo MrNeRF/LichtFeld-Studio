@@ -206,4 +206,47 @@ namespace lfs::training::kernels {
         uint32_t* out_killed_count,
         cudaStream_t stream = nullptr);
 
+    // Accumulates occlusion-culled multi-view free-space sky vs verified-surface evidence:
+    // - Sky ray (above horizon, eroded OPEN_SKY): counted only when the pre-PPISP 3DGS render
+    //   does not beat the unsealed skysphere S(w) by more than 5% RMS (exposure-invariant).
+    // - Surface support (above or below horizon): counted only when the splat lies on the
+    //   rendered surface (|z - rd| <= 0.25*rd + 0.5) and the post-PPISP render matches the photo.
+    // Universal occlusion culling behind nearer opaque surfaces prevents misclassified walls
+    // from voting against real geometry behind them.
+    void launch_accumulate_sfm_sky_evidence(
+        const float* means,
+        const float* raw_opacities,
+        size_t num_splats,
+        const BackgroundShCamera& camera,
+        const float* coeffs,
+        int degree,
+        const SkyResidualGrid* residual,
+        const float* raw_render_chw,
+        const float* corr_render_chw,
+        const float* photo_chw,
+        const float* seal_depth,
+        const float* valid_mask,
+        const float* rendered_alpha,
+        const float* rendered_depth,
+        const float cam_center[3],
+        const float up_axis[3],
+        uint32_t* vis_cnt,
+        uint32_t* sky_cnt,
+        uint32_t* fg_cnt,
+        cudaStream_t stream = nullptr);
+
+    // Suppresses SfM splats whose multi-view free-space evidence decisively outweighs verified
+    // surface support (vis_cnt >= min_vis && sky_cnt >= min_sky_hits && sky_cnt >= min_sky_to_fg_ratio * fg_cnt).
+    void launch_suppress_sfm_sky_redundant(
+        float* raw_opacities,
+        const uint32_t* vis_cnt,
+        const uint32_t* sky_cnt,
+        const uint32_t* fg_cnt,
+        size_t num_splats,
+        int min_vis,
+        int min_sky_hits,
+        int min_sky_to_fg_ratio,
+        uint32_t* out_killed_count,
+        cudaStream_t stream = nullptr);
+
 } // namespace lfs::training::kernels

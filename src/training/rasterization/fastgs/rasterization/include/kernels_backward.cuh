@@ -3601,6 +3601,12 @@ namespace fast_lfs::rasterization::kernels::backward {
         const float* __restrict__ valid_pixel_mask,
         const bool* __restrict__ lidar_solid_band_mask,
         const int lidar_solid_band_mask_n,
+        const float3* __restrict__ means,
+        const float3 sky_carve_cap_center,
+        const float sky_carve_cap_radius,
+        const int* __restrict__ sfm_sky_vote_fg,
+        const int* __restrict__ sfm_sky_vote_sky,
+        const int sfm_sky_vote_n,
         float* __restrict__ grad_depth_helper,
         float* __restrict__ grad_opacity_helper,
         float3* __restrict__ grad_conic_helper,
@@ -3836,6 +3842,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         __shared__ float s_conic_area_norm[kBatch];
         __shared__ unsigned char s_mask[kBatch];
         __shared__ unsigned char s_no_los[kBatch];
+        __shared__ float s_sky_carve_w[kBatch];
 
         const int n_points_total = static_cast<int>(tile_range.y - tile_range.x);
 
@@ -3946,14 +3953,32 @@ namespace fast_lfs::rasterization::kernels::backward {
                 s_depth[threadIdx.x] = primitive_depths[w_idx];
                 s_mask[threadIdx.x] =
                     (contributor_masks != nullptr) ? contributor_masks[fetch_idx] : static_cast<unsigned char>(0xffu);
-                s_no_los[threadIdx.x] =
+                const bool no_los =
                     (lidar_solid_band_mask != nullptr && prim_idx < static_cast<uint>(lidar_solid_band_mask_n) &&
-                     lidar_solid_band_mask[prim_idx])
-                        ? 1u
-                        : 0u;
+                     lidar_solid_band_mask[prim_idx]);
+                s_no_los[threadIdx.x] = no_los ? 1u : 0u;
+                float carve_w = no_los ? 0.0f : 1.0f;
+                if (carve_w > 0.0f && sky_carve_cap_radius > 0.0f && means != nullptr) {
+                    const bool confirmed_sky_floater =
+                        (sfm_sky_vote_fg != nullptr && sfm_sky_vote_sky != nullptr &&
+                         prim_idx < static_cast<uint>(sfm_sky_vote_n) &&
+                         sfm_sky_vote_sky[prim_idx] >= 2 &&
+                         sfm_sky_vote_sky[prim_idx] > 2 * sfm_sky_vote_fg[prim_idx]);
+                    if (!confirmed_sky_floater) {
+                        const float3 m = means[prim_idx];
+                        const float cx = m.x - sky_carve_cap_center.x;
+                        const float cy = m.y - sky_carve_cap_center.y;
+                        const float cz = m.z - sky_carve_cap_center.z;
+                        const float cap_dist = sqrtf(cx * cx + cy * cy + cz * cz);
+                        const float t = fminf(fmaxf((cap_dist - sky_carve_cap_radius) / sky_carve_cap_radius, 0.0f), 1.0f);
+                        carve_w = t * t * (3.0f - 2.0f * t);
+                    }
+                }
+                s_sky_carve_w[threadIdx.x] = carve_w;
             } else {
                 s_mask[threadIdx.x] = 0u;
                 s_no_los[threadIdx.x] = 0u;
+                s_sky_carve_w[threadIdx.x] = 0.0f;
             }
             __syncthreads();
 
@@ -4021,10 +4046,10 @@ namespace fast_lfs::rasterization::kernels::backward {
                                         }
                                     }
                                 }
-                                if (sky_carve_coef > 0.0f && s_no_los[j] == 0u) {
+                                if (sky_carve_coef > 0.0f && s_sky_carve_w[j] > 0.0f) {
                                     const float t_excl = fminf(final_T / fmaxf(1.0f - a, 1e-4f), 1.0f);
                                     const float sky_vis = fmaxf(t_excl, transmittance);
-                                    go += sky_carve_coef * sky_vis * (a / o_comp);
+                                    go += (sky_carve_coef * s_sky_carve_w[j]) * sky_vis * (a / o_comp);
                                 }
                                 transmittance *= (1.0f - a);
                                 if (transmittance < config::transmittance_threshold)
