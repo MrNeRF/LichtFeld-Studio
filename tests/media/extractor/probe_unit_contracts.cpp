@@ -465,6 +465,83 @@ namespace {
             require(!refused && refused.error().code() == code && refused.error().detail().find(detail) != std::string_view::npos,
                     "malformed packet reaches the intended diagnostic after a qualified first packet");
         };
+        auto avata = broken;
+        avata.packets[0].bytes = {0x0a, 0x21, 0x0a, 0x1f, 0x0a, 0x13, 0x64, 0x76, 0x74, 0x6d, 0x5f, 0x41, 0x56, 0x41, 0x54, 0x41, 0x33, 0x36, 0x30, 0x2e, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x1a, 0x08, 0x30, 0x32, 0x2e, 0x30, 0x30, 0x2e, 0x31, 0x31};
+        avata.packets[1].bytes = {0x1a, 0x22, 0x22, 0x20, 0x22, 0x17, 0x0a, 0x12, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa0, 0x49, 0x40, 0x19, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf2, 0xbf, 0x10, 0xe8, 0x07, 0x2a, 0x05, 0x0d, 0x00, 0x00, 0xfa, 0xc3};
+        const auto avata_metadata = interpretDjiMetadata(avata);
+        require(avata_metadata && !(*avata_metadata)[0].gps_position && (*avata_metadata)[1].gps_position &&
+                    (*avata_metadata)[1].gps_position->latitude_deg == 51.25 &&
+                    (*avata_metadata)[1].gps_position->longitude_deg == -1.125 &&
+                    (*avata_metadata)[1].gps_position->absolute_altitude_mm == 1000 &&
+                    (*avata_metadata)[1].relative_altitude_mm == -500 && !(*avata_metadata)[1].gps_status,
+                "Avata reports recorded position and both altitudes without inferring GPS status");
+
+        auto& avata_packet = avata.packets[1].bytes;
+        const auto recorded_packet = avata_packet;
+        avata_packet.erase(avata_packet.begin() + 26, avata_packet.begin() + 29);
+        avata_packet[1] -= 3;
+        avata_packet[3] -= 3;
+        avata_packet[5] -= 3;
+        avata_packet[28] = 0x15; // Relative altitude submessage contains only field 2.
+        const auto missing_altitudes = interpretDjiMetadata(avata);
+        require(missing_altitudes && (*missing_altitudes)[1].gps_position &&
+                    !(*missing_altitudes)[1].gps_position->absolute_altitude_mm &&
+                    !(*missing_altitudes)[1].relative_altitude_mm,
+                "unrecorded altitude scalars remain absent");
+        const auto position_json = json_detail::djiSample((*avata_metadata)[1]);
+        const auto missing_json = json_detail::djiSample((*missing_altitudes)[1]);
+        require(position_json.at("gps_position").at("absolute_altitude_mm") == 1000 &&
+                    position_json.at("relative_altitude_mm") == -500 &&
+                    !missing_json.at("gps_position").contains("absolute_altitude_mm") &&
+                    !missing_json.contains("relative_altitude_mm"),
+                "Avata JSON includes only recorded altitudes");
+        const auto osmo_json = json_detail::djiSample((*osmo360)[1]);
+        require(!osmo_json.contains("gps_position") && !osmo_json.contains("relative_altitude_mm"),
+                "existing DJI profiles retain their JSON keys");
+
+        avata_packet = recorded_packet;
+        avata_packet.erase(avata_packet.begin() + 17, avata_packet.begin() + 26);
+        for (const auto length : {1, 3, 5, 7})
+            avata_packet[length] -= 9;
+        const auto partial_position = interpretDjiMetadata(avata);
+        require(partial_position && !(*partial_position)[1].gps_position &&
+                    (*partial_position)[1].relative_altitude_mm == -500,
+                "a missing longitude does not become zero or discard the recorded relative altitude");
+
+        avata_packet = recorded_packet;
+        avata_packet[27] = 0xff;
+        avata_packet[28] = 0x01;
+        avata_packet.insert(avata_packet.begin() + 28, 8, 0xff);
+        avata_packet[1] += 8;
+        avata_packet[3] += 8;
+        avata_packet[5] += 8;
+        const auto negative_altitude = interpretDjiMetadata(avata);
+        require(negative_altitude && (*negative_altitude)[1].gps_position &&
+                    (*negative_altitude)[1].gps_position->absolute_altitude_mm == -1,
+                "sign-extended altitude is decoded as a signed varint");
+
+        const auto reject_avata = [&](std::string_view detail) {
+            const auto refused = interpretDjiMetadata(avata);
+            require(!refused && refused.error().code() == lfs::ErrorCode::DataLoss &&
+                        refused.error().detail().find(detail) != std::string_view::npos,
+                    "malformed Avata coordinates report the intended diagnostic");
+        };
+        avata_packet = recorded_packet;
+        avata_packet[15] = 0x59; // Latitude becomes 102.5 degrees.
+        reject_avata("coordinates out of range");
+        avata_packet = recorded_packet;
+        avata_packet[25] = 0xc0; // Longitude becomes -73728 degrees.
+        reject_avata("coordinates out of range");
+
+        avata_packet = {0x1a, 6, 0x22, 4, 0x22, 2, 0x0a, 0};
+        const auto empty_position = interpretDjiMetadata(avata);
+        require(empty_position && !(*empty_position)[1].gps_position,
+                "an empty Avata coordinate message does not report a position");
+        avata_packet = {0x1a, 8, 0x22, 6, 0x22, 4, 0x0a, 2, 0x11, 0};
+        reject_avata("Truncated");
+        avata_packet = {0x1a, 20, 0x22, 18, 0x22, 16, 0x0a, 14, 0x15, 0, 0, 0, 0, 0x19, 0, 0, 0, 0, 0, 0, 0, 0};
+        reject_avata("wire type");
+
         // A complete nested timestamp is valid. Every nonempty proper prefix
         // cuts a tag, length or payload inside its enclosing length-delimited field.
         const std::vector<std::uint8_t> timestamp{0x1a, 4, 0x0a, 2, 0x10, 1};

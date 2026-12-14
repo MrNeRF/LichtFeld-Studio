@@ -9,6 +9,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <type_traits>
 
 namespace lfs::media::detail::protobuf {
     using Bytes = std::span<const std::uint8_t>;
@@ -49,11 +50,16 @@ namespace lfs::media::detail::protobuf {
                 expect(0);
                 return integer;
             }
-            float real() const {
-                expect(5);
-                const auto bits = std::uint32_t(bytes[0]) | std::uint32_t(bytes[1]) << 8 |
-                                  std::uint32_t(bytes[2]) << 16 | std::uint32_t(bytes[3]) << 24;
-                const auto value = std::bit_cast<float>(bits);
+            template <typename Real = float>
+            Real real() const {
+                static_assert(std::is_same_v<Real, float> || std::is_same_v<Real, double>);
+                constexpr bool fixed64 = std::is_same_v<Real, double>;
+                using Bits = std::conditional_t<fixed64, std::uint64_t, std::uint32_t>;
+                expect(fixed64 ? 1 : 5);
+                Bits bits = 0;
+                for (std::size_t i = 0; i < sizeof(Bits); ++i)
+                    bits |= Bits(bytes[i]) << (8 * i);
+                const auto value = std::bit_cast<Real>(bits);
                 if (!std::isfinite(value))
                     fail(ErrorCode::DataLoss, "Nonfinite protobuf scalar");
                 return value;
