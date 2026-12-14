@@ -27,6 +27,7 @@
 #include <core/image_io.hpp>
 #include <core/logger.hpp>
 #include <core/native_fs.hpp>
+#include <core/path_utils.hpp>
 #include <cstring>
 #include <deque>
 #include <format>
@@ -739,6 +740,10 @@ namespace lfs::slam {
             }
             vi_mcap_reader.reset();
             RigVideoOptions reader = base_reader_options;
+            if (entry.metadata->packed_fisheye) {
+                reader.packed_layout = entry.metadata->packed_fisheye->layout;
+                reader.reverse_packed_lenses = entry.metadata->packed_fisheye->reverse_lenses;
+            }
             for (unsigned lens = 0; lens < 2; ++lens) {
                 reader.cameras[lens].path = entry.path;
                 reader.cameras[lens].video_stream_index = entry.stream_indices[lens];
@@ -1016,7 +1021,9 @@ namespace lfs::slam {
                     }
                     body.cameras = loadRecordingRigConfiguration(*primary_meta, calibration_path, options.processing_width);
                     body.calibration_source =
-                        "Embedded per-lens intrinsics; fixed rig file: " + calibration_path.filename().string();
+                        primary_meta->packed_fisheye
+                            ? core::path_to_utf8(calibration_path.filename())
+                            : "Embedded per-lens intrinsics; fixed rig file: " + calibration_path.filename().string();
                 }
                 std::unordered_set<uint64_t> distinct_keys;
                 for (size_t i = 0; i < clip_entries.size(); ++i) {
@@ -2734,6 +2741,7 @@ namespace lfs::slam {
         const auto& body = p.activeBody();
         timing = prepared.timing;
         state.lens_count = 2;
+        state.packed_fisheye = p.options.packed_fisheye;
         state.duration = p.duration;
         state.timestamp = p.frame.timestamp;
         state.active_video_index = p.frame.source_video_index;

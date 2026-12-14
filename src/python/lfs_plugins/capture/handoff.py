@@ -140,6 +140,14 @@ class SlamHandoffMixin:
             start_kwargs["work_directory"] = work_directory
         if calib_path:
             start_kwargs["calibration"] = calib_path
+        layout = self.metadata.get("packed_fisheye_layout")
+        if layout:
+            if not calib_path:
+                self.error = lf.ui.tr("capture.packed_calibration_required")
+                self.touch()
+                return
+            start_kwargs["packed_fisheye_layout"] = layout
+            start_kwargs["reverse_packed_lenses"] = self.metadata["reverse_packed_lenses"]
         if len(vpaths) > 1:
             start_kwargs["videos"] = vpaths
             slam_target = vpaths[0]

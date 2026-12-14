@@ -13,9 +13,15 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <slam/recording.hpp>
 #include <stop_token>
 
 namespace lfs::slam {
+
+    // Both views share the decoded frame storage. The caller can materialize
+    // contiguous images at the boundary that requires them.
+    std::array<core::Tensor, 2> splitPackedFisheye(
+        const core::Tensor& frame, PackedFisheyeLayout layout, bool reverse_lenses = false);
 
     enum class RigMetadataFormat { Auto,
                                    None,
@@ -35,6 +41,9 @@ namespace lfs::slam {
 
     struct RigVideoOptions {
         std::array<RigVideoInput, 2> cameras;
+        // Packed lenses share one physical track and its presentation clock.
+        std::optional<PackedFisheyeLayout> packed_layout;
+        bool reverse_packed_lenses = false;
         int processing_width_per_camera = 1920;
         VideoOptions decoding;
         // Exact nanosecond presentation-clock agreement is the default. A
@@ -112,7 +121,8 @@ namespace lfs::slam {
         RigVideo(const RigVideo&) = delete;
         RigVideo& operator=(const RigVideo&) = delete;
 
-        bool next(RigVideoFrame& output, double minimum_timestamp = 0);
+        bool next(RigVideoFrame& output, double minimum_timestamp = 0,
+                  std::chrono::steady_clock::time_point preview_deadline = std::chrono::steady_clock::time_point::max());
         void seek(double timestamp);
         void setSourceEpoch(std::chrono::steady_clock::time_point epoch);
         void shiftSourceEpoch(std::chrono::steady_clock::duration delta);

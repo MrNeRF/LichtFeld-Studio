@@ -510,6 +510,12 @@ namespace lfs::python {
             nb::arg("paths"), nb::arg("camera_vendor") = "auto",
             "Open multiple videos together as one unified multi-video CaptureSource.");
 
+        m.def("_open_packed_fisheye", [](const std::string& path, const std::string& layout, const bool reverse_lenses) {
+            const auto packed = slam::packedFisheyeFromString(layout, reverse_lenses);
+            nb::gil_scoped_release release;
+            return slam::CaptureSource::open(core::utf8_to_path(path), packed);
+        });
+
         m.def("mask_range", &launchMaskRange, nb::arg("source"), nb::arg("range"), nb::arg("lens") = size_t(0),
               nb::arg("seed_frame") = uint64_t(0), nb::arg("points") = std::vector<std::array<float, 3>>{},
               nb::arg("box") = std::nullopt, nb::arg("seed_mask") = std::nullopt,

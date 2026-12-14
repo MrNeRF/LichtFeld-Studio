@@ -2512,7 +2512,7 @@ if(TARGET lfs_slam)
 
     add_executable(slam_native_engine_tests test_slam_native_engine.cpp)
     target_include_directories(slam_native_engine_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
-    target_link_libraries(slam_native_engine_tests PRIVATE lfs_slam GTest::gtest_main CUDA::cudart)
+    target_link_libraries(slam_native_engine_tests PRIVATE lfs_slam lfs_preprocessing GTest::gtest_main CUDA::cudart)
     target_compile_features(slam_native_engine_tests PRIVATE cxx_std_23)
     add_test(NAME slam_native_engine_tests COMMAND $<TARGET_FILE:slam_native_engine_tests> --gtest_color=no)
     set_tests_properties(slam_native_engine_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;fast;cuda" TIMEOUT 120)

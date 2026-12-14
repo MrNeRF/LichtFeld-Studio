@@ -55,6 +55,24 @@
           <span class="cs-section-label" data-if="has_multi_video">{{clips_label}}</span>
           <div id="cs-clips" class="cs-clips" data-if="has_video_clips"></div>
           <span class="cs-note" data-if="source_note != ''">{{source_note}}</span>
+          <button type="button" class="btn btn--secondary" data-if="packed_layout_available &amp;&amp; packed_layout == ''"
+                  data-event-click="toggle_packed_options" data-attr-aria-expanded="packed_options_expanded"
+                  data-attrif-disabled="source_change_blocked">@tr:capture.packed_layout</button>
+          <div data-if="packed_layout_available &amp;&amp; packed_options_open">
+            <div class="cs-btn-row">
+              <button class="btn btn--secondary" data-event-click="packed_flat" data-class-is-on="packed_layout == ''" data-attrif-disabled="source_change_blocked">@tr:capture.packed_single</button>
+              <button class="btn btn--secondary" data-if="packed_layout_choice == 'side_by_side'" data-event-click="packed_side_by_side" data-class-is-on="packed_layout == 'side_by_side'" data-attrif-disabled="source_change_blocked">@tr:capture.packed_horizontal</button>
+              <button class="btn btn--secondary" data-if="packed_layout_choice == 'top_bottom'" data-event-click="packed_top_bottom" data-class-is-on="packed_layout == 'top_bottom'" data-attrif-disabled="source_change_blocked">@tr:capture.packed_vertical</button>
+            </div>
+            <button class="btn btn--secondary" data-if="packed_layout != ''" data-event-click="packed_swap"
+                    data-class-is-on="packed_reversed" data-attrif-disabled="source_change_blocked">@tr:capture.packed_swap</button>
+            <div data-if="packed_layout != ''">
+              <button class="btn btn--secondary" data-event-click="packed_pick_calibration"
+                      data-attrif-disabled="source_change_blocked">@tr:capture.packed_calibration</button>
+              <span class="cs-note" data-if="packed_calibration_file != ''">{{packed_calibration_file}}</span>
+              <span class="cs-note" data-if="packed_calibration_file == ''">@tr:capture.packed_calibration_required</span>
+            </div>
+          </div>
         </div>
         <div class="cs-source-calibration">
           <span class="cs-section-label">@tr:capture.pill_calibration</span>

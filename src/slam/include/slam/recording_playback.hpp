@@ -9,6 +9,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <slam/recording.hpp>
 #include <string>
 
@@ -40,6 +41,8 @@ namespace lfs::slam {
         RecordingPlayback& operator=(const RecordingPlayback&) = delete;
 
         void open(const std::filesystem::path& video, CameraVendor vendor = CameraVendor::Auto, int width = 640, bool allow_proxy = false);
+        void open(const std::filesystem::path& video, CameraVendor vendor, int width, bool allow_proxy,
+                  std::optional<PackedFisheyeSource> packed);
         void play();
         void pause();
         void seek(double timestamp, bool approximate = false);

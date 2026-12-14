@@ -29,6 +29,7 @@ namespace lfs::slam {
         std::shared_ptr<const ViMcapMetadata> vi_mcap;
         std::vector<osmo::OsmoMetadata> dji_osmo;
         std::optional<DjiRecordingIdentity> dji_identity;
+        std::optional<PackedFisheyeSource> packed_fisheye;
         nlohmann::json report;
         std::vector<RecordingPreviewInfo> clip_previews;
     };
@@ -57,6 +58,9 @@ namespace lfs::slam {
 
     RecordingMetadata readRecordingMetadata(const std::filesystem::path& video,
                                             CameraVendor vendor, std::stop_token stop = {});
+    RecordingMetadata readRecordingMetadata(const std::filesystem::path& video,
+                                            CameraVendor vendor, std::stop_token stop,
+                                            std::optional<PackedFisheyeSource> packed);
     RecordingMetadata readMultiVideoMetadata(
         const std::vector<std::filesystem::path>& videos, CameraVendor vendor, std::stop_token stop = {},
         const std::function<RecordingMetadata(const std::filesystem::path&)>& read_clip = {});

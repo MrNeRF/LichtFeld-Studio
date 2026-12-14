@@ -59,6 +59,77 @@ def capture_modules():
         )
 
 
+@pytest.fixture(scope="module")
+def numpy_arrays():
+    return pytest.importorskip("numpy")
+
+
+@pytest.mark.parametrize(("layout", "axis"), [("side_by_side", 1), ("top_bottom", 0)])
+def test_packed_fisheye_hint_requires_two_illuminated_discs(numpy_arrays, capture_modules, layout, axis):
+    np = numpy_arrays
+    y, x = np.ogrid[-32:32, -32:32]
+    lens = np.zeros((64, 64, 3), dtype=np.uint8)
+    lens[x * x + y * y <= 31 * 31] = 128
+    has_hint = capture_modules.controller.CaptureController._looks_like_packed_fisheye
+
+    assert has_hint(np.concatenate((lens, lens), axis=axis), layout)
+    assert not has_hint(np.concatenate((lens, np.zeros_like(lens)), axis=axis), layout)
+    assert not has_hint(np.full((64 * (2 - axis), 64 * (1 + axis), 3), 128, dtype=np.uint8), layout)
+
+
+def test_packed_source_opens_and_retries_when_initial_preview_is_unavailable(capture_modules, tmp_path):
+    from concurrent.futures import Future
+
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.close_capture = Mock()
+    ctrl._sync_range_fields = Mock()
+    ctrl._update_coverage = Mock()
+    ctrl._start_background_analysis = Mock()
+    ctrl.request_frame_decode = Mock()
+    path = tmp_path / "packed.mp4"
+    path.touch()
+    source = SimpleNamespace(
+        kind="video", duration=1, lens_count=2, video_paths=[str(path)],
+        metadata=lambda: {"packed_fisheye_layout": "top_bottom", "reverse_packed_lenses": False},
+        clips=lambda: [{"path": str(path)}],
+        lenses=lambda: [], frame_times=lambda _: [0.0], frame_count=lambda _: 1,
+        odometry=lambda: None, read_preview=lambda *_: None,
+    )
+    capture_modules.lf.capture._open_packed_fisheye = Mock(return_value=source)
+    capture_modules.lf.capture.CaptureRange = Mock()
+    capture_modules.lf.Tensor = SimpleNamespace(full=Mock())
+    job = Future()
+    ctrl.pool = Mock()
+    ctrl.pool.submit.return_value = job
+
+    ctrl._open_source(str(path), 1, False, "", "", (), False, packed_layout="top_bottom")
+    job.set_result(ctrl.pool.submit.call_args.args[0]())
+    assert ctrl._poll_jobs()
+
+    assert ctrl.source is source
+    assert ctrl.lens_count == 2
+    assert not ctrl.loading
+    assert not ctrl.error
+    ctrl.request_frame_decode.assert_called_once_with(0)
+
+
+def test_packed_fisheye_calibration_is_not_resolved_as_multiple_video_files(capture_modules):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.capture_path = "packed.mp4"
+    ctrl.calibration_path = "packed.rig.json"
+    ctrl.lens_count = 2
+    ctrl.metadata = {"packed_fisheye_layout": "top_bottom"}
+    resolve = Mock(side_effect=ValueError("Rig cameras do not match the video inputs"))
+    capture_modules.lf.slam._resolve_rig_calibration = resolve
+
+    ctrl._refresh_calibration()
+
+    resolve.assert_not_called()
+    assert ctrl.calibration_error == ""
+
+
 def test_capture_locks_preparation_and_sends_one_stop_while_slam_is_active(capture_modules):
     from concurrent.futures import Future
 

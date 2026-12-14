@@ -6,6 +6,7 @@
 #include "vi_mcap.hpp"
 #include <Eigen/Geometry>
 #include <Eigen/LU>
+#include <core/event_bridge/localization_manager.hpp>
 #include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
 
@@ -593,6 +594,8 @@ namespace lfs::slam {
         const bool all_inline =
             config.at("cameras").at(0).contains("lens_calibration") &&
             config.at("cameras").at(1).contains("lens_calibration");
+        if (metadata.packed_fisheye && !all_inline)
+            throw std::invalid_argument(LOC("capture.packed_inline_required"));
         const bool allow_zero_baseline = all_inline && config.value("allow_zero_baseline", false);
         const Eigen::Vector3d origin0 = -rotations[0].transpose() * translations[0];
         const Eigen::Vector3d origin1 = -rotations[1].transpose() * translations[1];
@@ -603,12 +606,14 @@ namespace lfs::slam {
         });
         if (track == tracks.end())
             throw std::invalid_argument("Rig video stream does not exist");
+        if (metadata.packed_fisheye)
+            width = std::min(width, track->at("width").get<int>());
         const int height = width * track->at("height").get<int>() / track->at("width").get<int>();
 
         // Support self-calibrated rig JSONs that carry explicit inline lens calibration
         // (e.g., dual-camera image sequences without vendor metadata).
         if (all_inline) {
-            if (selections[0].video_stream_index == selections[1].video_stream_index)
+            if (!metadata.packed_fisheye && selections[0].video_stream_index == selections[1].video_stream_index)
                 throw std::invalid_argument("A two-lens frontend requires two distinct video streams");
             rig::RigFrontendOptions result;
             result.processing_width_per_camera = width;

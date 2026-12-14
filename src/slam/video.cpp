@@ -1433,9 +1433,16 @@ namespace lfs::slam {
 
         double current_ts = -1.0;
         VideoFrame frame;
+        std::optional<NativeFrameRequest> previous;
+        core::Tensor previous_rgb;
         for (const auto& req : requests) {
             if (stop.stop_requested())
                 break;
+            if (previous && req.timestamp == previous->timestamp && req.source_pts == previous->source_pts) {
+                on_frame(req.user_id, previous_rgb);
+                continue;
+            }
+            previous.reset();
             try {
                 video.seekForTarget(current_ts, req.timestamp);
             } catch (const std::exception& e) {
@@ -1446,10 +1453,11 @@ namespace lfs::slam {
                 break;
             current_ts = frame.timestamp;
             if (frame.rgb.is_valid()) {
-                auto rgb_cpu = frame.rgb.device() == core::Device::CPU
+                previous_rgb = frame.rgb.device() == core::Device::CPU
                                    ? frame.rgb.contiguous()
                                    : frame.rgb.to(core::Device::CPU).contiguous();
-                on_frame(req.user_id, rgb_cpu);
+                previous = req;
+                on_frame(req.user_id, previous_rgb);
             }
         }
     }

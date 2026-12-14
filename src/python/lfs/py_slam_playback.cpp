@@ -33,6 +33,10 @@ namespace lfs::python {
                 new (self) slam::RecordingPlayback([] { request_redraw(); });
             })
             .def("open", [](slam::RecordingPlayback& p, const std::string& path, const std::string& vendor, int width, bool allow_proxy) { nb::gil_scoped_release r; p.open(core::utf8_to_path(path), slam::cameraVendorFromString(vendor), width, allow_proxy); }, nb::arg("video"), nb::arg("vendor") = "auto", nb::arg("width") = 640, nb::arg("allow_proxy") = false)
+            .def("_open_packed_fisheye", [](slam::RecordingPlayback& playback, const std::string& path, const int width, const std::string& layout, const bool reverse_lenses) {
+                const auto packed = slam::packedFisheyeFromString(layout, reverse_lenses);
+                nb::gil_scoped_release release;
+                playback.open(core::utf8_to_path(path), slam::CameraVendor::Auto, width, true, packed); })
             .def("play", &slam::RecordingPlayback::play)
             .def("pause", &slam::RecordingPlayback::pause)
             .def("stop", &slam::RecordingPlayback::stop, nb::call_guard<nb::gil_scoped_release>())
