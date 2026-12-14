@@ -17,6 +17,7 @@
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/spherical.h>
+#include <libavutil/stereo3d.h>
 }
 
 #include <algorithm>
@@ -196,6 +197,7 @@ namespace lfs::slam {
         std::set<int> dji_tracks;
         bool has_gpmd_track = false;
         std::string spherical_projection;
+        bool spherical_stereo = false;
         for (unsigned i = 0; i < raw->nb_streams; ++i) {
             const auto* stream = raw->streams[i];
             if (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
@@ -209,6 +211,11 @@ namespace lfs::slam {
                         const auto* sm = reinterpret_cast<const AVSphericalMapping*>(sd->data);
                         if (sm->projection == AV_SPHERICAL_EQUIRECTANGULAR) {
                             spherical_projection = "equirectangular";
+                            const auto* stereo = av_packet_side_data_get(
+                                stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data,
+                                AV_PKT_DATA_STEREO3D);
+                            spherical_stereo = stereo && stereo->size >= sizeof(AVStereo3D) &&
+                                               reinterpret_cast<const AVStereo3D*>(stereo->data)->type != AV_STEREO3D_2D;
                         } else if (sm->projection == AV_SPHERICAL_EQUIRECTANGULAR_TILE) {
                             spherical_projection = "equirectangular_tile";
                         } else if (sm->projection == AV_SPHERICAL_CUBEMAP) {
@@ -272,9 +279,19 @@ namespace lfs::slam {
             if (report["video_tracks"].size() == 1) {
                 if (!spherical_projection.empty()) {
                     report["spherical_projection"] = spherical_projection;
-                    report["tracking_calibration_ready"] = false;
-                    report["status"] = "Stitched spherical video (" + spherical_projection +
-                                       ") is not supported for pinhole tracking. Use raw dual-fisheye recordings (.insv / .osv) or perspective video.";
+                    const auto& track = report["video_tracks"][0];
+                    const int width = track.at("width").get<int>();
+                    const int height = track.at("height").get<int>();
+                    const bool tracking = spherical_projection == "equirectangular" && !spherical_stereo &&
+                                          width % 2 == 0 && width / 2 == height &&
+                                          track.value("display_rotation", 0) == 0;
+                    report["equirectangular_tracking"] = tracking;
+                    report["tracking_calibration_ready"] = tracking;
+                    if (tracking)
+                        report["status"] = LOC("status.ready");
+                    else
+                        report["status"] = "Stitched spherical video (" + spherical_projection +
+                                           ") is not supported for pinhole tracking. Use raw dual-fisheye recordings (.insv / .osv) or perspective video.";
                 } else {
                     const auto& track = report["video_tracks"][0];
                     const int w = track.at("width").get<int>();
@@ -561,6 +578,8 @@ namespace lfs::slam {
                     first_skip_error = error.what();
                 continue;
             }
+            if (!clip.report.value("spherical_projection", std::string{}).empty())
+                throw std::invalid_argument(LOC("capture.err_panorama_source"));
             const auto& tracks = clip.report.contains("video_tracks") && clip.report["video_tracks"].is_array()
                                      ? clip.report["video_tracks"]
                                      : json::array();

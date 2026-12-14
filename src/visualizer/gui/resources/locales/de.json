@@ -4530,6 +4530,7 @@
     "err_rig_duplicate": "Kamera '{}' passt zu mehreren Videos.",
     "err_rig_match": "Kamera '{}' identifiziert kein eindeutiges Video. Verwende den Dateinamen mit oder ohne Endung als Kameranamen.",
     "err_rig_source": "Dieses Rig benötigt separate Einkamera-Videos.",
+    "err_panorama_source": "Equirektangulares SLAM verwendet ein einzelnes Panoramavideo ohne externe Kalibrierung.",
     "rig_cameras": "Rig mit {count} Kameras",
     "calibration_waiting": "Die Kalibrierung wartet auf die Videos. Sie wird geprüft, sobald die Videos bereit sind.",
     "rig_confirm_order": "Die Kameranamen identifizieren die Dateien nicht. Prüfe diese Zuordnung, bevor du SLAM startest:\n\n{mapping}",

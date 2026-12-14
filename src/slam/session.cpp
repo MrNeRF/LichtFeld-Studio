@@ -15,6 +15,7 @@
 #include "gravity_estimator.hpp"
 #include "image_sequence.hpp"
 #include "lidar_inertial_slam.hpp"
+#include "preprocessing/lens_views.hpp"
 #include "preview.hpp"
 #include "rig_depth_schedule.hpp"
 #include "rig_session.hpp"
@@ -31,6 +32,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <core/camera_types.h>
 #include <core/image_io.hpp>
 #include <core/logger.hpp>
 #include <core/native_fs.hpp>
@@ -40,6 +42,7 @@
 #include <core/slam_capture_path.hpp>
 #include <core/tensor/internal/cuda_stream_context.hpp>
 #include <core/tensor/internal/memory_pool.hpp>
+#include <core/uuid.hpp>
 #include <cuda_runtime.h>
 #include <deque>
 #include <format>
@@ -1320,12 +1323,13 @@ namespace lfs::slam {
                                const MultiCameraRigOptions& raw_rig_opts,
                                Snapshot& state,
                                const std::stop_token stop,
-                               const Clock::time_point started) {
+                               const Clock::time_point started,
+                               const std::optional<double> panorama_fps = std::nullopt) {
             Options options = requested_options;
             options.resolveDepthDefaults();
             applyTrackingBudget(options);
-            const size_t n_cams = raw_rig_opts.sensors.size();
-            if (n_cams < 2 || clip_paths.size() < n_cams)
+            const bool panorama = panorama_fps.has_value();
+            if (!panorama && (raw_rig_opts.sensors.size() < 2 || clip_paths.size() < raw_rig_opts.sensors.size()))
                 throw std::invalid_argument("Multi-camera rigid rig requires one video stream per calibrated sensor");
 
             VideoOptions vopts;
@@ -1340,17 +1344,50 @@ namespace lfs::slam {
             vopts.sequence_fps = std::max(1.0, options.target_fps);
 
             MultiCameraRigOptions scaled_rig = raw_rig_opts;
+            preprocessing::LensCamera panorama_camera;
+            std::vector<preprocessing::LensFace> panorama_faces;
             std::vector<std::unique_ptr<Video>> videos;
-            videos.reserve(n_cams);
             double min_duration = std::numeric_limits<double>::infinity();
-            for (size_t s = 0; s < n_cams; ++s) {
-                auto v = std::make_unique<Video>(clip_paths[s], options.processing_width, stop, vopts);
-                scaled_rig.sensors[s].calibration =
-                    scaled_rig.sensors[s].calibration.scaled(v->width(), v->height());
-                if (v->duration() > 0.0)
-                    min_duration = std::min(min_duration, v->duration());
+            if (panorama) {
+                const int face_size = options.processing_width / 2;
+                auto v = std::make_unique<Video>(clip_paths.front(), 4 * face_size, stop, vopts);
+                panorama_camera.projection.model = static_cast<int>(core::CameraModelType::EQUIRECTANGULAR);
+                panorama_camera.width = v->width();
+                panorama_camera.height = v->height();
+                panorama_faces = preprocessing::plan_lens_faces(panorama_camera, face_size);
+                scaled_rig.source = "Equirectangular";
+                for (const auto& face : panorama_faces) {
+                    MultiCameraRigSensor sensor;
+                    auto& cal = sensor.calibration;
+                    cal.width = cal.height = face.size;
+                    cal.fx = cal.fy = face.focal;
+                    cal.cx = cal.cy = (face.size - 1) * 0.5;
+                    for (int row = 0; row < 3; ++row)
+                        for (int col = 0; col < 3; ++col)
+                            sensor.R_sr(row, col) = face.rotation[3 * row + col];
+                    scaled_rig.sensors.push_back(std::move(sensor));
+                }
+                min_duration = v->duration();
                 videos.push_back(std::move(v));
+                if (options.camera_image_directory.empty()) {
+                    const auto directory = core::native_fs::temp_directory_path() /
+                                           ("lfs_slam_panorama_" + core::generate_uuid_v4().to_string());
+                    core::native_fs::create_directory(directory);
+                    owned_temp_staging_dir = directory;
+                    options.camera_image_directory = directory;
+                }
+            } else {
+                videos.reserve(scaled_rig.sensors.size());
+                for (size_t s = 0; s < scaled_rig.sensors.size(); ++s) {
+                    auto v = std::make_unique<Video>(clip_paths[s], options.processing_width, stop, vopts);
+                    scaled_rig.sensors[s].calibration =
+                        scaled_rig.sensors[s].calibration.scaled(v->width(), v->height());
+                    if (v->duration() > 0.0)
+                        min_duration = std::min(min_duration, v->duration());
+                    videos.push_back(std::move(v));
+                }
             }
+            const size_t n_cams = scaled_rig.sensors.size();
             const double rig_duration = std::isfinite(min_duration) ? min_duration : 0.0;
             const auto cam_model = engine::CameraModel::fromMultiCameraRig(scaled_rig);
 
@@ -1358,7 +1395,7 @@ namespace lfs::slam {
             // gyroscope time synchronization, sub-frame rotation compensation, IMU prior, and gravity.
             std::vector<std::optional<GpmfMetadata>> gpmfs(n_cams);
             std::vector<double> frame_period_s(n_cams, 1.0 / 30.0);
-            for (size_t s = 0; s < n_cams; ++s) {
+            for (size_t s = 0; !panorama && s < n_cams; ++s) {
                 gpmfs[s] = readGpmfMetadata(clip_paths[s], stop);
                 if (gpmfs[s] && gpmfs[s]->video_fps > 1.0 && std::isfinite(gpmfs[s]->video_fps))
                     frame_period_s[s] = 1.0 / gpmfs[s]->video_fps;
@@ -1430,6 +1467,11 @@ namespace lfs::slam {
 
             const double step_s = 1.0 / std::max(1.0, options.target_fps);
             double next_t = std::max(0.0, options.start_timestamp);
+            if (panorama) {
+                next_t = std::max(next_t, options.range.in_time);
+                state.progress_start_time = next_t;
+                state.progress_end_time = options.range.out_time;
+            }
             if (gpmf_sync.valid) {
                 double min_common_start = 0.0;
                 for (size_t s = 0; s < n_cams; ++s)
@@ -1440,7 +1482,7 @@ namespace lfs::slam {
                     if (local_start > 0.5)
                         videos[s]->seek(local_start);
                 }
-            } else if (next_t > 0.05) {
+            } else if (next_t > 0.05 && (!panorama || !options.realtime)) {
                 for (auto& v : videos)
                     v->seek(next_t);
             }
@@ -1457,10 +1499,12 @@ namespace lfs::slam {
                 double source_local_timestamp = 0.0;
                 int source_image_width = 0;
                 int source_image_height = 0;
+                size_t source_frame_index = 0;
             };
             std::unordered_map<uint64_t, std::vector<RigKfSensorMeta>> saved_kf_meta;
             std::unordered_map<uint64_t, std::vector<RigKfSensorMeta>> saved_frame_meta;
             size_t pair_idx = 0;
+            size_t panorama_kept_frames = 0;
             Clock::time_point last_bulk{};
             Clock::time_point last_rig_preview{};
             std::vector<VideoFrame> frames(n_cams);
@@ -1538,8 +1582,9 @@ namespace lfs::slam {
                     cs.id = sample_id;
                     cs.pair_index = frame_id;
                     cs.lens_index = s;
-                    cs.source_video_index = s;
-                    cs.source_video_path = clip_paths[s];
+                    cs.source_video_index = panorama ? 0 : s;
+                    if (!panorama)
+                        cs.source_video_path = clip_paths[s];
                     cs.timestamp = timestamp;
                     cs.sharpness = sharpness;
                     cs.is_slam_keyframe = is_kf;
@@ -1553,10 +1598,10 @@ namespace lfs::slam {
                     cs.cy = cal.cy;
                     const int col_w = (smeta && smeta->source_image_width > 0)
                                           ? smeta->source_image_width
-                                          : videos[s]->sourceWidth();
+                                          : (panorama ? cal.width : videos[s]->sourceWidth());
                     const int col_h = (smeta && smeta->source_image_height > 0)
                                           ? smeta->source_image_height
-                                          : videos[s]->sourceHeight();
+                                          : (panorama ? cal.height : videos[s]->sourceHeight());
                     const int target_w = col_w > 0 ? col_w : cal.width;
                     const int target_h = col_h > 0 ? col_h : cal.height;
                     const double sx = cal.width > 0 ? double(target_w) / double(cal.width) : 1.0;
@@ -1756,48 +1801,114 @@ namespace lfs::slam {
             };
 
             AutoDynamicMasker auto_masker;
+            uint64_t panorama_pause_ns = 0;
+            if (panorama && options.realtime) {
+                const auto epoch = Clock::now() -
+                                   std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(next_t));
+                videos.front()->setSourceEpoch(epoch);
+                std::lock_guard lock(mutex);
+                source_epoch_ns.store(ns(epoch), std::memory_order_relaxed);
+                if (paused.load(std::memory_order_relaxed))
+                    pause_started_ns = ns();
+            }
             while (!stop.stop_requested()) {
-                waitWhilePaused(stop);
+                if (panorama && options.realtime) {
+                    waitWhilePaused(stop, panorama_pause_ns, [&](uint64_t delta) {
+                        videos.front()->shiftSourceEpoch(std::chrono::nanoseconds(delta));
+                    });
+                } else {
+                    waitWhilePaused(stop);
+                }
                 if (stop.stop_requested())
                     break;
                 if (options.maximum_frames > 0 && pair_idx >= options.maximum_frames)
                     break;
 
-                bool all_ok = true;
-                if (gpmf_sync.valid) {
-                    if (!videos[0]->next(frames[0], next_t)) {
-                        all_ok = false;
-                    } else {
-                        has_cached_frame[0] = true;
-                        const double t_common = frames[0].timestamp;
-                        for (size_t s = 1; s < n_cams; ++s) {
-                            const double t_ref_local_s = t_common - gpmf_sync.offsets_s[s];
-                            if (t_ref_local_s < -0.5 * frame_period_s[s]) {
-                                all_ok = false;
-                                break;
-                            }
-                            if (has_cached_frame[s] &&
-                                std::abs(frames[s].timestamp - t_ref_local_s) <= 0.50 * frame_period_s[s]) {
-                                continue;
-                            }
-                            const double target_min_s = std::max(0.0, t_ref_local_s - 0.49 * frame_period_s[s]);
-                            if (!videos[s]->next(frames[s], target_min_s)) {
-                                all_ok = false;
-                                break;
-                            }
-                            has_cached_frame[s] = true;
-                        }
+                size_t source_frame_index = pair_idx;
+                if (panorama) {
+                    VideoFrame source;
+                    if (!videos.front()->next(source, next_t))
+                        break;
+                    const double timestamp = source.timestamp;
+                    if (options.range.out_time >= 0.0 && timestamp > options.range.out_time + 1e-3)
+                        break;
+                    next_t = timestamp + step_s - 0.001;
+                    if (!options.range.isTimeKept(timestamp, 1e-3))
+                        continue;
+                    const auto ordinal = panorama_kept_frames++;
+                    auto density = options.range.density;
+                    if (!options.range.clip_density.empty())
+                        density = options.range.clip_density.front().second;
+                    if (density == io::CaptureDensityMode::EveryNth && options.range.every_n > 1 &&
+                        ordinal % static_cast<size_t>(options.range.every_n) != 0)
+                        continue;
+                    source_frame_index = static_cast<size_t>(std::llround(timestamp * *panorama_fps));
+                    if (options.capture_masks && options.capture_masks->hasExternalMasksForLens(0)) {
+                        source.mask = options.capture_masks->composeNativeValidMask(
+                            0, source_frame_index, panorama_camera.width, panorama_camera.height, source.mask);
+                    }
+                    if (source.rgb.ndim() != 3 || source.rgb.dtype() != core::DataType::UInt8 ||
+                        source.rgb.size(0) != static_cast<size_t>(panorama_camera.height) ||
+                        source.rgb.size(1) != static_cast<size_t>(panorama_camera.width) || source.rgb.size(2) != 3)
+                        throw std::runtime_error(LOC("capture.err_frame_preview_unavailable"));
+                    const auto stream = core::getCurrentCUDAStream();
+                    const auto rgb = source.rgb.to(core::Device::CUDA, stream).contiguous();
+                    const auto mask = source.mask.is_valid()
+                                          ? source.mask.to(core::Device::CUDA, stream).contiguous()
+                                          : core::Tensor{};
+                    for (size_t s = 0; s < n_cams; ++s) {
+                        const auto& face = panorama_faces[s];
+                        const auto size = static_cast<size_t>(face.size);
+                        auto& view = frames[s];
+                        view.timestamp = timestamp;
+                        view.source_image_width = view.source_image_height = face.size;
+                        view.rgb = core::Tensor::empty({size, size, 3}, core::Device::CUDA, core::DataType::UInt8);
+                        auto face_mask = mask.is_valid()
+                                             ? core::Tensor::empty({size, size}, core::Device::CUDA, core::DataType::UInt8)
+                                             : core::Tensor{};
+                        preprocessing::sample_lens_face_u8(
+                            rgb.ptr<uint8_t>(), mask.is_valid() ? mask.ptr<uint8_t>() : nullptr,
+                            panorama_camera, face, view.rgb.ptr<uint8_t>(),
+                            face_mask.is_valid() ? face_mask.ptr<uint8_t>() : nullptr, stream);
+                        view.mask = face_mask.is_valid() ? face_mask.cpu() : core::Tensor{};
                     }
                 } else {
-                    for (size_t s = 0; s < n_cams; ++s) {
-                        if (!videos[s]->next(frames[s], next_t)) {
+                    bool all_ok = true;
+                    if (gpmf_sync.valid) {
+                        if (!videos[0]->next(frames[0], next_t)) {
                             all_ok = false;
-                            break;
+                        } else {
+                            has_cached_frame[0] = true;
+                            const double t_common = frames[0].timestamp;
+                            for (size_t s = 1; s < n_cams; ++s) {
+                                const double t_ref_local_s = t_common - gpmf_sync.offsets_s[s];
+                                if (t_ref_local_s < -0.5 * frame_period_s[s]) {
+                                    all_ok = false;
+                                    break;
+                                }
+                                if (has_cached_frame[s] &&
+                                    std::abs(frames[s].timestamp - t_ref_local_s) <= 0.50 * frame_period_s[s]) {
+                                    continue;
+                                }
+                                const double target_min_s = std::max(0.0, t_ref_local_s - 0.49 * frame_period_s[s]);
+                                if (!videos[s]->next(frames[s], target_min_s)) {
+                                    all_ok = false;
+                                    break;
+                                }
+                                has_cached_frame[s] = true;
+                            }
+                        }
+                    } else {
+                        for (size_t s = 0; s < n_cams; ++s) {
+                            if (!videos[s]->next(frames[s], next_t)) {
+                                all_ok = false;
+                                break;
+                            }
                         }
                     }
+                    if (!all_ok)
+                        break;
                 }
-                if (!all_ok)
-                    break;
                 const double frame_ts = frames[0].timestamp;
                 next_t = frame_ts + step_s - 0.001;
 
@@ -1830,7 +1941,7 @@ namespace lfs::slam {
                     if (!cam_model.usesSensor(s))
                         continue;
                     auto& vf = frames[s];
-                    if (options.capture_masks && options.capture_masks->hasExternalMasksForLens(s) &&
+                    if (!panorama && options.capture_masks && options.capture_masks->hasExternalMasksForLens(s) &&
                         vf.rgb.is_valid() && vf.rgb.ndim() >= 2) {
                         vf.mask = options.capture_masks->composeNativeValidMask(
                             s, pair_idx, int(vf.rgb.shape()[1]), int(vf.rgb.shape()[0]), vf.mask);
@@ -1909,8 +2020,10 @@ namespace lfs::slam {
                             const int my = std::clamp(
                                 int(std::lround((kps[i].pt.y + 0.5) * double(mh) / double(cal.height) - 0.5)),
                                 0, mh - 1);
-                            if (!maskSquareClear(mptr, mw, mh, mx, my, 7))
+                            if (!maskSquareClear(mptr, mw, mh, mx, my, 7)) {
+                                ++state.masked_keypoints_rejected;
                                 continue;
+                            }
                         }
                         const auto b = cam_model.unprojectSensor(s, {kps[i].pt.x, kps[i].pt.y});
                         if (!b)
@@ -2061,6 +2174,7 @@ namespace lfs::slam {
                         sm.source_local_timestamp = frames[s].timestamp;
                         sm.source_image_width = frames[s].source_image_width;
                         sm.source_image_height = frames[s].source_image_height;
+                        sm.source_frame_index = source_frame_index;
                         if (frames[s].mask.is_valid())
                             sm.valid_mask = frames[s].mask.clone();
                         if (!options.camera_image_directory.empty() && frames[s].rgb.is_valid()) {
@@ -2069,7 +2183,10 @@ namespace lfs::slam {
                                 std::format("rig_cam{:02}_frame_{:012}.jpg", s, std::llround(frame_ts * 1e6));
                             try {
                                 core::save_image_u8(img_path, frames[s].rgb.cpu().contiguous(), 92);
-                                sm.image_path = img_path;
+                                if (panorama)
+                                    sm.source_image_path = img_path;
+                                else
+                                    sm.image_path = img_path;
                             } catch (const std::exception& e) {
                                 LOG_WARN("Multi-camera rig JPEG save failed for {}: {}", core::path_to_utf8(img_path), e.what());
                             }
@@ -2112,6 +2229,8 @@ namespace lfs::slam {
                 publish(state);
             }
 
+            if (panorama && pair_idx == 0 && !stop.stop_requested())
+                throw std::invalid_argument(LOC("capture.err_slam_empty_range"));
             if (!stop.stop_requested()) {
                 state.phase = SlamPhase::Refining;
                 state.state = "Refining";
@@ -2219,6 +2338,18 @@ namespace lfs::slam {
                         state.source_video_paths = clip_paths;
                         state.video_count = clip_paths.size();
                     }
+                }
+                if (!metadata.report.value("spherical_projection", std::string{}).empty()) {
+                    if (!metadata.report.value("equirectangular_tracking", false))
+                        throw std::invalid_argument(metadata.report.at("status").get<std::string>());
+                    if (!options.calibration.empty())
+                        throw std::invalid_argument(LOC("capture.err_panorama_source"));
+                    const auto& track = metadata.report.at("video_tracks").front();
+                    const auto rate = track.at("average_frame_rate").get<std::array<int, 2>>();
+                    const double fps = rate[0] > 0 && rate[1] > 0 ? double(rate[0]) / rate[1] : options.target_fps;
+                    runMultiCameraRig(options, clip_paths, {}, state, stop, started, fps);
+                    finish_run();
+                    return;
                 }
                 if (multi_rig) {
                     if (metadata.report.value("input_kind", std::string{}) != "multi_video" ||

@@ -5,6 +5,7 @@
 
 #include "preprocessing/lens_priors.hpp"
 
+#include <cstdint>
 #include <cuda_runtime.h>
 
 namespace lfs::preprocessing {
@@ -13,6 +14,11 @@ namespace lfs::preprocessing {
     // the lens holds no ray.
     void sample_lens_face(const float* lens_rgb, const LensCamera& camera, const LensFace& face,
                           float* face_rgb, cudaStream_t stream);
+
+    // Sample a decoded RGB image and, optionally, its binary validity mask with the same projection.
+    void sample_lens_face_u8(const uint8_t* lens_rgb, const uint8_t* valid_mask,
+                             const LensCamera& camera, const LensFace& face,
+                             uint8_t* face_rgb, uint8_t* face_mask, cudaStream_t stream);
 
     // For every lens pixel: the face's distance along the ray, its normal rotated into the camera frame and a
     // weight fading to 0 at the face border; distance is NaN where the face does not see the pixel or its
