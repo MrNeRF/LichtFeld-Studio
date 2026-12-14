@@ -183,3 +183,10 @@ def test_focus_distance_drag_scales_with_the_current_distance(mounted_scrubs):
     assert far == pytest.approx(near * 10, abs=0.1)
     assert drag(near, -20.0) == pytest.approx(3.0, abs=0.01)
     assert drag(30.0, 1_000_000.0) == pytest.approx(100000.0)
+
+    # Camera atmosphere starts at zero but needs the same precision near the camera.
+    controller.set_spec(prop, ScrubFieldSpec(0.0, 100000.0, 0.01, "%.2f", logarithmic=True))
+    start = drag(0.0, 120.0)
+    assert 0.01 < start < 0.2
+    assert 10 < float(state.fill.attrs["data-fill-width"].rstrip("%")) < 20
+    assert drag(start, -180.0) == 0.0

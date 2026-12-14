@@ -25,6 +25,11 @@ class ScrubFieldSpec:
     pixels_per_step: float = 12.0
     logarithmic: bool = False
 
+    @property
+    def log_offset(self) -> float:
+        # A zero-based distance needs a finite first interval at the origin.
+        return max(self.step, 1e-6) if self.min_value == 0.0 else 0.0
+
 
 @dataclass
 class _ScrubFieldState:
@@ -451,11 +456,12 @@ class ScrubFieldController:
         accelerated = event.get_bool_parameter("shift_key", False) or event.get_bool_parameter("ctrl_key", False)
         factor = 10.0 if accelerated else 1.0
         spec = state.spec
-        if spec.logarithmic and spec.min_value > 0.0:
-            lower, upper = math.log(spec.min_value), math.log(spec.max_value)
+        if spec.logarithmic and spec.min_value >= 0.0:
+            offset = spec.log_offset
+            lower, upper = math.log(spec.min_value + offset), math.log(spec.max_value + offset)
             # Spread seven decades over several field widths to keep nearby focus easy to adjust.
-            position = math.log(max(spec.min_value, state.drag_value)) + delta_x * (upper - lower) * factor / (3.0 * width)
-            state.drag_value = math.exp(max(lower, min(upper, position)))
+            position = math.log(max(spec.min_value, state.drag_value) + offset) + delta_x * (upper - lower) * factor / (3.0 * width)
+            state.drag_value = math.exp(max(lower, min(upper, position))) - offset
         else:
             state.drag_value += delta_x * (spec.max_value - spec.min_value) / width * factor
         state.drag_value = max(spec.min_value, min(spec.max_value, state.drag_value))
@@ -526,8 +532,9 @@ class ScrubFieldController:
         if abs(span) < 1.0e-9:
             return 100.0
         value = max(spec.min_value, min(spec.max_value, value))
-        if spec.logarithmic and spec.min_value > 0.0:
-            return 100.0 * math.log(value / spec.min_value) / math.log(spec.max_value / spec.min_value)
+        if spec.logarithmic and spec.min_value >= 0.0:
+            lower = spec.min_value + spec.log_offset
+            return 100.0 * math.log((value + spec.log_offset) / lower) / math.log((spec.max_value + spec.log_offset) / lower)
         return 100.0 * (value - spec.min_value) / span
 
     @staticmethod

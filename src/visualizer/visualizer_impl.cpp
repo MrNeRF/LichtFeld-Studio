@@ -3032,7 +3032,7 @@ namespace lfs::vis {
         }
         if (context->rendererTerminalState() != RendererTerminalState::Running)
             throw std::runtime_error(context->lastError().empty() ? "Vulkan renderer is unavailable" : context->lastError());
-        if (!context->validateOffscreenCapture(settings.depth_of_field))
+        if (!context->validateOffscreenCapture(settings.depth_of_field || hasCameraAtmosphere(settings)))
             throw std::runtime_error(LOC("ui.viewport_export_camera_effects_unsupported"));
         if (context->hasActiveFrame())
             throw std::runtime_error("Cannot export camera effects during an active Vulkan frame");
@@ -3157,6 +3157,8 @@ namespace lfs::vis {
         if (auto* const ctx = window_manager_ ? window_manager_->getVulkanContext() : nullptr)
             applyFrameStateEffects(frame_state_.on_renderer_terminal(ctx->rendererTerminalState()));
         if (frame_state_.state() == FrameStateMachine::State::RendererDead) {
+            atmosphere_animation_demand_.release();
+            last_atmosphere_present_.reset();
             exitVr();
             // Keep the CPU event and MCP queues responsive without issuing another GPU frame.
             scene_capture_jobs_.cancelAll();
@@ -3339,6 +3341,23 @@ namespace lfs::vis {
             rendering_manager_->pollParkedArenaRetry();
         }
         const FrameDemand frame_demand = collectFrameDemand(viewport_export_locked, store_dirty);
+        auto* const window = window_manager_->getWindow();
+        const bool presentable = window && !(SDL_GetWindowFlags(window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)) &&
+                                 context.screen_size_px.x > 0 && context.screen_size_px.y > 0;
+        const bool atmosphere_drift = gui_manager_ && !vr_active_ && !viewport_export_locked &&
+                                      presentable &&
+                                      hasCameraAtmosphere(context.settings) && context.settings.haze_variation > 0.0f &&
+                                      context.settings.haze_speed > 0.0f &&
+                                      RenderingManager::viewportDepthOfFieldEligible(context.settings, scene_manager_.get());
+        if (atmosphere_drift && !atmosphere_animation_demand_.active()) {
+            // Only composition changes. The ledger paces attempts even when
+            // acquisition fails, and stationary frames reuse the scene buffers.
+            atmosphere_animation_demand_ = rendering_manager_->frameDemandLedger().hold(
+                FrameReason::Playback, FrameScope::Gui, 0, 0, [] { return true; }, "camera_atmosphere");
+        } else if (!atmosphere_drift) {
+            atmosphere_animation_demand_.release();
+            last_atmosphere_present_.reset();
+        }
         const std::uint64_t current_view_fingerprint =
             viewInputFingerprint(viewport_, scene_manager_.get(), rendering_manager_.get(), is_training);
         // Reactive state updates can change view inputs without publishing a
@@ -3542,6 +3561,16 @@ namespace lfs::vis {
         } else {
             completeSceneCaptureFrame(false);
             processRenderWorkQueue();
+        }
+        if (presented_gui_frame && atmosphere_drift) {
+            if (last_atmosphere_present_) {
+                const double elapsed = std::chrono::duration<double>(frame_started_at - *last_atmosphere_present_).count();
+                if (elapsed <= 2.0)
+                    rendering_manager_->advanceCameraAtmosphere(elapsed);
+            }
+            last_atmosphere_present_ = frame_started_at;
+        } else {
+            last_atmosphere_present_.reset();
         }
         if (project_frame_started && project_lifecycle_) {
             project_lifecycle_->noteProjectFrameRendered(

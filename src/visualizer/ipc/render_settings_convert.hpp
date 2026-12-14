@@ -18,6 +18,17 @@ namespace lfs::vis {
     inline RenderSettingsProxy to_proxy(const RenderSettings& s) {
         RenderSettingsProxy p;
         p.focal_length_mm = s.focal_length_mm;
+        p.haze_enabled = s.haze_enabled;
+        p.haze_mode = s.haze_mode;
+        p.haze_strength = s.haze_strength;
+        p.haze_visibility = s.haze_visibility;
+        p.haze_start = s.haze_start;
+        p.haze_variation = s.haze_variation;
+        p.haze_scale = s.haze_scale;
+        p.haze_turbulence = s.haze_turbulence;
+        p.haze_direction = s.haze_direction;
+        p.haze_speed = s.haze_speed;
+        p.haze_color = detail::to_array(s.haze_color);
         p.chromatic_aberration_enabled = s.chromatic_aberration_enabled;
         p.chromatic_shift = s.chromatic_shift;
         p.chromatic_edge_bias = s.chromatic_edge_bias;
@@ -131,6 +142,17 @@ namespace lfs::vis {
 
     inline void apply_proxy(RenderSettings& s, const RenderSettingsProxy& p) {
         s.focal_length_mm = p.focal_length_mm;
+        s.haze_enabled = p.haze_enabled;
+        s.haze_mode = p.haze_mode;
+        s.haze_strength = p.haze_strength;
+        s.haze_visibility = p.haze_visibility;
+        s.haze_start = p.haze_start;
+        s.haze_variation = p.haze_variation;
+        s.haze_scale = p.haze_scale;
+        s.haze_turbulence = p.haze_turbulence;
+        s.haze_direction = p.haze_direction;
+        s.haze_speed = p.haze_speed;
+        s.haze_color = detail::to_vec3(p.haze_color);
         s.chromatic_aberration_enabled = p.chromatic_aberration_enabled;
         s.chromatic_shift = p.chromatic_shift;
         s.chromatic_edge_bias = p.chromatic_edge_bias;

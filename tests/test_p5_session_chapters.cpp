@@ -76,6 +76,47 @@ namespace {
     using lfs::test::licht::TemporaryDirectory;
     using namespace lfs::vis::project;
 
+    TEST(P5SessionChapterTest, CameraAtmosphereDoesNotLeakIntoOlderViews) {
+        lfs::vis::RenderSettings settings;
+        settings.haze_enabled = true;
+        settings.haze_mode = 1;
+        settings.haze_color = {0.35f, 0.55f, 0.65f};
+        settings.haze_speed = 45.0f;
+        settings.haze_offset_x = -0.123456789;
+        settings.haze_offset_z = 0.625;
+        settings.haze_direction = 270.0f;
+        settings.haze_scale = 72.0f;
+        settings.haze_turbulence = 85.0f;
+        settings.haze_start = 1.5f;
+        auto json = renderSettingsToProjectJson(settings);
+        auto restored = renderSettingsFromProjectJson(json);
+        ASSERT_TRUE(restored);
+        EXPECT_TRUE(restored->haze_enabled);
+        EXPECT_EQ(restored->haze_mode, 1);
+        EXPECT_EQ(restored->haze_color, settings.haze_color);
+        EXPECT_FLOAT_EQ(restored->haze_speed, 45.0f);
+        EXPECT_DOUBLE_EQ(restored->haze_offset_x, settings.haze_offset_x);
+        EXPECT_DOUBLE_EQ(restored->haze_offset_z, settings.haze_offset_z);
+        EXPECT_FLOAT_EQ(restored->haze_direction, 270.0f);
+        EXPECT_FLOAT_EQ(restored->haze_scale, 72.0f);
+        EXPECT_FLOAT_EQ(restored->haze_turbulence, 85.0f);
+        EXPECT_FLOAT_EQ(restored->haze_start, 1.5f);
+
+        for (const auto* key : {"haze_enabled", "haze_mode", "haze_color", "haze_speed", "haze_start",
+                                "haze_direction", "haze_scale", "haze_turbulence", "haze_offset_x", "haze_offset_z"})
+            json.erase(key);
+        restored = renderSettingsFromProjectJson(json, settings);
+        ASSERT_TRUE(restored);
+        EXPECT_FALSE(restored->haze_enabled);
+        EXPECT_FLOAT_EQ(restored->haze_speed, 0.0f);
+        EXPECT_EQ(restored->haze_offset_x, 0.0);
+        EXPECT_EQ(restored->haze_offset_z, 0.0);
+        EXPECT_FLOAT_EQ(restored->haze_direction, 0.0f);
+        EXPECT_FLOAT_EQ(restored->haze_scale, 100.0f);
+        EXPECT_FLOAT_EQ(restored->haze_turbulence, 45.0f);
+        EXPECT_EQ(restored->haze_color, lfs::vis::RenderSettings{}.haze_color);
+    }
+
     TEST(P5SessionChapterTest, ChromaticAberrationRestoresPerView) {
         lfs::vis::RenderSettings settings;
         settings.chromatic_aberration_enabled = true;

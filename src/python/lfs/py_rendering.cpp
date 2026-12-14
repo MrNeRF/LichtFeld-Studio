@@ -845,6 +845,18 @@ namespace lfs::python {
 
         // View Settings
         add_bool(&Proxy::show_focus_point, "show_focus_point", "Show Focus Point", "Show the marker for the locked point", true);
+        add_bool(&Proxy::haze_enabled, "haze_enabled", "Atmosphere", "Enable camera atmosphere", false);
+        add_int_enum(&Proxy::haze_mode, "haze_mode", "Atmosphere type", "Distance attenuation profile",
+                     {{"Haze", "haze", 0}, {"Fog", "fog", 1}}, 0);
+        add_float(&Proxy::haze_strength, "haze_strength", "Strength", "Percentage of the selected atmosphere", 100.0, 0.0, 100.0);
+        add_float(&Proxy::haze_visibility, "haze_visibility", "Range", "Distance beyond the start to reach 98% of the effect in scene units", 20.0, 0.01, 100000.0);
+        add_float(&Proxy::haze_start, "haze_start", "Start distance", "Clear distance from the camera in scene units", 0.0, 0.0, 100000.0);
+        add_float(&Proxy::haze_variation, "haze_variation", "Variation", "Spatial variation of atmospheric density in percent", 30.0, 0.0, 100.0);
+        add_float(&Proxy::haze_scale, "haze_scale", "Bank scale", "Size of cloud banks relative to the atmosphere range, in percent", 100.0, 25.0, 300.0);
+        add_float(&Proxy::haze_turbulence, "haze_turbulence", "Turbulence", "Detail and deformation of cloud banks in percent", 45.0, 0.0, 100.0);
+        add_float(&Proxy::haze_direction, "haze_direction", "Wind direction", "Wind angle in degrees in the world XZ plane", 0.0, 0.0, 360.0);
+        add_float(&Proxy::haze_speed, "haze_speed", "Drift speed", "Relative motion speed in percent, zero for still air", 0.0, 0.0, 100.0);
+        add_color3(&Proxy::haze_color, "haze_color", "Atmosphere color", "Scattered light color", {0.78f, 0.80f, 0.82f});
         add_bool(&Proxy::chromatic_aberration_enabled, "chromatic_aberration_enabled", "Chromatic Aberration", "Simulate lateral chromatic aberration", false);
         add_float(&Proxy::chromatic_shift, "chromatic_shift", "Corner Shift", "Red and blue shift per channel as a percentage of the center-to-corner distance", vis::default_chromatic_shift, 0.0, vis::max_chromatic_shift);
         add_float(&Proxy::chromatic_edge_bias, "chromatic_edge_bias", "Edge Bias", "Blend linear magnification into cubic radial distortion in percent", vis::default_chromatic_edge_bias, 0.0, 100.0);

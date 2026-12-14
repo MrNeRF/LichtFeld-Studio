@@ -445,16 +445,17 @@ namespace lfs::vis {
                     const bool has_color = p.external_scene_image_view != VK_NULL_HANDLE ||
                                            p.scene_image || !p.mesh_items.empty();
                     return (p.camera_dof.chromatic.x != 0.0f && has_color) ||
-                           (p.camera_dof.pupil_radius > 0.0f && matched_camera_depth(p, p.frame_slot));
+                           (p.camera_dof.needsDepth() && matched_camera_depth(p, p.frame_slot));
                 },
                 [this, matched_camera_depth](const ViewportRecordContext& c, const VulkanViewportPassParams& p) {
                     auto optics = p.camera_dof;
-                    if (optics.pupil_radius > 0.0f && !matched_camera_depth(p, c.frame_slot)) {
+                    if (optics.needsDepth() && !matched_camera_depth(p, c.frame_slot)) {
                         // Live aberration can continue while depth catches up. A
                         // still export must include every requested camera effect.
                         if (p.camera_effects_recorded)
                             return;
                         optics.pupil_radius = 0.0f;
+                        optics.air.w = 0.0f;
                     }
                     const bool recorded = camera_effects_pass.record(
                         *context, *p.camera_effects_frame, {{c.rect_x, c.rect_y}, {c.rect_w, c.rect_h}},

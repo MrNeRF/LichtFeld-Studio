@@ -793,6 +793,7 @@ namespace lfs::vis {
         [[nodiscard]] static bool viewportDepthOfFieldEligible(const RenderSettings&, const SceneManager*);
         [[nodiscard]] static bool viewportDepthOfFieldActive(const RenderSettings&, const SceneManager*);
         [[nodiscard]] static bool viewportCameraEffectsActive(const RenderSettings&, const SceneManager*);
+        void advanceCameraAtmosphere(double seconds);
         void clearVulkanMeshFrame();
 
         // Preview selection
@@ -1307,6 +1308,7 @@ namespace lfs::vis {
         ViewportFrameLifecycleService frame_lifecycle_service_;
 
         // Settings
+        void applySettings(const RenderSettings& settings, DirtyMask dirty_flags, bool preserve_atmosphere_phase);
         RenderSettings settings_;
         std::shared_ptr<const std::filesystem::path> environment_map_path_ =
             std::make_shared<const std::filesystem::path>(settings_.environment_map_path);

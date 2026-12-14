@@ -10,7 +10,7 @@ import pytest
 
 from test_api_camera_project_runtime import _editor
 from test_render_capture_camera import _capture
-from test_render_on_demand_idle import _tool
+from test_render_on_demand_idle import _ledger, _tool
 from runtime_test_app import isolated_app
 
 pytestmark = [pytest.mark.gpu, pytest.mark.integration]
@@ -244,6 +244,70 @@ else:
                 assert _difference(plain_4x, fringed_4x) > 0.1
     finally:
         _editor(capture_endpoint, "s.chromatic_aberration_enabled = False; s.depth_of_field = False")
+
+
+@pytest.mark.parametrize("backend", ["3dgs", "3dgut"])
+def test_camera_atmosphere_respects_clear_zone_and_export_depth(tmp_path, backend):
+    from PIL import Image, ImageStat
+
+    model = tmp_path / "fog-grid.ply"
+    _splat_fixture(model)
+    with isolated_app(tmp_path) as endpoint:
+        _tool(endpoint, "scene_load_ply", {"path": str(model)})
+        job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+        assert job["success"], job
+        _editor(endpoint, f"""import lichtfeld as lf
+lf.set_camera((0, 0, 2), (0, 0, 0))
+s = lf.get_render_settings()
+s.raster_backend = {backend!r}
+s.show_grid = False
+s.depth_of_field = True
+s.aperture_fstop = 22
+s.focus_distance = 2
+s.haze_mode = "fog"
+s.haze_color = (0.25, 0.55, 0.9)
+s.haze_visibility = 3
+s.haze_strength = 65
+s.haze_variation = 0
+""")
+        def export(name, settings):
+            path = tmp_path / (name + ".png")
+            _editor(endpoint, settings + f"""
+lf.export_viewport_image({str(path)!r}, width=512, height=512, include_provenance=False)
+""")
+            with Image.open(path) as image:
+                return image.convert("RGB").crop((128, 128, 384, 384))
+
+        baseline = export("plain", "s.haze_enabled = False")
+        near_clear = export("clear", "s.haze_enabled = True; s.haze_start = 4")
+        assert _difference(baseline, near_clear) <= 1
+        fog = export("fog", "s.haze_start = 0; s.depth_of_field = False")
+        assert ImageStat.Stat(fog).mean[2] > ImageStat.Stat(baseline).mean[2] + 10
+        assert _difference(fog, export("fog-repeat", "")) == 0
+        varied = export("varied", "s.haze_variation = 100; s.haze_scale = 45")
+        assert _difference(varied, fog) > 0.5
+        haze = export("haze", "s.haze_mode = 'haze'; s.haze_variation = 0")
+        assert 1.0 < _difference(haze, baseline) < _difference(fog, baseline)
+
+        _editor(endpoint, "s.haze_mode = 'fog'; s.haze_variation = 100; s.haze_speed = 0")
+        still = _image(endpoint)
+        assert _difference(still, _image(endpoint)) == 0
+        _editor(endpoint, "s.haze_speed = 100")
+        deadline = time.monotonic() + 3.0
+        while _difference(still, _image(endpoint)) == 0:
+            assert time.monotonic() < deadline, "Camera fog did not drift in a stationary viewport"
+
+        before = _ledger(endpoint)
+        assert any(holder["detail"] == "camera_atmosphere" and holder["scope"] == "gui"
+                   for holder in before["live_holders"]), before
+        deadline = time.monotonic() + 3.0
+        while True:
+            after = _ledger(endpoint)
+            if after["presents_by_reason"]["Playback"] >= before["presents_by_reason"]["Playback"] + 3:
+                break
+            assert time.monotonic() < deadline, "Camera fog presentation did not advance"
+            time.sleep(0.02)
+        assert after["view_renders_by_reason"]["Playback"] == before["view_renders_by_reason"]["Playback"]
 
 
 def test_standalone_ppisp_resets_manual_color_in_free_view(tmp_path):

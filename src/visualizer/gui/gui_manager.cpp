@@ -121,6 +121,7 @@
 #include <fstream>
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -6650,19 +6651,32 @@ namespace lfs::vis::gui {
     }
 
     static CameraDepthOfField viewportOptics(const RenderSettings& settings, const glm::mat4& view) {
-        return {.focus_distance = settings.focusDistanceForView(view),
-                .pupil_radius = settings.depth_of_field
-                                    ? settings.focal_length_mm * settings.lens_scene_units_per_meter /
-                                          (2000.f * settings.aperture_fstop)
-                                    : 0.0f,
-                .focal_length_mm = settings.focal_length_mm,
-                .near_plane = lfs::rendering::DEFAULT_NEAR_PLANE,
-                .far_plane = settings.depth_clip_enabled ? settings.depth_clip_far
-                                                         : lfs::rendering::DEFAULT_FAR_PLANE,
-                .chromatic = hasChromaticAberration(settings)
-                                 ? glm::vec2(settings.chromatic_shift * (settings.chromatic_reverse ? -0.01f : 0.01f),
-                                             settings.chromatic_edge_bias * 0.01f)
-                                 : glm::vec2(0.0f)};
+        CameraDepthOfField effects{.focus_distance = settings.focusDistanceForView(view),
+                                   .pupil_radius = settings.depth_of_field
+                                                       ? settings.focal_length_mm * settings.lens_scene_units_per_meter /
+                                                             (2000.f * settings.aperture_fstop)
+                                                       : 0.0f,
+                                   .focal_length_mm = settings.focal_length_mm,
+                                   .near_plane = lfs::rendering::DEFAULT_NEAR_PLANE,
+                                   .far_plane = settings.depth_clip_enabled ? settings.depth_clip_far
+                                                                            : lfs::rendering::DEFAULT_FAR_PLANE,
+                                   .chromatic = hasChromaticAberration(settings)
+                                                    ? glm::vec2(settings.chromatic_shift * (settings.chromatic_reverse ? -0.01f : 0.01f),
+                                                                settings.chromatic_edge_bias * 0.01f)
+                                                    : glm::vec2(0.0f)};
+        if (hasCameraAtmosphere(settings)) {
+            const bool fog = settings.haze_mode == 1;
+            const auto pose = glm::inverse(view);
+            const auto rotation = glm::quat_cast(glm::mat3(pose));
+            const glm::vec3 wind{settings.haze_offset_x, 0.0, settings.haze_offset_z};
+            effects.air = {settings.haze_color, settings.haze_strength * (fog ? 0.01f : 0.0035f)};
+            effects.atmosphere = {settings.haze_start, (fog ? -1.0f : 1.0f) / settings.haze_visibility,
+                                  settings.haze_scale * 0.01f, settings.haze_turbulence * 0.01f};
+            effects.camera_rotation = {rotation.x, rotation.y, rotation.z, rotation.w};
+            effects.atmosphere_origin = {glm::vec3(pose[3]) / settings.haze_visibility - wind,
+                                         settings.haze_variation * 0.01f};
+        }
+        return effects;
     }
 
     static void bindViewportSceneLayers(VulkanViewportPassParams& params,
@@ -6729,7 +6743,8 @@ namespace lfs::vis::gui {
             params.scene_upscaler = sceneUpscalerBackendFromId(settings.scene_upscaler)
                                         .value_or(SceneUpscalerBackend::Native);
             const auto* const scene = viewer_->getSceneManager();
-            params.camera_effects_enabled = settings.depth_of_field || hasChromaticAberration(settings);
+            params.camera_effects_enabled = settings.depth_of_field || hasChromaticAberration(settings) ||
+                                            hasCameraAtmosphere(settings);
             if (!export_locked && RenderingManager::viewportCameraEffectsActive(settings, scene)) {
                 params.camera_dof = viewportOptics(settings, viewer_->getViewport().getViewMatrix());
             }
@@ -6974,13 +6989,14 @@ namespace lfs::vis::gui {
         params.framebuffer_scale = {1.f, 1.f};
         params.background_color = settings.background_color;
         params.camera_effects_frame = &frame;
-        params.camera_effects_enabled = settings.depth_of_field || hasChromaticAberration(settings);
+        params.camera_effects_enabled = settings.depth_of_field || hasChromaticAberration(settings) ||
+                                        hasCameraAtmosphere(settings);
         params.camera_dof = viewportOptics(settings, view);
         params.camera_dof.render_scale = static_cast<float>(render_scale);
         bindViewportSceneLayers(params, mesh);
         interop.bindViewportParams(params, frame.frame_slot, false, false);
         matchViewportOpticsDepth(params, mesh);
-        if (settings.depth_of_field && (!params.camera_dof_depth_ready || !context.sceneDepthSampleView(frame)))
+        if (params.camera_dof.needsDepth() && (!params.camera_dof_depth_ready || !context.sceneDepthSampleView(frame)))
             return false;
         if (!vulkan_viewport_pass_)
             vulkan_viewport_pass_ = std::make_unique<VulkanViewportPass>();
