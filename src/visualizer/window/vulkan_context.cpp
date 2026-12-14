@@ -2166,7 +2166,13 @@ namespace lfs::vis {
         WindowCapture capture;
         capture.width = static_cast<int>(extent.width);
         capture.height = static_cast<int>(extent.height);
-        capture.rgba.resize(static_cast<std::size_t>(byte_size));
+        try {
+            capture.rgba.resize(static_cast<std::size_t>(byte_size));
+        } catch (...) {
+            vmaUnmapMemory(allocator_, staging_allocation);
+            destroy_staging();
+            throw;
+        }
 
         const auto* src = static_cast<const std::uint8_t*>(mapped);
         if (rgba) {

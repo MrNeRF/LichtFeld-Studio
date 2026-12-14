@@ -741,6 +741,7 @@ namespace lfs::vis {
         std::optional<RenderSettings> vr_saved_settings_;
         std::unique_ptr<InputController> input_controller_;
         std::unique_ptr<RenderingManager> rendering_manager_;
+        std::unique_ptr<ViewportInteropService> offscreen_interop_;
         DemandToken gui_animation_demand_;
         DemandToken python_animation_demand_;
         std::unique_ptr<SceneManager> scene_manager_;

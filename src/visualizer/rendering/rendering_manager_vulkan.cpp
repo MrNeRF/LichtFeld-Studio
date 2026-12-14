@@ -3020,8 +3020,12 @@ namespace lfs::vis {
                     request.lod_indices = &first_leaf;
                     request.lod_count = 1;
                 }
-                const auto planned = vksplat_viewport_renderer_->prepare(*context.vulkan_context, *planned_model, request,
-                                                                         VksplatViewportRenderer::OutputSlot::Main, synchronize_vksplat_input_upload);
+                const auto output_slot = context.offscreen_capture
+                                             ? VksplatViewportRenderer::OutputSlot::Preview
+                                             : VksplatViewportRenderer::OutputSlot::Main;
+                request.require_exact_depth = context.offscreen_capture && !request.gut;
+                const auto planned = vksplat_viewport_renderer_->prepare(
+                    *context.vulkan_context, *planned_model, request, output_slot, synchronize_vksplat_input_upload);
                 if (!planned)
                     continue; // admission failures defer the frame; no discovery draw is submitted here
                 auto inputs = planned->inputs;

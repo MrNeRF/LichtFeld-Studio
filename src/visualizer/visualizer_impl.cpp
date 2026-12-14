@@ -429,6 +429,7 @@ namespace lfs::vis {
         if (gui_manager_) {
             gui_manager_->shutdownVulkanViewportPass();
         }
+        offscreen_interop_.reset();
         if (rendering_manager_) {
             rendering_manager_->releaseSceneModelResources();
         }
@@ -3020,6 +3021,9 @@ namespace lfs::vis {
             !RenderingManager::viewportDepthOfFieldActive(settings, scene_manager_->hasDataset())) {
             return {};
         }
+        const auto& scene = scene_manager_->getScene();
+        if (scene.getVisibleMeshes().empty() && scene.getVisibleSplatNodeSlots().empty())
+            return {};
         if (context->hasActiveFrame())
             throw std::runtime_error("Cannot export depth of field during an active Vulkan frame");
         VkPhysicalDeviceProperties properties{};
@@ -3030,6 +3034,7 @@ namespace lfs::vis {
             throw std::invalid_argument("Offscreen viewport dimensions exceed the Vulkan limits");
         if (!context->waitForSubmittedFrames())
             throw std::runtime_error("Unable to retire Vulkan frames before the offscreen export");
+        offscreen_interop_.reset();
 
         auto viewport = viewport_;
         viewport.windowSize = size;
@@ -3047,9 +3052,9 @@ namespace lfs::vis {
         const auto output = rendering_manager_->renderVulkanFrame(request);
         if (!output.rendered || output.size != size)
             throw std::runtime_error("Unable to render the offscreen viewport at the requested size");
-        ViewportInteropService interop;
-        bindViewportFrameOutput(interop, output, mesh, false);
-        interop.prepareFrame(*context, false);
+        offscreen_interop_ = std::make_unique<ViewportInteropService>();
+        bindViewportFrameOutput(*offscreen_interop_, output, mesh, false);
+        offscreen_interop_->prepareFrame(*context, false);
         VkClearValue clear{};
         clear.color.float32[3] = 1.f;
         VulkanContext::Frame frame{};
@@ -3059,12 +3064,14 @@ namespace lfs::vis {
                                               clear, frame)) {
                 throw std::runtime_error(context->lastError());
             }
-            if (!gui_manager_->recordOffscreenViewport(*context, frame, interop, std::move(mesh),
+            if (!gui_manager_->recordOffscreenViewport(*context, frame, *offscreen_interop_, std::move(mesh),
                                                        settings, viewport.getViewMatrix()))
                 throw std::runtime_error("Unable to compose the offscreen viewport with depth of field");
             auto capture = context->captureAndEndActiveFrameRgba();
             if (!capture)
                 throw std::runtime_error(capture.error());
+            offscreen_interop_.reset();
+            rendering_manager_->releasePreviewImageResources();
             if (capture->width != size.x || capture->height != size.y)
                 throw std::runtime_error("Unexpected offscreen viewport dimensions");
             auto rgb = core::Tensor::empty({static_cast<std::size_t>(size.y), static_cast<std::size_t>(size.x), 3},
@@ -3075,6 +3082,10 @@ namespace lfs::vis {
             return std::make_shared<core::Tensor>(std::move(rgb));
         } catch (...) {
             context->discardOffscreenFrame();
+            if (context->waitForSubmittedFrames()) {
+                offscreen_interop_.reset();
+                rendering_manager_->releasePreviewImageResources();
+            }
             throw;
         }
     }
