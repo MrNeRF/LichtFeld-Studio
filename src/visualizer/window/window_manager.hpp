@@ -175,6 +175,7 @@ namespace lfs::vis {
         glm::ivec2 titlebar_drag_window_offset_{0, 0};
         ResizeEdge manual_resize_edge_ = ResizeEdge::NoEdge;
         glm::ivec2 manual_resize_start_global_{0, 0};
+        std::optional<glm::ivec2> manual_resize_release_global_;
         glm::ivec2 manual_resize_start_pos_{0, 0};
         glm::ivec2 manual_resize_start_size_{0, 0};
         bool is_borderless_maximized_ = false;
@@ -197,6 +198,7 @@ namespace lfs::vis {
         void updateResizeCursor(int x, int y);
         void beginManualResize(ResizeEdge edge);
         void updateManualResize();
+        void releaseManualResize();
         void finishManualResize();
         void suppressFrameInputForManualResize();
         void pinFrameInputForValueDrag();
