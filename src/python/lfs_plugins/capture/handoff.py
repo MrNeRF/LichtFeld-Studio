@@ -139,15 +139,19 @@ class SlamHandoffMixin:
                 if scene is not None and scene.get_node(name) is not None:
                     scene.remove_node(name)
             self.preview_cloud = False
+        started = False
         try:
+            session.start(slam_target, **start_kwargs)
+            started = True
             if stopped_root is not None:
                 scene = lf.get_scene()
                 name, uuid = stopped_root
                 root = scene.get_node(name) if scene is not None else None
                 if root is not None and root.uuid == uuid:
                     scene.remove_node(name)
-            session.start(slam_target, **start_kwargs)
         except Exception as error:
+            if started:
+                self._queue_slam_stop(session)
             self.error = lf.ui.tr("capture.err_slam_start_failed").format(error=error)
             self.touch()
             return
@@ -207,9 +211,12 @@ class SlamHandoffMixin:
     def stop_slam(self) -> None:
         if not self.can_stop_slam():
             return
-        self.slam_stop_future = self.pool.submit(self.session.stop)
-        self.slam_stop_future.add_done_callback(lambda _future: lf.ui.request_redraw())
+        self._queue_slam_stop(self.session)
         self.touch()
+
+    def _queue_slam_stop(self, session) -> None:
+        self.slam_stop_future = self.pool.submit(session.stop)
+        self.slam_stop_future.add_done_callback(lambda _future: lf.ui.request_redraw())
 
     def _poll_slam_stop(self) -> bool:
         future = self.slam_stop_future

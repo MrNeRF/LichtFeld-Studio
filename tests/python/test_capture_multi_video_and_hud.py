@@ -92,7 +92,7 @@ def test_capture_locks_preparation_and_sends_one_stop_while_slam_is_active(captu
     assert ctrl.can_start_slam()
 
 
-@pytest.mark.parametrize("scene_state", ["owned", "empty", "mixed", "replaced", "saved"])
+@pytest.mark.parametrize("scene_state", ["owned", "empty", "mixed", "replaced", "saved", "start_failure", "cleanup_failure"])
 def test_capture_restarts_after_stop_with_current_range_and_masks(capture_modules, scene_state):
     ctrl = capture_modules.controller.CaptureController()
     lf = capture_modules.lf
@@ -139,7 +139,33 @@ def test_capture_restarts_after_stop_with_current_range_and_masks(capture_module
     ctrl.capture_range = new_range
     new_masks = object()
     ctrl.build_mask_spec = Mock(return_value=new_masks)
+    if scene_state == "start_failure":
+        next_session.start.side_effect = [RuntimeError("Could not start"), None]
+    if scene_state == "cleanup_failure":
+        from concurrent.futures import Future
+
+        ctrl.pool = Mock()
+        ctrl.pool.submit.return_value = Future()
+        scene.remove_node.side_effect = RuntimeError("Could not remove map")
+
     ctrl.start_slam()
+    if scene_state in ("start_failure", "cleanup_failure"):
+        assert ctrl.session is previous_session
+        assert ctrl.slam_phase == "stopped"
+        assert ctrl.error == "capture.err_slam_start_failed"
+        assert scene.get_node(root.name) is root
+        if scene_state == "start_failure":
+            scene.remove_node.assert_not_called()
+        else:
+            ctrl.pool.submit.assert_called_once_with(next_session.stop)
+            assert not ctrl.can_start_slam()
+            ctrl.slam_stop_future.set_result(None)
+            assert ctrl._poll_slam_stop()
+        assert ctrl.can_start_slam()
+        next_session.start.reset_mock()
+        scene.remove_node.reset_mock(side_effect=True)
+        scene.remove_node.side_effect = lambda _: nodes.clear()
+        ctrl.start_slam()
 
     if scene_state in ("mixed", "replaced", "saved"):
         assert ctrl.session is previous_session
@@ -153,7 +179,7 @@ def test_capture_restarts_after_stop_with_current_range_and_masks(capture_module
         next_session.start.assert_called_once()
         assert next_session.start.call_args.kwargs["capture_range"] is new_range
         assert next_session.start.call_args.kwargs["capture_masks"] is new_masks
-        if scene_state == "owned":
+        if scene_state != "empty":
             scene.remove_node.assert_called_once_with("SLAM map")
         else:
             scene.remove_node.assert_not_called()
