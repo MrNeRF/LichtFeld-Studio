@@ -25,6 +25,11 @@ namespace lfs::slam::engine {
         constexpr int32_t kMinMatchDot = 178000;    // cos > ~0.68 (angular < ~0.82 rad)
         constexpr int32_t kStrictMatchDot = 192000; // cos > ~0.73 (angular < ~0.75 rad)
         constexpr int32_t kFuseMatchDot = 198000;   // cos > ~0.755 (angular < ~0.71 rad)
+        // Shared 3D bearing-cone concentration thresholds for rejecting symmetry-aliased
+        // loop candidates on 360-degree / multi-camera rigs.
+        constexpr double kRigNarrowConeRbar = 0.88;
+        constexpr double kRigNarrowConeRotDeg = 18.0;
+        constexpr double kRigNarrowConeTransRatio = 0.45;
 
         double elapsedMs(Clock::time_point t0) {
             return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -424,7 +429,8 @@ namespace lfs::slam::engine {
                                    const std::unordered_map<uint32_t, int>& kf_to_node,
                                    double max_node_log_s,
                                    const std::vector<PoseGraphLoopConstraint>& new_loops,
-                                   std::string_view label) {
+                                   std::string_view label,
+                                   bool relax_low_cov_scale = false) {
             std::vector<double> old_span_dists;
             old_span_dists.reserve(nodes.size());
             for (size_t i = 0; i < nodes.size(); ++i) {
@@ -471,11 +477,17 @@ namespace lfs::slam::engine {
                 const double max_drot = seam_edge ? 50.0 : (weak_spanning ? 25.0 : 18.0);
                 const double avg_s = std::sqrt(nodes[i].S_cw.s * nodes[j].S_cw.s);
                 const double edge_dlog_s = std::abs(std::log(nodes[i].S_cw.s / nodes[j].S_cw.s));
-                const double max_edge_dlog_s =
+                const double base_edge_dlog_s =
                     (nodes.size() >= 30 && max_node_log_s > std::log(2.5))
                         ? std::clamp(std::log(1.18) + 0.16 * (max_node_log_s - std::log(2.5)),
                                      std::log(1.18), std::log(1.85))
                         : std::log(1.18);
+                // On free-scale deferred pose graphs, low-covisibility spanning edges (shared < 45)
+                // receive reduced spanning stiffness so scale drift can unwind there rather than
+                // tearing stiff high-covisibility links.
+                const double max_edge_dlog_s = (relax_low_cov_scale && !seam_edge && shared_cov < 45)
+                                                   ? std::max(base_edge_dlog_s, std::log(1.30))
+                                                   : base_edge_dlog_s;
                 if (!seam_edge && (!std::isfinite(edge_dlog_s) || edge_dlog_s > max_edge_dlog_s)) {
                     LOG_WARN("{} sanity reject (scale tear dlog_s={:.3f} > {:.3f} on kf {}->parent {})",
                              label, edge_dlog_s, max_edge_dlog_s, k->id, k->spanning_parent);
@@ -5517,9 +5529,9 @@ namespace lfs::slam::engine {
                 // rotation warp is large, or translational teleport is excessive.
                 const bool narrow_cone_suspect =
                     (!opt_fix_scale && warp_log_s > std::log(1.12)) ||
-                    warp_rot_deg > 18.0 ||
-                    warp_trans_ratio > 0.45;
-                if (camera_.isRig() && !small_warp && inlier_bearing_rbar > 0.88 && narrow_cone_suspect) {
+                    warp_rot_deg > kRigNarrowConeRotDeg ||
+                    warp_trans_ratio > kRigNarrowConeTransRatio;
+                if (camera_.isRig() && !small_warp && inlier_bearing_rbar > kRigNarrowConeRbar && narrow_cone_suspect) {
                     LOG_INFO("Loop rejected (narrow 3D bearing cone rbar={:.3f} on large warp rot={:.1f}deg s={:.3f}): kf {} <-> kf {}",
                              inlier_bearing_rbar, warp_rot_deg, S_cur_from_cand.s, kf_id, lc.kf_id);
                     continue;
@@ -5940,7 +5952,8 @@ namespace lfs::slam::engine {
                                 continue;
                             Eigen::Vector2d uv;
                             const auto& obs = skf->observations[oi];
-                            if (!camera_.projectRig(obs.sensor, skf->pose_cw * lm->position, uv, true) ||
+                            const unsigned s = camera_.effectiveSensor(obs.sensor, skf->mono_camera_index);
+                            if (!camera_.projectRig(s, skf->pose_cw * lm->position, uv, true) ||
                                 (uv - obs.pixel).squaredNorm() > kLoopSeamGrossOutlierSq) {
                                 map_.removeObservation(skid, uint32_t(oi));
                                 if (lm->observations.size() < 2)
@@ -6034,8 +6047,12 @@ namespace lfs::slam::engine {
             if (nodes.size() < 3)
                 return 0;
 
+            const bool free_scale_map =
+                !early_vi_rescaled_.load() && (!camera_.isRig() || camera_.maxPairwiseBaseline() < 0.10);
             auto build_and_solve = [&](const std::vector<DeferredLoopSeed>& active_seeds,
-                                       std::vector<PoseGraphNode>& out_nodes) -> bool {
+                                       std::vector<PoseGraphNode>& out_nodes,
+                                       bool& out_pg_ok) -> bool {
+                out_pg_ok = false;
                 out_nodes.clear();
                 out_nodes.reserve(nodes.size());
                 for (size_t i = 0; i < nodes.size(); ++i)
@@ -6102,27 +6119,34 @@ namespace lfs::slam::engine {
                 const int pg_iters = (local_max_log_s > std::log(2.5)) ? 80 : 50;
                 if (!optimizePoseGraphSim3(out_nodes, pg_edges, false, pg_iters))
                     return false;
+                out_pg_ok = true;
                 const double max_node_log_s = local_max_log_s + std::log(1.85);
                 std::vector<PoseGraphLoopConstraint> seed_constraints;
                 seed_constraints.reserve(active_seeds.size());
                 for (const auto& seed : active_seeds)
                     seed_constraints.push_back({seed.curr_kf_id, seed.cand_kf_id, seed.S_curr_from_cand});
                 return verifyPoseGraphSanity(map_, out_nodes, old_cw, kf_to_node, max_node_log_s,
-                                             seed_constraints, "Joint pre-BA pose graph");
+                                             seed_constraints, "Joint pre-BA pose graph",
+                                             /*relax_low_cov_scale=*/free_scale_map);
             };
 
             std::vector<PoseGraphNode> solved_nodes;
-            bool solved = build_and_solve(valid_seeds, solved_nodes);
-            // If one noisy seed conflicts with the consensus graph, iteratively prune the highest-residual
-            // seed (up to 3 drops) instead of discarding all valid loop closures.
-            for (int drop = 0; !solved && valid_seeds.size() > 1 && drop < 3; ++drop) {
+            bool pg_ok = false;
+            bool solved = build_and_solve(valid_seeds, solved_nodes, pg_ok);
+            // If noisy/conflicting seeds disrupt the consensus graph, iteratively prune the
+            // highest-residual seed instead of discarding all valid loop closures. When the
+            // pose-graph solve itself fails, fall back to lowest inlier count rather than scoring
+            // against un-optimized initial poses.
+            constexpr int kMaxSeedDrops = 6;
+            for (int drop = 0; !solved && valid_seeds.size() > 1 && drop < kMaxSeedDrops; ++drop) {
                 size_t worst_idx = 0;
                 double worst_score = -1.0;
                 for (size_t si = 0; si < valid_seeds.size(); ++si) {
                     const auto itc = kf_to_node.find(valid_seeds[si].curr_kf_id);
                     const auto itk = kf_to_node.find(valid_seeds[si].cand_kf_id);
                     double score = 1.0 / double(std::max<uint32_t>(1, valid_seeds[si].opt_inliers));
-                    if (itc != kf_to_node.end() && itk != kf_to_node.end() && solved_nodes.size() == nodes.size()) {
+                    if (pg_ok && itc != kf_to_node.end() && itk != kf_to_node.end() &&
+                        solved_nodes.size() == nodes.size()) {
                         const Sim3& S_cur = solved_nodes[size_t(itc->second)].S_cw;
                         const Sim3 S_pred = valid_seeds[si].S_curr_from_cand * solved_nodes[size_t(itk->second)].S_cw;
                         const double rot_res = Eigen::AngleAxisd(S_cur.R * S_pred.R.transpose()).angle() * kRadToDeg;
@@ -6137,7 +6161,7 @@ namespace lfs::slam::engine {
                 LOG_INFO("Pruning conflicting deferred loop seed kf {} <-> kf {} (residual={:.2f}) and retrying",
                          valid_seeds[worst_idx].curr_kf_id, valid_seeds[worst_idx].cand_kf_id, worst_score);
                 valid_seeds.erase(valid_seeds.begin() + std::ptrdiff_t(worst_idx));
-                solved = build_and_solve(valid_seeds, solved_nodes);
+                solved = build_and_solve(valid_seeds, solved_nodes, pg_ok);
             }
             if (!solved)
                 return 0;
@@ -6276,7 +6300,8 @@ namespace lfs::slam::engine {
                         continue;
                     Eigen::Vector2d uv;
                     const auto& obs = skf->observations[oi];
-                    if (!camera_.projectRig(obs.sensor, skf->pose_cw * lm->position, uv, true) ||
+                    const unsigned s = camera_.effectiveSensor(obs.sensor, skf->mono_camera_index);
+                    if (!camera_.projectRig(s, skf->pose_cw * lm->position, uv, true) ||
                         (uv - obs.pixel).squaredNorm() > kDeferredSeamGrossOutlierSq) {
                         map_.removeObservation(skid, uint32_t(oi));
                         if (lm->observations.size() < 2)
@@ -6305,12 +6330,13 @@ namespace lfs::slam::engine {
                 if (!kf || kf->erased)
                     continue;
                 for (auto& obs : kf->observations) {
-                    const auto b = camera_.unprojectSensor(obs.sensor, obs.pixel);
+                    const unsigned s = camera_.effectiveSensor(obs.sensor, kf->mono_camera_index);
+                    const auto b = camera_.unprojectSensor(s, obs.pixel);
                     if (!b)
                         continue;
                     obs.bearing_sensor = *b;
-                    obs.rig_origin = camera_.sensorOriginInRig(obs.sensor);
-                    obs.rig_dir = (camera_.R_sr(obs.sensor).transpose() * (*b)).normalized();
+                    obs.rig_origin = camera_.sensorOriginInRig(s);
+                    obs.rig_dir = (camera_.R_sr(s).transpose() * (*b)).normalized();
                 }
             }
             map_.publication_reset = true;
@@ -6633,15 +6659,19 @@ namespace lfs::slam::engine {
                 const uint32_t lmb = kfb->landmark_ids[ib];
                 if (lma != 0) {
                     if (const auto lm = map_.getLandmark(lma)) {
+                        const unsigned sb =
+                            camera_.effectiveSensor(kfb->observations[ib].sensor, kfb->mono_camera_index);
                         Eigen::Vector2d uv;
-                        if (camera_.projectRig(kfb->observations[ib].sensor, kfb->pose_cw * lm->position, uv, true) &&
+                        if (camera_.projectRig(sb, kfb->pose_cw * lm->position, uv, true) &&
                             (uv - kfb->observations[ib].pixel).squaredNorm() <= geo_gate_sq)
                             ++geo_inliers;
                     }
                 } else if (lmb != 0) {
                     if (const auto lm = map_.getLandmark(lmb)) {
+                        const unsigned sa =
+                            camera_.effectiveSensor(kfa->observations[ia].sensor, kfa->mono_camera_index);
                         Eigen::Vector2d uv;
-                        if (camera_.projectRig(kfa->observations[ia].sensor, kfa->pose_cw * lm->position, uv, true) &&
+                        if (camera_.projectRig(sa, kfa->pose_cw * lm->position, uv, true) &&
                             (uv - kfa->observations[ia].pixel).squaredNorm() <= geo_gate_sq)
                             ++geo_inliers;
                     }
@@ -6663,7 +6693,8 @@ namespace lfs::slam::engine {
                         continue;
                     if (const auto lm = map_.getLandmark(lma)) {
                         const auto& ob = kfb->observations[ib];
-                        pnp_obs.push_back({lm->position, ob.rig_dir, ob.pixel, ob.sensor, int(ib)});
+                        const unsigned sb = camera_.effectiveSensor(ob.sensor, kfb->mono_camera_index);
+                        pnp_obs.push_back({lm->position, ob.rig_dir, ob.pixel, sb, int(ib)});
                         pnp_match_pairs.emplace_back(ia, ib);
                     }
                 }
@@ -6676,6 +6707,7 @@ namespace lfs::slam::engine {
                     continue;
                 double rot_diff_deg =
                     logSO3(pnp.pose_cw.R * kfb->pose_cw.R.transpose()).norm() * kRadToDeg;
+                const double raw_rot_diff_deg = rot_diff_deg;
                 if (gimbal_fit.valid && kfb->motion.attitude_is_gimbal && kfb->motion.world_from_camera_attitude) {
                     const Eigen::Matrix3d R_gim = gimbal_fit.priorRcw(*kfb->motion.world_from_camera_attitude);
                     const double rot_gim_deg = logSO3(pnp.pose_cw.R * R_gim.transpose()).norm() * kRadToDeg;
@@ -6684,11 +6716,14 @@ namespace lfs::slam::engine {
                     rot_diff_deg = std::min(rot_diff_deg, rot_gim_deg);
                 }
                 double center_diff = (pnp.pose_cw.center() - kfb->pose_cw.center()).norm();
+                const double raw_center_diff = center_diff;
                 if (gps_fit.valid && kfb->motion.position_enu) {
                     const double c_gps = (pnp.pose_cw.center() - gps_fit.mapCenter(*kfb->motion.position_enu)).norm();
                     center_diff = std::min(center_diff, c_gps);
                 }
                 double sx = 0.0, sy = 0.0, sxx = 0.0, syy = 0.0;
+                Eigen::Vector3d pnp_bearing_sum = Eigen::Vector3d::Zero();
+                size_t pnp_bearing_cnt = 0;
                 size_t cnt = 0;
                 for (size_t m = 0; m < pnp_obs.size(); ++m) {
                     if (!pnp.inliers[m])
@@ -6699,10 +6734,20 @@ namespace lfs::slam::engine {
                     sy += py;
                     sxx += px * px;
                     syy += py * py;
+                    if (camera_.isRig()) {
+                        const Eigen::Vector3d p_rig = pnp.pose_cw * pnp_obs[m].world;
+                        const double pn = p_rig.norm();
+                        if (std::isfinite(pn) && pn > 1e-4) {
+                            pnp_bearing_sum += p_rig / pn;
+                            ++pnp_bearing_cnt;
+                        }
+                    }
                     ++cnt;
                 }
                 if (cnt < 18)
                     continue;
+                const double pnp_rbar =
+                    (pnp_bearing_cnt > 0) ? (pnp_bearing_sum.norm() / double(pnp_bearing_cnt)) : 0.0;
                 const double mx = sx / double(cnt);
                 const double my = sy / double(cnt);
                 const double spread = std::sqrt(std::max(0.0, sxx / double(cnt) - mx * mx)) +
@@ -6720,6 +6765,29 @@ namespace lfs::slam::engine {
                 const bool is_seam_cand = ci < base_seam_count;
                 const bool large_disagreement = rot_diff_deg > 2.5 || center_diff > 0.08 * median_depth;
                 const bool severe_disagreement = rot_diff_deg > 8.5 || center_diff > 0.25 * median_depth;
+                const bool metric_map = early_vi_rescaled_.load() ||
+                                        (camera_.isRig() && camera_.maxPairwiseBaseline() >= 0.10 &&
+                                         early_stereo_scale_confirmed_.load());
+                // On 360-degree rigs, repetitive symmetric architecture often yields high-inlier
+                // matches confined to a single narrow 3D viewing cone (rbar > 0.88) with a large
+                // rotational/translational warp. dS is expressed in kfb's frame (so dS.t includes
+                // lever-arm rotation error for nearby spatial pairs). Scale drift alone is NOT
+                // rejected here so concentric free-scale rigs can still close scale-drifted loops.
+                auto rig_narrow_cone_reject = [&](const Sim3& S_ba, double rbar) -> bool {
+                    if (!camera_.isRig() || !(rbar > kRigNarrowConeRbar))
+                        return false;
+                    const SE3 T_rel = kfb->pose_cw * kfa->pose_cw.inverse();
+                    const Sim3 dS = S_ba * Sim3{1.0, T_rel.R, T_rel.t}.inverse();
+                    const double warp_rot_deg = Eigen::AngleAxisd(dS.R).angle() * kRadToDeg;
+                    const double warp_trans_ratio = dS.t.norm() / std::max(1e-3, median_depth);
+                    if (warp_rot_deg > kRigNarrowConeRotDeg || warp_trans_ratio > kRigNarrowConeTransRatio) {
+                        LOG_INFO("Deferred loop seed rejected (narrow 3D bearing cone rbar={:.3f}, "
+                                 "rot={:.1f}deg, trans_ratio={:.2f}, s={:.3f}): kf {} <-> kf {}",
+                                 rbar, warp_rot_deg, warp_trans_ratio, S_ba.s, kfb->id, kfa->id);
+                        return true;
+                    }
+                    return false;
+                };
                 if (large_disagreement && loop_seeds != nullptr &&
                     (is_seam_cand || candidates[ci].b >= candidates[ci].a + 10) &&
                     cnt >= 22 && spread >= 130.0 * enrich_res_scale) {
@@ -6747,11 +6815,16 @@ namespace lfs::slam::engine {
                         const auto pb = map_.getLandmark(lmb);
                         if (!pa || !pb)
                             continue;
+                        const unsigned sa =
+                            camera_.effectiveSensor(kfa->observations[ia].sensor, kfa->mono_camera_index);
+                        const unsigned sb =
+                            camera_.effectiveSensor(kfb->observations[ib].sensor, kfb->mono_camera_index);
                         sim3_obs.push_back({pb->position, pa->position,
                                             kfb->observations[ib].pixel, kfa->observations[ia].pixel,
-                                            kfb->observations[ib].sensor, kfa->observations[ia].sensor});
+                                            sb, sa});
                     }
                     bool seed_ok = false;
+                    bool narrow_cone_rejected = false;
                     Sim3 S_b_from_a;
                     size_t seed_inliers = 0;
                     if (sim3_obs.size() >= 18) {
@@ -6760,9 +6833,14 @@ namespace lfs::slam::engine {
                             0x454E5243ULL ^ (uint64_t(kfb->id) << 16) ^ uint64_t(kfa->id));
                         if (ransac.success && ransac.inlier_count >= 16) {
                             S_b_from_a = ransac.S_a_from_b;
+                            const bool opt_fix_scale =
+                                metric_map &&
+                                std::abs(std::log(std::max(1e-6, S_b_from_a.s))) < std::log(1.06);
+                            if (opt_fix_scale)
+                                S_b_from_a.s = 1.0;
                             seed_inliers = optimizeSim3Bidirectional(
                                 camera_, kfb->pose_cw, kfa->pose_cw, S_b_from_a, sim3_obs, ransac.inliers,
-                                false, 3.5, 15);
+                                opt_fix_scale, 3.5, 15);
                             const double max_s = camera_.isRig() ? 8.0 : 40.0;
                             const double min_s = 1.0 / max_s;
                             const bool extreme_mono_scale =
@@ -6774,13 +6852,24 @@ namespace lfs::slam::engine {
                                 const bool wide_scale = std::abs(std::log(S_b_from_a.s)) > std::log(1.55);
                                 const Sim3 S_a_from_b = S_b_from_a.inverse();
                                 std::vector<double> errs_b, errs_a;
+                                Eigen::Vector3d sim3_bearing_sum = Eigen::Vector3d::Zero();
+                                size_t sim3_bearing_cnt = 0;
                                 for (size_t oi = 0; oi < sim3_obs.size(); ++oi) {
                                     Eigen::Vector2d uvb;
                                     const Eigen::Vector3d p_a = kfa->pose_cw * sim3_obs[oi].point_b;
-                                    if (camera_.projectRig(sim3_obs[oi].sensor_a, S_b_from_a * p_a, uvb, true)) {
+                                    const Eigen::Vector3d p_b_pred = S_b_from_a * p_a;
+                                    if (camera_.projectRig(sim3_obs[oi].sensor_a, p_b_pred, uvb, true)) {
                                         const double e = (uvb - sim3_obs[oi].pixel_a).norm();
-                                        if (e <= 4.0)
+                                        if (e <= 4.0) {
                                             errs_b.push_back(e);
+                                            if (camera_.isRig()) {
+                                                const double pn = p_b_pred.norm();
+                                                if (std::isfinite(pn) && pn > 1e-4) {
+                                                    sim3_bearing_sum += p_b_pred / pn;
+                                                    ++sim3_bearing_cnt;
+                                                }
+                                            }
+                                        }
                                     }
                                     Eigen::Vector2d uva;
                                     const Eigen::Vector3d p_b = kfb->pose_cw * sim3_obs[oi].point_a;
@@ -6797,8 +6886,16 @@ namespace lfs::slam::engine {
                                     std::nth_element(errs_b.begin(), errs_b.begin() + errs_b.size() / 2, errs_b.end());
                                     std::nth_element(errs_a.begin(), errs_a.begin() + errs_a.size() / 2, errs_a.end());
                                     if (errs_b[errs_b.size() / 2] <= max_med &&
-                                        errs_a[errs_a.size() / 2] <= max_med)
-                                        seed_ok = true;
+                                        errs_a[errs_a.size() / 2] <= max_med) {
+                                        const double sim3_rbar =
+                                            (sim3_bearing_cnt > 0)
+                                                ? (sim3_bearing_sum.norm() / double(sim3_bearing_cnt))
+                                                : 0.0;
+                                        if (rig_narrow_cone_reject(S_b_from_a, sim3_rbar))
+                                            narrow_cone_rejected = true;
+                                        else
+                                            seed_ok = true;
+                                    }
                                 }
                             } else if (seed_inliers >= 20) {
                                 LOG_INFO("Deferred loop seed rejected by scale/inliers: kf {} <-> kf {} (inliers={}, s={:.3f})",
@@ -6806,7 +6903,7 @@ namespace lfs::slam::engine {
                             }
                         }
                     }
-                    if (!seed_ok && cnt >= 26 && spread >= 145.0 * enrich_res_scale) {
+                    if (!seed_ok && !narrow_cone_rejected && cnt >= 26 && spread >= 145.0 * enrich_res_scale) {
                         // Estimate actual relative scale s_ba = depth_in_kfb / depth_in_pnp
                         // instead of hardcoding s = 1.0 (which tears drifted monocular loops).
                         std::vector<double> point_scales;
@@ -6876,14 +6973,25 @@ namespace lfs::slam::engine {
                             std::vector<double> fwd_errs, rev_errs;
                             fwd_errs.reserve(cnt);
                             rev_errs.reserve(point_scales.size());
+                            Eigen::Vector3d pnp_seed_bearing_sum = Eigen::Vector3d::Zero();
+                            size_t pnp_seed_bearing_cnt = 0;
                             for (size_t m = 0; m < pnp_obs.size(); ++m) {
                                 if (!pnp.inliers[m])
                                     continue;
+                                const Eigen::Vector3d p_fwd = pnp.pose_cw * pnp_obs[m].world;
                                 Eigen::Vector2d uvb;
-                                if (camera_.projectRig(pnp_obs[m].sensor, pnp.pose_cw * pnp_obs[m].world, uvb, true)) {
+                                if (camera_.projectRig(pnp_obs[m].sensor, p_fwd, uvb, true)) {
                                     const double ef = (uvb - pnp_obs[m].pixel).norm();
-                                    if (ef <= 4.5)
+                                    if (ef <= 4.5) {
                                         fwd_errs.push_back(ef);
+                                        if (camera_.isRig()) {
+                                            const double pn = p_fwd.norm();
+                                            if (std::isfinite(pn) && pn > 1e-4) {
+                                                pnp_seed_bearing_sum += p_fwd / pn;
+                                                ++pnp_seed_bearing_cnt;
+                                            }
+                                        }
+                                    }
                                 }
                                 const auto [ia, ib] = pnp_match_pairs[m];
                                 const uint32_t lmb = kfb->landmark_ids[ib];
@@ -6891,8 +6999,10 @@ namespace lfs::slam::engine {
                                     continue;
                                 if (const auto pb = map_.getLandmark(lmb)) {
                                     const Eigen::Vector3d p_b = kfb->pose_cw * pb->position;
+                                    const unsigned sa =
+                                        camera_.effectiveSensor(kfa->observations[ia].sensor, kfa->mono_camera_index);
                                     Eigen::Vector2d uva;
-                                    if (camera_.projectRig(kfa->observations[ia].sensor, cand_S_inv * p_b, uva, true)) {
+                                    if (camera_.projectRig(sa, cand_S_inv * p_b, uva, true)) {
                                         const double er = (uva - kfa->observations[ia].pixel).norm();
                                         if (er <= 6.0)
                                             rev_errs.push_back(er);
@@ -6909,9 +7019,17 @@ namespace lfs::slam::engine {
                                 std::nth_element(rev_errs.begin(), rev_errs.begin() + rev_errs.size() / 2, rev_errs.end());
                                 if (fwd_errs[fwd_errs.size() / 2] <= max_fwd_med &&
                                     rev_errs[rev_errs.size() / 2] <= max_rev_med) {
-                                    S_b_from_a = cand_S;
-                                    seed_inliers = cnt;
-                                    seed_ok = true;
+                                    const double pnp_seed_rbar =
+                                        (pnp_seed_bearing_cnt > 0)
+                                            ? (pnp_seed_bearing_sum.norm() / double(pnp_seed_bearing_cnt))
+                                            : 0.0;
+                                    if (rig_narrow_cone_reject(cand_S, pnp_seed_rbar)) {
+                                        narrow_cone_rejected = true;
+                                    } else {
+                                        S_b_from_a = cand_S;
+                                        seed_inliers = cnt;
+                                        seed_ok = true;
+                                    }
                                 }
                             } else if (cnt >= 35) {
                                 LOG_INFO("P3P loop seed rejected by bidirectional reproj: kf {} <-> kf {} "
@@ -6931,10 +7049,16 @@ namespace lfs::slam::engine {
                                                uint32_t(matches.size()), uint32_t(seed_inliers)});
                         continue;
                     }
-                    if (severe_disagreement)
+                    if (severe_disagreement || narrow_cone_rejected)
                         continue;
                 }
                 if (rot_diff_deg > 25.0 || center_diff > 0.55 * median_depth)
+                    continue;
+                // Same narrow-cone symmetry guard for direct P3P fusion when the seed branch is
+                // skipped (e.g., polish passes where loop_seeds == nullptr). Uses raw pose
+                // disagreement (before gimbal/GPS prior damping) to match rig_narrow_cone_reject.
+                if (camera_.isRig() && pnp_rbar > kRigNarrowConeRbar &&
+                    (raw_rot_diff_deg > kRigNarrowConeRotDeg || raw_center_diff > kRigNarrowConeTransRatio * median_depth))
                     continue;
 
                 size_t added_here = 0;
@@ -6950,8 +7074,9 @@ namespace lfs::slam::engine {
                     if (!pa)
                         continue;
                     const auto& ob = kfb->observations[ib];
+                    const unsigned sb = camera_.effectiveSensor(ob.sensor, kfb->mono_camera_index);
                     Eigen::Vector2d uvb;
-                    if (!camera_.projectRig(ob.sensor, pnp.pose_cw * pa->position, uvb, true) ||
+                    if (!camera_.projectRig(sb, pnp.pose_cw * pa->position, uvb, true) ||
                         (uvb - ob.pixel).squaredNorm() > 16.0)
                         continue;
                     if (lmb == 0) {
@@ -6962,8 +7087,9 @@ namespace lfs::slam::engine {
                         const auto pb = map_.getLandmark(lmb);
                         if (pb) {
                             const auto& oa = kfa->observations[ia];
+                            const unsigned sa = camera_.effectiveSensor(oa.sensor, kfa->mono_camera_index);
                             Eigen::Vector2d uva;
-                            const bool ok_b = camera_.projectRig(oa.sensor, kfa->pose_cw * pb->position, uva, true) &&
+                            const bool ok_b = camera_.projectRig(sa, kfa->pose_cw * pb->position, uva, true) &&
                                               (uva - oa.pixel).squaredNorm() <= 2500.0;
                             if (ok_b) {
                                 if (pa->observations.size() >= pb->observations.size())
@@ -6989,10 +7115,12 @@ namespace lfs::slam::engine {
                 const uint32_t lmb = kfb->landmark_ids[ib];
                 const auto& oa = kfa->observations[ia];
                 const auto& ob = kfb->observations[ib];
+                const unsigned sa = camera_.effectiveSensor(oa.sensor, kfa->mono_camera_index);
+                const unsigned sb = camera_.effectiveSensor(ob.sensor, kfb->mono_camera_index);
                 if (lma != 0 && lmb == 0) {
                     if (const auto lm = map_.getLandmark(lma)) {
                         Eigen::Vector2d uv;
-                        if (camera_.projectRig(ob.sensor, kfb->pose_cw * lm->position, uv, true) &&
+                        if (camera_.projectRig(sb, kfb->pose_cw * lm->position, uv, true) &&
                             (uv - ob.pixel).squaredNorm() <= merge_gate_sq) {
                             map_.addObservation(kfb->id, uint32_t(ib), lma);
                             map_.updateLandmarkGeometry(*lm);
@@ -7003,7 +7131,7 @@ namespace lfs::slam::engine {
                 } else if (lmb != 0 && lma == 0) {
                     if (const auto lm = map_.getLandmark(lmb)) {
                         Eigen::Vector2d uv;
-                        if (camera_.projectRig(oa.sensor, kfa->pose_cw * lm->position, uv, true) &&
+                        if (camera_.projectRig(sa, kfa->pose_cw * lm->position, uv, true) &&
                             (uv - oa.pixel).squaredNorm() <= merge_gate_sq) {
                             map_.addObservation(kfa->id, uint32_t(ia), lmb);
                             map_.updateLandmarkGeometry(*lm);
@@ -7016,9 +7144,9 @@ namespace lfs::slam::engine {
                     const auto pb = map_.getLandmark(lmb);
                     if (pa && pb) {
                         Eigen::Vector2d uva, uvb;
-                        const bool ok_a = camera_.projectRig(ob.sensor, kfb->pose_cw * pa->position, uvb, true) &&
+                        const bool ok_a = camera_.projectRig(sb, kfb->pose_cw * pa->position, uvb, true) &&
                                           (uvb - ob.pixel).squaredNorm() <= merge_gate_sq;
-                        const bool ok_b = camera_.projectRig(oa.sensor, kfa->pose_cw * pb->position, uva, true) &&
+                        const bool ok_b = camera_.projectRig(sa, kfa->pose_cw * pb->position, uva, true) &&
                                           (uva - oa.pixel).squaredNorm() <= merge_gate_sq;
                         if (ok_a && ok_b) {
                             if (pa->observations.size() >= pb->observations.size())
@@ -7040,8 +7168,8 @@ namespace lfs::slam::engine {
                     if (parallax_deg < 1.5 || parallax_deg > 160.0)
                         continue;
                     Eigen::Vector2d uva, uvb;
-                    if (!camera_.projectRig(oa.sensor, kfa->pose_cw * tri.position, uva, true) ||
-                        !camera_.projectRig(ob.sensor, kfb->pose_cw * tri.position, uvb, true))
+                    if (!camera_.projectRig(sa, kfa->pose_cw * tri.position, uva, true) ||
+                        !camera_.projectRig(sb, kfb->pose_cw * tri.position, uvb, true))
                         continue;
                     if ((uva - oa.pixel).squaredNorm() > 6.25 || (uvb - ob.pixel).squaredNorm() > 6.25)
                         continue;
@@ -7091,7 +7219,9 @@ namespace lfs::slam::engine {
                             continue;
                         if (const auto lm = map_.getLandmark(lm_id)) {
                             Eigen::Vector2d uv;
-                            if (camera_.projectRig(kf->observations[i].sensor, kf->pose_cw * lm->position, uv, false) &&
+                            if (camera_.projectRig(
+                                    camera_.effectiveSensor(kf->observations[i].sensor, kf->mono_camera_index),
+                                    kf->pose_cw * lm->position, uv, false) &&
                                 (uv - kf->observations[i].pixel).squaredNorm() <= 144.0)
                                 ++valid;
                         }
@@ -7273,7 +7403,8 @@ namespace lfs::slam::engine {
                     if (!lm)
                         continue;
                     const auto& obs = kf->observations[obs_idx];
-                    pnp_obs.push_back({lm->position, obs.rig_dir, obs.pixel, obs.sensor, int(obs_idx)});
+                    pnp_obs.push_back({lm->position, obs.rig_dir, obs.pixel,
+                                       camera_.effectiveSensor(obs.sensor, kf->mono_camera_index), int(obs_idx)});
                     lm_ids.push_back(lm_pair.first);
                 }
                 const auto pnp = solvePnpRansac(camera_, pnp_obs, 3.5, 220, 0x524550ULL ^ uint64_t(kf->id));
@@ -7283,7 +7414,9 @@ namespace lfs::slam::engine {
                     for (size_t k = 0; k < pnp_obs.size(); ++k) {
                         const auto& obs = kf->observations[pnp_obs[k].obs_index];
                         const double iv = 1.0 / std::max(0.25, double(obs.sigma_px) * double(obs.sigma_px));
-                        pose_obs.push_back({pnp_obs[k].world, obs.pixel, obs.sensor, iv, !pnp.inliers[k]});
+                        pose_obs.push_back({pnp_obs[k].world, obs.pixel,
+                                            camera_.effectiveSensor(obs.sensor, kf->mono_camera_index), iv,
+                                            !pnp.inliers[k]});
                     }
                     const auto opt = optimizePoseOnly(camera_, pnp.pose_cw, pose_obs, std::nullopt, 10);
                     double min_nbr_ang = 180.0;
@@ -7334,7 +7467,10 @@ namespace lfs::slam::engine {
                                 continue;
                             const auto lm = map_.getLandmark(lm_id);
                             Eigen::Vector2d uv;
-                            if (!lm || !camera_.projectRig(kf->observations[oi].sensor, kf->pose_cw * lm->position, uv, false) ||
+                            if (!lm ||
+                                !camera_.projectRig(
+                                    camera_.effectiveSensor(kf->observations[oi].sensor, kf->mono_camera_index),
+                                    kf->pose_cw * lm->position, uv, false) ||
                                 (uv - kf->observations[oi].pixel).squaredNorm() > 144.0) {
                                 map_.removeObservation(kf->id, oi);
                             }
@@ -7525,7 +7661,8 @@ namespace lfs::slam::engine {
                     const auto& o = kf->observations[obs_idx];
                     const SE3 T_wc = kf->pose_cw.inverse();
                     views.push_back({kf_id, obs_idx, kf->pose_cw, T_wc * o.rig_origin,
-                                     o.rig_origin, o.rig_dir, o.pixel, o.sensor});
+                                     o.rig_origin, o.rig_dir, o.pixel,
+                                     static_cast<uint8_t>(camera_.effectiveSensor(o.sensor, kf->mono_camera_index))});
                 }
                 if (views.size() < 2) {
                     map_.eraseLandmark(lm_id, 2);
@@ -7749,17 +7886,19 @@ namespace lfs::slam::engine {
                 const uint32_t lmb = kfb->landmark_ids[ib];
                 const auto& oa = kfa->observations[ia];
                 const auto& ob = kfb->observations[ib];
+                const unsigned sa = camera_.effectiveSensor(oa.sensor, kfa->mono_camera_index);
+                const unsigned sb = camera_.effectiveSensor(ob.sensor, kfb->mono_camera_index);
                 if (lma != 0) {
                     if (const auto lm = map_.getLandmark(lma)) {
                         Eigen::Vector2d uv;
-                        if (camera_.projectRig(ob.sensor, kfb->pose_cw * lm->position, uv, true) &&
+                        if (camera_.projectRig(sb, kfb->pose_cw * lm->position, uv, true) &&
                             (uv - ob.pixel).squaredNorm() <= 6.25)
                             ++pair_inliers;
                     }
                 } else if (lmb != 0) {
                     if (const auto lm = map_.getLandmark(lmb)) {
                         Eigen::Vector2d uv;
-                        if (camera_.projectRig(oa.sensor, kfa->pose_cw * lm->position, uv, true) &&
+                        if (camera_.projectRig(sa, kfa->pose_cw * lm->position, uv, true) &&
                             (uv - oa.pixel).squaredNorm() <= 6.25)
                             ++pair_inliers;
                     }
@@ -7773,8 +7912,8 @@ namespace lfs::slam::engine {
                         Eigen::Vector2d uva, uvb;
                         const double min_inlier_par = is_rig ? 0.8 : 0.40;
                         if (par_deg >= min_inlier_par && par_deg <= 160.0 &&
-                            camera_.projectRig(oa.sensor, kfa->pose_cw * tri.position, uva, true) &&
-                            camera_.projectRig(ob.sensor, kfb->pose_cw * tri.position, uvb, true) &&
+                            camera_.projectRig(sa, kfa->pose_cw * tri.position, uva, true) &&
+                            camera_.projectRig(sb, kfb->pose_cw * tri.position, uvb, true) &&
                             (uva - oa.pixel).squaredNorm() <= kRetriGateSq &&
                             (uvb - ob.pixel).squaredNorm() <= kRetriGateSq)
                             ++pair_inliers;
@@ -7789,10 +7928,12 @@ namespace lfs::slam::engine {
                 const uint32_t lmb = kfb->landmark_ids[ib];
                 const auto& oa = kfa->observations[ia];
                 const auto& ob = kfb->observations[ib];
+                const unsigned sa = camera_.effectiveSensor(oa.sensor, kfa->mono_camera_index);
+                const unsigned sb = camera_.effectiveSensor(ob.sensor, kfb->mono_camera_index);
                 if (lma != 0 && lmb == 0) {
                     if (const auto lm = map_.getLandmark(lma)) {
                         Eigen::Vector2d uv;
-                        if (camera_.projectRig(ob.sensor, kfb->pose_cw * lm->position, uv, true) &&
+                        if (camera_.projectRig(sb, kfb->pose_cw * lm->position, uv, true) &&
                             (uv - ob.pixel).squaredNorm() <= kRetriGateSq) {
                             map_.addObservation(kfb->id, uint32_t(ib), lma);
                             touched_lms.insert(lma);
@@ -7803,7 +7944,7 @@ namespace lfs::slam::engine {
                 } else if (lmb != 0 && lma == 0) {
                     if (const auto lm = map_.getLandmark(lmb)) {
                         Eigen::Vector2d uv;
-                        if (camera_.projectRig(oa.sensor, kfa->pose_cw * lm->position, uv, true) &&
+                        if (camera_.projectRig(sa, kfa->pose_cw * lm->position, uv, true) &&
                             (uv - oa.pixel).squaredNorm() <= kRetriGateSq) {
                             map_.addObservation(kfa->id, uint32_t(ia), lmb);
                             touched_lms.insert(lmb);
@@ -7816,9 +7957,9 @@ namespace lfs::slam::engine {
                     const auto pb = map_.getLandmark(lmb);
                     if (pa && pb) {
                         Eigen::Vector2d uva, uvb;
-                        const bool ok_a = camera_.projectRig(ob.sensor, kfb->pose_cw * pa->position, uvb, true) &&
+                        const bool ok_a = camera_.projectRig(sb, kfb->pose_cw * pa->position, uvb, true) &&
                                           (uvb - ob.pixel).squaredNorm() <= kRetriGateSq;
-                        const bool ok_b = camera_.projectRig(oa.sensor, kfa->pose_cw * pb->position, uva, true) &&
+                        const bool ok_b = camera_.projectRig(sa, kfa->pose_cw * pb->position, uva, true) &&
                                           (uva - oa.pixel).squaredNorm() <= kRetriGateSq;
                         if (ok_a && ok_b) {
                             const uint32_t keep = pa->observations.size() >= pb->observations.size() ? lma : lmb;
@@ -7841,8 +7982,8 @@ namespace lfs::slam::engine {
                     if (par_deg < 0.40 || par_deg > 160.0)
                         continue;
                     Eigen::Vector2d uva, uvb;
-                    if (!camera_.projectRig(oa.sensor, kfa->pose_cw * tri.position, uva, true) ||
-                        !camera_.projectRig(ob.sensor, kfb->pose_cw * tri.position, uvb, true))
+                    if (!camera_.projectRig(sa, kfa->pose_cw * tri.position, uva, true) ||
+                        !camera_.projectRig(sb, kfb->pose_cw * tri.position, uvb, true))
                         continue;
                     if ((uva - oa.pixel).squaredNorm() > kRetriGateSq ||
                         (uvb - ob.pixel).squaredNorm() > kRetriGateSq)
@@ -8062,14 +8203,15 @@ namespace lfs::slam::engine {
                         if (!okf || obs_idx >= okf->observations.size())
                             continue;
                         const auto& obs = okf->observations[obs_idx];
+                        const unsigned s = camera_.effectiveSensor(obs.sensor, okf->mono_camera_index);
                         Eigen::Vector2d uv_chk;
-                        if (!camera_.projectRig(obs.sensor, okf->pose_cw * lm->position, uv_chk, false) ||
+                        if (!camera_.projectRig(s, okf->pose_cw * lm->position, uv_chk, false) ||
                             (uv_chk - obs.pixel).squaredNorm() > pre_ba_max_err_sq) {
                             pre_ba_outliers.emplace_back(okf_id, obs_idx);
                             continue;
                         }
                         const double iv = 1.0 / std::max(0.25, double(obs.sigma_px) * double(obs.sigma_px));
-                        ba_edges.push_back({it->second, pidx, obs_idx, obs.sensor, obs.pixel, iv, false});
+                        ba_edges.push_back({it->second, pidx, obs_idx, s, obs.pixel, iv, false});
                     }
                 }
 
@@ -8555,9 +8697,10 @@ namespace lfs::slam::engine {
                             if (!kf || kf->erased || obs_idx >= kf->observations.size())
                                 continue;
                             const auto& obs = kf->observations[obs_idx];
+                            const unsigned s = camera_.effectiveSensor(obs.sensor, kf->mono_camera_index);
                             Eigen::Vector2d uv;
                             Eigen::Matrix<double, 2, 3> J_proj;
-                            if (!camera_.projectRigWithJacobian(obs.sensor, kf->pose_cw * X, uv, J_proj, false))
+                            if (!camera_.projectRigWithJacobian(s, kf->pose_cw * X, uv, J_proj, false))
                                 continue;
                             const Eigen::Vector2d r = uv - obs.pixel;
                             const double iv = 1.0 / std::max(0.25, double(obs.sigma_px) * double(obs.sigma_px));
@@ -8736,9 +8879,10 @@ namespace lfs::slam::engine {
                                 if (!okf || okf->erased || obs_idx >= okf->observations.size())
                                     continue;
                                 const auto& oo = okf->observations[obs_idx];
+                                const unsigned s = camera_.effectiveSensor(oo.sensor, okf->mono_camera_index);
                                 Eigen::Vector2d uv;
                                 Eigen::Matrix<double, 2, 3> Jp;
-                                if (!camera_.projectRigWithJacobian(oo.sensor, okf->pose_cw * X, uv, Jp, false))
+                                if (!camera_.projectRigWithJacobian(s, okf->pose_cw * X, uv, Jp, false))
                                     continue;
                                 const Eigen::Vector2d r = uv - oo.pixel;
                                 const double iv = 1.0 / std::max(0.25, double(oo.sigma_px) * double(oo.sigma_px));
@@ -8800,17 +8944,18 @@ namespace lfs::slam::engine {
                                 lm_pos = lm->position;
                             }
                             const auto& o = c.kf->observations[oi];
+                            const unsigned s = camera_.effectiveSensor(o.sensor, c.kf->mono_camera_index);
                             Eigen::Vector2d uv_chk;
-                            if (!camera_.projectRig(o.sensor, rk.pose_cw * lm_pos, uv_chk, false) ||
+                            if (!camera_.projectRig(s, rk.pose_cw * lm_pos, uv_chk, false) ||
                                 (uv_chk - o.pixel).squaredNorm() > 400.0)
                                 continue;
-                            const double h = double(std::max(1, camera_.height(o.sensor)));
-                            const Eigen::Matrix3d& R_sr = camera_.R_sr(o.sensor);
+                            const double h = double(std::max(1, camera_.height(s)));
+                            const Eigen::Matrix3d& R_sr = camera_.R_sr(s);
                             rk.obs.push_back({
                                 lm_pos,
                                 (R_sr * o.rig_dir).normalized(),
                                 o.pixel.y() / h - 0.5,
-                                o.sensor,
+                                s,
                                 1.0 / std::max(0.25, double(o.sigma_px) * double(o.sigma_px)),
                             });
                         }
@@ -8901,14 +9046,15 @@ namespace lfs::slam::engine {
                                     continue;
                                 const Eigen::Vector3d w_rig = vi_state.R_rig_imu * wit->second;
                                 for (auto& obs : kf->observations) {
-                                    const double h = double(std::max(1, camera_.height(obs.sensor)));
+                                    const unsigned s = camera_.effectiveSensor(obs.sensor, kf->mono_camera_index);
+                                    const double h = double(std::max(1, camera_.height(s)));
                                     const double dt_row = best_tr * (obs.pixel.y() / h - 0.5);
-                                    const Eigen::Matrix3d& R_sr = camera_.R_sr(obs.sensor);
+                                    const Eigen::Matrix3d& R_sr = camera_.R_sr(s);
                                     const Eigen::Vector3d b_raw = R_sr * obs.rig_dir;
                                     const Eigen::Vector3d w_s = R_sr * w_rig;
                                     const Eigen::Vector3d b_gs = (expSO3(w_s * dt_row) * b_raw).normalized();
                                     Eigen::Vector2d uv_gs;
-                                    if (camera_.projectSensor(obs.sensor, b_gs, uv_gs, true)) {
+                                    if (camera_.projectSensor(s, b_gs, uv_gs, true)) {
                                         obs.pixel = uv_gs;
                                         obs.rig_dir = (R_sr.transpose() * b_gs).normalized();
                                         ++deskewed_obs;
@@ -9194,8 +9340,10 @@ namespace lfs::slam::engine {
                     if (lm_id == 0)
                         continue;
                     if (const auto lm = map_.getLandmark(lm_id)) {
+                        const unsigned s =
+                            camera_.effectiveSensor(kf->observations[i].sensor, kf->mono_camera_index);
                         Eigen::Vector2d uv;
-                        if (camera_.projectRig(kf->observations[i].sensor, kf->pose_cw * lm->position, uv, false) &&
+                        if (camera_.projectRig(s, kf->pose_cw * lm->position, uv, false) &&
                             (uv - kf->observations[i].pixel).squaredNorm() <= 144.0)
                             ++valid;
                     }

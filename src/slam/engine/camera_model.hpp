@@ -184,6 +184,9 @@ namespace lfs::slam::engine {
         [[nodiscard]] bool isRig() const { return is_rig_; }
         [[nodiscard]] bool isMultiCameraRig() const { return is_rig_ && multi_camera_rig_; }
         [[nodiscard]] unsigned sensorCount() const { return sensor_count_; }
+        [[nodiscard]] unsigned effectiveSensor(unsigned obs_sensor, uint8_t mono_camera_index) const {
+            return is_rig_ ? obs_sensor : unsigned(mono_camera_index);
+        }
         [[nodiscard]] size_t monoCameraCount() const { return is_rig_ ? 0 : mono_count_.load(std::memory_order_acquire); }
         [[nodiscard]] bool usesSensor(unsigned s) const {
             return is_rig_ ? (s < sensor_count_ && s < sensor_active_.size() && sensor_active_[s])

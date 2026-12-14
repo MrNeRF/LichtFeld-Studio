@@ -1969,8 +1969,9 @@ namespace lfs::slam {
                         if (!kf || kf->erased || obs_idx >= kf->observations.size())
                             continue;
                         const auto& obs = kf->observations[obs_idx];
+                        const unsigned s = p.camera.effectiveSensor(obs.sensor, kf->mono_camera_index);
                         Eigen::Vector2d uv;
-                        if (p.camera.projectRig(obs.sensor, kf->pose_cw * lm->position, uv, true)) {
+                        if (p.camera.projectRig(s, kf->pose_cw * lm->position, uv, true)) {
                             const double e = (uv - obs.pixel).norm();
                             if (std::isfinite(e))
                                 reproj_errs.push_back(e);

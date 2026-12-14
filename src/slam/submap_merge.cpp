@@ -408,11 +408,19 @@ namespace lfs::slam {
                 std::lock_guard lock(target_map.mutex);
                 target_camera = engine::CameraModel::fromMono(unified);
                 for (const uint32_t kid : target_map.keyframe_order) {
-                    if (const auto kf = target_map.getKeyframe(kid); kf && !kf->erased)
+                    if (const auto kf = target_map.getKeyframe(kid); kf && !kf->erased) {
                         kf->mono_camera_index = 0;
+                        // Keep mono obs.sensor synchronized with mono_camera_index; mono keyframes
+                        // always index their spatial lookup table through grids[0].
+                        for (auto& obs : kf->observations)
+                            obs.sensor = 0;
+                    }
                 }
-                for (auto& rec : target_map.trajectory)
+                for (auto& rec : target_map.trajectory) {
                     rec.mono_camera_index = 0;
+                    for (auto& a : rec.anchors)
+                        a.sensor = 0;
+                }
                 reprojectKeyframeBearings(target_map, target_camera);
                 target_map.bumpGeometryVersion();
             }
@@ -1560,6 +1568,10 @@ namespace lfs::slam {
                     if (!target_camera.isRig()) {
                         if (auto it = cam_idx_remap.find(old_kf->mono_camera_index); it != cam_idx_remap.end())
                             new_kf->mono_camera_index = it->second;
+                        // Keep mono obs.sensor synchronized with mono_camera_index; mono keyframes
+                        // keep their prebuilt spatial grid in grids[0].
+                        for (auto& obs : new_kf->observations)
+                            obs.sensor = new_kf->mono_camera_index;
                     }
                     new_kf->landmark_ids.assign(old_kf->observations.size(), 0);
                     new_kf->covisibility.clear();
@@ -1675,6 +1687,8 @@ namespace lfs::slam {
                             if (const auto lit = lm_id_remap.find(lid); lit != lm_id_remap.end()) {
                                 auto copy = a;
                                 copy.lm_id = lit->second;
+                                if (!target_camera.isRig())
+                                    copy.sensor = new_cam;
                                 remapped_anchors.push_back(copy);
                             }
                         }
