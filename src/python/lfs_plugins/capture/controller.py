@@ -131,6 +131,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.capture_path = ""
         self.resolved_slam_path = ""
         self.calibration_path = ""
+        self._pending_calibration_path: str | None = None
+        self.calibration_info: dict = {}
+        self.calibration_error = ""
         self.dropped_mask_paths: list[str] = []
         self.video_paths: list[str] = []
         self.clips: list[dict[str, Any]] = []
@@ -706,6 +709,38 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         first, stop = span
         return sum(first <= frame < stop for frame in self.kept_indices()), stop - first
 
+    def _refresh_calibration(self) -> None:
+        self.calibration_info = {}
+        self.calibration_error = ""
+        if self.calibration_path and self.source is not None and not self.loading:
+            paths = self.video_paths or [self.resolved_slam_path or self.capture_path]
+            try:
+                self.calibration_info = lf.slam._resolve_rig_calibration(self.calibration_path, paths)
+            except Exception as error:
+                self.calibration_error = str(error)
+
+    def set_calibration(self, path: str) -> None:
+        if (self._people_range is not None or self.slam_in_progress()
+                or self.handoff_phase in ("exporting", "loading", "settling")):
+            self.error = lf.ui.tr("capture.err_source_busy")
+            self.touch()
+            return
+        path = os.path.abspath(logical_path(str(path))) if str(path).strip() else ""
+        if self.loading:
+            self._pending_calibration_path = path
+        else:
+            self.calibration_path = path
+            self._refresh_calibration()
+        self.touch()
+
+    def display_calibration_path(self) -> str:
+        return self.calibration_path if self._pending_calibration_path is None else self._pending_calibration_path
+
+    def calibration_mapping(self) -> str:
+        paths = self.video_paths or [self.resolved_slam_path or self.capture_path]
+        return "\n".join(f"{camera} -> {os.path.basename(path)}"
+                         for camera, path in zip(self.calibration_info.get("cameras", ()), paths))
+
     def open(self, path: str | Sequence[str], *, initial_stage: int = 1, auto_start: bool = False,
              output_path: str = "", calibration_path: str = "",
              mask_paths: Sequence[str] = (), video_paths_only: bool = False,
@@ -713,13 +748,15 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         # Allow dropping calibration JSON and/or mask files onto an already-loaded Capture session
         # without resetting the active video list.
         has_primary = bool(path) if not isinstance(path, (list, tuple)) else any(str(p).strip() for p in path)
-        if not has_primary and self.capture_path:
+        if not has_primary and calibration_path:
+            self.set_calibration(calibration_path)
+        if not has_primary and (self.capture_path or calibration_path):
+            if not mask_paths:
+                return
             if self.source_change_blocked():
                 self.error = lf.ui.tr("capture.err_source_busy")
                 self.touch()
                 return
-            if calibration_path:
-                self.calibration_path = os.path.abspath(logical_path(str(calibration_path)))
             if mask_paths:
                 for mp in mask_paths:
                     if str(mp).strip():
@@ -842,7 +879,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             return
 
         if self.source is None:
+            resolved_calib = (resolved_calib or self.calibration_path
+                              if self._pending_calibration_path is None else self._pending_calibration_path)
             self.close_capture()
+            self.calibration_path = resolved_calib
             self.capture_path = norm
             self.status[1] = "busy"
         self.loading = True
@@ -1004,12 +1044,18 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 self.error = lf.ui.tr("capture.err_open_failed").format(error=error)
             else:
                 accept(discovered)
+            if not self.loading and self._pending_calibration_path is not None:
+                self.calibration_path = self._pending_calibration_path
+                self._pending_calibration_path = None
+                self._refresh_calibration()
             changed = True
         pending_open = self._jobs.get("open")
         if pending_open is not None and pending_open[0].done():
             self._jobs.pop("open")
             job, path, remember, initial_stage, auto_start, output_path, calibration_path, mask_paths = pending_open
             previous_source = self.source
+            pending_calibration = self._pending_calibration_path
+            self._pending_calibration_path = None
             try:
                 src, meta, lenses, times, odo, first, resolved, rep, vpaths, clips = job.result()
                 duration = float(src.duration)
@@ -1042,9 +1088,12 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 if previous_source is None:
                     self.capture_path = ""
                     self.status[1] = "error"
+                if pending_calibration is not None:
+                    self.calibration_path = pending_calibration
+                    self._refresh_calibration()
             else:
                 self.capture_path = path
-                self.calibration_path = calibration_path
+                self.calibration_path = calibration_path if pending_calibration is None else pending_calibration
                 self.dropped_mask_paths = mask_paths
                 self._cli_output_path = str(output_path or "")
                 self.source = src
@@ -1067,6 +1116,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 self.circles = circles
                 self.loading = False
                 self.status[1] = "done"
+                self._refresh_calibration()
                 for stage in (2, 3, 4):
                     self.status[stage] = "ready"
                 try:

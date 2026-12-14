@@ -137,3 +137,6 @@ body { width: 100%; height: 100%; }
 .cs-clip-slots.is-reordering,
 .cs-clip-slots.is-reordering .cs-clip-slot { cursor: grabbing; }
 .cs-clip-slots.is-reordering .cs-clip-row { pointer-events: none; }
+
+.cs-source-calibration { margin-top: 6dp; }
+.cs-calibration-mapping { white-space: pre-line; }

@@ -3689,6 +3689,27 @@ TEST(MultiCameraRig, LoadMultiCameraRigCalibrationJsonAndTrackFourLensFrames) {
 
     const auto rig_opts = loadMultiCameraRigCalibration(rig_json);
     ASSERT_EQ(rig_opts.sensors.size(), 4u);
+    const std::vector<std::filesystem::path> videos{"left.mp4", "front.mp4", "back.mp4", "right.mp4"};
+    bool positional = true;
+    const auto ordered_rig = resolveMultiCameraRigCalibration(rig_json, videos, &positional);
+    ASSERT_TRUE(ordered_rig);
+    EXPECT_FALSE(positional);
+    EXPECT_EQ(ordered_rig->sensors[0].name, "left");
+    EXPECT_EQ(ordered_rig->sensors[1].name, "front");
+    EXPECT_EQ(ordered_rig->sensors[3].name, "right");
+    EXPECT_NEAR(ordered_rig->sensors[1].t_sr.z(), -0.2, 1e-6);
+    EXPECT_THROW((void)resolveMultiCameraRigCalibration(rig_json, {"front.mp4"}), std::invalid_argument);
+    EXPECT_THROW((void)resolveMultiCameraRigCalibration(rig_json, {"front.mp4", "front.mov", "back.mp4", "right.mp4"}),
+                 std::invalid_argument);
+    EXPECT_THROW((void)resolveMultiCameraRigCalibration(rig_json, {"left.mp4", "other.mp4", "back.mp4", "right.mp4"}),
+                 std::invalid_argument);
+
+    const auto positional_rig =
+        resolveMultiCameraRigCalibration(rig_json, {"a.mp4", "b.mp4", "c.mp4", "d.mp4"}, &positional);
+    ASSERT_TRUE(positional_rig);
+    EXPECT_TRUE(positional);
+    EXPECT_EQ(positional_rig->sensors.front().name, "front");
+
     const CameraModel cam = CameraModel::fromMultiCameraRig(rig_opts);
     EXPECT_EQ(cam.sensorCount(), 4u);
     EXPECT_NEAR(cam.sensorOriginInRig(0).z(), 0.2, 1e-6);

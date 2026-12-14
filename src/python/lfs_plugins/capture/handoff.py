@@ -68,13 +68,35 @@ class SlamHandoffMixin:
             self.slam_work_directory_override = path
             self.touch()
 
-    def start_slam(self) -> None:
+    def start_slam(self, *, confirmed_rig_order=None) -> None:
         if not self.can_start_slam():
             return
         if self._project_blocks_capture():
             self.error = lf.ui.tr("capture.err_slam_prepared_project_open")
             self.touch()
             return
+        if self.calibration_path:
+            self._refresh_calibration()
+            if self.calibration_error:
+                self.error = lf.ui.tr("capture.err_slam_start_failed").format(error=self.calibration_error)
+                self.touch()
+                return
+            if self.calibration_info.get("positional"):
+                rig_order = (self.source, self.calibration_path, tuple(self.video_paths),
+                             tuple(self.calibration_info["cameras"]))
+                if confirmed_rig_order != rig_order:
+                    def confirm(button):
+                        if button == "capture.start_slam" and self.source is rig_order[0]:
+                            self.start_slam(confirmed_rig_order=rig_order)
+
+                    tr = lf.ui.tr
+                    lf.ui.confirm_dialog(
+                        tr("capture.pill_calibration"),
+                        tr("capture.rig_confirm_order").format(mapping=self.calibration_mapping()),
+                        ["capture.start_slam", "common.cancel"],
+                        confirm,
+                    )
+                    return
         start_time = None
         if self.clip_is_excluded(0):
             for index in range(1, len(self.clips)):

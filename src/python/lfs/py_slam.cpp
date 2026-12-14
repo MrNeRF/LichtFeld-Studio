@@ -6,6 +6,7 @@
 #include "py_slam_scene.hpp"
 #include "py_tensor.hpp"
 #include "python/python_runtime.hpp"
+#include "slam/calibration.hpp"
 #include "visualizer/core/parameter_manager.hpp"
 #include "visualizer/scene/scene_manager.hpp"
 #include <chrono>
@@ -161,6 +162,22 @@ namespace lfs::python {
 
     void register_slam(nb::module_& module) {
         module.def("_scene_epoch", &slamSceneEpoch);
+        module.def("_resolve_rig_calibration", [](const std::string& path, const std::vector<std::string>& paths) {
+            std::vector<std::filesystem::path> videos;
+            videos.reserve(paths.size());
+            for (const auto& video : paths)
+                videos.push_back(core::utf8_to_path(video));
+            bool positional = false;
+            const auto rig = slam::resolveMultiCameraRigCalibration(core::utf8_to_path(path), videos, &positional);
+            nb::dict result;
+            if (rig) {
+                nb::list names;
+                for (const auto& sensor : rig->sensors)
+                    names.append(nb::str(sensor.name.c_str()));
+                result["cameras"] = names;
+                result["positional"] = positional;
+            }
+            return result; }, nb::arg("path"), nb::arg("videos"));
         module.def("_validate_work_directory", [](const std::string& path) { (void)validateSlamWorkDirectory(path); }, nb::arg("path"));
         module.attr("MOGE_PRODUCTION_TOKENS") = lfs::core::nn::models::kMogeProductionTokens;
         module.def(

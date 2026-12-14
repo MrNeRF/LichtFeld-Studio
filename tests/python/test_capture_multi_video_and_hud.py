@@ -26,7 +26,7 @@ def capture_modules():
     package.__path__ = [str(ROOT / "src" / "python" / "lfs_plugins")]
     fake_lf = SimpleNamespace(
         has_scene=lambda: False,
-        slam=SimpleNamespace(_scene_epoch=lambda: 1),
+        slam=SimpleNamespace(_scene_epoch=lambda: 1, _resolve_rig_calibration=lambda *_: {}),
         ui=SimpleNamespace(
             Panel=object,
             PanelSpace=SimpleNamespace(VIEWPORT_OVERLAY=0),
@@ -1492,7 +1492,7 @@ def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_module
         def set_visual_options(self, _):
             pass
 
-    fake_lf.slam = SimpleNamespace(Session=FakeSession, ScenePublisher=FakePublisher,
+    fake_lf.slam = SimpleNamespace(_resolve_rig_calibration=lambda *_: {}, Session=FakeSession, ScenePublisher=FakePublisher,
                                      _validate_work_directory=Mock())
     fake_lf.capture.CaptureMaskSpec = lambda: SimpleNamespace()
     fake_lf.ui.set_panel_enabled = lambda *_: None
@@ -1536,6 +1536,59 @@ def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_module
     assert kwargs["capture_range"] is ctrl.capture_range
     assert kwargs.get("auto_order_clips", True) is (not excluded)
     assert kwargs.get("start_time", 0.0) == (2.5 if 0 in excluded else 0.0)
+
+
+def test_capture_retains_calibration_before_and_during_video_load(capture_modules, tmp_path):
+    ctrl = capture_modules.controller.CaptureController()
+    first = str(tmp_path / "first.json")
+    latest = str(tmp_path / "latest.json")
+    ctrl.open("", calibration_path=first)
+    assert ctrl.calibration_path == first
+    assert ctrl.display_calibration_path() == first
+
+    ctrl.loading = True
+    ctrl.open("", calibration_path=latest)
+    assert ctrl.calibration_path == first
+    assert ctrl.display_calibration_path() == latest
+    assert not ctrl.error
+
+
+def test_capture_requires_confirmation_for_positional_rig(capture_modules, tmp_path):
+    ctrl = capture_modules.controller.CaptureController()
+    lf = capture_modules.lf
+    ctrl.source = object()
+    ctrl.capture_path = "a.mp4"
+    ctrl.video_paths = ["a.mp4", "b.mp4"]
+    ctrl.calibration_path = str(tmp_path / "rig.json")
+    ctrl.build_mask_spec = Mock()
+    lf.ui.confirm_dialog = Mock()
+    lf.slam._resolve_rig_calibration = Mock(return_value={"cameras": ["cam0", "cam1"], "positional": True})
+    lf.slam.Session = Mock()
+    lf.slam.ScenePublisher = Mock()
+    ctrl._sync_timeline_dock = Mock()
+
+    ctrl.start_slam()
+    lf.slam.Session.assert_not_called()
+    _, _, buttons, confirm = lf.ui.confirm_dialog.call_args.args
+    assert buttons == ["capture.start_slam", "common.cancel"]
+    confirm("common.cancel")
+    lf.slam.Session.assert_not_called()
+
+    confirm("capture.start_slam")
+    lf.slam.Session.return_value.start.assert_called_once()
+    assert lf.slam.Session.return_value.start.call_args.kwargs["videos"] == ["a.mp4", "b.mp4"]
+
+
+def test_capture_rig_rejects_invalid_mapping_before_start(capture_modules, tmp_path):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.capture_path = "front.mp4"
+    ctrl.calibration_path = str(tmp_path / "rig.json")
+    capture_modules.lf.slam._resolve_rig_calibration = Mock(side_effect=ValueError("Invalid pairing"))
+    capture_modules.lf.slam.Session = Mock()
+    ctrl.start_slam()
+    capture_modules.lf.slam.Session.assert_not_called()
+    assert ctrl.calibration_error == "Invalid pairing"
 
 
 def test_capture_mixed_drop_forwards_calibration_and_masks(capture_modules, tmp_path):
@@ -1599,6 +1652,7 @@ def test_capture_mixed_drop_forwards_calibration_and_masks(capture_modules, tmp_
 
     fake_lf.get_scene = lambda: None
     fake_lf.slam = SimpleNamespace(
+        _resolve_rig_calibration=lambda *_: {},
         Session=FakeSession,
         ScenePublisher=FakePublisher,
         classify_capture_drop=fake_classify,
@@ -1627,10 +1681,13 @@ def test_capture_mixed_drop_forwards_calibration_and_masks(capture_modules, tmp_
     ctrl.pool = SimpleNamespace(submit=lambda *_a: job)
     ctrl.request_frame_decode = Mock()
     ctrl.open([str(v1), str(v2), str(calib), str(mask_png), str(mask_dir)])
-    assert ctrl.calibration_path == "" and ctrl.loading
+    assert ctrl.display_calibration_path() == str(calib.resolve()) and ctrl.loading
+    queued = tmp_path / "queued.json"
+    ctrl.open("", calibration_path=str(queued))
+    assert ctrl.display_calibration_path() == str(queued.resolve())
     assert ctrl._poll_jobs()
 
-    assert ctrl.calibration_path == str(calib.resolve())
+    assert ctrl.calibration_path == str(queued.resolve())
     assert ctrl.video_paths == paths
     assert len(ctrl.dropped_mask_paths) == 2
 
