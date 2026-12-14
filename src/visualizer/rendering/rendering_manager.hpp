@@ -96,6 +96,8 @@ namespace lfs::vis {
 
     class LFS_VIS_API RenderingManager {
     public:
+        struct VulkanMeshFrame;
+
         struct RenderContext {
             const Viewport& viewport;
             const RenderSettings& settings;
@@ -105,6 +107,7 @@ namespace lfs::vis {
             VulkanContext* vulkan_context = nullptr;
             bool deterministic_export = false;
             bool offscreen_capture = false;
+            VulkanMeshFrame* offscreen_mesh_frame = nullptr;
             bool preparing_import = false;
             core::Uuid provisional_import_node;
             bool on_screen = false; // the viewer shows the frame, so its custom effects count as displayed

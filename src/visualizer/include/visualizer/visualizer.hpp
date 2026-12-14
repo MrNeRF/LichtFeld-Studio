@@ -8,6 +8,7 @@
 #include "core/export.hpp"
 #include "core/nn/weight_file.hpp"
 #include "io/project_chapters.hpp"
+#include <glm/vec2.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +24,7 @@
 
 namespace lfs::core {
     class Scene;
+    class Tensor;
 }
 
 namespace lfs::core::param {
@@ -226,6 +228,8 @@ namespace lfs::vis {
         virtual RenderingManager* getRenderingManager() = 0;
 
         virtual bool postWork(WorkItem work) = 0;
+        // Viewer-thread capture. An empty result means the composited path is ineligible.
+        virtual std::shared_ptr<core::Tensor> captureOffscreenViewport(glm::ivec2) { return {}; }
         // Drain viewer-owned work while an explicit project operation waits
         // for a worker. Normal frames drain this queue from update().
         virtual bool pumpPostedWorkForProjectWrite() { return false; }

@@ -2958,8 +2958,10 @@ namespace lfs::vis {
         return true;
     }
 
-    static void publishViewportFrame(RenderingManager& rendering, const RenderingManager::VulkanFrameResult& vulkan_frame, const bool crop_to_fill) {
-        auto& interop = rendering.viewportInterop();
+    static void bindViewportFrameOutput(ViewportInteropService& interop,
+                                        const RenderingManager::VulkanFrameResult& vulkan_frame,
+                                        const RenderingManager::VulkanMeshFrame& mesh_frame,
+                                        const bool crop_to_fill) {
         // The mirrored eye has the headset's aspect ratio, not the viewport's.
         interop.setSceneImageCropToFill(crop_to_fill);
         if (vulkan_frame.external_image != VK_NULL_HANDLE) {
@@ -2994,7 +2996,6 @@ namespace lfs::vis {
         }
 
         // Splat depth -> R32_SFLOAT interop slot for the depth-blit pass.
-        const auto mesh_frame = rendering.getVulkanMeshFrame();
         if (mesh_frame.depth_blit.depth && mesh_frame.depth_blit.depth->is_valid() &&
             mesh_frame.depth_blit.depth->ndim() == 3 &&
             mesh_frame.depth_blit.depth->size(0) == 1) {
@@ -3008,25 +3009,32 @@ namespace lfs::vis {
         }
     }
 
-    std::optional<core::Tensor> VisualizerImpl::captureOffscreenViewport(const glm::ivec2 size) {
+    std::shared_ptr<core::Tensor> VisualizerImpl::captureOffscreenViewport(const glm::ivec2 size) {
         if (!isOnViewerThread() || vr_active_ || !rendering_manager_ || !window_manager_ ||
             !gui_manager_ || !scene_manager_ || size.x <= 0 || size.y <= 0) {
-            return std::nullopt;
+            return {};
         }
         auto* const context = window_manager_->getVulkanContext();
         const auto settings = rendering_manager_->getSettings();
-        if (!context || context->hasActiveFrame() ||
+        if (!context || !context->supportsOffscreenDepthCapture() ||
             !RenderingManager::viewportDepthOfFieldActive(settings, scene_manager_->hasDataset())) {
-            return std::nullopt;
+            return {};
         }
+        if (context->hasActiveFrame())
+            throw std::runtime_error("Cannot export depth of field during an active Vulkan frame");
         VkPhysicalDeviceProperties properties{};
         vkGetPhysicalDeviceProperties(context->physicalDevice(), &properties);
-        if (static_cast<std::uint32_t>(std::max(size.x, size.y)) > properties.limits.maxImageDimension2D)
-            throw std::invalid_argument("Offscreen viewport dimensions exceed the Vulkan image limit");
+        if (static_cast<std::uint32_t>(std::max(size.x, size.y)) > properties.limits.maxImageDimension2D ||
+            static_cast<std::uint32_t>(size.x) > properties.limits.maxFramebufferWidth ||
+            static_cast<std::uint32_t>(size.y) > properties.limits.maxFramebufferHeight)
+            throw std::invalid_argument("Offscreen viewport dimensions exceed the Vulkan limits");
+        if (!context->waitForSubmittedFrames())
+            throw std::runtime_error("Unable to retire Vulkan frames before the offscreen export");
 
         auto viewport = viewport_;
         viewport.windowSize = size;
         viewport.frameBufferSize = size;
+        RenderingManager::VulkanMeshFrame mesh;
         const RenderingManager::RenderContext request{
             .viewport = viewport,
             .settings = settings,
@@ -3034,24 +3042,25 @@ namespace lfs::vis {
             .scene_manager = scene_manager_.get(),
             .vulkan_context = context,
             .deterministic_export = true,
-            .offscreen_capture = true};
-        rendering_manager_->markDirty(DirtyFlag::ALL, FrameReason::AsyncCompletion);
+            .offscreen_capture = true,
+            .offscreen_mesh_frame = &mesh};
         const auto output = rendering_manager_->renderVulkanFrame(request);
-        rendering_manager_->markDirty(DirtyFlag::ALL, FrameReason::AsyncCompletion);
-        if (!output.rendered)
-            return std::nullopt;
-        publishViewportFrame(*rendering_manager_, output, false);
-        rendering_manager_->viewportInterop().prepareFrame(*context, false);
+        if (!output.rendered || output.size != size)
+            throw std::runtime_error("Unable to render the offscreen viewport at the requested size");
+        ViewportInteropService interop;
+        bindViewportFrameOutput(interop, output, mesh, false);
+        interop.prepareFrame(*context, false);
         VkClearValue clear{};
         clear.color.float32[3] = 1.f;
         VulkanContext::Frame frame{};
-        if (!context->beginOffscreenFrame({static_cast<std::uint32_t>(size.x),
-                                           static_cast<std::uint32_t>(size.y)},
-                                          clear, frame)) {
-            throw std::runtime_error(context->lastError());
-        }
         try {
-            if (!gui_manager_->recordOffscreenViewport(*context, frame))
+            if (!context->beginOffscreenFrame({static_cast<std::uint32_t>(size.x),
+                                               static_cast<std::uint32_t>(size.y)},
+                                              clear, frame)) {
+                throw std::runtime_error(context->lastError());
+            }
+            if (!gui_manager_->recordOffscreenViewport(*context, frame, interop, std::move(mesh),
+                                                       settings, viewport.getViewMatrix()))
                 throw std::runtime_error("Unable to compose the offscreen viewport with depth of field");
             auto capture = context->captureAndEndActiveFrameRgba();
             if (!capture)
@@ -3063,7 +3072,7 @@ namespace lfs::vis {
             auto* dst = rgb.ptr<std::uint8_t>();
             for (std::size_t i = 0; i < capture->rgba.size(); i += 4, dst += 3)
                 std::memcpy(dst, capture->rgba.data() + i, 3);
-            return rgb;
+            return std::make_shared<core::Tensor>(std::move(rgb));
         } catch (...) {
             context->discardOffscreenFrame();
             throw;
@@ -3404,7 +3413,8 @@ namespace lfs::vis {
                 gui_manager_->commitUiVisibilityTransitionIfFrameReady(
                     vulkan_frame.matches_viewport_extent);
             }
-            publishViewportFrame(*rendering_manager_, vulkan_frame, vr_active_);
+            bindViewportFrameOutput(rendering_manager_->viewportInterop(), vulkan_frame,
+                                    rendering_manager_->getVulkanMeshFrame(), vr_active_);
         } else if (interactive_transition_settling) {
             LOG_DEBUG("Skipping Vulkan viewport render during interactive transition settle: scene_dirty={}, gui_animation={}, input_event={}, render_work={}, store_dirty={}",
                       frame_demand.scene_dirty,

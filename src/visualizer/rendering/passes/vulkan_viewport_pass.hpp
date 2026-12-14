@@ -193,6 +193,7 @@ namespace lfs::vis {
         CameraDepthOfField camera_dof;
         bool camera_dof_enabled = false;
         bool camera_dof_depth_ready = false;
+        bool* camera_dof_recorded = nullptr;
         const VulkanContext::Frame* camera_effects_frame = nullptr;
         [[nodiscard]] bool needsComposedSceneCapture() const {
             return !mesh_items.empty() || (camera_effects_frame && camera_dof.pupil_radius > 0.0f);

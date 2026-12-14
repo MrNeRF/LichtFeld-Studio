@@ -1474,14 +1474,22 @@ namespace lfs::vis {
         return true;
     }
 
+    bool VulkanContext::supportsOffscreenDepthCapture() const {
+        return depth_sampling_supported_ && swapchain_ != VK_NULL_HANDLE &&
+               (swapchain_format_ == VK_FORMAT_B8G8R8A8_UNORM ||
+                swapchain_format_ == VK_FORMAT_B8G8R8A8_SRGB ||
+                swapchain_format_ == VK_FORMAT_R8G8B8A8_UNORM ||
+                swapchain_format_ == VK_FORMAT_R8G8B8A8_SRGB);
+    }
+
     void VulkanContext::discardOffscreenFrame() {
-        if (!offscreen_frame_)
-            return;
         // Submit recorded barriers and commands so the interop bookkeeping and
         // image lifetimes follow the same frame fence even on capture failure.
-        if (frame_active_)
+        if (offscreen_frame_ && frame_active_)
             (void)endFrame();
         offscreen_frame_ = false;
+        if (waitForRetiredFrameSubmitSerial(offscreen_last_submit_))
+            destroyOffscreenTargets();
     }
 
     bool VulkanContext::finishActiveRendering(const VkCommandBuffer command_buffer) {
@@ -2174,6 +2182,8 @@ namespace lfs::vis {
 
         vmaUnmapMemory(allocator_, staging_allocation);
         destroy_staging();
+        if (offscreen_last_submit_ == lastSuccessfulFrameSubmitSerial())
+            destroyOffscreenTargets();
         last_error_.clear();
         return capture;
     }

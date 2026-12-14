@@ -437,7 +437,7 @@ namespace lfs::vis {
                                         : !p.mesh_items.empty());
                 },
                 [this](const ViewportRecordContext& c, const VulkanViewportPassParams& p) {
-                    camera_effects_pass.record(
+                    const bool recorded = camera_effects_pass.record(
                         *context, *p.camera_effects_frame, {{c.rect_x, c.rect_y}, {c.rect_w, c.rect_h}},
                         p.camera_dof, p.depth_blit, depth_blit_pass.depthView(c.frame_slot),
                         [this](auto shader, auto descriptors, const auto& push, auto& layout, auto& pipeline) {
@@ -445,6 +445,8 @@ namespace lfs::vis {
                                                   false, PipelineVertexLayout::ScreenQuad, layout, pipeline,
                                                   VK_NULL_HANDLE, false, false);
                         });
+                    if (p.camera_dof_recorded)
+                        *p.camera_dof_recorded = recorded;
                 });
             addGraphPass(
                 "scene_capture", P::Geometry,

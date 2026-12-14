@@ -195,7 +195,8 @@ def _hdr(path, pixel):
     return str(path)
 
 
-def test_opaque_export_applies_dof_at_requested_resolution(tmp_path):
+@pytest.mark.parametrize("backend", ["3dgs", "3dgut"])
+def test_opaque_export_applies_dof_at_requested_resolution(tmp_path, backend):
     from PIL import Image
 
     model = tmp_path / "translucent-grid.ply"
@@ -204,10 +205,10 @@ def test_opaque_export_applies_dof_at_requested_resolution(tmp_path):
         _tool(endpoint, "scene_load_ply", {"path": str(model)})
         job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
         assert job["success"], job
-        _editor(endpoint, """import lichtfeld as lf
+        _editor(endpoint, f"""import lichtfeld as lf
 lf.set_camera((0, 0, 2), (0, 0, 0))
 s = lf.get_render_settings()
-s.raster_backend = "3dgut"
+s.raster_backend = {backend!r}
 s.aperture_fstop = 1.4
 s.focus_distance = 0.6
 s.lens_scene_units_per_meter = 5.0
@@ -231,6 +232,24 @@ lf.export_viewport_image({str(refocused)!r}, width=320, height=240, include_prov
 """)
         with Image.open(refocused) as image:
             assert _difference(images[1], image.convert("RGB")) > 0.1
+
+        oversized = tmp_path / "oversized.png"
+        _editor(endpoint, f"""try:
+    lf.export_viewport_image({str(oversized)!r}, width=1000000, height=240)
+except ValueError as exc:
+    assert "Vulkan limits" in str(exc), exc
+else:
+    raise AssertionError("Oversized DOF export should fail")
+""")
+        assert not oversized.exists()
+
+        repeated = tmp_path / "dof-refocused-repeat.png"
+        _editor(endpoint, f"""lf.export_viewport_image({str(repeated)!r}, width=320, height=240)
+view = lf.get_current_view()
+assert (view.width, view.height) == (original_view.width, original_view.height)
+""")
+        with Image.open(refocused) as reference, Image.open(repeated) as actual:
+            assert _difference(reference.convert("RGB"), actual.convert("RGB")) < 0.05
 
 
 @pytest.fixture(params=[False, True], ids=["plain", "appearance"])
