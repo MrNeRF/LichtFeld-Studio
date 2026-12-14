@@ -4457,7 +4457,7 @@
     "pill_calibration": "Kalibracja",
     "err_rig_open": "Nie można otworzyć kalibracji SLAM: {}",
     "err_rig_invalid": "Kalibracja zestawu musi zawierać co najmniej dwa poprawne wpisy kamer.",
-    "err_rig_count": "Zestaw ma {} kamer, ale dostarczono {} filmów.",
+    "err_rig_count": "Liczba kamer w zestawie: {}. Liczba wybranych filmów: {}.",
     "err_rig_duplicate": "Kamera „{}” pasuje do kilku filmów.",
     "err_rig_match": "Kamera „{}” nie wskazuje jednego filmu. Użyj nazwy pliku z rozszerzeniem lub bez niego jako nazwy kamery.",
     "err_rig_source": "Ten zestaw wymaga osobnych filmów z pojedynczych kamer.",

@@ -1846,8 +1846,9 @@ namespace lfs::slam {
                         ? readMultiVideoMetadata(clip_paths, options.camera_vendor, stop)
                         : readRecordingMetadata(options.video, options.camera_vendor, stop);
                 if (multi_rig) {
-                    if (metadata.report.at("video_tracks").size() == 2 ||
-                        metadata.report.value("input_kind", std::string{}) == "lidar_rig_mcap")
+                    if (metadata.report.value("input_kind", std::string{}) != "multi_video" ||
+                        !metadata.report.contains("video_tracks") ||
+                        metadata.report.at("video_tracks").size() != 1)
                         throw std::invalid_argument(LOC("capture.err_rig_source"));
                     LOG_INFO("Running synchronized {}-camera rigid rig SLAM ({})",
                              multi_rig->sensors.size(), multi_rig->source);

@@ -1553,6 +1553,28 @@ def test_capture_retains_calibration_before_and_during_video_load(capture_module
     assert not ctrl.error
 
 
+def test_capture_does_not_partially_attach_sidecar_drop_while_loading(capture_modules, tmp_path):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.capture_path = "a.mp4"
+    ctrl.loading = True
+    ctrl.open("", calibration_path=str(tmp_path / "rig.json"), mask_paths=[str(tmp_path / "mask.png")])
+
+    assert not ctrl.display_calibration_path()
+    assert not ctrl.dropped_mask_paths
+    assert ctrl.error == "capture.err_source_busy"
+
+
+def test_capture_reset_clears_queued_calibration(capture_modules, tmp_path):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.loading = True
+    ctrl.open("", calibration_path=str(tmp_path / "rig.json"))
+    assert ctrl.display_calibration_path()
+    ctrl.reset()
+    assert not ctrl.display_calibration_path()
+    assert not ctrl.calibration_info
+    assert not ctrl.calibration_error
+
+
 def test_capture_requires_confirmation_for_positional_rig(capture_modules, tmp_path):
     ctrl = capture_modules.controller.CaptureController()
     lf = capture_modules.lf
@@ -1591,7 +1613,8 @@ def test_capture_rig_rejects_invalid_mapping_before_start(capture_modules, tmp_p
     assert ctrl.calibration_error == "Invalid pairing"
 
 
-def test_capture_mixed_drop_forwards_calibration_and_masks(capture_modules, tmp_path):
+@pytest.mark.parametrize("load_order", ["calibration_first", "mixed", "during_load"])
+def test_capture_drop_forwards_calibration_and_masks(capture_modules, tmp_path, load_order):
     ctrl_mod = capture_modules.controller
     fake_lf = capture_modules.lf
 
@@ -1644,7 +1667,7 @@ def test_capture_mixed_drop_forwards_calibration_and_masks(capture_modules, tmp_
             "videos": [str(v1), str(v2)],
             "mcap": [],
             "image_sequences": [],
-            "calibration": str(calib),
+            "calibration": str(calib) if str(calib) in paths else "",
             "masks": [str(mask_png), str(mask_dir)],
             "unhandled": [],
             "is_clean_slam_drop": True,
@@ -1680,14 +1703,21 @@ def test_capture_mixed_drop_forwards_calibration_and_masks(capture_modules, tmp_
     job.result.return_value = (src, {}, [], [], None, (None, None), paths[0], {}, paths, [])
     ctrl.pool = SimpleNamespace(submit=lambda *_a: job)
     ctrl.request_frame_decode = Mock()
-    ctrl.open([str(v1), str(v2), str(calib), str(mask_png), str(mask_dir)])
+    inputs = [str(v1), str(v2), str(mask_png), str(mask_dir)]
+    if load_order == "calibration_first":
+        ctrl.open("", calibration_path=str(calib))
+    else:
+        inputs.append(str(calib))
+    ctrl.open(inputs)
     assert ctrl.display_calibration_path() == str(calib.resolve()) and ctrl.loading
-    queued = tmp_path / "queued.json"
-    ctrl.open("", calibration_path=str(queued))
-    assert ctrl.display_calibration_path() == str(queued.resolve())
+    expected_calibration = calib
+    if load_order == "during_load":
+        expected_calibration = tmp_path / "queued.json"
+        ctrl.open("", calibration_path=str(expected_calibration))
+    assert ctrl.display_calibration_path() == str(expected_calibration.resolve())
     assert ctrl._poll_jobs()
 
-    assert ctrl.calibration_path == str(queued.resolve())
+    assert ctrl.calibration_path == str(expected_calibration.resolve())
     assert ctrl.video_paths == paths
     assert len(ctrl.dropped_mask_paths) == 2
 

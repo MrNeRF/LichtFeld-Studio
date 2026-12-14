@@ -4457,7 +4457,7 @@
     "pill_calibration": "Kalibratie",
     "err_rig_open": "SLAM-kalibratie kan niet worden geopend: {}",
     "err_rig_invalid": "De rigkalibratie moet minstens twee geldige camera-items bevatten.",
-    "err_rig_count": "De rig heeft {} camera's, maar er zijn {} video's opgegeven.",
+    "err_rig_count": "Camera's in de rig: {}. Opgegeven video's: {}.",
     "err_rig_duplicate": "Camera '{}' komt overeen met meerdere video's.",
     "err_rig_match": "Camera '{}' identificeert geen unieke video. Gebruik de bestandsnaam met of zonder extensie als cameranaam.",
     "err_rig_source": "Deze rig vereist afzonderlijke video's van één camera.",

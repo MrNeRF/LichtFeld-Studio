@@ -4457,7 +4457,7 @@
     "pill_calibration": "Calibración",
     "err_rig_open": "No se puede abrir la calibración de SLAM: {}",
     "err_rig_invalid": "La calibración del rig debe contener al menos dos cámaras válidas.",
-    "err_rig_count": "El rig tiene {} cámaras, pero se proporcionaron {} vídeos.",
+    "err_rig_count": "Cámaras del rig: {}. Vídeos proporcionados: {}.",
     "err_rig_duplicate": "La cámara '{}' coincide con más de un vídeo.",
     "err_rig_match": "La cámara '{}' no identifica un vídeo único. Usa el nombre del archivo, con o sin extensión, como nombre de cámara.",
     "err_rig_source": "Este rig necesita vídeos independientes de una sola cámara.",

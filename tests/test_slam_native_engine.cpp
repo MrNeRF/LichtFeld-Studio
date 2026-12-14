@@ -27,6 +27,7 @@
 #include <core/image_io.hpp>
 #include <core/native_fs.hpp>
 #include <core/slam_capture_path.hpp>
+#include <core/uuid.hpp>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <slam/capture_mask.hpp>
@@ -3733,6 +3734,31 @@ TEST(MultiCameraRig, LoadMultiCameraRigCalibrationJsonAndTrackFourLensFrames) {
         fd.grids[s].build(fd.observations, s, 1280, 720);
     for (unsigned s = 0; s < 4; ++s)
         EXPECT_EQ(fd.grids[s].indices.size(), 1u);
+}
+
+TEST(MultiCameraRig, SeparateVideoResolverLeavesOtherCalibrationFormatsToTheirLoaders) {
+    const auto temp = lfs::core::native_fs::temp_directory_path() /
+                      ("lfs-rig-calibration-" + lfs::core::generate_uuid_v4().to_string());
+    lfs::core::native_fs::create_directories(temp);
+    const auto path = temp / "rig.json";
+    const auto check = [&](const char* json) {
+        {
+            std::ofstream out(lfs::core::native_fs::native_path(path));
+            out << json;
+        }
+        EXPECT_FALSE(isMultiCameraRigCalibrationJson(path));
+        EXPECT_FALSE(resolveMultiCameraRigCalibration(path, {"recording.insv"}));
+    };
+    check(R"({"schema":"lichtfeld-rig-v1","cameras":[{"width":1280,"height":720,"fx":760},{"width":1280,"height":720,"fx":760}],"provenance":{}})");
+    check(R"({"projection_model":"PINHOLE","width":1280,"height":720,"fx":760,"sensors":[{"type":"imu"}]})");
+    check(R"({"rig_type":42,"cameras":[{"width":1280,"height":720,"fx":760}]})");
+    {
+        std::ofstream out(lfs::core::native_fs::native_path(path));
+        out << R"({"rig_type":"multi_camera","cameras":[{}]})";
+    }
+    EXPECT_THROW((void)resolveMultiCameraRigCalibration(path, {"a.mp4", "b.mp4"}), std::invalid_argument);
+    std::error_code error;
+    lfs::core::native_fs::remove_all(temp, error);
 }
 
 TEST(MultiCameraRig, ClassifyMixedMultiCameraDropAndCaptureMaskN) {

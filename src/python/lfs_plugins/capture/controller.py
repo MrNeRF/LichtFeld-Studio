@@ -715,7 +715,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if self.calibration_path and self.source is not None and not self.loading:
             paths = self.video_paths or [self.resolved_slam_path or self.capture_path]
             try:
-                self.calibration_info = lf.slam._resolve_rig_calibration(self.calibration_path, paths)
+                info = lf.slam._resolve_rig_calibration(self.calibration_path, paths)
+                if info and self.lens_count != 1:
+                    self.calibration_error = lf.ui.tr("capture.err_rig_source")
+                else:
+                    self.calibration_info = info
             except Exception as error:
                 self.calibration_error = str(error)
 
@@ -748,22 +752,20 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         # Allow dropping calibration JSON and/or mask files onto an already-loaded Capture session
         # without resetting the active video list.
         has_primary = bool(path) if not isinstance(path, (list, tuple)) else any(str(p).strip() for p in path)
-        if not has_primary and calibration_path:
-            self.set_calibration(calibration_path)
         if not has_primary and (self.capture_path or calibration_path):
-            if not mask_paths:
-                return
-            if self.source_change_blocked():
+            if mask_paths and self.source_change_blocked():
                 self.error = lf.ui.tr("capture.err_source_busy")
                 self.touch()
                 return
-            if mask_paths:
+            if calibration_path:
+                self.set_calibration(calibration_path)
+            if mask_paths and self.capture_path:
                 for mp in mask_paths:
                     if str(mp).strip():
                         nmp = os.path.abspath(logical_path(str(mp)))
                         if nmp not in self.dropped_mask_paths:
                             self.dropped_mask_paths.append(nmp)
-            self.touch()
+                self.touch()
             return
 
         paths = tuple(path) if isinstance(path, (list, tuple)) else path
@@ -879,8 +881,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             return
 
         if self.source is None:
-            resolved_calib = (resolved_calib or self.calibration_path
-                              if self._pending_calibration_path is None else self._pending_calibration_path)
+            resolved_calib = resolved_calib or self.calibration_path
+            if self._pending_calibration_path is not None:
+                # A standalone choice during discovery is newer than the opening request.
+                resolved_calib = self._pending_calibration_path
             self.close_capture()
             self.calibration_path = resolved_calib
             self.capture_path = norm

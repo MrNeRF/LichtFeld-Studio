@@ -333,6 +333,11 @@ namespace lfs::slam {
     } // namespace
 
     namespace {
+        bool declaresCalibrationType(const nlohmann::json& json, const char* key, const char* type) {
+            const auto field = json.find(key);
+            return field != json.end() && *field == type;
+        }
+
         const nlohmann::json* rigSensors(const nlohmann::json& json) {
             if (!json.is_object())
                 return nullptr;
@@ -377,8 +382,13 @@ namespace lfs::slam {
     bool isMultiCameraRigCalibrationJson(const std::filesystem::path& path) {
         try {
             std::ifstream input(lfs::core::native_fs::native_path(path));
-            return input && isRigCalibration(rigSensors(nlohmann::json::parse(input)));
-        } catch (const nlohmann::json::exception&) {
+            if (!input)
+                return false;
+            const auto json = nlohmann::json::parse(input);
+            return !declaresCalibrationType(json, "schema", "lichtfeld-rig-v1") &&
+                   isRigCalibration(rigSensors(json));
+        } catch (const std::exception& e) {
+            LOG_DEBUG("JSON {} is not a multi-camera rig calibration: {}", core::path_to_utf8(path.filename()), e.what());
             return false;
         }
     }
@@ -405,9 +415,12 @@ namespace lfs::slam {
         if (!input)
             throw std::runtime_error(LOCF("capture.err_rig_open", core::path_to_utf8(path)));
         const auto json = nlohmann::json::parse(input);
+        // Dual-fisheye and embedded rigs have their own calibration loader.
+        if (declaresCalibrationType(json, "schema", "lichtfeld-rig-v1"))
+            return std::nullopt;
         const auto* sensors = rigSensors(json);
         if (!isRigCalibration(sensors)) {
-            if (sensors || (json.is_object() && json.value("rig_type", std::string{}) == "multi_camera"))
+            if (declaresCalibrationType(json, "rig_type", "multi_camera"))
                 throw std::invalid_argument(LOC("capture.err_rig_invalid"));
             return std::nullopt;
         }

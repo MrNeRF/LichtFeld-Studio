@@ -64,7 +64,7 @@
           <span class="cs-note" data-if="calibration_error != '' &amp;&amp; !loading">{{calibration_error}}</span>
           <div class="cs-btn-row">
             <button type="button" class="btn btn--secondary" data-event-click="choose_calibration" data-attrif-disabled="locked1">@tr:common.browse</button>
-            <button type="button" class="btn btn--secondary" data-if="calibration_file != ''" data-event-click="clear_calibration" data-attrif-disabled="locked1">@tr:preferences.use_default</button>
+            <button type="button" class="btn btn--secondary" data-if="calibration_file != ''" data-event-click="clear_calibration" data-attrif-disabled="locked1">@tr:common.remove</button>
           </div>
         </div>
         <div class="cs-btn-row cs-source-actions">
