@@ -262,8 +262,6 @@ namespace lfs::vis {
     };
 
     struct PPISPOverrides {
-        bool operator==(const PPISPOverrides&) const = default;
-
         // Exposure (Section 4.1)
         float exposure_offset = 0.0f; // EV stops (-3 to +3)
 
@@ -301,8 +299,6 @@ namespace lfs::vis {
     };
 
     struct RenderSettings {
-        bool operator==(const RenderSettings&) const = default;
-
         enum class CameraMetricsMode {
             Off = 0,
             PSNR = 1,

@@ -263,8 +263,7 @@ namespace lfs::vis {
             enforceProjectionBackend(settings_, true);
             LOG_TRACE("Equirectangular rendering: {}", settings_.equirectangular ? "enabled" : "disabled");
         }
-        markDirty(projection_changed ? DirtyFlag::ALL : DirtyFlag::SPLATS | DirtyFlag::CAMERA | DirtyFlag::BACKGROUND,
-                  FrameReason::SettingsChange);
+        markDirty(DirtyFlag::SPLATS | DirtyFlag::CAMERA | DirtyFlag::BACKGROUND, lfs::vis::FrameReason::SettingsChange);
         lock.unlock();
 
         if (projection_changed) {
@@ -333,7 +332,6 @@ namespace lfs::vis {
                 return;
         }
         clearSelectionIsolationView();
-        markDirty(DirtyFlag::ALL, FrameReason::SettingsChange);
         auto& generation = app_store().render_settings_generation;
         generation.set(generation.get() + 1);
     }

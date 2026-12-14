@@ -118,56 +118,6 @@ def test_input_publication_requests_render(runtime, code):
         _python(endpoint, "lf.set_camera((0, 0, 4), (0, 0, 0))")
 
 
-def test_depth_of_field_optics_reuse_the_splat_frame(runtime, tmp_path):
-    endpoint, log, _ = runtime
-    _python(endpoint, """s = lf.get_render_settings()
-previous_dof = (s.raster_backend, s.depth_of_field, s.aperture_fstop, s.focus_distance)
-s.raster_backend = "3dgs"
-s.depth_of_field = True
-s.aperture_fstop = 2.8
-s.focus_distance = 4.0
-""")
-    trigger = tmp_path / "edit-optics"
-    complete = tmp_path / "optics-edited"
-    try:
-        # An editor command also refreshes custom shader programs. Trigger the
-        # settings writes after the editor has finished and the viewer is idle.
-        _python(endpoint, f"""from pathlib import Path
-import threading, time
-def edit_optics():
-    deadline = time.monotonic() + 30
-    while not Path({str(trigger)!r}).exists():
-        if time.monotonic() >= deadline:
-            return
-        time.sleep(0.02)
-    s = lf.get_render_settings()
-    s._set_without_session_dirty("aperture_fstop", 8.0)
-    s._set_without_session_dirty("focus_distance", 3.0)
-    Path({str(complete)!r}).touch()
-threading.Thread(target=edit_optics, daemon=True).start()
-""")
-
-        def edit_optics():
-            trigger.touch()
-            deadline = time.monotonic() + 10
-            while not complete.exists():
-                assert time.monotonic() < deadline, "Optics edit did not complete"
-                time.sleep(0.05)
-
-        _settle(endpoint)
-        offset = log.stat().st_size
-        _check_action(endpoint, log, edit_optics, renders=False)
-        with log.open("rb") as handle:
-            handle.seek(offset)
-            text = handle.read().decode(errors="replace")
-        assert "renderVulkanFrame: cache HIT" in text, text[-4000:]
-        assert "vksplat.render.batch_total" not in text, text[-4000:]
-    finally:
-        _python(endpoint, """s = lf.get_render_settings()
-s.raster_backend, s.depth_of_field, s.aperture_fstop, s.focus_distance = previous_dof
-""")
-
-
 def test_gt_comparison_mcp_toggle_refuses_in_viewer_mode(runtime):
     endpoint, _, _ = runtime
     result = _tool(endpoint, "editor_run", {

@@ -137,7 +137,7 @@
   "rendering_panel.stochastic": "Stochastique",
   "tooltip.pick_focus_point": "Cliquez sur une surface pour y verrouiller la mise au point.",
   "tooltip.show_focus_point": "Affiche le repère du point verrouillé.",
-  "tooltip.depth_of_field": "Applique un léger flou selon la profondeur dans la vue.",
+  "tooltip.depth_of_field": "Simule le flou devant et derrière le plan de mise au point.",
   "tooltip.focus_distance": "Distance le long de l’axe de visée, en unités de scène.",
   "tooltip.aperture_fstop": "Un nombre f plus petit augmente le flou. À nombre f constant, le diamètre de la pupille varie avec la focale.",
   "tooltip.lens_scene_units_per_meter": "Nombre d’unités de scène pour un mètre réel. Ce réglage calibre l’optique sans redimensionner la scène.",

@@ -7,8 +7,6 @@
 #include "py_error.hpp"
 #include "python/gil.hpp"
 #include "visualizer/app_store.hpp"
-#include "visualizer/core/services.hpp"
-#include "visualizer/rendering/rendering_manager.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -393,12 +391,9 @@ namespace lfs::python {
                 store.scripts_generation.set(nb::cast<std::uint64_t>(value));
             else if (field == "language_generation")
                 store.language_generation.set(nb::cast<std::uint64_t>(value));
-            else if (field == "render_settings_generation") {
-                if (store.render_settings_generation.set(nb::cast<std::uint64_t>(value))) {
-                    if (auto* const rendering = vis::services().renderingOrNull())
-                        rendering->markDirty(vis::DirtyFlag::ALL, vis::FrameReason::SettingsChange, "runtime_state");
-                }
-            } else if (field == "viewport_toolbar_generation")
+            else if (field == "render_settings_generation")
+                store.render_settings_generation.set(nb::cast<std::uint64_t>(value));
+            else if (field == "viewport_toolbar_generation")
                 store.viewport_toolbar_generation.set(nb::cast<std::uint64_t>(value));
             else
                 throw_unknown_field(field);

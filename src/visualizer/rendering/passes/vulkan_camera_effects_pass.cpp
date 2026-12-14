@@ -132,7 +132,10 @@ namespace lfs::vis {
                                          VkRect2D rect, CameraDepthOfField dof,
                                          const VulkanDepthBlitParams& depth, VkImageView splat_depth,
                                          const CreatePipeline& create_pipeline) {
-        if (frame.swapchain_image == VK_NULL_HANDLE || dof.focus_distance <= 0.0f ||
+        if (!context.hasActiveFrame() || frame.command_buffer == VK_NULL_HANDLE ||
+            frame.swapchain_image == VK_NULL_HANDLE || frame.swapchain_image_view == VK_NULL_HANDLE ||
+            frame.depth_stencil_image_view == VK_NULL_HANDLE || frame.extent.width == 0 || frame.extent.height == 0 ||
+            dof.focus_distance <= 0.0f ||
             !std::isfinite(dof.focus_distance) || !std::isfinite(dof.pupil_radius) ||
             !std::isfinite(dof.focal_length_mm) || dof.pupil_radius <= 0.0f || dof.focal_length_mm <= 0.0f)
             return;
@@ -220,7 +223,10 @@ namespace lfs::vis {
                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_DEPENDENCY_BY_REGION_BIT,
                              1, &color_write, 0, nullptr, 0, nullptr);
         context.transitionSceneDepthForSampling(frame, false);
-        (void)context.restartActiveRendering(cmd, frame);
+        // Entry checks establish the restart preconditions. Only this pass
+        // changes the rendering scope while recording these commands.
+        if (!context.restartActiveRendering(cmd, frame))
+            LOG_ERROR("Unable to resume Vulkan rendering after depth of field: {}", context.lastError());
     }
 
     void VulkanCameraEffectsPass::destroyColor(Slot& slot) {

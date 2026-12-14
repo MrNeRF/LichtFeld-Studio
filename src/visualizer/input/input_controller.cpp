@@ -863,7 +863,6 @@ namespace lfs::vis {
                     rendering->setGridPlaneForPanel(SplitViewPanelId::Left, plane);
                     rendering->setGridPlaneForPanel(SplitViewPanelId::Right, plane);
                 }
-                rendering->markDirty(DirtyFlag::ALL, FrameReason::SettingsChange);
             }
         }
         auto& generation = app_store().render_settings_generation;
@@ -994,14 +993,21 @@ namespace lfs::vis {
                std::abs(x - *cached_split_divider_screen_x_) < SPLITTER_HIT_HALF_WIDTH;
     }
 
+    namespace {
+        bool canPickFocusPoint(const bool vr_viewing) {
+            const auto* const rendering = services().renderingOrNull();
+            const auto* const scene = services().sceneOrNull();
+            return !vr_viewing && !op::operators().hasModalOperator() &&
+                   rendering && scene &&
+                   RenderingManager::viewportDepthOfFieldActive(rendering->getSettings(), scene->hasDataset());
+        }
+    }
+
     // Core handlers
     bool InputController::beginFocusPick() {
-        auto* const rendering = services().renderingOrNull();
-        const auto* const scene = services().sceneOrNull();
-        focus_pick_pending_ = !vr_viewing_ && !op::operators().hasModalOperator() &&
-                              rendering && scene && RenderingManager::viewportDepthOfFieldActive(rendering->getSettings(), scene->hasDataset());
+        focus_pick_pending_ = canPickFocusPoint(vr_viewing_);
         if (focus_pick_pending_)
-            rendering->markDirty(DirtyFlag::OVERLAY, FrameReason::Overlay);
+            services().renderingOrNull()->markDirty(DirtyFlag::OVERLAY, FrameReason::Overlay);
         return focus_pick_pending_;
     }
 
@@ -2121,8 +2127,10 @@ namespace lfs::vis {
             key_alt_pressed_ = (action != input::ACTION_RELEASE);
         }
         if (action == input::ACTION_PRESS && logical_key == input::KEY_ESCAPE && focus_pick_pending_) {
+            const bool consume_escape = canPickFocusPoint(vr_viewing_);
             focus_pick_pending_ = false;
-            return;
+            if (consume_escape)
+                return;
         }
         if (action == input::ACTION_PRESS && logical_key == input::KEY_ESCAPE && isValueDragActive()) {
             cancelValueDrag(true);

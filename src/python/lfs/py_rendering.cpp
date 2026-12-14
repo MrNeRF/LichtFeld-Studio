@@ -847,7 +847,7 @@ namespace lfs::python {
         add_bool(&Proxy::depth_of_field, "depth_of_field", "Depth of Field", "Apply camera depth of field to the viewport", false);
         add_float(&Proxy::focus_distance, "focus_distance", "Focus Distance", "Axial focus distance in scene units", 5.0, 0.01, 100000.0);
         add_float(&Proxy::aperture_fstop, "aperture_fstop", "Aperture (f/)", "Lens f-number", 4.0, 0.7, 64.0);
-        add_float(&Proxy::lens_scene_units_per_meter, "lens_scene_units_per_meter", "Scene units per metre", "Scene scale for the physical lens", 1.0, 0.001, 1000.0);
+        add_float(&Proxy::lens_scene_units_per_meter, "lens_scene_units_per_meter", "Scene units per meter", "Scene scale for the physical lens", 1.0, 0.001, 1000.0);
         add_float(&Proxy::focal_length_mm, "focal_length_mm", "Focal Length", "Focal length in mm", 35.0, 10.0, 200.0);
         add_int_enum(&Proxy::sh_degree, "sh_degree", "SH Degree", "Spherical harmonics degree",
                      {{"0", "0", 0}, {"1", "1", 1}, {"2", "2", 2}, {"3", "3", 3}}, 3);

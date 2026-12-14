@@ -137,7 +137,7 @@
   "rendering_panel.stochastic": "Estocástico",
   "tooltip.pick_focus_point": "Haz clic en una superficie para fijar ahí el enfoque.",
   "tooltip.show_focus_point": "Muestra el marcador del punto fijado.",
-  "tooltip.depth_of_field": "Aplica un desenfoque suave según la profundidad de la escena.",
+  "tooltip.depth_of_field": "Simula el desenfoque delante y detrás del plano de enfoque.",
   "tooltip.focus_distance": "Distancia a lo largo del eje de visión, en unidades de escena.",
   "tooltip.aperture_fstop": "Un número f menor aumenta el desenfoque. A número f constante, el diámetro de la pupila varía con la distancia focal.",
   "tooltip.lens_scene_units_per_meter": "Unidades de escena por metro real. Calibra la óptica sin cambiar el tamaño de la escena.",

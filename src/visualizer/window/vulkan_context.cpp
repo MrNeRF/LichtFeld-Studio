@@ -5474,6 +5474,7 @@ namespace lfs::vis {
                                      0);
             if (resource.depth_sample_view != VK_NULL_HANDLE) {
                 vkDestroyImageView(device_, resource.depth_sample_view, nullptr);
+                resource.depth_sample_view = VK_NULL_HANDLE;
             }
             if (resource.view != VK_NULL_HANDLE) {
                 vkDestroyImageView(device_, resource.view, nullptr);

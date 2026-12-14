@@ -4809,8 +4809,9 @@ namespace lfs::vis {
                 lfs::rendering::normalizeViewerRasterBackend(request.raster_backend, request.gut);
             request.gut = lfs::rendering::isGutBackend(request.raster_backend);
             // HiGS preview may use a representative depth for a macro-tile batch.
-            if (context.on_screen && scene_manager && !request.gut &&
-                viewportDepthOfFieldActive(frame_settings, scene_manager->hasDataset())) {
+            const bool dof_active = context.on_screen && scene_manager &&
+                                    viewportDepthOfFieldActive(frame_settings, scene_manager->hasDataset());
+            if (dof_active && !request.gut) {
                 request.require_exact_depth = true;
             }
             std::vector<std::uint32_t> lod_touched_chunks;
@@ -5068,11 +5069,12 @@ namespace lfs::vis {
                                     mesh_frame.depth_blit.external_image_generation = render_result.depth_generation;
                                     mesh_frame.depth_blit.depth_is_ndc = false;
                                     mesh_frame.depth_blit.flip_y = render_result.flip_y;
-                                    // The single viewport mesh pass uses ViewportData's default
-                                    // projection. Encode the splat depth into that same Z range;
-                                    // the splat rasterizer has already applied its clipping range.
-                                    mesh_frame.depth_blit.near_plane = lfs::rendering::DEFAULT_NEAR_PLANE;
-                                    mesh_frame.depth_blit.far_plane = lfs::rendering::DEFAULT_FAR_PLANE;
+                                    mesh_frame.depth_blit.near_plane = request.frame_view.near_plane > 0.0f
+                                                                           ? request.frame_view.near_plane
+                                                                           : 0.1f;
+                                    mesh_frame.depth_blit.far_plane = request.frame_view.far_plane > 0.0f
+                                                                          ? request.frame_view.far_plane
+                                                                          : 1000.0f;
                                     const glm::ivec2 depth_valid = render_result.size;
                                     const glm::ivec2 depth_alloc =
                                         render_result.alloc_size.x > 0 && render_result.alloc_size.y > 0

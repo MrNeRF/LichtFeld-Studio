@@ -137,7 +137,7 @@
   "rendering_panel.stochastic": "Stochastyczny",
   "tooltip.pick_focus_point": "Kliknij powierzchnię, aby zablokować na niej ostrość.",
   "tooltip.show_focus_point": "Wyświetla znacznik zablokowanego punktu.",
-  "tooltip.depth_of_field": "Dodaje w widoku delikatne rozmycie zależne od głębi.",
+  "tooltip.depth_of_field": "Symuluje rozmycie przed płaszczyzną ostrości i za nią.",
   "tooltip.focus_distance": "Odległość wzdłuż osi widzenia w jednostkach sceny.",
   "tooltip.aperture_fstop": "Mniejsza liczba przysłony zwiększa rozmycie. Przy stałej liczbie przysłony średnica źrenicy rośnie wraz z ogniskową.",
   "tooltip.lens_scene_units_per_meter": "Liczba jednostek sceny na rzeczywisty metr. Kalibruje obiektyw bez zmiany rozmiaru sceny.",

@@ -137,7 +137,7 @@
   "rendering_panel.stochastic": "확률적",
   "tooltip.pick_focus_point": "뷰포트에서 표면을 클릭해 초점을 고정합니다.",
   "tooltip.show_focus_point": "고정한 초점 위치의 표시를 보여 줍니다.",
-  "tooltip.depth_of_field": "뷰포트에 깊이에 따른 은은한 흐림 효과를 적용합니다.",
+  "tooltip.depth_of_field": "초점면 앞과 뒤의 흐림을 시뮬레이션합니다.",
   "tooltip.focus_distance": "장면 단위로 표시한 시선 축 방향의 거리입니다.",
   "tooltip.aperture_fstop": "조리개 값이 작을수록 흐림이 강해집니다. 같은 조리개 값에서 입사동공 지름은 초점 거리에 비례합니다.",
   "tooltip.lens_scene_units_per_meter": "실제 1미터에 해당하는 장면 단위 수입니다. 장면의 크기를 바꾸지 않고 렌즈를 보정합니다.",

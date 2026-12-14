@@ -137,7 +137,7 @@
   "rendering_panel.stochastic": "Stochastisch",
   "tooltip.pick_focus_point": "Klik op een oppervlak om de scherpstelling daarop vast te zetten.",
   "tooltip.show_focus_point": "Toont de markering voor het vastgezette punt.",
-  "tooltip.depth_of_field": "Past een lichte, diepteafhankelijke onscherpte toe in de weergave.",
+  "tooltip.depth_of_field": "Simuleert onscherpte vóór en achter het scherpstelvlak.",
   "tooltip.focus_distance": "Afstand langs de kijkas, in scène-eenheden.",
   "tooltip.aperture_fstop": "Een lager f-getal geeft meer onscherpte. Bij een vast f-getal groeit de pupildiameter met de brandpuntsafstand.",
   "tooltip.lens_scene_units_per_meter": "Aantal scène-eenheden per echte meter. Hiermee kalibreer je de lens zonder de scène te schalen.",
