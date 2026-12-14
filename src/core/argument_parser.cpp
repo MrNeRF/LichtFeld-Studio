@@ -1262,12 +1262,17 @@ namespace {
             constexpr std::string_view kSlamCalibrationCaptureError =
                 "ERROR: --slam-calibration requires a SLAM capture --data-path";
 
-            auto resolve_slam_calibration_arg = [&]() -> std::expected<std::filesystem::path, std::string> {
+            auto resolve_slam_calibration_arg = [&]() -> lfs::Result<std::filesystem::path> {
                 const auto calib_path = absolute_input_path(::args::get(slam_calibration));
                 if (!lfs::core::is_slam_calibration_json(calib_path)) {
-                    return std::unexpected(std::format(
-                        "ERROR: --slam-calibration must be a camera or rig calibration JSON file: '{}'",
-                        lfs::core::path_to_utf8(calib_path)));
+                    return lfs::make_error(lfs::ErrorInit{
+                        .code = lfs::ErrorCode::InvalidArgument,
+                        .domain = lfs::ErrorDomain::Core,
+                        .user_message = std::format(
+                            "ERROR: --slam-calibration must be a camera or rig calibration JSON file: '{}'",
+                            lfs::core::path_to_utf8(calib_path)),
+                        .detection = LFS_SOURCE_SITE_CURRENT(),
+                    });
                 }
                 return calib_path;
             };
@@ -1307,7 +1312,7 @@ namespace {
                 if (slam_calibration) {
                     const auto calib_path = resolve_slam_calibration_arg();
                     if (!calib_path)
-                        return std::unexpected(calib_path.error());
+                        return std::unexpected(std::string(calib_path.error().user_message()));
                     params.slam_calibration = *calib_path;
                 }
                 if (slam_floorplan) {
@@ -1615,7 +1620,7 @@ namespace {
                 if (slam_calibration) {
                     const auto calib_path = resolve_slam_calibration_arg();
                     if (!calib_path)
-                        return std::unexpected(calib_path.error());
+                        return std::unexpected(std::string(calib_path.error().user_message()));
                     params.slam_calibration = *calib_path;
                 }
                 if (has_output_path) {
