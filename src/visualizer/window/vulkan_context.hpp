@@ -621,6 +621,8 @@ namespace lfs::vis {
             std::uint32_t image_index = 0;
         } scene_capture_staging_;
         void destroySceneCaptureStaging();
+        std::array<SceneCaptureStaging, kFramesInFlight> capture_waiting_for_fence_{};
+        void retireCaptureStaging(std::size_t frame_slot);
         bool frame_suboptimal_ = false;
         // Phase 7B: owner quarantine latch (10 s policy) shared by the six UI waits.
         std::atomic<bool> gpu_wait_quarantined_{false};
