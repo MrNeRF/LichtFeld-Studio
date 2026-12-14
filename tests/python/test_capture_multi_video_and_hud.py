@@ -1584,6 +1584,7 @@ def test_capture_requires_confirmation_for_positional_rig(capture_modules, tmp_p
     ctrl.calibration_path = str(tmp_path / "rig.json")
     ctrl.build_mask_spec = Mock()
     lf.ui.confirm_dialog = Mock()
+    lf.ui.tr = lambda key: {"capture.start_slam": "Avvia SLAM", "common.cancel": "Annulla"}.get(key, key)
     lf.slam._resolve_rig_calibration = Mock(return_value={"cameras": ["cam0", "cam1"], "positional": True})
     lf.slam.Session = Mock()
     lf.slam.ScenePublisher = Mock()
@@ -1592,13 +1593,49 @@ def test_capture_requires_confirmation_for_positional_rig(capture_modules, tmp_p
     ctrl.start_slam()
     lf.slam.Session.assert_not_called()
     _, _, buttons, confirm = lf.ui.confirm_dialog.call_args.args
-    assert buttons == ["capture.start_slam", "common.cancel"]
-    confirm("common.cancel")
+    assert buttons == ["Avvia SLAM", "Annulla"]
+    confirm("Annulla")
     lf.slam.Session.assert_not_called()
 
-    confirm("capture.start_slam")
+    confirm("Avvia SLAM")
     lf.slam.Session.return_value.start.assert_called_once()
     assert lf.slam.Session.return_value.start.call_args.kwargs["videos"] == ["a.mp4", "b.mp4"]
+    assert "capture_range" not in lf.slam.Session.return_value.start.call_args.kwargs
+
+
+def test_capture_rig_mapping_distinguishes_duplicate_filenames(capture_modules, tmp_path):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.video_paths = [str(tmp_path / "left" / "clip.mp4"), str(tmp_path / "right" / "clip.mp4"), "rear.mp4"]
+    ctrl.calibration_info = {"cameras": ["cam0", "cam1", "cam2"]}
+    assert ctrl.calibration_mapping().splitlines() == [
+        f"cam0 -> {ctrl.video_paths[0]}", f"cam1 -> {ctrl.video_paths[1]}", "cam2 -> rear.mp4",
+    ]
+
+
+@pytest.mark.parametrize("range_edit", ["exclude_clip", "exclude_span", "trim_in", "trim_out"])
+def test_capture_requires_full_clips_for_synchronized_rig(capture_modules, tmp_path, range_edit):
+    ctrl = capture_modules.controller.CaptureController()
+    lf = capture_modules.lf
+    ctrl.source = object()
+    ctrl.capture_path = "a.mp4"
+    ctrl.video_paths = ["a.mp4", "b.mp4"]
+    ctrl.calibration_path = str(tmp_path / "rig.json")
+    ctrl.duration = ctrl.range_out = 24.0
+    if range_edit == "exclude_clip":
+        ctrl._excluded_clips.add(0)
+    elif range_edit == "exclude_span":
+        ctrl.excluded = [(1.0, 3.0)]
+    elif range_edit == "trim_in":
+        ctrl.range_in = 1.0
+    else:
+        ctrl.range_out = 22.0
+    lf.slam._resolve_rig_calibration = Mock(return_value={"cameras": ["cam0", "cam1"], "positional": True})
+    lf.slam.Session = Mock()
+    lf.ui.confirm_dialog = Mock()
+    ctrl.start_slam()
+    lf.slam.Session.assert_not_called()
+    lf.ui.confirm_dialog.assert_not_called()
+    assert ctrl.error == "capture.err_rig_range"
 
 
 def test_capture_rig_rejects_invalid_mapping_before_start(capture_modules, tmp_path):

@@ -24,6 +24,7 @@
 #include "submap_merge.hpp"
 #include "vi_mcap.hpp"
 
+#include <core/event_bridge/localization_manager.hpp>
 #include <core/image_io.hpp>
 #include <core/native_fs.hpp>
 #include <core/slam_capture_path.hpp>
@@ -3710,6 +3711,26 @@ TEST(MultiCameraRig, LoadMultiCameraRigCalibrationJsonAndTrackFourLensFrames) {
     ASSERT_TRUE(positional_rig);
     EXPECT_TRUE(positional);
     EXPECT_EQ(positional_rig->sensors.front().name, "front");
+
+    Options trimmed_options;
+    for (const auto& video : videos) {
+        const auto path = tmp / video;
+        std::ofstream out(lfs::core::native_fs::native_path(path));
+        ASSERT_TRUE(out);
+        trimmed_options.videos.push_back(path);
+    }
+    trimmed_options.calibration = rig_json;
+    trimmed_options.range.out_time = 1.0;
+    Session session;
+    const auto revision = session.snapshot()->revision;
+    try {
+        session.start(trimmed_options);
+        ADD_FAILURE() << "SLAM accepted a trimmed synchronized rig";
+    } catch (const std::invalid_argument& error) {
+        EXPECT_STREQ(error.what(), LOC("capture.err_rig_range"));
+    }
+    EXPECT_FALSE(session.snapshot()->running);
+    EXPECT_EQ(session.snapshot()->revision, revision);
 
     const CameraModel cam = CameraModel::fromMultiCameraRig(rig_opts);
     EXPECT_EQ(cam.sensorCount(), 4u);

@@ -4456,6 +4456,7 @@
     "pill_cameras": "相机",
     "pill_calibration": "标定",
     "err_rig_open": "无法打开 SLAM 标定文件：{}",
+    "err_rig_range": "同步机架需要使用完整片段。启动 SLAM 前，请在范围设置中重置裁剪和片段排除。",
     "err_rig_invalid": "机架标定至少需要两条有效的相机记录。",
     "err_rig_count": "机架相机数量：{}。提供的视频数量：{}。",
     "err_rig_duplicate": "相机“{}”与多个视频匹配。",

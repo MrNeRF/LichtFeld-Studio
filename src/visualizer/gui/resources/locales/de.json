@@ -4456,6 +4456,7 @@
     "pill_cameras": "Kameras",
     "pill_calibration": "Kalibrierung",
     "err_rig_open": "SLAM-Kalibrierung kann nicht geöffnet werden: {}",
+    "err_rig_range": "Synchronisierte Rigs benötigen vollständige Clips. Setze Zuschnitte und Ausschlüsse unter „Bereich“ zurück, bevor du SLAM startest.",
     "err_rig_invalid": "Die Rig-Kalibrierung muss mindestens zwei gültige Kameraeinträge enthalten.",
     "err_rig_count": "Kameras im Rig: {}. Angegebene Videos: {}.",
     "err_rig_duplicate": "Kamera '{}' passt zu mehreren Videos.",

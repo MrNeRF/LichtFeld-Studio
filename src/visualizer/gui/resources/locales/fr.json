@@ -4456,6 +4456,7 @@
     "pill_cameras": "Caméras",
     "pill_calibration": "Étalonnage",
     "err_rig_open": "Impossible d’ouvrir le calibrage SLAM : {}",
+    "err_rig_range": "Les rigs synchronisés nécessitent des clips complets. Réinitialisez les coupes et les exclusions dans Plage avant de lancer SLAM.",
     "err_rig_invalid": "Le calibrage du rig doit contenir au moins deux entrées de caméra valides.",
     "err_rig_count": "Caméras du rig : {}. Vidéos fournies : {}.",
     "err_rig_duplicate": "La caméra « {} » correspond à plusieurs vidéos.",

@@ -4456,6 +4456,7 @@
     "pill_cameras": "Camere",
     "pill_calibration": "Calibrazione",
     "err_rig_open": "Impossibile aprire la calibrazione SLAM: {}",
+    "err_rig_range": "Il rig sincronizzato richiede clip intere. Ripristina tagli ed esclusioni in Range prima di avviare SLAM.",
     "err_rig_invalid": "La calibrazione del rig deve contenere almeno due camere valide.",
     "err_rig_count": "Camere nel rig: {}. Video forniti: {}.",
     "err_rig_duplicate": "La camera '{}' corrisponde a più video.",

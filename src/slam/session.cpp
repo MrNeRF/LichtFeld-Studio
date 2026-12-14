@@ -2611,6 +2611,8 @@ namespace lfs::slam {
         bool positional_rig = false;
         auto multi_rig = resolveMultiCameraRigCalibration(
             options.calibration, options.videos.empty() ? std::vector{options.video} : options.videos, &positional_rig);
+        if (multi_rig && (options.range.in_time > 0.0 || options.range.out_time >= 0.0 || !options.range.excluded_spans.empty()))
+            throw std::invalid_argument(LOC("capture.err_rig_range"));
         if (positional_rig)
             LOG_WARN("Rig camera names do not identify the videos. Pairing cameras and videos in input order ({})",
                      multi_rig->source);

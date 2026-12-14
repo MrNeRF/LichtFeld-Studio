@@ -742,8 +742,12 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def calibration_mapping(self) -> str:
         paths = self.video_paths or [self.resolved_slam_path or self.capture_path]
-        return "\n".join(f"{camera} -> {os.path.basename(path)}"
-                         for camera, path in zip(self.calibration_info.get("cameras", ()), paths))
+        names = [os.path.basename(path) for path in paths]
+        folded_names = [name.casefold() for name in names]
+        labels = [path if folded_names.count(name.casefold()) > 1 else name
+                  for path, name in zip(paths, names)]
+        return "\n".join(f"{camera} -> {label}"
+                         for camera, label in zip(self.calibration_info.get("cameras", ()), labels))
 
     def open(self, path: str | Sequence[str], *, initial_stage: int = 1, auto_start: bool = False,
              output_path: str = "", calibration_path: str = "",
