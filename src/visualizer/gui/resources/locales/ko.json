@@ -1566,6 +1566,8 @@
     "stop": "학습 중지",
     "reset": "학습 재설정",
     "clear": "지우기",
+    "open_capture_frame": "프레임을 3DGS로 열기",
+    "open_capture_frame_unavailable": "현재 프레임에 사용할 수 있는 독립 데이터셋이 없습니다.",
     "temporal_edit_unavailable": "편집 모드에서는 이 학습된 모델의 움직임을 유지할 수 없습니다.",
     "switch_edit_mode": "편집 모드",
     "save_project": "프로젝트 저장",

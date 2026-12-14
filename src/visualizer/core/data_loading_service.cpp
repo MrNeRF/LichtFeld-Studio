@@ -242,11 +242,11 @@ namespace lfs::vis {
             core::events::state::SplatFileLoadFailed{.path = cmd.path, .error = LOC("runtime.video_gui_manager_unavailable")}.emit();
             return;
         }
-        if (viewer_ && viewer_->preflightLoadFileWipe(cmd)) {
-            return;
-        }
         if (cmd.is_dataset) {
             return; // Handled async by GuiManager
+        }
+        if (viewer_ && viewer_->preflightLoadFileWipe(cmd)) {
+            return;
         }
         if (viewer_ && viewer_->deferLoadFileForTraining(cmd)) {
             return;

@@ -14,6 +14,7 @@
   <!-- ── Controls ──────────────────────────────────────── -->
   <div id="controls">
     <div data-if="show_ctrl_ready">
+      <button class="btn btn--secondary btn--full" data-if="show_open_capture_frame" data-event-click="action('open_capture_frame')">{{label_open_capture_frame}}</button>
       <button class="btn btn--success btn--full" data-tooltip="training.tooltip.btn_start" data-event-click="action('start')">{{btn_start}}</button>
       <button class="btn btn--secondary btn--full" data-tooltip="training.tooltip.btn_reset" data-if="show_reset_ready" data-event-click="action('reset')">{{label_reset}}</button>
       <button class="btn btn--error btn--full" data-tooltip="training.tooltip.btn_clear" data-event-click="action('clear')">{{label_clear}}</button>

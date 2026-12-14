@@ -1566,6 +1566,8 @@
     "stop": "Detener Entrenamiento",
     "reset": "Restablecer Entrenamiento",
     "clear": "Limpiar",
+    "open_capture_frame": "Abrir fotograma como 3DGS",
+    "open_capture_frame_unavailable": "El fotograma actual no tiene un conjunto de datos independiente disponible.",
     "temporal_edit_unavailable": "El modo de edición no puede conservar el movimiento de este modelo entrenado.",
     "switch_edit_mode": "Modo Edición",
     "save_project": "Guardar proyecto",

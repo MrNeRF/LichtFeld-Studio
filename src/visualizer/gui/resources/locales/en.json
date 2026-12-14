@@ -1577,6 +1577,8 @@
     "stop": "Stop Training",
     "reset": "Reset Training",
     "clear": "Clear",
+    "open_capture_frame": "Open frame as 3DGS",
+    "open_capture_frame_unavailable": "The current capture frame has no available standalone dataset.",
     "temporal_edit_unavailable": "Edit Mode cannot preserve the motion of this trained model.",
     "switch_edit_mode": "Edit Mode",
     "save_project": "Save Project",
