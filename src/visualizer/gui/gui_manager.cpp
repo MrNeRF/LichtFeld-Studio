@@ -6961,7 +6961,8 @@ namespace lfs::vis::gui {
 
     bool GuiManager::recordOffscreenViewport(VulkanContext& context, const VulkanContext::Frame& frame,
                                              ViewportInteropService& interop, RenderingManager::VulkanMeshFrame mesh,
-                                             const RenderSettings& settings, const glm::mat4& view) {
+                                             const RenderSettings& settings, const glm::mat4& view,
+                                             std::uint32_t render_scale) {
         if (!bindViewportFrameInterop(context, frame, interop))
             return false;
         VulkanViewportPassParams params{};
@@ -6972,6 +6973,7 @@ namespace lfs::vis::gui {
         params.camera_effects_frame = &frame;
         params.camera_dof_enabled = settings.depth_of_field;
         params.camera_dof = viewportOptics(settings, view);
+        params.camera_dof.render_scale = static_cast<float>(render_scale);
         bindViewportSceneLayers(params, mesh);
         interop.bindViewportParams(params, frame.frame_slot, false, false);
         matchViewportOpticsDepth(params, mesh);

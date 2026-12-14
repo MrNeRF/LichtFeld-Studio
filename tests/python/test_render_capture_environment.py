@@ -273,6 +273,76 @@ assert (view.width, view.height) == (original_view.width, original_view.height)
             assert _difference(reference.convert("RGB"), actual.convert("RGB")) < 0.05
 
 
+@pytest.mark.parametrize("backend", ["3dgs", "3dgut"])
+def test_dof_supersampling_keeps_blur_at_output_resolution(tmp_path, backend):
+    model = tmp_path / "supersampling-grid.ply"
+    _splat_fixture(model)
+    with isolated_app(tmp_path) as endpoint:
+        _tool(endpoint, "scene_load_ply", {"path": str(model)})
+        job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+        assert job["success"], job
+        _assert_dof_supersampling(endpoint, tmp_path, backend)
+
+
+def _assert_dof_supersampling(endpoint, tmp_path, backend):
+    from PIL import Image
+
+    _editor(endpoint, f"""import lichtfeld as lf
+lf.set_camera((0, 0, 2), (0, 0, 0))
+s = lf.get_render_settings()
+s.raster_backend = {backend!r}
+s.depth_of_field = True
+s.focal_length_mm = 35
+s.aperture_fstop = 1.4
+s.lens_scene_units_per_meter = 5.0
+""")
+    # At 768 output rows the old 4x render-pixel cap shrank the maximum
+    # blur from about 27 output pixels to 16. Use a strongly defocused grid.
+    width, height = 512, 768
+    region = (width // 4, height // 4, 3 * width // 4, 3 * height // 4)
+    blur = []
+    focused = []
+    for factor in (1, 4):
+        focus_pair = []
+        for distance in (2.0, 0.6):
+            output = tmp_path / f"factor-{factor}-{distance}.png"
+            _editor(endpoint, f"""s.focus_distance = {distance!r}
+lf.export_viewport_image({str(output)!r}, width={width}, height={height},
+                         dof_supersampling={factor}, include_provenance=False)
+""")
+            with Image.open(output) as image:
+                assert image.size == (width, height)
+                focus_pair.append(image.convert("RGB").crop(region))
+        blur.append(_difference(*focus_pair))
+        focused.append(focus_pair[0])
+    # A missing raster region can also increase the focus-pair difference.
+    assert _difference(*focused) < 1.0
+    assert blur[0] > 0.2, blur
+    assert 0.75 < blur[1] / blur[0] < 1.25, blur
+
+    rejected = tmp_path / "rejected.png"
+    _editor(endpoint, f"""s.depth_of_field = False
+view = lf.get_current_view()
+checks = [
+    (dict(dof_supersampling=0), "between 1 and 4"),
+    (dict(dof_supersampling=5, transparent=True), "between 1 and 4"),
+    (dict(dof_supersampling=4, transparent=True), "opaque export"),
+    (dict(dof_supersampling=4), "active depth of field"),
+]
+if view.width != view.height:
+    long_axis = "height" if view.width > view.height else "width"
+    checks.append(({{long_axis: 2147483647}}, "Inferred viewport export dimension"))
+for options, error in checks:
+    try:
+        lf.export_viewport_image({str(rejected)!r}, **options)
+    except ValueError as exc:
+        assert error in str(exc), exc
+    else:
+        raise AssertionError("Invalid supersampling export was accepted")
+""")
+    assert not rejected.exists()
+
+
 @pytest.fixture(params=[False, True], ids=["plain", "appearance"])
 def environment_capture(capture_endpoint, request):
     endpoint = capture_endpoint

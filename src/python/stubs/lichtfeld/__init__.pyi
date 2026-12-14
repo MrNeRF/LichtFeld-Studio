@@ -1580,7 +1580,7 @@ def capture_viewport() -> ViewportRender | None:
     Capture viewport render explicitly (may read back from GPU; clones data, safe to use from background threads)
     """
 
-def export_viewport_image(path: str, format: str = '', width: int = 0, height: int = 0, transparent: bool = False, jpeg_quality: int = 95, include_provenance: bool = True) -> dict:
+def export_viewport_image(path: str, format: str = '', width: int = 0, height: int = 0, transparent: bool = False, jpeg_quality: int = 95, include_provenance: bool = True, dof_supersampling: int = 1) -> dict:
     """
     Export the active viewport image to PNG or JPEG.
 
@@ -1592,6 +1592,9 @@ def export_viewport_image(path: str, format: str = '', width: int = 0, height: i
         transparent: For PNG only, export straight RGBA from the preview renderer.
         jpeg_quality: JPEG compression quality in [1, 100].
         include_provenance: When true, writes a full Comment stamp on PNG and JPEG; when false, a minimal build stamp is still embedded.
+        dof_supersampling: Integer render scale from 1 to 4. Values above 1 require
+            opaque export with active depth of field in a single viewport and preserve the
+            requested output size.
 
     Returns:
         Dict with path, width, height, channels, format, and transparent.

@@ -14,6 +14,7 @@ layout(push_constant) uniform Optics {
     vec4 depth_uv;
     vec4 optics; // inverse focus, pupil radius times focal length in pixels, near, far
     uint flags; // bit 0: linear splat depth available, bit 1: flip depth Y, bit 2: sRGB attachment
+    float render_scale;
 } pc;
 
 ivec2 valid_pixel(ivec2 p) {
@@ -63,7 +64,8 @@ void accumulate_local(ivec2 p, float center_coc, float fraction,
 void main() {
     ivec2 p = ivec2(gl_FragCoord.xy) - pc.origin;
     vec4 center = texelFetch(scene_color, p, 0);
-    float limit = clamp(float(pc.extent.y) * 0.035, 8.0, 64.0);
+    // Express the optics and transition thresholds in final output pixels.
+    float limit = clamp(float(pc.extent.y) / pc.render_scale * 0.035, 8.0, 64.0);
     float q = reciprocal_depth(p);
     float center_coc = signed_circle(q);
     float coc = clamp(center_coc, -limit, limit);
@@ -92,7 +94,7 @@ void main() {
             // Interpolate along the dominant axis of each ray. Weight and
             // normalise each texel separately so interpolation cannot cross
             // a silhouette rejected by the depth test.
-            vec2 offset = disk * abs(coc);
+            vec2 offset = disk * (abs(coc) * pc.render_scale);
             bool horizontal = abs(disk.x) >= abs(disk.y);
             float axis = horizontal ? offset.x : offset.y;
             ivec2 step_axis = horizontal ? ivec2(1, 0) : ivec2(0, 1);
@@ -105,11 +107,11 @@ void main() {
 
         if (near_limit <= 0.5)
             continue;
-        vec2 offset = disk * near_limit;
+        vec2 offset = disk * (near_limit * pc.render_scale);
         ivec2 source = valid_pixel(p + ivec2(round(offset)));
         float source_coc = signed_circle(reciprocal_depth(source));
         float radius = clamp(-source_coc, 0.0, limit);
-        float distance_px = length(vec2(source - p));
+        float distance_px = length(vec2(source - p)) / pc.render_scale;
         float coverage = smoothstep(distance_px - footprint, distance_px + footprint, radius) *
                          smoothstep(0.5, 2.0, radius) *
                          smoothstep(0.5, 2.5, center_coc - source_coc);

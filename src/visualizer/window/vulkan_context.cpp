@@ -1509,6 +1509,28 @@ namespace lfs::vis {
         return true;
     }
 
+    bool VulkanContext::fitsSupersampledCaptureAttachments(const VkExtent2D extent) const {
+        VkPhysicalDeviceMemoryProperties memory{};
+        vkGetPhysicalDeviceMemoryProperties(physical_device_, &memory);
+        std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> budgets{};
+        vmaGetHeapBudgets(allocator_, budgets.data());
+
+        // Minimum device-local storage for the composed color and its post-process
+        // copy, depth/stencil, and splat color and depth. The actual renderer
+        // still handles allocation failures for scene-dependent scratch.
+        const std::uint64_t depth_bytes = depth_stencil_format_ == VK_FORMAT_D32_SFLOAT_S8_UINT ? 8 : 4;
+        const std::uint64_t required = static_cast<std::uint64_t>(extent.width) * extent.height * (16 + depth_bytes);
+        bool has_budget = false;
+        for (std::uint32_t i = 0; i < memory.memoryHeapCount; ++i) {
+            if (!(memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) || budgets[i].budget == 0)
+                continue;
+            has_budget = true;
+            if (budgets[i].budget >= budgets[i].usage && budgets[i].budget - budgets[i].usage >= required)
+                return true;
+        }
+        return !has_budget;
+    }
+
     void VulkanContext::discardOffscreenFrame() {
         // Submit recorded barriers and commands so the interop bookkeeping and
         // image lifetimes follow the same frame fence even on capture failure.
