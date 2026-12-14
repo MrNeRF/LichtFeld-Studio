@@ -11,9 +11,41 @@ import pytest
 from runtime_test_app import isolated_app
 from test_api_camera_project_runtime import _editor
 from test_render_capture_camera import _capture
+from test_render_capture_environment import _splat_fixture
 from test_render_on_demand_idle import _tool
 
 pytestmark = [pytest.mark.gpu, pytest.mark.integration]
+
+
+def test_capture_preserves_all_splats_in_a_partial_radix_partition(tmp_path):
+    from PIL import ImageStat
+
+    model = tmp_path / "translucent-grid.ply"
+    _splat_fixture(model)
+    with isolated_app(tmp_path) as endpoint:
+        _tool(endpoint, "scene_load_ply", {"path": str(model)})
+        job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+        assert job["success"], job
+        _editor(endpoint, """
+import lichtfeld as lf
+lf.toggle_ui()
+lf.set_camera((0., 0., 2.), (0., 0., 0.))
+settings = lf.get_render_settings()
+settings.raster_backend = "3dgs"
+settings.focal_length_mm = 35
+settings.show_grid = False
+settings.show_coord_axes = False
+settings.show_pivot = False
+""")
+        # A stale prefix let padding indices replace visible splats. With this
+        # camera and grid, both regions have substantial red-channel coverage.
+        for frame in range(32):
+            result, image = _capture(endpoint, {})
+            assert image is not None, result
+            width, height = image.size
+            upper = image.crop((width // 8, height // 6, width // 3, height // 3))
+            lower = image.crop((2 * width // 3, 2 * height // 3, 7 * width // 8, 4 * height // 5))
+            assert min(ImageStat.Stat(upper).mean[0], ImageStat.Stat(lower).mean[0]) > 25, frame
 
 
 def _depth_ties(path):
