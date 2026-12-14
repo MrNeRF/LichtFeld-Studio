@@ -8,6 +8,7 @@
 #include "depth.hpp"
 #include "engine/camera_model.hpp"
 #include "engine/slam_engine.hpp"
+#include "image_sequence.hpp"
 #include "lidar_inertial_slam.hpp"
 #include "preview.hpp"
 #include "rig_depth_schedule.hpp"
@@ -1442,6 +1443,7 @@ namespace lfs::slam {
                         cs.source_video_index = s;
                         cs.source_video_path = clip_paths[s];
                         cs.timestamp = kf->timestamp;
+                        cs.sharpness = kf->sharpness;
                         cs.is_slam_keyframe = true;
                         cs.spanning_root_id = kf->spanning_root;
                         cs.map_version = state.map_version;
@@ -1507,14 +1509,23 @@ namespace lfs::slam {
 
                 state.trajectory.clear();
                 state.trajectory.reserve(map.trajectory.size());
-                for (const auto& rec : map.trajectory) {
-                    const auto pose = map.resolvePose(rec);
+                const auto resolved_poses = map.resolveTrajectoryPoses();
+                bool pending_segment_break = false;
+                for (size_t ti = 0; ti < map.trajectory.size(); ++ti) {
+                    const auto& rec = map.trajectory[ti];
+                    if (rec.pruned) {
+                        pending_segment_break = pending_segment_break || rec.starts_segment;
+                        continue;
+                    }
+                    const auto& pose = resolved_poses[ti];
                     const Eigen::Matrix3d R_wc = pose.R.transpose();
                     const Eigen::Vector3d c = pose.center();
                     CameraSample tc;
                     tc.id = uint32_t(rec.frame_id);
                     tc.timestamp = rec.timestamp;
-                    tc.starts_segment = rec.starts_segment;
+                    tc.sharpness = rec.sharpness;
+                    tc.starts_segment = pending_segment_break || rec.starts_segment;
+                    pending_segment_break = false;
                     for (int col = 0; col < 3; ++col)
                         for (int row = 0; row < 3; ++row)
                             tc.rotation[col][row] = R_wc(row, col);
@@ -1605,6 +1616,8 @@ namespace lfs::slam {
                 std::vector<DescriptorMatrix> batch_descs;
                 sift.extractBatch(batch_imgs, batch_kps, batch_descs, true);
 
+                double sharp_sum = 0.0;
+                int sharp_count = 0;
                 for (unsigned s = 0; s < n_cams; ++s) {
                     if (!cam_model.usesSensor(s) || !batch_imgs[s])
                         continue;
@@ -1616,12 +1629,40 @@ namespace lfs::slam {
                         vf.preview_rgb.is_valid() ? vf.preview_rgb.cpu().contiguous()
                                                   : vf.rgb.cpu().contiguous();
                     const bool has_rgb = cpu_rgb.is_valid() && cpu_rgb.ndim() == 3 &&
-                                         cpu_rgb.dtype() == core::DataType::UInt8;
+                                         cpu_rgb.shape()[2] == 3 &&
+                                         cpu_rgb.dtype() == core::DataType::UInt8 &&
+                                         cpu_rgb.shape()[0] > 0 && cpu_rgb.shape()[1] > 0;
                     const int rw = has_rgb ? int(cpu_rgb.shape()[1]) : 0;
                     const int rh = has_rgb ? int(cpu_rgb.shape()[0]) : 0;
                     const uint8_t* rptr = has_rgb ? cpu_rgb.ptr<uint8_t>() : nullptr;
+                    {
+                        const core::Tensor& sharp_src =
+                            (vf.rgb.is_valid() && vf.rgb.ndim() == 3 && vf.rgb.shape()[2] == 3 &&
+                             vf.rgb.dtype() == core::DataType::UInt8 &&
+                             vf.rgb.shape()[1] >= 3 && vf.rgb.shape()[0] >= 3)
+                                ? vf.rgb
+                                : cpu_rgb;
+                        if (sharp_src.is_valid() && sharp_src.ndim() == 3 && sharp_src.shape()[2] == 3 &&
+                            sharp_src.dtype() == core::DataType::UInt8 &&
+                            sharp_src.shape()[1] >= 3 && sharp_src.shape()[0] >= 3) {
+                            const core::Tensor sharp_cpu =
+                                (sharp_src.device() == core::Device::CPU && sharp_src.is_contiguous())
+                                    ? sharp_src
+                                    : sharp_src.cpu().contiguous();
+                            const uint8_t* sptr = sharp_cpu.is_valid() ? sharp_cpu.ptr<uint8_t>() : nullptr;
+                            if (sptr) {
+                                const float score = computeOpticalSharpness(
+                                    sptr, int(sharp_cpu.shape()[1]), int(sharp_cpu.shape()[0]));
+                                if (std::isfinite(score) && score >= 0.0f) {
+                                    sharp_sum += double(score);
+                                    ++sharp_count;
+                                }
+                            }
+                        }
+                    }
                     const bool has_mask = vf.mask.is_valid() && vf.mask.ndim() == 2 &&
-                                          vf.mask.dtype() == core::DataType::UInt8;
+                                          vf.mask.dtype() == core::DataType::UInt8 &&
+                                          vf.mask.shape()[0] > 0 && vf.mask.shape()[1] > 0;
                     const int mw = has_mask ? int(vf.mask.shape()[1]) : 0;
                     const int mh = has_mask ? int(vf.mask.shape()[0]) : 0;
                     const uint8_t* mptr = has_mask ? vf.mask.ptr<uint8_t>() : nullptr;
@@ -1632,9 +1673,13 @@ namespace lfs::slam {
 
                     for (size_t i = 0; i < kps.size(); ++i) {
                         if (mptr && cal.width > 0 && cal.height > 0) {
-                            const int mx = std::clamp(int(kps[i].pt.x * mw / cal.width), 0, mw - 1);
-                            const int my = std::clamp(int(kps[i].pt.y * mh / cal.height), 0, mh - 1);
-                            if (mptr[size_t(my) * size_t(mw) + size_t(mx)] == 0)
+                            const int mx = std::clamp(
+                                int(std::lround((kps[i].pt.x + 0.5) * double(mw) / double(cal.width) - 0.5)),
+                                0, mw - 1);
+                            const int my = std::clamp(
+                                int(std::lround((kps[i].pt.y + 0.5) * double(mh) / double(cal.height) - 0.5)),
+                                0, mh - 1);
+                            if (!maskSquareClear(mptr, mw, mh, mx, my, 7))
                                 continue;
                         }
                         const auto b = cam_model.unprojectSensor(s, {kps[i].pt.x, kps[i].pt.y});
@@ -1666,6 +1711,8 @@ namespace lfs::slam {
                     }
                     fd.grids[s].build(fd.observations, s, cal.width, cal.height);
                 }
+                if (sharp_count > 0)
+                    fd.sharpness = float(sharp_sum / double(sharp_count));
 
                 // Cross-sensor stereo matching across active sensor pairs with non-zero metric baseline.
                 std::vector<DescriptorBatchItem> stereo_items;

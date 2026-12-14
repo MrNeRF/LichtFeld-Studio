@@ -1923,11 +1923,18 @@ namespace lfs::slam {
                                   state.radial_distortion[0], state.radial_distortion[1],
                                   state.radial_distortion[2], state.radial_distortion[3]};
                 } else {
+                    const bool has_k3 = std::abs(state.radial_distortion[2]) > 1e-12;
                     const bool has_distortion =
-                        state.radial_distortion[0] != 0.0 || state.radial_distortion[1] != 0.0 ||
-                        state.radial_distortion[2] != 0.0 || state.radial_distortion[3] != 0.0 ||
-                        p1 != 0.0 || p2 != 0.0;
-                    if (has_distortion) {
+                        std::abs(state.radial_distortion[0]) > 1e-12 ||
+                        std::abs(state.radial_distortion[1]) > 1e-12 ||
+                        has_k3 || std::abs(p1) > 1e-12 || std::abs(p2) > 1e-12;
+                    if (has_k3) {
+                        key.model_id = 6; // FULL_OPENCV: fx, fy, cx, cy, k1, k2, p1, p2, k3, k4, k5, k6
+                        key.params = {fx, fy, colmap_cx, colmap_cy,
+                                      state.radial_distortion[0], state.radial_distortion[1],
+                                      p1, p2,
+                                      state.radial_distortion[2], 0.0, 0.0, 0.0};
+                    } else if (has_distortion) {
                         key.model_id = 4; // OPENCV
                         key.params = {fx, fy, colmap_cx, colmap_cy,
                                       state.radial_distortion[0], state.radial_distortion[1],
@@ -3249,11 +3256,18 @@ namespace lfs::slam {
                                   state.radial_distortion[0], state.radial_distortion[1],
                                   state.radial_distortion[2], state.radial_distortion[3]};
                 } else {
+                    const bool has_k3 = std::abs(state.radial_distortion[2]) > 1e-12;
                     const bool has_dist =
-                        state.radial_distortion[0] != 0.0 || state.radial_distortion[1] != 0.0 ||
-                        state.radial_distortion[2] != 0.0 || state.radial_distortion[3] != 0.0 ||
-                        p1 != 0.0 || p2 != 0.0;
-                    if (has_dist) {
+                        std::abs(state.radial_distortion[0]) > 1e-12 ||
+                        std::abs(state.radial_distortion[1]) > 1e-12 ||
+                        has_k3 || std::abs(p1) > 1e-12 || std::abs(p2) > 1e-12;
+                    if (has_k3) {
+                        key.model_id = 6; // FULL_OPENCV
+                        key.params = {fx, fy, colmap_cx, colmap_cy,
+                                      state.radial_distortion[0], state.radial_distortion[1],
+                                      p1, p2,
+                                      state.radial_distortion[2], 0.0, 0.0, 0.0};
+                    } else if (has_dist) {
                         key.model_id = 4;
                         key.params = {fx, fy, colmap_cx, colmap_cy,
                                       state.radial_distortion[0], state.radial_distortion[1], p1, p2};

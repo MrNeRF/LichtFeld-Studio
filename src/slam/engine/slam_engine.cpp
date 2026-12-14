@@ -1537,8 +1537,35 @@ namespace lfs::slam::engine {
                                                frame.source_image_width, frame.source_image_height,
                                                frame.display_rotation, frame.sharpness,
                                                frame.source_image_path, frame.source_mask_path};
+                    std::vector<TrackedPoseAnchor> anchors;
+                    {
+                        constexpr size_t kMaxAnchors = 384;
+                        size_t n_valid = 0;
+                        for (const uint32_t lid : frame.landmark_ids) {
+                            if (lid != 0)
+                                ++n_valid;
+                        }
+                        if (n_valid > 0) {
+                            const size_t cap = std::min(n_valid, kMaxAnchors);
+                            anchors.reserve(cap);
+                            size_t seen = 0;
+                            size_t next_pick = 0;
+                            for (size_t oi = 0; oi < frame.landmark_ids.size() && anchors.size() < cap; ++oi) {
+                                const uint32_t lid = frame.landmark_ids[oi];
+                                if (lid == 0)
+                                    continue;
+                                if (cap == n_valid || seen == next_pick) {
+                                    const auto& obs = frame.observations[oi];
+                                    anchors.push_back({lid, float(obs.pixel.x()), float(obs.pixel.y()),
+                                                       obs.sigma_px, obs.sensor});
+                                    next_pick = (anchors.size() * n_valid) / cap;
+                                }
+                                ++seen;
+                            }
+                        }
+                    }
                     map_.recordTrackedPose(frame.frame_id, frame.timestamp, traj_ref, frame.pose_cw, metrics.relocalized,
-                                           frame.clip_id, frame.mono_camera_index, &meta);
+                                           frame.clip_id, frame.mono_camera_index, &meta, std::move(anchors));
                 }
             }
             if (warped_mid_frame) {
@@ -3712,7 +3739,7 @@ namespace lfs::slam::engine {
                     map_.updateLandmarkGeometry(*lm);
             }
         }
-        ++map_.warp_epoch;
+        map_.advanceWarpEpoch();
         map_.bumpGeometryVersion();
     }
 
@@ -3995,7 +4022,7 @@ namespace lfs::slam::engine {
                         live_gimbal_anchor_ = {true, post_gimbal.R_map_from_enu, post_gimbal.median_err_deg};
                     }
                     last_live_gps_ba_kfs_ = ordered_kfs.size();
-                    ++map_.warp_epoch;
+                    map_.advanceWarpEpoch();
                     map_.bumpGeometryVersion();
                 }
                 updateCameraModel(refined_cam);
@@ -4182,7 +4209,7 @@ namespace lfs::slam::engine {
             live_gps_anchor_ = {};
             live_gimbal_anchor_ = {};
             loop_consistency_.clear();
-            ++map_.warp_epoch;
+            map_.advanceWarpEpoch();
             map_.bumpGeometryVersion();
         }
         has_velocity_ = false;
@@ -4323,7 +4350,7 @@ namespace lfs::slam::engine {
                         continue;
                     map_.removeObservation(ba_poses[size_t(e.pose_idx)].kf_id, e.obs_idx);
                 }
-                ++map_.warp_epoch;
+                map_.advanceWarpEpoch();
                 map_.bumpGeometryVersion();
             }
         }
@@ -4669,7 +4696,7 @@ namespace lfs::slam::engine {
             live_gps_anchor_ = {};
             live_gimbal_anchor_ = {};
             loop_consistency_.clear();
-            ++map_.warp_epoch;
+            map_.advanceWarpEpoch();
             map_.bumpGeometryVersion();
 
             // Fast mini-BA over early keyframes (first live KF fixed) so poses & landmarks settle at metric scale.
@@ -4738,7 +4765,7 @@ namespace lfs::slam::engine {
                     if (auto lm = map_.getLandmark(xp.lm_id); lm && lm->observations.size() < 2)
                         map_.eraseLandmark(xp.lm_id, 2);
                 }
-                ++map_.warp_epoch;
+                map_.advanceWarpEpoch();
                 map_.bumpGeometryVersion();
             }
         }
@@ -5475,21 +5502,24 @@ namespace lfs::slam::engine {
                 const bool small_warp =
                     warp_log_s < std::log(1.12) && warp_rot_deg < 10.0 && warp_trans_ratio < 0.15;
 
-                // On an already-metric VI map, reject physically implausible scale jumps on short
-                // temporal spans (<80 KFs) while still allowing genuine multi-minute monocular
-                // scale-drift loop closures (verified by multi-KF warp consistency below).
+                // On metric maps, reject implausible short-span scale jumps while preserving
+                // long-span scale-drift loops and rigid SE(3) corridor revisits.
                 const bool short_span = std::abs(int64_t(kf_id) - int64_t(lc.kf_id)) < 80;
                 const double s_min = short_span ? 0.55 : 0.12;
                 const double s_max = short_span ? 1.80 : 8.00;
-                if (early_vi_rescaled_ && (S_cur_from_cand.s < s_min || S_cur_from_cand.s > s_max)) {
-                    LOG_WARN("Loop rejected on metric VI map (implausible scale s={:.3f}): kf {} <-> kf {}",
+                if (metric_map && (S_cur_from_cand.s < s_min || S_cur_from_cand.s > s_max)) {
+                    LOG_WARN("Loop rejected on metric map (implausible scale s={:.3f}): kf {} <-> kf {}",
                              S_cur_from_cand.s, kf_id, lc.kf_id);
                     continue;
                 }
 
-                // On 360-degree dual-fisheye rigs, reject large warps supported only by a narrow
-                // directional cone (e.g. a single symmetric archway or static operator silhouette).
-                if (camera_.isRig() && !small_warp && inlier_bearing_rbar > 0.88) {
+                // On 360-degree dual-fisheye rigs, reject narrow-cone loops when free scale diverged,
+                // rotation warp is large, or translational teleport is excessive.
+                const bool narrow_cone_suspect =
+                    (!opt_fix_scale && warp_log_s > std::log(1.12)) ||
+                    warp_rot_deg > 18.0 ||
+                    warp_trans_ratio > 0.45;
+                if (camera_.isRig() && !small_warp && inlier_bearing_rbar > 0.88 && narrow_cone_suspect) {
                     LOG_INFO("Loop rejected (narrow 3D bearing cone rbar={:.3f} on large warp rot={:.1f}deg s={:.3f}): kf {} <-> kf {}",
                              inlier_bearing_rbar, warp_rot_deg, S_cur_from_cand.s, kf_id, lc.kf_id);
                     continue;
@@ -5832,7 +5862,7 @@ namespace lfs::slam::engine {
                                 }
                             }
                         }
-                        ++map_.warp_epoch;
+                        map_.advanceWarpEpoch();
                         ready_to_fuse = true;
                     }
                 }
@@ -6147,7 +6177,7 @@ namespace lfs::slam::engine {
                     }
                 }
             }
-            ++map_.warp_epoch;
+            map_.advanceWarpEpoch();
 
             std::unordered_set<uint32_t> seam_kfs;
             for (const auto& seed : valid_seeds) {
@@ -7332,7 +7362,7 @@ namespace lfs::slam::engine {
             if (!did_repair && !post_ba_chord_repair &&
                 (kfs[i].valid_obs < 12 || (kfs[i].is_spike && kfs[i].valid_obs < 25)) &&
                 map_.numKeyframes() > 4) {
-                map_.eraseKeyframe(kf->id);
+                map_.eraseKeyframe(kf->id, true);
                 ++removed;
                 LOG_WARN("Removed unrecoverable outlier keyframe {} (valid_obs={}, spike={})",
                          kfs[i].id, kfs[i].valid_obs, kfs[i].is_spike);
@@ -7879,8 +7909,13 @@ namespace lfs::slam::engine {
         stopWorkers();
 
         BaStats stats;
-        if (!(config_.final_global_ba_budget_seconds > 0.0) || stop_.stop_requested())
+        if (!(config_.final_global_ba_budget_seconds > 0.0) || stop_.stop_requested()) {
+            if (!stop_.stop_requested() && (early_mono_calibrated_ || map_.warp_epoch > 0)) {
+                std::lock_guard lock(map_.mutex);
+                (void)map_.refineTrajectoryAgainstMap(camera_);
+            }
             return stats;
+        }
 
         // Stage 1: Repair isolated single-keyframe pose glitches and enrich cross-frame spatial & PlaceDB covisibility.
         (void)repairOutlierKeyframes();
@@ -8622,7 +8657,7 @@ namespace lfs::slam::engine {
                             const Eigen::Vector3d c_new = sc * (Rz * rec.cached_pose_cw.center());
                             rec.cached_pose_cw = SE3(R_new, -(R_new * c_new));
                         }
-                        ++map_.warp_epoch;
+                        map_.advanceWarpEpoch();
                         map_.bumpGeometryVersion();
                     }
                     LOG_INFO("VI metric map rescaling: s={:.5f} m/unit, shift={:+.3f} ms, gyro_med={:.3f} deg, "
@@ -9170,9 +9205,29 @@ namespace lfs::slam::engine {
             }
             if (!to_prune.empty() && map_.numKeyframes() > to_prune.size() + 3) {
                 for (const uint32_t id : to_prune)
-                    map_.eraseKeyframe(id);
+                    map_.eraseKeyframe(id, true);
                 map_.bumpGeometryVersion();
                 LOG_WARN("Pruned {} degenerate keyframe(s) with <12 valid observations after Global BA", to_prune.size());
+            }
+        }
+
+        // Stage 5: Refine non-keyframe trajectory poses against the final BA map and final intrinsics
+        // (skipped if keyframe observations were rolling-shutter deskewed in place while anchors are raw).
+        if (!stop_.stop_requested()) {
+            if (vi_state.deskewed) {
+                std::lock_guard lock(map_.mutex);
+                map_.advanceWarpEpoch();
+                map_.publication_reset = true;
+                map_.bumpGeometryVersion();
+                LOG_INFO("Non-KF trajectory refinement skipped (rolling-shutter deskew active); committed smoothed poses");
+            } else {
+                std::lock_guard lock(map_.mutex);
+                const auto rstats = map_.refineTrajectoryAgainstMap(camera_);
+                if (rstats.total_non_kf > 0) {
+                    LOG_INFO("Non-KF trajectory refinement: refined {}/{} (fallback {}), median anchor error {:.2f}px -> {:.2f}px",
+                             rstats.refined, rstats.total_non_kf, rstats.fallback,
+                             rstats.median_err_before_px, rstats.median_err_after_px);
+                }
             }
         }
 
