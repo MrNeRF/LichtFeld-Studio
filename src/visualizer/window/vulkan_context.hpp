@@ -89,6 +89,7 @@ namespace lfs::vis {
         void setSceneRuntimeOwnership(bool owns) { owns_scene_runtimes_ = owns; }
         LFS_VIS_API void shutdown();
         void prepareManualFramebufferResize();
+        [[nodiscard]] bool manualFramebufferResizePreparationPending() const;
         void notifyFramebufferResized(int width, int height, ResizeIntent intent = ResizeIntent::Exact);
         [[nodiscard]] bool hasPendingSwapchainResize() const {
             if (rendererTerminalState() != RendererTerminalState::Running)
@@ -510,6 +511,14 @@ namespace lfs::vis {
         [[nodiscard]] VkPresentModeKHR choosePresentMode(const std::vector<VkPresentModeKHR>& modes) const;
         [[nodiscard]] std::optional<VkSurfacePresentScalingCapabilitiesEXT>
         queryPresentScalingCapabilities(VkPresentModeKHR present_mode) const;
+        struct SwapchainExtentChoice {
+            VkExtent2D extent;
+            bool present_scaling;
+        };
+        [[nodiscard]] SwapchainExtentChoice chooseResizeSwapchainExtent(const VkSurfaceCapabilitiesKHR& capabilities,
+                                                                        VkPresentModeKHR present_mode,
+                                                                        int width, int height,
+                                                                        bool allow_headroom) const;
         [[nodiscard]] VkExtent2D chooseSwapchainExtent(const VkSurfaceCapabilitiesKHR& capabilities,
                                                        int framebuffer_width,
                                                        int framebuffer_height,
@@ -611,6 +620,7 @@ namespace lfs::vis {
         bool framebuffer_resize_allow_headroom_ = false;
         bool framebuffer_resize_exact_after_interactive_ = false;
         bool swapchain_extent_fixed_to_surface_ = false;
+        std::chrono::steady_clock::time_point manual_resize_prepare_until_{};
         std::chrono::steady_clock::time_point framebuffer_resize_last_change_{};
         std::chrono::steady_clock::time_point framebuffer_resize_last_recreate_{};
         bool frame_active_ = false;

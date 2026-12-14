@@ -1371,7 +1371,7 @@ namespace lfs::vis {
             if (event.type == SDL_EVENT_MOUSE_BUTTON_UP &&
                 event.button.button == SDL_BUTTON_LEFT &&
                 isManualResizeActive()) {
-                finishManualResize();
+                releaseManualResize();
                 break;
             }
 
@@ -1733,6 +1733,14 @@ namespace lfs::vis {
         if (!window_ || edge == ResizeEdge::NoEdge || is_fullscreen_ || isMaximized())
             return;
 
+        if (manual_resize_release_global_ && edge == manual_resize_edge_) {
+            manual_resize_release_global_.reset();
+            SDL_CaptureMouse(true);
+            return;
+        }
+        if (isManualResizeActive()) {
+            finishManualResize();
+        }
         manual_resize_edge_ = edge;
         manual_resize_start_global_ = globalMousePosition();
         SDL_GetWindowPosition(window_, &manual_resize_start_pos_.x, &manual_resize_start_pos_.y);
@@ -1753,7 +1761,7 @@ namespace lfs::vis {
         const auto has_edge = [this](const ResizeEdge flag) {
             return (static_cast<unsigned>(manual_resize_edge_) & static_cast<unsigned>(flag)) != 0;
         };
-        const glm::ivec2 current_global = globalMousePosition();
+        const auto current_global = manual_resize_release_global_ ? *manual_resize_release_global_ : globalMousePosition();
         const glm::ivec2 delta = current_global - manual_resize_start_global_;
 
         int next_x = manual_resize_start_pos_.x;
@@ -1794,19 +1802,32 @@ namespace lfs::vis {
 
         const bool position_changed = next_x != current_x || next_y != current_y;
         const bool size_changed = next_w != current_w || next_h != current_h;
-        if (!position_changed && !size_changed) {
-            setResizeCursorForEdge(manual_resize_edge_);
+        if (size_changed && vulkan_context_ && vulkan_context_->manualFramebufferResizePreparationPending()) {
             return;
         }
-
         if (position_changed) {
             SDL_SetWindowPosition(window_, next_x, next_y);
         }
         if (size_changed) {
             SDL_SetWindowSize(window_, next_w, next_h);
         }
-        updateWindowSize("manual-resize-drag", ResizeIntent::Interactive);
-        setResizeCursorForEdge(manual_resize_edge_);
+        if (position_changed || size_changed) {
+            updateWindowSize("manual-resize-drag", ResizeIntent::Interactive);
+        }
+        if (manual_resize_release_global_) {
+            finishManualResize();
+        } else {
+            setResizeCursorForEdge(manual_resize_edge_);
+        }
+    }
+
+    void WindowManager::releaseManualResize() {
+        if (!manual_resize_release_global_) {
+            // A short drag can end before the padded frame is presented.
+            manual_resize_release_global_ = globalMousePosition();
+            SDL_CaptureMouse(false);
+        }
+        updateManualResize();
     }
 
     void WindowManager::finishManualResize() {
@@ -1814,6 +1835,7 @@ namespace lfs::vis {
             return;
 
         manual_resize_edge_ = ResizeEdge::NoEdge;
+        manual_resize_release_global_.reset();
         SDL_CaptureMouse(false);
         SDL_SetCursor(SDL_GetDefaultCursor());
         const auto previous_framebuffer_size = framebuffer_size_;
@@ -1925,7 +1947,7 @@ namespace lfs::vis {
             return;
 
         if (isManualResizeActive())
-            finishManualResize();
+            releaseManualResize();
         if (titlebar_drag_active_)
             finishTitlebarDrag();
     }
