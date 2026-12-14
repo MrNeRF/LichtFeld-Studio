@@ -6764,3 +6764,204 @@ TEST(NativeSlamEngine, FinishRelaxesScaleTearOnlyOnLowCovisibilitySpanningEdge) 
         run_scale_tear_case(70, /*expect_loop_closed=*/false);
     }
 }
+
+TEST(NativeSlamEngine, FinishViShortSpanTripletsCorrectCorridorScaleDrift) {
+    // 28 keyframes spaced at dt = 0.25 s along a corridor with realistic 2 Hz vertical motion
+    // oscillation (3 cm amplitude, peak ~4.7 m/s^2, sampled at peaks/troughs every 0.25 s via cos)
+    // plus lateral S-curve and yaw turns for full gravity/bias observability.
+    // Inject a local 1.25x corridor scale distortion in the middle segment while keeping visual
+    // observations consistent with the distorted corridor. Verify:
+    //   Case 1 (calibrated IMU): short-span (0.25-1.0 s) IMU triplets + adaptive calibrated noise
+    //                            pull middle-corridor scale tightly back to metric scale.
+    //   Case 2 (noisy consumer IMU: white accel/gyro noise + 3 ms timeshift + accel bias):
+    //                            adaptive vel_rms_mps floor prevents over-trusting noisy IMU data.
+    Calibration cal;
+    cal.model = Calibration::Model::Pinhole;
+    cal.width = 1280;
+    cal.height = 720;
+    cal.fx = 760.0;
+    cal.fy = 760.0;
+    cal.cx = 640.0;
+    cal.cy = 360.0;
+    cal.source = "unit-test-fixed";
+    const CameraModel cam = CameraModel::fromMono(cal);
+
+    constexpr int kNumKfs = 28;
+    constexpr double kKfDt = 0.25;
+    constexpr double kGaitFreq = 2.0; // T = 0.50 s -> cos(2*pi*2*t) hits +A / -A every 0.25 s
+    constexpr double kGaitAmp = 0.03; // 3 cm amplitude (~4.74 m/s^2 peak acceleration < 0.5 g)
+    constexpr double kOmegaGait = 2.0 * std::numbers::pi * kGaitFreq;
+    const Eigen::Vector3d kGravity(0.0, 0.0, -9.80665);
+
+    auto gt_center = [](double t) -> Eigen::Vector3d {
+        const double x = 1.4 * t;
+        const double y = 0.45 * std::sin(0.9 * t);
+        const double z = kGaitAmp * std::cos(kOmegaGait * t);
+        return {x, y, z};
+    };
+    auto gt_accel = [](double t) -> Eigen::Vector3d {
+        const double ax = 0.0;
+        const double ay = -0.45 * 0.9 * 0.9 * std::sin(0.9 * t);
+        const double az = -kGaitAmp * kOmegaGait * kOmegaGait * std::cos(kOmegaGait * t);
+        return {ax, ay, az};
+    };
+    auto gt_yaw = [](double t) -> double {
+        return 0.35 * std::sin(0.8 * t);
+    };
+    auto gt_yaw_rate = [](double t) -> double {
+        return 0.35 * 0.8 * std::cos(0.8 * t);
+    };
+    auto gt_R_wc = [&](double t) -> Eigen::Matrix3d {
+        Eigen::Matrix3d R_base;
+        R_base << 0.0, 0.0, 1.0,
+            -1.0, 0.0, 0.0,
+            0.0, -1.0, 0.0;
+        return Eigen::AngleAxisd(gt_yaw(t), Eigen::Vector3d::UnitZ()).toRotationMatrix() * R_base;
+    };
+
+    auto run_vi_case = [&](double accel_noise_std, double gyro_noise_std,
+                           double timeshift_s, const Eigen::Vector3d& accel_bias,
+                           uint32_t seed, double max_rel_err) {
+        std::mt19937 imu_rng(seed);
+        std::normal_distribution<double> an(0.0, accel_noise_std);
+        std::normal_distribution<double> gn(0.0, gyro_noise_std);
+
+        std::vector<ImuSample> imu_samples;
+        constexpr double kImuDt = 0.005;
+        const double t_end = (kNumKfs - 1) * kKfDt + 0.5;
+        for (double t = -0.25; t <= t_end; t += kImuDt) {
+            const double t_phys = t - timeshift_s;
+            const Eigen::Matrix3d R_cw = gt_R_wc(t_phys).transpose();
+            const Eigen::Vector3d omega_body = R_cw * Eigen::Vector3d(0.0, 0.0, gt_yaw_rate(t_phys)) +
+                                               Eigen::Vector3d(gn(imu_rng), gn(imu_rng), gn(imu_rng));
+            const Eigen::Vector3d accel_body = R_cw * (gt_accel(t_phys) - kGravity) + accel_bias +
+                                               Eigen::Vector3d(an(imu_rng), an(imu_rng), an(imu_rng));
+            imu_samples.push_back({t, omega_body, accel_body});
+        }
+        auto imu_src = std::make_shared<ImuMeasurements>(
+            std::move(imu_samples), Eigen::Matrix3d::Identity(),
+            0.002, 0.02, 0.02, "unit-test-vi", Eigen::Vector3d::Zero(), /*calibrated_accel=*/true);
+
+        std::vector<SE3> gt_cw(kNumKfs);
+        std::vector<SE3> dist_cw(kNumKfs);
+        std::vector<Eigen::Vector3d> dist_c(kNumKfs);
+        for (int i = 0; i < kNumKfs; ++i) {
+            const double t = i * kKfDt;
+            const Eigen::Matrix3d R_cw = gt_R_wc(t).transpose();
+            const Eigen::Vector3d c_gt = gt_center(t);
+            gt_cw[i] = SE3(R_cw, -(R_cw * c_gt));
+            if (i == 0) {
+                dist_c[i] = c_gt;
+            } else {
+                const Eigen::Vector3d step_gt = c_gt - gt_center((i - 1) * kKfDt);
+                const double local_s = (i >= 9 && i <= 18) ? 1.25 : 1.0;
+                dist_c[i] = dist_c[i - 1] + local_s * step_gt;
+            }
+            dist_cw[i] = SE3(R_cw, -(R_cw * dist_c[i]));
+        }
+
+        std::mt19937 rng(202607);
+        std::uniform_real_distribution<double> u_lat(-2.8, 2.8);
+        std::uniform_real_distribution<double> u_ver(-1.8, 1.8);
+        std::uniform_real_distribution<double> u_fwd(2.5, 6.0);
+        std::vector<Eigen::Vector3d> lm_positions;
+        std::vector<std::array<int, 2>> lm_kf_range;
+        for (int i = 0; i < kNumKfs - 1; ++i) {
+            const Eigen::Matrix3d R_wc = dist_cw[i].R.transpose();
+            for (int p = 0; p < 20; ++p) {
+                const Eigen::Vector3d p_cam(u_lat(rng), u_ver(rng), u_fwd(rng));
+                lm_positions.push_back(dist_c[i] + R_wc * p_cam);
+                lm_kf_range.push_back({std::max(0, i - 1), std::min(kNumKfs - 1, i + 3)});
+            }
+        }
+        const auto descs = makeDistinctDescriptors(lm_positions.size(), 9101);
+
+        EngineConfig cfg;
+        cfg.enable_loop_closure = false;
+        cfg.final_global_ba_budget_seconds = 10.0;
+        SlamEngine engine(cam, cfg, std::stop_token{});
+        auto& map = engine.map();
+
+        std::vector<uint32_t> kf_ids(kNumKfs, 0);
+        for (int i = 0; i < kNumKfs; ++i) {
+            auto kf = std::make_shared<Keyframe>();
+            kf->frame_id = uint64_t(i * 7);
+            kf->timestamp = i * kKfDt;
+            kf->pose_cw = dist_cw[i];
+            kf->clip_id = 0;
+            kf->motion.timestamp = kf->timestamp;
+            kf->motion.source = imu_src;
+            kf->motion.rotation_enabled = true;
+            kf->grids.resize(1);
+            auto added = map.addKeyframe(kf);
+            kf_ids[i] = added->id;
+            if (i > 0)
+                added->spanning_parent = kf_ids[i - 1];
+        }
+
+        for (size_t li = 0; li < lm_positions.size(); ++li) {
+            std::vector<std::pair<uint32_t, uint32_t>> obs_links;
+            for (int i = lm_kf_range[li][0]; i <= lm_kf_range[li][1]; ++i) {
+                auto kf = map.getKeyframe(kf_ids[i]);
+                Eigen::Vector2d uv;
+                if (!cam.projectRig(0, kf->pose_cw * lm_positions[li], uv, true, 12.0))
+                    continue;
+                const auto bearing = cam.unprojectSensor(0, uv);
+                if (!bearing)
+                    continue;
+                Observation o;
+                o.pixel = uv;
+                o.bearing_sensor = *bearing;
+                o.rig_origin = Eigen::Vector3d::Zero();
+                o.rig_dir = *bearing;
+                o.sigma_px = 1.0f;
+                o.sensor = 0;
+                const uint32_t oidx = uint32_t(kf->observations.size());
+                kf->observations.push_back(o);
+                kf->descriptors.insert(kf->descriptors.end(), descs[li].begin(), descs[li].end());
+                kf->landmark_ids.push_back(0);
+                obs_links.emplace_back(kf_ids[i], oidx);
+            }
+            if (obs_links.size() < 2)
+                continue;
+            auto lm = map.createLandmark(lm_positions[li], obs_links.front().first, {0.5f, 0.5f, 0.5f});
+            lm->descriptor = descs[li];
+            for (const auto& [kid, oidx] : obs_links)
+                map.addObservation(kid, oidx, lm->id);
+        }
+        for (const uint32_t kid : kf_ids)
+            map.updateCovisibility(kid);
+
+        const auto stats = engine.finish();
+        EXPECT_TRUE(stats.applied);
+        // Confirm VI metric rescaling actually activated during finish().
+        EXPECT_GE(map.warp_epoch, 1u);
+
+        auto seg_path_ratio = [&](int a, int b) {
+            double len_est = 0.0, len_gt = 0.0;
+            for (int i = a + 1; i <= b; ++i) {
+                const auto ka = map.getKeyframe(kf_ids[i - 1]);
+                const auto kb = map.getKeyframe(kf_ids[i]);
+                len_est += (kb->pose_cw.center() - ka->pose_cw.center()).norm();
+                len_gt += (gt_cw[i].center() - gt_cw[i - 1].center()).norm();
+            }
+            return len_est / std::max(1e-6, len_gt);
+        };
+        const double outer_ratio = 0.5 * (seg_path_ratio(0, 8) + seg_path_ratio(19, kNumKfs - 1));
+        const double mid_ratio = seg_path_ratio(9, 18);
+        const double rel_corridor_scale_err = std::abs(mid_ratio / std::max(1e-6, outer_ratio) - 1.0);
+        EXPECT_LT(rel_corridor_scale_err, max_rel_err)
+            << "mid_ratio=" << mid_ratio << ", outer_ratio=" << outer_ratio;
+        EXPECT_NEAR(outer_ratio, 1.0, 0.08);
+        EXPECT_NEAR(mid_ratio, 1.0, 0.12);
+    };
+
+    {
+        SCOPED_TRACE("Case 1: calibrated IMU (3 cm @ 2 Hz motion)");
+        run_vi_case(0.0, 0.0, 0.0, Eigen::Vector3d::Zero(), 4101, 0.06);
+    }
+    {
+        SCOPED_TRACE("Case 2: noisy consumer IMU (0.15 m/s^2 accel, 0.008 rad/s gyro, 3 ms shift, bias)");
+        run_vi_case(0.15, 0.008, 0.003, Eigen::Vector3d(0.03, -0.02, 0.04), 4102, 0.10);
+    }
+}
