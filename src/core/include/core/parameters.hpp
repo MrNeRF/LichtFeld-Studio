@@ -716,6 +716,7 @@ namespace lfs::core {
             bool slam_only = false;
             double slam_fps = 30.0;
             bool slam_no_dense = false;
+            std::filesystem::path slam_calibration;
             std::filesystem::path slam_floorplan;
             double slam_floorplan_resolution = 0.01;
             bool slam_frame_select = false;

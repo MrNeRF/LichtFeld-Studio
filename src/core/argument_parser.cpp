@@ -763,6 +763,7 @@ namespace {
                 "lichtfeld-studio -d ./data -o ./output\n"
                 "lichtfeld-studio --headless -d ./data -o ./output --export ply\n"
                 "lichtfeld-studio --slam -d ./capture -o ./colmap_out\n"
+                "lichtfeld-studio --slam -d ./rig_videos -o ./colmap_out --slam-calibration ./rig.json\n"
                 "lichtfeld-studio batch-train ./datasets/ -o ./outputs/ --strategy mrnf --iter 30000\n"
                 "lichtfeld-studio batch-train --manifest batch.json\n"
                 "lichtfeld-studio -v session.licht\n"
@@ -794,6 +795,7 @@ namespace {
             ::args::Flag slam_only(mode_group, "slam", "Run headless SLAM pose estimation and export a COLMAP dataset to --output-path without 3DGS training", {"slam"});
             ::args::ValueFlag<double> slam_fps(mode_group, "fps", "SLAM processing frame rate in Hz (1..60, default 30)", {"slam-fps"});
             ::args::Flag slam_no_dense(mode_group, "slam-no-dense", "Skip learned dense depth during headless --slam (sparse tracking and trajectory only)", {"slam-no-dense"});
+            ::args::ValueFlag<std::string> slam_calibration(mode_group, "path", "Calibration JSON for the SLAM capture: single camera or multi-camera rig (matched by camera \"name\" or clip order)", {"slam-calibration"});
             ::args::ValueFlag<std::string> slam_floorplan(mode_group, "path", "Optional 2D floorplan PNG for metric localization during --slam", {"slam-floorplan"});
             ::args::ValueFlag<double> slam_floorplan_res(mode_group, "m/px", "Floorplan resolution in meters per pixel (default 0.01)", {"slam-floorplan-resolution"});
             ::args::Flag slam_sharp_spatial(mode_group, "slam-frame-select", "Enable sharp-only + spatially distinct pre-dataset keyframe selection on --slam export", {"slam-frame-select"});
@@ -1257,6 +1259,19 @@ namespace {
                     "ERROR: --mcp-port is not supported in headless mode; enable the GUI");
             }
 
+            constexpr std::string_view kSlamCalibrationCaptureError =
+                "ERROR: --slam-calibration requires a SLAM capture --data-path";
+
+            auto resolve_slam_calibration_arg = [&]() -> std::expected<std::filesystem::path, std::string> {
+                const auto calib_path = absolute_input_path(::args::get(slam_calibration));
+                if (!lfs::core::is_slam_calibration_json(calib_path)) {
+                    return std::unexpected(std::format(
+                        "ERROR: --slam-calibration must be a camera or rig calibration JSON file: '{}'",
+                        lfs::core::path_to_utf8(calib_path)));
+                }
+                return calib_path;
+            };
+
             if (slam_only) {
                 if (view_ply || render_camera_path || import_cameras || resume_checkpoint ||
                     temporal_training || init_path || tcp_connection) {
@@ -1288,6 +1303,12 @@ namespace {
                 }
                 if (slam_no_dense) {
                     params.slam_no_dense = true;
+                }
+                if (slam_calibration) {
+                    const auto calib_path = resolve_slam_calibration_arg();
+                    if (!calib_path)
+                        return std::unexpected(calib_path.error());
+                    params.slam_calibration = *calib_path;
                 }
                 if (slam_floorplan) {
                     params.slam_floorplan = lfs::core::utf8_to_path(::args::get(slam_floorplan));
@@ -1337,6 +1358,9 @@ namespace {
             // Viewer mode: file or directory. Bare positional paths are rewritten to
             // -v in parse_args_and_params so they share this branch.
             if (view_ply) {
+                if (slam_calibration) {
+                    return std::unexpected(std::string(kSlamCalibrationCaptureError));
+                }
                 const auto& view_path_str = ::args::get(view_ply);
                 if (!view_path_str.empty()) {
                     const auto applied = apply_view_path(params, view_path_str);
@@ -1364,6 +1388,9 @@ namespace {
 
             // Headless camera-path -> video render mode: no training, no window.
             if (render_camera_path) {
+                if (slam_calibration) {
+                    return std::unexpected(std::string(kSlamCalibrationCaptureError));
+                }
                 const auto& camera_path_str = ::args::get(render_camera_path);
                 const auto camera_path = lfs::core::utf8_to_path(camera_path_str);
                 if (!lfs::core::native_fs::exists(camera_path)) {
@@ -1406,6 +1433,9 @@ namespace {
 
             // Import COLMAP cameras only (no images required)
             if (import_cameras) {
+                if (slam_calibration) {
+                    return std::unexpected(std::string(kSlamCalibrationCaptureError));
+                }
                 const auto& import_path_str = ::args::get(import_cameras);
                 if (!import_path_str.empty()) {
                     const std::filesystem::path import_path = lfs::core::utf8_to_path(import_path_str);
@@ -1572,12 +1602,22 @@ namespace {
                     ? lfs::core::resolve_slam_capture_path(absolute_input_path(::args::get(data_path)))
                     : std::nullopt;
 
+            if (slam_calibration && !resolved_slam_capture) {
+                return std::unexpected(std::string(kSlamCalibrationCaptureError));
+            }
+
             // Training mode requires both data-path and output-path.
             // Exceptions: a .licht carries its own destination, a SLAM capture
             // opens directly in Camera Tracking (or exports to -o when given),
             // and resume mode can work without explicit paths (extracted from checkpoint).
             if (resolved_slam_capture) {
                 params.slam_capture_path = *resolved_slam_capture;
+                if (slam_calibration) {
+                    const auto calib_path = resolve_slam_calibration_arg();
+                    if (!calib_path)
+                        return std::unexpected(calib_path.error());
+                    params.slam_calibration = *calib_path;
+                }
                 if (has_output_path) {
                     params.dataset.output_path = lfs::core::utf8_to_path(::args::get(output_path));
                     if (create_output_directory && !validate_only) {

@@ -24,6 +24,32 @@ namespace lfs::slam {
     namespace {
         using namespace dji;
 
+        bool isSupportedProjectionModel(const std::string_view model) {
+            return model == "OPENCV_FISHEYE" || model == "PINHOLE" || model == "OPENCV";
+        }
+
+        // Resolve "projection_model" (strictly validated if present) with fallback to
+        // "model" only when it holds a known projection model name so hardware metadata
+        // fields like {"model": "ActionCam"} never break default PINHOLE parsing.
+        std::string parseProjectionModelName(const nlohmann::json& j, const bool required) {
+            if (const auto it = j.find("projection_model"); it != j.end()) {
+                if (!it->is_string())
+                    throw std::runtime_error("Calibration 'projection_model' must be a string");
+                const auto model = it->get<std::string>();
+                if (!isSupportedProjectionModel(model))
+                    throw std::runtime_error("Supported calibration models: OPENCV_FISHEYE, PINHOLE, OPENCV");
+                return model;
+            }
+            if (const auto it = j.find("model"); it != j.end() && it->is_string()) {
+                const auto model = it->get<std::string>();
+                if (isSupportedProjectionModel(model))
+                    return model;
+            }
+            if (required)
+                throw std::runtime_error("Calibration JSON requires 'projection_model' (or 'model' set to OPENCV_FISHEYE, PINHOLE, or OPENCV)");
+            return "PINHOLE";
+        }
+
         Calibration fromDji(std::string_view packet, int width, int height) {
             // DJI ProductMeta / ClipMeta wire field numbers, verified on Action 4.
             // Schema reference and supported product boundary: see README.md.
@@ -95,9 +121,7 @@ namespace lfs::slam {
             if (!input)
                 throw std::runtime_error("Cannot open calibration JSON");
             const auto json = nlohmann::json::parse(input);
-            const auto model = json.at("projection_model").get<std::string>();
-            if (model != "OPENCV_FISHEYE" && model != "PINHOLE" && model != "OPENCV")
-                throw std::runtime_error("Supported calibration models: OPENCV_FISHEYE, PINHOLE, OPENCV");
+            const auto model = parseProjectionModelName(json, /*required=*/true);
             c.model = model == "OPENCV_FISHEYE" ? Calibration::Model::Fisheye
                       : model == "OPENCV"       ? Calibration::Model::RadialTangential
                                                 : Calibration::Model::Pinhole;
@@ -207,9 +231,7 @@ namespace lfs::slam {
     namespace {
         Calibration parseSingleCalibrationJson(const nlohmann::json& j, const std::string& source_label) {
             Calibration c;
-            const auto model = j.value("projection_model", std::string("PINHOLE"));
-            if (model != "OPENCV_FISHEYE" && model != "PINHOLE" && model != "OPENCV")
-                throw std::runtime_error("Supported calibration models: OPENCV_FISHEYE, PINHOLE, OPENCV");
+            const auto model = parseProjectionModelName(j, /*required=*/false);
             c.model = model == "OPENCV_FISHEYE" ? Calibration::Model::Fisheye
                       : model == "OPENCV"       ? Calibration::Model::RadialTangential
                                                 : Calibration::Model::Pinhole;
@@ -234,6 +256,16 @@ namespace lfs::slam {
                     c.k[i] = j.value("k" + std::to_string(i + 1), 0.0);
                 c.p1 = j.value("p1", 0.0);
                 c.p2 = j.value("p2", 0.0);
+            } else if (!j.contains("projection_model")) {
+                const bool has_dist_fields =
+                    j.contains("distortion_coefficients_k1_k2_k3_k4") ||
+                    std::abs(j.value("k1", 0.0)) > 1e-12 || std::abs(j.value("k2", 0.0)) > 1e-12 ||
+                    std::abs(j.value("k3", 0.0)) > 1e-12 || std::abs(j.value("k4", 0.0)) > 1e-12 ||
+                    std::abs(j.value("p1", 0.0)) > 1e-12 || std::abs(j.value("p2", 0.0)) > 1e-12;
+                if (has_dist_fields) {
+                    LOG_WARN("Calibration '{}' defaulted to PINHOLE despite non-zero distortion fields; set \"projection_model\" to OPENCV or OPENCV_FISHEYE",
+                             source_label);
+                }
             }
             for (const double v : {c.fx, c.fy, c.cx, c.cy, c.k[0], c.k[1], c.k[2], c.k[3], c.p1, c.p2}) {
                 if (!std::isfinite(v))
