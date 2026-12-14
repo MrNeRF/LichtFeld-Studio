@@ -4,6 +4,7 @@
 
 #include "py_ui.hpp"
 #include "control/command_api.hpp"
+#include "core/camera_views.hpp"
 #include "core/environment.hpp"
 #include "core/event_bridge/command_center_bridge.hpp"
 #include "core/event_bridge/event_bridge.hpp"
@@ -54,6 +55,7 @@
 #include "rml_python_panel_adapter.hpp"
 #include "visualizer/app_store.hpp"
 #include "visualizer/core/editor_context.hpp"
+#include "visualizer/core/parameter_manager.hpp"
 #include "visualizer/core/services.hpp"
 #include "visualizer/gui/gizmo_manager.hpp"
 #include "visualizer/gui/gui_manager.hpp"
@@ -400,6 +402,7 @@ namespace lfs::python {
         nb::object
             g_stop_training_confirmation_callback;
         nb::object g_open_camera_preview_callback;
+        bool g_open_camera_preview_accepts_view_index = false;
         nb::object g_open_image_preview_callback;
         bool g_open_image_preview_with_sequence = false;
         lfs::event::HandlerId g_open_camera_preview_handler_id = 0;
@@ -4225,20 +4228,44 @@ namespace lfs::python {
             "on_open_camera_preview",
             [](nb::object callback) {
                 g_open_camera_preview_callback = callback;
+                g_open_camera_preview_accepts_view_index = false;
                 if (g_open_camera_preview_handler_id != 0) {
                     lfs::event::EventBridge::instance().unsubscribe(typeid(core::events::cmd::OpenCameraPreview), g_open_camera_preview_handler_id);
                     g_open_camera_preview_handler_id = 0;
                 }
                 if (!callback || callback.is_none())
                     return;
+                try {
+                    auto inspect = nb::module_::import_("inspect");
+                    auto params = inspect.attr("signature")(callback).attr("parameters").attr("values")();
+                    size_t positional_capacity = 0;
+                    for (auto param : params) {
+                        const int kind = nb::cast<int>(param.attr("kind"));
+                        if (kind == 2) {
+                            positional_capacity = 2;
+                            break;
+                        }
+                        if (kind == 0 || kind == 1) {
+                            ++positional_capacity;
+                        }
+                    }
+                    g_open_camera_preview_accepts_view_index = positional_capacity >= 2;
+                } catch (const std::exception& ex) {
+                    LOG_DEBUG("OpenCameraPreview callback signature inspection fallback: {}", ex.what());
+                    g_open_camera_preview_accepts_view_index = false;
+                }
                 g_open_camera_preview_handler_id = lfs::core::events::cmd::OpenCameraPreview::when([](const auto& e) {
-                    const auto open = [cam_id = e.cam_id] {
+                    const auto open = [cam_id = e.cam_id, view_index = e.view_index] {
                         if (!lfs::python::can_acquire_gil())
                             return;
                         nb::gil_scoped_acquire guard;
                         if (g_open_camera_preview_callback && !g_open_camera_preview_callback.is_none()) {
                             try {
-                                g_open_camera_preview_callback(cam_id);
+                                if (g_open_camera_preview_accepts_view_index) {
+                                    g_open_camera_preview_callback(cam_id, view_index);
+                                } else {
+                                    g_open_camera_preview_callback(cam_id);
+                                }
                             } catch (const std::exception& ex) {
                                 LOG_ERROR("OpenCameraPreview callback error: {}", ex.what());
                             }
@@ -4549,16 +4576,166 @@ namespace lfs::python {
         // Scene panel context menu actions
         m.def(
             "go_to_camera_view",
-            [](int cam_uid) {
-                lfs::core::events::cmd::GoToCamView{.cam_id = cam_uid}.emit();
+            [](int cam_uid, int view_index) {
+                lfs::core::events::cmd::GoToCamView{.cam_id = cam_uid, .view_index = view_index}.emit();
                 markProjectSessionChapterCommitted("VIEW");
             },
-            nb::arg("cam_uid"), "Go to camera view by UID");
+            nb::arg("cam_uid"),
+            nb::arg("view_index") = lfs::core::events::cmd::kDefaultCameraViewIndex,
+            "Go to camera view by UID and optional split view index");
 
         m.def(
             "open_camera_preview",
-            [](int cam_uid) { lfs::core::events::cmd::OpenCameraPreview{.cam_id = cam_uid}.emit(); },
-            nb::arg("cam_uid"), "Open the image preview panel for a camera UID");
+            [](int cam_uid, int view_index) {
+                lfs::core::events::cmd::OpenCameraPreview{.cam_id = cam_uid, .view_index = view_index}.emit();
+            },
+            nb::arg("cam_uid"),
+            nb::arg("view_index") = lfs::core::events::cmd::kDefaultCameraViewIndex,
+            "Open the image preview panel for a camera UID and optional split view index");
+
+        m.def(
+            "get_camera_view_label",
+            [](int cam_uid, int view_index) -> std::string {
+                if (view_index == lfs::core::events::cmd::kRawCameraViewIndex)
+                    return "Raw";
+                auto* sm = lfs::python::get_scene_manager();
+                if (!sm || cam_uid < 0)
+                    return {};
+                const auto camera = sm->getScene().getCameraByUid(cam_uid);
+                if (!camera)
+                    return {};
+                const auto* params_mgr = vis::services().paramsOrNull();
+                const bool undistort_enabled = params_mgr && params_mgr->getActiveParams().undistort;
+                if (!undistort_enabled && view_index < 0)
+                    return {};
+                const auto plan = lfs::core::plan_camera_views_default(*camera);
+                if (plan.size() <= 1)
+                    return {};
+                const int resolved = view_index >= 0 ? view_index : 0;
+                if (static_cast<size_t>(resolved) >= plan.size())
+                    return {};
+                return lfs::core::camera_view_display_label(plan[static_cast<size_t>(resolved)].suffix);
+            },
+            nb::arg("cam_uid"),
+            nb::arg("view_index") = lfs::core::events::cmd::kDefaultCameraViewIndex,
+            "Return the display label for a split camera view (empty if the camera does not split).");
+
+        m.def(
+            "get_camera_view_dimensions",
+            [](int cam_uid, int view_index, bool undistort) -> std::pair<int, int> {
+                if (view_index == lfs::core::events::cmd::kRawCameraViewIndex)
+                    return {0, 0};
+                auto* sm = lfs::python::get_scene_manager();
+                if (!sm || cam_uid < 0)
+                    return {0, 0};
+                const auto camera = sm->getScene().getCameraByUid(cam_uid);
+                if (!camera)
+                    return {0, 0};
+                if (view_index >= 0) {
+                    const auto plan = lfs::core::plan_camera_views_default(*camera);
+                    if (static_cast<size_t>(view_index) < plan.size()) {
+                        const auto& params = plan[static_cast<size_t>(view_index)].params;
+                        return {params.dst_width, params.dst_height};
+                    }
+                    return {0, 0};
+                }
+                if (undistort) {
+                    const auto plan = lfs::core::plan_camera_views_default(*camera);
+                    if (!plan.empty()) {
+                        return {plan[0].params.dst_width, plan[0].params.dst_height};
+                    }
+                    if (camera->is_undistort_precomputed()) {
+                        const auto& params = camera->undistort_params();
+                        return {params.dst_width, params.dst_height};
+                    }
+                }
+                return {0, 0};
+            },
+            nb::arg("cam_uid"),
+            nb::arg("view_index") = lfs::core::events::cmd::kDefaultCameraViewIndex,
+            nb::arg("undistort") = false,
+            "Return the undistorted output (width, height) for a camera view, or (0, 0) if raw.");
+
+        m.def(
+            "get_gt_comparison_views",
+            []() -> std::vector<std::pair<int, std::string>> {
+                auto* rm = lfs::python::get_rendering_manager();
+                auto* sm = lfs::python::get_scene_manager();
+                const auto* params_mgr = vis::services().paramsOrNull();
+                if (!rm || !sm || !params_mgr || !params_mgr->getActiveParams().undistort)
+                    return {};
+                const int cam_uid = rm->getCurrentCameraId();
+                std::shared_ptr<const lfs::core::Camera> camera;
+                if (cam_uid >= 0) {
+                    camera = sm->getScene().getCameraByUid(cam_uid);
+                } else {
+                    const auto cameras = sm->getScene().getAllCamerasCached();
+                    if (!cameras->empty())
+                        camera = cameras->front();
+                }
+                if (!camera)
+                    return {};
+                const auto plan = lfs::core::plan_camera_views_default(*camera);
+                if (plan.size() <= 1)
+                    return {};
+                std::vector<std::pair<int, std::string>> views;
+                views.reserve(plan.size() + 1);
+                for (size_t i = 0; i < plan.size(); ++i) {
+                    views.emplace_back(static_cast<int>(i), lfs::core::camera_view_display_label(plan[i].suffix));
+                }
+                views.emplace_back(lfs::core::events::cmd::kRawCameraViewIndex, "Raw");
+                return views;
+            },
+            "Get available split pinhole views (index, label) for the current GT comparison camera.");
+
+        m.def(
+            "get_gt_comparison_view_index",
+            []() -> int {
+                auto* rm = lfs::python::get_rendering_manager();
+                if (!rm)
+                    return lfs::core::events::cmd::kDefaultCameraViewIndex;
+                const int idx = rm->getCurrentCameraViewIndex();
+                if (idx != lfs::core::events::cmd::kDefaultCameraViewIndex)
+                    return idx;
+                auto* sm = lfs::python::get_scene_manager();
+                const auto* params_mgr = vis::services().paramsOrNull();
+                if (!sm || !params_mgr || !params_mgr->getActiveParams().undistort)
+                    return idx;
+                const int cam_uid = rm->getCurrentCameraId();
+                std::shared_ptr<const lfs::core::Camera> camera;
+                if (cam_uid >= 0) {
+                    camera = sm->getScene().getCameraByUid(cam_uid);
+                } else {
+                    const auto cameras = sm->getScene().getAllCamerasCached();
+                    if (!cameras->empty())
+                        camera = cameras->front();
+                }
+                if (camera && lfs::core::count_camera_views(*camera) > 1)
+                    return 0;
+                return idx;
+            },
+            "Get the active split view index for GT comparison.");
+
+        m.def(
+            "set_gt_comparison_view_index",
+            [](int view_index) {
+                auto* rm = lfs::python::get_rendering_manager();
+                auto* sm = lfs::python::get_scene_manager();
+                if (!rm)
+                    return;
+                int cam_uid = rm->getCurrentCameraId();
+                if (cam_uid < 0 && sm) {
+                    const auto cameras = sm->getScene().getAllCamerasCached();
+                    if (!cameras->empty() && cameras->front())
+                        cam_uid = cameras->front()->uid();
+                }
+                if (cam_uid < 0)
+                    return;
+                lfs::core::events::cmd::GoToCamView{.cam_id = cam_uid, .view_index = view_index}.emit();
+                markProjectSessionChapterCommitted("VIEW");
+            },
+            nb::arg("view_index"),
+            "Switch the active split pinhole view in GT comparison.");
 
         m.def(
             "toggle_gt_comparison",
@@ -6925,6 +7102,7 @@ namespace lfs::python {
             g_stop_training_confirmation_callback =
                 nb::object();
             g_open_camera_preview_callback = nb::object();
+            g_open_camera_preview_accepts_view_index = false;
             g_open_image_preview_callback = nb::object();
             g_open_image_preview_with_sequence = false;
             if (g_open_camera_preview_handler_id != 0) {

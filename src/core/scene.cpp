@@ -7238,11 +7238,8 @@ namespace lfs::core {
         return count;
     }
 
-    size_t Scene::getActiveTrainingViewCount(const bool undistort) const {
-        if (!undistort) {
-            return getActiveCameraCount();
-        }
-        struct LensSignature {
+    namespace {
+        struct CameraLensViewSignature {
             CameraModelType model = CameraModelType::PINHOLE;
             int width = 0;
             int height = 0;
@@ -7252,31 +7249,27 @@ namespace lfs::core {
             float cy = 0.0f;
             std::vector<float> radial;
             std::vector<float> tangential;
-            bool operator==(const LensSignature&) const = default;
+            bool operator==(const CameraLensViewSignature&) const = default;
         };
-        auto copy_vec = [](const Tensor& t) {
-            if (!t.is_valid() || t.numel() == 0)
-                return std::vector<float>{};
-            const auto host = t.cpu().contiguous();
-            return std::vector<float>(host.ptr<float>(), host.ptr<float>() + host.numel());
-        };
-        std::vector<std::pair<LensSignature, size_t>> lens_cache;
-        size_t total_views = 0;
-        for (const auto& node : nodes_) {
-            if (node->type != NodeType::CAMERA || !node->camera || !node->training_enabled) {
-                continue;
-            }
-            const Camera& cam = *node->camera;
+
+        [[nodiscard]] size_t cachedCameraViewCount(
+            const Camera& cam,
+            const bool undistort,
+            std::vector<std::pair<CameraLensViewSignature, size_t>>& lens_cache) {
+            if (!undistort)
+                return 1;
             const auto model = cam.camera_model_type();
-            if (model == CameraModelType::EQUIRECTANGULAR) {
-                total_views += static_cast<size_t>(kPanoramaViewCount);
-                continue;
-            }
-            if (model != CameraModelType::FISHEYE && model != CameraModelType::THIN_PRISM_FISHEYE) {
-                ++total_views;
-                continue;
-            }
-            LensSignature sig{};
+            if (model == CameraModelType::EQUIRECTANGULAR)
+                return static_cast<size_t>(kPanoramaViewCount);
+            if (model != CameraModelType::FISHEYE && model != CameraModelType::THIN_PRISM_FISHEYE)
+                return 1;
+            auto copy_vec = [](const Tensor& t) {
+                if (!t.is_valid() || t.numel() == 0)
+                    return std::vector<float>{};
+                const auto host = t.cpu().contiguous();
+                return std::vector<float>(host.ptr<float>(), host.ptr<float>() + host.numel());
+            };
+            CameraLensViewSignature sig{};
             if (cam.is_undistort_precomputed()) {
                 const auto& p = cam.undistort_params();
                 sig.model = p.model_type;
@@ -7298,38 +7291,47 @@ namespace lfs::core {
                 sig.radial = copy_vec(cam.radial_distortion());
                 sig.tangential = copy_vec(cam.tangential_distortion());
             }
-            size_t view_count = 0;
-            bool found = false;
             for (const auto& [cached_sig, cached_views] : lens_cache) {
-                if (cached_sig == sig) {
-                    view_count = cached_views;
-                    found = true;
-                    break;
-                }
+                if (cached_sig == sig)
+                    return cached_views;
             }
-            if (!found) {
-                view_count = count_camera_views(cam);
-                lens_cache.emplace_back(std::move(sig), view_count);
+            const size_t view_count = count_camera_views(cam);
+            lens_cache.emplace_back(std::move(sig), view_count);
+            return view_count;
+        }
+    } // namespace
+
+    size_t Scene::getActiveTrainingViewCount(const bool undistort) const {
+        std::vector<std::pair<CameraLensViewSignature, size_t>> lens_cache;
+        size_t total_views = 0;
+        for (const auto& node : nodes_) {
+            if (node->type != NodeType::CAMERA || !node->camera || !node->training_enabled) {
+                continue;
             }
-            total_views += view_count;
+            total_views += cachedCameraViewCount(*node->camera, undistort, lens_cache);
         }
         return total_views;
     }
 
-    Scene::CameraTrainingCounts Scene::getCameraTrainingCounts(const NodeId camera_group_id) const {
+    Scene::CameraTrainingCounts Scene::getCameraTrainingCounts(const NodeId camera_group_id, const bool undistort) const {
         const SceneNode* const group = getNodeById(camera_group_id);
         if (!group || group->type != NodeType::CAMERA_GROUP)
             return {};
 
+        std::vector<std::pair<CameraLensViewSignature, size_t>> lens_cache;
         CameraTrainingCounts counts;
         for (const NodeId child_id : group->children) {
             const SceneNode* const child = getNodeById(child_id);
             if (!child || child->type != NodeType::CAMERA || !child->camera)
                 continue;
 
+            const size_t views = cachedCameraViewCount(*child->camera, undistort, lens_cache);
             ++counts.total;
-            if (child->training_enabled)
+            counts.total_views += views;
+            if (child->training_enabled) {
                 ++counts.enabled;
+                counts.enabled_views += views;
+            }
         }
         return counts;
     }

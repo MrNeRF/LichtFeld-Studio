@@ -343,6 +343,8 @@ namespace lfs::core {
         struct CameraTrainingCounts {
             size_t enabled = 0;
             size_t total = 0;
+            size_t enabled_views = 0;
+            size_t total_views = 0;
         };
 
         enum class MutationType : uint32_t {
@@ -831,7 +833,7 @@ namespace lfs::core {
         std::vector<std::string> revalidateCameraImagePresence();
         [[nodiscard]] size_t getActiveCameraCount() const;
         [[nodiscard]] size_t getActiveTrainingViewCount(bool undistort) const;
-        [[nodiscard]] CameraTrainingCounts getCameraTrainingCounts(NodeId camera_group_id) const;
+        [[nodiscard]] CameraTrainingCounts getCameraTrainingCounts(NodeId camera_group_id, bool undistort = false) const;
         void setCameraTrainingEnabled(const std::string& name, bool enabled);
         void setCameraTrainingEnabled(NodeId id, bool enabled);
         // Sets the global training selection in one scene mutation.  A camera

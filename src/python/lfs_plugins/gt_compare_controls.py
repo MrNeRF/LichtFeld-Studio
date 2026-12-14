@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Ground-truth comparison controls for the viewport overlay."""
 
+from html import escape
+
 import lichtfeld as lf
 
 from .ui import RuntimeState
@@ -52,6 +54,9 @@ class GTCompareControlsController:
         self._visible = False
         self._mode = _DEFAULT_MODE
         self._depth_mode = _DEFAULT_DEPTH_MODE
+        self._view_options = None
+        self._view_index = -1
+        self._syncing_view_select = False
         self._last_state_key = None
 
     @property
@@ -70,10 +75,16 @@ class GTCompareControlsController:
 
     def mount(self, doc):
         self._visible = False
+        self._view_options = None
+        self._view_index = -1
         self._last_state_key = None
         wrap = doc.get_element_by_id("gt-compare-mode-block")
         if wrap:
             wrap.set_class("hidden", True)
+        view_select = doc.get_element_by_id("gt-compare-view-select")
+        if view_select:
+            view_select.set_class("hidden", True)
+            view_select.add_event_listener("change", self._on_view_select_change)
 
     def update(self, doc):
         dirty = False
@@ -94,7 +105,19 @@ class GTCompareControlsController:
 
         self._mode = self._read_mode()
         self._depth_mode = self._read_depth_mode()
-        state_key = (RuntimeState.language_generation.value, self._mode, self._depth_mode)
+        views = self._read_views()
+        view_index = self._read_view_index()
+        view_select_changed = self._sync_view_select(doc, views, view_index)
+        if view_select_changed:
+            dirty = True
+            dirty_reasons.append("view")
+        state_key = (
+            RuntimeState.language_generation.value,
+            self._mode,
+            self._depth_mode,
+            tuple(views),
+            view_index,
+        )
         if state_key != self._last_state_key:
             self._last_state_key = state_key
             self._dirty_all()
@@ -105,6 +128,8 @@ class GTCompareControlsController:
     def unmount(self):
         self._handle = None
         self._visible = False
+        self._view_options = None
+        self._view_index = -1
         self._last_state_key = None
 
     def _gt_compare_active(self):
@@ -146,6 +171,78 @@ class GTCompareControlsController:
             return _normalize_depth_mode(getter())
         except Exception:
             return _DEFAULT_DEPTH_MODE
+
+    def _read_views(self):
+        getter = getattr(lf.ui, "get_gt_comparison_views", None)
+        if not callable(getter):
+            return []
+        try:
+            return [(int(idx), str(label)) for idx, label in getter()]
+        except Exception:
+            return []
+
+    def _read_view_index(self):
+        getter = getattr(lf.ui, "get_gt_comparison_view_index", None)
+        if not callable(getter):
+            return -1
+        try:
+            return int(getter())
+        except Exception:
+            return -1
+
+    def _sync_view_select(self, doc, views, view_index):
+        select = doc.get_element_by_id("gt-compare-view-select")
+        if not select:
+            return False
+        show = len(views) > 1
+        was_hidden = select.is_class_set("hidden")
+        select.set_class("hidden", not show)
+        changed = (not show) != was_hidden
+        if not show:
+            self._view_options = None
+            self._view_index = -1
+            return changed
+
+        options = [(str(idx), label) for idx, label in views]
+        valid_values = {val for val, _ in options}
+        target_value = str(view_index) if str(view_index) in valid_values else options[0][0]
+        self._syncing_view_select = True
+        try:
+            if options != self._view_options:
+                select.set_inner_rml(
+                    "".join(f'<option value="{val}">{escape(text)}</option>' for val, text in options)
+                )
+                self._view_options = options
+                changed = True
+            if select.get_attribute("value", "") != target_value:
+                select.set_attribute("value", target_value)
+                changed = True
+            self._view_index = int(target_value)
+        finally:
+            self._syncing_view_select = False
+        return changed
+
+    def _on_view_select_change(self, event):
+        if self._syncing_view_select:
+            return
+        value = event.get_parameter("value", "")
+        if not value:
+            target = event.current_target()
+            if target:
+                value = target.get_attribute("value", "")
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            return
+        if parsed == self._view_index:
+            return
+        setter = getattr(lf.ui, "set_gt_comparison_view_index", None)
+        if callable(setter):
+            try:
+                setter(parsed)
+                self._view_index = parsed
+            except Exception:
+                pass
 
     def _dirty_all(self):
         if not self._handle:

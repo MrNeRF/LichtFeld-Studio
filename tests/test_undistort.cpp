@@ -2064,4 +2064,60 @@ TEST(UndistortViews, SceneActiveTrainingViewCountMatchesUndistortExpansion) {
     EXPECT_EQ(scene.getActiveTrainingViewCount(false), 3u);
     // 1 pinhole + 5 wide fisheye faces + 6 equirectangular faces = 12 expanded training views.
     EXPECT_EQ(scene.getActiveTrainingViewCount(true), 12u);
+
+    const auto raw_counts = scene.getCameraTrainingCounts(group, false);
+    EXPECT_EQ(raw_counts.enabled, 3u);
+    EXPECT_EQ(raw_counts.total, 4u);
+    EXPECT_EQ(raw_counts.enabled_views, 3u);
+    EXPECT_EQ(raw_counts.total_views, 4u);
+
+    const auto split_counts = scene.getCameraTrainingCounts(group, true);
+    EXPECT_EQ(split_counts.enabled, 3u);
+    EXPECT_EQ(split_counts.total, 4u);
+    EXPECT_EQ(split_counts.enabled_views, 12u);
+    EXPECT_EQ(split_counts.total_views, 17u);
+}
+
+TEST(UndistortTest, PlanResolveCameraViewsAndDisplayLabels) {
+    const Tensor eye = Tensor::eye(3, Device::CPU);
+    const Tensor zero = Tensor::zeros({3}, Device::CPU);
+
+    const Camera pinhole(
+        eye, zero, 800.0f, 800.0f, 400.0f, 300.0f, Tensor(), Tensor(),
+        CameraModelType::PINHOLE, "pinhole.jpg", "", "", 800, 600, 10);
+    EXPECT_TRUE(plan_camera_views_default(pinhole).empty());
+    EXPECT_EQ(resolve_camera_view(pinhole, 0), nullptr);
+
+    const Camera fisheye(
+        eye, zero, 520.0f, 520.0f, 960.0f, 960.0f,
+        Tensor::from_vector({0.0f, 0.0f, 0.0f, 0.0f}, {4}, Device::CPU), Tensor(),
+        CameraModelType::FISHEYE, "fisheye.jpg", "", "", 1920, 1920, 11);
+    const auto fisheye_plan = plan_camera_views_default(fisheye);
+    ASSERT_EQ(fisheye_plan.size(), 5u);
+    EXPECT_EQ(camera_view_display_label(fisheye_plan[0].suffix), "Front");
+    EXPECT_EQ(camera_view_display_label(fisheye_plan[1].suffix), "+X");
+    EXPECT_EQ(camera_view_display_label(fisheye_plan[2].suffix), "-X");
+    EXPECT_EQ(camera_view_display_label(fisheye_plan[3].suffix), "+Y");
+    EXPECT_EQ(camera_view_display_label(fisheye_plan[4].suffix), "-Y");
+
+    const auto front = resolve_camera_view(fisheye, 0);
+    const auto plus_x = resolve_camera_view(fisheye, 1);
+    ASSERT_NE(front, nullptr);
+    ASSERT_NE(plus_x, nullptr);
+    EXPECT_EQ(front->camera_model_type(), CameraModelType::PINHOLE);
+    EXPECT_EQ(front->photograph_uid(), fisheye.uid());
+    EXPECT_TRUE(front->is_undistort_prepared());
+    EXPECT_TRUE(is_view(front->undistort_params()));
+    EXPECT_EQ(plus_x->camera_model_type(), CameraModelType::PINHOLE);
+    EXPECT_NE(front->camera_width(), plus_x->camera_width());
+    EXPECT_EQ(resolve_camera_view(fisheye, -1), nullptr);
+    EXPECT_EQ(resolve_camera_view(fisheye, 5), nullptr);
+
+    const Camera equirect(
+        eye, zero, 640.0f, 640.0f, 1024.0f, 512.0f, Tensor(), Tensor(),
+        CameraModelType::EQUIRECTANGULAR, "pano.jpg", "", "", 2048, 1024, 12);
+    const auto pano_plan = plan_camera_views_default(equirect);
+    ASSERT_EQ(pano_plan.size(), 6u);
+    EXPECT_EQ(camera_view_display_label(pano_plan[0].suffix), "+X");
+    EXPECT_EQ(camera_view_display_label(pano_plan[5].suffix), "-Z");
 }

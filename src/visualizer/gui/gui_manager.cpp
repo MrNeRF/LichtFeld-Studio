@@ -6,6 +6,7 @@
 #include "control/command_api.hpp"
 #include "core/camera.hpp"
 #include "core/camera_lens_geometry.hpp"
+#include "core/camera_views.hpp"
 #include "core/cuda_error.hpp"
 #include "core/environment.hpp"
 #include "core/event_bridge/command_center_bridge.hpp"
@@ -5912,6 +5913,32 @@ namespace lfs::vis::gui {
         rmlui_manager_.setPreviewMemoryProvider([this](std::string_view key) {
             return async_tasks_.assistedMasking().sequencePreview(key);
         });
+        rmlui_manager_.setPreviewCameraUndistortResolver(
+            [this](const int cam_uid, const int view_index, const bool undistort)
+                -> std::optional<lfs::core::UndistortParams> {
+                auto* const scene_mgr = viewer_ ? viewer_->getSceneManager() : nullptr;
+                if (!scene_mgr)
+                    return std::nullopt;
+                const auto cam = scene_mgr->getScene().getCameraByUid(cam_uid);
+                if (!cam)
+                    return std::nullopt;
+                if (view_index >= 0) {
+                    const auto plan = lfs::core::plan_camera_views_default(*cam);
+                    if (static_cast<size_t>(view_index) < plan.size())
+                        return plan[static_cast<size_t>(view_index)].params;
+                    return std::nullopt;
+                }
+                if (view_index == lfs::core::events::cmd::kRawCameraViewIndex)
+                    return std::nullopt;
+                if (undistort) {
+                    const auto plan = lfs::core::plan_camera_views_default(*cam);
+                    if (!plan.empty())
+                        return plan[0].params;
+                    if (cam->is_undistort_precomputed())
+                        return cam->undistort_params();
+                }
+                return std::nullopt;
+            });
         initDevResourceHotReload();
 
         startup_overlay_.init(&rmlui_manager_);
@@ -6456,6 +6483,7 @@ namespace lfs::vis::gui {
             video_widget_->shutdown();
 
         rmlui_manager_.setPreviewMemoryProvider({});
+        rmlui_manager_.setPreviewCameraUndistortResolver({});
         async_tasks_.shutdown();
 
         const bool need_gil = lfs::python::get_main_thread_state() != nullptr;

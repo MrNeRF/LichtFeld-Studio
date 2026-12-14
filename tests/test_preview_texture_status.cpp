@@ -1,11 +1,15 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "core/camera.hpp"
+#include "core/camera_views.hpp"
 #include "core/image_codecs.hpp"
 #include "core/image_io.hpp"
+#include "core/tensor.hpp"
 #include "core/uuid.hpp"
 #include "gui/rmlui/rmlui_vk_backend.hpp"
 #include <array>
+#include <cmath>
 #include <filesystem>
 #include <gtest/gtest.h>
 
@@ -28,6 +32,10 @@ class RenderInterfaceVKTestAccess {
 public:
     static auto decode(const std::filesystem::path& path, int max_size, bool overlay) {
         return RenderInterface_VK::DecodePreviewTexture(path, max_size, false, overlay);
+    }
+    static auto decodeUndistorted(const std::filesystem::path& path, int max_size,
+                                  const lfs::core::UndistortParams& params) {
+        return RenderInterface_VK::DecodePreviewTexture(path, max_size, false, false, {}, params);
     }
     static auto decodeMask(const std::shared_ptr<const std::vector<std::byte>>& encoded, int max_size) {
         return RenderInterface_VK::DecodePreviewTexture({}, max_size, false, true, encoded);
@@ -144,4 +152,62 @@ TEST_F(PreviewOverlayDecode, GrayAlphaRetainsItsAlphaInsteadOfUsingGrayAsCoverag
     ASSERT_TRUE(lfs::core::save_png(path, source.data(), 2, 1, 2, 8, 1));
     const auto decoded = RenderInterfaceVKTestAccess::decode(path, 64, true);
     EXPECT_EQ(decoded.pixels, (std::vector<Rml::byte>{0, 0, 0, 0, 50, 50, 50, 128}));
+}
+
+TEST_F(PreviewOverlayDecode, UndistortParamsRemapsFisheyePinholeFacesAndRespectsMaxSize) {
+    constexpr int kSize = 256;
+    std::vector<unsigned char> source(static_cast<size_t>(kSize) * kSize * 3, 0);
+    // Left half = red (240, 20, 20), right half = green (20, 240, 20).
+    for (int y = 0; y < kSize; ++y) {
+        for (int x = 0; x < kSize; ++x) {
+            const size_t idx = (static_cast<size_t>(y) * kSize + static_cast<size_t>(x)) * 3;
+            if (x < kSize / 2) {
+                source[idx + 0] = 240;
+                source[idx + 1] = 20;
+                source[idx + 2] = 20;
+            } else {
+                source[idx + 0] = 20;
+                source[idx + 1] = 240;
+                source[idx + 2] = 20;
+            }
+        }
+    }
+    const auto path = directory / "fisheye_split.png";
+    ASSERT_TRUE(lfs::core::save_png(path, source.data(), kSize, kSize, 3, 8, 1));
+
+    const auto eye = lfs::core::Tensor::eye(3, lfs::core::Device::CPU);
+    const auto zero = lfs::core::Tensor::zeros({3}, lfs::core::Device::CPU);
+    const lfs::core::Camera fisheye(
+        eye, zero, 70.0f, 70.0f, 128.0f, 128.0f,
+        lfs::core::Tensor::from_vector({0.0f, 0.0f, 0.0f, 0.0f}, {4}, lfs::core::Device::CPU),
+        lfs::core::Tensor(),
+        lfs::core::CameraModelType::FISHEYE, "fisheye_split.png", path, "", kSize, kSize, 1);
+    const auto plan = lfs::core::plan_camera_views_default(fisheye);
+    ASSERT_EQ(plan.size(), 5u);
+
+    const auto plus_x = RenderInterfaceVKTestAccess::decodeUndistorted(path, 128, plan[1].params);
+    const auto minus_x = RenderInterfaceVKTestAccess::decodeUndistorted(path, 128, plan[2].params);
+    ASSERT_GT(plus_x.width, 0);
+    ASSERT_GT(plus_x.height, 0);
+    EXPECT_LE(std::max(plus_x.width, plus_x.height), 128);
+    EXPECT_EQ(plus_x.pixels.size(), static_cast<size_t>(plus_x.width) * plus_x.height * 4u);
+    const double expected_aspect =
+        static_cast<double>(plan[1].params.dst_width) / static_cast<double>(plan[1].params.dst_height);
+    const double decoded_aspect =
+        static_cast<double>(plus_x.width) / static_cast<double>(plus_x.height);
+    EXPECT_NEAR(decoded_aspect, expected_aspect, 0.05);
+
+    auto mean_channel = [](const auto& decoded, const int channel) {
+        double sum = 0.0;
+        const size_t count = static_cast<size_t>(decoded.width) * decoded.height;
+        for (size_t i = 0; i < count; ++i) {
+            sum += static_cast<double>(decoded.pixels[i * 4 + static_cast<size_t>(channel)]);
+        }
+        return sum / static_cast<double>(count);
+    };
+    // +X face looks right -> green-dominant; -X face looks left -> red-dominant.
+    EXPECT_GT(mean_channel(plus_x, 1), mean_channel(plus_x, 0) + 100.0);
+    EXPECT_GT(mean_channel(minus_x, 0), mean_channel(minus_x, 1) + 100.0);
+    EXPECT_DOUBLE_EQ(mean_channel(plus_x, 3), 255.0);
+    EXPECT_DOUBLE_EQ(mean_channel(minus_x, 3), 255.0);
 }

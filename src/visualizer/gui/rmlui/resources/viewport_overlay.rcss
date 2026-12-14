@@ -727,6 +727,14 @@ body {
     line-height: 20dp;
 }
 
+#gt-compare-mode-block .viewport-gt-compare-view-select {
+    width: 78dp;
+    min-width: 78dp;
+    height: 22dp;
+    min-height: 22dp;
+    line-height: 20dp;
+}
+
 .viewport-gt-color-legend {
     width: 240dp;
     min-width: 240dp;

@@ -553,11 +553,22 @@ namespace lfs::vis {
             const bool changed = camera_interaction_service_.currentCameraId() != cam_id;
             camera_interaction_service_.setCurrentCameraId(cam_id);
             if (changed) {
+                camera_interaction_service_.setCurrentCameraViewIndex(-1);
                 invalidateCameraMetricsRequests(true);
             }
             markDirty(DirtyFlag::SPLIT_VIEW | DirtyFlag::PPISP, lfs::vis::FrameReason::SettingsChange);
         }
+        void setCurrentCameraViewIndex(int view_index) {
+            const bool changed = camera_interaction_service_.currentCameraViewIndex() != view_index;
+            camera_interaction_service_.setCurrentCameraViewIndex(view_index);
+            if (changed) {
+                invalidateCameraMetricsRequests(true);
+                markDirty(DirtyFlag::SPLIT_VIEW | DirtyFlag::PPISP | DirtyFlag::OVERLAY,
+                          lfs::vis::FrameReason::SettingsChange);
+            }
+        }
         int getCurrentCameraId() const { return camera_interaction_service_.currentCameraId(); }
+        int getCurrentCameraViewIndex() const { return camera_interaction_service_.currentCameraViewIndex(); }
         int getHoveredCameraId() const { return camera_interaction_service_.hoveredCameraId(); }
 
         struct CameraMetricsOverlayState {
@@ -969,6 +980,7 @@ namespace lfs::vis {
         struct GTComparisonImageJobRequest {
             uint64_t generation = 0;
             int camera_uid = -1;
+            int camera_view_index = -1;
             GTComparisonMode mode = GTComparisonMode::RGB;
             std::filesystem::path image_path;
             int preview_max_dimension = 0;
@@ -1160,6 +1172,7 @@ namespace lfs::vis {
         bool vulkan_viewport_image_flip_y_ = false;
         struct GTComparisonImageCacheEntry {
             int camera_uid = -1;
+            int camera_view_index = -1;
             GTComparisonMode mode = GTComparisonMode::RGB;
             bool undistort_requested = false;
             std::filesystem::path image_path;

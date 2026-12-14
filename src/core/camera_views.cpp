@@ -226,19 +226,23 @@ namespace lfs::core {
         return result;
     }
 
-    size_t count_camera_views(const Camera& source) {
+    std::vector<PinholeView> plan_camera_views_default(const Camera& source) {
         const auto model = source.camera_model_type();
         if (model == CameraModelType::EQUIRECTANGULAR)
-            return static_cast<size_t>(kPanoramaViewCount);
+            return plan_panorama(source.camera_width(), source.camera_height());
         if (model != CameraModelType::FISHEYE && model != CameraModelType::THIN_PRISM_FISHEYE)
-            return 1;
+            return {};
         std::array<float, 6> radial{};
         if (const auto& r = source.radial_distortion(); r.is_valid() && r.numel() > 0) {
             const auto host = r.cpu().contiguous();
             std::copy_n(host.ptr<float>(), std::min(radial.size(), host.numel()), radial.data());
         }
         const float lens_limit = static_cast<float>(fisheye_radial_limit(radial.data()));
-        const auto plan = plan_camera_views(source, lens_limit);
+        return plan_camera_views(source, lens_limit);
+    }
+
+    size_t count_camera_views(const Camera& source) {
+        const auto plan = plan_camera_views_default(source);
         return plan.empty() ? size_t{1} : plan.size();
     }
 
@@ -255,6 +259,39 @@ namespace lfs::core {
                                                      path_to_utf8(view_name)));
         }
         return views;
+    }
+
+    std::shared_ptr<Camera> resolve_camera_view(const Camera& source, const int view_index) {
+        if (view_index < 0)
+            return nullptr;
+        const auto plan = plan_camera_views_default(source);
+        if (static_cast<size_t>(view_index) >= plan.size())
+            return nullptr;
+        const auto name = utf8_to_path(source.image_name());
+        auto view_name = name;
+        view_name.replace_extension();
+        view_name += plan[static_cast<size_t>(view_index)].suffix;
+        view_name += name.extension();
+        return source.make_pinhole_view(
+            plan[static_cast<size_t>(view_index)].params, source.uid(), path_to_utf8(view_name));
+    }
+
+    std::string camera_view_display_label(const std::string_view suffix) {
+        if (suffix == "_f")
+            return "Front";
+        if (suffix == "_px")
+            return "+X";
+        if (suffix == "_nx")
+            return "-X";
+        if (suffix == "_py")
+            return "+Y";
+        if (suffix == "_ny")
+            return "-Y";
+        if (suffix == "_pz")
+            return "+Z";
+        if (suffix == "_nz")
+            return "-Z";
+        return std::string(suffix);
     }
 
 } // namespace lfs::core

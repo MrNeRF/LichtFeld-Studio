@@ -78,6 +78,7 @@ class ImagePreviewPanel(Panel):
         self._mask_paths: list[Optional[Path]] = []
         self._camera_uids: list[int] = []
         self._camera_nodes: dict[int, tuple[int, str]] = {}
+        self._camera_view_index: int = -1
         self._unbound_camera_generation: int | None = None
         self._current_index = 0
 
@@ -168,8 +169,12 @@ class ImagePreviewPanel(Panel):
         self._reactive_unsubscribers = []
         self._pending_view_chrome = None
         if _pending_open is not None:
-            self.open(*_pending_open)
+            pending = _pending_open
             _pending_open = None
+            if isinstance(pending, dict):
+                self.open(*pending["args"], **pending["kwargs"])
+            else:
+                self.open(*pending)
 
     def capture_chrome(self):
         return {
@@ -236,7 +241,18 @@ class ImagePreviewPanel(Panel):
     def _get_title(self) -> str:
         if self._image_paths:
             dirname = self._image_paths[0].parent.name
-            return f"{dirname} \u00b7 {self._current_index + 1:,} / {len(self._image_paths):,}"
+            base = f"{dirname} \u00b7 {self._current_index + 1:,} / {len(self._image_paths):,}"
+            cam_uid = self._current_camera_uid()
+            if cam_uid >= 0 and not self._mask_editor.enabled:
+                getter = getattr(lf.ui, "get_camera_view_label", None)
+                if callable(getter):
+                    try:
+                        view_label = getter(cam_uid, self._camera_view_index)
+                    except Exception:
+                        view_label = ""
+                    if view_label:
+                        return f"{base} \u00b7 {view_label}"
+            return base
         return lf.ui.tr("image_preview.title")
 
     def on_bind_model(self, ctx):
@@ -530,7 +546,8 @@ class ImagePreviewPanel(Panel):
 
     def open(self, image_paths: list[Path], mask_paths: list[Optional[Path]],
              start_index: int, camera_uids: list[int] | None = None,
-             camera_nodes: dict[int, tuple[int, str]] | None = None, assisted: bool = False, weights: str = "", sequence=None):
+             camera_nodes: dict[int, tuple[int, str]] | None = None, assisted: bool = False, weights: str = "", sequence=None,
+             view_index: int = -1):
         if sequence and self._sam_sequence and sequence["run"] == self._sam_sequence["run"]:
             self._mask_editor.enabled = assisted
             self._mark_dirty()
@@ -580,6 +597,7 @@ class ImagePreviewPanel(Panel):
         self._path_revision_cache = {p: v for p, v in self._path_revision_cache.items() if p in live_paths}
         self._camera_uids = list(camera_uids) if camera_uids is not None else [-1] * len(image_paths)
         self._camera_nodes = dict(camera_nodes) if camera_nodes is not None else {}
+        self._camera_view_index = int(view_index)
         self._unbound_camera_generation = (
             RuntimeState.scene_generation.value
             if camera_nodes is None and any(uid >= 0 for uid in self._camera_uids)
@@ -702,13 +720,19 @@ class ImagePreviewPanel(Panel):
     def _action_go_to_camera_view(self):
         node = self._current_camera_node(resolve_unbound=True)
         if node is not None:
-            lf.ui.go_to_camera_view(node.camera_uid)
+            if self._camera_view_index != -1:
+                lf.ui.go_to_camera_view(node.camera_uid, self._camera_view_index)
+            else:
+                lf.ui.go_to_camera_view(node.camera_uid)
 
     def _action_open_in_gt_compare(self):
         node = self._current_camera_node(resolve_unbound=True)
         if node is None:
             return
-        lf.ui.go_to_camera_view(node.camera_uid)
+        if self._camera_view_index != -1:
+            lf.ui.go_to_camera_view(node.camera_uid, self._camera_view_index)
+        else:
+            lf.ui.go_to_camera_view(node.camera_uid)
         if not lf.ui.is_gt_comparison_active():
             lf.ui.toggle_gt_comparison()
 
@@ -834,9 +858,10 @@ class ImagePreviewPanel(Panel):
         rf, mw, ud = self._last_training_params[:3]
         revision = self._path_revision_cache.get(str(path), "missing")
         width, height, _ = dimensions or self._image_info_cache.get(str(path), (0, 0, 0))
+        face_param = f"&face={self._camera_view_index}" if (thumb == 0 and self._camera_view_index != -1) else ""
         return (f"preview://cam={cam_uid}&thumb={thumb}&w={width}&h={height}"
                 f"&rf={rf}&mw={mw}&pmw={preview_mw}"
-                f"&ud={1 if ud else 0}&rev={revision}&refresh={self._refresh_revision}"
+                f"&ud={1 if ud else 0}{face_param}&rev={revision}&refresh={self._refresh_revision}"
                 f"{'&mode=mask' if mask_overlay else ''}&path={_encode_rml_path(path)}")
 
     def _on_filmstrip_click(self, event):
@@ -1020,11 +1045,28 @@ class ImagePreviewPanel(Panel):
     def _get_rotation_degrees(self) -> int:
         return (self._rotation_quadrants % 4) * 90
 
+    def _get_display_dimensions(self, path: Path) -> tuple[int, int, int]:
+        w, h, c = self._get_image_info(path)
+        if w <= 0 or h <= 0 or self._mask_editor.enabled:
+            return (w, h, c)
+        cam_uid = self._current_camera_uid()
+        if cam_uid < 0:
+            return (w, h, c)
+        getter = getattr(lf.ui, "get_camera_view_dimensions", None)
+        if callable(getter):
+            try:
+                dw, dh = getter(cam_uid, self._camera_view_index, bool(self._last_training_params[2]))
+                if dw > 0 and dh > 0:
+                    return (dw, dh, c)
+            except Exception:
+                pass
+        return (w, h, c)
+
     def _get_image_layout(self, path: Path, viewport=None):
         if viewport is None:
             viewport = self._doc.get_element_by_id("image-viewport") if self._doc else None
 
-        w, h, _ = self._get_image_info(path)
+        w, h, _ = self._get_display_dimensions(path)
         if not viewport or w <= 0 or h <= 0:
             return None
 
@@ -3125,26 +3167,32 @@ def _set_text(doc, element_id: str, text: str):
 
 def open_image_preview(image_paths: list[Path], mask_paths: list[Path],
                        start_index: int, camera_uids: list[int] | None = None,
-                       camera_nodes: dict[int, tuple[int, str]] | None = None, assisted: bool = False, weights: str = "", sequence=None):
+                       camera_nodes: dict[int, tuple[int, str]] | None = None, assisted: bool = False, weights: str = "", sequence=None,
+                       view_index: int = -1):
     global _pending_open
-    _pending_open = (image_paths, mask_paths, start_index, camera_uids, camera_nodes)
+    args = (image_paths, mask_paths, start_index, camera_uids, camera_nodes)
     if sequence is not None:
-        _pending_open += (assisted, weights, sequence)
+        args += (assisted, weights, sequence)
     elif assisted:
-        _pending_open += (True, weights)
+        args += (True, weights)
+    kwargs = {"view_index": int(view_index)} if view_index != -1 else {}
+    _pending_open = {"args": args, "kwargs": kwargs} if kwargs else args
     lf.ui.set_panel_enabled("lfs.image_preview", True)
     panel = lf.ui.get_panel_object("lfs.image_preview")
     pending = _pending_open
     if panel and pending is not None:
         _pending_open = None
-        panel.open(*pending)
+        if isinstance(pending, dict):
+            panel.open(*pending["args"], **pending["kwargs"])
+        else:
+            panel.open(*pending)
 
 
 def open_extracted_frame_preview(paths, weights="", sequence=None):
     open_image_preview([Path(path) for path in paths], [None] * len(paths), 0, assisted=True, weights=weights, sequence=sequence)
 
 
-def open_camera_preview_by_uid(cam_uid: int):
+def open_camera_preview_by_uid(cam_uid: int, view_index: int = -1):
     scene = lf.get_scene()
     if not scene:
         return
@@ -3159,8 +3207,13 @@ def open_camera_preview_by_uid(cam_uid: int):
                 mask_path = Path(bound.mask_path) if bound.mask_path else None
                 if (bound.image_path and Path(bound.image_path) == panel._image_paths[index]
                         and mask_path == panel._mask_paths[index]):
+                    view_changed = panel._camera_view_index != int(view_index)
+                    panel._camera_view_index = int(view_index)
                     if index != panel._current_index:
                         panel._go_to_image(index)
+                    elif view_changed:
+                        panel._reset_preview()
+                        panel._mark_dirty()
                     return
 
     nodes = scene.get_nodes()
@@ -3191,4 +3244,4 @@ def open_camera_preview_by_uid(cam_uid: int):
         camera_nodes[child.camera_uid] = (child.id, child.uuid)
 
     if image_paths:
-        open_image_preview(image_paths, mask_paths, start_index, camera_uids, camera_nodes)
+        open_image_preview(image_paths, mask_paths, start_index, camera_uids, camera_nodes, view_index=view_index)
