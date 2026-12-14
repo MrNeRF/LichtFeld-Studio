@@ -311,7 +311,7 @@ namespace lfs::vis {
             [[nodiscard]] bool isPositionOverRightPanelResizeEdge(double x, double y) const;
             friend class lfs::vis::OrthographicZoomTest;
             void bindViewportScene(VulkanViewportPassParams& params, RenderingManager& rendering,
-                                   std::size_t frame_slot, bool export_locked) const;
+                                   std::size_t frame_slot, bool export_locked, bool offscreen = false) const;
             [[nodiscard]] VulkanViewportPassParams buildVulkanViewportParams(VkExtent2D extent,
                                                                              std::size_t frame_slot) const;
             void recordVulkanViewport(VkCommandBuffer command_buffer,

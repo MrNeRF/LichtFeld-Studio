@@ -104,6 +104,7 @@ namespace lfs::vis {
             SceneManager* scene_manager = nullptr;
             VulkanContext* vulkan_context = nullptr;
             bool deterministic_export = false;
+            bool offscreen_capture = false;
             bool preparing_import = false;
             core::Uuid provisional_import_node;
             bool on_screen = false; // the viewer shows the frame, so its custom effects count as displayed

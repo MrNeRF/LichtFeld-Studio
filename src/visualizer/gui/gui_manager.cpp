@@ -6650,7 +6650,7 @@ namespace lfs::vis::gui {
     }
 
     void GuiManager::bindViewportScene(VulkanViewportPassParams& params, RenderingManager& rendering,
-                                       std::size_t frame_slot, bool export_locked) const {
+                                       std::size_t frame_slot, bool export_locked, bool offscreen) const {
         // Pull GPU mesh / environment frame populated by renderVulkanFrame.
         // vulkan_viewport_pass rasterizes these on the GPU.
         auto mesh_frame = rendering.getVulkanMeshFrame();
@@ -6669,7 +6669,10 @@ namespace lfs::vis::gui {
         // Late bind: interop-owned scene / depth-blit / split-view fields. Must
         // run after params.split_view is populated (split stitching is gated on
         // params.split_view.enabled).
-        rendering.bindViewportInteropParams(params, frame_slot, export_locked);
+        if (offscreen)
+            rendering.viewportInterop().bindViewportParams(params, frame_slot, false, false);
+        else
+            rendering.bindViewportInteropParams(params, frame_slot, export_locked);
         const bool has_scene_image = params.external_scene_image_view != VK_NULL_HANDLE ||
                                      params.scene_image;
         const bool matched_color = mesh_frame.dof_color_generation != 0 &&
@@ -6962,7 +6965,7 @@ namespace lfs::vis::gui {
                              settings.focal_length_mm * settings.lens_scene_units_per_meter /
                                  (2000.f * settings.aperture_fstop),
                              settings.focal_length_mm};
-        bindViewportScene(params, rendering, frame.frame_slot, false);
+        bindViewportScene(params, rendering, frame.frame_slot, false, true);
         if (!params.camera_dof_depth_ready || !context.sceneDepthSampleView(frame))
             return false;
         if (!vulkan_viewport_pass_)

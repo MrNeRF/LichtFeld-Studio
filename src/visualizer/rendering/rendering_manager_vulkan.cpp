@@ -2116,7 +2116,7 @@ namespace lfs::vis {
 
         const auto framebuffer_region =
             resolveFramebufferViewportRegion(context.viewport, context.screen_size_px, context.viewport_region);
-        if (framebuffer_region.valid() && !context.preparing_import) {
+        if (framebuffer_region.valid() && !context.preparing_import && !context.offscreen_capture) {
             // resolveFramebufferViewportRegion reports a GL bottom-left origin; window
             // readbacks are top-left, so store the flipped form callers actually crop with.
             framebuffer_viewport_rect_ = {
@@ -2142,7 +2142,7 @@ namespace lfs::vis {
                     .size = vulkan_viewport_image_size_,
                     .flip_y = vulkan_viewport_image_flip_y_};
         }
-        if (!context.preparing_import)
+        if (!context.preparing_import && !context.offscreen_capture)
             last_nonzero_viewport_size_ = current_size;
         initialized_ = true;
 
@@ -2290,14 +2290,17 @@ namespace lfs::vis {
             isSplitWipeActive(),
             screen_viewport_pos,
             screen_viewport_size);
-        if (!context.preparing_import)
+        if (!context.preparing_import && !context.offscreen_capture)
             viewport_interaction_context_.updatePickContext(interaction_panels);
 
-        const auto resize_result = frame_lifecycle_service_.handleViewportResize(current_size);
+        const auto resize_result = context.offscreen_capture
+                                       ? ViewportFrameLifecycleService::ResizeResult{}
+                                       : frame_lifecycle_service_.handleViewportResize(current_size);
         if (resize_result.dirty) {
             markDirty(resize_result.dirty, lfs::vis::FrameReason::SceneChange);
         }
-        const bool resize_deferring = !context.preparing_import && frame_lifecycle_service_.isResizeDeferring();
+        const bool resize_deferring = !context.preparing_import && !context.offscreen_capture &&
+                                      frame_lifecycle_service_.isResizeDeferring();
         const auto requested_upscaler = sceneUpscalerBackendFromId(frame_settings.scene_upscaler)
                                             .value_or(SceneUpscalerBackend::Native);
         const auto reported_upscaler = sceneUpscalerRuntimeSelection();
@@ -2317,6 +2320,8 @@ namespace lfs::vis {
         if (lfs::core::MemoryPressureCoordinator::instance().pressure_active()) {
             scale = std::clamp(scale * 0.5f, 0.25f, 1.0f);
         }
+        if (context.offscreen_capture)
+            scale = 1.0f;
         glm::ivec2 render_size(
             std::max(static_cast<int>(std::lround(static_cast<float>(current_size.x) * scale)), 1),
             std::max(static_cast<int>(std::lround(static_cast<float>(current_size.y) * scale)), 1));

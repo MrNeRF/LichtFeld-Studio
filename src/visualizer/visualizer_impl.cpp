@@ -3033,14 +3033,15 @@ namespace lfs::vis {
             .screen_size_px = size,
             .scene_manager = scene_manager_.get(),
             .vulkan_context = context,
-            .deterministic_export = true};
+            .deterministic_export = true,
+            .offscreen_capture = true};
         rendering_manager_->markDirty(DirtyFlag::ALL, FrameReason::AsyncCompletion);
         const auto output = rendering_manager_->renderVulkanFrame(request);
         rendering_manager_->markDirty(DirtyFlag::ALL, FrameReason::AsyncCompletion);
         if (!output.rendered)
             return std::nullopt;
         publishViewportFrame(*rendering_manager_, output, false);
-        rendering_manager_->prepareViewportInterop(*context);
+        rendering_manager_->viewportInterop().prepareFrame(*context, false);
         VkClearValue clear{};
         clear.color.float32[3] = 1.f;
         VulkanContext::Frame frame{};

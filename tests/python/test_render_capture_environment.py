@@ -216,7 +216,10 @@ s.lens_scene_units_per_meter = 5.0
         for enabled in (False, True):
             output = tmp_path / f"dof-{enabled}.png"
             _editor(endpoint, f"""s.depth_of_field = {enabled!r}
+original_view = lf.get_current_view()
 lf.export_viewport_image({str(output)!r}, width=320, height=240, include_provenance=False)
+view = lf.get_current_view()
+assert (view.width, view.height) == (original_view.width, original_view.height)
 """)
             with Image.open(output) as image:
                 assert image.size == (320, 240)
