@@ -35,6 +35,7 @@ def _install_lf_stub(monkeypatch):
     lf_stub.dataset_params = lambda: None
     lf_stub.get_scene = lambda: None
     lf_stub.start_training = lambda: None
+    lf_stub._can_open_capture_frame_as_dataset = lambda: False
     lf_stub.training_start_overwrite_conflict = lambda: None
     lf_stub.loss_buffer = lambda: []
     lf_stub.trainer_densification_vram = lambda: None

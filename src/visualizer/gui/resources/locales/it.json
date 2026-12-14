@@ -1579,6 +1579,8 @@
     "stop": "Interrompi Training",
     "reset": "Resetta Training",
     "clear": "Cancella",
+    "open_capture_frame": "Apri frame come 3DGS",
+    "open_capture_frame_unavailable": "Il fotogramma corrente non ha un dataset autonomo disponibile.",
     "temporal_edit_unavailable": "La modalità Modifica non può conservare il movimento di questo modello addestrato.",
     "switch_edit_mode": "Modalità Modifica",
     "save_project": "Salva progetto",

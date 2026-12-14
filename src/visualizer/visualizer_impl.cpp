@@ -3937,7 +3937,8 @@ namespace lfs::vis {
             return false;
         }
         std::function<void(bool)> continue_load;
-        if (cmd.preserve_view || cmd.ply_sequence_fps > 0.0f) {
+        // Replay a single dataset request with its options after confirmation.
+        if (cmd.preserve_view || cmd.ply_sequence_fps > 0.0f || (cmd.is_dataset && cmd.paths.empty())) {
             continue_load = [cmd](bool stop_training) {
                 auto confirmed = cmd;
                 confirmed.discard_changes = true;

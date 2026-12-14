@@ -1566,6 +1566,8 @@
     "stop": "Arrêter l'Entraînement",
     "reset": "Réinitialiser l'Entraînement",
     "clear": "Effacer",
+    "open_capture_frame": "Ouvrir l’image en 3DGS",
+    "open_capture_frame_unavailable": "Aucun jeu de données autonome n’est disponible pour l’image actuelle.",
     "temporal_edit_unavailable": "Le mode édition ne peut pas conserver le mouvement de ce modèle entraîné.",
     "switch_edit_mode": "Mode Édition",
     "save_project": "Enregistrer le projet",

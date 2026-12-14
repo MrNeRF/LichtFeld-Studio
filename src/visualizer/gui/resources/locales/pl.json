@@ -1566,6 +1566,8 @@
     "stop": "Zatrzymaj Trening",
     "reset": "Resetuj Trening",
     "clear": "Wyczyść",
+    "open_capture_frame": "Otwórz klatkę jako 3DGS",
+    "open_capture_frame_unavailable": "Dla bieżącej klatki nie ma dostępnego samodzielnego zbioru danych.",
     "temporal_edit_unavailable": "Tryb edycji nie może zachować ruchu tego wytrenowanego modelu.",
     "switch_edit_mode": "Tryb Edycji",
     "save_project": "Zapisz projekt",

@@ -1566,6 +1566,8 @@
     "stop": "トレーニングを停止",
     "reset": "トレーニングをリセット",
     "clear": "クリア",
+    "open_capture_frame": "フレームを3DGSで開く",
+    "open_capture_frame_unavailable": "現在のフレームには利用可能な独立したデータセットがありません。",
     "temporal_edit_unavailable": "編集モードでは、この学習済みモデルの動きを保持できません。",
     "switch_edit_mode": "編集モード",
     "save_project": "プロジェクトを保存",

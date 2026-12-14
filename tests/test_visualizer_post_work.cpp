@@ -9318,6 +9318,54 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         }
     }
 
+    TEST_F(VisualizerImplResetTest, StaticDatasetImportConfirmsOnceAndKeepsLoadOptions) {
+        VisualizerImpl viewer(projectOptions());
+        ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
+        viewer.getParameterManager()->modifyActiveParams([](auto& params) { ++params.iterations; });
+        viewer.getScene().addGroup("Unsaved work");
+        const auto dataset = temporary_.path / "static-dataset";
+        const auto output = temporary_.path / "training-output";
+        write_minimal_transforms_dataset(dataset);
+        auto& tasks = viewer.getGuiManager()->asyncTasks();
+
+        int prompts = 0;
+        std::function<void(bool)> confirm;
+        core::events::cmd::ShowLoadFileConfirmation::when([&](const auto& event) {
+            EXPECT_TRUE(event.is_dataset);
+            EXPECT_EQ(event.paths, (std::vector<std::filesystem::path>{dataset}));
+            ++prompts;
+            confirm = event.continue_load;
+        });
+        core::events::cmd::LoadFile{
+            .path = dataset,
+            .is_dataset = true,
+            .output_path = output,
+            .centralize_dataset = "off",
+            .max_width = 640,
+            .images_folder = ".",
+        }
+            .emit();
+        ASSERT_EQ(prompts, 1);
+        ASSERT_TRUE(confirm);
+        EXPECT_FALSE(tasks.isImporting());
+        EXPECT_NE(viewer.getScene().getNode("Unsaved work"), nullptr);
+
+        confirm(false);
+        ASSERT_TRUE(waitUntil([&] { tasks.pollImportCompletion(); return !tasks.isImporting(); }));
+        ASSERT_TRUE(tasks.getImportSuccess()) << tasks.getImportError();
+        EXPECT_EQ(prompts, 1);
+        ASSERT_NE(viewer.getTrainer(), nullptr);
+        EXPECT_FALSE(viewer.getTrainer()->isTemporalTraining());
+        EXPECT_EQ(viewer.getScene().getActiveCameraCount(), 1u);
+        EXPECT_EQ(viewer.getScene().getNode("Unsaved work"), nullptr);
+        const auto& params = viewer.getTrainer()->getParams().dataset;
+        EXPECT_EQ(params.data_path, dataset);
+        EXPECT_EQ(params.output_path, output);
+        EXPECT_EQ(params.centralize_dataset, "off");
+        EXPECT_EQ(params.max_width, 640);
+        EXPECT_EQ(params.images, ".");
+    }
+
     // Catches the startup dataset import dropping --add-splat, which trained the viewer's model
     // without the added splats while headless training kept them.
     TEST_F(VisualizerImplResetTest, DatasetImportKeepsAddedSplatSettings) {
@@ -9614,6 +9662,72 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         EXPECT_EQ(scene.getActiveCameraCount(), 2u);
         EXPECT_FALSE(viewer.getTrainer()->isInitialized());
         EXPECT_EQ(scene.getTrainingModelGaussianCount(), 0u);
+    }
+
+    TEST_F(VisualizerImplResetTest, OpensSelectedCaptureFrameThroughStaticDatasetImport) {
+        VisualizerImpl viewer(projectOptions());
+        ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
+        const auto manifest = temporary_.path / "sequence.json";
+        const auto selected = temporary_.path / "second";
+        write_minimal_transforms_dataset(temporary_.path / "first");
+        write_minimal_transforms_dataset(selected);
+        constexpr auto original_manifest = R"({"frames":[{"frame":1,"seconds":0,"dataset":"first"},{"frame":2,"seconds":0.1,"dataset":"second"}]})";
+        std::ofstream(manifest) << original_manifest;
+        auto* const gui = viewer.getGuiManager();
+        auto& tasks = gui->asyncTasks();
+        core::events::cmd::LoadFile{
+            .path = manifest,
+            .is_dataset = true,
+            .max_width = 640,
+            .discard_changes = true,
+            .temporal_capture = true,
+        }
+            .emit();
+        ASSERT_TRUE(waitUntil([&] { tasks.pollImportCompletion(); return !tasks.isImporting(); }));
+        ASSERT_TRUE(tasks.getImportSuccess()) << tasks.getImportError();
+        auto& sequencer = gui->sequencerUI();
+        sequencer.tickPlaybackBeforeSceneRender();
+        static_cast<void>(sequencer.scrubToTime(0.1f, false));
+        ASSERT_EQ(viewer.getScene().temporalCameraFrame(), 0.1);
+        ASSERT_TRUE(sequencer.canOpenCaptureFrameAsDataset());
+        viewer.getScene().setTemporalCameraFrame(0.05);
+        EXPECT_FALSE(sequencer.openCaptureFrameAsDataset());
+        EXPECT_EQ(viewer.getScene().getActiveCameraCount(), 2u);
+        ASSERT_FALSE(tasks.isImporting());
+        static_cast<void>(sequencer.scrubToTime(0.1f, false));
+        std::ofstream(manifest) << R"({"frames":[{"frame":1,"seconds":0,"dataset":"first"},{"frame":2,"seconds":0.1,"dataset":"first"}]})";
+        EXPECT_FALSE(sequencer.openCaptureFrameAsDataset());
+        EXPECT_FALSE(tasks.isImporting());
+        EXPECT_EQ(viewer.getScene().getActiveCameraCount(), 2u);
+        std::ofstream(manifest) << original_manifest;
+        viewer.getParameterManager()->modifyActiveParams([](auto& params) { ++params.iterations; });
+        int prompts = 0;
+        std::function<void(bool)> confirm;
+        core::events::cmd::ShowLoadFileConfirmation::when([&](const auto& event) {
+            EXPECT_EQ(event.paths, (std::vector<std::filesystem::path>{selected}));
+            ++prompts;
+            confirm = event.continue_load;
+        });
+        ASSERT_TRUE(sequencer.openCaptureFrameAsDataset());
+        ASSERT_TRUE(confirm);
+        EXPECT_FALSE(tasks.isImporting());
+        EXPECT_EQ(prompts, 1);
+        EXPECT_EQ(viewer.getScene().getActiveCameraCount(), 2u);
+        confirm = {};
+        ASSERT_TRUE(sequencer.openCaptureFrameAsDataset());
+        ASSERT_TRUE(confirm);
+        EXPECT_EQ(prompts, 2);
+        confirm(false);
+        ASSERT_TRUE(waitUntil([&] { tasks.pollImportCompletion(); return !tasks.isImporting(); }));
+        ASSERT_TRUE(tasks.getImportSuccess()) << tasks.getImportError();
+        ASSERT_NE(viewer.getTrainer(), nullptr);
+        EXPECT_FALSE(viewer.getTrainer()->isTemporalTraining());
+        EXPECT_EQ(viewer.getScene().getActiveCameraCount(), 1u);
+        EXPECT_EQ(viewer.getTrainer()->getParams().dataset.data_path, selected);
+        EXPECT_EQ(viewer.getTrainer()->getParams().dataset.output_path, core::param::default_dataset_output_path(selected));
+        EXPECT_EQ(viewer.getTrainer()->getParams().dataset.max_width, 640);
+        EXPECT_EQ(viewer.getTrainer()->getParams().dataset.centralize_dataset, "off");
+        EXPECT_FALSE(sequencer.canOpenCaptureFrameAsDataset());
     }
 
     TEST_F(VisualizerImplResetTest, RelocateTemporalDatasetPreservesManifestNameAndStaticPreferences) {

@@ -1181,6 +1181,60 @@ namespace lfs::vis::gui {
         }
     }
 
+    bool SequencerUIManager::canOpenCaptureFrameAsDataset() const {
+        if (!viewer_ || !viewer_->isOnViewerThread())
+            return false;
+        const auto* scene = viewer_->getSceneManager();
+        const auto* training = viewer_->getTrainerManager();
+        const auto* trainer = training ? training->getTrainer() : nullptr;
+        return scene && trainer && trainer->isTemporalTraining() && training->getState() == TrainingState::Ready &&
+               scene->getScene().temporalCameraFrame() &&
+               training->getEditableDatasetParams().data_path.filename() != lfs::training::COLMAP_CAPTURE_TIMESTAMPS &&
+               !viewer_->projectTrainingSessionState().restoring;
+    }
+
+    bool SequencerUIManager::openCaptureFrameAsDataset() {
+        if (!canOpenCaptureFrameAsDataset())
+            return false;
+        const auto& scene = viewer_->getSceneManager()->getScene();
+        const auto seconds = *scene.temporalCameraFrame();
+        const auto& dataset = viewer_->getTrainerManager()->getEditableDatasetParams();
+        const auto capture = lfs::training::read_temporal_capture(dataset.data_path, dataset.data_path.parent_path());
+        if (!capture)
+            return false;
+        const auto frame = std::ranges::find(*capture, seconds, &lfs::training::TemporalCaptureFrame::seconds);
+        if (frame == capture->end() || frame->colmap || !io::Loader::isDatasetPath(frame->dataset))
+            return false;
+
+        // A standalone frame owns the images already loaded for this capture time.
+        // Check before replacing the scene in case the manifest was edited on disk.
+        const auto cameras = scene.getAllCameras();
+        bool found_frame = false;
+        for (const auto& camera : cameras) {
+            if (camera->capture_seconds() != seconds)
+                continue;
+            std::error_code error;
+            const auto relative = core::native_fs::relative(camera->image_path(), frame->dataset, error);
+            if (error || relative.empty() || relative == "." || *relative.begin() == "..")
+                return false;
+            found_frame = true;
+        }
+        if (!found_frame)
+            return false;
+
+        // Keep shared-world coordinates and put static output beside this frame.
+        core::events::cmd::LoadFile{
+            .path = frame->dataset,
+            .is_dataset = true,
+            .output_path = core::param::default_dataset_output_path(frame->dataset),
+            .centralize_dataset = "off",
+            .max_width = dataset.max_width,
+            .images_folder = dataset.images,
+        }
+            .emit();
+        return true;
+    }
+
     bool SequencerUIManager::scrubToTime(const float time, const bool update_camera) {
         controller_.seek(time);
         temporal_selection_holds_frame_ = false;

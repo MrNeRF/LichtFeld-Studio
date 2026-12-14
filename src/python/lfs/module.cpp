@@ -2094,6 +2094,15 @@ NB_MODULE(lichtfeld, m) {
         },
         "Switch from training to edit mode");
 
+    m.def("_can_open_capture_frame_as_dataset", [] {
+        const auto* gui = lfs::python::get_gui_manager();
+        return gui && gui->sequencerUI().canOpenCaptureFrameAsDataset();
+    });
+    m.def("_open_capture_frame_as_dataset", [] {
+        auto* gui = lfs::python::get_gui_manager();
+        return gui && gui->sequencerUI().openCaptureFrameAsDataset();
+    });
+
     m.def(
         "load_file",
         [](const std::string& path, const bool is_dataset,

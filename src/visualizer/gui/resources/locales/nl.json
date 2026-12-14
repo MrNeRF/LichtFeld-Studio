@@ -1566,6 +1566,8 @@
     "stop": "Training stoppen",
     "reset": "Training resetten",
     "clear": "Wissen",
+    "open_capture_frame": "Frame als 3DGS openen",
+    "open_capture_frame_unavailable": "Voor het huidige frame is geen zelfstandige dataset beschikbaar.",
     "temporal_edit_unavailable": "De bewerkingsmodus kan de beweging van dit getrainde model niet behouden.",
     "switch_edit_mode": "Bewerkingsmodus",
     "save_project": "Project opslaan",

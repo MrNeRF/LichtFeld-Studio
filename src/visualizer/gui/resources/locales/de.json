@@ -1566,6 +1566,8 @@
     "stop": "Training stoppen",
     "reset": "Training zurücksetzen",
     "clear": "Löschen",
+    "open_capture_frame": "Bild als 3DGS öffnen",
+    "open_capture_frame_unavailable": "Für das aktuelle Aufnahmebild ist kein eigenständiger Datensatz verfügbar.",
     "temporal_edit_unavailable": "Der Bearbeitungsmodus kann die Bewegung dieses trainierten Modells nicht erhalten.",
     "switch_edit_mode": "Bearbeitungsmodus",
     "save_project": "Projekt speichern",
