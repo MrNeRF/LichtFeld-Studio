@@ -35,6 +35,7 @@ namespace lfs::rendering::exportpp {
         float env_rot_sin = 0.0f;
         int env_width = 0;
         int env_height = 0;
+        bool env_display_referred = false;
     };
 
     struct SkyboxCompositeParams {

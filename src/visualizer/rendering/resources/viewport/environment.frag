@@ -15,7 +15,8 @@ layout(push_constant) uniform EnvPush {
     mat4 cam_to_world;       // upper-left mat3 = camera rotation; w col unused
     vec4 intrinsics;         // focal_x, focal_y, cx, cy (top-origin)
     vec4 viewport_exposure;  // viewport.xy, exposure, rotation_radians
-    vec4 flags;              // x = is_equirectangular_view, y = is_skybox_sh, z = is_orthographic_view
+    vec4 flags;              // x = is_equirectangular_view, y = is_skybox_sh, z = is_orthographic_view,
+                             // w = skysphere texture bound (y set) or 8-bit display-referred map (y unset)
     vec4 rect_origin_size;   // framebuffer rect offset.xy, extent.xy (top-origin, immune to quad_flip_y)
 } push;
 
@@ -114,8 +115,12 @@ void main() {
         uv.y = clamp(uv.y, 0.0, 1.0);
         color = textureLod(u_environment, uv, 0.0).rgb;
         color *= exp2(push.viewport_exposure.z);
-        color = aces_tonemap(color);
-        color = pow(color, vec3(1.0 / 2.2));
+        if (push.flags.w > 0.5) {
+            color = clamp(color, 0.0, 1.0); // 8-bit maps already hold display colors
+        } else {
+            color = aces_tonemap(color);
+            color = pow(color, vec3(1.0 / 2.2));
+        }
     }
     outColor = vec4(color, 1.0);
 }

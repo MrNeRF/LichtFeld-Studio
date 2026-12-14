@@ -113,6 +113,7 @@ namespace lfs::rendering {
         image->path = resolved_path;
         image->width = width;
         image->height = height;
+        image->display_referred = isDisplayReferredEnvironmentPath(resolved_path);
         if (read_channels == 3) {
             if (channels == 3) {
                 image->pixels.assign(source, source + static_cast<size_t>(width) * height * 3);
@@ -290,7 +291,8 @@ namespace lfs::rendering {
                     const auto uv = envmath::equirectUvForDirection(envmath::normalized(rotated));
 
                     const glm::vec3 hdr = sampleEnvironmentBilinear(**environment, uv.u, uv.v);
-                    const auto color = envmath::shadeEnvironmentRadiance({hdr.x, hdr.y, hdr.z}, exposure);
+                    const auto color = envmath::shadeEnvironmentSample({hdr.x, hdr.y, hdr.z}, exposure,
+                                                                       (*environment)->display_referred);
 
                     const size_t pixel = static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x);
                     image[pixel] = color.x;
