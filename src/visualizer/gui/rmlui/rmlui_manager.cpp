@@ -261,6 +261,7 @@ namespace lfs::vis::gui {
         }
         result->renderer = std::make_unique<RenderInterface_VK>();
         result->renderer->setPreviewMemoryProvider(preview_memory_provider_);
+        result->renderer->setPreviewCameraUndistortResolver(preview_camera_undistort_resolver_);
         if (!result->renderer->InitializeExternal(nativeRenderContext(*result->graphics)))
             return {};
         LOG_INFO("External RmlUi host '{}' initialized in {:.2f} ms", name,
@@ -274,6 +275,14 @@ namespace lfs::vis::gui {
             vulkan_render_interface_->setPreviewMemoryProvider(preview_memory_provider_);
         for (const auto& [context, native] : native_windows_)
             native->renderer->setPreviewMemoryProvider(preview_memory_provider_);
+    }
+
+    void RmlUIManager::setPreviewCameraUndistortResolver(PreviewCameraUndistortResolver resolver) {
+        preview_camera_undistort_resolver_ = std::move(resolver);
+        if (vulkan_render_interface_)
+            vulkan_render_interface_->setPreviewCameraUndistortResolver(preview_camera_undistort_resolver_);
+        for (const auto& [context, native] : native_windows_)
+            native->renderer->setPreviewCameraUndistortResolver(preview_camera_undistort_resolver_);
     }
 
     bool RmlUIManager::restoredExternalBounds(const std::string& name, float* bounds) {

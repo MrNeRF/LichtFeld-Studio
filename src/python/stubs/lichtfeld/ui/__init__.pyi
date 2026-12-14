@@ -2410,11 +2410,26 @@ def set_selection_mode(mode: str, mark_session_dirty: bool = True) -> None:
 def execute_mirror(axis: str) -> None:
     """Execute mirror on axis (x, y, z)"""
 
-def go_to_camera_view(cam_uid: int) -> None:
-    """Go to camera view by UID"""
+def go_to_camera_view(cam_uid: int, view_index: int = -1) -> None:
+    """Go to camera view by UID and optional split view index"""
 
-def open_camera_preview(cam_uid: int) -> None:
-    """Open the image preview panel for a camera UID"""
+def open_camera_preview(cam_uid: int, view_index: int = -1) -> None:
+    """Open the image preview panel for a camera UID and optional split view index"""
+
+def get_camera_view_label(cam_uid: int, view_index: int = -1) -> str:
+    """Return the display label for a split camera view (empty if the camera does not split)."""
+
+def get_camera_view_dimensions(cam_uid: int, view_index: int = -1, undistort: bool = False) -> tuple[int, int]:
+    """Return the undistorted output (width, height) for a camera view, or (0, 0) if raw."""
+
+def get_gt_comparison_views() -> list[tuple[int, str]]:
+    """Get available split pinhole views (index, label) for the current GT comparison camera."""
+
+def get_gt_comparison_view_index() -> int:
+    """Get the active split view index for GT comparison."""
+
+def set_gt_comparison_view_index(view_index: int) -> None:
+    """Switch the active split pinhole view in GT comparison."""
 
 def toggle_gt_comparison() -> None:
     """Toggle ground-truth comparison split view"""

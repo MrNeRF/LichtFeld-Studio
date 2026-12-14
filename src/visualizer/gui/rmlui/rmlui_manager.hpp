@@ -164,6 +164,7 @@ namespace lfs::vis::gui {
 
         void activateTheme(const std::string& theme_id);
         void setPreviewMemoryProvider(PreviewMemoryProvider provider);
+        void setPreviewCameraUndistortResolver(PreviewCameraUndistortResolver resolver);
 
         RenderInterface_VK* getVulkanRenderInterface() const { return vulkan_render_interface_; }
         [[nodiscard]] LFS_VIS_API RenderInterface_VK* getVulkanRenderInterface(Rml::Context* context) const;
@@ -389,6 +390,7 @@ namespace lfs::vis::gui {
         std::unique_ptr<Rml::RenderInterface> owned_render_interface_;
         RenderInterface_VK* vulkan_render_interface_ = nullptr;
         PreviewMemoryProvider preview_memory_provider_;
+        PreviewCameraUndistortResolver preview_camera_undistort_resolver_;
         std::unique_ptr<RmlTextInputHandler> text_input_handler_;
         std::vector<std::vector<std::byte>> font_blobs_;
         bool cjk_fonts_loaded_ = false;

@@ -120,8 +120,10 @@ namespace lfs::core {
             EVENT(SetVrPreferences, bool enabled; float resolution_scale; float scene_units_per_meter; float move_speed; bool show_hands; bool persist;);
             EVENT(ShowWindow, std::string window_name; bool show;);
             EVENT(ExecuteConsole, std::string command;);
-            EVENT(GoToCamView, int cam_id;);
-            EVENT(OpenCameraPreview, int cam_id;);
+            inline constexpr int kDefaultCameraViewIndex = -1;
+            inline constexpr int kRawCameraViewIndex = -2;
+            EVENT(GoToCamView, int cam_id; int view_index = kDefaultCameraViewIndex;);
+            EVENT(OpenCameraPreview, int cam_id; int view_index = kDefaultCameraViewIndex;);
             EVENT(OpenImagePreview, std::vector<std::filesystem::path> paths; std::filesystem::path weights;
                   std::vector<ExtractedFrame> frames{}; std::filesystem::path video{};
                   std::filesystem::path output{}; Uuid run{};);

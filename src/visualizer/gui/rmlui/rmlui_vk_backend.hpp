@@ -141,6 +141,9 @@ public:
     [[nodiscard]] LFS_VIS_API PreviewTextureStatus previewTextureStatus(const std::string& source) const;
     // Graphics/UI owner thread, like LoadTexture; workers receive only weak bytes.
     void setPreviewMemoryProvider(lfs::vis::gui::PreviewMemoryProvider provider) { m_preview_memory_provider = std::move(provider); }
+    void setPreviewCameraUndistortResolver(lfs::vis::gui::PreviewCameraUndistortResolver resolver) {
+        m_preview_camera_undistort_resolver = std::move(resolver);
+    }
     [[nodiscard]] bool currentContextUsedPreviewTexture() const {
         return m_current_context_used_preview_texture;
     }
@@ -248,6 +251,7 @@ private:
         bool embedded_project_preview = false;
         bool mask_overlay = false;
         std::weak_ptr<const std::vector<std::byte>> encoded;
+        std::optional<lfs::core::UndistortParams> undistort_params;
     };
 
     class MemoryPool;
@@ -632,11 +636,13 @@ private:
     void StopPreviewWorkerPool() noexcept;
     void EnqueuePreviewWork(preview_work_t work);
     void QueueTextureForDeferredDeletion(texture_data_t* texture);
-    LFS_VIS_API static async_preview_result_t DecodePreviewTexture(std::filesystem::path path,
-                                                                   int max_size,
-                                                                   bool embedded_project_preview,
-                                                                   bool mask_overlay = false,
-                                                                   std::shared_ptr<const std::vector<std::byte>> encoded = {});
+    LFS_VIS_API static async_preview_result_t DecodePreviewTexture(
+        std::filesystem::path path,
+        int max_size,
+        bool embedded_project_preview,
+        bool mask_overlay = false,
+        std::shared_ptr<const std::vector<std::byte>> encoded = {},
+        std::optional<lfs::core::UndistortParams> undistort_params = std::nullopt);
 
     void Initialize_Resources(const VkPhysicalDeviceProperties& physical_device_properties) noexcept;
     void Initialize_Allocator() noexcept;
@@ -776,6 +782,7 @@ private:
     std::unordered_map<std::string, texture_data_t*> m_preview_textures_by_source;
     std::vector<std::shared_ptr<async_preview_state_t>> m_async_preview_textures;
     lfs::vis::gui::PreviewMemoryProvider m_preview_memory_provider;
+    lfs::vis::gui::PreviewCameraUndistortResolver m_preview_camera_undistort_resolver;
     std::mutex m_preview_queue_mutex;
     std::condition_variable m_preview_queue_cv;
     std::deque<preview_work_t> m_preview_queue;

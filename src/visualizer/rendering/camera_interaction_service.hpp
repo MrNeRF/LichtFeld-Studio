@@ -28,10 +28,15 @@ namespace lfs::vis {
 
         void setCurrentCameraId(int cam_id) { current_camera_id_ = cam_id; }
         [[nodiscard]] int currentCameraId() const { return current_camera_id_; }
+        void setCurrentCameraViewIndex(int view_index) { current_camera_view_index_ = view_index; }
+        [[nodiscard]] int currentCameraViewIndex() const { return current_camera_view_index_; }
 
         [[nodiscard]] int hoveredCameraId() const { return hovered_camera_id_; }
 
-        void clearCurrentCamera() { current_camera_id_ = -1; }
+        void clearCurrentCamera() {
+            current_camera_id_ = -1;
+            current_camera_view_index_ = -1;
+        }
         void clearHoveredCamera() { hovered_camera_id_ = -1; }
 
         [[nodiscard]] int pickCameraFrustum(lfs::rendering::RenderingEngine* engine,
@@ -59,6 +64,7 @@ namespace lfs::vis {
         }
 
         int current_camera_id_ = -1;
+        int current_camera_view_index_ = -1;
         int hovered_camera_id_ = -1;
         std::chrono::steady_clock::time_point last_pick_time_{};
         std::weak_ptr<const std::vector<std::shared_ptr<const lfs::core::Camera>>> camera_snapshot_;

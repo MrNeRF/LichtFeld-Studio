@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/camera.hpp"
+#include "core/camera_views.hpp"
 #include "core/cuda/memory_arena.hpp"
 #include "core/cuda/undistort/undistort.hpp"
 #include "core/error.hpp"
@@ -10,6 +11,7 @@
 #include "core/image_loader.hpp"
 #include "core/logger.hpp"
 #include "core/memory_pressure.hpp"
+#include "core/parameter_manager.hpp"
 #include "core/path_utils.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
@@ -1189,6 +1191,7 @@ namespace lfs::vis {
     bool RenderingManager::gtRequestMatches(const GTComparisonImageJobRequest& lhs,
                                             const GTComparisonImageJobRequest& rhs) {
         return lhs.camera_uid == rhs.camera_uid &&
+               lhs.camera_view_index == rhs.camera_view_index &&
                lhs.mode == rhs.mode &&
                lhs.image_path == rhs.image_path &&
                lhs.image_size == rhs.image_size &&
@@ -1200,6 +1203,7 @@ namespace lfs::vis {
     bool RenderingManager::gtCacheEntryMatches(const GTComparisonImageCacheEntry& entry,
                                                const GTComparisonImageJobRequest& request) {
         return entry.camera_uid == request.camera_uid &&
+               entry.camera_view_index == request.camera_view_index &&
                entry.mode == request.mode &&
                entry.image_path == request.image_path &&
                entry.image_size == request.image_size &&
@@ -1228,6 +1232,7 @@ namespace lfs::vis {
                                                     : 0;
             *entry = {
                 .camera_uid = request.camera_uid,
+                .camera_view_index = request.camera_view_index,
                 .mode = request.mode,
                 .undistort_requested = request.undistort_requested,
                 .image_path = request.image_path,
@@ -1240,6 +1245,7 @@ namespace lfs::vis {
                 .last_used = now};
         } else {
             gt_comparison_image_cache_.push_back({.camera_uid = request.camera_uid,
+                                                  .camera_view_index = request.camera_view_index,
                                                   .mode = request.mode,
                                                   .undistort_requested = request.undistort_requested,
                                                   .image_path = request.image_path,
@@ -1283,6 +1289,7 @@ namespace lfs::vis {
         // pending/active slots; the stale-image fallback below needs it to
         // avoid showing a different camera's reference while reloading.
         const int request_camera_uid = request.camera_uid;
+        const int request_camera_view_index = request.camera_view_index;
         const std::filesystem::path request_image_path = request.image_path;
         {
             std::lock_guard lock(gt_comparison_image_mutex_);
@@ -1385,6 +1392,7 @@ namespace lfs::vis {
                     for (const auto& entry : gt_comparison_image_cache_) {
                         if (entry.image && entry.image->is_valid() &&
                             entry.camera_uid == request_camera_uid &&
+                            entry.camera_view_index == request_camera_view_index &&
                             entry.image_path == request_image_path &&
                             (!stale || stale->last_used < entry.last_used)) {
                             stale = &entry;
@@ -2935,6 +2943,7 @@ namespace lfs::vis {
             .gizmo = viewport_overlay_service_.makeFrameGizmoState(),
             .hovered_camera_id = camera_interaction_service_.hoveredCameraId(),
             .current_camera_id = camera_interaction_service_.currentCameraId(),
+            .current_camera_view_index = camera_interaction_service_.currentCameraViewIndex(),
             .hovered_gaussian_id = viewport_overlay_service_.hoveredGaussianId(),
             .view_panels = {}};
         configureSurfacePicking(frame_ctx);
@@ -3580,20 +3589,38 @@ namespace lfs::vis {
 
             if (camera) {
                 try {
+                    int active_view_index = frame_ctx.current_camera_view_index;
+                    std::shared_ptr<lfs::core::Camera> active_camera = camera;
+                    if (active_view_index >= 0) {
+                        if (auto resolved = lfs::core::resolve_camera_view(*camera, active_view_index)) {
+                            active_camera = std::move(resolved);
+                        }
+                    } else if (active_view_index == lfs::core::events::cmd::kDefaultCameraViewIndex) {
+                        const auto* params_mgr = services().paramsOrNull();
+                        const bool undistort_enabled =
+                            params_mgr && params_mgr->getActiveParams().undistort;
+                        if (undistort_enabled && lfs::core::count_camera_views(*camera) > 1) {
+                            if (auto resolved = lfs::core::resolve_camera_view(*camera, 0)) {
+                                active_camera = std::move(resolved);
+                                active_view_index = 0;
+                            }
+                        }
+                    }
                     const GTComparisonMode gt_mode = frame_settings.gt_comparison_mode;
-                    const glm::ivec2 preview_gt_size = gtComparisonPreviewSize(*camera, gt_comparison_size);
+                    const glm::ivec2 preview_gt_size = gtComparisonPreviewSize(*active_camera, gt_comparison_size);
                     const int preview_max_dimension = std::max(preview_gt_size.x, preview_gt_size.y);
                     std::shared_ptr<lfs::core::Tensor> gt_image;
                     std::string gt_error;
                     bool gt_loading = false;
 
                     if (gtComparisonUsesRGBReference(gt_mode)) {
-                        if (camera->image_path().empty() || !camera->has_image()) {
+                        if (active_camera->image_path().empty() || !active_camera->has_image()) {
                             gt_error = "RGB GT comparison requires a source image";
                         } else {
                             const bool undistort_requested =
-                                camera->camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR &&
-                                camera->is_undistort_precomputed();
+                                active_camera->is_undistort_precomputed() &&
+                                (lfs::core::is_view(active_camera->undistort_params()) ||
+                                 active_camera->camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR);
                             std::shared_ptr<lfs::io::PipelinedImageLoader> image_loader;
                             if (trainer_manager) {
                                 if (const auto* trainer = trainer_manager->getTrainer()) {
@@ -3604,17 +3631,18 @@ namespace lfs::vis {
                             // transient size on the shared camera; training uses image dimensions
                             // as its raster target and may be running concurrently.
                             const auto lookup = getOrQueueGTComparisonImage({.camera_uid = camera->uid(),
+                                                                             .camera_view_index = active_view_index,
                                                                              .mode = gt_mode,
-                                                                             .image_path = camera->image_path(),
+                                                                             .image_path = active_camera->image_path(),
                                                                              .preview_max_dimension = preview_max_dimension,
                                                                              .image_size = preview_gt_size,
                                                                              .undistort_requested = undistort_requested,
                                                                              .undistort_params = undistort_requested
-                                                                                                     ? camera->undistort_params()
+                                                                                                     ? active_camera->undistort_params()
                                                                                                      : lfs::core::UndistortParams{},
                                                                              .depth_visualization_mode = frame_settings.depth_visualization_mode,
                                                                              .background_color = frame_settings.background_color,
-                                                                             .camera = camera,
+                                                                             .camera = active_camera,
                                                                              .image_loader = image_loader});
                             gt_image = lookup.image;
                             if (lookup.status == GTComparisonImageStatus::Loading) {
@@ -3676,24 +3704,25 @@ namespace lfs::vis {
                             }
                         }
                     } else if (gt_mode == GTComparisonMode::Depth) {
-                        if (!camera->has_depth()) {
+                        if (!active_camera->has_depth()) {
                             gt_error = "Depth GT comparison requires a depth map for the selected camera";
                         } else {
                             const bool undistort_requested =
-                                camera->camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR &&
-                                camera->is_undistort_precomputed() && !camera->is_undistort_prepared();
+                                active_camera->camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR &&
+                                active_camera->is_undistort_precomputed() && !active_camera->is_undistort_prepared();
                             const auto lookup = getOrQueueGTComparisonImage({.camera_uid = camera->uid(),
+                                                                             .camera_view_index = active_view_index,
                                                                              .mode = gt_mode,
-                                                                             .image_path = camera->depth_path(),
+                                                                             .image_path = active_camera->depth_path(),
                                                                              .preview_max_dimension = preview_max_dimension,
                                                                              .image_size = preview_gt_size,
                                                                              .undistort_requested = undistort_requested,
                                                                              .undistort_params = undistort_requested
-                                                                                                     ? camera->undistort_params()
+                                                                                                     ? active_camera->undistort_params()
                                                                                                      : lfs::core::UndistortParams{},
                                                                              .depth_visualization_mode = frame_settings.depth_visualization_mode,
                                                                              .background_color = frame_settings.background_color,
-                                                                             .camera = camera,
+                                                                             .camera = active_camera,
                                                                              .image_loader = {}});
                             gt_image = lookup.image;
                             if (lookup.status == GTComparisonImageStatus::Loading) {
@@ -3710,22 +3739,23 @@ namespace lfs::vis {
                             }
                         }
                     } else {
-                        if (!camera->has_normal()) {
+                        if (!active_camera->has_normal()) {
                             gt_error = "Normal GT comparison requires a normal map for the selected camera";
                         } else {
                             const bool undistort_requested =
-                                camera->camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR &&
-                                camera->is_undistort_precomputed() && !camera->is_undistort_prepared();
+                                active_camera->camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR &&
+                                active_camera->is_undistort_precomputed() && !active_camera->is_undistort_prepared();
                             const auto lookup = getOrQueueGTComparisonImage({.camera_uid = camera->uid(),
+                                                                             .camera_view_index = active_view_index,
                                                                              .mode = gt_mode,
-                                                                             .image_path = camera->normal_path(),
+                                                                             .image_path = active_camera->normal_path(),
                                                                              .preview_max_dimension = preview_max_dimension,
                                                                              .image_size = preview_gt_size,
                                                                              .undistort_requested = undistort_requested,
                                                                              .undistort_params = undistort_requested
-                                                                                                     ? camera->undistort_params()
+                                                                                                     ? active_camera->undistort_params()
                                                                                                      : lfs::core::UndistortParams{},
-                                                                             .camera = camera,
+                                                                             .camera = active_camera,
                                                                              .image_loader = {}});
                             gt_image = lookup.image;
                             if (lookup.status == GTComparisonImageStatus::Loading) {
@@ -3784,7 +3814,7 @@ namespace lfs::vis {
                             const glm::mat4 scene_transform =
                                 detail::currentSceneTransform(scene_manager, camera->uid());
                             const auto render_camera =
-                                detail::buildGTRenderCamera(*camera, render_gt_size, scene_transform);
+                                detail::buildGTRenderCamera(*active_camera, render_gt_size, scene_transform);
                             if (render_camera) {
                                 request.frame_view.rotation = render_camera->rotation;
                                 request.frame_view.translation = render_camera->translation;

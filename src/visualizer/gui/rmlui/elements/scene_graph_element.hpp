@@ -139,8 +139,17 @@ namespace lfs::vis::gui {
             bool can_rename = false;
             bool rename_enabled = false;
             int camera_uid = -1;
+            std::vector<std::string> camera_view_labels;
             std::optional<std::string> camera_loss_icon_color;
             bool roi_volume = false;
+        };
+
+        struct VirtualCameraView {
+            core::NodeId id = core::NULL_NODE;
+            core::NodeId parent_id = core::NULL_NODE;
+            int camera_uid = -1;
+            int view_index = -1;
+            std::string label;
         };
 
         struct FlatRow {
@@ -170,6 +179,10 @@ namespace lfs::vis::gui {
             bool rename_enabled = false;
             std::optional<std::string> camera_loss_icon_color;
             bool roi_volume = false;
+            bool is_virtual_camera_view = false;
+            core::NodeId parent_camera_id = core::NULL_NODE;
+            int camera_uid = -1;
+            int camera_view_index = -1;
         };
 
         struct RowSlot {
@@ -219,7 +232,9 @@ namespace lfs::vis::gui {
         bool syncCameraLossIconColors(const core::Scene& scene, bool update_cached_rows);
         bool syncCameraFrustumVisibility();
         void appendSnapshotRows(core::NodeId node_id, int depth, std::vector<FlatRow>& rows,
+                                std::unordered_map<core::NodeId, VirtualCameraView>& virtual_views,
                                 const std::string& filter_text_lower) const;
+        [[nodiscard]] const VirtualCameraView* findVirtualCameraView(core::NodeId id) const;
         void rebuildIndex();
         void syncVisibleRows(bool force);
         void bindRow(RowSlot& slot, const FlatRow& row, size_t absolute_index);
@@ -287,6 +302,7 @@ namespace lfs::vis::gui {
 
         std::vector<RowSlot> row_slots_;
         std::unordered_map<core::NodeId, NodeSnapshot> node_snapshots_;
+        std::unordered_map<core::NodeId, VirtualCameraView> virtual_camera_views_;
         std::vector<core::NodeId> root_ids_;
         std::vector<FlatRow> flat_rows_;
         std::unordered_map<core::NodeId, size_t> flat_index_by_id_;
@@ -336,6 +352,7 @@ namespace lfs::vis::gui {
         size_t root_count_ = 0;
         size_t model_count_ = 0;
         bool invert_masks_ = false;
+        bool last_undistort_active_ = false;
         bool dom_dirty_ = true;
         bool tree_rebuild_needed_ = true;
         bool rename_focus_pending_ = false;

@@ -104,6 +104,7 @@ namespace lfs::vis {
         GizmoState gizmo;
         int hovered_camera_id = -1;
         int current_camera_id = -1;
+        int current_camera_view_index = -1;
         int hovered_gaussian_id = -1;
         std::vector<FrameViewPanel> view_panels;
 

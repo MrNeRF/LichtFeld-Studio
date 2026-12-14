@@ -982,6 +982,9 @@
                         <option value="depth">@tr:ui.depth</option>
                         <option value="loss">@tr:status.loss</option>
                     </select>
+                    <select id="gt-compare-view-select"
+                            class="viewport-depth-mode-select viewport-gt-compare-view-select hidden">
+                    </select>
                 </div>
             </div>
             <div class="viewport-gt-color-legend"

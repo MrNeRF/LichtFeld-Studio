@@ -3,12 +3,14 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "input/input_controller.hpp"
+#include "core/camera_views.hpp"
 #include "core/collision.hpp"
 #include "core/editor_context.hpp"
 #include "core/error_bus.hpp"
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
+#include "core/parameter_manager.hpp"
 #include "core/path_utils.hpp"
 #include "core/slam_capture_path.hpp"
 #include "core/source_site.hpp"
@@ -3668,13 +3670,34 @@ namespace lfs::vis {
         LOG_TIMER_TRACE("HandleGoToCamView");
         auto& target_viewport = activeKeyboardViewport();
 
-        std::shared_ptr<const lfs::core::Camera> cam_data;
+        std::shared_ptr<const lfs::core::Camera> source_cam;
         if (auto* scene_mgr = services().sceneOrNull()) {
-            cam_data = scene_mgr->getScene().getCameraByUid(event.cam_id);
+            source_cam = scene_mgr->getScene().getCameraByUid(event.cam_id);
         }
-        if (!cam_data) {
+        if (!source_cam) {
             LOG_ERROR("Camera ID {} not found", event.cam_id);
             return;
+        }
+        int effective_view_index = event.view_index == lfs::core::events::cmd::kRawCameraViewIndex
+                                       ? lfs::core::events::cmd::kRawCameraViewIndex
+                                       : lfs::core::events::cmd::kDefaultCameraViewIndex;
+        std::shared_ptr<const lfs::core::Camera> cam_data = source_cam;
+        if (event.view_index >= 0) {
+            if (auto resolved = lfs::core::resolve_camera_view(*source_cam, event.view_index)) {
+                cam_data = std::move(resolved);
+                effective_view_index = event.view_index;
+            }
+        } else if (event.view_index == lfs::core::events::cmd::kDefaultCameraViewIndex) {
+            bool undistort_enabled = false;
+            if (auto* params_mgr = services().paramsOrNull()) {
+                undistort_enabled = params_mgr->getActiveParams().undistort;
+            }
+            if (undistort_enabled && lfs::core::count_camera_views(*source_cam) > 1) {
+                if (auto resolved = lfs::core::resolve_camera_view(*source_cam, 0)) {
+                    cam_data = std::move(resolved);
+                    effective_view_index = 0;
+                }
+            }
         }
         if (input_router_)
             input_router_->focusViewportKeyboard();
@@ -3696,7 +3719,7 @@ namespace lfs::vis {
         glm::mat4 scene_transform(1.0f);
         if (auto* scene_mgr = services().sceneOrNull()) {
             if (const auto transform =
-                    scene_mgr->getScene().getCameraSceneTransformByUid(cam_data->uid())) {
+                    scene_mgr->getScene().getCameraSceneTransformByUid(source_cam->uid())) {
                 scene_transform = lfs::rendering::dataWorldTransformToVisualizerWorld(*transform);
             }
         }
@@ -3765,6 +3788,7 @@ namespace lfs::vis {
         // Set this as the current camera for GT comparison
         if (rendering_manager) {
             rendering_manager->setCurrentCameraId(event.cam_id);
+            rendering_manager->setCurrentCameraViewIndex(effective_view_index);
         }
 
         if (auto* trainer_mgr = services().trainerOrNull(); trainer_mgr && trainer_mgr->getTrainer()) {
