@@ -2961,15 +2961,37 @@ namespace lfs::slam {
         const auto after_res = optimizeRigSelfCalibrationBA(problem, opts);
 
         if (can_opt_intr) {
+            constexpr double kThetaRimMarginPx = 32.0;
+            std::array<double, 2> max_obs_r_nat{0.0, 0.0};
+            for (const auto& obs : problem.observations) {
+                if (obs.lens >= 2)
+                    continue;
+                const auto& cam = problem.cameras[obs.lens];
+                if (!cam.image.valid())
+                    continue;
+                const Eigen::Vector2d nat = cam.image.inverse(obs.pixel);
+                const Eigen::Vector2d c_nat(cam.calibration.camera_matrix(0, 2),
+                                            cam.calibration.camera_matrix(1, 2));
+                const double r = (nat - c_nat).norm();
+                if (std::isfinite(r))
+                    max_obs_r_nat[obs.lens] = std::max(max_obs_r_nat[obs.lens], r);
+            }
             for (unsigned s = 0; s < 2; ++s) {
                 auto& cal = problem.cameras[s].calibration;
                 const auto& prev_cal = cameras.cameras[s].calibration;
                 const double f_min = std::min(cal.camera_matrix(0, 0), cal.camera_matrix(1, 1));
                 const double prev_f = std::min(prev_cal.camera_matrix(0, 0), prev_cal.camera_matrix(1, 1));
-                const double r_nat =
-                    (factory_calibrated_priors ? 0.56 : 0.48) * double(std::max(cal.width, cal.height));
-                const double max_th = factory_calibrated_priors ? std::max(1.90, prev_cal.theta_max) : 2.02;
-                cal.theta_max = computeMonotonicThetaMax4(cal.theta_polynomial, (r_nat + 16.0) / f_min, max_th);
+                if (!(f_min > 1.0)) {
+                    LOG_INFO("Post-SLAM rig calibration polish rejected (cam{} invalid focal f={:.3f})", s, f_min);
+                    return false;
+                }
+                const double default_r_nat =
+                    factory_calibrated_priors
+                        ? 0.56 * double(std::max(cal.width, cal.height))
+                        : 0.50 * double(std::min(cal.width, cal.height));
+                const double r_nat_limit = std::max(default_r_nat + 16.0, max_obs_r_nat[s] + kThetaRimMarginPx);
+                const double max_th = std::max(factory_calibrated_priors ? 1.90 : 2.02, prev_cal.theta_max);
+                cal.theta_max = computeMonotonicThetaMax4(cal.theta_polynomial, r_nat_limit / f_min, max_th);
                 const double min_th = factory_calibrated_priors ? std::min(1.50, prev_cal.theta_max * 0.90) : 1.65;
                 if (!cal.valid() || cal.theta_max < min_th ||
                     (prev_f > 10.0 && std::abs(f_min - prev_f) / prev_f > (factory_calibrated_priors ? 0.04 : 0.12))) {
