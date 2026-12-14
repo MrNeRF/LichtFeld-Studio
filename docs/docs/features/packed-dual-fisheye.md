@@ -7,3 +7,9 @@ Range, Mask and frame export use the two separate lens views. You can inspect an
 Choose a `lichtfeld-rig-v1` JSON with two `cameras` entries in the order shown in Capture. Both entries use the same physical `stream_index`. Include `profile_id`, `sensor_from_rig_rotation`, `sensor_from_rig_translation`, and an inline `lens_calibration` for each entry. The lens dimensions and camera matrix describe each cropped view in coded pixel coordinates. Supported inline models are `ThetaPolynomial4`, `ThetaPolynomial5Tangential`, and `Insta360Unified`. Use the measured relative transform and lens parameters for your device and recording mode.
 
 This workflow accepts one unprojected video with unrotated frames. Videos already stitched into a panorama and files with rectangular lens views require a different source layout.
+
+## Stitched equirectangular video
+
+Open a single unrotated 2:1 video tagged as a monoscopic equirectangular panorama. Capture keeps the panoramic image for timeline review, range selection, and mask editing. Start SLAM uses the projection declared by the video. A separate lens calibration is unnecessary.
+
+Tracking uses six perspective views of the panorama from the same camera center. Capture projects the masks into those views and exports the tracked keyframes and masks as a perspective COLMAP dataset for training. The view size follows the tracking resolution. Panoramas with missing projection metadata retain their ordinary video behavior.

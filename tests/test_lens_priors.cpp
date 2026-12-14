@@ -6,6 +6,7 @@
 #include "core/tensor.hpp"
 #include "licht_test_support.hpp"
 #include "preprocessing/lens_lookup.hpp"
+#include "preprocessing/lens_views.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -151,6 +152,56 @@ TEST(LensPriors, PanoramaCubeCoversEveryDirection) {
     EXPECT_GT(check.coverage, 0.995);
     EXPECT_LT(check.distance_error_p99, 0.01);
     EXPECT_LT(check.normal_dot_p01, -0.999);
+}
+
+TEST(LensPriors, PanoramaFaceSamplingWrapsLongitudeAndClampsPoles) {
+    const auto camera = panorama(16);
+    constexpr int size = 17;
+    const auto faces = lfs::preprocessing::plan_lens_faces(camera, size);
+    std::vector<float> image(static_cast<size_t>(camera.width) * camera.height * 3, 0.2f);
+    for (int y = 0; y < camera.height; ++y) {
+        const auto last = (static_cast<size_t>(y) * camera.width + camera.width - 1) * 3;
+        image[last] = 0.6f;
+    }
+    int calls = 0;
+    const auto infer = sphere_inside(faces, calls);
+    const auto result = lfs::preprocessing::estimate_lens_priors(
+        image, camera, camera, size, [&](const std::vector<float>& rgb, const int face_size) {
+            const auto& face = faces.at(static_cast<size_t>(calls));
+            const auto center = (static_cast<size_t>(size / 2) * size + size / 2) * 3;
+            if (face.rotation[8] < -0.5f)
+                EXPECT_NEAR(rgb[center], 0.4f, 1e-5f);
+            if (std::abs(face.rotation[7]) > 0.5f)
+                EXPECT_NEAR(rgb[center + 1], 0.2f, 1e-5f);
+            return infer(rgb, face_size);
+        });
+    EXPECT_EQ(result.faces, 6);
+}
+
+TEST(LensPriors, VideoFaceKeepsRgbAndValidityInTheSameProjection) {
+    using namespace lfs::core;
+    using namespace lfs::preprocessing;
+    const auto camera = panorama(16);
+    constexpr size_t size = 17;
+    const auto faces = plan_lens_faces(camera, size);
+    auto rgb = Tensor::empty({8, 16, 3}, Device::CPU, DataType::UInt8);
+    auto valid = Tensor::empty({8, 16}, Device::CPU, DataType::UInt8);
+    std::fill_n(rgb.ptr<uint8_t>(), 8 * 16 * 3, 73);
+    std::fill_n(valid.ptr<uint8_t>(), 8 * 16, 255);
+    std::fill_n(valid.ptr<uint8_t>() + 3 * 16, 2 * 16, 0);
+    const auto input = rgb.cuda();
+    const auto mask = valid.cuda();
+    auto output = Tensor::empty({size, size, 3}, Device::CUDA, DataType::UInt8);
+    auto projected = Tensor::empty({size, size}, Device::CUDA, DataType::UInt8);
+
+    sample_lens_face_u8(input.ptr<uint8_t>(), mask.ptr<uint8_t>(), camera, faces.back(),
+                        output.ptr<uint8_t>(), projected.ptr<uint8_t>(), output.stream());
+    const auto rgb_cpu = output.cpu();
+    const auto mask_cpu = projected.cpu();
+    constexpr size_t center = size / 2 * size + size / 2;
+    EXPECT_EQ(rgb_cpu.ptr<uint8_t>()[center * 3], 73);
+    EXPECT_EQ(mask_cpu.ptr<uint8_t>()[center], 0);
+    EXPECT_EQ(mask_cpu.ptr<uint8_t>()[size / 2], 255);
 }
 
 TEST(LensPriors, FullResolutionImageUsesItsPanoramaLens) {

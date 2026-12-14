@@ -4549,6 +4549,7 @@
     "err_rig_duplicate": "Camera '{}' matches more than one video.",
     "err_rig_match": "Camera '{}' does not identify a unique video. Use the video filename or stem as the camera name.",
     "err_rig_source": "This rig needs separate single-camera videos.",
+    "err_panorama_source": "Equirectangular SLAM uses one panoramic video without external calibration.",
     "rig_cameras": "{count}-camera rig",
     "calibration_waiting": "Calibration queued. It will be checked when the videos are ready.",
     "rig_confirm_order": "These camera names do not identify the files. Verify this pairing before starting SLAM:\n\n{mapping}",

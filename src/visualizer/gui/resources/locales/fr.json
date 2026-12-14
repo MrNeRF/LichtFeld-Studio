@@ -4549,6 +4549,7 @@
     "err_rig_duplicate": "La caméra « {} » correspond à plusieurs vidéos.",
     "err_rig_match": "La caméra « {} » ne désigne pas une vidéo unique. Utilisez le nom du fichier, avec ou sans extension, comme nom de caméra.",
     "err_rig_source": "Ce rig nécessite des vidéos distinctes à caméra unique.",
+    "err_panorama_source": "Le SLAM équirectangulaire utilise une seule vidéo panoramique sans calibration externe.",
     "rig_cameras": "Rig à {count} caméras",
     "calibration_waiting": "Calibrage en attente. Il sera vérifié lorsque les vidéos seront prêtes.",
     "rig_confirm_order": "Les noms des caméras ne permettent pas d’identifier les fichiers. Vérifiez ces associations avant de lancer SLAM :\n\n{mapping}",

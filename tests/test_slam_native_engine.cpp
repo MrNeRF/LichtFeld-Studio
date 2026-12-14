@@ -642,10 +642,15 @@ TEST(RigVideo, PackedMp4DecodesAndSeeksBothLensesTogether) {
         const auto closed = encoder.close();
         ASSERT_TRUE(closed) << closed.error();
         if (spherical) {
+            const auto report = readRecordingMetadata(path, CameraVendor::Auto).report;
+            EXPECT_EQ(report.value("spherical_projection", ""), "equirectangular");
+            EXPECT_TRUE(report.value("equirectangular_tracking", false));
+            EXPECT_THROW(readMultiVideoMetadata({root / "horizontal.mp4", path}, CameraVendor::Auto), std::invalid_argument);
             EXPECT_THROW(CaptureSource::open(path, PackedFisheyeSource{PackedFisheyeLayout::SideBySide}),
                          std::invalid_argument);
             continue;
         }
+        EXPECT_FALSE(readRecordingMetadata(path, CameraVendor::Auto).report.value("equirectangular_tracking", false));
 
         RigVideoOptions options;
         options.packed_layout = horizontal ? PackedFisheyeLayout::SideBySide : PackedFisheyeLayout::TopBottom;

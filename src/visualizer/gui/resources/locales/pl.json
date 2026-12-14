@@ -4549,6 +4549,7 @@
     "err_rig_duplicate": "Kamera „{}” pasuje do kilku filmów.",
     "err_rig_match": "Kamera „{}” nie wskazuje jednego filmu. Użyj nazwy pliku z rozszerzeniem lub bez niego jako nazwy kamery.",
     "err_rig_source": "Ten zestaw wymaga osobnych filmów z pojedynczych kamer.",
+    "err_panorama_source": "SLAM w projekcji equirektangularnej używa jednego filmu panoramicznego bez kalibracji zewnętrznej.",
     "rig_cameras": "Zestaw {count} kamer",
     "calibration_waiting": "Kalibracja oczekuje. Zostanie sprawdzona, gdy filmy będą gotowe.",
     "rig_confirm_order": "Nazwy kamer nie identyfikują plików. Sprawdź te powiązania przed uruchomieniem SLAM:\n\n{mapping}",
