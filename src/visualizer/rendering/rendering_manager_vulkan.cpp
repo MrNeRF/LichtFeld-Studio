@@ -3023,13 +3023,9 @@ namespace lfs::vis {
                     request.lod_indices = &first_leaf;
                     request.lod_count = 1;
                 }
-                const auto output_slot = context.offscreen_capture
-                                             ? VksplatViewportRenderer::OutputSlot::Preview
-                                             : VksplatViewportRenderer::OutputSlot::Main;
-                if (context.offscreen_capture && !request.gut)
-                    request.require_exact_depth = true;
                 const auto planned = vksplat_viewport_renderer_->prepare(
-                    *context.vulkan_context, *planned_model, request, output_slot, synchronize_vksplat_input_upload);
+                    *context.vulkan_context, *planned_model, request,
+                    VksplatViewportRenderer::OutputSlot::Main, synchronize_vksplat_input_upload);
                 if (!planned)
                     continue; // admission failures defer the frame; no discovery draw is submitted here
                 auto inputs = planned->inputs;
@@ -4820,6 +4816,8 @@ namespace lfs::vis {
             }
         } else if (has_visible_gaussian_model && hasRenderableGaussians(model)) {
             auto request = buildViewportRenderRequest(frame_ctx, render_size);
+            if (context.offscreen_capture)
+                request.overlay = {};
             request.raster_backend =
                 lfs::rendering::normalizeViewerRasterBackend(request.raster_backend, request.gut);
             request.gut = lfs::rendering::isGutBackend(request.raster_backend);
@@ -5473,8 +5471,10 @@ namespace lfs::vis {
         }
 
         if (context.offscreen_capture) {
-            if (!render_error.empty() || !context.offscreen_mesh_frame || rendered_image)
+            if (!render_error.empty() || !context.offscreen_mesh_frame)
                 return {};
+            if (rendered_image)
+                return {.offscreen_unsupported = true};
             *context.offscreen_mesh_frame = populateMeshFrame(
                 frame_ctx, frame_settings, pending_split_view, environment_map_path, learned_skybox);
             return {.size = render_size, .matches_viewport_extent = true, .rendered = true};

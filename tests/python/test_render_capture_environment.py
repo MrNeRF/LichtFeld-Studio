@@ -197,7 +197,7 @@ def _hdr(path, pixel):
 
 @pytest.mark.parametrize("backend", ["3dgs", "3dgut"])
 def test_opaque_export_applies_dof_at_requested_resolution(tmp_path, backend):
-    from PIL import Image
+    from PIL import Image, ImageFilter, ImageStat
 
     model = tmp_path / "translucent-grid.ply"
     _splat_fixture(model)
@@ -206,7 +206,7 @@ def test_opaque_export_applies_dof_at_requested_resolution(tmp_path, backend):
         job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
         assert job["success"], job
         _editor(endpoint, f"""import lichtfeld as lf
-lf.set_camera((0, 0, 2), (0, 0, 0))
+lf.set_camera((0.23, -0.17, 2), (0.23, -0.17, 0))
 s = lf.get_render_settings()
 s.raster_backend = {backend!r}
 s.aperture_fstop = 1.4
@@ -232,6 +232,27 @@ lf.export_viewport_image({str(refocused)!r}, width=320, height=240, include_prov
 """)
         with Image.open(refocused) as image:
             assert _difference(images[1], image.convert("RGB")) > 0.1
+
+        # At the focal plane, composing DoF should preserve the framing and
+        # display response of an ordinary opaque export.
+        with Image.open(refocused) as in_focus:
+            in_focus_rgb = in_focus.convert("RGB")
+            assert _difference(images[0], in_focus_rgb) < 2.0
+
+        def edge_energy(image):
+            edges = image.convert("L").filter(ImageFilter.FIND_EDGES)
+            return ImageStat.Stat(edges.crop((50, 40, 270, 200))).mean[0]
+
+        assert edge_energy(in_focus_rgb) > 1.02 * edge_energy(images[1])
+
+        selected = _tool(endpoint, "scene_select_node", {"name": model.stem})
+        assert selected["success"], selected
+        selected_output = tmp_path / "dof-selected.png"
+        _editor(endpoint, f"""s.selection_outline = True
+lf.export_viewport_image({str(selected_output)!r}, width=320, height=240, include_provenance=False)
+""")
+        with Image.open(selected_output) as selected_image:
+            assert _difference(in_focus_rgb, selected_image.convert("RGB")) < 0.05
 
         oversized = tmp_path / "oversized.png"
         _editor(endpoint, f"""try:
