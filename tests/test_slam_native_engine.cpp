@@ -5809,3 +5809,355 @@ TEST(SubmapMerge, CrossSubmapEnrichmentRejectsGrossFalseSnapAndPreservesHealthyL
         }
     }
 }
+
+TEST(NativeSlamOptimizer, CollapsedDepthLandmarkDoesNotStallGlobalBA) {
+    Calibration cal;
+    cal.model = Calibration::Model::Pinhole;
+    cal.width = 1280;
+    cal.height = 720;
+    cal.fx = 760.0;
+    cal.fy = 760.0;
+    cal.cx = 640.0;
+    cal.cy = 360.0;
+    const CameraModel cam = CameraModel::fromMono(cal);
+
+    // Deterministic trajectory with pose 0 behind pose 2 along -Z so a landmark collapsed onto
+    // pose 2's optical center sits at a clean ~1.5 m depth inside pose 0's image interior.
+    constexpr int kPoses = 12;
+    std::vector<SE3> gt_poses(kPoses);
+    gt_poses[0] = SE3{Eigen::Matrix3d::Identity(), Eigen::Vector3d(-0.2, 0.0, 1.5)};
+    gt_poses[1] = SE3{Eigen::Matrix3d::Identity(), Eigen::Vector3d(-0.8, 0.0, 1.4)};
+    for (int i = 2; i < kPoses; ++i) {
+        const double s = double(i - 2) / double(kPoses - 3);
+        const Eigen::Vector3d c(0.2 + 2.2 * s, 0.22 * std::sin(3.0 * s), 0.12 * std::cos(2.0 * s));
+        const Eigen::Matrix3d R =
+            expSO3(Eigen::Vector3d(0.025 * std::sin(2.5 * s), -0.12 * s, 0.015 * std::cos(3.0 * s)));
+        gt_poses[size_t(i)] = SE3{R, -(R * c)};
+    }
+
+    std::vector<BaPose> poses(kPoses);
+    for (int i = 0; i < kPoses; ++i) {
+        poses[size_t(i)].kf_id = uint32_t(i + 1);
+        poses[size_t(i)].fixed = (i == 0 || i == 1);
+        if (poses[size_t(i)].fixed) {
+            poses[size_t(i)].pose_cw = gt_poses[size_t(i)];
+        } else {
+            const double k = double(i);
+            const Eigen::Vector3d dr(0.012 * std::sin(1.7 * k), 0.010 * std::cos(2.3 * k), 0.008 * std::sin(3.1 * k));
+            const Eigen::Vector3d dt(0.035 * std::cos(1.3 * k), 0.028 * std::sin(2.9 * k), 0.030 * std::cos(2.1 * k));
+            const Eigen::Matrix3d R = orthonormalizeSO3(expSO3(dr) * gt_poses[size_t(i)].R);
+            poses[size_t(i)].pose_cw = SE3{R, gt_poses[size_t(i)].t + dt};
+        }
+    }
+
+    std::vector<BaPoint> points;
+    std::vector<BaEdge> edges;
+    for (int p = 0; p < 140; ++p) {
+        const double u = double(p);
+        const Eigen::Vector3d X_gt(
+            -0.6 + 3.4 * std::fmod(u * 0.61803398875, 1.0),
+            -1.4 + 2.8 * std::fmod(u * 0.38196601125 + 0.17, 1.0),
+            3.2 + 4.2 * std::fmod(u * 0.75487766625 + 0.31, 1.0));
+        std::vector<BaEdge> pt_edges;
+        for (int i = 0; i < kPoses; ++i) {
+            Eigen::Vector2d uv;
+            if (!cam.projectRig(0, gt_poses[size_t(i)] * X_gt, uv, true))
+                continue;
+            pt_edges.push_back(BaEdge{i, int(points.size()), 0u, 0u, uv, 1.0, false});
+        }
+        if (pt_edges.size() < 4)
+            continue;
+        const Eigen::Vector3d dp(0.04 * std::sin(1.9 * u), 0.04 * std::cos(2.7 * u), 0.04 * std::sin(3.3 * u));
+        points.push_back(BaPoint{uint32_t(points.size() + 1), X_gt + dp, false});
+        for (const auto& e : pt_edges)
+            edges.push_back(e);
+    }
+    ASSERT_GT(points.size(), 80u);
+
+    // Inject a 2-view landmark at z = 1.00001e-6 in pose 2 (exact 0 px residual) and well-conditioned
+    // depth ~1.5 m inside pose 0's image interior.
+    const int bad_pose = 2;
+    const int ref_pose = 0;
+    const Eigen::Vector3d bad_X_world = poses[size_t(bad_pose)].pose_cw.inverse() * Eigen::Vector3d(0.0, 0.0, 1.00001e-6);
+    const Eigen::Vector3d p_in_ref = poses[size_t(ref_pose)].pose_cw * bad_X_world;
+    ASSERT_GT(p_in_ref.z(), 1.0);
+    Eigen::Vector2d uv_bad0, uv_bad1;
+    ASSERT_TRUE(cam.projectRig(0, poses[size_t(bad_pose)].pose_cw * bad_X_world, uv_bad0, true));
+    ASSERT_TRUE(cam.projectRig(0, p_in_ref, uv_bad1, true));
+    const int bad_pt_idx = int(points.size());
+    points.push_back(BaPoint{uint32_t(bad_pt_idx + 1), bad_X_world, false});
+    const size_t bad_edge_idx = edges.size();
+    edges.push_back(BaEdge{bad_pose, bad_pt_idx, 0u, 0u, uv_bad0, 1.0, false});
+    edges.push_back(BaEdge{ref_pose, bad_pt_idx, 0u, 0u, uv_bad1, 1.0, false});
+
+    BaOptions opts;
+    opts.max_iterations = 25;
+    opts.second_pass_iterations = 10;
+    opts.reject_outliers = true;
+
+    const auto stats = optimizeBundleAdjustment(cam, poses, points, edges, {}, opts);
+    EXPECT_TRUE(stats.applied);
+    EXPECT_TRUE(edges[bad_edge_idx].outlier);
+    EXPECT_GE(stats.outlier_edges, 1u);
+    EXPECT_LT(stats.final_lambda, 1e-2);
+    EXPECT_LT(stats.final_cost, 1e-4);
+
+    double max_center_err = 0.0;
+    for (int i = 0; i < kPoses; ++i) {
+        max_center_err = std::max(max_center_err, (poses[size_t(i)].pose_cw.center() - gt_poses[size_t(i)].center()).norm());
+    }
+    EXPECT_LT(max_center_err, 2e-3);
+}
+
+TEST(NativeSlamOptimizer, BacksubDomainGuardPreventsCheiralityFlipStall) {
+    Calibration cal;
+    cal.model = Calibration::Model::Pinhole;
+    cal.width = 1280;
+    cal.height = 720;
+    cal.fx = 760.0;
+    cal.fy = 760.0;
+    cal.cx = 640.0;
+    cal.cy = 360.0;
+    const CameraModel cam = CameraModel::fromMono(cal);
+
+    constexpr int kPoses = 10;
+    std::vector<SE3> gt_poses(kPoses);
+    for (int i = 0; i < kPoses; ++i) {
+        const double s = double(i) / double(kPoses - 1);
+        const Eigen::Vector3d c(2.0 * s, 0.2 * std::sin(2.5 * s), 0.1 * std::cos(2.0 * s));
+        const Eigen::Matrix3d R = expSO3(Eigen::Vector3d(0.02 * std::sin(2.0 * s), -0.10 * s, 0.01));
+        gt_poses[size_t(i)] = SE3{R, -(R * c)};
+    }
+
+    std::vector<BaPose> poses(kPoses);
+    for (int i = 0; i < kPoses; ++i) {
+        poses[size_t(i)].kf_id = uint32_t(i + 1);
+        poses[size_t(i)].fixed = (i == 0 || i == 1);
+        if (poses[size_t(i)].fixed) {
+            poses[size_t(i)].pose_cw = gt_poses[size_t(i)];
+        } else {
+            const double k = double(i);
+            const Eigen::Vector3d dr(0.010 * std::sin(1.9 * k), 0.008 * std::cos(2.7 * k), 0.006 * std::sin(3.1 * k));
+            const Eigen::Vector3d dt(0.030 * std::cos(1.5 * k), 0.025 * std::sin(2.3 * k), 0.025 * std::cos(2.9 * k));
+            const Eigen::Matrix3d R = orthonormalizeSO3(expSO3(dr) * gt_poses[size_t(i)].R);
+            poses[size_t(i)].pose_cw = SE3{R, gt_poses[size_t(i)].t + dt};
+        }
+    }
+
+    std::vector<BaPoint> points;
+    std::vector<BaEdge> edges;
+    for (int p = 0; p < 120; ++p) {
+        const double u = double(p);
+        const Eigen::Vector3d X_gt(
+            -0.6 + 3.0 * std::fmod(u * 0.61803398875, 1.0),
+            -1.2 + 2.4 * std::fmod(u * 0.38196601125 + 0.11, 1.0),
+            2.8 + 3.8 * std::fmod(u * 0.75487766625 + 0.23, 1.0));
+        std::vector<BaEdge> pt_edges;
+        for (int i = 0; i < kPoses; ++i) {
+            Eigen::Vector2d uv;
+            if (!cam.projectRig(0, gt_poses[size_t(i)] * X_gt, uv, true))
+                continue;
+            pt_edges.push_back(BaEdge{i, int(points.size()), 0u, 0u, uv, 1.0, false});
+        }
+        if (pt_edges.size() < 4)
+            continue;
+        const Eigen::Vector3d dp(0.035 * std::sin(1.7 * u), 0.035 * std::cos(2.5 * u), 0.035 * std::sin(3.1 * u));
+        points.push_back(BaPoint{uint32_t(points.size() + 1), X_gt + dp, false});
+        for (const auto& e : pt_edges)
+            edges.push_back(e);
+    }
+    ASSERT_GT(points.size(), 70u);
+
+    // Inject a near-camera 2-view point whose opposing pixel residuals increase disparity by >3x,
+    // pulling the unconstrained Gauss-Newton back-substitution step to z < 0 behind poses 0 and 1
+    // while reject_outliers is disabled.
+    const Eigen::Vector3d near_X =
+        0.5 * (gt_poses[0].center() + gt_poses[1].center()) + Eigen::Vector3d(0.0, 0.0, 0.25);
+    Eigen::Vector2d uv0, uv1;
+    ASSERT_TRUE(cam.projectRig(0, gt_poses[0] * near_X, uv0, false));
+    ASSERT_TRUE(cam.projectRig(0, gt_poses[1] * near_X, uv1, false));
+    const int near_idx = int(points.size());
+    points.push_back(BaPoint{uint32_t(near_idx + 1), near_X, false});
+    edges.push_back(BaEdge{0, near_idx, 0u, 0u, uv0 + Eigen::Vector2d(600.0, 0.0), 1.0, false});
+    edges.push_back(BaEdge{1, near_idx, 0u, 0u, uv1 + Eigen::Vector2d(-600.0, 0.0), 1.0, false});
+
+    BaOptions opts;
+    opts.max_iterations = 25;
+    opts.second_pass_iterations = 0;
+    opts.reject_outliers = false;
+
+    const auto stats = optimizeBundleAdjustment(cam, poses, points, edges, {}, opts);
+    EXPECT_TRUE(stats.applied);
+    EXPECT_GT(stats.domain_guarded_steps, 0u);
+    EXPECT_GE(stats.iterations, 4);
+    EXPECT_LT(stats.final_lambda, 1e-1);
+    EXPECT_GT((poses[0].pose_cw * points[size_t(near_idx)].pos).z(), 1e-5);
+    EXPECT_GT((poses[1].pose_cw * points[size_t(near_idx)].pos).z(), 1e-5);
+
+    double max_center_err = 0.0;
+    for (int i = 0; i < kPoses; ++i) {
+        max_center_err = std::max(max_center_err, (poses[size_t(i)].pose_cw.center() - gt_poses[size_t(i)].center()).norm());
+    }
+    EXPECT_LT(max_center_err, 5e-3);
+}
+
+TEST(RigSelfCalibration, PolishPreservesThetaMaxCoveringOuterDiskObservations) {
+    auto run_polish_case = [](int native_w, int native_h, int work_w, int work_h,
+                              double f0, double f1, double rim_r_nat, double outer_check_r_nat,
+                              bool factory_priors, double init_theta_max,
+                              rig::RigFrontendOptions* out_rig = nullptr) {
+        const double sx = double(work_w) / double(native_w);
+        const double sy = double(work_h) / double(native_h);
+        const double ox = 0.5 * sx - 0.5;
+        const double oy = 0.5 * sy - 0.5;
+
+        rig::RigFrontendOptions gt_rig;
+        for (unsigned s = 0; s < 2; ++s) {
+            auto& c = gt_rig.cameras[s];
+            c.video_stream_index = int(s);
+            c.calibration.model = rig::LensModel::ThetaPolynomial4;
+            c.calibration.width = native_w;
+            c.calibration.height = native_h;
+            const double f = (s == 0) ? f0 : f1;
+            const double cx = 0.5 * double(native_w);
+            const double cy = 0.5 * double(native_h);
+            c.calibration.camera_matrix << f, 0.0, cx, 0.0, f, cy, 0.0, 0.0, 1.0;
+            c.calibration.theta_polynomial = {-0.020, 0.003, 0.0, 0.0};
+            c.calibration.theta_max = init_theta_max;
+            c.calibration.provenance = "synthetic";
+            c.image = {sx, sy, ox, oy, work_w, work_h};
+            c.inverse_branch = rig::InverseBranch::RejectAmbiguous;
+            c.provenance = "synthetic";
+        }
+        gt_rig.cameras[0].R_sr = Eigen::Matrix3d::Identity();
+        gt_rig.cameras[0].t_sr = Eigen::Vector3d::Zero();
+        const Eigen::Matrix3d Ry_pi = Eigen::DiagonalMatrix<double, 3>(-1.0, 1.0, -1.0).toDenseMatrix();
+        gt_rig.cameras[1].R_sr = orthonormalizeSO3(Ry_pi * expSO3(Eigen::Vector3d(0.004, -0.003, 0.005)));
+        gt_rig.cameras[1].t_sr = factory_priors ? Eigen::Vector3d(0.0, 0.0, -0.04) : Eigen::Vector3d::Zero();
+
+        SlamMap map;
+        constexpr int kPoses = 20;
+        std::vector<std::shared_ptr<Keyframe>> kfs;
+        for (int i = 0; i < kPoses; ++i) {
+            const double s = double(i) / double(kPoses - 1);
+            const Eigen::Vector3d C(0.5 * std::sin(2.5 * s), 0.2 * std::sin(3.5 * s), 6.0 * s);
+            const Eigen::Matrix3d R = expSO3(Eigen::Vector3d(0.05 * std::sin(2.0 * s), 0.25 * std::sin(1.8 * s), 0.04));
+            auto kf = std::make_shared<Keyframe>();
+            kf->pose_cw = SE3{R, -(R * C)};
+            kfs.push_back(map.addKeyframe(kf));
+        }
+
+        size_t outer_ring_obs = 0;
+        double max_outer_theta = 0.0;
+        double max_outer_r = 0.0;
+        std::vector<std::pair<unsigned, Eigen::Vector3d>> outer_ring_rays;
+
+        for (int p = 0; p < 460; ++p) {
+            const double u = double(p);
+            const double ang = 2.0 * std::numbers::pi * std::fmod(u * 0.61803398875, 1.0);
+            const double rad = 1.8 + 3.6 * std::fmod(u * 0.38196601125 + 0.13, 1.0);
+            const double z = -1.5 + 9.0 * std::fmod(u * 0.75487766625 + 0.29, 1.0);
+            const Eigen::Vector3d X(rad * std::cos(ang), rad * std::sin(ang), z);
+
+            struct ObsCand {
+                size_t kf_i = 0;
+                unsigned sensor = 0;
+                Eigen::Vector2d uv = Eigen::Vector2d::Zero();
+                Eigen::Vector3d dir_s = Eigen::Vector3d::UnitZ();
+                double r_nat = 0.0;
+                double theta = 0.0;
+            };
+            std::vector<ObsCand> cands;
+            for (size_t i = 0; i < kfs.size(); ++i) {
+                const Eigen::Vector3d p_rig = kfs[i]->pose_cw * X;
+                for (unsigned s = 0; s < 2; ++s) {
+                    const Eigen::Vector3d p_s = gt_rig.cameras[s].R_sr * p_rig + gt_rig.cameras[s].t_sr;
+                    const Eigen::Vector3d dir_s = p_s.normalized();
+                    const auto uv = rig::project(gt_rig.cameras[s].calibration, dir_s, gt_rig.cameras[s].image, true);
+                    if (!uv)
+                        continue;
+                    const Eigen::Vector2d nat = gt_rig.cameras[s].image.inverse(*uv);
+                    const double r_nat = (nat - Eigen::Vector2d(0.5 * double(native_w), 0.5 * double(native_h))).norm();
+                    if (r_nat > rim_r_nat)
+                        continue;
+                    const double th = std::atan2(std::hypot(dir_s.x(), dir_s.y()), dir_s.z());
+                    const Eigen::Vector2d noise(0.08 * std::sin(u + double(i)), 0.08 * std::cos(2.0 * u + double(s)));
+                    cands.push_back({i, s, *uv + noise, dir_s, r_nat, th});
+                }
+            }
+            if (cands.size() < 4)
+                continue;
+
+            auto lm = map.createLandmark(X, kfs[cands[0].kf_i]->id, {0.5f, 0.5f, 0.5f});
+            for (const auto& c : cands) {
+                auto& kf = kfs[c.kf_i];
+                const uint32_t oi = uint32_t(kf->observations.size());
+                Observation obs;
+                obs.sensor = c.sensor;
+                obs.pixel = c.uv;
+                obs.rig_origin = Eigen::Vector3d::Zero();
+                obs.rig_dir = (gt_rig.cameras[c.sensor].R_sr.transpose() * c.dir_s).normalized();
+                kf->observations.push_back(obs);
+                kf->landmark_ids.push_back(0);
+                map.addObservation(kf->id, oi, lm->id);
+                if (c.r_nat > outer_check_r_nat) {
+                    ++outer_ring_obs;
+                    max_outer_theta = std::max(max_outer_theta, c.theta);
+                    max_outer_r = std::max(max_outer_r, c.r_nat);
+                    outer_ring_rays.emplace_back(c.sensor, c.dir_s);
+                }
+            }
+        }
+        ASSERT_GT(outer_ring_obs, 25u);
+
+        rig::RigFrontendOptions est_rig = gt_rig;
+        for (unsigned s = 0; s < 2; ++s) {
+            est_rig.cameras[s].calibration.camera_matrix(0, 0) *= 1.005;
+            est_rig.cameras[s].calibration.camera_matrix(1, 1) *= 1.005;
+        }
+
+        RigSelfCalibrationReport report;
+        const bool ok = refineRigCalibrationFromSlamMap(
+            map, est_rig, /*optimize_intrinsics=*/true, &report, {}, factory_priors);
+        ASSERT_TRUE(ok);
+
+        const CameraModel refined_cam = CameraModel::fromRig(est_rig);
+        for (unsigned s = 0; s < 2; ++s) {
+            EXPECT_TRUE(est_rig.cameras[s].calibration.valid());
+            EXPECT_GT(est_rig.cameras[s].calibration.theta_max, max_outer_theta + 0.01)
+                << "Post-SLAM polish must keep theta_max above observed outer rays on lens " << s;
+        }
+        size_t projected = 0;
+        for (const auto& [s, dir_s] : outer_ring_rays) {
+            Eigen::Vector2d uv;
+            if (refined_cam.projectSensor(s, dir_s * 3.0, uv, false))
+                ++projected;
+        }
+        EXPECT_EQ(projected, outer_ring_rays.size());
+        if (out_rig)
+            *out_rig = est_rig;
+    };
+
+    // Case 1: Square circular fisheye (2000x2000 -> 1000x1000) with outer-rim observations up to r = 992 px.
+    // Polished theta_max must cover every observed ray while staying bounded near the image circle (not 2.02).
+    {
+        SCOPED_TRACE("Case 1: square circular fisheye");
+        rig::RigFrontendOptions sq_rig;
+        run_polish_case(2000, 2000, 1000, 1000, 600.0, 596.0, 992.0, 970.0, false, 1.90, &sq_rig);
+        EXPECT_LT(sq_rig.cameras[0].calibration.theta_max, 1.95);
+        EXPECT_LT(sq_rig.cameras[1].calibration.theta_max, 1.95);
+    }
+
+    // Case 2: Non-square sensor (2400x1800 -> 1200x900) where valid observations reach r = 1040 px,
+    // strictly exceeding 0.50 * min(w, h) = 900 px so the observed-radius expansion branch is required.
+    {
+        SCOPED_TRACE("Case 2: non-square wide sensor");
+        run_polish_case(2400, 1800, 1200, 900, 620.0, 616.0, 1040.0, 960.0, false, 1.92);
+    }
+
+    // Case 3: Factory-calibrated priors preserving wide-FOV coverage without shrinking below observed rays.
+    {
+        SCOPED_TRACE("Case 3: factory-calibrated priors");
+        run_polish_case(2000, 2000, 1000, 1000, 580.0, 580.0, 990.0, 965.0, true, 1.95);
+    }
+}

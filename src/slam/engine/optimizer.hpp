@@ -150,6 +150,7 @@ namespace lfs::slam::engine {
         double final_cost = 0.0;
         double final_lambda = 1e-3;
         size_t outlier_edges = 0;
+        size_t domain_guarded_steps = 0;
         bool applied = false;
         bool budget_exhausted = false;
     };

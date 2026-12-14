@@ -584,6 +584,68 @@ namespace lfs::slam::engine {
             return J_i.allFinite();
         };
 
+        // Scale-adaptive minimum valid depth (1e-3 of median landmark depth, clamped to [1e-5, 0.05])
+        // used to reject optical-center-collapsed edges when reject_outliers is enabled and to keep
+        // back-substituted point steps inside the valid projection domain.
+        constexpr double kBacksubDampAlpha = 0.25;
+        const bool supports_negative_z = camera.isRig() && !camera.isMultiCameraRig();
+        double min_valid_depth = 1e-5;
+        {
+            const size_t max_samples = std::min<size_t>(4096, edges.size());
+            const size_t stride = std::max<size_t>(1, edges.size() / std::max<size_t>(1, max_samples));
+            std::vector<double> dsamples;
+            dsamples.reserve((edges.size() + stride - 1) / stride);
+            for (size_t ei = 0; ei < edges.size(); ei += stride) {
+                const auto& e = edges[ei];
+                if (e.outlier || e.point_idx < 0 || size_t(e.point_idx) >= points.size() ||
+                    points[e.point_idx].outlier || e.pose_idx < 0 || size_t(e.pose_idx) >= poses.size() ||
+                    !camera.usesSensor(e.sensor))
+                    continue;
+                const Eigen::Vector3d p_rig = poses[e.pose_idx].pose_cw * points[e.point_idx].pos;
+                const Eigen::Vector3d p_s =
+                    camera.isRig() ? (camera.R_sr(e.sensor) * p_rig + camera.t_sr(e.sensor)) : p_rig;
+                const bool use_norm = supports_negative_z || camera.isFisheye(e.sensor);
+                const double d = use_norm ? p_s.norm() : p_s.z();
+                if (std::isfinite(d) && d > 1e-6 && (supports_negative_z || p_s.z() > 1e-6))
+                    dsamples.push_back(d);
+            }
+            if (!dsamples.empty()) {
+                const size_t mid = dsamples.size() / 2;
+                std::nth_element(dsamples.begin(), dsamples.begin() + mid, dsamples.end());
+                min_valid_depth = std::clamp(1e-3 * dsamples[mid], 1e-5, 0.05);
+            }
+        }
+        auto is_depth_collapsed = [supports_negative_z, min_valid_depth](
+                                      const CameraModel& cam, unsigned sensor, const Eigen::Vector3d& p_rig) -> bool {
+            if (!cam.usesSensor(sensor))
+                return true;
+            const Eigen::Vector3d p_s =
+                cam.isRig() ? (cam.R_sr(sensor) * p_rig + cam.t_sr(sensor)) : p_rig;
+            if (!p_s.allFinite())
+                return true;
+            if (supports_negative_z)
+                return !(p_s.norm() > min_valid_depth);
+            if (cam.isFisheye(sensor))
+                return !(p_s.z() > 1e-6 && p_s.norm() > min_valid_depth);
+            return !(p_s.z() > min_valid_depth);
+        };
+
+        size_t pre_collapsed_outliers = 0;
+        if (options.reject_outliers) {
+            for (auto& e : edges) {
+                if (e.outlier || e.point_idx < 0 || size_t(e.point_idx) >= points.size() ||
+                    points[e.point_idx].outlier || e.pose_idx < 0 || size_t(e.pose_idx) >= poses.size() ||
+                    !camera.usesSensor(e.sensor))
+                    continue;
+                const Eigen::Vector3d p_rig = poses[e.pose_idx].pose_cw * points[e.point_idx].pos;
+                if (is_depth_collapsed(active_cam, e.sensor, p_rig)) {
+                    e.outlier = true;
+                    ++pre_collapsed_outliers;
+                }
+            }
+            stats.outlier_edges = pre_collapsed_outliers;
+        }
+
         // Build per-point and per-variable-camera adjacency lists of edge indices once.
         std::vector<std::vector<size_t>> point_edges(points.size());
         std::vector<std::vector<size_t>> cam_edges(n_var);
@@ -781,6 +843,7 @@ namespace lfs::slam::engine {
             Eigen::Matrix<double, kIntrDim, 3> W_ip = Eigen::Matrix<double, kIntrDim, 3>::Zero();
         };
         std::vector<ActiveEdgeBlock> edge_blocks(edges.size());
+        std::vector<uint8_t> edge_valid_cur(edges.size(), 0);
         std::vector<uint8_t> point_active(points.size(), 0);
         std::vector<Eigen::Matrix3d> H_pp_inv(points.size());
         std::vector<uint8_t> H_pp_ok(points.size(), 0);
@@ -1086,6 +1149,7 @@ namespace lfs::slam::engine {
                             const auto& e = edges[ei];
                             edge_blocks[ei].var_c = -1;
                             edge_blocks[ei].has_intr = false;
+                            edge_valid_cur[ei] = 0;
                             if (p_out || e.outlier)
                                 continue;
                             const SE3& T = poses[e.pose_idx].pose_cw;
@@ -1094,6 +1158,7 @@ namespace lfs::slam::engine {
                             Eigen::Matrix<double, 2, 3> J_proj;
                             if (!active_cam.projectRigWithJacobian(e.sensor, p_rig, uv, J_proj, false))
                                 continue;
+                            edge_valid_cur[ei] = is_depth_collapsed(active_cam, e.sensor, p_rig) ? 1 : 2;
                             const Eigen::Vector2d r = uv - e.pixel;
                             const double e2 = e.inv_var * r.squaredNorm();
                             double rho = 0.0, w = 1.0;
@@ -1984,8 +2049,12 @@ namespace lfs::slam::engine {
                             pred_cam += delta_i[k] * (lambda * std::max(1e-5, H_ii(k, k)) * delta_i[k] - g_i[k]);
                     }
                     std::vector<BaPoint> cand_points = points;
-                    auto backsub_range = [&](size_t p_begin, size_t p_end) -> double {
+                    struct BacksubAccum {
                         double pred_pts = 0.0;
+                        size_t guarded = 0;
+                    };
+                    auto backsub_range = [&](size_t p_begin, size_t p_end) -> BacksubAccum {
+                        BacksubAccum acc;
                         for (size_t p = p_begin; p < p_end; ++p) {
                             if (!H_pp_ok[p])
                                 continue;
@@ -1999,24 +2068,73 @@ namespace lfs::slam::engine {
                             }
                             const Eigen::Vector3d dp = H_pp_inv[p] * b_p;
                             if (dp.allFinite()) {
-                                cand_points[p].pos += dp;
+                                auto pos_keeps_domain = [&](const Eigen::Vector3d& cand_pos) -> bool {
+                                    for (const size_t ei : point_edges[p]) {
+                                        const uint8_t cur_state = edge_valid_cur[ei];
+                                        if (cur_state == 0)
+                                            continue;
+                                        const auto& e = edges[ei];
+                                        const Eigen::Vector3d p_rig = cand_poses[e.pose_idx].pose_cw * cand_pos;
+                                        if (!cand_cam.isRig() &&
+                                            cand_cam.monoCalibration(e.sensor).model == Calibration::Model::Pinhole) {
+                                            const double z_min = (cur_state == 2) ? min_valid_depth : 1e-6;
+                                            if (!p_rig.allFinite() || !(p_rig.z() > z_min))
+                                                return false;
+                                            continue;
+                                        }
+                                        Eigen::Vector2d uv_chk;
+                                        if ((cur_state == 2 && is_depth_collapsed(cand_cam, e.sensor, p_rig)) ||
+                                            !cand_cam.projectRig(e.sensor, p_rig, uv_chk, false))
+                                            return false;
+                                    }
+                                    return true;
+                                };
                                 for (int k = 0; k < 3; ++k)
-                                    pred_pts += dp[k] * (active_point_lambda * std::max(1e-5, H_pp[p](k, k)) * dp[k] - g_p[p][k]);
+                                    acc.pred_pts += dp[k] * (active_point_lambda * std::max(1e-5, H_pp[p](k, k)) * dp[k] - g_p[p][k]);
+
+                                double alpha = 1.0;
+                                Eigen::Vector3d cand_pos = points[p].pos + dp;
+                                if (!pos_keeps_domain(cand_pos)) {
+                                    alpha = kBacksubDampAlpha;
+                                    cand_pos = points[p].pos + alpha * dp;
+                                    if (!pos_keeps_domain(cand_pos)) {
+                                        alpha = 0.0;
+                                        cand_pos = points[p].pos;
+                                    }
+                                    ++acc.guarded;
+                                    // Exact quadratic-model adjustment when replacing dp with alpha * dp
+                                    // while keeping the coupled Schur camera/intrinsics step unchanged:
+                                    // delta_pred = (alpha - 1) * (2 * b_p^T dp - (alpha + 1) * dp^T H_pp dp).
+                                    const double b_dot_dp = b_p.dot(dp);
+                                    const double dp_H_dp = dp.dot(H_pp[p] * dp);
+                                    acc.pred_pts += (alpha - 1.0) * (2.0 * b_dot_dp - (alpha + 1.0) * dp_H_dp);
+                                }
+                                if (alpha > 0.0)
+                                    cand_points[p].pos = cand_pos;
                             }
                         }
-                        return pred_pts;
+                        return acc;
                     };
-                    double pred_pts = 0.0;
+                    BacksubAccum backsub;
                     if (points.size() >= 512) {
-                        pred_pts = tbb::parallel_reduce(
-                            tbb::blocked_range<size_t>(0, points.size(), 256), 0.0,
-                            [&](const tbb::blocked_range<size_t>& r, double init) {
-                                return init + backsub_range(r.begin(), r.end());
+                        backsub = tbb::parallel_reduce(
+                            tbb::blocked_range<size_t>(0, points.size(), 256), BacksubAccum{},
+                            [&](const tbb::blocked_range<size_t>& r, BacksubAccum init) {
+                                const auto part = backsub_range(r.begin(), r.end());
+                                init.pred_pts += part.pred_pts;
+                                init.guarded += part.guarded;
+                                return init;
                             },
-                            std::plus<double>{});
+                            [](BacksubAccum a, const BacksubAccum& b) {
+                                a.pred_pts += b.pred_pts;
+                                a.guarded += b.guarded;
+                                return a;
+                            });
                     } else {
-                        pred_pts = backsub_range(0, points.size());
+                        backsub = backsub_range(0, points.size());
                     }
+                    const double pred_pts = backsub.pred_pts;
+                    stats.domain_guarded_steps += backsub.guarded;
 
                     const double cand_cost = eval_total_cost(cand_poses, cand_points, cand_cam);
                     t_eval += std::chrono::duration<double>(std::chrono::steady_clock::now() - te0).count();
@@ -2072,17 +2190,20 @@ namespace lfs::slam::engine {
         if (options.reject_outliers && !over_budget()) {
             size_t newly_rejected = 0;
             for (auto& e : edges) {
-                if (e.outlier || points[e.point_idx].outlier)
+                if (e.outlier || e.point_idx < 0 || size_t(e.point_idx) >= points.size() ||
+                    points[e.point_idx].outlier || e.pose_idx < 0 || size_t(e.pose_idx) >= poses.size() ||
+                    !active_cam.usesSensor(e.sensor))
                     continue;
                 const Eigen::Vector3d p_rig = poses[e.pose_idx].pose_cw * points[e.point_idx].pos;
                 Eigen::Vector2d uv;
-                if (!active_cam.projectRig(e.sensor, p_rig, uv, true) ||
+                if (is_depth_collapsed(active_cam, e.sensor, p_rig) ||
+                    !active_cam.projectRig(e.sensor, p_rig, uv, true) ||
                     e.inv_var * (uv - e.pixel).squaredNorm() > options.outlier_chi2) {
                     e.outlier = true;
                     ++newly_rejected;
                 }
             }
-            stats.outlier_edges = newly_rejected;
+            stats.outlier_edges = pre_collapsed_outliers + newly_rejected;
             if ((newly_rejected > 0 || use_cauchy) && options.second_pass_iterations > 0) {
                 use_cauchy = false;
                 stats.initial_cost = initial_huber_cost;
