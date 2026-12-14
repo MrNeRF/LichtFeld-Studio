@@ -65,6 +65,12 @@ class CaptureRailPanel(Panel):
         self._clips_sig = None
         self._thumb_path = ""
 
+    @staticmethod
+    def _choose_calibration():
+        path = lf.ui.open_json_file_dialog()
+        if path:
+            controller_mod.get().set_calibration(path)
+
     def on_bind_model(self, ctx):
         model = ctx.create_data_model(MODEL)
         if model is None:
@@ -112,6 +118,11 @@ class CaptureRailPanel(Panel):
         b("has_lidar", lambda: bool((st().report or {}).get("lidar_scans", 0)))
         b("has_imu", lambda: bool((st().report or {}).get("imu_samples", 0)))
         b("has_calib", lambda: bool((st().report or {}).get("tracking_calibration_ready")))
+        b("calibration_file", lambda: st().display_calibration_path())
+        b("calibration_name", lambda: os.path.basename(st().display_calibration_path()))
+        b("calibration_mapping", lambda: st().calibration_mapping())
+        b("calibration_error", lambda: st().calibration_error)
+
         b("has_odo", lambda: st().odometry is not None)
         b("pill_lidar", lambda: f"10 Hz · {(st().report or {}).get('lidar_scans', 0):,} scans" if st().report else "…")
         b("pill_imu", lambda: f"200 Hz · {(st().report or {}).get('imu_samples', 0):,}" if st().report else "…")
@@ -234,6 +245,8 @@ class CaptureRailPanel(Panel):
             "pick_folder": lambda: st().pick_folder(),
             "pick_file": lambda: st().pick_file(),
             "add_videos": lambda: st().add_videos(),
+            "choose_calibration": self._choose_calibration,
+            "clear_calibration": lambda: st().set_calibration(""),
             "clear_source": lambda: st().clear_source(),
             "continue1": lambda: st().open_stage(2),
             "continue2": lambda: st().open_stage(3),
@@ -730,6 +743,8 @@ class CaptureRailPanel(Panel):
         s = controller_mod.get()
         if s.source_kind in ("lidar_rig_mcap", "tersus_mcap"):
             return "Tersus LiDAR-Inertial-Visual SLAM · IESKF · loop closure · visual-LiDAR BA"
+        if cameras := s.calibration_info.get("cameras"):
+            return lf.ui.tr("capture.rig_cameras").format(count=len(cameras))
         if len(s.clips) > 1:
             return f"Multi-video Visual SLAM ({len(s.clips)} videos) · cross-clip relocalization · global BA"
         return "Visual SLAM · unified mask filtering · bundle adjustment"
@@ -742,6 +757,9 @@ class CaptureRailPanel(Panel):
             return ""
         if i == 0:
             kf = int(snap.get("keyframes", 0) or 0)
+            if cameras := s.calibration_info.get("cameras"):
+                rig = lf.ui.tr("capture.rig_cameras").format(count=len(cameras))
+                return f"{rig} · {kf} KF"
             vc = max(int(snap.get("video_count", 0) or 0), len(s.video_paths))
             if vc > 1:
                 vi = int(snap.get("active_video_index", 0) or 0)

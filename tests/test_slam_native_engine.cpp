@@ -24,9 +24,11 @@
 #include "submap_merge.hpp"
 #include "vi_mcap.hpp"
 
+#include <core/event_bridge/localization_manager.hpp>
 #include <core/image_io.hpp>
 #include <core/native_fs.hpp>
 #include <core/slam_capture_path.hpp>
+#include <core/uuid.hpp>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <slam/capture_mask.hpp>
@@ -3689,6 +3691,47 @@ TEST(MultiCameraRig, LoadMultiCameraRigCalibrationJsonAndTrackFourLensFrames) {
 
     const auto rig_opts = loadMultiCameraRigCalibration(rig_json);
     ASSERT_EQ(rig_opts.sensors.size(), 4u);
+    const std::vector<std::filesystem::path> videos{"left.mp4", "front.mp4", "back.mp4", "right.mp4"};
+    bool positional = true;
+    const auto ordered_rig = resolveMultiCameraRigCalibration(rig_json, videos, &positional);
+    ASSERT_TRUE(ordered_rig);
+    EXPECT_FALSE(positional);
+    EXPECT_EQ(ordered_rig->sensors[0].name, "left");
+    EXPECT_EQ(ordered_rig->sensors[1].name, "front");
+    EXPECT_EQ(ordered_rig->sensors[3].name, "right");
+    EXPECT_NEAR(ordered_rig->sensors[1].t_sr.z(), -0.2, 1e-6);
+    EXPECT_THROW((void)resolveMultiCameraRigCalibration(rig_json, {"front.mp4"}), std::invalid_argument);
+    EXPECT_THROW((void)resolveMultiCameraRigCalibration(rig_json, {"front.mp4", "front.mov", "back.mp4", "right.mp4"}),
+                 std::invalid_argument);
+    EXPECT_THROW((void)resolveMultiCameraRigCalibration(rig_json, {"left.mp4", "other.mp4", "back.mp4", "right.mp4"}),
+                 std::invalid_argument);
+
+    const auto positional_rig =
+        resolveMultiCameraRigCalibration(rig_json, {"a.mp4", "b.mp4", "c.mp4", "d.mp4"}, &positional);
+    ASSERT_TRUE(positional_rig);
+    EXPECT_TRUE(positional);
+    EXPECT_EQ(positional_rig->sensors.front().name, "front");
+
+    Options trimmed_options;
+    for (const auto& video : videos) {
+        const auto path = tmp / video;
+        std::ofstream out(lfs::core::native_fs::native_path(path));
+        ASSERT_TRUE(out);
+        trimmed_options.videos.push_back(path);
+    }
+    trimmed_options.calibration = rig_json;
+    trimmed_options.range.out_time = 1.0;
+    Session session;
+    const auto revision = session.snapshot()->revision;
+    try {
+        session.start(trimmed_options);
+        ADD_FAILURE() << "SLAM accepted a trimmed synchronized rig";
+    } catch (const std::invalid_argument& error) {
+        EXPECT_STREQ(error.what(), LOC("capture.err_rig_range"));
+    }
+    EXPECT_FALSE(session.snapshot()->running);
+    EXPECT_EQ(session.snapshot()->revision, revision);
+
     const CameraModel cam = CameraModel::fromMultiCameraRig(rig_opts);
     EXPECT_EQ(cam.sensorCount(), 4u);
     EXPECT_NEAR(cam.sensorOriginInRig(0).z(), 0.2, 1e-6);
@@ -3712,6 +3755,31 @@ TEST(MultiCameraRig, LoadMultiCameraRigCalibrationJsonAndTrackFourLensFrames) {
         fd.grids[s].build(fd.observations, s, 1280, 720);
     for (unsigned s = 0; s < 4; ++s)
         EXPECT_EQ(fd.grids[s].indices.size(), 1u);
+}
+
+TEST(MultiCameraRig, SeparateVideoResolverLeavesOtherCalibrationFormatsToTheirLoaders) {
+    const auto temp = lfs::core::native_fs::temp_directory_path() /
+                      ("lfs-rig-calibration-" + lfs::core::generate_uuid_v4().to_string());
+    lfs::core::native_fs::create_directories(temp);
+    const auto path = temp / "rig.json";
+    const auto check = [&](const char* json) {
+        {
+            std::ofstream out(lfs::core::native_fs::native_path(path));
+            out << json;
+        }
+        EXPECT_FALSE(isMultiCameraRigCalibrationJson(path));
+        EXPECT_FALSE(resolveMultiCameraRigCalibration(path, {"recording.insv"}));
+    };
+    check(R"({"schema":"lichtfeld-rig-v1","cameras":[{"width":1280,"height":720,"fx":760},{"width":1280,"height":720,"fx":760}],"provenance":{}})");
+    check(R"({"projection_model":"PINHOLE","width":1280,"height":720,"fx":760,"sensors":[{"type":"imu"}]})");
+    check(R"({"rig_type":42,"cameras":[{"width":1280,"height":720,"fx":760}]})");
+    {
+        std::ofstream out(lfs::core::native_fs::native_path(path));
+        out << R"({"rig_type":"multi_camera","cameras":[{}]})";
+    }
+    EXPECT_THROW((void)resolveMultiCameraRigCalibration(path, {"a.mp4", "b.mp4"}), std::invalid_argument);
+    std::error_code error;
+    lfs::core::native_fs::remove_all(temp, error);
 }
 
 TEST(MultiCameraRig, ClassifyMixedMultiCameraDropAndCaptureMaskN) {

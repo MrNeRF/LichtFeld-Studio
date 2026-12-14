@@ -68,4 +68,9 @@ namespace lfs::slam {
 
     // Parses an arbitrary N-camera rigid rig calibration JSON file.
     [[nodiscard]] MultiCameraRigOptions loadMultiCameraRigCalibration(const std::filesystem::path& path);
+    // Resolve named rig sensors in video order. If no names match, report
+    // positional pairing so interactive callers can ask for confirmation.
+    [[nodiscard]] std::optional<MultiCameraRigOptions> resolveMultiCameraRigCalibration(
+        const std::filesystem::path& path, const std::vector<std::filesystem::path>& videos,
+        bool* positional = nullptr);
 } // namespace lfs::slam

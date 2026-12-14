@@ -68,7 +68,7 @@ class SlamHandoffMixin:
             self.slam_work_directory_override = path
             self.touch()
 
-    def start_slam(self) -> None:
+    def start_slam(self, *, confirmed_rig_order=None) -> None:
         if not self.can_start_slam():
             return
         stopped_root = None
@@ -78,6 +78,36 @@ class SlamHandoffMixin:
             self.error = lf.ui.tr("capture.err_slam_prepared_project_open")
             self.touch()
             return
+        if self.calibration_path:
+            self._refresh_calibration()
+            if self.calibration_error:
+                self.error = lf.ui.tr("capture.err_slam_start_failed").format(error=self.calibration_error)
+                self.touch()
+                return
+            if self.calibration_info.get("cameras") and (
+                self._excluded_clips or self.excluded or self.range_in > 0.0 or self.range_out < self.duration
+            ):
+                self.error = lf.ui.tr("capture.err_rig_range")
+                self.touch()
+                return
+            if self.calibration_info.get("positional"):
+                rig_order = (self.source, self.calibration_path, tuple(self.video_paths),
+                             tuple(self.calibration_info["cameras"]))
+                if confirmed_rig_order != rig_order:
+                    tr = lf.ui.tr
+                    start_label = tr("capture.start_slam")
+
+                    def confirm(button):
+                        if button == start_label and self.source is rig_order[0]:
+                            self.start_slam(confirmed_rig_order=rig_order)
+
+                    lf.ui.confirm_dialog(
+                        tr("capture.pill_calibration"),
+                        tr("capture.rig_confirm_order").format(mapping=self.calibration_mapping()),
+                        [start_label, tr("common.cancel")],
+                        confirm,
+                    )
+                    return
         start_time = None
         if self.clip_is_excluded(0):
             for index in range(1, len(self.clips)):
@@ -101,10 +131,11 @@ class SlamHandoffMixin:
         start_kwargs: dict[str, Any] = {
             "fps": float(getattr(self, "slam_fps", 30.0) or 30.0),
             "save_camera_images": True,
-            "capture_range": self.capture_range,
             "capture_masks": mask_spec,
             "bulk_publish_interval": SLAM_BULK_PUBLISH_INTERVAL_S,
         }
+        if not self.calibration_info.get("cameras"):
+            start_kwargs["capture_range"] = self.capture_range
         if work_directory:
             start_kwargs["work_directory"] = work_directory
         if calib_path:

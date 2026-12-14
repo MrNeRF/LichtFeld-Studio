@@ -56,6 +56,17 @@
           <div id="cs-clips" class="cs-clips" data-if="has_video_clips"></div>
           <span class="cs-note" data-if="source_note != ''">{{source_note}}</span>
         </div>
+        <div class="cs-source-calibration">
+          <span class="cs-section-label">@tr:capture.pill_calibration</span>
+          <span class="cs-note" data-if="calibration_file != ''" data-attr-title="calibration_file">{{calibration_name}}</span>
+          <span class="cs-note" data-if="calibration_file != '' &amp;&amp; (!has_capture || loading)">@tr:capture.calibration_waiting</span>
+          <span class="cs-note cs-calibration-mapping" data-if="calibration_mapping != '' &amp;&amp; !loading">{{calibration_mapping}}</span>
+          <span class="cs-note" data-if="calibration_error != '' &amp;&amp; !loading">{{calibration_error}}</span>
+          <div class="cs-btn-row">
+            <button type="button" class="btn btn--secondary" data-event-click="choose_calibration" data-attrif-disabled="locked1">@tr:common.browse</button>
+            <button type="button" class="btn btn--secondary" data-if="calibration_file != ''" data-event-click="clear_calibration" data-attrif-disabled="locked1">@tr:common.remove</button>
+          </div>
+        </div>
         <div class="cs-btn-row cs-source-actions">
           <button type="button" class="btn btn--secondary cs-source-action" data-if="!can_edit_videos" data-event-click="pick_folder" data-attrif-disabled="source_change_blocked" data-tooltip="capture.pick_folder" title="@tr:capture.pick_folder"><img src="../icon/scene/dataset.png"/></button>
           <button type="button" class="btn btn--secondary cs-source-action" data-if="!can_edit_videos" data-event-click="pick_file" data-attrif-disabled="source_change_blocked" data-tooltip="capture.pick_files" title="@tr:capture.pick_files"><img src="../icon/video.png"/></button>
@@ -159,7 +170,8 @@
             <button class="btn btn--secondary" data-if="slam_work_directory_overridden" data-event-click="reset_slam_work_directory" data-attrif-disabled="!can_start_slam">@tr:preferences.use_default</button>
           </div>
         </div>
-        <button class="btn btn--primary cs-primary" data-if="!slam_started" data-event-click="start_slam" data-attrif-disabled="!can_start_slam">@tr:capture.start_slam</button>
+        <span class="cs-note" data-if="!slam_started &amp;&amp; calibration_error != ''">{{calibration_error}}</span>
+        <button class="btn btn--primary cs-primary" data-if="!slam_started" data-event-click="start_slam" data-attrif-disabled="!can_start_slam || calibration_error != ''">@tr:capture.start_slam</button>
         <div class="cs-btn-row cs-slam-toolbar" data-if="slam_started">
           <button type="button" class="btn btn--secondary cs-source-action" data-if="slam_running"
                   data-attrif-disabled="!can_pause_slam" data-event-click="pause_slam" data-attr-title="pause_label" data-attr-aria-label="pause_label"><img data-attr-src="pause_icon"/></button>

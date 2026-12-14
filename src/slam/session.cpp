@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "calibration.hpp"
 #include "colmap_export.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "cuda/depth_fusion.cuh"
 #include "cuda/learned_depth_refine.cuh"
 #include "depth.hpp"
@@ -1781,7 +1782,7 @@ namespace lfs::slam {
                                 ? "Rig tracking stopped"
                                 : std::format("{}-camera rigid rig finished ({} keyframes)", n_cams, state.keyframes);
         }
-        void run(const Options& requested, const std::stop_token stop) {
+        void run(const Options& requested, const std::optional<MultiCameraRigOptions>& multi_rig, const std::stop_token stop) {
             Options options = requested;
             set_thread_name("lfs-tracking");
             const auto started = Clock::now();
@@ -1844,6 +1845,17 @@ namespace lfs::slam {
                     clip_paths.size() > 1
                         ? readMultiVideoMetadata(clip_paths, options.camera_vendor, stop)
                         : readRecordingMetadata(options.video, options.camera_vendor, stop);
+                if (multi_rig) {
+                    if (metadata.report.value("input_kind", std::string{}) != "multi_video" ||
+                        !metadata.report.contains("video_tracks") ||
+                        metadata.report.at("video_tracks").size() != 1)
+                        throw std::invalid_argument(LOC("capture.err_rig_source"));
+                    LOG_INFO("Running synchronized {}-camera rigid rig SLAM ({})",
+                             multi_rig->sensors.size(), multi_rig->source);
+                    runMultiCameraRig(options, clip_paths, *multi_rig, state, stop, started);
+                    finish_run();
+                    return;
+                }
                 if (metadata.report.value("input_kind", std::string{}) == "lidar_rig_mcap") {
                     runLidarInertialSession(
                         options, metadata, state, stop, started,
@@ -1857,19 +1869,6 @@ namespace lfs::slam {
                     runRig(options, metadata, state, stop, started);
                     finish_run();
                     return;
-                }
-                if (clip_paths.size() >= 2 && !options.calibration.empty() &&
-                    isMultiCameraRigCalibrationJson(options.calibration)) {
-                    const auto multi_rig = loadMultiCameraRigCalibration(options.calibration);
-                    if (multi_rig.sensors.size() == clip_paths.size()) {
-                        LOG_INFO("Running synchronized {}-camera rigid rig SLAM ({})",
-                                 multi_rig.sensors.size(), multi_rig.source);
-                        runMultiCameraRig(options, clip_paths, multi_rig, state, stop, started);
-                        finish_run();
-                        return;
-                    }
-                    LOG_WARN("Multi-camera rig calibration has {} sensors but {} videos were supplied; falling back to multi-video SLAM",
-                             multi_rig.sensors.size(), clip_paths.size());
                 }
                 options.resolveDepthDefaults();
                 if (clip_paths.size() > 1 && options.auto_order_clips && !stop.stop_requested()) {
@@ -2609,6 +2608,14 @@ namespace lfs::slam {
             throw std::invalid_argument("Sparse publish interval must be finite and nonnegative");
         if (options.parallel_submap_workers < 0 || options.parallel_submap_workers > 4)
             throw std::invalid_argument("parallel_submap_workers must be between 0 (auto) and 4");
+        bool positional_rig = false;
+        auto multi_rig = resolveMultiCameraRigCalibration(
+            options.calibration, options.videos.empty() ? std::vector{options.video} : options.videos, &positional_rig);
+        if (multi_rig && (options.range.in_time > 0.0 || options.range.out_time >= 0.0 || !options.range.excluded_spans.empty()))
+            throw std::invalid_argument(LOC("capture.err_rig_range"));
+        if (positional_rig)
+            LOG_WARN("Rig camera names do not identify the videos. Pairing cameras and videos in input order ({})",
+                     multi_rig->source);
         applyTrackingSessionOptions(options);
         if (snapshot()->running)
             throw std::runtime_error("Stop the current tracking session first");
@@ -2648,7 +2655,7 @@ namespace lfs::slam {
         opening.phase = SlamPhase::Opening;
         opening.state = "Opening";
         impl_->publish(opening);
-        impl_->worker = std::jthread([this, options](std::stop_token token) { impl_->run(options, token); });
+        impl_->worker = std::jthread([this, options, multi_rig = std::move(multi_rig)](std::stop_token token) { impl_->run(options, multi_rig, token); });
     }
     void Session::pause(bool paused) {
         std::function<void()> on_update;
