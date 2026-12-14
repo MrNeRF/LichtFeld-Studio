@@ -226,6 +226,7 @@ namespace lfs::slam {
         }
 
         std::optional<PackedFisheyeSource> packed_fisheye;
+        bool assume_equirectangular = false;
 
         void initVideos(const std::vector<std::filesystem::path>& video_paths,
                         const std::filesystem::path& source_path,
@@ -244,7 +245,7 @@ namespace lfs::slam {
                         probe = cached->second;
                 }
                 if (!probe) {
-                    auto raw = readRecordingMetadata(input, vendor, {}, packed_fisheye);
+                    auto raw = readRecordingMetadata(input, vendor, {}, packed_fisheye, assume_equirectangular);
                     RecordingMetadata clip;
                     clip.source = std::move(raw.source);
                     clip.detected_vendor = raw.detected_vendor;
@@ -439,6 +440,8 @@ namespace lfs::slam {
         const std::vector<std::filesystem::path>& paths) const {
         if (impl_->packed_fisheye)
             throw std::invalid_argument(LOC("capture.packed_bad_source"));
+        if (impl_->assume_equirectangular)
+            throw std::invalid_argument(LOC("capture.err_panorama_source"));
         if (impl_->kind != CaptureSourceKind::Video)
             throw std::invalid_argument("Rebuilding a video source requires a video CaptureSource");
         auto expanded = expandVideoPaths(paths);
@@ -457,6 +460,13 @@ namespace lfs::slam {
             throw std::invalid_argument(LOC("capture.packed_bad_source"));
         auto impl = std::make_unique<Impl>();
         impl->packed_fisheye = packed;
+        impl->initVideos({path}, path, CameraVendor::Auto);
+        return std::shared_ptr<CaptureSource>(new CaptureSource(std::move(impl)));
+    }
+
+    std::shared_ptr<CaptureSource> CaptureSource::openEquirectangular(const std::filesystem::path& path) {
+        auto impl = std::make_unique<Impl>();
+        impl->assume_equirectangular = true;
         impl->initVideos({path}, path, CameraVendor::Auto);
         return std::shared_ptr<CaptureSource>(new CaptureSource(std::move(impl)));
     }
@@ -647,17 +657,7 @@ namespace lfs::slam {
     }
 
     size_t CaptureSource::nearestFrame(const size_t lens, const double time_s) const noexcept {
-        const auto& times = frameTimes(lens);
-        if (times.empty())
-            return 0;
-        const auto it = std::lower_bound(times.begin(), times.end(), time_s);
-        if (it == times.begin())
-            return 0;
-        if (it == times.end())
-            return times.size() - 1;
-        const size_t hi = static_cast<size_t>(it - times.begin());
-        const size_t lo = hi - 1;
-        return std::abs(times[hi] - time_s) < std::abs(times[lo] - time_s) ? hi : lo;
+        return io::nearestCaptureFrame(frameTimes(lens), time_s);
     }
 
     double CaptureSource::captureTime(const uint64_t raw_timestamp_ns) const noexcept {

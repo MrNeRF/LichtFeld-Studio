@@ -489,14 +489,20 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def packed_layout_choice(self) -> str:
         if self.source_kind != "video" or len(self.clips) != 1:
             return ""
+        if self.metadata.get("assume_equirectangular"):
+            return "side_by_side"
         return (self.metadata.get("packed_fisheye_layout")
                 or self.metadata.get("packed_fisheye_candidate", ""))
 
     def change_packed_layout(self, layout: str, reverse: bool = False) -> None:
-        if not self.can_change_packed_layout() or layout not in ("", self.packed_layout_choice()):
+        packed_choice = self.packed_layout_choice()
+        allowed = ("", packed_choice, "equirectangular") if packed_choice == "side_by_side" else ("", packed_choice)
+        if not packed_choice or layout not in allowed:
             return
-        reverse = bool(reverse and layout)
-        if (layout == self.metadata.get("packed_fisheye_layout", "")
+        reverse = bool(reverse and layout and layout != "equirectangular")
+        current_layout = ("equirectangular" if self.metadata.get("assume_equirectangular")
+                          else self.metadata.get("packed_fisheye_layout", ""))
+        if (layout == current_layout
                 and reverse == bool(self.metadata.get("reverse_packed_lenses", False))):
             return
         self._confirm_source_change(lambda: self._open_source(
@@ -738,6 +744,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.calibration_info = {}
         self.calibration_error = ""
         if self.calibration_path and self.source is not None and not self.loading:
+            if self.metadata.get("equirectangular_tracking"):
+                self.calibration_error = lf.ui.tr("capture.err_panorama_source")
+                return
             if self.metadata.get("packed_fisheye_layout"):
                 try:
                     self.source._validate_packed_calibration(self.calibration_path)
@@ -978,7 +987,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                     removed_index = index
 
         def _open_job():
-            if packed_layout:
+            if packed_layout == "equirectangular":
+                src = lf.capture._open_equirectangular(norm)
+            elif packed_layout:
                 src = lf.capture._open_packed_fisheye(norm, packed_layout, reverse_packed_lenses)
             elif removed_index is not None:
                 src = previous.without_video(removed_index)

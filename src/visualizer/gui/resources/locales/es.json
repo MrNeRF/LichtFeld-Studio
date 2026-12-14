@@ -4531,6 +4531,7 @@
     "err_rig_match": "La cámara '{}' no identifica un vídeo único. Usa el nombre del archivo, con o sin extensión, como nombre de cámara.",
     "err_rig_source": "Este rig necesita vídeos independientes de una sola cámara.",
     "err_panorama_source": "El SLAM equirectangular usa un solo vídeo panorámico sin calibración externa.",
+    "err_panorama_density": "SLAM panorámico no admite esta densidad de fotogramas.",
     "rig_cameras": "Rig de {count} cámaras",
     "calibration_waiting": "Calibración en espera. Se verificará cuando estén listos los vídeos.",
     "rig_confirm_order": "Los nombres de las cámaras no identifican los archivos. Verifica estas correspondencias antes de iniciar SLAM:\n\n{mapping}",

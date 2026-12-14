@@ -281,6 +281,17 @@ namespace lfs::io {
         return true;
     }
 
+    size_t nearestCaptureFrame(const std::span<const double> times, const double time_s) noexcept {
+        const auto it = std::lower_bound(times.begin(), times.end(), time_s);
+        if (it == times.begin())
+            return 0;
+        if (it == times.end())
+            return times.size() - 1;
+        const size_t hi = static_cast<size_t>(it - times.begin());
+        const size_t lo = hi - 1;
+        return std::abs(times[hi] - time_s) < std::abs(times[lo] - time_s) ? hi : lo;
+    }
+
     std::vector<size_t> CaptureRange::selectFrameIndices(
         const std::span<const double> frame_times,
         const std::span<const std::array<double, 3>> positions,

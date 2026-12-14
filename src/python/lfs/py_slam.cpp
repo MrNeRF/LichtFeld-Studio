@@ -320,7 +320,8 @@ namespace lfs::python {
                    bool auto_dynamic_mask,
                    const std::string& work_directory,
                    const std::string& packed_fisheye_layout,
-                   const bool reverse_packed_lenses) {
+                   const bool reverse_packed_lenses,
+                   const bool assume_equirectangular) {
                     if (!std::isfinite(final_sparse_ba_budget_seconds) || final_sparse_ba_budget_seconds < 0)
                         throw std::invalid_argument(
                             "final_sparse_ba_budget_seconds must be finite and nonnegative (0 disables final sparse BA)");
@@ -410,6 +411,7 @@ namespace lfs::python {
                     options.auto_dynamic_mask = auto_dynamic_mask;
                     if (capture_range)
                         options.range = *capture_range;
+                    options.assume_equirectangular = assume_equirectangular;
                     if (!packed_fisheye_layout.empty())
                         options.packed_fisheye = slam::packedFisheyeFromString(packed_fisheye_layout, reverse_packed_lenses);
                     options.capture_masks = std::move(capture_masks);
@@ -479,7 +481,8 @@ namespace lfs::python {
                 nb::arg("auto_dynamic_mask") = false,
                 nb::arg("work_directory") = "",
                 nb::arg("packed_fisheye_layout") = "",
-                nb::arg("reverse_packed_lenses") = false)
+                nb::arg("reverse_packed_lenses") = false,
+                nb::arg("assume_equirectangular") = false)
             .def("gravity_alignment", [](const slam::Session& session) {
                 const auto snapshot = session.snapshot();
                 const auto& g = snapshot->gravity_alignment;
