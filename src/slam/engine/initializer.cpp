@@ -3,6 +3,7 @@
 #include "engine/initializer.hpp"
 #include "engine/optimizer.hpp"
 #include "sift_matcher.hpp"
+#include <core/logger.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -418,7 +419,7 @@ namespace lfs::slam::engine {
             return result;
         }
 
-        // Normalize initial median depth to 1.0 (or 2.0m for rigs) before 2-view BA.
+        // Normalize initial median depth to 1.0 (or 45x rig baseline for fallback rigs) before 2-view BA.
         auto normalize_scale = [&](SE3& T2, std::vector<InitResult::InitialPoint>& pts, double target_depth) {
             std::vector<double> depths;
             depths.reserve(pts.size());
@@ -437,66 +438,468 @@ namespace lfs::slam::engine {
         };
 
         const double init_scale = has_rig_baseline ? (45.0 * max_rig_baseline) : 1.0;
-        normalize_scale(best_cand.pose_cw, best_cand.points, init_scale);
 
-        // Run 2-view Bundle Adjustment to polish initial pose and 3D landmarks to sub-pixel accuracy.
-        std::vector<BaPose> ba_poses = {
-            {1, SE3{}, true},
-            {2, best_cand.pose_cw, false},
+        // Wide-baseline multi-camera rig metric stereo initialization:
+        // When cross-sensor stereo observations are available within the central calibrated FOV
+        // (within 70 deg of each lens axis, automatically excluding back-to-back fisheye rim overlap),
+        // recover metric T2 directly from stereo-triangulated KF1 points via 2-point RANSAC line
+        // intersection + rig-aware pose polish, then run 2-view BA with stereo partner edges so scale
+        // is physically metric from frame 0 instead of guessing 45 * max_rig_baseline.
+        constexpr double kMinCentralLensCos = 0.3420201433256687; // cos(70 deg)
+        const bool wide_rig_metric_eligible = camera_.isRig() && camera_.maxPairwiseBaseline() >= 0.10;
+
+        auto triangulate_gated_stereo = [&](const std::vector<Observation>& obs_vec, uint32_t obs_idx,
+                                            Eigen::Vector3d& out_pos, double& out_depth,
+                                            int32_t& out_partner) -> bool {
+            if (!wide_rig_metric_eligible || obs_idx >= obs_vec.size())
+                return false;
+            const auto& o1 = obs_vec[obs_idx];
+            const int32_t partner = o1.stereo_partner;
+            if (partner < 0 || size_t(partner) >= obs_vec.size() || size_t(partner) == obs_idx)
+                return false;
+            const auto& o2 = obs_vec[size_t(partner)];
+            if (o1.sensor == o2.sensor)
+                return false;
+            const double cos1 = (camera_.R_sr(o1.sensor) * o1.rig_dir).z();
+            const double cos2 = (camera_.R_sr(o2.sensor) * o2.rig_dir).z();
+            if (cos1 < kMinCentralLensCos || cos2 < kMinCentralLensCos)
+                return false;
+            const double pair_bl = (o1.rig_origin - o2.rig_origin).norm();
+            if (!(pair_bl >= 0.05))
+                return false;
+            const SE3 id_pose;
+            const auto tri = triangulateRigObservations(id_pose, o1.rig_origin, o1.rig_dir,
+                                                        id_pose, o2.rig_origin, o2.rig_dir);
+            const double max_st_depth = 80.0 * pair_bl;
+            if (!tri.valid || !tri.position.allFinite() ||
+                tri.depth1 > max_st_depth || tri.depth2 > max_st_depth)
+                return false;
+            const double p_deg = std::acos(std::clamp(tri.cos_parallax, -1.0, 1.0)) * kRadToDeg;
+            if (p_deg < 2.0 || p_deg > 165.0)
+                return false;
+            Eigen::Vector2d uv1, uv2;
+            if (!camera_.projectRig(o1.sensor, tri.position, uv1, true) ||
+                !camera_.projectRig(o2.sensor, tri.position, uv2, true))
+                return false;
+            if ((uv1 - o1.pixel).squaredNorm() > kMaxReprojSq ||
+                (uv2 - o2.pixel).squaredNorm() > kMaxReprojSq)
+                return false;
+            out_pos = tri.position;
+            out_depth = tri.depth1;
+            out_partner = partner;
+            return true;
         };
-        std::vector<BaPoint> ba_points;
-        ba_points.reserve(best_cand.points.size());
-        std::vector<BaEdge> ba_edges;
-        ba_edges.reserve(best_cand.points.size() * 2);
 
-        for (size_t i = 0; i < best_cand.points.size(); ++i) {
-            const auto& pt = best_cand.points[i];
-            ba_points.push_back({uint32_t(i + 1), pt.world_pos, false});
-            const auto& o1 = ref_frame_.observations[pt.ref_obs_idx];
-            const auto& o2 = curr_frame.observations[pt.curr_obs_idx];
-            const double iv1 = 1.0 / std::max(0.25, double(o1.sigma_px) * double(o1.sigma_px));
-            const double iv2 = 1.0 / std::max(0.25, double(o2.sigma_px) * double(o2.sigma_px));
-            ba_edges.push_back({0, int(i), pt.ref_obs_idx, o1.sensor, o1.pixel, iv1, false});
-            ba_edges.push_back({1, int(i), pt.curr_obs_idx, o2.sensor, o2.pixel, iv2, false});
+        // Preserve the original 5-pt candidate BEFORE the wide-baseline stereo path can overwrite it
+        // so any metric BA failure or scale-guard rejection restores a clean non-metric fallback.
+        const SE3 orig_cand_pose = best_cand.pose_cw;
+        const std::vector<InitResult::InitialPoint> orig_cand_points = best_cand.points;
+
+        bool use_metric_stereo = false;
+        size_t dbg_stereo_corrs = 0;
+        size_t dbg_ransac_inl = 0;
+        size_t dbg_strict_inl = 0;
+        size_t dbg_metric_pts = 0;
+        double dbg_st_ba_med = 0.0;
+        std::vector<double> metric_stereo_depths;
+        if (wide_rig_metric_eligible) {
+            struct StereoCorr {
+                uint32_t i1 = 0;
+                uint32_t i2 = 0;
+                Eigen::Vector3d X_ref = Eigen::Vector3d::Zero();
+                Eigen::Vector3d o_curr = Eigen::Vector3d::Zero();
+                Eigen::Vector3d b_curr = Eigen::Vector3d::UnitZ();
+                Eigen::Vector2d px_curr = Eigen::Vector2d::Zero();
+                unsigned sensor_curr = 0;
+                double sigma_curr = 1.0;
+            };
+            std::vector<StereoCorr> corrs;
+            corrs.reserve(matches.size());
+            for (size_t i = 0; i < matches.size(); ++i) {
+                const uint32_t i1 = static_cast<uint32_t>(matches[i].first);
+                const uint32_t i2 = static_cast<uint32_t>(matches[i].second);
+                const auto& o2 = curr_frame.observations[i2];
+                Eigen::Vector3d X_st;
+                double d_st = 0.0;
+                int32_t p1 = -1;
+                if (!triangulate_gated_stereo(ref_frame_.observations, i1, X_st, d_st, p1))
+                    continue;
+                corrs.push_back({i1, i2, X_st, o2.rig_origin, o2.rig_dir, o2.pixel, o2.sensor, double(o2.sigma_px)});
+            }
+            dbg_stereo_corrs = corrs.size();
+
+            if (corrs.size() >= 30) {
+                const Eigen::Matrix3d R_init = best_cand.pose_cw.R;
+                const size_t nc = corrs.size();
+                std::vector<Eigen::Matrix3d> P_mats(nc);
+                std::vector<Eigen::Vector3d> P_rhs(nc);
+                for (size_t k = 0; k < nc; ++k) {
+                    const Eigen::Matrix3d P = Eigen::Matrix3d::Identity() - corrs[k].b_curr * corrs[k].b_curr.transpose();
+                    P_mats[k] = P;
+                    P_rhs[k] = P * (corrs[k].o_curr - R_init * corrs[k].X_ref);
+                }
+
+                // 2-point RANSAC on (sum P_k) t* = sum P_k (o_c - R X_k).
+                // Use an initial 10 px gate before joint (R, t) polish to tolerate small 5-pt R bias from lever arms.
+                constexpr double kRansacReprojSq = 100.0;
+                std::mt19937 st_rng(0x573E0123u);
+                std::uniform_int_distribution<size_t> st_dist(0, nc - 1);
+                std::uniform_int_distribution<size_t> st_off(1, nc - 1);
+                size_t best_inl = 0;
+                Eigen::Vector3d best_t = Eigen::Vector3d::Zero();
+                for (int iter = 0; iter < 200; ++iter) {
+                    const size_t a = st_dist(st_rng);
+                    const size_t b = (a + st_off(st_rng)) % nc;
+                    if (corrs[a].b_curr.cross(corrs[b].b_curr).squaredNorm() < 1e-3)
+                        continue;
+                    const Eigen::Matrix3d A = P_mats[a] + P_mats[b];
+                    if (A.determinant() < 1e-4)
+                        continue;
+                    const Eigen::Vector3d t_cand = A.ldlt().solve(P_rhs[a] + P_rhs[b]);
+                    if (!t_cand.allFinite())
+                        continue;
+                    const SE3 T_cand(R_init, t_cand);
+                    size_t inl = 0;
+                    for (size_t k = 0; k < nc; ++k) {
+                        Eigen::Vector2d uv;
+                        if (camera_.projectRig(corrs[k].sensor_curr, T_cand * corrs[k].X_ref, uv, true) &&
+                            (uv - corrs[k].px_curr).squaredNorm() <= kRansacReprojSq) {
+                            ++inl;
+                        }
+                    }
+                    if (inl > best_inl) {
+                        best_inl = inl;
+                        best_t = t_cand;
+                    }
+                }
+                dbg_ransac_inl = best_inl;
+
+                if (best_inl >= 20) {
+                    // Refit closed-form translation on all RANSAC inliers.
+                    Eigen::Matrix3d A_all = Eigen::Matrix3d::Zero();
+                    Eigen::Vector3d b_all = Eigen::Vector3d::Zero();
+                    const SE3 T_ransac(R_init, best_t);
+                    for (size_t k = 0; k < nc; ++k) {
+                        Eigen::Vector2d uv;
+                        if (camera_.projectRig(corrs[k].sensor_curr, T_ransac * corrs[k].X_ref, uv, true) &&
+                            (uv - corrs[k].px_curr).squaredNorm() <= kRansacReprojSq) {
+                            A_all += P_mats[k];
+                            b_all += P_rhs[k];
+                        }
+                    }
+                    SE3 T2_metric = T_ransac;
+                    if (A_all.determinant() > 1e-6) {
+                        const Eigen::Vector3d t_ls = A_all.ldlt().solve(b_all);
+                        if (t_ls.allFinite())
+                            T2_metric.t = t_ls;
+                    }
+
+                    // Polish joint (R, t) with full rig lever arms via optimizePoseOnly.
+                    // Pass 1: optimize ONLY on the RANSAC inliers so raw SIFT outliers cannot pull Huber LM off-basin.
+                    std::vector<PoseOnlyObs> po_obs;
+                    po_obs.reserve(best_inl);
+                    for (size_t k = 0; k < nc; ++k) {
+                        Eigen::Vector2d uv;
+                        if (camera_.projectRig(corrs[k].sensor_curr, T_ransac * corrs[k].X_ref, uv, true) &&
+                            (uv - corrs[k].px_curr).squaredNorm() <= kRansacReprojSq) {
+                            const double iv = 1.0 / std::max(0.25, corrs[k].sigma_curr * corrs[k].sigma_curr);
+                            po_obs.push_back({corrs[k].X_ref, corrs[k].px_curr, corrs[k].sensor_curr, iv, false});
+                        }
+                    }
+                    if (po_obs.size() >= 15) {
+                        const auto po_res1 = optimizePoseOnly(camera_, T2_metric, po_obs, std::nullopt, 10);
+                        if (po_res1.inliers >= 15 && po_res1.pose_cw.R.allFinite() && po_res1.pose_cw.t.allFinite())
+                            T2_metric = po_res1.pose_cw;
+                    }
+
+                    // Pass 2: re-collect all correspondences within 6 px of the polished (R, t)
+                    // (recovering inliers previously outside 10 px due to 5-pt R lever-arm bias) and refine.
+                    po_obs.clear();
+                    for (size_t k = 0; k < nc; ++k) {
+                        Eigen::Vector2d uv;
+                        if (camera_.projectRig(corrs[k].sensor_curr, T2_metric * corrs[k].X_ref, uv, true) &&
+                            (uv - corrs[k].px_curr).squaredNorm() <= 36.0) {
+                            const double iv = 1.0 / std::max(0.25, corrs[k].sigma_curr * corrs[k].sigma_curr);
+                            po_obs.push_back({corrs[k].X_ref, corrs[k].px_curr, corrs[k].sensor_curr, iv, false});
+                        }
+                    }
+                    if (po_obs.size() >= 15) {
+                        const auto po_res2 = optimizePoseOnly(camera_, T2_metric, po_obs, std::nullopt, 8);
+                        if (po_res2.inliers >= 15 && po_res2.pose_cw.R.allFinite() && po_res2.pose_cw.t.allFinite())
+                            T2_metric = po_res2.pose_cw;
+                    }
+
+                    size_t strict_inl = 0;
+                    for (size_t k = 0; k < nc; ++k) {
+                        Eigen::Vector2d uv;
+                        if (camera_.projectRig(corrs[k].sensor_curr, T2_metric * corrs[k].X_ref, uv, true) &&
+                            (uv - corrs[k].px_curr).squaredNorm() <= kMaxReprojSq) {
+                            ++strict_inl;
+                        }
+                    }
+                    dbg_strict_inl = strict_inl;
+
+                    const double metric_t_norm = T2_metric.t.norm();
+                    if (strict_inl >= 30 &&
+                        (strict_inl >= 60 || strict_inl >= size_t(std::ceil(0.50 * double(best_inl)))) &&
+                        metric_t_norm > 1e-4 && T2_metric.t.allFinite()) {
+                        // Re-triangulate all temporal matches at the metric pose T2_metric.
+                        const double max_metric_depth =
+                            std::max(200.0 * metric_t_norm, 80.0 * camera_.maxPairwiseBaseline());
+                        std::vector<InitResult::InitialPoint> metric_pts;
+                        std::vector<double> metric_parallaxes;
+                        std::vector<double> st_depths;
+                        std::vector<uint8_t> used_ref(ref_frame_.observations.size(), 0);
+                        std::vector<uint8_t> used_curr(curr_frame.observations.size(), 0);
+                        metric_pts.reserve(n);
+                        metric_parallaxes.reserve(n);
+                        st_depths.reserve(n);
+
+                        for (size_t i = 0; i < n; ++i) {
+                            const uint32_t i1 = static_cast<uint32_t>(matches[i].first);
+                            const uint32_t i2 = static_cast<uint32_t>(matches[i].second);
+                            if (used_ref[i1] || used_curr[i2])
+                                continue;
+                            const auto& o1 = ref_frame_.observations[i1];
+                            const auto& o2 = curr_frame.observations[i2];
+                            const auto tri = triangulateRigObservations(
+                                T1, o1.rig_origin, o1.rig_dir, T2_metric, o2.rig_origin, o2.rig_dir);
+                            if (!tri.valid || !tri.position.allFinite())
+                                continue;
+                            const double parallax_deg =
+                                std::acos(std::clamp(tri.cos_parallax, -1.0, 1.0)) * kRadToDeg;
+                            if (parallax_deg < 0.4 || parallax_deg > 165.0)
+                                continue;
+                            if (tri.depth1 > max_metric_depth || tri.depth2 > max_metric_depth)
+                                continue;
+                            Eigen::Vector2d uv1, uv2;
+                            if (!camera_.projectRig(o1.sensor, T1 * tri.position, uv1, true) ||
+                                !camera_.projectRig(o2.sensor, T2_metric * tri.position, uv2, true))
+                                continue;
+                            if ((uv1 - o1.pixel).squaredNorm() > kMaxReprojSq ||
+                                (uv2 - o2.pixel).squaredNorm() > kMaxReprojSq)
+                                continue;
+
+                            InitResult::InitialPoint ipt{i1, i2, tri.position, -1, -1};
+                            double st_depth_ref = -1.0;
+                            Eigen::Vector3d X_st1;
+                            double d_st1 = 0.0;
+                            int32_t p1 = -1;
+                            if (triangulate_gated_stereo(ref_frame_.observations, i1, X_st1, d_st1, p1) &&
+                                !used_ref[size_t(p1)]) {
+                                Eigen::Vector2d uvp1;
+                                const auto& op1 = ref_frame_.observations[size_t(p1)];
+                                if (camera_.projectRig(op1.sensor, T1 * tri.position, uvp1, true) &&
+                                    (uvp1 - op1.pixel).squaredNorm() <= 16.0) {
+                                    ipt.ref_partner_idx = p1;
+                                    st_depth_ref = d_st1;
+                                }
+                            }
+                            Eigen::Vector3d X_st2;
+                            double d_st2 = 0.0;
+                            int32_t p2 = -1;
+                            if (triangulate_gated_stereo(curr_frame.observations, i2, X_st2, d_st2, p2) &&
+                                !used_curr[size_t(p2)]) {
+                                Eigen::Vector2d uvp2;
+                                const auto& op2 = curr_frame.observations[size_t(p2)];
+                                if (camera_.projectRig(op2.sensor, T2_metric * tri.position, uvp2, true) &&
+                                    (uvp2 - op2.pixel).squaredNorm() <= 16.0) {
+                                    ipt.curr_partner_idx = p2;
+                                }
+                            }
+                            used_ref[i1] = 1;
+                            used_curr[i2] = 1;
+                            if (ipt.ref_partner_idx >= 0)
+                                used_ref[size_t(ipt.ref_partner_idx)] = 1;
+                            if (ipt.curr_partner_idx >= 0)
+                                used_curr[size_t(ipt.curr_partner_idx)] = 1;
+                            metric_pts.push_back(ipt);
+                            metric_parallaxes.push_back(parallax_deg);
+                            st_depths.push_back(st_depth_ref);
+                        }
+
+                        dbg_metric_pts = metric_pts.size();
+                        if (metric_pts.size() >= 45 &&
+                            (quantile(metric_parallaxes, 0.5) >= min_med_parallax ||
+                             quantile(metric_parallaxes, 0.9) >= min_p90_parallax)) {
+                            best_cand.pose_cw = T2_metric;
+                            best_cand.points = std::move(metric_pts);
+                            metric_stereo_depths = std::move(st_depths);
+                            use_metric_stereo = true;
+                        }
+                    }
+                }
+            }
         }
 
-        BaOptions ba_opts;
-        ba_opts.max_iterations = 15;
-        ba_opts.second_pass_iterations = 6;
-        ba_opts.huber_delta_px = 2.447;
-        ba_opts.outlier_chi2 = 5.991;
-        optimizeBundleAdjustment(camera_, ba_poses, ba_points, ba_edges, {}, ba_opts);
+        if (!use_metric_stereo) {
+            normalize_scale(best_cand.pose_cw, best_cand.points, init_scale);
+        }
 
-        // Collect surviving inlier points after 2-view BA and verify post-BA parallax & baseline.
-        const Eigen::Vector3d C1 = ba_poses[0].pose_cw.center();
-        const Eigen::Vector3d C2 = ba_poses[1].pose_cw.center();
-        const double baseline = (C2 - C1).norm();
-        if (!(baseline > 1e-4))
-            return result;
+        // Run 2-view Bundle Adjustment to polish initial pose and 3D landmarks to sub-pixel accuracy.
+        auto run_two_view_ba = [&](const SE3& init_pose2,
+                                   const std::vector<InitResult::InitialPoint>& pts_in,
+                                   bool with_stereo_edges,
+                                   std::vector<BaPose>& out_poses,
+                                   std::vector<InitResult::InitialPoint>& out_refined,
+                                   std::vector<double>& out_parallaxes,
+                                   std::vector<double>& out_st_ratios,
+                                   std::vector<double>& out_temporal_st_ratios) -> bool {
+            out_poses = {
+                {1, SE3{}, true},
+                {2, init_pose2, false},
+            };
+            std::vector<BaPoint> ba_points;
+            ba_points.reserve(pts_in.size());
+            std::vector<BaEdge> ba_edges;
+            ba_edges.reserve(pts_in.size() * (with_stereo_edges ? 4 : 2));
+            struct PointEdgeIdx {
+                int e_ref = -1;
+                int e_curr = -1;
+                int e_ref_partner = -1;
+                int e_curr_partner = -1;
+            };
+            std::vector<PointEdgeIdx> pt_edges(pts_in.size());
 
+            for (size_t i = 0; i < pts_in.size(); ++i) {
+                const auto& pt = pts_in[i];
+                ba_points.push_back({uint32_t(i + 1), pt.world_pos, false});
+                const auto& o1 = ref_frame_.observations[pt.ref_obs_idx];
+                const auto& o2 = curr_frame.observations[pt.curr_obs_idx];
+                const double iv1 = 1.0 / std::max(0.25, double(o1.sigma_px) * double(o1.sigma_px));
+                const double iv2 = 1.0 / std::max(0.25, double(o2.sigma_px) * double(o2.sigma_px));
+                pt_edges[i].e_ref = int(ba_edges.size());
+                ba_edges.push_back({0, int(i), pt.ref_obs_idx, o1.sensor, o1.pixel, iv1, false});
+                pt_edges[i].e_curr = int(ba_edges.size());
+                ba_edges.push_back({1, int(i), pt.curr_obs_idx, o2.sensor, o2.pixel, iv2, false});
+                if (with_stereo_edges && pt.ref_partner_idx >= 0) {
+                    const auto& op1 = ref_frame_.observations[size_t(pt.ref_partner_idx)];
+                    const double ivp1 = 1.0 / std::max(0.25, double(op1.sigma_px) * double(op1.sigma_px));
+                    pt_edges[i].e_ref_partner = int(ba_edges.size());
+                    ba_edges.push_back({0, int(i), uint32_t(pt.ref_partner_idx), op1.sensor, op1.pixel, ivp1, false});
+                }
+                if (with_stereo_edges && pt.curr_partner_idx >= 0) {
+                    const auto& op2 = curr_frame.observations[size_t(pt.curr_partner_idx)];
+                    const double ivp2 = 1.0 / std::max(0.25, double(op2.sigma_px) * double(op2.sigma_px));
+                    pt_edges[i].e_curr_partner = int(ba_edges.size());
+                    ba_edges.push_back({1, int(i), uint32_t(pt.curr_partner_idx), op2.sensor, op2.pixel, ivp2, false});
+                }
+            }
+
+            BaOptions ba_opts;
+            ba_opts.max_iterations = 15;
+            ba_opts.second_pass_iterations = 6;
+            ba_opts.huber_delta_px = 2.447;
+            ba_opts.outlier_chi2 = 5.991;
+            optimizeBundleAdjustment(camera_, out_poses, ba_points, ba_edges, {}, ba_opts);
+
+            const Eigen::Vector3d C1 = out_poses[0].pose_cw.center();
+            const Eigen::Vector3d C2 = out_poses[1].pose_cw.center();
+            if (!((C2 - C1).norm() > 1e-4))
+                return false;
+
+            out_refined.clear();
+            out_parallaxes.clear();
+            out_st_ratios.clear();
+            out_temporal_st_ratios.clear();
+            out_refined.reserve(pts_in.size());
+            out_parallaxes.reserve(pts_in.size());
+            if (with_stereo_edges) {
+                out_st_ratios.reserve(pts_in.size());
+                out_temporal_st_ratios.reserve(pts_in.size());
+            }
+            for (size_t i = 0; i < pts_in.size(); ++i) {
+                const auto& pe = pt_edges[i];
+                if (ba_edges[size_t(pe.e_ref)].outlier || ba_edges[size_t(pe.e_curr)].outlier)
+                    continue;
+                const Eigen::Vector3d& X = ba_points[i].pos;
+                if (!X.allFinite())
+                    continue;
+                const auto& o1 = ref_frame_.observations[pts_in[i].ref_obs_idx];
+                const auto& o2 = curr_frame.observations[pts_in[i].curr_obs_idx];
+                Eigen::Vector2d uv1, uv2;
+                if (!camera_.projectRig(o1.sensor, out_poses[0].pose_cw * X, uv1, true) ||
+                    !camera_.projectRig(o2.sensor, out_poses[1].pose_cw * X, uv2, true))
+                    continue;
+                const Eigen::Vector3d r1 = (X - C1).normalized();
+                const Eigen::Vector3d r2 = (X - C2).normalized();
+                const double p_deg = std::acos(std::clamp(r1.dot(r2), -1.0, 1.0)) * kRadToDeg;
+                if (p_deg < 0.35)
+                    continue;
+                int32_t kept_ref_p = -1;
+                int32_t kept_curr_p = -1;
+                if (pe.e_ref_partner >= 0 && !ba_edges[size_t(pe.e_ref_partner)].outlier) {
+                    const auto& op1 = ref_frame_.observations[size_t(pts_in[i].ref_partner_idx)];
+                    Eigen::Vector2d uvp1;
+                    if (camera_.projectRig(op1.sensor, out_poses[0].pose_cw * X, uvp1, true))
+                        kept_ref_p = pts_in[i].ref_partner_idx;
+                }
+                if (pe.e_curr_partner >= 0 && !ba_edges[size_t(pe.e_curr_partner)].outlier) {
+                    const auto& op2 = curr_frame.observations[size_t(pts_in[i].curr_partner_idx)];
+                    Eigen::Vector2d uvp2;
+                    if (camera_.projectRig(op2.sensor, out_poses[1].pose_cw * X, uvp2, true))
+                        kept_curr_p = pts_in[i].curr_partner_idx;
+                }
+                if (with_stereo_edges && kept_ref_p >= 0 && i < metric_stereo_depths.size() &&
+                    metric_stereo_depths[i] > 1e-4) {
+                    const double d_ba = (out_poses[0].pose_cw * X - o1.rig_origin).norm();
+                    if (std::isfinite(d_ba) && d_ba > 1e-4)
+                        out_st_ratios.push_back(metric_stereo_depths[i] / d_ba);
+                    // Also check pure temporal triangulation (unpinned by stereo partner edges)
+                    // so a wrong T2 translation scale cannot hide behind ref-frame stereo pinning.
+                    const auto t_tri = triangulateRigObservations(
+                        out_poses[0].pose_cw, o1.rig_origin, o1.rig_dir,
+                        out_poses[1].pose_cw, o2.rig_origin, o2.rig_dir);
+                    if (t_tri.valid && std::isfinite(t_tri.depth1) && t_tri.depth1 > 1e-4) {
+                        const double tp_deg = std::acos(std::clamp(t_tri.cos_parallax, -1.0, 1.0)) * kRadToDeg;
+                        if (tp_deg >= 1.0 && tp_deg <= 165.0)
+                            out_temporal_st_ratios.push_back(metric_stereo_depths[i] / t_tri.depth1);
+                    }
+                }
+                out_refined.push_back({pts_in[i].ref_obs_idx, pts_in[i].curr_obs_idx, X, kept_ref_p, kept_curr_p});
+                out_parallaxes.push_back(p_deg);
+            }
+            return true;
+        };
+
+        std::vector<BaPose> ba_poses;
         std::vector<InitResult::InitialPoint> refined_points;
         std::vector<double> refined_parallaxes;
-        refined_points.reserve(best_cand.points.size());
-        refined_parallaxes.reserve(best_cand.points.size());
-        for (size_t i = 0; i < best_cand.points.size(); ++i) {
-            if (ba_edges[2 * i].outlier || ba_edges[2 * i + 1].outlier)
-                continue;
-            const Eigen::Vector3d& X = ba_points[i].pos;
-            if (!X.allFinite())
-                continue;
-            const auto& o1 = ref_frame_.observations[best_cand.points[i].ref_obs_idx];
-            const auto& o2 = curr_frame.observations[best_cand.points[i].curr_obs_idx];
-            Eigen::Vector2d uv1, uv2;
-            if (!camera_.projectRig(o1.sensor, ba_poses[0].pose_cw * X, uv1, true) ||
-                !camera_.projectRig(o2.sensor, ba_poses[1].pose_cw * X, uv2, true))
-                continue;
-            const Eigen::Vector3d r1 = (X - C1).normalized();
-            const Eigen::Vector3d r2 = (X - C2).normalized();
-            const double p_deg = std::acos(std::clamp(r1.dot(r2), -1.0, 1.0)) * kRadToDeg;
-            if (p_deg < 0.35)
-                continue;
-            refined_points.push_back({best_cand.points[i].ref_obs_idx, best_cand.points[i].curr_obs_idx, X});
-            refined_parallaxes.push_back(p_deg);
+        std::vector<double> stereo_over_ba_ratios;
+        std::vector<double> stereo_over_temporal_ratios;
+        const bool ba_ok = run_two_view_ba(best_cand.pose_cw, best_cand.points, use_metric_stereo,
+                                           ba_poses, refined_points, refined_parallaxes,
+                                           stereo_over_ba_ratios, stereo_over_temporal_ratios);
+        if (!ba_ok && !use_metric_stereo) {
+            return result;
+        }
+
+        // Guard post-BA metric consistency: require >=15 stereo-vs-BA samples within 1 +/- 0.03
+        // and >=15 unpinned temporal-vs-stereo samples within 1 +/- 0.15 (fail closed otherwise).
+        // On BA failure or guard rejection, restore the original non-metric 5-pt candidate for plain 2-view BA.
+        if (use_metric_stereo) {
+            if (!stereo_over_ba_ratios.empty())
+                dbg_st_ba_med = quantile(stereo_over_ba_ratios, 0.5);
+            bool temporal_ok = false;
+            if (stereo_over_temporal_ratios.size() >= 15) {
+                const double med_temp = quantile(stereo_over_temporal_ratios, 0.5);
+                temporal_ok = std::isfinite(med_temp) && std::abs(med_temp - 1.0) <= 0.15;
+            }
+            const bool guard_ok = ba_ok && refined_points.size() >= 45 &&
+                                  stereo_over_ba_ratios.size() >= 15 &&
+                                  std::abs(dbg_st_ba_med - 1.0) <= 0.03 &&
+                                  temporal_ok;
+            if (!guard_ok) {
+                use_metric_stereo = false;
+                SE3 fallback_pose = orig_cand_pose;
+                std::vector<InitResult::InitialPoint> fallback_pts = orig_cand_points;
+                normalize_scale(fallback_pose, fallback_pts, init_scale);
+                if (!run_two_view_ba(fallback_pose, fallback_pts, false,
+                                     ba_poses, refined_points, refined_parallaxes,
+                                     stereo_over_ba_ratios, stereo_over_temporal_ratios)) {
+                    return result;
+                }
+            }
         }
 
         if (refined_points.size() < 45)
@@ -510,11 +913,18 @@ namespace lfs::slam::engine {
         if (post_med_parallax < req_med_parallax && post_p90_parallax < req_p90_parallax)
             return result;
 
-        // Normalize 2-view init median depth to init_scale (for calibrated rigs, 45x rig baseline;
-        // multi-keyframe Local/Global BA refines exact physical scale once multi-view rotation builds).
-        normalize_scale(ba_poses[1].pose_cw, refined_points, init_scale);
+        if (wide_rig_metric_eligible) {
+            LOG_INFO("Wide-baseline rig init stereo check: metric={} corrs={} ransac={} strict={} metric_pts={} st/ba={:.4f} (n={})",
+                     use_metric_stereo ? 1 : 0, dbg_stereo_corrs, dbg_ransac_inl, dbg_strict_inl,
+                     dbg_metric_pts, dbg_st_ba_med, stereo_over_ba_ratios.size());
+        }
+
+        if (!use_metric_stereo) {
+            normalize_scale(ba_poses[1].pose_cw, refined_points, init_scale);
+        }
 
         result.initialized = true;
+        result.metric_scale = use_metric_stereo;
         result.ref_frame = ref_frame_;
         result.curr_pose_cw = ba_poses[1].pose_cw;
         result.points = std::move(refined_points);

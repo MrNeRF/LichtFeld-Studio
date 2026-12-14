@@ -14,12 +14,15 @@ namespace lfs::slam::engine {
 
     struct InitResult {
         bool initialized = false;
+        bool metric_scale = false;
         FrameData ref_frame;
         SE3 curr_pose_cw; // relative to ref_frame at Identity
         struct InitialPoint {
             uint32_t ref_obs_idx = 0;
             uint32_t curr_obs_idx = 0;
             Eigen::Vector3d world_pos = Eigen::Vector3d::Zero();
+            int32_t ref_partner_idx = -1;
+            int32_t curr_partner_idx = -1;
         };
         std::vector<InitialPoint> points;
         std::vector<std::pair<int, int>> raw_matches; // (ref_obs, curr_obs) for live match preview
