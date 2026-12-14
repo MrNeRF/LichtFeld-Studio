@@ -851,6 +851,7 @@ namespace lfs::vis {
         std::vector<std::filesystem::path> pending_view_paths_;
         std::filesystem::path pending_dataset_path_;
         std::filesystem::path pending_slam_capture_path_;
+        std::filesystem::path pending_slam_calibration_path_;
         std::filesystem::path pending_slam_output_path_;
         bool pending_slam_auto_start_ = false;
         project::GuiSessionRestoreCoordinator

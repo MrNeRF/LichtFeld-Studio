@@ -13,8 +13,10 @@
 #include "core/cuda_version.hpp"
 #include "core/environment.hpp"
 #include "core/event_bridge/command_center_bridge.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "core/event_bridge/scoped_handler.hpp"
 #include "core/events.hpp"
+#include "core/executable_path.hpp"
 #include "core/image_loader.hpp"
 #include "core/legacy_settings_migration.hpp"
 #include "core/logger.hpp"
@@ -1101,6 +1103,10 @@ namespace lfs::app {
             slam_options.realtime = false;
             slam_options.no_dense = params.slam_no_dense;
             slam_options.trajectory_output_dir = params.dataset.output_path;
+            if (!params.slam_calibration.empty()) {
+                slam_options.calibration = params.slam_calibration;
+                LOG_INFO("Using SLAM calibration file: {}", lfs::core::path_to_utf8(params.slam_calibration.filename()));
+            }
             slam_options.floorplan_path = params.slam_floorplan;
             slam_options.floorplan_resolution = params.slam_floorplan_resolution;
             if (lfs::core::native_fs::is_directory(capture_path)) {
@@ -1120,8 +1126,22 @@ namespace lfs::app {
             auto last_refresh = std::chrono::steady_clock::now() - std::chrono::seconds(1);
             progress_bar.report(0.0f, "Opening capture...");
 
+            auto& loc = lfs::event::LocalizationManager::getInstance();
+            if (!loc.hasKey("capture.err_rig_open")) {
+                const auto locale_dir = lfs::core::getLocalesDir();
+                if (lfs::core::native_fs::is_directory(locale_dir)) {
+                    (void)loc.initialize(lfs::core::path_to_utf8(locale_dir));
+                }
+            }
+
             lfs::slam::Session session;
-            session.start(slam_options);
+            try {
+                session.start(slam_options);
+            } catch (const std::exception& e) {
+                progress_bar.abort();
+                LOG_ERROR("Failed to start SLAM: {}", e.what());
+                return 1;
+            }
 
             auto toProgressSample = [](const lfs::slam::Snapshot& snap) -> SlamCliProgressSample {
                 return SlamCliProgressSample{

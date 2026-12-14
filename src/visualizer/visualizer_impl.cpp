@@ -2491,11 +2491,12 @@ namespace lfs::vis {
             }
         } else if (!pending_slam_capture_path_.empty() && !python::is_plugin_preload_blocking_python()) {
             auto path = std::exchange(pending_slam_capture_path_, {});
+            auto calibration_path = std::exchange(pending_slam_calibration_path_, {});
             auto output_path = std::exchange(pending_slam_output_path_, {});
             const bool auto_start = std::exchange(pending_slam_auto_start_, false);
             LOG_INFO("Opening SLAM capture in Camera Tracking: {} (auto_start={})",
                      lfs::core::path_to_utf8(path), auto_start);
-            if (!python::open_slam_capture(path, auto_start, output_path)) {
+            if (!python::open_slam_capture(std::vector<std::filesystem::path>{path}, auto_start, output_path, calibration_path)) {
                 LOG_ERROR("Failed to open SLAM capture in Camera Tracking: {}", lfs::core::path_to_utf8(path));
             }
         } else if (!pending_dataset_path_.empty()) {
@@ -3669,6 +3670,7 @@ namespace lfs::vis {
         pending_view_paths_ = params.view_paths;
         pending_dataset_path_ = params.dataset.data_path;
         pending_slam_capture_path_ = params.slam_capture_path.value_or(std::filesystem::path{});
+        pending_slam_calibration_path_ = params.slam_capture_path ? params.slam_calibration : std::filesystem::path{};
         pending_slam_output_path_ = params.slam_capture_path ? params.dataset.output_path : std::filesystem::path{};
         pending_slam_auto_start_ = params.slam_capture_path.has_value() && params.optimization.auto_train;
 
@@ -3752,6 +3754,7 @@ namespace lfs::vis {
             pending_view_paths_.clear();
             pending_dataset_path_.clear();
             pending_slam_capture_path_.clear();
+            pending_slam_calibration_path_.clear();
             pending_slam_output_path_.clear();
             pending_slam_auto_start_ = false;
         }
@@ -4021,6 +4024,7 @@ namespace lfs::vis {
         pending_view_paths_.clear();
         pending_dataset_path_.clear();
         pending_slam_capture_path_.clear();
+        pending_slam_calibration_path_.clear();
         pending_slam_output_path_.clear();
         pending_slam_auto_start_ = false;
         pending_auto_train_ = false;
@@ -4156,6 +4160,7 @@ namespace lfs::vis {
         pending_view_paths_.clear();
         pending_dataset_path_.clear();
         pending_slam_capture_path_.clear();
+        pending_slam_calibration_path_.clear();
         pending_slam_output_path_.clear();
         pending_slam_auto_start_ = false;
         pending_auto_train_ = false;
@@ -4342,6 +4347,7 @@ namespace lfs::vis {
         pending_view_paths_.clear();
         pending_dataset_path_.clear();
         pending_slam_capture_path_.clear();
+        pending_slam_calibration_path_.clear();
         pending_slam_output_path_.clear();
         pending_slam_auto_start_ = false;
         pending_auto_train_ = false;

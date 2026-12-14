@@ -4073,3 +4073,107 @@ TEST(ArgumentParserTest, DataloaderSeedParsedValidatedAndSerialized) {
     json.erase("dataloader_seed");
     EXPECT_EQ(lfs::core::param::DatasetConfig::from_json(json).dataloader_seed, 42);
 }
+
+TEST(ArgumentParserTest, SlamCalibrationFlagValidatesJsonAndRequiresSlamCapture) {
+    const auto dir = std::filesystem::path(make_test_path("lfs_arg_parser_slam_calib"));
+    const auto video_path = dir / "clip.mp4";
+    const auto out_dir = dir / "out";
+    const auto rig_json = dir / "rig.json";
+    const auto bad_json = dir / "transforms.json";
+    const auto missing_json = dir / "missing.json";
+    const auto non_slam_dir = dir / "non_slam_dataset";
+    std::filesystem::create_directories(non_slam_dir);
+    std::ofstream(video_path).put('\n');
+    std::ofstream(rig_json) << R"({
+        "cameras": [
+            {"name":"c0","model":"PINHOLE","width":640,"height":480,"fx":400,"fy":400,"cx":320,"cy":240,"R_sr":[[1,0,0],[0,1,0],[0,0,1]],"t_sr":[0,0,0]},
+            {"name":"c1","model":"PINHOLE","width":640,"height":480,"fx":400,"fy":400,"cx":320,"cy":240,"R_sr":[[1,0,0],[0,1,0],[0,0,1]],"t_sr":[0.5,0,0]}
+        ]
+    })";
+    std::ofstream(bad_json) << R"({"frames":[]})";
+    std::filesystem::remove(missing_json);
+
+    const std::string video_s = video_path.string();
+    const std::string out_s = out_dir.string();
+    const std::string rig_s = rig_json.string();
+    const std::string bad_s = bad_json.string();
+    const std::string missing_s = missing_json.string();
+    const std::string non_slam_s = non_slam_dir.string();
+
+    // 1. Accepts valid rig JSON in --slam mode and stores absolute path.
+    {
+        const char* argv[] = {"LichtFeld-Studio", "--slam", "-d", video_s.c_str(),
+                              "-o", out_s.c_str(), "--slam-calibration", rig_s.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_TRUE((*parsed)->slam_only);
+        EXPECT_EQ((*parsed)->slam_calibration, std::filesystem::absolute(rig_json).lexically_normal());
+    }
+
+    // 2. Rejects missing JSON file.
+    {
+        const char* argv[] = {"LichtFeld-Studio", "--slam", "-d", video_s.c_str(),
+                              "-o", out_s.c_str(), "--slam-calibration", missing_s.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_FALSE(parsed);
+        EXPECT_NE(parsed.error().find("--slam-calibration"), std::string::npos) << parsed.error();
+    }
+
+    // 3. Rejects non-calibration JSON (transforms.json).
+    {
+        const char* argv[] = {"LichtFeld-Studio", "--slam", "-d", video_s.c_str(),
+                              "-o", out_s.c_str(), "--slam-calibration", bad_s.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_FALSE(parsed);
+        EXPECT_NE(parsed.error().find("--slam-calibration"), std::string::npos) << parsed.error();
+    }
+
+    // 4. Rejects --slam-calibration when -d is not a SLAM capture.
+    {
+        const char* argv[] = {"LichtFeld-Studio", "-d", non_slam_s.c_str(),
+                              "-o", out_s.c_str(), "--slam-calibration", rig_s.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_FALSE(parsed);
+        EXPECT_NE(parsed.error().find("SLAM capture"), std::string::npos) << parsed.error();
+    }
+
+    // 5. Stores path in GUI mode when -d is a SLAM capture.
+    {
+        const char* argv[] = {"LichtFeld-Studio", "-d", video_s.c_str(),
+                              "--slam-calibration", rig_s.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_FALSE((*parsed)->slam_only);
+        EXPECT_EQ((*parsed)->slam_calibration, std::filesystem::absolute(rig_json).lexically_normal());
+    }
+
+    // 6. Accepts single-camera calibration JSON using "model" alias.
+    const auto single_model_json = dir / "single_model.json";
+    std::ofstream(single_model_json) << R"({
+        "model": "OPENCV", "width": 1280, "height": 720,
+        "fx": 800, "fy": 800, "cx": 640, "cy": 360, "k1": -0.1, "k2": 0.02
+    })";
+    const std::string single_model_s = single_model_json.string();
+    {
+        const char* argv[] = {"LichtFeld-Studio", "--slam", "-d", video_s.c_str(),
+                              "-o", out_s.c_str(), "--slam-calibration", single_model_s.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_EQ((*parsed)->slam_calibration, std::filesystem::absolute(single_model_json).lexically_normal());
+    }
+
+    // 7. Rejects --slam-calibration in viewer (-v) mode.
+    const auto dummy_ply = dir / "scene.ply";
+    std::ofstream(dummy_ply) << "ply\n";
+    const std::string dummy_ply_s = dummy_ply.string();
+    {
+        const char* argv[] = {"LichtFeld-Studio", "-v", dummy_ply_s.c_str(),
+                              "--slam-calibration", rig_s.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_FALSE(parsed);
+        EXPECT_NE(parsed.error().find("SLAM capture"), std::string::npos) << parsed.error();
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}

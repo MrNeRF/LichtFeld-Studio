@@ -4346,3 +4346,87 @@ TEST(NativeSlamEngine, StereoRigMultiLensTrackingIrregularDtAndUpdateCamera) {
     engine.updateCameraModel(cam);
     engine.stopWorkers();
 }
+
+TEST(MultiCameraRig, CalibrationJsonAcceptsModelAliasAlongsideProjectionModel) {
+    const auto tmp = lfs::core::native_fs::temp_directory_path() /
+                     ("lfs-rig-model-alias-" + lfs::core::generate_uuid_v4().to_string());
+    lfs::core::native_fs::create_directories(tmp);
+    const auto rig_json = tmp / "rig.json";
+    {
+        std::ofstream out(lfs::core::native_fs::native_path(rig_json));
+        out << R"({
+            "cameras": [
+                {"name": "cam_a", "model": "OPENCV_FISHEYE", "width": 1280, "height": 720,
+                 "fx": 500, "fy": 500, "cx": 640, "cy": 360, "k1": -0.02, "k2": 0.005,
+                 "R_sr": [[1,0,0],[0,1,0],[0,0,1]], "t_sr": [0,0,0]},
+                {"name": "cam_b", "model": "OPENCV", "width": 1280, "height": 720,
+                 "fx": 700, "fy": 700, "cx": 640, "cy": 360, "k1": -0.1, "k2": 0.02, "p1": 0.001, "p2": -0.001,
+                 "R_sr": [[1,0,0],[0,1,0],[0,0,1]], "t_sr": [0.5,0,0]}
+            ]
+        })";
+    }
+    bool positional = true;
+    const auto rig = resolveMultiCameraRigCalibration(rig_json, {"cam_b.mp4", "cam_a.mp4"}, &positional);
+    ASSERT_TRUE(rig);
+    EXPECT_FALSE(positional);
+    ASSERT_EQ(rig->sensors.size(), 2u);
+    EXPECT_EQ(rig->sensors[0].name, "cam_b");
+    EXPECT_EQ(rig->sensors[0].calibration.model, Calibration::Model::RadialTangential);
+    EXPECT_EQ(rig->sensors[1].name, "cam_a");
+    EXPECT_EQ(rig->sensors[1].calibration.model, Calibration::Model::Fisheye);
+    EXPECT_DOUBLE_EQ(rig->sensors[1].calibration.k[0], -0.02);
+
+    // Hardware metadata in "model" (without "projection_model") must still default to PINHOLE.
+    const auto hw_rig_json = tmp / "hw_rig.json";
+    {
+        std::ofstream out(lfs::core::native_fs::native_path(hw_rig_json));
+        out << R"({
+            "cameras": [
+                {"name": "cam_a", "model": "ActionCam Mk2", "width": 1280, "height": 720,
+                 "fx": 600, "fy": 600, "cx": 640, "cy": 360,
+                 "R_sr": [[1,0,0],[0,1,0],[0,0,1]], "t_sr": [0,0,0]},
+                {"name": "cam_b", "model": "ActionCam Mk2", "width": 1280, "height": 720,
+                 "fx": 600, "fy": 600, "cx": 640, "cy": 360,
+                 "R_sr": [[1,0,0],[0,1,0],[0,0,1]], "t_sr": [0.4,0,0]}
+            ]
+        })";
+    }
+    const auto hw_rig = resolveMultiCameraRigCalibration(hw_rig_json, {"cam_a.mp4", "cam_b.mp4"});
+    ASSERT_TRUE(hw_rig);
+    ASSERT_EQ(hw_rig->sensors.size(), 2u);
+    EXPECT_EQ(hw_rig->sensors[0].calibration.model, Calibration::Model::Pinhole);
+    EXPECT_EQ(hw_rig->sensors[1].calibration.model, Calibration::Model::Pinhole);
+
+    // Non-string "projection_model" must throw instead of silently defaulting to PINHOLE.
+    const auto bad_type_json = tmp / "bad_type.json";
+    {
+        std::ofstream out(lfs::core::native_fs::native_path(bad_type_json));
+        out << R"({
+            "cameras": [
+                {"name": "cam_a", "projection_model": 42, "width": 1280, "height": 720,
+                 "fx": 600, "fy": 600, "cx": 640, "cy": 360},
+                {"name": "cam_b", "projection_model": "PINHOLE", "width": 1280, "height": 720,
+                 "fx": 600, "fy": 600, "cx": 640, "cy": 360}
+            ]
+        })";
+    }
+    EXPECT_THROW((void)resolveMultiCameraRigCalibration(bad_type_json, {"cam_a.mp4", "cam_b.mp4"}), std::runtime_error);
+
+    // Single-camera loadCalibration also accepts "model" alias.
+    const auto single_json = tmp / "single_model.json";
+    {
+        std::ofstream out(lfs::core::native_fs::native_path(single_json));
+        out << R"({"model": "OPENCV", "width": 1280, "height": 720,
+                   "fx": 700, "fy": 700, "cx": 640, "cy": 360, "k1": -0.08, "k2": 0.015})";
+    }
+    EXPECT_TRUE(lfs::core::is_slam_calibration_json(single_json));
+    std::stop_source stop;
+    const auto single_cal = loadCalibration({}, single_json, 1280, 720, CameraVendor::Auto, stop.get_token());
+    EXPECT_EQ(single_cal.model, Calibration::Model::RadialTangential);
+    EXPECT_DOUBLE_EQ(single_cal.k[0], -0.08);
+    EXPECT_DOUBLE_EQ(single_cal.k[1], 0.015);
+
+    std::error_code ec;
+    lfs::core::native_fs::remove_all(tmp, ec);
+}
+

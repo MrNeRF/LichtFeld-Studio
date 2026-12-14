@@ -391,7 +391,8 @@ namespace lfs::core {
         input.read(head.data(), static_cast<std::streamsize>(head.size()));
         head.resize(static_cast<size_t>(std::max<std::streamsize>(0, input.gcount())));
         if (head.find("\"projection_model\"") != std::string::npos ||
-            head.find("\"rig_type\"") != std::string::npos) {
+            head.find("\"rig_type\"") != std::string::npos ||
+            head.find("\"lichtfeld-rig-v1\"") != std::string::npos) {
             return true;
         }
         const bool has_cam_array =
@@ -400,7 +401,12 @@ namespace lfs::core {
             head.find("\"fx\"") != std::string::npos &&
             head.find("\"width\"") != std::string::npos &&
             head.find("\"height\"") != std::string::npos;
-        return has_cam_array && has_intrinsics;
+        const bool has_known_model_alias =
+            head.find("\"model\"") != std::string::npos &&
+            (head.find("\"OPENCV_FISHEYE\"") != std::string::npos ||
+             head.find("\"OPENCV\"") != std::string::npos ||
+             head.find("\"PINHOLE\"") != std::string::npos);
+        return has_intrinsics && (has_cam_array || has_known_model_alias);
     }
 
     // Result of classifying a mixed multi-item drag-and-drop batch for Capture / SLAM.
