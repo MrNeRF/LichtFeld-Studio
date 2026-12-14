@@ -200,6 +200,27 @@ def test_packed_layout_no_op_preserves_swap_and_normalizes_flat_reverse(capture_
     ctrl._confirm_source_change.assert_not_called()
 
 
+def test_untagged_panorama_layout_is_explicit_and_reversible(capture_modules):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source_kind = "video"
+    ctrl.clips = [{"path": "panorama.mp4"}]
+    ctrl.metadata = {"packed_fisheye_candidate": "side_by_side"}
+    ctrl._open_source = Mock()
+    ctrl._confirm_source_change = lambda action, **_: action()
+
+    ctrl.change_packed_layout("equirectangular")
+    assert ctrl._open_source.call_args.kwargs["packed_layout"] == "equirectangular"
+
+    ctrl.metadata = {"assume_equirectangular": True}
+    ctrl.change_packed_layout("")
+    assert ctrl._open_source.call_args.kwargs["packed_layout"] == ""
+
+    ctrl.metadata = {"packed_fisheye_candidate": "top_bottom"}
+    ctrl._open_source.reset_mock()
+    ctrl.change_packed_layout("equirectangular")
+    ctrl._open_source.assert_not_called()
+
+
 def test_packed_fisheye_calibration_is_not_resolved_as_multiple_video_files(capture_modules):
     ctrl = capture_modules.controller.CaptureController()
     ctrl.source = Mock()

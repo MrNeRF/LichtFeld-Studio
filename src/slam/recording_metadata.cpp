@@ -466,8 +466,27 @@ namespace lfs::slam {
     }
 
     RecordingMetadata readRecordingMetadata(const std::filesystem::path& video, const CameraVendor vendor,
-                                            const std::stop_token stop, const std::optional<PackedFisheyeSource> packed) {
+                                            const std::stop_token stop, const std::optional<PackedFisheyeSource> packed,
+                                            const bool assume_equirectangular) {
+        if (assume_equirectangular && (packed || vendor != CameraVendor::Auto || !core::native_fs::is_regular_file(video)))
+            throw std::invalid_argument(LOC("capture.err_panorama_source"));
         auto metadata = readRecordingMetadata(video, vendor, stop);
+        if (assume_equirectangular) {
+            auto& report = metadata.report;
+            if (!report.value("equirectangular_tracking", false)) {
+                // The same native probe supplies the eligible unrotated 2:1, single-track inputs.
+                if (report.value("packed_fisheye_candidate", std::string{}) != "side_by_side")
+                    throw std::invalid_argument(LOC("capture.err_panorama_source"));
+                report.erase("packed_fisheye_candidate");
+                report["spherical_projection"] = "equirectangular";
+                report["equirectangular_tracking"] = true;
+                report["assume_equirectangular"] = true;
+                report["tracking_calibration_ready"] = true;
+                report["status"] = LOC("status.ready");
+                metadata.tracking_calibration.reset();
+            }
+            return metadata;
+        }
         if (!packed)
             return metadata;
 

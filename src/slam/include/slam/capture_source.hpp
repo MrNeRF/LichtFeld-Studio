@@ -150,6 +150,7 @@ namespace lfs::slam {
         static std::shared_ptr<CaptureSource> open(const std::filesystem::path& path,
                                                    CameraVendor vendor = CameraVendor::Auto);
         static std::shared_ptr<CaptureSource> open(const std::filesystem::path& path, PackedFisheyeSource packed);
+        static std::shared_ptr<CaptureSource> openEquirectangular(const std::filesystem::path& path);
         static std::shared_ptr<CaptureSource> open(const std::vector<std::filesystem::path>& paths,
                                                    CameraVendor vendor = CameraVendor::Auto);
         [[nodiscard]] std::shared_ptr<CaptureSource> withoutVideo(size_t index) const;

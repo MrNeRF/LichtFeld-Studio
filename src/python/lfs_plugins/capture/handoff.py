@@ -140,6 +140,8 @@ class SlamHandoffMixin:
             start_kwargs["work_directory"] = work_directory
         if calib_path:
             start_kwargs["calibration"] = calib_path
+        if self.metadata.get("assume_equirectangular"):
+            start_kwargs["assume_equirectangular"] = True
         layout = self.metadata.get("packed_fisheye_layout")
         if layout:
             start_kwargs["packed_fisheye_layout"] = layout

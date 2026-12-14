@@ -60,7 +60,7 @@ namespace lfs::slam {
                                             CameraVendor vendor, std::stop_token stop = {});
     RecordingMetadata readRecordingMetadata(const std::filesystem::path& video,
                                             CameraVendor vendor, std::stop_token stop,
-                                            std::optional<PackedFisheyeSource> packed);
+                                            std::optional<PackedFisheyeSource> packed, bool assume_equirectangular = false);
     RecordingMetadata readMultiVideoMetadata(
         const std::vector<std::filesystem::path>& videos, CameraVendor vendor, std::stop_token stop = {},
         const std::function<RecordingMetadata(const std::filesystem::path&)>& read_clip = {});
