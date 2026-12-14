@@ -1363,7 +1363,15 @@
     "save_startup_sidebar": "Guardar barra lateral para el inicio",
     "clear_startup_sidebar": "Borrar barra lateral de inicio"
   },
+  "tooltip.chromatic_aberration": "Simula la aberración lateral del objetivo tras aplicar la profundidad de campo. Los colores permanecen alineados en el centro.",
+  "tooltip.chromatic_shift": "Cada canal rojo y azul se desplaza respecto al verde en este porcentaje de la distancia del centro a la esquina.",
+  "tooltip.chromatic_edge_bias": "Mezcla la ampliación lineal con la distorsión radial cúbica. El desplazamiento disminuye en el límite de la imagen.",
+  "tooltip.chromatic_reverse": "Intercambia las direcciones de las franjas rojas y azules.",
   "main_panel": {
+    "chromatic_aberration": "Aberración cromática",
+    "chromatic_shift": "Desplazamiento en esquinas (%)",
+    "chromatic_edge_bias": "Énfasis en bordes (%)",
+    "chromatic_reverse": "Invertir franjas",
     "console": "Consola",
     "color": "Color",
     "show_coord_axes": "Mostrar Ejes de Coordenadas",

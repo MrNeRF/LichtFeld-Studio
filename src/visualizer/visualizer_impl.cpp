@@ -3025,15 +3025,17 @@ namespace lfs::vis {
         }
         auto* const context = window_manager_->getVulkanContext();
         auto settings = rendering_manager_->getSettings();
-        if (!context || !RenderingManager::viewportDepthOfFieldActive(settings, scene_manager_.get())) {
+        if (!context ||
+            (supersampling != 1 && !settings.depth_of_field) ||
+            !RenderingManager::viewportCameraEffectsActive(settings, scene_manager_.get())) {
             return {};
         }
         if (context->rendererTerminalState() != RendererTerminalState::Running)
             throw std::runtime_error(context->lastError().empty() ? "Vulkan renderer is unavailable" : context->lastError());
-        if (!context->validateOffscreenDepthCapture())
+        if (!context->validateOffscreenCapture(settings.depth_of_field))
             throw std::runtime_error(LOC("ui.viewport_export_camera_effects_unsupported"));
         if (context->hasActiveFrame())
-            throw std::runtime_error("Cannot export depth of field during an active Vulkan frame");
+            throw std::runtime_error("Cannot export camera effects during an active Vulkan frame");
         VkPhysicalDeviceProperties properties{};
         vkGetPhysicalDeviceProperties(context->physicalDevice(), &properties);
         const auto scale = static_cast<std::uint32_t>(supersampling);

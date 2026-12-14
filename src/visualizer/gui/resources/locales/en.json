@@ -1372,7 +1372,15 @@
     "save_startup_sidebar": "Save sidebar for startup",
     "clear_startup_sidebar": "Clear startup sidebar"
   },
+  "tooltip.chromatic_aberration": "Simulate lateral lens aberration after depth of field. The center stays aligned.",
+  "tooltip.chromatic_shift": "Red and blue each shift relative to green by this percentage of the center-to-corner distance.",
+  "tooltip.chromatic_edge_bias": "Blend linear magnification into cubic radial distortion. Shift fades at the image boundary.",
+  "tooltip.chromatic_reverse": "Swap the directions of the red and blue fringes.",
   "main_panel": {
+    "chromatic_aberration": "Chromatic Aberration",
+    "chromatic_shift": "Corner Shift (%)",
+    "chromatic_edge_bias": "Edge Bias (%)",
+    "chromatic_reverse": "Reverse Fringes",
     "console": "Console",
     "color": "Color",
     "show_coord_axes": "Show Coordinate Axes",

@@ -1376,7 +1376,15 @@
     "save_startup_sidebar": "Salva sidebar per l’avvio",
     "clear_startup_sidebar": "Rimuovi sidebar di avvio"
   },
+  "tooltip.chromatic_aberration": "Simula l’aberrazione laterale della lente dopo la profondità di campo. Al centro i colori restano allineati.",
+  "tooltip.chromatic_shift": "Rosso e blu si spostano ciascuno rispetto al verde di questa percentuale della distanza tra centro e angolo.",
+  "tooltip.chromatic_edge_bias": "Miscela l’ingrandimento lineare con la distorsione radiale cubica. Lo scostamento si attenua al bordo dell’immagine.",
+  "tooltip.chromatic_reverse": "Scambia la direzione delle frange rosse e blu.",
   "main_panel": {
+    "chromatic_aberration": "Aberrazione cromatica",
+    "chromatic_shift": "Scostamento agli angoli (%)",
+    "chromatic_edge_bias": "Concentrazione ai bordi (%)",
+    "chromatic_reverse": "Inverti le frange",
     "console": "Console",
     "color": "Colore",
     "show_coord_axes": "Mostra Assi Coordinati",

@@ -270,3 +270,39 @@ assert locked and not pending and abs(distance - 2) < 0.01
     _editor(camera_runtime, """assert not lf.viewport_focus_state()[0]
 assert lf.get_render_settings().focus_distance == 5.0
 """)
+
+
+def test_chromatic_project_defaults_and_round_trip(camera_runtime, tmp_path):
+    from test_render_capture_environment import _splat_fixture
+
+    model = tmp_path / "chromatic-grid.ply"
+    _splat_fixture(model)
+    _tool(camera_runtime, "scene_load_ply", {"path": str(model)})
+    job = _tool(camera_runtime, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+    assert job["success"], job
+    _editor(camera_runtime, """import lichtfeld as lf
+s = lf.get_render_settings()
+s.chromatic_aberration_enabled = True
+s.chromatic_shift = 0.125
+s.chromatic_edge_bias = 35
+s.chromatic_reverse = True
+""")
+    project = tmp_path / "chromatic.licht"
+    saved = _tool(camera_runtime, "project_save_as", {"path": str(project)})
+    assert saved.get("success", True) and project.is_file(), saved
+    fixture = (Path(__file__).parents[1] / "data" / "portable-ply.licht").read_bytes()
+    earlier = tmp_path / "no-chromatic.licht"
+    earlier.write_bytes(fixture)
+
+    def open_project(path):
+        result = _tool(camera_runtime, "project_open", {"path": str(path), "discard_changes": True})
+        assert result.get("success", True), result
+
+    open_project(earlier)
+    _editor(camera_runtime, "s = lf.get_render_settings(); assert not s.chromatic_aberration_enabled")
+    open_project(project)
+    _editor(camera_runtime, """s = lf.get_render_settings()
+assert s.chromatic_aberration_enabled
+assert s.chromatic_reverse
+assert abs(s.chromatic_shift - 0.125) < 0.001 and abs(s.chromatic_edge_bias - 35) < 0.001
+""")

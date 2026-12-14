@@ -183,6 +183,60 @@ assert not lf.viewport_focus_state()[1]
     _settings(endpoint, depth_view=False)
 
 
+def test_chromatic_aberration_composes_after_dof(capture_endpoint, tmp_path):
+    from PIL import Image, ImageChops
+
+    _editor(capture_endpoint, """import lichtfeld as lf
+lf.set_camera((0, 0, 2), (0, 0, 0))
+s = lf.get_render_settings()
+s.raster_backend = "3dgs"
+s.show_grid = False
+s.show_pivot = False
+s.depth_of_field = True
+s.aperture_fstop = 1.4
+s.focus_distance = 1.0
+s.chromatic_shift = 0.8
+s.chromatic_edge_bias = 0
+""")
+    def render(name, enabled, reverse=False):
+        path = tmp_path / (name + ".png")
+        _editor(capture_endpoint, f"""s.chromatic_aberration_enabled = {enabled}
+s.chromatic_reverse = {reverse}
+lf.export_viewport_image({str(path)!r}, width=641, height=421, include_provenance=False)
+""")
+        with Image.open(path) as image:
+            return image.convert("RGB")
+
+    try:
+        _editor(capture_endpoint, "s.depth_of_field = False; s.chromatic_aberration_enabled = False")
+        live_plain = _image(capture_endpoint)
+        _editor(capture_endpoint, "s.chromatic_aberration_enabled = True")
+        assert _difference(live_plain, _image(capture_endpoint)) > 0.1
+
+        for dof in (False, True):
+            _editor(capture_endpoint, f"s.depth_of_field = {dof}")
+            plain = render(f"plain-{dof}", False)
+            fringed = render(f"fringed-{dof}", True)
+            reverse = render(f"reverse-{dof}", True, reverse=True)
+            assert ImageChops.difference(fringed.getchannel("G"), reverse.getchannel("G")).getbbox() is None
+            assert _difference(fringed, reverse) > 0.1
+            if not dof:
+                rejected = tmp_path / "chromatic-only-supersampling.png"
+                _editor(capture_endpoint, f"""try:
+    lf.export_viewport_image({str(rejected)!r}, width=641, height=421, dof_supersampling=2)
+except ValueError as exc:
+    assert "requires active depth of field" in str(exc), exc
+else:
+    raise AssertionError("chromatic-only supersampling was accepted")
+""")
+                assert not rejected.exists()
+            if dof:
+                assert ImageChops.difference(plain.getchannel("G"), fringed.getchannel("G")).getbbox() is None
+                assert _difference(plain, fringed) > 0.1
+    finally:
+        _editor(capture_endpoint, "s.chromatic_aberration_enabled = False; s.depth_of_field = False")
+
+
 def test_standalone_ppisp_resets_manual_color_in_free_view(tmp_path):
     from PIL import Image
 

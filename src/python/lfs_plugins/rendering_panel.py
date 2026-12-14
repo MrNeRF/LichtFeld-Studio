@@ -64,6 +64,7 @@ LOD_BUDGET_HARD_MAX = 500_000_000
 
 BOOL_PROPS = [
     "depth_of_field", "show_focus_point",
+    "chromatic_aberration_enabled", "chromatic_reverse",
     "selection_outline_holes",
     "show_coord_axes", "show_pivot", "show_grid", "show_camera_frustums", "hide_disabled_camera_frustums",
     "point_cloud_mode", "selection_outline", "desaturate_unselected", "desaturate_cropping", "hide_outside_depth_box",
@@ -76,6 +77,7 @@ BOOL_PROPS = [
 SLIDER_PROPS = [
     "aperture_fstop", "focus_distance", "lens_scene_units_per_meter",
     "stochastic_max_frames",
+    "chromatic_shift", "chromatic_edge_bias",
     "selection_outline_opacity", "selection_outline_width", "selection_outline_threshold",
     "axes_size", "grid_opacity", "collision_preview_opacity", "camera_frustum_scale", "voxel_size",
     "focal_length_mm", "render_scale", "color_exposure", "environment_exposure", "environment_rotation_degrees",
@@ -91,6 +93,8 @@ SCRUB_FIELD_DEFS = {
     "aperture_fstop": ScrubFieldSpec(0.7, 64.0, 0.1, "%.1f", logarithmic=True),
     "focus_distance": ScrubFieldSpec(0.01, 100000.0, 0.01, "%.2f", logarithmic=True),
     "lens_scene_units_per_meter": ScrubFieldSpec(0.001, 1000.0, 0.001, "%.3f", logarithmic=True),
+    "chromatic_shift": ScrubFieldSpec(0.0, 0.8, 0.001, "%.3f"),
+    "chromatic_edge_bias": ScrubFieldSpec(0.0, 100.0, 1.0, "%.0f"),
     "stochastic_max_frames": ScrubFieldSpec(1, 1024, 1, "%d", data_type=int),
     "selection_outline_opacity": ScrubFieldSpec(0, 1, 0.01, "%.2f"),
     "selection_outline_width": ScrubFieldSpec(1, 12, 0.01, "%.2f"),
@@ -170,6 +174,7 @@ SECTION_NAMES = (
     "quality_advanced",
     "environment",
     "camera",
+    "chromatic_aberration",
     "lod",
     "lod_advanced",
     "selection",
@@ -205,6 +210,10 @@ LOCALE_KEY = {
     "raster_backend": "main_panel.raster_backend",
     "transparency_mode": "main_panel.transparency_mode",
     "stochastic_max_frames": "main_panel.stochastic_max_frames",
+    "chromatic_aberration_enabled": "main_panel.chromatic_aberration",
+    "chromatic_shift": "main_panel.chromatic_shift",
+    "chromatic_edge_bias": "main_panel.chromatic_edge_bias",
+    "chromatic_reverse": "main_panel.chromatic_reverse",
     "mip_filter": "main_panel.mip_filter",
     "axes_size": "main_panel.axes_size",
     "grid_opacity": "main_panel.grid_opacity",

@@ -18,6 +18,10 @@ namespace lfs::vis {
     inline RenderSettingsProxy to_proxy(const RenderSettings& s) {
         RenderSettingsProxy p;
         p.focal_length_mm = s.focal_length_mm;
+        p.chromatic_aberration_enabled = s.chromatic_aberration_enabled;
+        p.chromatic_shift = s.chromatic_shift;
+        p.chromatic_edge_bias = s.chromatic_edge_bias;
+        p.chromatic_reverse = s.chromatic_reverse;
         p.depth_of_field = s.depth_of_field;
         p.focus_distance = s.focus_distance;
         p.aperture_fstop = s.aperture_fstop;
@@ -127,6 +131,10 @@ namespace lfs::vis {
 
     inline void apply_proxy(RenderSettings& s, const RenderSettingsProxy& p) {
         s.focal_length_mm = p.focal_length_mm;
+        s.chromatic_aberration_enabled = p.chromatic_aberration_enabled;
+        s.chromatic_shift = p.chromatic_shift;
+        s.chromatic_edge_bias = p.chromatic_edge_bias;
+        s.chromatic_reverse = p.chromatic_reverse;
         s.depth_of_field = p.depth_of_field;
         s.focus_distance = p.focus_distance;
         s.aperture_fstop = p.aperture_fstop;

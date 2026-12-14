@@ -792,6 +792,7 @@ namespace lfs::vis {
         [[nodiscard]] static bool viewportDepthOfFieldTrainingBlocked(const SceneManager*);
         [[nodiscard]] static bool viewportDepthOfFieldEligible(const RenderSettings&, const SceneManager*);
         [[nodiscard]] static bool viewportDepthOfFieldActive(const RenderSettings&, const SceneManager*);
+        [[nodiscard]] static bool viewportCameraEffectsActive(const RenderSettings&, const SceneManager*);
         void clearVulkanMeshFrame();
 
         // Preview selection

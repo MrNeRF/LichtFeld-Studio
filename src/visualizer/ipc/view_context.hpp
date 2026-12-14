@@ -76,6 +76,10 @@ namespace lfs::vis {
         }
 
         float focal_length_mm = 35.0f;
+        bool chromatic_aberration_enabled = false;
+        float chromatic_shift = default_chromatic_shift;
+        float chromatic_edge_bias = default_chromatic_edge_bias;
+        bool chromatic_reverse = false;
         bool depth_of_field = false;
         float focus_distance = 5.0f;
         float aperture_fstop = 4.0f;

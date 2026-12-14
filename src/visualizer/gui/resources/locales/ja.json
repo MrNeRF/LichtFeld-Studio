@@ -1363,7 +1363,15 @@
     "save_startup_sidebar": "起動時のサイドバーを保存",
     "clear_startup_sidebar": "起動時のサイドバー設定をクリア"
   },
+  "tooltip.chromatic_aberration": "被写界深度の適用後にレンズの倍率色収差を再現します。中心では色がずれません。",
+  "tooltip.chromatic_shift": "緑に対する赤と青それぞれのずれを、中心から隅までの距離に対する割合で指定します。",
+  "tooltip.chromatic_edge_bias": "線形の拡大と三次の放射状歪みを混合します。画像の境界では色のずれが弱まります。",
+  "tooltip.chromatic_reverse": "赤と青の色ずれの向きを入れ替えます。",
   "main_panel": {
+    "chromatic_aberration": "色収差",
+    "chromatic_shift": "四隅のずれ (%)",
+    "chromatic_edge_bias": "周辺への集中度 (%)",
+    "chromatic_reverse": "色の向きを反転",
     "console": "コンソール",
     "color": "色",
     "show_coord_axes": "座標軸を表示",

@@ -637,6 +637,10 @@ namespace lfs::vis::project {
         const auto& render_settings_fields() {
             static const std::vector<JsonField<RenderSettings>> fields{
                 required_field("focal_length_mm", &RenderSettings::focal_length_mm),
+                optional_field("chromatic_aberration_enabled", &RenderSettings::chromatic_aberration_enabled),
+                optional_field("chromatic_shift", &RenderSettings::chromatic_shift),
+                optional_field("chromatic_edge_bias", &RenderSettings::chromatic_edge_bias),
+                optional_field("chromatic_reverse", &RenderSettings::chromatic_reverse),
                 optional_field("depth_of_field", &RenderSettings::depth_of_field),
                 optional_field("focus_distance", &RenderSettings::focus_distance),
                 optional_field("aperture_fstop", &RenderSettings::aperture_fstop),
@@ -962,6 +966,10 @@ namespace lfs::vis::project {
         // never carry an unsaved override from the project that was open previously.
         settings.raster_backend_before_equirectangular.reset();
         const RenderSettings defaults;
+        settings.chromatic_aberration_enabled = defaults.chromatic_aberration_enabled;
+        settings.chromatic_shift = defaults.chromatic_shift;
+        settings.chromatic_edge_bias = defaults.chromatic_edge_bias;
+        settings.chromatic_reverse = defaults.chromatic_reverse;
         settings.depth_of_field = defaults.depth_of_field;
         settings.aperture_fstop = defaults.aperture_fstop;
         settings.focus_distance = defaults.focus_distance;
