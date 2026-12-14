@@ -8128,6 +8128,7 @@ namespace lfs::slam::engine {
             bool map_rescaled = false;
             double last_rescale = 1.0;
             double gyro_med_deg = 1.0;
+            double vel_rms_mps = 0.0;
             uint32_t clip_id = 0;
             std::shared_ptr<const ImuMeasurements> imu_src;
             double timeshift_s = 0.0;
@@ -8301,8 +8302,23 @@ namespace lfs::slam::engine {
                             const Eigen::Matrix3d& R_ri = vi_state.R_rig_imu;
                             const Eigen::Vector3d& l_r = vi_state.imu_src->t_rig_imu;
                             const Eigen::Vector3d& g_world = vi_state.gravity_world;
+                            struct TripletKey {
+                                int a = 0;
+                                int b = 0;
+                                int c = 0;
+                                bool operator==(const TripletKey&) const = default;
+                            };
+                            struct TripletKeyHash {
+                                size_t operator()(const TripletKey& k) const noexcept {
+                                    size_t h = std::hash<int>{}(k.a);
+                                    h ^= std::hash<int>{}(k.b) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                                    h ^= std::hash<int>{}(k.c) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                                    return h;
+                                }
+                            };
+                            std::unordered_set<TripletKey, TripletKeyHash> seen_triplets;
                             auto add_macro_chain = [&](size_t start_offset, double min_span_s, double max_span_s,
-                                                       double weight_scale) {
+                                                       double weight_scale, bool skip_seen) {
                                 std::vector<int> chain;
                                 chain.reserve(vi_kf_indices.size());
                                 for (size_t j = start_offset; j < vi_kf_indices.size(); ++j) {
@@ -8316,10 +8332,14 @@ namespace lfs::slam::engine {
                                             chain.push_back(idx);
                                     }
                                 }
+                                const double min_dt = std::min(0.30, 0.85 * min_span_s);
                                 for (size_t m = 0; m + 2 < chain.size(); ++m) {
                                     const int ia = chain[m];
                                     const int ib = chain[m + 1];
                                     const int ic = chain[m + 2];
+                                    const TripletKey tkey{ia, ib, ic};
+                                    if (skip_seen && seen_triplets.contains(tkey))
+                                        continue;
                                     const double ta = ordered_kfs[size_t(ia)]->timestamp + vi_state.timeshift_s;
                                     const double tb = ordered_kfs[size_t(ib)]->timestamp + vi_state.timeshift_s;
                                     const double tc = ordered_kfs[size_t(ic)]->timestamp + vi_state.timeshift_s;
@@ -8328,16 +8348,23 @@ namespace lfs::slam::engine {
                                     const auto pre2 = preintegrateImuInterval(
                                         *vi_state.imu_src, tb, tc, vi_state.gyro_bias, vi_state.accel_bias);
                                     if (!pre1.valid || !pre2.valid ||
-                                        pre1.dt < 0.30 || pre2.dt < 0.30 ||
-                                        pre1.dt > max_span_s || pre2.dt > max_span_s)
+                                        pre1.dt < min_dt || pre2.dt < min_dt ||
+                                        pre1.dt > max_span_s || pre2.dt > max_span_s ||
+                                        std::abs(pre1.dt - (tb - ta)) > 0.02 ||
+                                        std::abs(pre2.dt - (tc - tb)) > 0.02)
                                         continue;
                                     const double alpha_a = 1.0 / pre1.dt;
                                     const double alpha_b = -(1.0 / pre1.dt + 1.0 / pre2.dt);
                                     const double alpha_c = 1.0 / pre2.dt;
                                     const Eigen::Vector3d m_a = R_ri * (pre1.dv - pre1.dp / pre1.dt);
                                     const Eigen::Vector3d m_b = R_ri * (pre2.dp / pre2.dt);
-                                    const double sigma_mps =
-                                        std::max(0.06, 0.075 * std::sqrt(pre1.dt + pre2.dt));
+                                    // Adapt velocity-change noise floor to empirically measured VI alignment
+                                    // residual so calibrated IMUs get tight coupling without over-weighting noisy IMUs.
+                                    const double sigma_mps = std::max({
+                                        0.025,
+                                        0.035 * std::sqrt(pre1.dt + pre2.dt),
+                                        1.5 * vi_state.vel_rms_mps,
+                                    });
                                     // Weight each macro-triplet to balance correlated visual observation multiplicity
                                     // (~1000 obs/KF) while keeping the Huber transition at exactly 2.5 * sigma_mps.
                                     const double kImuWeightMult = std::max(1.0, imu_weight_mult * weight_scale);
@@ -8354,10 +8381,11 @@ namespace lfs::slam::engine {
                                     tp.g_term = 0.5 * g_world * (pre1.dt + pre2.dt);
                                     tp.inv_var = kImuWeightMult / (sigma_mps * sigma_mps);
                                     tp.huber_delta = 2.5 * std::sqrt(kImuWeightMult);
+                                    seen_triplets.insert(tkey);
                                     imu_triplets.push_back(tp);
                                 }
                             };
-                            add_macro_chain(0, 0.60, 1.80, 1.0);
+                            add_macro_chain(0, 0.60, 1.80, 1.0, /*skip_seen=*/false);
                             // Interleaved half-shifted chain so intermediate keyframes also receive direct IMU coupling.
                             size_t mid_start = 1;
                             while (mid_start < vi_kf_indices.size() &&
@@ -8367,10 +8395,14 @@ namespace lfs::slam::engine {
                                 ++mid_start;
                             }
                             if (mid_start < vi_kf_indices.size())
-                                add_macro_chain(mid_start, 0.60, 1.80, 1.0);
+                                add_macro_chain(mid_start, 0.60, 1.80, 1.0, /*skip_seen=*/false);
                             // Wide-span triplet chain (1.25s..3.2s legs) captures larger velocity changes
                             // across turns and corridor accelerations for stronger local horizontal scale observability.
-                            add_macro_chain(0, 1.25, 3.20, 0.8);
+                            add_macro_chain(0, 1.25, 3.20, 0.8, /*skip_seen=*/false);
+                            // Short-span chain (~0.25-1.0s) captures sub-second velocity changes (e.g., ~2 Hz
+                            // motion oscillations) that longer integration windows average out, skipping any
+                            // triplet already emitted by the longer chains.
+                            add_macro_chain(0, 0.25, 1.00, 0.7, /*skip_seen=*/true);
                         }
                         if (lock_metric_scale && vi_kf_indices.size() >= 6) {
                             // Soft macro-chord anchors spanning the trajectory preserve global metric scale
@@ -8666,6 +8698,8 @@ namespace lfs::slam::engine {
             vi_state.active = true;
             vi_state.last_rescale = aligned.metres_per_unit;
             vi_state.gyro_med_deg = aligned.gyro_median_error_deg;
+            vi_state.vel_rms_mps =
+                std::isfinite(aligned.vel_residual_rms_mps) ? std::max(0.0, aligned.vel_residual_rms_mps) : 0.0;
             vi_state.clip_id = imu_clip;
             vi_state.imu_src = imu_src;
             vi_state.timeshift_s = aligned.timeshift_cam_imu_s;
@@ -8762,6 +8796,9 @@ namespace lfs::slam::engine {
                             vi_state.gyro_bias = live_vi_state_.gyro_bias;
                             vi_state.accel_bias = live_vi_state_.accel_bias;
                             vi_state.gravity_world = live_vi_state_.gravity_world;
+                            vi_state.vel_rms_mps = prev_vi_state.vel_rms_mps;
+                        } else {
+                            vi_state.vel_rms_mps = prev_vi_state.vel_rms_mps;
                         }
                         vi_state.active = true;
                         vi_state.map_rescaled = true;
@@ -9293,11 +9330,15 @@ namespace lfs::slam::engine {
             if (retri_links >= 200 && !stop_.stop_requested()) {
                 const double elapsed_r =
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
-                const double retri_budget = std::min(24.0, std::max(0.0, total_budget - elapsed_r));
+                const double rem_r = std::max(0.0, total_budget - elapsed_r);
+                const double reserve_u = (vi_state.active && rem_r > 3.5) ? 2.0 : 0.0;
+                const double retri_budget = std::min(24.0, std::max(0.0, rem_r - reserve_u));
                 if (retri_budget > 0.5) {
-                    // Final polish pass decouples accelerometer triplets while retaining strong
-                    // multi-stride gyro priors and soft macro-chord scale anchors so post-BA
-                    // metric VI alignment sees uncontaminated visual kinematics at scale ~1.0.
+                    // Jointly optimize the newly retriangulated wide-baseline tracks with light IMU
+                    // triplets (when VI is active) to preserve long-span corridor geometry, followed
+                    // by a brief damped visual-only polish (3 iterations at initial_lambda = 1e-1)
+                    // to relax high-frequency per-keyframe pose residuals off local accelerometer
+                    // noise without unwinding long-span corridor scale.
                     const auto pass_r = run_global_ba_pass(
                         retri_budget,
                         opt_mono_intrinsics ? 30 : 35,
@@ -9308,14 +9349,41 @@ namespace lfs::slam::engine {
                         3.0,
                         1e-5,
                         4.0,
-                        0.0,
+                        vi_state.active ? 25.0 : 0.0,
                         /*lock_metric_scale=*/vi_state.active);
                     if (pass_r.applied) {
                         stats.iterations += pass_r.iterations;
                         stats.outlier_edges += pass_r.outlier_edges;
                         stats.final_cost = pass_r.final_cost;
                         stats.final_lambda = pass_r.final_lambda;
-                        stats.budget_exhausted = pass_r.budget_exhausted;
+                        stats.budget_exhausted = stats.budget_exhausted || pass_r.budget_exhausted;
+                        if (vi_state.active && !stop_.stop_requested()) {
+                            const double elapsed_u =
+                                std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
+                            const double unbias_budget = std::min(6.0, std::max(0.0, total_budget - elapsed_u));
+                            if (unbias_budget > 0.4) {
+                                // Generous reprojection gate (1e6) keeps collapsed-depth pre-gating active
+                                // while avoiding destructive pruning after pass_r already filtered outliers.
+                                const auto pass_u = run_global_ba_pass(
+                                    unbias_budget,
+                                    3,
+                                    0,
+                                    1e6,
+                                    /*opt_mono=*/false,
+                                    1.5,
+                                    3.0,
+                                    1e-1,
+                                    1e6,
+                                    0.0,
+                                    /*lock_metric_scale=*/true);
+                                if (pass_u.applied) {
+                                    stats.iterations += pass_u.iterations;
+                                    stats.final_cost = pass_u.final_cost;
+                                    stats.final_lambda = pass_u.final_lambda;
+                                    stats.budget_exhausted = stats.budget_exhausted || pass_u.budget_exhausted;
+                                }
+                            }
+                        }
                     }
                 }
             }
