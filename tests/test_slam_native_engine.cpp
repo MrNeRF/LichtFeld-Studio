@@ -4904,7 +4904,6 @@ TEST_P(DualFisheyeLegacyGaugeTest, DualFisheyeInitKeepsLegacyGauge) {
 
 INSTANTIATE_TEST_SUITE_P(Baselines, DualFisheyeLegacyGaugeTest, ::testing::Values(0.04, 0.12, 1.0));
 
-
 TEST(MultiCameraRig, BiasedStereoGuardRejectionRestoresNonMetricFivePointFallback) {
     const PoleRigScene sc = makePoleRigScene();
     // Inject a systematic along-baseline disparity bias (+4 px in v, which is along the vertical Y pole
@@ -5229,7 +5228,6 @@ TEST(NativeSlamEngine, MetricMapLoopClosesNarrowConeWithSE3) {
     EXPECT_GE(sim_inl, 45u);
     EXPECT_NEAR(S_sim.s, s_gt, 0.02);
 }
-
 
 TEST(SubmapMerge, MergedSnapshotPopulatesHeterogeneousTrajectoryIntrinsicsSkipsPrunedAndComputesRmse) {
     Calibration cal0 = makePinhole(1280, 720, 820.0);

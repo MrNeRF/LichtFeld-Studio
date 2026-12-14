@@ -4379,10 +4379,10 @@ namespace lfs::slam::engine {
         // Triangulate a cross-sensor stereo pair on a calibrated rig and validate central-lens ray angle,
         // baseline, depth, parallax, and bidirectional reprojection (<= 2.5 px).
         TriangulatedPoint triangulateValidRigStereo(const CameraModel& camera,
-                                                      const SE3& pose_cw,
-                                                      const Observation& o1,
-                                                      const Observation& o2,
-                                                      const double min_parallax_deg) {
+                                                    const SE3& pose_cw,
+                                                    const Observation& o1,
+                                                    const Observation& o2,
+                                                    const double min_parallax_deg) {
             constexpr double kMinCentralLensCos = 0.3420201433256687; // cos(70 deg)
             if (o1.sensor == o2.sensor)
                 return {};
