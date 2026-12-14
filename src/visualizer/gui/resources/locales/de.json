@@ -842,6 +842,7 @@
     "options.bg.image": "Bild",
     "options.bg.random": "Zufällig",
     "options.bg.skybox": "Skysphere",
+    "options.bg.equirectangular": "Equirektangular",
     "button.clear": "Löschen",
     "button.switch_edit_mode": "Bearbeitungsmodus",
     "tooltip": {
@@ -855,6 +856,8 @@
       "bg_image_path": "Ein benutzerdefiniertes Hintergrundbild für das Training. Nutze es, wenn die Szene gegen eine bekannte Hintergrundplatte optimiert werden soll.",
       "bg_image_browse": "Nach Hintergrundbild suchen",
       "bg_image_clear": "Ausgewähltes Hintergrundbild entfernen",
+      "bg_equirect_auto_rotation": "Ermittelt die Panorama-Drehung beim Trainingsstart, indem die ausmaskierten Hintergrundpixel der Fotos mit dem Panorama verglichen werden. Benötigt Masken; ausschalten, um die Drehung von Hand festzulegen.",
+      "bg_equirect_rotation": "Drehung des Panoramas um die Hochachse in Grad. Entspricht der Umgebungsdrehung im Viewport, damit der Viewport das Panorama dort zeigt, wo das Training es verwendet.",
       "eval_mask": "Wählt die auszuwertenden Pixel: ein Mesh, eine Box, die Crop Box, einen Maskenordner, einen Tiefenbereich, Punkte oder einen Splat. Das Training bleibt unverändert.",
       "eval_mask_report": "Pixelmenge, deren Werte in metrics.csv, im Log und in diesem Panel erscheinen. Jede ausgewertete Menge erhält einen eigenen Eintrag in per_image_metrics.json.",
       "eval_mask_report_mask": "Wertet zusätzlich die Pixel innerhalb der Auswertungsmaske aus, aus demselben Rendering.",
@@ -904,7 +907,8 @@
           "modulation": "Variiert einen soliden RGB-Hintergrund sinusförmig über Trainingsschritte. Nutze es, wenn leere oder transparente Bereiche nicht auf eine feste Farbe einrasten sollen, volles Rauschen aber zu stark wäre.",
           "image": "Verwendet das ausgewählte Hintergrundbild. Am besten, wenn Training zu einer bekannten Hintergrundplatte passen soll.",
           "random": "Erzeugt je Schritt pixelweises RGB-Rauschen als Hintergrund. Nutze es, um stark zu verhindern, dass transparente Bereiche auf einen festen Hintergrund passen.",
-          "skybox": "Lernt eine glatte Skysphere aus der Strahlrichtung hinter der Szene. Verwenden Sie dies für Außenaufnahmen, damit Himmel und ferner Hintergrund durch die Skysphere statt durch schwebende Splats modelliert werden."
+          "skybox": "Lernt eine glatte Skysphere aus der Strahlrichtung hinter der Szene. Verwenden Sie dies für Außenaufnahmen, damit Himmel und ferner Hintergrund durch die Skysphere statt durch schwebende Splats modelliert werden.",
+          "equirectangular": "Verwendet das gewählte Bild als 2:1-Panorama hinter der Szene, abgetastet entlang des Kamerastrahls jedes Pixels. Für bekannte Umgebungen, etwa die Skybox einer synthetischen Szene, damit Splats nicht nachbilden müssen, was durch Fenster zu sehen ist."
         },
         "resize_factor": {
           "1": "Mit Originalbildauflösung trainieren",
@@ -2277,6 +2281,8 @@
     "bg_image": "Bild:",
     "bg_image_browse": "Durchsuchen...",
     "bg_image_clear": "Löschen",
+    "bg_equirect_auto_rotation": "Automatische Drehung:",
+    "bg_equirect_rotation": "Drehung:",
     "ppisp": "PPISP:",
     "pose_opt": "Posenverfeinerung:",
     "calibration_correction": "Kalibrierkorrektur:",

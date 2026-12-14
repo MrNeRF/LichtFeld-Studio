@@ -151,11 +151,12 @@ namespace lfs::core {
 
         // Background mode for training - only one can be active at a time
         enum class BackgroundMode {
-            SolidColor, // Use bg_color RGB values
-            Modulation, // Sinusoidal background modulation
-            Image,      // Use custom background image
-            Random,     // Random per-pixel colors each iteration
-            Skysphere   // Learned spherical-harmonics skysphere of the ray direction
+            SolidColor,     // Use bg_color RGB values
+            Modulation,     // Sinusoidal background modulation
+            Image,          // Use custom background image
+            Random,         // Random per-pixel colors each iteration
+            Skysphere,      // Learned spherical-harmonics skysphere of the ray direction
+            Equirectangular // bg_image_path as a 2:1 panorama sampled along each pixel's world ray
         };
 
         inline constexpr std::string_view kStrategyMCMC = "mcmc";
@@ -367,6 +368,8 @@ namespace lfs::core {
             BackgroundMode bg_mode = BackgroundMode::SolidColor; // Which background mode to use
             std::array<float, 3> bg_color = {0.0f, 0.0f, 0.0f};  // RGB background color [0-1]
             std::filesystem::path bg_image_path = {};            // Custom background image path
+            float bg_equirect_rotation = 0.0f;                   // Equirectangular yaw (degrees), viewport environment rotation convention
+            bool bg_equirect_auto_rotation = true;               // Estimate bg_equirect_rotation from sky-masked pixels at training start
 
             // Bilateral grid parameters
             bool use_bilateral_grid = false;

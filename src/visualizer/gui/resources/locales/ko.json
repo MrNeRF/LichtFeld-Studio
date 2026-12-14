@@ -842,6 +842,7 @@
     "options.bg.image": "이미지",
     "options.bg.random": "무작위",
     "options.bg.skybox": "스카이스피어",
+    "options.bg.equirectangular": "등장방형",
     "button.clear": "지우기",
     "button.switch_edit_mode": "편집 모드",
     "tooltip": {
@@ -855,6 +856,8 @@
       "bg_image_path": "training 을 위한 custom background image 입니다. scene 을 known background plate 에 맞춰 optimize 해야 할 때 사용합니다.",
       "bg_image_browse": "배경 이미지 찾아보기",
       "bg_image_clear": "선택된 배경 이미지 지우기",
+      "bg_equirect_auto_rotation": "학습 시작 시 사진의 마스크된 배경 픽셀을 파노라마와 비교하여 파노라마 회전을 찾습니다. 마스크가 필요하며, 회전을 직접 설정하려면 끕니다.",
+      "bg_equirect_rotation": "위쪽 축을 기준으로 한 파노라마 회전(도). 뷰포트의 환경 회전과 같아서, 학습이 사용하는 위치에 뷰포트도 파노라마를 표시합니다.",
       "eval_mask": "평가할 픽셀을 선택합니다: 메시, 박스, crop box, 마스크 폴더, 깊이 범위, 포인트 또는 스플랫. 학습에는 영향을 주지 않습니다.",
       "eval_mask_report": "metrics.csv, 로그, 이 패널에 점수가 표시되는 픽셀 세트입니다. 평가한 각 세트는 per_image_metrics.json에 별도 항목을 가집니다.",
       "eval_mask_report_mask": "같은 렌더링으로 평가 마스크 안의 픽셀도 평가합니다.",
@@ -904,7 +907,8 @@
           "modulation": "sinusoidal colors 로 solid RGB background 를 변화시킵니다. empty/transparent regions 가 하나의 fixed color 에 고정되지 않게 하고 싶지만 full noise 는 너무 강할 때 사용합니다.",
           "image": "선택한 background image 를 사용합니다. training 이 known background plate 와 맞아야 할 때 적합합니다.",
           "random": "매 step pixel별 RGB noise background 를 생성합니다. transparent regions 가 어떤 fixed background 에도 fit 되지 않도록 강하게 막고 싶을 때 사용합니다.",
-          "skybox": "장면 뒤쪽의 광선 방향으로부터 부드러운 스카이스피어를 학습합니다. 야외 촬영에서 하늘과 원경 배경을 떠다니는 스플랫 대신 스카이스피어로 모델링할 때 사용하세요."
+          "skybox": "장면 뒤쪽의 광선 방향으로부터 부드러운 스카이스피어를 학습합니다. 야외 촬영에서 하늘과 원경 배경을 떠다니는 스플랫 대신 스카이스피어로 모델링할 때 사용하세요.",
+          "equirectangular": "선택한 이미지를 장면 뒤의 2:1 파노라마로 사용하며, 각 픽셀의 카메라 광선을 따라 샘플링합니다. 합성 장면의 스카이박스처럼 실제 환경을 알고 있을 때 사용하여, 창문 너머로 보이는 것을 splat이 표현하지 않아도 되게 합니다."
         },
         "resize_factor": {
           "1": "원본 이미지 해상도로 훈련",
@@ -2277,6 +2281,8 @@
     "bg_image": "이미지:",
     "bg_image_browse": "찾아보기...",
     "bg_image_clear": "지우기",
+    "bg_equirect_auto_rotation": "자동 회전:",
+    "bg_equirect_rotation": "회전:",
     "ppisp": "PPISP:",
     "pose_opt": "포즈 보정:",
     "calibration_correction": "캘리브레이션 보정:",

@@ -1598,6 +1598,8 @@ namespace lfs::vis {
         bool learned_skybox_visible_ = true;
         const void* learned_skybox_trainer_ = nullptr;
         const void* auto_enabled_skybox_trainer_ = nullptr;
+        const void* auto_enabled_equirect_trainer_ = nullptr;
+        bool equirect_environment_from_trainer_ = false; // The environment shows the trainer's panorama
         bool skybox_auto_enabled_on_open_ = false;
         bool project_environment_mode_explicit_ = false;
         SceneUpscalerSelection scene_upscaler_runtime_selection_{};

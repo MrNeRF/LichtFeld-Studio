@@ -87,7 +87,7 @@ def test_sparsity_toggle_controls_popspa_rows_and_search(
         use_exposure_correction=False, ppisp_use_controller=False,
         use_bilateral_grid=False, strategy="mcmc", random=False,
         enable_sparsity=enabled, enable_eval=False, eval_mask="", undistort=False,
-        noise_infill_mesh="",
+        noise_infill_mesh="", bg_mode=SimpleNamespace(value=0), bg_equirect_auto_rotation=True,
     )
     monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
     panel = module.TrainingPanel()

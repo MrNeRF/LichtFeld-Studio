@@ -7,6 +7,7 @@
 #include "components/bilateral_grid.hpp"
 #include "components/calibration_correction.hpp"
 #include "components/capture_sessions.hpp"
+#include "components/equirect_yaw.hpp"
 #include "components/holdout_appearance.hpp"
 #include "components/ppisp.hpp"
 #include "components/ppisp_controller_pool.hpp"
@@ -57,6 +58,8 @@
 #include "io/project_recovery.hpp"
 #include "io/scene_chapter_adapter.hpp"
 #include "io/splat_chapter.hpp"
+#include "kernels/background_equirect.hpp"
+#include "kernels/background_equirect_math.hpp"
 #include "io/video/video_color.hpp"
 #include "kernels/background_sh.hpp"
 #include "kernels/blob_seeding.hpp"
@@ -1690,6 +1693,7 @@ namespace lfs::training {
         bg_mix_buffer_ = {};
         kernels::clear_camera_ray_cache();
         random_bg_buffer_ = {};
+        equirect_bg_buffer_ = {};
         solid_penalty_grad_alpha_ = {};
         skybox_bg_buffer_ = {};
         eval_skybox_bg_buffer_ = {};
@@ -5743,10 +5747,11 @@ namespace lfs::training {
         if (const auto validation_error = params.validate(); !validation_error.empty()) {
             return std::unexpected("Invalid training parameters: " + validation_error);
         }
-        if (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Image) {
+        if (params.optimization.bg_mode == lfs::core::param::BackgroundMode::Image ||
+            params.optimization.bg_mode == lfs::core::param::BackgroundMode::Equirectangular) {
             if (params.optimization.bg_image_path.empty()) {
                 return std::unexpected(
-                    "Image background mode requires a background image path");
+                    "Image and equirectangular background modes require a background image path");
             }
             std::error_code ec;
             if (!lfs::core::native_fs::is_regular_file(
@@ -6197,7 +6202,8 @@ namespace lfs::training {
             };
 
             // Load background image if specified
-            if (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Image &&
+            if ((params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Image ||
+                 params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Equirectangular) &&
                 !params_.optimization.bg_image_path.empty()) {
                 try {
                     lfs::io::LoadParams load_params{
@@ -6307,7 +6313,8 @@ namespace lfs::training {
                 LOG_INFO("Resumed training from checkpoint at iteration {}", *resume_result);
 
                 // Reload bg_image if checkpoint restored different settings
-                if (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Image &&
+                if ((params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Image ||
+                     params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Equirectangular) &&
                     !bg_image_base_.is_valid()) {
                     if (params_.optimization.bg_image_path.empty()) {
                         return std::unexpected(
@@ -6346,6 +6353,8 @@ namespace lfs::training {
                     }
                 }
             }
+
+            estimate_equirect_background_rotation();
 
             // Print configuration
             LOG_INFO("Strategy: {}", params.optimization.strategy);
@@ -6664,6 +6673,8 @@ namespace lfs::training {
                         !(opt_params.mask_mode == lfs::core::param::MaskMode::None &&
                           opt_params.use_alpha_as_mask && camera.has_alpha())) {
                         skybox_->render(render_camera, metric_bg_image);
+                    } else if (opt_params.bg_mode == lfs::core::param::BackgroundMode::Equirectangular) {
+                        metric_bg_image = get_equirect_background_for_camera(render_camera, metric_bg_image);
                     }
                     if (params.optimization.gut) {
                         output = gsplat_rasterize(
@@ -7164,10 +7175,11 @@ namespace lfs::training {
                 configure_ppisp_vignetting(&params);
             }
             const bool bg_mode_is_image =
-                params.optimization.bg_mode == lfs::core::param::BackgroundMode::Image;
+                params.optimization.bg_mode == lfs::core::param::BackgroundMode::Image ||
+                params.optimization.bg_mode == lfs::core::param::BackgroundMode::Equirectangular;
 
             // Load/reload background image if needed
-            if (bg_mode_is_image && bg_image_path_changed &&
+            if (bg_mode_is_image && (bg_image_path_changed || !bg_image_base_.is_valid()) &&
                 !params.optimization.bg_image_path.empty() &&
                 lfs::core::native_fs::exists(params.optimization.bg_image_path)) {
                 try {
@@ -7202,6 +7214,14 @@ namespace lfs::training {
                 clearBackgroundImageCache();
                 bg_image_base_ = {};
             }
+
+            if (bg_image_path_changed) {
+                equirect_rotation_estimated_.store(false, std::memory_order_release);
+                equirect_rotation_attempted_ = false;
+            }
+            if (initialized_ && params.optimization.bg_mode == lfs::core::param::BackgroundMode::Equirectangular &&
+                params.optimization.bg_equirect_auto_rotation && !equirect_rotation_attempted_)
+                estimate_equirect_background_rotation();
 
             // Update background color tensor if changed
             const auto& bg_color = params.optimization.bg_color;
@@ -10279,6 +10299,168 @@ namespace lfs::training {
         return skybox_bg_buffer_;
     }
 
+    float Trainer::equirect_rotation_locked() const {
+        if (params_.optimization.bg_equirect_auto_rotation &&
+            equirect_rotation_estimated_.load(std::memory_order_acquire))
+            return equirect_estimated_rotation_.load(std::memory_order_relaxed);
+        return params_.optimization.bg_equirect_rotation;
+    }
+
+    float Trainer::equirect_background_rotation() const {
+        std::lock_guard lock(params_mutex_);
+        return equirect_rotation_locked();
+    }
+
+    std::optional<Trainer::EquirectBackgroundView> Trainer::equirect_background_view() const {
+        std::lock_guard lock(params_mutex_);
+        const auto& opt = params_.optimization;
+        if (opt.bg_mode != lfs::core::param::BackgroundMode::Equirectangular || opt.bg_image_path.empty())
+            return std::nullopt;
+        return EquirectBackgroundView{.path = opt.bg_image_path, .rotation_degrees = equirect_rotation_locked()};
+    }
+
+    lfs::core::Tensor Trainer::get_equirect_background_for_camera(const lfs::core::Camera& camera,
+                                                                  lfs::core::Tensor& buffer,
+                                                                  const int width, const int height) {
+        using namespace lfs::core;
+        if (!bg_image_base_.is_valid() || bg_image_base_.ndim() != 3 || bg_image_base_.shape()[0] != 3)
+            return {};
+        auto view = background_ray_camera(camera, params_.optimization.gut);
+        if (width > 0 && height > 0)
+            scale_background_ray_camera(view, width, height);
+        const TensorShape shape{3, static_cast<size_t>(view.height), static_cast<size_t>(view.width)};
+        const cudaStream_t stream = getCurrentCUDAStream();
+        if (!buffer.is_valid() || buffer.device() != Device::CUDA || buffer.shape() != shape ||
+            buffer.dtype() != DataType::Float32 || !buffer.is_contiguous())
+            buffer = Tensor::empty(shape, Device::CUDA, DataType::Float32);
+        buffer.set_stream(stream);
+        camera.world_view_transform().sync_to_stream(stream);
+        bg_image_base_.sync_to_stream(stream);
+        const auto rays = kernels::cache_camera_rays(view, stream);
+        kernels::launch_equirect_background(bg_image_base_.ptr<float>(),
+                                            static_cast<int>(bg_image_base_.shape()[2]),
+                                            static_cast<int>(bg_image_base_.shape()[1]), view,
+                                            equirect_background_rotation(), buffer.ptr<float>(), stream);
+        return buffer;
+    }
+
+    void Trainer::estimate_equirect_background_rotation() {
+        using namespace lfs::core;
+        equirect_rotation_estimated_.store(false, std::memory_order_release);
+        const auto opt = getParams().optimization;
+        if (opt.bg_mode != param::BackgroundMode::Equirectangular || !opt.bg_equirect_auto_rotation)
+            return;
+        if (!bg_image_base_.is_valid() || !train_dataset_)
+            return;
+        equirect_rotation_attempted_ = true;
+        const auto& cameras = train_dataset_->get_cameras();
+        std::vector<std::shared_ptr<Camera>> masked;
+        for (const auto& cam : cameras)
+            if (cam && cam->has_mask())
+                masked.push_back(cam);
+        if (masked.empty()) {
+            LOG_WARN("Equirectangular background: no masks to estimate the panorama rotation from; using {:.1f} deg. "
+                     "Set the rotation by hand if the panorama does not line up.",
+                     opt.bg_equirect_rotation);
+            return;
+        }
+
+        // A staged initialization has not configured the image cache yet, and the views below load through it.
+        (void)lfs::io::CacheLoader::getInstance(params_.dataset.loading_params.use_cpu_memory);
+        const auto started = std::chrono::steady_clock::now();
+        const auto pano_host = bg_image_base_.cpu().contiguous();
+        const EquirectPanoramaView pano{.chw = pano_host.ptr<float>(),
+                                        .width = static_cast<int>(pano_host.shape()[2]),
+                                        .height = static_cast<int>(pano_host.shape()[1])};
+        constexpr size_t kMaxFrames = 32;
+        constexpr size_t kSamplesPerFrame = 4000;
+        constexpr size_t kMinSkyPixels = 2000;
+        const size_t frame_step = std::max<size_t>(1, masked.size() / kMaxFrames);
+        std::vector<EquirectYawFrame> frames;
+        for (size_t i = 0; i < masked.size() && frames.size() < kMaxFrames; i += frame_step) {
+            auto& cam = *masked[i];
+            try {
+                // The mask keeps the scene (1) and drops the background seen through it (0).
+                const auto mask = cam.load_mask_file(cam.mask_path(), params_.dataset.resize_factor,
+                                                     params_.dataset.max_width, opt.invert_masks,
+                                                     opt.mask_threshold, true, true)
+                                      .to(DataType::Float32)
+                                      .cpu()
+                                      .contiguous();
+                // Undistorted like the mask; the camera itself leaves that to the image loader.
+                const auto image = cam.load_and_get_image(params_.dataset.resize_factor, params_.dataset.max_width,
+                                                          false, false,
+                                                          [&cam](ImageLoadParams load) {
+                                                              if (cam.is_undistort_prepared())
+                                                                  load.undistort = &cam.undistort_params();
+                                                              return load_image_cached(load);
+                                                          })
+                                       .to(DataType::Float32)
+                                       .cpu()
+                                       .contiguous();
+                if (image.ndim() != 3 || image.shape()[0] < 3)
+                    continue;
+                const int h = static_cast<int>(image.shape()[1]);
+                const int w = static_cast<int>(image.shape()[2]);
+                if (mask.numel() != static_cast<size_t>(w) * static_cast<size_t>(h))
+                    continue;
+                const float* m = mask.ptr<float>();
+                std::vector<int> sky;
+                for (int p = 0; p < w * h; ++p)
+                    if (m[p] < 0.5f)
+                        sky.push_back(p);
+                if (sky.size() < kMinSkyPixels)
+                    continue;
+
+                auto view = background_ray_camera(cam, opt.gut);
+                scale_background_ray_camera(view, w, h);
+                const auto w2c_host = cam.world_view_transform().cpu().contiguous();
+                const float* w2c = w2c_host.ptr<float>();
+                const float* rgb = image.ptr<float>();
+                const size_t plane = static_cast<size_t>(w) * static_cast<size_t>(h);
+                const size_t stride = std::max<size_t>(1, sky.size() / kSamplesPerFrame);
+                EquirectYawFrame frame;
+                for (size_t k = 0; k < sky.size(); k += stride) {
+                    const int p = sky[k];
+                    float ray[3];
+                    if (!kernels::calibrated_camera_ray(view, p % w, p / w, ray))
+                        continue; // the lens sees nothing there
+                    float dir[3];
+                    background_equirect::data_direction(w2c, ray, dir);
+                    frame.directions.insert(frame.directions.end(), {dir[0], dir[1], dir[2]});
+                    frame.luminance.push_back((rgb[p] + rgb[plane + p] + rgb[2 * plane + p]) / 3.0f);
+                }
+                frames.push_back(std::move(frame));
+            } catch (const std::exception& e) {
+                LOG_DEBUG("Equirectangular rotation estimate skipped a view: {}", e.what());
+            }
+        }
+
+        const auto estimate = estimate_equirect_yaw(pano, frames);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - started)
+                            .count();
+        if (!estimate) {
+            LOG_WARN("Equirectangular background: no masked view had enough background to estimate the panorama "
+                     "rotation; using {:.1f} deg",
+                     opt.bg_equirect_rotation);
+            return;
+        }
+        if (!estimate->confident) {
+            LOG_WARN("Equirectangular background: rotation estimate {:.1f} deg is not confident (correlation {:.2f}, "
+                     "runner-up {:.2f}, {} views); using {:.1f} deg. Set the rotation by hand if the panorama does "
+                     "not line up.",
+                     estimate->degrees, estimate->score, estimate->runner_up, estimate->frames,
+                     opt.bg_equirect_rotation);
+            return;
+        }
+        equirect_estimated_rotation_.store(estimate->degrees, std::memory_order_relaxed);
+        equirect_rotation_estimated_.store(true, std::memory_order_release);
+        LOG_INFO("Equirectangular background: estimated panorama rotation {:.1f} deg (correlation {:.2f}, runner-up "
+                 "{:.2f}, {} views, {} ms)",
+                 estimate->degrees, estimate->score, estimate->runner_up, estimate->frames, ms);
+    }
+
     Trainer::RetryDecision Trainer::classify_forward_retry(
         const lfs::Error& forward_error,
         MutationStamp /*stamp*/,
@@ -10832,6 +11014,13 @@ namespace lfs::training {
                     bg_image = get_background_image_for_camera(
                         coarse_active ? coarse_stage.width : cam->image_width(),
                         coarse_active ? coarse_stage.height : cam->image_height());
+                } else if (eff_bg_mode == lfs::core::param::BackgroundMode::Equirectangular) {
+                    LFS_VRAM_SCOPE("train.equirect_background");
+                    LOG_VRAM_DIFF("train.equirect_background");
+                    bg_image = get_equirect_background_for_camera(
+                        *cam, equirect_bg_buffer_,
+                        coarse_active ? coarse_stage.width : 0,
+                        coarse_active ? coarse_stage.height : 0);
                 } else if (eff_bg_mode == lfs::core::param::BackgroundMode::Random) {
                     LFS_VRAM_SCOPE("train.random_background");
                     LOG_VRAM_DIFF("train.random_background");
@@ -15472,6 +15661,8 @@ namespace lfs::training {
                                       step_params.bg_color[0] == 0.0f && step_params.bg_color[1] == 0.0f &&
                                       step_params.bg_color[2] == 0.0f)) {
                                     skybox_->render(*cam_to_use, timelapse_bg_image);
+                                } else if (step_params.bg_mode == lfs::core::param::BackgroundMode::Equirectangular) {
+                                    timelapse_bg_image = get_equirect_background_for_camera(*cam_to_use, timelapse_bg_image);
                                 }
                                 if (step_params.gut) {
                                     rendered_timelapse_output = gsplat_rasterize(*cam_to_use, strategy_->get_model(), background_,

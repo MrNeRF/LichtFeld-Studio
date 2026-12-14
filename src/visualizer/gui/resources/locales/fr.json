@@ -842,6 +842,7 @@
     "options.bg.image": "Image",
     "options.bg.random": "Aléatoire",
     "options.bg.skybox": "Skysphere",
+    "options.bg.equirectangular": "Équirectangulaire",
     "button.clear": "Effacer",
     "button.switch_edit_mode": "Mode Édition",
     "tooltip": {
@@ -855,6 +856,8 @@
       "bg_image_path": "Une image de fond personnalisée pour l'entraînement. Utilisez-la quand la scène doit être optimisée par rapport à une plaque de fond connue.",
       "bg_image_browse": "Rechercher une image de fond",
       "bg_image_clear": "Effacer l'image de fond sélectionnée",
+      "bg_equirect_auto_rotation": "Trouve la rotation du panorama au début de l'entraînement en comparant les pixels d'arrière-plan masqués des photos au panorama. Nécessite des masques ; désactivez pour régler la rotation à la main.",
+      "bg_equirect_rotation": "Rotation du panorama autour de l'axe vertical, en degrés. Identique à la rotation de l'environnement de la vue, pour que la vue affiche le panorama là où l'entraînement l'utilise.",
       "eval_mask": "Sélectionne les pixels évalués : un maillage, une boîte, la boîte de recadrage, un dossier de masques, une plage de profondeur, des points ou un splat. L'entraînement n'est pas modifié.",
       "eval_mask_report": "Ensemble de pixels dont les scores vont dans metrics.csv, le journal et ce panneau. Chaque ensemble évalué a sa propre entrée dans per_image_metrics.json.",
       "eval_mask_report_mask": "Évalue aussi les pixels à l'intérieur du masque d'évaluation, à partir du même rendu.",
@@ -904,7 +907,8 @@
           "modulation": "Fait varier un fond RGB uni avec des couleurs sinusoïdales au fil des étapes. Utilisez-le pour éviter qu'une zone vide/transparente se fixe sur une seule couleur, sans bruit complet.",
           "image": "Utilise l'image de fond choisie. Idéal quand l'entraînement doit correspondre à une plaque de fond connue.",
           "random": "Génère un bruit RGB par pixel à chaque étape. Utilisez-le pour empêcher fortement les régions transparentes de s'adapter à un fond fixe.",
-          "skybox": "Apprend une skysphere lisse à partir de la direction des rayons derrière la scène. Utilisez-la pour les captures en extérieur afin que le ciel et l'arrière-plan lointain soient modélisés par la skysphere plutôt que par des splats flottants."
+          "skybox": "Apprend une skysphere lisse à partir de la direction des rayons derrière la scène. Utilisez-la pour les captures en extérieur afin que le ciel et l'arrière-plan lointain soient modélisés par la skysphere plutôt que par des splats flottants.",
+          "equirectangular": "Utilise l'image sélectionnée comme panorama 2:1 derrière la scène, échantillonné le long du rayon caméra de chaque pixel. À utiliser quand l'environnement réel est connu, par exemple la skybox d'une scène synthétique, pour que les splats n'aient pas à modéliser ce qui se voit par les fenêtres."
         },
         "resize_factor": {
           "1": "Entraîner à la résolution originale d'image",
@@ -2277,6 +2281,8 @@
     "bg_image": "Image:",
     "bg_image_browse": "Parcourir...",
     "bg_image_clear": "Effacer",
+    "bg_equirect_auto_rotation": "Rotation auto :",
+    "bg_equirect_rotation": "Rotation :",
     "ppisp": "PPISP:",
     "pose_opt": "Affinage des poses :",
     "calibration_correction": "Correction de calibration :",

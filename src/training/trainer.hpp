@@ -537,6 +537,15 @@ namespace lfs::training {
         [[nodiscard]] SkyboxNotice skybox_notice() const noexcept {
             return skybox_notice_.load(std::memory_order_acquire);
         }
+        struct EquirectBackgroundView {
+            std::filesystem::path path;
+            // Yaw in degrees (viewport environment rotation convention): the startup estimate while
+            // bg_equirect_auto_rotation is on and it succeeded, else bg_equirect_rotation.
+            float rotation_degrees = 0.0f;
+        };
+        // The panorama the equirectangular background trains against; nullopt in any other background mode.
+        [[nodiscard]] std::optional<EquirectBackgroundView> equirect_background_view() const;
+        [[nodiscard]] float equirect_background_rotation() const;
         // Thread-safe host snapshot of the learned skysphere coefficients for viewport rendering.
         [[nodiscard]] std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox_snapshot() const;
         [[nodiscard]] lfs::core::SkyboxShellOptions export_shell_options() const;
@@ -727,6 +736,16 @@ namespace lfs::training {
         void release_training_transient_state_at_boundary();
 
         lfs::core::Tensor get_random_background_for_camera(int width, int height, int iteration);
+
+        // --bg-mode equirectangular: the panorama in bg_image_base_ sampled along each pixel's world ray of `camera`,
+        // into `buffer` (reused when its shape fits), at width x height or the camera's own size when they are 0. Empty
+        // when no panorama is loaded.
+        lfs::core::Tensor get_equirect_background_for_camera(const lfs::core::Camera& camera,
+                                                             lfs::core::Tensor& buffer,
+                                                             int width = 0, int height = 0);
+        // Estimates the panorama yaw from sky-masked training views for bg_equirect_auto_rotation.
+        void estimate_equirect_background_rotation();
+        [[nodiscard]] float equirect_rotation_locked() const; // caller holds params_mutex_
 
         BackgroundSH& ensure_skybox();
         void publish_skybox_snapshot(const std::optional<lfs::core::SkyboxShellBounds>& shell_bounds = std::nullopt);
@@ -1142,6 +1161,10 @@ namespace lfs::training {
         uint64_t bg_image_cache_clock_ = 0;
         lfs::core::Tensor random_bg_buffer_{};         // Reusable buffer for random background
         lfs::core::Tensor solid_penalty_grad_alpha_{}; // Reusable [H, W] buffer for SolidColor penalty
+        lfs::core::Tensor equirect_bg_buffer_{}; // Reusable [3, H, W] panorama background for training views
+        std::atomic<float> equirect_estimated_rotation_{0.0f};
+        std::atomic<bool> equirect_rotation_estimated_{false};
+        bool equirect_rotation_attempted_ = false; // reset when bg_image_path changes
         // --bg-mode skybox: the learned sky and its reusable [3, H, W] renders for training and evaluation.
         std::unique_ptr<BackgroundSH> skybox_;
         std::atomic<SkyboxState> skybox_state_{SkyboxState::Off};

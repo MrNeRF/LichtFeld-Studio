@@ -26,6 +26,12 @@ namespace lfs::training::kernels {
 
 namespace lfs::training {
 
+    // The rays a background is seen along: the camera's intrinsics, and the calibration of a lens it renders through
+    // in GUT's (gut_lens_domain) or FastGS's lens domain. Shared by the skysphere and the equirectangular background.
+    [[nodiscard]] kernels::BackgroundShCamera background_ray_camera(const lfs::core::Camera& camera, bool gut_lens_domain);
+    // The same view at another resolution. Lens limits are angles or normalized radii, so they stay.
+    void scale_background_ray_camera(kernels::BackgroundShCamera& view, int width, int height);
+
     struct BackgroundSHConfig {
         float lr_dc = 0.005f;
         float lr_rest = 0.0015f;

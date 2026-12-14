@@ -2218,6 +2218,8 @@ class BackgroundMode(enum.Enum):
 
     SKYSPHERE = 4
 
+    EQUIRECTANGULAR = 5
+
 class OptimizationParams:
     def __init__(self) -> None: ...
 
@@ -2776,6 +2778,20 @@ class OptimizationParams:
 
     @bg_image_path.setter
     def bg_image_path(self, arg: str, /) -> None: ...
+
+    @property
+    def bg_equirect_rotation(self) -> float:
+        """Equirectangular background yaw in degrees (viewport environment rotation convention)"""
+
+    @bg_equirect_rotation.setter
+    def bg_equirect_rotation(self, arg: float, /) -> None: ...
+
+    @property
+    def bg_equirect_auto_rotation(self) -> bool:
+        """Estimate the equirectangular background yaw from sky-masked pixels at training start"""
+
+    @bg_equirect_auto_rotation.setter
+    def bg_equirect_auto_rotation(self, arg: bool, /) -> None: ...
 
     @property
     def random(self) -> bool:

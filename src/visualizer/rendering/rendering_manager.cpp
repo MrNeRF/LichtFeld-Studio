@@ -865,6 +865,11 @@ namespace lfs::vis {
                 syncPreCameraViewProjectionFlagLocked();
             }
             skybox_auto_enabled_on_open_ = false;
+            if (settings_.environment_mode != new_settings.environment_mode ||
+                settings_.environment_map_path != new_settings.environment_map_path ||
+                settings_.environment_rotation_degrees != new_settings.environment_rotation_degrees) {
+                equirect_environment_from_trainer_ = false; // the user took over the environment
+            }
         }
         if (new_settings.orthographic && new_settings.equirectangular) {
             auto projection_settings = new_settings;
@@ -1109,15 +1114,15 @@ namespace lfs::vis {
 
             const auto previous_backend = settings_.raster_backend;
             const bool previous_gut = settings_.gut;
-            if (settings_.environment_map_path != sanitized_settings.environment_map_path) {
-                environment_map_path_ =
-                    std::make_shared<const std::filesystem::path>(sanitized_settings.environment_map_path);
-            }
             // Edits can carry an older snapshot than the rendered frame. Keep
             // live wind displacement in scene units when changing the range.
             const glm::dvec2 wind_displacement =
                 glm::dvec2(settings_.haze_offset_x, settings_.haze_offset_z) *
                 static_cast<double>(settings_.haze_visibility);
+            if (settings_.environment_map_path != sanitized_settings.environment_map_path) {
+                environment_map_path_ =
+                    std::make_shared<const std::filesystem::path>(sanitized_settings.environment_map_path);
+            }
             settings_ = sanitized_settings;
             settings_.haze_mode = std::clamp(settings_.haze_mode, 0, 1);
             settings_.haze_strength = lens_value(settings_.haze_strength, 100.0f, 0.0f, 100.0f);

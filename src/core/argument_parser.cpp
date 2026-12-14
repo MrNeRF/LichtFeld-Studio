@@ -75,7 +75,9 @@ namespace lfs::core::args {
             OptimizationCliBinding{"--export-sky-shell", "export_sky_shell", Bool},
             OptimizationCliBinding{"--no-export-sky-shell", "export_sky_shell", Bool, true},
             OptimizationCliBinding{"--bg-mode", "bg_mode", Enum, false,
-                                   "; values: solidcolor, modulation, image, random, skysphere", "solid_color", "solidcolor"},
+                                   "; values: solidcolor, modulation, image, random, skysphere, equirectangular", "solid_color", "solidcolor"},
+            OptimizationCliBinding{"--bg-equirect-rotation", "bg_equirect_rotation", Float, false,
+                                   "; degrees, disables automatic estimation"},
             OptimizationCliBinding{"--random", "random", Bool},
             OptimizationCliBinding{"--init-num-pts", "init_num_pts", Integer},
             OptimizationCliBinding{"--init-extent", "init_extent", Float},
@@ -392,6 +394,8 @@ namespace {
             return BackgroundMode::Random;
         if (mode == "skysphere")
             return BackgroundMode::Skysphere;
+        if (mode == "equirectangular")
+            return BackgroundMode::Equirectangular;
         return std::nullopt;
     }
 
@@ -940,7 +944,8 @@ namespace {
                                              lfs::core::args::optimization_cli_help("--no-export-sky-shell"), {"no-export-sky-shell"});
             ::args::ValueFlag<std::string> bg_mode(training_group, "mode", lfs::core::args::optimization_cli_help("--bg-mode"), {"bg-mode"});
             ::args::ValueFlag<std::string> bg_color(training_group, "color", "solidcolor background color as #RRGGBB or (R,G,B) with 0-255 channels (default: #000000)", {"bg-color"});
-            ::args::ValueFlag<std::string> bg_image_path(training_group, "path", "Background image path (required when --bg-mode image)", {"bg-image-path"});
+            ::args::ValueFlag<std::string> bg_image_path(training_group, "path", "Background image path (required when --bg-mode image or equirectangular)", {"bg-image-path"});
+            ::args::ValueFlag<float> bg_equirect_rotation(training_group, "degrees", lfs::core::args::optimization_cli_help("--bg-equirect-rotation"), {"bg-equirect-rotation"});
 
             // =============================================================================
             // INITIALIZATION
@@ -1932,7 +1937,7 @@ namespace {
             if (bg_mode) {
                 parsed_bg_mode = parse_bg_mode(::args::get(bg_mode));
                 if (!parsed_bg_mode) {
-                    return std::unexpected("ERROR: --bg-mode must be one of solidcolor, modulation, image, random, or skysphere");
+                    return std::unexpected("ERROR: --bg-mode must be one of solidcolor, modulation, image, random, skysphere, or equirectangular");
                 }
             }
 
@@ -1944,9 +1949,10 @@ namespace {
                 }
             }
 
-            if (parsed_bg_mode == lfs::core::param::BackgroundMode::Image &&
+            if ((parsed_bg_mode == lfs::core::param::BackgroundMode::Image ||
+                 parsed_bg_mode == lfs::core::param::BackgroundMode::Equirectangular) &&
                 (!bg_image_path || ::args::get(bg_image_path).empty())) {
-                return std::unexpected("ERROR: --bg-image-path is required when --bg-mode image");
+                return std::unexpected("ERROR: --bg-image-path is required when --bg-mode is image or equirectangular");
             }
 
             std::optional<std::vector<size_t>> eval_steps_val;
@@ -2130,6 +2136,9 @@ namespace {
                                         densify_error_map_val = cli_option_present({"--densify-error-map"})
                                                                     ? std::optional<lfs::core::param::DensifyErrorMap>(::args::get(densify_error_map))
                                                                     : std::optional<lfs::core::param::DensifyErrorMap>(),
+                                        bg_equirect_rotation_val = cli_option_present({"--bg-equirect-rotation"})
+                                                                       ? std::optional<float>(::args::get(bg_equirect_rotation))
+                                                                       : std::optional<float>(),
                                         max_screen_share_val = cli_option_present({"--max-screen-share"})
                                                                    ? std::optional<float>(::args::get(max_screen_share))
                                                                    : std::optional<float>(),
@@ -2359,6 +2368,10 @@ namespace {
                 if (bg_image_path_val) {
                     opt.bg_image_path = lfs::core::utf8_to_path(*bg_image_path_val);
                 }
+                if (bg_equirect_rotation_val) {
+                    opt.bg_equirect_rotation = *bg_equirect_rotation_val;
+                    opt.bg_equirect_auto_rotation = false;
+                }
                 setFlag(random_flag, opt.random);
                 setFlag(gut_flag, opt.gut);
                 setFlag(undistort_flag, opt.undistort);
@@ -2507,6 +2520,8 @@ namespace {
                 note_opt("bg_modulation", bg_mode_val.has_value());
                 note_opt("bg_color", bg_color_val.has_value());
                 note_opt("bg_image_path", bg_image_path_val.has_value());
+                note_opt("bg_equirect_rotation", bg_equirect_rotation_val.has_value());
+                note_opt("bg_equirect_auto_rotation", bg_equirect_rotation_val.has_value());
                 note_opt("random", random_flag);
                 note_opt("gut", gut_flag);
                 note_opt("undistort", undistort_flag);

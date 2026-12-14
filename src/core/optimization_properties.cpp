@@ -1219,10 +1219,29 @@ namespace lfs::core::param {
                         {"Modulation", BackgroundMode::Modulation, "training.options.bg.modulation", "modulation"},
                         {"Image", BackgroundMode::Image, "training.options.bg.image", "image"},
                         {"Random", BackgroundMode::Random, "training.options.bg.random", "random"},
-                        {"Skysphere", BackgroundMode::Skysphere, "training.options.bg.skybox", "skysphere"}},
+                        {"Skysphere", BackgroundMode::Skysphere, "training.options.bg.skybox", "skysphere"},
+                        {"Equirectangular", BackgroundMode::Equirectangular, "training.options.bg.equirectangular",
+                         "equirectangular"}},
                        "Background mode")
             .locale("training_params.bg_mode")
             .tooltip("training.tooltip.bg_modulation")
+            .all_strategies()
+            .float_prop(&OptimizationParameters::bg_equirect_rotation,
+                        "bg_equirect_rotation", "Panorama Rotation", d.bg_equirect_rotation, -180.0f, 180.0f,
+                        "Yaw of the equirectangular background in degrees, in the viewport environment rotation "
+                        "convention")
+            .locale("training_params.bg_equirect_rotation")
+            .tooltip("training.tooltip.bg_equirect_rotation")
+            .precision(1)
+            .ui_step(1.0f)
+            .flags(PROP_LIVE_UPDATE)
+            .all_strategies()
+            .bool_prop(&OptimizationParameters::bg_equirect_auto_rotation,
+                       "bg_equirect_auto_rotation", "Auto Panorama Rotation", d.bg_equirect_auto_rotation,
+                       "Estimate the panorama rotation at training start by matching sky-masked pixels "
+                       "against the panorama; needs masks")
+            .locale("training_params.bg_equirect_auto_rotation")
+            .tooltip("training.tooltip.bg_equirect_auto_rotation")
             .all_strategies()
             .build();
     }

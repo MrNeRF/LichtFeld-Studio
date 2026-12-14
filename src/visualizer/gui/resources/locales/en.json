@@ -851,6 +851,7 @@
     "options.bg.image": "Image",
     "options.bg.random": "Random",
     "options.bg.skybox": "Skysphere",
+    "options.bg.equirectangular": "Equirectangular",
     "button.clear": "Clear",
     "button.switch_edit_mode": "Edit Mode",
     "tooltip": {
@@ -864,6 +865,8 @@
       "bg_image_path": "A custom background image for training. Use when the scene should be optimized against a known background plate.",
       "bg_image_browse": "Browse for a background image",
       "bg_image_clear": "Clear the selected background image",
+      "bg_equirect_auto_rotation": "Find the panorama rotation when training starts by matching the masked-out background pixels of the photos against the panorama. Needs masks; turn off to set the rotation by hand.",
+      "bg_equirect_rotation": "Rotation of the panorama around the up axis, in degrees. Same as the viewport's environment rotation, so the viewport shows the panorama where training uses it.",
       "eval_mask": "Selects the pixels to evaluate: a mesh, a box, the crop box, a mask folder, a depth range, points or a splat. Training is not affected.",
       "eval_mask_report": "Pixel set whose scores go to metrics.csv, the log and this panel. Every scored set gets its own entry in per_image_metrics.json.",
       "eval_mask_report_mask": "Also scores the pixels inside the evaluation mask, from the same render.",
@@ -913,7 +916,8 @@
           "modulation": "Vary a solid RGB background over training steps using sinusoidal colors. Use when empty or transparent regions should not settle on one fixed color, but full noise would be too aggressive.",
           "image": "Use the selected background image. Best when training should match a known background plate.",
           "random": "Generate a per-pixel RGB noise background each step. Use when you strongly want to prevent transparent regions from fitting any fixed background.",
-          "skybox": "Learn a smooth skysphere from the ray direction behind the scene. Use for outdoor captures, so sky and distant background are modelled by the skysphere instead of by floating splats."
+          "skybox": "Learn a smooth skysphere from the ray direction behind the scene. Use for outdoor captures, so sky and distant background are modelled by the skysphere instead of by floating splats.",
+          "equirectangular": "Use the selected image as a 2:1 panorama behind the scene, sampled along each pixel's camera ray. Use when the real environment is known, for example the skybox of a synthetic scene, so splats do not have to model what is seen through windows."
         },
         "resize_factor": {
           "1": "Train at original image resolution",
@@ -2288,6 +2292,8 @@
     "bg_image": "Image:",
     "bg_image_browse": "Browse...",
     "bg_image_clear": "Clear",
+    "bg_equirect_auto_rotation": "Auto Rotation:",
+    "bg_equirect_rotation": "Rotation:",
     "ppisp": "PPISP:",
     "pose_opt": "Pose Refinement:",
     "calibration_correction": "Calibration Correction:",

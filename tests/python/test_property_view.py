@@ -226,6 +226,15 @@ EXPECTED_NUMBER_ROWS = {
         1.0,
         False,
     ),
+    "bg_equirect_rotation": (
+        "training_params.bg_equirect_rotation",
+        "training.tooltip.bg_equirect_rotation",
+        1,
+        1.0,
+        -180.0,
+        180.0,
+        False,
+    ),
     "depth_loss_weight": (
         "training_params.depth_loss_weight",
         "training.tooltip.depth_loss_weight",
@@ -644,6 +653,10 @@ EXPECTED_CHECKBOX_ROWS = {
         "training_params.export_sky_shell",
         "training.tooltip.export_sky_shell",
     ),
+    "bg_equirect_auto_rotation": (
+        "training_params.bg_equirect_auto_rotation",
+        "training.tooltip.bg_equirect_auto_rotation",
+    ),
     "ppisp": ("training_params.ppisp", "training.tooltip.ppisp"),
     "ppisp_exposure_from_exif": (
         "training_params.ppisp_exposure_from_exif",
@@ -707,6 +720,7 @@ EXPECTED_SELECT_ROWS = {
             (2, "training.options.bg.image"),
             (3, "training.options.bg.random"),
             (4, "training.options.bg.skybox"),
+            (5, "training.options.bg.equirectangular"),
         ),
     ),
     "normal_loss_space": (
@@ -807,13 +821,13 @@ def test_full_migration_inventory_and_schema_are_exact(lf):
     assert property_view.NUMBER_PROPS == tuple(EXPECTED_NUMBER_ROWS)
     assert property_view.BOOL_PROPS == tuple(EXPECTED_CHECKBOX_ROWS)
     assert property_view.SELECT_PROPS == tuple(EXPECTED_SELECT_ROWS)
-    assert len(property_view.MIGRATED_PROP_IDS) == 96
-    assert len(set(property_view.MIGRATED_PROP_IDS)) == 96
+    assert len(property_view.MIGRATED_PROP_IDS) == 98
+    assert len(set(property_view.MIGRATED_PROP_IDS)) == 98
 
     group_info = lf.ui.property_group_info("optimization")
     resolved_runs = property_view.resolve_runs(group_info)
     rendered = tuple(prop for run in resolved_runs for prop in run.prop_ids)
-    assert len(EXPECTED_RENDERED_PROP_IDS) == 132
+    assert len(EXPECTED_RENDERED_PROP_IDS) == 134
     assert len(rendered) == len(set(rendered)) == len(EXPECTED_RENDERED_PROP_IDS)
     assert set(rendered) == EXPECTED_RENDERED_PROP_IDS
 

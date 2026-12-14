@@ -679,6 +679,8 @@ class TrainingPanel(Panel):
             "dep_eval_mask_splat": params.enable_eval and params.eval_mask.startswith("splat:"),
             "dep_eval_green_infill": _green_infill_option_visible(params),
             "dep_bg_skysphere": bg_mode_value == 4,
+            "dep_bg_equirect": bg_mode_value == 5,
+            "dep_bg_equirect_manual": bg_mode_value == 5 and not params.bg_equirect_auto_rotation,
         }
         return bool(conditions.get(str(condition_id), True))
 
@@ -836,7 +838,20 @@ class TrainingPanel(Panel):
         )
         model.bind_func(
             "dep_bg_image",
-            lambda: p() is not None and p().has_params() and p().bg_mode.value == 2,
+            lambda: p() is not None and p().has_params() and p().bg_mode.value in (2, 5),
+        )
+        model.bind_func(
+            "dep_bg_equirect",
+            lambda: p() is not None and p().has_params() and p().bg_mode.value == 5,
+        )
+        model.bind_func(
+            "dep_bg_equirect_manual",
+            lambda: (
+                p() is not None
+                and p().has_params()
+                and p().bg_mode.value == 5
+                and not p().bg_equirect_auto_rotation
+            ),
         )
         model.bind_func(
             "dep_bg_skysphere",

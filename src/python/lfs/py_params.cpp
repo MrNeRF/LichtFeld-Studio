@@ -1517,7 +1517,8 @@ namespace lfs::python {
             .value("MODULATION", BackgroundMode::Modulation)
             .value("IMAGE", BackgroundMode::Image)
             .value("RANDOM", BackgroundMode::Random)
-            .value("SKYSPHERE", BackgroundMode::Skysphere);
+            .value("SKYSPHERE", BackgroundMode::Skysphere)
+            .value("EQUIRECTANGULAR", BackgroundMode::Equirectangular);
 
         nb::class_<PyOptimizationParams>(m, "OptimizationParams")
             .def(nb::init<>())
@@ -1682,6 +1683,16 @@ namespace lfs::python {
                     modify_params([v](auto& p) { p.densify_error_map = v; });
                 },
                 "Densification error map: full SSIM or contrast-structure only")
+            .def_prop_rw(
+                "bg_equirect_rotation",
+                [](PyOptimizationParams& self) { return self.params().bg_equirect_rotation; },
+                [](PyOptimizationParams& self, float v) { self.set("bg_equirect_rotation", nb::cast(v)); },
+                "Equirectangular background yaw in degrees (viewport environment rotation convention)")
+            .def_prop_rw(
+                "bg_equirect_auto_rotation",
+                [](PyOptimizationParams& self) { return self.params().bg_equirect_auto_rotation; },
+                [](PyOptimizationParams& self, bool v) { self.set("bg_equirect_auto_rotation", nb::cast(v)); },
+                "Estimate the equirectangular background yaw from sky-masked pixels at training start")
             .def_prop_rw(
                 "max_screen_share",
                 [](PyOptimizationParams& self) { return self.params().max_screen_share; },
