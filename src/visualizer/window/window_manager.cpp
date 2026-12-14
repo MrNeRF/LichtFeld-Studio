@@ -973,9 +973,10 @@ namespace lfs::vis {
                     ? ResizeIntent::Exact
                     : intent;
             const auto vulkan_resize_intent =
-                effective_intent == ResizeIntent::Interactive
-                    ? VulkanContext::ResizeIntent::Interactive
-                    : VulkanContext::ResizeIntent::Exact;
+                effective_intent == ResizeIntent::Exact
+                    ? VulkanContext::ResizeIntent::Exact
+                    : (isManualResizeActive() ? VulkanContext::ResizeIntent::ManualInteractive
+                                              : VulkanContext::ResizeIntent::Interactive);
             vulkan_context_->notifyFramebufferResized(fbW, fbH, vulkan_resize_intent);
         }
         if (size_changed) {
@@ -1738,7 +1739,11 @@ namespace lfs::vis {
         SDL_GetWindowSize(window_, &manual_resize_start_size_.x, &manual_resize_start_size_.y);
         saveBorderlessRestoreGeometry();
         SDL_CaptureMouse(true);
+        if (vulkan_context_) {
+            vulkan_context_->prepareManualFramebufferResize();
+        }
         lfs::core::events::ui::WindowResizeInteraction{.active = true}.emit();
+        wakeEventLoop();
     }
 
     void WindowManager::updateManualResize() {
@@ -1811,7 +1816,13 @@ namespace lfs::vis {
         manual_resize_edge_ = ResizeEdge::NoEdge;
         SDL_CaptureMouse(false);
         SDL_SetCursor(SDL_GetDefaultCursor());
+        const auto previous_framebuffer_size = framebuffer_size_;
         updateWindowSize("manual-resize-end", ResizeIntent::Exact);
+        if (vulkan_context_ && framebuffer_size_ == previous_framebuffer_size) {
+            // Even a click with no size change can have prepared a padded swapchain.
+            vulkan_context_->notifyFramebufferResized(framebuffer_size_.x, framebuffer_size_.y,
+                                                      VulkanContext::ResizeIntent::Exact);
+        }
         lfs::core::events::ui::WindowResizeInteraction{.active = false}.emit();
         wakeEventLoop();
     }

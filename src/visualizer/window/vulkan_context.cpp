@@ -95,6 +95,12 @@ namespace lfs::vis {
             return std::max({0, grow_x, grow_y});
         }
 
+        [[nodiscard]] bool hasResizeHeadroom(const int width, const int height, const VkExtent2D extent) {
+            return positiveResizeDelta(width, height, extent) == 0 &&
+                   (extent.width > static_cast<std::uint32_t>(width) ||
+                    extent.height > static_cast<std::uint32_t>(height));
+        }
+
         [[nodiscard]] std::uint32_t addResizeHeadroom(const std::uint32_t requested,
                                                       const std::uint32_t max_extent) {
             // Pad both axes during interactive resize so direction changes do not
@@ -987,10 +993,37 @@ namespace lfs::vis {
         return true;
     }
 
+    void VulkanContext::prepareManualFramebufferResize() {
+        if (!kUseResizeHeadroom || transparent_surface_ || swapchain_present_scaling_enabled_ ||
+            !framebufferFitsSwapchainExtent()) {
+            return;
+        }
+
+        const auto support = querySwapchainSupport(physical_device_);
+        const auto scaling = queryPresentScalingCapabilities(choosePresentMode(support.present_modes));
+        if (!scaling ||
+            !hasResizeHeadroom(framebuffer_width_, framebuffer_height_,
+                               chooseSwapchainExtent(support.capabilities, framebuffer_width_, framebuffer_height_,
+                                                     true, &*scaling))) {
+            return;
+        }
+
+        // Reserve drawable pixels before the first drag delta exposes them.
+        framebuffer_resize_allow_headroom_ = true;
+        framebuffer_resize_exact_after_interactive_ = false;
+        framebuffer_resize_deferred_ = false;
+        framebuffer_resize_requires_recreate_ = false;
+        framebuffer_resized_ = true;
+    }
+
     void VulkanContext::notifyFramebufferResized(const int width,
                                                  const int height,
                                                  const ResizeIntent intent) {
         const bool exact_resize = intent == ResizeIntent::Exact;
+        const bool manual_resize = intent == ResizeIntent::ManualInteractive;
+        if (exact_resize) {
+            framebuffer_resize_allow_headroom_ = false;
+        }
         const bool exact_extent_mismatch =
             exact_resize &&
             swapchain_ != VK_NULL_HANDLE &&
@@ -1015,12 +1048,18 @@ namespace lfs::vis {
         }
 
         framebuffer_resize_exact_after_interactive_ =
-            !exact_resize &&
+            !exact_resize && !manual_resize &&
             (kRecreateExactAfterInteractiveResize ||
              (framebuffer_resize_allow_headroom_ && kRecreateExactAfterResizeHeadroom));
         const bool requires_recreate =
             framebufferResizeRequiresSwapchainRecreate() || exact_extent_mismatch;
-        if (requires_recreate) {
+        if (manual_resize && swapchain_present_scaling_enabled_ && !framebufferFitsSwapchainExtent()) {
+            // If the drag outgrows the reserved image, resume painting at the
+            // new extent without waiting for a quiet interval.
+            framebuffer_resize_deferred_ = false;
+            framebuffer_resize_requires_recreate_ = false;
+            framebuffer_resized_ = true;
+        } else if (requires_recreate) {
             deferSwapchainResizeRecreate(requires_recreate, framebuffer_resize_allow_headroom_);
         } else {
             framebuffer_resize_deferred_ = false;
@@ -1390,7 +1429,9 @@ namespace lfs::vis {
         VkRenderingInfo rendering_info{};
         rendering_info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
         rendering_info.renderArea.offset = {0, 0};
-        rendering_info.renderArea.extent = render_extent;
+        // The presented padding may become visible before the next layout frame.
+        // Both attachments cover the swapchain extent; GUI drawing still uses render_extent.
+        rendering_info.renderArea.extent = swapchain_present_scaling_enabled_ ? swapchain_extent_ : render_extent;
         rendering_info.layerCount = 1;
         rendering_info.colorAttachmentCount = 1;
         rendering_info.pColorAttachments = &color_attachment;
@@ -4706,12 +4747,17 @@ namespace lfs::vis {
         if (add_resize_headroom) {
             present_scaling_capabilities = queryPresentScalingCapabilities(present_mode);
         }
-        const bool use_present_scaling = present_scaling_capabilities.has_value();
-        const VkExtent2D extent = chooseSwapchainExtent(support.capabilities,
-                                                        framebuffer_width,
-                                                        framebuffer_height,
-                                                        add_resize_headroom,
-                                                        use_present_scaling ? &*present_scaling_capabilities : nullptr);
+        VkExtent2D extent = chooseSwapchainExtent(support.capabilities,
+                                                  framebuffer_width,
+                                                  framebuffer_height,
+                                                  add_resize_headroom,
+                                                  present_scaling_capabilities ? &*present_scaling_capabilities : nullptr);
+        const bool use_present_scaling = present_scaling_capabilities &&
+                                         hasResizeHeadroom(framebuffer_width, framebuffer_height, extent);
+        if (present_scaling_capabilities && !use_present_scaling) {
+            extent = chooseSwapchainExtent(support.capabilities, framebuffer_width, framebuffer_height,
+                                           false, nullptr);
+        }
         if (extent.width == 0 || extent.height == 0) {
             // Surface reports zero extent (window minimized); skip creation and retry next frame.
             last_error_.clear();

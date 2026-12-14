@@ -67,6 +67,7 @@ namespace lfs::vis {
     public:
         enum class ResizeIntent {
             Interactive,
+            ManualInteractive,
             Exact,
         };
 
@@ -87,6 +88,7 @@ namespace lfs::vis {
         }
         void setSceneRuntimeOwnership(bool owns) { owns_scene_runtimes_ = owns; }
         LFS_VIS_API void shutdown();
+        void prepareManualFramebufferResize();
         void notifyFramebufferResized(int width, int height, ResizeIntent intent = ResizeIntent::Exact);
         [[nodiscard]] bool hasPendingSwapchainResize() const {
             if (rendererTerminalState() != RendererTerminalState::Running)
