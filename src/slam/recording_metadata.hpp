@@ -57,6 +57,14 @@ namespace lfs::slam {
         double fallback_fps = 30.0, std::stop_token stop = {},
         std::span<const double> panorama_frame_times = {});
 
+    [[nodiscard]] std::vector<std::filesystem::path> resolveRecordingVideoPaths(
+        const std::vector<std::filesystem::path>& paths, CameraVendor vendor, std::stop_token stop = {});
+
+    [[nodiscard]] std::filesystem::path potentialSplitInsvCompanionPath(const std::filesystem::path& primary);
+
+    [[nodiscard]] std::filesystem::path recordingTrackPath(const nlohmann::json& track,
+                                                           const std::filesystem::path& default_path);
+
     [[nodiscard]] RecordingPreviewInfo recordingPreviewInfo(const RecordingMetadata& metadata);
 
     RecordingMetadata readRecordingMetadata(const std::filesystem::path& video,

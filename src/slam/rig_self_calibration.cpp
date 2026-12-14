@@ -298,7 +298,10 @@ namespace lfs::slam {
 
             double duration = std::numeric_limits<double>::infinity();
             for (unsigned lens = 0; lens < 2; ++lens) {
-                reader.cameras[lens].path = options.video;
+                const auto& track = metadata.report.at("video_tracks").at(lens);
+                reader.cameras[lens].path = recordingTrackPath(track, options.video);
+                if (const auto offset = track.find("source_to_rig_offset_ns"); offset != track.end())
+                    reader.cameras[lens].source_to_rig_offset_ns = offset->get<int64_t>();
                 reader.cameras[lens].video_stream_index = stream_indices[lens];
                 reader.cameras[lens].metadata_format = RigMetadataFormat::None;
                 for (const auto& track : metadata.report.at("video_tracks")) {

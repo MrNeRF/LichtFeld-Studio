@@ -211,6 +211,7 @@ namespace lfs::slam {
         };
         struct VideoProbe {
             VideoStamp stamp;
+            std::optional<VideoStamp> companion_stamp;
             RecordingMetadata metadata;
             std::string telemetry_json;
         };
@@ -242,10 +243,15 @@ namespace lfs::slam {
             std::map<std::filesystem::path, std::shared_ptr<const VideoProbe>> probed_by_path;
             const auto read_clip = [&](const std::filesystem::path& input) {
                 const auto stamp = videoStamp(input);
+                const auto companion = vendor == CameraVendor::Auto || vendor == CameraVendor::Insta360
+                                           ? potentialSplitInsvCompanionPath(input)
+                                           : std::filesystem::path{};
+                const auto companion_stamp = companion.empty() ? std::nullopt : videoStamp(companion);
                 std::shared_ptr<const VideoProbe> probe;
                 if (previous && stamp) {
                     const auto cached = previous->video_probes.find(input);
-                    if (cached != previous->video_probes.end() && cached->second->stamp == *stamp)
+                    if (cached != previous->video_probes.end() && cached->second->stamp == *stamp &&
+                        cached->second->companion_stamp == companion_stamp)
                         probe = cached->second;
                 }
                 if (!probe) {
@@ -265,14 +271,15 @@ namespace lfs::slam {
                         clip.report.erase(it);
                     }
                     probe = std::make_shared<const VideoProbe>(
-                        VideoProbe{stamp.value_or(VideoStamp{}), std::move(clip), std::move(telemetry)});
+                        VideoProbe{stamp.value_or(VideoStamp{}), companion_stamp, std::move(clip), std::move(telemetry)});
                 }
-                if (stamp && stamp == videoStamp(input))
+                if (stamp && stamp == videoStamp(input) &&
+                    (companion.empty() || companion_stamp == videoStamp(companion)))
                     video_probes.emplace(input, probe);
                 probed_by_path.emplace(input, probe);
                 return probe->metadata;
             };
-            auto meta = readMultiVideoMetadata(video_paths, vendor, {}, read_clip);
+            auto meta = readMultiVideoMetadata(video_paths, vendor, stop, read_clip);
             auto& report = meta.report;
             std::vector<std::filesystem::path> active_video_paths;
             if (report.contains("video_paths") && report.at("video_paths").is_array()) {
@@ -398,7 +405,8 @@ namespace lfs::slam {
 
     namespace {
 
-        std::vector<std::filesystem::path> expandVideoPaths(const std::vector<std::filesystem::path>& paths) {
+        std::vector<std::filesystem::path> expandVideoPaths(const std::vector<std::filesystem::path>& paths,
+                                                            const CameraVendor vendor, const std::stop_token stop) {
             if (paths.empty())
                 throw std::invalid_argument("CaptureSource::open requires at least one path");
             std::vector<std::filesystem::path> expanded;
@@ -426,7 +434,7 @@ namespace lfs::slam {
             }
             if (expanded.empty())
                 throw std::invalid_argument("No supported video files found in the selected paths");
-            return expanded;
+            return resolveRecordingVideoPaths(expanded, vendor, stop);
         }
 
     } // namespace
@@ -451,7 +459,7 @@ namespace lfs::slam {
             throw std::invalid_argument(LOC("capture.err_panorama_source"));
         if (impl_->kind != CaptureSourceKind::Video)
             throw std::invalid_argument("Rebuilding a video source requires a video CaptureSource");
-        auto expanded = expandVideoPaths(paths);
+        auto expanded = expandVideoPaths(paths, impl_->video_vendor, stop);
         auto next = std::make_unique<Impl>();
         next->initVideos(expanded, expanded.front(), impl_->video_vendor, impl_.get(), stop);
         return std::shared_ptr<CaptureSource>(new CaptureSource(std::move(next)));
@@ -550,7 +558,7 @@ namespace lfs::slam {
 
         std::error_code dir_ec;
         if (lfs::core::native_fs::is_directory(path, dir_ec)) {
-            const auto discovered = lfs::core::discover_slam_video_files(path);
+            const auto discovered = resolveRecordingVideoPaths(lfs::core::discover_slam_video_files(path), vendor, stop);
             if (!discovered.empty()) {
                 impl->initVideos(discovered, discovered.size() == 1 ? discovered.front() : path, vendor, nullptr, stop);
                 return std::shared_ptr<CaptureSource>(new CaptureSource(std::move(impl)));
@@ -582,7 +590,8 @@ namespace lfs::slam {
         }
 
         // Video (monocular or dual-fisheye recording such as .mp4/.mov/.insv/.osv).
-        impl->initVideos({path}, path, vendor, nullptr, stop);
+        const auto videos = resolveRecordingVideoPaths({path}, vendor, stop);
+        impl->initVideos(videos, videos.front(), vendor, nullptr, stop);
         return std::shared_ptr<CaptureSource>(new CaptureSource(std::move(impl)));
     }
 
@@ -593,7 +602,7 @@ namespace lfs::slam {
         if (paths.size() == 1)
             return CaptureSource::open(paths.front(), vendor, stop);
 
-        const auto expanded = expandVideoPaths(paths);
+        const auto expanded = expandVideoPaths(paths, vendor, stop);
         if (expanded.size() == 1)
             return CaptureSource::open(expanded.front(), vendor, stop);
 
@@ -1098,8 +1107,12 @@ namespace lfs::slam {
                         if (progress)
                             progress(done, total);
                     };
+                    const auto probe = impl_->video_probes.find(clip.path);
+                    const auto video_path = probe == impl_->video_probes.end()
+                                                ? clip.path
+                                                : recordingTrackPath(probe->second->metadata.report.at("video_tracks").at(l), clip.path);
                     extractNativeVideoFrames(
-                        clip.path, stream_opt, VideoColorMatrix::SoftwareDefault, std::move(reqs),
+                        video_path, stream_opt, VideoColorMatrix::SoftwareDefault, std::move(reqs),
                         [&](uint64_t fid, const core::Tensor& rgb) {
                             if ((cancel && cancel()) || !rgb.is_valid())
                                 return;

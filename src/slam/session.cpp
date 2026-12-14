@@ -3523,6 +3523,12 @@ namespace lfs::slam {
                 }
             }
         }
+        if (!options.videos.empty()) {
+            options.videos = resolveRecordingVideoPaths(options.videos, options.camera_vendor);
+            options.video = options.videos.front();
+        } else {
+            options.video = resolveRecordingVideoPaths({options.video}, options.camera_vendor).front();
+        }
         if (options.processing_width < 640 || options.processing_width > 2560 || !std::isfinite(options.target_fps) || options.target_fps < 1 || options.target_fps > 60)
             throw std::invalid_argument("Tracking width must be 640-2560 and frame rate 1-60");
         if (options.rig_face_size < 256 || options.rig_face_size > 1536)

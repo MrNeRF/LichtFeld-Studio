@@ -747,7 +747,10 @@ namespace lfs::slam {
                 reader.reverse_packed_lenses = entry.metadata->packed_fisheye->reverse_lenses;
             }
             for (unsigned lens = 0; lens < 2; ++lens) {
-                reader.cameras[lens].path = entry.path;
+                const auto& track = entry.metadata->report.at("video_tracks").at(lens);
+                reader.cameras[lens].path = recordingTrackPath(track, entry.path);
+                if (const auto offset = track.find("source_to_rig_offset_ns"); offset != track.end())
+                    reader.cameras[lens].source_to_rig_offset_ns = offset->get<int64_t>();
                 reader.cameras[lens].video_stream_index = entry.stream_indices[lens];
                 reader.cameras[lens].metadata_format = RigMetadataFormat::None;
             }
@@ -2134,7 +2137,10 @@ namespace lfs::slam {
                         pair[lens].source_pts = frame.cameras[lens].source_pts;
                         pair[lens].source_video_index = frame.source_video_index;
                         pair[lens].source_frame_index = frame.source_frame_index;
-                        pair[lens].source_video_path = frame.source_video_path;
+                        pair[lens].source_video_path = frame.source_video_index < clip_entries.size()
+                                                           ? recordingTrackPath(clip_entries[frame.source_video_index].metadata->report.at("video_tracks").at(lens),
+                                                                                frame.source_video_path)
+                                                           : frame.source_video_path;
                         pair[lens].source_local_timestamp = frame.source_local_timestamp;
                         pair[lens].source_image_width = body.source_width[lens];
                         pair[lens].source_image_height = body.source_height[lens];

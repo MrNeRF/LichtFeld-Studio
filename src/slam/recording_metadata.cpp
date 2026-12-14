@@ -79,6 +79,25 @@ namespace lfs::slam {
             return input && tail == magic;
         }
 
+        std::filesystem::path splitInsvPairedPath(const std::filesystem::path& path, const std::string_view from,
+                                                  const std::string_view to) {
+            auto filename = core::path_to_utf8(path.filename());
+            const auto tag = filename.rfind(from);
+            auto extension = core::path_to_utf8(path.extension());
+            std::ranges::transform(extension, extension.begin(), [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (!filename.starts_with("VID_") || extension != ".insv" || tag == std::string::npos)
+                return {};
+            filename.replace(tag, from.size(), to);
+            return path.parent_path() / core::utf8_to_path(filename);
+        }
+
+        bool isSupportedSplitInsv(const InsvMetadata& metadata) {
+            if (metadata.trailer_version != 3 || !metadata.maker)
+                return false;
+            const auto& model = metadata.maker->camera_type;
+            return model == "Insta360 One2" || model == "Insta360 ONE X2" || model == "Insta360 X3";
+        }
+
         struct ReadBudget {
             std::stop_token stop;
             std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
@@ -88,7 +107,8 @@ namespace lfs::slam {
 
     static RecordingMetadata readRecordingMetadataImpl(const std::filesystem::path& requested_video,
                                                        const CameraVendor vendor, const std::stop_token stop,
-                                                       const bool assume_equirectangular) {
+                                                       const bool assume_equirectangular,
+                                                       const bool probe_companion = false) {
         using nlohmann::json;
         cameraVendorName(vendor); // Validate before any media reads.
         std::filesystem::path video = requested_video;
@@ -233,6 +253,8 @@ namespace lfs::slam {
                 io::video::VideoMetadata color;
                 io::video::readVideoHdrMetadata(stream->codecpar, color);
                 report[camera_image ? "video_tracks" : "auxiliary_video_tracks"].push_back({{"stream_index", i}, {"hdr", color.is_hdr}, {"hdr_type", io::hdrFormatLabel(color.hdr_format)}, {"color_known", color.is_hdr || stream->codecpar->color_trc != AVCOL_TRC_UNSPECIFIED}, {"width", stream->codecpar->width}, {"height", stream->codecpar->height}, {"time_base", {stream->time_base.num, stream->time_base.den}}, {"average_frame_rate", {stream->avg_frame_rate.num, stream->avg_frame_rate.den}}, {"duration_seconds", std::isfinite(duration) && duration > 0 ? duration : 0.0}});
+                if (camera_image && stream->start_time != AV_NOPTS_VALUE)
+                    report["video_tracks"].back()["start_pts"] = stream->start_time;
                 if (const int rotation = io::video::streamDisplayRotation(*stream); rotation != 0)
                     report[camera_image ? "video_tracks" : "auxiliary_video_tracks"].back()["display_rotation"] = rotation;
             }
@@ -272,6 +294,8 @@ namespace lfs::slam {
         }
         if (assume_equirectangular)
             throw std::invalid_argument(LOC("capture.err_panorama_source"));
+        if (probe_companion)
+            return result;
         const bool insta = has_insta_trailer(video);
         if (insta && !dji_tracks.empty())
             throw std::runtime_error("Recording contains conflicting DJI and Insta360 metadata");
@@ -285,6 +309,42 @@ namespace lfs::slam {
             if (result.insta360->maker) {
                 report["product"] = result.insta360->maker->camera_type;
                 report["calibration_profiles"] = result.insta360->maker->calibration_profiles.size();
+                if (isSupportedSplitInsv(*result.insta360) && report["video_tracks"].size() == 1) {
+                    const auto companion_path = potentialSplitInsvCompanionPath(video);
+                    std::error_code companion_ec;
+                    if (!companion_path.empty() && core::native_fs::is_regular_file(companion_path, companion_ec) &&
+                        !has_insta_trailer(companion_path)) {
+                        auto companion = readRecordingMetadataImpl(companion_path, CameraVendor::Auto, stop, false, true);
+                        const auto& tracks = companion.report.at("video_tracks");
+                        if (tracks.size() != 1)
+                            throw std::invalid_argument(LOC("capture.err_rig_source"));
+                        auto& primary = report["video_tracks"].front();
+                        auto secondary = tracks.front();
+                        const auto rate = primary.at("average_frame_rate").get<std::array<int, 2>>();
+                        const double primary_duration = primary.at("duration_seconds").get<double>();
+                        const double secondary_duration = secondary.at("duration_seconds").get<double>();
+                        if (rate[0] <= 0 || rate[1] <= 0 ||
+                            primary.at("average_frame_rate") != secondary.at("average_frame_rate") ||
+                            primary.at("time_base") != secondary.at("time_base") ||
+                            primary.value("start_pts", int64_t{-1}) != 0 ||
+                            secondary.value("start_pts", int64_t{-1}) != 0 ||
+                            primary.at("width") != secondary.at("width") ||
+                            primary.at("height") != secondary.at("height") ||
+                            primary.value("display_rotation", 0) != secondary.value("display_rotation", 0) ||
+                            primary_duration <= 0 || secondary_duration <= 0 ||
+                            std::abs(primary_duration - secondary_duration) > 2.0 * rate[1] / rate[0])
+                            throw std::invalid_argument(LOC("capture.err_rig_source"));
+                        const auto shared_duration = std::min(primary_duration, secondary_duration);
+                        primary["duration_seconds"] = shared_duration;
+                        secondary["duration_seconds"] = shared_duration;
+                        primary["source_path"] = core::path_to_utf8(video);
+                        secondary["source_path"] = core::path_to_utf8(companion_path);
+                        // The synchronized INSV pair uses the same zero-based media clock.
+                        primary["source_to_rig_offset_ns"] = 0;
+                        secondary["source_to_rig_offset_ns"] = 0;
+                        report["video_tracks"].push_back(std::move(secondary));
+                    }
+                }
             }
             report["status"] = "Insta360 lens profiles and sensor metadata loaded. Inter-lens calibration still needs validation before shared-rig tracking.";
             appendRecordingLensReport(result);
@@ -478,9 +538,45 @@ namespace lfs::slam {
         return result;
     }
 
+    std::filesystem::path potentialSplitInsvCompanionPath(const std::filesystem::path& primary) {
+        return splitInsvPairedPath(primary, "_00_", "_10_");
+    }
+
+    std::vector<std::filesystem::path> resolveRecordingVideoPaths(const std::vector<std::filesystem::path>& paths,
+                                                                  const CameraVendor vendor, const std::stop_token stop) {
+        if (vendor != CameraVendor::Auto && vendor != CameraVendor::Insta360)
+            return paths;
+        auto resolved = paths;
+        bool changed = false;
+        for (auto& path : resolved) {
+            const auto primary = splitInsvPairedPath(path, "_10_", "_00_");
+            if (primary.empty() || !core::native_fs::is_regular_file(path) || has_insta_trailer(path) ||
+                !has_insta_trailer(primary))
+                continue;
+            if (isSupportedSplitInsv(readInsvMetadata(primary, {.stop = stop}))) {
+                path = primary;
+                changed = true;
+            }
+        }
+        if (changed) {
+            std::set<std::filesystem::path> seen;
+            std::erase_if(resolved, [&](const auto& path) {
+                std::error_code ec;
+                const auto canonical = core::native_fs::weakly_canonical(path, ec);
+                return !seen.insert(ec ? path.lexically_normal() : canonical).second;
+            });
+        }
+        return resolved;
+    }
+
+    std::filesystem::path recordingTrackPath(const nlohmann::json& track, const std::filesystem::path& default_path) {
+        const auto path = track.find("source_path");
+        return path == track.end() ? default_path : core::utf8_to_path(path->get<std::string>());
+    }
+
     RecordingMetadata readRecordingMetadata(const std::filesystem::path& video, const CameraVendor vendor,
                                             const std::stop_token stop) {
-        return readRecordingMetadataImpl(video, vendor, stop, false);
+        return readRecordingMetadata(video, vendor, stop, std::nullopt, false);
     }
 
     RecordingMetadata readRecordingMetadata(const std::filesystem::path& video, const CameraVendor vendor,
@@ -488,7 +584,10 @@ namespace lfs::slam {
                                             const bool assume_equirectangular) {
         if (assume_equirectangular && (packed || vendor != CameraVendor::Auto || !core::native_fs::is_regular_file(video)))
             throw std::invalid_argument(LOC("capture.err_panorama_source"));
-        auto metadata = readRecordingMetadataImpl(video, vendor, stop, assume_equirectangular);
+        const auto source = !packed && !assume_equirectangular
+                                ? resolveRecordingVideoPaths({video}, vendor, stop).front()
+                                : video;
+        auto metadata = readRecordingMetadataImpl(source, vendor, stop, assume_equirectangular);
         if (!packed)
             return metadata;
 
@@ -558,10 +657,11 @@ namespace lfs::slam {
     }
 
     RecordingMetadata readMultiVideoMetadata(
-        const std::vector<std::filesystem::path>& videos, const CameraVendor vendor, const std::stop_token stop,
+        const std::vector<std::filesystem::path>& requested_videos, const CameraVendor vendor, const std::stop_token stop,
         const std::function<RecordingMetadata(const std::filesystem::path&)>& read_clip) {
         using nlohmann::json;
         cameraVendorName(vendor);
+        const auto videos = resolveRecordingVideoPaths(requested_videos, vendor, stop);
         if (videos.empty())
             throw std::invalid_argument("Choose at least one video file");
         const auto read = [&](const std::filesystem::path& path) {

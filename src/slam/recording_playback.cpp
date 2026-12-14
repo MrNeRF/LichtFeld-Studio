@@ -330,7 +330,9 @@ namespace lfs::slam {
                                 options.reverse_packed_lenses = input->packed->reverse_lenses;
                             }
                             for (size_t i = 0; i < 2; ++i) {
-                                options.cameras[i].path = playback_path;
+                                options.cameras[i].path = recordingTrackPath(tracks[i], playback_path);
+                                if (const auto offset = tracks[i].find("source_to_rig_offset_ns"); offset != tracks[i].end())
+                                    options.cameras[i].source_to_rig_offset_ns = offset->get<int64_t>();
                                 options.cameras[i].video_stream_index = current.stream_indices[i];
                                 // Metadata has already been inspected. Display only needs the
                                 // original container clocks; it never consumes IMU data.
