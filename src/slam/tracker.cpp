@@ -463,13 +463,20 @@ namespace lfs::slam {
                     }
                     const auto resolved_poses = map.resolveTrajectoryPoses();
                     traj.reserve(map.trajectory.size());
+                    bool pending_segment_break = false;
                     for (size_t i = 0; i < map.trajectory.size(); ++i) {
                         const auto& rec = map.trajectory[i];
+                        if (rec.pruned) {
+                            pending_segment_break = pending_segment_break || rec.starts_segment;
+                            continue;
+                        }
+                        const bool starts_seg = pending_segment_break || rec.starts_segment;
+                        pending_segment_break = false;
                         traj.push_back({i, rec.frame_id, rec.clip_id, rec.mono_camera_index, rec.timestamp,
                                         rec.source_local_timestamp, rec.source_pts, rec.source_image_width,
                                         rec.source_image_height, rec.display_rotation, rec.sharpness,
                                         rec.source_image_path, rec.source_mask_path,
-                                        resolved_poses[i], rec.starts_segment});
+                                        resolved_poses[i], starts_seg});
                     }
                 } else {
                     std::unordered_set<uint32_t> dirty_kf_ids;
@@ -496,14 +503,19 @@ namespace lfs::slam {
 
                     std::vector<size_t> dirty_traj;
                     collectDirtyTrajectoryIndices(map, mono_published_trajectory_size, dirty_traj);
+                    const auto resolved_poses = dirty_traj.empty()
+                                                    ? std::vector<engine::SE3>{}
+                                                    : map.resolveTrajectoryPoses();
                     traj.reserve(dirty_traj.size());
                     for (const size_t idx : dirty_traj) {
                         const auto& rec = map.trajectory[idx];
+                        if (rec.pruned)
+                            continue;
                         traj.push_back({idx, rec.frame_id, rec.clip_id, rec.mono_camera_index, rec.timestamp,
                                         rec.source_local_timestamp, rec.source_pts, rec.source_image_width,
                                         rec.source_image_height, rec.display_rotation, rec.sharpness,
                                         rec.source_image_path, rec.source_mask_path,
-                                        map.resolvePose(rec), rec.starts_segment});
+                                        resolved_poses[idx], rec.starts_segment});
                     }
                 }
 
@@ -1483,10 +1495,12 @@ namespace lfs::slam {
         const auto& m = impl_->engine->map();
         std::lock_guard lock(m.mutex);
         out.reserve(m.trajectory.size());
-        for (const auto& rec : m.trajectory) {
-            engine::SE3 pose = rec.cached_pose_cw;
-            if (const auto ref = m.getKeyframe(rec.ref_kf_id); ref && !ref->erased)
-                pose = rec.rel_pose_from_ref * ref->pose_cw;
+        const auto resolved = m.resolveTrajectoryPoses();
+        for (size_t ti = 0; ti < m.trajectory.size(); ++ti) {
+            const auto& rec = m.trajectory[ti];
+            if (rec.pruned)
+                continue;
+            const engine::SE3& pose = resolved[ti];
             if (!pose.R.allFinite() || !pose.t.allFinite())
                 continue;
             out.push_back({rec.frame_id, rec.timestamp, pose.R, pose.t});
@@ -1544,8 +1558,12 @@ namespace lfs::slam {
             if (result.poses_complete) {
                 result.poses.reserve(map.trajectory.size());
                 p.rig_published_poses.clear();
-                for (const auto& rec : map.trajectory) {
-                    const engine::SE3 pose_cw = map.resolvePose(rec);
+                const auto resolved_poses = map.resolveTrajectoryPoses();
+                for (size_t ti = 0; ti < map.trajectory.size(); ++ti) {
+                    const auto& rec = map.trajectory[ti];
+                    if (rec.pruned)
+                        continue;
+                    const engine::SE3& pose_cw = resolved_poses[ti];
                     rig::FramePose fp{rec.frame_id, rec.timestamp, pose_cw.R, pose_cw.center()};
                     p.rig_published_poses[fp.pair_index] = fp;
                     result.poses.push_back(fp);
@@ -1555,9 +1573,16 @@ namespace lfs::slam {
                 std::vector<size_t> candidate_indices;
                 collectDirtyTrajectoryIndices(map, p.rig_published_trajectory_size, candidate_indices);
                 result.poses.reserve(candidate_indices.size());
+                const auto resolved_poses = candidate_indices.empty()
+                                                ? std::vector<engine::SE3>{}
+                                                : map.resolveTrajectoryPoses();
                 for (const size_t idx : candidate_indices) {
                     const auto& rec = map.trajectory[idx];
-                    const engine::SE3 pose_cw = map.resolvePose(rec);
+                    if (rec.pruned) {
+                        p.rig_published_poses.erase(rec.frame_id);
+                        continue;
+                    }
+                    const engine::SE3& pose_cw = resolved_poses[idx];
                     rig::FramePose fp{rec.frame_id, rec.timestamp, pose_cw.R, pose_cw.center()};
                     auto it = p.rig_published_poses.find(fp.pair_index);
                     const bool changed = it == p.rig_published_poses.end() ||

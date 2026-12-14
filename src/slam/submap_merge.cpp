@@ -3,6 +3,7 @@
 #include "submap_merge.hpp"
 
 #include "calibration.hpp"
+#include "colmap_export.hpp"
 #include "engine/optimizer.hpp"
 #include "engine/slam_engine.hpp"
 #include "gpu_service.hpp"
@@ -597,26 +598,66 @@ namespace lfs::slam {
                         uint32_t sub_kf = 0;
                         uint32_t tgt_kf = 0;
                         float score = 0.0f;
+                        size_t sub_ord = 0;
                     };
-                    std::vector<CandPair> candidates;
+                    std::vector<CandPair> raw_candidates;
+                    size_t sub_kf_count = 0;
                     {
-                        std::lock_guard tlock(target_map.mutex);
-                        std::lock_guard slock(sub_map.mutex);
-                        for (const uint32_t sub_id : sub_map.keyframe_order) {
+                        std::scoped_lock lock(target_map.mutex, sub_map.mutex);
+                        sub_kf_count = sub_map.keyframe_order.size();
+                        for (size_t ord = 0; ord < sub_map.keyframe_order.size(); ++ord) {
+                            const uint32_t sub_id = sub_map.keyframe_order[ord];
                             const auto skf = sub_map.getKeyframe(sub_id);
                             if (!skf || skf->observations.empty())
                                 continue;
                             const auto hits = target_map.place_db.query(
                                 skf->place_sig, options.max_place_candidates, options.min_place_score);
                             for (const auto& hit : hits) {
-                                candidates.push_back({sub_id, hit.keyframe_id, hit.score});
+                                raw_candidates.push_back({sub_id, hit.keyframe_id, hit.score, ord});
                             }
                         }
                     }
-                    std::sort(candidates.begin(), candidates.end(),
+                    // Enforce per-keyframe diversity (max 2 hits per sub_kf) and blend global top scores
+                    // with temporally stratified candidates so repetitive facades never starve clip-boundary seams.
+                    std::sort(raw_candidates.begin(), raw_candidates.end(),
                               [](const CandPair& a, const CandPair& b) { return a.score > b.score; });
-                    if (candidates.size() > 24)
-                        candidates.resize(24);
+                    std::vector<CandPair> diverse;
+                    diverse.reserve(raw_candidates.size());
+                    std::unordered_map<uint32_t, size_t> per_sub_count;
+                    std::unordered_map<uint32_t, size_t> per_tgt_count;
+                    for (const auto& c : raw_candidates) {
+                        if (per_sub_count[c.sub_kf] >= 2 || per_tgt_count[c.tgt_kf] >= 4)
+                            continue;
+                        ++per_sub_count[c.sub_kf];
+                        ++per_tgt_count[c.tgt_kf];
+                        diverse.push_back(c);
+                    }
+                    std::vector<CandPair> candidates;
+                    candidates.reserve(96);
+                    std::unordered_set<uint64_t> chosen_pairs;
+                    auto add_cand = [&](const CandPair& c) {
+                        const uint64_t key = (uint64_t(c.sub_kf) << 32) | uint64_t(c.tgt_kf);
+                        if (chosen_pairs.insert(key).second)
+                            candidates.push_back(c);
+                    };
+                    for (size_t i = 0; i < diverse.size() && candidates.size() < 64; ++i)
+                        add_cand(diverse[i]);
+                    if (diverse.size() > 64 && sub_kf_count > 0) {
+                        constexpr size_t kBins = 16;
+                        std::array<std::vector<size_t>, kBins> bins;
+                        for (size_t i = 64; i < diverse.size(); ++i) {
+                            const size_t b = std::min(kBins - 1, (diverse[i].sub_ord * kBins) / sub_kf_count);
+                            if (bins[b].size() < 2)
+                                bins[b].push_back(i);
+                        }
+                        for (const auto& bin : bins) {
+                            for (const size_t idx : bin) {
+                                if (candidates.size() >= 96)
+                                    break;
+                                add_cand(diverse[idx]);
+                            }
+                        }
+                    }
 
                     if (!candidates.empty()) {
                         // 2. Single batched GPU SIFT match across all candidate seam pairs.
@@ -627,8 +668,7 @@ namespace lfs::slam {
                         std::vector<std::shared_ptr<engine::Keyframe>> tgt_kfs_kept;
 
                         {
-                            std::lock_guard tlock(target_map.mutex);
-                            std::lock_guard slock(sub_map.mutex);
+                            std::scoped_lock lock(target_map.mutex, sub_map.mutex);
                             auto register_kf = [&](uint64_t key, const std::shared_ptr<engine::Keyframe>& kf,
                                                    std::vector<std::shared_ptr<engine::Keyframe>>& keep) -> uint32_t {
                                 if (auto it = item_index.find(key); it != item_index.end())
@@ -658,8 +698,7 @@ namespace lfs::slam {
                         const auto matches = matchSiftGpuBatch(batch_items, batch_pairs, mcfg);
 
                         // 3. Geometric Sim(3)/SE(3) verification over candidate pairs.
-                        std::lock_guard tlock(target_map.mutex);
-                        std::lock_guard slock(sub_map.mutex);
+                        std::scoped_lock lock(target_map.mutex, sub_map.mutex);
                         size_t pair_cursor = 0;
                         for (const auto& c : candidates) {
                             const auto skf = sub_map.getKeyframe(c.sub_kf);
@@ -688,8 +727,7 @@ namespace lfs::slam {
 
                 // 4. Fuse submap into target_map under lock: remap IDs, warp poses & landmarks, fuse duplicates.
                 const engine::Sim3 S_ts = best_seam.valid ? best_seam.S_target_from_sub : engine::Sim3{};
-                std::lock_guard tlock(target_map.mutex);
-                std::lock_guard slock(sub_map.mutex);
+                std::scoped_lock lock(target_map.mutex, sub_map.mutex);
 
                 // Register submap's monocular calibrations into target_camera if heterogeneous.
                 std::unordered_map<uint8_t, uint8_t> cam_idx_remap;
@@ -797,9 +835,18 @@ namespace lfs::slam {
                     target_map.updateLandmarkGeometry(*new_lm);
                 }
 
-                // Append transformed trajectory records.
-                for (const auto& rec : sub_map.trajectory) {
-                    const engine::SE3 world_pose = transformPoseBySim3(sub_map.resolvePose(rec), S_ts);
+                // Append transformed trajectory records with remapped tracking anchors.
+                const auto sub_resolved = sub_map.resolveTrajectoryPoses();
+                bool pending_segment_break = true;
+                for (size_t ti = 0; ti < sub_map.trajectory.size(); ++ti) {
+                    const auto& rec = sub_map.trajectory[ti];
+                    if (rec.pruned) {
+                        pending_segment_break = pending_segment_break || rec.starts_segment;
+                        continue;
+                    }
+                    const bool starts_seg = pending_segment_break || rec.starts_segment;
+                    pending_segment_break = false;
+                    const engine::SE3 world_pose = transformPoseBySim3(sub_resolved[ti], S_ts);
                     uint32_t new_ref = 0;
                     if (const auto rit = kf_id_remap.find(rec.ref_kf_id); rit != kf_id_remap.end())
                         new_ref = rit->second;
@@ -808,12 +855,31 @@ namespace lfs::slam {
                         if (const auto cit = cam_idx_remap.find(rec.mono_camera_index); cit != cam_idx_remap.end())
                             new_cam = cit->second;
                     }
+                    std::vector<engine::TrackedPoseAnchor> remapped_anchors;
+                    if (!rec.anchors.empty()) {
+                        remapped_anchors.reserve(rec.anchors.size());
+                        for (const auto& a : rec.anchors) {
+                            uint32_t lid = a.lm_id;
+                            for (int hop = 0; hop < 32; ++hop) {
+                                const auto rep = sub_map.landmark_replacements.find(lid);
+                                if (rep == sub_map.landmark_replacements.end() || rep->second == lid)
+                                    break;
+                                lid = rep->second;
+                            }
+                            if (const auto lit = lm_id_remap.find(lid); lit != lm_id_remap.end()) {
+                                auto copy = a;
+                                copy.lm_id = lit->second;
+                                remapped_anchors.push_back(copy);
+                            }
+                        }
+                    }
                     const engine::TrackedPoseMeta meta{rec.source_local_timestamp, rec.source_pts,
                                                        rec.source_image_width, rec.source_image_height,
                                                        rec.display_rotation, rec.sharpness,
                                                        rec.source_image_path, rec.source_mask_path};
                     target_map.recordTrackedPose(rec.frame_id, rec.timestamp, new_ref, world_pose,
-                                                 rec.starts_segment, rec.clip_id, new_cam, &meta);
+                                                 starts_seg, rec.clip_id, new_cam, &meta,
+                                                 std::move(remapped_anchors));
                 }
 
                 // Append internal provenance links.
@@ -902,7 +968,7 @@ namespace lfs::slam {
 
                 for (const uint32_t kid : touched_kfs)
                     target_map.updateCovisibility(kid);
-                ++target_map.warp_epoch;
+                target_map.advanceWarpEpoch();
                 target_map.bumpGeometryVersion();
 
                 merged_flags[si] = 1;
@@ -995,8 +1061,17 @@ namespace lfs::slam {
                                 target_map.updateLandmarkGeometry(*lm);
                         }
                     }
-                    ++target_map.warp_epoch;
+                    target_map.advanceWarpEpoch();
                     target_map.bumpGeometryVersion();
+                }
+            }
+            if (!stop.stop_requested()) {
+                std::lock_guard lock(target_map.mutex);
+                const auto rstats = target_map.refineTrajectoryAgainstMap(target_camera);
+                if (rstats.total_non_kf > 0) {
+                    LOG_INFO("Merged multi-video non-KF refinement: refined {}/{} (fallback {}), median anchor error {:.2f}px -> {:.2f}px",
+                             rstats.refined, rstats.total_non_kf, rstats.fallback,
+                             rstats.median_err_before_px, rstats.median_err_after_px);
                 }
             }
         }
@@ -1117,7 +1192,9 @@ namespace lfs::slam {
                             vf.preview_rgb.is_valid() ? vf.preview_rgb.cpu().contiguous()
                                                       : vf.rgb.cpu().contiguous();
                         const bool has_rgb = thumb_rgb.is_valid() && thumb_rgb.ndim() == 3 &&
-                                             thumb_rgb.dtype() == core::DataType::UInt8;
+                                             thumb_rgb.shape()[2] == 3 &&
+                                             thumb_rgb.dtype() == core::DataType::UInt8 &&
+                                             thumb_rgb.shape()[0] > 0 && thumb_rgb.shape()[1] > 0;
                         const int rw = has_rgb ? int(thumb_rgb.shape()[1]) : 0;
                         const int rh = has_rgb ? int(thumb_rgb.shape()[0]) : 0;
                         const uint8_t* rptr = has_rgb ? thumb_rgb.ptr<uint8_t>() : nullptr;
@@ -1127,15 +1204,45 @@ namespace lfs::slam {
                         const uint8_t* mptr = has_mask ? vf.mask.ptr<uint8_t>() : nullptr;
                         const int mh = has_mask ? int(vf.mask.shape()[0]) : 0;
                         const int mw = has_mask ? int(vf.mask.shape()[1]) : 0;
+                        {
+                            // Score sharpness on working-resolution vf.rgb (never tiny preview thumbnails
+                            // where motion blur aliases away), falling back to thumb_rgb only if unavailable.
+                            const core::Tensor& sharp_src =
+                                (vf.rgb.is_valid() && vf.rgb.ndim() == 3 && vf.rgb.shape()[2] == 3 &&
+                                 vf.rgb.dtype() == core::DataType::UInt8 &&
+                                 vf.rgb.shape()[1] >= 3 && vf.rgb.shape()[0] >= 3)
+                                    ? vf.rgb
+                                    : thumb_rgb;
+                            if (sharp_src.is_valid() && sharp_src.ndim() == 3 && sharp_src.shape()[2] == 3 &&
+                                sharp_src.dtype() == core::DataType::UInt8 &&
+                                sharp_src.shape()[1] >= 3 && sharp_src.shape()[0] >= 3) {
+                                const core::Tensor sharp_cpu =
+                                    (sharp_src.device() == core::Device::CPU && sharp_src.is_contiguous())
+                                        ? sharp_src
+                                        : sharp_src.cpu().contiguous();
+                                const uint8_t* sptr = sharp_cpu.is_valid() ? sharp_cpu.ptr<uint8_t>() : nullptr;
+                                if (sptr) {
+                                    const float score = computeOpticalSharpness(
+                                        sptr, int(sharp_cpu.shape()[1]), int(sharp_cpu.shape()[0]));
+                                    if (std::isfinite(score) && score >= 0.0f)
+                                        fd.sharpness = score;
+                                }
+                            }
+                        }
+                        const Calibration cur_cal = eng.camera().monoCalibration(0);
 
                         for (size_t i = 0; i < kps.size(); ++i) {
-                            if (mptr && cal.width > 0 && cal.height > 0) {
-                                const int mx = int(std::lround((kps[i].pt.x + 0.5) * double(mw) / double(cal.width) - 0.5));
-                                const int my = int(std::lround((kps[i].pt.y + 0.5) * double(mh) / double(cal.height) - 0.5));
+                            if (mptr && cur_cal.width > 0 && cur_cal.height > 0) {
+                                const int mx = std::clamp(
+                                    int(std::lround((kps[i].pt.x + 0.5) * double(mw) / double(cur_cal.width) - 0.5)),
+                                    0, mw - 1);
+                                const int my = std::clamp(
+                                    int(std::lround((kps[i].pt.y + 0.5) * double(mh) / double(cur_cal.height) - 0.5)),
+                                    0, mh - 1);
                                 if (!maskSquareClear(mptr, mw, mh, mx, my, 7))
                                     continue;
                             }
-                            const auto b = cal.bearing({kps[i].pt.x, kps[i].pt.y});
+                            const auto b = cur_cal.bearing({kps[i].pt.x, kps[i].pt.y});
                             if (!b || !std::isfinite(b->x) || !std::isfinite(b->y) || !std::isfinite(b->z))
                                 continue;
                             engine::Observation obs;
@@ -1148,9 +1255,9 @@ namespace lfs::slam {
                             obs.sensor = 0;
                             obs.physical_group = uint32_t(kps[i].class_id >= 0 ? kps[i].class_id : int(i));
                             obs.raw_index = uint32_t(i);
-                            if (rptr && cal.width > 0 && cal.height > 0) {
-                                const int px = std::clamp(int(kps[i].pt.x * rw / cal.width), 0, rw - 1);
-                                const int py = std::clamp(int(kps[i].pt.y * rh / cal.height), 0, rh - 1);
+                            if (rptr && cur_cal.width > 0 && cur_cal.height > 0) {
+                                const int px = std::clamp(int(kps[i].pt.x * rw / cur_cal.width), 0, rw - 1);
+                                const int py = std::clamp(int(kps[i].pt.y * rh / cur_cal.height), 0, rh - 1);
                                 const uint8_t* c = rptr + 3 * (size_t(py) * size_t(rw) + size_t(px));
                                 obs.color = {c[0] / 255.0f, c[1] / 255.0f, c[2] / 255.0f};
                             }
@@ -1158,7 +1265,7 @@ namespace lfs::slam {
                             const uint8_t* row = descs.uint8Row(i);
                             fd.descriptors.insert(fd.descriptors.end(), row, row + kRootSiftDim);
                         }
-                        fd.grids[0].build(fd.observations, 0, cal.width, cal.height);
+                        fd.grids[0].build(fd.observations, 0, cur_cal.width, cur_cal.height);
                         const uint64_t fid = fd.frame_id;
                         const double fts = fd.timestamp;
                         const uint32_t fclip = fd.clip_id;
@@ -1189,7 +1296,8 @@ namespace lfs::slam {
                     }
                     total_frames.fetch_add(local_frames, std::memory_order_relaxed);
 
-                    // Move completed submap into results slot.
+                    // Stop background loop worker before moving map data out.
+                    eng.stopWorkers();
                     auto smap = std::make_unique<engine::SlamMap>();
                     {
                         std::lock_guard lock(eng.map().mutex);
@@ -1239,6 +1347,8 @@ namespace lfs::slam {
             }
         }
         SubmapMergeOptions mopts;
+        mopts.min_place_score = 0.12f;
+        mopts.min_inliers = 14;
         mopts.fix_scale = false;
         mopts.run_global_ba = options.final_sparse_ba_budget_seconds > 0.0;
         mopts.global_ba_budget_seconds =
@@ -1407,12 +1517,19 @@ namespace lfs::slam {
         }
         state.keyframes = state.cameras.size();
 
-        // Export trajectory.
+        // Export trajectory with resolved poses and per-camera intrinsics.
         state.trajectory.clear();
         state.trajectory.reserve(map.trajectory.size());
+        const auto resolved_poses = map.resolveTrajectoryPoses();
         uint32_t prev_clip = UINT32_MAX;
-        for (const auto& rec : map.trajectory) {
-            auto c = makeCameraSampleFromSE3(map.resolvePose(rec), rec.timestamp, uint32_t(rec.frame_id & 0xFFFFFFFFULL));
+        bool pending_segment_break = false;
+        for (size_t ti = 0; ti < map.trajectory.size(); ++ti) {
+            const auto& rec = map.trajectory[ti];
+            if (rec.pruned) {
+                pending_segment_break = pending_segment_break || rec.starts_segment;
+                continue;
+            }
+            auto c = makeCameraSampleFromSE3(resolved_poses[ti], rec.timestamp, uint32_t(rec.frame_id & 0xFFFFFFFFULL));
             c.source_video_index = rec.clip_id;
             c.source_local_timestamp = rec.source_local_timestamp;
             c.source_pts = rec.source_pts;
@@ -1422,9 +1539,78 @@ namespace lfs::slam {
             c.sharpness = rec.sharpness;
             c.source_image_path = rec.source_image_path;
             c.source_mask_path = rec.source_mask_path;
-            c.starts_segment = rec.starts_segment || (prev_clip != rec.clip_id);
+            c.starts_segment = pending_segment_break || rec.starts_segment || (prev_clip != rec.clip_id);
+            pending_segment_break = false;
+            if (heterogeneous_mono) {
+                const Calibration& cal = camera.monoCalibration(rec.mono_camera_index);
+                c.image_width = cal.width;
+                c.image_height = cal.height;
+                c.fx = cal.fx;
+                c.fy = cal.fy;
+                c.cx = cal.cx;
+                c.cy = cal.cy;
+                const int col_w = rec.source_image_width > 0 ? rec.source_image_width : cal.width;
+                const int col_h = rec.source_image_height > 0 ? rec.source_image_height : cal.height;
+                const double sx = cal.width > 0 ? double(col_w) / double(cal.width) : 1.0;
+                const double sy = cal.height > 0 ? double(col_h) / double(cal.height) : 1.0;
+                c.colmap_width = col_w;
+                c.colmap_height = col_h;
+                if (cal.model == Calibration::Model::Fisheye) {
+                    c.colmap_model_id = 5;
+                    c.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy,
+                                       cal.k[0], cal.k[1], cal.k[2], cal.k[3]};
+                } else if (cal.model == Calibration::Model::RadialTangential) {
+                    if (std::abs(cal.k[2]) > 1e-12) {
+                        c.colmap_model_id = 6;
+                        c.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy,
+                                           cal.k[0], cal.k[1], cal.p1, cal.p2, cal.k[2], 0.0, 0.0, 0.0};
+                    } else {
+                        c.colmap_model_id = 4;
+                        c.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy,
+                                           cal.k[0], cal.k[1], cal.p1, cal.p2};
+                    }
+                } else {
+                    c.colmap_model_id = 1;
+                    c.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy};
+                }
+            }
             prev_clip = rec.clip_id;
             state.trajectory.push_back(std::move(c));
+        }
+
+        // Compute post-merge median reprojection error across active landmark observations.
+        state.rmse = 0.0;
+        state.reprojection_median_px = 0.0;
+        state.image_rmse = 0.0;
+        {
+            std::vector<double> reproj_errs;
+            reproj_errs.reserve(map.landmarks.size() * 3);
+            for (const auto& [lid, lm] : map.landmarks) {
+                (void)lid;
+                if (!lm || lm->erased || !lm->position.allFinite())
+                    continue;
+                for (const auto& [okf_id, oidx] : lm->observations) {
+                    const auto okf = map.getKeyframe(okf_id);
+                    if (!okf || okf->erased || oidx >= okf->observations.size())
+                        continue;
+                    const auto& obs = okf->observations[oidx];
+                    const unsigned sensor =
+                        camera.isRig() ? unsigned(obs.sensor) : unsigned(okf->mono_camera_index);
+                    Eigen::Vector2d uv;
+                    if (camera.projectRig(sensor, okf->pose_cw * lm->position, uv, false)) {
+                        const double e = (uv - obs.pixel).norm();
+                        if (std::isfinite(e) && e < 50.0)
+                            reproj_errs.push_back(e);
+                    }
+                }
+            }
+            if (!reproj_errs.empty()) {
+                const size_t mid = reproj_errs.size() / 2;
+                std::nth_element(reproj_errs.begin(), reproj_errs.begin() + mid, reproj_errs.end());
+                state.rmse = reproj_errs[mid];
+                state.reprojection_median_px = state.rmse;
+                state.image_rmse = state.rmse;
+            }
         }
 
         // Export provenance links.

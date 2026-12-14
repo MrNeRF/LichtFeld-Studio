@@ -211,6 +211,14 @@ namespace lfs::slam::engine {
         std::filesystem::path source_mask_path;
     };
 
+    struct TrackedPoseAnchor {
+        uint32_t lm_id = 0;
+        float u = 0.0f;
+        float v = 0.0f;
+        float sigma_px = 1.0f;
+        uint8_t sensor = 0;
+    };
+
     struct TrackedPoseRecord {
         uint64_t frame_id = 0;
         uint32_t clip_id = 0;
@@ -226,8 +234,11 @@ namespace lfs::slam::engine {
         std::filesystem::path source_mask_path;
         uint32_t ref_kf_id = 0;
         SE3 rel_pose_from_ref; // T_cw = rel_pose_from_ref * T_ref_cw
-        SE3 cached_pose_cw;    // fallback if ref_kf was erased
+        SE3 cached_pose_cw;    // online pose in pose_epoch coordinates
+        uint64_t pose_epoch = 0;
         bool starts_segment = false;
+        bool pruned = false;
+        std::vector<TrackedPoseAnchor> anchors;
     };
 
     class SlamMap {
@@ -277,7 +288,7 @@ namespace lfs::slam::engine {
         void removeObservation(uint32_t kf_id, uint32_t obs_idx);
         void eraseLandmark(uint32_t lm_id, uint8_t reason = 0);
         void replaceLandmark(uint32_t old_lm_id, uint32_t new_lm_id);
-        void eraseKeyframe(uint32_t kf_id);
+        void eraseKeyframe(uint32_t kf_id, bool invalidate_trajectory = false);
 
         void updateLandmarkGeometry(Landmark& lm);
         void updateCovisibility(uint32_t kf_id);
@@ -286,10 +297,22 @@ namespace lfs::slam::engine {
 
         void recordTrackedPose(uint64_t frame_id, double timestamp, uint32_t ref_kf_id,
                                const SE3& pose_cw, bool starts_segment, uint32_t clip_id = 0,
-                               uint8_t mono_camera_index = 0, const TrackedPoseMeta* meta = nullptr);
+                               uint8_t mono_camera_index = 0, const TrackedPoseMeta* meta = nullptr,
+                               std::vector<TrackedPoseAnchor> anchors = {});
         void markKeyframePoseDirty(uint32_t kf_id);
         void rebindLastTrajectoryKeyframe(uint64_t frame_id, uint32_t new_kf_id);
         void truncateTrajectory(size_t new_size);
+        // Rebases every trajectory record's cached_pose_cw & rel_pose_from_ref into the post-warp
+        // coordinate frame before advancing warp_epoch so resolveTrajectoryPoses never mixes frames.
+        void advanceWarpEpoch();
+        struct TrajectoryRefineStats {
+            size_t total_non_kf = 0;
+            size_t refined = 0;
+            size_t fallback = 0;
+            double median_err_before_px = 0.0;
+            double median_err_after_px = 0.0;
+        };
+        TrajectoryRefineStats refineTrajectoryAgainstMap(const CameraModel& camera);
         [[nodiscard]] SE3 resolvePose(const TrackedPoseRecord& rec) const;
         [[nodiscard]] std::vector<SE3> resolveTrajectoryPoses() const;
 

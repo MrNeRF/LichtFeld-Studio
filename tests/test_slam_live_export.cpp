@@ -3218,3 +3218,74 @@ TEST(SlamQualityPolish, InMemoryHandoffPreservesDenseMetricLidarCloudAndVisualSi
 
     fs::remove_all(root, ec);
 }
+
+TEST(SlamColmapExport, MonoRadialK3ExportsFullOpenCvModel) {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / "lfs_test_mono_k3_full_opencv";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+
+    const fs::path img0 = root / "f0.jpg";
+    auto rgb = lfs::core::Tensor::empty({24, 32, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    std::memset(rgb.ptr<uint8_t>(), 120, 24 * 32 * 3);
+    lfs::core::save_image_u8(img0, rgb, 90);
+
+    lfs::slam::Snapshot snap;
+    snap.image_width = 32;
+    snap.image_height = 24;
+    snap.fx = 28.0;
+    snap.fy = 28.0;
+    snap.cx = 16.0;
+    snap.cy = 12.0;
+    snap.radial_distortion = {0.12, -0.35, 0.08, 0.0};
+    snap.tangential_distortion = {0.001, -0.002};
+
+    lfs::slam::CameraSample cam0;
+    cam0.id = 1;
+    cam0.timestamp = 0.0;
+    cam0.is_slam_keyframe = true;
+    cam0.source_image_path = img0;
+    cam0.image_path = img0;
+    cam0.image_width = 32;
+    cam0.image_height = 24;
+    cam0.rotation = glm::dmat3(1.0);
+    cam0.center = glm::dvec3(0.0, 0.0, 0.0);
+    lfs::slam::CameraSample cam1 = cam0;
+    cam1.id = 2;
+    cam1.timestamp = 0.5;
+    const fs::path img1 = root / "f1.jpg";
+    lfs::core::save_image_u8(img1, rgb, 90);
+    cam1.source_image_path = img1;
+    cam1.image_path = img1;
+    cam1.center = glm::dvec3(1.0, 0.0, 0.0);
+    snap.cameras = {cam0, cam1};
+
+    const fs::path out_dir = root / "colmap_out";
+    lfs::slam::DatasetExportOptions opts;
+    opts.undistort = false;
+    lfs::slam::exportColmapDataset(snap, out_dir, 100, {}, nullptr, opts);
+
+    std::ifstream cf(out_dir / "sparse" / "0" / "cameras.bin", std::ios::binary);
+    ASSERT_TRUE(cf.good());
+    uint64_t n_cams = 0;
+    cf.read(reinterpret_cast<char*>(&n_cams), sizeof(n_cams));
+    ASSERT_EQ(n_cams, 1u);
+    uint32_t cam_id = 0;
+    int32_t model_id = 0;
+    uint64_t w = 0, h = 0;
+    cf.read(reinterpret_cast<char*>(&cam_id), sizeof(cam_id));
+    cf.read(reinterpret_cast<char*>(&model_id), sizeof(model_id));
+    cf.read(reinterpret_cast<char*>(&w), sizeof(w));
+    cf.read(reinterpret_cast<char*>(&h), sizeof(h));
+    EXPECT_EQ(model_id, 6); // FULL_OPENCV
+    std::array<double, 12> params{};
+    cf.read(reinterpret_cast<char*>(params.data()), sizeof(params));
+    EXPECT_NEAR(params[4], 0.12, 1e-12);
+    EXPECT_NEAR(params[5], -0.35, 1e-12);
+    EXPECT_NEAR(params[6], 0.001, 1e-12);
+    EXPECT_NEAR(params[7], -0.002, 1e-12);
+    EXPECT_NEAR(params[8], 0.08, 1e-12);
+
+    fs::remove_all(root, ec);
+}
