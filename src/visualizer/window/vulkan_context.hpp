@@ -317,6 +317,7 @@ namespace lfs::vis {
                                                               const Frame& frame);
         [[nodiscard]] LFS_VIS_API bool endFrame();
         [[nodiscard]] bool hasActiveFrame() const noexcept { return frame_active_; }
+        [[nodiscard]] bool recordingOffscreenFrame() const noexcept { return offscreen_frame_; }
         void requestSceneCapture() noexcept {
             scene_capture_requested_.store(true, std::memory_order_release);
         }

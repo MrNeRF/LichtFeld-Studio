@@ -242,6 +242,8 @@ namespace lfs::vis {
         VkDescriptorSetLayout scene_descriptor_layout = VK_NULL_HANDLE;
         VkDescriptorPool scene_descriptor_pool = VK_NULL_HANDLE;
         VulkanSceneImageUploader scene_image_uploader;
+        VulkanSceneImageUploader offscreen_scene_image_uploader;
+        VkDescriptorSet offscreen_scene_descriptor_set = VK_NULL_HANDLE;
         VulkanMeshPass mesh_pass;
         VulkanEnvironmentPass environment_pass;
         VulkanDepthBlitPass depth_blit_pass;
@@ -391,9 +393,9 @@ namespace lfs::vis {
                     if (sceneSplitActive(p)) {
                         return true;
                     }
-                    const auto& frame = resourcesForFrame(p.frame_slot);
-                    return scene_image_uploader.hasImage() && scene_pipeline != VK_NULL_HANDLE &&
-                           frame.scene_descriptor_set != VK_NULL_HANDLE;
+                    const auto [uploader, descriptor_set] = sceneBinding(p.frame_slot);
+                    return uploader.hasImage() && scene_pipeline != VK_NULL_HANDLE &&
+                           descriptor_set != VK_NULL_HANDLE;
                 },
                 [this, rect_of](const ViewportRecordContext& c, const VulkanViewportPassParams& p) {
                     recordScenePass(c.cmd, rect_of(c), p);
@@ -783,7 +785,9 @@ namespace lfs::vis {
                                         scene_descriptor_layout,
                                         "viewport.scene.descriptor.layout");
 
-            const auto descriptor_count = static_cast<std::uint32_t>(frame_resources.size());
+            // The offscreen image expires after readback. The live descriptor
+            // must keep its own binding when resize defers new interop uploads.
+            const auto descriptor_count = static_cast<std::uint32_t>(frame_resources.size() + 1);
             VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count};
             VkDescriptorPoolCreateInfo pool_info{};
             pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -806,8 +810,8 @@ namespace lfs::vis {
                                         scene_descriptor_pool,
                                         "viewport.scene.descriptor.pool");
 
-            std::vector<VkDescriptorSetLayout> layouts(frame_resources.size(), scene_descriptor_layout);
-            std::vector<VkDescriptorSet> sets(frame_resources.size(), VK_NULL_HANDLE);
+            std::vector<VkDescriptorSetLayout> layouts(descriptor_count, scene_descriptor_layout);
+            std::vector<VkDescriptorSet> sets(descriptor_count, VK_NULL_HANDLE);
             VkDescriptorSetAllocateInfo alloc_info{};
             alloc_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
             alloc_info.descriptorPool = scene_descriptor_pool;
@@ -832,6 +836,9 @@ namespace lfs::vis {
                                              "viewport.scene.descriptor[{}]",
                                              i);
             }
+            offscreen_scene_descriptor_set = sets.back();
+            context->setDebugObjectName(VK_OBJECT_TYPE_DESCRIPTOR_SET, offscreen_scene_descriptor_set,
+                                        "viewport.scene.descriptor.offscreen");
             return true;
         }
 
@@ -2134,9 +2141,21 @@ namespace lfs::vis {
             }
         }
 
+        struct SceneBinding {
+            VulkanSceneImageUploader& uploader;
+            VkDescriptorSet descriptor_set;
+        };
+
+        [[nodiscard]] SceneBinding sceneBinding(const std::size_t frame_slot) {
+            if (context->recordingOffscreenFrame())
+                return {offscreen_scene_image_uploader, offscreen_scene_descriptor_set};
+            return {scene_image_uploader, resourcesForFrame(frame_slot).scene_descriptor_set};
+        }
+
         void uploadSceneImage(const VulkanViewportPassParams& params) {
-            auto& frame = resourcesForFrame(params.frame_slot);
-            scene_image_uploader.upload(params, frame.scene_descriptor_set);
+            auto [uploader, descriptor_set] = sceneBinding(params.frame_slot);
+            if (uploader.init(*context, scene_sampler))
+                uploader.upload(params, descriptor_set);
         }
 
         void prepare(const VulkanViewportPassParams& params) {
@@ -2452,10 +2471,10 @@ namespace lfs::vis {
 
         void recordScenePass(VkCommandBuffer command_buffer, const FramebufferRect& rect,
                              const VulkanViewportPassParams& params) {
-            auto& frame = resourcesForFrame(params.frame_slot);
+            const auto [uploader, descriptor_set] = sceneBinding(params.frame_slot);
             const bool has_scene =
-                scene_image_uploader.hasImage() &&
-                frame.scene_descriptor_set != VK_NULL_HANDLE && scene_pipeline != VK_NULL_HANDLE;
+                uploader.hasImage() &&
+                descriptor_set != VK_NULL_HANDLE && scene_pipeline != VK_NULL_HANDLE;
             const bool split_active = sceneSplitActive(params);
             LFS_VK_DEBUG_ASSERT(
                 split_active || has_scene,
@@ -2463,8 +2482,8 @@ namespace lfs::vis {
                 params.frame_slot,
                 params.split_view.enabled,
                 split_active,
-                scene_image_uploader.hasImage(),
-                vkHandleValue(frame.scene_descriptor_set),
+                uploader.hasImage(),
+                vkHandleValue(descriptor_set),
                 vkHandleValue(scene_pipeline));
             if (split_active) {
                 // content_rect arrives panel-local; lift it into framebuffer
@@ -2492,7 +2511,7 @@ namespace lfs::vis {
                                         selected_layout,
                                         0,
                                         1,
-                                        &frame.scene_descriptor_set,
+                                        &descriptor_set,
                                         0,
                                         nullptr);
                 const glm::ivec2 valid = params.scene_image_size;
@@ -3017,6 +3036,7 @@ namespace lfs::vis {
                 }
                 camera_effects_pass.shutdown();
                 scene_image_uploader.shutdown();
+                offscreen_scene_image_uploader.shutdown();
                 mesh_pass.shutdown();
                 environment_pass.shutdown();
                 depth_blit_pass.shutdown();
@@ -3118,9 +3138,11 @@ namespace lfs::vis {
         return impl_->init(context);
     }
 
-    void VulkanViewportPass::releaseCameraColor(const std::size_t frame_slot) {
-        if (impl_)
+    void VulkanViewportPass::releaseOffscreenResources(const std::size_t frame_slot) {
+        if (impl_) {
+            impl_->offscreen_scene_image_uploader.shutdown();
             impl_->camera_effects_pass.releaseFrameColor(frame_slot);
+        }
     }
 
     void VulkanViewportPass::discardImportMesh(uint64_t mesh_id) {
