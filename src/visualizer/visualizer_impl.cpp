@@ -3010,13 +3010,17 @@ namespace lfs::vis {
         }
     }
 
-    std::shared_ptr<core::Tensor> VisualizerImpl::captureOffscreenViewport(const glm::ivec2 size) {
+    std::shared_ptr<core::Tensor> VisualizerImpl::captureOffscreenViewport(const ExportImageRequest& export_request) {
+        const glm::ivec2 size{export_request.width, export_request.height};
+        if (export_request.mode == ExportPostProcessMode::Transparent ||
+            export_request.orthographic_override.value_or(false))
+            return {};
         if (!isOnViewerThread() || vr_active_ || !rendering_manager_ || !window_manager_ ||
             !gui_manager_ || !scene_manager_ || size.x <= 0 || size.y <= 0) {
             return {};
         }
         auto* const context = window_manager_->getVulkanContext();
-        const auto settings = rendering_manager_->getSettings();
+        auto settings = rendering_manager_->getSettings();
         if (!context || !context->supportsOffscreenDepthCapture() ||
             !RenderingManager::viewportDepthOfFieldActive(settings, scene_manager_->hasDataset())) {
             return {};
@@ -3036,7 +3040,11 @@ namespace lfs::vis {
             throw std::runtime_error("Unable to retire Vulkan frames before the offscreen export");
         offscreen_interop_.reset();
 
+        settings.focal_length_mm = export_request.focal_length_mm;
+        if (export_request.mode == ExportPostProcessMode::Opaque)
+            settings.environment_mode = EnvironmentBackgroundMode::SolidColor;
         auto viewport = viewport_;
+        viewport.setViewMatrix(export_request.rotation, export_request.translation);
         viewport.windowSize = size;
         viewport.frameBufferSize = size;
         RenderingManager::VulkanMeshFrame mesh;
@@ -3060,6 +3068,8 @@ namespace lfs::vis {
         };
         try {
             const auto output = rendering_manager_->renderVulkanFrame(request);
+            if (output.offscreen_unsupported)
+                return {};
             if (!output.rendered || output.size != size)
                 throw std::runtime_error("Unable to render the offscreen viewport at the requested size");
             offscreen_interop_ = std::make_unique<ViewportInteropService>();

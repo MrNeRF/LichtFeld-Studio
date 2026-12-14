@@ -1281,24 +1281,6 @@ namespace lfs::python {
                                                                    const int width,
                                                                    const int height,
                                                                    const vis::ExportPostProcessMode mode) {
-            auto* const viewer = get_visualizer();
-            if (mode != vis::ExportPostProcessMode::Transparent && viewer && viewer->getRenderingManager() &&
-                viewer->getRenderingManager()->getSettings().depth_of_field) {
-                const auto capture = [viewer, size = glm::ivec2(width, height)] {
-                    return viewer->captureOffscreenViewport(size);
-                };
-                auto composited = [&]() {
-                    if (viewer->isOnViewerThread())
-                        return capture();
-                    nb::gil_scoped_release release;
-                    return vis::post_work_and_wait(
-                        [viewer](vis::Visualizer::WorkItem work) { return viewer->postWork(std::move(work)); },
-                        capture, []() -> std::shared_ptr<core::Tensor> { throw std::runtime_error("Viewport export was cancelled"); });
-                }();
-                if (composited)
-                    return std::move(*composited);
-            }
-
             const vis::RenderingManager::ExportImageRequest request{
                 .rotation = viewInfoRotationMatrix(view_info),
                 .translation = {view_info.translation[0],
@@ -1323,6 +1305,22 @@ namespace lfs::python {
                         .user_message = "no active viewer is available",
                         .detection = LFS_SOURCE_SITE_CURRENT(),
                     });
+                }
+                if (mode != vis::ExportPostProcessMode::Transparent &&
+                    rendering_manager->getSettings().depth_of_field) {
+                    try {
+                        if (auto composited = viewer->captureOffscreenViewport(request))
+                            return std::move(*composited);
+                    } catch (const std::runtime_error& error) {
+                        // Return through the shader lease so it can resolve any
+                        // render host first discovered by the offscreen draw.
+                        return make_error(ErrorInit{
+                            .code = ErrorCode::FailedPrecondition,
+                            .domain = ErrorDomain::Rendering,
+                            .user_message = error.what(),
+                            .detection = LFS_SOURCE_SITE_CURRENT(),
+                        });
+                    }
                 }
                 auto direct = rendering_manager->renderExportImage(scene_manager, request);
                 if (!direct && mode == vis::ExportPostProcessMode::Transparent) {

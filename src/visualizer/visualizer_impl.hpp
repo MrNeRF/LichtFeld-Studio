@@ -238,7 +238,7 @@ namespace lfs::vis {
         [[nodiscard]] const JobRegistry& jobs() const noexcept {
             return job_registry_;
         }
-        [[nodiscard]] std::shared_ptr<core::Tensor> captureOffscreenViewport(glm::ivec2 size) override;
+        [[nodiscard]] std::shared_ptr<core::Tensor> captureOffscreenViewport(const ExportImageRequest& export_request) override;
         const Viewport& getViewport() const { return viewport_; }
         Viewport& getViewport() { return viewport_; }
         [[nodiscard]] lfs::Result<

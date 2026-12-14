@@ -34,6 +34,7 @@ namespace lfs::core::param {
 namespace lfs::vis {
     class SceneManager;
     class RenderingManager;
+    struct ExportImageRequest;
 
     enum class GraphicsBackend {
         Vulkan,
@@ -229,7 +230,7 @@ namespace lfs::vis {
 
         virtual bool postWork(WorkItem work) = 0;
         // Viewer-thread capture. An empty result means the composited path is ineligible.
-        virtual std::shared_ptr<core::Tensor> captureOffscreenViewport(glm::ivec2) { return {}; }
+        virtual std::shared_ptr<core::Tensor> captureOffscreenViewport(const ExportImageRequest&) { return {}; }
         // Drain viewer-owned work while an explicit project operation waits
         // for a worker. Normal frames drain this queue from update().
         virtual bool pumpPostedWorkForProjectWrite() { return false; }

@@ -2070,12 +2070,13 @@ namespace lfs::vis {
         const bool skybox_visible = !scene_manager || scene_manager->learnedSkyboxVisible();
         std::shared_ptr<const std::filesystem::path> environment_map_path;
         std::shared_ptr<const lfs::core::SkyboxSHSnapshot> learned_skybox;
-        RenderSettings frame_settings = [this, skybox_visible, &environment_map_path, &learned_skybox] {
+        RenderSettings frame_settings = [this, &context, skybox_visible, &environment_map_path, &learned_skybox] {
             std::lock_guard lock(settings_mutex_);
-            learned_skybox_visible_ = skybox_visible;
+            if (!context.offscreen_capture)
+                learned_skybox_visible_ = skybox_visible;
             environment_map_path = environment_map_path_;
             learned_skybox = skybox_visible ? learned_skybox_ : nullptr;
-            return settings_;
+            return context.offscreen_capture ? context.settings : settings_;
         }();
         const bool has_learned_skybox = learned_skybox != nullptr;
         if (context.preparing_import && splitViewUsesNodeComparison(frame_settings.split_view_mode) && context.scene_manager) {
@@ -2522,6 +2523,8 @@ namespace lfs::vis {
                 has_visible_gaussian_model || has_point_cloud || has_comparison_point_cloud || has_meshes || has_environment;
         };
         refresh_content_flags();
+        if (context.offscreen_capture && !has_visible_gaussian_model && has_point_cloud)
+            return {.offscreen_unsupported = true};
         const size_t model_ptr = comparison_identity != 0 ? comparison_identity
                                                           : reinterpret_cast<size_t>(model);
         // Edit-mode handoff moves the same SplatData into a scene node. Its
@@ -3023,7 +3026,8 @@ namespace lfs::vis {
                 const auto output_slot = context.offscreen_capture
                                              ? VksplatViewportRenderer::OutputSlot::Preview
                                              : VksplatViewportRenderer::OutputSlot::Main;
-                request.require_exact_depth = context.offscreen_capture && !request.gut;
+                if (context.offscreen_capture && !request.gut)
+                    request.require_exact_depth = true;
                 const auto planned = vksplat_viewport_renderer_->prepare(
                     *context.vulkan_context, *planned_model, request, output_slot, synchronize_vksplat_input_upload);
                 if (!planned)
@@ -5469,7 +5473,7 @@ namespace lfs::vis {
         }
 
         if (context.offscreen_capture) {
-            if (!render_error.empty() || !context.offscreen_mesh_frame)
+            if (!render_error.empty() || !context.offscreen_mesh_frame || rendered_image)
                 return {};
             *context.offscreen_mesh_frame = populateMeshFrame(
                 frame_ctx, frame_settings, pending_split_view, environment_map_path, learned_skybox);
