@@ -123,6 +123,8 @@ namespace lfs::vis {
             VkImage swapchain_image = VK_NULL_HANDLE;
             VkImageView swapchain_image_view = VK_NULL_HANDLE;
             VkImageView depth_stencil_image_view = VK_NULL_HANDLE;
+            VkImage depth_stencil_image = VK_NULL_HANDLE;
+            VkImageView sampled_depth_view = VK_NULL_HANDLE;
             VkExtent2D extent{};
         };
 
@@ -305,6 +307,8 @@ namespace lfs::vis {
         }
 
         [[nodiscard]] LFS_VIS_API bool beginFrame(const VkClearValue& clear_value, Frame& frame);
+        [[nodiscard]] LFS_VIS_API bool beginOffscreenFrame(VkExtent2D extent, const VkClearValue& clear_value, Frame& frame);
+        void discardOffscreenFrame();
         // Dynamic rendering must be closed while external-image layout barriers
         // are recorded. These helpers bracket that interop window.
         [[nodiscard]] LFS_VIS_API bool finishActiveRendering(VkCommandBuffer command_buffer);
@@ -479,6 +483,9 @@ namespace lfs::vis {
                              VkSwapchainKHR old_swapchain = VK_NULL_HANDLE);
         bool createImageViews();
         bool createDepthStencilResources();
+        bool prepareOffscreenTargets(VkExtent2D extent);
+        void destroyOffscreenTargets();
+        void beginFrameRendering(const Frame& frame, const VkClearValue* clear_value);
         bool createCommandPool();
         bool createCommandBuffers();
         bool createSyncObjects();
@@ -629,6 +636,11 @@ namespace lfs::vis {
         std::chrono::steady_clock::time_point framebuffer_resize_last_change_{};
         std::chrono::steady_clock::time_point framebuffer_resize_last_recreate_{};
         bool frame_active_ = false;
+        bool offscreen_frame_ = false;
+        Frame offscreen_target_{};
+        VmaAllocation offscreen_color_allocation_ = VK_NULL_HANDLE;
+        VmaAllocation offscreen_depth_allocation_ = VK_NULL_HANDLE;
+        std::uint64_t offscreen_last_submit_ = 0;
         bool frame_rendering_active_ = false;
         std::atomic_bool scene_capture_requested_{false};
         struct SceneCaptureStaging {

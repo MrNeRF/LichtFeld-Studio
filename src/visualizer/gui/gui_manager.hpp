@@ -114,6 +114,7 @@ namespace lfs::vis {
 
         class LFS_VIS_API GuiManager {
         public:
+            bool recordOffscreenViewport(VulkanContext& context, const VulkanContext::Frame& frame);
             void beginImportRenderCheck();
             void endImportRenderCheck();
             std::optional<std::string> pollImportRenderCheck(const core::Uuid& provisional_node);
@@ -309,6 +310,8 @@ namespace lfs::vis {
             friend class lfs::vis::VisualizerImplResetTest_RecoverLegacyScratchThenSaveAsRemovesLegacyFile_Test;
             [[nodiscard]] bool isPositionOverRightPanelResizeEdge(double x, double y) const;
             friend class lfs::vis::OrthographicZoomTest;
+            void bindViewportScene(VulkanViewportPassParams& params, RenderingManager& rendering,
+                                   std::size_t frame_slot, bool export_locked) const;
             [[nodiscard]] VulkanViewportPassParams buildVulkanViewportParams(VkExtent2D extent,
                                                                              std::size_t frame_slot) const;
             void recordVulkanViewport(VkCommandBuffer command_buffer,

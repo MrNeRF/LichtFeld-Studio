@@ -1666,11 +1666,29 @@ namespace lfs::python {
                     static_cast<int>(vis::EnvironmentBackgroundMode::Skysphere) &&
                 rendering_manager && rendering_manager->hasLearnedSkybox();
             const bool export_environment = export_hdr_environment || export_skybox_environment;
-            image = unwrap(renderCurrentViewExport(
-                *view_info, target_width, target_height,
-                transparent          ? vis::ExportPostProcessMode::Transparent
-                : export_environment ? vis::ExportPostProcessMode::EnvironmentComposite
-                                     : vis::ExportPostProcessMode::Opaque));
+            const auto capture = [impl = dynamic_cast<vis::VisualizerImpl*>(viewer),
+                                  size = glm::ivec2(target_width, target_height)] {
+                return impl ? impl->captureOffscreenViewport(size) : std::nullopt;
+            };
+            const auto composited = [&]() -> std::optional<core::Tensor> {
+                if (transparent || !viewer)
+                    return std::nullopt;
+                if (viewer->isOnViewerThread())
+                    return capture();
+                nb::gil_scoped_release release;
+                return vis::post_work_and_wait(
+                    [viewer](vis::Visualizer::WorkItem work) { return viewer->postWork(std::move(work)); },
+                    capture, []() -> std::optional<core::Tensor> { return std::nullopt; });
+            }();
+            if (composited) {
+                image = *composited;
+            } else {
+                image = unwrap(renderCurrentViewExport(
+                    *view_info, target_width, target_height,
+                    transparent          ? vis::ExportPostProcessMode::Transparent
+                    : export_environment ? vis::ExportPostProcessMode::EnvironmentComposite
+                                         : vis::ExportPostProcessMode::Opaque));
+            }
         }
 
         const auto comment = core::provenance_to_json(

@@ -238,6 +238,7 @@ namespace lfs::vis {
         [[nodiscard]] const JobRegistry& jobs() const noexcept {
             return job_registry_;
         }
+        [[nodiscard]] std::optional<core::Tensor> captureOffscreenViewport(glm::ivec2 size);
         const Viewport& getViewport() const { return viewport_; }
         Viewport& getViewport() { return viewport_; }
         [[nodiscard]] lfs::Result<

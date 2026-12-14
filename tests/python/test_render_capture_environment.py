@@ -195,6 +195,41 @@ def _hdr(path, pixel):
     return str(path)
 
 
+def test_opaque_export_applies_dof_at_requested_resolution(tmp_path):
+    from PIL import Image
+
+    model = tmp_path / "translucent-grid.ply"
+    _splat_fixture(model)
+    with isolated_app(tmp_path) as endpoint:
+        _tool(endpoint, "scene_load_ply", {"path": str(model)})
+        job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+        assert job["success"], job
+        _editor(endpoint, """import lichtfeld as lf
+lf.set_camera((0, 0, 2), (0, 0, 0))
+s = lf.get_render_settings()
+s.raster_backend = "3dgut"
+s.aperture_fstop = 1.4
+s.focus_distance = 0.6
+s.lens_scene_units_per_meter = 5.0
+""")
+        images = []
+        for enabled in (False, True):
+            output = tmp_path / f"dof-{enabled}.png"
+            _editor(endpoint, f"""s.depth_of_field = {enabled!r}
+lf.export_viewport_image({str(output)!r}, width=320, height=240, include_provenance=False)
+""")
+            with Image.open(output) as image:
+                assert image.size == (320, 240)
+                images.append(image.convert("RGB"))
+        assert _difference(*images) > 0.1
+        refocused = tmp_path / "dof-refocused.png"
+        _editor(endpoint, f"""s.focus_distance = 2.0
+lf.export_viewport_image({str(refocused)!r}, width=320, height=240, include_provenance=False)
+""")
+        with Image.open(refocused) as image:
+            assert _difference(images[1], image.convert("RGB")) > 0.1
+
+
 @pytest.fixture(params=[False, True], ids=["plain", "appearance"])
 def environment_capture(capture_endpoint, request):
     endpoint = capture_endpoint
