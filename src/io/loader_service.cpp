@@ -14,6 +14,7 @@
 #include "io/loaders/blender_loader.hpp"
 #include "io/loaders/checkpoint_loader.hpp"
 #include "io/loaders/colmap_loader.hpp"
+#include "io/loaders/lcc2_loader.hpp"
 #include "io/loaders/mesh_loader.hpp"
 #include "io/loaders/opf_loader.hpp"
 #include "io/loaders/ply_loader.hpp"
@@ -38,6 +39,7 @@ namespace lfs::io {
         registry_->registerLoader(std::make_unique<AnimatedSplatLoader>());
         registry_->registerLoader(std::make_unique<SogLoader>());
         registry_->registerLoader(std::make_unique<SsogLoader>());
+        registry_->registerLoader(std::make_unique<Lcc2Loader>());
         registry_->registerLoader(std::make_unique<SpzLoader>());
         registry_->registerLoader(std::make_unique<USDLoader>());
         registry_->registerLoader(std::make_unique<RadLoader>());

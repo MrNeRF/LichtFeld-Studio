@@ -6287,6 +6287,8 @@ namespace lfs::vis {
                 std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
                 if (lfs::io::is_ssog_path(info.source_path)) {
                     info.source_type = "SSOG";
+                } else if (lfs::io::is_lcc2_path(info.source_path)) {
+                    info.source_type = "LCC2";
                 } else if (ext == ".sog") {
                     info.source_type = "SOG";
                 } else if (ext == ".ply") {

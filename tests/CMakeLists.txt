@@ -914,6 +914,7 @@ set(TEST_FILES
     test_lazy_direct_storage.cpp
     test_sog_format.cpp
     test_ssog_format.cpp
+    test_lcc2_format.cpp
     test_splat_decimate.cpp
     test_ply_error_taxonomy.cpp
     test_ply_io_throughput.cpp
