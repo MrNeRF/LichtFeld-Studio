@@ -89,6 +89,74 @@ def test_capture_locks_preparation_and_sends_one_stop_while_slam_is_active(captu
     ctrl.slam_stop_future.set_result(None)
     assert ctrl._poll_slam_stop()
     assert not ctrl.capture_stage_locked(2)
+    assert ctrl.can_start_slam()
+
+
+@pytest.mark.parametrize("scene_state", ["owned", "empty", "mixed", "replaced", "saved"])
+def test_capture_restarts_after_stop_with_current_range_and_masks(capture_modules, scene_state):
+    ctrl = capture_modules.controller.CaptureController()
+    lf = capture_modules.lf
+    ctrl.source = object()
+    ctrl.capture_path = "sample.mp4"
+    ctrl.status.update({2: "done", 3: "done"})
+    ctrl.stage = 4
+    ctrl.slam_phase = "running"
+    ctrl.timeline_mode = "match"
+    ctrl.camera.mode = "chase"
+    ctrl.session = previous_session = Mock()
+    ctrl.publisher = Mock(name="previous_publisher")
+    ctrl.publisher.name = "SLAM map"
+    ctrl.publisher.render_cache_stats.return_value = {"root_uuid": "owned"}
+    root = SimpleNamespace(id=1, name="SLAM map", uuid="owned", parent_id=-1, children=[2])
+    camera = SimpleNamespace(id=2, name="Camera", children=[])
+    if scene_state == "replaced":
+        root.uuid = "replacement"
+    nodes = [] if scene_state == "empty" else [root, camera]
+    if scene_state == "mixed":
+        nodes.append(SimpleNamespace(id=3, name="Other project data", children=[]))
+    scene = SimpleNamespace(
+        get_nodes=lambda: nodes,
+        get_node=lambda name: next((node for node in nodes if node.name == name), None),
+        remove_node=Mock(side_effect=lambda _: nodes.clear()),
+    )
+    lf.has_scene = lambda: bool(nodes)
+    lf.get_scene = lambda: scene
+    lf.project_has_path = lambda: scene_state == "saved"
+    lf.slam.Session = Mock()
+    next_session = lf.slam.Session.return_value
+    lf.slam.ScenePublisher = Mock()
+    ctrl._sync_timeline_dock = Mock()
+
+    ctrl._on_slam_terminal({"phase": "stopped", "message": "Stopped"})
+
+    assert ctrl.can_start_slam()
+    assert ctrl.timeline_mode == "range"
+    assert ctrl.camera.mode == "idle"
+    assert ctrl.error == ""
+    ctrl.open_stage(2)
+    assert ctrl.stage == 2
+    new_range = lf.capture.CaptureRange()
+    ctrl.capture_range = new_range
+    new_masks = object()
+    ctrl.build_mask_spec = Mock(return_value=new_masks)
+    ctrl.start_slam()
+
+    if scene_state in ("mixed", "replaced", "saved"):
+        assert ctrl.session is previous_session
+        scene.remove_node.assert_not_called()
+        next_session.start.assert_not_called()
+        assert ctrl.error == "capture.err_slam_prepared_project_open"
+    else:
+        assert ctrl.session is next_session
+        assert ctrl.slam_phase == "starting"
+        assert ctrl.timeline_mode == "match"
+        next_session.start.assert_called_once()
+        assert next_session.start.call_args.kwargs["capture_range"] is new_range
+        assert next_session.start.call_args.kwargs["capture_masks"] is new_masks
+        if scene_state == "owned":
+            scene.remove_node.assert_called_once_with("SLAM map")
+        else:
+            scene.remove_node.assert_not_called()
 
 
 def test_capture_pause_uses_live_session_state(capture_modules):
