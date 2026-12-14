@@ -6161,3 +6161,606 @@ TEST(RigSelfCalibration, PolishPreservesThetaMaxCoveringOuterDiskObservations) {
         run_polish_case(2000, 2000, 1000, 1000, 580.0, 580.0, 990.0, 965.0, true, 1.95);
     }
 }
+
+TEST(SubmapMerge, HeterogeneousRemapAndUnificationKeepObservationSensorsInSync) {
+    auto make_auto_pinhole = [](double f) {
+        Calibration cal;
+        cal.model = Calibration::Model::Pinhole;
+        cal.width = 1280;
+        cal.height = 720;
+        cal.fx = f;
+        cal.fy = f;
+        cal.cx = 640.0;
+        cal.cy = 360.0;
+        cal.source = "Automatic pinhole (approx 60 deg HFOV)";
+        return cal;
+    };
+
+    std::vector<Eigen::Vector3d> pts;
+    pts.reserve(120);
+    for (int i = 0; i < 120; ++i) {
+        const double u = double(i);
+        pts.emplace_back(
+            -1.8 + 4.4 * std::fmod(u * 0.61803398875, 1.0),
+            -1.1 + 2.2 * std::fmod(u * 0.38196601125 + 0.13, 1.0),
+            3.6 + 3.2 * std::fmod(u * 0.75487766625 + 0.27, 1.0));
+    }
+    const auto descs = makeDistinctDescriptors(pts.size(), 9191);
+
+    auto make_pose = [](double x, double yaw) {
+        const Eigen::Matrix3d R = expSO3(Eigen::Vector3d(0.0, yaw, 0.0));
+        return SE3{R, -(R * Eigen::Vector3d(x, 0.0, 0.0))};
+    };
+    const std::vector<SE3> poses_a = {
+        make_pose(0.0, 0.0),
+        make_pose(0.35, -0.02),
+        make_pose(0.70, -0.04),
+        make_pose(1.05, -0.06),
+    };
+    const std::vector<SE3> poses_b = {
+        make_pose(0.35, -0.02),
+        make_pose(0.70, -0.04),
+        make_pose(1.05, -0.06),
+        make_pose(1.40, -0.08),
+    };
+
+    // Case 1: Heterogeneous auto-pinhole cameras (fx=640 vs fx=1040, >8% spread -> distinct camera indices).
+    // Verify remapped keyframes keep obs.sensor == kf->mono_camera_index and trajectory anchors keep sensor == new_cam.
+    {
+        const CameraModel cam0 = CameraModel::fromMono(make_auto_pinhole(640.0));
+        const CameraModel cam1 = CameraModel::fromMono(make_auto_pinhole(1040.0));
+        auto sub0 = buildSyntheticSubmap(0, cam0, poses_a, pts, descs, Sim3{}, 0.05, 6101);
+        auto sub1 = buildSyntheticSubmap(1, cam1, poses_b, pts, descs, Sim3{}, 0.05, 6102);
+
+        // Attach a synthetic non-KF trajectory anchor on sub1 with initial local sensor 0.
+        ASSERT_FALSE(sub1.map->trajectory.empty());
+        ASSERT_FALSE(sub1.map->landmarks.empty());
+        const uint32_t sample_lm_id = sub1.map->landmarks.begin()->first;
+        sub1.map->trajectory.back().anchors.push_back(
+            TrackedPoseAnchor{sample_lm_id, 640.0f, 360.0f, 1.0f, 0u});
+
+        std::vector<TrackedSubmap> submaps;
+        submaps.push_back(std::move(sub0));
+        submaps.push_back(std::move(sub1));
+
+        SlamMap merged_map;
+        CameraModel merged_cam = cam0;
+        SubmapMergeOptions mopts;
+        mopts.fix_scale = true;
+        mopts.min_inliers = 12;
+        mopts.run_global_ba = true;
+        mopts.global_ba_budget_seconds = 10.0;
+
+        const auto report = mergeSubmaps(merged_map, merged_cam, submaps, mopts);
+        ASSERT_EQ(report.submaps_merged, 2u);
+        ASSERT_EQ(merged_cam.monoCameraCount(), 2u);
+
+        size_t sub1_kfs = 0;
+        std::vector<double> sub1_reproj;
+        for (const uint32_t kid : merged_map.keyframe_order) {
+            const auto kf = merged_map.getKeyframe(kid);
+            ASSERT_NE(kf, nullptr);
+            for (const auto& obs : kf->observations) {
+                EXPECT_EQ(obs.sensor, unsigned(kf->mono_camera_index));
+            }
+            if (kf->clip_id == 1) {
+                ++sub1_kfs;
+                EXPECT_EQ(kf->mono_camera_index, 1u);
+                for (size_t oi = 0; oi < kf->landmark_ids.size(); ++oi) {
+                    const uint32_t lid = kf->landmark_ids[oi];
+                    if (lid == 0)
+                        continue;
+                    if (const auto lm = merged_map.getLandmark(lid)) {
+                        Eigen::Vector2d uv;
+                        if (merged_cam.projectRig(kf->observations[oi].sensor, kf->pose_cw * lm->position, uv, false))
+                            sub1_reproj.push_back((uv - kf->observations[oi].pixel).norm());
+                    }
+                }
+            }
+        }
+        EXPECT_EQ(sub1_kfs, poses_b.size());
+        ASSERT_GT(sub1_reproj.size(), 40u);
+        std::nth_element(sub1_reproj.begin(), sub1_reproj.begin() + sub1_reproj.size() / 2, sub1_reproj.end());
+        EXPECT_LT(sub1_reproj[sub1_reproj.size() / 2], 2.0);
+
+        size_t sub1_anchors = 0;
+        for (const auto& rec : merged_map.trajectory) {
+            if (rec.clip_id == 1) {
+                EXPECT_EQ(rec.mono_camera_index, 1u);
+                for (const auto& a : rec.anchors) {
+                    EXPECT_EQ(a.sensor, 1u);
+                    ++sub1_anchors;
+                }
+            }
+        }
+        EXPECT_GT(sub1_anchors, 0u);
+    }
+
+    // Case 2: Homogeneous auto-pinhole cameras (fx=790 vs fx=815, <=8% spread -> unified to camera 0).
+    // Verify unification resets mono_camera_index, obs.sensor, and trajectory anchor sensors to 0.
+    {
+        const CameraModel cam0 = CameraModel::fromMono(make_auto_pinhole(790.0));
+        const CameraModel cam1 = CameraModel::fromMono(make_auto_pinhole(815.0));
+        auto sub0 = buildSyntheticSubmap(0, cam0, poses_a, pts, descs, Sim3{}, 0.05, 6201);
+        auto sub1 = buildSyntheticSubmap(1, cam1, poses_b, pts, descs, Sim3{}, 0.05, 6202);
+        ASSERT_FALSE(sub1.map->trajectory.empty());
+        ASSERT_FALSE(sub1.map->landmarks.empty());
+        sub1.map->trajectory.back().anchors.push_back(
+            TrackedPoseAnchor{sub1.map->landmarks.begin()->first, 640.0f, 360.0f, 1.0f, 0u});
+
+        std::vector<TrackedSubmap> submaps;
+        submaps.push_back(std::move(sub0));
+        submaps.push_back(std::move(sub1));
+
+        SlamMap merged_map;
+        CameraModel merged_cam = cam0;
+        SubmapMergeOptions mopts;
+        mopts.fix_scale = true;
+        mopts.min_inliers = 12;
+        mopts.run_global_ba = true;
+        mopts.global_ba_budget_seconds = 10.0;
+
+        const auto report = mergeSubmaps(merged_map, merged_cam, submaps, mopts);
+        ASSERT_EQ(report.submaps_merged, 2u);
+        ASSERT_EQ(merged_cam.monoCameraCount(), 1u);
+        for (const uint32_t kid : merged_map.keyframe_order) {
+            const auto kf = merged_map.getKeyframe(kid);
+            ASSERT_NE(kf, nullptr);
+            EXPECT_EQ(kf->mono_camera_index, 0u);
+            for (const auto& obs : kf->observations)
+                EXPECT_EQ(obs.sensor, 0u);
+        }
+        for (const auto& rec : merged_map.trajectory) {
+            EXPECT_EQ(rec.mono_camera_index, 0u);
+            for (const auto& a : rec.anchors)
+                EXPECT_EQ(a.sensor, 0u);
+        }
+    }
+}
+
+TEST(NativeSlamEngine, FinishPreservesHeterogeneousMonoKeyframesWithStaleObsSensor) {
+    Calibration cal0;
+    cal0.model = Calibration::Model::Pinhole;
+    cal0.width = 1280;
+    cal0.height = 720;
+    cal0.fx = 500.0;
+    cal0.fy = 500.0;
+    cal0.cx = 640.0;
+    cal0.cy = 360.0;
+
+    Calibration cal1 = cal0;
+    cal1.fx = 1200.0;
+    cal1.fy = 1200.0;
+
+    CameraModel cam = CameraModel::fromMono(cal0);
+    const uint8_t cam1_idx = cam.addMonoCalibration(cal1);
+    ASSERT_EQ(cam1_idx, 1u);
+
+    EngineConfig cfg;
+    cfg.enable_loop_closure = false;
+    cfg.final_global_ba_budget_seconds = 5.0;
+
+    SlamEngine engine(cam, cfg, std::stop_token{});
+    auto& map = engine.map();
+
+    std::vector<Eigen::Vector3d> pts;
+    pts.reserve(80);
+    for (int i = 0; i < 80; ++i) {
+        const double u = double(i);
+        pts.emplace_back(
+            -1.4 + 3.6 * std::fmod(u * 0.61803398875, 1.0),
+            -0.9 + 1.8 * std::fmod(u * 0.38196601125 + 0.11, 1.0),
+            4.5 + 2.5 * std::fmod(u * 0.75487766625 + 0.23, 1.0));
+    }
+    const auto descs = makeDistinctDescriptors(pts.size(), 9393);
+
+    std::vector<std::shared_ptr<Keyframe>> kfs;
+    for (int k = 0; k < 7; ++k) {
+        auto kf = std::make_shared<Keyframe>();
+        kf->frame_id = uint64_t(k);
+        kf->timestamp = double(k) * 0.5;
+        kf->mono_camera_index = (k < 5) ? 0u : cam1_idx;
+        const Eigen::Vector3d c(0.35 * double(k), 0.0, 0.0);
+        kf->pose_cw = SE3{Eigen::Matrix3d::Identity(), -c};
+        kfs.push_back(map.addKeyframe(kf));
+    }
+
+    for (size_t pi = 0; pi < pts.size(); ++pi) {
+        std::shared_ptr<Landmark> lm;
+        for (size_t k = 0; k < kfs.size(); ++k) {
+            auto& kf = kfs[k];
+            const unsigned cam_s = unsigned(kf->mono_camera_index);
+            Eigen::Vector2d uv;
+            if (!cam.projectRig(cam_s, kf->pose_cw * pts[pi], uv, true))
+                continue;
+            const auto bearing = cam.unprojectSensor(cam_s, uv);
+            if (!bearing)
+                continue;
+            if (!lm)
+                lm = map.createLandmark(pts[pi], kf->id, {0.5f, 0.5f, 0.5f});
+            Observation obs;
+            obs.pixel = uv;
+            obs.bearing_sensor = *bearing;
+            obs.rig_origin = Eigen::Vector3d::Zero();
+            obs.rig_dir = *bearing;
+            // Deliberately keep obs.sensor = 0 on cam 1 keyframes to verify Stage 4 uses mono_camera_index.
+            obs.sensor = 0u;
+            const uint32_t oi = uint32_t(kf->observations.size());
+            kf->observations.push_back(obs);
+            kf->descriptors.insert(kf->descriptors.end(), descs[pi].begin(), descs[pi].end());
+            kf->landmark_ids.push_back(0);
+            map.addObservation(kf->id, oi, lm->id);
+        }
+        if (lm)
+            map.updateLandmarkGeometry(*lm);
+    }
+    for (const auto& kf : kfs) {
+        kf->grids[0].build(kf->observations, 0u, 1280, 720);
+        map.updateCovisibility(kf->id);
+    }
+
+    (void)engine.finish();
+    EXPECT_EQ(map.numKeyframes(), 7u);
+    for (int k = 0; k < 7; ++k) {
+        const auto kf = map.getKeyframe(kfs[size_t(k)]->id);
+        ASSERT_NE(kf, nullptr);
+        const Eigen::Vector3d expected_c(0.35 * double(k), 0.0, 0.0);
+        EXPECT_LT((kf->pose_cw.center() - expected_c).norm(), 0.05)
+            << "Keyframe " << k << " drifted due to wrong mono camera sensor index";
+    }
+}
+
+TEST(NativeSlamEngine, FinishNarrowConeGateRejectsAliasAndAcceptsModerateDriftLoop) {
+    // Catches missing or overly aggressive 3D bearing-cone gating on deferred rig loop seeds:
+    // a 35-deg narrow-cone symmetry alias must be rejected, while a genuine narrow-cone loop
+    // with 13-deg yaw drift (below the 18-deg threshold) must still close cleanly.
+    rig::RigFrontendOptions rig_opts;
+    for (unsigned s = 0; s < 2; ++s) {
+        auto& c = rig_opts.cameras[s];
+        c.video_stream_index = int(s);
+        c.calibration.model = rig::LensModel::ThetaPolynomial4;
+        c.calibration.width = 2000;
+        c.calibration.height = 2000;
+        c.calibration.camera_matrix << 580.0, 0.0, 1000.0, 0.0, 580.0, 1000.0, 0.0, 0.0, 1.0;
+        c.calibration.theta_polynomial = {-0.02, 0.003, 0.0, 0.0};
+        c.calibration.theta_max = 1.90;
+        c.calibration.provenance = "synthetic";
+        c.image = {0.5, 0.5, -0.25, -0.25, 1000, 1000};
+        c.inverse_branch = rig::InverseBranch::RejectAmbiguous;
+        c.provenance = "synthetic";
+    }
+    rig_opts.cameras[0].R_sr = Eigen::Matrix3d::Identity();
+    rig_opts.cameras[0].t_sr = Eigen::Vector3d::Zero();
+    rig_opts.cameras[1].R_sr = Eigen::DiagonalMatrix<double, 3>(-1.0, 1.0, -1.0).toDenseMatrix();
+    rig_opts.cameras[1].t_sr = Eigen::Vector3d::Zero();
+    const CameraModel cam = CameraModel::fromRig(rig_opts);
+
+    auto run_narrow_cone_case = [&](double yaw_warp_deg, bool expect_loop_closed) {
+        EngineConfig cfg;
+        cfg.enable_loop_closure = true;
+        cfg.final_global_ba_budget_seconds = 10.0;
+
+        SlamEngine engine(cam, cfg, std::stop_token{});
+        auto& map = engine.map();
+
+        constexpr int kKfs = 14;
+        const double yaw_rad = yaw_warp_deg * (std::numbers::pi / 180.0);
+        std::vector<SE3> init_poses(kKfs);
+        std::vector<std::shared_ptr<Keyframe>> kfs;
+        for (int k = 0; k < kKfs; ++k) {
+            const double t = double(k) / double(kKfs - 1);
+            const double phi = 2.0 * std::numbers::pi * t;
+            const Eigen::Vector3d c(1.2 * (1.0 - std::cos(phi)) + 0.25 * t, 0.0, 1.2 * std::sin(phi));
+            const Eigen::Matrix3d R_cw = expSO3(Eigen::Vector3d(0.0, -yaw_rad * t, 0.0));
+            init_poses[size_t(k)] = SE3{R_cw, -(R_cw * c)};
+            auto kf = std::make_shared<Keyframe>();
+            kf->frame_id = uint64_t(k);
+            kf->timestamp = double(k) * 0.5;
+            kf->pose_cw = init_poses[size_t(k)];
+            kfs.push_back(map.addKeyframe(kf));
+        }
+        for (int k = 1; k < kKfs; ++k) {
+            kfs[size_t(k)]->spanning_parent = kfs[size_t(k - 1)]->id;
+            kfs[size_t(k - 1)]->spanning_children.insert(kfs[size_t(k)]->id);
+            kfs[size_t(k)]->spanning_root = kfs[0]->id;
+        }
+        kfs[0]->spanning_root = kfs[0]->id;
+
+        constexpr size_t kSegBgPts = 28;
+        constexpr size_t kTotalBgPts = size_t(kKfs - 1) * kSegBgPts;
+        constexpr size_t kPatchPts = 42;
+        const auto all_descs = makeDistinctDescriptors(kTotalBgPts + kPatchPts, 9595);
+
+        auto add_obs_to_kf = [&](std::shared_ptr<Keyframe>& kf, const Eigen::Vector3d& X,
+                                 const QuantizedDesc& desc, uint32_t lm_id) -> bool {
+            const Eigen::Vector3d p_rig = kf->pose_cw * X;
+            for (unsigned s = 0; s < 2; ++s) {
+                Eigen::Vector2d uv;
+                if (!cam.projectRig(s, p_rig, uv, true, 12.0))
+                    continue;
+                const auto b_s = cam.unprojectSensor(s, uv);
+                if (!b_s)
+                    continue;
+                Observation obs;
+                obs.sensor = s;
+                obs.pixel = uv;
+                obs.bearing_sensor = *b_s;
+                obs.rig_origin = cam.sensorOriginInRig(s);
+                obs.rig_dir = (cam.R_sr(s).transpose() * (*b_s)).normalized();
+                const uint32_t oi = uint32_t(kf->observations.size());
+                kf->observations.push_back(obs);
+                kf->descriptors.insert(kf->descriptors.end(), desc.begin(), desc.end());
+                kf->landmark_ids.push_back(0);
+                map.addObservation(kf->id, oi, lm_id);
+                return true;
+            }
+            return false;
+        };
+
+        // Local sliding-window 360-degree background landmarks stabilizing consecutive keyframes.
+        size_t desc_idx = 0;
+        for (int seg = 0; seg < kKfs - 1; ++seg) {
+            const Eigen::Vector3d c_mid =
+                0.5 * (init_poses[size_t(seg)].center() + init_poses[size_t(seg + 1)].center());
+            for (size_t i = 0; i < kSegBgPts; ++i, ++desc_idx) {
+                const double u = double(desc_idx);
+                const double az = 2.0 * std::numbers::pi * std::fmod(u * 0.61803398875, 1.0);
+                const double el = -0.5 + 1.0 * std::fmod(u * 0.38196601125 + 0.11, 1.0);
+                const double r = 4.0 + 2.0 * std::fmod(u * 0.75487766625 + 0.23, 1.0);
+                const Eigen::Vector3d X = c_mid + Eigen::Vector3d(r * std::cos(el) * std::cos(az),
+                                                                  r * std::sin(el),
+                                                                  r * std::cos(el) * std::sin(az));
+                auto lm = map.createLandmark(X, kfs[size_t(seg)]->id, {0.5f, 0.5f, 0.5f});
+                size_t seen = 0;
+                const int k_lo = std::max(0, seg - 1);
+                const int k_hi = std::min(kKfs - 1, seg + 2);
+                for (int k = k_lo; k <= k_hi; ++k) {
+                    if (add_obs_to_kf(kfs[size_t(k)], X, all_descs[desc_idx], lm->id))
+                        ++seen;
+                }
+                if (seen >= 2)
+                    map.updateLandmarkGeometry(*lm);
+                else
+                    map.eraseLandmark(lm->id);
+            }
+        }
+
+        // Narrow-cone forward patch (~26 deg half-angle -> rbar ~0.95 > 0.88) seen ahead of KF 0
+        // and ahead of KF 13, inducing a yaw_warp_deg Sim(3) candidate between KF 13 and KF 0.
+        for (size_t j = 0; j < kPatchPts; ++j) {
+            const double u = double(j);
+            const double lx = -1.90 + 3.80 * std::fmod(u * 0.61803398875, 1.0);
+            const double ly = -1.60 + 3.20 * std::fmod(u * 0.38196601125 + 0.17, 1.0);
+            const double lz = 3.8 + 0.6 * std::fmod(u * 0.75487766625 + 0.29, 1.0);
+            const Eigen::Vector3d p_local(lx, ly, lz);
+
+            const Eigen::Vector3d X_a = init_poses[0].inverse() * p_local;
+            const Eigen::Vector3d X_b = init_poses[size_t(kKfs - 1)].inverse() * p_local;
+            const auto& desc = all_descs[kTotalBgPts + j];
+
+            auto lm_a = map.createLandmark(X_a, kfs[0]->id, {0.5f, 0.5f, 0.5f});
+            for (int k = 0; k < 3; ++k)
+                add_obs_to_kf(kfs[size_t(k)], X_a, desc, lm_a->id);
+            map.updateLandmarkGeometry(*lm_a);
+
+            auto lm_b = map.createLandmark(X_b, kfs[size_t(kKfs - 1)]->id, {0.5f, 0.5f, 0.5f});
+            for (int k = kKfs - 3; k < kKfs; ++k)
+                add_obs_to_kf(kfs[size_t(k)], X_b, desc, lm_b->id);
+            map.updateLandmarkGeometry(*lm_b);
+        }
+
+        for (auto& kf : kfs) {
+            for (unsigned s = 0; s < 2; ++s)
+                kf->grids[s].build(kf->observations, s, 1000, 1000);
+            map.updateCovisibility(kf->id);
+        }
+
+        (void)engine.finish();
+
+        const auto kf_end = map.getKeyframe(kfs[size_t(kKfs - 1)]->id);
+        ASSERT_NE(kf_end, nullptr);
+        if (expect_loop_closed) {
+            EXPECT_GE(engine.loopClosures(), 1u);
+            const double rot_to_kf0_deg =
+                logSO3(kf_end->pose_cw.R * init_poses[0].R.transpose()).norm() * (180.0 / std::numbers::pi);
+            EXPECT_LT(rot_to_kf0_deg, 11.0);
+        } else {
+            EXPECT_EQ(engine.loopClosures(), 0u);
+            const double rot_err_deg =
+                logSO3(kf_end->pose_cw.R * init_poses[size_t(kKfs - 1)].R.transpose()).norm() *
+                (180.0 / std::numbers::pi);
+            EXPECT_LT(rot_err_deg, 5.0);
+        }
+    };
+
+    // Negative case: 35-deg narrow-cone symmetry alias must be rejected without twisting KF 13.
+    {
+        SCOPED_TRACE("35-deg narrow-cone symmetry alias (reject)");
+        run_narrow_cone_case(35.0, /*expect_loop_closed=*/false);
+    }
+    // Positive case: genuine 13-deg narrow-cone loop drift (< 18 deg) must still close cleanly.
+    {
+        SCOPED_TRACE("13-deg moderate-drift narrow-cone loop (accept)");
+        run_narrow_cone_case(13.0, /*expect_loop_closed=*/true);
+    }
+}
+
+TEST(NativeSlamEngine, FinishRelaxesScaleTearOnlyOnLowCovisibilitySpanningEdge) {
+    // Catches rejecting legitimate monocular scale-drift loops when scale unwinds across a
+    // low-covisibility spanning link (shared < 45), while ensuring stiff high-covisibility
+    // spanning links (shared >= 45) still reject the same abrupt 24% scale tear.
+    Calibration cal;
+    cal.model = Calibration::Model::Pinhole;
+    cal.width = 1280;
+    cal.height = 720;
+    cal.fx = 760.0;
+    cal.fy = 760.0;
+    cal.cx = 640.0;
+    cal.cy = 360.0;
+    const CameraModel cam = CameraModel::fromMono(cal);
+
+    auto run_scale_tear_case = [&](size_t bridge_shared_pts, bool expect_loop_closed) {
+        EngineConfig cfg;
+        cfg.enable_loop_closure = true;
+        cfg.final_global_ba_budget_seconds = 10.0;
+
+        SlamEngine engine(cam, cfg, std::stop_token{});
+        auto& map = engine.map();
+
+        // 14 keyframes in two stiff multi-view clusters (KFs 0..6 at scale 1.0, KFs 7..13 at
+        // scale 1.50) linked across a single spanning bridge KF 6 -> KF 7. Because each cluster is
+        // stiffened by internal covisibility edges (w >= 40), closing the loop concentrates ~22-25%
+        // scale change (dlog_s ~ 0.20..0.24, between log 1.18 and log 1.30) on the bridge link.
+        constexpr int kKfs = 14;
+        constexpr int kSplit = 7;
+        constexpr double kScaleDrift = 1.50;
+        std::vector<SE3> true_poses(kKfs);
+        std::vector<SE3> drifted_poses(kKfs);
+        std::vector<std::shared_ptr<Keyframe>> kfs;
+        for (int k = 0; k < kKfs; ++k) {
+            const double t = double(k) / double(kKfs - 1);
+            const double phi = 2.0 * std::numbers::pi * t;
+            const Eigen::Vector3d c_true(1.2 * std::sin(phi), 0.15 * std::sin(2.0 * phi), 1.0 * (1.0 - std::cos(phi)));
+            true_poses[size_t(k)] = SE3{Eigen::Matrix3d::Identity(), -c_true};
+            const Eigen::Vector3d c_split = true_poses[kSplit - 1].center();
+            const Eigen::Vector3d c_drift =
+                (k < kSplit) ? c_true : (c_split + kScaleDrift * (c_true - c_split));
+            drifted_poses[size_t(k)] = SE3{Eigen::Matrix3d::Identity(), -c_drift};
+            auto kf = std::make_shared<Keyframe>();
+            kf->frame_id = uint64_t(k);
+            kf->timestamp = double(k) * 0.5;
+            kf->pose_cw = drifted_poses[size_t(k)];
+            kfs.push_back(map.addKeyframe(kf));
+        }
+        for (int k = 1; k < kKfs; ++k) {
+            kfs[size_t(k)]->spanning_parent = kfs[size_t(k - 1)]->id;
+            kfs[size_t(k - 1)]->spanning_children.insert(kfs[size_t(k)]->id);
+            kfs[size_t(k)]->spanning_root = kfs[0]->id;
+        }
+        kfs[0]->spanning_root = kfs[0]->id;
+
+        constexpr size_t kClusterPts = 75;
+        constexpr size_t kLoopPts = 42;
+        const size_t total_descs = 2 * kClusterPts + kClusterPts + kLoopPts;
+        const auto descs = makeDistinctDescriptors(total_descs, 9797);
+
+        auto add_mono_obs = [&](std::shared_ptr<Keyframe>& kf, const Eigen::Vector3d& X,
+                                const QuantizedDesc& desc, uint32_t lm_id) -> bool {
+            Eigen::Vector2d uv;
+            if (!cam.projectRig(0u, kf->pose_cw * X, uv, true, 8.0))
+                return false;
+            const auto b = cam.unprojectSensor(0u, uv);
+            if (!b)
+                return false;
+            Observation obs;
+            obs.sensor = 0u;
+            obs.pixel = uv;
+            obs.bearing_sensor = *b;
+            obs.rig_origin = Eigen::Vector3d::Zero();
+            obs.rig_dir = *b;
+            const uint32_t oi = uint32_t(kf->observations.size());
+            kf->observations.push_back(obs);
+            kf->descriptors.insert(kf->descriptors.end(), desc.begin(), desc.end());
+            kf->landmark_ids.push_back(0);
+            map.addObservation(kf->id, oi, lm_id);
+            return true;
+        };
+
+        // Cluster 0 (KFs 0..6, scale 1.0) and Cluster 1 (KFs 7..13, scale 1.50): dense internal
+        // multi-view covisibility (w >= 65) keeps each cluster rigid in Sim(3) pose graph.
+        size_t di = 0;
+        for (int cl = 0; cl < 2; ++cl) {
+            const int k_begin = (cl == 0) ? 0 : kSplit;
+            const int k_end = (cl == 0) ? kSplit : kKfs;
+            const double dscale = (cl == 0) ? 1.0 : kScaleDrift;
+            Eigen::Vector3d c_avg = Eigen::Vector3d::Zero();
+            for (int k = k_begin; k < k_end; ++k)
+                c_avg += drifted_poses[size_t(k)].center();
+            c_avg /= double(k_end - k_begin);
+            for (size_t i = 0; i < kClusterPts; ++i, ++di) {
+                const double u = double(di);
+                const Eigen::Vector3d X =
+                    c_avg + Eigen::Vector3d((-1.4 + 2.8 * std::fmod(u * 0.61803398875, 1.0)) * dscale,
+                                            (-0.8 + 1.6 * std::fmod(u * 0.38196601125 + 0.13, 1.0)) * dscale,
+                                            (5.5 + 2.5 * std::fmod(u * 0.75487766625 + 0.27, 1.0)) * dscale);
+                auto lm = map.createLandmark(X, kfs[size_t(k_begin)]->id, {0.5f, 0.5f, 0.5f});
+                size_t seen = 0;
+                for (int k = k_begin; k < k_end; ++k) {
+                    if (add_mono_obs(kfs[size_t(k)], X, descs[di], lm->id))
+                        ++seen;
+                }
+                if (seen >= 2)
+                    map.updateLandmarkGeometry(*lm);
+                else
+                    map.eraseLandmark(lm->id);
+            }
+        }
+
+        // Bridge landmarks shared ONLY across KF 6 -> KF 7 (bridge_shared_pts = 24 vs 70).
+        {
+            const Eigen::Vector3d c_mid =
+                0.5 * (drifted_poses[kSplit - 1].center() + drifted_poses[kSplit].center());
+            for (size_t i = 0; i < bridge_shared_pts; ++i, ++di) {
+                const double u = double(di);
+                const Eigen::Vector3d X =
+                    c_mid + Eigen::Vector3d(-1.4 + 2.8 * std::fmod(u * 0.61803398875, 1.0),
+                                            -0.8 + 1.6 * std::fmod(u * 0.38196601125 + 0.17, 1.0),
+                                            5.5 + 2.5 * std::fmod(u * 0.75487766625 + 0.31, 1.0));
+                auto lm = map.createLandmark(X, kfs[kSplit - 1]->id, {0.5f, 0.5f, 0.5f});
+                const bool ok0 = add_mono_obs(kfs[kSplit - 1], X, descs[di], lm->id);
+                const bool ok1 = add_mono_obs(kfs[kSplit], X, descs[di], lm->id);
+                if (ok0 && ok1)
+                    map.updateLandmarkGeometry(*lm);
+                else
+                    map.eraseLandmark(lm->id);
+            }
+        }
+
+        // Loop landmarks shared between KF 0..1 (scale 1.0) and KF 12..13 (scale 1.50).
+        const Eigen::Vector3d c_end_drift = drifted_poses[size_t(kKfs - 1)].center();
+        const Eigen::Vector3d c_start = true_poses[0].center();
+        for (size_t i = 0; i < kLoopPts; ++i) {
+            const double u = double(i);
+            const Eigen::Vector3d local_pt(
+                -1.8 + 3.6 * std::fmod(u * 0.61803398875, 1.0),
+                -1.0 + 2.0 * std::fmod(u * 0.38196601125 + 0.19, 1.0),
+                5.0 + 2.4 * std::fmod(u * 0.75487766625 + 0.37, 1.0));
+            const Eigen::Vector3d X_start = c_start + local_pt;
+            const Eigen::Vector3d X_end = c_end_drift + kScaleDrift * local_pt;
+            const auto& desc = descs[3 * kClusterPts + i];
+
+            auto lm_a = map.createLandmark(X_start, kfs[0]->id, {0.5f, 0.5f, 0.5f});
+            add_mono_obs(kfs[0], X_start, desc, lm_a->id);
+            add_mono_obs(kfs[1], X_start, desc, lm_a->id);
+            map.updateLandmarkGeometry(*lm_a);
+
+            auto lm_b = map.createLandmark(X_end, kfs[size_t(kKfs - 1)]->id, {0.5f, 0.5f, 0.5f});
+            add_mono_obs(kfs[size_t(kKfs - 2)], X_end, desc, lm_b->id);
+            add_mono_obs(kfs[size_t(kKfs - 1)], X_end, desc, lm_b->id);
+            map.updateLandmarkGeometry(*lm_b);
+        }
+
+        for (auto& kf : kfs) {
+            kf->grids[0].build(kf->observations, 0u, 1280, 720);
+            map.updateCovisibility(kf->id);
+        }
+
+        (void)engine.finish();
+
+        if (expect_loop_closed)
+            EXPECT_GE(engine.loopClosures(), 1u);
+        else
+            EXPECT_EQ(engine.loopClosures(), 0u);
+    };
+
+    // Low-covisibility spanning link (24 shared < 45): 1.24x scale drift unwinds cleanly.
+    {
+        SCOPED_TRACE("Low-covisibility split (24 shared < 45 -> accept)");
+        run_scale_tear_case(24, /*expect_loop_closed=*/true);
+    }
+    // High-covisibility spanning link (70 shared >= 45): abrupt 1.24x tear is rejected.
+    {
+        SCOPED_TRACE("High-covisibility split (70 shared >= 45 -> reject)");
+        run_scale_tear_case(70, /*expect_loop_closed=*/false);
+    }
+}
