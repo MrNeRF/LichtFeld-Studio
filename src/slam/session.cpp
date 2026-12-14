@@ -1522,6 +1522,34 @@ namespace lfs::slam {
                     state.trajectory.push_back(std::move(tc));
                 }
                 state.tracked_frames = state.trajectory.size();
+                if (force_publish) {
+                    std::vector<double> reproj_errs;
+                    reproj_errs.reserve(map.landmarks.size() * 2);
+                    for (const auto& [lid, lm] : map.landmarks) {
+                        (void)lid;
+                        if (!lm || lm->erased || !lm->position.allFinite())
+                            continue;
+                        for (const auto& [okf_id, oidx] : lm->observations) {
+                            const auto okf = map.getKeyframe(okf_id);
+                            if (!okf || okf->erased || oidx >= okf->observations.size())
+                                continue;
+                            const auto& obs = okf->observations[oidx];
+                            Eigen::Vector2d uv;
+                            if (cam_model.projectRig(obs.sensor, okf->pose_cw * lm->position, uv, false)) {
+                                const double e = (uv - obs.pixel).norm();
+                                if (std::isfinite(e) && e < 50.0)
+                                    reproj_errs.push_back(e);
+                            }
+                        }
+                    }
+                    if (!reproj_errs.empty()) {
+                        const size_t mid = reproj_errs.size() / 2;
+                        std::nth_element(reproj_errs.begin(), reproj_errs.begin() + mid, reproj_errs.end());
+                        state.rmse = reproj_errs[mid];
+                        state.reprojection_median_px = state.rmse;
+                        state.image_rmse = state.rmse;
+                    }
+                }
                 if (force_publish || !state.gravity_alignment.available) {
                     const auto visual_grav = estimateVisualGravityFromPoses(state.trajectorySamples());
                     if (visual_grav.available)
@@ -1756,6 +1784,7 @@ namespace lfs::slam {
                 state.lens_inliers = tm.sensor_inliers;
                 state.rmse = tm.rmse_px;
                 state.reprojection_median_px = tm.rmse_px;
+                state.image_rmse = tm.rmse_px;
                 state.phase = tm.pose_valid ? SlamPhase::Tracking : SlamPhase::Initializing;
                 state.state = tm.pose_valid ? "Tracking" : "Initializing";
                 state.message = std::format("{}-camera rig: {} inliers across {} lenses", n_cams, tm.inliers, n_cams);

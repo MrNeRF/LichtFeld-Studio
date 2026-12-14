@@ -162,6 +162,8 @@ namespace lfs::slam::engine {
         bool stepIsPlausible(const SE3& pose_cw, const SE3& predicted_cw, bool imu_rot) const;
         void runEarlyMonoIntrinsicsCalibration();
         bool runEarlyViMetricRescale();
+        bool runEarlyStereoMetricRescale();
+        void triangulateKeyframeStereo(const std::shared_ptr<Keyframe>& kf, FrameData* frame_to_sync = nullptr);
         bool shouldInsertKeyframe(const FrameData& frame, size_t inliers) const;
         void insertKeyframe(FrameData& frame);
         void buildLiveMatches(const FrameData& frame, uint32_t ref_kf_id,
@@ -324,8 +326,11 @@ namespace lfs::slam::engine {
         CachedGimbalAnchor live_gimbal_anchor_;
         bool early_mono_calibrated_ = false;
         int early_mono_calib_passes_ = 0;
-        bool early_vi_rescaled_ = false;
+        std::atomic<bool> early_vi_rescaled_{false};
         size_t next_early_vi_kf_attempt_ = 25;
+        std::atomic<bool> early_stereo_scale_confirmed_{false};
+        int early_stereo_rescale_passes_ = 0;
+        bool early_stereo_warned_ = false;
         struct LiveViState {
             bool valid = false;
             uint32_t clip_id = 0;

@@ -12,6 +12,7 @@
 #include <cstring>
 #include <limits>
 #include <numbers>
+#include <numeric>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -870,17 +871,55 @@ namespace lfs::slam::engine {
                 auto added1 = map_.addKeyframe(kf1);
                 auto added2 = map_.addKeyframe(kf2);
                 added1->spanning_children.insert(added2->id);
+                std::vector<std::shared_ptr<Landmark>> created_init_lms;
+                created_init_lms.reserve(init.points.size());
                 for (const auto& pt : init.points) {
                     const auto& color = added2->observations[pt.curr_obs_idx].color;
                     auto lm = map_.createLandmark(pt.world_pos, added2->id, color);
                     map_.addObservation(added1->id, pt.ref_obs_idx, lm->id);
                     map_.addObservation(added2->id, pt.curr_obs_idx, lm->id);
-                    map_.updateLandmarkGeometry(*lm);
                     map_.recordProvenance(added1->id, pt.ref_obs_idx, added2->id, pt.curr_obs_idx,
                                           LinkOrigin::Sequential,
                                           added1->observations[pt.ref_obs_idx].sigma_px,
                                           added2->observations[pt.curr_obs_idx].sigma_px);
                     frame.landmark_ids[pt.curr_obs_idx] = lm->id;
+                    created_init_lms.push_back(std::move(lm));
+                }
+                if (init.metric_scale) {
+                    // Bind cross-sensor stereo partners in a second pass after all primary observations
+                    // are placed so a partner index can never collide with a subsequent primary index.
+                    for (size_t i = 0; i < init.points.size(); ++i) {
+                        const auto& pt = init.points[i];
+                        const auto& lm = created_init_lms[i];
+                        if (pt.ref_partner_idx >= 0 &&
+                            size_t(pt.ref_partner_idx) < added1->landmark_ids.size() &&
+                            added1->landmark_ids[size_t(pt.ref_partner_idx)] == 0) {
+                            const auto& op = added1->observations[size_t(pt.ref_partner_idx)];
+                            Eigen::Vector2d uv;
+                            if (camera_.projectRig(op.sensor, added1->pose_cw * lm->position, uv, true) &&
+                                (uv - op.pixel).squaredNorm() <= 6.25) {
+                                map_.addObservation(added1->id, uint32_t(pt.ref_partner_idx), lm->id);
+                            }
+                        }
+                        if (pt.curr_partner_idx >= 0 &&
+                            size_t(pt.curr_partner_idx) < added2->landmark_ids.size() &&
+                            added2->landmark_ids[size_t(pt.curr_partner_idx)] == 0) {
+                            const auto& op = added2->observations[size_t(pt.curr_partner_idx)];
+                            Eigen::Vector2d uv;
+                            if (camera_.projectRig(op.sensor, added2->pose_cw * lm->position, uv, true) &&
+                                (uv - op.pixel).squaredNorm() <= 6.25) {
+                                map_.addObservation(added2->id, uint32_t(pt.curr_partner_idx), lm->id);
+                                if (size_t(pt.curr_partner_idx) < frame.landmark_ids.size())
+                                    frame.landmark_ids[size_t(pt.curr_partner_idx)] = lm->id;
+                            }
+                        }
+                    }
+                }
+                for (const auto& lm : created_init_lms)
+                    map_.updateLandmarkGeometry(*lm);
+                if (init.metric_scale) {
+                    triangulateKeyframeStereo(added1, nullptr);
+                    triangulateKeyframeStereo(added2, &frame);
                 }
                 map_.updateCovisibility(added1->id);
                 map_.updateCovisibility(added2->id);
@@ -898,6 +937,13 @@ namespace lfs::slam::engine {
                                        added2->clip_id, added2->mono_camera_index, &meta2);
                 map_.bumpGeometryVersion();
                 init_warp_epoch = map_.warp_epoch;
+            }
+            early_stereo_scale_confirmed_ = init.metric_scale;
+            early_stereo_rescale_passes_ = 0;
+            early_stereo_warned_ = false;
+            if (init.metric_scale) {
+                LOG_INFO("Wide-baseline rig initialized at metric stereo scale ({} pts, |t2|={:.3f}m)",
+                         init.points.size(), init.curr_pose_cw.center().norm());
             }
 
             frame.pose_cw = init.curr_pose_cw;
@@ -1573,8 +1619,16 @@ namespace lfs::slam::engine {
                     if (n_kfs >= next_early_vi_kf_attempt_ && next_early_vi_kf_attempt_ <= 200) {
                         if (runEarlyViMetricRescale()) {
                             std::lock_guard lock(map_.mutex);
+                            if (camera_.isRig() && camera_.maxPairwiseBaseline() >= 0.10 &&
+                                !early_stereo_scale_confirmed_ && !early_stereo_warned_) {
+                                for (const uint32_t kid : map_.keyframe_order) {
+                                    if (const auto kf = map_.getKeyframe(kid); kf && !kf->erased)
+                                        triangulateKeyframeStereo(kf, nullptr);
+                                }
+                            }
                             if (const auto lkf = map_.getKeyframe(frame.ref_keyframe_id)) {
                                 frame.pose_cw = lkf->pose_cw;
+                                frame.landmark_ids = lkf->landmark_ids;
                             }
                             velocity_epoch_ = map_.warp_epoch;
                             has_velocity_ = false;
@@ -1582,6 +1636,40 @@ namespace lfs::slam::engine {
                             last_confirmed_.reset();
                         } else {
                             next_early_vi_kf_attempt_ = n_kfs + 15;
+                        }
+                    }
+                }
+                if (camera_.isRig() && camera_.maxPairwiseBaseline() >= 0.10 &&
+                    !early_stereo_scale_confirmed_ && !early_stereo_warned_ && !early_vi_rescaled_) {
+                    size_t n_kfs = 0;
+                    {
+                        std::lock_guard lock(map_.mutex);
+                        n_kfs = map_.numKeyframes();
+                    }
+                    if (n_kfs <= 14) {
+                        if (runEarlyStereoMetricRescale()) {
+                            std::lock_guard lock(map_.mutex);
+                            if (const auto lkf = map_.getKeyframe(frame.ref_keyframe_id)) {
+                                frame.pose_cw = lkf->pose_cw;
+                                frame.landmark_ids = lkf->landmark_ids;
+                            }
+                            velocity_epoch_ = map_.warp_epoch;
+                            has_velocity_ = false;
+                            recent_steps_.clear();
+                            last_confirmed_.reset();
+                        } else if (early_stereo_scale_confirmed_ || early_stereo_warned_) {
+                            std::lock_guard lock(map_.mutex);
+                            if (const auto lkf = map_.getKeyframe(frame.ref_keyframe_id))
+                                frame.landmark_ids = lkf->landmark_ids;
+                        }
+                    } else {
+                        LOG_WARN("Wide-baseline rig early stereo metric scale remained unconfirmed at {} KFs; continuing",
+                                 n_kfs);
+                        early_stereo_warned_ = true;
+                        std::lock_guard lock(map_.mutex);
+                        for (const uint32_t kid : map_.keyframe_order) {
+                            if (const auto kf = map_.getKeyframe(kid); kf && !kf->erased)
+                                triangulateKeyframeStereo(kf, nullptr);
                         }
                     }
                 }
@@ -2709,42 +2797,11 @@ namespace lfs::slam::engine {
                     map_.addObservation(new_kf_id, uint32_t(i), lm_id);
             }
             // Also triangulate cross-lens stereo pairs on wide-baseline calibrated rigs.
-            // Tiny (< 10 cm) opposed dual-fisheye baselines have poor rim-only stereo parallax
-            // and mismatched scale before metric alignment.
-            if (camera_.isRig() && camera_.maxPairwiseBaseline() >= 0.10) {
-                for (size_t i = 0; i < added->observations.size(); ++i) {
-                    if (added->landmark_ids[i] != 0)
-                        continue;
-                    const int32_t partner = added->observations[i].stereo_partner;
-                    if (partner < 0 || size_t(partner) >= added->observations.size())
-                        continue;
-                    if (added->landmark_ids[partner] != 0)
-                        continue;
-                    const auto& o1 = added->observations[i];
-                    const auto& o2 = added->observations[partner];
-                    const auto tri = triangulateRigObservations(
-                        added->pose_cw, o1.rig_origin, o1.rig_dir,
-                        added->pose_cw, o2.rig_origin, o2.rig_dir);
-                    const double pair_baseline = (o1.rig_origin - o2.rig_origin).norm();
-                    const double max_stereo_depth = 80.0 * std::max(1e-4, pair_baseline);
-                    if (!tri.valid || tri.depth1 > max_stereo_depth || tri.depth2 > max_stereo_depth)
-                        continue;
-                    const double parallax_deg = std::acos(std::clamp(tri.cos_parallax, -1.0, 1.0)) * kRadToDeg;
-                    if (parallax_deg < 1.2)
-                        continue;
-                    Eigen::Vector2d uv1, uv2;
-                    if (!camera_.projectRig(o1.sensor, added->pose_cw * tri.position, uv1, true) ||
-                        !camera_.projectRig(o2.sensor, added->pose_cw * tri.position, uv2, true))
-                        continue;
-                    if ((uv1 - o1.pixel).squaredNorm() > 6.25 || (uv2 - o2.pixel).squaredNorm() > 6.25)
-                        continue;
-                    auto lm = map_.createLandmark(tri.position, new_kf_id, o1.color);
-                    map_.addObservation(new_kf_id, uint32_t(i), lm->id);
-                    map_.addObservation(new_kf_id, uint32_t(partner), lm->id);
-                    map_.updateLandmarkGeometry(*lm);
-                    frame.landmark_ids[i] = lm->id;
-                    frame.landmark_ids[partner] = lm->id;
-                }
+            // Defer on unconfirmed wide-baseline fallback maps so mixed-scale stereo landmarks
+            // cannot warp early KFs before runEarlyStereoMetricRescale() fires.
+            if (!(camera_.isRig() && camera_.maxPairwiseBaseline() >= 0.10 &&
+                  !early_stereo_scale_confirmed_ && !early_stereo_warned_ && !early_vi_rescaled_)) {
+                triangulateKeyframeStereo(added, &frame);
             }
             map_.updateCovisibility(new_kf_id);
             // Update the trajectory record just pushed for this frame to reference its own KF.
@@ -4291,6 +4348,409 @@ namespace lfs::slam::engine {
         return true;
     }
 
+    namespace {
+        // Triangulate a cross-sensor stereo pair on a calibrated rig and validate central-lens ray angle,
+        // baseline, depth, parallax, and bidirectional reprojection (<= 2.5 px).
+        TriangulatedPoint triangulateValidRigStereo(const CameraModel& camera,
+                                                      const SE3& pose_cw,
+                                                      const Observation& o1,
+                                                      const Observation& o2,
+                                                      const double min_parallax_deg) {
+            constexpr double kMinCentralLensCos = 0.3420201433256687; // cos(70 deg)
+            if (o1.sensor == o2.sensor)
+                return {};
+            if ((camera.R_sr(o1.sensor) * o1.rig_dir).z() < kMinCentralLensCos ||
+                (camera.R_sr(o2.sensor) * o2.rig_dir).z() < kMinCentralLensCos)
+                return {};
+            const double pair_baseline = (o1.rig_origin - o2.rig_origin).norm();
+            if (!(pair_baseline >= 0.05))
+                return {};
+            const auto tri = triangulateRigObservations(
+                pose_cw, o1.rig_origin, o1.rig_dir,
+                pose_cw, o2.rig_origin, o2.rig_dir);
+            const double max_stereo_depth = 80.0 * pair_baseline;
+            if (!tri.valid || !tri.position.allFinite() ||
+                tri.depth1 > max_stereo_depth || tri.depth2 > max_stereo_depth)
+                return {};
+            const double parallax_deg = std::acos(std::clamp(tri.cos_parallax, -1.0, 1.0)) * kRadToDeg;
+            if (parallax_deg < min_parallax_deg || parallax_deg > 165.0)
+                return {};
+            Eigen::Vector2d uv1, uv2;
+            const Eigen::Vector3d p_rig = pose_cw * tri.position;
+            if (!camera.projectRig(o1.sensor, p_rig, uv1, true) ||
+                !camera.projectRig(o2.sensor, p_rig, uv2, true))
+                return {};
+            if ((uv1 - o1.pixel).squaredNorm() > 6.25 || (uv2 - o2.pixel).squaredNorm() > 6.25)
+                return {};
+            return tri;
+        }
+    } // namespace
+
+    void SlamEngine::triangulateKeyframeStereo(const std::shared_ptr<Keyframe>& kf, FrameData* frame_to_sync) {
+        if (!kf || !camera_.isRig() || camera_.maxPairwiseBaseline() < 0.10)
+            return;
+        for (size_t i = 0; i < kf->observations.size(); ++i) {
+            if (kf->landmark_ids[i] != 0)
+                continue;
+            const int32_t partner = kf->observations[i].stereo_partner;
+            if (partner < 0 || size_t(partner) >= kf->observations.size() || size_t(partner) == i)
+                continue;
+            if (kf->landmark_ids[size_t(partner)] != 0)
+                continue;
+            const auto& o1 = kf->observations[i];
+            const auto& o2 = kf->observations[size_t(partner)];
+            const auto tri = triangulateValidRigStereo(camera_, kf->pose_cw, o1, o2, 1.2);
+            if (!tri.valid)
+                continue;
+            auto lm = map_.createLandmark(tri.position, kf->id, o1.color);
+            map_.addObservation(kf->id, uint32_t(i), lm->id);
+            map_.addObservation(kf->id, uint32_t(partner), lm->id);
+            map_.updateLandmarkGeometry(*lm);
+            if (frame_to_sync && i < frame_to_sync->landmark_ids.size() &&
+                size_t(partner) < frame_to_sync->landmark_ids.size()) {
+                frame_to_sync->landmark_ids[i] = lm->id;
+                frame_to_sync->landmark_ids[size_t(partner)] = lm->id;
+            }
+        }
+    }
+
+    bool SlamEngine::runEarlyStereoMetricRescale() {
+        if (early_stereo_scale_confirmed_ || early_stereo_warned_ ||
+            !camera_.isRig() || camera_.maxPairwiseBaseline() < 0.10)
+            return false;
+
+        pauseWorkers();
+        struct ResumeGuard {
+            SlamEngine* self;
+            ~ResumeGuard() { self->resumeWorkers(); }
+        } resume_guard{this};
+
+        const SE3 id_pose;
+        std::vector<double> log_ratios;
+        std::unordered_set<uint32_t> kfs_with_samples;
+        {
+            std::lock_guard lock(map_.mutex);
+            for (const uint32_t kf_id : map_.keyframe_order) {
+                const auto kf = map_.getKeyframe(kf_id);
+                if (!kf || kf->erased)
+                    continue;
+                for (size_t i = 0; i < kf->observations.size(); ++i) {
+                    const uint32_t lm_id = kf->landmark_ids[i];
+                    if (lm_id == 0)
+                        continue;
+                    const int32_t j = kf->observations[i].stereo_partner;
+                    if (j < 0 || size_t(j) >= kf->observations.size() || size_t(j) == i)
+                        continue;
+                    if (j < int32_t(i) && kf->landmark_ids[size_t(j)] == lm_id)
+                        continue;
+                    const auto lm = map_.getLandmark(lm_id);
+                    if (!lm || lm->erased)
+                        continue;
+                    bool seen_other_kf = false;
+                    bool stereo_created_in_creator = false;
+                    int creator_first_sensor = -1;
+                    for (const auto& [okf, oidx] : lm->observations) {
+                        if (okf != kf->id)
+                            seen_other_kf = true;
+                        if (okf == lm->created_kf_id) {
+                            if (const auto ckf = map_.getKeyframe(okf); ckf && oidx < ckf->observations.size()) {
+                                const int s = int(ckf->observations[oidx].sensor);
+                                if (creator_first_sensor < 0)
+                                    creator_first_sensor = s;
+                                else if (creator_first_sensor != s)
+                                    stereo_created_in_creator = true;
+                            }
+                        }
+                    }
+                    // Skip stereo-created landmarks so med_log strictly measures temporal map scale.
+                    if (!seen_other_kf || stereo_created_in_creator || kf->landmark_ids[size_t(j)] == lm_id)
+                        continue;
+                    const auto& o1 = kf->observations[i];
+                    const auto& o2 = kf->observations[size_t(j)];
+                    const auto tri = triangulateValidRigStereo(camera_, id_pose, o1, o2, 2.0);
+                    if (!tri.valid)
+                        continue;
+                    const double d_st = tri.depth1;
+                    const double d_map = (kf->pose_cw * lm->position - o1.rig_origin).norm();
+                    if (!(d_st > 1e-4) || !(d_map > 1e-4) || !std::isfinite(d_map))
+                        continue;
+                    log_ratios.push_back(std::log(d_st / d_map));
+                    kfs_with_samples.insert(kf->id);
+                }
+            }
+        }
+
+        if (log_ratios.size() < 40 || kfs_with_samples.size() < 2)
+            return false;
+
+        const double med_log = medianOf(log_ratios);
+        std::vector<double> abs_dev;
+        abs_dev.reserve(log_ratios.size());
+        for (const double v : log_ratios)
+            abs_dev.push_back(std::abs(v - med_log));
+        const double sigma_log = 1.4826 * medianOf(std::move(abs_dev));
+        if (!std::isfinite(med_log) || !std::isfinite(sigma_log) || sigma_log > std::log(1.30))
+            return false;
+
+        if (std::abs(med_log) <= std::log(1.03)) {
+            early_stereo_scale_confirmed_ = true;
+            {
+                std::lock_guard lock(map_.mutex);
+                for (const uint32_t kid : map_.keyframe_order) {
+                    if (const auto kf = map_.getKeyframe(kid); kf && !kf->erased)
+                        triangulateKeyframeStereo(kf, nullptr);
+                }
+            }
+            LOG_INFO("Wide-baseline rig early stereo metric scale confirmed ({} temporal samples across {} KFs, s={:.4f}, sigma={:.3f})",
+                     log_ratios.size(), kfs_with_samples.size(), std::exp(med_log), sigma_log);
+            return false;
+        }
+
+        if (early_stereo_rescale_passes_ >= 2) {
+            early_stereo_warned_ = true;
+            {
+                std::lock_guard lock(map_.mutex);
+                for (const uint32_t kid : map_.keyframe_order) {
+                    if (const auto kf = map_.getKeyframe(kid); kf && !kf->erased)
+                        triangulateKeyframeStereo(kf, nullptr);
+                }
+            }
+            LOG_WARN("Wide-baseline rig early stereo metric scale did not converge within 3% after {} passes (s={:.4f}, sigma={:.3f}); continuing non-metric",
+                     early_stereo_rescale_passes_, std::exp(med_log), sigma_log);
+            return false;
+        }
+
+        const double sc = std::exp(med_log);
+        if (!(sc > 0.005 && sc < 200.0))
+            return false;
+
+        std::vector<BaPose> ba_poses;
+        std::vector<BaPoint> ba_points;
+        std::vector<BaEdge> ba_edges;
+        {
+            std::lock_guard lock(map_.mutex);
+            for (auto& [id, kf] : map_.keyframes) {
+                if (!kf || kf->erased)
+                    continue;
+                const Eigen::Vector3d c_new = sc * kf->pose_cw.center();
+                kf->pose_cw = SE3(kf->pose_cw.R, -(kf->pose_cw.R * c_new));
+                map_.markKeyframePoseDirty(kf->id);
+            }
+            // Bind/merge cross-sensor stereo partners on existing multi-KF landmarks so the
+            // subsequent polish & mini-BA have direct metric stereo constraints on the poses.
+            for (const uint32_t kid : map_.keyframe_order) {
+                const auto kf = map_.getKeyframe(kid);
+                if (!kf || kf->erased)
+                    continue;
+                for (size_t i = 0; i < kf->observations.size(); ++i) {
+                    const uint32_t lm_i = kf->landmark_ids[i];
+                    if (lm_i == 0)
+                        continue;
+                    const int32_t j = kf->observations[i].stereo_partner;
+                    if (j < 0 || size_t(j) >= kf->observations.size() || size_t(j) == i)
+                        continue;
+                    const auto tri = triangulateValidRigStereo(
+                        camera_, id_pose, kf->observations[i], kf->observations[size_t(j)], 2.0);
+                    if (!tri.valid)
+                        continue;
+                    const uint32_t lm_j = kf->landmark_ids[size_t(j)];
+                    if (lm_j == 0) {
+                        map_.addObservation(kf->id, uint32_t(j), lm_i);
+                    } else if (lm_j != lm_i) {
+                        map_.replaceLandmark(lm_j, lm_i);
+                    }
+                }
+            }
+            for (auto& [id, lm] : map_.landmarks) {
+                if (!lm || lm->erased)
+                    continue;
+                // Preserve lever-arm ray direction around non-origin sensors under pure center scaling.
+                Eigen::Vector3d chosen_pos = sc * lm->position;
+                if (!lm->observations.empty()) {
+                    const auto [kf0_id, o0_idx] = lm->observations.front();
+                    if (const auto kf0 = map_.getKeyframe(kf0_id); kf0 && !kf0->erased && o0_idx < kf0->observations.size()) {
+                        chosen_pos = sc * lm->position +
+                                     (1.0 - sc) * (kf0->pose_cw.R.transpose() * kf0->observations[o0_idx].rig_origin);
+                    }
+                }
+                double best_parallax = -1.0;
+                const size_t n_obs = lm->observations.size();
+                std::vector<size_t> cand_idx;
+                if (n_obs <= 8) {
+                    cand_idx.resize(n_obs);
+                    std::iota(cand_idx.begin(), cand_idx.end(), 0);
+                } else {
+                    cand_idx = {0, 1, n_obs / 3, (2 * n_obs) / 3, n_obs - 2, n_obs - 1};
+                }
+                for (size_t ia = 0; ia < cand_idx.size(); ++ia) {
+                    const auto [kf_a, i_a] = lm->observations[cand_idx[ia]];
+                    const auto kfa = map_.getKeyframe(kf_a);
+                    if (!kfa || kfa->erased || i_a >= kfa->observations.size())
+                        continue;
+                    const auto& o1 = kfa->observations[i_a];
+                    for (size_t ib = ia + 1; ib < cand_idx.size(); ++ib) {
+                        const auto [kf_b, i_b] = lm->observations[cand_idx[ib]];
+                        const auto kfb = map_.getKeyframe(kf_b);
+                        if (!kfb || kfb->erased || i_b >= kfb->observations.size())
+                            continue;
+                        const auto& o2 = kfb->observations[i_b];
+                        if (kf_a == kf_b && o1.sensor == o2.sensor)
+                            continue;
+                        const auto tri = triangulateRigObservations(
+                            kfa->pose_cw, o1.rig_origin, o1.rig_dir,
+                            kfb->pose_cw, o2.rig_origin, o2.rig_dir);
+                        if (!tri.valid || !tri.position.allFinite())
+                            continue;
+                        const double p_deg = std::acos(std::clamp(tri.cos_parallax, -1.0, 1.0)) * kRadToDeg;
+                        if (p_deg < 0.8 || p_deg > 165.0 || p_deg <= best_parallax)
+                            continue;
+                        Eigen::Vector2d uv1, uv2;
+                        if (!camera_.projectRig(o1.sensor, kfa->pose_cw * tri.position, uv1, true) ||
+                            !camera_.projectRig(o2.sensor, kfb->pose_cw * tri.position, uv2, true))
+                            continue;
+                        if ((uv1 - o1.pixel).squaredNorm() > 25.0 || (uv2 - o2.pixel).squaredNorm() > 25.0)
+                            continue;
+                        best_parallax = p_deg;
+                        chosen_pos = tri.position;
+                    }
+                }
+                lm->position = chosen_pos;
+                map_.updateLandmarkGeometry(*lm);
+                map_.dirty_landmarks.insert(lm->id);
+            }
+            for (auto& rec : map_.trajectory) {
+                rec.rel_pose_from_ref.t *= sc;
+                const Eigen::Vector3d c_new = sc * rec.cached_pose_cw.center();
+                rec.cached_pose_cw = SE3(rec.cached_pose_cw.R, -(rec.cached_pose_cw.R * c_new));
+            }
+            // Structure-only landmark polish with fixed metric poses so secondary lenses reconcile lever arms.
+            constexpr double kDelta2 = 2.447 * 2.447;
+            for (auto& [lm_id, lm] : map_.landmarks) {
+                if (!lm || lm->erased || lm->observations.size() < 2)
+                    continue;
+                Eigen::Vector3d X = lm->position;
+                for (int iter = 0; iter < 6; ++iter) {
+                    Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
+                    Eigen::Vector3d g = Eigen::Vector3d::Zero();
+                    int valid_obs = 0;
+                    for (const auto& [kf_id, obs_idx] : lm->observations) {
+                        const auto kf = map_.getKeyframe(kf_id);
+                        if (!kf || kf->erased || obs_idx >= kf->observations.size())
+                            continue;
+                        const auto& obs = kf->observations[obs_idx];
+                        Eigen::Vector2d uv;
+                        Eigen::Matrix<double, 2, 3> J_proj;
+                        if (!camera_.projectRigWithJacobian(obs.sensor, kf->pose_cw * X, uv, J_proj, false))
+                            continue;
+                        const Eigen::Vector2d r = uv - obs.pixel;
+                        const double iv = 1.0 / std::max(0.25, double(obs.sigma_px) * double(obs.sigma_px));
+                        const double e2 = iv * r.squaredNorm();
+                        const double w = e2 <= kDelta2 ? 1.0 : std::sqrt(kDelta2 / e2);
+                        const Eigen::Matrix<double, 2, 3> J = J_proj * kf->pose_cw.R;
+                        H.noalias() += (w * iv) * (J.transpose() * J);
+                        g.noalias() += (w * iv) * (J.transpose() * r);
+                        ++valid_obs;
+                    }
+                    if (valid_obs < 2)
+                        break;
+                    H.diagonal().array() += 1e-4;
+                    const Eigen::Vector3d dX = H.ldlt().solve(-g);
+                    if (!dX.allFinite() || dX.squaredNorm() > 4.0)
+                        break;
+                    X += dX;
+                    if (dX.squaredNorm() < 1e-8)
+                        break;
+                }
+                if (X.allFinite()) {
+                    lm->position = X;
+                    map_.updateLandmarkGeometry(*lm);
+                }
+            }
+            live_gps_anchor_ = {};
+            live_gimbal_anchor_ = {};
+            loop_consistency_.clear();
+            ++map_.warp_epoch;
+            map_.bumpGeometryVersion();
+
+            // Fast mini-BA over early keyframes (first live KF fixed) so poses & landmarks settle at metric scale.
+            std::unordered_map<uint32_t, int> kf_to_idx;
+            for (const uint32_t kid : map_.keyframe_order) {
+                const auto kf = map_.getKeyframe(kid);
+                if (!kf || kf->erased)
+                    continue;
+                const bool is_anchor = ba_poses.empty();
+                kf_to_idx[kid] = int(ba_poses.size());
+                ba_poses.push_back({kid, kf->pose_cw, is_anchor});
+            }
+            for (const auto& [lm_id, lm] : map_.landmarks) {
+                if (!lm || lm->erased || lm->observations.size() < 2)
+                    continue;
+                std::vector<std::tuple<int, uint32_t, unsigned, Eigen::Vector2d, double>> pt_obs;
+                for (const auto& [kid, oidx] : lm->observations) {
+                    auto it = kf_to_idx.find(kid);
+                    if (it == kf_to_idx.end())
+                        continue;
+                    const auto kf = map_.getKeyframe(kid);
+                    if (!kf || oidx >= kf->observations.size())
+                        continue;
+                    const auto& obs = kf->observations[oidx];
+                    const double iv = 1.0 / std::max(0.25, double(obs.sigma_px) * double(obs.sigma_px));
+                    pt_obs.emplace_back(it->second, oidx, obs.sensor, obs.pixel, iv);
+                }
+                if (pt_obs.size() < 2)
+                    continue;
+                const int pidx = int(ba_points.size());
+                ba_points.push_back({lm_id, lm->position, false});
+                for (const auto& [kidx, oidx, sensor, px, iv] : pt_obs)
+                    ba_edges.push_back({kidx, pidx, oidx, sensor, px, iv, false});
+            }
+        }
+
+        if (ba_poses.size() >= 2 && ba_points.size() >= 30) {
+            BaOptions opts;
+            opts.max_iterations = 12;
+            opts.second_pass_iterations = 6;
+            opts.budget_seconds = 0.4;
+            opts.huber_delta_px = 2.447;
+            opts.outlier_chi2 = 5.991;
+            const auto st = optimizeBundleAdjustment(camera_, ba_poses, ba_points, ba_edges, {}, opts, stop_);
+            if (st.applied) {
+                std::lock_guard lock(map_.mutex);
+                for (const auto& bp : ba_poses) {
+                    if (auto kf = map_.getKeyframe(bp.kf_id)) {
+                        kf->pose_cw = bp.pose_cw;
+                        map_.markKeyframePoseDirty(kf->id);
+                    }
+                }
+                for (const auto& xp : ba_points) {
+                    if (auto lm = map_.getLandmark(xp.lm_id); lm && xp.pos.allFinite()) {
+                        lm->position = xp.pos;
+                        map_.updateLandmarkGeometry(*lm);
+                        map_.dirty_landmarks.insert(lm->id);
+                    }
+                }
+                for (const auto& e : ba_edges) {
+                    if (!e.outlier)
+                        continue;
+                    map_.removeObservation(ba_poses[size_t(e.pose_idx)].kf_id, e.obs_idx);
+                }
+                for (const auto& xp : ba_points) {
+                    if (auto lm = map_.getLandmark(xp.lm_id); lm && lm->observations.size() < 2)
+                        map_.eraseLandmark(xp.lm_id, 2);
+                }
+                ++map_.warp_epoch;
+                map_.bumpGeometryVersion();
+            }
+        }
+
+        has_velocity_ = false;
+        prev_median_depth_ *= sc;
+        ++early_stereo_rescale_passes_;
+        LOG_INFO("Wide-baseline rig early stereo metric rescale (pass {}, {} samples across {} KFs): s={:.5f} (sigma={:.3f})",
+                 early_stereo_rescale_passes_, log_ratios.size(), kfs_with_samples.size(), sc, sigma_log);
+        return true;
+    }
+
     void SlamEngine::cullLandmarksAndKeyframes(const uint32_t kf_id) {
         std::lock_guard lock(map_.mutex);
         // Cull weak/outlier landmarks created recently using the bounded recent_landmarks list.
@@ -4542,7 +5002,9 @@ namespace lfs::slam::engine {
             if (!ransac.success || ransac.inlier_count < 20)
                 continue;
             Sim3 S_cur_from_cand = ransac.S_a_from_b;
-            const bool metric_map = early_vi_rescaled_ || (camera_.isRig() && camera_.maxPairwiseBaseline() >= 0.10);
+            const bool metric_map = early_vi_rescaled_.load() ||
+                                    (camera_.isRig() && camera_.maxPairwiseBaseline() >= 0.10 &&
+                                     early_stereo_scale_confirmed_.load());
             const bool bridge_fix_scale =
                 metric_map && std::abs(std::log(std::max(1e-6, S_cur_from_cand.s))) < std::log(1.06);
             if (bridge_fix_scale)
@@ -4842,9 +5304,11 @@ namespace lfs::slam::engine {
                 continue;
 
             Sim3 S_cur_from_cand = ransac.S_a_from_b;
-            // On already-metric maps (VI-rescaled or wide-baseline rig), lock SE(3) when measured scale
-            // is near 1.0 so Sim(3) scale estimation noise is never injected into metric poses.
-            const bool metric_map = early_vi_rescaled_ || (camera_.isRig() && camera_.maxPairwiseBaseline() >= 0.10);
+            // On already-metric maps (VI-rescaled or scale-confirmed wide-baseline rig), lock SE(3)
+            // when measured scale is near 1.0 so Sim(3) scale noise is never injected into metric poses.
+            const bool metric_map = early_vi_rescaled_.load() ||
+                                    (camera_.isRig() && camera_.maxPairwiseBaseline() >= 0.10 &&
+                                     early_stereo_scale_confirmed_.load());
             const bool opt_fix_scale =
                 metric_map && std::abs(std::log(std::max(1e-6, S_cur_from_cand.s))) < std::log(1.06);
             if (opt_fix_scale)
