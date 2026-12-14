@@ -229,6 +229,27 @@ namespace lfs::slam::engine {
             }
             return best;
         }
+        // True when an N-camera rig has >= 2 active sensors whose optical axes share
+        // an overlapping forward viewing hemisphere (dot(z_i, z_j) > 0.15, i.e. < ~81 deg),
+        // such as stereo pairs or fanned multi-camera rigs. Back-to-back 360 dual-fisheye
+        // rigs (~180 deg apart) return false so full-sphere descriptor matching is preserved.
+        [[nodiscard]] bool hasOverlappingRigSensors() const {
+            if (!is_rig_ || sensor_count_ < 2)
+                return false;
+            for (unsigned i = 0; i < sensor_count_; ++i) {
+                if (!usesSensor(i))
+                    continue;
+                const Eigen::Vector3d zi = R_sr_[i].row(2).transpose();
+                for (unsigned j = i + 1; j < sensor_count_; ++j) {
+                    if (!usesSensor(j))
+                        continue;
+                    const Eigen::Vector3d zj = R_sr_[j].row(2).transpose();
+                    if (zi.dot(zj) > 0.15)
+                        return true;
+                }
+            }
+            return false;
+        }
         [[nodiscard]] const Calibration& monoCalibration(unsigned s = 0) const {
             if (is_rig_ && multi_camera_rig_ && s < multi_rig_.sensors.size())
                 return multi_rig_.sensors[s].calibration;

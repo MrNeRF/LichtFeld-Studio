@@ -1866,53 +1866,193 @@ namespace lfs::slam::engine {
                                           const std::optional<PositionPrior>& pos_prior) {
         if (!has_prev_frame_)
             return false;
-        // Pack landmarks tracked in prev_frame_ for instant GPU matching across arbitrary fast pans!
-        std::vector<uint8_t> prev_descs;
-        std::vector<uint32_t> prev_lm_ids;
-        std::unordered_map<uint32_t, Eigen::Vector3d> lm_pos;
-        {
-            std::lock_guard lock(map_.mutex);
-            for (size_t i = 0; i < prev_frame_.landmark_ids.size(); ++i) {
-                const uint32_t lm_id = prev_frame_.landmark_ids[i];
-                if (lm_id == 0 || lm_pos.contains(lm_id))
-                    continue;
-                if (const auto lm = map_.getLandmark(lm_id)) {
-                    lm_pos[lm_id] = lm->position;
-                    const uint8_t* row = prev_frame_.descRow(i);
-                    prev_descs.insert(prev_descs.end(), row, row + kRootSiftDim);
-                    prev_lm_ids.push_back(lm_id);
-                }
-            }
-        }
-        const bool thin_prev = prev_lm_ids.size() < 50 || frame.observations.size() < 340;
-        const size_t min_gate = thin_prev ? 9 : 14;
-        if (prev_lm_ids.size() < min_gate)
-            return false;
-
-        SiftMatchConfig cfg;
-        cfg.max_ratio = thin_prev ? 0.82f : 0.80f;
-        cfg.max_distance = thin_prev ? 0.72f : 0.70f;
-        cfg.cross_check = true;
-        cfg.min_num_matches = static_cast<uint32_t>(min_gate);
-        const auto matches = matchSiftGpuBytes(
-            prev_descs, static_cast<uint32_t>(prev_lm_ids.size()),
-            frame.descriptors, static_cast<uint32_t>(frame.observations.size()), cfg);
-        if (matches.size() < min_gate)
-            return false;
-
         std::vector<PnpObservation> pnp_obs;
         std::vector<uint32_t> match_lm_ids;
-        pnp_obs.reserve(matches.size());
-        match_lm_ids.reserve(matches.size());
-        for (const auto& [pi, ci] : matches) {
-            const uint32_t lm_id = prev_lm_ids[pi];
-            const auto& obs = frame.observations[ci];
-            pnp_obs.push_back({lm_pos[lm_id], obs.rig_dir, obs.pixel, obs.sensor, ci});
-            match_lm_ids.push_back(lm_id);
+        bool thin_prev = false;
+        size_t min_gate = 14;
+        auto count_distinct_lms = [](const std::vector<uint32_t>& ids, const auto& keep_fn) {
+            std::unordered_set<uint32_t> uniq;
+            uniq.reserve(ids.size());
+            for (size_t i = 0; i < ids.size(); ++i) {
+                if (keep_fn(i))
+                    uniq.insert(ids[i]);
+            }
+            return uniq.size();
+        };
+
+        if (camera_.hasOverlappingRigSensors()) {
+            const unsigned n_sensors = camera_.sensorCount();
+            std::vector<std::vector<uint8_t>> prev_s_descs(n_sensors);
+            std::vector<std::vector<uint32_t>> prev_s_lms(n_sensors);
+            std::vector<std::unordered_set<uint32_t>> prev_s_seen(n_sensors);
+            std::vector<uint8_t> prev_all_descs;
+            std::vector<uint32_t> prev_all_lms;
+            std::unordered_map<uint32_t, Eigen::Vector3d> lm_pos;
+            {
+                std::lock_guard lock(map_.mutex);
+                for (size_t i = 0; i < prev_frame_.landmark_ids.size(); ++i) {
+                    const uint32_t lm_id = prev_frame_.landmark_ids[i];
+                    if (lm_id == 0)
+                        continue;
+                    const unsigned s = prev_frame_.observations[i].sensor;
+                    if (s >= n_sensors || !camera_.usesSensor(s) || !prev_s_seen[s].insert(lm_id).second)
+                        continue;
+                    if (const auto lm = map_.getLandmark(lm_id)) {
+                        const bool first_lm = lm_pos.emplace(lm_id, lm->position).second;
+                        const uint8_t* row = prev_frame_.descRow(i);
+                        prev_s_descs[s].insert(prev_s_descs[s].end(), row, row + kRootSiftDim);
+                        prev_s_lms[s].push_back(lm_id);
+                        if (first_lm) {
+                            prev_all_descs.insert(prev_all_descs.end(), row, row + kRootSiftDim);
+                            prev_all_lms.push_back(lm_id);
+                        }
+                    }
+                }
+            }
+            thin_prev = lm_pos.size() < 50 || frame.observations.size() < 340;
+            min_gate = thin_prev ? 9 : 14;
+            if (lm_pos.size() < min_gate)
+                return false;
+
+            std::vector<std::vector<uint8_t>> cur_s_descs(n_sensors);
+            std::vector<std::vector<int>> cur_s_idx(n_sensors);
+            for (size_t i = 0; i < frame.observations.size(); ++i) {
+                const unsigned s = frame.observations[i].sensor;
+                if (s < n_sensors && camera_.usesSensor(s)) {
+                    cur_s_idx[s].push_back(static_cast<int>(i));
+                    const uint8_t* row = frame.descRow(i);
+                    cur_s_descs[s].insert(cur_s_descs[s].end(), row, row + kRootSiftDim);
+                }
+            }
+            std::vector<DescriptorBatchItem> items;
+            std::vector<DescriptorBatchPair> pairs;
+            std::vector<unsigned> pair_sensor;
+            for (unsigned s = 0; s < n_sensors; ++s) {
+                if (prev_s_lms[s].empty() || cur_s_idx[s].empty())
+                    continue;
+                const uint32_t ia = static_cast<uint32_t>(items.size());
+                items.push_back({prev_s_descs[s], static_cast<uint32_t>(prev_s_lms[s].size())});
+                const uint32_t ib = static_cast<uint32_t>(items.size());
+                items.push_back({cur_s_descs[s], static_cast<uint32_t>(cur_s_idx[s].size())});
+                pairs.push_back({ia, ib});
+                pair_sensor.push_back(s);
+            }
+
+            SiftMatchConfig cfg;
+            cfg.max_ratio = thin_prev ? 0.82f : 0.80f;
+            cfg.max_distance = thin_prev ? 0.72f : 0.70f;
+            cfg.cross_check = true;
+            cfg.min_num_matches = 1;
+
+            std::unordered_set<uint32_t> matched_lms;
+            std::vector<uint8_t> matched_cur_obs(frame.observations.size(), 0);
+            if (!pairs.empty()) {
+                const auto batch = matchSiftGpuBatch(items, pairs, cfg);
+                for (size_t p = 0; p < batch.size(); ++p) {
+                    const unsigned s = pair_sensor[p];
+                    for (const auto& [pi_local, ci_local] : batch[p]) {
+                        const uint32_t lm_id = prev_s_lms[s][size_t(pi_local)];
+                        const int ci = cur_s_idx[s][size_t(ci_local)];
+                        const auto& obs = frame.observations[size_t(ci)];
+                        pnp_obs.push_back({lm_pos[lm_id], obs.rig_dir, obs.pixel, obs.sensor, ci});
+                        match_lm_ids.push_back(lm_id);
+                        matched_lms.insert(lm_id);
+                        matched_cur_obs[size_t(ci)] = 1;
+                    }
+                }
+            }
+            // Cross-sensor fallback when fast pans move scene content out of same-sensor overlap.
+            if (matched_lms.size() < std::max<size_t>(20, min_gate)) {
+                std::vector<uint8_t> rem_prev_descs;
+                std::vector<uint32_t> rem_prev_lms;
+                rem_prev_lms.reserve(prev_all_lms.size());
+                rem_prev_descs.reserve(prev_all_lms.size() * kRootSiftDim);
+                for (size_t i = 0; i < prev_all_lms.size(); ++i) {
+                    if (matched_lms.contains(prev_all_lms[i]))
+                        continue;
+                    rem_prev_lms.push_back(prev_all_lms[i]);
+                    const uint8_t* row = prev_all_descs.data() + i * kRootSiftDim;
+                    rem_prev_descs.insert(rem_prev_descs.end(), row, row + kRootSiftDim);
+                }
+                std::vector<uint8_t> rem_cur_descs;
+                std::vector<int> rem_cur_idx;
+                rem_cur_idx.reserve(frame.observations.size());
+                rem_cur_descs.reserve(frame.observations.size() * kRootSiftDim);
+                for (size_t i = 0; i < frame.observations.size(); ++i) {
+                    if (matched_cur_obs[i])
+                        continue;
+                    const unsigned s = frame.observations[i].sensor;
+                    if (s >= n_sensors || !camera_.usesSensor(s))
+                        continue;
+                    rem_cur_idx.push_back(static_cast<int>(i));
+                    const uint8_t* row = frame.descRow(i);
+                    rem_cur_descs.insert(rem_cur_descs.end(), row, row + kRootSiftDim);
+                }
+                if (!rem_prev_lms.empty() && !rem_cur_idx.empty()) {
+                    const auto fb = matchSiftGpuBytes(
+                        rem_prev_descs, static_cast<uint32_t>(rem_prev_lms.size()),
+                        rem_cur_descs, static_cast<uint32_t>(rem_cur_idx.size()), cfg);
+                    for (const auto& [pi_local, ci_local] : fb) {
+                        const uint32_t lm_id = rem_prev_lms[size_t(pi_local)];
+                        const int ci = rem_cur_idx[size_t(ci_local)];
+                        if (matched_cur_obs[size_t(ci)])
+                            continue;
+                        const auto& obs = frame.observations[size_t(ci)];
+                        pnp_obs.push_back({lm_pos[lm_id], obs.rig_dir, obs.pixel, obs.sensor, ci});
+                        match_lm_ids.push_back(lm_id);
+                        matched_cur_obs[size_t(ci)] = 1;
+                    }
+                }
+            }
+        } else {
+            // Pack landmarks tracked in prev_frame_ for instant GPU matching across arbitrary fast pans!
+            std::vector<uint8_t> prev_descs;
+            std::vector<uint32_t> prev_lm_ids;
+            std::unordered_map<uint32_t, Eigen::Vector3d> lm_pos;
+            {
+                std::lock_guard lock(map_.mutex);
+                for (size_t i = 0; i < prev_frame_.landmark_ids.size(); ++i) {
+                    const uint32_t lm_id = prev_frame_.landmark_ids[i];
+                    if (lm_id == 0 || lm_pos.contains(lm_id))
+                        continue;
+                    if (const auto lm = map_.getLandmark(lm_id)) {
+                        lm_pos[lm_id] = lm->position;
+                        const uint8_t* row = prev_frame_.descRow(i);
+                        prev_descs.insert(prev_descs.end(), row, row + kRootSiftDim);
+                        prev_lm_ids.push_back(lm_id);
+                    }
+                }
+            }
+            thin_prev = prev_lm_ids.size() < 50 || frame.observations.size() < 340;
+            min_gate = thin_prev ? 9 : 14;
+            if (prev_lm_ids.size() < min_gate)
+                return false;
+
+            SiftMatchConfig cfg;
+            cfg.max_ratio = thin_prev ? 0.82f : 0.80f;
+            cfg.max_distance = thin_prev ? 0.72f : 0.70f;
+            cfg.cross_check = true;
+            cfg.min_num_matches = static_cast<uint32_t>(min_gate);
+            const auto matches = matchSiftGpuBytes(
+                prev_descs, static_cast<uint32_t>(prev_lm_ids.size()),
+                frame.descriptors, static_cast<uint32_t>(frame.observations.size()), cfg);
+            pnp_obs.reserve(matches.size());
+            match_lm_ids.reserve(matches.size());
+            for (const auto& [pi, ci] : matches) {
+                const uint32_t lm_id = prev_lm_ids[pi];
+                const auto& obs = frame.observations[ci];
+                pnp_obs.push_back({lm_pos[lm_id], obs.rig_dir, obs.pixel, obs.sensor, ci});
+                match_lm_ids.push_back(lm_id);
+            }
         }
+        const size_t distinct_matched = count_distinct_lms(match_lm_ids, [](size_t) { return true; });
+        if (distinct_matched < min_gate)
+            return false;
 
         const auto pnp = solvePnpRansac(camera_, pnp_obs, 3.5, 220, 0x50524556ULL ^ frame.frame_id);
-        if (!pnp.success || pnp.inlier_count < min_gate)
+        const size_t pnp_distinct_inliers =
+            pnp.success ? count_distinct_lms(match_lm_ids, [&](size_t i) { return pnp.inliers[i] != 0; }) : 0;
+        if (!pnp.success || pnp_distinct_inliers < min_gate)
             return false;
 
         std::vector<PoseOnlyObs> pose_obs;
@@ -1923,8 +2063,10 @@ namespace lfs::slam::engine {
             pose_obs.push_back({pnp_obs[i].world, obs.pixel, obs.sensor, iv, !pnp.inliers[i]});
         }
         const auto opt = optimizePoseOnly(camera_, pnp.pose_cw, pose_obs, rot_prior, 10, pos_prior);
-        const bool ok_low_tex = thin_prev && opt.inliers >= 9 && opt.rmse_px < 2.0;
-        if (opt.inliers < 16 && !ok_low_tex)
+        const size_t opt_distinct_inliers =
+            count_distinct_lms(match_lm_ids, [&](size_t i) { return !pose_obs[i].outlier; });
+        const bool ok_low_tex = thin_prev && opt_distinct_inliers >= 9 && opt.rmse_px < 2.0;
+        if (opt_distinct_inliers < 16 && !ok_low_tex)
             return false;
 
         std::fill(frame.landmark_ids.begin(), frame.landmark_ids.end(), 0);
@@ -1942,9 +2084,13 @@ namespace lfs::slam::engine {
     bool SlamEngine::trackFromReferenceGpu(FrameData& frame, const std::optional<RotationPrior>& rot_prior,
                                            TrackingMetrics& metrics,
                                            const std::optional<PositionPrior>& pos_prior) {
+        const bool same_sensor_rig = camera_.hasOverlappingRigSensors();
+        const unsigned n_sensors = same_sensor_rig ? camera_.sensorCount() : 1u;
         struct RefCand {
             std::vector<uint8_t> descs;
             std::vector<uint32_t> lm_ids;
+            std::vector<std::vector<uint8_t>> sensor_descs;
+            std::vector<std::vector<uint32_t>> sensor_lm_ids;
             std::unordered_map<uint32_t, Eigen::Vector3d> lm_pos;
         };
         std::vector<RefCand> cands;
@@ -1965,61 +2111,220 @@ namespace lfs::slam::engine {
                 return false;
             cands.reserve(source_kfs.size() + 1);
             RefCand pooled;
+            if (same_sensor_rig) {
+                pooled.sensor_descs.resize(n_sensors);
+                pooled.sensor_lm_ids.resize(n_sensors);
+            }
+            std::vector<std::unordered_set<uint32_t>> pooled_s_seen(same_sensor_rig ? n_sensors : 0u);
             for (const uint32_t kf_id : source_kfs) {
                 const auto kf = map_.getKeyframe(kf_id);
                 if (!kf)
                     continue;
                 RefCand single;
+                if (same_sensor_rig) {
+                    single.sensor_descs.resize(n_sensors);
+                    single.sensor_lm_ids.resize(n_sensors);
+                }
+                std::vector<std::unordered_set<uint32_t>> single_s_seen(same_sensor_rig ? n_sensors : 0u);
                 for (size_t i = 0; i < kf->landmark_ids.size(); ++i) {
                     const uint32_t lm_id = kf->landmark_ids[i];
-                    if (lm_id == 0 || single.lm_pos.contains(lm_id))
+                    if (lm_id == 0)
                         continue;
-                    if (const auto lm = map_.getLandmark(lm_id)) {
-                        const uint8_t* row = kf->descRow(i);
-                        single.lm_pos[lm_id] = lm->position;
-                        single.descs.insert(single.descs.end(), row, row + kRootSiftDim);
-                        single.lm_ids.push_back(lm_id);
-                        if (!pooled.lm_pos.contains(lm_id)) {
-                            pooled.lm_pos[lm_id] = lm->position;
-                            pooled.descs.insert(pooled.descs.end(), row, row + kRootSiftDim);
-                            pooled.lm_ids.push_back(lm_id);
+                    if (same_sensor_rig) {
+                        const unsigned s = kf->observations[i].sensor;
+                        if (s >= n_sensors || !camera_.usesSensor(s) || !single_s_seen[s].insert(lm_id).second)
+                            continue;
+                        if (const auto lm = map_.getLandmark(lm_id)) {
+                            const uint8_t* row = kf->descRow(i);
+                            if (single.lm_pos.emplace(lm_id, lm->position).second) {
+                                single.descs.insert(single.descs.end(), row, row + kRootSiftDim);
+                                single.lm_ids.push_back(lm_id);
+                            }
+                            single.sensor_descs[s].insert(single.sensor_descs[s].end(), row, row + kRootSiftDim);
+                            single.sensor_lm_ids[s].push_back(lm_id);
+                            if (pooled_s_seen[s].insert(lm_id).second) {
+                                if (pooled.lm_pos.emplace(lm_id, lm->position).second) {
+                                    pooled.descs.insert(pooled.descs.end(), row, row + kRootSiftDim);
+                                    pooled.lm_ids.push_back(lm_id);
+                                }
+                                pooled.sensor_descs[s].insert(pooled.sensor_descs[s].end(), row, row + kRootSiftDim);
+                                pooled.sensor_lm_ids[s].push_back(lm_id);
+                            }
+                        }
+                    } else {
+                        if (single.lm_pos.contains(lm_id))
+                            continue;
+                        if (const auto lm = map_.getLandmark(lm_id)) {
+                            const uint8_t* row = kf->descRow(i);
+                            single.lm_pos[lm_id] = lm->position;
+                            single.descs.insert(single.descs.end(), row, row + kRootSiftDim);
+                            single.lm_ids.push_back(lm_id);
+                            if (!pooled.lm_pos.contains(lm_id)) {
+                                pooled.lm_pos[lm_id] = lm->position;
+                                pooled.descs.insert(pooled.descs.end(), row, row + kRootSiftDim);
+                                pooled.lm_ids.push_back(lm_id);
+                            }
                         }
                     }
                 }
-                if (single.lm_ids.size() >= 10)
+                if (single.lm_pos.size() >= 10)
                     cands.push_back(std::move(single));
             }
-            if (pooled.lm_ids.size() >= 10 && cands.size() > 1)
+            if (pooled.lm_pos.size() >= 10 && cands.size() > 1)
                 cands.push_back(std::move(pooled));
         }
         if (cands.empty())
             return false;
 
-        std::vector<DescriptorBatchItem> items;
-        std::vector<DescriptorBatchPair> pairs;
-        items.reserve(cands.size() + 1);
-        pairs.reserve(cands.size());
-        items.push_back({frame.descriptors, static_cast<uint32_t>(frame.observations.size())});
-        for (const auto& cd : cands) {
-            const uint32_t idx = static_cast<uint32_t>(items.size());
-            items.push_back({cd.descs, static_cast<uint32_t>(cd.lm_ids.size())});
-            pairs.push_back({idx, 0});
+        std::vector<std::vector<std::pair<uint32_t, int>>> cand_matches(cands.size());
+        if (same_sensor_rig) {
+            std::vector<std::vector<uint8_t>> cur_s_descs(n_sensors);
+            std::vector<std::vector<int>> cur_s_idx(n_sensors);
+            for (size_t i = 0; i < frame.observations.size(); ++i) {
+                const unsigned s = frame.observations[i].sensor;
+                if (s < n_sensors && camera_.usesSensor(s)) {
+                    cur_s_idx[s].push_back(static_cast<int>(i));
+                    const uint8_t* row = frame.descRow(i);
+                    cur_s_descs[s].insert(cur_s_descs[s].end(), row, row + kRootSiftDim);
+                }
+            }
+            std::vector<DescriptorBatchItem> items;
+            std::vector<int> cur_item_idx(n_sensors, -1);
+            for (unsigned s = 0; s < n_sensors; ++s) {
+                if (!cur_s_idx[s].empty()) {
+                    cur_item_idx[s] = static_cast<int>(items.size());
+                    items.push_back({cur_s_descs[s], static_cast<uint32_t>(cur_s_idx[s].size())});
+                }
+            }
+            std::vector<DescriptorBatchPair> pairs;
+            std::vector<std::pair<size_t, unsigned>> pair_meta;
+            for (size_t k = 0; k < cands.size(); ++k) {
+                for (unsigned s = 0; s < n_sensors; ++s) {
+                    if (cur_item_idx[s] < 0 || cands[k].sensor_lm_ids[s].empty())
+                        continue;
+                    const uint32_t ref_idx = static_cast<uint32_t>(items.size());
+                    items.push_back({cands[k].sensor_descs[s],
+                                     static_cast<uint32_t>(cands[k].sensor_lm_ids[s].size())});
+                    pairs.push_back({ref_idx, static_cast<uint32_t>(cur_item_idx[s])});
+                    pair_meta.emplace_back(k, s);
+                }
+            }
+            SiftMatchConfig cfg;
+            cfg.max_ratio = 0.82f;
+            cfg.max_distance = 0.74f;
+            cfg.cross_check = true;
+            cfg.min_num_matches = 1;
+
+            std::vector<std::unordered_set<uint32_t>> cand_matched_lms(cands.size());
+            std::vector<std::vector<uint8_t>> cand_matched_cur(
+                cands.size(), std::vector<uint8_t>(frame.observations.size(), 0));
+            if (!pairs.empty()) {
+                const auto batch = matchSiftGpuBatch(items, pairs, cfg);
+                for (size_t p = 0; p < batch.size(); ++p) {
+                    const auto [k, s] = pair_meta[p];
+                    auto& out = cand_matches[k];
+                    out.reserve(out.size() + batch[p].size());
+                    for (const auto& [ri_local, ci_local] : batch[p]) {
+                        const uint32_t lm_id = cands[k].sensor_lm_ids[s][size_t(ri_local)];
+                        const int ci = cur_s_idx[s][size_t(ci_local)];
+                        out.emplace_back(lm_id, ci);
+                        cand_matched_lms[k].insert(lm_id);
+                        cand_matched_cur[k][size_t(ci)] = 1;
+                    }
+                }
+            }
+            size_t max_distinct_matched = 0;
+            for (const auto& s_lms : cand_matched_lms)
+                max_distinct_matched = std::max(max_distinct_matched, s_lms.size());
+            // Cross-sensor fallback when fast pans move scene content out of same-sensor overlap.
+            if (max_distinct_matched < 20) {
+                std::vector<uint8_t> cur_active_descs;
+                std::vector<int> cur_active_idx;
+                cur_active_idx.reserve(frame.observations.size());
+                cur_active_descs.reserve(frame.observations.size() * kRootSiftDim);
+                for (size_t i = 0; i < frame.observations.size(); ++i) {
+                    const unsigned s = frame.observations[i].sensor;
+                    if (s >= n_sensors || !camera_.usesSensor(s))
+                        continue;
+                    cur_active_idx.push_back(static_cast<int>(i));
+                    const uint8_t* row = frame.descRow(i);
+                    cur_active_descs.insert(cur_active_descs.end(), row, row + kRootSiftDim);
+                }
+                if (!cur_active_idx.empty()) {
+                    std::vector<DescriptorBatchItem> fb_items;
+                    std::vector<DescriptorBatchPair> fb_pairs;
+                    std::vector<size_t> fb_cand_idx;
+                    fb_items.reserve(cands.size() + 1);
+                    fb_pairs.reserve(cands.size());
+                    fb_items.push_back({cur_active_descs, static_cast<uint32_t>(cur_active_idx.size())});
+                    for (size_t k = 0; k < cands.size(); ++k) {
+                        if (cands[k].lm_ids.empty())
+                            continue;
+                        const uint32_t idx = static_cast<uint32_t>(fb_items.size());
+                        fb_items.push_back({cands[k].descs, static_cast<uint32_t>(cands[k].lm_ids.size())});
+                        fb_pairs.push_back({idx, 0});
+                        fb_cand_idx.push_back(k);
+                    }
+                    if (!fb_pairs.empty()) {
+                        const auto fb_batch = matchSiftGpuBatch(fb_items, fb_pairs, cfg);
+                        for (size_t p = 0; p < fb_batch.size(); ++p) {
+                            const size_t k = fb_cand_idx[p];
+                            auto& out = cand_matches[k];
+                            for (const auto& [ri, ci_local] : fb_batch[p]) {
+                                const uint32_t lm_id = cands[k].lm_ids[size_t(ri)];
+                                const int ci = cur_active_idx[size_t(ci_local)];
+                                if (cand_matched_cur[k][size_t(ci)] || cand_matched_lms[k].contains(lm_id))
+                                    continue;
+                                out.emplace_back(lm_id, ci);
+                                cand_matched_lms[k].insert(lm_id);
+                                cand_matched_cur[k][size_t(ci)] = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            std::vector<DescriptorBatchItem> items;
+            std::vector<DescriptorBatchPair> pairs;
+            items.reserve(cands.size() + 1);
+            pairs.reserve(cands.size());
+            items.push_back({frame.descriptors, static_cast<uint32_t>(frame.observations.size())});
+            for (const auto& cd : cands) {
+                const uint32_t idx = static_cast<uint32_t>(items.size());
+                items.push_back({cd.descs, static_cast<uint32_t>(cd.lm_ids.size())});
+                pairs.push_back({idx, 0});
+            }
+
+            SiftMatchConfig cfg;
+            cfg.max_ratio = 0.82f;
+            cfg.max_distance = 0.74f;
+            cfg.cross_check = true;
+            cfg.min_num_matches = 8;
+            const auto batch = matchSiftGpuBatch(items, pairs, cfg);
+            for (size_t k = 0; k < batch.size(); ++k) {
+                cand_matches[k].reserve(batch[k].size());
+                for (const auto& [ri, ci] : batch[k])
+                    cand_matches[k].emplace_back(cands[k].lm_ids[size_t(ri)], ci);
+            }
         }
 
-        SiftMatchConfig cfg;
-        cfg.max_ratio = 0.82f;
-        cfg.max_distance = 0.74f;
-        cfg.cross_check = true;
-        cfg.min_num_matches = 8;
-        const auto batch = matchSiftGpuBatch(items, pairs, cfg);
-
+        size_t best_distinct_inliers = 0;
         size_t best_inliers = 0;
         double best_rmse = 1e9;
         SE3 best_pose;
         std::vector<std::pair<int, uint32_t>> best_obs_lms;
+        auto count_distinct_lms = [](const std::vector<uint32_t>& ids, const auto& keep_fn) {
+            std::unordered_set<uint32_t> uniq;
+            uniq.reserve(ids.size());
+            for (size_t i = 0; i < ids.size(); ++i) {
+                if (keep_fn(i))
+                    uniq.insert(ids[i]);
+            }
+            return uniq.size();
+        };
 
-        for (size_t k = 0; k < batch.size(); ++k) {
-            const auto& matches = batch[k];
+        for (size_t k = 0; k < cand_matches.size(); ++k) {
+            const auto& matches = cand_matches[k];
             if (matches.size() < 8)
                 continue;
             const auto& cd = cands[k];
@@ -2027,14 +2332,17 @@ namespace lfs::slam::engine {
             pnp_obs.reserve(matches.size());
             std::vector<uint32_t> match_lm_ids;
             match_lm_ids.reserve(matches.size());
-            for (const auto& [ri, ci] : matches) {
-                const uint32_t lm_id = cd.lm_ids[ri];
-                const auto& obs = frame.observations[ci];
+            for (const auto& [lm_id, ci] : matches) {
+                const auto& obs = frame.observations[size_t(ci)];
                 pnp_obs.push_back({cd.lm_pos.at(lm_id), obs.rig_dir, obs.pixel, obs.sensor, ci});
                 match_lm_ids.push_back(lm_id);
             }
+            if (count_distinct_lms(match_lm_ids, [](size_t) { return true; }) < 8)
+                continue;
             const auto pnp = solvePnpRansac(camera_, pnp_obs, 4.5, 220, 0x524546ULL ^ frame.frame_id ^ uint64_t(k));
-            if (!pnp.success || pnp.inlier_count < 8)
+            const size_t pnp_distinct_inliers =
+                pnp.success ? count_distinct_lms(match_lm_ids, [&](size_t i) { return pnp.inliers[i] != 0; }) : 0;
+            if (!pnp.success || pnp_distinct_inliers < 8)
                 continue;
 
             std::vector<PoseOnlyObs> pose_obs;
@@ -2045,16 +2353,23 @@ namespace lfs::slam::engine {
                 pose_obs.push_back({pnp_obs[i].world, obs.pixel, obs.sensor, iv, !pnp.inliers[i]});
             }
             const auto opt = optimizePoseOnly(camera_, pnp.pose_cw, pose_obs, rot_prior, 10, pos_prior);
+            const size_t opt_distinct_inliers =
+                count_distinct_lms(match_lm_ids, [&](size_t i) { return !pose_obs[i].outlier; });
             double rot_deg = 0.0;
             const bool have_prev = (status_ == TrackingStatus::Tracking && has_prev_frame_);
             if (have_prev) {
                 rot_deg = Eigen::AngleAxisd(opt.pose_cw.R * prev_frame_.pose_cw.R.transpose()).angle() * kRadToDeg;
             }
-            const bool ok_fast_turn = (!have_prev || rot_deg < 60.0) && opt.inliers >= 12 && opt.rmse_px < 2.2;
-            const bool ok_low_tex = (!have_prev || rot_deg < 28.0) && opt.inliers >= 8 && opt.rmse_px < 1.50;
-            if (opt.inliers < 14 && !ok_fast_turn && !ok_low_tex)
+            const bool ok_fast_turn = (!have_prev || rot_deg < 60.0) && opt_distinct_inliers >= 12 && opt.rmse_px < 2.2;
+            const bool ok_low_tex = (!have_prev || rot_deg < 28.0) && opt_distinct_inliers >= 8 && opt.rmse_px < 1.50;
+            if (opt_distinct_inliers < 14 && !ok_fast_turn && !ok_low_tex)
                 continue;
-            if (opt.inliers > best_inliers || (opt.inliers == best_inliers && opt.rmse_px < best_rmse)) {
+            const bool better =
+                opt_distinct_inliers > best_distinct_inliers ||
+                (opt_distinct_inliers == best_distinct_inliers &&
+                 (opt.inliers > best_inliers || (opt.inliers == best_inliers && opt.rmse_px < best_rmse)));
+            if (better) {
+                best_distinct_inliers = opt_distinct_inliers;
                 best_inliers = opt.inliers;
                 best_rmse = opt.rmse_px;
                 best_pose = opt.pose_cw;
@@ -3057,64 +3372,231 @@ namespace lfs::slam::engine {
             return;
 
         // Gather unmatched observations of `cur` and each neighbor -> ONE batched GPU call!
-        std::vector<uint32_t> cur_unmatched;
-        std::vector<uint8_t> cur_descs;
-        cur_unmatched.reserve(cur.obs.size());
-        cur_descs.reserve(cur.obs.size() * kRootSiftDim);
-        for (size_t i = 0; i < cur.obs.size(); ++i) {
-            if (cur.lm_ids[i] == 0) {
-                cur_unmatched.push_back(uint32_t(i));
-                const uint8_t* row = cur.descs.data() + i * kRootSiftDim;
-                cur_descs.insert(cur_descs.end(), row, row + kRootSiftDim);
-            }
-        }
+        // On overlapping multi-camera rigs, match each sensor s against the same sensor s
+        // in neighbor keyframes so shared scene points seen by multiple sensors do not
+        // self-suppress under Lowe's ratio test (and GPU matching stays 5x faster).
+        const bool same_sensor_rig = camera_.hasOverlappingRigSensors();
         size_t cur_mapped = 0;
         for (const uint32_t lm_id : cur.lm_ids)
             if (lm_id != 0)
                 ++cur_mapped;
         const bool thin_kf = cur_mapped < 65 || cur.obs.size() < 450;
         const size_t min_unmatched = thin_kf ? 4 : 10;
-        if (cur_unmatched.size() < min_unmatched)
-            return;
 
-        std::vector<std::vector<uint32_t>> nb_unmatched(neighbors.size());
-        std::vector<std::vector<uint8_t>> nb_descs(neighbors.size());
-        std::vector<DescriptorBatchItem> items;
-        std::vector<DescriptorBatchPair> pairs;
-        items.reserve(neighbors.size() + 1);
-        pairs.reserve(neighbors.size());
-        items.push_back({cur_descs, static_cast<uint32_t>(cur_unmatched.size())});
+        const size_t min_nb_matches = thin_kf ? 4 : 6;
+        std::vector<std::vector<std::pair<uint32_t, uint32_t>>> nb_obs_matches(neighbors.size());
+        if (same_sensor_rig) {
+            const unsigned n_sensors = camera_.sensorCount();
+            std::vector<std::vector<uint32_t>> cur_s_unm(n_sensors);
+            std::vector<std::vector<uint8_t>> cur_s_descs(n_sensors);
+            std::vector<uint32_t> cur_all_unm;
+            std::vector<uint8_t> cur_all_descs;
+            cur_all_unm.reserve(cur.obs.size());
+            cur_all_descs.reserve(cur.obs.size() * kRootSiftDim);
+            size_t total_cur_unm = 0;
+            for (size_t i = 0; i < cur.obs.size(); ++i) {
+                if (cur.lm_ids[i] != 0)
+                    continue;
+                const unsigned s = cur.obs[i].sensor;
+                if (s >= n_sensors || !camera_.usesSensor(s))
+                    continue;
+                cur_s_unm[s].push_back(uint32_t(i));
+                const uint8_t* row = cur.descs.data() + i * kRootSiftDim;
+                cur_s_descs[s].insert(cur_s_descs[s].end(), row, row + kRootSiftDim);
+                cur_all_unm.push_back(uint32_t(i));
+                cur_all_descs.insert(cur_all_descs.end(), row, row + kRootSiftDim);
+                ++total_cur_unm;
+            }
+            if (total_cur_unm < min_unmatched)
+                return;
 
-        for (size_t n = 0; n < neighbors.size(); ++n) {
-            const auto& nb = neighbors[n];
-            // Skip neighbors with tiny baseline relative to median scene depth.
-            const double baseline = (cur.pose_cw.center() - nb.pose_cw.center()).norm();
-            if (baseline < 1e-4)
-                continue;
-            nb_unmatched[n].reserve(nb.obs.size());
-            nb_descs[n].reserve(nb.obs.size() * kRootSiftDim);
-            for (size_t i = 0; i < nb.obs.size(); ++i) {
-                if (nb.lm_ids[i] == 0) {
-                    nb_unmatched[n].push_back(uint32_t(i));
-                    const uint8_t* row = nb.descs.data() + i * kRootSiftDim;
-                    nb_descs[n].insert(nb_descs[n].end(), row, row + kRootSiftDim);
+            std::vector<DescriptorBatchItem> items;
+            std::vector<int> cur_item_idx(n_sensors, -1);
+            for (unsigned s = 0; s < n_sensors; ++s) {
+                if (!cur_s_unm[s].empty()) {
+                    cur_item_idx[s] = static_cast<int>(items.size());
+                    items.push_back({cur_s_descs[s], static_cast<uint32_t>(cur_s_unm[s].size())});
                 }
             }
-            if (nb_unmatched[n].size() < min_unmatched)
-                continue;
-            const uint32_t idx = static_cast<uint32_t>(items.size());
-            items.push_back({nb_descs[n], static_cast<uint32_t>(nb_unmatched[n].size())});
-            pairs.push_back({0, idx});
-        }
-        if (pairs.empty())
-            return;
+            std::vector<std::vector<uint32_t>> packed_nb_idx;
+            std::vector<std::vector<uint8_t>> packed_nb_desc;
+            std::vector<std::pair<size_t, unsigned>> pair_meta;
+            std::vector<uint8_t> nb_eligible(neighbors.size(), 0);
+            packed_nb_idx.reserve(neighbors.size() * n_sensors);
+            packed_nb_desc.reserve(neighbors.size() * n_sensors);
+            for (size_t n = 0; n < neighbors.size(); ++n) {
+                const auto& nb = neighbors[n];
+                const double baseline = (cur.pose_cw.center() - nb.pose_cw.center()).norm();
+                if (baseline < 1e-4)
+                    continue;
+                std::vector<std::vector<uint32_t>> nb_s_unm(n_sensors);
+                std::vector<std::vector<uint8_t>> nb_s_descs(n_sensors);
+                size_t total_nb_unm = 0;
+                for (size_t i = 0; i < nb.obs.size(); ++i) {
+                    if (nb.lm_ids[i] != 0)
+                        continue;
+                    const unsigned s = nb.obs[i].sensor;
+                    if (s >= n_sensors || !camera_.usesSensor(s))
+                        continue;
+                    ++total_nb_unm;
+                    if (cur_item_idx[s] < 0)
+                        continue;
+                    nb_s_unm[s].push_back(uint32_t(i));
+                    const uint8_t* row = nb.descs.data() + i * kRootSiftDim;
+                    nb_s_descs[s].insert(nb_s_descs[s].end(), row, row + kRootSiftDim);
+                }
+                if (total_nb_unm < min_unmatched)
+                    continue;
+                nb_eligible[n] = 1;
+                for (unsigned s = 0; s < n_sensors; ++s) {
+                    if (!nb_s_unm[s].empty()) {
+                        packed_nb_idx.push_back(std::move(nb_s_unm[s]));
+                        packed_nb_desc.push_back(std::move(nb_s_descs[s]));
+                        pair_meta.emplace_back(n, s);
+                    }
+                }
+            }
+            SiftMatchConfig cfg;
+            cfg.max_ratio = thin_kf ? 0.82f : 0.78f;
+            cfg.max_distance = thin_kf ? 0.72f : 0.65f;
+            cfg.cross_check = true;
+            cfg.min_num_matches = 1;
 
-        SiftMatchConfig cfg;
-        cfg.max_ratio = thin_kf ? 0.82f : 0.78f;
-        cfg.max_distance = thin_kf ? 0.72f : 0.65f;
-        cfg.cross_check = true;
-        cfg.min_num_matches = thin_kf ? 4 : 6;
-        const auto batch = matchSiftGpuBatch(items, pairs, cfg);
+            if (!packed_nb_idx.empty()) {
+                std::vector<DescriptorBatchPair> pairs;
+                pairs.reserve(packed_nb_idx.size());
+                for (size_t p = 0; p < packed_nb_idx.size(); ++p) {
+                    const uint32_t nb_item = static_cast<uint32_t>(items.size());
+                    items.push_back({packed_nb_desc[p], static_cast<uint32_t>(packed_nb_idx[p].size())});
+                    pairs.push_back({static_cast<uint32_t>(cur_item_idx[pair_meta[p].second]), nb_item});
+                }
+                const auto batch = matchSiftGpuBatch(items, pairs, cfg);
+                for (size_t p = 0; p < batch.size(); ++p) {
+                    const auto [n, s] = pair_meta[p];
+                    auto& out = nb_obs_matches[n];
+                    out.reserve(out.size() + batch[p].size());
+                    for (const auto& [ci_sub, ni_sub] : batch[p])
+                        out.emplace_back(cur_s_unm[s][size_t(ci_sub)], packed_nb_idx[p][size_t(ni_sub)]);
+                }
+            }
+
+            // Cross-sensor fallback for neighbors whose same-sensor overlap was sparse (e.g., large turns).
+            // Skip cross-sensor triangulation while wide-baseline fallback scale is still unconfirmed.
+            std::vector<size_t> sparse_nbs;
+            if (!shouldDeferCrossSensorWideRig()) {
+                for (size_t n = 0; n < neighbors.size(); ++n) {
+                    if (nb_eligible[n] && nb_obs_matches[n].size() < min_nb_matches)
+                        sparse_nbs.push_back(n);
+                }
+            }
+            if (!sparse_nbs.empty()) {
+                std::vector<std::vector<uint32_t>> fb_nb_unm(sparse_nbs.size());
+                std::vector<std::vector<uint8_t>> fb_nb_descs(sparse_nbs.size());
+                std::vector<DescriptorBatchItem> fb_items;
+                std::vector<DescriptorBatchPair> fb_pairs;
+                fb_items.reserve(sparse_nbs.size() + 1);
+                fb_pairs.reserve(sparse_nbs.size());
+                fb_items.push_back({cur_all_descs, static_cast<uint32_t>(cur_all_unm.size())});
+                for (size_t si = 0; si < sparse_nbs.size(); ++si) {
+                    const auto& nb = neighbors[sparse_nbs[si]];
+                    fb_nb_unm[si].reserve(nb.obs.size());
+                    fb_nb_descs[si].reserve(nb.obs.size() * kRootSiftDim);
+                    for (size_t i = 0; i < nb.obs.size(); ++i) {
+                        if (nb.lm_ids[i] != 0)
+                            continue;
+                        const unsigned s = nb.obs[i].sensor;
+                        if (s >= n_sensors || !camera_.usesSensor(s))
+                            continue;
+                        fb_nb_unm[si].push_back(uint32_t(i));
+                        const uint8_t* row = nb.descs.data() + i * kRootSiftDim;
+                        fb_nb_descs[si].insert(fb_nb_descs[si].end(), row, row + kRootSiftDim);
+                    }
+                    const uint32_t idx = static_cast<uint32_t>(fb_items.size());
+                    fb_items.push_back({fb_nb_descs[si], static_cast<uint32_t>(fb_nb_unm[si].size())});
+                    fb_pairs.push_back({0, idx});
+                }
+                const auto fb_batch = matchSiftGpuBatch(fb_items, fb_pairs, cfg);
+                for (size_t si = 0; si < fb_batch.size(); ++si) {
+                    const size_t n = sparse_nbs[si];
+                    auto& out = nb_obs_matches[n];
+                    std::unordered_set<uint32_t> used_ci, used_ni;
+                    used_ci.reserve(out.size());
+                    used_ni.reserve(out.size());
+                    for (const auto& [ci, ni] : out) {
+                        used_ci.insert(ci);
+                        used_ni.insert(ni);
+                    }
+                    for (const auto& [ci_sub, ni_sub] : fb_batch[si]) {
+                        const uint32_t ci = cur_all_unm[size_t(ci_sub)];
+                        const uint32_t ni = fb_nb_unm[si][size_t(ni_sub)];
+                        if (used_ci.insert(ci).second && used_ni.insert(ni).second)
+                            out.emplace_back(ci, ni);
+                    }
+                }
+            }
+        } else {
+            std::vector<uint32_t> cur_unmatched;
+            std::vector<uint8_t> cur_descs;
+            cur_unmatched.reserve(cur.obs.size());
+            cur_descs.reserve(cur.obs.size() * kRootSiftDim);
+            for (size_t i = 0; i < cur.obs.size(); ++i) {
+                if (cur.lm_ids[i] == 0) {
+                    cur_unmatched.push_back(uint32_t(i));
+                    const uint8_t* row = cur.descs.data() + i * kRootSiftDim;
+                    cur_descs.insert(cur_descs.end(), row, row + kRootSiftDim);
+                }
+            }
+            if (cur_unmatched.size() < min_unmatched)
+                return;
+
+            std::vector<std::vector<uint32_t>> nb_unmatched(neighbors.size());
+            std::vector<std::vector<uint8_t>> nb_descs(neighbors.size());
+            std::vector<DescriptorBatchItem> items;
+            std::vector<DescriptorBatchPair> pairs;
+            std::vector<size_t> pair_nb;
+            items.reserve(neighbors.size() + 1);
+            pairs.reserve(neighbors.size());
+            items.push_back({cur_descs, static_cast<uint32_t>(cur_unmatched.size())});
+
+            for (size_t n = 0; n < neighbors.size(); ++n) {
+                const auto& nb = neighbors[n];
+                // Skip neighbors with tiny baseline relative to median scene depth.
+                const double baseline = (cur.pose_cw.center() - nb.pose_cw.center()).norm();
+                if (baseline < 1e-4)
+                    continue;
+                nb_unmatched[n].reserve(nb.obs.size());
+                nb_descs[n].reserve(nb.obs.size() * kRootSiftDim);
+                for (size_t i = 0; i < nb.obs.size(); ++i) {
+                    if (nb.lm_ids[i] == 0) {
+                        nb_unmatched[n].push_back(uint32_t(i));
+                        const uint8_t* row = nb.descs.data() + i * kRootSiftDim;
+                        nb_descs[n].insert(nb_descs[n].end(), row, row + kRootSiftDim);
+                    }
+                }
+                if (nb_unmatched[n].size() < min_unmatched)
+                    continue;
+                const uint32_t idx = static_cast<uint32_t>(items.size());
+                items.push_back({nb_descs[n], static_cast<uint32_t>(nb_unmatched[n].size())});
+                pairs.push_back({0, idx});
+                pair_nb.push_back(n);
+            }
+            if (pairs.empty())
+                return;
+
+            SiftMatchConfig cfg;
+            cfg.max_ratio = thin_kf ? 0.82f : 0.78f;
+            cfg.max_distance = thin_kf ? 0.72f : 0.65f;
+            cfg.cross_check = true;
+            cfg.min_num_matches = thin_kf ? 4 : 6;
+            const auto batch = matchSiftGpuBatch(items, pairs, cfg);
+            for (size_t p = 0; p < batch.size(); ++p) {
+                const size_t n = pair_nb[p];
+                auto& out = nb_obs_matches[n];
+                out.reserve(batch[p].size());
+                for (const auto& [ci_sub, ni_sub] : batch[p])
+                    out.emplace_back(cur_unmatched[size_t(ci_sub)], nb_unmatched[n][size_t(ni_sub)]);
+            }
+        }
 
         struct NewTriangulated {
             uint32_t cur_obs = 0;
@@ -3130,18 +3612,12 @@ namespace lfs::slam::engine {
         std::unordered_map<uint32_t, std::pair<double, NewTriangulated>> best_by_cur;
         best_by_cur.reserve(512);
 
-        size_t pair_cursor = 0;
         for (size_t n = 0; n < neighbors.size(); ++n) {
-            if (nb_unmatched[n].size() < min_unmatched)
+            const auto& matches = nb_obs_matches[n];
+            if (matches.size() < min_nb_matches)
                 continue;
             const auto& nb = neighbors[n];
-            const double baseline = (cur.pose_cw.center() - nb.pose_cw.center()).norm();
-            if (baseline < 1e-4)
-                continue;
-            const auto& matches = batch[pair_cursor++];
-            for (const auto& [ci_sub, ni_sub] : matches) {
-                const uint32_t ci = cur_unmatched[ci_sub];
-                const uint32_t ni = nb_unmatched[n][ni_sub];
+            for (const auto& [ci, ni] : matches) {
                 const auto& o1 = cur.obs[ci];
                 const auto& o2 = nb.obs[ni];
                 const auto tri = triangulateRigObservations(
@@ -3224,6 +3700,12 @@ namespace lfs::slam::engine {
         if (nb_ids.empty())
             return;
 
+        // On overlapping wide-baseline fallback maps, landmark depths are at arbitrary
+        // scale so cross-sensor lever-arm projections are geometrically invalid and
+        // would merge unrelated features; restrict fusion to already-observed sensors
+        // until early stereo rescale either confirms metric scale or gives up
+        // (matching insertKeyframe's stereo triangulation deferral).
+        const bool defer_cross_sensor_rig = shouldDeferCrossSensorWideRig();
         auto fuse_into = [&](const std::shared_ptr<Keyframe>& src_kf,
                              const std::shared_ptr<Keyframe>& dst_kf) {
             const SE3 dst_wc = dst_kf->pose_cw.inverse();
@@ -3235,10 +3717,19 @@ namespace lfs::slam::engine {
                 if (!lm)
                     continue;
                 bool already = false;
+                uint64_t sensor_mask = 0;
                 for (const auto& [okf, oidx] : lm->observations) {
                     if (okf == dst_kf->id) {
                         already = true;
                         break;
+                    }
+                    if (defer_cross_sensor_rig) {
+                        const auto okf_ptr = map_.getKeyframe(okf);
+                        if (okf_ptr && oidx < okf_ptr->observations.size()) {
+                            const unsigned os = okf_ptr->observations[oidx].sensor;
+                            if (os < 64u)
+                                sensor_mask |= (uint64_t(1) << os);
+                        }
                     }
                 }
                 if (already)
@@ -3249,6 +3740,8 @@ namespace lfs::slam::engine {
                 const unsigned s_end = camera_.isRig() ? camera_.sensorCount() : s_begin + 1u;
                 for (unsigned s = s_begin; s < s_end; ++s) {
                     if (!camera_.usesSensor(s))
+                        continue;
+                    if (defer_cross_sensor_rig && s < 64u && (sensor_mask & (uint64_t(1) << s)) == 0u)
                         continue;
                     Eigen::Vector2d uv;
                     if (!camera_.projectRig(s, p_rig, uv, true, 3.0))

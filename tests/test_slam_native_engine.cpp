@@ -6965,3 +6965,407 @@ TEST(NativeSlamEngine, FinishViShortSpanTripletsCorrectCorridorScaleDrift) {
         run_vi_case(0.15, 0.008, 0.003, Eigen::Vector3d(0.03, -0.02, 0.04), 4102, 0.10);
     }
 }
+
+TEST(NativeSlamEngine, SolvePnpRansacWideBaselineRigSameSensorSampling) {
+    // 5-camera wide-baseline overlapping rig (~1.0 m pairwise baseline).
+    // With 10 observations per sensor (4 true inliers + 6 gross outliers = 40% inlier rate),
+    // uniform mixed-sensor P3P wastes 96% of samples on parallax-corrupted cross-sensor triples,
+    // failing most seeds within 180 iterations. Sensor-bucketed same-sensor P3P recovers the
+    // exact rig pose deterministically across all 20 seeds.
+    MultiCameraRigOptions opts;
+    opts.source = "synthetic_5cam_wide_rig";
+    const std::array<Eigen::Vector3d, 5> origins = {
+        Eigen::Vector3d(0.0, 0.0, 0.0),
+        Eigen::Vector3d(0.0, 0.65, -0.20),
+        Eigen::Vector3d(0.0, -0.50, -0.15),
+        Eigen::Vector3d(0.0, -0.20, 0.05),
+        Eigen::Vector3d(0.0, 0.25, 0.05),
+    };
+    const std::array<double, 5> yaws_deg = {0.0, 12.0, -10.0, -8.0, 14.0};
+    const std::array<double, 5> pitches_deg = {0.0, -5.0, 18.0, 8.0, 15.0};
+    for (unsigned s = 0; s < 5; ++s) {
+        MultiCameraRigSensor sensor;
+        sensor.name = "cam" + std::to_string(s);
+        sensor.active = true;
+        sensor.calibration.model = Calibration::Model::Pinhole;
+        sensor.calibration.width = 1280;
+        sensor.calibration.height = 960;
+        sensor.calibration.fx = 600.0;
+        sensor.calibration.fy = 600.0;
+        sensor.calibration.cx = 640.0;
+        sensor.calibration.cy = 480.0;
+        const Eigen::Matrix3d R_sr =
+            Eigen::AngleAxisd(pitches_deg[s] * std::numbers::pi / 180.0, Eigen::Vector3d::UnitX()).toRotationMatrix() *
+            Eigen::AngleAxisd(yaws_deg[s] * std::numbers::pi / 180.0, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        sensor.R_sr = R_sr;
+        sensor.t_sr = -(R_sr * origins[s]);
+        opts.sensors.push_back(std::move(sensor));
+    }
+    const CameraModel cam = CameraModel::fromMultiCameraRig(opts);
+    ASSERT_TRUE(cam.isRig());
+    ASSERT_GE(cam.maxPairwiseBaseline(), 0.8);
+    EXPECT_TRUE(cam.hasOverlappingRigSensors());
+
+    const Eigen::Matrix3d R_gt =
+        Eigen::AngleAxisd(0.28, Eigen::Vector3d(0.2, 0.9, -0.3).normalized()).toRotationMatrix();
+    const Eigen::Vector3d C_gt(1.2, -0.4, 0.7);
+    const SE3 T_gt(R_gt, -(R_gt * C_gt));
+    const SE3 T_gt_inv = T_gt.inverse();
+
+    std::mt19937 rng(48001);
+    std::uniform_real_distribution<double> u_x(-1.4, 1.4);
+    std::uniform_real_distribution<double> u_y(-1.0, 1.0);
+    std::uniform_real_distribution<double> u_z(2.2, 4.8);
+    std::uniform_real_distribution<double> u_px(40.0, 1240.0);
+    std::uniform_real_distribution<double> u_py(40.0, 920.0);
+
+    std::vector<PnpObservation> obs;
+    obs.reserve(50);
+    for (unsigned s = 0; s < 5; ++s) {
+        const Eigen::Matrix3d R_rs = cam.R_sr(s).transpose();
+        const Eigen::Vector3d o_s = cam.sensorOriginInRig(s);
+        int inliers_added = 0;
+        while (inliers_added < 4) {
+            const Eigen::Vector3d p_s(u_x(rng), u_y(rng), u_z(rng));
+            const Eigen::Vector3d p_rig = R_rs * p_s + o_s;
+            Eigen::Vector2d uv;
+            if (!cam.projectRig(s, p_rig, uv, true, 20.0))
+                continue;
+            const auto b_s = cam.unprojectSensor(s, uv);
+            if (!b_s)
+                continue;
+            const Eigen::Vector3d p_w = T_gt_inv * p_rig;
+            obs.push_back({p_w, (R_rs * (*b_s)).normalized(), uv, s, int(obs.size())});
+            ++inliers_added;
+        }
+        for (int out = 0; out < 6; ++out) {
+            const Eigen::Vector2d uv_bad(u_px(rng), u_py(rng));
+            const auto b_s = cam.unprojectSensor(s, uv_bad);
+            ASSERT_TRUE(b_s.has_value());
+            const Eigen::Vector3d p_w_bad(u_x(rng) * 3.0, u_y(rng) * 3.0, u_z(rng) + 2.0);
+            obs.push_back({p_w_bad, (R_rs * (*b_s)).normalized(), uv_bad, s, int(obs.size())});
+        }
+    }
+
+    for (uint64_t seed = 1001; seed < 1021; ++seed) {
+        const auto res = solvePnpRansac(cam, obs, 3.5, 180, seed);
+        ASSERT_TRUE(res.success) << "Failed on seed " << seed;
+        ASSERT_EQ(res.inlier_count, 20u) << "Incomplete inliers on seed " << seed;
+        const double rot_err_deg =
+            Eigen::AngleAxisd(res.pose_cw.R * T_gt.R.transpose()).angle() * 180.0 / std::numbers::pi;
+        const double trans_err_m = (res.pose_cw.center() - C_gt).norm();
+        EXPECT_LT(rot_err_deg, 0.1) << "seed=" << seed;
+        EXPECT_LT(trans_err_m, 0.005) << "seed=" << seed;
+    }
+
+    // Mixed-sensor fallback check: sensor 0 has 4 gross outliers (forming a >= 3 bucket) while
+    // sensors 1..4 each hold only 2 true inliers on a far scene (8 inliers total, no single sensor
+    // >= 3 inliers). The global mixed-sensor fallback branch must still recover the rig pose.
+    {
+        std::vector<PnpObservation> thin_obs;
+        thin_obs.reserve(12);
+        std::mt19937 rng_thin(48099);
+        std::uniform_real_distribution<double> u_far_x(-40.0, 40.0);
+        std::uniform_real_distribution<double> u_far_y(-25.0, 25.0);
+        std::uniform_real_distribution<double> u_far_z(160.0, 220.0);
+        const Eigen::Matrix3d R_rs0 = cam.R_sr(0).transpose();
+        for (int out = 0; out < 4; ++out) {
+            const Eigen::Vector2d uv_bad(u_px(rng_thin), u_py(rng_thin));
+            const auto b_s = cam.unprojectSensor(0, uv_bad);
+            ASSERT_TRUE(b_s.has_value());
+            const Eigen::Vector3d p_w_bad(u_far_x(rng_thin) * 2.0, u_far_y(rng_thin) * 2.0, u_far_z(rng_thin));
+            thin_obs.push_back({p_w_bad, (R_rs0 * (*b_s)).normalized(), uv_bad, 0u, int(thin_obs.size())});
+        }
+        for (unsigned s = 1; s < 5; ++s) {
+            const Eigen::Matrix3d R_rs = cam.R_sr(s).transpose();
+            const Eigen::Vector3d o_s = cam.sensorOriginInRig(s);
+            int added = 0;
+            while (added < 2) {
+                const Eigen::Vector3d p_s(u_far_x(rng_thin), u_far_y(rng_thin), u_far_z(rng_thin));
+                const Eigen::Vector3d p_rig = R_rs * p_s + o_s;
+                Eigen::Vector2d uv;
+                if (!cam.projectRig(s, p_rig, uv, true, 20.0))
+                    continue;
+                const auto b_s = cam.unprojectSensor(s, uv);
+                if (!b_s)
+                    continue;
+                thin_obs.push_back({T_gt_inv * p_rig, (R_rs * (*b_s)).normalized(), uv, s, int(thin_obs.size())});
+                ++added;
+            }
+        }
+        const auto thin_res = solvePnpRansac(cam, thin_obs, 8.0, 400, 7771);
+        EXPECT_TRUE(thin_res.success);
+        EXPECT_GE(thin_res.inlier_count, 8u);
+        const double thin_rot_err_deg =
+            Eigen::AngleAxisd(thin_res.pose_cw.R * T_gt.R.transpose()).angle() * 180.0 / std::numbers::pi;
+        EXPECT_LT(thin_rot_err_deg, 3.0);
+    }
+
+    // Compact back-to-back 2-camera rig (< 10 cm baseline, 180 deg apart) and wide back-to-back
+    // 2-camera rig (>= 10 cm baseline, 180 deg apart): both report non-overlapping sensors.
+    for (const double baseline_m : {0.04, 0.25}) {
+        MultiCameraRigOptions b2b_opts;
+        b2b_opts.source = "synthetic_b2b_360";
+        for (unsigned s = 0; s < 2; ++s) {
+            MultiCameraRigSensor sensor;
+            sensor.name = "lens" + std::to_string(s);
+            sensor.active = true;
+            sensor.calibration.model = Calibration::Model::Pinhole;
+            sensor.calibration.width = 1000;
+            sensor.calibration.height = 1000;
+            sensor.calibration.fx = 450.0;
+            sensor.calibration.fy = 450.0;
+            sensor.calibration.cx = 500.0;
+            sensor.calibration.cy = 500.0;
+            sensor.R_sr = (s == 0)
+                              ? Eigen::Matrix3d::Identity()
+                              : Eigen::AngleAxisd(std::numbers::pi, Eigen::Vector3d::UnitY()).toRotationMatrix();
+            sensor.t_sr = (s == 0) ? Eigen::Vector3d::Zero() : Eigen::Vector3d(0.0, 0.0, baseline_m);
+            b2b_opts.sensors.push_back(std::move(sensor));
+        }
+        const CameraModel b2b_cam = CameraModel::fromMultiCameraRig(b2b_opts);
+        EXPECT_NEAR(b2b_cam.maxPairwiseBaseline(), baseline_m, 1e-6);
+        EXPECT_FALSE(b2b_cam.hasOverlappingRigSensors());
+    }
+}
+
+TEST(NativeSlamEngine, OverlappingWideBaselineRigFastTurnGpuRecoveryAndTriangulation) {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0)
+        GTEST_SKIP() << "CUDA device required";
+
+    // 3-camera overlapping wide-baseline rig (1.24 m baseline) where every frame-4 landmark lies
+    // inside the shared overlap region of >= 2 sensors and produces the same descriptor in each
+    // camera. After clean stereo initialization, apply an abrupt 24-degree in-place yaw pan
+    // (~190 px shift, well outside trackFromPrevious's 68 px guided window) so recovery must
+    // go through trackFromPreviousGpu / trackFromReferenceGpu, followed by a further step
+    // triggering triangulateWithNeighbors. Without per-sensor same-sensor matching, pooled
+    // Lowe's ratio test self-suppresses every overlapping landmark (d1/d2 = 1.0 > 0.80) and
+    // loses tracking.
+    PoleRigScene sc = makePoleRigScene();
+    ASSERT_TRUE(sc.cam.hasOverlappingRigSensors());
+    ASSERT_GE(sc.cam.maxPairwiseBaseline(), 1.0);
+
+    EngineConfig cfg;
+    cfg.enable_loop_closure = false;
+    cfg.deterministic_ordered_mapping = true;
+    cfg.final_global_ba_budget_seconds = 5.0;
+    SlamEngine engine(sc.cam, cfg, std::stop_token{});
+
+    // Frames 0..3: smooth forward motion to initialize metric stereo map.
+    for (int f = 0; f < 4; ++f) {
+        const double t = 0.25 * double(f);
+        const SE3 T_gt = poleRigPoseAt(t);
+        FrameData fd = buildPoleRigFrame(sc, uint64_t(f), t, T_gt, /*stereo_keep_frac=*/1.0, 5000 + uint64_t(f));
+        const auto m = engine.processFrame(fd);
+        if (f >= 2) {
+            ASSERT_EQ(m.status, TrackingStatus::Tracking) << "Init failed at frame " << f;
+            ASSERT_TRUE(m.pose_valid);
+        }
+    }
+
+    // Frame 4: pure 24-degree in-place yaw pan (~190 px shift, well outside trackFromPrevious's
+    // 68 px guided radius) so recovery must go through trackFromPreviousGpu / trackFromReferenceGpu.
+    // Restrict frame 4's scene to landmarks visible across >= 2 sensors at T_jump so every
+    // observed feature has a duplicate across overlapping sensors (which self-suppresses under
+    // pooled Lowe's ratio test without per-sensor matching).
+    const SE3 T_prev = poleRigPoseAt(0.75);
+    const Eigen::Vector3d C_jump = T_prev.center() + Eigen::Vector3d(0.10, 0.0, 0.10);
+    const Eigen::Matrix3d dR =
+        Eigen::AngleAxisd(24.0 * std::numbers::pi / 180.0, Eigen::Vector3d::UnitY()).toRotationMatrix();
+    const Eigen::Matrix3d R_jump_wc = T_prev.R.transpose() * dR;
+    const SE3 T_jump(R_jump_wc.transpose(), -(R_jump_wc.transpose() * C_jump));
+
+    PoleRigScene sc_overlap;
+    sc_overlap.cam = sc.cam;
+    for (size_t i = 0; i < sc.pts.size(); ++i) {
+        int vis_j = 0;
+        const Eigen::Vector3d pj = T_jump * sc.pts[i];
+        for (unsigned s = 0; s < sc.cam.sensorCount(); ++s) {
+            Eigen::Vector2d uv;
+            if (sc.cam.projectRig(s, pj, uv, true, 16.0))
+                ++vis_j;
+        }
+        if (vis_j >= 2) {
+            sc_overlap.pts.push_back(sc.pts[i]);
+            sc_overlap.descs.push_back(sc.descs[i]);
+        }
+    }
+    ASSERT_GE(sc_overlap.pts.size(), 100u);
+
+    FrameData fd_jump = buildPoleRigFrame(sc_overlap, 4, 1.0, T_jump, /*stereo_keep_frac=*/0.0, 5004);
+    const auto m_jump = engine.processFrame(fd_jump);
+
+    ASSERT_EQ(m_jump.status, TrackingStatus::Tracking);
+    ASSERT_TRUE(m_jump.pose_valid);
+    EXPECT_GE(m_jump.inliers, 40u);
+    const double rot_err_deg =
+        Eigen::AngleAxisd(m_jump.pose_cw.R * T_jump.R.transpose()).angle() * 180.0 / std::numbers::pi;
+    const double pos_err_m = (m_jump.pose_cw.center() - C_jump).norm();
+    EXPECT_LT(rot_err_deg, 1.0);
+    EXPECT_LT(pos_err_m, 0.08);
+
+    // Follow-up frame 5 at further translation triggers KF insertion + triangulateWithNeighbors.
+    const Eigen::Vector3d C_next = C_jump + Eigen::Vector3d(0.35, 0.0, 0.30);
+    const SE3 T_next(R_jump_wc.transpose(), -(R_jump_wc.transpose() * C_next));
+    FrameData fd_next = buildPoleRigFrame(sc_overlap, 5, 1.35, T_next, /*stereo_keep_frac=*/0.0, 5005);
+    const auto m_next = engine.processFrame(fd_next);
+    ASSERT_EQ(m_next.status, TrackingStatus::Tracking);
+    ASSERT_TRUE(m_next.pose_valid);
+    EXPECT_GE(m_next.inliers, 40u);
+}
+
+TEST(NativeSlamEngine, OverlappingWideBaselineRigCrossSensorPanFallback) {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0)
+        GTEST_SKIP() << "CUDA device required";
+
+    // Fanned 2-camera wide-baseline rig (0.25 m baseline, +/-25 deg yaw -> dot = cos(50 deg) > 0.15,
+    // so hasOverlappingRigSensors() is true). After initializing on landmarks visible across both
+    // cameras, apply an abrupt +50-degree yaw pan so landmarks previously visible ONLY in sensor 0
+    // move strictly into sensor 1 (zero same-sensor overlap). The cross-sensor GPU fallback pass
+    // must recover the pose cleanly.
+    MultiCameraRigOptions opts;
+    opts.source = "synthetic_fanned_2cam_rig";
+    const std::array<Eigen::Vector3d, 2> origins = {
+        Eigen::Vector3d(-0.125, 0.0, 0.0),
+        Eigen::Vector3d(0.125, 0.0, 0.0),
+    };
+    const std::array<double, 2> yaws_deg = {-25.0, 25.0};
+    for (unsigned s = 0; s < 2; ++s) {
+        MultiCameraRigSensor sensor;
+        sensor.name = "fan" + std::to_string(s);
+        sensor.active = true;
+        sensor.calibration.model = Calibration::Model::Pinhole;
+        sensor.calibration.width = 960;
+        sensor.calibration.height = 540;
+        sensor.calibration.fx = 480.0;
+        sensor.calibration.fy = 480.0;
+        sensor.calibration.cx = 480.0;
+        sensor.calibration.cy = 270.0;
+        sensor.R_sr =
+            Eigen::AngleAxisd(yaws_deg[s] * std::numbers::pi / 180.0, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        sensor.t_sr = -(sensor.R_sr * origins[s]);
+        opts.sensors.push_back(std::move(sensor));
+    }
+    const CameraModel cam = CameraModel::fromMultiCameraRig(opts);
+    ASSERT_TRUE(cam.hasOverlappingRigSensors());
+    ASSERT_GE(cam.maxPairwiseBaseline(), 0.24);
+
+    std::mt19937 rng(61001);
+    std::uniform_real_distribution<double> ux(-5.0, 5.0);
+    std::uniform_real_distribution<double> uy(-1.8, 1.8);
+    std::uniform_real_distribution<double> uz(3.5, 8.0);
+    std::vector<Eigen::Vector3d> pts;
+    pts.reserve(450);
+    for (int i = 0; i < 450; ++i)
+        pts.emplace_back(ux(rng), uy(rng), uz(rng));
+    const auto descs = makeDistinctDescriptors(pts.size(), 61002);
+
+    auto build_frame = [&](uint64_t fid, double t, const SE3& T_cw, int only_sensor = -1,
+                           const std::vector<uint8_t>* allow_pt = nullptr) {
+        FrameData fd;
+        fd.frame_id = fid;
+        fd.timestamp = t;
+        fd.ensureGridCount(2);
+        std::vector<std::array<int32_t, 2>> pt_obs(pts.size(), {-1, -1});
+        for (size_t i = 0; i < pts.size(); ++i) {
+            if (allow_pt && !(*allow_pt)[i])
+                continue;
+            const Eigen::Vector3d p_rig = T_cw * pts[i];
+            for (unsigned s = 0; s < 2; ++s) {
+                if (only_sensor >= 0 && int(s) != only_sensor)
+                    continue;
+                Eigen::Vector2d uv;
+                if (!cam.projectRig(s, p_rig, uv, true, 12.0))
+                    continue;
+                const auto b_s = cam.unprojectSensor(s, uv);
+                const auto ray = cam.unprojectRig(s, uv);
+                if (!b_s || !ray)
+                    continue;
+                Observation obs;
+                obs.pixel = uv;
+                obs.bearing_sensor = *b_s;
+                obs.rig_origin = cam.sensorOriginInRig(s);
+                obs.rig_dir = *ray;
+                obs.sigma_px = 1.0f;
+                obs.sensor = uint8_t(s);
+                pt_obs[i][s] = int32_t(fd.observations.size());
+                fd.observations.push_back(obs);
+                fd.descriptors.insert(fd.descriptors.end(), descs[i].begin(), descs[i].end());
+            }
+        }
+        const SE3 id_pose;
+        for (size_t i = 0; i < pts.size(); ++i) {
+            if (pt_obs[i][0] >= 0 && pt_obs[i][1] >= 0) {
+                auto& o0 = fd.observations[size_t(pt_obs[i][0])];
+                auto& o1 = fd.observations[size_t(pt_obs[i][1])];
+                const auto tri = triangulateRigObservations(
+                    id_pose, o0.rig_origin, o0.rig_dir, id_pose, o1.rig_origin, o1.rig_dir);
+                if (tri.valid) {
+                    o0.stereo_partner = pt_obs[i][1];
+                    o1.stereo_partner = pt_obs[i][0];
+                }
+            }
+        }
+        fd.landmark_ids.assign(fd.observations.size(), 0);
+        for (unsigned s = 0; s < 2; ++s)
+            fd.grids[s].build(fd.observations, s, cam.width(s), cam.height(s));
+        return fd;
+    };
+
+    EngineConfig cfg;
+    cfg.enable_loop_closure = false;
+    cfg.deterministic_ordered_mapping = true;
+    cfg.final_global_ba_budget_seconds = 5.0;
+    SlamEngine engine(cam, cfg, std::stop_token{});
+
+    std::vector<uint8_t> seen_in_s0(pts.size(), 0);
+    std::vector<uint8_t> seen_in_s1(pts.size(), 0);
+    for (int f = 0; f < 4; ++f) {
+        const double t = 0.25 * double(f);
+        const Eigen::Vector3d C(0.25 * double(f), 0.0, 0.35 * double(f));
+        const SE3 T_gt(Eigen::Matrix3d::Identity(), -C);
+        for (size_t i = 0; i < pts.size(); ++i) {
+            Eigen::Vector2d uv;
+            if (cam.projectRig(0, T_gt * pts[i], uv, true, 12.0))
+                seen_in_s0[i] = 1;
+            if (cam.projectRig(1, T_gt * pts[i], uv, true, 12.0))
+                seen_in_s1[i] = 1;
+        }
+        FrameData fd = build_frame(uint64_t(f), t, T_gt);
+        const auto m = engine.processFrame(fd);
+        if (f >= 2) {
+            ASSERT_EQ(m.status, TrackingStatus::Tracking);
+            ASSERT_TRUE(m.pose_valid);
+        }
+    }
+
+    // Frame 4: abrupt +50-degree yaw pan keeping ONLY landmarks previously observed exclusively
+    // by sensor 0 (never sensor 1) and now appearing strictly in sensor 1 -> 0 same-sensor
+    // overlap, forcing the cross-sensor GPU fallback pass to recover the rig pose.
+    std::vector<uint8_t> s0_only(pts.size(), 0);
+    size_t s0_only_count = 0;
+    for (size_t i = 0; i < pts.size(); ++i) {
+        if (seen_in_s0[i] && !seen_in_s1[i]) {
+            s0_only[i] = 1;
+            ++s0_only_count;
+        }
+    }
+    ASSERT_GE(s0_only_count, 40u);
+    const Eigen::Vector3d C_pan(0.80, 0.0, 1.10);
+    const Eigen::Matrix3d R_pan_wc =
+        Eigen::AngleAxisd(50.0 * std::numbers::pi / 180.0, Eigen::Vector3d::UnitY()).toRotationMatrix();
+    const SE3 T_pan(R_pan_wc.transpose(), -(R_pan_wc.transpose() * C_pan));
+    FrameData fd_pan = build_frame(4, 1.0, T_pan, /*only_sensor=*/1, &s0_only);
+    const auto m_pan = engine.processFrame(fd_pan);
+
+    ASSERT_EQ(m_pan.status, TrackingStatus::Tracking);
+    ASSERT_TRUE(m_pan.pose_valid);
+    EXPECT_GE(m_pan.inliers, 20u);
+    const double rot_err_deg =
+        Eigen::AngleAxisd(m_pan.pose_cw.R * T_pan.R.transpose()).angle() * 180.0 / std::numbers::pi;
+    const double pos_err_m = (m_pan.pose_cw.center() - C_pan).norm();
+    EXPECT_LT(rot_err_deg, 1.0);
+    EXPECT_LT(pos_err_m, 0.08);
+}
