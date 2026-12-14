@@ -161,6 +161,7 @@ namespace lfs::slam {
         [[nodiscard]] CaptureSourceKind kind() const noexcept;
         [[nodiscard]] const std::filesystem::path& path() const noexcept;
         [[nodiscard]] const std::string& metadataJson() const noexcept;
+        void validatePackedCalibration(const std::filesystem::path& path) const;
         [[nodiscard]] double duration() const noexcept;
         [[nodiscard]] size_t lensCount() const noexcept;
         [[nodiscard]] const std::vector<CaptureLensInfo>& lenses() const noexcept;

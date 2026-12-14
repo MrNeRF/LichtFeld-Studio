@@ -3221,8 +3221,6 @@ namespace lfs::slam {
             const auto& packed_path = options.videos.empty() ? options.video : options.videos.front();
             if (options.videos.size() > 1 || !core::native_fs::is_regular_file(packed_path))
                 throw std::invalid_argument(LOC("capture.packed_bad_source"));
-            if (options.calibration.empty())
-                throw std::invalid_argument(LOC("capture.packed_calibration_required"));
         } else {
             multi_rig = resolveMultiCameraRigCalibration(
                 options.calibration, options.videos.empty() ? std::vector{options.video} : options.videos, &positional_rig);

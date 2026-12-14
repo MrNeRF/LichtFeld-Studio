@@ -728,13 +728,14 @@ TEST(RigVideo, PackedMp4DecodesAndSeeksBothLensesTogether) {
         }
 
         Options tracking;
-        tracking.video = path;
         tracking.packed_fisheye = layout;
+        tracking.video = root / "missing.mp4";
         Session session;
         EXPECT_THROW(session.start(tracking), std::invalid_argument);
         EXPECT_FALSE(session.snapshot()->running);
 
         const auto metadata = readRecordingMetadata(path, CameraVendor::Auto, {}, layout);
+        EXPECT_TRUE(metadata.report.value("self_calibration_supported", false));
         const auto calibration = root / "packed.rig.json";
         const auto lens_calibration = nlohmann::json{
             {"model", "ThetaPolynomial4"},
@@ -751,6 +752,15 @@ TEST(RigVideo, PackedMp4DecodesAndSeeksBothLensesTogether) {
             std::ofstream file(calibration);
             file << nlohmann::json{{"schema", "lichtfeld-rig-v1"}, {"provenance", "synthetic fixture"}, {"cameras", cameras}};
         }
+        EXPECT_NO_THROW(source->validatePackedCalibration(calibration));
+        auto invalid_cameras = cameras;
+        invalid_cameras[1]["stream_index"] = 1;
+        const auto invalid_calibration = root / "packed-invalid.rig.json";
+        {
+            std::ofstream file(invalid_calibration);
+            file << nlohmann::json{{"schema", "lichtfeld-rig-v1"}, {"provenance", "synthetic fixture"}, {"cameras", invalid_cameras}};
+        }
+        EXPECT_THROW(source->validatePackedCalibration(invalid_calibration), std::invalid_argument);
         const auto rig = loadRecordingRigConfiguration(metadata, calibration, lens_size);
         EXPECT_EQ(rig.cameras[0].video_stream_index, rig.cameras[1].video_stream_index);
         EXPECT_NEAR(rig.cameras[1].t_sr.x(), -0.06, 1e-8);

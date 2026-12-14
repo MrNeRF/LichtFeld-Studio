@@ -66,16 +66,11 @@
             </div>
             <button class="btn btn--secondary" data-if="packed_layout != ''" data-event-click="packed_swap"
                     data-class-is-on="packed_reversed" data-attrif-disabled="source_change_blocked">@tr:capture.packed_swap</button>
-            <div data-if="packed_layout != ''">
-              <button class="btn btn--secondary" data-event-click="packed_pick_calibration"
-                      data-attrif-disabled="source_change_blocked">@tr:capture.packed_calibration</button>
-              <span class="cs-note" data-if="packed_calibration_file != ''">{{packed_calibration_file}}</span>
-              <span class="cs-note" data-if="packed_calibration_file == ''">@tr:capture.packed_calibration_required</span>
-            </div>
           </div>
         </div>
         <div class="cs-source-calibration">
           <span class="cs-section-label">@tr:capture.pill_calibration</span>
+          <span class="cs-note" data-if="packed_layout != '' &amp;&amp; calibration_file == ''">@tr:capture.packed_calibrate_automatically</span>
           <span class="cs-note" data-if="calibration_file != ''" data-attr-title="calibration_file">{{calibration_name}}</span>
           <span class="cs-note" data-if="calibration_file != '' &amp;&amp; (!has_capture || loading)">@tr:capture.calibration_waiting</span>
           <span class="cs-note cs-calibration-mapping" data-if="calibration_mapping != '' &amp;&amp; !loading">{{calibration_mapping}}</span>

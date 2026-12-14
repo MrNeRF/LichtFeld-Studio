@@ -98,7 +98,6 @@ class CaptureRailPanel(Panel):
         b("packed_layout_choice", lambda: st().packed_layout_choice())
         b("packed_layout", lambda: st().metadata.get("packed_fisheye_layout", ""))
         b("packed_reversed", lambda: st().metadata.get("reverse_packed_lenses", False))
-        b("packed_calibration_file", lambda: PurePath(st().calibration_path).name)
         b("has_video_clips", lambda: st().source_kind == "video" and bool(st().clips))
         b("single_video_clip", lambda: st().source_kind == "video" and len(st().clips) == 1)
         b("ready", lambda: st().status[1] == "done" and not st().loading)
@@ -264,7 +263,6 @@ class CaptureRailPanel(Panel):
             "packed_swap": lambda: st().change_packed_layout(
                 st().metadata.get("packed_fisheye_layout", ""),
                 not st().metadata.get("reverse_packed_lenses", False)),
-            "packed_pick_calibration": lambda: st().choose_packed_calibration(),
             "continue1": lambda: st().open_stage(2),
             "continue2": lambda: st().open_stage(3),
             "continue3": lambda: st().open_stage(4),
@@ -658,6 +656,8 @@ class CaptureRailPanel(Panel):
     @staticmethod
     def _pill_calib() -> str:
         s = controller_mod.get()
+        if s.metadata.get("packed_fisheye_layout") and not s.calibration_path:
+            return lf.ui.tr("common.auto")
         cal = str((s.metadata or {}).get("calibration_time") or "")
         if cal:
             return lf.ui.tr("capture.calibration_factory").format(date=cal[:10])

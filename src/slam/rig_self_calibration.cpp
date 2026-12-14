@@ -280,6 +280,10 @@ namespace lfs::slam {
                 });
             }
             RigVideoOptions reader;
+            if (metadata.packed_fisheye) {
+                reader.packed_layout = metadata.packed_fisheye->layout;
+                reader.reverse_packed_lenses = metadata.packed_fisheye->reverse_lenses;
+            }
             reader.processing_width_per_camera = options.processing_width;
             reader.decoding.decoder = options.decoder == "software" ? VideoDecoder::Software
                                       : options.decoder == "nvdec"  ? VideoDecoder::NVDEC

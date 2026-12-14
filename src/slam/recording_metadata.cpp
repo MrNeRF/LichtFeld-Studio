@@ -476,8 +476,9 @@ namespace lfs::slam {
         metadata.tracking_calibration.reset();
         report["lenses"] = nlohmann::json::array();
         report["has_per_lens_calibration"] = false;
-        report["tracking_calibration_ready"] = false;
-        report["status"] = LOC("capture.packed_calibration_required");
+        report["self_calibration_supported"] = true;
+        report["tracking_calibration_ready"] = true;
+        report["status"] = LOC("capture.packed_calibrate_automatically");
         return metadata;
     }
 

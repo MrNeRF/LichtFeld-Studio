@@ -498,16 +498,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 and reverse == self.metadata.get("reverse_packed_lenses", False)):
             return
         self._confirm_source_change(lambda: self._open_source(
-            self.clips[0]["path"], 1, False, "", "", (),
+            self.clips[0]["path"], 1, False, self._cli_output_path, "", (),
             False, packed_layout=layout, reverse_packed_lenses=reverse),
             has_source_assets=bool(self.calibration_path or self.dropped_mask_paths))
-
-    def choose_packed_calibration(self) -> None:
-        if self.source_change_blocked() or not self.metadata.get("packed_fisheye_layout"):
-            return
-        path = lf.ui.open_json_file_dialog()
-        if path:
-            self.open("", calibration_path=path)
 
     def source_change_blocked(self) -> bool:
         return (self.loading or self._people_range is not None or self.slam_in_progress()
@@ -740,10 +733,13 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def _refresh_calibration(self) -> None:
         self.calibration_info = {}
         self.calibration_error = ""
-        if self.metadata.get("packed_fisheye_layout"):
-            # The tracking session validates the two lenses in the single packed stream.
-            return
         if self.calibration_path and self.source is not None and not self.loading:
+            if self.metadata.get("packed_fisheye_layout"):
+                try:
+                    self.source._validate_packed_calibration(self.calibration_path)
+                except (RuntimeError, ValueError) as error:
+                    self.calibration_error = str(error)
+                return
             paths = self.video_paths or [self.resolved_slam_path or self.capture_path]
             try:
                 info = lf.slam._resolve_rig_calibration(self.calibration_path, paths)

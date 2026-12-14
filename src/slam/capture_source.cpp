@@ -5,6 +5,7 @@
 #include "slam/capture_source.hpp"
 
 #include "image_sequence.hpp"
+#include "recording_calibration.hpp"
 #include "recording_metadata.hpp"
 #include "rig_video.hpp"
 #include "slam/recording_playback.hpp"
@@ -587,6 +588,16 @@ namespace lfs::slam {
     CaptureSourceKind CaptureSource::kind() const noexcept { return impl_->kind; }
     const std::filesystem::path& CaptureSource::path() const noexcept { return impl_->path; }
     const std::string& CaptureSource::metadataJson() const noexcept { return impl_->metadata_json; }
+
+    void CaptureSource::validatePackedCalibration(const std::filesystem::path& path) const {
+        if (!impl_->packed_fisheye)
+            throw std::invalid_argument(LOC("capture.packed_bad_source"));
+        RecordingMetadata metadata;
+        metadata.report = nlohmann::json::parse(impl_->metadata_json);
+        metadata.packed_fisheye = impl_->packed_fisheye;
+        const int lens_width = metadata.report.at("video_tracks").front().at("width").get<int>();
+        (void)loadRecordingRigConfiguration(metadata, path, lens_width);
+    }
     double CaptureSource::duration() const noexcept { return impl_->duration_s; }
     size_t CaptureSource::lensCount() const noexcept { return impl_->lenses.size(); }
     const std::vector<CaptureLensInfo>& CaptureSource::lenses() const noexcept { return impl_->lenses; }
@@ -749,7 +760,7 @@ namespace lfs::slam {
             impl_->playback_preview_frame.reset();
             const uint64_t before_rev = impl_->playback->snapshot()->revision;
             // Opening the reader already requests the first exact frame.
-            const bool use_open_frame = opening && local_frame == 0;
+            const bool use_open_frame = impl_->packed_fisheye && opening && local_frame == 0;
             if (!use_open_frame)
                 impl_->playback->seek(target_t);
             // An exact preview near the end can require decoding a full GOP.

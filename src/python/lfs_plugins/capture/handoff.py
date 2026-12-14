@@ -142,10 +142,6 @@ class SlamHandoffMixin:
             start_kwargs["calibration"] = calib_path
         layout = self.metadata.get("packed_fisheye_layout")
         if layout:
-            if not calib_path:
-                self.error = lf.ui.tr("capture.packed_calibration_required")
-                self.touch()
-                return
             start_kwargs["packed_fisheye_layout"] = layout
             start_kwargs["reverse_packed_lenses"] = self.metadata["reverse_packed_lenses"]
         if len(vpaths) > 1:
@@ -523,9 +519,16 @@ class SlamHandoffMixin:
                 self.error = str(state.get("error") or state.get("message") or "")
             self.set_timeline_mode("range")
         else:
-            self.slam_phase = "error"
+            can_retry_packed_start = (
+                self.slam_phase == "starting"
+                and self.metadata.get("packed_fisheye_layout")
+                and not self.calibration_path
+            )
+            self.slam_phase = "stopped" if can_retry_packed_start else "error"
             self.status[4] = "error"
             self.error = str(state.get("error") or state.get("message") or "")
+            if can_retry_packed_start:
+                self.set_timeline_mode("range")
         self.touch()
 
     def _update_slam_camera(self) -> None:

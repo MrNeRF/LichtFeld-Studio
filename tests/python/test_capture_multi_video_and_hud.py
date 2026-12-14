@@ -114,9 +114,24 @@ def test_packed_source_opens_and_retries_when_initial_preview_is_unavailable(cap
     ctrl.request_frame_decode.assert_called_once_with(0)
 
 
+def test_packed_layout_change_preserves_cli_output_destination(capture_modules):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source_kind = "video"
+    ctrl.clips = [{"path": "packed.mp4"}]
+    ctrl.metadata = {"packed_fisheye_candidate": "top_bottom"}
+    ctrl._cli_output_path = "dataset"
+    ctrl._open_source = Mock()
+    ctrl._confirm_source_change = lambda action, **_: action()
+
+    ctrl.change_packed_layout("top_bottom")
+
+    assert ctrl._open_source.call_args.kwargs["packed_layout"] == "top_bottom"
+    assert ctrl._open_source.call_args.args[3] == "dataset"
+
+
 def test_packed_fisheye_calibration_is_not_resolved_as_multiple_video_files(capture_modules):
     ctrl = capture_modules.controller.CaptureController()
-    ctrl.source = object()
+    ctrl.source = Mock()
     ctrl.capture_path = "packed.mp4"
     ctrl.calibration_path = "packed.rig.json"
     ctrl.lens_count = 2
@@ -127,6 +142,7 @@ def test_packed_fisheye_calibration_is_not_resolved_as_multiple_video_files(capt
     ctrl._refresh_calibration()
 
     resolve.assert_not_called()
+    ctrl.source._validate_packed_calibration.assert_called_once_with("packed.rig.json")
     assert ctrl.calibration_error == ""
 
 
@@ -182,6 +198,22 @@ def test_capture_retry_after_slam_error(capture_modules, phase, retry):
     assert ctrl.error == "Source could not be decoded"
     if retry:
         assert ctrl.timeline_mode == "range"
+
+def test_packed_capture_can_retry_after_automatic_calibration_fails(capture_modules):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.metadata["packed_fisheye_layout"] = "side_by_side"
+    ctrl._sync_timeline_dock = Mock()
+    ctrl.slam_phase = "starting"
+    ctrl.stage = 4
+    capture_range = ctrl.capture_range
+
+    ctrl._on_slam_terminal({"phase": "error", "error": "Insufficient cross-lens points"})
+
+    assert ctrl.can_start_slam()
+    assert ctrl.timeline_mode == "range"
+    assert ctrl.capture_range is capture_range
+    assert ctrl.error == "Insufficient cross-lens points"
 
 
 @pytest.mark.parametrize("scene_state", ["owned", "empty", "mixed", "replaced", "saved", "start_failure", "cleanup_failure"])

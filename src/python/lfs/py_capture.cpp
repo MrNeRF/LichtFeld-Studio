@@ -410,6 +410,7 @@ namespace lfs::python {
             .def_prop_ro("start_time_ns", &slam::CaptureSource::startTimeNs)
             .def_prop_ro("has_preview_point_cloud", &slam::CaptureSource::hasPreviewPointCloud)
             .def_prop_ro("preview_point_cloud_path", [](const slam::CaptureSource& s) { return s.previewPointCloudPath().empty() ? std::string{} : core::path_to_utf8(s.previewPointCloudPath()); })
+            .def("_validate_packed_calibration", [](const slam::CaptureSource& source, const std::string& path) { source.validatePackedCalibration(core::utf8_to_path(path)); }, nb::arg("path"))
             .def("metadata", [](const slam::CaptureSource& s) { return jsonToPython(nlohmann::json::parse(s.metadataJson())); })
             .def("lenses", [](const slam::CaptureSource& s) {
                 nb::list out;
