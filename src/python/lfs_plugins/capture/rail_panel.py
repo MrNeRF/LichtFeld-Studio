@@ -143,7 +143,7 @@ class CaptureRailPanel(Panel):
         b("engine_text", self._engine_text)
         model.bind("slam_fps", lambda: st().slam_fps, lambda v: st().set_slam_fps(float(v)))
         b("slam_fps_text", lambda: f"{int(round(st().slam_fps))} fps")
-        b("slam_started", lambda: st().slam_phase != "ready")
+        b("slam_started", lambda: st().slam_phase not in ("ready", "stopped"))
         b("slam_running", lambda: st().slam_in_progress())
         b("can_pause_slam", lambda: st().can_pause_slam())
         b("can_stop_slam", lambda: st().can_stop_slam())

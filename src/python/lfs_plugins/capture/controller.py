@@ -1122,9 +1122,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
         return changed
 
-    def _project_blocks_capture(self) -> bool:
+    def _project_blocks_capture(self, *, publisher_root=None) -> bool:
         preview_nodes = (PREVIEW_NODE, PATH_NODE) if self.preview_cloud else ()
-        return slam_project_blocked(capture_preview_nodes=preview_nodes)
+        return slam_project_blocked(capture_preview_nodes=preview_nodes, publisher_root=publisher_root)
 
     def _show_device_preview(self, pos_t: lf.Tensor, col_t: lf.Tensor, bounds) -> None:
         if self._project_blocks_capture():
