@@ -3049,16 +3049,22 @@ namespace lfs::vis {
             .deterministic_export = true,
             .offscreen_capture = true,
             .offscreen_mesh_frame = &mesh};
-        const auto output = rendering_manager_->renderVulkanFrame(request);
-        if (!output.rendered || output.size != size)
-            throw std::runtime_error("Unable to render the offscreen viewport at the requested size");
-        offscreen_interop_ = std::make_unique<ViewportInteropService>();
-        bindViewportFrameOutput(*offscreen_interop_, output, mesh, false);
-        offscreen_interop_->prepareFrame(*context, false);
         VkClearValue clear{};
         clear.color.float32[3] = 1.f;
         VulkanContext::Frame frame{};
+        const auto release_retired_resources = [&] {
+            if (frame.command_buffer != VK_NULL_HANDLE)
+                gui_manager_->releaseOffscreenViewportScratch(frame.frame_slot);
+            offscreen_interop_.reset();
+            rendering_manager_->releasePreviewImageResources();
+        };
         try {
+            const auto output = rendering_manager_->renderVulkanFrame(request);
+            if (!output.rendered || output.size != size)
+                throw std::runtime_error("Unable to render the offscreen viewport at the requested size");
+            offscreen_interop_ = std::make_unique<ViewportInteropService>();
+            bindViewportFrameOutput(*offscreen_interop_, output, mesh, false);
+            offscreen_interop_->prepareFrame(*context, false);
             if (!context->beginOffscreenFrame({static_cast<std::uint32_t>(size.x),
                                                static_cast<std::uint32_t>(size.y)},
                                               clear, frame)) {
@@ -3070,8 +3076,7 @@ namespace lfs::vis {
             auto capture = context->captureAndEndActiveFrameRgba();
             if (!capture)
                 throw std::runtime_error(capture.error());
-            offscreen_interop_.reset();
-            rendering_manager_->releasePreviewImageResources();
+            release_retired_resources();
             if (capture->width != size.x || capture->height != size.y)
                 throw std::runtime_error("Unexpected offscreen viewport dimensions");
             auto rgb = core::Tensor::empty({static_cast<std::size_t>(size.y), static_cast<std::size_t>(size.x), 3},
@@ -3082,10 +3087,8 @@ namespace lfs::vis {
             return std::make_shared<core::Tensor>(std::move(rgb));
         } catch (...) {
             context->discardOffscreenFrame();
-            if (context->waitForSubmittedFrames()) {
-                offscreen_interop_.reset();
-                rendering_manager_->releasePreviewImageResources();
-            }
+            if (context->waitForSubmittedFrames())
+                release_retired_resources();
             throw;
         }
     }

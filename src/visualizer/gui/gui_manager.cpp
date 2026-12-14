@@ -6987,6 +6987,11 @@ namespace lfs::vis::gui {
         return recorded;
     }
 
+    void GuiManager::releaseOffscreenViewportScratch(const std::size_t frame_slot) {
+        if (vulkan_viewport_pass_)
+            vulkan_viewport_pass_->releaseCameraColor(frame_slot);
+    }
+
     void GuiManager::recordVulkanViewport(VkCommandBuffer command_buffer,
                                           VkExtent2D extent,
                                           const VulkanViewportPassParams& params) {

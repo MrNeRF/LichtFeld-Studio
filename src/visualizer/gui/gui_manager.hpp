@@ -118,6 +118,7 @@ namespace lfs::vis {
             bool recordOffscreenViewport(VulkanContext& context, const VulkanContext::Frame& frame,
                                          ViewportInteropService& interop, RenderingManager::VulkanMeshFrame mesh,
                                          const RenderSettings& settings, const glm::mat4& view);
+            void releaseOffscreenViewportScratch(std::size_t frame_slot);
             void beginImportRenderCheck();
             void endImportRenderCheck();
             std::optional<std::string> pollImportRenderCheck(const core::Uuid& provisional_node);

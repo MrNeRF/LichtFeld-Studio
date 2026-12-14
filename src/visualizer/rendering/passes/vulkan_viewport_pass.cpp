@@ -3118,6 +3118,11 @@ namespace lfs::vis {
         return impl_->init(context);
     }
 
+    void VulkanViewportPass::releaseCameraColor(const std::size_t frame_slot) {
+        if (impl_)
+            impl_->camera_effects_pass.releaseFrameColor(frame_slot);
+    }
+
     void VulkanViewportPass::discardImportMesh(uint64_t mesh_id) {
         if (impl_)
             impl_->mesh_pass.discardImport(mesh_id);

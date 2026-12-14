@@ -242,6 +242,7 @@ namespace lfs::vis {
                     const VulkanViewportPassParams& params);
         [[nodiscard]] SceneUpscalerSelection sceneUpscalerSelection() const;
         void discardImportMesh(uint64_t mesh_id);
+        void releaseCameraColor(std::size_t frame_slot);
         void shutdown();
 
     private:
