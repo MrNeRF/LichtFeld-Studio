@@ -1336,6 +1336,7 @@ namespace lfs::slam {
 
             engine::EngineConfig ecfg;
             ecfg.enable_loop_closure = true;
+            ecfg.deterministic_ordered_mapping = !options.realtime;
             ecfg.final_global_ba_budget_seconds = options.final_sparse_ba_budget_seconds;
             engine::SlamEngine eng(cam_model, ecfg, stop);
             TensorSift sift;

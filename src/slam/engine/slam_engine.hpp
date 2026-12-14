@@ -330,7 +330,14 @@ namespace lfs::slam::engine {
         size_t next_early_vi_kf_attempt_ = 25;
         std::atomic<bool> early_stereo_scale_confirmed_{false};
         int early_stereo_rescale_passes_ = 0;
-        bool early_stereo_warned_ = false;
+        std::atomic<bool> early_stereo_warned_{false};
+        [[nodiscard]] bool shouldDeferCrossSensorWideRig() const {
+            return camera_.isRig() && camera_.maxPairwiseBaseline() >= 0.10 &&
+                   camera_.hasOverlappingRigSensors() &&
+                   !early_stereo_scale_confirmed_.load(std::memory_order_acquire) &&
+                   !early_stereo_warned_.load(std::memory_order_acquire) &&
+                   !early_vi_rescaled_.load(std::memory_order_acquire);
+        }
         struct LiveViState {
             bool valid = false;
             uint32_t clip_id = 0;
