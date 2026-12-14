@@ -31,17 +31,18 @@
         </label>
       </div>
       <div class="setting-row setting-row--aligned" data-tooltip="tooltip.depth_of_field">
-        <span class="setting-row__label-col" data-reset-prop="depth_of_field">{{label_depth_of_field}}</span>
+        <span class="setting-row__label-col">{{label_depth_of_field}}</span>
         <label class="setting-row__control-col setting-row__control-col--checkbox">
-          <input type="checkbox" data-checked="depth_of_field" />
+          <input type="checkbox" data-checked="depth_of_field" data-attrif-disabled="!dof_eligible" />
         </label>
       </div>
+      <div class="setting-row text-disabled" data-if="!dof_eligible">@tr:main_panel.depth_of_field_unavailable</div>
     </div>
-    <div class="section-header text-accent" id="hdr-depth-of-field" data-if="depth_of_field" data-event-click="toggle_section('depth_of_field')">
+    <div class="section-header text-accent" id="hdr-depth-of-field" data-if="depth_of_field &amp;&amp; dof_eligible" data-event-click="toggle_section('depth_of_field')">
       <span class="section-arrow text-accent" id="arrow-depth-of-field">▶</span>
       <span class="text-accent">{{label_depth_of_field}}</span>
     </div>
-    <div class="section-content collapsed" id="sec-depth-of-field" data-if="depth_of_field">
+    <div class="section-content collapsed" id="sec-depth-of-field" data-if="depth_of_field &amp;&amp; dof_eligible">
       <div>
         <div class="setting-row setting-row--aligned" data-tooltip="tooltip.aperture_fstop">
           <span class="setting-row__label-col" data-reset-prop="aperture_fstop">{{label_aperture_fstop}}</span>

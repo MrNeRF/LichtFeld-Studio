@@ -90,6 +90,7 @@ def _install_lf_stub(monkeypatch):
     lf_stub.get_navigation_up_axis = lambda: "legacy_y"
     lf_stub.set_navigation_up_axis = lambda *_args, **_kwargs: None
     lf_stub.get_render_settings = lambda: SimpleNamespace()
+    lf_stub.viewport_depth_of_field_eligible = lambda: False
     lf_stub.get_collision_state = lambda: {"walk_settings": (1.7, .25, .3, 2.)}
     lf_stub.get_current_view = lambda: SimpleNamespace(width=1920, height=1080)
     monkeypatch.setitem(sys.modules, "lichtfeld", lf_stub)

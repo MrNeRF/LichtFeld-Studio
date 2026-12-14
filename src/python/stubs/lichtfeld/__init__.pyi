@@ -1770,6 +1770,9 @@ def get_render_settings() -> RenderSettings | None: ...
 def begin_viewport_focus_pick() -> bool:
     """Arm the next viewport click to lock the camera focus point."""
 
+def viewport_depth_of_field_eligible() -> bool:
+    """Return whether the current viewport mode supports depth of field."""
+
 def viewport_focus_state() -> tuple[bool, bool, float]:
     """
     Return whether focus is locked, whether a pick is pending, and the axial distance.

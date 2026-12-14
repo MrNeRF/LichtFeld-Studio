@@ -2030,6 +2030,11 @@ Args:
                                                     auto* const input = viewer.getInputController();
                                                     return input && input->beginFocusPick();
                                                 }); }, "Arm the next viewport click to lock the camera focus point.");
+        m.def("viewport_depth_of_field_eligible", [] { return withFocusViewport(false, [](vis::VisualizerImpl& viewer) {
+                                                           const auto* const rendering = viewer.getRenderingManager();
+                                                           const auto* const scene = viewer.getSceneManager();
+                                                           return rendering && scene && vis::RenderingManager::viewportDepthOfFieldEligible(rendering->getSettings(), scene->hasDataset());
+                                                       }); }, "Return whether the current viewport mode supports depth of field.");
         m.def("viewport_focus_state", [] { return withFocusViewport(std::tuple{false, false, 0.0f}, [](vis::VisualizerImpl& viewer) {
                                                const auto* const input = viewer.getInputController();
                                                const auto* const rendering = viewer.getRenderingManager();

@@ -1396,6 +1396,7 @@
     "focus_pick_pending": "Fai clic su una superficie. Esc annulla.",
     "release_focus_point": "Rilascia punto di fuoco",
     "show_focus_point": "Mostra punto di fuoco",
+    "depth_of_field_unavailable": "La profondità di campo non è disponibile nella modalità di visualizzazione corrente.",
     "depth_of_field": "Profondità di campo",
     "focus_distance": "Distanza di messa a fuoco",
     "aperture_fstop": "Diaframma (f/)",

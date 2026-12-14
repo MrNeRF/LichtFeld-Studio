@@ -763,6 +763,9 @@ namespace lfs::vis {
             lfs::vis::VulkanDepthBlitParams depth_blit;
             lfs::vis::VulkanSplitViewParams split_view;
             std::optional<GTComparisonGuideCamera> gt_camera;
+            // Color source published with this frame's linear splat depth.
+            VkImageView dof_color_view = VK_NULL_HANDLE;
+            std::uint64_t dof_color_generation = 0;
         };
         void setVulkanMeshFrame(VulkanMeshFrame frame);
         [[nodiscard]] VulkanMeshFrame getVulkanMeshFrame() const {
@@ -773,6 +776,7 @@ namespace lfs::vis {
             std::lock_guard lock(vulkan_mesh_frame_mutex_);
             return !vulkan_mesh_frame_.items.empty();
         }
+        [[nodiscard]] static bool viewportDepthOfFieldEligible(const RenderSettings&, bool has_dataset);
         [[nodiscard]] static bool viewportDepthOfFieldActive(const RenderSettings&, bool has_dataset);
         void clearVulkanMeshFrame();
 

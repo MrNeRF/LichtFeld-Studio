@@ -1383,6 +1383,7 @@
     "focus_pick_pending": "点击表面，按 Esc 取消。",
     "release_focus_point": "解除对焦点锁定",
     "show_focus_point": "显示对焦点",
+    "depth_of_field_unavailable": "当前视口模式不支持景深。",
     "depth_of_field": "景深",
     "focus_distance": "对焦距离",
     "aperture_fstop": "光圈（f/）",

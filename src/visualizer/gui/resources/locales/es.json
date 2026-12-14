@@ -1383,6 +1383,7 @@
     "focus_pick_pending": "Haz clic en una superficie. Esc cancela.",
     "release_focus_point": "Soltar punto de enfoque",
     "show_focus_point": "Mostrar punto de enfoque",
+    "depth_of_field_unavailable": "La profundidad de campo no está disponible en el modo de vista actual.",
     "depth_of_field": "Profundidad de campo",
     "focus_distance": "Distancia de enfoque",
     "aperture_fstop": "Diafragma (f/)",

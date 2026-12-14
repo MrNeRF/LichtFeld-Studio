@@ -142,6 +142,7 @@ namespace lfs::vis {
         VkImageView external_scene_image_view = VK_NULL_HANDLE;
         VkImageLayout external_scene_image_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         std::uint64_t external_scene_image_generation = 0;
+        std::uint64_t scene_source_generation = 0;
         SceneUpscalerBackend scene_upscaler = SceneUpscalerBackend::Native;
 
         bool grid_enabled = false;
@@ -189,13 +190,14 @@ namespace lfs::vis {
         bool mesh_depth_grayscale = false;
         std::vector<VulkanMeshDrawItem> mesh_items;
         std::vector<VulkanMeshViewportPanel> mesh_panels;
-        // Set only for a requested scene capture. Invoked after scene geometry and
-        // before world/UI overlays are recorded into the window.
         CameraDepthOfField camera_dof;
+        bool camera_dof_depth_ready = false;
         const VulkanContext::Frame* camera_effects_frame = nullptr;
         [[nodiscard]] bool needsComposedSceneCapture() const {
             return !mesh_items.empty() || (camera_effects_frame && camera_dof.pupil_radius > 0.0f);
         }
+        // Set only for a requested scene capture. Invoked after scene geometry and
+        // before world/UI overlays are recorded into the window.
         bool (*record_scene_capture)(void*, VkCommandBuffer) = nullptr;
         void* scene_capture_context = nullptr;
 

@@ -224,13 +224,17 @@ namespace lfs::vis {
         viewportInterop().prepareFrame(context, isViewportResizeDeferring());
     }
 
-    bool RenderingManager::viewportDepthOfFieldActive(const RenderSettings& s, bool has_dataset) {
-        return s.depth_of_field && !has_dataset &&
+    bool RenderingManager::viewportDepthOfFieldEligible(const RenderSettings& s, bool has_dataset) {
+        return !has_dataset &&
                !s.orthographic && !s.equirectangular && !s.depth_view && !s.normal_view &&
                !s.point_cloud_mode && !s.show_rings && !s.show_center_markers &&
                s.split_view_mode == SplitViewMode::Disabled && s.scene_upscaler == "native" &&
                s.transparency_mode == lfs::rendering::GaussianTransparencyMode::AlphaBlend &&
                lfs::rendering::isVkSplatBackend(s.raster_backend);
+    }
+
+    bool RenderingManager::viewportDepthOfFieldActive(const RenderSettings& s, bool has_dataset) {
+        return s.depth_of_field && viewportDepthOfFieldEligible(s, has_dataset);
     }
 
     void RenderingManager::bindViewportInteropParams(VulkanViewportPassParams& params,
@@ -941,7 +945,7 @@ namespace lfs::vis {
     }
 
     void RenderingManager::updateSettings(const RenderSettings& new_settings,
-                                          const DirtyMask dirty_flags) {
+                                          DirtyMask dirty_flags) {
         RenderSettings sanitized_settings = new_settings;
         // Restored settings retain panorama's rendering priority. Input must
         // use that same projection even when an older project saved both flags.
@@ -971,6 +975,24 @@ namespace lfs::vis {
         bool lod_enabled_turned_on = false;
         {
             std::lock_guard<std::mutex> lock(settings_mutex_);
+            const bool dof_toggled = settings_.depth_of_field != sanitized_settings.depth_of_field;
+            // An eligible 3DGS toggle can change the requested splat depth.
+            const bool updates_splat_depth = dof_toggled &&
+                                             viewportDepthOfFieldEligible(settings_, false) && !settings_.gut;
+            if (dirty_flags == DirtyFlag::ALL && !updates_splat_depth &&
+                (dof_toggled || settings_.aperture_fstop != sanitized_settings.aperture_fstop ||
+                 settings_.focus_distance != sanitized_settings.focus_distance ||
+                 settings_.lens_scene_units_per_meter != sanitized_settings.lens_scene_units_per_meter ||
+                 settings_.show_focus_point != sanitized_settings.show_focus_point)) {
+                auto overlay_settings = settings_;
+                overlay_settings.depth_of_field = sanitized_settings.depth_of_field;
+                overlay_settings.aperture_fstop = sanitized_settings.aperture_fstop;
+                overlay_settings.focus_distance = sanitized_settings.focus_distance;
+                overlay_settings.lens_scene_units_per_meter = sanitized_settings.lens_scene_units_per_meter;
+                overlay_settings.show_focus_point = sanitized_settings.show_focus_point;
+                if (overlay_settings == sanitized_settings)
+                    dirty_flags = DirtyFlag::OVERLAY;
+            }
             if (split_view_service_.isGTComparisonActive(settings_) ||
                 split_view_service_.isGTComparisonActive(sanitized_settings)) {
                 sanitized_settings.show_camera_frustums = false;
@@ -1116,7 +1138,7 @@ namespace lfs::vis {
         }
 
         settings_.orthographic = enabled;
-        markDirty(DirtyFlag::CAMERA, lfs::vis::FrameReason::CameraMotion);
+        markDirty(projection_changed ? DirtyFlag::ALL : DirtyFlag::CAMERA, FrameReason::CameraMotion);
         lock.unlock();
 
         if (projection_changed) {
@@ -1668,9 +1690,7 @@ namespace lfs::vis {
             event.equirectangular = *result.restore_equirectangular;
             event.emit();
         }
-        if (result.render_settings_changed) {
-            markDirty(DirtyFlag::OVERLAY, lfs::vis::FrameReason::Overlay);
-        }
+        markDirty(DirtyFlag::ALL, FrameReason::SettingsChange);
         auto& render_settings_generation = app_store().render_settings_generation;
         render_settings_generation.set(render_settings_generation.get() + 1);
     }

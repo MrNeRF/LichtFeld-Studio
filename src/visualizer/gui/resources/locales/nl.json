@@ -1383,6 +1383,7 @@
     "focus_pick_pending": "Klik op een oppervlak. Esc annuleert.",
     "release_focus_point": "Scherpstelpunt vrijgeven",
     "show_focus_point": "Scherpstelpunt tonen",
+    "depth_of_field_unavailable": "Scherptediepte is niet beschikbaar in de huidige weergavemodus.",
     "depth_of_field": "Scherptediepte",
     "focus_distance": "Scherpstelafstand",
     "aperture_fstop": "Diafragma (f/)",

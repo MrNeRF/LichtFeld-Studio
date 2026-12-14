@@ -431,8 +431,10 @@ namespace lfs::vis {
             addGraphPass(
                 "camera_depth_of_field", P::Geometry,
                 [this](const VulkanViewportPassParams& p) {
-                    return p.camera_effects_frame && p.camera_dof.pupil_radius > 0.0f &&
-                           (!p.mesh_items.empty() || depth_blit_pass.hasDepth(p.frame_slot));
+                    const bool with_splats = p.depth_blit.external_image_view != VK_NULL_HANDLE;
+                    return p.camera_effects_frame && p.camera_dof.pupil_radius > 0.0f && p.camera_dof_depth_ready &&
+                           (with_splats ? depth_blit_pass.depthView(p.frame_slot) == p.depth_blit.external_image_view
+                                        : !p.mesh_items.empty());
                 },
                 [this](const ViewportRecordContext& c, const VulkanViewportPassParams& p) {
                     camera_effects_pass.record(

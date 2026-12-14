@@ -67,6 +67,7 @@ namespace lfs::vis {
             VkImageView depth_image_view = VK_NULL_HANDLE;
             VkImageLayout depth_image_layout = VK_IMAGE_LAYOUT_UNDEFINED;
             std::uint64_t depth_generation = 0;
+            bool full_exact_depth = false;
             glm::ivec2 size{0, 0};       // valid/logical extent (compose/readback)
             glm::ivec2 alloc_size{0, 0}; // bucketed VkImage extent (may exceed size)
             bool flip_y = false;

@@ -1383,6 +1383,7 @@
     "focus_pick_pending": "Klicke auf eine Oberfläche. Esc bricht ab.",
     "release_focus_point": "Fokuspunkt freigeben",
     "show_focus_point": "Fokuspunkt anzeigen",
+    "depth_of_field_unavailable": "In diesem Ansichtsmodus ist keine Tiefenschärfe verfügbar.",
     "depth_of_field": "Schärfentiefe",
     "focus_distance": "Fokusentfernung",
     "aperture_fstop": "Blende (f/)",

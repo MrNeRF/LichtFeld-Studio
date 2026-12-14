@@ -88,6 +88,31 @@ def comparison(tmp_path_factory):
         yield endpoint
 
 
+def test_depth_of_field_leaves_ground_truth_comparison_unchanged(comparison):
+    from PIL import ImageChops
+
+    endpoint = comparison
+    _python(endpoint, "lf.get_render_settings().depth_of_field = False")
+    before = _image(endpoint)
+    try:
+        _python(endpoint, """lf.get_render_settings().depth_of_field = True
+assert not lf.viewport_depth_of_field_eligible()
+assert not lf.begin_viewport_focus_pick()
+""")
+        assert ImageChops.difference(before, _image(endpoint)).getbbox() is None
+
+        _python(endpoint, """lf.ui.toggle_gt_comparison()
+assert not lf.ui.is_gt_comparison_active()
+assert not lf.viewport_depth_of_field_eligible()
+assert not lf.begin_viewport_focus_pick()
+""")
+    finally:
+        _python(endpoint, """lf.get_render_settings().depth_of_field = False
+if not lf.ui.is_gt_comparison_active():
+    lf.ui.toggle_gt_comparison()
+""")
+
+
 def test_gt_divider_spans_letterbox_bars(comparison, tmp_path):
     from viewer_mesh_test_support import viewport_image
 

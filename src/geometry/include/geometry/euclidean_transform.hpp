@@ -29,6 +29,8 @@ namespace lfs {
             // Convert to 4x4 transformation matrix
             glm::mat4 toMat4() const;
 
+            bool operator==(const EuclideanTransform&) const = default;
+
             // Composition operator - combines two transformations
             EuclideanTransform operator*(const EuclideanTransform& other) const;
 

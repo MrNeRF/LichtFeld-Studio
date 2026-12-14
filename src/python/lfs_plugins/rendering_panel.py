@@ -333,6 +333,7 @@ class RenderingPanel(Panel):
         self._selection_groups = SelectionGroupsSection(self._show_group_color_picker)
         self._collapsed = set(RENDERING_INITIALLY_COLLAPSED)
         self._focus_display = (False, "", False, False)
+        self._dof_eligible = False
         self._popup_el = None
         self._doc = None
         self._picker_click_handled = False
@@ -603,6 +604,7 @@ class RenderingPanel(Panel):
         model.bind_func("label_ppisp_crf",
                          lambda: lf.ui.tr("main_panel.ppisp_crf_advanced") or "CRF")
 
+        model.bind_func("dof_eligible", lambda: self._dof_eligible)
         model.bind_func("focus_pick_pending", lambda: self._focus_display[0])
         model.bind_func("focus_point_locked", lambda: self._focus_display[2])
         model.bind_func("locked_focus_distance", lambda: self._focus_display[1])
@@ -679,7 +681,12 @@ class RenderingPanel(Panel):
 
         dirty = self._collision.update()
         focus_display = (False, "", False, False)
-        if getattr(s, "depth_of_field", False):
+        eligible = lf.viewport_depth_of_field_eligible()
+        if eligible != self._dof_eligible:
+            self._dof_eligible = eligible
+            self._dirty_model("dof_eligible")
+            dirty = True
+        if eligible and getattr(s, "depth_of_field", False):
             locked, pending, distance = lf.viewport_focus_state()
             focus_display = (pending, f"{distance:.2f}" if locked else "", locked, s.show_focus_point)
         if focus_display != self._focus_display:

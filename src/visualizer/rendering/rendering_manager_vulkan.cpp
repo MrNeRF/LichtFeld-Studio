@@ -4805,15 +4805,14 @@ namespace lfs::vis {
             }
         } else if (has_visible_gaussian_model && hasRenderableGaussians(model)) {
             auto request = buildViewportRenderRequest(frame_ctx, render_size);
-            // HiGS preview depth can use a macro-tile batch's representative
-            // depth at the opacity crossing. A lens needs the per-pixel result.
-            if (context.on_screen && scene_manager && !lfs::rendering::isGutBackend(frame_settings.raster_backend) &&
-                viewportDepthOfFieldActive(frame_settings, scene_manager->hasDataset())) {
-                request.require_exact_depth = true;
-            }
             request.raster_backend =
                 lfs::rendering::normalizeViewerRasterBackend(request.raster_backend, request.gut);
             request.gut = lfs::rendering::isGutBackend(request.raster_backend);
+            // HiGS preview may use a representative depth for a macro-tile batch.
+            if (context.on_screen && scene_manager && !request.gut &&
+                viewportDepthOfFieldActive(frame_settings, scene_manager->hasDataset())) {
+                request.require_exact_depth = true;
+            }
             std::vector<std::uint32_t> lod_touched_chunks;
             if (lfs::rendering::isVkSplatBackend(request.raster_backend) &&
                 context.vulkan_context &&
@@ -5059,16 +5058,21 @@ namespace lfs::vis {
                                     learned_skybox);
                                 populate_split_mesh_panels(mesh_frame);
                                 if (render_result.depth_image_view != VK_NULL_HANDLE) {
+                                    if (request.gut || render_result.full_exact_depth) {
+                                        mesh_frame.dof_color_view = vulkan_external_viewport_image_view_;
+                                        mesh_frame.dof_color_generation = mesh_frame.dof_color_view != VK_NULL_HANDLE
+                                                                              ? vulkan_external_viewport_image_generation_
+                                                                              : vulkan_viewport_image_generation_;
+                                    }
                                     mesh_frame.depth_blit.external_image_view = render_result.depth_image_view;
                                     mesh_frame.depth_blit.external_image_generation = render_result.depth_generation;
                                     mesh_frame.depth_blit.depth_is_ndc = false;
                                     mesh_frame.depth_blit.flip_y = render_result.flip_y;
-                                    mesh_frame.depth_blit.near_plane = request.frame_view.near_plane > 0.0f
-                                                                           ? request.frame_view.near_plane
-                                                                           : 0.1f;
-                                    mesh_frame.depth_blit.far_plane = request.frame_view.far_plane > 0.0f
-                                                                          ? request.frame_view.far_plane
-                                                                          : 1000.0f;
+                                    // The single viewport mesh pass uses ViewportData's default
+                                    // projection. Encode the splat depth into that same Z range;
+                                    // the splat rasterizer has already applied its clipping range.
+                                    mesh_frame.depth_blit.near_plane = lfs::rendering::DEFAULT_NEAR_PLANE;
+                                    mesh_frame.depth_blit.far_plane = lfs::rendering::DEFAULT_FAR_PLANE;
                                     const glm::ivec2 depth_valid = render_result.size;
                                     const glm::ivec2 depth_alloc =
                                         render_result.alloc_size.x > 0 && render_result.alloc_size.y > 0

@@ -90,6 +90,8 @@ s.lens_scene_units_per_meter = 5
 s.aperture_fstop = 1.4
 s.focus_distance = 2
 s.depth_of_field = False
+assert lf.viewport_depth_of_field_eligible()
+assert not lf.begin_viewport_focus_pick()
 """)
     # The disabled capture can use the splat-only image. For sharpness
     # compare two focus distances through the same composed capture path.
@@ -123,7 +125,11 @@ s.depth_of_field = False
 
     _settings(endpoint, depth_view=True)
     diagnostics = _image(endpoint).convert("RGB")
-    _editor(endpoint, "lf.get_render_settings().depth_of_field = True")
+    _editor(endpoint, """lf.get_render_settings().depth_of_field = True
+assert not lf.viewport_depth_of_field_eligible()
+assert not lf.begin_viewport_focus_pick()
+assert not lf.viewport_focus_state()[1]
+""")
     assert _difference(diagnostics, _image(endpoint).convert("RGB")) == 0
     _editor(endpoint, "lf.get_render_settings().depth_of_field = False")
     _settings(endpoint, depth_view=False)

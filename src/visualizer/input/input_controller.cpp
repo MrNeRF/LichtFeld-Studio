@@ -863,6 +863,7 @@ namespace lfs::vis {
                     rendering->setGridPlaneForPanel(SplitViewPanelId::Left, plane);
                     rendering->setGridPlaneForPanel(SplitViewPanelId::Right, plane);
                 }
+                rendering->markDirty(DirtyFlag::ALL, FrameReason::SettingsChange);
             }
         }
         auto& generation = app_store().render_settings_generation;
@@ -1053,8 +1054,8 @@ namespace lfs::vis {
                 settings.focus_point = point;
                 rendering->updateSettings(settings, DirtyFlag::OVERLAY);
                 focus_pick_pending_ = false;
-                if (auto* const viewer = lfs::python::get_visualizer())
-                    viewer->projectMarkSessionChapterCommitted("VIEW");
+                if (viewer_)
+                    viewer_->projectMarkSessionChapterCommitted("VIEW");
             }
             return;
         }
