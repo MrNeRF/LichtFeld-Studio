@@ -1505,6 +1505,12 @@ namespace lfs::slam {
             std::unordered_map<uint64_t, std::vector<RigKfSensorMeta>> saved_frame_meta;
             size_t pair_idx = 0;
             size_t panorama_kept_frames = 0;
+            struct PanoramaFrame {
+                double timestamp;
+                int64_t pts;
+                size_t source_index;
+            };
+            std::vector<PanoramaFrame> panorama_frames;
             Clock::time_point last_bulk{};
             Clock::time_point last_rig_preview{};
             std::vector<VideoFrame> frames(n_cams);
@@ -1843,6 +1849,7 @@ namespace lfs::slam {
                         ordinal % static_cast<size_t>(options.range.every_n) != 0)
                         continue;
                     source_frame_index = static_cast<size_t>(std::llround(timestamp * *panorama_fps));
+                    panorama_frames.push_back({timestamp, source.source_pts, source_frame_index});
                     if (options.capture_masks && options.capture_masks->hasExternalMasksForLens(0)) {
                         source.mask = options.capture_masks->composeNativeValidMask(
                             0, source_frame_index, panorama_camera.width, panorama_camera.height, source.mask);
@@ -1861,6 +1868,7 @@ namespace lfs::slam {
                         const auto size = static_cast<size_t>(face.size);
                         auto& view = frames[s];
                         view.timestamp = timestamp;
+                        view.source_pts = source.source_pts;
                         view.source_image_width = view.source_image_height = face.size;
                         view.rgb = core::Tensor::empty({size, size, 3}, core::Device::CUDA, core::DataType::UInt8);
                         auto face_mask = mask.is_valid()
@@ -2247,6 +2255,83 @@ namespace lfs::slam {
                 state.final_ba_initial_cost = ba_stats.initial_cost;
                 state.final_ba_final_cost = ba_stats.final_cost;
                 state.final_ba_status = ba_stats.applied ? "applied" : "skipped";
+            }
+            if (panorama && !stop.stop_requested()) {
+                auto source_camera = panorama_camera;
+                source_camera.width = videos.front()->sourceWidth();
+                source_camera.height = videos.front()->sourceHeight();
+                const int face_size = std::max(1, std::min(source_camera.width / 4, source_camera.height / 2));
+                const auto source_faces = preprocessing::plan_lens_faces(source_camera, face_size);
+                std::vector<NativeFrameRequest> requests;
+                {
+                    const auto& map = eng.map();
+                    std::lock_guard lock(map.mutex);
+                    for (const uint32_t kid : map.keyframe_order) {
+                        const auto kf = map.getKeyframe(kid);
+                        if (!kf)
+                            continue;
+                        const auto& source = panorama_frames.at(kf->frame_id);
+                        requests.push_back({kf->frame_id, source.timestamp, source.pts});
+                    }
+                }
+                const auto expected = requests.size();
+                size_t emitted = 0;
+                videos.clear();
+                extractNativeVideoFrames(
+                    clip_paths.front(), std::nullopt, vopts.color_matrix, std::move(requests),
+                    [&](const uint64_t frame_id, const core::Tensor& source_rgb) {
+                        if (stop.stop_requested())
+                            return;
+                        if (source_rgb.ndim() != 3 || source_rgb.size(0) != size_t(source_camera.height) ||
+                            source_rgb.size(1) != size_t(source_camera.width) || source_rgb.size(2) != 3)
+                            throw std::runtime_error(LOC("capture.err_frame_preview_unavailable"));
+                        const auto& source = panorama_frames.at(frame_id);
+                        auto& samples = saved_kf_meta[frame_id];
+                        samples.resize(n_cams);
+                        const auto stream = core::getCurrentCUDAStream();
+                        const auto rgb = source_rgb.to(core::Device::CUDA, stream).contiguous();
+                        core::Tensor native_mask;
+                        if (options.capture_masks && options.capture_masks->hasExternalMasksForLens(0)) {
+                            native_mask = options.capture_masks->composeNativeValidMask(
+                                0, source.source_index, source_camera.width, source_camera.height, {});
+                        }
+                        const auto mask = native_mask.is_valid()
+                                              ? native_mask.to(core::Device::CUDA, stream).contiguous()
+                                              : core::Tensor{};
+                        const size_t size = size_t(face_size);
+                        auto face_rgb = core::Tensor::empty({size, size, 3}, core::Device::CUDA, core::DataType::UInt8);
+                        auto face_mask = mask.is_valid()
+                                             ? core::Tensor::empty({size, size}, core::Device::CUDA, core::DataType::UInt8)
+                                             : core::Tensor{};
+                        for (size_t s = 0; s < samples.size(); ++s) {
+                            if (!cam_model.usesSensor(s))
+                                continue;
+                            preprocessing::sample_lens_face_u8(
+                                rgb.ptr<uint8_t>(), mask.is_valid() ? mask.ptr<uint8_t>() : nullptr,
+                                source_camera, source_faces.at(s), face_rgb.ptr<uint8_t>(),
+                                face_mask.is_valid() ? face_mask.ptr<uint8_t>() : nullptr, stream);
+                            auto& sample = samples[s];
+                            const auto name = std::format("panorama_{:012}_face_{:02}", frame_id, s);
+                            auto image_path = options.camera_image_directory / (name + ".jpg");
+                            core::save_image_u8(image_path, face_rgb.cpu(), 95);
+                            std::filesystem::path mask_path;
+                            if (face_mask.is_valid()) {
+                                mask_path = options.camera_image_directory / (name + "_mask.png");
+                                core::save_image_u8(mask_path, face_mask.cpu().unsqueeze(2));
+                            }
+                            sample.source_image_path = std::move(image_path);
+                            sample.source_mask_path = std::move(mask_path);
+                            sample.source_image_width = sample.source_image_height = face_size;
+                            sample.source_frame_index = source.source_index;
+                            sample.source_local_timestamp = source.timestamp;
+                            sample.source_pts = source.pts;
+                            sample.valid_mask = {};
+                        }
+                        ++emitted;
+                    },
+                    stop);
+                if (emitted != expected && !stop.stop_requested())
+                    throw std::runtime_error(LOC("capture.err_frame_preview_unavailable"));
             }
             export_rig_state(true);
             state.preview = {};

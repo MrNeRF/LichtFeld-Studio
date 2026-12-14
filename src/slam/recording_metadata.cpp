@@ -198,6 +198,7 @@ namespace lfs::slam {
         bool has_gpmd_track = false;
         std::string spherical_projection;
         bool spherical_stereo = false;
+        bool spherical_cropped = false;
         for (unsigned i = 0; i < raw->nb_streams; ++i) {
             const auto* stream = raw->streams[i];
             if (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
@@ -211,6 +212,7 @@ namespace lfs::slam {
                         const auto* sm = reinterpret_cast<const AVSphericalMapping*>(sd->data);
                         if (sm->projection == AV_SPHERICAL_EQUIRECTANGULAR) {
                             spherical_projection = "equirectangular";
+                            spherical_cropped = sm->bound_left || sm->bound_top || sm->bound_right || sm->bound_bottom;
                             const auto* stereo = av_packet_side_data_get(
                                 stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data,
                                 AV_PKT_DATA_STEREO3D);
@@ -282,7 +284,7 @@ namespace lfs::slam {
                     const auto& track = report["video_tracks"][0];
                     const int width = track.at("width").get<int>();
                     const int height = track.at("height").get<int>();
-                    const bool tracking = spherical_projection == "equirectangular" && !spherical_stereo &&
+                    const bool tracking = spherical_projection == "equirectangular" && !spherical_stereo && !spherical_cropped &&
                                           width % 2 == 0 && width / 2 == height &&
                                           track.value("display_rotation", 0) == 0;
                     report["equirectangular_tracking"] = tracking;
