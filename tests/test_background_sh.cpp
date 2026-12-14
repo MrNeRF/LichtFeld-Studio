@@ -952,3 +952,113 @@ TEST(BackgroundShTest, SkyFloaterVotingAndDepthAwareSuppression) {
     EXPECT_FLOAT_EQ(op_after[1], 2.0f);
     EXPECT_FLOAT_EQ(op_after[2], 2.0f);
 }
+
+namespace {
+
+    // Builds a spinning vertical-mount dual-fisheye rig (one nadir lens, one zenith lens)
+    // around `true_up`, adding a slight constant pitch bias so the raw mean of camera -Y_cam
+    // vectors cancels to a tiny residual pointing toward `-true_up` (upside down).
+    std::vector<ParallaxViewInput> make_vertical_dual_fisheye_views(
+        const glm::dvec3& true_up, const bool outdoor, const int n_pairs = 16, const int w = 48, const int h = 48) {
+        const glm::dvec3 u = glm::normalize(true_up);
+        const glm::dvec3 ref = std::abs(u.x) < 0.9 ? glm::dvec3(1.0, 0.0, 0.0) : glm::dvec3(0.0, 0.0, 1.0);
+        const glm::dvec3 e1 = glm::normalize(glm::cross(ref, u));
+        const glm::dvec3 e2 = glm::cross(u, e1);
+
+        const double fx = 0.28 * w;
+        const double fy = 0.28 * h;
+        const double cx = 0.5 * w;
+        const double cy = 0.5 * h;
+        constexpr double pitch_bias = 0.03; // ~1.7 deg bias so sum(-R_row1) points slightly along -true_up
+
+        std::vector<ParallaxViewInput> views;
+        views.reserve(static_cast<size_t>(n_pairs * 2));
+        for (int i = 0; i < n_pairs; ++i) {
+            const double yaw = 2.0 * kPi * i / n_pairs;
+            const glm::dvec3 eye = 12.0 * std::cos(yaw) * e1 + 12.0 * std::sin(yaw) * e2 + 4.0 * u;
+            const glm::dvec3 h_up = std::cos(yaw) * e1 + std::sin(yaw) * e2;
+            const glm::dvec3 cam_up = glm::normalize(h_up - pitch_bias * u);
+            for (const double sign : {-1.0, 1.0}) {
+                const glm::dvec3 fwd = glm::normalize(sign * u - (sign * pitch_bias) * h_up);
+                const glm::dvec3 d = glm::normalize(-cam_up - glm::dot(-cam_up, fwd) * fwd);
+                const glm::dvec3 r = glm::normalize(glm::cross(d, fwd));
+                const std::array<double, 9> R{r.x, r.y, r.z, d.x, d.y, d.z, fwd.x, fwd.y, fwd.z};
+
+                ParallaxViewInput v{.rotation_w2c = R,
+                                    .cam_center = {eye.x, eye.y, eye.z},
+                                    .fx = fx,
+                                    .fy = fy,
+                                    .cx = cx,
+                                    .cy = cy,
+                                    .model = sky::kModelThinPrismFisheye,
+                                    .width = w,
+                                    .height = h,
+                                    .rgb_hwc = std::vector<float>(static_cast<size_t>(w * h * 3))};
+                for (int y = 0; y < h; ++y) {
+                    for (int x = 0; x < w; ++x) {
+                        double cd[3];
+                        sky::camera_ray<double>(sky::kModelThinPrismFisheye, x, y, w, h, fx, fy, cx, cy, cd);
+                        const glm::dvec3 dir = glm::normalize(glm::dvec3(
+                            R[0] * cd[0] + R[3] * cd[1] + R[6] * cd[2],
+                            R[1] * cd[0] + R[4] * cd[1] + R[7] * cd[2],
+                            R[2] * cd[0] + R[5] * cd[1] + R[8] * cd[2]));
+                        const double el = glm::dot(dir, u);
+                        const double tex = 0.09 * (((x + y + i * 3) & 1) ? 1.0 : -1.0);
+                        glm::dvec3 rgb;
+                        if (outdoor && el > 0.05) {
+                            const double e = std::clamp(el, 0.0, 1.0);
+                            rgb = glm::dvec3(0.50 - 0.18 * e, 0.68 - 0.12 * e, 0.90 + 0.06 * e);
+                        } else {
+                            rgb = glm::dvec3(0.24 + tex, 0.22 + tex, 0.19 + tex);
+                        }
+                        const size_t base = static_cast<size_t>(y * w + x) * 3;
+                        for (int c = 0; c < 3; ++c)
+                            v.rgb_hwc[base + c] = static_cast<float>(std::clamp(rgb[c], 0.0, 1.0));
+                    }
+                }
+                views.push_back(std::move(v));
+            }
+        }
+        return views;
+    }
+
+} // namespace
+
+TEST(BackgroundShTest, ParallaxPriorRecoversUpAxisForVerticalDualFisheyeRigs) {
+    // 1. Leveled COLMAP (-Y up) vertical nadir/zenith rig whose -R_row1 average cancels to upside-down +Y noise.
+    {
+        const auto views = make_vertical_dual_fisheye_views(glm::dvec3(0.0, -1.0, 0.0), /*outdoor=*/true);
+        BackgroundSH sky_bg(3);
+        const auto summary = sky_bg.fit_parallax_prior_from_views(views);
+        EXPECT_FALSE(summary.closed_scene);
+        EXPECT_FALSE(sky_bg.is_closed_black());
+        EXPECT_GT(summary.stage2_bins, 20);
+        const auto up = sky_bg.up_axis();
+        EXPECT_NEAR(up[0], 0.0f, 1e-4f);
+        EXPECT_NEAR(up[1], -1.0f, 1e-4f);
+        EXPECT_NEAR(up[2], 0.0f, 1e-4f);
+        EXPECT_GT(min_raw_4pi(sky_bg.coefficient_values()), 0.0);
+    }
+
+    // 2. Non-Y-leveled (Z-up) vertical nadir/zenith rig: recovers +Z from optical-axis PCA + sky-pole check.
+    {
+        const auto views = make_vertical_dual_fisheye_views(glm::dvec3(0.0, 0.0, 1.0), /*outdoor=*/true);
+        BackgroundSH sky_bg(3);
+        const auto summary = sky_bg.fit_parallax_prior_from_views(views);
+        EXPECT_FALSE(summary.closed_scene);
+        EXPECT_GT(summary.stage2_bins, 20);
+        const auto up = sky_bg.up_axis();
+        EXPECT_GT(up[2], 0.99f);
+    }
+
+    // 3. Indoor vertical dual-fisheye capture (no sky on either pole): stays closed-black with canonical -Y up.
+    {
+        const auto views = make_vertical_dual_fisheye_views(glm::dvec3(0.0, -1.0, 0.0), /*outdoor=*/false);
+        BackgroundSH sky_bg(3);
+        const auto summary = sky_bg.fit_parallax_prior_from_views(views);
+        EXPECT_TRUE(summary.closed_scene);
+        EXPECT_TRUE(sky_bg.is_closed_black());
+        const auto up = sky_bg.up_axis();
+        EXPECT_NEAR(up[1], -1.0f, 1e-4f);
+    }
+}
