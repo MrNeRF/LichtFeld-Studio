@@ -4810,7 +4810,7 @@ namespace lfs::vis {
             request.gut = lfs::rendering::isGutBackend(request.raster_backend);
             // HiGS preview may use a representative depth for a macro-tile batch.
             const bool dof_active = context.on_screen && scene_manager &&
-                                    viewportDepthOfFieldActive(frame_settings, scene_manager->hasDataset());
+                                    viewportDepthOfFieldActive(frame_settings);
             if (dof_active && !request.gut) {
                 request.require_exact_depth = true;
             }

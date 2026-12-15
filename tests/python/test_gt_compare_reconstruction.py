@@ -88,9 +88,10 @@ def comparison(tmp_path_factory):
         yield endpoint
 
 
-def test_depth_of_field_leaves_ground_truth_comparison_unchanged(comparison):
+def test_depth_of_field_leaves_ground_truth_comparison_unchanged(comparison, tmp_path):
     from PIL import ImageChops
 
+    from viewer_mesh_test_support import viewport_image
     endpoint = comparison
     _python(endpoint, "lf.get_render_settings().depth_of_field = False")
     before = _image(endpoint)
@@ -101,13 +102,51 @@ assert not lf.begin_viewport_focus_pick()
 """)
         assert ImageChops.difference(before, _image(endpoint)).getbbox() is None
 
-        _python(endpoint, """lf.ui.toggle_gt_comparison()
+        extra = tmp_path / "extra-splat.ply"
+        _splat_fixture(extra)
+        _python(endpoint, f"""geometry = lf.io.load({str(extra)!r}).splat_data
+lf.get_scene().add_splat('dof-extra', geometry.means_raw, geometry.sh0_raw, geometry.shN_raw,
+                         geometry.scaling_raw, geometry.rotation_raw, geometry.opacity_raw,
+                         geometry.active_sh_degree, geometry.scene_scale)
+lf.ui.toggle_gt_comparison()
 assert not lf.ui.is_gt_comparison_active()
+s = lf.get_render_settings()
+original_optics = (s.aperture_fstop, s.focus_distance, s.lens_scene_units_per_meter, s.raster_backend)
+s.raster_backend = "3dgut"
+lf.set_node_visibility('synthetic', True)
+lf.select_node('synthetic')
+lf.set_node_visualizer_world_transform('synthetic', [1.,0.,0.,0., 0.,1.,0.,0., 0.,0.,1.,0., 0.,0.,0.,1.], record_history=False)
+assert lf.viewport_depth_of_field_eligible()
+lf.set_camera((0.23, -0.17, 2), (0.23, -0.17, 0))
+s.aperture_fstop = 1.4
+s.focus_distance = 0.6
+s.lens_scene_units_per_meter = 5.0
+s.depth_of_field = False
+""")
+        sharp = viewport_image(endpoint, tmp_path, "dataset-sharp", require_green=False)
+        _python(endpoint, "s.depth_of_field = True")
+        blurred = viewport_image(endpoint, tmp_path, "dataset-blur", require_green=False)
+        assert ImageChops.difference(sharp, blurred).getbbox() is not None
+
+        _python(endpoint, """s.point_cloud_mode = True
 assert not lf.viewport_depth_of_field_eligible()
 assert not lf.begin_viewport_focus_pick()
+s.point_cloud_mode = False
+lf.get_scene().remove_node('dof-extra')
+lf.set_node_visibility('synthetic', False)
 """)
+        points = _image(endpoint)
+        _python(endpoint, "s.depth_of_field = False")
+        assert ImageChops.difference(points, _image(endpoint)).getbbox() is None
     finally:
         _python(endpoint, """lf.get_render_settings().depth_of_field = False
+lf.get_render_settings().point_cloud_mode = False
+if any(node.name == 'dof-extra' for node in lf.get_scene().get_nodes()):
+    lf.get_scene().remove_node('dof-extra')
+lf.set_node_visibility('synthetic', True)
+if "original_optics" in globals():
+    s.aperture_fstop, s.focus_distance, s.lens_scene_units_per_meter, s.raster_backend = original_optics
+lf.ui.go_to_camera_view(0)
 if not lf.ui.is_gt_comparison_active():
     lf.ui.toggle_gt_comparison()
 """)

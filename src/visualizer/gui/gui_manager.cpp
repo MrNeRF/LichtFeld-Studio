@@ -4766,7 +4766,7 @@ namespace lfs::vis::gui {
                         std::chrono::steady_clock::now() + std::chrono::milliseconds(remaining_ms));
                 }
                 if (scene_manager && settings.focus_point_locked && settings.show_focus_point &&
-                    RenderingManager::viewportDepthOfFieldActive(settings, scene_manager->hasDataset()) &&
+                    RenderingManager::viewportDepthOfFieldActive(settings) &&
                     (panel.viewport->getViewMatrix() * glm::vec4(settings.focus_point, 1.0f)).z < 0.0f) {
                     appendPivotShaderOverlay(params, panel, settings, settings.focus_point, 1.0f);
                 }
@@ -6669,7 +6669,7 @@ namespace lfs::vis::gui {
                                         .value_or(SceneUpscalerBackend::Native);
             const auto* const scene = viewer_->getSceneManager();
             if (!export_locked && scene &&
-                RenderingManager::viewportDepthOfFieldActive(settings, scene->hasDataset())) {
+                RenderingManager::viewportDepthOfFieldActive(settings)) {
                 params.camera_dof = {settings.focusDistanceForView(viewer_->getViewport().getViewMatrix()),
                                      settings.focal_length_mm * settings.lens_scene_units_per_meter /
                                          (2000.0f * settings.aperture_fstop),

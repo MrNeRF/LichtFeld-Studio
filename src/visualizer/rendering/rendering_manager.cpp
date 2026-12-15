@@ -224,9 +224,8 @@ namespace lfs::vis {
         viewportInterop().prepareFrame(context, isViewportResizeDeferring());
     }
 
-    bool RenderingManager::viewportDepthOfFieldEligible(const RenderSettings& s, bool has_dataset) {
-        return !has_dataset &&
-               !s.orthographic && !s.equirectangular && !s.depth_view && !s.normal_view &&
+    bool RenderingManager::viewportDepthOfFieldEligible(const RenderSettings& s) {
+        return !s.orthographic && !s.equirectangular && !s.depth_view && !s.normal_view &&
                !s.point_cloud_mode && !s.show_rings && !s.show_center_markers &&
                s.split_view_mode == SplitViewMode::Disabled &&
                sceneUpscalerBackendFromId(s.scene_upscaler).value_or(SceneUpscalerBackend::Native) == SceneUpscalerBackend::Native &&
@@ -234,8 +233,8 @@ namespace lfs::vis {
                lfs::rendering::isVkSplatBackend(s.raster_backend);
     }
 
-    bool RenderingManager::viewportDepthOfFieldActive(const RenderSettings& s, bool has_dataset) {
-        return s.depth_of_field && viewportDepthOfFieldEligible(s, has_dataset);
+    bool RenderingManager::viewportDepthOfFieldActive(const RenderSettings& s) {
+        return s.depth_of_field && viewportDepthOfFieldEligible(s);
     }
 
     void RenderingManager::bindViewportInteropParams(VulkanViewportPassParams& params,

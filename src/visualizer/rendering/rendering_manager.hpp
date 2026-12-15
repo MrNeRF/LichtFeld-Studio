@@ -776,8 +776,8 @@ namespace lfs::vis {
             std::lock_guard lock(vulkan_mesh_frame_mutex_);
             return !vulkan_mesh_frame_.items.empty();
         }
-        [[nodiscard]] static bool viewportDepthOfFieldEligible(const RenderSettings&, bool has_dataset);
-        [[nodiscard]] static bool viewportDepthOfFieldActive(const RenderSettings&, bool has_dataset);
+        [[nodiscard]] static bool viewportDepthOfFieldEligible(const RenderSettings&);
+        [[nodiscard]] static bool viewportDepthOfFieldActive(const RenderSettings&);
         void clearVulkanMeshFrame();
 
         // Preview selection
