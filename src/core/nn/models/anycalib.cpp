@@ -525,8 +525,13 @@ namespace lfs::core::nn::models {
                 }
                 return expected;
             } catch (const std::exception& error) {
-                return anycalib_error(lfs::ErrorCode::DataLoss,
-                                      std::format("AnyCalib archive validation failed: {}", error.what()));
+                return lfs::make_error({
+                    .code = lfs::ErrorCode::DataLoss,
+                    .domain = lfs::ErrorDomain::Core,
+                    .user_message = "AnyCalib camera calibration failed",
+                    .detail = std::format("AnyCalib archive validation failed: {}", error.what()),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                });
             }
         }
     } // namespace
@@ -601,8 +606,13 @@ namespace lfs::core::nn::models {
             if (!cfg_ok)
                 throw std::invalid_argument("invalid AnyCalib configuration values");
         } catch (const std::exception& e) {
-            return anycalib_error(lfs::ErrorCode::DataLoss,
-                                  std::format("Invalid AnyCalib metadata: {}", e.what()));
+            return lfs::make_error({
+                .code = lfs::ErrorCode::DataLoss,
+                .domain = lfs::ErrorDomain::Core,
+                .user_message = "AnyCalib camera calibration failed",
+                .detail = std::format("Invalid AnyCalib metadata: {}", e.what()),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
         }
 
         auto validated = validate_anycalib_archive(file, model.config_);

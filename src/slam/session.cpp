@@ -2440,7 +2440,11 @@ namespace lfs::slam {
                                     VideoFrame sf;
                                     if (probe.next(sf, std::max(0.0, target_t - 0.1)) && sf.rgb.is_valid())
                                         sample_frames.push_back(std::move(sf));
+                                } catch (const std::exception& error) {
+                                    LOG_DEBUG("Video probe seek failed during auto-calibration sampling: {}", error.what());
+                                    break;
                                 } catch (...) {
+                                    LOG_DEBUG("Video probe seek failed with unknown exception during auto-calibration sampling");
                                     break;
                                 }
                             }
