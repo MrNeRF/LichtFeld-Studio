@@ -726,30 +726,31 @@ namespace lfs::app {
             };
         }
 
-        int64_t changed_selection_count(const std::shared_ptr<core::Tensor>& before,
-                                        const std::shared_ptr<core::Tensor>& after) {
-            const bool has_before = before && before->is_valid();
-            const bool has_after = after && after->is_valid();
-            if (has_before && has_after && before->numel() == after->numel()) {
-                const core::Tensor prior = before->device() == after->device() ? *before : before->to(after->device());
-                return static_cast<int64_t>(after->ne(prior).count_nonzero());
-            }
-            if (has_after)
-                return static_cast<int64_t>(after->count_nonzero());
-            return has_before ? static_cast<int64_t>(before->count_nonzero()) : 0;
-        }
-
         template <typename Command>
         json selection_result_json(vis::SceneManager& scene_manager, Command&& command) {
             const auto before = scene_manager.getScene().getSelectionMask();
+#if defined(_WIN32) && defined(LFS_BUILD_CUDA_PTX_ONLY)
+            constexpr auto comparison = SelectionMaskComparison::Host;
+#else
+            constexpr auto comparison = SelectionMaskComparison::Native;
+#endif
+            const auto has_point_cloud_mask = [&] {
+                return static_cast<bool>(scene_manager.getScene().getSelectionMask(core::SelectionDomain::PointCloud));
+            };
+            const auto before_count = comparison == SelectionMaskComparison::Host && before && !has_point_cloud_mask()
+                                          ? std::optional{selected_gaussian_count(scene_manager)}
+                                          : std::nullopt;
             const vis::SelectionResult result = std::forward<Command>(command)();
             if (!result.success)
                 return json{{"error", result.error}};
 
+            const auto selected_count = selected_gaussian_count(scene_manager);
             return json{
                 {"success", true},
-                {"affected_count", changed_selection_count(before, scene_manager.getScene().getSelectionMask())},
-                {"selected_count", selected_gaussian_count(scene_manager)},
+                {"affected_count", changed_selection_count(before, scene_manager.getScene().getSelectionMask(),
+                                                           comparison, before_count,
+                                                           has_point_cloud_mask() ? std::nullopt : std::optional{selected_count})},
+                {"selected_count", selected_count},
             };
         }
 

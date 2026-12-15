@@ -20,6 +20,23 @@
 
 namespace {
 
+    TEST(McpSelectionMaskComparison, CountsGroupChangesAndUsesCachedCountsForSingleMasks) {
+        using lfs::app::changed_selection_count;
+        using lfs::app::SelectionMaskComparison;
+        using lfs::core::Device;
+        using lfs::core::Tensor;
+
+        const auto before = std::make_shared<Tensor>(
+            Tensor::from_vector({1, 0, 3}, {3}, Device::CPU).to(lfs::core::DataType::UInt8));
+        const auto after = std::make_shared<Tensor>(
+            Tensor::from_vector({2, 0, 3}, {3}, Device::CPU).to(lfs::core::DataType::UInt8));
+        EXPECT_EQ(changed_selection_count(before, after, SelectionMaskComparison::Host, 2, 2), 1);
+        EXPECT_EQ(changed_selection_count(before, after, SelectionMaskComparison::Native), 1);
+        EXPECT_EQ(changed_selection_count(before, before, SelectionMaskComparison::Host, 2, 2), 0);
+        EXPECT_EQ(changed_selection_count({}, after, SelectionMaskComparison::Host, 0, 2), 2);
+        EXPECT_EQ(changed_selection_count(before, {}, SelectionMaskComparison::Host, 2, 0), 2);
+    }
+
     class ScopedToolRegistration {
     public:
         explicit ScopedToolRegistration(std::string name) : name_(std::move(name)) {}
