@@ -3568,15 +3568,22 @@ namespace lfs::core {
         }
 
         if (!selected_count_valid_) {
+            const auto count_selected = [](const Tensor& mask) {
+#if defined(_WIN32) && defined(LFS_BUILD_CUDA_PTX_ONLY)
+                if (mask.device() == Device::CUDA)
+                    return mask.to_pageable_host().count_nonzero();
+#endif
+                return mask.count_nonzero();
+            };
             selected_count_ = 0;
             if (selection_mask_ && selection_mask_->is_valid() && selection_mask_->ndim() == 1 &&
                 selection_mask_->numel() == splat_capacity) {
-                selected_count_ += selection_mask_->count_nonzero();
+                selected_count_ += count_selected(*selection_mask_);
             }
             if (point_cloud_selection_mask_ && point_cloud_selection_mask_->is_valid() &&
                 point_cloud_selection_mask_->ndim() == 1 &&
                 point_cloud_selection_mask_->numel() == point_cloud_capacity) {
-                selected_count_ += point_cloud_selection_mask_->count_nonzero();
+                selected_count_ += count_selected(*point_cloud_selection_mask_);
             }
             selected_count_valid_ = true;
         }
