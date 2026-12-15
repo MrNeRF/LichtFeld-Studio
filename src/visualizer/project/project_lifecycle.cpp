@@ -10213,25 +10213,32 @@ namespace lfs::vis::project {
                 "first project binding requires a live project document",
                 "project.document");
         }
-        if (auto synchronized = synchronizeDocumentFromViewer();
-            !synchronized) {
-            return synchronized;
-        }
-        ProjectDocumentSaveOptions options;
-        options.commit.kind =
-            lfs::io::project::CommitKind::Explicit;
-        options.commit.commit_uuid =
-            lfs::core::generate_uuid_v4();
-        options.file_uuid = lfs::core::generate_uuid_v4();
-        options.index_compression =
-            lfs::io::project::IndexCompression::Zstd;
-        options.disk_reserve_bytes = 64ull * 1024 * 1024;
-        options.allow_existing_destination_replacement =
-            allow_existing_destination_replacement;
-        options.leave_unbound = false;
-        auto started = startDocumentWrite(
-            ProjectWritePurpose::SaveAs,
-            document_, destination, std::move(options));
+        auto started = [&]() -> lfs::Result<void> {
+            // Standalone restores can carry a live model without a project CKPT.
+            // Save As owns the decision to capture that trainer's snapshot.
+            if (const auto* trainer = viewer_.getTrainer(); trainer && trainer->getParams().resume_checkpoint) {
+                return saveAs(destination, false, allow_existing_destination_replacement);
+            }
+            if (auto synchronized = synchronizeDocumentFromViewer();
+                !synchronized) {
+                return synchronized;
+            }
+            ProjectDocumentSaveOptions options;
+            options.commit.kind =
+                lfs::io::project::CommitKind::Explicit;
+            options.commit.commit_uuid =
+                lfs::core::generate_uuid_v4();
+            options.file_uuid = lfs::core::generate_uuid_v4();
+            options.index_compression =
+                lfs::io::project::IndexCompression::Zstd;
+            options.disk_reserve_bytes = 64ull * 1024 * 1024;
+            options.allow_existing_destination_replacement =
+                allow_existing_destination_replacement;
+            options.leave_unbound = false;
+            return startDocumentWrite(
+                ProjectWritePurpose::SaveAs,
+                document_, destination, std::move(options));
+        }();
         if (!started) {
             return started;
         }
