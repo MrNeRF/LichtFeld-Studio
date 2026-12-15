@@ -1923,6 +1923,24 @@ namespace lfs::slam {
                     clip_paths.size() > 1
                         ? readMultiVideoMetadata(clip_paths, options.camera_vendor, stop)
                         : readRecordingMetadata(options.video, options.camera_vendor, stop);
+                if (clip_paths.size() > 1 && metadata.report.contains("video_paths") &&
+                    metadata.report.at("video_paths").is_array()) {
+                    std::vector<std::filesystem::path> valid_paths;
+                    valid_paths.reserve(metadata.report.at("video_paths").size());
+                    for (const auto& entry : metadata.report.at("video_paths")) {
+                        if (entry.is_string())
+                            valid_paths.push_back(core::utf8_to_path(entry.get<std::string>()));
+                    }
+                    if (!valid_paths.empty() && valid_paths.size() != clip_paths.size()) {
+                        LOG_INFO("Multi-video SLAM using {} usable video(s) ({} skipped)",
+                                 valid_paths.size(), clip_paths.size() - valid_paths.size());
+                        clip_paths = std::move(valid_paths);
+                        options.video = clip_paths.front();
+                        options.videos = clip_paths.size() > 1 ? clip_paths : std::vector<std::filesystem::path>{};
+                        state.source_video_paths = clip_paths;
+                        state.video_count = clip_paths.size();
+                    }
+                }
                 if (multi_rig) {
                     if (metadata.report.value("input_kind", std::string{}) != "multi_video" ||
                         !metadata.report.contains("video_tracks") ||
@@ -2035,6 +2053,7 @@ namespace lfs::slam {
                     }
                     const bool parallel_has_map = par.merged_map && par.merged_map->numKeyframes() > 0;
                     if (parallel_has_map || stop.stop_requested()) {
+                        state.source_color_matrix = options.color_matrix;
                         populateSnapshotFromMergedMap(par, state);
                         publish(state);
 

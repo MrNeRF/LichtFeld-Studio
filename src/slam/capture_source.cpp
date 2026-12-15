@@ -229,7 +229,7 @@ namespace lfs::slam {
             path = source_path;
             video_vendor = vendor;
 
-            std::shared_ptr<const VideoProbe> primary;
+            std::map<std::filesystem::path, std::shared_ptr<const VideoProbe>> probed_by_path;
             const auto read_clip = [&](const std::filesystem::path& input) {
                 const auto stamp = videoStamp(input);
                 std::shared_ptr<const VideoProbe> probe;
@@ -259,15 +259,31 @@ namespace lfs::slam {
                 }
                 if (stamp && stamp == videoStamp(input))
                     video_probes.emplace(input, probe);
-                if (!primary)
-                    primary = probe;
+                probed_by_path.emplace(input, probe);
                 return probe->metadata;
             };
             auto meta = readMultiVideoMetadata(video_paths, vendor, {}, read_clip);
             auto& report = meta.report;
+            std::vector<std::filesystem::path> active_video_paths;
+            if (report.contains("video_paths") && report.at("video_paths").is_array()) {
+                active_video_paths.reserve(report.at("video_paths").size());
+                for (const auto& entry : report.at("video_paths")) {
+                    if (entry.is_string())
+                        active_video_paths.push_back(core::utf8_to_path(entry.get<std::string>()));
+                }
+            }
+            if (active_video_paths.empty())
+                active_video_paths = video_paths;
+            std::shared_ptr<const VideoProbe> primary;
+            if (const auto it = probed_by_path.find(meta.source); it != probed_by_path.end())
+                primary = it->second;
+            else if (!active_video_paths.empty()) {
+                if (const auto it = probed_by_path.find(active_video_paths.front()); it != probed_by_path.end())
+                    primary = it->second;
+            }
             if (primary && !primary->telemetry_json.empty())
                 report["metadata"] = nlohmann::json::parse(primary->telemetry_json);
-            if (video_paths.size() > 1 && lfs::core::native_fs::is_directory(source_path))
+            if (active_video_paths.size() > 1 && lfs::core::native_fs::is_directory(source_path))
                 report["source_directory"] = core::path_to_utf8(source_path);
 
             size_t nlenses = 1;
@@ -290,22 +306,22 @@ namespace lfs::slam {
 
             uint64_t total_bytes = 0;
             double total_duration = 0.0;
-            const auto timeline = resolveClipTimeline(report, video_paths, 30.0);
+            const auto timeline = resolveClipTimeline(report, active_video_paths, 30.0);
 
-            for (size_t ci = 0; ci < video_paths.size(); ++ci) {
+            for (size_t ci = 0; ci < active_video_paths.size(); ++ci) {
                 const auto& tl = timeline[ci];
                 CaptureClipInfo clip;
-                clip.path = video_paths[ci];
-                clip.display_name = core::path_to_utf8(video_paths[ci].filename());
+                clip.path = active_video_paths[ci];
+                clip.display_name = core::path_to_utf8(active_video_paths[ci].filename());
                 clip.start_time = tl.start_time;
                 clip.start_frame = tl.start_frame;
                 clip.width = tl.width;
                 clip.height = tl.height;
                 clip.stream_indices = tl.stream_indices;
-                clip.preview = meta.clip_previews.empty() ? recordingPreviewInfo(meta) : std::move(meta.clip_previews[ci]);
+                clip.preview = ci < meta.clip_previews.size() ? std::move(meta.clip_previews[ci]) : recordingPreviewInfo(meta);
 
                 std::error_code sz_ec;
-                const auto fsz = lfs::core::native_fs::file_size(video_paths[ci], sz_ec);
+                const auto fsz = lfs::core::native_fs::file_size(active_video_paths[ci], sz_ec);
                 if (!sz_ec)
                     clip.size_bytes = static_cast<uint64_t>(fsz);
                 total_bytes += clip.size_bytes;
@@ -321,7 +337,7 @@ namespace lfs::slam {
                 clip.duration = clip_dur;
                 clip.frame_count = clip_frames;
 
-                if (video_paths.size() == 1 && report.contains("video_tracks") &&
+                if (active_video_paths.size() == 1 && report.contains("video_tracks") &&
                     report.at("video_tracks").is_array() && report.at("video_tracks").size() == frame_times.size()) {
                     double max_dur = clip_dur;
                     for (size_t l = 0; l < frame_times.size(); ++l) {

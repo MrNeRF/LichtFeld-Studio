@@ -10,6 +10,7 @@
 #include "../src/slam/recording_metadata.hpp"
 #include "../src/slam/rig_depth_schedule.hpp"
 #include "../src/slam/sparse_point_buffer.hpp"
+#include "../src/slam/submap_merge.hpp"
 #include "../src/slam/tracker.hpp"
 #include "licht_test_support.hpp"
 #include <Eigen/Geometry>
@@ -3286,6 +3287,185 @@ TEST(SlamColmapExport, MonoRadialK3ExportsFullOpenCvModel) {
     EXPECT_NEAR(params[6], 0.001, 1e-12);
     EXPECT_NEAR(params[7], -0.002, 1e-12);
     EXPECT_NEAR(params[8], 0.08, 1e-12);
+
+    fs::remove_all(root, ec);
+}
+
+TEST(SlamMultiVideoMetadata, SkipsZeroTrackAndUnreadableClipsAndEnforcesTrackConsistency) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+
+    auto make_clip = [](const fs::path& path, const size_t tracks, const double duration_s) {
+        RecordingMetadata meta;
+        meta.source = path;
+        nlohmann::json video_tracks = nlohmann::json::array();
+        for (size_t t = 0; t < tracks; ++t) {
+            video_tracks.push_back({{"stream_index", int(t)},
+                                    {"width", 3840},
+                                    {"height", 2880},
+                                    {"average_frame_rate", {30, 1}},
+                                    {"duration_seconds", duration_s}});
+        }
+        meta.report = {{"vendor", "dji"},
+                       {"product", "action_cam"},
+                       {"video_tracks", std::move(video_tracks)},
+                       {"tracking_calibration_ready", tracks > 0},
+                       {"status", "ready"}};
+        return meta;
+    };
+
+    // 1. A cover-picture-only stub (0 camera tracks) at index 0 is skipped while valid clips proceed.
+    const std::vector<fs::path> with_stub = {"clip_stub.mp4", "clip_a.mp4", "clip_b.mp4"};
+    const auto merged = readMultiVideoMetadata(
+        with_stub, CameraVendor::Auto, {},
+        [&](const fs::path& p) {
+            if (p == "clip_stub.mp4")
+                return make_clip(p, 0, 0.0);
+            if (p == "clip_a.mp4")
+                return make_clip(p, 1, 10.0);
+            return make_clip(p, 1, 15.0);
+        });
+    EXPECT_EQ(merged.source, fs::path("clip_a.mp4"));
+    EXPECT_EQ(merged.report.at("input_kind").get<std::string>(), "multi_video");
+    EXPECT_EQ(merged.report.at("video_count").get<size_t>(), 2u);
+    ASSERT_EQ(merged.report.at("video_paths").size(), 2u);
+    EXPECT_EQ(merged.report.at("video_paths")[0].get<std::string>(), "clip_a.mp4");
+    EXPECT_EQ(merged.report.at("video_paths")[1].get<std::string>(), "clip_b.mp4");
+    ASSERT_EQ(merged.report.at("clips").size(), 2u);
+    EXPECT_EQ(merged.report.at("clips")[0].at("index").get<size_t>(), 0u);
+    EXPECT_EQ(merged.report.at("clips")[1].at("index").get<size_t>(), 1u);
+    EXPECT_NEAR(merged.report.at("duration_seconds").get<double>(), 25.0, 1e-9);
+    ASSERT_TRUE(merged.report.contains("skipped_clips"));
+    ASSERT_EQ(merged.report.at("skipped_clips").size(), 1u);
+    EXPECT_EQ(merged.report.at("skipped_clips")[0].at("filename").get<std::string>(), "clip_stub.mp4");
+    EXPECT_EQ(merged.clip_previews.size(), 2u);
+
+    // 2. An unreadable clip alongside 1 valid clip degrades cleanly to that single valid clip.
+    const std::vector<fs::path> one_valid = {"corrupt.mp4", "valid.mp4"};
+    const auto single = readMultiVideoMetadata(
+        one_valid, CameraVendor::Auto, {},
+        [&](const fs::path& p) {
+            if (p == "corrupt.mp4")
+                throw std::runtime_error("Cannot open recording metadata");
+            return make_clip(p, 1, 12.0);
+        });
+    EXPECT_EQ(single.source, fs::path("valid.mp4"));
+    EXPECT_EQ(single.report.at("video_count").get<size_t>(), 1u);
+    ASSERT_EQ(single.report.at("video_paths").size(), 1u);
+    EXPECT_EQ(single.report.at("video_paths")[0].get<std::string>(), "valid.mp4");
+    ASSERT_TRUE(single.report.contains("skipped_clips"));
+    ASSERT_EQ(single.report.at("skipped_clips").size(), 1u);
+    EXPECT_EQ(single.clip_previews.size(), 1u);
+
+    // 3. All unusable clips still fail clearly.
+    EXPECT_THROW(
+        (void)readMultiVideoMetadata(
+            {"stub0.mp4", "stub1.mp4"}, CameraVendor::Auto, {},
+            [&](const fs::path& p) { return make_clip(p, 0, 0.0); }),
+        std::runtime_error);
+
+    // 4. Mixing 1-track and 2-track videos still fails clearly.
+    EXPECT_THROW(
+        (void)readMultiVideoMetadata(
+            {"mono.mp4", "rig.insv"}, CameraVendor::Auto, {},
+            [&](const fs::path& p) { return make_clip(p, p == "rig.insv" ? 2 : 1, 10.0); }),
+        std::runtime_error);
+
+    // 5. Unsupported >=3-track videos still fail clearly.
+    EXPECT_THROW(
+        (void)readMultiVideoMetadata(
+            {"mono.mp4", "three.mp4"}, CameraVendor::Auto, {},
+            [&](const fs::path& p) { return make_clip(p, p == "three.mp4" ? 3 : 1, 10.0); }),
+        std::runtime_error);
+}
+
+TEST(SlamColmapExport, ParallelSubmapSnapshotPreservesNativeSourceResolutionInCamerasBin) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / "lfs_test_parallel_native_cameras";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+
+    // Native 64x48 images on disk while SLAM tracked at 32x24 (2x scale factor).
+    auto native_rgb = lfs::core::Tensor::empty({48, 64, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    std::memset(native_rgb.ptr<uint8_t>(), 140, 48 * 64 * 3);
+    const fs::path img0 = root / "clip0_f0.jpg";
+    const fs::path img1 = root / "clip1_f0.jpg";
+    lfs::core::save_image_u8(img0, native_rgb, 92);
+    lfs::core::save_image_u8(img1, native_rgb, 92);
+
+    Calibration cal;
+    cal.model = Calibration::Model::Fisheye;
+    cal.width = 32;
+    cal.height = 24;
+    cal.fx = 18.0;
+    cal.fy = 18.0;
+    cal.cx = 15.5;
+    cal.cy = 11.5;
+    cal.k = {0.15, 0.12, -0.08, 0.01};
+    cal.source = "Embedded fisheye calibration";
+    cal.centered_principal_point = true;
+
+    ParallelSubmapResult par;
+    par.merged_map = std::make_unique<engine::SlamMap>();
+    par.merged_camera = engine::CameraModel::fromMono(cal);
+    par.total_frames_processed = 2;
+
+    auto make_kf = [&](uint32_t clip_id, double t, const fs::path& img_path, double x) {
+        auto kf = std::make_shared<engine::Keyframe>();
+        kf->frame_id = (uint64_t(clip_id) << 32) | 1u;
+        kf->clip_id = clip_id;
+        kf->mono_camera_index = 0;
+        kf->timestamp = t;
+        kf->source_local_timestamp = 0.0;
+        kf->source_image_path = img_path;
+        kf->source_image_width = 64;
+        kf->source_image_height = 48;
+        kf->pose_cw.R = Eigen::Matrix3d::Identity();
+        kf->pose_cw.t = Eigen::Vector3d(-x, 0.0, 0.0);
+        return kf;
+    };
+    par.merged_map->addKeyframe(make_kf(0, 0.0, img0, 0.0));
+    par.merged_map->addKeyframe(make_kf(1, 1.0, img1, 1.0));
+
+    Snapshot snap;
+    snap.video_count = 2;
+    populateSnapshotFromMergedMap(par, snap);
+    EXPECT_EQ(snap.image_width, 32);
+    EXPECT_EQ(snap.image_height, 24);
+    EXPECT_EQ(snap.source_image_width, 64);
+    EXPECT_EQ(snap.source_image_height, 48);
+    EXPECT_EQ(snap.calibration_source, "Embedded fisheye calibration");
+    EXPECT_TRUE(snap.centered_principal_point);
+
+    const fs::path out_dir = root / "colmap_out";
+    DatasetExportOptions opts;
+    opts.undistort = false;
+    exportColmapDataset(snap, out_dir, 100, {}, nullptr, opts);
+
+    std::ifstream cf(out_dir / "sparse" / "0" / "cameras.bin", std::ios::binary);
+    ASSERT_TRUE(cf.good());
+    uint64_t n_cams = 0;
+    cf.read(reinterpret_cast<char*>(&n_cams), sizeof(n_cams));
+    ASSERT_EQ(n_cams, 1u);
+    uint32_t cam_id = 0;
+    int32_t model_id = 0;
+    uint64_t w = 0, h = 0;
+    cf.read(reinterpret_cast<char*>(&cam_id), sizeof(cam_id));
+    cf.read(reinterpret_cast<char*>(&model_id), sizeof(model_id));
+    cf.read(reinterpret_cast<char*>(&w), sizeof(w));
+    cf.read(reinterpret_cast<char*>(&h), sizeof(h));
+    EXPECT_EQ(model_id, 5); // OPENCV_FISHEYE
+    EXPECT_EQ(w, 64u);
+    EXPECT_EQ(h, 48u);
+    std::array<double, 8> params{};
+    cf.read(reinterpret_cast<char*>(params.data()), sizeof(params));
+    EXPECT_NEAR(params[0], 36.0, 1e-9);
+    EXPECT_NEAR(params[1], 36.0, 1e-9);
+    EXPECT_NEAR(params[2], 32.0, 1e-9);
+    EXPECT_NEAR(params[3], 24.0, 1e-9);
+    EXPECT_NEAR(params[4], 0.15, 1e-9);
 
     fs::remove_all(root, ec);
 }

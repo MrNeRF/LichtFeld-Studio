@@ -2064,8 +2064,8 @@ namespace lfs::slam {
                         fd.source_image_path = vf.source_image_path;
                         fd.source_mask_path = vf.source_mask_path;
                         fd.display_rotation = vf.display_rotation;
-                        fd.source_image_width = vf.source_image_width;
-                        fd.source_image_height = vf.source_image_height;
+                        fd.source_image_width = vf.source_image_width > 0 ? vf.source_image_width : video.sourceWidth();
+                        fd.source_image_height = vf.source_image_height > 0 ? vf.source_image_height : video.sourceHeight();
                         fd.observations.reserve(kps.size());
                         fd.descriptors.reserve(kps.size() * kRootSiftDim);
 
@@ -2526,7 +2526,21 @@ namespace lfs::slam {
             state.fisheye = cal0.model == Calibration::Model::Fisheye;
             state.radial_distortion = cal0.k;
             state.tangential_distortion = {cal0.p1, cal0.p2};
+            state.centered_principal_point = cal0.centered_principal_point;
+            if (state.calibration_source.empty())
+                state.calibration_source = cal0.source;
             state.lens_count = 1;
+        }
+        if (state.source_image_width <= 0 || state.source_image_height <= 0) {
+            for (const auto& c : state.cameras) {
+                if (c.source_image_width > 0 && c.source_image_height > 0) {
+                    state.source_image_width = c.source_image_width;
+                    state.source_image_height = c.source_image_height;
+                    if (state.source_video_path.empty() && !c.source_video_path.empty())
+                        state.source_video_path = c.source_video_path;
+                    break;
+                }
+            }
         }
         state.tracked_frames = state.trajectory.size();
         const auto visual_grav = estimateVisualGravityFromPoses(
