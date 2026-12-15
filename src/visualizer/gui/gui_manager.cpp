@@ -8615,8 +8615,7 @@ namespace lfs::vis::gui {
             else
                 perf_sampler_.start();
             const auto now = std::chrono::steady_clock::now();
-            if (ui_hidden_)
-                rml_status_bar_.pollGpuMemoryQuery(now);
+            rml_status_bar_.pollGpuMemoryQuery(now);
             if (!vram_hud_sample_policy::shouldPublish(perf_hud_visible_published_,
                                                        last_hud_expanded_ != perf_hud_expanded_,
                                                        now,

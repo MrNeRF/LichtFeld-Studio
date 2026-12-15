@@ -2456,6 +2456,7 @@ namespace lfs::vis {
             project_lifecycle_->runStartupRecoveryScan();
         if (options_.deferred_startup->on_finished)
             options_.deferred_startup->on_finished(true);
+        wakeMainLoop();
     }
 
     void VisualizerImpl::update() {
@@ -2490,7 +2491,7 @@ namespace lfs::vis {
                 context->flushPipelineCache();
         }
 
-        if (fully_initialized_ && startup_scene_ready &&
+        if (fully_initialized_ && gui_frame_rendered_ && !startupLoadPending() &&
             !startup_plugin_preload_started_) {
             startup_plugin_preload_started_ = true;
             LOG_TIMER("startup.python.preload_plugins_async");
