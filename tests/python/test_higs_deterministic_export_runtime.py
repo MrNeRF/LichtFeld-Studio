@@ -17,11 +17,13 @@ from test_render_on_demand_idle import _tool
 pytestmark = [pytest.mark.gpu, pytest.mark.integration]
 
 
-def test_capture_preserves_all_splats_in_a_partial_radix_partition(tmp_path):
-    from PIL import ImageStat
+@pytest.mark.parametrize("route", ["capture", "png"])
+@pytest.mark.parametrize("side", [5, 65], ids=["single-partition", "multiple-partitions"])
+def test_render_exports_preserve_splat_coverage(tmp_path, route, side):
+    from PIL import Image, ImageStat
 
     model = tmp_path / "translucent-grid.ply"
-    _splat_fixture(model)
+    _splat_fixture(model, side=side)
     with isolated_app(tmp_path) as endpoint:
         _tool(endpoint, "scene_load_ply", {"path": str(model)})
         job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
@@ -37,15 +39,31 @@ settings.show_grid = False
 settings.show_coord_axes = False
 settings.show_pivot = False
 """)
-        # A stale prefix let padding indices replace visible splats. With this
-        # camera and grid, both regions have substantial red-channel coverage.
-        for frame in range(32):
-            result, image = _capture(endpoint, {})
-            assert image is not None, result
+        # The centered grid covers the central square at this camera pose.
+        # Check each cell against an absolute floor, even on the first frame.
+        for frame in range(48):
+            if route == "png":
+                output = tmp_path / "viewport.png"
+                # Change the render extent to exercise reuse across exports.
+                size = (512, 768) if frame % 2 == 0 else (384, 576)
+                _editor(endpoint, f"""lf.export_viewport_image(
+    {str(output)!r}, width={size[0]}, height={size[1]}, include_provenance=False)
+""")
+                with Image.open(output) as exported:
+                    image = exported.convert("RGB")
+                assert image.size == size
+            else:
+                result, image = _capture(endpoint, {})
+                assert image is not None, result
             width, height = image.size
-            upper = image.crop((width // 8, height // 6, width // 3, height // 3))
-            lower = image.crop((2 * width // 3, 2 * height // 3, 7 * width // 8, 4 * height // 5))
-            assert min(ImageStat.Stat(upper).mean[0], ImageStat.Stat(lower).mean[0]) > 25, frame
+            cell = min(width, height) * 3 // 25
+            left = (width - 5 * cell) // 2
+            top = (height - 5 * cell) // 2
+            for row in range(5):
+                for column in range(5):
+                    x, y = left + column * cell, top + row * cell
+                    red = ImageStat.Stat(image.crop((x, y, x + cell, y + cell))).mean[0]
+                    assert red > 40, (route, side * side, frame, image.size, row, column, red)
 
 
 def _depth_ties(path):
@@ -89,7 +107,8 @@ def pixel_bytes(image):
 for panel in ['left', 'right']:
     lf.set_camera((0., 0., 4.), (0., 0., 0.), (0., 1., 0.), panel=panel)
 """)
-        reference = None
+        export_reference = None
+        capture_reference = None
         for mode in ["alpha_blend", "stochastic", "steady_splats"]:
             _tool(endpoint, "render_settings_set", {"transparency_mode": mode})
             # Float output and the synchronous capture callback must both rebuild
@@ -110,12 +129,17 @@ assert pixel_bytes(first_capture.image) == pixel_bytes(second_capture.image)
                 _editor(endpoint, f"lf.export_viewport_image({json.dumps(str(path))}, include_provenance=False)")
             with Image.open(paths[0]) as first, Image.open(paths[1]) as second:
                 assert first.size == second.size
-                assert first.tobytes() == second.tobytes()
+                pixels = (first.size, first.tobytes())
+                assert pixels == (second.size, second.tobytes())
+                if export_reference is None:
+                    export_reference = pixels
+                assert pixels == export_reference
+
             for _ in range(2):
                 result, image = _capture(endpoint, {})
                 assert image is not None, result
                 assert max(high for low, high in image.getextrema()) > 0
-                pixels = (image.size, image.tobytes())
-                if reference is None:
-                    reference = pixels
-                assert pixels == reference
+                captured = (image.size, image.tobytes())
+                if capture_reference is None:
+                    capture_reference = captured
+                assert captured == capture_reference

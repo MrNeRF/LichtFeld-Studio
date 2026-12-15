@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Viewport captures preserve environment backgrounds and alpha compositing."""
 
+import math
 import struct
 import time
 
@@ -15,18 +16,20 @@ from runtime_test_app import isolated_app
 pytestmark = [pytest.mark.gpu, pytest.mark.integration]
 
 
-def _splat_fixture(path):
+def _splat_fixture(path, *, side=5):
     # A translucent colored grid exposes accidental straight-alpha RGB capture.
     properties = ["x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2",
                   "opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"]
-    header = "ply\nformat binary_little_endian 1.0\nelement vertex 25\n"
+    header = f"ply\nformat binary_little_endian 1.0\nelement vertex {side * side}\n"
     header += "".join(f"property float {name}\n" for name in properties) + "end_header\n"
     with path.open("wb") as output:
         output.write(header.encode())
-        for y in range(-2, 3):
-            for x in range(-2, 3):
-                output.write(struct.pack("<17f", x * 0.25, y * 0.25, 0, 0, 0, 0,
-                                         1.5, 0.6, -0.5, 0, -2, -2, -2, 1, 0, 0, 0))
+        step = 1.0 / (side - 1)
+        scale = -2 + math.log(step * 4)
+        for y in range(side):
+            for x in range(side):
+                output.write(struct.pack("<17f", x * step - 0.5, y * step - 0.5, 0, 0, 0, 0,
+                                         1.5, 0.6, -0.5, 0, scale, scale, scale, 1, 0, 0, 0))
 
 
 @pytest.fixture(scope="module")
