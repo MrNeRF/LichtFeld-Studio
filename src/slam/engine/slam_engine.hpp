@@ -352,4 +352,18 @@ namespace lfs::slam::engine {
         LiveViState live_vi_state_;
     };
 
+    namespace detail {
+        struct LoopScaleInterval {
+            int lo_idx = 0;
+            int hi_idx = 0;
+            double abs_log_s = 0.0;
+        };
+
+        // Computes the cumulative per-node |log(scale)| envelope across deferred loop seeds.
+        // Parallel seeds covering overlapping trajectory spans share a single cluster max so
+        // redundant corridor edges do not inflate the bound; only distinct sequential/chained
+        // loops with significant scale drift (> 1.35x) sum their maxima (capped at log(64)).
+        [[nodiscard]] double computeCompoundLoopScaleBound(std::vector<LoopScaleInterval> intervals);
+    } // namespace detail
+
 } // namespace lfs::slam::engine
