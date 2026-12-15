@@ -3111,6 +3111,14 @@ void VulkanGSRenderer::executeSortPrimitivesByDepthVisible(
                 {buffers.unsorted_gauss_idx().deviceBuffer, BufferUse::ComputeWrite},
                 {buffers.visible_count.deviceBuffer, BufferUse::ComputeRead},
             });
+        // Make the restored inputs visible before the following sort clears its histograms.
+        // On NVIDIA 621.47 (RTX 5060 Ti), the later per-pass barriers still
+        // allowed incomplete frames in testing. The cause remains unclear.
+        const DeclaredAccess restored_sort_inputs[] = {
+            {.buffer = &buffers.unsorted_keys().deviceBuffer, .use = BufferUse::ComputeRead},
+            {.buffer = &buffers.unsorted_gauss_idx().deviceBuffer, .use = BufferUse::ComputeRead},
+        };
+        planTransfer(std::span{restored_sort_inputs});
     }
 
     {
