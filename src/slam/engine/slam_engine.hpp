@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -128,10 +129,21 @@ namespace lfs::slam::engine {
         [[nodiscard]] LiveMatchSnapshot liveMatches() const;
         [[nodiscard]] std::vector<LoopReceipt> loopReceipts() const;
 
+        struct GpsMetricReport {
+            bool valid = false;
+            bool rescaled = false;
+            double scale_applied = 1.0;
+            double median_err_m = 0.0;
+            double span_m = 0.0;
+            double time_offset_s = 0.0;
+            std::map<uint32_t, double> clip_time_offsets;
+        };
+
         [[nodiscard]] size_t localBaRuns() const { return local_ba_runs_.load(std::memory_order_relaxed); }
         [[nodiscard]] size_t loopChecks() const { return loop_checks_.load(std::memory_order_relaxed); }
         [[nodiscard]] size_t loopCandidates() const { return loop_candidates_.load(std::memory_order_relaxed); }
         [[nodiscard]] size_t loopClosures() const { return loop_closures_.load(std::memory_order_relaxed); }
+        [[nodiscard]] const GpsMetricReport& lastGpsMetricReport() const { return last_gps_metric_report_; }
 
     private:
         struct LocalMapCandidate {
@@ -301,19 +313,33 @@ namespace lfs::slam::engine {
         std::atomic<size_t> loop_candidates_{0};
         std::atomic<size_t> loop_closures_{0};
         size_t last_live_gps_ba_kfs_ = 0;
+        size_t last_gps_dt_search_kfs_ = 0;
 
         // Cached GPS/gimbal alignment anchors (guarded by map_.mutex) for live tracking & recovery.
         struct CachedGpsAnchor {
             bool valid = false;
+            bool uses_gps_track = false;
             double scale = 1.0;
             Eigen::Matrix3d R_map_from_enu = Eigen::Matrix3d::Identity();
             Eigen::Vector3d t_map = Eigen::Vector3d::Zero();
+            double time_offset_s = 0.0;
+            std::vector<std::pair<uint32_t, double>> clip_time_offsets;
             double median_err_m = 0.0;
             double span_m = 0.0;
             [[nodiscard]] Eigen::Vector3d mapCenter(const Eigen::Vector3d& p_enu) const {
                 return scale * (R_map_from_enu * p_enu) + t_map;
             }
+            [[nodiscard]] double timeOffsetFor(const uint32_t clip_id, const FrameMotion& motion) const {
+                if (!motion.gps_track)
+                    return 0.0;
+                for (const auto& [cid, dt] : clip_time_offsets) {
+                    if (cid == clip_id)
+                        return dt;
+                }
+                return 0.0;
+            }
         };
+        GpsMetricReport last_gps_metric_report_;
         struct CachedGimbalAnchor {
             bool valid = false;
             Eigen::Matrix3d R_map_from_enu = Eigen::Matrix3d::Identity();

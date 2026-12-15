@@ -57,6 +57,20 @@ namespace lfs::slam::engine {
         Eigen::Vector3d dv = Eigen::Vector3d::Zero();
     };
 
+    struct GpsEnuSample {
+        double time = 0.0;
+        Eigen::Vector3d position_enu = Eigen::Vector3d::Zero();
+    };
+
+    struct GpsTrack {
+        std::vector<GpsEnuSample> samples; // strictly increasing time, finite ENU (meters)
+        double max_gap = 3.5;              // max interpolation gap (seconds)
+        double max_extrapolation = 1.5;    // max endpoint clamp (seconds)
+
+        [[nodiscard]] std::optional<Eigen::Vector3d> positionAt(double time,
+                                                                bool allow_extrapolation = true) const;
+    };
+
     struct FrameMotion {
         double timestamp = 0.0;
         std::shared_ptr<const ImuMeasurements> source;
@@ -64,9 +78,21 @@ namespace lfs::slam::engine {
         std::optional<Eigen::Matrix3d> world_from_camera_attitude;
         bool tracking_rotation_prior = false;
         std::optional<Eigen::Vector3d> position_enu;
+        std::shared_ptr<const GpsTrack> gps_track;
         bool attitude_is_gimbal = false;
         bool attitude_is_stabilized = false;
     };
+
+    [[nodiscard]] inline std::optional<Eigen::Vector3d> framePositionEnu(
+        const FrameMotion& motion, const double time_offset_s = 0.0,
+        const bool allow_extrapolation = true) {
+        if (motion.gps_track && std::isfinite(motion.timestamp) && std::isfinite(time_offset_s)) {
+            return motion.gps_track->positionAt(motion.timestamp + time_offset_s, allow_extrapolation);
+        }
+        if (std::abs(time_offset_s) < 1e-6)
+            return motion.position_enu;
+        return std::nullopt;
+    }
 
     // Integrate relative rotation R_{curr <- prev} in rig/camera frame from
     // either raw IMU gyroscope samples or qualified per-frame camera attitude.
