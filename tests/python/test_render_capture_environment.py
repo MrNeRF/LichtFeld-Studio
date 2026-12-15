@@ -343,3 +343,28 @@ def test_independent_split_keeps_environment_in_capture(environment_capture, tmp
     finally:
         _settings(endpoint, split_view_mode=0)
     assert _difference(single, _image(endpoint)) < 0.06
+
+
+def test_paused_training_uses_the_ordinary_still_export(tmp_path):
+    from PIL import Image, ImageChops
+
+    from crop_role_runtime import pause_training, training_app
+
+    without_dof = tmp_path / "ordinary.png"
+    with_dof = tmp_path / "dof-requested.png"
+    with training_app(tmp_path) as endpoint:
+        pause_training(endpoint)
+        _editor(endpoint, f"""import lichtfeld as lf
+s = lf.get_render_settings()
+s.raster_backend = "3dgut"
+lf.set_camera((0., 0., 4.), (0., 0., 0.))
+s.depth_of_field = False
+lf.export_viewport_image({str(without_dof)!r}, width=320, height=240, include_provenance=False)
+s.depth_of_field = True
+lf.export_viewport_image({str(with_dof)!r}, width=320, height=240, include_provenance=False)
+""")
+    with Image.open(without_dof) as ordinary, Image.open(with_dof) as requested:
+        assert ordinary.size == requested.size == (320, 240)
+        rgb = ordinary.convert("RGB")
+        assert any(low != high for low, high in rgb.getextrema()), "The export is uniform"
+        assert ImageChops.difference(rgb, requested.convert("RGB")).getbbox() is None
