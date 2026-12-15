@@ -3022,7 +3022,7 @@ namespace lfs::vis {
         auto* const context = window_manager_->getVulkanContext();
         auto settings = rendering_manager_->getSettings();
         if (!context || !context->supportsOffscreenDepthCapture() ||
-            !RenderingManager::viewportDepthOfFieldActive(settings, scene_manager_->hasDataset())) {
+            !RenderingManager::viewportDepthOfFieldActive(settings)) {
             return {};
         }
         const auto& scene = scene_manager_->getScene();
@@ -3056,7 +3056,8 @@ namespace lfs::vis {
             .vulkan_context = context,
             .deterministic_export = true,
             .offscreen_capture = true,
-            .offscreen_mesh_frame = &mesh};
+            .offscreen_mesh_frame = &mesh,
+            .offscreen_reference_height = export_request.reference_height};
         VkClearValue clear{};
         clear.color.float32[3] = 1.f;
         VulkanContext::Frame frame{};

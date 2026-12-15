@@ -2078,6 +2078,11 @@ namespace lfs::vis {
             learned_skybox = skybox_visible ? learned_skybox_ : nullptr;
             return context.offscreen_capture ? context.settings : settings_;
         }();
+        const float offscreen_rasterization_scale = context.offscreen_capture
+                                                        ? exportRasterizationScale(context.screen_size_px.y, context.offscreen_reference_height)
+                                                        : 1.0f;
+        if (context.offscreen_capture)
+            frame_settings.mesh_wireframe_width *= offscreen_rasterization_scale;
         const bool has_learned_skybox = learned_skybox != nullptr;
         if (context.preparing_import && splitViewUsesNodeComparison(frame_settings.split_view_mode) && context.scene_manager) {
             const auto nodes = nodeComparisonNodes(context.scene_manager->getScene());
@@ -4816,8 +4821,10 @@ namespace lfs::vis {
             }
         } else if (has_visible_gaussian_model && hasRenderableGaussians(model)) {
             auto request = buildViewportRenderRequest(frame_ctx, render_size);
-            if (context.offscreen_capture)
+            if (context.offscreen_capture) {
                 request.overlay = {};
+                request.frame_view.rasterization_scale = offscreen_rasterization_scale;
+            }
             request.raster_backend =
                 lfs::rendering::normalizeViewerRasterBackend(request.raster_backend, request.gut);
             request.gut = lfs::rendering::isGutBackend(request.raster_backend);

@@ -122,6 +122,7 @@ namespace lfs::vis {
             bool deterministic_export = false;
             bool offscreen_capture = false;
             VulkanMeshFrame* offscreen_mesh_frame = nullptr;
+            int offscreen_reference_height = 0;
             bool preparing_import = false;
             core::Uuid provisional_import_node;
             bool on_screen = false; // the viewer shows the frame, so its custom effects count as displayed
