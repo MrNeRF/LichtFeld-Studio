@@ -1717,7 +1717,7 @@ namespace lfs::slam::engine {
                                 ? (std::sqrt(std::max(0.0, sxx / double(cnt) - (sx / double(cnt)) * (sx / double(cnt)))) +
                                    std::sqrt(std::max(0.0, syy / double(cnt) - (sy / double(cnt)) * (sy / double(cnt)))))
                                 : 0.0;
-                        const double res_scale = spreadScale(camera_, camera_.isRig() ? 0u : unsigned(frame.mono_camera_index));
+                        const double res_scale = spreadScale(camera_, camera_.primarySensor(frame.mono_camera_index));
                         if (spread < 80.0 * res_scale && metrics.inliers < 45)
                             ok = false;
                     }
@@ -2086,7 +2086,7 @@ namespace lfs::slam::engine {
             return false;
 
         // Try guided projection matching at normal radius, widen once if fast motion!
-        const bool is_fisheye = camera_.isFisheye(camera_.isRig() ? 0u : unsigned(frame.mono_camera_index));
+        const bool is_fisheye = camera_.isFisheye(camera_.primarySensor(frame.mono_camera_index));
         const std::array<double, 2> radii = {is_fisheye ? 28.0 : 18.0, is_fisheye ? 68.0 : 40.0};
         std::vector<PoseOnlyObs> pose_obs;
         std::vector<std::pair<uint32_t, uint32_t>> matched_pairs; // (obs_idx, lm_id)
@@ -2098,8 +2098,7 @@ namespace lfs::slam::engine {
             matched_pairs.clear();
             std::unordered_map<uint32_t, std::pair<uint32_t, int32_t>> obs_best; // obs_idx -> (lm_id, dot)
 
-            const unsigned s_begin = camera_.isRig() ? 0u : unsigned(frame.mono_camera_index);
-            const unsigned s_end = camera_.isRig() ? camera_.sensorCount() : s_begin + 1u;
+            const auto [s_begin, s_end] = camera_.activeSensorRange(frame.mono_camera_index);
             for (const auto& lm : prev_lms) {
                 const Eigen::Vector3d p_rig = predicted_pose * lm.pos;
                 for (unsigned s = s_begin; s < s_end; ++s) {
@@ -2717,7 +2716,8 @@ namespace lfs::slam::engine {
         unsigned active_sensors = 1u;
         if (camera_.isRig()) {
             active_sensors = 0u;
-            for (unsigned s = 0; s < camera_.sensorCount(); ++s) {
+            const auto [range_begin, range_end] = camera_.activeSensorRange(frame.mono_camera_index);
+            for (unsigned s = range_begin; s < range_end; ++s) {
                 if (camera_.usesSensor(s))
                     ++active_sensors;
             }
@@ -2888,7 +2888,7 @@ namespace lfs::slam::engine {
         // Lock-free projection & uint8 RootSIFT matching across local map landmarks!
         const SE3 T_wc = frame.pose_cw.inverse();
         const bool thin_support = already_matched.size() < 35;
-        const bool is_fisheye = camera_.isFisheye(camera_.isRig() ? 0u : unsigned(frame.mono_camera_index));
+        const bool is_fisheye = camera_.isFisheye(camera_.primarySensor(frame.mono_camera_index));
         const double search_radius = wide_gps_search ? (is_fisheye ? 32.0 : 26.0)
                                      : thin_support  ? (is_fisheye ? 18.0 : 14.0)
                                                      : (is_fisheye ? 14.0 : 11.0);
@@ -2900,8 +2900,7 @@ namespace lfs::slam::engine {
         std::vector<uint32_t> visible_lms;
         visible_lms.reserve(candidates.size() / 2);
 
-        const unsigned s_begin = camera_.isRig() ? 0u : unsigned(frame.mono_camera_index);
-        const unsigned s_end = camera_.isRig() ? camera_.sensorCount() : s_begin + 1u;
+        const auto [s_begin, s_end] = camera_.activeSensorRange(frame.mono_camera_index);
         for (const auto& cand : candidates) {
             const Eigen::Vector3d p_rig = frame.pose_cw * cand.pos;
             bool projected_any = false;
@@ -3265,7 +3264,7 @@ namespace lfs::slam::engine {
                     const double my = sy / double(cnt);
                     const double std_sum = std::sqrt(std::max(0.0, sxx / double(cnt) - mx * mx)) +
                                            std::sqrt(std::max(0.0, syy / double(cnt) - my * my));
-                    const double res_scale = spreadScale(camera_, camera_.isRig() ? 0u : unsigned(frame.mono_camera_index));
+                    const double res_scale = spreadScale(camera_, camera_.primarySensor(frame.mono_camera_index));
                     spread_ok = std_sum >= 120.0 * res_scale;
                 }
             }
@@ -4056,8 +4055,7 @@ namespace lfs::slam::engine {
                     continue;
 
                 const Eigen::Vector3d p_rig = dst_kf->pose_cw * lm->position;
-                const unsigned s_begin = camera_.isRig() ? 0u : unsigned(dst_kf->mono_camera_index);
-                const unsigned s_end = camera_.isRig() ? camera_.sensorCount() : s_begin + 1u;
+                const auto [s_begin, s_end] = camera_.activeSensorRange(dst_kf->mono_camera_index);
                 for (unsigned s = s_begin; s < s_end; ++s) {
                     if (!camera_.usesSensor(s))
                         continue;
@@ -4191,7 +4189,7 @@ namespace lfs::slam::engine {
                     if (sensor_obs[i] < 25)
                         continue;
                     for (unsigned j = i + 1; j < camera_.sensorCount(); ++j) {
-                        if (sensor_obs[j] >= 25 && camera_.baseline(i, j) > 1e-4) {
+                        if (sensor_obs[j] >= 25 && camera_.sameRigidBody(i, j) && camera_.baseline(i, j) > 1e-4) {
                             rig_scale_observable = true;
                             break;
                         }
@@ -5936,7 +5934,7 @@ namespace lfs::slam::engine {
             const double my = sy / double(errs.size());
             const double spread = std::sqrt(std::max(0.0, sxx / double(errs.size()) - mx * mx)) +
                                   std::sqrt(std::max(0.0, syy / double(errs.size()) - my * my));
-            const double bridge_res_scale = spreadScale(camera_, camera_.isRig() ? 0u : unsigned(sim3_obs[0].sensor_a));
+            const double bridge_res_scale = spreadScale(camera_, unsigned(sim3_obs[0].sensor_a));
             if (med_err > 2.6 || rev_med_err > 2.6 || spread < 130.0 * bridge_res_scale)
                 continue;
             // Verify via landmark projection before closing the relocalization bridge!
@@ -5969,8 +5967,7 @@ namespace lfs::slam::engine {
             size_t proj_matches = 0;
             std::unordered_set<int> used_cur_obs;
             used_cur_obs.reserve(nb_lms.size());
-            const unsigned s_begin = camera_.isRig() ? 0u : unsigned(cur_kf_ptr->mono_camera_index);
-            const unsigned s_end = camera_.isRig() ? camera_.sensorCount() : s_begin + 1u;
+            const auto [s_begin, s_end] = camera_.activeSensorRange(cur_kf_ptr->mono_camera_index);
             for (const auto& [pos_w, desc] : nb_lms) {
                 const Eigen::Vector3d p_rig = S_cur_from_w_cand * pos_w;
                 for (unsigned s = s_begin; s < s_end; ++s) {
@@ -6214,8 +6211,7 @@ namespace lfs::slam::engine {
             // Verify bidirectional reprojection error, resolution-scaled spatial spread, and
             // 3D bearing coverage on Sim3 inliers so repetitive textures / symmetric archways
             // cannot trigger false loop closures.
-            const double loop_res_scale =
-                spreadScale(camera_, camera_.isRig() ? 0u : unsigned(sim3_obs[0].sensor_a));
+            const double loop_res_scale = spreadScale(camera_, unsigned(sim3_obs[0].sensor_a));
             double inlier_bearing_rbar = 0.0;
             {
                 const Sim3 S_cur_w = S_cur_from_cand * Sim3{1.0, lc.pose_cw.R, lc.pose_cw.t};
@@ -6317,8 +6313,7 @@ namespace lfs::slam::engine {
             std::unordered_set<int> used_cur_obs;
             used_cur_obs.reserve(nb_lms.size());
             double psx = 0.0, psy = 0.0, psxx = 0.0, psyy = 0.0;
-            const unsigned s_begin = camera_.isRig() ? 0u : unsigned(cur_kf_ptr->mono_camera_index);
-            const unsigned s_end = camera_.isRig() ? camera_.sensorCount() : s_begin + 1u;
+            const auto [s_begin, s_end] = camera_.activeSensorRange(cur_kf_ptr->mono_camera_index);
             for (const auto& [pos_w, desc] : nb_lms) {
                 const Eigen::Vector3d p_rig = S_cur_from_w_cand * pos_w;
                 for (unsigned s = s_begin; s < s_end; ++s) {
@@ -6749,8 +6744,7 @@ namespace lfs::slam::engine {
                             if (!lm)
                                 continue;
                             const Eigen::Vector3d p_rig = curr_kf->pose_cw * lm->position;
-                            const unsigned s_begin = camera_.isRig() ? 0u : unsigned(curr_kf->mono_camera_index);
-                            const unsigned s_end = camera_.isRig() ? camera_.sensorCount() : s_begin + 1u;
+                            const auto [s_begin, s_end] = camera_.activeSensorRange(curr_kf->mono_camera_index);
                             for (unsigned s = s_begin; s < s_end; ++s) {
                                 if (!camera_.usesSensor(s))
                                     continue;
@@ -7086,8 +7080,7 @@ namespace lfs::slam::engine {
                         if (!lm)
                             continue;
                         const Eigen::Vector3d p_rig = curr_kf->pose_cw * lm->position;
-                        const unsigned s_begin = camera_.isRig() ? 0u : unsigned(curr_kf->mono_camera_index);
-                        const unsigned s_end = camera_.isRig() ? camera_.sensorCount() : s_begin + 1u;
+                        const auto [s_begin, s_end] = camera_.activeSensorRange(curr_kf->mono_camera_index);
                         for (unsigned s = s_begin; s < s_end; ++s) {
                             if (!camera_.usesSensor(s))
                                 continue;
@@ -7617,7 +7610,7 @@ namespace lfs::slam::engine {
                 const double spread = std::sqrt(std::max(0.0, sxx / double(cnt) - mx * mx)) +
                                       std::sqrt(std::max(0.0, syy / double(cnt) - my * my));
                 const double enrich_res_scale =
-                    spreadScale(camera_, camera_.isRig() ? 0u : unsigned(kfb->mono_camera_index));
+                    spreadScale(camera_, camera_.primarySensor(kfb->mono_camera_index));
                 if (spread < 120.0 * enrich_res_scale)
                     continue;
 

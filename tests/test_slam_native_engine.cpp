@@ -12,6 +12,7 @@
 #include "engine/slam_engine.hpp"
 #include "gpu_service.hpp"
 #include "image_sequence.hpp"
+#include "insv_metadata.hpp"
 #include "motion.hpp"
 #include "recording_calibration.hpp"
 #include "recording_metadata.hpp"
@@ -10028,4 +10029,492 @@ TEST(NativeSlamEngine, ChunkEncodedFrameIdTracksIdenticallyToLocalFrameId) {
         EXPECT_LT((poses_solo[i].R - poses_chunk5[i].R).norm(), 1e-12);
         EXPECT_LT((poses_solo[i].t - poses_chunk5[i].t).norm(), 1e-12);
     }
+}
+
+namespace {
+    void appendProtoVarint(std::vector<uint8_t>& out, uint64_t v) {
+        while (v >= 0x80) {
+            out.push_back(static_cast<uint8_t>((v & 0x7fu) | 0x80u));
+            v >>= 7;
+        }
+        out.push_back(static_cast<uint8_t>(v));
+    }
+
+    void appendProtoString(std::vector<uint8_t>& out, const uint32_t field_num, const std::string_view value) {
+        appendProtoVarint(out, (uint64_t(field_num) << 3) | 2u);
+        appendProtoVarint(out, value.size());
+        out.insert(out.end(), value.begin(), value.end());
+    }
+
+    void appendProtoInt(std::vector<uint8_t>& out, const uint32_t field_num, const uint64_t value) {
+        appendProtoVarint(out, (uint64_t(field_num) << 3) | 0u);
+        appendProtoVarint(out, value);
+    }
+
+    void writeMinimalInsvTrailer(const std::filesystem::path& path, const std::vector<uint8_t>& maker_pb) {
+        std::vector<uint8_t> buf = maker_pb;
+        auto push_u16 = [&](uint16_t v) {
+            buf.push_back(uint8_t(v & 0xffu));
+            buf.push_back(uint8_t((v >> 8) & 0xffu));
+        };
+        auto push_u32 = [&](uint32_t v) {
+            for (unsigned s = 0; s < 32; s += 8)
+                buf.push_back(uint8_t((v >> s) & 0xffu));
+        };
+        // Directory: single 0x101 (MakerMetadataProtobuf) entry at offset 0.
+        push_u16(0x0101u);
+        push_u32(static_cast<uint32_t>(maker_pb.size()));
+        push_u32(0u);
+        // 78-byte terminal footer.
+        const uint32_t dir_len = 10u;
+        const uint32_t trailer_len = static_cast<uint32_t>(maker_pb.size()) + dir_len + 78u;
+        std::array<uint8_t, 78> footer{};
+        auto put_u32 = [&](size_t off, uint32_t v) {
+            for (unsigned i = 0; i < 4; ++i)
+                footer[off + i] = uint8_t((v >> (8 * i)) & 0xffu);
+        };
+        put_u32(2, dir_len);
+        put_u32(38, trailer_len);
+        put_u32(42, 3u);
+        constexpr std::string_view kMagic = "8db42d694ccc418790edff439fe026bf";
+        std::memcpy(footer.data() + 78 - kMagic.size(), kMagic.data(), kMagic.size());
+        buf.insert(buf.end(), footer.begin(), footer.end());
+        std::ofstream out(lfs::core::native_fs::native_path(path), std::ios::binary);
+        out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    }
+
+    rig::RigFrontendOptions makeSyntheticDualFisheyeBody(
+        const int size,
+        const double fx0, const double fy0, const double cx0, const double cy0,
+        const double fx1, const double fy1, const double cx1, const double cy1,
+        const Eigen::Matrix3d& R_10,
+        const Eigen::Vector3d& t_10 = Eigen::Vector3d::Zero(),
+        const std::array<double, 4>& k0 = {0.08, -0.025, 0.003, -0.0005},
+        const std::array<double, 4>& k1 = {0.075, -0.022, 0.0025, -0.0004}) {
+        rig::RigFrontendOptions opts;
+        opts.processing_width_per_camera = size;
+        opts.processing_height_per_camera = size;
+        opts.single_lens = -1;
+        opts.canonical_features = true;
+
+        const std::array<double, 2> fxs{fx0, fx1};
+        const std::array<double, 2> fys{fy0, fy1};
+        const std::array<double, 2> cxs{cx0, cx1};
+        const std::array<double, 2> cys{cy0, cy1};
+        const std::array<std::array<double, 4>, 2> ks{k0, k1};
+        const std::array<Eigen::Matrix3d, 2> Rs{Eigen::Matrix3d::Identity(), R_10};
+        const std::array<Eigen::Vector3d, 2> ts{Eigen::Vector3d::Zero(), t_10};
+
+        for (unsigned s = 0; s < 2; ++s) {
+            auto& cam = opts.cameras[s];
+            cam.video_stream_index = int(s);
+            cam.inverse_branch = rig::InverseBranch::RejectAmbiguous;
+            cam.R_sr = Rs[s];
+            cam.t_sr = ts[s];
+            cam.image.scale_x = 1.0;
+            cam.image.scale_y = 1.0;
+            cam.image.offset_x = 0.0;
+            cam.image.offset_y = 0.0;
+            cam.image.output_width = size;
+            cam.image.output_height = size;
+            cam.calibration.model = rig::LensModel::ThetaPolynomial4;
+            cam.calibration.width = size;
+            cam.calibration.height = size;
+            cam.calibration.camera_matrix << fxs[s], 0.0, cxs[s], 0.0, fys[s], cys[s], 0.0, 0.0, 1.0;
+            cam.calibration.theta_polynomial = ks[s];
+            cam.calibration.theta_max = 1.85;
+        }
+        return opts;
+    }
+} // namespace
+
+TEST(MultiBodyDualFisheye, InsvBodyFingerprintSeparatesBodiesAndHidesSerial) {
+    const auto tmp_dir =
+        lfs::core::native_fs::temp_directory_path() / ("lfs_insv_fp_test_" + lfs::core::generate_uuid_v4().to_string());
+    lfs::core::native_fs::create_directories(tmp_dir);
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() {
+            std::error_code ec;
+            lfs::core::native_fs::remove_all(dir, ec);
+        }
+    } cleanup{tmp_dir};
+
+    auto build_maker = [](std::string_view serial, std::string_view profile, uint64_t created, uint64_t fsize) {
+        std::vector<uint8_t> pb;
+        appendProtoString(pb, 1, serial);
+        appendProtoString(pb, 2, "SyntheticDualFisheye");
+        appendProtoInt(pb, 7, created);
+        appendProtoInt(pb, 9, fsize);
+        appendProtoString(pb, 53, profile);
+        return pb;
+    };
+
+    const auto p_a1 = tmp_dir / "a1.insv";
+    const auto p_a2 = tmp_dir / "a2.insv";
+    const auto p_b1 = tmp_dir / "b1.insv";
+    const auto p_c1 = tmp_dir / "c1.insv";
+    writeMinimalInsvTrailer(p_a1, build_maker("SYN-BODY-A-0001", "2_0_500_500_profile_a", 1700000001, 100000));
+    writeMinimalInsvTrailer(p_a2, build_maker("SYN-BODY-A-0001", "2_0_500_500_profile_a", 1700000999, 250000));
+    writeMinimalInsvTrailer(p_b1, build_maker("SYN-BODY-B-0002", "2_0_500_500_profile_a", 1700000001, 100000));
+    writeMinimalInsvTrailer(p_c1, build_maker("SYN-BODY-A-0001", "2_0_500_500_profile_c", 1700000001, 100000));
+
+    const auto m_a1 = readInsvMetadata(p_a1);
+    const auto m_a2 = readInsvMetadata(p_a2);
+    const auto m_b1 = readInsvMetadata(p_b1);
+    const auto m_c1 = readInsvMetadata(p_c1);
+
+    ASSERT_TRUE(m_a1.maker.has_value());
+    ASSERT_TRUE(m_a2.maker.has_value());
+    ASSERT_TRUE(m_b1.maker.has_value());
+    ASSERT_TRUE(m_c1.maker.has_value());
+    EXPECT_TRUE(m_a1.maker->serial_number_present);
+    ASSERT_TRUE(m_a1.maker->body_fingerprint.has_value());
+    ASSERT_TRUE(m_a2.maker->body_fingerprint.has_value());
+    ASSERT_TRUE(m_b1.maker->body_fingerprint.has_value());
+    ASSERT_TRUE(m_c1.maker->body_fingerprint.has_value());
+
+    // Same physical body across different recordings produces identical fingerprint.
+    EXPECT_EQ(*m_a1.maker->body_fingerprint, *m_a2.maker->body_fingerprint);
+    // Different serial or different embedded calibration profile separates bodies.
+    EXPECT_NE(*m_a1.maker->body_fingerprint, *m_b1.maker->body_fingerprint);
+    EXPECT_NE(*m_a1.maker->body_fingerprint, *m_c1.maker->body_fingerprint);
+
+    // Privacy check: raw serial bytes are never retained or emitted to diagnostic JSON.
+    EXPECT_EQ(m_a1.maker->raw_fields.count(1), 0u);
+    const std::string dumped = insvMetadataToJson(m_a1).dump();
+    EXPECT_EQ(dumped.find("SYN-BODY-A-0001"), std::string::npos);
+    EXPECT_EQ(dumped.find("body_fingerprint"), std::string::npos);
+}
+
+TEST(MultiBodyDualFisheye, CameraModelFromRigBodiesGeometryAndGuards) {
+    const Eigen::Matrix3d R_flip_y = Eigen::DiagonalMatrix<double, 3>(-1.0, 1.0, -1.0).toDenseMatrix();
+    const Eigen::Matrix3d R_tilt = expSO3(Eigen::Vector3d(0.007, -0.005, 0.009)) * R_flip_y;
+
+    const auto body0 = makeSyntheticDualFisheyeBody(
+        1920, 520.0, 520.0, 960.0, 960.0, 520.0, 520.0, 960.0, 960.0, R_flip_y);
+    const auto body1 = makeSyntheticDualFisheyeBody(
+        1920, 525.0, 525.0, 968.0, 952.0, 524.0, 524.0, 954.0, 966.0, R_tilt);
+
+    const CameraModel cam = CameraModel::fromRigBodies({body0, body1});
+    EXPECT_TRUE(cam.isRig());
+    EXPECT_FALSE(cam.isMultiCameraRig());
+    EXPECT_EQ(cam.sensorCount(), 4u);
+    EXPECT_EQ(cam.rigBodyCount(), 2u);
+    // Sensors 0 and 2 both face +Z on distinct bodies, so same-body overlap must stay false.
+    EXPECT_FALSE(cam.hasOverlappingRigSensors());
+    EXPECT_DOUBLE_EQ(cam.maxPairwiseBaseline(), 0.0);
+    EXPECT_TRUE(cam.sameRigidBody(0, 1));
+    EXPECT_TRUE(cam.sameRigidBody(2, 3));
+    EXPECT_FALSE(cam.sameRigidBody(0, 2));
+    EXPECT_FALSE(cam.sameRigidBody(1, 3));
+    EXPECT_EQ(cam.activeSensorRange(0), (std::pair<unsigned, unsigned>{0u, 2u}));
+    EXPECT_EQ(cam.activeSensorRange(1), (std::pair<unsigned, unsigned>{2u, 4u}));
+    EXPECT_EQ(cam.primarySensor(0), 0u);
+    EXPECT_EQ(cam.primarySensor(1), 2u);
+
+    // Distinct principal points project the same forward point to distinct pixels.
+    Eigen::Vector2d uv0, uv2;
+    ASSERT_TRUE(cam.projectRig(0, Eigen::Vector3d(0.0, 0.0, 5.0), uv0, true));
+    ASSERT_TRUE(cam.projectRig(2, Eigen::Vector3d(0.0, 0.0, 5.0), uv2, true));
+    EXPECT_NEAR(uv2.x() - uv0.x(), 8.0, 1e-6);
+    EXPECT_NEAR(uv2.y() - uv0.y(), -8.0, 1e-6);
+
+    // Analytic Jacobians match central finite differences across all 4 sensors.
+    const std::array<Eigen::Vector3d, 4> test_pts = {
+        Eigen::Vector3d(1.2, -0.8, 3.5),
+        Eigen::Vector3d(-1.1, 0.7, -3.4),
+        Eigen::Vector3d(0.9, 1.1, 3.8),
+        Eigen::Vector3d(0.8, -1.0, -3.6),
+    };
+    for (unsigned s = 0; s < 4; ++s) {
+        Eigen::Vector2d uv_a;
+        Eigen::Matrix<double, 2, 3> J_a;
+        ASSERT_TRUE(cam.projectRigWithJacobian(s, test_pts[s], uv_a, J_a, true));
+        constexpr double eps = 1e-6;
+        for (int axis = 0; axis < 3; ++axis) {
+            Eigen::Vector3d pp = test_pts[s], pm = test_pts[s];
+            pp[axis] += eps;
+            pm[axis] -= eps;
+            Eigen::Vector2d uvp, uvm;
+            ASSERT_TRUE(cam.projectRig(s, pp, uvp, false));
+            ASSERT_TRUE(cam.projectRig(s, pm, uvm, false));
+            const Eigen::Vector2d fd = (uvp - uvm) / (2.0 * eps);
+            EXPECT_NEAR(J_a(0, axis), fd.x(), 1e-4) << "sensor=" << s << " axis=" << axis;
+            EXPECT_NEAR(J_a(1, axis), fd.y(), 1e-4) << "sensor=" << s << " axis=" << axis;
+        }
+    }
+
+    // Cross-body baseline must always report 0.0 even when bodies have non-zero intra-body baselines.
+    auto b0_base = body0;
+    auto b1_base = body1;
+    b0_base.cameras[1].t_sr = Eigen::Vector3d(0.20, 0.0, 0.0);
+    b1_base.cameras[1].t_sr = Eigen::Vector3d(0.35, 0.0, 0.0);
+    const CameraModel cam_base = CameraModel::fromRigBodies({b0_base, b1_base});
+    EXPECT_NEAR(cam_base.baseline(0, 1), 0.20, 1e-9);
+    EXPECT_NEAR(cam_base.baseline(2, 3), 0.35, 1e-9);
+    EXPECT_DOUBLE_EQ(cam_base.baseline(0, 2), 0.0);
+    EXPECT_DOUBLE_EQ(cam_base.baseline(1, 3), 0.0);
+    EXPECT_NEAR(cam_base.maxPairwiseBaseline(), 0.35, 1e-9);
+}
+
+TEST(MultiBodyDualFisheye, RefineRigCalibrationRecoversDistinctPerBodyIntrinsicsAndExtrinsics) {
+    const Eigen::Matrix3d R_flip_y = Eigen::DiagonalMatrix<double, 3>(-1.0, 1.0, -1.0).toDenseMatrix();
+    const Eigen::Matrix3d R_body1_gt = expSO3(Eigen::Vector3d(0.0025, -0.0020, 0.0030)) * R_flip_y;
+
+    const auto body0_gt = makeSyntheticDualFisheyeBody(
+        1920, 520.0, 520.0, 960.0, 960.0, 520.0, 520.0, 960.0, 960.0, R_flip_y);
+    const auto body1_gt = makeSyntheticDualFisheyeBody(
+        1920, 522.0, 522.0, 962.2, 957.8, 521.8, 521.8, 958.0, 962.0, R_body1_gt);
+    const CameraModel gt_cam = CameraModel::fromRigBodies({body0_gt, body1_gt});
+
+    // Generate a 3D spherical landmark cloud around an oval walk observed by both bodies.
+    std::mt19937 rng(20261215);
+    std::uniform_real_distribution<double> u_ang(0.0, 2.0 * std::numbers::pi);
+    std::uniform_real_distribution<double> u_z(-3.5, 4.0);
+    std::uniform_real_distribution<double> u_r(5.5, 13.0);
+    std::vector<Eigen::Vector3d> pts;
+    pts.reserve(520);
+    for (int i = 0; i < 520; ++i) {
+        const double a = u_ang(rng);
+        const double r = u_r(rng);
+        pts.emplace_back(r * std::cos(a), u_z(rng), r * std::sin(a));
+    }
+
+    SlamMap map;
+    std::vector<std::shared_ptr<Keyframe>> kfs;
+    // 14 keyframes from Body 0 + 14 keyframes from Body 1 sharing the same map.
+    for (int b = 0; b < 2; ++b) {
+        for (int k = 0; k < 14; ++k) {
+            const double th = (2.0 * std::numbers::pi * double(k) / 14.0) + double(b) * 0.17;
+            const Eigen::Vector3d center(2.8 * std::cos(th), 0.35 * std::sin(2.0 * th) + 0.4 * double(b),
+                                         2.8 * std::sin(th));
+            const Eigen::Matrix3d R_cw =
+                expSO3(Eigen::Vector3d(0.08 * std::sin(th), th + 0.25 * double(k), 0.06 * std::cos(th)));
+            auto kf = std::make_shared<Keyframe>();
+            kf->frame_id = uint64_t(b * 100 + k + 1);
+            kf->clip_id = uint32_t(b);
+            kf->mono_camera_index = static_cast<uint8_t>(b);
+            kf->timestamp = double(b * 20 + k);
+            kf->pose_cw = SE3(R_cw, -(R_cw * center));
+            kf->ensureGridCount(4);
+            map.addKeyframe(kf);
+            kfs.push_back(kf);
+        }
+    }
+
+    std::vector<uint32_t> lm_ids(pts.size(), 0);
+    for (size_t i = 0; i < pts.size(); ++i)
+        lm_ids[i] = map.createLandmark(pts[i], kfs[0]->id, {0.5f, 0.5f, 0.5f})->id;
+
+    for (const auto& kf : kfs) {
+        const unsigned s_base = unsigned(kf->mono_camera_index) * 2u;
+        for (size_t i = 0; i < pts.size(); ++i) {
+            for (unsigned l = 0; l < 2; ++l) {
+                const unsigned s = s_base + l;
+                Eigen::Vector2d uv;
+                if (!gt_cam.projectRig(s, kf->pose_cw * pts[i], uv, true, 40.0))
+                    continue;
+                const auto b = gt_cam.unprojectSensor(s, uv);
+                if (!b)
+                    continue;
+                Observation obs;
+                obs.pixel = uv;
+                obs.bearing_sensor = *b;
+                obs.rig_dir = (gt_cam.R_sr(s).transpose() * (*b)).normalized();
+                obs.sigma_px = 1.0f;
+                obs.sensor = static_cast<uint8_t>(s);
+                const uint32_t oi = uint32_t(kf->observations.size());
+                kf->observations.push_back(obs);
+                kf->landmark_ids.push_back(0);
+                map.addObservation(kf->id, oi, lm_ids[i]);
+            }
+        }
+    }
+
+    // Start both bodies from the exact same nominal calibration so recovery proves per-body isolation.
+    const auto nominal = makeSyntheticDualFisheyeBody(
+        1920, 519.0, 519.0, 960.0, 960.0, 519.0, 519.0, 960.0, 960.0, R_flip_y);
+    auto est_body0 = nominal;
+    auto est_body1 = nominal;
+
+    RigSelfCalibrationReport rep0, rep1;
+    ASSERT_TRUE(refineRigCalibrationFromSlamMap(map, est_body0, true, &rep0, {}, false, 0));
+    ASSERT_TRUE(refineRigCalibrationFromSlamMap(map, est_body1, true, &rep1, {}, false, 1));
+
+    // Body 0 remains centered and aligned to R_flip_y.
+    EXPECT_NEAR(est_body0.cameras[0].calibration.camera_matrix(0, 2), 960.0, 0.5);
+    EXPECT_NEAR(est_body0.cameras[0].calibration.camera_matrix(1, 2), 960.0, 0.5);
+    EXPECT_LT(logSO3(est_body0.cameras[1].R_sr * R_flip_y.transpose()).norm() * 180.0 / std::numbers::pi, 0.08);
+
+    // Body 1 independently recovers its shifted principal points and tilted inter-lens R_10.
+    EXPECT_NEAR(est_body1.cameras[0].calibration.camera_matrix(0, 2), 962.2, 0.6);
+    EXPECT_NEAR(est_body1.cameras[0].calibration.camera_matrix(1, 2), 957.8, 0.6);
+    EXPECT_NEAR(est_body1.cameras[1].calibration.camera_matrix(0, 2), 958.0, 0.6);
+    EXPECT_NEAR(est_body1.cameras[1].calibration.camera_matrix(1, 2), 962.0, 0.9);
+    const double initial_rot_err_deg =
+        logSO3(R_flip_y * R_body1_gt.transpose()).norm() * 180.0 / std::numbers::pi;
+    const double final_rot_err_deg =
+        logSO3(est_body1.cameras[1].R_sr * R_body1_gt.transpose()).norm() * 180.0 / std::numbers::pi;
+    EXPECT_LT(final_rot_err_deg, 0.15);
+    EXPECT_LT(final_rot_err_deg, initial_rot_err_deg * 0.65);
+    EXPECT_LT(rep0.median_reproj_px[0], 0.15);
+    EXPECT_LT(rep0.median_reproj_px[1], 0.15);
+    EXPECT_LT(rep1.median_reproj_px[0], 0.15);
+    EXPECT_LT(rep1.median_reproj_px[1], 0.15);
+
+    // Verify clear per-body separation was preserved (not averaged together).
+    EXPECT_GT(est_body1.cameras[0].calibration.camera_matrix(0, 2) -
+                  est_body0.cameras[0].calibration.camera_matrix(0, 2),
+              1.5);
+    EXPECT_LT(est_body1.cameras[0].calibration.camera_matrix(1, 2) -
+                  est_body0.cameras[0].calibration.camera_matrix(1, 2),
+              -1.5);
+}
+
+TEST(MultiBodyDualFisheye, JointGlobalBaOptimizesCrossBodySharedLandmarks) {
+    const Eigen::Matrix3d R_flip_y = Eigen::DiagonalMatrix<double, 3>(-1.0, 1.0, -1.0).toDenseMatrix();
+    const Eigen::Matrix3d R_body1_gt = expSO3(Eigen::Vector3d(0.008, -0.006, 0.009)) * R_flip_y;
+
+    const auto body0 = makeSyntheticDualFisheyeBody(
+        1920, 520.0, 520.0, 960.0, 960.0, 520.0, 520.0, 960.0, 960.0, R_flip_y);
+    const auto body1 = makeSyntheticDualFisheyeBody(
+        1920, 528.0, 528.0, 967.0, 953.0, 527.0, 527.0, 954.0, 966.0, R_body1_gt);
+    const CameraModel cam = CameraModel::fromRigBodies({body0, body1});
+
+    EngineConfig cfg;
+    cfg.enable_loop_closure = false;
+    cfg.deterministic_ordered_mapping = true;
+    cfg.final_global_ba_budget_seconds = 10.0;
+    SlamEngine eng(cam, cfg, {});
+
+    std::mt19937 rng(771234);
+    std::uniform_real_distribution<double> u_ang(0.0, 2.0 * std::numbers::pi);
+    std::uniform_real_distribution<double> u_z(-3.0, 3.5);
+    std::uniform_real_distribution<double> u_r(5.0, 11.5);
+    std::normal_distribution<double> rot_noise(0.0, 0.025);
+    std::normal_distribution<double> pos_noise(0.0, 0.08);
+
+    std::vector<Eigen::Vector3d> pts_gt;
+    pts_gt.reserve(320);
+    for (int i = 0; i < 320; ++i) {
+        const double a = u_ang(rng);
+        const double r = u_r(rng);
+        pts_gt.emplace_back(r * std::cos(a), u_z(rng), r * std::sin(a));
+    }
+    const auto descs = makeDistinctDescriptors(pts_gt.size(), 91827);
+
+    auto& map = eng.map();
+    std::vector<std::shared_ptr<Keyframe>> kfs;
+    std::vector<SE3> gt_poses;
+    for (int b = 0; b < 2; ++b) {
+        for (int k = 0; k < 10; ++k) {
+            const double th = (2.0 * std::numbers::pi * double(k) / 10.0) + double(b) * 0.21;
+            const Eigen::Vector3d c_gt(2.4 * std::cos(th), 0.3 * double(b), 2.4 * std::sin(th));
+            const Eigen::Matrix3d R_gt = expSO3(Eigen::Vector3d(0.05 * std::sin(th), th, 0.04 * std::cos(th)));
+            const SE3 T_gt(R_gt, -(R_gt * c_gt));
+            gt_poses.push_back(T_gt);
+
+            SE3 T_init = T_gt;
+            if (!(b == 0 && k == 0)) {
+                const Eigen::Matrix3d R_pert = expSO3(Eigen::Vector3d(rot_noise(rng), rot_noise(rng), rot_noise(rng))) * R_gt;
+                const Eigen::Vector3d c_pert = c_gt + Eigen::Vector3d(pos_noise(rng), pos_noise(rng), pos_noise(rng));
+                T_init = SE3(R_pert, -(R_pert * c_pert));
+            }
+            auto kf = std::make_shared<Keyframe>();
+            kf->frame_id = uint64_t(b * 100 + k + 1);
+            kf->clip_id = uint32_t(b);
+            kf->mono_camera_index = static_cast<uint8_t>(b);
+            kf->timestamp = double(b * 15 + k);
+            kf->pose_cw = T_init;
+            kf->ensureGridCount(4);
+            map.addKeyframe(kf);
+            kfs.push_back(kf);
+        }
+    }
+
+    std::vector<uint32_t> lm_ids(pts_gt.size(), 0);
+    for (size_t i = 0; i < pts_gt.size(); ++i) {
+        const Eigen::Vector3d p_pert = pts_gt[i] + Eigen::Vector3d(pos_noise(rng), pos_noise(rng), pos_noise(rng));
+        lm_ids[i] = map.createLandmark(p_pert, kfs[0]->id, {0.5f, 0.5f, 0.5f})->id;
+    }
+
+    for (size_t ki = 0; ki < kfs.size(); ++ki) {
+        const auto& kf = kfs[ki];
+        const unsigned s_base = unsigned(kf->mono_camera_index) * 2u;
+        for (size_t i = 0; i < pts_gt.size(); ++i) {
+            for (unsigned l = 0; l < 2; ++l) {
+                const unsigned s = s_base + l;
+                Eigen::Vector2d uv;
+                if (!cam.projectRig(s, gt_poses[ki] * pts_gt[i], uv, true, 40.0))
+                    continue;
+                const auto b = cam.unprojectSensor(s, uv);
+                if (!b)
+                    continue;
+                Observation obs;
+                obs.pixel = uv;
+                obs.bearing_sensor = *b;
+                obs.rig_dir = (cam.R_sr(s).transpose() * (*b)).normalized();
+                obs.sigma_px = 1.0f;
+                obs.sensor = static_cast<uint8_t>(s);
+                const uint32_t oi = uint32_t(kf->observations.size());
+                kf->observations.push_back(obs);
+                kf->descriptors.insert(kf->descriptors.end(), descs[i].begin(), descs[i].end());
+                kf->landmark_ids.push_back(0);
+                map.addObservation(kf->id, oi, lm_ids[i]);
+            }
+        }
+        for (unsigned l = 0; l < 2; ++l)
+            kf->grids[s_base + l].build(kf->observations, s_base + l, 1920, 1920);
+    }
+    for (uint32_t lid : lm_ids) {
+        if (auto lm = map.getLandmark(lid)) {
+            if (lm->observations.size() < 2)
+                map.eraseLandmark(lid, 2);
+            else
+                map.updateLandmarkGeometry(*lm);
+        }
+    }
+    for (const auto& kf : kfs)
+        map.updateCovisibility(kf->id);
+
+    const auto stats = eng.finish();
+    ASSERT_TRUE(stats.applied);
+
+    // Every sensor across both bodies must achieve sub-pixel reprojection after joint Global BA.
+    std::array<std::vector<double>, 4> errs;
+    {
+        std::lock_guard lock(map.mutex);
+        for (const auto& kf : kfs) {
+            for (size_t oi = 0; oi < kf->observations.size(); ++oi) {
+                const uint32_t lid = kf->landmark_ids[oi];
+                if (lid == 0)
+                    continue;
+                const auto lm = map.getLandmark(lid);
+                if (!lm || lm->erased)
+                    continue;
+                const auto& obs = kf->observations[oi];
+                Eigen::Vector2d uv;
+                if (cam.projectRig(obs.sensor, kf->pose_cw * lm->position, uv, false))
+                    errs[obs.sensor].push_back((uv - obs.pixel).norm());
+            }
+        }
+    }
+    for (unsigned s = 0; s < 4; ++s) {
+        ASSERT_GT(errs[s].size(), 100u) << "sensor=" << s;
+        std::nth_element(errs[s].begin(), errs[s].begin() + errs[s].size() / 2, errs[s].end());
+        EXPECT_LT(errs[s][errs[s].size() / 2], 0.35) << "sensor=" << s;
+    }
+
+    // Cross-body relative orientation between Body 0 KF 0 and Body 1 KFs converges accurately.
+    double max_rot_err_deg = 0.0;
+    const Eigen::Matrix3d R_align = kfs[0]->pose_cw.R.transpose() * gt_poses[0].R;
+    for (size_t ki = 10; ki < kfs.size(); ++ki) {
+        const Eigen::Matrix3d R_est_aligned = kfs[ki]->pose_cw.R * R_align;
+        const double err_deg =
+            logSO3(R_est_aligned * gt_poses[ki].R.transpose()).norm() * 180.0 / std::numbers::pi;
+        max_rot_err_deg = std::max(max_rot_err_deg, err_deg);
+    }
+    EXPECT_LT(max_rot_err_deg, 0.25);
+    eng.stopWorkers();
 }

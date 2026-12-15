@@ -54,6 +54,10 @@ namespace lfs::slam {
         // Serial data is deliberately represented only as presence.  The
         // reader never emits serial numbers or credentials.
         bool serial_number_present = false;
+        // In-process 64-bit hash identifying the physical camera body, derived
+        // from serial bytes (hashed and discarded) plus camera type and
+        // embedded calibration profiles. Never serialized or logged.
+        std::optional<uint64_t> body_fingerprint;
         std::string camera_type;
         std::string firmware_version;
         std::optional<uint64_t> creation_time_raw;

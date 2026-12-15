@@ -539,18 +539,87 @@ namespace lfs::slam {
                 return {};
             return mask;
         }
+
+        uint64_t rigClipBodyKey(const RecordingMetadata& meta,
+                                const std::array<int, 2>& widths,
+                                const std::array<int, 2>& heights) {
+            uint64_t h = 14695981039346656037ULL;
+            auto mix_byte = [&](const uint8_t b) {
+                h ^= b;
+                h *= 1099511628211ULL;
+            };
+            auto mix_u64 = [&](const uint64_t v) {
+                for (unsigned shift = 0; shift < 64; shift += 8)
+                    mix_byte(static_cast<uint8_t>((v >> shift) & 0xffu));
+            };
+            auto mix_str = [&](const std::string_view s) {
+                mix_u64(s.size());
+                for (const char c : s)
+                    mix_byte(static_cast<uint8_t>(c));
+            };
+            mix_u64(static_cast<uint64_t>(std::max(0, widths[0])));
+            mix_u64(static_cast<uint64_t>(std::max(0, heights[0])));
+            mix_u64(static_cast<uint64_t>(std::max(0, widths[1])));
+            mix_u64(static_cast<uint64_t>(std::max(0, heights[1])));
+            if (meta.insta360 && meta.insta360->maker && meta.insta360->maker->body_fingerprint) {
+                mix_u64(1u);
+                mix_u64(*meta.insta360->maker->body_fingerprint);
+            } else if (meta.dji_identity && !meta.dji_identity->serial.empty()) {
+                mix_u64(2u);
+                mix_str(meta.dji_identity->serial);
+            } else if (!meta.dji_osmo.empty()) {
+                mix_u64(3u);
+                for (const auto& osmo : meta.dji_osmo) {
+                    mix_str(osmo.product);
+                    mix_str(osmo.serial);
+                    for (const auto& prof : osmo.dewarp_profiles) {
+                        mix_u64(prof.schema_slot);
+                        mix_str(prof.kind);
+                        mix_u64(static_cast<uint64_t>(std::llround(double(prof.fx) * 1e4)));
+                        mix_u64(static_cast<uint64_t>(std::llround(double(prof.fy) * 1e4)));
+                        mix_u64(static_cast<uint64_t>(std::llround(double(prof.cx) * 1e4)));
+                        mix_u64(static_cast<uint64_t>(std::llround(double(prof.cy) * 1e4)));
+                    }
+                }
+            } else {
+                mix_u64(0u);
+            }
+            return h;
+        }
     } // namespace
     struct RigTrackingPipeline::Impl {
+        struct RigBodyState {
+            uint64_t body_key = 0;
+            rig::RigFrontendOptions cameras;
+            RigSelfCalibrationReport self_calib_report;
+            std::string calibration_source;
+            std::unique_ptr<rig::RigFrontend> frontend;
+            std::unique_ptr<RigDepthProjector> depth_projector;
+            std::array<int, 2> source_width{0, 0};
+            std::array<int, 2> source_height{0, 0};
+            std::array<NativeColmapCamera, 2> native_colmap;
+            std::array<core::Tensor, 2> native_valid_masks;
+            std::array<core::Tensor, 2> native_mask_sample_rgb;
+            std::array<bool, 2> native_valid_masks_built{false, false};
+            std::array<core::Tensor, 2> tracking_aperture_masks;
+            std::array<bool, 2> tracking_aperture_masks_built{false, false};
+            std::array<int, 2> tracking_aperture_mask_probes{0, 0};
+            std::array<std::vector<double>, 2> tracking_aperture_r_votes;
+            std::vector<size_t> clip_indices;
+
+            unsigned primaryLens() const { return cameras.single_lens >= 0 ? unsigned(cameras.single_lens) : 0u; }
+        };
         Options options;
         GravityEstimator gravity;
         std::stop_token stop;
-        rig::RigFrontendOptions cameras;
+        std::vector<RigBodyState> bodies;
+        uint8_t active_body_index = 0;
+        std::unordered_map<uint64_t, uint8_t> pair_body_index;
         std::unique_ptr<RigVideo> video;
         std::unique_ptr<ViMcapRigReader> vi_mcap_reader;
         std::shared_ptr<const ViMcapMetadata> primary_vi_mcap;
-        std::unique_ptr<rig::RigFrontend> frontend;
         std::unique_ptr<Tracker> tracker;
-        std::unique_ptr<RigDepthProjector> depth_projector;
+        bool live_depth_enabled = false;
         std::filesystem::path depth_rgb_directory;
         std::map<uint32_t, CameraSample> depth_views;
         RigVideoFrame frame;
@@ -577,23 +646,13 @@ namespace lfs::slam {
         uint64_t last_bulk_pair = 0;
         size_t last_depth_sync_loops = 0;
         std::string calibration_source;
-        RigSelfCalibrationReport self_calib_report;
         AutoDynamicMasker auto_masker;
-        std::array<int, 2> source_width{0, 0};
-        std::array<int, 2> source_height{0, 0};
-        std::array<NativeColmapCamera, 2> native_colmap;
-        std::array<core::Tensor, 2> native_valid_masks;
-        std::array<core::Tensor, 2> native_mask_sample_rgb;
-        std::array<bool, 2> native_valid_masks_built{false, false};
-        std::array<core::Tensor, 2> tracking_aperture_masks;
-        std::array<bool, 2> tracking_aperture_masks_built{false, false};
-        std::array<int, 2> tracking_aperture_mask_probes{0, 0};
-        std::array<std::vector<double>, 2> tracking_aperture_r_votes;
         std::atomic<size_t> camera_images_written{0};
         std::atomic<size_t> jpeg_failures{0};
         Clock::time_point last_preview{};
         struct DepthPersistJob {
             rig::FramePose pose;
+            uint8_t body_index = 0;
             bool periodic = false;
             uint64_t map_version = 0;
             std::vector<rig::DepthObservation> observations;
@@ -645,6 +704,9 @@ namespace lfs::slam {
             size_t frame_count = 0;
             double fps = 30.0;
             std::array<int, 2> stream_indices{0, 1};
+            std::array<int, 2> track_width{0, 0};
+            std::array<int, 2> track_height{0, 0};
+            uint8_t body_index = 0;
             std::shared_ptr<const RecordingMetadata> metadata;
         };
         std::vector<ClipEntry> clip_entries;
@@ -759,8 +821,44 @@ namespace lfs::slam {
             }
             options.video = clip_paths[decode_clip_index];
             const bool multi_clip = clip_paths.size() > 1;
-            const auto primary_meta = std::make_shared<RecordingMetadata>(
-                multi_clip ? readRecordingMetadata(options.video, options.camera_vendor, stop) : metadata);
+            gravity.source = "No supported A1 raw accelerometer data";
+
+            double total_duration = 0.0;
+            size_t total_frames = 0;
+            clip_entries.reserve(clip_paths.size());
+            for (size_t i = 0; i < clip_paths.size(); ++i) {
+                auto clip_meta = !multi_clip
+                                     ? std::make_shared<const RecordingMetadata>(metadata)
+                                     : std::make_shared<const RecordingMetadata>(
+                                           readRecordingMetadata(clip_paths[i], options.camera_vendor, stop));
+                const auto& tracks = clip_meta->report.at("video_tracks");
+                if (tracks.size() != 2) {
+                    throw std::runtime_error("Multi-video rig SLAM requires 2 video streams per recording ('" +
+                                             clip_paths[i].filename().string() + "')");
+                }
+                ClipEntry entry;
+                entry.path = clip_paths[i];
+                entry.start_offset = total_duration;
+                entry.start_frame = total_frames;
+                entry.metadata = std::move(clip_meta);
+                for (unsigned lens = 0; lens < 2; ++lens) {
+                    entry.stream_indices[lens] = tracks[lens].at("stream_index").get<int>();
+                    entry.track_width[lens] = tracks[lens].value("width", 0);
+                    entry.track_height[lens] = tracks[lens].value("height", 0);
+                }
+                const auto& tl = shared_timeline[i];
+                entry.duration = tl.duration;
+                entry.fps = tl.fps;
+                entry.frame_count = tl.frame_count;
+                if (i == 0)
+                    source_frame_rate = entry.fps;
+                appendA1GravitySamples(gravity, *entry.metadata, entry.start_offset);
+                total_duration += entry.duration;
+                total_frames += entry.frame_count;
+                clip_entries.push_back(std::move(entry));
+            }
+
+            const auto& primary_meta = clip_entries[decode_clip_index].metadata;
             const auto calibration_path = options.calibration.empty() ? recordingRigSidecar(options.video) : options.calibration;
             std::error_code cal_ec;
             const bool has_rig_file = !calibration_path.empty() &&
@@ -771,32 +869,171 @@ namespace lfs::slam {
                 primary_vi_mcap &&
                 primary_vi_mcap->cameras[0].has_intrinsics && primary_vi_mcap->cameras[1].has_intrinsics &&
                 primary_vi_mcap->cameras[0].has_extrinsics && primary_vi_mcap->cameras[1].has_extrinsics;
-            if (vi_mcap_fully_calibrated && !has_rig_file && options.calibration.empty()) {
-                cameras = loadRecordingRigConfiguration(*primary_meta, {}, options.processing_width);
-                calibration_source = "Embedded visual-inertial MCAP dual-fisheye calibration";
-            } else if (!has_rig_file && options.calibration.empty() && can_self_calibrate) {
-                auto calibration_options = options;
-                // Track from the requested range, but use the full selected clip
-                // for calibration when tracking starts in a later clip.
-                if (decode_clip_index > 0)
-                    calibration_options.start_timestamp = 0.0;
-                auto self_cal = selfCalibrateDualFisheyeRig(calibration_options, *primary_meta, stop, startup_progress);
-                cameras = std::move(self_cal.cameras);
-                self_calib_report = std::move(self_cal.report);
-                calibration_source = "Self-calibrated dual-fisheye rig (" + self_calib_report.mode + ")";
-            } else {
-                if (startup_progress) {
-                    startup_progress(SelfCalibProgress{
-                        .state = "Opening rig",
-                        .message = "Loading both lenses and rig calibration",
-                        .progress = 0.25,
-                    });
+            const bool self_calibrate_mode = !vi_mcap_fully_calibrated && !has_rig_file &&
+                                             options.calibration.empty() && can_self_calibrate;
+
+            if (self_calibrate_mode) {
+                std::unordered_map<uint64_t, uint8_t> key_to_body;
+                for (size_t i = 0; i < clip_entries.size(); ++i) {
+                    auto& entry = clip_entries[i];
+                    const uint64_t key = rigClipBodyKey(*entry.metadata, entry.track_width, entry.track_height);
+                    auto [it, inserted] = key_to_body.emplace(key, static_cast<uint8_t>(bodies.size()));
+                    if (inserted) {
+                        if (bodies.size() >= 127) {
+                            throw std::runtime_error(
+                                "Multi-body dual-fisheye rig SLAM supports at most 127 distinct camera bodies");
+                        }
+                        RigBodyState body;
+                        body.body_key = key;
+                        bodies.push_back(std::move(body));
+                    }
+                    entry.body_index = it->second;
+                    bodies[entry.body_index].clip_indices.push_back(i);
                 }
-                cameras = loadRecordingRigConfiguration(*primary_meta, calibration_path, options.processing_width);
-                calibration_source = "Embedded per-lens intrinsics; fixed rig file: " + calibration_path.filename().string();
+                if (bodies.size() > 1) {
+                    LOG_INFO("Multi-body dual-fisheye SLAM: grouped {} clips into {} distinct physical camera bodies",
+                             clip_entries.size(), bodies.size());
+                }
+                std::vector<size_t> calibrated_bodies;
+                std::vector<size_t> pending_fallback_bodies;
+                for (size_t b = 0; b < bodies.size(); ++b) {
+                    auto& body = bodies[b];
+                    std::vector<size_t> candidates = body.clip_indices;
+                    if (bodies.size() == 1) {
+                        auto it = std::find(candidates.begin(), candidates.end(), decode_clip_index);
+                        if (it != candidates.end() && it != candidates.begin())
+                            std::iter_swap(candidates.begin(), it);
+                    } else {
+                        std::stable_sort(candidates.begin(), candidates.end(), [&](const size_t a, const size_t c) {
+                            return clip_entries[a].duration > clip_entries[c].duration;
+                        });
+                    }
+                    SelfCalibProgressCallback body_progress;
+                    if (startup_progress) {
+                        const double span = 0.90 / double(bodies.size());
+                        const double base = 0.02 + double(b) * span;
+                        body_progress = [&, b, base, span](SelfCalibProgress p) {
+                            p.progress = std::clamp(base + p.progress * span, 0.0, 0.92);
+                            if (bodies.size() > 1) {
+                                p.message = std::format("Body {}/{}: {}", b + 1, bodies.size(), p.message);
+                            }
+                            startup_progress(p);
+                        };
+                    }
+                    bool ok = false;
+                    std::string last_error;
+                    for (const size_t cidx : candidates) {
+                        if (stop.stop_requested())
+                            throw std::runtime_error("Self-calibration cancelled");
+                        auto calibration_options = options;
+                        calibration_options.video = clip_entries[cidx].path;
+                        calibration_options.videos = {clip_entries[cidx].path};
+                        // Track from the requested range, but use the full selected clip
+                        // for calibration when tracking starts in a later clip or calibrating
+                        // multiple physical bodies.
+                        if (decode_clip_index > 0 || cidx != decode_clip_index || bodies.size() > 1) {
+                            calibration_options.start_timestamp = 0.0;
+                            calibration_options.range = {};
+                        }
+                        try {
+                            auto self_cal = selfCalibrateDualFisheyeRig(
+                                calibration_options, *clip_entries[cidx].metadata, stop, body_progress);
+                            body.cameras = std::move(self_cal.cameras);
+                            body.self_calib_report = std::move(self_cal.report);
+                            body.calibration_source =
+                                "Self-calibrated dual-fisheye rig (" + body.self_calib_report.mode + ")";
+                            ok = true;
+                            break;
+                        } catch (const std::exception& err) {
+                            last_error = err.what();
+                            if (stop.stop_requested())
+                                throw;
+                            if (candidates.size() > 1 || bodies.size() > 1) {
+                                LOG_WARN("Self-calibration failed on clip {} for rig body {}: {}",
+                                         cidx + 1, b, err.what());
+                            }
+                        }
+                    }
+                    if (ok) {
+                        calibrated_bodies.push_back(b);
+                    } else if (bodies.size() > 1) {
+                        pending_fallback_bodies.push_back(b);
+                    } else {
+                        throw std::runtime_error(last_error.empty() ? "Dual-fisheye self-calibration failed" : last_error);
+                    }
+                }
+                for (const size_t b : pending_fallback_bodies) {
+                    auto& body = bodies[b];
+                    const auto& target_clip = clip_entries[body.clip_indices.front()];
+                    auto clip_camera_type = [](const ClipEntry& e) -> std::string {
+                        if (e.metadata && e.metadata->insta360 && e.metadata->insta360->maker)
+                            return e.metadata->insta360->maker->camera_type;
+                        if (e.metadata && !e.metadata->dji_osmo.empty())
+                            return e.metadata->dji_osmo.front().product;
+                        return {};
+                    };
+                    const std::string target_type = clip_camera_type(target_clip);
+                    bool matched_donor = false;
+                    for (const size_t donor_idx : calibrated_bodies) {
+                        const auto& donor = bodies[donor_idx];
+                        const auto& donor_clip = clip_entries[donor.clip_indices.front()];
+                        const std::string donor_type = clip_camera_type(donor_clip);
+                        if (donor_clip.track_width == target_clip.track_width &&
+                            donor_clip.track_height == target_clip.track_height &&
+                            (target_type.empty() || donor_type.empty() || target_type == donor_type)) {
+                            body.cameras = donor.cameras;
+                            body.self_calib_report = donor.self_calib_report;
+                            body.self_calib_report.written_rig_json.clear();
+                            body.calibration_source =
+                                "Shared bootstrap + per-body post-SLAM dual-fisheye calibration";
+                            LOG_WARN("Falling back to body {} bootstrap calibration for body {} (post-SLAM map polish will refine body {} independently)",
+                                     donor_idx, b, b);
+                            matched_donor = true;
+                            break;
+                        }
+                    }
+                    if (!matched_donor) {
+                        throw std::runtime_error(
+                            std::format("Dual-fisheye self-calibration failed for camera body {}", b));
+                    }
+                }
+                calibration_source =
+                    bodies.size() > 1
+                        ? std::format("Per-body self-calibrated dual-fisheye rigs ({} bodies)", bodies.size())
+                        : bodies[0].calibration_source;
+            } else {
+                RigBodyState body;
+                if (vi_mcap_fully_calibrated && !has_rig_file && options.calibration.empty()) {
+                    body.cameras = loadRecordingRigConfiguration(*primary_meta, {}, options.processing_width);
+                    body.calibration_source = "Embedded visual-inertial MCAP dual-fisheye calibration";
+                } else {
+                    if (startup_progress) {
+                        startup_progress(SelfCalibProgress{
+                            .state = "Opening rig",
+                            .message = "Loading both lenses and rig calibration",
+                            .progress = 0.25,
+                        });
+                    }
+                    body.cameras = loadRecordingRigConfiguration(*primary_meta, calibration_path, options.processing_width);
+                    body.calibration_source =
+                        "Embedded per-lens intrinsics; fixed rig file: " + calibration_path.filename().string();
+                }
+                std::unordered_set<uint64_t> distinct_keys;
+                for (size_t i = 0; i < clip_entries.size(); ++i) {
+                    clip_entries[i].body_index = 0;
+                    body.clip_indices.push_back(i);
+                    distinct_keys.insert(
+                        rigClipBodyKey(*clip_entries[i].metadata, clip_entries[i].track_width, clip_entries[i].track_height));
+                }
+                if (distinct_keys.size() > 1) {
+                    LOG_WARN("Fixed rig calibration applied to {} clips across {} distinct physical camera bodies; "
+                             "omit explicit rig calibration to enable per-body self-calibration",
+                             clip_entries.size(), distinct_keys.size());
+                }
+                calibration_source = body.calibration_source;
+                bodies.push_back(std::move(body));
             }
-            gravity.source = "No supported A1 raw accelerometer data";
-            cameras.canonical_features = true;
+
             base_reader_options.processing_width_per_camera = options.processing_width;
             base_reader_options.decoding.decoder = options.decoder == "software" ? VideoDecoder::Software : options.decoder == "nvdec" ? VideoDecoder::NVDEC
                                                                                                                                        : VideoDecoder::Auto;
@@ -806,20 +1043,12 @@ namespace lfs::slam {
             base_reader_options.decoding.color_matrix = options.color_matrix == "bt709" ? VideoColorMatrix::BT709 : options.color_matrix == "bt601" ? VideoColorMatrix::BT601
                                                                                                                                                     : VideoColorMatrix::SoftwareDefault;
 
-            const auto resolve_clip_entry = [&](size_t idx, std::shared_ptr<const RecordingMetadata> clip_meta,
-                                                double offset, size_t start_frame) {
-                ClipEntry entry;
-                entry.path = clip_paths[idx];
-                entry.start_offset = offset;
-                entry.start_frame = start_frame;
-                entry.metadata = std::move(clip_meta);
+            for (size_t i = 0; i < clip_entries.size(); ++i) {
+                auto& entry = clip_entries[i];
+                auto& body = bodies[entry.body_index];
                 const auto& tracks = entry.metadata->report.at("video_tracks");
-                if (tracks.size() != 2) {
-                    throw std::runtime_error("Multi-video rig SLAM requires 2 video streams per recording ('" +
-                                             entry.path.filename().string() + "')");
-                }
                 for (unsigned lens = 0; lens < 2; ++lens) {
-                    int stream_idx = cameras.cameras[lens].video_stream_index;
+                    int stream_idx = body.cameras.cameras[lens].video_stream_index;
                     const nlohmann::json* matched = nullptr;
                     for (const auto& track : tracks) {
                         if (track.at("stream_index").get<int>() == stream_idx) {
@@ -832,67 +1061,56 @@ namespace lfs::slam {
                         stream_idx = matched->at("stream_index").get<int>();
                     }
                     entry.stream_indices[lens] = stream_idx;
-                    if (idx == 0) {
-                        source_width[lens] = cameras.cameras[lens].calibration.width;
-                        source_height[lens] = cameras.cameras[lens].calibration.height;
+                    if (body.source_width[lens] == 0 || body.source_height[lens] == 0) {
+                        body.source_width[lens] = body.cameras.cameras[lens].calibration.width;
+                        body.source_height[lens] = body.cameras.cameras[lens].calibration.height;
                         if (matched->contains("width") && matched->contains("height")) {
                             const int tw = matched->at("width").get<int>();
                             const int th = matched->at("height").get<int>();
                             if (tw > 0 && th > 0) {
-                                source_width[lens] = tw;
-                                source_height[lens] = th;
+                                body.source_width[lens] = tw;
+                                body.source_height[lens] = th;
                             }
                         }
                     } else if (matched->contains("width") && matched->contains("height")) {
                         const int tw = matched->at("width").get<int>();
                         const int th = matched->at("height").get<int>();
-                        if (tw > 0 && th > 0 && (tw != source_width[lens] || th != source_height[lens])) {
+                        if (tw > 0 && th > 0 &&
+                            (tw != body.source_width[lens] || th != body.source_height[lens])) {
                             throw std::runtime_error(std::format(
                                 "Multi-video dual-fisheye rig SLAM requires matching lens resolution across clips "
                                 "('{}' lens {} is {}x{}, expected {}x{})",
                                 entry.path.filename().string(), lens + 1, tw, th,
-                                source_width[lens], source_height[lens]));
+                                body.source_width[lens], body.source_height[lens]));
                         }
                     }
                 }
-                const auto& tl = shared_timeline[idx];
-                entry.duration = tl.duration;
-                entry.fps = tl.fps;
-                entry.frame_count = tl.frame_count;
-                if (idx == 0)
-                    source_frame_rate = entry.fps;
-                appendA1GravitySamples(gravity, *entry.metadata, entry.start_offset);
-                return entry;
-            };
-
-            double total_duration = 0.0;
-            size_t total_frames = 0;
-            clip_entries.reserve(clip_paths.size());
-            for (size_t i = 0; i < clip_paths.size(); ++i) {
-                auto clip_meta = i == decode_clip_index
-                                     ? std::shared_ptr<const RecordingMetadata>(primary_meta)
-                                     : std::make_shared<const RecordingMetadata>(
-                                           readRecordingMetadata(clip_paths[i], options.camera_vendor, stop));
-                auto entry = resolve_clip_entry(i, std::move(clip_meta), total_duration, total_frames);
-                total_duration += entry.duration;
-                total_frames += entry.frame_count;
-                clip_entries.push_back(std::move(entry));
             }
-            for (unsigned lens = 0; lens < 2; ++lens) {
-                if (cameras.uses_camera(lens)) {
-                    native_colmap[lens] = rigLensToNativeColmapCamera(
-                        cameras.cameras[lens], source_width[lens], source_height[lens]);
-                    LOG_INFO("Rig lens {} native COLMAP model: id={} {}x{} fit_rms={:.3f}px max={:.3f}px limit={:.1f}deg",
-                             lens, native_colmap[lens].model_id, native_colmap[lens].width,
-                             native_colmap[lens].height, native_colmap[lens].rms_error_px,
-                             native_colmap[lens].max_error_px, native_colmap[lens].radial_limit_deg);
+
+            live_depth_enabled = liveDepthInventoryEnabled(options);
+            std::vector<rig::RigFrontendOptions> all_body_cams;
+            all_body_cams.reserve(bodies.size());
+            for (size_t b = 0; b < bodies.size(); ++b) {
+                auto& body = bodies[b];
+                body.cameras.canonical_features = true;
+                for (unsigned lens = 0; lens < 2; ++lens) {
+                    if (body.cameras.uses_camera(lens)) {
+                        body.native_colmap[lens] = rigLensToNativeColmapCamera(
+                            body.cameras.cameras[lens], body.source_width[lens], body.source_height[lens]);
+                        LOG_INFO("Rig body {} lens {} native COLMAP model: id={} {}x{} fit_rms={:.3f}px max={:.3f}px limit={:.1f}deg",
+                                 b, lens, body.native_colmap[lens].model_id, body.native_colmap[lens].width,
+                                 body.native_colmap[lens].height, body.native_colmap[lens].rms_error_px,
+                                 body.native_colmap[lens].max_error_px, body.native_colmap[lens].radial_limit_deg);
+                    }
                 }
+                all_body_cams.push_back(body.cameras);
             }
             duration = total_duration;
             if (!std::isfinite(duration) || duration <= 0.0 || options.start_timestamp >= duration)
                 throw std::invalid_argument("Rig start time must precede the end of both video streams");
 
             tracker_clip_index = decode_clip_index;
+            active_body_index = clip_entries[decode_clip_index].body_index;
             openClipReader(decode_clip_index, clip_entries[decode_clip_index].start_offset);
             const double local_seek = std::max(0.0, initial_seek_time - clip_entries[decode_clip_index].start_offset);
             if (local_seek > 0.0 && !options.realtime)
@@ -906,15 +1124,19 @@ namespace lfs::slam {
                     .progress = 0.94,
                 });
             }
-            frontend = std::make_unique<rig::RigFrontend>(cameras);
-            tracker = std::make_unique<Tracker>(cameras, options, stop, *clip_entries[decode_clip_index].metadata);
+            for (auto& body : bodies)
+                body.frontend = std::make_unique<rig::RigFrontend>(body.cameras);
+            tracker = std::make_unique<Tracker>(
+                all_body_cams, active_body_index, options, stop, *clip_entries[decode_clip_index].metadata);
             if (decode_clip_index > 0) {
                 tracker->beginNewClip(static_cast<uint32_t>(decode_clip_index), nullptr,
                                       clip_entries[decode_clip_index].start_offset,
-                                      clip_entries[decode_clip_index].metadata.get());
+                                      clip_entries[decode_clip_index].metadata.get(),
+                                      active_body_index);
             }
-            if (liveDepthInventoryEnabled(options)) {
-                depth_projector = std::make_unique<RigDepthProjector>(cameras, options.rig_face_size);
+            if (live_depth_enabled) {
+                for (auto& body : bodies)
+                    body.depth_projector = std::make_unique<RigDepthProjector>(body.cameras, options.rig_face_size);
                 depth_rgb_directory = options.work_directory.empty()
                                           ? lfs::core::native_fs::temp_directory_path() /
                                                 std::format("lfs_slam_depth_rgb_{:x}", reinterpret_cast<uintptr_t>(this))
@@ -927,47 +1149,62 @@ namespace lfs::slam {
                 jpeg_worker = std::jthread([this] { jpegLoop(); });
             }
         }
-        unsigned primaryLens() const { return cameras.single_lens >= 0 ? unsigned(cameras.single_lens) : 0; }
-        size_t activeLenses() const { return cameras.single_lens >= 0 ? 1 : 2; }
+        uint8_t bodyIndexForPair(const uint64_t pair_index) const {
+            if (bodies.size() <= 1)
+                return 0;
+            if (const auto it = pair_body_index.find(pair_index); it != pair_body_index.end())
+                return it->second;
+            return active_body_index;
+        }
+        RigBodyState& activeBody() { return bodies[active_body_index]; }
+        const RigBodyState& activeBody() const { return bodies[active_body_index]; }
+        const RigBodyState& bodyForPair(const uint64_t pair_index) const {
+            return bodies[bodyIndexForPair(pair_index)];
+        }
+        unsigned primaryLens() const { return activeBody().primaryLens(); }
         void refreshNativeCalibration() {
-            for (unsigned lens = 0; lens < 2; ++lens) {
-                if (!cameras.uses_camera(lens))
-                    continue;
-                native_colmap[lens] = rigLensToNativeColmapCamera(
-                    cameras.cameras[lens], source_width[lens], source_height[lens]);
-                LOG_INFO("Refined rig lens {} native COLMAP model: id={} {}x{} fit_rms={:.3f}px max={:.3f}px limit={:.1f}deg",
-                         lens, native_colmap[lens].model_id, native_colmap[lens].width,
-                         native_colmap[lens].height, native_colmap[lens].rms_error_px,
-                         native_colmap[lens].max_error_px, native_colmap[lens].radial_limit_deg);
-                if (native_valid_masks_built[lens]) {
-                    native_valid_masks[lens] = buildNativeLensValidMask(
-                        cameras.cameras[lens], source_width[lens], source_height[lens],
-                        native_mask_sample_rgb[lens]);
+            for (size_t b = 0; b < bodies.size(); ++b) {
+                auto& body = bodies[b];
+                for (unsigned lens = 0; lens < 2; ++lens) {
+                    if (!body.cameras.uses_camera(lens))
+                        continue;
+                    body.native_colmap[lens] = rigLensToNativeColmapCamera(
+                        body.cameras.cameras[lens], body.source_width[lens], body.source_height[lens]);
+                    LOG_INFO("Refined rig body {} lens {} native COLMAP model: id={} {}x{} fit_rms={:.3f}px max={:.3f}px limit={:.1f}deg",
+                             b, lens, body.native_colmap[lens].model_id, body.native_colmap[lens].width,
+                             body.native_colmap[lens].height, body.native_colmap[lens].rms_error_px,
+                             body.native_colmap[lens].max_error_px, body.native_colmap[lens].radial_limit_deg);
+                    if (body.native_valid_masks_built[lens]) {
+                        body.native_valid_masks[lens] = buildNativeLensValidMask(
+                            body.cameras.cameras[lens], body.source_width[lens], body.source_height[lens],
+                            body.native_mask_sample_rgb[lens]);
+                    }
                 }
             }
             for (auto& [pair_index, pair] : keyframes) {
+                const auto& body = bodyForPair(pair_index);
                 for (unsigned lens = 0; lens < 2; ++lens) {
-                    if (!cameras.uses_camera(lens))
+                    if (!body.cameras.uses_camera(lens))
                         continue;
-                    const auto updated = cameraSample({}, cameras.cameras[lens], lens, pair[lens].id);
+                    const auto updated = cameraSample({}, body.cameras.cameras[lens], lens, pair[lens].id);
                     pair[lens].fx = updated.fx;
                     pair[lens].fy = updated.fy;
                     pair[lens].cx = updated.cx;
                     pair[lens].cy = updated.cy;
-                    if (native_colmap[lens].model_id > 0 && !native_colmap[lens].params.empty()) {
-                        pair[lens].colmap_model_id = native_colmap[lens].model_id;
-                        pair[lens].colmap_params = native_colmap[lens].params;
-                        pair[lens].colmap_width = native_colmap[lens].width;
-                        pair[lens].colmap_height = native_colmap[lens].height;
+                    if (body.native_colmap[lens].model_id > 0 && !body.native_colmap[lens].params.empty()) {
+                        pair[lens].colmap_model_id = body.native_colmap[lens].model_id;
+                        pair[lens].colmap_params = body.native_colmap[lens].params;
+                        pair[lens].colmap_width = body.native_colmap[lens].width;
+                        pair[lens].colmap_height = body.native_colmap[lens].height;
                     }
-                    if (pair[lens].source_mask_path.empty() && native_valid_masks_built[lens]) {
+                    if (pair[lens].source_mask_path.empty() && body.native_valid_masks_built[lens]) {
                         pair[lens].native_valid_mask =
                             (options.capture_masks && options.capture_masks->hasExternalMasksForLens(lens))
                                 ? options.capture_masks->composeNativeValidMask(
                                       lens, pair[lens].source_frame_index,
-                                      source_width[lens], source_height[lens],
-                                      native_valid_masks[lens])
-                                : native_valid_masks[lens];
+                                      body.source_width[lens], body.source_height[lens],
+                                      body.native_valid_masks[lens])
+                                : body.native_valid_masks[lens];
                     }
                 }
                 changed_display_pairs.insert(pair_index);
@@ -1085,9 +1322,10 @@ namespace lfs::slam {
                 return;
             const auto cutoff = last_keyframe_time - preview_retention_seconds;
             for (auto& [pair_index, pair] : keyframes) {
+                const auto& body = bodyForPair(pair_index);
                 for (unsigned lens = 0; lens < 2; ++lens) {
                     auto& camera = pair[lens];
-                    if (!cameras.uses_camera(lens) || camera.timestamp >= cutoff || !camera.image_rgb.is_valid())
+                    if (!body.cameras.uses_camera(lens) || camera.timestamp >= cutoff || !camera.image_rgb.is_valid())
                         continue;
                     camera.image_rgb = {};
                     changed_display_pairs.insert(pair_index);
@@ -1125,7 +1363,10 @@ namespace lfs::slam {
             }
         }
         void captureDepthExposureBody(const DepthPersistJob& job, Snapshot* jpeg_state) {
-            if (!depth_projector)
+            if (job.body_index >= bodies.size())
+                return;
+            const auto& body = bodies[job.body_index];
+            if (!body.depth_projector)
                 return;
             const auto& pose = job.pose;
             const auto& observations = job.observations;
@@ -1135,10 +1376,10 @@ namespace lfs::slam {
             std::vector<std::pair<unsigned, unsigned>> tasks;
             tasks.reserve(12);
             for (unsigned lens = 0; lens < 2; ++lens) {
-                if (!cameras.uses_camera(lens) || !job.rgb[lens].is_valid())
+                if (!body.cameras.uses_camera(lens) || !job.rgb[lens].is_valid())
                     continue;
                 for (unsigned face = 0; face < 6; ++face) {
-                    if (depth_projector->usable(lens, face))
+                    if (body.depth_projector->usable(lens, face))
                         tasks.emplace_back(lens, face);
                 }
             }
@@ -1152,9 +1393,9 @@ namespace lfs::slam {
                     for (size_t idx = range.begin(); idx < range.end(); ++idx) {
                         const auto [lens, face] = tasks[idx];
                         const auto& rectification_rgb = job.rgb[lens];
-                        auto view = depth_projector->observe(pose, lens, face, observations);
+                        auto view = body.depth_projector->observe(pose, lens, face, observations);
                         view.periodic_depth_sample = periodic_sample;
-                        depth_projector->rectify(view, rectification_rgb, job.mask[lens]);
+                        body.depth_projector->rectify(view, rectification_rgb, job.mask[lens]);
                         view.depth_image_up_available = bool(image_up);
                         view.depth_image_up_reason = image_up ? "causal_imu" : "causal_imu_unavailable";
                         if (image_up)
@@ -1189,15 +1430,17 @@ namespace lfs::slam {
         }
         void captureDepthExposure(const rig::FramePose& pose, const rig::MapSnapshot& map, Snapshot& state,
                                   bool periodic_sample) {
-            if (!depth_projector)
+            const auto& body = activeBody();
+            if (!body.depth_projector)
                 return;
             DepthPersistJob job;
             job.pose = pose;
+            job.body_index = active_body_index;
             job.periodic = periodic_sample;
             job.map_version = state.map_version;
             job.observations = map.depth_observations;
             for (unsigned lens = 0; lens < 2; ++lens)
-                if (cameras.uses_camera(lens)) {
+                if (body.cameras.uses_camera(lens)) {
                     job.rgb[lens] = frame.cameras[lens].rgb.cpu().contiguous();
                     if (frame.cameras[lens].mask.is_valid())
                         job.mask[lens] = frame.cameras[lens].mask;
@@ -1220,7 +1463,7 @@ namespace lfs::slam {
             const auto capture_plan = rigPlanDepthCapture(
                 {tracked.initialized, tracked.lost, tracked.last_frame_was_keyframe, frame.timestamp,
                  frame.pair_index, last_keyframe_time, last_depth_time, captured_depth_pairs.contains(frame.pair_index),
-                 keyframes.contains(frame.pair_index), bool(depth_projector), tracked.pose_valid},
+                 keyframes.contains(frame.pair_index), live_depth_enabled, tracked.pose_valid},
                 options.rig_display_interval_s);
             const double effective_bulk_interval = std::max(options.bulk_publish_interval, 4.0 * last_bulk_duration_s);
             const bool bulk = force || !state.points.is_valid() ||
@@ -1229,7 +1472,7 @@ namespace lfs::slam {
                                frame.pair_index >= last_bulk_pair + 6);
             const bool loop_changed = state.loop_closures != last_depth_sync_loops;
             const bool depth_sync_due =
-                force || (bulk && !options.no_dense && depth_projector &&
+                force || (bulk && !options.no_dense && live_depth_enabled &&
                           (last_depth_sync == Clock::time_point{} || loop_changed || elapsed(last_depth_sync) >= 3.0));
             const bool snapshot_due = force || options.sparse_publish_interval == 0 ||
                                       last_sparse_publish == Clock::time_point{} ||
@@ -1248,7 +1491,7 @@ namespace lfs::slam {
             }
             phase_begin = Clock::now();
             const auto& recent = map.poses;
-            const bool track_depth_dirty_poses = bulk && !options.no_dense && depth_projector;
+            const bool track_depth_dirty_poses = bulk && !options.no_dense && live_depth_enabled;
             if (track_depth_dirty_poses && !force)
                 pending_depth_pose_pairs.reserve(pending_depth_pose_pairs.size() + recent.size());
             for (const auto& pose : recent) {
@@ -1260,7 +1503,7 @@ namespace lfs::slam {
                 }
             }
             std::unique_lock inventory_lock(inventory_mutex, std::defer_lock);
-            const bool update_inventory_poses = depth_projector && bulk;
+            const bool update_inventory_poses = live_depth_enabled && bulk;
             if (update_inventory_poses)
                 inventory_lock.lock();
             const bool incremental_poses = bulk && !map.poses_complete;
@@ -1286,6 +1529,11 @@ namespace lfs::slam {
                         return !authoritative_pairs.contains(uint64_t(entry.first / 12));
                     });
                 }
+                if (bodies.size() > 1) {
+                    std::erase_if(pair_body_index, [&](const auto& entry) {
+                        return !authoritative_pairs.contains(entry.first);
+                    });
+                }
             }
             std::shared_ptr<RevisionedBuffer<TrackedCameraPose>> history;
             if (bulk) {
@@ -1294,7 +1542,9 @@ namespace lfs::slam {
                               : std::make_shared<RevisionedBuffer<TrackedCameraPose>>();
             }
             for (const auto& pose : recent) {
-                auto primary = cameraSample(pose, cameras.cameras[primaryLens()], primaryLens(), static_cast<uint32_t>(pose.pair_index));
+                const auto& pose_body = bodyForPair(pose.pair_index);
+                const unsigned pose_primary_lens = pose_body.primaryLens();
+                auto primary = cameraSample(pose, pose_body.cameras.cameras[pose_primary_lens], pose_primary_lens, static_cast<uint32_t>(pose.pair_index));
                 if (history) {
                     const auto* old = history->find(primary.id);
                     primary.starts_segment = old ? old->starts_segment
@@ -1319,9 +1569,9 @@ namespace lfs::slam {
                 }
                 if (const auto it = keyframes.find(pose.pair_index); it != keyframes.end()) {
                     for (unsigned lens = 0; lens < 2; ++lens) {
-                        if (!cameras.uses_camera(lens))
+                        if (!pose_body.cameras.uses_camera(lens))
                             continue;
-                        const auto corrected = cameraSample(pose, cameras.cameras[lens], lens, it->second[lens].id);
+                        const auto corrected = cameraSample(pose, pose_body.cameras.cameras[lens], lens, it->second[lens].id);
                         if (it->second[lens].rotation != corrected.rotation || it->second[lens].center != corrected.center) {
                             changed_display_pairs.insert(pose.pair_index);
                         }
@@ -1330,10 +1580,10 @@ namespace lfs::slam {
                         it->second[lens].pair_index = pose.pair_index;
                     }
                 }
-                if (update_inventory_poses) {
+                if (update_inventory_poses && pose_body.depth_projector) {
                     auto depth_view = depth_views.lower_bound(uint32_t(pose.pair_index * 12));
                     while (depth_view != depth_views.end() && depth_view->first / 12 == pose.pair_index) {
-                        depth_projector->updatePose(depth_view->second, pose);
+                        pose_body.depth_projector->updatePose(depth_view->second, pose);
                         ++depth_view;
                     }
                 }
@@ -1384,7 +1634,7 @@ namespace lfs::slam {
                 delayed_anchor_imported = delayed_anchor_rejected_mask = delayed_anchor_rejected_duplicate =
                     delayed_anchor_rejected_erased = delayed_anchor_rejected_wrong_view = 0;
                 delayed_anchor_rejected_geometry = 0;
-                if (!options.no_dense && depth_projector && depth_sync_due) {
+                if (!options.no_dense && live_depth_enabled && depth_sync_due) {
                     std::lock_guard lock(inventory_mutex);
                     if (!depth_views.empty()) {
                         std::unordered_map<uint64_t, Eigen::Vector3d> positions;
@@ -1740,7 +1990,8 @@ namespace lfs::slam {
                                             if (view.depth_valid_mask.is_valid() &&
                                                 !view.depth_valid_mask.ptr<uint8_t>()[size_t(pixel_y) * view.image_width + pixel_x])
                                                 continue;
-                                            if (!rigProjectedAnchorInPhysicalDomain(view, cameras.cameras[view.lens_index], world))
+                                            const auto& view_body = bodyForPair(pair);
+                                            if (!rigProjectedAnchorInPhysicalDomain(view, view_body.cameras.cameras[view.lens_index], world))
                                                 continue;
                                             if (visibility.occluder(world))
                                                 continue;
@@ -1799,7 +2050,7 @@ namespace lfs::slam {
                         // Display pairs and source timestamps have the same order.
                         auto first = lower == -std::numeric_limits<double>::infinity() ? keyframes.begin()
                                                                                        : keyframes.lower_bound(covisibility_times.at(lower));
-                        for (; first != keyframes.end() && first->second[primaryLens()].timestamp <= upper; ++first)
+                        for (; first != keyframes.end() && first->second[bodyForPair(first->first).primaryLens()].timestamp <= upper; ++first)
                             changed_display_pairs.insert(first->first);
                     };
                     std::vector<uint64_t> removed = map.removed_graph_pairs;
@@ -1865,46 +2116,47 @@ namespace lfs::slam {
                     ++depth_exposures_skipped_duplicate;
                 }
                 if (capture_plan.update_display) {
+                    auto& body = activeBody();
                     std::array<CameraSample, 2> pair;
                     for (unsigned lens = 0; lens < 2; ++lens) {
-                        if (!cameras.uses_camera(lens))
+                        if (!body.cameras.uses_camera(lens))
                             continue;
-                        pair[lens] = cameraSample(pose, cameras.cameras[lens], lens, static_cast<uint32_t>(frame.pair_index * 2 + lens));
+                        pair[lens] = cameraSample(pose, body.cameras.cameras[lens], lens, static_cast<uint32_t>(frame.pair_index * 2 + lens));
                         pair[lens].source_pts = frame.cameras[lens].source_pts;
                         pair[lens].source_video_index = frame.source_video_index;
                         pair[lens].source_frame_index = frame.source_frame_index;
                         pair[lens].source_video_path = frame.source_video_path;
                         pair[lens].source_local_timestamp = frame.source_local_timestamp;
-                        pair[lens].source_image_width = source_width[lens];
-                        pair[lens].source_image_height = source_height[lens];
+                        pair[lens].source_image_width = body.source_width[lens];
+                        pair[lens].source_image_height = body.source_height[lens];
                         const auto& active_clip_streams =
                             frame.source_video_index < clip_entries.size()
                                 ? clip_entries[frame.source_video_index].stream_indices
-                                : std::array<int, 2>{cameras.cameras[0].video_stream_index, cameras.cameras[1].video_stream_index};
+                                : std::array<int, 2>{body.cameras.cameras[0].video_stream_index, body.cameras.cameras[1].video_stream_index};
                         pair[lens].video_stream_index = active_clip_streams[lens];
                         pair[lens].source_image_path = frame.cameras[lens].source_image_path;
                         pair[lens].source_mask_path = frame.cameras[lens].source_mask_path;
-                        if (native_colmap[lens].model_id > 0 && !native_colmap[lens].params.empty()) {
-                            pair[lens].colmap_model_id = native_colmap[lens].model_id;
-                            pair[lens].colmap_params = native_colmap[lens].params;
-                            pair[lens].colmap_width = native_colmap[lens].width;
-                            pair[lens].colmap_height = native_colmap[lens].height;
+                        if (body.native_colmap[lens].model_id > 0 && !body.native_colmap[lens].params.empty()) {
+                            pair[lens].colmap_model_id = body.native_colmap[lens].model_id;
+                            pair[lens].colmap_params = body.native_colmap[lens].params;
+                            pair[lens].colmap_width = body.native_colmap[lens].width;
+                            pair[lens].colmap_height = body.native_colmap[lens].height;
                         }
                         if (pair[lens].source_mask_path.empty()) {
-                            if (!native_valid_masks_built[lens] && frame.cameras[lens].rgb.is_valid()) {
-                                native_mask_sample_rgb[lens] = frame.cameras[lens].rgb.cpu().contiguous();
-                                native_valid_masks[lens] = buildNativeLensValidMask(
-                                    cameras.cameras[lens], source_width[lens], source_height[lens],
-                                    native_mask_sample_rgb[lens]);
-                                native_valid_masks_built[lens] = true;
+                            if (!body.native_valid_masks_built[lens] && frame.cameras[lens].rgb.is_valid()) {
+                                body.native_mask_sample_rgb[lens] = frame.cameras[lens].rgb.cpu().contiguous();
+                                body.native_valid_masks[lens] = buildNativeLensValidMask(
+                                    body.cameras.cameras[lens], body.source_width[lens], body.source_height[lens],
+                                    body.native_mask_sample_rgb[lens]);
+                                body.native_valid_masks_built[lens] = true;
                             }
                             core::Tensor composed_mask =
                                 (options.capture_masks && options.capture_masks->hasExternalMasksForLens(lens))
                                     ? options.capture_masks->composeNativeValidMask(
                                           lens, frame.source_frame_index,
-                                          source_width[lens], source_height[lens],
-                                          native_valid_masks[lens])
-                                    : native_valid_masks[lens];
+                                          body.source_width[lens], body.source_height[lens],
+                                          body.native_valid_masks[lens])
+                                    : body.native_valid_masks[lens];
                             if (options.auto_dynamic_mask && frame.cameras[lens].mask.is_valid() &&
                                 frame.cameras[lens].mask.device() == core::Device::CPU &&
                                 frame.cameras[lens].mask.dtype() == core::DataType::UInt8 &&
@@ -1912,8 +2164,8 @@ namespace lfs::slam {
                                 const auto& dyn = frame.cameras[lens].mask;
                                 const int dh = static_cast<int>(dyn.shape()[0]);
                                 const int dw = static_cast<int>(dyn.shape()[1]);
-                                const int nw = source_width[lens] > 0 ? source_width[lens] : dw;
-                                const int nh = source_height[lens] > 0 ? source_height[lens] : dh;
+                                const int nw = body.source_width[lens] > 0 ? body.source_width[lens] : dw;
+                                const int nh = body.source_height[lens] > 0 ? body.source_height[lens] : dh;
                                 const uint8_t* dptr = dyn.ptr<uint8_t>();
                                 const size_t dyn_px = static_cast<size_t>(dw) * static_cast<size_t>(dh);
                                 bool dyn_has_masked = false;
@@ -1977,8 +2229,8 @@ namespace lfs::slam {
                         const bool already_native_video =
                             pair[lens].source_image_path.empty() &&
                             frame.cameras[lens].rgb.is_valid() &&
-                            int(frame.cameras[lens].rgb.shape()[1]) >= source_width[lens] &&
-                            int(frame.cameras[lens].rgb.shape()[0]) >= source_height[lens];
+                            int(frame.cameras[lens].rgb.shape()[1]) >= body.source_width[lens] &&
+                            int(frame.cameras[lens].rgb.shape()[0]) >= body.source_height[lens];
                         if (!options.camera_image_directory.empty() && already_native_video) {
                             const std::string fname =
                                 clip_entries.size() > 1
@@ -2106,24 +2358,27 @@ namespace lfs::slam {
                 std::vector<CameraSample> samples;
                 const bool rebuild = pruned_keyframes || !state.keyframe_samples;
                 if (rebuild) {
-                    samples.reserve(keyframes.size() * activeLenses());
-                    for (const auto& [id, pair] : keyframes)
+                    samples.reserve(keyframes.size() * 2);
+                    for (const auto& [id, pair] : keyframes) {
+                        const auto& body = bodyForPair(id);
                         for (unsigned lens = 0; lens < 2; ++lens)
-                            if (cameras.uses_camera(lens)) {
+                            if (body.cameras.uses_camera(lens)) {
                                 auto sample = pair[lens];
                                 sample.pair_index = id;
                                 annotate(sample);
                                 samples.push_back(std::move(sample));
                             }
+                    }
                     updateKeyframeSamples(state, std::move(samples));
                 } else {
-                    samples.reserve(changed_display_pairs.size() * activeLenses());
+                    samples.reserve(changed_display_pairs.size() * 2);
                     for (const auto id : changed_display_pairs) {
                         const auto found = keyframes.find(id);
                         if (found == keyframes.end())
                             continue;
+                        const auto& body = bodyForPair(id);
                         for (unsigned lens = 0; lens < 2; ++lens)
-                            if (cameras.uses_camera(lens)) {
+                            if (body.cameras.uses_camera(lens)) {
                                 auto sample = found->second[lens];
                                 sample.pair_index = id;
                                 annotate(sample);
@@ -2152,17 +2407,18 @@ namespace lfs::slam {
                 state.cameras.clear();
             }
             if (tracked.initialized && tracked.pose_valid) {
+                const auto& body = activeBody();
                 const rig::FramePose pose{frame.pair_index, frame.timestamp, tracked.rotation, tracked.center};
                 // The primary lens remains last for the existing viewport pose queue.
                 for (int lens = 1; lens >= 0; --lens) {
-                    if (!cameras.uses_camera(lens))
+                    if (!body.cameras.uses_camera(lens))
                         continue;
-                    auto camera = cameraSample(pose, cameras.cameras[lens], lens, UINT32_MAX - lens);
-                    if (native_colmap[lens].model_id > 0 && !native_colmap[lens].params.empty()) {
-                        camera.colmap_model_id = native_colmap[lens].model_id;
-                        camera.colmap_params = native_colmap[lens].params;
-                        camera.colmap_width = native_colmap[lens].width;
-                        camera.colmap_height = native_colmap[lens].height;
+                    auto camera = cameraSample(pose, body.cameras.cameras[lens], lens, UINT32_MAX - lens);
+                    if (body.native_colmap[lens].model_id > 0 && !body.native_colmap[lens].params.empty()) {
+                        camera.colmap_model_id = body.native_colmap[lens].model_id;
+                        camera.colmap_params = body.native_colmap[lens].params;
+                        camera.colmap_width = body.native_colmap[lens].width;
+                        camera.colmap_height = body.native_colmap[lens].height;
                     }
                     camera.image_rgb = frame.cameras[lens].preview_rgb;
                     state.cameras.push_back(std::move(camera));
@@ -2311,6 +2567,7 @@ namespace lfs::slam {
                 p.auto_masker.reset();
             }
             prepared.clip_id = static_cast<uint32_t>(p.decode_clip_index);
+            prepared.rig_body_index = entry.body_index;
             prepared.clip_time_offset = p.active_clip_offset;
             prepared.clip_metadata = entry.metadata;
             p.last_emitted_pair_index = prepared.frame.pair_index;
@@ -2318,8 +2575,9 @@ namespace lfs::slam {
             p.has_emitted_pair = true;
             break;
         }
-        // Detect circular fisheye aperture edge across the first several frames per lens so a single
+        // Detect circular fisheye aperture edge across the first several frames per body/lens so a single
         // dark or flared frame 0 never locks an undersized or missing mask for the entire session.
+        auto& decode_body = p.bodies[prepared.rig_body_index];
         for (unsigned lens = 0; lens < 2; ++lens) {
             auto& cam = prepared.frame.cameras[lens];
             if (!cam.rgb.is_valid() || cam.rgb.ndim() != 3 || cam.rgb.shape()[2] != 3 ||
@@ -2327,9 +2585,9 @@ namespace lfs::slam {
                 continue;
             const int mh = static_cast<int>(cam.rgb.shape()[0]);
             const int mw = static_cast<int>(cam.rgb.shape()[1]);
-            if (!p.tracking_aperture_masks_built[lens]) {
+            if (!decode_body.tracking_aperture_masks_built[lens]) {
                 constexpr int kMaxApertureProbes = 5;
-                ++p.tracking_aperture_mask_probes[lens];
+                ++decode_body.tracking_aperture_mask_probes[lens];
                 const auto cpu = cam.rgb.device() == core::Device::CPU ? cam.rgb.contiguous() : cam.rgb.cpu().contiguous();
                 const uint8_t* ptr = cpu.ptr<uint8_t>();
                 auto patch_max = [&](int x0, int y0) {
@@ -2343,7 +2601,7 @@ namespace lfs::slam {
                     }
                     return mx;
                 };
-                const auto& lcam = p.cameras.cameras[lens];
+                const auto& lcam = decode_body.cameras.cameras[lens];
                 const Eigen::Vector2d p0 = lcam.image.forward(lcam.calibration.camera_matrix.block<2, 1>(0, 2));
                 const double cx = p0.x();
                 const double cy = p0.y();
@@ -2377,11 +2635,11 @@ namespace lfs::slam {
                         const double r95 = ray_radii[size_t(0.95 * double(ray_radii.size() - 1))];
                         const double r_keep = r95 - 0.015 * double(std::min(mw, mh));
                         if (r_keep > 32.0 && r_keep < 0.495 * std::hypot(double(mw), double(mh)))
-                            p.tracking_aperture_r_votes[lens].push_back(r_keep);
+                            decode_body.tracking_aperture_r_votes[lens].push_back(r_keep);
                     }
                 }
-                const auto& votes = p.tracking_aperture_r_votes[lens];
-                const bool finalize = (p.tracking_aperture_mask_probes[lens] >= kMaxApertureProbes) ||
+                const auto& votes = decode_body.tracking_aperture_r_votes[lens];
+                const bool finalize = (decode_body.tracking_aperture_mask_probes[lens] >= kMaxApertureProbes) ||
                                       votes.size() >= 3;
                 if (!votes.empty()) {
                     auto sorted_votes = votes;
@@ -2399,19 +2657,19 @@ namespace lfs::slam {
                             row[x] = (dx * dx + dy * dy <= r2) ? 255 : 0;
                         }
                     }
-                    p.tracking_aperture_masks[lens] = std::move(mask);
+                    decode_body.tracking_aperture_masks[lens] = std::move(mask);
                     if (finalize) {
-                        LOG_INFO("Rig lens {} tracking aperture mask active ({} votes): center=({:.1f},{:.1f}) r={:.1f}px",
-                                 lens, votes.size(), cx, cy, r_keep);
+                        LOG_INFO("Rig body {} lens {} tracking aperture mask active ({} votes): center=({:.1f},{:.1f}) r={:.1f}px",
+                                 unsigned(prepared.rig_body_index), lens, votes.size(), cx, cy, r_keep);
                     }
                 }
                 if (finalize) {
-                    p.tracking_aperture_masks_built[lens] = true;
-                    p.tracking_aperture_r_votes[lens].clear();
+                    decode_body.tracking_aperture_masks_built[lens] = true;
+                    decode_body.tracking_aperture_r_votes[lens].clear();
                 }
             }
-            if (p.tracking_aperture_masks[lens].is_valid())
-                cam.mask = p.tracking_aperture_masks[lens];
+            if (decode_body.tracking_aperture_masks[lens].is_valid())
+                cam.mask = decode_body.tracking_aperture_masks[lens];
         }
         if ((p.options.capture_masks && p.options.capture_masks->hasExternalMasks()) ||
             p.options.auto_dynamic_mask) {
@@ -2436,13 +2694,14 @@ namespace lfs::slam {
     }
     void RigTrackingPipeline::extractFeatures(PreparedRigFrame& prepared) {
         auto& p = *impl_;
+        const auto& body = p.bodies[prepared.rig_body_index];
         prepared.timing.feature_started_ns = now_ns();
-        prepared.features = p.frontend->extract(prepared.frame, p.stop);
+        prepared.features = body.frontend->extract(prepared.frame, p.stop);
         // Cross-lens stereo matching is only physically meaningful when the two lenses
         // have a non-zero calibrated baseline; concentric rigs reject all stereo pairs.
-        const Eigen::Vector3d origin0 = -p.cameras.cameras[0].R_sr.transpose() * p.cameras.cameras[0].t_sr;
-        const Eigen::Vector3d origin1 = -p.cameras.cameras[1].R_sr.transpose() * p.cameras.cameras[1].t_sr;
-        if (p.cameras.single_lens < 0 && (origin0 - origin1).norm() >= 0.10) {
+        const Eigen::Vector3d origin0 = -body.cameras.cameras[0].R_sr.transpose() * body.cameras.cameras[0].t_sr;
+        const Eigen::Vector3d origin1 = -body.cameras.cameras[1].R_sr.transpose() * body.cameras.cameras[1].t_sr;
+        if (body.cameras.single_lens < 0 && (origin0 - origin1).norm() >= 0.10) {
             const auto match_begin = Clock::now();
             prepared.cross_lens_matches = matchRigCrossLensSift(prepared.features);
             prepared.timing.cross_lens_match_ms = elapsed(match_begin) * 1000;
@@ -2462,13 +2721,17 @@ namespace lfs::slam {
     bool RigTrackingPipeline::process(PreparedRigFrame&& prepared, Snapshot& state, FrameTiming& timing) {
         auto& p = *impl_;
         p.frame = std::move(prepared.frame);
+        p.active_body_index = prepared.rig_body_index;
+        if (p.bodies.size() > 1)
+            p.pair_body_index[p.frame.pair_index] = prepared.rig_body_index;
         if (prepared.starts_new_clip) {
             p.tracker->beginNewClip(prepared.clip_id, nullptr, prepared.clip_time_offset,
-                                    prepared.clip_metadata.get());
+                                    prepared.clip_metadata.get(), prepared.rig_body_index);
             p.clip_start_pair_indices.insert(p.frame.pair_index);
             p.last_keyframe_time = -1.0;
             p.last_depth_time = -1.0;
         }
+        const auto& body = p.activeBody();
         timing = prepared.timing;
         state.lens_count = 2;
         state.duration = p.duration;
@@ -2485,20 +2748,20 @@ namespace lfs::slam {
         state.jpeg_ms = 0;
         if (p.options.depth_weights.empty())
             state.depth_message = "Surface reconstruction disabled";
-        state.image_width = p.cameras.processing_width_per_camera;
-        state.image_height = p.cameras.processing_height_per_camera;
+        state.image_width = body.cameras.processing_width_per_camera;
+        state.image_height = body.cameras.processing_height_per_camera;
         state.source_video_path = !p.frame.source_video_path.empty() ? p.frame.source_video_path : p.options.video;
         state.source_color_matrix = p.options.color_matrix;
-        state.source_image_width = p.source_width[p.primaryLens()];
-        state.source_image_height = p.source_height[p.primaryLens()];
+        const unsigned primary_lens = body.primaryLens();
+        state.source_image_width = body.source_width[primary_lens];
+        state.source_image_height = body.source_height[primary_lens];
         state.fisheye = true;
-        const unsigned primary_lens = p.primaryLens();
-        const auto primary = cameraSample({}, p.cameras.cameras[primary_lens], primary_lens, 0);
+        const auto primary = cameraSample({}, body.cameras.cameras[primary_lens], primary_lens, 0);
         state.fx = primary.fx;
         state.fy = primary.fy;
         state.cx = primary.cx;
         state.cy = primary.cy;
-        const auto& primary_native = p.native_colmap[primary_lens];
+        const auto& primary_native = body.native_colmap[primary_lens];
         if (primary_native.model_id == 5 && primary_native.params.size() >= 8) {
             state.radial_distortion = {
                 primary_native.params[4], primary_native.params[5],
@@ -2509,14 +2772,14 @@ namespace lfs::slam {
                 primary_native.params[4], primary_native.params[5],
                 primary_native.params[8], primary_native.params[9]};
             state.tangential_distortion = {primary_native.params[6], primary_native.params[7]};
-        } else if (p.cameras.cameras[primary_lens].calibration.model == rig::LensModel::ThetaPolynomial4) {
-            state.radial_distortion = p.cameras.cameras[primary_lens].calibration.theta_polynomial;
+        } else if (body.cameras.cameras[primary_lens].calibration.model == rig::LensModel::ThetaPolynomial4) {
+            state.radial_distortion = body.cameras.cameras[primary_lens].calibration.theta_polynomial;
             state.tangential_distortion = {0.0, 0.0};
         }
         const auto processing_begin = Clock::now();
         if (!prepared.features_prepared) {
             timing.feature_started_ns = now_ns();
-            prepared.features = p.frontend->extract(p.frame, p.stop);
+            prepared.features = body.frontend->extract(p.frame, p.stop);
             timing.features_ready_ns = now_ns();
         }
         const auto& features = prepared.features;
@@ -2649,34 +2912,47 @@ namespace lfs::slam {
     void RigTrackingPipeline::finish(Snapshot& state, const std::function<void()>& publish) {
         impl_->stopPersist();
         const auto refine_cb = [&](engine::SlamMap& map, engine::CameraModel& cam) -> bool {
-            const bool is_vi_rig =
-                impl_->primary_vi_mcap != nullptr && impl_->cameras.single_lens < 0 &&
-                impl_->cameras.cameras[0].calibration.model == rig::LensModel::ThetaPolynomial4 &&
-                impl_->cameras.cameras[1].calibration.model == rig::LensModel::ThetaPolynomial4;
-            if (!impl_->self_calib_report.performed && !is_vi_rig)
-                return false;
-            const bool optimize_intrinsics =
-                is_vi_rig ||
-                impl_->self_calib_report.mode == "image_sequence_fisheye" ||
-                impl_->self_calib_report.mode == "dual_fisheye_video";
-            const bool factory_priors = !impl_->self_calib_report.performed && is_vi_rig;
-            if (!refineRigCalibrationFromSlamMap(map, impl_->cameras, optimize_intrinsics,
-                                                 &impl_->self_calib_report, impl_->stop, factory_priors))
-                return false;
-            cam = engine::CameraModel::fromRig(impl_->cameras);
-            impl_->refreshNativeCalibration();
-            if (impl_->depth_projector) {
-                impl_->depth_projector =
-                    std::make_unique<RigDepthProjector>(impl_->cameras, impl_->options.rig_face_size);
-            }
-            if (!impl_->self_calib_report.written_rig_json.empty()) {
-                try {
-                    writeSelfCalibratedRigJson(impl_->self_calib_report.written_rig_json,
-                                               impl_->cameras, impl_->self_calib_report);
-                } catch (const std::exception& e) {
-                    LOG_WARN("Failed to update refined self-calibrated rig JSON: {}", e.what());
+            bool any_changed = false;
+            for (size_t b = 0; b < impl_->bodies.size(); ++b) {
+                auto& body = impl_->bodies[b];
+                const bool is_vi_rig =
+                    impl_->primary_vi_mcap != nullptr && body.cameras.single_lens < 0 &&
+                    body.cameras.cameras[0].calibration.model == rig::LensModel::ThetaPolynomial4 &&
+                    body.cameras.cameras[1].calibration.model == rig::LensModel::ThetaPolynomial4;
+                if (!body.self_calib_report.performed && !is_vi_rig)
+                    continue;
+                const bool optimize_intrinsics =
+                    is_vi_rig ||
+                    body.self_calib_report.mode == "image_sequence_fisheye" ||
+                    body.self_calib_report.mode == "dual_fisheye_video";
+                const bool factory_priors = !body.self_calib_report.performed && is_vi_rig;
+                if (!refineRigCalibrationFromSlamMap(map, body.cameras, optimize_intrinsics,
+                                                     &body.self_calib_report, impl_->stop,
+                                                     factory_priors, static_cast<uint8_t>(b))) {
+                    continue;
+                }
+                any_changed = true;
+                if (body.depth_projector) {
+                    body.depth_projector =
+                        std::make_unique<RigDepthProjector>(body.cameras, impl_->options.rig_face_size);
+                }
+                if (!body.self_calib_report.written_rig_json.empty()) {
+                    try {
+                        writeSelfCalibratedRigJson(body.self_calib_report.written_rig_json,
+                                                   body.cameras, body.self_calib_report);
+                    } catch (const std::exception& e) {
+                        LOG_WARN("Failed to update refined self-calibrated rig JSON: {}", e.what());
+                    }
                 }
             }
+            if (!any_changed)
+                return false;
+            std::vector<rig::RigFrontendOptions> all_cams;
+            all_cams.reserve(impl_->bodies.size());
+            for (const auto& body : impl_->bodies)
+                all_cams.push_back(body.cameras);
+            cam = engine::CameraModel::fromRigBodies(all_cams);
+            impl_->refreshNativeCalibration();
             return true;
         };
         impl_->tracker->finish(

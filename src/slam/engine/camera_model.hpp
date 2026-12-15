@@ -14,6 +14,7 @@
 #include <cmath>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace lfs::slam::engine {
@@ -22,7 +23,8 @@ namespace lfs::slam::engine {
     // Supports:
     //  1. Monocular cameras (Pinhole, RadialTangential, or Fisheye), optionally multi-video with
     //     multiple distinct monocular calibrations.
-    //  2. Calibrated dual-fisheye rigs (fromRig, 2 sensors using rig::LensCalibration).
+    //  2. Calibrated dual-fisheye rigs (fromRig / fromRigBodies, 2 sensors per physical body
+    //     using rig::LensCalibration; body b owns sensors {2*b, 2*b + 1}).
     //  3. Arbitrary N-camera rigid rigs (fromMultiCameraRig, N >= 1 synchronized lenses with
     //     per-sensor intrinsics and rigid extrinsics p_sensor = R_sr * p_rig + t_sr) solving one
     //     joint rigid rig pose per timestamp.
@@ -132,24 +134,40 @@ namespace lfs::slam::engine {
         }
 
         static CameraModel fromRig(const rig::RigFrontendOptions& rig_opts) {
+            return fromRigBodies({rig_opts});
+        }
+
+        // Constructs a multi-body dual-fisheye rig model where each physical body b owns
+        // sensors {2*b, 2*b + 1} with independent intrinsics and inter-lens extrinsics.
+        static CameraModel fromRigBodies(const std::vector<rig::RigFrontendOptions>& bodies) {
+            if (bodies.empty())
+                throw std::invalid_argument("Dual-fisheye rig requires at least one camera body");
+            if (bodies.size() > 127)
+                throw std::invalid_argument("Multi-body dual-fisheye rig supports at most 127 bodies");
             CameraModel m;
             m.is_rig_ = true;
             m.multi_camera_rig_ = false;
-            m.sensor_count_ = 2;
-            m.rig_ = rig_opts;
-            m.resizeSensorStorage(2);
-            for (unsigned s = 0; s < 2; ++s) {
-                const auto& cam = rig_opts.cameras[s];
-                m.width_[s] = cam.image.output_width > 0 ? cam.image.output_width : rig_opts.processing_width_per_camera;
-                m.height_[s] = cam.image.output_height > 0 ? cam.image.output_height : rig_opts.processing_height_per_camera;
-                const double fx = std::abs(cam.calibration.camera_matrix(0, 0) * cam.image.scale_x);
-                const double fy = std::abs(cam.calibration.camera_matrix(1, 1) * cam.image.scale_y);
-                m.focal_[s] = std::max(100.0, 0.5 * (fx + fy));
-                m.R_sr_[s] = cam.R_sr;
-                m.t_sr_[s] = cam.t_sr;
-                m.sensor_origin_in_rig_[s] = -cam.R_sr.transpose() * cam.t_sr;
-                m.sensor_active_[s] = rig_opts.uses_camera(s);
-                m.rig_valid_[s] = cam.calibration.valid() && cam.image.valid();
+            m.sensor_count_ = static_cast<unsigned>(bodies.size() * 2u);
+            m.rig_ = bodies[0];
+            m.rig_bodies_ = bodies;
+            m.rig_valid_.assign(m.sensor_count_, false);
+            m.resizeSensorStorage(m.sensor_count_);
+            for (size_t b = 0; b < bodies.size(); ++b) {
+                const auto& rig_opts = bodies[b];
+                for (unsigned lens = 0; lens < 2; ++lens) {
+                    const unsigned s = static_cast<unsigned>(b * 2u + lens);
+                    const auto& cam = rig_opts.cameras[lens];
+                    m.width_[s] = cam.image.output_width > 0 ? cam.image.output_width : rig_opts.processing_width_per_camera;
+                    m.height_[s] = cam.image.output_height > 0 ? cam.image.output_height : rig_opts.processing_height_per_camera;
+                    const double fx = std::abs(cam.calibration.camera_matrix(0, 0) * cam.image.scale_x);
+                    const double fy = std::abs(cam.calibration.camera_matrix(1, 1) * cam.image.scale_y);
+                    m.focal_[s] = std::max(100.0, 0.5 * (fx + fy));
+                    m.R_sr_[s] = cam.R_sr;
+                    m.t_sr_[s] = cam.t_sr;
+                    m.sensor_origin_in_rig_[s] = -cam.R_sr.transpose() * cam.t_sr;
+                    m.sensor_active_[s] = rig_opts.uses_camera(lens);
+                    m.rig_valid_[s] = cam.calibration.valid() && cam.image.valid();
+                }
             }
             return m;
         }
@@ -184,6 +202,37 @@ namespace lfs::slam::engine {
         [[nodiscard]] bool isRig() const { return is_rig_; }
         [[nodiscard]] bool isMultiCameraRig() const { return is_rig_ && multi_camera_rig_; }
         [[nodiscard]] unsigned sensorCount() const { return sensor_count_; }
+        [[nodiscard]] size_t rigBodyCount() const { return (is_rig_ && !multi_camera_rig_) ? rig_bodies_.size() : 0u; }
+        [[nodiscard]] const rig::RigFrontendOptions& rigBodyOptions(const size_t body_index) const {
+            return rig_bodies_.at(body_index);
+        }
+        [[nodiscard]] size_t rigBodyIndex(const unsigned s) const {
+            return (is_rig_ && !multi_camera_rig_ && s < sensor_count_) ? (s / 2u) : 0u;
+        }
+        [[nodiscard]] bool sameRigidBody(const unsigned s1, const unsigned s2) const {
+            if (!is_rig_ || s1 >= sensor_count_ || s2 >= sensor_count_)
+                return false;
+            return multi_camera_rig_ || (s1 / 2u) == (s2 / 2u);
+        }
+        [[nodiscard]] std::pair<unsigned, unsigned> activeSensorRange(const uint8_t camera_or_body_index) const {
+            if (!is_rig_) {
+                const unsigned s = unsigned(camera_or_body_index);
+                return {s, s + 1u};
+            }
+            if (multi_camera_rig_ || rig_bodies_.size() <= 1)
+                return {0u, sensor_count_};
+            const size_t b = std::min<size_t>(camera_or_body_index, rig_bodies_.size() - 1);
+            const unsigned base = static_cast<unsigned>(b * 2u);
+            return {base, std::min(sensor_count_, base + 2u)};
+        }
+        [[nodiscard]] unsigned primarySensor(const uint8_t camera_or_body_index) const {
+            const auto [s_begin, s_end] = activeSensorRange(camera_or_body_index);
+            for (unsigned s = s_begin; s < s_end; ++s) {
+                if (usesSensor(s))
+                    return s;
+            }
+            return s_begin;
+        }
         [[nodiscard]] unsigned effectiveSensor(unsigned obs_sensor, uint8_t mono_camera_index) const {
             return is_rig_ ? obs_sensor : unsigned(mono_camera_index);
         }
@@ -210,7 +259,7 @@ namespace lfs::slam::engine {
             return sensor_origin_in_rig_[is_rig_ ? s : 0u];
         }
         [[nodiscard]] double baseline(unsigned s1, unsigned s2) const {
-            if (!is_rig_ || s1 >= sensor_count_ || s2 >= sensor_count_)
+            if (!sameRigidBody(s1, s2))
                 return 0.0;
             return (sensor_origin_in_rig_[s1] - sensor_origin_in_rig_[s2]).norm();
         }
@@ -222,17 +271,18 @@ namespace lfs::slam::engine {
                 if (!usesSensor(i))
                     continue;
                 for (unsigned j = i + 1; j < sensor_count_; ++j) {
-                    if (!usesSensor(j))
+                    if (!usesSensor(j) || !sameRigidBody(i, j))
                         continue;
                     best = std::max(best, (sensor_origin_in_rig_[i] - sensor_origin_in_rig_[j]).norm());
                 }
             }
             return best;
         }
-        // True when an N-camera rig has >= 2 active sensors whose optical axes share
-        // an overlapping forward viewing hemisphere (dot(z_i, z_j) > 0.15, i.e. < ~81 deg),
+        // True when an N-camera rig has >= 2 active sensors on the same rigid body whose optical
+        // axes share an overlapping forward viewing hemisphere (dot(z_i, z_j) > 0.15, i.e. < ~81 deg),
         // such as stereo pairs or fanned multi-camera rigs. Back-to-back 360 dual-fisheye
-        // rigs (~180 deg apart) return false so full-sphere descriptor matching is preserved.
+        // rigs (~180 deg apart) return false even across multiple physical bodies so full-sphere
+        // cross-body descriptor matching is preserved.
         [[nodiscard]] bool hasOverlappingRigSensors() const {
             if (!is_rig_ || sensor_count_ < 2)
                 return false;
@@ -241,7 +291,7 @@ namespace lfs::slam::engine {
                     continue;
                 const Eigen::Vector3d zi = R_sr_[i].row(2).transpose();
                 for (unsigned j = i + 1; j < sensor_count_; ++j) {
-                    if (!usesSensor(j))
+                    if (!usesSensor(j) || !sameRigidBody(i, j))
                         continue;
                     const Eigen::Vector3d zj = R_sr_[j].row(2).transpose();
                     if (zi.dot(zj) > 0.15)
@@ -306,7 +356,9 @@ namespace lfs::slam::engine {
                     return std::nullopt;
                 return out / n;
             }
-            const auto& cam = rig_.cameras[s];
+            if (s >= sensor_count_ || s >= rig_valid_.size() || !rig_valid_[s] || (s / 2u) >= rig_bodies_.size())
+                return std::nullopt;
+            const auto& cam = rig_bodies_[s / 2u].cameras[s % 2u];
             return rig::unproject(cam.calibration, pixel, cam.image, cam.inverse_branch);
         }
 
@@ -335,9 +387,9 @@ namespace lfs::slam::engine {
             if (!is_rig_ || multi_camera_rig_) {
                 return projectCalibration(monoCalibration(s), monotonicLimit(s), p_s, uv, check_bounds, margin);
             }
-            if (s >= 2 || !rig_valid_[s])
+            if (s >= sensor_count_ || s >= rig_valid_.size() || !rig_valid_[s] || (s / 2u) >= rig_bodies_.size())
                 return false;
-            const auto& cam = rig_.cameras[s];
+            const auto& cam = rig_bodies_[s / 2u].cameras[s % 2u];
             const double norm = p_s.norm();
             if (!(norm > 1e-6))
                 return false;
@@ -379,9 +431,9 @@ namespace lfs::slam::engine {
             }
 
             // Dual-fisheye LensCalibration rig projection & Jacobian.
-            if (s >= 2 || !rig_valid_[s])
+            if (s >= sensor_count_ || s >= rig_valid_.size() || !rig_valid_[s] || (s / 2u) >= rig_bodies_.size())
                 return false;
-            const auto& cam = rig_.cameras[s];
+            const auto& cam = rig_bodies_[s / 2u].cameras[s % 2u];
             const double norm = p_s.norm();
             if (!(norm > 1e-6))
                 return false;
@@ -737,7 +789,8 @@ namespace lfs::slam::engine {
         std::vector<double> mono_limits_;
         CopyableAtomicSize mono_count_;
         rig::RigFrontendOptions rig_;
-        std::array<bool, 2> rig_valid_{false, false};
+        std::vector<rig::RigFrontendOptions> rig_bodies_;
+        std::vector<bool> rig_valid_;
         MultiCameraRigOptions multi_rig_;
         std::vector<double> multi_rig_limits_;
         std::vector<int> width_;

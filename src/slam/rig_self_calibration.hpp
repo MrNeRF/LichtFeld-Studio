@@ -160,6 +160,7 @@ namespace lfs::slam {
                                          bool optimize_intrinsics,
                                          RigSelfCalibrationReport* report = nullptr,
                                          std::stop_token stop = {},
-                                         bool factory_calibrated_priors = false);
+                                         bool factory_calibrated_priors = false,
+                                         uint8_t body_index = 0);
 
 } // namespace lfs::slam

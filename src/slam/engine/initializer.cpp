@@ -143,9 +143,17 @@ namespace lfs::slam::engine {
             b2[i] = curr_frame.observations[matches[i].second].rig_dir;
         }
 
-        const double avg_focal = camera_.isRig()
-                                     ? 0.5 * (camera_.focal(0) + camera_.focal(1))
-                                     : camera_.focal(curr_frame.mono_camera_index);
+        const auto [init_s_begin, init_s_end] = camera_.activeSensorRange(curr_frame.mono_camera_index);
+        double focal_sum = 0.0;
+        unsigned focal_cnt = 0;
+        for (unsigned s = init_s_begin; s < init_s_end; ++s) {
+            if (camera_.usesSensor(s)) {
+                focal_sum += camera_.focal(s);
+                ++focal_cnt;
+            }
+        }
+        const double avg_focal =
+            focal_cnt > 0 ? (focal_sum / double(focal_cnt)) : camera_.focal(camera_.primarySensor(curr_frame.mono_camera_index));
         // Angular epipolar tolerance ~ 3.0 pixels.
         const double ang_thresh = 3.0 / std::max(200.0, avg_focal);
         const double ang_thresh_sq = ang_thresh * ang_thresh;
@@ -297,7 +305,7 @@ namespace lfs::slam::engine {
         // stay physically consistent for both metric rigs (|t_rig| ~ 0.04-0.12m) and unit-baseline
         // dual-fisheye rigs (|t_rig| = 1.0, where typical scene depth is ~35-60x the rig baseline).
         double max_rig_baseline = 0.0;
-        for (unsigned s = 0; s < camera_.sensorCount(); ++s) {
+        for (unsigned s = init_s_begin; s < init_s_end; ++s) {
             if (camera_.usesSensor(s))
                 max_rig_baseline = std::max(max_rig_baseline, camera_.sensorOriginInRig(s).norm());
         }

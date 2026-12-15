@@ -304,9 +304,38 @@ namespace lfs::slam {
         InsvMakerMetadata parse_maker(const std::span<const uint8_t> payload) {
             InsvMakerMetadata result;
             const auto fields = protobuf_fields(payload);
+            uint64_t body_hash = 14695981039346656037ULL;
+            auto mix_byte = [&](const uint8_t byte) {
+                body_hash ^= byte;
+                body_hash *= 1099511628211ULL;
+            };
+            auto mix_u64 = [&](const uint64_t value) {
+                for (unsigned shift = 0; shift < 64; shift += 8)
+                    mix_byte(static_cast<uint8_t>((value >> shift) & 0xffu));
+            };
+            auto mix_bytes = [&](const std::span<const uint8_t> bytes) {
+                mix_u64(bytes.size());
+                for (const uint8_t b : bytes)
+                    mix_byte(b);
+            };
+            auto mix_string = [&](const std::string_view text_val) {
+                mix_u64(text_val.size());
+                for (const char ch : text_val)
+                    mix_byte(static_cast<uint8_t>(ch));
+            };
+            bool has_serial_identity = false;
             for (const auto& field : fields) {
                 if (field.number == 1) {
                     result.serial_number_present = true;
+                    mix_u64(1u);
+                    mix_u64(field.wire);
+                    if (field.wire == 2 && !field.bytes.empty()) {
+                        mix_bytes(field.bytes);
+                        has_serial_identity = true;
+                    } else if (field.wire == 0) {
+                        mix_u64(field.integer);
+                        has_serial_identity = true;
+                    }
                     continue; // Do not retain or emit serial data.
                 }
                 InsvRawProtobufField raw{field.number, field.wire, field.integer, field.bytes};
@@ -336,6 +365,16 @@ namespace lfs::slam {
             for (const auto& [number, name] : profiles)
                 if (const auto value = text(fields, number))
                     result.calibration_profiles.push_back(calibration_profile(number, std::string(name), *value));
+            if (has_serial_identity || !result.calibration_profiles.empty()) {
+                mix_u64(2u);
+                mix_string(result.camera_type);
+                mix_u64(result.calibration_profiles.size());
+                for (const auto& profile : result.calibration_profiles) {
+                    mix_u64(profile.protobuf_field);
+                    mix_string(profile.raw);
+                }
+                result.body_fingerprint = body_hash;
+            }
             return result;
         }
 
