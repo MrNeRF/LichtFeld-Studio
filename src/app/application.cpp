@@ -1110,12 +1110,18 @@ namespace lfs::app {
             slam_options.floorplan_path = params.slam_floorplan;
             slam_options.floorplan_resolution = params.slam_floorplan_resolution;
             if (lfs::core::native_fs::is_directory(capture_path)) {
-                const auto discovered = lfs::core::discover_slam_video_files(capture_path);
+                const auto bundle = lfs::core::classify_slam_capture_drop({capture_path});
+                const auto& discovered = bundle.videos;
                 if (discovered.size() >= 2) {
                     LOG_INFO("Starting multi-video SLAM on {} videos from {}",
                              discovered.size(), lfs::core::path_to_utf8(capture_path));
                     slam_options.videos = discovered;
                     slam_options.video = discovered.front();
+                }
+                if (slam_options.calibration.empty() && !bundle.calibration_json.empty()) {
+                    slam_options.calibration = bundle.calibration_json;
+                    LOG_INFO("Auto-discovered SLAM calibration file: {}",
+                             lfs::core::path_to_utf8(bundle.calibration_json.filename()));
                 }
             }
             const bool will_export_colmap = !params.dataset.output_path.empty();

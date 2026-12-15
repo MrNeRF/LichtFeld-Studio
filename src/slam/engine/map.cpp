@@ -885,7 +885,8 @@ namespace lfs::slam::engine {
 
                         const auto opt = optimizePoseOnly(camera, init_pose, obs, std::nullopt, 10);
                         const size_t min_inliers = std::max<size_t>(20, obs.size() / 2);
-                        if (opt.inliers < min_inliers || !std::isfinite(opt.rmse_px) || opt.rmse_px > 2.5 ||
+                        const double max_rmse_px = camera.isMultiCameraRig() ? 4.0 : 2.5;
+                        if (opt.inliers < min_inliers || !std::isfinite(opt.rmse_px) || opt.rmse_px > max_rmse_px ||
                             !opt.pose_cw.R.allFinite() || !opt.pose_cw.t.allFinite()) {
                             continue;
                         }
@@ -974,6 +975,157 @@ namespace lfs::slam::engine {
                 rec.pose_epoch = next_epoch;
             }
         }
+
+        // For multi-camera rigs, refine per-sensor poses cleanly using per-sensor keyframe-bracket
+        // initialization (avoiding rigid-fallback bias) and light visual-anchor priors so per-frame
+        // mount flex and sub-frame sync jitter are absorbed on intermediate tracked frames too.
+        if (camera.isMultiCameraRig() && camera.sensorCount() >= 2) {
+            const unsigned n_sensors = camera.sensorCount();
+            const CameraModel id_cam = camera.withIdentityRigExtrinsics();
+            const double max_b = camera.maxPairwiseBaseline();
+            const double max_sensor_shift = std::max(0.20, 0.6 * std::max(max_b, 0.1));
+
+            // Precompute per-sensor bracketed initial poses from neighboring keyframes' soft-rig
+            // sensor_poses_cw whenever available; fall back to T_sr * final_poses[i].
+            std::vector<std::vector<SE3>> init_sensor_poses(n);
+            for (size_t i = 0; i < n; ++i) {
+                const auto& rec = trajectory[i];
+                if (rec.pruned)
+                    continue;
+                if (is_kf_rec[i]) {
+                    if (const auto kf = getKeyframe(rec.ref_kf_id);
+                        kf && !kf->erased && kf->sensor_poses_cw.size() == n_sensors) {
+                        init_sensor_poses[i] = kf->sensor_poses_cw;
+                        continue;
+                    }
+                }
+                const SE3& rig_pose = final_poses[i];
+                if (!rig_pose.R.allFinite() || !rig_pose.t.allFinite())
+                    continue;
+                init_sensor_poses[i].resize(n_sensors);
+                for (unsigned s = 0; s < n_sensors; ++s) {
+                    init_sensor_poses[i][s] = SE3{camera.R_sr(s) * rig_pose.R,
+                                                  camera.R_sr(s) * rig_pose.t + camera.t_sr(s)};
+                }
+            }
+            // Interpolate each sensor's flex smoothly across bracketing soft-rig keyframes so even
+            // frames without enough anchors inherit continuous per-sensor geometry.
+            for (size_t k = 0; k + 1 < kf_indices.size(); ++k) {
+                const size_t ia = kf_indices[k];
+                const size_t ib = kf_indices[k + 1];
+                if (segment_id[ia] != segment_id[ib] || ib <= ia + 1)
+                    continue;
+                const auto kf_a = getKeyframe(trajectory[ia].ref_kf_id);
+                const auto kf_b = getKeyframe(trajectory[ib].ref_kf_id);
+                if (!kf_a || !kf_b || kf_a->erased || kf_b->erased ||
+                    kf_a->sensor_poses_cw.size() != n_sensors || kf_b->sensor_poses_cw.size() != n_sensors)
+                    continue;
+                const double dt_ab = trajectory[ib].timestamp - trajectory[ia].timestamp;
+                for (unsigned s = 0; s < n_sensors; ++s) {
+                    if (!camera.usesSensor(s))
+                        continue;
+                    const SE3 rig_a{camera.R_sr(s) * kf_a->pose_cw.R,
+                                    camera.R_sr(s) * kf_a->pose_cw.t + camera.t_sr(s)};
+                    const SE3 rig_b{camera.R_sr(s) * kf_b->pose_cw.R,
+                                    camera.R_sr(s) * kf_b->pose_cw.t + camera.t_sr(s)};
+                    const Eigen::Matrix<double, 6, 1> flex_a = logSE3(kf_a->sensor_poses_cw[s] * rig_a.inverse());
+                    const Eigen::Matrix<double, 6, 1> flex_b = logSE3(kf_b->sensor_poses_cw[s] * rig_b.inverse());
+                    if (!flex_a.allFinite() || !flex_b.allFinite())
+                        continue;
+                    for (size_t i = ia + 1; i < ib; ++i) {
+                        if (init_sensor_poses[i].size() != n_sensors)
+                            continue;
+                        const double alpha =
+                            (dt_ab > 1e-6)
+                                ? std::clamp((trajectory[i].timestamp - trajectory[ia].timestamp) / dt_ab, 0.0, 1.0)
+                                : (double(i - ia) / double(ib - ia));
+                        const SE3 flex_i = expSE3((1.0 - alpha) * flex_a + alpha * flex_b);
+                        const SE3 cand = flex_i * init_sensor_poses[i][s];
+                        if (cand.R.allFinite() && cand.t.allFinite())
+                            init_sensor_poses[i][s] = cand;
+                    }
+                }
+            }
+
+            std::vector<std::vector<SE3>> refined_sensor_poses = init_sensor_poses;
+            tbb::parallel_for(
+                tbb::blocked_range<size_t>(0, n, 8),
+                [&](const tbb::blocked_range<size_t>& range) {
+                    for (size_t i = range.begin(); i < range.end(); ++i) {
+                        const auto& rec = trajectory[i];
+                        if (rec.pruned || is_kf_rec[i] || init_sensor_poses[i].size() != n_sensors ||
+                            rec.anchors.empty())
+                            continue;
+                        for (unsigned s = 0; s < n_sensors; ++s) {
+                            if (!camera.usesSensor(s))
+                                continue;
+                            const SE3& init_s = init_sensor_poses[i][s];
+                            std::vector<PoseOnlyObs> s_obs;
+                            for (const auto& a : rec.anchors) {
+                                if (unsigned(a.sensor) != s)
+                                    continue;
+                                const auto lm = resolve_landmark(a.lm_id);
+                                if (!lm)
+                                    continue;
+                                const double iv = 1.0 / std::max(0.25, double(a.sigma_px) * double(a.sigma_px));
+                                s_obs.push_back({lm->position, {double(a.u), double(a.v)}, s, iv, false});
+                            }
+                            if (s_obs.size() < 14)
+                                continue;
+
+                            // Physical rig flex and sync jitter manifest mainly as rotational
+                            // deflection (~0.5-1.0 deg) with small center displacement (~5-20 mm).
+                            // Keep rotation loose so each sensor absorbs wobble freely, while
+                            // holding position tightly to the multi-camera rigid solution so
+                            // far-scene views do not drift laterally in translation.
+                            const bool well_obs = s_obs.size() >= 28;
+                            const double sigma_rot_rad = (well_obs ? 3.5 : 1.5) * (std::numbers::pi / 180.0);
+                            const double sigma_pos_m = well_obs ? 0.015 : 0.012;
+                            const RotationPrior rp{init_s.R, 1.0 / (sigma_rot_rad * sigma_rot_rad)};
+                            const PositionPrior pp{init_s.center(), 1.0 / (sigma_pos_m * sigma_pos_m), 3.0};
+                            const auto opt = optimizePoseOnly(id_cam, init_s, s_obs, rp, 12, pp);
+                            const size_t min_inl = std::max<size_t>(12, s_obs.size() / 2);
+                            if (opt.inliers < min_inl || !std::isfinite(opt.rmse_px) || opt.rmse_px > 3.5 ||
+                                !opt.pose_cw.R.allFinite() || !opt.pose_cw.t.allFinite()) {
+                                continue;
+                            }
+                            const double rot_deg =
+                                Eigen::AngleAxisd(opt.pose_cw.R * init_s.R.transpose()).angle() * kRadToDegLocal;
+                            const double shift = (opt.pose_cw.center() - init_s.center()).norm();
+                            if (!std::isfinite(rot_deg) || rot_deg > 6.0 ||
+                                !std::isfinite(shift) || shift > max_sensor_shift) {
+                                continue;
+                            }
+
+                            std::vector<double> pre_e, post_e;
+                            pre_e.reserve(opt.inliers);
+                            post_e.reserve(opt.inliers);
+                            for (const auto& o : s_obs) {
+                                if (o.outlier)
+                                    continue;
+                                Eigen::Vector2d uv0, uv1;
+                                if (id_cam.projectRig(s, init_s * o.world, uv0, false))
+                                    pre_e.push_back((uv0 - o.pixel).norm());
+                                if (id_cam.projectRig(s, opt.pose_cw * o.world, uv1, false))
+                                    post_e.push_back((uv1 - o.pixel).norm());
+                            }
+                            if (post_e.size() < 12 || pre_e.size() < 12)
+                                continue;
+                            std::nth_element(pre_e.begin(), pre_e.begin() + pre_e.size() / 2, pre_e.end());
+                            std::nth_element(post_e.begin(), post_e.begin() + post_e.size() / 2, post_e.end());
+                            const double med_pre = pre_e[pre_e.size() / 2];
+                            const double med_post = post_e[post_e.size() / 2];
+                            if (med_post <= 2.2 && med_post <= med_pre + 0.05)
+                                refined_sensor_poses[i][s] = opt.pose_cw;
+                        }
+                    }
+                });
+            for (size_t i = 0; i < n; ++i) {
+                if (!refined_sensor_poses[i].empty())
+                    trajectory[i].sensor_poses_cw = std::move(refined_sensor_poses[i]);
+            }
+        }
+
         warp_epoch = next_epoch;
         publication_reset = true;
         bumpGeometryVersion();

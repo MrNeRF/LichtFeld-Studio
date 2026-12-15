@@ -140,6 +140,7 @@ namespace lfs::slam::engine {
         int source_image_width = 0, source_image_height = 0;
         float sharpness = -1.0f;
         SE3 pose_cw;
+        std::vector<SE3> sensor_poses_cw; // Optional soft-rig refined world-to-sensor poses per sensor.
         std::vector<Observation> observations;
         std::vector<uint8_t> descriptors;
         std::vector<SpatialGrid> grids = std::vector<SpatialGrid>(2);
@@ -238,6 +239,7 @@ namespace lfs::slam::engine {
         uint64_t pose_epoch = 0;
         bool starts_segment = false;
         bool pruned = false;
+        std::vector<SE3> sensor_poses_cw; // Optional soft-rig refined world-to-sensor poses per sensor.
         std::vector<TrackedPoseAnchor> anchors;
     };
 

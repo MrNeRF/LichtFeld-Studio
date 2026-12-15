@@ -4714,6 +4714,150 @@ TEST(MultiCameraRig, PoleRigFirstSecondsTrackAtMetricScaleWithoutGiantCopy) {
     engine.stopWorkers();
 }
 
+TEST(MultiCameraRig, SoftRigPerSensorBARecoversFlexExtrinsicsAndIntrinsics) {
+    const PoleRigScene true_sc = makePoleRigScene();
+
+    // Perturb the nominal rig calibration passed to the engine: +0.45 deg yaw & 6 mm shift on
+    // sensor 1 plus -1.2% focal and +5 px principal point error on sensor 1.
+    MultiCameraRigOptions nom_opts = true_sc.cam.multiCameraRigOptions();
+    const Eigen::Matrix3d R_err =
+        Eigen::AngleAxisd(0.45 * std::numbers::pi / 180.0, Eigen::Vector3d::UnitY()).toRotationMatrix();
+    nom_opts.sensors[1].R_sr = R_err * nom_opts.sensors[1].R_sr;
+    nom_opts.sensors[1].t_sr += Eigen::Vector3d(0.006, 0.0, 0.0);
+    nom_opts.sensors[1].calibration.fx *= 0.988;
+    nom_opts.sensors[1].calibration.fy *= 0.988;
+    nom_opts.sensors[1].calibration.cx += 5.0;
+    const CameraModel nom_cam = CameraModel::fromMultiCameraRig(nom_opts);
+
+    EngineConfig cfg;
+    cfg.deterministic_ordered_mapping = true;
+    cfg.enable_loop_closure = false;
+    cfg.final_global_ba_budget_seconds = 6.0;
+    std::stop_source stop;
+    SlamEngine engine(nom_cam, cfg, stop.get_token());
+
+    // Build 90 frames where sensor 1 additionally experiences +/-0.40 deg per-frame dynamic yaw flex.
+    for (int f = 0; f < 90; ++f) {
+        const double t = double(f) / 15.0;
+        const SE3 T_gt = poleRigPoseAt(t);
+        const uint64_t fid = uint64_t(f + 1);
+        const double flex_rad = (0.40 * std::numbers::pi / 180.0) * std::sin(2.4 * t + 0.3);
+        const Eigen::Matrix3d R_flex = Eigen::AngleAxisd(flex_rad, Eigen::Vector3d::UnitY()).toRotationMatrix();
+
+        FrameData fd;
+        fd.frame_id = fid;
+        fd.timestamp = t;
+        const unsigned n_cams = nom_cam.sensorCount();
+        fd.ensureGridCount(n_cams);
+        std::vector<std::array<int32_t, 3>> pt_obs(true_sc.pts.size(), {-1, -1, -1});
+
+        for (size_t i = 0; i < true_sc.pts.size(); ++i) {
+            const Eigen::Vector3d p_rig = T_gt * true_sc.pts[i];
+            for (unsigned s = 0; s < n_cams; ++s) {
+                Eigen::Vector3d p_s = true_sc.cam.R_sr(s) * p_rig + true_sc.cam.t_sr(s);
+                if (s == 1)
+                    p_s = R_flex * p_s;
+                Eigen::Vector2d uv;
+                if (!true_sc.cam.projectSensor(s, p_s, uv, true, 12.0))
+                    continue;
+                const auto b_nom = nom_cam.unprojectSensor(s, uv);
+                const auto ray_nom = nom_cam.unprojectRig(s, uv);
+                if (!b_nom || !ray_nom)
+                    continue;
+                Observation obs;
+                obs.pixel = uv;
+                obs.bearing_sensor = *b_nom;
+                obs.rig_origin = nom_cam.sensorOriginInRig(s);
+                obs.rig_dir = *ray_nom;
+                obs.sigma_px = 1.0f;
+                obs.sensor = uint8_t(s);
+                const int32_t idx = int32_t(fd.observations.size());
+                pt_obs[i][s] = idx;
+                fd.observations.push_back(obs);
+                fd.descriptors.insert(fd.descriptors.end(), true_sc.descs[i].begin(), true_sc.descs[i].end());
+            }
+        }
+        // Stereo partners ordered by descending baseline (0-2 before 1-2 / 0-1).
+        const SE3 id_pose;
+        const std::array<std::pair<unsigned, unsigned>, 3> pairs = {{{0, 2}, {1, 2}, {0, 1}}};
+        for (size_t i = 0; i < true_sc.pts.size(); ++i) {
+            for (const auto& [s1, s2] : pairs) {
+                const int32_t i1 = pt_obs[i][s1];
+                const int32_t i2 = pt_obs[i][s2];
+                if (i1 < 0 || i2 < 0)
+                    continue;
+                auto& o1 = fd.observations[size_t(i1)];
+                auto& o2 = fd.observations[size_t(i2)];
+                if (o1.stereo_partner >= 0 || o2.stereo_partner >= 0)
+                    continue;
+                const auto tri = triangulateRigObservations(
+                    id_pose, o1.rig_origin, o1.rig_dir, id_pose, o2.rig_origin, o2.rig_dir);
+                if (!tri.valid)
+                    continue;
+                Eigen::Vector2d uv1, uv2;
+                if (nom_cam.projectRig(s1, tri.position, uv1, true) &&
+                    nom_cam.projectRig(s2, tri.position, uv2, true) &&
+                    (uv1 - o1.pixel).squaredNorm() <= 16.0 && (uv2 - o2.pixel).squaredNorm() <= 16.0) {
+                    o1.stereo_partner = i2;
+                    o2.stereo_partner = i1;
+                }
+            }
+        }
+        fd.landmark_ids.assign(fd.observations.size(), 0);
+        for (unsigned s = 0; s < n_cams; ++s)
+            fd.grids[s].build(fd.observations, s, nom_cam.width(s), nom_cam.height(s));
+        engine.processFrame(fd);
+    }
+
+    const BaStats ba = engine.finish();
+    EXPECT_TRUE(ba.applied);
+
+    const auto& map = engine.map();
+    const auto& final_cam = engine.camera();
+    ASSERT_GE(map.keyframe_order.size(), 6u);
+
+    // Every surviving keyframe must carry refined per-sensor poses, and final per-sensor median
+    // reprojection error must collapse to sub-pixel accuracy.
+    std::vector<double> errs;
+    size_t kfs_with_sensor_poses = 0;
+    for (const uint32_t kid : map.keyframe_order) {
+        const auto kf = map.getKeyframe(kid);
+        ASSERT_NE(kf, nullptr);
+        if (kf->sensor_poses_cw.size() == 3u)
+            ++kfs_with_sensor_poses;
+        for (size_t oi = 0; oi < kf->landmark_ids.size(); ++oi) {
+            const uint32_t lid = kf->landmark_ids[oi];
+            if (lid == 0)
+                continue;
+            const auto lm = map.getLandmark(lid);
+            if (!lm || lm->erased)
+                continue;
+            const auto& obs = kf->observations[oi];
+            const SE3 pose_sw = (obs.sensor < kf->sensor_poses_cw.size())
+                                    ? kf->sensor_poses_cw[obs.sensor]
+                                    : SE3{final_cam.R_sr(obs.sensor) * kf->pose_cw.R,
+                                          final_cam.R_sr(obs.sensor) * kf->pose_cw.t + final_cam.t_sr(obs.sensor)};
+            Eigen::Vector2d uv;
+            if (final_cam.projectSensor(obs.sensor, pose_sw * lm->position, uv, false))
+                errs.push_back((uv - obs.pixel).norm());
+        }
+    }
+    EXPECT_EQ(kfs_with_sensor_poses, map.keyframe_order.size());
+    ASSERT_GT(errs.size(), 500u);
+    std::nth_element(errs.begin(), errs.begin() + errs.size() / 2, errs.end());
+    EXPECT_LT(errs[errs.size() / 2], 0.35);
+
+    // Intermediate tracked trajectory records must also receive per-sensor poses.
+    size_t non_kf_with_sensors = 0;
+    for (const auto& rec : map.trajectory) {
+        if (!rec.pruned && rec.sensor_poses_cw.size() == 3u)
+            ++non_kf_with_sensors;
+    }
+    EXPECT_GE(non_kf_with_sensors, 30u);
+
+    engine.stopWorkers();
+}
+
 TEST(MultiCameraRig, PoleRigSparseStereoInitIsRescaledBeforeWindowSlides) {
     const PoleRigScene sc = makePoleRigScene();
     EngineConfig cfg;
