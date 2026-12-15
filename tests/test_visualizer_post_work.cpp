@@ -24403,12 +24403,18 @@ namespace lfs::vis {
             SCOPED_TRACE(test.name);
             VisualizerImpl viewer(projectOptions());
             auto& scene = viewer.getSceneManager()->getScene();
-            const auto make_model = [] {
+            const auto coefficient = [&](const size_t index) {
+                return test.format == ExportFormat::SSOG ? (static_cast<float>(index) - 22.0f) / 64.0f : 0.125f;
+            };
+            const auto make_model = [&] {
                 constexpr size_t count = 32;
                 const auto base = lfs::test::licht::make_splat(count);
+                std::vector<float> sh(count * 45);
+                for (size_t i = 0; i < sh.size(); ++i)
+                    sh[i] = coefficient(i % 45);
                 auto model = std::make_unique<SplatData>(
                     3, base->means().cuda(), base->sh0().cuda(),
-                    Tensor::from_vector(std::vector<float>(count * 45, 0.125f),
+                    Tensor::from_vector(sh,
                                         {count, size_t{15}, size_t{3}}, Device::CUDA),
                     base->scaling_raw().cuda(), base->rotation_raw().cuda(), base->opacity_raw().cuda(), 1.0f);
                 model->set_active_sh_degree(3);
@@ -24455,9 +24461,17 @@ namespace lfs::vis {
             const auto verify = [&](const auto& exported) {
                 ASSERT_TRUE(exported);
                 EXPECT_EQ(exported->size(), test.rows);
-                EXPECT_EQ(exported->get_max_sh_degree(), test.degree < 0 ? 3 : std::min(test.degree, test.mcp ? 3 : test.active_degree));
-                if (!test.rotated)
+                const int degree = test.degree < 0 ? 3 : std::min(test.degree, test.mcp ? 3 : test.active_degree);
+                EXPECT_EQ(exported->get_max_sh_degree(), degree);
+                if (test.format == ExportFormat::SSOG) {
+                    const auto decoded = exported->shN_canonical_cpu().contiguous();
+                    const auto stride = static_cast<size_t>(3 * ((degree + 1) * (degree + 1) - 1));
+                    ASSERT_EQ(decoded.numel(), static_cast<size_t>(test.rows) * stride);
+                    for (size_t i = 0; i < decoded.numel(); ++i)
+                        EXPECT_NEAR(decoded.ptr<float>()[i], coefficient(i % stride), 0.007f) << "Coefficient " << i;
+                } else if (!test.rotated) {
                     expectPackedCoefficient(*exported);
+                }
             };
             if (test.format == ExportFormat::SSOG)
                 verify(io::load_ssog(path));
