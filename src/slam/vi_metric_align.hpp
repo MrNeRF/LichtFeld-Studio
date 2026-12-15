@@ -76,7 +76,9 @@ namespace lfs::slam {
         double initial_wall_median_m = 0.0;
         double final_wall_median_m = 0.0;
         double init_pose_shift_m = 0.0;
+        double wall_standoff_m = 0.0;
         size_t wall_cells_used = 0;
+        size_t surfels_used = 0;
         std::vector<TumPose> localized_poses;
     };
 
@@ -103,6 +105,7 @@ namespace lfs::slam {
         std::span<const std::array<double, 3>> landmarks_zup,
         std::span<const int> landmark_track_lengths,
         const ViPoseStamped& floorplan_init_pose,
-        const FloorplanLocalizationOptions& options = {});
+        const FloorplanLocalizationOptions& options = {},
+        std::span<const std::array<double, 2>> landmark_view_dirs_zup = {});
 
 } // namespace lfs::slam

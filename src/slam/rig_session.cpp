@@ -3041,8 +3041,10 @@ namespace lfs::slam {
                     if (!impl_->options.floorplan_path.empty() && vi.floorplan_init_pose.has_value()) {
                         const auto& pts = impl_->sparse_points.points();
                         std::vector<std::array<double, 3>> lms_zup;
+                        std::vector<std::array<double, 2>> lm_view_dirs_zup;
                         std::vector<int> lm_tracks;
                         lms_zup.reserve(pts.size());
+                        lm_view_dirs_zup.reserve(pts.size());
                         lm_tracks.reserve(pts.size());
                         const auto& Rz = vi_align.R_zup_world;
                         const double sc = vi_align.metres_per_unit;
@@ -3055,21 +3057,28 @@ namespace lfs::slam {
                                 Rz[3] * px + Rz[4] * py + Rz[5] * pz,
                                 Rz[6] * px + Rz[7] * py + Rz[8] * pz,
                             });
+                            const double nx = double(pt.normal[0]);
+                            const double ny = double(pt.normal[1]);
+                            const double nz = double(pt.normal[2]);
+                            lm_view_dirs_zup.push_back({
+                                Rz[0] * nx + Rz[1] * ny + Rz[2] * nz,
+                                Rz[3] * nx + Rz[4] * ny + Rz[5] * nz,
+                            });
                             lm_tracks.push_back(int(pt.track_length));
                         }
                         FloorplanLocalizationOptions fp_opts;
                         fp_opts.resolution_m_per_px = impl_->options.floorplan_resolution;
                         const auto fp_res = localizeToFloorplan(
                             impl_->options.floorplan_path, slam_poses, lms_zup, lm_tracks,
-                            *vi.floorplan_init_pose, fp_opts);
+                            *vi.floorplan_init_pose, fp_opts, lm_view_dirs_zup);
                         if (fp_res.valid) {
                             writeTumTrajectory(impl_->options.trajectory_output_dir / "trajectory_floorplan.txt",
                                                fp_res.localized_poses);
-                            LOG_INFO("Floorplan localization: {} wall cells, wall_med {:.3f} -> {:.3f} m, "
-                                     "init_shift={:.3f} m, scale={:.5f}, poses={}",
-                                     fp_res.wall_cells_used, fp_res.initial_wall_median_m,
+                            LOG_INFO("Floorplan localization: {} wall cells ({} surfels), wall_med {:.3f} -> {:.3f} m, "
+                                     "init_shift={:.3f} m, scale={:.5f}, standoff={:.3f} m, poses={}",
+                                     fp_res.wall_cells_used, fp_res.surfels_used, fp_res.initial_wall_median_m,
                                      fp_res.final_wall_median_m, fp_res.init_pose_shift_m,
-                                     fp_res.scale, fp_res.localized_poses.size());
+                                     fp_res.scale, fp_res.wall_standoff_m, fp_res.localized_poses.size());
                         }
                     }
                 } else {
