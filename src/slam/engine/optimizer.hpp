@@ -153,6 +153,9 @@ namespace lfs::slam::engine {
         double final_lambda = 1e-3;
         size_t outlier_edges = 0;
         size_t domain_guarded_steps = 0;
+        int pcg_solves = 0;
+        int ldlt_solves = 0;
+        bool used_blocked_dense_llt = false;
         bool applied = false;
         bool budget_exhausted = false;
     };
