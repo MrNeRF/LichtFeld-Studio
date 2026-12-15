@@ -2,7 +2,7 @@ name: Clang Format Check
 
 on:
   push:
-    branches: [ master, dev ]
+    branches: [ master ]
     paths-ignore:
       - '**.md'
       - 'docs/**'

@@ -2,20 +2,19 @@ name: Ubuntu CUDA Build
 
 on:
   push:
-    branches: [ dev, master ]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-  pull_request:
-    branches: [ dev, master ]
+    branches: [ master ]
     paths-ignore:
       - '**.md'
       - 'docs/**'
   workflow_dispatch:
 
+concurrency:
+  group: ubuntu-cuda-build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-ubuntu:
-    if: github.repository == 'MrNeRF/LichtFeld-Studio' || github.event.pull_request.base.repo.full_name == 'MrNeRF/LichtFeld-Studio'
+    if: github.repository == 'MrNeRF/LichtFeld-Studio'
     runs-on: ubuntu-24.04
     container:
       image: nvidia/cuda:12.8.0-devel-ubuntu24.04
@@ -293,7 +292,7 @@ jobs:
 
   # .clang-tidy is for local/IDE use only here; CI needs compile_commands.json in a later phase.
   error-debt-gate:
-    if: github.repository == 'MrNeRF/LichtFeld-Studio' || github.event.pull_request.base.repo.full_name == 'MrNeRF/LichtFeld-Studio'
+    if: github.repository == 'MrNeRF/LichtFeld-Studio'
     runs-on: ubuntu-24.04
 
     steps:
