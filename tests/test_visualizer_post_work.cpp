@@ -24385,6 +24385,7 @@ namespace lfs::vis {
             bool noise = false;
             int degree = 3;
             int active_degree = 3;
+            bool mcp = true;
             int rows = 32;
         };
         for (const auto& test : {Case{.name = "deleted", .deleted = true, .rows = 31},
@@ -24393,6 +24394,8 @@ namespace lfs::vis {
                                  Case{.name = "rotation", .rotated = true},
                                  Case{.name = "clamp", .degree = 1},
                                  Case{.name = "active_below_maximum", .active_degree = 1},
+                                 Case{.name = "mcp_explicit_limit", .degree = 2, .active_degree = 1},
+                                 Case{.name = "gui_active_below_maximum", .active_degree = 1, .mcp = false},
                                  Case{.name = "uncapped", .degree = -1, .active_degree = 1},
                                  Case{.name = "noise", .noise = true, .rows = 29}}) {
             SCOPED_TRACE(test.name);
@@ -24436,15 +24439,21 @@ namespace lfs::vis {
             const auto path = temporary_.path / (std::string(test.name) + ".spz");
             std::promise<std::string> completion;
             auto finished = completion.get_future();
-            ASSERT_TRUE(viewer.getGuiManager()->asyncTasks().performMcpExport(
-                ExportFormat::SPZ, path, nodes, test.degree, {.include_provenance = false},
-                [completion = std::move(completion)](std::string error) mutable { completion.set_value(std::move(error)); }));
+            auto& tasks = viewer.getGuiManager()->asyncTasks();
+            const gui::SceneExportOptions options{.include_provenance = false};
+            auto on_complete = [completion = std::move(completion)](std::string error) mutable {
+                completion.set_value(std::move(error));
+            };
+            const auto admitted = test.mcp
+                                      ? tasks.performMcpExport(ExportFormat::SPZ, path, nodes, test.degree, options, std::move(on_complete))
+                                      : tasks.performExport(ExportFormat::SPZ, path, nodes, test.degree, options, std::move(on_complete));
+            ASSERT_TRUE(admitted);
             ASSERT_EQ(finished.wait_for(std::chrono::seconds(30)), std::future_status::ready);
             ASSERT_EQ(finished.get(), "");
             const auto exported = io::load_spz(path);
             ASSERT_TRUE(exported);
             EXPECT_EQ(exported->size(), test.rows);
-            EXPECT_EQ(exported->get_max_sh_degree(), test.degree < 0 ? 3 : std::min(test.degree, test.active_degree));
+            EXPECT_EQ(exported->get_max_sh_degree(), test.degree < 0 ? 3 : std::min(test.degree, test.mcp ? 3 : test.active_degree));
             if (!test.rotated)
                 expectPackedCoefficient(*exported);
         }

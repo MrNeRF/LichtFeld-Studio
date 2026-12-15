@@ -2266,7 +2266,9 @@ namespace lfs::vis::gui {
                                                    const SceneExportOptions& options, ExportCompletion completion) {
         if (!completion)
             return reject_scene_export("Scene export requires a completion callback", lfs::ErrorCode::InvalidArgument);
-        return performExport(format, path, node_names, sh_degree, options, std::move(completion));
+        auto mcp_options = options;
+        mcp_options.export_stored_sh = true;
+        return performExport(format, path, node_names, sh_degree, mcp_options, std::move(completion));
     }
 
     lfs::Status AsyncTaskManager::performExport(ExportFormat format, const std::filesystem::path& path,
@@ -2807,13 +2809,16 @@ namespace lfs::vis::gui {
                             if (!source.data)
                                 continue;
                             const lfs::core::SplatData* data = source.data;
+                            const int target_degree = export_options.export_stored_sh && sh_degree >= 0
+                                                          ? std::min(sh_degree, data->get_max_sh_degree())
+                                                          : data->sh_degree_for_export(sh_degree);
                             // Scene merge and transform kernels expect device-resident swizzled SH.
                             // Keep the single-node writer fast path on the host.
                             if (source.snapshot && data->means_raw().device() == core::Device::CPU &&
                                 (!borrow_single_identity || source.transform != glm::mat4(1.0f) ||
                                  data->has_deleted_mask() || source.crop ||
                                  !data->frozen_ranges().empty() ||
-                                 data->sh_degree_for_export(sh_degree) < data->get_max_sh_degree())) {
+                                 target_degree < data->get_max_sh_degree())) {
                                 auto& staged = cropped.emplace_back(data->to(core::Device::CUDA));
                                 if (data->lod_tree)
                                     staged.lod_tree = std::make_unique<core::SplatLodTree>(*data->lod_tree);
@@ -2834,7 +2839,10 @@ namespace lfs::vis::gui {
                         const auto storage_mode = borrow_single_identity
                                                       ? core::Scene::MergeStorageMode::BorrowSingleIdentity
                                                       : core::Scene::MergeStorageMode::Clone;
-                        splat_data = core::Scene::mergeSplatsWithTransforms(merge_inputs, storage_mode, sh_degree);
+                        const int merge_degree = export_options.export_stored_sh ? -1 : sh_degree;
+                        splat_data = core::Scene::mergeSplatsWithTransforms(merge_inputs, storage_mode, merge_degree);
+                        if (splat_data && export_options.export_stored_sh && sh_degree >= 0)
+                            splat_data->set_sh_degree(sh_degree);
                         if (!splat_data) {
                             error_msg = LOC(lichtfeld::Strings::Runtime::NO_SPLAT_DATA);
                         }

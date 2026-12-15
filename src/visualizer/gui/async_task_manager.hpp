@@ -74,6 +74,7 @@ namespace lfs::vis {
             int chunk_min_k = 8;
             int kmeans_iterations = 10;
             lfs::core::TemporalExportOptions temporal{};
+            bool export_stored_sh = false;
         };
 
         class LFS_VIS_API AsyncTaskManager {
