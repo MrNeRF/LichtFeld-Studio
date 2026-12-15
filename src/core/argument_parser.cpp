@@ -1436,6 +1436,10 @@ namespace {
                 return std::make_tuple(ParseResult::Success, std::function<void()>{});
             }
 
+            if (import_cameras && resume_checkpoint) {
+                return std::unexpected("--import-cameras cannot be used together with --resume");
+            }
+
             // Import COLMAP cameras only (no images required)
             if (import_cameras) {
                 if (slam_calibration) {

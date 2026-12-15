@@ -24753,6 +24753,66 @@ namespace lfs::vis {
         EXPECT_TRUE(std::filesystem::is_empty(output));
     }
 
+    TEST_F(VisualizerImplResetTest, StartupReadinessDefersSceneAndServices) {
+        int started = 0;
+        int ready = 0;
+        bool gpu_pending = true;
+        auto options = projectOptions();
+        options.deferred_startup = ViewerOptions::DeferredStartup{
+            .prepare_gpu = [&] { ++started; },
+            .gpu_pending = [&] { return gpu_pending; },
+            .on_finished = [&](const bool success) {
+                EXPECT_TRUE(success);
+                ++ready; },
+        };
+        VisualizerImpl viewer(options);
+
+        viewer.advanceStartupLoad();
+        EXPECT_EQ(started, 0);
+        EXPECT_TRUE(viewer.startupLoadPending());
+        viewer.startStartupGpuPreparation();
+        viewer.startStartupGpuPreparation();
+        EXPECT_EQ(started, 1);
+        viewer.advanceStartupLoad();
+        viewer.finishStartupLoad();
+        EXPECT_TRUE(viewer.isPreparingStartupGpu());
+        EXPECT_EQ(ready, 0);
+
+        gpu_pending = false;
+        viewer.advanceStartupLoad();
+        EXPECT_FALSE(viewer.isPreparingStartupGpu());
+        EXPECT_TRUE(viewer.startupLoadPending());
+        viewer.finishStartupLoad();
+        viewer.finishStartupLoad();
+        EXPECT_FALSE(viewer.startupLoadPending());
+        EXPECT_EQ(ready, 1);
+    }
+
+    TEST_F(VisualizerImplResetTest, ClosingStartupCancelsPreparationBeforeServices) {
+        bool cancelled = false;
+        int ready = 0;
+        auto options = projectOptions();
+        options.deferred_startup = ViewerOptions::DeferredStartup{
+            .prepare_gpu = [] {},
+            .gpu_pending = [] { return true; },
+            .cancel_gpu = [&] { cancelled = true; },
+            .on_finished = [&](const bool success) {
+                EXPECT_TRUE(success);
+                ++ready; },
+        };
+        VisualizerImpl viewer(options);
+        viewer.startStartupGpuPreparation();
+        bool shutdown_called = false;
+        viewer.setShutdownRequestedCallback([&] {
+            shutdown_called = true;
+            EXPECT_TRUE(cancelled);
+        });
+        viewer.beginShutdown();
+        EXPECT_TRUE(shutdown_called);
+        EXPECT_EQ(ready, 0);
+        viewer.setShutdownRequestedCallback({});
+    }
+
     TEST_F(VisualizerImplResetTest, AprilTagJobRequestOwnsCompletionAcrossRestart) {
         VisualizerImpl viewer(projectOptions());
         auto& tasks = viewer.getGuiManager()->asyncTasks();

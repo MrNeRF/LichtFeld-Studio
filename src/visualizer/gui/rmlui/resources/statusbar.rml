@@ -5,7 +5,7 @@
 <body id="body" data-model="status_bar" data-class-safe-mode="safe_mode">
   <div id="status-row">
     <div id="preparation-status" class="hidden" data-class-hidden="!show_gpu_preparation">
-        <span class="preparation-track is-active"><span class="preparation-fill" data-style-background-color="status_message_color"></span></span>
+        <span class="preparation-track" data-class-is-active="show_gpu_preparation"><span class="preparation-fill" data-style-background-color="status_message_color"></span></span>
         <span id="preparation-status-text" data-style-color="status_message_color">{{ status_message_text }}</span>
     </div>
     <div id="status-left">

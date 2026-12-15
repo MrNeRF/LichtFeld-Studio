@@ -313,7 +313,7 @@ namespace lfs::vis {
 
     VisualizerImpl::VisualizerImpl(const ViewerOptions& options)
         : options_(options),
-          startup_phase_(options.on_first_gui_present ? StartupPhase::WaitingForFirstPresent : StartupPhase::Ready),
+          startup_phase_(options.deferred_startup ? StartupPhase::WaitingForFirstPresent : StartupPhase::Ready),
           viewport_(options.width, options.height),
           window_manager_(std::make_unique<WindowManager>(options.title, options.width, options.height,
                                                           options.monitor_x, options.monitor_y,
@@ -1505,6 +1505,9 @@ namespace lfs::vis {
             pending_render_work.swap(render_work_queue_);
         }
 
+        if (isPreparingStartupGpu() && options_.deferred_startup->cancel_gpu)
+            options_.deferred_startup->cancel_gpu();
+
         python::request_plugin_preload_stop();
 
         for (auto& work : pending_work) {
@@ -2390,27 +2393,66 @@ namespace lfs::vis {
     }
 
     bool VisualizerImpl::startupLoadPending() const {
-        return options_.startup_camera_import.has_value();
+        return startup_phase_ != StartupPhase::Ready;
+    }
+
+    void VisualizerImpl::startStartupGpuPreparation() {
+        if (startup_phase_ != StartupPhase::WaitingForFirstPresent)
+            return;
+        startup_phase_ = StartupPhase::PreparingGpu;
+        options_.deferred_startup->prepare_gpu();
+        if (rendering_manager_) {
+            rendering_manager_->frameDemandLedger().request(FrameRequest{
+                .reason = FrameReason::Startup,
+                .scope = FrameScope::Gui,
+                .detail = "cuda_warmup_started"});
+        }
+        wakeMainLoop();
     }
 
     void VisualizerImpl::advanceStartupLoad() {
-        if (startup_phase_ == StartupPhase::PreparingGpu &&
-            (!options_.gpu_preparation_pending || !options_.gpu_preparation_pending()))
-            startup_phase_ = StartupPhase::Ready;
-
-        if (!gui_frame_rendered_ || isPreparingStartupGpu())
+        if (startup_phase_ == StartupPhase::WaitingForFirstPresent) {
+            const auto now = std::chrono::steady_clock::now();
+            if (startup_first_present_deadline_ == std::chrono::steady_clock::time_point{})
+                startup_first_present_deadline_ = now + std::chrono::seconds(1);
+            const auto flags = window_manager_->getWindow() ? SDL_GetWindowFlags(window_manager_->getWindow()) : 0;
+            if ((flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) != 0 || now >= startup_first_present_deadline_)
+                startStartupGpuPreparation();
+        }
+        if (startup_phase_ == StartupPhase::PreparingGpu && !options_.deferred_startup->gpu_pending())
+            startup_phase_ = StartupPhase::LoadingScene;
+        if (startup_phase_ != StartupPhase::LoadingScene)
             return;
+
         openStartupProjectIfNeeded();
-        if (!startupLoadPending())
+        if (const auto path = std::exchange(pending_startup_checkpoint_, std::nullopt)) {
+            LOG_INFO("Loading checkpoint: {}", lfs::core::path_to_utf8(*path));
+            if (const auto result = loadCheckpointForTraining(*path); !result) {
+                LOG_ERROR("Failed to load checkpoint: {}", result.error());
+                startup_phase_ = StartupPhase::Failed;
+                if (options_.deferred_startup->on_finished)
+                    options_.deferred_startup->on_finished(false);
+                window_manager_->requestClose();
+                wakeMainLoop();
+                return;
+            }
+        }
+        if (const auto path = std::exchange(pending_startup_camera_import_, std::nullopt)) {
+            LOG_INFO("Importing COLMAP cameras: {}", lfs::core::path_to_utf8(*path));
+            lfs::core::events::cmd::ImportColmapCameras{.sparse_path = *path}.emit();
+        }
+    }
+
+    void VisualizerImpl::finishStartupLoad() {
+        if (startup_phase_ != StartupPhase::LoadingScene || pending_startup_camera_import_ || pending_startup_checkpoint_ ||
+            !pending_view_paths_.empty() || !pending_dataset_path_.empty() || !pending_slam_capture_path_.empty())
             return;
 
-        auto path = std::exchange(options_.startup_camera_import, std::nullopt);
-        LOG_INFO("Importing COLMAP cameras: {}", lfs::core::path_to_utf8(*path));
-        lfs::core::events::cmd::ImportColmapCameras{.sparse_path = *path}.emit();
-        if (options_.startup_load_finished)
-            options_.startup_load_finished();
+        startup_phase_ = StartupPhase::Ready;
         if (project_lifecycle_)
             project_lifecycle_->runStartupRecoveryScan();
+        if (options_.deferred_startup->on_finished)
+            options_.deferred_startup->on_finished(true);
     }
 
     void VisualizerImpl::update() {
@@ -2421,7 +2463,7 @@ namespace lfs::vis {
         const auto previous_startup_phase = startup_phase_;
         advanceStartupLoad();
         const bool startup_scene_ready =
-            gui_frame_rendered_ && !isPreparingStartupGpu() && !startupLoadPending();
+            (startup_phase_ == StartupPhase::Ready && gui_frame_rendered_) || startup_phase_ == StartupPhase::LoadingScene;
 
         // Completion and allocation validation must also run while minimized.
         if (gui_manager_ && gui_manager_->asyncTasks().hasPendingMainThreadCompletions())
@@ -2564,6 +2606,8 @@ namespace lfs::vis {
             }
                 .emit();
         }
+
+        finishStartupLoad();
 
         // Auto-start training if --train flag was passed
         if (pending_auto_train_ && startup_scene_ready && trainer_manager_ && trainer_manager_->canStart()) {
@@ -2805,6 +2849,11 @@ namespace lfs::vis {
         // A wake for posted work can be consumed while a frame is paced.
         if (hasPendingWork())
             consider_timeout(0.0, "viewer_work");
+        if (startup_phase_ == StartupPhase::WaitingForFirstPresent)
+            consider_timeout(std::max(0.0, std::chrono::duration<double>(
+                                               startup_first_present_deadline_ - std::chrono::steady_clock::now())
+                                               .count()),
+                             "startup_first_present");
         if (startup_phase_ == StartupPhase::PreparingGpu)
             consider_timeout(0.1, "startup_gpu_preparation");
         if (continuous_animation) {
@@ -3633,7 +3682,7 @@ namespace lfs::vis {
             tryApplyProjectSessionRestore();
         }
         gui_frame_rendered_ = true;
-        if (first_gui_frame && project_lifecycle_ && !startupLoadPending()) {
+        if (first_gui_frame && project_lifecycle_ && !options_.deferred_startup) {
             project_lifecycle_->runStartupRecoveryScan();
         }
         if (first_gui_frame) {
@@ -3659,19 +3708,8 @@ namespace lfs::vis {
             if (auto* const vulkan_context = window_manager_->getVulkanContext())
                 static_cast<void>(vulkan_context->waitForNextFrameSlot());
         }
-        if (presented_gui_frame && options_.on_first_gui_present) {
-            auto on_first_gui_present = std::exchange(options_.on_first_gui_present, {});
-            on_first_gui_present();
-            startup_phase_ = StartupPhase::PreparingGpu;
-            // The status bar must observe the newly started worker even if the UI is idle.
-            if (rendering_manager_) {
-                rendering_manager_->frameDemandLedger().request(FrameRequest{
-                    .reason = FrameReason::Startup,
-                    .scope = FrameScope::Gui,
-                    .detail = "cuda_warmup_started"});
-            }
-            wakeMainLoop();
-        }
+        if (presented_gui_frame)
+            startStartupGpuPreparation();
         waitForNextEvent(is_training, next_demand.needsContinuousLoop());
     }
 
@@ -3694,6 +3732,8 @@ namespace lfs::vis {
         };
 
         const auto finish_close = [this] {
+            if (isPreparingStartupGpu())
+                window_manager_->hideWindow();
             beginShutdown();
 #ifdef WIN32
             const HWND hwnd = GetConsoleWindow();
@@ -3850,8 +3890,9 @@ namespace lfs::vis {
             return;
         }
 
+        if (isPreparingStartupGpu() && window_manager_)
+            window_manager_->hideWindow();
         beginShutdown();
-
 
         // Retire any in-flight Vulkan frames and detach VkSplat/viewport descriptors
         // from CUDA external memory BEFORE hiding the window or destroying the trainer.
@@ -3910,6 +3951,10 @@ namespace lfs::vis {
             parameter_manager_->setSessionDefaults(params);
         }
         pending_auto_train_ = params.optimization.auto_train && !params.slam_capture_path.has_value();
+        if (options_.deferred_startup) {
+            pending_startup_camera_import_ = params.import_cameras_path;
+            pending_startup_checkpoint_ = params.resume_checkpoint;
+        }
         pending_view_paths_ = params.view_paths;
         pending_dataset_path_ = params.dataset.data_path;
         pending_slam_capture_path_ = params.slam_capture_path.value_or(std::filesystem::path{});
