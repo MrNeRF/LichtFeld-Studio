@@ -1649,12 +1649,13 @@ def test_open_camera_preview_refreshes_sidecars_before_reading_mask_paths(panel_
     monkeypatch.setattr(module.lf, "get_scene", lambda: scene)
 
     opened = []
-    monkeypatch.setattr(module, "open_image_preview", lambda *args: opened.append(args))
+    monkeypatch.setattr(module, "open_image_preview", lambda *args, **kwargs: opened.append((args, kwargs)))
 
     module.open_camera_preview_by_uid(7)
     assert events == ["refresh", "get_nodes"]
     assert len(opened) == 1
-    image_paths, mask_paths, start_index, camera_uids, camera_nodes = opened[0]
+    image_paths, mask_paths, start_index, camera_uids, camera_nodes = opened[0][0]
+    assert opened[0][1] == {"view_index": -1}
     assert image_paths == [module.Path("/tmp/ds/images/frame.png")]
     assert mask_paths == [module.Path("/tmp/ds/masks/frame.png")]
     assert start_index == 0
