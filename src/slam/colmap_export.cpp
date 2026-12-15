@@ -1433,7 +1433,7 @@ namespace lfs::slam {
                                 if (idx < sample_scores.size())
                                     sample_scores[idx] = computeTensorSharpness(nativeLensView(rgb_cpu, state, candidates[idx]->lens_index));
                             },
-                            stop);
+                            stop, state.packed_fisheye.has_value());
                     } catch (const std::exception& e) {
                         LOG_WARN("Frame sharpness fallback extraction failed for '{}': {}",
                                  core::path_to_utf8(g.video_path), e.what());
@@ -2344,7 +2344,7 @@ namespace lfs::slam {
                         ++materialized;
                         report(DatasetExportPhase::Images, materialized, images.size());
                     },
-                    stop);
+                    stop, state.packed_fisheye.has_value());
             });
             writer.finish();
             writer.rethrowIfError();
@@ -3709,7 +3709,7 @@ namespace lfs::slam {
                         resolved_widths[idx] = static_cast<int>(oriented.shape()[1]);
                         writer.push(dest, oriented);
                     },
-                    stop);
+                    stop, state.packed_fisheye.has_value());
             });
             writer.finish();
             writer.rethrowIfError();

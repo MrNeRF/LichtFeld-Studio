@@ -746,9 +746,7 @@ namespace lfs::slam {
             const size_t local_frame = frame_index >= clip.start_frame ? (frame_index - clip.start_frame) : 0;
             const double target_t = double(local_frame) / std::max(1e-3, clip.fps);
             std::lock_guard lock(impl_->video_mutex);
-            const bool opening = !impl_->playback || impl_->video_playback_width != dim ||
-                                 impl_->playback_clip_index != clip_idx;
-            if (opening) {
+            if (!impl_->playback || impl_->video_playback_width != dim || impl_->playback_clip_index != clip_idx) {
                 impl_->playback = std::make_unique<RecordingPlayback>();
                 impl_->playback->open(clip.path, impl_->video_vendor, dim, false, impl_->packed_fisheye);
                 impl_->video_playback_width = dim;
@@ -759,15 +757,12 @@ namespace lfs::slam {
                 return impl_->playback->snapshot()->preview[lens];
             impl_->playback_preview_frame.reset();
             const uint64_t before_rev = impl_->playback->snapshot()->revision;
-            // Opening the reader already requests the first exact frame.
-            const bool use_open_frame = impl_->packed_fisheye && opening && local_frame == 0;
-            if (!use_open_frame)
-                impl_->playback->seek(target_t);
+            impl_->playback->seek(target_t);
             // An exact preview near the end can require decoding a full GOP.
             const auto deadline = Clock::now() + std::chrono::seconds(2);
             while (Clock::now() < deadline) {
                 const auto snap = impl_->playback->snapshot();
-                if (!snap->loading && (use_open_frame || snap->revision != before_rev) &&
+                if (snap->revision != before_rev && (!impl_->packed_fisheye || !snap->loading) &&
                     !impl_->playback->hasPendingSeek(snap->revision)) {
                     if (!snap->error.empty())
                         return {};

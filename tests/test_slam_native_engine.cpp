@@ -680,15 +680,16 @@ TEST(RigVideo, PackedMp4DecodesAndSeeksBothLensesTogether) {
         EXPECT_EQ(sought.cameras[0].source_pts, first.cameras[0].source_pts);
 
         std::array<int, 3> samples{-1, -1, -1};
+        const auto record_sample = [&](const uint64_t id, const lfs::core::Tensor& frame) {
+            EXPECT_EQ(frame.size(0), height);
+            EXPECT_EQ(frame.size(1), width);
+            samples.at(id) = frame.ptr<uint8_t>()[0];
+        };
         extractNativeVideoFrames(path, 0, VideoColorMatrix::SoftwareDefault,
                                  {{0, first.timestamp, first.cameras[0].source_pts},
                                   {1, first.timestamp, first.cameras[0].source_pts},
                                   {2, second.timestamp, second.cameras[0].source_pts}},
-                                 [&](const uint64_t id, const lfs::core::Tensor& frame) {
-                                     EXPECT_EQ(frame.size(0), height);
-                                     EXPECT_EQ(frame.size(1), width);
-                                     samples.at(id) = frame.ptr<uint8_t>()[0];
-                                 });
+                                 record_sample, {}, true);
         EXPECT_GE(samples[0], 0);
         EXPECT_EQ(samples[0], samples[1]);
         EXPECT_GT(samples[2], samples[0]);
