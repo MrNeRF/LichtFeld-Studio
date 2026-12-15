@@ -3840,7 +3840,8 @@ namespace lfs::vis::project {
 
     bool ProjectLifecycle::
         isBackgroundAutosaveSuppressed() const {
-        if (application_close_pending_ || pending_collision_open_) {
+        // Payload capture can touch CUDA while the first training step is compiling.
+        if (application_close_pending_ || pending_collision_open_ || viewer_.trainingPreviewDeferred()) {
             return true;
         }
         if (close_save_state_.load(

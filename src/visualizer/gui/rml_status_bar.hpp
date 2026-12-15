@@ -309,6 +309,7 @@ namespace lfs::vis::gui {
             std::string mcp_error_text;
             bool show_status_message = false;
             bool show_gpu_preparation = false;
+            bool show_training_preparation = false;
             std::string status_message_text;
             std::string status_message_color;
         };

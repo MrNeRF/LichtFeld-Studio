@@ -3669,7 +3669,21 @@ namespace lfs::training {
         }
     }
 
+    bool Trainer::hasCompletedFirstTrainingStep() const noexcept {
+        const auto state = first_training_step_.load(std::memory_order_acquire);
+        if (state == FirstTrainingStep::Complete)
+            return true;
+        if (state == FirstTrainingStep::NotRecorded ||
+            cudaEventQuery(first_training_step_event_) == cudaErrorNotReady)
+            return false;
+        first_training_step_.store(FirstTrainingStep::Complete, std::memory_order_release);
+        return true;
+    }
+
     void Trainer::createSyncPrimitives() {
+        LFS_CUDA_TRY(
+            cudaEventCreateWithFlags(&first_training_step_event_, cudaEventDisableTiming),
+            nullptr, "Trainer first-step event creation");
         LFS_CUDA_TRY(
             cudaEventCreateWithFlags(&params_ready_event_, cudaEventDisableTiming),
             nullptr, "Trainer parameter-ready event creation");
@@ -3699,6 +3713,12 @@ namespace lfs::training {
         params_ready_recorded_ = false;
         reader_done_pending_ = 0;
         viewer_release_semaphore_ = nullptr;
+        resetFirstTrainingStep();
+        if (first_training_step_event_) {
+            LFS_CUDA_LOG_TEARDOWN(cudaEventDestroy(first_training_step_event_), nullptr,
+                                  "destroy first-training-step event");
+            first_training_step_event_ = nullptr;
+        }
         if (params_ready_event_) {
             LFS_CUDA_LOG_TEARDOWN(cudaEventDestroy(params_ready_event_), nullptr,
                                   "destroy params-ready event");
@@ -14004,6 +14024,11 @@ namespace lfs::training {
                                       ? StepDisposition::Continue
                                       : StepDisposition::Stop;
                 } else {
+                    if (first_training_step_.load(std::memory_order_relaxed) == FirstTrainingStep::NotRecorded) {
+                        LFS_CUDA_TRY(cudaEventRecord(first_training_step_event_, training_stream_),
+                                     training_stream_, "record first completed training step");
+                        first_training_step_.store(FirstTrainingStep::Recorded, std::memory_order_release);
+                    }
                     oom_steps_in_a_row = 0;
                     observe_training_step_duration(
                         iter, training_step_ms,

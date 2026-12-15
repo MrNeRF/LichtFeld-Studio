@@ -1969,6 +1969,8 @@ namespace lfs::vis {
     }
 
     void TrainerManager::launchTrainingThread() {
+        if (trainer_)
+            trainer_->resetFirstTrainingStep();
         suppress_completion_notification_.store(false, std::memory_order_relaxed);
         {
             std::lock_guard lock(training_thread_mutex_);
@@ -2130,6 +2132,16 @@ namespace lfs::vis {
             return;
         }
         emit_paused();
+    }
+
+    bool TrainerManager::isWaitingForFirstTrainingProgress() const {
+        const auto state = getState();
+        if (state == TrainingState::Starting)
+            return true;
+        if (!isCompletionPending() || !trainer_ || trainer_->hasCompletedFirstTrainingStep())
+            return false;
+        return state == TrainingState::Running || state == TrainingState::Stopping ||
+               (state == TrainingState::Paused && !trainer_->is_paused());
     }
 
     int TrainerManager::getCurrentIteration() const {

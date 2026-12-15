@@ -118,6 +118,7 @@ namespace lfs::vis {
         std::expected<void, std::string> startTraining() override;
         [[nodiscard]] bool isPreparingStartupGpu() const;
         [[nodiscard]] bool startupBlocksInput() const;
+        [[nodiscard]] bool isPreparingTrainingPreview() const;
         [[nodiscard]] bool isTrainingStartPending() const {
             return project_lifecycle_ && project_lifecycle_->isTrainingStartPending();
         }
@@ -581,6 +582,7 @@ namespace lfs::vis {
         // Main loop callbacks
         bool initialize();
         void update();
+        [[nodiscard]] bool trainingPreviewDeferred() const;
         [[nodiscard]] bool startupLoadPending() const;
         void startStartupGpuPreparation();
         void advanceStartupLoad();
@@ -847,6 +849,7 @@ namespace lfs::vis {
         bool motion_only_wake_skipped_ = false;
         std::uint64_t last_rendered_view_fingerprint_ = 0;
         bool has_rendered_view_fingerprint_ = false;
+        bool training_preview_deferred_ = false;
         std::string last_wake_reason_ = "startup";
         std::string last_wake_timeout_source_ = "none";
         FrameDemand last_frame_demand_{};

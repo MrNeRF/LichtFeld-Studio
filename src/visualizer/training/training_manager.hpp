@@ -167,6 +167,7 @@ namespace lfs::vis {
         }
 
         // Progress information - directly query trainer
+        [[nodiscard]] bool isWaitingForFirstTrainingProgress() const;
         int getCurrentIteration() const;
         float getCurrentLoss() const;
         int getTotalIterations() const;

@@ -385,6 +385,7 @@ namespace lfs::vis::gui {
         ctor.Bind("mcp_error_text", &model_.mcp_error_text);
         ctor.Bind("show_status_message", &model_.show_status_message);
         ctor.Bind("show_gpu_preparation", &model_.show_gpu_preparation);
+        ctor.Bind("show_training_preparation", &model_.show_training_preparation);
         ctor.Bind("status_message_text", &model_.status_message_text);
         ctor.Bind("status_message_color", &model_.status_message_color);
         model_handle_ = ctor.GetModelHandle();
@@ -1162,6 +1163,10 @@ namespace lfs::vis::gui {
         // Mode text
         auto content_type = sm ? sm->getContentType() : SceneManager::ContentType::Empty;
         auto training_state = tm ? tm->getState() : TrainingState::Idle;
+        const bool training_preparation = viewer && viewer->isPreparingTrainingPreview() &&
+                                          training_state != TrainingState::Paused &&
+                                          training_state != TrainingState::Stopping;
+        setModelBool("show_training_preparation", model_.show_training_preparation, training_preparation);
         std::string stored_strategy;
         if (viewer && (!tm || !tm->hasTrainer())) {
             const auto session = viewer->projectTrainingSessionState();
@@ -1207,7 +1212,7 @@ namespace lfs::vis::gui {
         std::string mode_rml;
         std::string mode_color;
 
-        if (viewer && viewer->isTrainingStartPending()) {
+        if (training_preparation || (viewer && viewer->isTrainingStartPending())) {
             mode_rml = LOC("training_panel.preparing_training");
             mode_color = colorToRml(p.info);
         } else if (show_slam_mode) {
@@ -1292,7 +1297,7 @@ namespace lfs::vis::gui {
             setModelBool("progress_miner", model_.progress_miner, style == "miner");
             setModelBool("progress_tessle", model_.progress_tessle, style == "tessle");
         }
-        const bool training_progress_ready = show_training && tm != nullptr;
+        const bool training_progress_ready = show_training && tm != nullptr && !training_preparation;
         training_progress_active_ = training_progress_ready;
         const bool progress_bar_visible = training_progress_ready || show_slam_progress;
         setModelBool("show_progress", model_.show_progress, progress_bar_visible);
@@ -1724,7 +1729,8 @@ namespace lfs::vis::gui {
             (model_.show_gaussians_metric ? uint32_t{1} << 11 : 0) |
             (model_.show_time_metric ? uint32_t{1} << 12 : 0) |
             (model_.show_eta ? uint32_t{1} << 13 : 0) |
-            (model_.show_gpu_preparation ? uint32_t{1} << 14 : 0);
+            (model_.show_gpu_preparation ? uint32_t{1} << 14 : 0) |
+            (model_.show_training_preparation ? uint32_t{1} << 15 : 0);
 
         // Freeze themed progress animations while paused; keep live SLAM timers ticking while running.
         const bool progress_animation_visible =
@@ -1732,7 +1738,7 @@ namespace lfs::vis::gui {
             progress_running;
         const bool slam_timer_active = show_slam_progress && slam_state.running && !slam_state.paused;
         model_animation_active_ = wasd_visible || zoom_visible || status_msg.visible ||
-                                  progress_animation_visible || slam_timer_active || show_gpu_preparation;
+                                  progress_animation_visible || slam_timer_active || show_gpu_preparation || training_preparation;
         animation_active_ = model_animation_active_ || rml_animation_active_;
         next_refresh_at_ = now + (progress_animation_visible || slam_timer_active
                                       ? kBusyRefreshInterval

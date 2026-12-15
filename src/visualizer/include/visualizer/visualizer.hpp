@@ -213,6 +213,7 @@ namespace lfs::vis {
             bool block_input_during_gpu_preparation = true;
         };
         std::optional<DeferredStartup> deferred_startup;
+        bool defer_first_training_preview = false;
     };
 
     class LFS_VIS_API Visualizer {

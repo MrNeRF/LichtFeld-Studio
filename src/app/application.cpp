@@ -2181,6 +2181,9 @@ namespace lfs::app {
                     .block_input_during_gpu_preparation = false,
 #endif
                 },
+#if defined(_WIN32) && defined(LFS_BUILD_CUDA_PTX_ONLY)
+                .defer_first_training_preview = true,
+#endif
             });
 
             viewer->setParameters(*params);
