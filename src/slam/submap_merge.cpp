@@ -538,11 +538,11 @@ namespace lfs::slam {
                                               const double budget_seconds,
                                               const int max_iterations,
                                               const int second_pass_iterations,
-                                              const std::optional<unsigned> opt_mono_cam_index,
+                                              const std::vector<unsigned>& opt_mono_cam_indices,
                                               const std::stop_token stop,
-                                              bool* intrinsics_rejected = nullptr) {
-            if (intrinsics_rejected)
-                *intrinsics_rejected = false;
+                                              std::vector<unsigned>* rejected_cam_indices = nullptr) {
+            if (rejected_cam_indices)
+                rejected_cam_indices->clear();
             engine::BaStats stats;
             if (!(budget_seconds > 0.2) || stop.stop_requested())
                 return stats;
@@ -591,32 +591,40 @@ namespace lfs::slam {
             if (ba_poses.size() < 2 || ba_points.size() < 10 || ba_edges.size() < 20)
                 return stats;
 
-            const unsigned opt_cam_idx = opt_mono_cam_index.value_or(0u);
-            size_t opt_cam_poses = ba_poses.size();
-            size_t opt_cam_points = ba_points.size();
-            if (opt_mono_cam_index.has_value() && !target_camera.isRig() &&
-                opt_cam_idx < target_camera.monoCameraCount() && target_camera.monoCameraCount() > 1) {
-                std::vector<uint8_t> pose_seen(ba_poses.size(), 0);
-                std::vector<uint8_t> point_seen(ba_points.size(), 0);
-                opt_cam_poses = 0;
-                opt_cam_points = 0;
-                for (const auto& e : ba_edges) {
-                    if (e.sensor != opt_cam_idx)
-                        continue;
-                    if (!pose_seen[size_t(e.pose_idx)]) {
-                        pose_seen[size_t(e.pose_idx)] = 1;
-                        ++opt_cam_poses;
-                    }
-                    if (!point_seen[size_t(e.point_idx)]) {
-                        point_seen[size_t(e.point_idx)] = 1;
-                        ++opt_cam_points;
+            std::vector<unsigned> active_opt_cams;
+            if (!opt_mono_cam_indices.empty() && !target_camera.isRig() && target_camera.monoCameraCount() > 0) {
+                const size_t n_mono = target_camera.monoCameraCount();
+                std::vector<size_t> cam_poses(n_mono, 0);
+                std::vector<size_t> cam_points(n_mono, 0);
+                if (n_mono == 1) {
+                    cam_poses[0] = ba_poses.size();
+                    cam_points[0] = ba_points.size();
+                } else {
+                    std::vector<uint8_t> pose_seen(n_mono * ba_poses.size(), 0);
+                    std::vector<uint8_t> point_seen(n_mono * ba_points.size(), 0);
+                    for (const auto& e : ba_edges) {
+                        if (e.sensor >= n_mono)
+                            continue;
+                        const size_t s = size_t(e.sensor);
+                        uint8_t& pf = pose_seen[s * ba_poses.size() + size_t(e.pose_idx)];
+                        if (!pf) {
+                            pf = 1;
+                            ++cam_poses[s];
+                        }
+                        uint8_t& lf = point_seen[s * ba_points.size() + size_t(e.point_idx)];
+                        if (!lf) {
+                            lf = 1;
+                            ++cam_points[s];
+                        }
                     }
                 }
+                std::unordered_set<unsigned> added;
+                for (const unsigned ci : opt_mono_cam_indices) {
+                    if (ci < n_mono && added.insert(ci).second && cam_poses[ci] >= 6 && cam_points[ci] >= 40)
+                        active_opt_cams.push_back(ci);
+                }
             }
-            const bool actual_opt_mono = opt_mono_cam_index.has_value() &&
-                                         !target_camera.isRig() &&
-                                         opt_cam_idx < target_camera.monoCameraCount() &&
-                                         opt_cam_poses >= 6 && opt_cam_points >= 40;
+            const bool actual_opt_mono = !active_opt_cams.empty();
 
             std::vector<engine::BaDistPrior> dist_priors;
             if (!options.fix_scale) {
@@ -669,9 +677,10 @@ namespace lfs::slam {
             ba_opts.budget_seconds = budget_seconds;
             ba_opts.reject_outliers = true;
             ba_opts.optimize_mono_intrinsics = actual_opt_mono;
-            ba_opts.optimize_mono_camera_index = opt_cam_idx;
-            ba_opts.optimize_principal_point =
-                actual_opt_mono && opt_cam_poses >= 15 && opt_cam_points >= 500;
+            ba_opts.optimize_mono_camera_indices = active_opt_cams;
+            if (!active_opt_cams.empty())
+                ba_opts.optimize_mono_camera_index = active_opt_cams.front();
+            ba_opts.optimize_principal_point = actual_opt_mono;
             ba_opts.optimize_distortion = actual_opt_mono;
 
             engine::CameraModel refined_cam = target_camera;
@@ -683,34 +692,53 @@ namespace lfs::slam {
 
             std::lock_guard lock(target_map.mutex);
             if (actual_opt_mono) {
-                const Calibration& before = target_camera.monoCalibration(opt_cam_idx);
-                const Calibration& after = refined_cam.monoCalibration(opt_cam_idx);
-                const double w = double(std::max(1, before.width));
-                const double h = double(std::max(1, before.height));
-                const bool sane_intrinsics =
-                    std::isfinite(after.fx) && std::isfinite(after.fy) &&
-                    std::isfinite(after.cx) && std::isfinite(after.cy) &&
-                    std::isfinite(after.k[0]) && std::isfinite(after.k[1]) &&
-                    after.fx >= 0.75 * before.fx && after.fx <= 1.35 * before.fx &&
-                    after.fy >= 0.75 * before.fy && after.fy <= 1.35 * before.fy &&
-                    after.cx >= 0.15 * w && after.cx <= 0.85 * w &&
-                    after.cy >= 0.15 * h && after.cy <= 0.85 * h &&
-                    std::abs(after.k[0]) <= 0.6 && std::abs(after.k[1]) <= 0.6;
-                if (sane_intrinsics) {
-                    if (std::abs(after.fx - before.fx) > 0.2 || std::abs(after.k[0] - before.k[0]) > 1e-4) {
+                std::vector<unsigned> bad_cams;
+                for (const unsigned opt_cam_idx : active_opt_cams) {
+                    const Calibration& before = target_camera.monoCalibration(opt_cam_idx);
+                    const Calibration& init = target_camera.monoInitialCalibration(opt_cam_idx);
+                    const Calibration& after = refined_cam.monoCalibration(opt_cam_idx);
+                    const bool opt_nominal_embedded = before.isNominalEmbeddedFisheye();
+                    const double w = double(std::max(1, before.width));
+                    const double h = double(std::max(1, before.height));
+                    const bool sane_intrinsics =
+                        std::isfinite(after.fx) && std::isfinite(after.fy) &&
+                        std::isfinite(after.cx) && std::isfinite(after.cy) &&
+                        std::isfinite(after.k[0]) && std::isfinite(after.k[1]) &&
+                        (opt_nominal_embedded
+                             ? (after.fx >= 0.93 * init.fx && after.fx <= 1.07 * init.fx &&
+                                after.fy >= 0.93 * init.fy && after.fy <= 1.07 * init.fy &&
+                                std::abs(after.cx - init.cx) <= 0.035 * w &&
+                                std::abs(after.cy - init.cy) <= 0.035 * h &&
+                                std::abs(after.k[0] - init.k[0]) <= 0.065 &&
+                                std::abs(after.k[1] - init.k[1]) <= 0.045)
+                             : (after.fx >= 0.75 * before.fx && after.fx <= 1.35 * before.fx &&
+                                after.fy >= 0.75 * before.fy && after.fy <= 1.35 * before.fy &&
+                                after.cx >= 0.15 * w && after.cx <= 0.85 * w &&
+                                after.cy >= 0.15 * h && after.cy <= 0.85 * h &&
+                                std::abs(after.k[0]) <= 0.6 && std::abs(after.k[1]) <= 0.6));
+                    if (!sane_intrinsics) {
+                        LOG_WARN("Merged multi-video BA rejected out-of-range intrinsics (cam {} fx {:.1f} -> {:.1f}); falling back",
+                                 opt_cam_idx, before.fx, after.fx);
+                        bad_cams.push_back(opt_cam_idx);
+                    }
+                }
+                if (!bad_cams.empty()) {
+                    if (rejected_cam_indices)
+                        *rejected_cam_indices = std::move(bad_cams);
+                    return engine::BaStats{};
+                }
+                for (const unsigned opt_cam_idx : active_opt_cams) {
+                    const Calibration& before = target_camera.monoCalibration(opt_cam_idx);
+                    const Calibration& after = refined_cam.monoCalibration(opt_cam_idx);
+                    if (std::abs(after.fx - before.fx) > 0.2 || std::abs(after.cx - before.cx) > 0.2 ||
+                        std::abs(after.cy - before.cy) > 0.2 || std::abs(after.k[0] - before.k[0]) > 1e-4) {
                         LOG_INFO("Merged multi-video BA intrinsics (cam {}): f {:.1f} -> {:.1f}, cx {:.1f} -> {:.1f}, cy {:.1f} -> {:.1f}, k1 {:.4f} -> {:.4f}, k2 {:.4f} -> {:.4f}",
                                  opt_cam_idx, before.fx, after.fx, before.cx, after.cx, before.cy, after.cy,
                                  before.k[0], after.k[0], before.k[1], after.k[1]);
                     }
-                    target_camera = refined_cam;
-                    reprojectKeyframeBearings(target_map, target_camera);
-                } else {
-                    LOG_WARN("Merged multi-video BA rejected out-of-range intrinsics (cam {} fx {:.1f} -> {:.1f}); falling back to fixed-intrinsics BA",
-                             opt_cam_idx, before.fx, after.fx);
-                    if (intrinsics_rejected)
-                        *intrinsics_rejected = true;
-                    return engine::BaStats{};
                 }
+                target_camera = refined_cam;
+                reprojectKeyframeBearings(target_map, target_camera);
             }
             for (const auto& bp : ba_poses) {
                 if (bp.fixed)
@@ -2007,6 +2035,7 @@ namespace lfs::slam {
             };
             unifyAutoEstimatedCameras(target_map, target_camera);
             std::vector<unsigned> auto_cam_indices;
+            std::vector<unsigned> embedded_cam_indices;
             if (!target_camera.isRig() && target_camera.monoCameraCount() > 0) {
                 const size_t n_cams = target_camera.monoCameraCount();
                 std::vector<size_t> kf_counts(n_cams, 0);
@@ -2020,38 +2049,50 @@ namespace lfs::slam {
                     }
                 }
                 for (unsigned ci = 0; ci < unsigned(n_cams); ++ci) {
-                    if (target_camera.monoCalibration(ci).isAutoEstimated() && kf_counts[ci] >= 6)
+                    const Calibration& cal = target_camera.monoCalibration(ci);
+                    if (cal.isAutoEstimated() && kf_counts[ci] >= 6)
                         auto_cam_indices.push_back(ci);
+                    else if (cal.isNominalEmbeddedFisheye() && kf_counts[ci] >= 10)
+                        embedded_cam_indices.push_back(ci);
                 }
                 std::stable_sort(auto_cam_indices.begin(), auto_cam_indices.end(),
+                                 [&](unsigned a, unsigned b) { return kf_counts[a] > kf_counts[b]; });
+                std::stable_sort(embedded_cam_indices.begin(), embedded_cam_indices.end(),
                                  [&](unsigned a, unsigned b) { return kf_counts[a] > kf_counts[b]; });
             }
             std::unordered_set<unsigned> rejected_intr_cams;
 
             auto run_ba_with_fallback = [&](double pass_budget, int max_iters, int second_iters,
-                                            std::optional<unsigned> try_cam) {
-                if (try_cam && rejected_intr_cams.contains(*try_cam))
-                    try_cam.reset();
-                bool intr_rejected = false;
+                                            const std::vector<unsigned>& try_cams) {
+                std::vector<unsigned> filtered;
+                filtered.reserve(try_cams.size());
+                for (const unsigned ci : try_cams) {
+                    if (!rejected_intr_cams.contains(ci))
+                        filtered.push_back(ci);
+                }
+                std::vector<unsigned> rejected;
                 auto st = runMergedGlobalBaPass(
                     target_map, target_camera, options, kf_to_submap,
-                    pass_budget, max_iters, second_iters, try_cam, stop, &intr_rejected);
-                if (intr_rejected && !stop.stop_requested()) {
-                    if (try_cam)
-                        rejected_intr_cams.insert(*try_cam);
+                    pass_budget, max_iters, second_iters, filtered, stop, &rejected);
+                if (!rejected.empty() && !stop.stop_requested()) {
+                    for (const unsigned ci : rejected)
+                        rejected_intr_cams.insert(ci);
+                    std::vector<unsigned> retry_cams;
+                    for (const unsigned ci : filtered) {
+                        if (!rejected_intr_cams.contains(ci))
+                            retry_cams.push_back(ci);
+                    }
                     const double retry_budget = std::min(pass_budget, remaining_budget());
                     if (retry_budget > 0.2) {
                         st = runMergedGlobalBaPass(
                             target_map, target_camera, options, kf_to_submap,
-                            retry_budget, max_iters, second_iters, std::nullopt, stop);
+                            retry_budget, max_iters, second_iters, retry_cams, stop);
                     }
                 }
                 return st;
             };
 
-            const std::optional<unsigned> pass1_cam =
-                !auto_cam_indices.empty() ? std::optional<unsigned>(auto_cam_indices[0]) : std::nullopt;
-            const auto st1 = run_ba_with_fallback(total_budget * 0.35, 25, 8, pass1_cam);
+            const auto st1 = run_ba_with_fallback(total_budget * 0.35, 25, 8, auto_cam_indices);
             report.initial_ba_cost = st1.initial_cost;
             report.final_ba_cost = st1.final_cost;
             report.ba_applied = st1.applied;
@@ -2068,14 +2109,19 @@ namespace lfs::slam {
                 }
             }
 
-            const std::optional<unsigned> pass2_cam =
-                !auto_cam_indices.empty()
-                    ? std::optional<unsigned>(auto_cam_indices[std::min<size_t>(1, auto_cam_indices.size() - 1)])
-                    : std::nullopt;
-            const bool any_unrejected_auto =
-                pass2_cam.has_value() && !rejected_intr_cams.contains(*pass2_cam);
-            if ((enr1.landmarks_fused > 0 || any_unrejected_auto) && remaining_budget() > 0.25 && !stop.stop_requested()) {
-                const auto st2 = run_ba_with_fallback(remaining_budget() * 0.65, 25, 8, pass2_cam);
+            // Jointly optimize all auto-estimated cameras and per-body nominal embedded fisheye
+            // cameras in one coupled Schur block after cross-clip fusion locks cross-body tracks.
+            std::vector<unsigned> pass2_cams = auto_cam_indices;
+            pass2_cams.insert(pass2_cams.end(), embedded_cam_indices.begin(), embedded_cam_indices.end());
+            bool any_unrejected_pass2 = false;
+            for (const unsigned ci : pass2_cams) {
+                if (!rejected_intr_cams.contains(ci)) {
+                    any_unrejected_pass2 = true;
+                    break;
+                }
+            }
+            if ((enr1.landmarks_fused > 0 || any_unrejected_pass2) && remaining_budget() > 0.25 && !stop.stop_requested()) {
+                const auto st2 = run_ba_with_fallback(remaining_budget() * 0.65, 25, 8, pass2_cams);
                 if (st2.applied) {
                     report.final_ba_cost = st2.final_cost;
                     report.ba_applied = true;
@@ -2092,7 +2138,7 @@ namespace lfs::slam {
                              enr2.pairs_verified, enr2.pairs_matched, enr2.landmarks_fused, enr2.landmarks_created);
                     const double rem = remaining_budget();
                     if (rem > 0.25 && !stop.stop_requested()) {
-                        const auto st3 = run_ba_with_fallback(rem, 15, 6, std::nullopt);
+                        const auto st3 = run_ba_with_fallback(rem, 15, 6, {});
                         if (st3.applied) {
                             report.final_ba_cost = st3.final_cost;
                             report.ba_applied = true;

@@ -497,146 +497,250 @@ namespace lfs::slam::engine {
             return stats;
 
         // Joint monocular intrinsics (f, cx, cy, k1, k2) optimization via exact Schur block
-        // (supports both pinhole/radial-tangential and monocular OPENCV_FISHEYE, including a single
-        // auto-estimated camera slot inside a heterogeneous multi-camera monocular map).
-        const unsigned opt_cam_idx = options.optimize_mono_camera_index;
-        bool opt_cam_supported = false;
+        // (supports both pinhole/radial-tangential and monocular OPENCV_FISHEYE, including one or
+        // more camera slots refined simultaneously inside a heterogeneous multi-camera monocular map).
+        struct MonoIntrSpec {
+            unsigned cam_idx = 0;
+            Calibration::Model init_model = Calibration::Model::Pinhole;
+            bool is_fisheye = false;
+            bool opt_pp = false;
+            bool opt_dist = false;
+            bool nominal_embedded_fisheye = false;
+            double f0 = 500.0;
+            double fx_scale0 = 1.0;
+            double fy_scale0 = 1.0;
+            double cx0 = 0.0;
+            double cy0 = 0.0;
+            double k1_0 = 0.0;
+            double k2_0 = 0.0;
+            double nominal_check_max_theta = 1.35;
+            Eigen::Matrix<double, kIntrDim, 1> prior_w = Eigen::Matrix<double, kIntrDim, 1>::Ones();
+        };
+
+        std::vector<MonoIntrSpec> opt_specs;
+        std::vector<int8_t> sensor_to_intr_slot(camera.isRig() ? size_t(0) : camera.monoCameraCount(), int8_t(-1));
         if (options.optimize_mono_intrinsics && refined_camera != nullptr &&
-            !camera.isRig() && opt_cam_idx < camera.monoCameraCount() &&
+            !camera.isRig() && camera.monoCameraCount() > 0 &&
             poses.size() >= 6 && points.size() >= 40) {
-            if (camera.monoCameraCount() == 1) {
-                opt_cam_supported = true;
+            constexpr size_t kMaxJointOptMonoCams = 16;
+            const bool explicit_multi = !options.optimize_mono_camera_indices.empty();
+            std::vector<unsigned> req_cams;
+            if (explicit_multi) {
+                req_cams = options.optimize_mono_camera_indices;
             } else {
-                std::vector<uint8_t> pose_seen(poses.size(), 0);
-                std::vector<uint8_t> point_seen(points.size(), 0);
-                size_t cam_poses = 0;
-                size_t cam_points = 0;
+                req_cams.push_back(options.optimize_mono_camera_index);
+            }
+
+            const size_t n_mono = camera.monoCameraCount();
+            std::vector<size_t> cam_pose_counts(n_mono, 0);
+            std::vector<size_t> cam_point_counts(n_mono, 0);
+            if (n_mono == 1) {
+                cam_pose_counts[0] = poses.size();
+                cam_point_counts[0] = points.size();
+            } else {
+                std::vector<uint8_t> pose_seen(n_mono * poses.size(), 0);
+                std::vector<uint8_t> point_seen(n_mono * points.size(), 0);
                 for (const auto& e : edges) {
-                    if (e.outlier || e.sensor != opt_cam_idx)
+                    if (e.outlier || e.sensor >= n_mono)
                         continue;
-                    if (e.pose_idx >= 0 && size_t(e.pose_idx) < poses.size() && !pose_seen[size_t(e.pose_idx)]) {
-                        pose_seen[size_t(e.pose_idx)] = 1;
-                        ++cam_poses;
+                    const size_t s = size_t(e.sensor);
+                    if (e.pose_idx >= 0 && size_t(e.pose_idx) < poses.size()) {
+                        uint8_t& flag = pose_seen[s * poses.size() + size_t(e.pose_idx)];
+                        if (!flag) {
+                            flag = 1;
+                            ++cam_pose_counts[s];
+                        }
                     }
-                    if (e.point_idx >= 0 && size_t(e.point_idx) < points.size() && !point_seen[size_t(e.point_idx)]) {
-                        point_seen[size_t(e.point_idx)] = 1;
-                        ++cam_points;
+                    if (e.point_idx >= 0 && size_t(e.point_idx) < points.size()) {
+                        uint8_t& flag = point_seen[s * points.size() + size_t(e.point_idx)];
+                        if (!flag) {
+                            flag = 1;
+                            ++cam_point_counts[s];
+                        }
                     }
                 }
-                opt_cam_supported = cam_poses >= 6 && cam_points >= 40;
+            }
+
+            for (const unsigned cam_idx : req_cams) {
+                if (opt_specs.size() >= kMaxJointOptMonoCams)
+                    break;
+                if (cam_idx >= n_mono || sensor_to_intr_slot[cam_idx] >= 0)
+                    continue;
+                if (cam_pose_counts[cam_idx] < 6 || cam_point_counts[cam_idx] < 40)
+                    continue;
+
+                const Calibration& cal0 = camera.monoCalibration(cam_idx);
+                const bool auto_pinhole_cal = cal0.source.starts_with("Automatic pinhole");
+                const bool auto_fisheye_cal = cal0.isAutoCircularFisheye();
+                const bool nominal_embedded_fisheye =
+                    !auto_pinhole_cal && !auto_fisheye_cal && cal0.isNominalEmbeddedFisheye();
+                const Calibration& prior_cal =
+                    nominal_embedded_fisheye ? camera.monoInitialCalibration(cam_idx) : cal0;
+
+                MonoIntrSpec spec;
+                spec.cam_idx = cam_idx;
+                spec.init_model = cal0.model;
+                spec.is_fisheye = cal0.model == Calibration::Model::Fisheye;
+                spec.nominal_embedded_fisheye = nominal_embedded_fisheye;
+                spec.opt_pp = options.optimize_principal_point &&
+                              (!explicit_multi ||
+                               (nominal_embedded_fisheye
+                                    ? (cam_pose_counts[cam_idx] >= 10 && cam_point_counts[cam_idx] >= 80)
+                                    : (cam_pose_counts[cam_idx] >= 15 && cam_point_counts[cam_idx] >= 500)));
+                spec.opt_dist = options.optimize_distortion;
+
+                const double fx0 = std::max(50.0, prior_cal.fx);
+                const double fy0 = std::max(50.0, prior_cal.fy);
+                spec.f0 = 0.5 * (fx0 + fy0);
+                spec.fx_scale0 = fx0 / spec.f0;
+                spec.fy_scale0 = fy0 / spec.f0;
+                spec.cx0 = auto_pinhole_cal
+                               ? 0.5 * double(prior_cal.width)
+                               : ((auto_fisheye_cal && prior_cal.detected_cx >= 0.0) ? prior_cal.detected_cx
+                                                                                     : prior_cal.cx);
+                spec.cy0 = auto_pinhole_cal
+                               ? 0.5 * double(prior_cal.height)
+                               : ((auto_fisheye_cal && prior_cal.detected_cy >= 0.0) ? prior_cal.detected_cy
+                                                                                     : prior_cal.cy);
+                spec.k1_0 = (auto_pinhole_cal || auto_fisheye_cal) ? 0.0 : prior_cal.k[0];
+                spec.k2_0 = (auto_pinhole_cal || auto_fisheye_cal) ? 0.0 : prior_cal.k[1];
+                const double img_dim0 = std::max(100.0, double(std::max(prior_cal.width, prior_cal.height)));
+                const double sigma_f = nominal_embedded_fisheye ? (0.03 * spec.f0) : (0.60 * spec.f0);
+                const double sigma_c = nominal_embedded_fisheye ? (0.02 * img_dim0) : (0.03 * img_dim0);
+                const double sigma_k1 = nominal_embedded_fisheye ? 0.03 : (spec.is_fisheye ? 0.25 : 0.40);
+                const double sigma_k2 = nominal_embedded_fisheye ? 0.02 : (spec.is_fisheye ? 0.12 : 0.30);
+                spec.prior_w << 1.0 / (sigma_f * sigma_f),
+                    spec.opt_pp ? 1.0 / (sigma_c * sigma_c) : 1.0,
+                    spec.opt_pp ? 1.0 / (sigma_c * sigma_c) : 1.0,
+                    spec.opt_dist ? 1.0 / (sigma_k1 * sigma_k1) : 1.0,
+                    spec.opt_dist ? 1.0 / (sigma_k2 * sigma_k2) : 1.0;
+
+                if (spec.is_fisheye && !cal0.supportsWideHemisphere()) {
+                    double max_corner_theta = 0.0;
+                    const std::array<glm::dvec2, 4> corners = {
+                        glm::dvec2(0.0, 0.0),
+                        glm::dvec2(double(std::max(0, cal0.width - 1)), 0.0),
+                        glm::dvec2(0.0, double(std::max(0, cal0.height - 1))),
+                        glm::dvec2(double(std::max(0, cal0.width - 1)), double(std::max(0, cal0.height - 1))),
+                    };
+                    for (const auto& pt : corners) {
+                        if (const auto ray = cal0.bearing(pt)) {
+                            const double th = std::acos(std::clamp(double(ray->z), -1.0, 1.0));
+                            if (std::isfinite(th))
+                                max_corner_theta = std::max(max_corner_theta, th);
+                        }
+                    }
+                    const double init_limit = camera.monotonicLimitForSensor(cam_idx);
+                    const double target_theta = max_corner_theta > 0.1 ? (max_corner_theta + 0.04) : 1.35;
+                    spec.nominal_check_max_theta = std::clamp(std::min(target_theta, 0.94 * init_limit), 0.5, 1.50);
+                }
+
+                sensor_to_intr_slot[cam_idx] = static_cast<int8_t>(opt_specs.size());
+                opt_specs.push_back(spec);
             }
         }
-        const bool opt_mono = opt_cam_supported;
-        const Calibration cal0 = opt_mono ? camera.monoCalibration(opt_cam_idx) : camera.monoCalibration();
-        const bool opt_mono_fisheye = opt_mono && cal0.model == Calibration::Model::Fisheye;
-        const bool opt_pp = opt_mono && options.optimize_principal_point;
-        const bool opt_dist = opt_mono && options.optimize_distortion;
+        const bool opt_mono = !opt_specs.empty();
+        const int intr_dim = int(opt_specs.size()) * kIntrDim;
         CameraModel active_cam = camera;
-        const double fx0 = std::max(50.0, cal0.fx);
-        const double fy0 = std::max(50.0, cal0.fy);
-        const double f0 = 0.5 * (fx0 + fy0);
-        const double fx_scale0 = fx0 / f0;
-        const double fy_scale0 = fy0 / f0;
-        const bool auto_pinhole_cal = cal0.source.starts_with("Automatic pinhole");
-        const bool auto_fisheye_cal = cal0.isAutoCircularFisheye();
-        const double cx0 = auto_pinhole_cal ? 0.5 * double(cal0.width)
-                                            : ((auto_fisheye_cal && cal0.detected_cx >= 0.0) ? cal0.detected_cx : cal0.cx);
-        const double cy0 = auto_pinhole_cal ? 0.5 * double(cal0.height)
-                                            : ((auto_fisheye_cal && cal0.detected_cy >= 0.0) ? cal0.detected_cy : cal0.cy);
-        const double k1_0 = (auto_pinhole_cal || auto_fisheye_cal) ? 0.0 : cal0.k[0];
-        const double k2_0 = (auto_pinhole_cal || auto_fisheye_cal) ? 0.0 : cal0.k[1];
-        const double img_dim0 = std::max(100.0, double(std::max(cal0.width, cal0.height)));
-        const double sigma_k1 = opt_mono_fisheye ? 0.25 : 0.40;
-        const double sigma_k2 = opt_mono_fisheye ? 0.12 : 0.30;
-        const Eigen::Matrix<double, kIntrDim, 1> intr_prior_w =
-            (Eigen::Matrix<double, kIntrDim, 1>()
-                 << 1.0 / ((0.60 * f0) * (0.60 * f0)),
-             opt_pp ? 1.0 / ((0.03 * img_dim0) * (0.03 * img_dim0)) : 1.0,
-             opt_pp ? 1.0 / ((0.03 * img_dim0) * (0.03 * img_dim0)) : 1.0,
-             opt_dist ? 1.0 / (sigma_k1 * sigma_k1) : 1.0,
-             opt_dist ? 1.0 / (sigma_k2 * sigma_k2) : 1.0)
-                .finished();
 
-        auto intr_delta_from_init = [&](const CameraModel& cam) -> Eigen::Matrix<double, kIntrDim, 1> {
-            const auto& c = cam.monoCalibration(opt_cam_idx);
+        auto intr_delta_from_init = [&](const CameraModel& cam, const MonoIntrSpec& spec) -> Eigen::Matrix<double, kIntrDim, 1> {
+            const auto& c = cam.monoCalibration(spec.cam_idx);
             Eigen::Matrix<double, kIntrDim, 1> d;
-            d << 0.5 * (c.fx + c.fy) - f0, opt_pp ? (c.cx - cx0) : 0.0, opt_pp ? (c.cy - cy0) : 0.0,
-                opt_dist ? (c.k[0] - k1_0) : 0.0, opt_dist ? (c.k[1] - k2_0) : 0.0;
+            d << 0.5 * (c.fx + c.fy) - spec.f0, spec.opt_pp ? (c.cx - spec.cx0) : 0.0,
+                spec.opt_pp ? (c.cy - spec.cy0) : 0.0, spec.opt_dist ? (c.k[0] - spec.k1_0) : 0.0,
+                spec.opt_dist ? (c.k[1] - spec.k2_0) : 0.0;
             return d;
         };
 
-        auto apply_intrinsics_step = [&](const CameraModel& base,
-                                         const Eigen::Matrix<double, kIntrDim, 1>& di) -> CameraModel {
-            Calibration c = base.monoCalibration(opt_cam_idx);
-            const double f_min = opt_mono_fisheye ? 0.35 * f0 : 0.32 * f0;
-            const double f_max = opt_mono_fisheye ? 3.0 * f0 : 2.5 * f0;
-            const double f_new = std::clamp(0.5 * (c.fx + c.fy) + di[0], f_min, f_max);
-            const double cx_new =
-                opt_pp ? std::clamp(c.cx + di[1], cx0 - 0.10 * double(c.width), cx0 + 0.10 * double(c.width)) : c.cx;
-            const double cy_new =
-                opt_pp ? std::clamp(c.cy + di[2], cy0 - 0.10 * double(c.height), cy0 + 0.10 * double(c.height)) : c.cy;
-            const double k1_lim = opt_mono_fisheye ? 0.5 : 0.8;
-            const double k2_lim = opt_mono_fisheye ? 0.35 : 0.8;
-            double k1_new = opt_dist ? std::clamp(c.k[0] + di[3], -k1_lim, k1_lim) : c.k[0];
-            double k2_new = opt_dist ? std::clamp(c.k[1] + di[4], -k2_lim, k2_lim) : c.k[1];
-            if (opt_mono_fisheye && opt_dist) {
-                const double max_r_px = 0.55 * double(std::min(c.width, c.height));
-                const double check_max_theta = std::clamp(max_r_px / std::max(50.0, f_new), 1.65, 1.85);
-                auto is_fisheye_monotonic = [&](double k1, double k2) -> bool {
-                    constexpr int kCheckSteps = 37;
-                    for (int s = 1; s <= kCheckSteps; ++s) {
-                        const double th = check_max_theta * double(s) / double(kCheckSteps);
-                        const double th2 = th * th;
-                        const double th4 = th2 * th2;
-                        const double th6 = th4 * th2;
-                        const double th8 = th4 * th4;
-                        const double dtd = 1.0 + 3.0 * k1 * th2 + 5.0 * k2 * th4 +
-                                           7.0 * c.k[2] * th6 + 9.0 * c.k[3] * th8;
-                        if (!std::isfinite(dtd) || dtd <= 0.08)
-                            return false;
-                    }
-                    return true;
-                };
-                if (!is_fisheye_monotonic(k1_new, k2_new)) {
-                    double dk1 = k1_new - c.k[0];
-                    double dk2 = k2_new - c.k[1];
-                    bool ok = false;
-                    for (int damp = 0; damp < 8; ++damp) {
-                        dk1 *= 0.5;
-                        dk2 *= 0.5;
-                        if (is_fisheye_monotonic(c.k[0] + dk1, c.k[1] + dk2)) {
-                            k1_new = c.k[0] + dk1;
-                            k2_new = c.k[1] + dk2;
-                            ok = true;
-                            break;
+        auto apply_intrinsics_step = [&](const CameraModel& base, const Eigen::VectorXd& di_all) -> CameraModel {
+            CameraModel next = base;
+            for (size_t slot = 0; slot < opt_specs.size(); ++slot) {
+                const auto& spec = opt_specs[slot];
+                const auto di = di_all.segment<kIntrDim>(kIntrDim * int(slot));
+                Calibration c = base.monoCalibration(spec.cam_idx);
+                const double f_min = spec.nominal_embedded_fisheye ? (0.94 * spec.f0)
+                                                                   : (spec.is_fisheye ? 0.35 * spec.f0 : 0.32 * spec.f0);
+                const double f_max = spec.nominal_embedded_fisheye ? (1.06 * spec.f0)
+                                                                   : (spec.is_fisheye ? 3.0 * spec.f0 : 2.5 * spec.f0);
+                const double f_new = std::clamp(0.5 * (c.fx + c.fy) + di[0], f_min, f_max);
+                const double pp_frac = spec.nominal_embedded_fisheye ? 0.03 : 0.10;
+                const double cx_new =
+                    spec.opt_pp
+                        ? std::clamp(c.cx + di[1], spec.cx0 - pp_frac * double(c.width),
+                                     spec.cx0 + pp_frac * double(c.width))
+                        : c.cx;
+                const double cy_new =
+                    spec.opt_pp
+                        ? std::clamp(c.cy + di[2], spec.cy0 - pp_frac * double(c.height),
+                                     spec.cy0 + pp_frac * double(c.height))
+                        : c.cy;
+                const double k1_lo = spec.nominal_embedded_fisheye ? (spec.k1_0 - 0.06) : -(spec.is_fisheye ? 0.5 : 0.8);
+                const double k1_hi = spec.nominal_embedded_fisheye ? (spec.k1_0 + 0.06) : (spec.is_fisheye ? 0.5 : 0.8);
+                const double k2_lo = spec.nominal_embedded_fisheye ? (spec.k2_0 - 0.04) : -(spec.is_fisheye ? 0.35 : 0.8);
+                const double k2_hi = spec.nominal_embedded_fisheye ? (spec.k2_0 + 0.04) : (spec.is_fisheye ? 0.35 : 0.8);
+                double k1_new = spec.opt_dist ? std::clamp(c.k[0] + di[3], k1_lo, k1_hi) : c.k[0];
+                double k2_new = spec.opt_dist ? std::clamp(c.k[1] + di[4], k2_lo, k2_hi) : c.k[1];
+                if (spec.is_fisheye && spec.opt_dist) {
+                    const double max_r_px = 0.55 * double(std::min(c.width, c.height));
+                    const double check_max_theta =
+                        c.supportsWideHemisphere()
+                            ? std::clamp(max_r_px / std::max(50.0, f_new), 1.65, 1.85)
+                            : spec.nominal_check_max_theta;
+                    auto is_fisheye_monotonic = [&](double k1, double k2) -> bool {
+                        constexpr int kCheckSteps = 37;
+                        for (int s = 1; s <= kCheckSteps; ++s) {
+                            const double th = check_max_theta * double(s) / double(kCheckSteps);
+                            const double th2 = th * th;
+                            const double th4 = th2 * th2;
+                            const double th6 = th4 * th2;
+                            const double th8 = th4 * th4;
+                            const double dtd = 1.0 + 3.0 * k1 * th2 + 5.0 * k2 * th4 +
+                                               7.0 * c.k[2] * th6 + 9.0 * c.k[3] * th8;
+                            if (!std::isfinite(dtd) || dtd <= 0.08)
+                                return false;
+                        }
+                        return true;
+                    };
+                    if (!is_fisheye_monotonic(k1_new, k2_new)) {
+                        double dk1 = k1_new - c.k[0];
+                        double dk2 = k2_new - c.k[1];
+                        bool ok = false;
+                        for (int damp = 0; damp < 8; ++damp) {
+                            dk1 *= 0.5;
+                            dk2 *= 0.5;
+                            if (is_fisheye_monotonic(c.k[0] + dk1, c.k[1] + dk2)) {
+                                k1_new = c.k[0] + dk1;
+                                k2_new = c.k[1] + dk2;
+                                ok = true;
+                                break;
+                            }
+                        }
+                        if (!ok) {
+                            k1_new = c.k[0];
+                            k2_new = c.k[1];
                         }
                     }
-                    if (!ok) {
-                        k1_new = c.k[0];
-                        k2_new = c.k[1];
-                    }
                 }
+                c.fx = f_new * spec.fx_scale0;
+                c.fy = f_new * spec.fy_scale0;
+                c.cx = cx_new;
+                c.cy = cy_new;
+                c.k[0] = k1_new;
+                c.k[1] = k2_new;
+                if (!spec.is_fisheye &&
+                    (std::abs(k1_new) > 1e-9 || std::abs(k2_new) > 1e-9 || std::abs(c.k[2]) > 1e-9 ||
+                     std::abs(c.p1) > 1e-9 || std::abs(c.p2) > 1e-9)) {
+                    c.model = Calibration::Model::RadialTangential;
+                }
+                next.setMonoCalibration(c, spec.cam_idx);
             }
-            c.fx = f_new * fx_scale0;
-            c.fy = f_new * fy_scale0;
-            c.cx = cx_new;
-            c.cy = cy_new;
-            c.k[0] = k1_new;
-            c.k[1] = k2_new;
-            if (!opt_mono_fisheye &&
-                (std::abs(k1_new) > 1e-9 || std::abs(k2_new) > 1e-9 || std::abs(c.k[2]) > 1e-9 ||
-                 std::abs(c.p1) > 1e-9 || std::abs(c.p2) > 1e-9)) {
-                c.model = Calibration::Model::RadialTangential;
-            }
-            CameraModel next = base;
-            next.setMonoCalibration(c, opt_cam_idx);
             return next;
         };
 
-        auto mono_intrinsics_jacobian = [opt_pp, opt_dist, opt_cam_idx, fx_scale0, fy_scale0](
-                                            const CameraModel& cam, const Eigen::Vector3d& p_rig,
-                                            Eigen::Matrix<double, 2, kIntrDim>& J_i) -> bool {
-            const auto& c = cam.monoCalibration(opt_cam_idx);
+        auto mono_intrinsics_jacobian = [](const CameraModel& cam, const MonoIntrSpec& spec,
+                                           const Eigen::Vector3d& p_rig,
+                                           Eigen::Matrix<double, 2, kIntrDim>& J_i) -> bool {
+            const auto& c = cam.monoCalibration(spec.cam_idx);
             if (c.model == Calibration::Model::Fisheye) {
                 const double x = p_rig.x();
                 const double y = p_rig.y();
@@ -649,21 +753,21 @@ namespace lfs::slam::engine {
                     return false;
                 const double r_xy = std::sqrt(r_xy2);
                 const double theta = std::atan2(r_xy, z);
-                if (!std::isfinite(theta) || theta > cam.monotonicLimitForSensor(opt_cam_idx))
+                if (!std::isfinite(theta) || theta > cam.monotonicLimitForSensor(spec.cam_idx))
                     return false;
                 if (r_xy <= 1e-8 * std::sqrt(norm2)) {
                     if (!(z > 1e-8))
                         return false;
                     const double a = x / z;
                     const double b = y / z;
-                    J_i(0, 0) = fx_scale0 * a;
-                    J_i(0, 1) = opt_pp ? 1.0 : 0.0;
+                    J_i(0, 0) = spec.fx_scale0 * a;
+                    J_i(0, 1) = spec.opt_pp ? 1.0 : 0.0;
                     J_i(0, 2) = 0.0;
                     J_i(0, 3) = 0.0;
                     J_i(0, 4) = 0.0;
-                    J_i(1, 0) = fy_scale0 * b;
+                    J_i(1, 0) = spec.fy_scale0 * b;
                     J_i(1, 1) = 0.0;
-                    J_i(1, 2) = opt_pp ? 1.0 : 0.0;
+                    J_i(1, 2) = spec.opt_pp ? 1.0 : 0.0;
                     J_i(1, 3) = 0.0;
                     J_i(1, 4) = 0.0;
                     return J_i.allFinite();
@@ -679,16 +783,16 @@ namespace lfs::slam::engine {
                 const double dy = td * uy;
                 const double th3 = theta * th2;
                 const double th5 = theta * th4;
-                J_i(0, 0) = fx_scale0 * dx;
-                J_i(0, 1) = opt_pp ? 1.0 : 0.0;
+                J_i(0, 0) = spec.fx_scale0 * dx;
+                J_i(0, 1) = spec.opt_pp ? 1.0 : 0.0;
                 J_i(0, 2) = 0.0;
-                J_i(0, 3) = opt_dist ? (c.fx * ux * th3) : 0.0;
-                J_i(0, 4) = opt_dist ? (c.fx * ux * th5) : 0.0;
-                J_i(1, 0) = fy_scale0 * dy;
+                J_i(0, 3) = spec.opt_dist ? (c.fx * ux * th3) : 0.0;
+                J_i(0, 4) = spec.opt_dist ? (c.fx * ux * th5) : 0.0;
+                J_i(1, 0) = spec.fy_scale0 * dy;
                 J_i(1, 1) = 0.0;
-                J_i(1, 2) = opt_pp ? 1.0 : 0.0;
-                J_i(1, 3) = opt_dist ? (c.fy * uy * th3) : 0.0;
-                J_i(1, 4) = opt_dist ? (c.fy * uy * th5) : 0.0;
+                J_i(1, 2) = spec.opt_pp ? 1.0 : 0.0;
+                J_i(1, 3) = spec.opt_dist ? (c.fy * uy * th3) : 0.0;
+                J_i(1, 4) = spec.opt_dist ? (c.fy * uy * th5) : 0.0;
                 return J_i.allFinite();
             }
             if (p_rig.z() <= 1e-6)
@@ -703,16 +807,16 @@ namespace lfs::slam::engine {
             const double radial = 1.0 + r2 * (c.k[0] + r2 * (c.k[1] + r2 * c.k[2]));
             const double dx = a * radial + 2.0 * c.p1 * a * b + c.p2 * (r2 + 2.0 * a * a);
             const double dy = b * radial + c.p1 * (r2 + 2.0 * b * b) + 2.0 * c.p2 * a * b;
-            J_i(0, 0) = fx_scale0 * dx;
-            J_i(0, 1) = opt_pp ? 1.0 : 0.0;
+            J_i(0, 0) = spec.fx_scale0 * dx;
+            J_i(0, 1) = spec.opt_pp ? 1.0 : 0.0;
             J_i(0, 2) = 0.0;
-            J_i(0, 3) = opt_dist ? (c.fx * a * r2) : 0.0;
-            J_i(0, 4) = opt_dist ? (c.fx * a * r4) : 0.0;
-            J_i(1, 0) = fy_scale0 * dy;
+            J_i(0, 3) = spec.opt_dist ? (c.fx * a * r2) : 0.0;
+            J_i(0, 4) = spec.opt_dist ? (c.fx * a * r4) : 0.0;
+            J_i(1, 0) = spec.fy_scale0 * dy;
             J_i(1, 1) = 0.0;
-            J_i(1, 2) = opt_pp ? 1.0 : 0.0;
-            J_i(1, 3) = opt_dist ? (c.fy * b * r2) : 0.0;
-            J_i(1, 4) = opt_dist ? (c.fy * b * r4) : 0.0;
+            J_i(1, 2) = spec.opt_pp ? 1.0 : 0.0;
+            J_i(1, 3) = spec.opt_dist ? (c.fy * b * r2) : 0.0;
+            J_i(1, 4) = spec.opt_dist ? (c.fy * b * r4) : 0.0;
             return J_i.allFinite();
         };
 
@@ -903,8 +1007,10 @@ namespace lfs::slam::engine {
                 }
             }
             if (opt_mono) {
-                const auto d = intr_delta_from_init(cam);
-                total += (intr_prior_w.array() * d.array().square()).sum();
+                for (const auto& spec : opt_specs) {
+                    const auto d = intr_delta_from_init(cam, spec);
+                    total += (spec.prior_w.array() * d.array().square()).sum();
+                }
             }
             return total;
         };
@@ -964,14 +1070,14 @@ namespace lfs::slam::engine {
         // Shared normal-equation and Schur buffers allocated ONCE per BA call (reused across passes).
         std::vector<Eigen::Matrix<double, 6, 6>> H_cc(n_var);
         std::vector<Eigen::Matrix<double, 6, 1>> g_c(n_var);
-        std::vector<Eigen::Matrix<double, 6, kIntrDim>> H_ci(opt_mono ? size_t(n_var) : size_t(0));
-        Eigen::Matrix<double, kIntrDim, kIntrDim> H_ii = Eigen::Matrix<double, kIntrDim, kIntrDim>::Zero();
-        Eigen::Matrix<double, kIntrDim, 1> g_i = Eigen::Matrix<double, kIntrDim, 1>::Zero();
+        Eigen::MatrixXd H_ci = opt_mono ? Eigen::MatrixXd::Zero(cam_dim, intr_dim) : Eigen::MatrixXd();
+        Eigen::MatrixXd H_ii = opt_mono ? Eigen::MatrixXd::Zero(intr_dim, intr_dim) : Eigen::MatrixXd();
+        Eigen::VectorXd g_i = opt_mono ? Eigen::VectorXd::Zero(intr_dim) : Eigen::VectorXd();
         std::vector<Eigen::Matrix3d> H_pp(points.size());
         std::vector<Eigen::Vector3d> g_p(points.size());
         struct ActiveEdgeBlock {
             int var_c = -1;
-            bool has_intr = false;
+            int8_t intr_slot = -1;
             Eigen::Matrix<double, 6, 3> W_cp = Eigen::Matrix<double, 6, 3>::Zero();
             Eigen::Matrix<double, kIntrDim, 3> W_ip = Eigen::Matrix<double, kIntrDim, 3>::Zero();
         };
@@ -981,7 +1087,8 @@ namespace lfs::slam::engine {
         std::vector<Eigen::Matrix3d> H_pp_inv(points.size());
         std::vector<uint8_t> H_pp_ok(points.size(), 0);
         std::vector<Eigen::Matrix<double, 6, 3>> edge_Y(!use_dense ? edges.size() : size_t(0));
-        std::vector<Eigen::Matrix<double, kIntrDim, 3>> point_W_ip_sum((!use_dense && opt_mono) ? points.size() : size_t(0));
+        std::vector<double> point_W_ip_sum((!use_dense && opt_mono) ? (points.size() * size_t(intr_dim) * 3u) : size_t(0),
+                                           0.0);
         std::vector<uint8_t> point_has_ip((!use_dense && opt_mono) ? points.size() : size_t(0), 0);
 
         // Precompute sparse Schur complement block layout & 6x6-block CSR ONCE per BA call.
@@ -1209,9 +1316,9 @@ namespace lfs::slam::engine {
         std::vector<Eigen::Matrix<double, 6, 6>> sparse_blocks(block_keys.size());
         std::vector<Eigen::Matrix<double, 6, 6>> cached_point_blocks(block_keys.size());
         Eigen::VectorXd cached_point_rhs = !use_dense ? Eigen::VectorXd::Zero(cam_dim) : Eigen::VectorXd();
-        Eigen::MatrixXd cached_point_S_ci = (!use_dense && opt_mono) ? Eigen::MatrixXd::Zero(cam_dim, kIntrDim) : Eigen::MatrixXd();
-        Eigen::Matrix<double, kIntrDim, kIntrDim> cached_point_S_ii = Eigen::Matrix<double, kIntrDim, kIntrDim>::Zero();
-        Eigen::Matrix<double, kIntrDim, 1> cached_point_rhs_i = Eigen::Matrix<double, kIntrDim, 1>::Zero();
+        Eigen::MatrixXd cached_point_S_ci = (!use_dense && opt_mono) ? Eigen::MatrixXd::Zero(cam_dim, intr_dim) : Eigen::MatrixXd();
+        Eigen::MatrixXd cached_point_S_ii = (!use_dense && opt_mono) ? Eigen::MatrixXd::Zero(intr_dim, intr_dim) : Eigen::MatrixXd();
+        Eigen::VectorXd cached_point_rhs_i = (!use_dense && opt_mono) ? Eigen::VectorXd::Zero(intr_dim) : Eigen::VectorXd();
         std::vector<Eigen::Matrix<double, 6, 6>> pcg_precond(use_pcg ? size_t(n_var) : size_t(0));
         Eigen::VectorXd pcg_x, pcg_r, pcg_z, pcg_p, pcg_Ap;
         if (use_pcg) {
@@ -1250,16 +1357,19 @@ namespace lfs::slam::engine {
                 for (int vc = 0; vc < n_var; ++vc) {
                     H_cc[vc].setZero();
                     g_c[vc].setZero();
-                    if (opt_mono)
-                        H_ci[vc].setZero();
                 }
                 if (opt_mono) {
+                    H_ci.setZero();
                     H_ii.setZero();
                     g_i.setZero();
-                    const auto d0 = intr_delta_from_init(active_cam);
-                    for (int k = 0; k < kIntrDim; ++k) {
-                        H_ii(k, k) += intr_prior_w[k];
-                        g_i[k] += intr_prior_w[k] * d0[k];
+                    for (size_t slot = 0; slot < opt_specs.size(); ++slot) {
+                        const auto& spec = opt_specs[slot];
+                        const auto d0 = intr_delta_from_init(active_cam, spec);
+                        const int off = kIntrDim * int(slot);
+                        for (int k = 0; k < kIntrDim; ++k) {
+                            H_ii(off + k, off + k) += spec.prior_w[k];
+                            g_i[off + k] += spec.prior_w[k] * d0[k];
+                        }
                     }
                 }
 
@@ -1268,9 +1378,9 @@ namespace lfs::slam::engine {
                 struct CamAccum {
                     std::vector<Eigen::Matrix<double, 6, 6>> H_cc;
                     std::vector<Eigen::Matrix<double, 6, 1>> g_c;
-                    std::vector<Eigen::Matrix<double, 6, kIntrDim>> H_ci;
-                    Eigen::Matrix<double, kIntrDim, kIntrDim> H_ii = Eigen::Matrix<double, kIntrDim, kIntrDim>::Zero();
-                    Eigen::Matrix<double, kIntrDim, 1> g_i = Eigen::Matrix<double, kIntrDim, 1>::Zero();
+                    Eigen::MatrixXd H_ci;
+                    Eigen::MatrixXd H_ii;
+                    Eigen::VectorXd g_i;
                 };
                 auto assemble_point_range = [&](size_t p_begin, size_t p_end, CamAccum& acc) {
                     for (size_t p = p_begin; p < p_end; ++p) {
@@ -1281,7 +1391,7 @@ namespace lfs::slam::engine {
                         for (const size_t ei : point_edges[p]) {
                             const auto& e = edges[ei];
                             edge_blocks[ei].var_c = -1;
-                            edge_blocks[ei].has_intr = false;
+                            edge_blocks[ei].intr_slot = -1;
                             edge_valid_cur[ei] = 0;
                             if (p_out || e.outlier)
                                 continue;
@@ -1307,13 +1417,19 @@ namespace lfs::slam::engine {
                             point_active[p] = 1;
 
                             Eigen::Matrix<double, 2, kIntrDim> J_i;
-                            const bool have_ji =
-                                opt_mono && e.sensor == opt_cam_idx && mono_intrinsics_jacobian(active_cam, p_rig, J_i);
-                            if (have_ji) {
-                                acc.H_ii.noalias() += wi * (J_i.transpose() * J_i);
-                                acc.g_i.noalias() += wi * (J_i.transpose() * r);
-                                edge_blocks[ei].has_intr = true;
-                                edge_blocks[ei].W_ip.noalias() = wi * (J_i.transpose() * J_p);
+                            int8_t intr_slot = -1;
+                            if (opt_mono && e.sensor < sensor_to_intr_slot.size()) {
+                                const int8_t slot = sensor_to_intr_slot[e.sensor];
+                                if (slot >= 0 &&
+                                    mono_intrinsics_jacobian(active_cam, opt_specs[size_t(slot)], p_rig, J_i)) {
+                                    intr_slot = slot;
+                                    const int off = kIntrDim * int(slot);
+                                    acc.H_ii.block<kIntrDim, kIntrDim>(off, off).noalias() +=
+                                        wi * (J_i.transpose() * J_i);
+                                    acc.g_i.segment<kIntrDim>(off).noalias() += wi * (J_i.transpose() * r);
+                                    edge_blocks[ei].intr_slot = slot;
+                                    edge_blocks[ei].W_ip.noalias() = wi * (J_i.transpose() * J_p);
+                                }
                             }
 
                             const int vc = pose_to_var[e.pose_idx];
@@ -1323,8 +1439,10 @@ namespace lfs::slam::engine {
                                 J_c.rightCols<3>() = J_proj;
                                 acc.H_cc[vc].noalias() += wi * (J_c.transpose() * J_c);
                                 acc.g_c[vc].noalias() += wi * (J_c.transpose() * r);
-                                if (have_ji)
-                                    acc.H_ci[vc].noalias() += wi * (J_c.transpose() * J_i);
+                                if (intr_slot >= 0) {
+                                    acc.H_ci.block<6, kIntrDim>(6 * vc, kIntrDim * int(intr_slot)).noalias() +=
+                                        wi * (J_c.transpose() * J_i);
+                                }
                                 edge_blocks[ei].var_c = vc;
                                 edge_blocks[ei].W_cp.noalias() = wi * (J_c.transpose() * J_p);
                             }
@@ -1337,8 +1455,11 @@ namespace lfs::slam::engine {
                         CamAccum a;
                         a.H_cc.assign(n_var, Eigen::Matrix<double, 6, 6>::Zero());
                         a.g_c.assign(n_var, Eigen::Matrix<double, 6, 1>::Zero());
-                        if (opt_mono)
-                            a.H_ci.assign(n_var, Eigen::Matrix<double, 6, kIntrDim>::Zero());
+                        if (opt_mono) {
+                            a.H_ci = Eigen::MatrixXd::Zero(cam_dim, intr_dim);
+                            a.H_ii = Eigen::MatrixXd::Zero(intr_dim, intr_dim);
+                            a.g_i = Eigen::VectorXd::Zero(intr_dim);
+                        }
                         return a;
                     });
                     tbb::parallel_for(tbb::blocked_range<size_t>(0, points.size(), 128),
@@ -1349,10 +1470,9 @@ namespace lfs::slam::engine {
                         for (int vc = 0; vc < n_var; ++vc) {
                             H_cc[vc].noalias() += a.H_cc[vc];
                             g_c[vc].noalias() += a.g_c[vc];
-                            if (opt_mono)
-                                H_ci[vc].noalias() += a.H_ci[vc];
                         }
                         if (opt_mono) {
+                            H_ci.noalias() += a.H_ci;
                             H_ii.noalias() += a.H_ii;
                             g_i.noalias() += a.g_i;
                         }
@@ -1361,16 +1481,18 @@ namespace lfs::slam::engine {
                     CamAccum single;
                     single.H_cc.assign(n_var, Eigen::Matrix<double, 6, 6>::Zero());
                     single.g_c.assign(n_var, Eigen::Matrix<double, 6, 1>::Zero());
-                    if (opt_mono)
-                        single.H_ci.assign(n_var, Eigen::Matrix<double, 6, kIntrDim>::Zero());
+                    if (opt_mono) {
+                        single.H_ci = Eigen::MatrixXd::Zero(cam_dim, intr_dim);
+                        single.H_ii = Eigen::MatrixXd::Zero(intr_dim, intr_dim);
+                        single.g_i = Eigen::VectorXd::Zero(intr_dim);
+                    }
                     assemble_point_range(0, points.size(), single);
                     for (int vc = 0; vc < n_var; ++vc) {
                         H_cc[vc].noalias() += single.H_cc[vc];
                         g_c[vc].noalias() += single.g_c[vc];
-                        if (opt_mono)
-                            H_ci[vc].noalias() += single.H_ci[vc];
                     }
                     if (opt_mono) {
+                        H_ci.noalias() += single.H_ci;
                         H_ii.noalias() += single.H_ii;
                         g_i.noalias() += single.g_i;
                     }
@@ -1565,18 +1687,18 @@ namespace lfs::slam::engine {
                         rhs.segment<6>(6 * vc) = -g_c[vc];
 
                     Eigen::MatrixXd S_ci;
-                    Eigen::Matrix<double, kIntrDim, kIntrDim> S_ii = H_ii;
-                    Eigen::Matrix<double, kIntrDim, 1> rhs_i = -g_i;
+                    Eigen::MatrixXd S_ii;
+                    Eigen::VectorXd rhs_i;
                     if (opt_mono) {
-                        S_ci = Eigen::MatrixXd::Zero(cam_dim, kIntrDim);
-                        for (int vc = 0; vc < n_var; ++vc)
-                            S_ci.block<6, kIntrDim>(6 * vc, 0) = H_ci[vc];
-                        for (int k = 0; k < kIntrDim; ++k)
+                        S_ci = H_ci;
+                        S_ii = H_ii;
+                        rhs_i = -g_i;
+                        for (int k = 0; k < intr_dim; ++k)
                             S_ii(k, k) += lambda * std::max(1e-5, S_ii(k, k));
                     }
 
                     Eigen::VectorXd delta_c;
-                    Eigen::Matrix<double, kIntrDim, 1> delta_i = Eigen::Matrix<double, kIntrDim, 1>::Zero();
+                    Eigen::VectorXd delta_i = Eigen::VectorXd::Zero(intr_dim);
                     double active_point_lambda = lambda;
                     if (use_dense) {
                         const auto ts0 = std::chrono::steady_clock::now();
@@ -1584,8 +1706,8 @@ namespace lfs::slam::engine {
                             Eigen::MatrixXd S;
                             Eigen::VectorXd rhs;
                             Eigen::MatrixXd S_ci;
-                            Eigen::Matrix<double, kIntrDim, kIntrDim> S_ii = Eigen::Matrix<double, kIntrDim, kIntrDim>::Zero();
-                            Eigen::Matrix<double, kIntrDim, 1> rhs_i = Eigen::Matrix<double, kIntrDim, 1>::Zero();
+                            Eigen::MatrixXd S_ii;
+                            Eigen::VectorXd rhs_i;
                         };
                         auto dense_point_range = [&](size_t p_begin, size_t p_end, DenseSchurAccum& acc) {
                             std::vector<Eigen::Matrix<double, 6, 3>> Y_tmp;
@@ -1594,6 +1716,12 @@ namespace lfs::slam::engine {
                             Y_tmp.reserve(16);
                             vcs.reserve(16);
                             active_ei.reserve(16);
+                            Eigen::Matrix<double, Eigen::Dynamic, 3> W_ip_sum;
+                            Eigen::Matrix<double, Eigen::Dynamic, 3> Y_ip;
+                            if (opt_mono) {
+                                W_ip_sum.resize(intr_dim, 3);
+                                Y_ip.resize(intr_dim, 3);
+                            }
                             for (size_t p = p_begin; p < p_end; ++p) {
                                 H_pp_ok[p] = 0;
                                 if (!point_active[p])
@@ -1610,11 +1738,13 @@ namespace lfs::slam::engine {
                                 Y_tmp.clear();
                                 vcs.clear();
                                 active_ei.clear();
-                                Eigen::Matrix<double, kIntrDim, 3> W_ip_sum = Eigen::Matrix<double, kIntrDim, 3>::Zero();
+                                if (opt_mono)
+                                    W_ip_sum.setZero();
                                 bool any_ip = false;
                                 for (const size_t ei : pe) {
-                                    if (opt_mono && edge_blocks[ei].has_intr) {
-                                        W_ip_sum.noalias() += edge_blocks[ei].W_ip;
+                                    if (opt_mono && edge_blocks[ei].intr_slot >= 0) {
+                                        W_ip_sum.middleRows<kIntrDim>(kIntrDim * int(edge_blocks[ei].intr_slot))
+                                            .noalias() += edge_blocks[ei].W_ip;
                                         any_ip = true;
                                     }
                                     const int vc = edge_blocks[ei].var_c;
@@ -1626,11 +1756,11 @@ namespace lfs::slam::engine {
                                     acc.rhs.segment<6>(6 * vc).noalias() += Y_tmp.back() * g_p[p];
                                 }
                                 if (any_ip) {
-                                    const Eigen::Matrix<double, kIntrDim, 3> Y_ip = W_ip_sum * H_pp_inv[p];
+                                    Y_ip.noalias() = W_ip_sum * H_pp_inv[p];
                                     acc.S_ii.noalias() -= Y_ip * W_ip_sum.transpose();
                                     acc.rhs_i.noalias() += Y_ip * g_p[p];
                                     for (size_t a = 0; a < vcs.size(); ++a)
-                                        acc.S_ci.block<6, kIntrDim>(6 * vcs[a], 0).noalias() -= Y_tmp[a] * W_ip_sum.transpose();
+                                        acc.S_ci.middleRows<6>(6 * vcs[a]).noalias() -= Y_tmp[a] * W_ip_sum.transpose();
                                 }
                                 const size_t m = vcs.size();
                                 for (size_t a = 0; a < m; ++a) {
@@ -1676,8 +1806,11 @@ namespace lfs::slam::engine {
                                 DenseSchurAccum a;
                                 a.S = Eigen::MatrixXd::Zero(cam_dim, cam_dim);
                                 a.rhs = Eigen::VectorXd::Zero(cam_dim);
-                                if (opt_mono)
-                                    a.S_ci = Eigen::MatrixXd::Zero(cam_dim, kIntrDim);
+                                if (opt_mono) {
+                                    a.S_ci = Eigen::MatrixXd::Zero(cam_dim, intr_dim);
+                                    a.S_ii = Eigen::MatrixXd::Zero(intr_dim, intr_dim);
+                                    a.rhs_i = Eigen::VectorXd::Zero(intr_dim);
+                                }
                                 return a;
                             });
                             tbb::parallel_for(tbb::blocked_range<size_t>(0, points.size(), 128),
@@ -1699,30 +1832,30 @@ namespace lfs::slam::engine {
                             single.rhs = std::move(rhs);
                             if (opt_mono) {
                                 single.S_ci = std::move(S_ci);
-                                single.S_ii = S_ii;
-                                single.rhs_i = rhs_i;
+                                single.S_ii = std::move(S_ii);
+                                single.rhs_i = std::move(rhs_i);
                             }
                             dense_point_range(0, points.size(), single);
                             S = std::move(single.S);
                             rhs = std::move(single.rhs);
                             if (opt_mono) {
                                 S_ci = std::move(single.S_ci);
-                                S_ii = single.S_ii;
-                                rhs_i = single.rhs_i;
+                                S_ii = std::move(single.S_ii);
+                                rhs_i = std::move(single.rhs_i);
                             }
                         }
                         const auto ts1 = std::chrono::steady_clock::now();
                         t_schur += std::chrono::duration<double>(ts1 - ts0).count();
 
                         if (opt_mono) {
-                            Eigen::MatrixXd S_aug(cam_dim + kIntrDim, cam_dim + kIntrDim);
+                            Eigen::MatrixXd S_aug(cam_dim + intr_dim, cam_dim + intr_dim);
                             S_aug.topLeftCorner(cam_dim, cam_dim) = S;
-                            S_aug.topRightCorner(cam_dim, kIntrDim) = S_ci;
-                            S_aug.bottomLeftCorner(kIntrDim, cam_dim) = S_ci.transpose();
-                            S_aug.bottomRightCorner(kIntrDim, kIntrDim) = S_ii;
-                            Eigen::VectorXd rhs_aug(cam_dim + kIntrDim);
+                            S_aug.topRightCorner(cam_dim, intr_dim) = S_ci;
+                            S_aug.bottomLeftCorner(intr_dim, cam_dim) = S_ci.transpose();
+                            S_aug.bottomRightCorner(intr_dim, intr_dim) = S_ii;
+                            Eigen::VectorXd rhs_aug(cam_dim + intr_dim);
                             rhs_aug.head(cam_dim) = rhs;
-                            rhs_aug.tail<kIntrDim>() = rhs_i;
+                            rhs_aug.tail(intr_dim) = rhs_i;
                             Eigen::LDLT<Eigen::MatrixXd> ldlt(S_aug);
                             if (ldlt.info() != Eigen::Success) {
                                 t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - ts1).count();
@@ -1731,7 +1864,7 @@ namespace lfs::slam::engine {
                             }
                             const Eigen::VectorXd sol = ldlt.solve(rhs_aug);
                             delta_c = sol.head(cam_dim);
-                            delta_i = sol.tail<kIntrDim>();
+                            delta_i = sol.tail(intr_dim);
                         } else {
                             Eigen::LDLT<Eigen::MatrixXd> ldlt(S);
                             if (ldlt.info() != Eigen::Success) {
@@ -1754,12 +1887,17 @@ namespace lfs::slam::engine {
 
                             // Phase 1: Parallel over points -> H_pp_inv[p] and edge_Y[ei] = W_cp * H_pp_inv[p].
                             struct IntrSchurAccum {
-                                Eigen::Matrix<double, kIntrDim, kIntrDim> S_ii =
-                                    Eigen::Matrix<double, kIntrDim, kIntrDim>::Zero();
-                                Eigen::Matrix<double, kIntrDim, 1> rhs_i =
-                                    Eigen::Matrix<double, kIntrDim, 1>::Zero();
+                                Eigen::MatrixXd S_ii;
+                                Eigen::VectorXd rhs_i;
+                                IntrSchurAccum() = default;
+                                explicit IntrSchurAccum(int dim)
+                                    : S_ii(Eigen::MatrixXd::Zero(dim, dim)),
+                                      rhs_i(Eigen::VectorXd::Zero(dim)) {}
                             };
                             auto phase1_points = [&](size_t p_begin, size_t p_end, IntrSchurAccum* intr_acc) {
+                                Eigen::Matrix<double, Eigen::Dynamic, 3> Y_ip;
+                                if (opt_mono)
+                                    Y_ip.resize(intr_dim, 3);
                                 for (size_t p = p_begin; p < p_end; ++p) {
                                     H_pp_ok[p] = 0;
                                     if (opt_mono)
@@ -1775,23 +1913,26 @@ namespace lfs::slam::engine {
                                     H_pp_ok[p] = 1;
 
                                     const auto& pe = point_edges[p];
-                                    Eigen::Matrix<double, kIntrDim, 3> W_ip_sum;
+                                    Eigen::Map<Eigen::Matrix<double, Eigen::Dynamic, 3, Eigen::RowMajor>> W_ip_sum(
+                                        opt_mono ? (point_W_ip_sum.data() + p * size_t(intr_dim) * 3u) : nullptr,
+                                        opt_mono ? intr_dim : 0,
+                                        3);
                                     bool any_ip = false;
                                     if (opt_mono)
                                         W_ip_sum.setZero();
                                     for (const size_t ei : pe) {
-                                        if (opt_mono && edge_blocks[ei].has_intr) {
-                                            W_ip_sum.noalias() += edge_blocks[ei].W_ip;
+                                        if (opt_mono && edge_blocks[ei].intr_slot >= 0) {
+                                            W_ip_sum.middleRows<kIntrDim>(kIntrDim * int(edge_blocks[ei].intr_slot))
+                                                .noalias() += edge_blocks[ei].W_ip;
                                             any_ip = true;
                                         }
                                         if (edge_blocks[ei].var_c >= 0)
                                             edge_Y[ei].noalias() = edge_blocks[ei].W_cp * H_pp_inv[p];
                                     }
                                     if (opt_mono && any_ip) {
-                                        point_W_ip_sum[p] = W_ip_sum;
                                         point_has_ip[p] = 1;
                                         if (intr_acc) {
-                                            const Eigen::Matrix<double, kIntrDim, 3> Y_ip = W_ip_sum * H_pp_inv[p];
+                                            Y_ip.noalias() = W_ip_sum * H_pp_inv[p];
                                             intr_acc->S_ii.noalias() -= Y_ip * W_ip_sum.transpose();
                                             intr_acc->rhs_i.noalias() += Y_ip * g_p[p];
                                         }
@@ -1804,7 +1945,7 @@ namespace lfs::slam::engine {
                                 cached_point_rhs_i.setZero();
                                 if (points.size() >= 256) {
                                     const IntrSchurAccum intr_tot = tbb::parallel_reduce(
-                                        tbb::blocked_range<size_t>(0, points.size(), 128), IntrSchurAccum{},
+                                        tbb::blocked_range<size_t>(0, points.size(), 128), IntrSchurAccum(intr_dim),
                                         [&](const tbb::blocked_range<size_t>& r, IntrSchurAccum acc) {
                                             phase1_points(r.begin(), r.end(), &acc);
                                             return acc;
@@ -1817,7 +1958,7 @@ namespace lfs::slam::engine {
                                     cached_point_S_ii = intr_tot.S_ii;
                                     cached_point_rhs_i = intr_tot.rhs_i;
                                 } else {
-                                    IntrSchurAccum acc;
+                                    IntrSchurAccum acc(intr_dim);
                                     phase1_points(0, points.size(), &acc);
                                     cached_point_S_ii = acc.S_ii;
                                     cached_point_rhs_i = acc.rhs_i;
@@ -1833,11 +1974,13 @@ namespace lfs::slam::engine {
 
                             // Phase 2: Camera-owned deterministic Schur assembly (zero thread-local copies).
                             auto phase2_cameras = [&](int va_begin, int va_end) {
+                                Eigen::Matrix<double, 6, Eigen::Dynamic> S_ci_va;
+                                if (opt_mono)
+                                    S_ci_va.resize(6, intr_dim);
                                 for (int va = va_begin; va < va_end; ++va) {
                                     for (size_t bi = cam_block_begin[va]; bi < cam_block_begin[va + 1]; ++bi)
                                         cached_point_blocks[bi].setZero();
                                     Eigen::Matrix<double, 6, 1> rhs_va = Eigen::Matrix<double, 6, 1>::Zero();
-                                    Eigen::Matrix<double, 6, kIntrDim> S_ci_va;
                                     if (opt_mono)
                                         S_ci_va.setZero();
                                     for (const size_t ei : cam_edges[va]) {
@@ -1848,8 +1991,11 @@ namespace lfs::slam::engine {
                                             continue;
                                         const auto& Ye = edge_Y[ei];
                                         rhs_va.noalias() += Ye * g_p[p];
-                                        if (opt_mono && point_has_ip[p])
-                                            S_ci_va.noalias() -= Ye * point_W_ip_sum[p].transpose();
+                                        if (opt_mono && point_has_ip[p]) {
+                                            const Eigen::Map<const Eigen::Matrix<double, Eigen::Dynamic, 3, Eigen::RowMajor>>
+                                                W_ip_p(point_W_ip_sum.data() + p * size_t(intr_dim) * 3u, intr_dim, 3);
+                                            S_ci_va.noalias() -= Ye * W_ip_p.transpose();
+                                        }
                                         for (const size_t fi : point_edges[p]) {
                                             const int vb = edge_blocks[fi].var_c;
                                             if (vb < va)
@@ -1861,7 +2007,7 @@ namespace lfs::slam::engine {
                                     }
                                     cached_point_rhs.segment<6>(6 * va) = rhs_va;
                                     if (opt_mono)
-                                        cached_point_S_ci.block<6, kIntrDim>(6 * va, 0) = S_ci_va;
+                                        cached_point_S_ci.middleRows<6>(6 * va) = S_ci_va;
                                 }
                             };
                             if (n_var >= 32) {
@@ -2084,8 +2230,8 @@ namespace lfs::slam::engine {
                                         reject_trial();
                                         continue;
                                     }
-                                    const Eigen::Matrix<double, kIntrDim, kIntrDim> M = S_ii - S_ci.transpose() * U;
-                                    Eigen::LDLT<Eigen::Matrix<double, kIntrDim, kIntrDim>> m_ldlt(M);
+                                    const Eigen::MatrixXd M = S_ii - S_ci.transpose() * U;
+                                    Eigen::LDLT<Eigen::MatrixXd> m_ldlt(M);
                                     if (m_ldlt.info() != Eigen::Success) {
                                         t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
                                         reject_trial();
@@ -2141,8 +2287,8 @@ namespace lfs::slam::engine {
                                         reject_trial();
                                         continue;
                                     }
-                                    const Eigen::Matrix<double, kIntrDim, kIntrDim> M = S_ii - S_ci.transpose() * U;
-                                    Eigen::LDLT<Eigen::Matrix<double, kIntrDim, kIntrDim>> m_ldlt(M);
+                                    const Eigen::MatrixXd M = S_ii - S_ci.transpose() * U;
+                                    Eigen::LDLT<Eigen::MatrixXd> m_ldlt(M);
                                     if (m_ldlt.info() != Eigen::Success) {
                                         t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
                                         reject_trial();
@@ -2179,7 +2325,7 @@ namespace lfs::slam::engine {
                         }
                     }
                     if (opt_mono) {
-                        for (int k = 0; k < kIntrDim; ++k)
+                        for (int k = 0; k < intr_dim; ++k)
                             pred_cam += delta_i[k] * (lambda * std::max(1e-5, H_ii(k, k)) * delta_i[k] - g_i[k]);
                     }
                     std::vector<BaPoint> cand_points = points;
@@ -2197,8 +2343,11 @@ namespace lfs::slam::engine {
                                 const int vc = edge_blocks[ei].var_c;
                                 if (vc >= 0)
                                     b_p.noalias() -= edge_blocks[ei].W_cp.transpose() * delta_c.segment<6>(6 * vc);
-                                if (opt_mono && edge_blocks[ei].has_intr)
-                                    b_p.noalias() -= edge_blocks[ei].W_ip.transpose() * delta_i;
+                                if (opt_mono && edge_blocks[ei].intr_slot >= 0) {
+                                    b_p.noalias() -=
+                                        edge_blocks[ei].W_ip.transpose() *
+                                        delta_i.segment<kIntrDim>(kIntrDim * int(edge_blocks[ei].intr_slot));
+                                }
                             }
                             const Eigen::Vector3d dp = H_pp_inv[p] * b_p;
                             if (dp.allFinite()) {
@@ -2347,18 +2496,20 @@ namespace lfs::slam::engine {
         }
 
         if (opt_mono && stats.applied) {
-            Calibration c = active_cam.monoCalibration(opt_cam_idx);
-            if (cal0.model == Calibration::Model::Pinhole &&
-                std::abs(c.k[0]) <= 1e-4 && std::abs(c.k[1]) <= 1e-4 && std::abs(c.k[2]) <= 1e-4 &&
-                std::abs(c.p1) <= 1e-4 && std::abs(c.p2) <= 1e-4) {
-                c.k[0] = 0.0;
-                c.k[1] = 0.0;
-                c.model = Calibration::Model::Pinhole;
-                active_cam.setMonoCalibration(c, opt_cam_idx);
-            }
             if (refined_camera->monoCameraCount() == 0)
                 *refined_camera = camera;
-            refined_camera->setMonoCalibration(c, opt_cam_idx);
+            for (const auto& spec : opt_specs) {
+                Calibration c = active_cam.monoCalibration(spec.cam_idx);
+                if (spec.init_model == Calibration::Model::Pinhole &&
+                    std::abs(c.k[0]) <= 1e-4 && std::abs(c.k[1]) <= 1e-4 && std::abs(c.k[2]) <= 1e-4 &&
+                    std::abs(c.p1) <= 1e-4 && std::abs(c.p2) <= 1e-4) {
+                    c.k[0] = 0.0;
+                    c.k[1] = 0.0;
+                    c.model = Calibration::Model::Pinhole;
+                    active_cam.setMonoCalibration(c, spec.cam_idx);
+                }
+                refined_camera->setMonoCalibration(c, spec.cam_idx);
+            }
         }
 
         stats.final_cost = current_cost;

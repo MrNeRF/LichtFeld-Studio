@@ -1148,8 +1148,11 @@ TEST(NativeSlamMotion, Action5ProCalibrationAndMotionIngestion) {
     };
 
     auto make_clip_packet = [&](std::string_view schema, std::string_view product, uint64_t stamp_us,
-                                const std::array<float, 4>& q0, const std::array<float, 4>& q1) {
-        const std::string hdr = field_bytes(1, schema) + field_bytes(10, product);
+                                const std::array<float, 4>& q0, const std::array<float, 4>& q1,
+                                std::string_view serial = {}) {
+        std::string hdr = field_bytes(1, schema) + field_bytes(10, product);
+        if (!serial.empty())
+            hdr += field_bytes(5, serial);
         const std::string dist = field_f32(1, 0.1551f) + field_f32(1, 0.1371f) +
                                  field_f32(1, -0.0939f) + field_f32(1, 0.0042f);
         const std::string focal = field_f32(1, 1457.07f);
@@ -1170,9 +1173,12 @@ TEST(NativeSlamMotion, Action5ProCalibrationAndMotionIngestion) {
 
     const std::string pkt_ac5 = make_clip_packet(
         "dvtm_ac204.proto", "DJI OsmoAction5 Pro", 1000000,
-        {1.0f, 0.0f, 0.0f, 0.0f}, {0.9998477f, 0.0f, 0.0f, 0.0174524f});
+        {1.0f, 0.0f, 0.0f, 0.0f}, {0.9998477f, 0.0f, 0.0f, 0.0174524f},
+        std::string_view("UNIT0001SERIAL\0", 15));
     const Calibration cal = calibrationFromDjiPacket(pkt_ac5, 3840, 2880);
     EXPECT_EQ(cal.model, Calibration::Model::Fisheye);
+    EXPECT_EQ(cal.device_serial, "UNIT0001SERIAL");
+    EXPECT_TRUE(cal.isNominalEmbeddedFisheye());
     EXPECT_NEAR(cal.fx, 1457.07, 1e-2);
     EXPECT_NEAR(cal.fy, 1457.07, 1e-2);
     EXPECT_NEAR(cal.cx, 1920.0, 1e-6);
@@ -1181,6 +1187,15 @@ TEST(NativeSlamMotion, Action5ProCalibrationAndMotionIngestion) {
     EXPECT_NEAR(cal.k[1], 0.1371, 1e-4);
     EXPECT_NEAR(cal.k[2], -0.0939, 1e-4);
     EXPECT_NEAR(cal.k[3], 0.0042, 1e-4);
+
+    // Non-printable serial bytes must be ignored instead of polluting device identity.
+    const std::string pkt_bad_serial = make_clip_packet(
+        "dvtm_ac204.proto", "DJI OsmoAction5 Pro", 1000000,
+        {1.0f, 0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f, 0.0f},
+        std::string_view("BAD\x01SERIAL", 10));
+    const Calibration cal_bad_serial = calibrationFromDjiPacket(pkt_bad_serial, 3840, 2880);
+    EXPECT_TRUE(cal_bad_serial.device_serial.empty());
+    EXPECT_FALSE(cal_bad_serial.isNominalEmbeddedFisheye());
 
     Motion motion;
     motion.ingest(pkt_ac5);
@@ -8630,4 +8645,118 @@ TEST(SubmapMerge, HeterogeneousCalibratedFisheyeFirstUnifiesMixedPinholeAndRadia
         for (const auto& obs : kf->observations)
             EXPECT_EQ(obs.sensor, unsigned(kf->mono_camera_index));
     }
+}
+
+TEST(SubmapMerge, PerBodyNominalEmbeddedFisheyeSeparatesAndRefinesDistinctBodies) {
+    auto make_nominal_fisheye = [](const std::string& serial) {
+        Calibration c = makePinhole(1280, 960, 520.0);
+        c.model = Calibration::Model::Fisheye;
+        c.k = {0.1551, 0.1371, -0.0939, 0.0042};
+        c.source = "Embedded fisheye calibration";
+        c.device_serial = serial;
+        c.centered_principal_point = true;
+        return c;
+    };
+
+    const Calibration nom_a = make_nominal_fisheye("BODY_ALPHA_01");
+    const Calibration nom_b = make_nominal_fisheye("BODY_BETA_02");
+    Calibration supplied_file = nom_a;
+    supplied_file.source = "Calibration file: custom.json";
+    EXPECT_TRUE(nom_a.isNominalEmbeddedFisheye());
+    EXPECT_TRUE(nom_b.isNominalEmbeddedFisheye());
+    EXPECT_FALSE(supplied_file.isNominalEmbeddedFisheye());
+
+    // CameraModel deduplicates identical device_serial clips while separating distinct physical units.
+    {
+        CameraModel cm = CameraModel::fromMono(nom_a);
+        EXPECT_EQ(cm.addMonoCalibration(nom_a), 0u);
+        EXPECT_EQ(cm.addMonoCalibration(nom_b), 1u);
+        EXPECT_EQ(cm.addMonoCalibration(nom_b), 1u);
+        EXPECT_EQ(cm.monoCameraCount(), 2u);
+    }
+
+    // Ground-truth physical units share identical nominal factory parameters but differ in focal and
+    // principal point by manufacturing tolerances (at 1280x960 working resolution, +/-3 px corresponds
+    // to +/-9 px at 4K).
+    Calibration true_a = nom_a;
+    true_a.fx = true_a.fy = 525.0;
+    true_a.cx = 643.0;
+    true_a.cy = 477.0;
+    true_a.k[0] = 0.160;
+
+    Calibration true_b = nom_b;
+    true_b.fx = true_b.fy = 515.0;
+    true_b.cx = 637.0;
+    true_b.cy = 483.0;
+    true_b.k[0] = 0.150;
+
+    const CameraModel true_cam_a = CameraModel::fromMono(true_a);
+    const CameraModel true_cam_b = CameraModel::fromMono(true_b);
+
+    std::mt19937_64 rng(20261216);
+    std::uniform_real_distribution<double> ux(-3.2, 5.4);
+    std::uniform_real_distribution<double> uy(-2.0, 2.0);
+    std::uniform_real_distribution<double> uz(3.8, 8.8);
+    std::vector<Eigen::Vector3d> pts;
+    pts.reserve(220);
+    for (size_t i = 0; i < 220; ++i)
+        pts.emplace_back(ux(rng), uy(rng), uz(rng));
+    const auto descs = makeDistinctDescriptors(pts.size(), 778899);
+
+    std::vector<SE3> all_poses;
+    for (int k = 0; k < 20; ++k) {
+        const double x = double(k) * 0.24;
+        const double yaw = -0.05 * double(k - 9);
+        const double pitch = 0.04 * std::sin(double(k) * 0.6);
+        const Eigen::Matrix3d R_wc =
+            (Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitY()) *
+             Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitX()))
+                .toRotationMatrix();
+        const Eigen::Vector3d center(x, 0.22 * std::sin(double(k) * 0.5), 0.18 * std::cos(double(k) * 0.4));
+        const Eigen::Matrix3d R_cw = R_wc.transpose();
+        all_poses.push_back(SE3{R_cw, -(R_cw * center)});
+    }
+
+    const std::vector<SE3> poses_a0(all_poses.begin(), all_poses.begin() + 10);
+    const std::vector<SE3> poses_a1(all_poses.begin() + 6, all_poses.begin() + 14);
+    const std::vector<SE3> poses_b0(all_poses.begin() + 4, all_poses.end());
+
+    // Submaps 0 and 1 come from body A; submap 2 comes from body B. All start from the shared
+    // factory-nominal calibration.
+    std::vector<TrackedSubmap> submaps;
+    submaps.push_back(buildSyntheticSubmap(0, true_cam_a, poses_a0, pts, descs, Sim3{}, 0.08, 9101));
+    submaps.push_back(buildSyntheticSubmap(1, true_cam_a, poses_a1, pts, descs, Sim3{}, 0.08, 9102));
+    submaps.push_back(buildSyntheticSubmap(2, true_cam_b, poses_b0, pts, descs, Sim3{}, 0.08, 9103));
+    submaps[0].camera = CameraModel::fromMono(nom_a);
+    submaps[1].camera = CameraModel::fromMono(nom_a);
+    submaps[2].camera = CameraModel::fromMono(nom_b);
+
+    SlamMap merged_map;
+    CameraModel merged_cam = submaps[0].camera;
+    SubmapMergeOptions mopts;
+    mopts.fix_scale = true;
+    mopts.min_inliers = 12;
+    mopts.run_global_ba = true;
+    mopts.global_ba_budget_seconds = 15.0;
+
+    const auto report = mergeSubmaps(merged_map, merged_cam, submaps, mopts);
+    ASSERT_EQ(report.submaps_merged, 3u);
+    EXPECT_TRUE(report.ba_applied);
+    ASSERT_EQ(merged_cam.monoCameraCount(), 2u);
+
+    const Calibration& ref_a = merged_cam.monoCalibration(0);
+    const Calibration& ref_b = merged_cam.monoCalibration(1);
+    EXPECT_EQ(ref_a.device_serial, "BODY_ALPHA_01");
+    EXPECT_EQ(ref_b.device_serial, "BODY_BETA_02");
+
+    // Both bodies must converge cleanly toward their physical principal points and relative focal lengths.
+    EXPECT_NEAR(ref_a.cx, true_a.cx, 1.5);
+    EXPECT_NEAR(ref_a.cy, true_a.cy, 1.5);
+    EXPECT_NEAR(ref_b.cx, true_b.cx, 1.5);
+    EXPECT_NEAR(ref_b.cy, true_b.cy, 1.5);
+    EXPECT_NEAR(ref_a.fx, true_a.fx, 3.0);
+    EXPECT_NEAR(ref_b.fx, true_b.fx, 3.0);
+    EXPECT_GT(ref_a.cx, ref_b.cx + 3.5);
+    EXPECT_LT(ref_a.cy, ref_b.cy - 3.5);
+    EXPECT_GT(ref_a.fx, ref_b.fx + 5.0);
 }
