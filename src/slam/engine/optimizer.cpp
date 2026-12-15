@@ -497,15 +497,41 @@ namespace lfs::slam::engine {
             return stats;
 
         // Joint monocular intrinsics (f, cx, cy, k1, k2) optimization via exact Schur block
-        // (supports both pinhole/radial-tangential and monocular OPENCV_FISHEYE).
-        const bool opt_mono = options.optimize_mono_intrinsics && refined_camera != nullptr &&
-                              !camera.isRig() && camera.monoCameraCount() == 1 &&
-                              poses.size() >= 6 && points.size() >= 40;
-        const bool opt_mono_fisheye = opt_mono && camera.isFisheye();
+        // (supports both pinhole/radial-tangential and monocular OPENCV_FISHEYE, including a single
+        // auto-estimated camera slot inside a heterogeneous multi-camera monocular map).
+        const unsigned opt_cam_idx = options.optimize_mono_camera_index;
+        bool opt_cam_supported = false;
+        if (options.optimize_mono_intrinsics && refined_camera != nullptr &&
+            !camera.isRig() && opt_cam_idx < camera.monoCameraCount() &&
+            poses.size() >= 6 && points.size() >= 40) {
+            if (camera.monoCameraCount() == 1) {
+                opt_cam_supported = true;
+            } else {
+                std::vector<uint8_t> pose_seen(poses.size(), 0);
+                std::vector<uint8_t> point_seen(points.size(), 0);
+                size_t cam_poses = 0;
+                size_t cam_points = 0;
+                for (const auto& e : edges) {
+                    if (e.outlier || e.sensor != opt_cam_idx)
+                        continue;
+                    if (e.pose_idx >= 0 && size_t(e.pose_idx) < poses.size() && !pose_seen[size_t(e.pose_idx)]) {
+                        pose_seen[size_t(e.pose_idx)] = 1;
+                        ++cam_poses;
+                    }
+                    if (e.point_idx >= 0 && size_t(e.point_idx) < points.size() && !point_seen[size_t(e.point_idx)]) {
+                        point_seen[size_t(e.point_idx)] = 1;
+                        ++cam_points;
+                    }
+                }
+                opt_cam_supported = cam_poses >= 6 && cam_points >= 40;
+            }
+        }
+        const bool opt_mono = opt_cam_supported;
+        const Calibration cal0 = opt_mono ? camera.monoCalibration(opt_cam_idx) : camera.monoCalibration();
+        const bool opt_mono_fisheye = opt_mono && cal0.model == Calibration::Model::Fisheye;
         const bool opt_pp = opt_mono && options.optimize_principal_point;
         const bool opt_dist = opt_mono && options.optimize_distortion;
         CameraModel active_cam = camera;
-        const Calibration cal0 = camera.monoCalibration();
         const double fx0 = std::max(50.0, cal0.fx);
         const double fy0 = std::max(50.0, cal0.fy);
         const double f0 = 0.5 * (fx0 + fy0);
@@ -532,7 +558,7 @@ namespace lfs::slam::engine {
                 .finished();
 
         auto intr_delta_from_init = [&](const CameraModel& cam) -> Eigen::Matrix<double, kIntrDim, 1> {
-            const auto& c = cam.monoCalibration();
+            const auto& c = cam.monoCalibration(opt_cam_idx);
             Eigen::Matrix<double, kIntrDim, 1> d;
             d << 0.5 * (c.fx + c.fy) - f0, opt_pp ? (c.cx - cx0) : 0.0, opt_pp ? (c.cy - cy0) : 0.0,
                 opt_dist ? (c.k[0] - k1_0) : 0.0, opt_dist ? (c.k[1] - k2_0) : 0.0;
@@ -541,7 +567,7 @@ namespace lfs::slam::engine {
 
         auto apply_intrinsics_step = [&](const CameraModel& base,
                                          const Eigen::Matrix<double, kIntrDim, 1>& di) -> CameraModel {
-            Calibration c = base.monoCalibration();
+            Calibration c = base.monoCalibration(opt_cam_idx);
             const double f_min = opt_mono_fisheye ? 0.35 * f0 : 0.32 * f0;
             const double f_max = opt_mono_fisheye ? 3.0 * f0 : 2.5 * f0;
             const double f_new = std::clamp(0.5 * (c.fx + c.fy) + di[0], f_min, f_max);
@@ -602,13 +628,15 @@ namespace lfs::slam::engine {
                  std::abs(c.p1) > 1e-9 || std::abs(c.p2) > 1e-9)) {
                 c.model = Calibration::Model::RadialTangential;
             }
-            return CameraModel::fromMono(c);
+            CameraModel next = base;
+            next.setMonoCalibration(c, opt_cam_idx);
+            return next;
         };
 
-        auto mono_intrinsics_jacobian = [opt_pp, opt_dist, fx_scale0, fy_scale0](
+        auto mono_intrinsics_jacobian = [opt_pp, opt_dist, opt_cam_idx, fx_scale0, fy_scale0](
                                             const CameraModel& cam, const Eigen::Vector3d& p_rig,
                                             Eigen::Matrix<double, 2, kIntrDim>& J_i) -> bool {
-            const auto& c = cam.monoCalibration();
+            const auto& c = cam.monoCalibration(opt_cam_idx);
             if (c.model == Calibration::Model::Fisheye) {
                 const double x = p_rig.x();
                 const double y = p_rig.y();
@@ -621,7 +649,7 @@ namespace lfs::slam::engine {
                     return false;
                 const double r_xy = std::sqrt(r_xy2);
                 const double theta = std::atan2(r_xy, z);
-                if (!std::isfinite(theta) || theta > cam.monotonicLimitForSensor(0))
+                if (!std::isfinite(theta) || theta > cam.monotonicLimitForSensor(opt_cam_idx))
                     return false;
                 if (r_xy <= 1e-8 * std::sqrt(norm2)) {
                     if (!(z > 1e-8))
@@ -1279,7 +1307,8 @@ namespace lfs::slam::engine {
                             point_active[p] = 1;
 
                             Eigen::Matrix<double, 2, kIntrDim> J_i;
-                            const bool have_ji = opt_mono && mono_intrinsics_jacobian(active_cam, p_rig, J_i);
+                            const bool have_ji =
+                                opt_mono && e.sensor == opt_cam_idx && mono_intrinsics_jacobian(active_cam, p_rig, J_i);
                             if (have_ji) {
                                 acc.H_ii.noalias() += wi * (J_i.transpose() * J_i);
                                 acc.g_i.noalias() += wi * (J_i.transpose() * r);
@@ -2318,18 +2347,18 @@ namespace lfs::slam::engine {
         }
 
         if (opt_mono && stats.applied) {
-            Calibration c = active_cam.monoCalibration();
+            Calibration c = active_cam.monoCalibration(opt_cam_idx);
             if (cal0.model == Calibration::Model::Pinhole &&
                 std::abs(c.k[0]) <= 1e-4 && std::abs(c.k[1]) <= 1e-4 && std::abs(c.k[2]) <= 1e-4 &&
                 std::abs(c.p1) <= 1e-4 && std::abs(c.p2) <= 1e-4) {
                 c.k[0] = 0.0;
                 c.k[1] = 0.0;
                 c.model = Calibration::Model::Pinhole;
-                active_cam.setMonoCalibration(c, 0);
+                active_cam.setMonoCalibration(c, opt_cam_idx);
             }
             if (refined_camera->monoCameraCount() == 0)
                 *refined_camera = camera;
-            refined_camera->setMonoCalibration(c, 0);
+            refined_camera->setMonoCalibration(c, opt_cam_idx);
         }
 
         stats.final_cost = current_cost;

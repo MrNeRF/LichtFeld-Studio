@@ -5450,8 +5450,9 @@ TEST(SubmapMerge, AutoPinholeUnificationMergesDriftedClipsAndPreservesHeterogene
         }
     }
 
-    // Case 2: Mixed capture (2 drifted auto-pinhole clips + 1 fisheye clip) must NOT unify
-    // because joint monocular intrinsics BA only runs on single-camera maps.
+    // Case 2: Mixed capture (2 drifted auto-pinhole clips + 1 calibrated fisheye clip) must unify
+    // the compatible auto-pinhole cluster onto one camera and refine its focal length in Global BA,
+    // while keeping the calibrated fisheye camera separate and bit-exact.
     {
         Calibration fish_cal = makePinhole(1280, 720, 520.0);
         fish_cal.model = Calibration::Model::Fisheye;
@@ -5476,17 +5477,23 @@ TEST(SubmapMerge, AutoPinholeUnificationMergesDriftedClipsAndPreservesHeterogene
 
         const auto report = mergeSubmaps(merged_map, merged_cam, submaps, mopts);
         EXPECT_EQ(report.submaps_merged, 3u);
-        ASSERT_EQ(merged_cam.monoCameraCount(), 3u);
+        ASSERT_EQ(merged_cam.monoCameraCount(), 2u);
         EXPECT_FALSE(merged_cam.isFisheye(0));
-        EXPECT_FALSE(merged_cam.isFisheye(1));
-        EXPECT_TRUE(merged_cam.isFisheye(2));
+        EXPECT_TRUE(merged_cam.isFisheye(1));
+        EXPECT_NEAR(merged_cam.monoCalibration(0).fx, 820.0, 10.0);
+        EXPECT_DOUBLE_EQ(merged_cam.monoCalibration(1).fx, fish_cal.fx);
+        EXPECT_DOUBLE_EQ(merged_cam.monoCalibration(1).k[0], fish_cal.k[0]);
         size_t fisheye_kfs = 0;
         for (const uint32_t kid : merged_map.keyframe_order) {
             const auto kf = merged_map.getKeyframe(kid);
             ASSERT_NE(kf, nullptr);
+            for (const auto& obs : kf->observations)
+                EXPECT_EQ(obs.sensor, unsigned(kf->mono_camera_index));
             if (kf->clip_id == 2) {
-                EXPECT_EQ(kf->mono_camera_index, 2u);
+                EXPECT_EQ(kf->mono_camera_index, 1u);
                 ++fisheye_kfs;
+            } else {
+                EXPECT_EQ(kf->mono_camera_index, 0u);
             }
         }
         EXPECT_EQ(fisheye_kfs, poses_b.size());
@@ -8533,5 +8540,94 @@ TEST(SubmapMerge, AutoCircularFisheyeUnificationRespectsCenterAndPreservesSuppli
         EXPECT_EQ(cam.monoCameraCount(), 2u);
         EXPECT_DOUBLE_EQ(cam.monoCalibration(0).fx, c0.fx);
         EXPECT_DOUBLE_EQ(cam.monoCalibration(1).fx, c1.fx);
+    }
+}
+
+TEST(SubmapMerge, HeterogeneousCalibratedFisheyeFirstUnifiesMixedPinholeAndRadialAutoClips) {
+    Calibration fish_cal = makePinhole(1280, 960, 520.0);
+    fish_cal.model = Calibration::Model::Fisheye;
+    fish_cal.k = {0.15, 0.13, -0.09, 0.004};
+    fish_cal.source = "Embedded calibration";
+    const CameraModel fish_cam = CameraModel::fromMono(fish_cal);
+
+    Calibration true_persp = makePinhole(1280, 720, 820.0);
+    true_persp.model = Calibration::Model::RadialTangential;
+    true_persp.k = {-0.03, 0.008, 0.0, 0.0};
+    true_persp.source = "Automatic pinhole (estimated FOV)";
+    const CameraModel true_persp_cam = CameraModel::fromMono(true_persp);
+
+    std::mt19937_64 rng(20261215);
+    std::uniform_real_distribution<double> ux(-3.0, 5.0);
+    std::uniform_real_distribution<double> uy(-1.8, 1.8);
+    std::uniform_real_distribution<double> uz(4.5, 9.0);
+    std::vector<Eigen::Vector3d> pts;
+    pts.reserve(160);
+    for (size_t i = 0; i < 160; ++i)
+        pts.emplace_back(ux(rng), uy(rng), uz(rng));
+    const auto descs = makeDistinctDescriptors(pts.size(), 556677);
+
+    std::vector<SE3> all_poses;
+    for (int k = 0; k < 14; ++k) {
+        const double x = double(k) * 0.30;
+        const double yaw = -0.045 * double(k - 6);
+        const Eigen::Matrix3d R_wc = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        const Eigen::Vector3d center(x, 0.16 * std::sin(double(k) * 0.7), 0.10 * std::cos(double(k) * 0.5));
+        const Eigen::Matrix3d R_cw = R_wc.transpose();
+        all_poses.push_back(SE3{R_cw, -(R_cw * center)});
+    }
+    const std::vector<SE3> poses_fish(all_poses.begin(), all_poses.begin() + 8);
+    const std::vector<SE3> poses_short(all_poses.begin() + 2, all_poses.begin() + 8);
+    const std::vector<SE3> poses_long(all_poses.begin() + 4, all_poses.end());
+
+    // Submap 0 is calibrated fisheye (slot 0); submap 1 is a shorter auto-pinhole clip that stayed
+    // Pinhole (k1=k2=0, f=800); submap 2 is a longer clip that reached RadialTangential (f=845).
+    Calibration auto_short = makePinhole(1280, 720, 800.0);
+    auto_short.model = Calibration::Model::Pinhole;
+    auto_short.source = "Automatic pinhole (estimated FOV)";
+
+    Calibration auto_long = makePinhole(1280, 720, 845.0);
+    auto_long.model = Calibration::Model::RadialTangential;
+    auto_long.k = {-0.008, 0.002, 0.0, 0.0};
+    auto_long.source = "Automatic pinhole (estimated FOV)";
+
+    std::vector<TrackedSubmap> submaps;
+    submaps.push_back(buildSyntheticSubmap(0, fish_cam, poses_fish, pts, descs, Sim3{}, 0.1, 8101));
+    submaps.push_back(buildSyntheticSubmap(1, true_persp_cam, poses_short, pts, descs, Sim3{}, 0.1, 8102));
+    submaps.push_back(buildSyntheticSubmap(2, true_persp_cam, poses_long, pts, descs, Sim3{}, 0.1, 8103));
+    submaps[1].camera = CameraModel::fromMono(auto_short);
+    submaps[2].camera = CameraModel::fromMono(auto_long);
+
+    SlamMap merged_map;
+    CameraModel merged_cam = submaps[0].camera;
+    SubmapMergeOptions mopts;
+    mopts.fix_scale = true;
+    mopts.min_inliers = 12;
+    mopts.run_global_ba = true;
+    mopts.global_ba_budget_seconds = 15.0;
+
+    const auto report = mergeSubmaps(merged_map, merged_cam, submaps, mopts);
+    ASSERT_EQ(report.submaps_merged, 3u);
+    EXPECT_TRUE(report.ba_applied);
+    ASSERT_EQ(merged_cam.monoCameraCount(), 2u);
+    EXPECT_TRUE(merged_cam.isFisheye(0));
+    EXPECT_FALSE(merged_cam.isFisheye(1));
+
+    // Calibrated fisheye in slot 0 must stay bit-for-bit locked.
+    EXPECT_DOUBLE_EQ(merged_cam.monoCalibration(0).fx, fish_cal.fx);
+    EXPECT_DOUBLE_EQ(merged_cam.monoCalibration(0).fy, fish_cal.fy);
+    EXPECT_DOUBLE_EQ(merged_cam.monoCalibration(0).cx, fish_cal.cx);
+    EXPECT_DOUBLE_EQ(merged_cam.monoCalibration(0).cy, fish_cal.cy);
+    EXPECT_DOUBLE_EQ(merged_cam.monoCalibration(0).k[0], fish_cal.k[0]);
+
+    // Unified auto-pinhole slot 1 starts at 845 px (longer clip) and BA must pull focal & k1 back to truth.
+    const Calibration& refined = merged_cam.monoCalibration(1);
+    EXPECT_NEAR(refined.fx, 820.0, 10.0);
+    EXPECT_NEAR(refined.k[0], -0.03, 0.015);
+    for (const uint32_t kid : merged_map.keyframe_order) {
+        const auto kf = merged_map.getKeyframe(kid);
+        ASSERT_NE(kf, nullptr);
+        EXPECT_EQ(kf->mono_camera_index, kf->clip_id == 0 ? 0u : 1u);
+        for (const auto& obs : kf->observations)
+            EXPECT_EQ(obs.sensor, unsigned(kf->mono_camera_index));
     }
 }
