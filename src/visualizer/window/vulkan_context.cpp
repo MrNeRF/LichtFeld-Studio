@@ -1541,8 +1541,8 @@ namespace lfs::vis {
         VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
         // A live clear also covers the swapchain padding exposed during resize.
         rendering.renderArea.extent = clear_value && !offscreen_frame_ && swapchain_present_scaling_enabled_
-                                         ? swapchain_extent_
-                                         : frame.extent;
+                                          ? swapchain_extent_
+                                          : frame.extent;
         rendering.layerCount = 1;
         rendering.colorAttachmentCount = 1;
         rendering.pColorAttachments = &color;
