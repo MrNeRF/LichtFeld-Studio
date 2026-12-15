@@ -9956,6 +9956,309 @@ TEST(SubmapMerge, RelaxedRetrievalRescuesLowBowOverlapWhileRejectingDisjointSubm
     EXPECT_EQ(report.submaps_disconnected, 1u);
 }
 
+TEST(SubmapMerge, PooledMultiPairSeamRescuesWideBaselineSubmapAndRejectsDisjoint) {
+    const CameraModel cam = CameraModel::fromMono(makePinhole(1280, 960, 820.0));
+    // Build a 4-segment corridor where each keyframe pair sees ONLY 6 shared landmarks (below
+    // min_inliers = 14 for single-pair verifySeamPair), while 4 pairs together share 24 landmarks
+    // obeying one global Sim(3). Plus a 3rd disjoint submap that must remain unmerged.
+    std::mt19937_64 rng(20261220);
+    std::uniform_real_distribution<double> ux(-1.8, 1.8);
+    std::uniform_real_distribution<double> uy(-1.2, 1.2);
+    std::uniform_real_distribution<double> uz_off(4.5, 7.0);
+
+    std::vector<SE3> poses_a;
+    std::vector<SE3> poses_b;
+    std::vector<Eigen::Vector3d> pts_a;
+    std::vector<Eigen::Vector3d> pts_b;
+    std::vector<QuantizedDesc> descs_a;
+    std::vector<QuantizedDesc> descs_b;
+    const auto shared_descs = makeDistinctDescriptors(32, 412345);
+    const auto uniq_a_descs = makeDistinctDescriptors(160, 512345);
+    const auto uniq_b_descs = makeDistinctDescriptors(160, 612345);
+    const auto disjoint_descs = makeDistinctDescriptors(160, 712345);
+
+    auto make_pose = [](double z, double x, double yaw) {
+        const Eigen::Matrix3d R_wc = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        const Eigen::Vector3d C(x, 0.05 * std::sin(z), z);
+        const Eigen::Matrix3d R_cw = R_wc.transpose();
+        return SE3{R_cw, -(R_cw * C)};
+    };
+
+    // 4 well-separated stations along Z (step = 20 m -> disjoint visibility windows per station).
+    constexpr int kStations = 4;
+    for (int s = 0; s < kStations; ++s) {
+        const double z0 = double(s) * 20.0;
+        poses_a.push_back(make_pose(z0, -0.6, 0.04));
+        poses_b.push_back(make_pose(z0 + 0.3, 0.6, -0.04));
+    }
+
+    auto build_station_submap = [&](uint32_t sub_id, const std::vector<SE3>& poses,
+                                    const std::vector<std::vector<Eigen::Vector3d>>& station_shared,
+                                    const std::vector<std::vector<Eigen::Vector3d>>& station_local,
+                                    const std::vector<QuantizedDesc>& local_descs,
+                                    const std::vector<QuantizedDesc>& sh_descs,
+                                    const Sim3& S_sub_from_world) {
+        TrackedSubmap sub;
+        sub.submap_id = sub_id;
+        sub.clip_id = sub_id;
+        sub.camera = cam;
+        sub.map = std::make_unique<SlamMap>();
+        uint32_t prev_kf_id = 0;
+        for (int s = 0; s < kStations; ++s) {
+            auto kf = std::make_shared<Keyframe>();
+            kf->frame_id = (uint64_t(sub_id) << 32) | uint64_t(s);
+            kf->clip_id = sub_id;
+            kf->timestamp = double(sub_id) * 20.0 + double(s);
+            const Eigen::Matrix3d R_cw_sub =
+                orthonormalizeSO3(poses[s].R * S_sub_from_world.R.transpose());
+            const Eigen::Vector3d c_sub = S_sub_from_world * poses[s].center();
+            kf->pose_cw = SE3{R_cw_sub, -(R_cw_sub * c_sub)};
+
+            std::vector<uint32_t> obs_lms;
+            auto push_pt = [&](const Eigen::Vector3d& p_world, const QuantizedDesc& desc) {
+                Eigen::Vector2d uv;
+                if (!cam.projectRig(0, poses[s] * p_world, uv, true))
+                    return;
+                const auto b = cam.unprojectSensor(0, uv);
+                if (!b)
+                    return;
+                auto lm = sub.map->createLandmark(S_sub_from_world * p_world, 1, {0.5f, 0.5f, 0.5f});
+                lm->descriptor = desc;
+                Observation obs;
+                obs.pixel = uv;
+                obs.bearing_sensor = *b;
+                obs.rig_dir = *b;
+                obs.sigma_px = 1.0f;
+                kf->observations.push_back(obs);
+                kf->descriptors.insert(kf->descriptors.end(), desc.begin(), desc.end());
+                obs_lms.push_back(lm->id);
+            };
+            for (size_t j = 0; j < station_shared[s].size(); ++j)
+                push_pt(station_shared[s][j], sh_descs[size_t(s) * 8u + j]);
+            for (size_t j = 0; j < station_local[s].size(); ++j)
+                push_pt(station_local[s][j], local_descs[size_t(s) * 40u + j]);
+
+            kf->landmark_ids.assign(obs_lms.size(), 0);
+            kf->grids[0].build(kf->observations, 0, cam.width(0), cam.height(0));
+            kf->place_sig = sub.map->place_db.computeSignature(kf->descriptors, kf->observations.size());
+            auto added = sub.map->addKeyframe(kf);
+            for (size_t oi = 0; oi < obs_lms.size(); ++oi)
+                sub.map->addObservation(added->id, uint32_t(oi), obs_lms[oi]);
+            if (prev_kf_id != 0) {
+                added->spanning_parent = prev_kf_id;
+                sub.map->getKeyframe(prev_kf_id)->spanning_children.insert(added->id);
+            }
+            sub.map->updateCovisibility(added->id);
+            prev_kf_id = added->id;
+        }
+        return sub;
+    };
+
+    std::vector<std::vector<Eigen::Vector3d>> sh_pts(kStations);
+    std::vector<std::vector<Eigen::Vector3d>> loc_a(kStations), loc_b(kStations);
+    for (int s = 0; s < kStations; ++s) {
+        const double z0 = double(s) * 20.0;
+        for (int j = 0; j < 7; ++j)
+            sh_pts[s].emplace_back(ux(rng), uy(rng), z0 + uz_off(rng));
+        for (int j = 0; j < 35; ++j) {
+            loc_a[s].emplace_back(ux(rng), uy(rng), z0 + uz_off(rng));
+            loc_b[s].emplace_back(ux(rng), uy(rng), z0 + uz_off(rng));
+        }
+    }
+
+    Sim3 S_b_from_world;
+    S_b_from_world.s = 1.45;
+    S_b_from_world.R = expSO3(Eigen::Vector3d(0.08, -0.15, 0.05));
+    S_b_from_world.t = Eigen::Vector3d(2.3, -1.1, 0.9);
+
+    std::vector<TrackedSubmap> submaps;
+    submaps.push_back(build_station_submap(0, poses_a, sh_pts, loc_a, uniq_a_descs, shared_descs, Sim3{}));
+    submaps.push_back(build_station_submap(1, poses_b, sh_pts, loc_b, uniq_b_descs, shared_descs, S_b_from_world));
+    submaps.push_back(build_station_submap(2, poses_b, sh_pts, loc_b, disjoint_descs, disjoint_descs, S_b_from_world));
+
+    SlamMap merged_map;
+    CameraModel merged_cam = cam;
+    SubmapMergeOptions mopts;
+    mopts.fix_scale = false;
+    mopts.min_place_score = 0.99f; // Force relaxed retrieval + pooled multi-pair seam rescue.
+    mopts.min_inliers = 14;        // Strictly above any single station pair's 7 shared landmarks!
+    mopts.run_global_ba = false;
+
+    const auto report = mergeSubmaps(merged_map, merged_cam, submaps, mopts);
+    EXPECT_EQ(report.submaps_merged, 2u);
+    EXPECT_EQ(report.submaps_disconnected, 1u);
+
+    // Check that submap 1's merged keyframe centers match ground-truth world poses_b accurately.
+    std::lock_guard lock(merged_map.mutex);
+    size_t checked_b = 0;
+    for (const uint32_t kid : merged_map.keyframe_order) {
+        const auto kf = merged_map.getKeyframe(kid);
+        if (!kf || kf->clip_id != 1)
+            continue;
+        const size_t station = size_t(kf->frame_id & 0xFFFFFFFFu);
+        ASSERT_LT(station, poses_b.size());
+        EXPECT_LT((kf->pose_cw.center() - poses_b[station].center()).norm(), 0.05);
+        ++checked_b;
+    }
+    EXPECT_EQ(checked_b, poses_b.size());
+}
+
+TEST(SubmapMerge, SecondaryClusterConsolidationBridgesMultiClipPass) {
+    const CameraModel cam = CameraModel::fromMono(makePinhole(1280, 960, 820.0));
+    std::mt19937_64 rng(20261221);
+    std::uniform_real_distribution<double> ux(-1.8, 1.8);
+    std::uniform_real_distribution<double> uy(-1.2, 1.2);
+    std::uniform_real_distribution<double> uz_off(4.5, 7.0);
+
+    const auto bridge_descs = makeDistinctDescriptors(32, 812345);
+    const auto pass_a_internal = makeDistinctDescriptors(80, 822345);
+    const auto pass_b_internal = makeDistinctDescriptors(80, 832345);
+    const auto uniq_descs = makeDistinctDescriptors(320, 842345);
+
+    auto make_pose = [](double z, double x, double yaw) {
+        const Eigen::Matrix3d R_wc = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        const Eigen::Vector3d C(x, 0.0, z);
+        const Eigen::Matrix3d R_cw = R_wc.transpose();
+        return SE3{R_cw, -(R_cw * C)};
+    };
+
+    // Pass A (sub0, sub1) and Pass B (sub2, sub3).
+    // Within Pass B, sub2 and sub3 share 30 internal landmarks on station 0/1 so they consolidate
+    // into a single secondary cluster. Across passes, sub2 alone shares only 12 landmarks with Pass A
+    // and sub3 alone shares only 12 landmarks with Pass A (both strictly below pooled min_total = 18!),
+    // while the consolidated Pass B cluster shares 24 landmarks across 4 KFs with Pass A.
+    const std::vector<SE3> poses_a0 = {make_pose(0.0, -0.5, 0.03), make_pose(20.0, -0.5, 0.03)};
+    const std::vector<SE3> poses_a1 = {make_pose(0.2, -0.4, 0.02), make_pose(20.2, -0.4, 0.02)};
+    const std::vector<SE3> poses_b0 = {make_pose(0.1, 0.5, -0.03), make_pose(20.1, 0.5, -0.03)};
+    const std::vector<SE3> poses_b1 = {make_pose(0.3, 0.4, -0.02), make_pose(20.3, 0.4, -0.02)};
+
+    std::vector<Eigen::Vector3d> br0, br1, ia0, ib0;
+    for (int j = 0; j < 12; ++j)
+        br0.emplace_back(ux(rng), uy(rng), uz_off(rng));
+    for (int j = 0; j < 12; ++j)
+        br1.emplace_back(ux(rng), uy(rng), 20.0 + uz_off(rng));
+    for (int j = 0; j < 32; ++j) {
+        ia0.emplace_back(ux(rng), uy(rng), uz_off(rng));
+        ib0.emplace_back(ux(rng), uy(rng), uz_off(rng));
+    }
+
+    auto make_two_station_submap = [&](uint32_t sub_id, const std::vector<SE3>& poses,
+                                       const std::vector<Eigen::Vector3d>& s0_br, size_t s0_br_off,
+                                       const std::vector<Eigen::Vector3d>& s1_br, size_t s1_br_off,
+                                       const std::vector<Eigen::Vector3d>& s0_int,
+                                       const std::vector<QuantizedDesc>& int_descs,
+                                       size_t uniq_off, const Sim3& S_sub_from_world) {
+        TrackedSubmap sub;
+        sub.submap_id = sub_id;
+        sub.clip_id = sub_id;
+        sub.camera = cam;
+        sub.map = std::make_unique<SlamMap>();
+        uint32_t prev_kf_id = 0;
+        for (int s = 0; s < 2; ++s) {
+            auto kf = std::make_shared<Keyframe>();
+            kf->frame_id = (uint64_t(sub_id) << 32) | uint64_t(s);
+            kf->clip_id = sub_id;
+            kf->timestamp = double(sub_id) * 10.0 + double(s);
+            const Eigen::Matrix3d R_cw_sub =
+                orthonormalizeSO3(poses[s].R * S_sub_from_world.R.transpose());
+            const Eigen::Vector3d c_sub = S_sub_from_world * poses[s].center();
+            kf->pose_cw = SE3{R_cw_sub, -(R_cw_sub * c_sub)};
+
+            std::vector<uint32_t> obs_lms;
+            auto push_pt = [&](const Eigen::Vector3d& p_world, const QuantizedDesc& desc) {
+                Eigen::Vector2d uv;
+                if (!cam.projectRig(0, poses[s] * p_world, uv, true))
+                    return;
+                const auto b = cam.unprojectSensor(0, uv);
+                if (!b)
+                    return;
+                auto lm = sub.map->createLandmark(S_sub_from_world * p_world, 1, {0.5f, 0.5f, 0.5f});
+                lm->descriptor = desc;
+                Observation obs;
+                obs.pixel = uv;
+                obs.bearing_sensor = *b;
+                obs.rig_dir = *b;
+                obs.sigma_px = 1.0f;
+                kf->observations.push_back(obs);
+                kf->descriptors.insert(kf->descriptors.end(), desc.begin(), desc.end());
+                obs_lms.push_back(lm->id);
+            };
+            if (s == 0) {
+                for (size_t j = 0; j < s0_br.size(); ++j)
+                    push_pt(s0_br[j], bridge_descs[s0_br_off + j]);
+                for (size_t j = 0; j < s0_int.size(); ++j)
+                    push_pt(s0_int[j], int_descs[j]);
+            } else {
+                for (size_t j = 0; j < s1_br.size(); ++j)
+                    push_pt(s1_br[j], bridge_descs[s1_br_off + j]);
+            }
+            for (int j = 0; j < 20; ++j) {
+                const Eigen::Vector3d p(ux(rng), uy(rng), double(s) * 20.0 + uz_off(rng));
+                push_pt(p, uniq_descs[uniq_off + size_t(s) * 20u + size_t(j)]);
+            }
+
+            kf->landmark_ids.assign(obs_lms.size(), 0);
+            kf->grids[0].build(kf->observations, 0, cam.width(0), cam.height(0));
+            kf->place_sig = sub.map->place_db.computeSignature(kf->descriptors, kf->observations.size());
+            auto added = sub.map->addKeyframe(kf);
+            for (size_t oi = 0; oi < obs_lms.size(); ++oi)
+                sub.map->addObservation(added->id, uint32_t(oi), obs_lms[oi]);
+            if (prev_kf_id != 0) {
+                added->spanning_parent = prev_kf_id;
+                sub.map->getKeyframe(prev_kf_id)->spanning_children.insert(added->id);
+            }
+            sub.map->updateCovisibility(added->id);
+            prev_kf_id = added->id;
+        }
+        return sub;
+    };
+
+    Sim3 S_pass_b;
+    S_pass_b.s = 1.25;
+    S_pass_b.R = expSO3(Eigen::Vector3d(-0.06, 0.12, -0.04));
+    S_pass_b.t = Eigen::Vector3d(-1.7, 0.8, 1.4);
+
+    // sub0 sees br0 on s0 + br1 on s1 + Pass-A internal; sub1 shares Pass-A internal with sub0.
+    // sub2 sees ONLY br0 on s0 (12 shared < 14 single and < 18 pooled!) + Pass-B internal.
+    // sub3 sees ONLY br1 on s1 (12 shared < 14 single and < 18 pooled!) + Pass-B internal.
+    // Together, the consolidated Pass-B cluster shares 24 landmarks across both stations with Pass A!
+    std::vector<TrackedSubmap> submaps;
+    submaps.push_back(make_two_station_submap(0, poses_a0, br0, 0, br1, 12, ia0, pass_a_internal, 0, Sim3{}));
+    submaps.push_back(make_two_station_submap(1, poses_a1, {}, 0, {}, 0, ia0, pass_a_internal, 40, Sim3{}));
+    submaps.push_back(make_two_station_submap(2, poses_b0, br0, 0, {}, 0, ib0, pass_b_internal, 80, S_pass_b));
+    submaps.push_back(make_two_station_submap(3, poses_b1, {}, 0, br1, 12, ib0, pass_b_internal, 120, S_pass_b));
+
+    SlamMap merged_map;
+    CameraModel merged_cam = cam;
+    SubmapMergeOptions mopts;
+    mopts.fix_scale = false;
+    mopts.min_place_score = 0.12f;
+    mopts.min_inliers = 14;
+    mopts.run_global_ba = false;
+
+    const auto report = mergeSubmaps(merged_map, merged_cam, submaps, mopts);
+    EXPECT_EQ(report.submaps_merged, 4u);
+    EXPECT_EQ(report.submaps_disconnected, 0u);
+
+    std::lock_guard lock(merged_map.mutex);
+    size_t checked_b0 = 0, checked_b1 = 0;
+    for (const uint32_t kid : merged_map.keyframe_order) {
+        const auto kf = merged_map.getKeyframe(kid);
+        if (!kf)
+            continue;
+        const size_t st = size_t(kf->frame_id & 0xFFFFFFFFu);
+        if (kf->clip_id == 2) {
+            EXPECT_LT((kf->pose_cw.center() - poses_b0[st].center()).norm(), 0.05);
+            ++checked_b0;
+        } else if (kf->clip_id == 3) {
+            EXPECT_LT((kf->pose_cw.center() - poses_b1[st].center()).norm(), 0.05);
+            ++checked_b1;
+        }
+    }
+    EXPECT_EQ(checked_b0, 2u);
+    EXPECT_EQ(checked_b1, 2u);
+}
+
 TEST(NativeSlamEngine, ChunkEncodedFrameIdTracksIdenticallyToLocalFrameId) {
     const Calibration cal = makePinhole(1280, 960, 820.0);
     const CameraModel cam = CameraModel::fromMono(cal);
