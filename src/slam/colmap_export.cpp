@@ -900,7 +900,11 @@ namespace lfs::slam {
             const auto is_live = [&](uint32_t id) {
                 return id == UINT32_MAX || (state.lens_count == 2 && id == UINT32_MAX - 1);
             };
-            if (!options.enabled || !options.use_tracked_trajectory || state.lens_count != 1)
+            if (!options.enabled || !options.use_tracked_trajectory)
+                return display_cameras;
+            if (!state.tracked_rig_cameras.empty())
+                return state.tracked_rig_cameras;
+            if (state.lens_count != 1)
                 return display_cameras;
 
             const auto traj = state.trajectorySamples();
@@ -1162,14 +1166,28 @@ namespace lfs::slam {
         const bool group_rig_pairs =
             state.lens_count >= 2 && !candidates.empty() && !candidates.front()->depth_rectified;
         if (group_rig_pairs) {
+            bool synced_multi_video_rig = false;
+            {
+                bool all_match_lens = true;
+                uint32_t max_vid = 0;
+                for (const auto* s : candidates) {
+                    if (s->source_video_index != s->lens_index) {
+                        all_match_lens = false;
+                        break;
+                    }
+                    max_vid = std::max(max_vid, s->source_video_index);
+                }
+                synced_multi_video_rig = all_match_lens && max_vid >= 1;
+            }
             std::map<std::pair<uint32_t, uint64_t>, size_t> pair_to_unit;
             for (const auto* s : candidates) {
-                const auto key = std::make_pair(s->source_video_index, s->pair_index);
+                const uint32_t unit_clip = synced_multi_video_rig ? 0u : s->source_video_index;
+                const auto key = std::make_pair(unit_clip, s->pair_index);
                 auto [it, ins] = pair_to_unit.emplace(key, units.size());
                 if (ins) {
                     ExposureUnit u;
                     u.chrono_index = units.size();
-                    u.clip_index = s->source_video_index;
+                    u.clip_index = unit_clip;
                     u.timestamp = s->timestamp;
                     u.starts_segment = s->starts_segment;
                     units.push_back(std::move(u));

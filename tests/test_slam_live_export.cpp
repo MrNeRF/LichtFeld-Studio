@@ -3084,6 +3084,87 @@ TEST(SlamQualityPolish, ProposeDatasetKeyframesBridgesExtendedBlurGapsToPreserve
     }
 }
 
+TEST(SlamColmapExport, SynchronizedMultiVideoRigGroupsLensesPerInstantAndUsesTrackedPool) {
+    namespace fs = std::filesystem;
+    using namespace lfs::slam;
+    const auto root = fs::temp_directory_path() / "lfs_test_synced_rig_export_pool";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+    const auto dummy_rgb = lfs::core::Tensor::full({64, 64, 3}, 128, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    const auto img_path = root / "dummy.jpg";
+    lfs::core::save_image_u8(img_path, dummy_rgb, 90);
+
+    Snapshot snap;
+    snap.lens_count = 3;
+    snap.video_count = 3;
+    snap.image_width = 64;
+    snap.image_height = 64;
+    snap.fx = 50.0;
+    snap.fy = 50.0;
+    snap.cx = 32.0;
+    snap.cy = 32.0;
+
+    auto make_sample = [&](uint32_t id, uint64_t instant, unsigned lens, bool is_kf) {
+        CameraSample cs;
+        cs.id = id;
+        cs.pair_index = instant;
+        cs.lens_index = lens;
+        cs.source_video_index = lens;
+        cs.timestamp = double(instant) / 30.0;
+        cs.sharpness = 25.0f;
+        cs.is_slam_keyframe = is_kf;
+        cs.rotation = glm::dmat3(1.0);
+        cs.center = glm::dvec3(double(instant) * 0.15, double(lens) * 0.4, 0.0);
+        cs.image_width = 64;
+        cs.image_height = 64;
+        cs.image_path = img_path;
+        cs.image_rgb = dummy_rgb;
+        return cs;
+    };
+
+    // 10 sparse keyframes in snap.cameras vs 30 synchronized instants in snap.tracked_rig_cameras.
+    for (uint64_t f = 0; f < 30; ++f) {
+        const bool is_kf = (f % 3 == 0);
+        for (unsigned s = 0; s < 3; ++s) {
+            const uint32_t sid = is_kf ? uint32_t(f * 3 + s + 1) : (0x80000000u | uint32_t(f * 3 + s));
+            CameraSample cs = make_sample(sid, f, s, is_kf);
+            if (is_kf)
+                snap.cameras.push_back(cs);
+            snap.tracked_rig_cameras.push_back(std::move(cs));
+        }
+    }
+
+    DatasetFrameSelectionOptions opts;
+    opts.enabled = true;
+    opts.use_tracked_trajectory = true;
+    opts.sharp_only = true;
+    opts.spatial_select = true;
+    opts.target_max_frames = 15;
+
+    const auto prop = proposeDatasetKeyframes(snap, opts);
+    EXPECT_EQ(prop.total_keyframes, 30u);
+    ASSERT_EQ(prop.selected_camera_ids.size(), 45u); // 15 instants * 3 lenses
+
+    // Every selected instant must include all 3 synchronized lenses, and frame 0 must be preserved.
+    std::unordered_map<uint64_t, uint8_t> instant_mask;
+    size_t non_kf_count = 0;
+    for (const uint32_t id : prop.selected_camera_ids) {
+        const auto it = std::find_if(snap.tracked_rig_cameras.begin(), snap.tracked_rig_cameras.end(),
+                                     [id](const CameraSample& c) { return c.id == id; });
+        ASSERT_NE(it, snap.tracked_rig_cameras.end());
+        instant_mask[it->pair_index] |= uint8_t(1u << it->lens_index);
+        if (!it->is_slam_keyframe)
+            ++non_kf_count;
+    }
+    EXPECT_EQ(instant_mask.size(), 15u);
+    EXPECT_EQ(instant_mask[0], 0b111u);
+    for (const auto& [inst, mask] : instant_mask)
+        EXPECT_EQ(mask, 0b111u) << "instant " << inst;
+    EXPECT_GT(non_kf_count, 0u);
+    fs::remove_all(root, ec);
+}
+
 TEST(SlamQualityPolish, AutoDynamicMaskDisabledByDefault) {
     const lfs::slam::Options defaults;
     EXPECT_FALSE(defaults.auto_dynamic_mask);

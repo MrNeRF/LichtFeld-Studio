@@ -1861,28 +1861,69 @@ namespace lfs::slam::engine {
                                                frame.source_image_path, frame.source_mask_path};
                     std::vector<TrackedPoseAnchor> anchors;
                     {
-                        constexpr size_t kMaxAnchors = 384;
-                        size_t n_valid = 0;
-                        for (const uint32_t lid : frame.landmark_ids) {
-                            if (lid != 0)
-                                ++n_valid;
-                        }
-                        if (n_valid > 0) {
-                            const size_t cap = std::min(n_valid, kMaxAnchors);
-                            anchors.reserve(cap);
-                            size_t seen = 0;
-                            size_t next_pick = 0;
-                            for (size_t oi = 0; oi < frame.landmark_ids.size() && anchors.size() < cap; ++oi) {
-                                const uint32_t lid = frame.landmark_ids[oi];
-                                if (lid == 0)
+                        if (camera_.isMultiCameraRig() && camera_.sensorCount() >= 2) {
+                            constexpr size_t kMaxAnchorsPerSensor = 160;
+                            const unsigned n_sensors = camera_.sensorCount();
+                            std::vector<size_t> sensor_valid(n_sensors, 0);
+                            for (size_t oi = 0; oi < frame.landmark_ids.size(); ++oi) {
+                                if (frame.landmark_ids[oi] == 0)
                                     continue;
-                                if (cap == n_valid || seen == next_pick) {
+                                const unsigned s = frame.observations[oi].sensor;
+                                if (s < n_sensors)
+                                    ++sensor_valid[s];
+                            }
+                            std::vector<size_t> sensor_cap(n_sensors, 0);
+                            std::vector<size_t> sensor_seen(n_sensors, 0);
+                            std::vector<size_t> sensor_picked(n_sensors, 0);
+                            std::vector<size_t> sensor_next(n_sensors, 0);
+                            size_t total_cap = 0;
+                            for (unsigned s = 0; s < n_sensors; ++s) {
+                                sensor_cap[s] = std::min(sensor_valid[s], kMaxAnchorsPerSensor);
+                                total_cap += sensor_cap[s];
+                            }
+                            if (total_cap > 0) {
+                                anchors.reserve(total_cap);
+                                for (size_t oi = 0; oi < frame.landmark_ids.size(); ++oi) {
+                                    const uint32_t lid = frame.landmark_ids[oi];
+                                    if (lid == 0)
+                                        continue;
                                     const auto& obs = frame.observations[oi];
-                                    anchors.push_back({lid, float(obs.pixel.x()), float(obs.pixel.y()),
-                                                       obs.sigma_px, obs.sensor});
-                                    next_pick = (anchors.size() * n_valid) / cap;
+                                    const unsigned s = obs.sensor;
+                                    if (s >= n_sensors || sensor_picked[s] >= sensor_cap[s])
+                                        continue;
+                                    if (sensor_cap[s] == sensor_valid[s] || sensor_seen[s] == sensor_next[s]) {
+                                        anchors.push_back({lid, float(obs.pixel.x()), float(obs.pixel.y()),
+                                                           obs.sigma_px, obs.sensor});
+                                        ++sensor_picked[s];
+                                        sensor_next[s] = (sensor_picked[s] * sensor_valid[s]) / sensor_cap[s];
+                                    }
+                                    ++sensor_seen[s];
                                 }
-                                ++seen;
+                            }
+                        } else {
+                            constexpr size_t kMaxAnchors = 384;
+                            size_t n_valid = 0;
+                            for (const uint32_t lid : frame.landmark_ids) {
+                                if (lid != 0)
+                                    ++n_valid;
+                            }
+                            if (n_valid > 0) {
+                                const size_t cap = std::min(n_valid, kMaxAnchors);
+                                anchors.reserve(cap);
+                                size_t seen = 0;
+                                size_t next_pick = 0;
+                                for (size_t oi = 0; oi < frame.landmark_ids.size() && anchors.size() < cap; ++oi) {
+                                    const uint32_t lid = frame.landmark_ids[oi];
+                                    if (lid == 0)
+                                        continue;
+                                    if (cap == n_valid || seen == next_pick) {
+                                        const auto& obs = frame.observations[oi];
+                                        anchors.push_back({lid, float(obs.pixel.x()), float(obs.pixel.y()),
+                                                           obs.sigma_px, obs.sensor});
+                                        next_pick = (anchors.size() * n_valid) / cap;
+                                    }
+                                    ++seen;
+                                }
                             }
                         }
                     }
@@ -4387,7 +4428,9 @@ namespace lfs::slam::engine {
         opts.max_iterations = 8;
         opts.second_pass_iterations = 4;
         opts.huber_delta_px = 2.447;
-        opts.outlier_chi2 = 5.991;
+        // Relax online rigid outlier rejection on multi-camera rigs so flexed cross-camera tracks
+        // survive into end-of-session soft-rig per-sensor BA.
+        opts.outlier_chi2 = camera_.isMultiCameraRig() ? 25.0 : 5.991;
         const auto stats = optimizeBundleAdjustment(
             camera_, ba_poses, ba_points, ba_edges, rot_priors, opts, stop_, nullptr, pos_priors, abs_rot_priors,
             {}, imu_triplets);
@@ -8478,6 +8521,24 @@ namespace lfs::slam::engine {
             uint8_t sensor = 0;
         };
 
+        const bool use_sensor_poses = camera_.isMultiCameraRig();
+        const CameraModel proj_cam = use_sensor_poses ? camera_.withIdentityRigExtrinsics() : camera_;
+        auto kf_obs_pose = [&](const Keyframe& kf, const unsigned s) -> SE3 {
+            if (!use_sensor_poses)
+                return kf.pose_cw;
+            if (s < kf.sensor_poses_cw.size() && kf.sensor_poses_cw[s].R.allFinite() &&
+                kf.sensor_poses_cw[s].t.allFinite()) {
+                return kf.sensor_poses_cw[s];
+            }
+            return SE3{camera_.R_sr(s) * kf.pose_cw.R, camera_.R_sr(s) * kf.pose_cw.t + camera_.t_sr(s)};
+        };
+        auto kf_obs_origin = [&](const Observation& o) -> Eigen::Vector3d {
+            return use_sensor_poses ? Eigen::Vector3d::Zero() : o.rig_origin;
+        };
+        auto kf_obs_dir = [&](const Observation& o) -> Eigen::Vector3d {
+            return use_sensor_poses ? o.bearing_sensor : o.rig_dir;
+        };
+
         auto refine_point_gn = [&](const std::vector<ObsView>& views,
                                    Eigen::Vector3d& pos,
                                    const double max_reproj_px) -> bool {
@@ -8492,7 +8553,7 @@ namespace lfs::slam::engine {
                 for (const auto& v : views) {
                     const Eigen::Vector3d pc = v.pose_cw * p;
                     Eigen::Vector2d uv;
-                    if (camera_.projectRig(v.sensor, pc, uv, true) &&
+                    if (proj_cam.projectRig(v.sensor, pc, uv, true) &&
                         (uv - v.pixel).squaredNorm() <= gate_sq)
                         ++inl;
                 }
@@ -8542,7 +8603,7 @@ namespace lfs::slam::engine {
                     const Eigen::Vector3d pc = v.pose_cw * pos;
                     Eigen::Vector2d uv;
                     Eigen::Matrix<double, 2, 3> J_proj;
-                    if (!camera_.projectRigWithJacobian(v.sensor, pc, uv, J_proj, true))
+                    if (!proj_cam.projectRigWithJacobian(v.sensor, pc, uv, J_proj, true))
                         continue;
                     const Eigen::Vector2d r = uv - v.pixel;
                     const double r2 = r.squaredNorm();
@@ -8571,7 +8632,7 @@ namespace lfs::slam::engine {
                 size_t cand_used = 0;
                 for (const auto& v : views) {
                     Eigen::Vector2d uv;
-                    if (!camera_.projectRig(v.sensor, v.pose_cw * cand, uv, true))
+                    if (!proj_cam.projectRig(v.sensor, v.pose_cw * cand, uv, true))
                         continue;
                     const double r2 = (uv - v.pixel).squaredNorm();
                     if (!std::isfinite(r2) || r2 > active_sq)
@@ -8613,10 +8674,14 @@ namespace lfs::slam::engine {
                     if (!kf || kf->erased || obs_idx >= kf->observations.size())
                         continue;
                     const auto& o = kf->observations[obs_idx];
-                    const SE3 T_wc = kf->pose_cw.inverse();
-                    views.push_back({kf_id, obs_idx, kf->pose_cw, T_wc * o.rig_origin,
-                                     o.rig_origin, o.rig_dir, o.pixel,
-                                     static_cast<uint8_t>(camera_.effectiveSensor(o.sensor, kf->mono_camera_index))});
+                    const unsigned eff_s = camera_.effectiveSensor(o.sensor, kf->mono_camera_index);
+                    const SE3 obs_pose = kf_obs_pose(*kf, eff_s);
+                    const Eigen::Vector3d obs_origin = kf_obs_origin(o);
+                    const Eigen::Vector3d obs_dir = kf_obs_dir(o);
+                    const SE3 T_wc = obs_pose.inverse();
+                    views.push_back({kf_id, obs_idx, obs_pose, T_wc * obs_origin,
+                                     obs_origin, obs_dir, o.pixel,
+                                     static_cast<uint8_t>(eff_s)});
                 }
                 if (views.size() < 2) {
                     map_.eraseLandmark(lm_id, 2);
@@ -8634,7 +8699,7 @@ namespace lfs::slam::engine {
                 for (const auto& v : views) {
                     Eigen::Vector2d uv;
                     const Eigen::Vector3d pc = v.pose_cw * pos;
-                    if (!camera_.projectRig(v.sensor, pc, uv, true) ||
+                    if (!proj_cam.projectRig(v.sensor, pc, uv, true) ||
                         (uv - v.pixel).squaredNorm() > max_sq) {
                         drop_obs.emplace_back(v.kf_id, v.obs_idx);
                     } else {
@@ -8729,7 +8794,7 @@ namespace lfs::slam::engine {
         const size_t stride = std::max<size_t>(1, kfs.size() / (is_rig ? 640 : 320));
         for (size_t i = 0; i < kfs.size(); i += stride) {
             const auto& ka = kfs[i];
-            const size_t j_start = is_rig ? (i + 2) : (i + 1);
+            const size_t j_start = (is_rig && !use_sensor_poses) ? (i + 2) : (i + 1);
             for (size_t j = j_start; j < kfs.size(); j += stride) {
                 const auto& kb = kfs[j];
                 const double d = (ka.center - kb.center).norm();
@@ -8842,32 +8907,34 @@ namespace lfs::slam::engine {
                 const auto& ob = kfb->observations[ib];
                 const unsigned sa = camera_.effectiveSensor(oa.sensor, kfa->mono_camera_index);
                 const unsigned sb = camera_.effectiveSensor(ob.sensor, kfb->mono_camera_index);
+                const SE3 pose_a = kf_obs_pose(*kfa, sa);
+                const SE3 pose_b = kf_obs_pose(*kfb, sb);
                 if (lma != 0) {
                     if (const auto lm = map_.getLandmark(lma)) {
                         Eigen::Vector2d uv;
-                        if (camera_.projectRig(sb, kfb->pose_cw * lm->position, uv, true) &&
+                        if (proj_cam.projectRig(sb, pose_b * lm->position, uv, true) &&
                             (uv - ob.pixel).squaredNorm() <= 6.25)
                             ++pair_inliers;
                     }
                 } else if (lmb != 0) {
                     if (const auto lm = map_.getLandmark(lmb)) {
                         Eigen::Vector2d uv;
-                        if (camera_.projectRig(sa, kfa->pose_cw * lm->position, uv, true) &&
+                        if (proj_cam.projectRig(sa, pose_a * lm->position, uv, true) &&
                             (uv - oa.pixel).squaredNorm() <= 6.25)
                             ++pair_inliers;
                     }
                 } else {
                     const auto tri = triangulateRigObservations(
-                        kfa->pose_cw, oa.rig_origin, oa.rig_dir,
-                        kfb->pose_cw, ob.rig_origin, ob.rig_dir);
+                        pose_a, kf_obs_origin(oa), kf_obs_dir(oa),
+                        pose_b, kf_obs_origin(ob), kf_obs_dir(ob));
                     if (tri.valid) {
                         const double par_deg =
                             std::acos(std::clamp(tri.cos_parallax, -1.0, 1.0)) * kRadToDeg;
                         Eigen::Vector2d uva, uvb;
                         const double min_inlier_par = is_rig ? 0.8 : 0.40;
                         if (par_deg >= min_inlier_par && par_deg <= 160.0 &&
-                            camera_.projectRig(sa, kfa->pose_cw * tri.position, uva, true) &&
-                            camera_.projectRig(sb, kfb->pose_cw * tri.position, uvb, true) &&
+                            proj_cam.projectRig(sa, pose_a * tri.position, uva, true) &&
+                            proj_cam.projectRig(sb, pose_b * tri.position, uvb, true) &&
                             (uva - oa.pixel).squaredNorm() <= kRetriGateSq &&
                             (uvb - ob.pixel).squaredNorm() <= kRetriGateSq)
                             ++pair_inliers;
@@ -8884,10 +8951,12 @@ namespace lfs::slam::engine {
                 const auto& ob = kfb->observations[ib];
                 const unsigned sa = camera_.effectiveSensor(oa.sensor, kfa->mono_camera_index);
                 const unsigned sb = camera_.effectiveSensor(ob.sensor, kfb->mono_camera_index);
+                const SE3 pose_a = kf_obs_pose(*kfa, sa);
+                const SE3 pose_b = kf_obs_pose(*kfb, sb);
                 if (lma != 0 && lmb == 0) {
                     if (const auto lm = map_.getLandmark(lma)) {
                         Eigen::Vector2d uv;
-                        if (camera_.projectRig(sb, kfb->pose_cw * lm->position, uv, true) &&
+                        if (proj_cam.projectRig(sb, pose_b * lm->position, uv, true) &&
                             (uv - ob.pixel).squaredNorm() <= kRetriGateSq) {
                             map_.addObservation(kfb->id, uint32_t(ib), lma);
                             touched_lms.insert(lma);
@@ -8898,7 +8967,7 @@ namespace lfs::slam::engine {
                 } else if (lmb != 0 && lma == 0) {
                     if (const auto lm = map_.getLandmark(lmb)) {
                         Eigen::Vector2d uv;
-                        if (camera_.projectRig(sa, kfa->pose_cw * lm->position, uv, true) &&
+                        if (proj_cam.projectRig(sa, pose_a * lm->position, uv, true) &&
                             (uv - oa.pixel).squaredNorm() <= kRetriGateSq) {
                             map_.addObservation(kfa->id, uint32_t(ia), lmb);
                             touched_lms.insert(lmb);
@@ -8911,9 +8980,9 @@ namespace lfs::slam::engine {
                     const auto pb = map_.getLandmark(lmb);
                     if (pa && pb) {
                         Eigen::Vector2d uva, uvb;
-                        const bool ok_a = camera_.projectRig(sb, kfb->pose_cw * pa->position, uvb, true) &&
+                        const bool ok_a = proj_cam.projectRig(sb, pose_b * pa->position, uvb, true) &&
                                           (uvb - ob.pixel).squaredNorm() <= kRetriGateSq;
-                        const bool ok_b = camera_.projectRig(sa, kfa->pose_cw * pb->position, uva, true) &&
+                        const bool ok_b = proj_cam.projectRig(sa, pose_a * pb->position, uva, true) &&
                                           (uva - oa.pixel).squaredNorm() <= kRetriGateSq;
                         if (ok_a && ok_b) {
                             const uint32_t keep = pa->observations.size() >= pb->observations.size() ? lma : lmb;
@@ -8927,8 +8996,8 @@ namespace lfs::slam::engine {
                     }
                 } else if (lma == 0 && lmb == 0) {
                     const auto tri = triangulateRigObservations(
-                        kfa->pose_cw, oa.rig_origin, oa.rig_dir,
-                        kfb->pose_cw, ob.rig_origin, ob.rig_dir);
+                        pose_a, kf_obs_origin(oa), kf_obs_dir(oa),
+                        pose_b, kf_obs_origin(ob), kf_obs_dir(ob));
                     if (!tri.valid || !tri.position.allFinite())
                         continue;
                     const double par_deg =
@@ -8936,8 +9005,8 @@ namespace lfs::slam::engine {
                     if (par_deg < 0.40 || par_deg > 160.0)
                         continue;
                     Eigen::Vector2d uva, uvb;
-                    if (!camera_.projectRig(sa, kfa->pose_cw * tri.position, uva, true) ||
-                        !camera_.projectRig(sb, kfb->pose_cw * tri.position, uvb, true))
+                    if (!proj_cam.projectRig(sa, pose_a * tri.position, uva, true) ||
+                        !proj_cam.projectRig(sb, pose_b * tri.position, uvb, true))
                         continue;
                     if ((uva - oa.pixel).squaredNorm() > kRetriGateSq ||
                         (uvb - ob.pixel).squaredNorm() > kRetriGateSq)
@@ -8968,6 +9037,423 @@ namespace lfs::slam::engine {
                  part1_removed_obs + part3_removed_obs, part1_erased_lms + part3_erased_lms,
                  new_lms, added_obs, merged_lms, map_.numLandmarks(), candidates.size());
         return new_lms + added_obs + merged_lms;
+    }
+
+    BaStats SlamEngine::refineSoftRigPerSensorPoses(const double budget_seconds,
+                                                    const bool refine_intrinsics,
+                                                    const double outlier_chi2) {
+        BaStats result;
+        if (!camera_.isMultiCameraRig() || camera_.sensorCount() < 2 || !(budget_seconds > 0.25) ||
+            stop_.stop_requested()) {
+            return result;
+        }
+
+        const unsigned n_sensors = camera_.sensorCount();
+        std::vector<unsigned> active_sensors;
+        active_sensors.reserve(n_sensors);
+        std::vector<int> sensor_to_slot(n_sensors, -1);
+        for (unsigned s = 0; s < n_sensors; ++s) {
+            if (camera_.usesSensor(s)) {
+                sensor_to_slot[s] = int(active_sensors.size());
+                active_sensors.push_back(s);
+            }
+        }
+        if (active_sensors.size() < 2)
+            return result;
+        const unsigned s0 = active_sensors.front();
+        const size_t n_active = active_sensors.size();
+
+        std::vector<std::shared_ptr<Keyframe>> ordered_kfs;
+        std::vector<BaPose> ba_poses;
+        std::vector<SE3> init_sensor_poses;
+        std::vector<BaPoint> ba_points;
+        std::vector<BaEdge> ba_edges;
+        std::vector<size_t> pose_obs_count;
+        std::vector<double> pre_errs;
+
+        const CameraModel per_sensor_cam = camera_.asPerSensorMonoModel();
+        {
+            std::lock_guard lock(map_.mutex);
+            std::unordered_map<uint32_t, size_t> kf_to_idx;
+            ordered_kfs.reserve(map_.keyframe_order.size());
+            for (const uint32_t id : map_.keyframe_order) {
+                const auto kf = map_.getKeyframe(id);
+                if (!kf || kf->erased)
+                    continue;
+                kf_to_idx[kf->id] = ordered_kfs.size();
+                ordered_kfs.push_back(kf);
+            }
+            if (ordered_kfs.size() < 3)
+                return result;
+
+            const size_t total_poses = ordered_kfs.size() * n_active;
+            ba_poses.reserve(total_poses);
+            init_sensor_poses.reserve(total_poses);
+            pose_obs_count.assign(total_poses, 0);
+            for (size_t ki = 0; ki < ordered_kfs.size(); ++ki) {
+                const auto& kf = ordered_kfs[ki];
+                for (size_t si = 0; si < n_active; ++si) {
+                    const unsigned s = active_sensors[si];
+                    const SE3 pose_sw = (s < kf->sensor_poses_cw.size() && kf->sensor_poses_cw[s].R.allFinite() &&
+                                         kf->sensor_poses_cw[s].t.allFinite())
+                                            ? kf->sensor_poses_cw[s]
+                                            : SE3{camera_.R_sr(s) * kf->pose_cw.R,
+                                                  camera_.R_sr(s) * kf->pose_cw.t + camera_.t_sr(s)};
+                    const bool fixed = (ki == 0 && si == 0);
+                    ba_poses.push_back({kf->id, pose_sw, fixed});
+                    init_sensor_poses.push_back(pose_sw);
+                }
+            }
+
+            constexpr double kPreGateSq = 225.0; // 15 px gate preserves flexed / slightly miscalibrated rig obs
+            ba_points.reserve(map_.landmarks.size());
+            ba_edges.reserve(map_.landmarks.size() * 4);
+            pre_errs.reserve(map_.landmarks.size() * 4);
+            for (const auto& [lm_id, lm] : map_.landmarks) {
+                if (!lm || lm->erased || lm->observations.size() < 2 || !lm->position.allFinite())
+                    continue;
+                const int pt_idx = int(ba_points.size());
+                const size_t edges_before = ba_edges.size();
+                for (const auto& [okf_id, obs_idx] : lm->observations) {
+                    const auto kit = kf_to_idx.find(okf_id);
+                    if (kit == kf_to_idx.end())
+                        continue;
+                    const size_t ki = kit->second;
+                    const auto& kf = ordered_kfs[ki];
+                    if (obs_idx >= kf->observations.size())
+                        continue;
+                    const auto& obs = kf->observations[obs_idx];
+                    if (obs.sensor >= n_sensors)
+                        continue;
+                    const int slot = sensor_to_slot[obs.sensor];
+                    if (slot < 0)
+                        continue;
+                    const int pose_idx = int(ki * n_active + size_t(slot));
+                    Eigen::Vector2d uv;
+                    if (!per_sensor_cam.projectRig(obs.sensor, ba_poses[size_t(pose_idx)].pose_cw * lm->position, uv, false))
+                        continue;
+                    const double e2 = (uv - obs.pixel).squaredNorm();
+                    if (!std::isfinite(e2) || e2 > kPreGateSq)
+                        continue;
+                    const double iv = 1.0 / std::max(0.25, double(obs.sigma_px) * double(obs.sigma_px));
+                    ba_edges.push_back({pose_idx, pt_idx, obs_idx, obs.sensor, obs.pixel, iv, false});
+                    ++pose_obs_count[size_t(pose_idx)];
+                    pre_errs.push_back(std::sqrt(e2));
+                }
+                if (ba_edges.size() - edges_before >= 2) {
+                    ba_points.push_back({lm_id, lm->position, false});
+                } else {
+                    for (size_t ei = edges_before; ei < ba_edges.size(); ++ei)
+                        --pose_obs_count[size_t(ba_edges[ei].pose_idx)];
+                    ba_edges.resize(edges_before);
+                    pre_errs.resize(edges_before);
+                }
+            }
+        }
+
+        if (ba_points.size() < 30 || ba_edges.size() < 120 || pre_errs.empty())
+            return result;
+
+        std::nth_element(pre_errs.begin(), pre_errs.begin() + pre_errs.size() / 2, pre_errs.end());
+        const double pre_med_px = pre_errs[pre_errs.size() / 2];
+        const size_t pre_edge_count = ba_edges.size();
+
+        const double max_b = std::max(camera_.maxPairwiseBaseline(), 0.05);
+        std::vector<BaRelRotPrior> rel_rot_priors;
+        std::vector<BaDistPrior> dist_priors;
+        std::vector<BaPosPrior> pos_priors;
+        std::vector<BaAbsRotPrior> abs_rot_priors;
+        rel_rot_priors.reserve(ordered_kfs.size() * (n_active - 1));
+        dist_priors.reserve(ordered_kfs.size() * (n_active * (n_active - 1) / 2));
+
+        for (size_t ki = 0; ki < ordered_kfs.size(); ++ki) {
+            const int p0 = int(ki * n_active);
+            for (size_t si1 = 0; si1 < n_active; ++si1) {
+                const unsigned s1 = active_sensors[si1];
+                const int p1 = int(ki * n_active + si1);
+                for (size_t si2 = si1 + 1; si2 < n_active; ++si2) {
+                    const unsigned s2 = active_sensors[si2];
+                    const double b = camera_.baseline(s1, s2);
+                    if (b > 1e-4) {
+                        const double sigma_d = std::clamp(0.04 * b, 0.012, 0.04);
+                        dist_priors.push_back({p1, int(ki * n_active + si2), b, 1.0 / (sigma_d * sigma_d)});
+                    }
+                }
+                if (si1 > 0) {
+                    const Eigen::Matrix3d R_rel = camera_.R_sr(s1) * camera_.R_sr(s0).transpose();
+                    const bool well_observed = (pose_obs_count[size_t(p1)] >= 25 && pose_obs_count[size_t(p0)] >= 25);
+                    const double sigma_rot_rad = (well_observed ? 3.5 : 0.40) * kDegToRad;
+                    rel_rot_priors.push_back(
+                        {p0, p1, R_rel, 1.0 / (sigma_rot_rad * sigma_rot_rad), 3.0});
+                }
+                if (pose_obs_count[size_t(p1)] < 25) {
+                    const double sigma_pos = std::clamp(0.05 * max_b, 0.015, 0.05);
+                    pos_priors.push_back(
+                        {p1, init_sensor_poses[size_t(p1)].center(), 1.0 / (sigma_pos * sigma_pos), 3.0});
+                    const double sigma_abs_rad = 0.5 * kDegToRad;
+                    abs_rot_priors.push_back(
+                        {p1, init_sensor_poses[size_t(p1)].R, 1.0 / (sigma_abs_rad * sigma_abs_rad), 3.0});
+                }
+            }
+        }
+
+        const bool opt_intr = refine_intrinsics && ordered_kfs.size() >= 10 && ba_points.size() >= 200;
+        BaOptions ba_opts;
+        ba_opts.max_iterations = opt_intr ? 30 : 25;
+        ba_opts.second_pass_iterations = 10;
+        ba_opts.huber_delta_px = 2.447;
+        ba_opts.outlier_chi2 = outlier_chi2;
+        ba_opts.budget_seconds = budget_seconds;
+        ba_opts.initial_lambda = 1e-4;
+        ba_opts.reject_outliers = true;
+        ba_opts.optimize_mono_intrinsics = opt_intr;
+        ba_opts.optimize_principal_point = opt_intr;
+        ba_opts.optimize_distortion = opt_intr;
+        if (opt_intr)
+            ba_opts.optimize_mono_camera_indices = active_sensors;
+
+        CameraModel refined_per_sensor_cam = per_sensor_cam;
+        result = optimizeBundleAdjustment(
+            per_sensor_cam, ba_poses, ba_points, ba_edges, rel_rot_priors, ba_opts, stop_,
+            opt_intr ? &refined_per_sensor_cam : nullptr,
+            pos_priors, abs_rot_priors, dist_priors);
+        if (!result.applied)
+            return result;
+
+        // Guard refined per-sensor intrinsics tightly around the prior calibration.
+        CameraModel eval_cam = per_sensor_cam;
+        std::vector<bool> intr_updated(n_sensors, false);
+        std::vector<Calibration> accepted_cals(n_sensors);
+        for (unsigned s = 0; s < n_sensors; ++s)
+            accepted_cals[s] = camera_.multiCameraSensorCalibration(s);
+        if (opt_intr) {
+            for (const unsigned s : active_sensors) {
+                const Calibration& c_old = per_sensor_cam.monoCalibration(s);
+                const Calibration& c_new = refined_per_sensor_cam.monoCalibration(s);
+                const double f_old = 0.5 * (c_old.fx + c_old.fy);
+                const double f_new = 0.5 * (c_new.fx + c_new.fy);
+                const bool ok =
+                    std::isfinite(f_new) && std::isfinite(c_new.cx) && std::isfinite(c_new.cy) &&
+                    std::isfinite(c_new.k[0]) && std::isfinite(c_new.k[1]) &&
+                    f_old > 10.0 && std::abs(f_new - f_old) <= 0.12 * f_old &&
+                    std::abs(c_new.cx - c_old.cx) <= 0.04 * double(std::max(1, c_old.width)) &&
+                    std::abs(c_new.cy - c_old.cy) <= 0.04 * double(std::max(1, c_old.height));
+                if (ok && (std::abs(f_new - f_old) > 1e-3 || std::abs(c_new.cx - c_old.cx) > 1e-3 ||
+                           std::abs(c_new.cy - c_old.cy) > 1e-3 || std::abs(c_new.k[0] - c_old.k[0]) > 1e-5 ||
+                           std::abs(c_new.k[1] - c_old.k[1]) > 1e-5)) {
+                    accepted_cals[s] = c_new;
+                    eval_cam.setMonoCalibration(c_new, s);
+                    intr_updated[s] = true;
+                }
+            }
+        }
+
+        // Count per-pose non-outlier observations after optimization.
+        std::vector<size_t> pose_inliers(ba_poses.size(), 0);
+        for (const auto& e : ba_edges) {
+            if (!e.outlier && !ba_points[size_t(e.point_idx)].outlier)
+                ++pose_inliers[size_t(e.pose_idx)];
+        }
+
+        // Estimate refined static rig extrinsics (R_sr, t_sr) from well-observed keyframes.
+        std::vector<Eigen::Matrix3d> refined_R_sr(n_sensors);
+        std::vector<Eigen::Vector3d> refined_t_sr(n_sensors);
+        std::vector<bool> extr_updated(n_sensors, false);
+        for (unsigned s = 0; s < n_sensors; ++s) {
+            refined_R_sr[s] = camera_.R_sr(s);
+            refined_t_sr[s] = camera_.t_sr(s);
+        }
+        for (size_t si = 1; si < n_active; ++si) {
+            const unsigned s = active_sensors[si];
+            Eigen::Matrix3d R_sum = Eigen::Matrix3d::Zero();
+            std::vector<double> tx, ty, tz;
+            size_t count = 0;
+            for (size_t ki = 0; ki < ordered_kfs.size(); ++ki) {
+                const size_t p0 = ki * n_active;
+                const size_t ps = ki * n_active + si;
+                if (pose_inliers[p0] < 25 || pose_inliers[ps] < 25)
+                    continue;
+                const SE3& T0 = ba_poses[p0].pose_cw;
+                const SE3& Ts = ba_poses[ps].pose_cw;
+                if (!T0.R.allFinite() || !T0.t.allFinite() || !Ts.R.allFinite() || !Ts.t.allFinite())
+                    continue;
+                const Eigen::Matrix3d R_rel = Ts.R * T0.R.transpose();
+                const Eigen::Vector3d t_rel = Ts.t - R_rel * T0.t;
+                R_sum += R_rel;
+                tx.push_back(t_rel.x());
+                ty.push_back(t_rel.y());
+                tz.push_back(t_rel.z());
+                ++count;
+            }
+            if (count >= 5) {
+                Eigen::JacobiSVD<Eigen::Matrix3d> svd(R_sum, Eigen::ComputeFullU | Eigen::ComputeFullV);
+                Eigen::Matrix3d R_avg = svd.matrixU() * svd.matrixV().transpose();
+                if (R_avg.determinant() < 0.0) {
+                    Eigen::Matrix3d U = svd.matrixU();
+                    U.col(2) *= -1.0;
+                    R_avg = U * svd.matrixV().transpose();
+                }
+                auto med = [](std::vector<double>& v) {
+                    const size_t m = v.size() / 2;
+                    std::nth_element(v.begin(), v.begin() + m, v.end());
+                    return v[m];
+                };
+                const Eigen::Vector3d t_med(med(tx), med(ty), med(tz));
+                const Eigen::Matrix3d R_sr_cand = R_avg * camera_.R_sr(s0);
+                const Eigen::Vector3d t_sr_cand = R_avg * camera_.t_sr(s0) + t_med;
+                const double rot_shift_deg =
+                    Eigen::AngleAxisd(R_sr_cand * camera_.R_sr(s).transpose()).angle() * kRadToDeg;
+                const double b_nom = std::max(camera_.baseline(s0, s), 0.1);
+                const double t_shift_m = (t_sr_cand - camera_.t_sr(s)).norm();
+                if (std::isfinite(rot_shift_deg) && rot_shift_deg <= 5.0 &&
+                    std::isfinite(t_shift_m) && t_shift_m <= std::max(0.05, 0.15 * b_nom)) {
+                    refined_R_sr[s] = R_sr_cand;
+                    refined_t_sr[s] = t_sr_cand;
+                    extr_updated[s] = true;
+                }
+            }
+        }
+
+        // Guard individual sensor poses against unconstrained drift.
+        const double max_pos_dev = std::max(0.20, 0.6 * max_b);
+        size_t clamped_poses = 0;
+        for (size_t ki = 0; ki < ordered_kfs.size(); ++ki) {
+            const size_t p0 = ki * n_active;
+            if (!ba_poses[p0].pose_cw.R.allFinite() || !ba_poses[p0].pose_cw.t.allFinite())
+                ba_poses[p0].pose_cw = init_sensor_poses[p0];
+            const SE3& T0 = ba_poses[p0].pose_cw;
+            const SE3 T_rig{camera_.R_sr(s0).transpose() * T0.R,
+                            camera_.R_sr(s0).transpose() * (T0.t - camera_.t_sr(s0))};
+            for (size_t si = 1; si < n_active; ++si) {
+                const unsigned s = active_sensors[si];
+                const size_t ps = ki * n_active + si;
+                const SE3 expected_s{refined_R_sr[s] * T_rig.R,
+                                     refined_R_sr[s] * T_rig.t + refined_t_sr[s]};
+                const SE3& cand = ba_poses[ps].pose_cw;
+                bool ok = cand.R.allFinite() && cand.t.allFinite() && pose_inliers[ps] >= 12;
+                if (ok) {
+                    const double rot_dev =
+                        Eigen::AngleAxisd(cand.R * expected_s.R.transpose()).angle() * kRadToDeg;
+                    const double pos_dev = (cand.center() - expected_s.center()).norm();
+                    if (!std::isfinite(rot_dev) || rot_dev > 6.0 || !std::isfinite(pos_dev) || pos_dev > max_pos_dev)
+                        ok = false;
+                }
+                if (!ok) {
+                    ba_poses[ps].pose_cw = expected_s;
+                    ++clamped_poses;
+                }
+            }
+        }
+
+        // Fail-closed verification: require strict median reprojection improvement and preserved inlier support.
+        std::vector<double> post_errs;
+        post_errs.reserve(ba_edges.size());
+        for (const auto& e : ba_edges) {
+            if (e.outlier || ba_points[size_t(e.point_idx)].outlier)
+                continue;
+            Eigen::Vector2d uv;
+            if (eval_cam.projectRig(e.sensor, ba_poses[size_t(e.pose_idx)].pose_cw * ba_points[size_t(e.point_idx)].pos,
+                                    uv, false)) {
+                const double err = (uv - e.pixel).norm();
+                if (std::isfinite(err))
+                    post_errs.push_back(err);
+            }
+        }
+        if (post_errs.size() < size_t(0.75 * double(pre_edge_count))) {
+            result.applied = false;
+            return result;
+        }
+        std::nth_element(post_errs.begin(), post_errs.begin() + post_errs.size() / 2, post_errs.end());
+        const double post_med_px = post_errs[post_errs.size() / 2];
+        if (!(post_med_px < pre_med_px)) {
+            result.applied = false;
+            return result;
+        }
+
+        // Commit updated static extrinsics, per-sensor intrinsics, per-sensor keyframe poses, and sharpened landmarks.
+        bool any_intr_updated = false;
+        for (unsigned s = 0; s < n_sensors; ++s) {
+            if (intr_updated[s]) {
+                const Calibration& c_old = camera_.multiCameraSensorCalibration(s);
+                const Calibration& c_new = accepted_cals[s];
+                LOG_INFO("Soft-rig intrinsics update sensor {}: f={:.2f}->{:.2f}, cx={:.2f}->{:.2f}, cy={:.2f}->{:.2f}, "
+                         "k1={:.4f}->{:.4f}, k2={:.4f}->{:.4f}",
+                         s, 0.5 * (c_old.fx + c_old.fy), 0.5 * (c_new.fx + c_new.fy),
+                         c_old.cx, c_new.cx, c_old.cy, c_new.cy,
+                         c_old.k[0], c_new.k[0], c_old.k[1], c_new.k[1]);
+                camera_.setMultiCameraSensorCalibration(s, c_new);
+                any_intr_updated = true;
+            }
+            if (extr_updated[s]) {
+                const double d_rot =
+                    Eigen::AngleAxisd(refined_R_sr[s] * camera_.R_sr(s).transpose()).angle() * kRadToDeg;
+                const double d_t_mm = (refined_t_sr[s] - camera_.t_sr(s)).norm() * 1000.0;
+                LOG_INFO("Soft-rig static extrinsic update sensor {}: dRot={:.3f} deg, dt={:.1f} mm",
+                         s, d_rot, d_t_mm);
+                camera_.setMultiCameraRigExtrinsics(s, refined_R_sr[s], refined_t_sr[s]);
+            }
+        }
+
+        {
+            std::lock_guard lock(map_.mutex);
+            for (size_t ki = 0; ki < ordered_kfs.size(); ++ki) {
+                auto& kf = ordered_kfs[ki];
+                const SE3& T0 = ba_poses[ki * n_active].pose_cw;
+                const SE3 T_rig{camera_.R_sr(s0).transpose() * T0.R,
+                                camera_.R_sr(s0).transpose() * (T0.t - camera_.t_sr(s0))};
+                kf->pose_cw = T_rig;
+                kf->sensor_poses_cw.resize(n_sensors);
+                for (unsigned s = 0; s < n_sensors; ++s) {
+                    const int slot = sensor_to_slot[s];
+                    if (slot >= 0) {
+                        kf->sensor_poses_cw[s] = ba_poses[ki * n_active + size_t(slot)].pose_cw;
+                    } else {
+                        kf->sensor_poses_cw[s] = SE3{camera_.R_sr(s) * T_rig.R,
+                                                     camera_.R_sr(s) * T_rig.t + camera_.t_sr(s)};
+                    }
+                }
+                for (auto& obs : kf->observations) {
+                    if (obs.sensor < n_sensors) {
+                        if (any_intr_updated) {
+                            if (const auto b = camera_.unprojectSensor(obs.sensor, obs.pixel))
+                                obs.bearing_sensor = *b;
+                        }
+                        obs.rig_origin = camera_.sensorOriginInRig(obs.sensor);
+                        obs.rig_dir = (camera_.R_sr(obs.sensor).transpose() * obs.bearing_sensor).normalized();
+                    }
+                }
+                map_.markKeyframePoseDirty(kf->id);
+            }
+            for (const auto& xp : ba_points) {
+                if (xp.outlier)
+                    continue;
+                if (auto lm = map_.getLandmark(xp.lm_id); lm && !lm->erased && xp.pos.allFinite()) {
+                    lm->position = xp.pos;
+                    map_.dirty_landmarks.insert(lm->id);
+                }
+            }
+            for (const auto& e : ba_edges) {
+                if (e.outlier)
+                    map_.removeObservation(ba_poses[size_t(e.pose_idx)].kf_id, e.obs_idx);
+            }
+            for (const auto& xp : ba_points) {
+                if (auto lm = map_.getLandmark(xp.lm_id); lm && !lm->erased) {
+                    if (lm->observations.size() < 2) {
+                        map_.eraseLandmark(xp.lm_id, 2);
+                    } else {
+                        map_.updateLandmarkGeometry(*lm);
+                    }
+                }
+            }
+            map_.advanceWarpEpoch();
+            map_.publication_reset = true;
+            map_.bumpGeometryVersion();
+        }
+
+        LOG_INFO("Soft-rig per-sensor BA: {} KFs x {} sensors, median reproj {:.2f}px -> {:.2f}px (inliers {}/{}, clamped {})",
+                 ordered_kfs.size(), n_active, pre_med_px, post_med_px,
+                 post_errs.size(), pre_edge_count, clamped_poses);
+        return result;
     }
 
     BaStats SlamEngine::finish(const std::function<void()>& on_progress,
@@ -10096,6 +10582,8 @@ namespace lfs::slam::engine {
         // Use a wide pre-BA rejection gate (100 px) so P3P-bridged cross-loop observations from
         // slightly drifted passes survive into Huber-loss BA instead of being stripped pre-solve;
         // BA's own second-pass chi2=5.991 gate prunes true outliers after poses converge.
+        const bool is_multi_cam_rig = camera_.isMultiCameraRig() && camera_.sensorCount() >= 2;
+        const double rigid_ba_outlier_chi2 = is_multi_cam_rig ? 36.0 : 5.991;
         const auto cal_pre_stage3a = opt_mono_intrinsics ? camera_.monoCalibration() : Calibration{};
         const double pass1_budget = total_budget * (opt_mono_intrinsics ? 0.60 : 0.45);
         stats = run_global_ba_pass(
@@ -10107,7 +10595,7 @@ namespace lfs::slam::engine {
             1.5,
             3.0,
             1e-5,
-            5.991,
+            rigid_ba_outlier_chi2,
             stage3a_lock_scale ? 140.0 : 90.0,
             stage3a_lock_scale);
         if (on_progress)
@@ -10244,7 +10732,7 @@ namespace lfs::slam::engine {
                 2.0,
                 4.0,
                 polish == 0 ? std::clamp(stats.final_lambda, 1e-6, 1e-2) : 1e-5,
-                5.991,
+                rigid_ba_outlier_chi2,
                 polish == 0 ? 55.0 : 35.0);
             if (!pass_p.applied)
                 break;
@@ -10273,7 +10761,7 @@ namespace lfs::slam::engine {
                     1.5,
                     3.0,
                     1e-5,
-                    5.991,
+                    rigid_ba_outlier_chi2,
                     0.0,
                     /*lock_metric_scale=*/vi_state.active);
                 if (pass3.applied) {
@@ -10286,11 +10774,44 @@ namespace lfs::slam::engine {
             }
         }
 
-        // Stage 3D: Post-BA filter & wide-baseline multi-view retriangulation using final locked poses
-        // and refined intrinsics. Prunes stale/drifted online observations and recovers dense foreground
-        // and far-background landmarks with verified multi-view parallax, then runs a tight final BA
-        // polish (jointly refining monocular intrinsics on the clean wide-baseline track set).
-        if (stats.applied && !stop_.stop_requested()) {
+        // Stage 3D: For multi-camera rigs, run soft-rig per-sensor Bundle Adjustment to refine
+        // static rig extrinsics and absorb per-frame mount flex or sub-frame sync jitter while
+        // preserving physical baseline scale. For all other camera modes, run post-BA wide-baseline
+        // retriangulation and tight final BA polish.
+        bool soft_rig_refined = false;
+        if (is_multi_cam_rig && stats.applied && !stop_.stop_requested()) {
+            const double elapsed_sr =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
+            const double sr_total = std::min(30.0, std::max(6.0, total_budget - elapsed_sr));
+            const auto sr_stats = refineSoftRigPerSensorPoses(sr_total * 0.55, /*refine_intrinsics=*/true, 5.991);
+            if (sr_stats.applied) {
+                soft_rig_refined = true;
+                stats.iterations += sr_stats.iterations;
+                stats.outlier_edges += sr_stats.outlier_edges;
+                stats.final_cost = sr_stats.final_cost;
+                stats.final_lambda = sr_stats.final_lambda;
+                stats.budget_exhausted = stats.budget_exhausted || sr_stats.budget_exhausted;
+                // Re-triangulate and merge cross-sensor + wide-baseline tracks under the relaxed
+                // per-sensor poses and refined intrinsics, then run a tight second soft-rig polish.
+                const size_t retri_links = retriangulateAndFilterMap();
+                if (retri_links >= 100 && !stop_.stop_requested()) {
+                    const double elapsed_sr2 =
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
+                    const double sr2_budget = std::min(16.0, std::max(3.0, total_budget - elapsed_sr2));
+                    const auto sr2 = refineSoftRigPerSensorPoses(sr2_budget, /*refine_intrinsics=*/true, 4.0);
+                    if (sr2.applied) {
+                        stats.iterations += sr2.iterations;
+                        stats.outlier_edges += sr2.outlier_edges;
+                        stats.final_cost = sr2.final_cost;
+                        stats.final_lambda = sr2.final_lambda;
+                        stats.budget_exhausted = stats.budget_exhausted || sr2.budget_exhausted;
+                    }
+                }
+            }
+            if (on_progress)
+                on_progress();
+        }
+        if (!soft_rig_refined && stats.applied && !stop_.stop_requested()) {
             const size_t retri_links = retriangulateAndFilterMap();
             if (retri_links >= 200 && !stop_.stop_requested()) {
                 const double elapsed_r =
@@ -10377,8 +10898,11 @@ namespace lfs::slam::engine {
                         const unsigned s =
                             camera_.effectiveSensor(kf->observations[i].sensor, kf->mono_camera_index);
                         Eigen::Vector2d uv;
-                        if (camera_.projectRig(s, kf->pose_cw * lm->position, uv, false) &&
-                            (uv - kf->observations[i].pixel).squaredNorm() <= 144.0)
+                        const bool projected =
+                            (camera_.isMultiCameraRig() && s < kf->sensor_poses_cw.size())
+                                ? camera_.projectSensor(s, kf->sensor_poses_cw[s] * lm->position, uv, false)
+                                : camera_.projectRig(s, kf->pose_cw * lm->position, uv, false);
+                        if (projected && (uv - kf->observations[i].pixel).squaredNorm() <= 144.0)
                             ++valid;
                     }
                 }

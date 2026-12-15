@@ -814,13 +814,26 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         ]
 
         multi_paths: list[str] = []
+        classify_fn = getattr(getattr(lf, "slam", None), "classify_capture_drop", None)
+        if not isinstance(path, (list, tuple)):
+            single_norm = os.path.abspath(logical_path(str(path)))
+            if not video_paths_only and callable(classify_fn) and Path(single_norm).is_dir():
+                try:
+                    if bundle is None:
+                        bundle = classify_fn([single_norm]) or {}
+                    b_videos = list(bundle.get("videos", []) or [])
+                    if b_videos:
+                        path = [single_norm]
+                except Exception:
+                    pass
         if isinstance(path, (list, tuple)):
             raw_list = [str(p) for p in path if str(p).strip()]
             if not raw_list:
                 return
-            # Automatically classify mixed multi-camera drops (videos + calibration JSON + masks + folders).
-            classify_fn = getattr(getattr(lf, "slam", None), "classify_capture_drop", None)
-            if not video_paths_only and callable(classify_fn) and len(raw_list) > 1:
+            # Automatically classify mixed multi-camera drops and single capture directories
+            # (videos + calibration JSON + masks + folders).
+            single_dir_drop = len(raw_list) == 1 and Path(os.path.abspath(logical_path(raw_list[0]))).is_dir()
+            if not video_paths_only and callable(classify_fn) and (len(raw_list) > 1 or single_dir_drop):
                 try:
                     if bundle is None:
                         bundle = classify_fn(raw_list) or {}

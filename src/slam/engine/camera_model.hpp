@@ -199,6 +199,83 @@ namespace lfs::slam::engine {
             return m;
         }
 
+        // Returns a copy of this multi-camera rig model whose per-sensor extrinsics are set to
+        // identity while preserving every sensor's intrinsics, bounds, and monotonic limits.
+        // Used when solving per-sensor poses T_cw(t, s) directly in soft-rig refinement.
+        [[nodiscard]] CameraModel withIdentityRigExtrinsics() const {
+            CameraModel m = *this;
+            for (unsigned s = 0; s < m.sensor_count_; ++s) {
+                m.R_sr_[s] = Eigen::Matrix3d::Identity();
+                m.t_sr_[s] = Eigen::Vector3d::Zero();
+                m.sensor_origin_in_rig_[s] = Eigen::Vector3d::Zero();
+                if (m.multi_camera_rig_ && s < m.multi_rig_.sensors.size()) {
+                    m.multi_rig_.sensors[s].R_sr = Eigen::Matrix3d::Identity();
+                    m.multi_rig_.sensors[s].t_sr = Eigen::Vector3d::Zero();
+                }
+            }
+            return m;
+        }
+
+        void setMultiCameraRigExtrinsics(const unsigned s, const Eigen::Matrix3d& R_sr, const Eigen::Vector3d& t_sr) {
+            if (!multi_camera_rig_ || s >= sensor_count_ || s >= multi_rig_.sensors.size())
+                return;
+            if (!R_sr.allFinite() || !t_sr.allFinite())
+                return;
+            R_sr_[s] = R_sr;
+            t_sr_[s] = t_sr;
+            sensor_origin_in_rig_[s] = -R_sr.transpose() * t_sr;
+            multi_rig_.sensors[s].R_sr = R_sr;
+            multi_rig_.sensors[s].t_sr = t_sr;
+        }
+
+        [[nodiscard]] const Calibration& multiCameraSensorCalibration(const unsigned s) const {
+            return multi_rig_.sensors.at(s).calibration;
+        }
+
+        void setMultiCameraSensorCalibration(const unsigned s, const Calibration& cal) {
+            if (!multi_camera_rig_ || s >= sensor_count_ || s >= multi_rig_.sensors.size())
+                return;
+            if (!std::isfinite(cal.fx) || !std::isfinite(cal.fy) || !(cal.fx > 10.0) || !(cal.fy > 10.0) ||
+                !std::isfinite(cal.cx) || !std::isfinite(cal.cy))
+                return;
+            multi_rig_.sensors[s].calibration = cal;
+            width_[s] = cal.width;
+            height_[s] = cal.height;
+            focal_[s] = std::max(100.0, 0.5 * (cal.fx + cal.fy));
+            if (s < multi_rig_limits_.size())
+                multi_rig_limits_[s] = computeMonotonicLimit(cal);
+        }
+
+        // Converts a multi-camera rig into a non-rig multi-camera model preserving exact 0..N-1
+        // sensor slots without deduplicating identical calibrations, enabling joint per-sensor
+        // pose + intrinsics BA in optimizeBundleAdjustment.
+        [[nodiscard]] CameraModel asPerSensorMonoModel() const {
+            if (!multi_camera_rig_ || sensor_count_ == 0 || multi_rig_.sensors.empty())
+                return withIdentityRigExtrinsics();
+            CameraModel m;
+            m.is_rig_ = false;
+            m.multi_camera_rig_ = false;
+            m.sensor_count_ = 1;
+            m.resizeSensorStorage(1);
+            const size_t n = std::min<size_t>(sensor_count_, kMaxMonoCameras);
+            m.mono_cameras_.resize(kMaxMonoCameras);
+            m.mono_initial_cameras_.resize(kMaxMonoCameras);
+            m.mono_limits_.resize(kMaxMonoCameras, 16.0);
+            for (size_t s = 0; s < n; ++s) {
+                const auto& cal = multi_rig_.sensors[s].calibration;
+                m.mono_cameras_[s] = cal;
+                m.mono_initial_cameras_[s] = cal;
+                m.mono_limits_[s] = computeMonotonicLimit(cal);
+            }
+            m.mono_ = m.mono_cameras_[0];
+            m.mono_limit_ = m.mono_limits_[0];
+            m.width_[0] = m.mono_.width;
+            m.height_[0] = m.mono_.height;
+            m.focal_[0] = std::max(100.0, 0.5 * (m.mono_.fx + m.mono_.fy));
+            m.mono_count_.store(n, std::memory_order_release);
+            return m;
+        }
+
         [[nodiscard]] bool isRig() const { return is_rig_; }
         [[nodiscard]] bool isMultiCameraRig() const { return is_rig_ && multi_camera_rig_; }
         [[nodiscard]] unsigned sensorCount() const { return sensor_count_; }

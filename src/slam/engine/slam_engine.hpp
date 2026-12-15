@@ -224,6 +224,8 @@ namespace lfs::slam::engine {
                                          double reproj_gate_px = 3.5);
         size_t repairOutlierKeyframes(bool post_ba_chord_repair = false);
         size_t retriangulateAndFilterMap();
+        BaStats refineSoftRigPerSensorPoses(double budget_seconds, bool refine_intrinsics = true,
+                                            double outlier_chi2 = 5.991);
 
         CameraModel camera_;
         EngineConfig config_;

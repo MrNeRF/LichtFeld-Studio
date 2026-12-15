@@ -572,8 +572,9 @@ namespace lfs::slam {
         size_t depth_memory_cached_views = 0, depth_memory_evicted_views = 0;
         double depth_seconds = 0;
         std::string depth_message, depth_error;
-        std::vector<CameraSample> cameras;       // Optimized keyframes plus the live camera.
-        std::vector<CameraSample> depth_cameras; // Calibrated perspective samples of a rig; raw lens cameras stay above.
+        std::vector<CameraSample> cameras;             // Optimized keyframes plus the live camera.
+        std::vector<CameraSample> depth_cameras;       // Calibrated perspective samples of a rig; raw lens cameras stay above.
+        std::vector<CameraSample> tracked_rig_cameras; // Per-sensor BA-refined tracked instants for multi-camera rig export.
         int image_width = 0, image_height = 0;
         int display_rotation = 0; // Clockwise from sensor pixels to presentation.
         int source_image_width = 0, source_image_height = 0;
