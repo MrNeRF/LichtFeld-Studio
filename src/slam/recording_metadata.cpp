@@ -175,6 +175,7 @@ namespace lfs::slam {
         auto& report = result.report;
         report = {{"requested_vendor", cameraVendorName(vendor)}, {"vendor", "unknown"}, {"product", ""}, {"video_tracks", json::array()}, {"auxiliary_video_tracks", json::array()}, {"calibration_profiles", 0}, {"tracking_calibration_ready", false}, {"rig_extrinsics_validated", false}, {"status", "No supported embedded calibration found. Choose a calibration JSON."}};
         std::set<int> dji_tracks;
+        bool has_gpmd_track = false;
         std::string spherical_projection;
         for (unsigned i = 0; i < raw->nb_streams; ++i) {
             const auto* stream = raw->streams[i];
@@ -206,6 +207,8 @@ namespace lfs::slam {
             }
             if (stream->codecpar->codec_tag == MKTAG('d', 'j', 'm', 'd'))
                 dji_tracks.insert(int(i));
+            if (stream->codecpar->codec_tag == MKTAG('g', 'p', 'm', 'd'))
+                has_gpmd_track = true;
         }
         auto extension = video.extension().string();
         std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return char(std::tolower(c)); });
@@ -232,6 +235,19 @@ namespace lfs::slam {
         if (dji_tracks.empty()) {
             if (vendor == CameraVendor::DJI || extension == ".osv")
                 throw std::runtime_error("No embedded DJI metadata found. Use the original recording or choose a calibration JSON with Auto selected.");
+            if (has_gpmd_track) {
+                if (auto gpmf = readGpmfMetadata(video, stop)) {
+                    report["telemetry_format"] = "gpmf";
+                    report["has_gyroscope"] = gpmf->usableGyro();
+                    report["has_accelerometer"] = gpmf->accelerometer.size() >= 20;
+                    report["has_gravity"] = !gpmf->gravity.empty() || gpmf->accelerometer.size() >= 20;
+                    report["has_gps"] = gpmf->gps.size() >= 2;
+                    report["stabilization_off"] = gpmf->stabilization_off;
+                    if (report["product"].get<std::string>().empty() && !gpmf->device_name.empty())
+                        report["product"] = gpmf->device_name;
+                    result.gpmf = std::make_shared<const GpmfMetadata>(std::move(*gpmf));
+                }
+            }
             if (report["video_tracks"].size() == 1) {
                 if (!spherical_projection.empty()) {
                     report["spherical_projection"] = spherical_projection;

@@ -306,6 +306,7 @@ namespace lfs::slam {
             if (rig_bodies.empty()) {
                 extractor = std::make_unique<TensorSift>();
             }
+            seedGpmfGravity(metadata, 0.0);
             engine::EngineConfig cfg;
             cfg.enable_loop_closure = true;
             cfg.deterministic_ordered_mapping = !options.realtime;
@@ -379,6 +380,34 @@ namespace lfs::slam {
             if (!camera_image_directory.empty() && rig_bodies.empty()) {
                 lfs::core::native_fs::create_directories(camera_image_directory);
                 jpeg_thread = std::jthread([this] { jpegLoop(); });
+            }
+        }
+
+        void seedGpmfGravity(const RecordingMetadata* metadata, const double time_offset) {
+            if (!metadata || !metadata->gpmf || !metadata->gpmf->recognized)
+                return;
+            const auto& gpmf = *metadata->gpmf;
+            const auto insert_dir = [&](const double t_s, const Eigen::Vector3d& g) {
+                const double n = g.norm();
+                if (!std::isfinite(t_s) || !g.allFinite() || !(n > 0.5))
+                    return;
+                const Eigen::Vector3d u = g / n;
+                gravity.down_camera[t_s + time_offset] = glm::dvec3(u.x(), u.y(), u.z());
+            };
+            if (!gpmf.gravity.empty()) {
+                for (const auto& s : gpmf.gravity)
+                    insert_dir(s.time_s, s.value);
+            } else if (gpmf.accelerometer.size() >= 20) {
+                const double t0 = gpmf.accelerometer.front().time_s;
+                const double t1 = gpmf.accelerometer.back().time_s;
+                for (double t = t0; t <= t1 + 1e-6; t += 0.1) {
+                    if (const auto g = gpmf.gravityAt(t))
+                        insert_dir(t, *g);
+                }
+            }
+            if (!gravity.down_camera.empty()) {
+                gravity_is_stabilized = !gpmf.stabilization_off;
+                gravity.source = "Embedded GPMF telemetry gravity";
             }
         }
 
@@ -1046,8 +1075,9 @@ namespace lfs::slam {
         }
     };
 
-    Tracker::Tracker(const Calibration& calibration, const Options& options, std::stop_token stop)
-        : impl_(std::make_unique<Impl>(calibration, options, stop)) {}
+    Tracker::Tracker(const Calibration& calibration, const Options& options, std::stop_token stop,
+                     const RecordingMetadata* metadata)
+        : impl_(std::make_unique<Impl>(calibration, options, stop, std::vector<rig::RigFrontendOptions>{}, 0, metadata)) {}
 
     Tracker::Tracker(const rig::RigFrontendOptions& cameras, const Options& options, std::stop_token stop,
                      const RecordingMetadata& metadata)
@@ -1150,6 +1180,7 @@ namespace lfs::slam {
             p.calibration = p.camera.monoCalibration(mono_idx);
         }
         p.motion.resetForClip(time_offset, rig_metadata, p.rig_options ? &*p.rig_options : nullptr);
+        p.seedGpmfGravity(rig_metadata, time_offset);
         return mono_idx;
     }
 

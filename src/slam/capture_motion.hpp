@@ -11,6 +11,7 @@
 #include <vector>
 
 namespace lfs::slam {
+    struct GpmfMetadata;
     struct RecordingMetadata;
     namespace rig {
         struct RigFrontendOptions;
@@ -23,6 +24,9 @@ namespace lfs::slam {
                       const rig::RigFrontendOptions* rig = nullptr);
         void resetForClip(double time_offset, const RecordingMetadata* metadata = nullptr,
                           const rig::RigFrontendOptions* rig = nullptr);
+        void setGpmfSource(const std::shared_ptr<const GpmfMetadata>& gpmf,
+                           const Eigen::Matrix3d& rig_from_cam0 = Eigen::Matrix3d::Identity(),
+                           double time_offset = 0.0);
         engine::FrameMotion frame(double time, const std::optional<glm::dquat>& attitude = {},
                                   const std::optional<glm::dvec3>& position_enu = {},
                                   bool attitude_is_gimbal = false,
@@ -42,7 +46,7 @@ namespace lfs::slam {
             double alt_m = 0.0;
         };
 
-        bool requested_ = false, qualified_ = false, calibrated_vi_ = false;
+        bool requested_ = false, qualified_ = false, calibrated_vi_ = false, gpmf_imu_ = false;
         std::shared_ptr<const engine::ImuMeasurements> source_;
         std::shared_ptr<const engine::GpsTrack> gps_track_;
         std::optional<GpsOrigin> gps_origin_;

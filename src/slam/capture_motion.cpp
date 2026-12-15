@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "capture_motion.hpp"
+#include "gpmf_metadata.hpp"
 #include "recording_metadata.hpp"
 #include "rig_frontend.hpp"
 #include "vi_mcap.hpp"
@@ -186,6 +187,203 @@ namespace lfs::slam {
                 "A1 raw IMU; first_frame_timestamp_us; lens0=[X,Z,-Y]");
         }
 
+        Eigen::Vector3d interpGpmfVec(const std::vector<GpmfVecSample>& samples, const double t) {
+            if (samples.empty())
+                return Eigen::Vector3d::Zero();
+            if (t <= samples.front().time_s)
+                return samples.front().value;
+            if (t >= samples.back().time_s)
+                return samples.back().value;
+            const auto it = std::lower_bound(samples.begin(), samples.end(), t,
+                                             [](const GpmfVecSample& s, double v) { return s.time_s < v; });
+            if (it == samples.begin())
+                return it->value;
+            const auto prev = std::prev(it);
+            const double span = it->time_s - prev->time_s;
+            if (!(span > 1e-9))
+                return it->value;
+            const double u = std::clamp((t - prev->time_s) / span, 0.0, 1.0);
+            return (1.0 - u) * prev->value + u * it->value;
+        }
+
+        Eigen::Vector3d estimateGpmfStationaryGyroBias(const std::vector<engine::ImuSample>& samples) {
+            constexpr size_t kWindow = 25;
+            constexpr double kGravity = 9.80665;
+            if (samples.size() < 50)
+                return Eigen::Vector3d::Zero();
+            Eigen::Vector3d bg_sum = Eigen::Vector3d::Zero();
+            size_t stationary_count = 0;
+            for (size_t start = 0; start + kWindow <= samples.size(); start += kWindow) {
+                Eigen::Vector3d w_sum = Eigen::Vector3d::Zero();
+                Eigen::Vector3d a_sum = Eigen::Vector3d::Zero();
+                bool ok = true;
+                for (size_t i = 0; i < kWindow; ++i) {
+                    const auto& s = samples[start + i];
+                    if (i > 0) {
+                        const double dt = s.time - samples[start + i - 1].time;
+                        if (!(dt > 0.0 && dt <= 0.05)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!s.angular_velocity.allFinite() || !s.acceleration.allFinite()) {
+                        ok = false;
+                        break;
+                    }
+                    w_sum += s.angular_velocity;
+                    a_sum += s.acceleration;
+                }
+                if (!ok)
+                    continue;
+                const Eigen::Vector3d w_mean = w_sum / double(kWindow);
+                const Eigen::Vector3d a_mean = a_sum / double(kWindow);
+                if (w_mean.norm() >= 0.05 || std::abs(a_mean.norm() - kGravity) >= 0.35)
+                    continue;
+                double w_var = 0.0;
+                double a_var = 0.0;
+                for (size_t i = 0; i < kWindow; ++i) {
+                    w_var += (samples[start + i].angular_velocity - w_mean).squaredNorm();
+                    a_var += (samples[start + i].acceleration - a_mean).squaredNorm();
+                }
+                if (std::sqrt(w_var / double(kWindow)) < 0.015 &&
+                    std::sqrt(a_var / double(kWindow)) < 0.25) {
+                    bg_sum += w_sum;
+                    stationary_count += kWindow;
+                }
+            }
+            return stationary_count >= 50 ? Eigen::Vector3d(bg_sum / double(stationary_count))
+                                          : Eigen::Vector3d::Zero();
+        }
+
+        std::shared_ptr<const engine::ImuMeasurements> buildGpmfImuMeasurements(
+            const GpmfMetadata& gpmf,
+            const Eigen::Matrix3d& rig_from_cam0,
+            const double time_offset) {
+            if (!gpmf.usableGyro())
+                return nullptr;
+            const bool have_accel = gpmf.accelerometer.size() >= 20;
+            std::vector<engine::ImuSample> samples;
+            samples.reserve(gpmf.gyroscope.size());
+            std::vector<double> dts, gyro_diffs, accel_diffs;
+            dts.reserve(gpmf.gyroscope.size());
+            for (const auto& g : gpmf.gyroscope) {
+                engine::ImuSample s;
+                s.time = g.time_s + time_offset;
+                s.angular_velocity = g.value;
+                s.acceleration = have_accel ? interpGpmfVec(gpmf.accelerometer, g.time_s) : Eigen::Vector3d::Zero();
+                if (!std::isfinite(s.time) || !s.angular_velocity.allFinite() || !s.acceleration.allFinite())
+                    continue;
+                if (!samples.empty() && s.time <= samples.back().time)
+                    continue;
+                if (!samples.empty()) {
+                    const double dt = s.time - samples.back().time;
+                    if (dt > 1e-6 && dt < 0.25)
+                        dts.push_back(dt);
+                    if (dt < 0.025) {
+                        for (int axis = 0; axis < 3; ++axis) {
+                            gyro_diffs.push_back(std::abs(s.angular_velocity[axis] - samples.back().angular_velocity[axis]));
+                            if (have_accel)
+                                accel_diffs.push_back(std::abs(s.acceleration[axis] - samples.back().acceleration[axis]));
+                        }
+                    }
+                }
+                samples.push_back(s);
+            }
+            if (samples.size() < 20 || gyro_diffs.empty())
+                return nullptr;
+            if (have_accel) {
+                const Eigen::Vector3d bg = estimateGpmfStationaryGyroBias(samples);
+                if (bg.squaredNorm() > 0.0) {
+                    for (auto& s : samples)
+                        s.angular_velocity -= bg;
+                }
+            }
+            const double median_dt = dts.empty() ? 0.005 : quantile(std::move(dts), 0.5);
+            const double max_gap = std::clamp(2.5 * median_dt, 0.025, 0.049);
+            const double gyro_noise = std::max(0.01 * kDegToRad, quantile(std::move(gyro_diffs), 0.5) / 0.9538725524);
+            const double accel_noise = accel_diffs.empty()
+                                           ? 0.05
+                                           : std::max(0.01, quantile(std::move(accel_diffs), 0.5) / 0.9538725524);
+            return std::make_shared<engine::ImuMeasurements>(
+                std::move(samples),
+                rig_from_cam0,
+                gyro_noise, accel_noise, max_gap,
+                "Embedded GPMF telemetry IMU (ORIN-mapped OpenCV camera frame)",
+                Eigen::Vector3d::Zero(),
+                false);
+        }
+
+        std::shared_ptr<const engine::GpsTrack> buildGpmfGpsTrack(
+            const GpmfMetadata& gpmf,
+            const double time_offset,
+            std::optional<std::array<double, 3>>& origin_lla) {
+            if (gpmf.gps.size() < 2)
+                return nullptr;
+            struct Fix {
+                double t_s = 0.0;
+                double lat = 0.0;
+                double lon = 0.0;
+                double alt = 0.0;
+            };
+            std::vector<Fix> valid;
+            valid.reserve(gpmf.gps.size());
+            for (const auto& s : gpmf.gps) {
+                if (s.fix < 2 || s.dop > 15.0)
+                    continue;
+                if (!std::isfinite(s.time_s) || !std::isfinite(s.lat_deg) ||
+                    !std::isfinite(s.lon_deg) || !std::isfinite(s.alt_m))
+                    continue;
+                if (std::abs(s.lat_deg) > 90.0 || std::abs(s.lon_deg) > 180.0)
+                    continue;
+                if (std::abs(s.lat_deg) <= 1e-6 && std::abs(s.lon_deg) <= 1e-6)
+                    continue;
+                valid.push_back({s.time_s + time_offset, s.lat_deg, s.lon_deg, s.alt_m});
+            }
+            if (valid.size() < 2)
+                return nullptr;
+            std::stable_sort(valid.begin(), valid.end(),
+                             [](const Fix& a, const Fix& b) { return a.t_s < b.t_s; });
+            if (!origin_lla)
+                origin_lla = std::array<double, 3>{valid.front().lat, valid.front().lon, valid.front().alt};
+
+            constexpr double kWgs84A = 6378137.0;
+            constexpr double kWgs84F = 1.0 / 298.257223563;
+            constexpr double kWgs84E2 = kWgs84F * (2.0 - kWgs84F);
+            const double lat0_rad = (*origin_lla)[0] * kDegToRad;
+            const double s_lat = std::sin(lat0_rad);
+            const double c_lat = std::cos(lat0_rad);
+            const double denom = std::sqrt(1.0 - kWgs84E2 * s_lat * s_lat);
+            const double rn = kWgs84A / denom;
+            const double rm = rn * (1.0 - kWgs84E2) / (1.0 - kWgs84E2 * s_lat * s_lat);
+
+            auto track = std::make_shared<engine::GpsTrack>();
+            track->samples.reserve(valid.size());
+            std::vector<double> dts;
+            dts.reserve(valid.size());
+            for (const auto& f : valid) {
+                const double east = (f.lon - (*origin_lla)[1]) * kDegToRad * rn * c_lat;
+                const double north = (f.lat - (*origin_lla)[0]) * kDegToRad * rm;
+                const double up = f.alt - (*origin_lla)[2];
+                const Eigen::Vector3d enu(east, north, up);
+                if (!enu.allFinite() || enu.norm() > 1e6)
+                    continue;
+                if (!track->samples.empty()) {
+                    const double dt = f.t_s - track->samples.back().time;
+                    if (!(dt > 1e-6))
+                        continue;
+                    if (dt < 30.0)
+                        dts.push_back(dt);
+                }
+                track->samples.push_back({f.t_s, enu});
+            }
+            if (track->samples.size() < 2)
+                return nullptr;
+            const double median_dt = dts.empty() ? 1.0 : quantile(std::move(dts), 0.5);
+            track->max_gap = std::clamp(2.5 * median_dt, 2.0, 6.0);
+            track->max_extrapolation = std::clamp(median_dt, 1.0, 2.0);
+            return track;
+        }
+
         struct RawGpsFix {
             double unix_s = 0.0;
             double lat_deg = 0.0;
@@ -322,8 +520,21 @@ namespace lfs::slam {
             gps_track_ = buildInsta360GpsTrack(*metadata->insta360, 0.0, origin_lla);
             if (origin_lla)
                 gps_origin_ = GpsOrigin{(*origin_lla)[0], (*origin_lla)[1], (*origin_lla)[2]};
+        } else if (metadata && metadata->gpmf) {
+            std::optional<std::array<double, 3>> origin_lla;
+            gps_track_ = buildGpmfGpsTrack(*metadata->gpmf, 0.0, origin_lla);
+            if (origin_lla)
+                gps_origin_ = GpsOrigin{(*origin_lla)[0], (*origin_lla)[1], (*origin_lla)[2]};
         }
         if (!rig) {
+            if (metadata && metadata->gpmf) {
+                if (auto imu = buildGpmfImuMeasurements(*metadata->gpmf, Eigen::Matrix3d::Identity(), 0.0)) {
+                    source_ = std::move(imu);
+                    gpmf_imu_ = true;
+                    source_status_ = "Checking embedded GPMF gyro axes and timing against visual motion";
+                    return;
+                }
+            }
             source_status_ = "Waiting for supported DJI attitude";
             return;
         }
@@ -342,7 +553,52 @@ namespace lfs::slam {
             if (auto imu = buildInsta360ImuMeasurements(*metadata->insta360, *rig, 0.0)) {
                 source_ = std::move(imu);
                 source_status_ = "Checking raw gyro axes and timing against visual motion";
+                return;
             }
+        }
+        if (metadata && metadata->gpmf) {
+            if (auto imu = buildGpmfImuMeasurements(*metadata->gpmf, rig->cameras[0].R_sr.transpose(), 0.0)) {
+                source_ = std::move(imu);
+                gpmf_imu_ = true;
+                source_status_ = "Checking embedded GPMF gyro axes and timing against visual motion";
+            }
+        }
+    }
+
+    void CaptureMotion::setGpmfSource(const std::shared_ptr<const GpmfMetadata>& gpmf,
+                                      const Eigen::Matrix3d& rig_from_cam0,
+                                      const double time_offset) {
+        anchor_.reset();
+        anchor_rotation_ = Eigen::Matrix3d::Identity();
+        if (!requested_)
+            return;
+        source_.reset();
+        gps_track_.reset();
+        qualified_ = false;
+        calibrated_vi_ = false;
+        gpmf_imu_ = false;
+        errors_.clear();
+        duration_ = 0.0;
+        rotation_ = 0.0;
+        rotation_square_ = 0.0;
+        error_square_ = 0.0;
+        median_error_ = 0.0;
+        p95_error_ = 0.0;
+        qualified_at_ = -1.0;
+        rejected_intervals_ = 0;
+        source_status_ = "No qualified raw IMU profile for this camera";
+        if (!gpmf)
+            return;
+        std::optional<std::array<double, 3>> origin_lla;
+        if (gps_origin_)
+            origin_lla = std::array<double, 3>{gps_origin_->lat_deg, gps_origin_->lon_deg, gps_origin_->alt_m};
+        gps_track_ = buildGpmfGpsTrack(*gpmf, time_offset, origin_lla);
+        if (origin_lla && !gps_origin_)
+            gps_origin_ = GpsOrigin{(*origin_lla)[0], (*origin_lla)[1], (*origin_lla)[2]};
+        if (auto imu = buildGpmfImuMeasurements(*gpmf, rig_from_cam0, time_offset)) {
+            source_ = std::move(imu);
+            gpmf_imu_ = true;
+            source_status_ = "Checking embedded GPMF gyro axes and timing against visual motion";
         }
     }
 
@@ -360,8 +616,15 @@ namespace lfs::slam {
             gps_track_ = buildInsta360GpsTrack(*metadata->insta360, time_offset, origin_lla);
             if (origin_lla && !gps_origin_)
                 gps_origin_ = GpsOrigin{(*origin_lla)[0], (*origin_lla)[1], (*origin_lla)[2]};
+        } else if (metadata && metadata->gpmf) {
+            std::optional<std::array<double, 3>> origin_lla;
+            if (gps_origin_)
+                origin_lla = std::array<double, 3>{gps_origin_->lat_deg, gps_origin_->lon_deg, gps_origin_->alt_m};
+            gps_track_ = buildGpmfGpsTrack(*metadata->gpmf, time_offset, origin_lla);
+            if (origin_lla && !gps_origin_)
+                gps_origin_ = GpsOrigin{(*origin_lla)[0], (*origin_lla)[1], (*origin_lla)[2]};
         }
-        if (!rig)
+        if (!rig && !gpmf_imu_ && !(metadata && metadata->gpmf))
             return;
         source_.reset();
         qualified_ = false;
@@ -374,8 +637,21 @@ namespace lfs::slam {
         p95_error_ = 0.0;
         qualified_at_ = -1.0;
         rejected_intervals_ = 0;
-        source_status_ = "No qualified raw IMU profile for this camera";
         calibrated_vi_ = false;
+        gpmf_imu_ = false;
+        if (!rig) {
+            if (metadata && metadata->gpmf) {
+                if (auto imu = buildGpmfImuMeasurements(*metadata->gpmf, Eigen::Matrix3d::Identity(), time_offset)) {
+                    source_ = std::move(imu);
+                    gpmf_imu_ = true;
+                    source_status_ = "Checking embedded GPMF gyro axes and timing against visual motion";
+                    return;
+                }
+            }
+            source_status_ = "Waiting for supported DJI attitude";
+            return;
+        }
+        source_status_ = "No qualified raw IMU profile for this camera";
         if (metadata && metadata->vi_mcap) {
             if (auto imu = buildViMcapImuMeasurements(*metadata->vi_mcap, *rig, time_offset)) {
                 source_ = std::move(imu);
@@ -390,6 +666,14 @@ namespace lfs::slam {
             if (auto imu = buildInsta360ImuMeasurements(*metadata->insta360, *rig, time_offset)) {
                 source_ = std::move(imu);
                 source_status_ = "Checking raw gyro axes and timing against visual motion";
+                return;
+            }
+        }
+        if (metadata && metadata->gpmf) {
+            if (auto imu = buildGpmfImuMeasurements(*metadata->gpmf, rig->cameras[0].R_sr.transpose(), time_offset)) {
+                source_ = std::move(imu);
+                gpmf_imu_ = true;
+                source_status_ = "Checking embedded GPMF gyro axes and timing against visual motion";
             }
         }
     }
@@ -453,12 +737,15 @@ namespace lfs::slam {
             rotation_ += angle;
             rotation_square_ += angle * angle;
             error_square_ += error * error;
-            const size_t min_intervals = motion.attitude_is_gimbal ? 15u : 25u;
-            const double min_duration = motion.attitude_is_gimbal ? 3.0 : 5.0;
-            const double min_rotation = (motion.attitude_is_gimbal ? 8.0 : 10.0) * kDegToRad;
-            const double max_median = (motion.attitude_is_gimbal ? 0.75 : 0.15) * kDegToRad;
-            const double max_p95 = (motion.attitude_is_gimbal ? 2.0 : 0.5) * kDegToRad;
-            const double max_ratio_sq = motion.attitude_is_gimbal ? 0.20 : 0.1225;
+            const bool relaxed_gate = motion.attitude_is_gimbal || gpmf_imu_;
+            const size_t min_intervals = relaxed_gate ? 15u : 25u;
+            const double min_duration = relaxed_gate ? 3.0 : 5.0;
+            const double min_rotation = (relaxed_gate ? 8.0 : 10.0) * kDegToRad;
+            const double max_median =
+                (motion.attitude_is_gimbal ? 0.75 : (gpmf_imu_ ? 0.50 : 0.15)) * kDegToRad;
+            const double max_p95 =
+                (motion.attitude_is_gimbal ? 2.0 : (gpmf_imu_ ? 1.50 : 0.5)) * kDegToRad;
+            const double max_ratio_sq = motion.attitude_is_gimbal ? 0.20 : (gpmf_imu_ ? 0.15 : 0.1225);
             if (errors_.size() >= min_intervals && duration_ >= min_duration && rotation_ >= min_rotation) {
                 median_error_ = quantile(errors_, 0.5);
                 p95_error_ = quantile(errors_, 0.95);

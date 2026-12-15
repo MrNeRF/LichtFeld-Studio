@@ -608,6 +608,7 @@ namespace lfs::slam::engine {
             rec.sharpness = meta->sharpness;
             rec.source_image_path = meta->source_image_path;
             rec.source_mask_path = meta->source_mask_path;
+            rec.sensor_subframe_R = meta->sensor_subframe_R;
         }
         rec.ref_kf_id = ref_kf_id;
         rec.cached_pose_cw = pose_cw;
@@ -1029,6 +1030,16 @@ namespace lfs::slam::engine {
 
             // Precompute per-sensor bracketed initial poses from neighboring keyframes' soft-rig
             // sensor_poses_cw whenever available; fall back to T_sr * final_poses[i].
+            auto effective_sensor_pose = [&](const unsigned s, const SE3& rig_pose,
+                                             const std::vector<Eigen::Matrix3d>& sub_R) -> SE3 {
+                if (s < sub_R.size() && sub_R[s].allFinite()) {
+                    const Eigen::Matrix3d& dR = sub_R[s];
+                    return SE3{dR * camera.R_sr(s) * rig_pose.R,
+                               dR * (camera.R_sr(s) * rig_pose.t + camera.t_sr(s))};
+                }
+                return SE3{camera.R_sr(s) * rig_pose.R,
+                           camera.R_sr(s) * rig_pose.t + camera.t_sr(s)};
+            };
             std::vector<std::vector<SE3>> init_sensor_poses(n);
             for (size_t i = 0; i < n; ++i) {
                 const auto& rec = trajectory[i];
@@ -1045,10 +1056,8 @@ namespace lfs::slam::engine {
                 if (!rig_pose.R.allFinite() || !rig_pose.t.allFinite())
                     continue;
                 init_sensor_poses[i].resize(n_sensors);
-                for (unsigned s = 0; s < n_sensors; ++s) {
-                    init_sensor_poses[i][s] = SE3{camera.R_sr(s) * rig_pose.R,
-                                                  camera.R_sr(s) * rig_pose.t + camera.t_sr(s)};
-                }
+                for (unsigned s = 0; s < n_sensors; ++s)
+                    init_sensor_poses[i][s] = effective_sensor_pose(s, rig_pose, rec.sensor_subframe_R);
             }
             // Interpolate each sensor's flex smoothly across bracketing soft-rig keyframes so even
             // frames without enough anchors inherit continuous per-sensor geometry.
@@ -1066,10 +1075,8 @@ namespace lfs::slam::engine {
                 for (unsigned s = 0; s < n_sensors; ++s) {
                     if (!camera.usesSensor(s))
                         continue;
-                    const SE3 rig_a{camera.R_sr(s) * kf_a->pose_cw.R,
-                                    camera.R_sr(s) * kf_a->pose_cw.t + camera.t_sr(s)};
-                    const SE3 rig_b{camera.R_sr(s) * kf_b->pose_cw.R,
-                                    camera.R_sr(s) * kf_b->pose_cw.t + camera.t_sr(s)};
+                    const SE3 rig_a = effective_sensor_pose(s, kf_a->pose_cw, kf_a->sensor_subframe_R);
+                    const SE3 rig_b = effective_sensor_pose(s, kf_b->pose_cw, kf_b->sensor_subframe_R);
                     const Eigen::Matrix<double, 6, 1> flex_a = logSE3(kf_a->sensor_poses_cw[s] * rig_a.inverse());
                     const Eigen::Matrix<double, 6, 1> flex_b = logSE3(kf_b->sensor_poses_cw[s] * rig_b.inverse());
                     if (!flex_a.allFinite() || !flex_b.allFinite())

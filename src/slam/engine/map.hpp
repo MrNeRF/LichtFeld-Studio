@@ -102,6 +102,9 @@ namespace lfs::slam::engine {
         bool pose_valid = false;
         uint32_t ref_keyframe_id = 0;
         FrameMotion motion;
+        // Optional per-sensor sub-frame gyro rotation R_cam_s(t_frame_s)_from_cam_s(t_ref_local_s)
+        // for asynchronous multi-camera rigs whose nearest frames differ by up to half a frame period.
+        std::vector<Eigen::Matrix3d> sensor_subframe_R;
 
         [[nodiscard]] const uint8_t* descRow(size_t i) const {
             return descriptors.data() + i * kRootSiftDim;
@@ -142,6 +145,7 @@ namespace lfs::slam::engine {
         float sharpness = -1.0f;
         SE3 pose_cw;
         std::vector<SE3> sensor_poses_cw; // Optional soft-rig refined world-to-sensor poses per sensor.
+        std::vector<Eigen::Matrix3d> sensor_subframe_R; // Optional per-sensor sub-frame gyro rotation.
         std::vector<Observation> observations;
         std::vector<uint8_t> descriptors;
         std::vector<SpatialGrid> grids = std::vector<SpatialGrid>(2);
@@ -235,6 +239,7 @@ namespace lfs::slam::engine {
         float sharpness = -1.0f;
         std::filesystem::path source_image_path;
         std::filesystem::path source_mask_path;
+        std::vector<Eigen::Matrix3d> sensor_subframe_R;
     };
 
     struct TrackedPoseAnchor {
@@ -265,6 +270,7 @@ namespace lfs::slam::engine {
         bool starts_segment = false;
         bool pruned = false;
         std::vector<SE3> sensor_poses_cw; // Optional soft-rig refined world-to-sensor poses per sensor.
+        std::vector<Eigen::Matrix3d> sensor_subframe_R; // Optional per-sensor sub-frame gyro rotation.
         std::vector<TrackedPoseAnchor> anchors;
     };
 
