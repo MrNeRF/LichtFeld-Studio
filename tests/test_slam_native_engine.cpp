@@ -10518,3 +10518,281 @@ TEST(MultiBodyDualFisheye, JointGlobalBaOptimizesCrossBodySharedLandmarks) {
     EXPECT_LT(max_rot_err_deg, 0.25);
     eng.stopWorkers();
 }
+
+TEST(NativeSlamOptimizer, DenseBlockedCholeskyJointIntrinsicsConverges) {
+    Calibration true_c0;
+    true_c0.model = Calibration::Model::RadialTangential;
+    true_c0.width = 1280;
+    true_c0.height = 960;
+    true_c0.fx = 740.0;
+    true_c0.fy = 740.0;
+    true_c0.cx = 648.0;
+    true_c0.cy = 472.0;
+    true_c0.k = {-0.085, 0.028, 0.0, 0.0};
+    true_c0.device_serial = "cam-a";
+
+    Calibration true_c1 = true_c0;
+    true_c1.fx = 815.0;
+    true_c1.fy = 815.0;
+    true_c1.cx = 631.0;
+    true_c1.cy = 489.0;
+    true_c1.k = {-0.042, 0.015, 0.0, 0.0};
+    true_c1.device_serial = "cam-b";
+
+    CameraModel true_cam = CameraModel::fromMono(true_c0);
+    ASSERT_EQ(true_cam.addMonoCalibration(true_c1), 1u);
+
+    // 64 poses orbiting a shared landmark volume -> n_var = 63 (> 40), dense covisibility -> blocked Cholesky.
+    constexpr int kPoses = 64;
+    std::vector<BaPose> true_poses;
+    true_poses.reserve(kPoses);
+    for (int i = 0; i < kPoses; ++i) {
+        const double ang = 2.0 * std::numbers::pi * double(i) / double(kPoses);
+        const double radius = 5.2 + 0.45 * std::sin(3.0 * ang);
+        const Eigen::Vector3d C(radius * std::cos(ang), 0.7 * std::sin(2.0 * ang), radius * std::sin(ang));
+        const Eigen::Vector3d target(0.3 * std::cos(2.0 * ang), 0.15 * std::sin(ang), 0.25 * std::sin(2.0 * ang));
+        const Eigen::Vector3d z_axis = (target - C).normalized();
+        const Eigen::Vector3d up(0.08 * std::sin(ang), 1.0, 0.0);
+        const Eigen::Vector3d x_axis = up.cross(z_axis).normalized();
+        const Eigen::Vector3d y_axis = z_axis.cross(x_axis).normalized();
+        Eigen::Matrix3d R_cw;
+        R_cw.row(0) = x_axis.transpose();
+        R_cw.row(1) = y_axis.transpose();
+        R_cw.row(2) = z_axis.transpose();
+        true_poses.push_back({uint32_t(i + 1), SE3{R_cw, -(R_cw * C)}, i == 0});
+    }
+
+    std::vector<BaPoint> true_points;
+    true_points.reserve(560);
+    for (int i = 0; i < 560; ++i) {
+        const double u = double(i + 1);
+        const double x = -2.0 + 4.0 * std::fmod(u * 0.61803398875, 1.0);
+        const double y = -1.6 + 3.2 * std::fmod(u * 0.38196601125 + 0.13, 1.0);
+        const double z = -2.0 + 4.0 * std::fmod(u * 0.75487766625 + 0.27, 1.0);
+        true_points.push_back({uint32_t(i + 1), Eigen::Vector3d(x, y, z), false});
+    }
+
+    std::vector<BaEdge> edges;
+    for (int pi = 0; pi < int(true_points.size()); ++pi) {
+        for (int ki = 0; ki < kPoses; ++ki) {
+            const unsigned sensor = static_cast<unsigned>(ki % 2);
+            Eigen::Vector2d uv;
+            if (!true_cam.projectRig(sensor, true_poses[ki].pose_cw * true_points[pi].pos, uv, true))
+                continue;
+            edges.push_back({ki, pi, uint32_t(edges.size()), sensor, uv, 1.0, false});
+        }
+    }
+    ASSERT_GT(edges.size(), 4000u);
+
+    Calibration init_c0 = true_c0;
+    init_c0.fx = 810.0;
+    init_c0.fy = 810.0;
+    init_c0.cx = 640.0;
+    init_c0.cy = 480.0;
+    init_c0.k = {0.0, 0.0, 0.0, 0.0};
+
+    Calibration init_c1 = true_c1;
+    init_c1.fx = 760.0;
+    init_c1.fy = 760.0;
+    init_c1.cx = 640.0;
+    init_c1.cy = 480.0;
+    init_c1.k = {0.0, 0.0, 0.0, 0.0};
+
+    CameraModel init_cam = CameraModel::fromMono(init_c0);
+    ASSERT_EQ(init_cam.addMonoCalibration(init_c1), 1u);
+
+    auto ba_poses = true_poses;
+    for (int ki = 1; ki < kPoses; ++ki) {
+        const double a = 0.012 * std::sin(double(ki) * 1.3);
+        ba_poses[ki].pose_cw.R = expSO3(Eigen::Vector3d(a, -a, 0.5 * a)) * ba_poses[ki].pose_cw.R;
+        ba_poses[ki].pose_cw.t += Eigen::Vector3d(0.03 * std::cos(double(ki)), -0.02 * std::sin(double(ki)), 0.025);
+    }
+    auto ba_points = true_points;
+    for (size_t pi = 0; pi < ba_points.size(); ++pi) {
+        ba_points[pi].pos += Eigen::Vector3d(0.04 * std::sin(double(pi)), 0.03 * std::cos(double(pi)), 0.02);
+    }
+
+    const double d01 = (true_poses[1].pose_cw.center() - true_poses[0].pose_cw.center()).norm();
+    const std::vector<BaDistPrior> dist_priors = {{0, 1, d01, 1.0 / ((0.005 * d01) * (0.005 * d01))}};
+
+    CameraModel refined = init_cam;
+    BaOptions opts;
+    opts.max_iterations = 30;
+    opts.second_pass_iterations = 8;
+    opts.reject_outliers = false;
+    opts.optimize_mono_intrinsics = true;
+    opts.optimize_mono_camera_indices = {0u, 1u};
+    opts.optimize_principal_point = true;
+    opts.optimize_distortion = true;
+    opts.budget_seconds = 10.0;
+
+    const BaStats stats = optimizeBundleAdjustment(
+        init_cam, ba_poses, ba_points, edges, {}, opts, {}, &refined, {}, {}, dist_priors);
+    ASSERT_TRUE(stats.applied);
+    EXPECT_TRUE(stats.used_blocked_dense_llt);
+    EXPECT_EQ(stats.pcg_solves, 0);
+    EXPECT_GT(stats.ldlt_solves, 0);
+    EXPECT_LT(stats.final_cost, 1e-2 * stats.initial_cost);
+
+    const Calibration& out0 = refined.monoCalibration(0);
+    const Calibration& out1 = refined.monoCalibration(1);
+    EXPECT_NEAR(out0.fx, true_c0.fx, 1.5);
+    EXPECT_NEAR(out0.cx, true_c0.cx, 1.5);
+    EXPECT_NEAR(out0.cy, true_c0.cy, 1.5);
+    EXPECT_NEAR(out0.k[0], true_c0.k[0], 0.008);
+    EXPECT_NEAR(out0.k[1], true_c0.k[1], 0.008);
+
+    EXPECT_NEAR(out1.fx, true_c1.fx, 1.5);
+    EXPECT_NEAR(out1.cx, true_c1.cx, 1.5);
+    EXPECT_NEAR(out1.cy, true_c1.cy, 1.5);
+    EXPECT_NEAR(out1.k[0], true_c1.k[0], 0.008);
+    EXPECT_NEAR(out1.k[1], true_c1.k[1], 0.008);
+}
+
+TEST(NativeSlamOptimizer, LargeSparseJointIntrinsicsPcgConverges) {
+    Calibration true_c0;
+    true_c0.model = Calibration::Model::RadialTangential;
+    true_c0.width = 1280;
+    true_c0.height = 960;
+    true_c0.fx = 755.0;
+    true_c0.fy = 755.0;
+    true_c0.cx = 647.0;
+    true_c0.cy = 474.0;
+    true_c0.k = {-0.075, 0.022, 0.0, 0.0};
+    true_c0.device_serial = "sparse-a";
+
+    Calibration true_c1 = true_c0;
+    true_c1.fx = 825.0;
+    true_c1.fy = 825.0;
+    true_c1.cx = 632.0;
+    true_c1.cy = 487.0;
+    true_c1.k = {-0.035, 0.012, 0.0, 0.0};
+    true_c1.device_serial = "sparse-b";
+
+    CameraModel true_cam = CameraModel::fromMono(true_c0);
+    ASSERT_EQ(true_cam.addMonoCalibration(true_c1), 1u);
+
+    // 144 poses on a wide circular corridor loop with local visibility windows -> n_var = 143 (> 120),
+    // sparse covisibility (density ~0.04 < 0.08) -> triggers coupled pose + intrinsics Block-Jacobi PCG.
+    constexpr int kPoses = 144;
+    constexpr double kRingR = 30.0;
+    std::vector<BaPose> true_poses;
+    true_poses.reserve(kPoses);
+    for (int i = 0; i < kPoses; ++i) {
+        const double ang = 2.0 * std::numbers::pi * double(i) / double(kPoses);
+        const Eigen::Vector3d C(kRingR * std::cos(ang), 0.25 * std::sin(4.0 * ang), kRingR * std::sin(ang));
+        const Eigen::Vector3d radial_out(std::cos(ang), 0.0, std::sin(ang));
+        const Eigen::Vector3d tangent(-std::sin(ang), 0.0, std::cos(ang));
+        const Eigen::Vector3d z_axis = (0.75 * radial_out + 0.65 * tangent).normalized();
+        const Eigen::Vector3d up(0.0, 1.0, 0.0);
+        const Eigen::Vector3d x_axis = up.cross(z_axis).normalized();
+        const Eigen::Vector3d y_axis = z_axis.cross(x_axis).normalized();
+        Eigen::Matrix3d R_cw;
+        R_cw.row(0) = x_axis.transpose();
+        R_cw.row(1) = y_axis.transpose();
+        R_cw.row(2) = z_axis.transpose();
+        true_poses.push_back({uint32_t(i + 1), SE3{R_cw, -(R_cw * C)}, i == 0});
+    }
+
+    std::vector<BaPoint> true_points;
+    std::vector<int> point_anchor_pose;
+    true_points.reserve(kPoses * 10);
+    point_anchor_pose.reserve(kPoses * 10);
+    for (int i = 0; i < kPoses; ++i) {
+        const double base_ang = 2.0 * std::numbers::pi * double(i) / double(kPoses);
+        for (int j = 0; j < 10; ++j) {
+            const double u = double(i * 10 + j + 1);
+            const double d_ang = 0.015 * (std::fmod(u * 0.61803398875, 1.0) - 0.5);
+            const double r = kRingR + 4.0 + 3.5 * std::fmod(u * 0.38196601125 + 0.11, 1.0);
+            const double y = -2.4 + 4.8 * std::fmod(u * 0.75487766625 + 0.23, 1.0);
+            const double a = base_ang + d_ang;
+            true_points.push_back({uint32_t(true_points.size() + 1),
+                                   Eigen::Vector3d(r * std::cos(a), y, r * std::sin(a)),
+                                   false});
+            point_anchor_pose.push_back(i);
+        }
+    }
+
+    // Restrict each landmark to a +/- 2 pose neighborhood around its anchor (loop-wrapped) so block density is ~0.04.
+    std::vector<BaEdge> edges;
+    for (int pi = 0; pi < int(true_points.size()); ++pi) {
+        const int anchor = point_anchor_pose[pi];
+        int obs_count = 0;
+        for (int dk = -2; dk <= 2; ++dk) {
+            const int ki = (anchor + dk + kPoses) % kPoses;
+            const unsigned sensor = static_cast<unsigned>(ki % 2);
+            Eigen::Vector2d uv;
+            if (!true_cam.projectRig(sensor, true_poses[ki].pose_cw * true_points[pi].pos, uv, true))
+                continue;
+            edges.push_back({ki, pi, uint32_t(edges.size()), sensor, uv, 1.0, false});
+            ++obs_count;
+        }
+        if (obs_count < 2)
+            true_points[pi].outlier = true;
+    }
+    ASSERT_GT(edges.size(), 3000u);
+
+    Calibration init_c0 = true_c0;
+    init_c0.fx = 815.0;
+    init_c0.fy = 815.0;
+    init_c0.cx = 640.0;
+    init_c0.cy = 480.0;
+    init_c0.k = {0.0, 0.0, 0.0, 0.0};
+
+    Calibration init_c1 = true_c1;
+    init_c1.fx = 770.0;
+    init_c1.fy = 770.0;
+    init_c1.cx = 640.0;
+    init_c1.cy = 480.0;
+    init_c1.k = {0.0, 0.0, 0.0, 0.0};
+
+    CameraModel init_cam = CameraModel::fromMono(init_c0);
+    ASSERT_EQ(init_cam.addMonoCalibration(init_c1), 1u);
+
+    auto ba_poses = true_poses;
+    for (int ki = 1; ki < kPoses; ++ki) {
+        const double a = 0.008 * std::sin(double(ki) * 0.9);
+        ba_poses[ki].pose_cw.R = expSO3(Eigen::Vector3d(a, -a, 0.5 * a)) * ba_poses[ki].pose_cw.R;
+        ba_poses[ki].pose_cw.t += Eigen::Vector3d(0.025 * std::cos(double(ki)), -0.02 * std::sin(double(ki)), 0.02);
+    }
+    auto ba_points = true_points;
+    for (size_t pi = 0; pi < ba_points.size(); ++pi) {
+        ba_points[pi].pos += Eigen::Vector3d(0.03 * std::sin(double(pi)), 0.025 * std::cos(double(pi)), 0.02);
+    }
+
+    const double d01 = (true_poses[1].pose_cw.center() - true_poses[0].pose_cw.center()).norm();
+    const std::vector<BaDistPrior> dist_priors = {{0, 1, d01, 1.0 / ((0.005 * d01) * (0.005 * d01))}};
+
+    CameraModel refined = init_cam;
+    BaOptions opts;
+    opts.max_iterations = 35;
+    opts.second_pass_iterations = 8;
+    opts.reject_outliers = false;
+    opts.optimize_mono_intrinsics = true;
+    opts.optimize_mono_camera_indices = {0u, 1u};
+    opts.optimize_principal_point = true;
+    opts.optimize_distortion = true;
+    opts.budget_seconds = 15.0;
+
+    const BaStats stats = optimizeBundleAdjustment(
+        init_cam, ba_poses, ba_points, edges, {}, opts, {}, &refined, {}, {}, dist_priors);
+    ASSERT_TRUE(stats.applied);
+    EXPECT_FALSE(stats.used_blocked_dense_llt);
+    EXPECT_GT(stats.pcg_solves, 0);
+    EXPECT_GT(stats.ldlt_solves, 0);
+    EXPECT_LT(stats.final_cost, 1e-2 * stats.initial_cost);
+
+    const Calibration& out0 = refined.monoCalibration(0);
+    const Calibration& out1 = refined.monoCalibration(1);
+    EXPECT_NEAR(out0.fx, true_c0.fx, 2.0);
+    EXPECT_NEAR(out0.cx, true_c0.cx, 2.0);
+    EXPECT_NEAR(out0.cy, true_c0.cy, 2.0);
+    EXPECT_NEAR(out0.k[0], true_c0.k[0], 0.01);
+    EXPECT_NEAR(out0.k[1], true_c0.k[1], 0.01);
+
+    EXPECT_NEAR(out1.fx, true_c1.fx, 2.0);
+    EXPECT_NEAR(out1.cx, true_c1.cx, 2.0);
+    EXPECT_NEAR(out1.cy, true_c1.cy, 2.0);
+    EXPECT_NEAR(out1.k[0], true_c1.k[0], 0.01);
+    EXPECT_NEAR(out1.k[1], true_c1.k[1], 0.01);
+}
