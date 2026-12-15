@@ -359,6 +359,76 @@ namespace lfs::vis {
         EXPECT_FALSE(mgr.hasLearnedSkybox());
     }
 
+    TEST(TrainingPanoramaTest, DrawsTheTrainingMapAndReturnsToThePreviousEnvironment) {
+        RenderingManager mgr;
+        const auto initial = mgr.getSettings();
+        const std::filesystem::path map = std::filesystem::path(u8"pänorama") / "sky.png";
+        mgr.syncTrainingPanorama(RenderingManager::TrainingPanorama{.path = map, .rotation_degrees = -18.0f});
+
+        auto settings = mgr.getSettings();
+        EXPECT_EQ(settings.environment_mode, EnvironmentBackgroundMode::Equirectangular);
+        EXPECT_EQ(lfs::core::utf8_to_path(settings.environment_map_path), map);
+        EXPECT_FLOAT_EQ(settings.environment_rotation_degrees, -18.0f);
+        // The viewport reads this path, not the settings string.
+        EXPECT_EQ(mgr.environmentMapPath(), map);
+
+        mgr.syncTrainingPanorama(std::nullopt);
+        settings = mgr.getSettings();
+        EXPECT_EQ(settings.environment_mode, initial.environment_mode);
+        EXPECT_EQ(settings.environment_map_path, initial.environment_map_path);
+        EXPECT_FLOAT_EQ(settings.environment_rotation_degrees, initial.environment_rotation_degrees);
+        EXPECT_EQ(mgr.environmentMapPath(), lfs::core::utf8_to_path(initial.environment_map_path));
+    }
+
+    TEST(TrainingPanoramaTest, TakesOverAnExplicitEnvironmentAndYieldsToLaterUserEdits) {
+        RenderingManager mgr;
+        auto chosen = mgr.getSettings();
+        chosen.environment_mode = EnvironmentBackgroundMode::Equirectangular;
+        chosen.environment_map_path = "mine.hdr";
+        mgr.restoreSettingsFromProject(chosen, true);
+
+        const RenderingManager::TrainingPanorama first{.path = "first.png", .rotation_degrees = 10.0f};
+        mgr.syncTrainingPanorama(first);
+        EXPECT_EQ(mgr.environmentMapPath(), first.path);
+
+        // The estimated rotation arrives once training starts.
+        mgr.syncTrainingPanorama(RenderingManager::TrainingPanorama{.path = "first.png", .rotation_degrees = 25.0f});
+        EXPECT_FLOAT_EQ(mgr.getSettings().environment_rotation_degrees, 25.0f);
+
+        auto edited = mgr.getSettings();
+        edited.environment_mode = EnvironmentBackgroundMode::SolidColor;
+        ASSERT_TRUE(mgr.updateSettingsFromUser(edited));
+        mgr.syncTrainingPanorama(first);
+        EXPECT_EQ(mgr.getSettings().environment_mode, EnvironmentBackgroundMode::SolidColor);
+
+        // A newly picked panorama takes over again, and the user's last choice returns afterwards.
+        mgr.syncTrainingPanorama(RenderingManager::TrainingPanorama{.path = "second.png"});
+        EXPECT_EQ(mgr.getSettings().environment_mode, EnvironmentBackgroundMode::Equirectangular);
+        EXPECT_EQ(mgr.environmentMapPath(), std::filesystem::path("second.png"));
+        mgr.syncTrainingPanorama(std::nullopt);
+        EXPECT_EQ(mgr.getSettings().environment_mode, EnvironmentBackgroundMode::SolidColor);
+    }
+
+    TEST(TrainingPanoramaTest, ReopenedProjectAndClearedSceneDoNotKeepThePanorama) {
+        const RenderingManager::TrainingPanorama panorama{.path = "sky.png", .rotation_degrees = 5.0f};
+        RenderingManager reopened;
+        auto saved = reopened.getSettings();
+        saved.environment_mode = EnvironmentBackgroundMode::Equirectangular;
+        saved.environment_map_path = "sky.png";
+        reopened.restoreSettingsFromProject(saved, false);
+        reopened.syncTrainingPanorama(panorama);
+        reopened.syncTrainingPanorama(std::nullopt);
+        EXPECT_EQ(reopened.getSettings().environment_mode, EnvironmentBackgroundMode::SolidColor);
+
+        RenderingManager cleared;
+        cleared.syncTrainingPanorama(panorama);
+        lfs::core::events::state::SceneCleared{}.emit();
+        EXPECT_EQ(cleared.getSettings().environment_mode, EnvironmentBackgroundMode::SolidColor);
+        // The same panorama on the reset trainer shows again.
+        cleared.syncTrainingPanorama(panorama);
+        EXPECT_EQ(cleared.environmentMapPath(), panorama.path);
+    }
+
     TEST(EnvironmentCompositingTest, ProjectViewAutoEnablesSkyboxAndRespectsExplicitMode) {
         auto snapshot = std::make_shared<lfs::core::SkyboxSHSnapshot>();
         snapshot->degree = 3;

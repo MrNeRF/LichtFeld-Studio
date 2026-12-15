@@ -2738,41 +2738,6 @@ namespace lfs::vis {
                         }
                     }
                 }
-                // Equirectangular training background: show the same panorama behind the splats, switched on
-                // like the learned skysphere above, and kept on the trainer's map and rotation while it is ours.
-                if (auto equirect = trainer->equirect_background_view()) {
-                    const std::string map_path = lfs::core::path_to_utf8(equirect->path);
-                    std::lock_guard lock(settings_mutex_);
-                    if (auto_enabled_equirect_trainer_ != trainer) {
-                        auto_enabled_equirect_trainer_ = trainer;
-                        equirect_environment_from_trainer_ = false;
-                        if (settings_.environment_mode == EnvironmentBackgroundMode::SolidColor &&
-                            !project_environment_mode_explicit_) {
-                            settings_.environment_mode = EnvironmentBackgroundMode::Equirectangular;
-                            equirect_environment_from_trainer_ = true;
-                            mode_changed = true;
-                        }
-                    }
-                    if (equirect_environment_from_trainer_ &&
-                        settings_.environment_mode == EnvironmentBackgroundMode::Equirectangular &&
-                        (settings_.environment_map_path != map_path ||
-                         settings_.environment_rotation_degrees != equirect->rotation_degrees)) {
-                        settings_.environment_map_path = map_path;
-                        settings_.environment_rotation_degrees = equirect->rotation_degrees;
-                        mode_changed = true;
-                    }
-                } else {
-                    std::lock_guard lock(settings_mutex_);
-                    if (auto_enabled_equirect_trainer_ != nullptr) {
-                        auto_enabled_equirect_trainer_ = nullptr;
-                        if (equirect_environment_from_trainer_ &&
-                            settings_.environment_mode == EnvironmentBackgroundMode::Equirectangular) {
-                            settings_.environment_mode = EnvironmentBackgroundMode::SolidColor;
-                            mode_changed = true;
-                        }
-                        equirect_environment_from_trainer_ = false;
-                    }
-                }
                 if (mode_changed) {
                     markDirty(DirtyFlag::ALL, FrameReason::SettingsChange);
                     auto& generation = app_store().render_settings_generation;

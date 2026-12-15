@@ -416,6 +416,7 @@ namespace lfs::vis {
             auto_enabled_skybox_trainer_ = nullptr;
             skybox_auto_enabled_on_open_ = false;
             project_environment_mode_explicit_ = false;
+            (void)releaseTrainingPanoramaLocked();
             if (settings_.environment_mode == EnvironmentBackgroundMode::Skysphere) {
                 settings_.environment_mode = EnvironmentBackgroundMode::SolidColor;
             }

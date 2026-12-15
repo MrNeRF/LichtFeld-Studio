@@ -543,8 +543,10 @@ namespace lfs::training {
             // bg_equirect_auto_rotation is on and it succeeded, else bg_equirect_rotation.
             float rotation_degrees = 0.0f;
         };
-        // The panorama the equirectangular background trains against; nullopt in any other background mode.
-        [[nodiscard]] std::optional<EquirectBackgroundView> equirect_background_view() const;
+        // The panorama `optimization` trains against, turned by this trainer's estimate when it was made for the same
+        // image; nullopt in any other background mode.
+        [[nodiscard]] std::optional<EquirectBackgroundView> equirect_background_view(
+            const lfs::core::param::OptimizationParameters& optimization) const;
         [[nodiscard]] float equirect_background_rotation() const;
         // Thread-safe host snapshot of the learned skysphere coefficients for viewport rendering.
         [[nodiscard]] std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox_snapshot() const;

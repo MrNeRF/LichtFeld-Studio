@@ -10312,12 +10312,19 @@ namespace lfs::training {
         return equirect_rotation_locked();
     }
 
-    std::optional<Trainer::EquirectBackgroundView> Trainer::equirect_background_view() const {
-        std::lock_guard lock(params_mutex_);
-        const auto& opt = params_.optimization;
-        if (opt.bg_mode != lfs::core::param::BackgroundMode::Equirectangular || opt.bg_image_path.empty())
+    std::optional<Trainer::EquirectBackgroundView> Trainer::equirect_background_view(
+        const lfs::core::param::OptimizationParameters& optimization) const {
+        if (optimization.bg_mode != lfs::core::param::BackgroundMode::Equirectangular ||
+            optimization.bg_image_path.empty())
             return std::nullopt;
-        return EquirectBackgroundView{.path = opt.bg_image_path, .rotation_degrees = equirect_rotation_locked()};
+        std::lock_guard lock(params_mutex_);
+        const bool estimated = optimization.bg_equirect_auto_rotation &&
+                               optimization.bg_image_path == params_.optimization.bg_image_path &&
+                               equirect_rotation_estimated_.load(std::memory_order_acquire);
+        return EquirectBackgroundView{
+            .path = optimization.bg_image_path,
+            .rotation_degrees = estimated ? equirect_estimated_rotation_.load(std::memory_order_relaxed)
+                                          : optimization.bg_equirect_rotation};
     }
 
     lfs::core::Tensor Trainer::get_equirect_background_for_camera(const lfs::core::Camera& camera,
