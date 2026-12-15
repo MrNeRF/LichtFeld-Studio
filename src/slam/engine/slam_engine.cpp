@@ -1624,18 +1624,17 @@ namespace lfs::slam::engine {
             if (shouldInsertKeyframe(frame, metrics.inliers)) {
                 insertKeyframe(frame);
                 metrics.inserted_keyframe = true;
-                if (!early_mono_calibrated_ && !camera_.isRig() && camera_.monoCameraCount() == 1 && !camera_.isFisheye()) {
-                    const bool auto_pinhole =
-                        camera_.monoCalibration().source.find("Automatic pinhole") != std::string::npos;
-                    const bool gps_ready = gps_anchor.valid && gps_anchor.span_m >= 25.0;
-                    if (gps_ready || auto_pinhole) {
+                if (!early_mono_calibrated_ && !camera_.isRig() && camera_.monoCameraCount() == 1) {
+                    const bool auto_est = camera_.monoCalibration().isAutoEstimated();
+                    const bool gps_ready = !camera_.isFisheye() && gps_anchor.valid && gps_anchor.span_m >= 25.0;
+                    if (gps_ready || auto_est) {
                         size_t n_kfs = 0;
                         {
                             std::lock_guard lock(map_.mutex);
                             n_kfs = map_.numKeyframes();
                         }
                         const bool auto_due =
-                            auto_pinhole &&
+                            auto_est &&
                             ((early_mono_calib_passes_ == 0 &&
                               (n_kfs == 10 || n_kfs == 15 || n_kfs == 20 ||
                                (n_kfs >= 25 && n_kfs <= 85 && (n_kfs % 10 == 5)))) ||
@@ -4257,10 +4256,11 @@ namespace lfs::slam::engine {
     }
 
     void SlamEngine::runEarlyMonoIntrinsicsCalibration() {
-        if (early_mono_calibrated_ || camera_.isRig() || camera_.monoCameraCount() != 1 || camera_.isFisheye())
+        if (early_mono_calibrated_ || camera_.isRig() || camera_.monoCameraCount() != 1)
             return;
-        const bool auto_pinhole =
-            camera_.monoCalibration().source.find("Automatic pinhole") != std::string::npos;
+        const bool auto_est = camera_.monoCalibration().isAutoEstimated();
+        if (camera_.isFisheye() && !auto_est)
+            return;
         pauseWorkers();
         struct ResumeGuard {
             SlamEngine* self;
@@ -4292,7 +4292,7 @@ namespace lfs::slam::engine {
             }
             const bool use_gps = live_gps_anchor_.valid;
             const size_t min_kfs = use_gps ? 25 : (early_mono_calib_passes_ == 0 ? 10 : 28);
-            if (ordered_kfs.size() < min_kfs || (!use_gps && !auto_pinhole)) {
+            if (ordered_kfs.size() < min_kfs || (!use_gps && !auto_est)) {
                 return;
             }
             if (!use_gps) {
@@ -4410,7 +4410,7 @@ namespace lfs::slam::engine {
         const size_t min_ba_pts = ba_poses.size() < 25 ? 150 : 250;
         if (ba_poses.size() >= min_ba_kfs && ba_points.size() >= min_ba_pts) {
             BaOptions opts;
-            opts.max_iterations = auto_pinhole ? 60 : 40;
+            opts.max_iterations = auto_est ? 60 : 40;
             opts.second_pass_iterations = 12;
             opts.huber_delta_px = 2.447;
             opts.outlier_chi2 = 5.991;
@@ -4421,7 +4421,7 @@ namespace lfs::slam::engine {
             opts.optimize_principal_point = false;
             // On pass 1 (10-20 KFs) solve focal length cleanly without radial-distortion coupling
             // so negative k1 cannot absorb an underestimated focal length; unlock (k1, k2) on pass 2+.
-            opts.optimize_distortion = (early_mono_calib_passes_ > 0) || !auto_pinhole;
+            opts.optimize_distortion = (early_mono_calib_passes_ > 0) || !auto_est;
 
             CameraModel refined_cam = camera_;
             BaStats stats = optimizeBundleAdjustment(
@@ -4430,7 +4430,8 @@ namespace lfs::slam::engine {
             const auto& c0 = camera_.monoCalibration();
             const auto& c1 = refined_cam.monoCalibration();
             const double f0 = std::max(50.0, 0.5 * (c0.fx + c0.fy));
-            const bool cam_sane = std::isfinite(c1.fx) && c1.fx >= 0.25 * f0 && c1.fx <= 2.8 * f0 &&
+            const double max_f_mult = c0.isAutoCircularFisheye() ? 3.2 : 2.8;
+            const bool cam_sane = std::isfinite(c1.fx) && c1.fx >= 0.25 * f0 && c1.fx <= max_f_mult * f0 &&
                                   stats.final_cost <= stats.initial_cost;
             if (stats.applied && cam_sane) {
                 // Normalize scale around KF 0 to preserve pre-calibration median consecutive KF baseline
@@ -8729,11 +8730,11 @@ namespace lfs::slam::engine {
 
         const auto ba_start = std::chrono::steady_clock::now();
         const double total_budget = config_.final_global_ba_budget_seconds;
-        // Refine monocular intrinsics automatically only for estimated pinhole profiles;
-        // preserve supplied calibrations intact.
+        // Refine monocular intrinsics automatically only for auto-estimated profiles
+        // (auto pinhole or auto circular fisheye); preserve supplied calibrations intact.
         const bool opt_mono_intrinsics =
-            !camera_.isRig() && camera_.monoCameraCount() == 1 && !camera_.isFisheye() &&
-            camera_.monoCalibration().source.find("Automatic pinhole") != std::string::npos;
+            !camera_.isRig() && camera_.monoCameraCount() == 1 &&
+            camera_.monoCalibration().isAutoEstimated();
 
         struct ViMetricState {
             bool active = false;

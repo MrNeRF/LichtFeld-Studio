@@ -7895,3 +7895,643 @@ TEST(NativeSlamEngine, EnrichSpatialCovisibilityP3pSim3RefinesNoisyScaleLoopSeed
     EXPECT_GE(run_p3p_seed_case(P3pSeedMode::TrueBiased), 1u);
     EXPECT_EQ(run_p3p_seed_case(P3pSeedMode::FalseContradictoryDualLandmarks), 0u);
 }
+
+TEST(CalibrationCircularFisheye, DetectsFullAndCroppedDisksAndRejectsRectilinearAndLetterbox) {
+    auto make_blank = [](int w, int h, uint8_t val = 4) {
+        auto t = lfs::core::Tensor::empty({size_t(h), size_t(w), size_t{3}},
+                                          lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        std::memset(t.ptr<uint8_t>(), val, size_t(w) * size_t(h) * 3);
+        return t;
+    };
+
+    auto paint_disk = [](lfs::core::Tensor& img, double cx, double cy, double r,
+                         int shadow_quadrant = -1) {
+        const int h = int(img.shape()[0]);
+        const int w = int(img.shape()[1]);
+        uint8_t* px = img.ptr<uint8_t>();
+        const double r2 = r * r;
+        for (int y = 0; y < h; ++y) {
+            const double dy = double(y) - cy;
+            for (int x = 0; x < w; ++x) {
+                const double dx = double(x) - cx;
+                if (dx * dx + dy * dy <= r2) {
+                    const int quad = (dx >= 0.0 ? 0 : 1) + (dy >= 0.0 ? 0 : 2);
+                    if (quad == shadow_quadrant)
+                        continue;
+                    const uint8_t v = uint8_t(120 + ((x * 7 + y * 13) % 90));
+                    uint8_t* p = px + (size_t(y) * size_t(w) + size_t(x)) * 3;
+                    p[0] = v;
+                    p[1] = uint8_t(std::min(255, int(v) + 12));
+                    p[2] = uint8_t(std::max(40, int(v) - 10));
+                }
+            }
+        }
+    };
+
+    // Positive 1: full circular fisheye disk inside a square sensor.
+    {
+        auto img = make_blank(512, 512, 5);
+        paint_disk(img, 254.0, 260.0, 232.0);
+        const auto det = detectSingleLensCircularFisheye({img});
+        ASSERT_TRUE(det.detected);
+        EXPECT_NEAR(det.cx, 254.0, 2.5);
+        EXPECT_NEAR(det.cy, 260.0, 2.5);
+        EXPECT_NEAR(det.radius, 232.0, 3.0);
+        EXPECT_GE(det.interior_boundary_points, 24u);
+
+        const Calibration cal = makeAutoCircularFisheyeCalibration(det, 512, 512, 2048, 2048);
+        EXPECT_EQ(cal.model, Calibration::Model::Fisheye);
+        EXPECT_TRUE(cal.isAutoCircularFisheye());
+        EXPECT_TRUE(cal.isAutoEstimated());
+        EXPECT_TRUE(cal.supportsWideHemisphere());
+        EXPECT_NEAR(cal.detected_cx, cal.cx, 1e-9);
+        EXPECT_NEAR(cal.detected_cy, cal.cy, 1e-9);
+        const Calibration half = cal.scaled(1024, 1024);
+        EXPECT_NEAR(half.detected_cx, half.cx, 1e-9);
+        EXPECT_NEAR(half.detected_cy, half.cy, 1e-9);
+
+        Calibration supplied = cal;
+        supplied.source = "Calibration file: lens.json";
+        EXPECT_FALSE(supplied.isAutoCircularFisheye());
+        EXPECT_FALSE(supplied.isAutoEstimated());
+        EXPECT_FALSE(supplied.supportsWideHemisphere());
+
+        // Even a supplied calibration file whose filename contains the auto-profile label must not match.
+        Calibration deceptive = cal;
+        deceptive.source = "Calibration file: Automatic circular fisheye.json";
+        EXPECT_FALSE(deceptive.isAutoCircularFisheye());
+        EXPECT_FALSE(deceptive.isAutoEstimated());
+        EXPECT_FALSE(deceptive.supportsWideHemisphere());
+    }
+
+    // Positive 2: slightly cropped circular fisheye (R/W ~= 0.531) where edge midpoints are bright
+    // while diagonal corners stay dark and interior diagonal arcs define the aperture circle.
+    {
+        auto img = make_blank(512, 512, 6);
+        paint_disk(img, 256.0, 262.0, 272.0);
+        const auto det = detectSingleLensCircularFisheye({img});
+        ASSERT_TRUE(det.detected);
+        EXPECT_NEAR(det.cx, 256.0, 3.5);
+        EXPECT_NEAR(det.cy, 262.0, 3.5);
+        EXPECT_NEAR(det.radius, 272.0, 4.5);
+    }
+
+    // Positive 3: temporal-max aggregation across frames recovers a disk partially shadowed in each frame.
+    {
+        auto f0 = make_blank(384, 384, 5);
+        auto f1 = make_blank(384, 384, 5);
+        auto f2 = make_blank(384, 384, 5);
+        paint_disk(f0, 192.0, 192.0, 175.0, /*shadow_quadrant=*/0);
+        paint_disk(f1, 192.0, 192.0, 175.0, /*shadow_quadrant=*/1);
+        paint_disk(f2, 192.0, 192.0, 175.0, /*shadow_quadrant=*/2);
+        const auto det = detectSingleLensCircularFisheye({f0, f1, f2});
+        ASSERT_TRUE(det.detected);
+        EXPECT_NEAR(det.radius, 175.0, 3.5);
+    }
+
+    // Positive 4: 16:9 circular fisheye sensor (dark left/right wings + bright circular disk).
+    {
+        auto img = make_blank(512, 288, 5);
+        paint_disk(img, 256.0, 144.0, 136.0);
+        const auto det = detectSingleLensCircularFisheye({img});
+        ASSERT_TRUE(det.detected);
+        EXPECT_NEAR(det.cx, 256.0, 2.5);
+        EXPECT_NEAR(det.cy, 144.0, 2.5);
+        EXPECT_NEAR(det.radius, 136.0, 3.0);
+    }
+
+    // Positive 5: anti-aliased / soft-edge circular disk with compression-like pseudo-noise at 512x512.
+    {
+        auto img = make_blank(512, 512, 5);
+        uint8_t* px = img.ptr<uint8_t>();
+        const double cx = 258.0, cy = 252.0, R = 228.0;
+        for (int y = 0; y < 512; ++y) {
+            for (int x = 0; x < 512; ++x) {
+                const double dist = std::hypot(double(x) - cx, double(y) - cy);
+                const double alpha = 1.0 / (1.0 + std::exp((dist - R) / 1.8));
+                const int noise = ((x * 37 + y * 91) % 9) - 4;
+                const int base = int(std::lround(5.0 + alpha * (145.0 + double((x * 11 + y * 17) % 60)))) + noise;
+                const uint8_t v = uint8_t(std::clamp(base, 0, 255));
+                uint8_t* p = px + (size_t(y) * 512 + size_t(x)) * 3;
+                p[0] = v;
+                p[1] = v;
+                p[2] = v;
+            }
+        }
+        const auto det = detectSingleLensCircularFisheye({img});
+        ASSERT_TRUE(det.detected);
+        EXPECT_NEAR(det.cx, cx, 3.0);
+        EXPECT_NEAR(det.cy, cy, 3.0);
+        EXPECT_NEAR(det.radius, R, 5.0);
+    }
+
+    // Positive 6: dim/low-light circular fisheye whose rim sits at luma 18..19 (below fixed threshold 20),
+    // verifying the adaptive low-light rim threshold accepts dim apertures while dark corners stay <= 4.
+    {
+        auto img = make_blank(512, 512, 3);
+        uint8_t* px = img.ptr<uint8_t>();
+        const double cx = 256.0, cy = 256.0, R = 230.0;
+        for (int y = 0; y < 512; ++y) {
+            for (int x = 0; x < 512; ++x) {
+                const double dist = std::hypot(double(x) - cx, double(y) - cy);
+                if (dist <= R) {
+                    const uint8_t v = (dist < 0.35 * R)
+                                          ? uint8_t(36 + ((x * 5 + y * 3) % 12))
+                                          : uint8_t(18 + ((x + y) % 2));
+                    uint8_t* p = px + (size_t(y) * 512 + size_t(x)) * 3;
+                    p[0] = v;
+                    p[1] = v;
+                    p[2] = v;
+                }
+            }
+        }
+        const auto det = detectSingleLensCircularFisheye({img});
+        ASSERT_TRUE(det.detected);
+        EXPECT_NEAR(det.radius, R, 3.5);
+    }
+
+    // Negative 1: standard rectilinear full-frame image.
+    {
+        auto img = make_blank(512, 384, 140);
+        EXPECT_FALSE(detectSingleLensCircularFisheye({img}).detected);
+    }
+
+    // Negative 2: letterboxed 16:9 rectilinear frame inside a square container.
+    {
+        auto img = make_blank(512, 512, 4);
+        uint8_t* px = img.ptr<uint8_t>();
+        for (int y = 112; y < 400; ++y)
+            std::memset(px + size_t(y) * 512 * 3, 150, 512 * 3);
+        EXPECT_FALSE(detectSingleLensCircularFisheye({img}).detected);
+    }
+
+    // Negative 3: pillarboxed 4:3 rectilinear frame inside a 16:9 container.
+    {
+        auto img = make_blank(512, 288, 4);
+        uint8_t* px = img.ptr<uint8_t>();
+        for (int y = 0; y < 288; ++y)
+            std::memset(px + (size_t(y) * 512 + 64) * 3, 150, 384 * 3);
+        EXPECT_FALSE(detectSingleLensCircularFisheye({img}).detected);
+    }
+
+    // Negative 4: centered bright square box inside dark borders (non-circular residual must reject).
+    {
+        auto img = make_blank(512, 512, 4);
+        uint8_t* px = img.ptr<uint8_t>();
+        for (int y = 100; y < 412; ++y)
+            std::memset(px + (size_t(y) * 512 + 100) * 3, 160, 312 * 3);
+        EXPECT_FALSE(detectSingleLensCircularFisheye({img}).detected);
+    }
+
+    // Negative 5: 2:1 panoramic aspect ratio.
+    {
+        auto img = make_blank(640, 320, 4);
+        paint_disk(img, 320.0, 160.0, 145.0);
+        EXPECT_FALSE(detectSingleLensCircularFisheye({img}).detected);
+    }
+
+    // Negative 6: pitch-dark / low-signal frame.
+    {
+        auto img = make_blank(512, 512, 8);
+        EXPECT_FALSE(detectSingleLensCircularFisheye({img}).detected);
+    }
+
+    // Negative 7: heavily off-center circular disk.
+    {
+        auto img = make_blank(512, 512, 4);
+        paint_disk(img, 160.0, 256.0, 150.0);
+        EXPECT_FALSE(detectSingleLensCircularFisheye({img}).detected);
+    }
+
+    // Negative 8: smoothly vignetted rectilinear image (cos^4 radial falloff with dark corners).
+    {
+        auto img = make_blank(512, 512, 0);
+        uint8_t* px = img.ptr<uint8_t>();
+        for (int y = 0; y < 512; ++y) {
+            for (int x = 0; x < 512; ++x) {
+                const double r = std::hypot(double(x) - 255.5, double(y) - 255.5);
+                const double c = std::cos(std::min(1.55, r / 245.0));
+                const uint8_t v = uint8_t(std::clamp(std::lround(220.0 * c * c * c * c), 0L, 255L));
+                uint8_t* p = px + (size_t(y) * 512 + size_t(x)) * 3;
+                p[0] = v;
+                p[1] = v;
+                p[2] = v;
+            }
+        }
+        EXPECT_FALSE(detectSingleLensCircularFisheye({img}).detected);
+    }
+
+    // Circular aperture mask + binary mask composition.
+    {
+        const auto circ = buildCircularApertureMask(100, 100, 50.0, 50.0, 45.0, 5.0);
+        ASSERT_TRUE(circ.is_valid());
+        ASSERT_EQ(circ.shape()[0], 100u);
+        ASSERT_EQ(circ.shape()[1], 100u);
+        const uint8_t* cp = circ.ptr<uint8_t>();
+        EXPECT_EQ(cp[50 * 100 + 50], 255);
+        EXPECT_EQ(cp[0], 0);
+        EXPECT_EQ(cp[50 * 100 + 92], 0);   // inside inset band (r=42 > 45-5=40)
+        EXPECT_EQ(cp[50 * 100 + 88], 255); // strictly inside valid disk (r=38 <= 40)
+
+        // Zero-copy passthrough when first mask is empty.
+        const auto passthrough = composeBinaryValidMasks({}, circ);
+        EXPECT_EQ(passthrough.data_ptr(), circ.data_ptr());
+
+        // Pixelwise AND with a second mask of different size (50x50 top half cleared).
+        auto other = lfs::core::Tensor::empty({50, 50}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        std::memset(other.ptr<uint8_t>(), 255, 50 * 50);
+        std::memset(other.ptr<uint8_t>(), 0, 25 * 50);
+        const auto combined = composeBinaryValidMasks(circ, other);
+        const uint8_t* mp = combined.ptr<uint8_t>();
+        EXPECT_EQ(mp[20 * 100 + 50], 0);
+        EXPECT_EQ(mp[70 * 100 + 50], 255);
+        EXPECT_EQ(mp[99 * 100 + 99], 0);
+    }
+}
+
+TEST(CameraModelFisheye, ProjectsUnprojectsAndDifferentiatesPastNinetyDegrees) {
+    Calibration cal;
+    cal.model = Calibration::Model::Fisheye;
+    cal.width = 1000;
+    cal.height = 1000;
+    cal.fx = 310.0;
+    cal.fy = 310.0;
+    cal.cx = 504.0;
+    cal.cy = 493.0;
+    cal.k = {0.04, -0.015, 0.0, 0.0};
+    cal.source = "Automatic circular fisheye estimate (self-calibrated)";
+
+    const CameraModel cam = CameraModel::fromMono(cal);
+    EXPECT_TRUE(cam.supportsWideHemisphere(0));
+    EXPECT_GT(cam.monotonicLimitForSensor(0), 1.75);
+
+    const std::array<double, 6> test_angles_deg = {0.0, 45.0, 88.0, 90.0, 95.0, 100.0};
+    for (const double deg : test_angles_deg) {
+        const double th = deg * (std::numbers::pi / 180.0);
+        const double phi = 0.63;
+        const Eigen::Vector3d dir(std::sin(th) * std::cos(phi), std::sin(th) * std::sin(phi), std::cos(th));
+        const Eigen::Vector3d p = 2.5 * dir;
+
+        const auto proj = cal.project({p.x(), p.y(), p.z()});
+        ASSERT_TRUE(proj.has_value()) << "Calibration::project failed at theta=" << deg;
+        const auto unproj = cal.bearing(*proj);
+        ASSERT_TRUE(unproj.has_value()) << "Calibration::bearing failed at theta=" << deg;
+        const Eigen::Vector3d b(unproj->x, unproj->y, unproj->z);
+        EXPECT_GT(b.dot(dir), 1.0 - 1e-10) << "Round-trip mismatch at theta=" << deg;
+
+        Eigen::Vector2d uv;
+        Eigen::Matrix<double, 2, 3> J_s;
+        ASSERT_TRUE(cam.projectRigWithJacobian(0, p, uv, J_s, false))
+            << "projectRigWithJacobian failed at theta=" << deg;
+        EXPECT_NEAR(uv.x(), proj->x, 1e-9);
+        EXPECT_NEAR(uv.y(), proj->y, 1e-9);
+
+        // Central finite-difference verification of the 2x3 spatial Jacobian across z = 0 and z < 0.
+        constexpr double kEps = 1e-6;
+        for (int axis = 0; axis < 3; ++axis) {
+            Eigen::Vector3d dp = Eigen::Vector3d::Zero();
+            dp[axis] = kEps;
+            Eigen::Vector2d uv_hi, uv_lo;
+            ASSERT_TRUE(cam.projectRig(0, p + dp, uv_hi, false));
+            ASSERT_TRUE(cam.projectRig(0, p - dp, uv_lo, false));
+            const Eigen::Vector2d fd = (uv_hi - uv_lo) / (2.0 * kEps);
+            EXPECT_NEAR(J_s(0, axis), fd.x(), 1e-4) << "J_s(0," << axis << ") at theta=" << deg;
+            EXPECT_NEAR(J_s(1, axis), fd.y(), 1e-4) << "J_s(1," << axis << ") at theta=" << deg;
+        }
+    }
+
+    // Supplied (non-auto) fisheye calibrations keep strict forward-hemisphere behavior (z > 0, <= 1.54 rad).
+    Calibration supplied_cal = cal;
+    supplied_cal.source = "Calibration file: supplied.json";
+    const CameraModel supplied_cam = CameraModel::fromMono(supplied_cal);
+    EXPECT_FALSE(supplied_cam.supportsWideHemisphere(0));
+    EXPECT_LE(supplied_cam.monotonicLimitForSensor(0), 1.54 + 1e-9);
+    const double th_back = 95.0 * (std::numbers::pi / 180.0);
+    const Eigen::Vector3d p_back(std::sin(th_back), 0.0, std::cos(th_back));
+    EXPECT_FALSE(supplied_cal.project({p_back.x(), p_back.y(), p_back.z()}).has_value());
+    Eigen::Vector2d uv_back;
+    EXPECT_FALSE(supplied_cam.projectRig(0, p_back, uv_back, false));
+
+    // Folding fisheye polynomial (k1 = -0.35 folds near theta ~= 0.98 rad) rejects past-fold rays.
+    Calibration fold_cal = cal;
+    fold_cal.k = {-0.35, 0.0, 0.0, 0.0};
+    const CameraModel fold_cam = CameraModel::fromMono(fold_cal);
+    EXPECT_LT(fold_cam.monotonicLimitForSensor(0), 1.05);
+    const double th_past = 1.35;
+    const Eigen::Vector3d p_past(std::sin(th_past), 0.0, std::cos(th_past));
+    Eigen::Vector2d uv_past;
+    EXPECT_FALSE(fold_cam.projectRig(0, p_past, uv_past, false));
+    EXPECT_FALSE(fold_cal.project({p_past.x(), p_past.y(), p_past.z()}).has_value());
+}
+
+TEST(OptimizerMonoFisheye, SelfCalibratesFocalPrincipalPointAndDistortionWithoutFolding) {
+    Calibration true_cal;
+    true_cal.model = Calibration::Model::Fisheye;
+    true_cal.width = 1000;
+    true_cal.height = 1000;
+    true_cal.fx = 285.0;
+    true_cal.fy = 285.0;
+    true_cal.cx = 508.0;
+    true_cal.cy = 491.0;
+    true_cal.detected_cx = 500.0;
+    true_cal.detected_cy = 500.0;
+    true_cal.k = {0.045, -0.018, 0.0, 0.0};
+    true_cal.source = "Automatic circular fisheye estimate (self-calibrated)";
+    const CameraModel true_cam = CameraModel::fromMono(true_cal);
+
+    // 18 camera poses orbiting a 3D scene with viewing rotation diversity and rays up to ~98 deg.
+    constexpr int kPoses = 18;
+    std::vector<BaPose> true_poses;
+    true_poses.reserve(kPoses);
+    for (int i = 0; i < kPoses; ++i) {
+        const double t = double(i) / double(kPoses - 1);
+        const double yaw = -0.65 + 1.30 * t;
+        const double pitch = 0.22 * std::sin(2.0 * std::numbers::pi * t);
+        const double roll = 0.14 * std::cos(3.0 * std::numbers::pi * t);
+        const Eigen::Matrix3d R = expSO3(Eigen::Vector3d(pitch, yaw, roll));
+        const Eigen::Vector3d C(1.2 * std::sin(1.8 * t), 0.35 * std::cos(2.4 * t), -0.8 * t);
+        true_poses.push_back({uint32_t(i + 1), SE3{R, -(R * C)}, i == 0});
+    }
+
+    std::vector<BaPoint> true_points;
+    true_points.reserve(240);
+    for (int i = 0; i < 240; ++i) {
+        const double u = double(i + 1);
+        const double az = -2.2 + 4.4 * std::fmod(u * 0.61803398875, 1.0);
+        const double el = -1.15 + 2.30 * std::fmod(u * 0.38196601125 + 0.11, 1.0);
+        const double dist = 1.8 + 4.5 * std::fmod(u * 0.75487766625 + 0.23, 1.0);
+        const Eigen::Vector3d X(dist * std::cos(el) * std::sin(az),
+                                dist * std::sin(el),
+                                dist * std::cos(el) * std::cos(az));
+        true_points.push_back({uint32_t(i + 1), X, false});
+    }
+
+    std::vector<BaEdge> edges;
+    size_t wide_edges = 0;
+    for (size_t pi = 0; pi < true_points.size(); ++pi) {
+        for (size_t ki = 0; ki < true_poses.size(); ++ki) {
+            const Eigen::Vector3d p_cam = true_poses[ki].pose_cw * true_points[pi].pos;
+            Eigen::Vector2d uv;
+            if (!true_cam.projectRig(0, p_cam, uv, true))
+                continue;
+            const double r_px = std::hypot(uv.x() - true_cal.cx, uv.y() - true_cal.cy);
+            if (r_px > 490.0)
+                continue;
+            if (p_cam.z() <= 0.0)
+                ++wide_edges;
+            edges.push_back({int(ki), int(pi), uint32_t(edges.size()), 0u, uv, 1.0, false});
+        }
+    }
+    ASSERT_GT(edges.size(), 800u);
+    ASSERT_GT(wide_edges, 20u);
+
+    // Perturbed initial circular fisheye intrinsics (wrong f by +19%, wrong cx/cy, zero distortion).
+    Calibration init_cal = true_cal;
+    init_cal.fx = 340.0;
+    init_cal.fy = 340.0;
+    init_cal.cx = 500.0;
+    init_cal.cy = 500.0;
+    init_cal.detected_cx = 500.0;
+    init_cal.detected_cy = 500.0;
+    init_cal.k = {0.0, 0.0, 0.0, 0.0};
+    const CameraModel init_cam = CameraModel::fromMono(init_cal);
+
+    std::vector<BaPose> ba_poses = true_poses;
+    for (size_t ki = 1; ki < ba_poses.size(); ++ki) {
+        const double a = 0.015 * std::sin(double(ki) * 1.7);
+        ba_poses[ki].pose_cw.R = expSO3(Eigen::Vector3d(a, -a, 0.5 * a)) * ba_poses[ki].pose_cw.R;
+        ba_poses[ki].pose_cw.t += Eigen::Vector3d(0.03 * std::cos(double(ki)), -0.02 * std::sin(double(ki)), 0.02);
+    }
+    std::vector<BaPoint> ba_points = true_points;
+    for (size_t pi = 0; pi < ba_points.size(); ++pi) {
+        ba_points[pi].pos += Eigen::Vector3d(0.04 * std::sin(double(pi)), 0.03 * std::cos(double(pi)), 0.02);
+    }
+
+    const double d01 = (true_poses[1].pose_cw.center() - true_poses[0].pose_cw.center()).norm();
+    const std::vector<BaDistPrior> dist_priors = {{0, 1, d01, 1.0 / ((0.005 * d01) * (0.005 * d01))}};
+
+    // Positive: optimizing monocular fisheye intrinsics recovers true (f, cx, cy, k1, k2) while keeping
+    // Model::Fisheye, strict monotonicity across the full rim, and preserving detected_cx/cy anchor.
+    {
+        auto poses_opt = ba_poses;
+        auto points_opt = ba_points;
+        auto edges_opt = edges;
+        CameraModel refined = init_cam;
+        BaOptions opts;
+        opts.max_iterations = 50;
+        opts.second_pass_iterations = 10;
+        opts.reject_outliers = false;
+        opts.optimize_mono_intrinsics = true;
+        opts.optimize_principal_point = true;
+        opts.optimize_distortion = true;
+        opts.budget_seconds = 5.0;
+
+        const BaStats stats = optimizeBundleAdjustment(
+            init_cam, poses_opt, points_opt, edges_opt, {}, opts, {}, &refined, {}, {}, dist_priors);
+        ASSERT_TRUE(stats.applied);
+        const Calibration& out_cal = refined.monoCalibration();
+        EXPECT_EQ(out_cal.model, Calibration::Model::Fisheye);
+        EXPECT_NEAR(out_cal.fx, true_cal.fx, 2.0);
+        EXPECT_NEAR(out_cal.fy, true_cal.fy, 2.0);
+        EXPECT_NEAR(out_cal.cx, true_cal.cx, 1.5);
+        EXPECT_NEAR(out_cal.cy, true_cal.cy, 1.5);
+        EXPECT_DOUBLE_EQ(out_cal.detected_cx, 500.0);
+        EXPECT_DOUBLE_EQ(out_cal.detected_cy, 500.0);
+        EXPECT_NEAR(out_cal.k[0], true_cal.k[0], 0.015);
+        EXPECT_NEAR(out_cal.k[1], true_cal.k[1], 0.015);
+        EXPECT_GE(refined.monotonicLimitForSensor(0), 1.75);
+    }
+
+    // Principal point prior + clamp stay anchored to detected_cx/cy even when a prior pass drifted cx.
+    {
+        Calibration drifted_init = init_cal;
+        drifted_init.cx = 565.0; // +65 px away from detected_cx = 500
+        drifted_init.cy = 445.0;
+        drifted_init.detected_cx = 500.0;
+        drifted_init.detected_cy = 500.0;
+        const CameraModel drifted_cam = CameraModel::fromMono(drifted_init);
+        auto poses_opt = ba_poses;
+        auto points_opt = ba_points;
+        auto edges_opt = edges;
+        CameraModel refined = drifted_cam;
+        BaOptions opts;
+        opts.max_iterations = 50;
+        opts.second_pass_iterations = 10;
+        opts.reject_outliers = false;
+        opts.optimize_mono_intrinsics = true;
+        opts.optimize_principal_point = true;
+        opts.optimize_distortion = true;
+        opts.budget_seconds = 5.0;
+
+        const BaStats stats = optimizeBundleAdjustment(
+            drifted_cam, poses_opt, points_opt, edges_opt, {}, opts, {}, &refined, {}, {}, dist_priors);
+        ASSERT_TRUE(stats.applied);
+        const Calibration& out_cal = refined.monoCalibration();
+        EXPECT_NEAR(out_cal.cx, true_cal.cx, 2.0);
+        EXPECT_NEAR(out_cal.cy, true_cal.cy, 2.0);
+    }
+
+    // End-to-end SlamEngine::finish() gate test:
+    // - Auto circular fisheye unlocks Global BA self-calibration and recovers true focal length.
+    // - Supplied fisheye calibration stays strictly locked (bit-identical intrinsics).
+    auto run_engine_finish = [&](const Calibration& start_cal) -> Calibration {
+        EngineConfig cfg;
+        cfg.enable_loop_closure = false;
+        cfg.deterministic_ordered_mapping = true;
+        cfg.final_global_ba_budget_seconds = 5.0;
+        SlamEngine eng(CameraModel::fromMono(start_cal), cfg, {});
+        auto& map = eng.map();
+        const auto descs = makeDistinctDescriptors(true_points.size(), 4242);
+
+        std::vector<std::shared_ptr<Keyframe>> kfs;
+        kfs.reserve(ba_poses.size());
+        for (size_t ki = 0; ki < ba_poses.size(); ++ki) {
+            auto kf = std::make_shared<Keyframe>();
+            kf->frame_id = uint64_t(ki + 1);
+            kf->timestamp = double(ki) * 0.2;
+            kf->pose_cw = ba_poses[ki].pose_cw;
+            kf->mono_camera_index = 0;
+            map.addKeyframe(kf);
+            kfs.push_back(kf);
+        }
+        std::vector<uint32_t> lm_ids(true_points.size(), 0);
+        for (size_t pi = 0; pi < true_points.size(); ++pi) {
+            auto lm = map.createLandmark(ba_points[pi].pos, kfs[0]->id, {0.5f, 0.5f, 0.5f});
+            lm_ids[pi] = lm->id;
+        }
+        const CameraModel start_cam = CameraModel::fromMono(start_cal);
+        for (const auto& e : edges) {
+            const auto& kf = kfs[size_t(e.pose_idx)];
+            const auto b = start_cam.unprojectSensor(0, e.pixel);
+            if (!b)
+                continue;
+            Observation obs;
+            obs.pixel = e.pixel;
+            obs.bearing_sensor = *b;
+            obs.rig_origin = Eigen::Vector3d::Zero();
+            obs.rig_dir = *b;
+            obs.sigma_px = 1.0f;
+            obs.sensor = 0;
+            const uint32_t obs_idx = uint32_t(kf->observations.size());
+            kf->observations.push_back(obs);
+            kf->landmark_ids.push_back(0);
+            const auto& d = descs[size_t(e.point_idx)];
+            kf->descriptors.insert(kf->descriptors.end(), d.begin(), d.end());
+            map.addObservation(kf->id, obs_idx, lm_ids[size_t(e.point_idx)]);
+        }
+        for (size_t pi = 0; pi < lm_ids.size(); ++pi) {
+            if (auto lm = map.getLandmark(lm_ids[pi])) {
+                if (lm->observations.size() < 2)
+                    map.eraseLandmark(lm_ids[pi], 2);
+                else
+                    map.updateLandmarkGeometry(*lm);
+            }
+        }
+        for (const auto& kf : kfs) {
+            kf->grids[0].build(kf->observations, 0, start_cal.width, start_cal.height);
+            map.updateCovisibility(kf->id);
+        }
+        (void)eng.finish();
+        return eng.camera().monoCalibration();
+    };
+
+    {
+        const Calibration auto_out = run_engine_finish(init_cal);
+        EXPECT_EQ(auto_out.model, Calibration::Model::Fisheye);
+        EXPECT_NEAR(auto_out.fx, true_cal.fx, 3.0);
+        EXPECT_NEAR(auto_out.k[0], true_cal.k[0], 0.02);
+    }
+
+    {
+        Calibration supplied_init = init_cal;
+        supplied_init.source = "Calibration file: explicit_fisheye.json";
+        const Calibration supplied_out = run_engine_finish(supplied_init);
+        EXPECT_DOUBLE_EQ(supplied_out.fx, supplied_init.fx);
+        EXPECT_DOUBLE_EQ(supplied_out.fy, supplied_init.fy);
+        EXPECT_DOUBLE_EQ(supplied_out.cx, supplied_init.cx);
+        EXPECT_DOUBLE_EQ(supplied_out.cy, supplied_init.cy);
+        EXPECT_DOUBLE_EQ(supplied_out.k[0], supplied_init.k[0]);
+        EXPECT_DOUBLE_EQ(supplied_out.k[1], supplied_init.k[1]);
+    }
+}
+
+TEST(SubmapMerge, AutoCircularFisheyeUnificationRespectsCenterAndPreservesSuppliedFisheye) {
+    auto make_fisheye = [](double f, double cx, double cy, const std::string& src) {
+        Calibration cal;
+        cal.model = Calibration::Model::Fisheye;
+        cal.width = 1000;
+        cal.height = 1000;
+        cal.fx = f;
+        cal.fy = f;
+        cal.cx = cx;
+        cal.cy = cy;
+        cal.detected_cx = cx;
+        cal.detected_cy = cy;
+        cal.k = {0.03, -0.01, 0.0, 0.0};
+        cal.source = src;
+        return cal;
+    };
+
+    std::vector<Eigen::Vector3d> pts;
+    pts.reserve(120);
+    for (int i = 0; i < 120; ++i) {
+        const double u = double(i);
+        pts.emplace_back(
+            -1.8 + 4.4 * std::fmod(u * 0.61803398875, 1.0),
+            -1.1 + 2.2 * std::fmod(u * 0.38196601125 + 0.13, 1.0),
+            3.2 + 3.2 * std::fmod(u * 0.75487766625 + 0.27, 1.0));
+    }
+    const auto descs = makeDistinctDescriptors(pts.size(), 9494);
+    auto make_pose = [](double x, double yaw) {
+        const Eigen::Matrix3d R = expSO3(Eigen::Vector3d(0.0, yaw, 0.0));
+        return SE3{R, -(R * Eigen::Vector3d(x, 0.0, 0.0))};
+    };
+    const std::vector<SE3> poses_a = {make_pose(0.0, 0.0), make_pose(0.35, -0.02), make_pose(0.70, -0.04), make_pose(1.05, -0.06)};
+    const std::vector<SE3> poses_b = {make_pose(0.35, -0.02), make_pose(0.70, -0.04), make_pose(1.05, -0.06), make_pose(1.40, -0.08)};
+
+    const std::string auto_src = "Automatic circular fisheye estimate (self-calibrated)";
+    const std::string supplied_src = "Calibration file: supplied_fisheye.json";
+
+    auto run_merge = [&](const Calibration& c0, const Calibration& c1) -> CameraModel {
+        const CameraModel cam0 = CameraModel::fromMono(c0);
+        const CameraModel cam1 = CameraModel::fromMono(c1);
+        std::vector<TrackedSubmap> submaps;
+        submaps.push_back(buildSyntheticSubmap(0, cam0, poses_a, pts, descs, Sim3{}, 0.05, 7101));
+        submaps.push_back(buildSyntheticSubmap(1, cam1, poses_b, pts, descs, Sim3{}, 0.05, 7102));
+        SlamMap merged_map;
+        CameraModel merged_cam = cam0;
+        SubmapMergeOptions mopts;
+        mopts.fix_scale = true;
+        mopts.min_inliers = 12;
+        mopts.run_global_ba = true;
+        mopts.global_ba_budget_seconds = 5.0;
+        const auto rep = mergeSubmaps(merged_map, merged_cam, submaps, mopts);
+        EXPECT_EQ(rep.submaps_merged, 2u);
+        return merged_cam;
+    };
+
+    // Case 1: two auto circular fisheye clips with matching center & close focal -> unified to 1 camera.
+    {
+        const auto cam = run_merge(make_fisheye(310.0, 500.0, 500.0, auto_src),
+                                   make_fisheye(320.0, 504.0, 498.0, auto_src));
+        EXPECT_EQ(cam.monoCameraCount(), 1u);
+        EXPECT_EQ(cam.monoCalibration(0).model, Calibration::Model::Fisheye);
+    }
+
+    // Case 2: two auto circular fisheye clips with distinct disk centers (>2% shift) -> kept separate.
+    {
+        const auto cam = run_merge(make_fisheye(310.0, 500.0, 500.0, auto_src),
+                                   make_fisheye(315.0, 540.0, 500.0, auto_src));
+        EXPECT_EQ(cam.monoCameraCount(), 2u);
+    }
+
+    // Case 3: two supplied fisheye clips -> never unified and intrinsics stay locked.
+    {
+        const Calibration c0 = make_fisheye(310.0, 500.0, 500.0, supplied_src);
+        const Calibration c1 = make_fisheye(318.0, 500.0, 500.0, supplied_src);
+        const auto cam = run_merge(c0, c1);
+        EXPECT_EQ(cam.monoCameraCount(), 2u);
+        EXPECT_DOUBLE_EQ(cam.monoCalibration(0).fx, c0.fx);
+        EXPECT_DOUBLE_EQ(cam.monoCalibration(1).fx, c1.fx);
+    }
+}

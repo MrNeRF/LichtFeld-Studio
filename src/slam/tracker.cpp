@@ -205,6 +205,8 @@ namespace lfs::slam {
             core::Tensor eroded;
         } mono_mask_cache;
         std::map<double, core::Tensor> full_masks;
+        std::unordered_map<uint32_t, core::Tensor> clip_tracking_aperture_masks;
+        std::unordered_map<uint32_t, core::Tensor> clip_native_valid_masks;
         std::atomic<size_t> camera_images_written{0};
         std::atomic<size_t> jpeg_encodes{0};
         std::atomic<size_t> jpeg_failures{0};
@@ -672,6 +674,10 @@ namespace lfs::slam {
                     c.image_rgb = it->second;
                 if (auto mit = full_masks.find(k.timestamp); mit != full_masks.end() && mit->second.is_valid())
                     c.depth_valid_mask = mit->second;
+                if (auto nmit = clip_native_valid_masks.find(k.clip_id);
+                    nmit != clip_native_valid_masks.end() && nmit->second.is_valid()) {
+                    c.native_valid_mask = nmit->second;
+                }
 
                 if (!camera_image_directory.empty()) {
                     auto cit = camera_images.find(c.id);
@@ -1033,6 +1039,17 @@ namespace lfs::slam {
         return mono_idx;
     }
 
+    void Tracker::setApertureMasks(const uint32_t clip_id, core::Tensor tracking_mask, core::Tensor native_mask) {
+        if (tracking_mask.is_valid())
+            impl_->clip_tracking_aperture_masks[clip_id] = std::move(tracking_mask);
+        else
+            impl_->clip_tracking_aperture_masks.erase(clip_id);
+        if (native_mask.is_valid())
+            impl_->clip_native_valid_masks[clip_id] = std::move(native_mask);
+        else
+            impl_->clip_native_valid_masks.erase(clip_id);
+    }
+
     const std::vector<LoopClosureReceipt>& Tracker::loopClosureReceipts() const {
         const auto raw = impl_->engine->loopReceipts();
         impl_->loop_receipts.clear();
@@ -1131,6 +1148,16 @@ namespace lfs::slam {
             mask_h = int(frame.mask.shape()[0]);
             mask_w = int(frame.mask.shape()[1]);
         }
+        const uint8_t* aperture_ptr = nullptr;
+        int aperture_w = 0, aperture_h = 0;
+        if (const auto ait = p.clip_tracking_aperture_masks.find(frame.source_video_index);
+            ait != p.clip_tracking_aperture_masks.end() && ait->second.is_valid() &&
+            ait->second.device() == core::Device::CPU && ait->second.dtype() == core::DataType::UInt8 &&
+            ait->second.ndim() == 2 && ait->second.shape()[0] > 0 && ait->second.shape()[1] > 0) {
+            aperture_ptr = ait->second.ptr<uint8_t>();
+            aperture_h = int(ait->second.shape()[0]);
+            aperture_w = int(ait->second.shape()[1]);
+        }
         if (!p.camera_image_directory.empty() && frame.rgb.is_valid()) {
             constexpr size_t kMaxFullFrames = 16;
             p.full_frames[frame.timestamp] = frame.rgb.cpu().contiguous();
@@ -1195,6 +1222,14 @@ namespace lfs::slam {
         for (size_t i = 0; i < keypoints.size(); ++i) {
             const auto& kp = keypoints[i];
             const Eigen::Vector2d px(kp.pt.x, kp.pt.y);
+            if (aperture_ptr && active_cal.width > 0 && active_cal.height > 0) {
+                const int ax = int(std::lround((px.x() + 0.5) * double(aperture_w) / double(active_cal.width) - 0.5));
+                const int ay = int(std::lround((px.y() + 0.5) * double(aperture_h) / double(active_cal.height) - 0.5));
+                if (!maskSquareClear(aperture_ptr, aperture_w, aperture_h, ax, ay, 7)) {
+                    ++state.masked_keypoints_rejected;
+                    continue;
+                }
+            }
             if (mask_ptr && active_cal.width > 0 && active_cal.height > 0) {
                 const int mx = int(std::lround((px.x() + 0.5) * double(mask_w) / double(active_cal.width) - 0.5));
                 const int my = int(std::lround((px.y() + 0.5) * double(mask_h) / double(active_cal.height) - 0.5));

@@ -268,6 +268,10 @@ namespace lfs::slam::engine {
             return true;
         }
 
+        [[nodiscard]] bool supportsWideHemisphere(unsigned s = 0) const {
+            return !is_rig_ && monoCalibration(s).supportsWideHemisphere();
+        }
+
         // Minimum cosine of bearing angle to consider a point in front of sensor.
         [[nodiscard]] double minViewingCosine(unsigned s = 0) const {
             if (!is_rig_)
@@ -275,6 +279,9 @@ namespace lfs::slam::engine {
             if (multi_camera_rig_)
                 return isFisheye(s) ? 0.05 : 0.15;
             return -0.35;
+        }
+        [[nodiscard]] double monotonicLimitForSensor(unsigned s = 0) const {
+            return monotonicLimit(s);
         }
 
         // Unproject pixel in sensor s to unit bearing vector in sensor s frame.
@@ -464,13 +471,14 @@ namespace lfs::slam::engine {
         }
 
         // Precomputes the strict monotonic projection boundary to prevent polynomial fold-back:
-        // - For Fisheye: maximum angle theta_max <= 1.54 rad where d(theta_d)/d(theta) > 0.05.
+        // - For Fisheye: maximum angle theta_max <= 1.85 rad (~106 deg half-FOV) where d(theta_d)/d(theta) > 0.05.
         // - For RadialTangential: maximum r_max^2 <= 16.0 where d(r * radial(r))/dr > 0.05.
         static double computeMonotonicLimit(const Calibration& cal) {
             if (cal.model == Calibration::Model::Fisheye) {
                 double best_th = 0.0;
-                constexpr double kHardMax = 1.54;
-                constexpr int kSteps = 308;
+                const bool wide = cal.supportsWideHemisphere();
+                const double kHardMax = wide ? 1.85 : 1.54;
+                const int kSteps = wide ? 370 : 308;
                 for (int i = 1; i <= kSteps; ++i) {
                     const double th = kHardMax * double(i) / double(kSteps);
                     const double t2 = th * th;
@@ -512,24 +520,56 @@ namespace lfs::slam::engine {
         static bool projectCalibration(const Calibration& cal, const double mono_limit,
                                        const Eigen::Vector3d& p_s,
                                        Eigen::Vector2d& uv, bool check_bounds, double margin) {
+            if (cal.supportsWideHemisphere()) {
+                const double x = p_s.x(), y = p_s.y(), z = p_s.z();
+                const double r_xy2 = x * x + y * y;
+                const double norm2 = r_xy2 + z * z;
+                if (!std::isfinite(norm2) || !(norm2 > 1e-12))
+                    return false;
+                const double r_xy = std::sqrt(r_xy2);
+                const double theta = std::atan2(r_xy, z);
+                if (!std::isfinite(theta) || theta > mono_limit)
+                    return false;
+                double dx = 0.0, dy = 0.0;
+                if (r_xy > 1e-8 * std::sqrt(norm2)) {
+                    const double t2 = theta * theta;
+                    const double td =
+                        theta * (1.0 + t2 * (cal.k[0] + t2 * (cal.k[1] + t2 * (cal.k[2] + t2 * cal.k[3]))));
+                    const double scale = td / r_xy;
+                    dx = x * scale;
+                    dy = y * scale;
+                } else {
+                    if (!(z > 1e-8))
+                        return false;
+                    dx = x / z;
+                    dy = y / z;
+                }
+                uv.x() = dx * cal.fx + cal.cx;
+                uv.y() = dy * cal.fy + cal.cy;
+                if (!uv.allFinite())
+                    return false;
+                if (check_bounds) {
+                    return uv.x() >= margin && uv.x() <= double(cal.width) - 1.0 - margin &&
+                           uv.y() >= margin && uv.y() <= double(cal.height) - 1.0 - margin;
+                }
+                return true;
+            }
             if (p_s.z() <= 1e-6)
                 return false;
             const double inv_z = 1.0 / p_s.z();
             double dx = p_s.x() * inv_z;
             double dy = p_s.y() * inv_z;
             const double r2 = dx * dx + dy * dy;
-            if (cal.model == Calibration::Model::Fisheye) {
-                if (r2 > 1e-16) {
-                    const double r = std::sqrt(r2);
-                    const double theta = std::atan(r);
-                    if (theta > mono_limit)
-                        return false;
-                    const double t2 = theta * theta;
-                    const double td = theta * (1.0 + t2 * (cal.k[0] + t2 * (cal.k[1] + t2 * (cal.k[2] + t2 * cal.k[3]))));
-                    const double scale = td / r;
-                    dx *= scale;
-                    dy *= scale;
-                }
+            if (cal.model == Calibration::Model::Fisheye && r2 > 1e-16) {
+                const double r = std::sqrt(r2);
+                const double theta = std::atan(r);
+                if (theta > mono_limit)
+                    return false;
+                const double t2 = theta * theta;
+                const double td = theta * (1.0 + t2 * (cal.k[0] + t2 * (cal.k[1] + t2 * (cal.k[2] + t2 * cal.k[3]))));
+                const double scale = td / r;
+                dx *= scale;
+                dy *= scale;
             } else if (cal.model == Calibration::Model::RadialTangential) {
                 if (r2 > mono_limit)
                     return false;
@@ -554,6 +594,55 @@ namespace lfs::slam::engine {
                                                    const Eigen::Vector3d& p_s,
                                                    Eigen::Vector2d& uv, Eigen::Matrix<double, 2, 3>& J_s,
                                                    bool check_bounds) {
+            if (cal.supportsWideHemisphere()) {
+                const double x = p_s.x(), y = p_s.y(), z = p_s.z();
+                const double r_xy2 = x * x + y * y;
+                const double norm2 = r_xy2 + z * z;
+                if (!std::isfinite(norm2) || !(norm2 > 1e-12))
+                    return false;
+                const double norm = std::sqrt(norm2);
+                const double r_xy = std::sqrt(r_xy2);
+                const double theta = std::atan2(r_xy, z);
+                if (!std::isfinite(theta) || theta > mono_limit)
+                    return false;
+                Eigen::Matrix<double, 2, 3> J_n;
+                if (r_xy < 1e-8 * norm) {
+                    if (!(z > 1e-8))
+                        return false;
+                    const double inv_z = 1.0 / z;
+                    const double inv_z2 = inv_z * inv_z;
+                    uv.x() = cal.fx * (x * inv_z) + cal.cx;
+                    uv.y() = cal.fy * (y * inv_z) + cal.cy;
+                    J_n << inv_z, 0.0, -x * inv_z2,
+                        0.0, inv_z, -y * inv_z2;
+                } else {
+                    const double t2 = theta * theta;
+                    const double td =
+                        theta * (1.0 + t2 * (cal.k[0] + t2 * (cal.k[1] + t2 * (cal.k[2] + t2 * cal.k[3]))));
+                    const double dtd_dth =
+                        1.0 + t2 * (3.0 * cal.k[0] + t2 * (5.0 * cal.k[1] + t2 * (7.0 * cal.k[2] + t2 * 9.0 * cal.k[3])));
+                    const double inv_r_xy = 1.0 / r_xy;
+                    const double ux = x * inv_r_xy;
+                    const double uy = y * inv_r_xy;
+                    uv.x() = cal.fx * (td * ux) + cal.cx;
+                    uv.y() = cal.fy * (td * uy) + cal.cy;
+                    const double inv_norm2 = 1.0 / norm2;
+                    const Eigen::RowVector3d dth_dp(z * ux * inv_norm2, z * uy * inv_norm2, -r_xy * inv_norm2);
+                    const Eigen::RowVector3d dux_dp((uy * uy) * inv_r_xy, -(ux * uy) * inv_r_xy, 0.0);
+                    const Eigen::RowVector3d duy_dp(-(ux * uy) * inv_r_xy, (ux * ux) * inv_r_xy, 0.0);
+                    J_n.row(0) = (ux * dtd_dth) * dth_dp + td * dux_dp;
+                    J_n.row(1) = (uy * dtd_dth) * dth_dp + td * duy_dp;
+                }
+                J_s.row(0) = cal.fx * J_n.row(0);
+                J_s.row(1) = cal.fy * J_n.row(1);
+                if (!uv.allFinite() || !J_s.allFinite())
+                    return false;
+                if (check_bounds) {
+                    return uv.x() >= 0.0 && uv.x() <= double(cal.width) - 1.0 &&
+                           uv.y() >= 0.0 && uv.y() <= double(cal.height) - 1.0;
+                }
+                return true;
+            }
             if (p_s.z() <= 1e-6)
                 return false;
             const double x = p_s.x(), y = p_s.y(), z = p_s.z();
