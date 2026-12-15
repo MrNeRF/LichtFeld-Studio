@@ -24468,7 +24468,7 @@ namespace lfs::vis {
                     const auto stride = static_cast<size_t>(3 * ((degree + 1) * (degree + 1) - 1));
                     ASSERT_EQ(decoded.numel(), static_cast<size_t>(test.rows) * stride);
                     for (size_t i = 0; i < decoded.numel(); ++i)
-                        EXPECT_NEAR(decoded.ptr<float>()[i], coefficient(i % stride), 0.007f) << "Coefficient " << i;
+                        EXPECT_NEAR(decoded.template ptr<float>()[i], coefficient(i % stride), 0.007f) << "Coefficient " << i;
                 } else if (!test.rotated) {
                     expectPackedCoefficient(*exported);
                 }
@@ -24531,7 +24531,7 @@ namespace lfs::vis {
             }
             ASSERT_EQ(actual.numel(), expected.numel());
             for (size_t i = 0; i < actual.numel(); ++i)
-                EXPECT_NEAR(actual.ptr<float>()[i], expected.ptr<float>()[i], 0.007f) << "Coefficient " << i;
+                EXPECT_NEAR(actual.template ptr<float>()[i], expected.template ptr<float>()[i], 0.007f) << "Coefficient " << i;
         };
         ASSERT_NO_FATAL_FAILURE(verify(ExportFormat::SOG, ".sog", [](const auto& data, const auto& path) { return io::save_sog(data, {.output_path = path, .kmeans_iterations = 10}); }, [](const auto& path) { return io::load_sog(path); }));
         ASSERT_NO_FATAL_FAILURE(verify(ExportFormat::SPZ, ".spz", [](const auto& data, const auto& path) { return io::save_spz(data, {.output_path = path}); }, [](const auto& path) { return io::load_spz(path); }));

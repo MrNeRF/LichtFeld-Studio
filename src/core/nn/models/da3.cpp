@@ -190,8 +190,13 @@ namespace lfs::core::nn::models {
                     throw std::invalid_argument("invalid DA3 configuration values");
                 return cfg;
             } catch (const std::exception& error) {
-                return da3_error(lfs::ErrorCode::DataLoss,
-                                 std::format("invalid DA3 archive config: {}", error.what()));
+                return lfs::make_error({
+                    .code = lfs::ErrorCode::DataLoss,
+                    .domain = lfs::ErrorDomain::Core,
+                    .user_message = "DA3 depth inference failed",
+                    .detail = std::format("invalid DA3 archive config: {}", error.what()),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                });
             }
         }
 
@@ -306,8 +311,13 @@ namespace lfs::core::nn::models {
                 }
                 return expected;
             } catch (const std::exception& error) {
-                return da3_error(lfs::ErrorCode::DataLoss,
-                                 std::format("DA3 archive validation failed: {}", error.what()));
+                return lfs::make_error({
+                    .code = lfs::ErrorCode::DataLoss,
+                    .domain = lfs::ErrorDomain::Core,
+                    .user_message = "DA3 depth inference failed",
+                    .detail = std::format("DA3 archive validation failed: {}", error.what()),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                });
             }
         }
 
@@ -374,8 +384,13 @@ namespace lfs::core::nn::models {
                                      std::format("precision policy omits {}", req));
             }
         } catch (const std::exception& error) {
-            return da3_error(lfs::ErrorCode::DataLoss,
-                             std::format("invalid precision policy: {}", error.what()));
+            return lfs::make_error({
+                .code = lfs::ErrorCode::DataLoss,
+                .domain = lfs::ErrorDomain::Core,
+                .user_message = "DA3 depth inference failed",
+                .detail = std::format("invalid precision policy: {}", error.what()),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
         }
 
         model.weights_.reserve(validated->size());
