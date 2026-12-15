@@ -12,6 +12,7 @@
 #include <core/path_utils.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
@@ -257,18 +258,75 @@ namespace lfs::slam {
             }
         }
 
+        struct FloorplanMask {
+            int width = 0;
+            int height = 0;
+            double res_m = 0.01;
+            std::vector<uint8_t> wall;
+
+            bool valid() const noexcept { return width >= 4 && height >= 4 && wall.size() == size_t(width) * size_t(height); }
+        };
+
+        FloorplanMask load_floorplan_mask(const std::filesystem::path& png_path,
+                                          double resolution_m_per_px,
+                                          bool walls_are_dark) {
+            FloorplanMask mask;
+            auto [img, orig_w, orig_h, comp] = core::load_image(png_path, -1, 0);
+            if (!img || orig_w < 8 || orig_h < 8 || comp < 1) {
+                if (img)
+                    core::free_image(img);
+                return mask;
+            }
+            mask.width = orig_w;
+            mask.height = orig_h;
+            mask.res_m = resolution_m_per_px;
+            const size_t npix = size_t(orig_w) * size_t(orig_h);
+            mask.wall.assign(npix, 0);
+            for (size_t i = 0; i < npix; ++i) {
+                const uint8_t px = img[i * size_t(comp)];
+                mask.wall[i] = (walls_are_dark ? (px < 128) : (px >= 128)) ? 1 : 0;
+            }
+            core::free_image(img);
+            return mask;
+        }
+
+        void compute_2d_edt_sq(const std::vector<float>& seed, int w, int h, std::vector<float>& dist_sq_out) {
+            const size_t npix = size_t(w) * size_t(h);
+            std::vector<float> tmp(npix, 1e12f);
+            std::vector<float> col_in(static_cast<size_t>(h));
+            std::vector<float> col_out(static_cast<size_t>(h));
+            std::vector<int> v;
+            std::vector<float> z;
+            for (int x = 0; x < w; ++x) {
+                for (int y = 0; y < h; ++y)
+                    col_in[size_t(y)] = seed[size_t(y) * size_t(w) + size_t(x)];
+                edt_1d(col_in.data(), col_out.data(), h, v, z);
+                for (int y = 0; y < h; ++y)
+                    tmp[size_t(y) * size_t(w) + size_t(x)] = col_out[size_t(y)];
+            }
+            dist_sq_out.resize(npix);
+            std::vector<float> row_out(static_cast<size_t>(w));
+            for (int y = 0; y < h; ++y) {
+                const float* row_in = tmp.data() + size_t(y) * size_t(w);
+                edt_1d(row_in, row_out.data(), w, v, z);
+                std::copy_n(row_out.data(), size_t(w), dist_sq_out.data() + size_t(y) * size_t(w));
+            }
+        }
+
         struct FloorplanField {
             int width = 0;
             int height = 0;
-            double res_m = 0.02;
-            std::vector<float> dist_m;
+            double res_m = 0.01;
+            double x0_m = 0.0;
+            double y0_m = 0.0;
+            std::vector<float> sdf_m; // positive in free space, negative inside walls
             std::vector<uint8_t> wall_mask;
 
-            bool valid() const noexcept { return width >= 4 && height >= 4 && dist_m.size() == size_t(width) * size_t(height); }
+            bool valid() const noexcept { return width >= 4 && height >= 4 && sdf_m.size() == size_t(width) * size_t(height); }
 
             double sample(double x_m, double y_m, double& gx_out, double& gy_out) const noexcept {
-                const double fx = x_m / res_m;
-                const double fy = double(height - 1) - y_m / res_m;
+                const double fx = (x_m - x0_m) / res_m;
+                const double fy = (y0_m - y_m) / res_m;
                 if (!(fx >= 1.0 && fx < double(width - 2) && fy >= 1.0 && fy < double(height - 2))) {
                     gx_out = 0.0;
                     gy_out = 0.0;
@@ -278,10 +336,10 @@ namespace lfs::slam {
                 const int y0 = int(std::floor(fy));
                 const double tx = fx - double(x0);
                 const double ty = fy - double(y0);
-                const double d00 = dist_m[size_t(y0) * size_t(width) + size_t(x0)];
-                const double d10 = dist_m[size_t(y0) * size_t(width) + size_t(x0 + 1)];
-                const double d01 = dist_m[size_t(y0 + 1) * size_t(width) + size_t(x0)];
-                const double d11 = dist_m[size_t(y0 + 1) * size_t(width) + size_t(x0 + 1)];
+                const double d00 = sdf_m[size_t(y0) * size_t(width) + size_t(x0)];
+                const double d10 = sdf_m[size_t(y0) * size_t(width) + size_t(x0 + 1)];
+                const double d01 = sdf_m[size_t(y0 + 1) * size_t(width) + size_t(x0)];
+                const double d11 = sdf_m[size_t(y0 + 1) * size_t(width) + size_t(x0 + 1)];
                 const double d0 = d00 + tx * (d10 - d00);
                 const double d1 = d01 + tx * (d11 - d01);
                 const double val = d0 + ty * (d1 - d0);
@@ -293,73 +351,74 @@ namespace lfs::slam {
             }
         };
 
-        FloorplanField load_floorplan_field(const std::filesystem::path& png_path,
-                                            double resolution_m_per_px,
-                                            bool walls_are_dark) {
+        FloorplanField build_signed_sdf_crop(const FloorplanMask& mask,
+                                             double x_min_m, double x_max_m,
+                                             double y_min_m, double y_max_m,
+                                             double pad_m) {
+            const int c0 = std::clamp(int(std::floor((x_min_m - pad_m) / mask.res_m)), 0, mask.width - 1);
+            const int c1 = std::clamp(int(std::ceil((x_max_m + pad_m) / mask.res_m)), 0, mask.width - 1);
+            const int r0 = std::clamp(mask.height - 1 - int(std::ceil((y_max_m + pad_m) / mask.res_m)), 0, mask.height - 1);
+            const int r1 = std::clamp(mask.height - 1 - int(std::floor((y_min_m - pad_m) / mask.res_m)), 0, mask.height - 1);
+            const int w = std::max(8, c1 - c0 + 1);
+            const int h = std::max(8, r1 - r0 + 1);
+            const int oc = std::min(c0, std::max(0, mask.width - w));
+            const int orow = std::min(r0, std::max(0, mask.height - h));
+            const int cw = std::min(w, mask.width - oc);
+            const int ch = std::min(h, mask.height - orow);
+
+            constexpr size_t kMaxCropPixels = 100'000'000;
+            int ds = 1;
+            while (size_t((cw + ds - 1) / ds) * size_t((ch + ds - 1) / ds) > kMaxCropPixels)
+                ++ds;
+            const int dw = (ds == 1) ? cw : std::max(8, (cw + ds - 1) / ds);
+            const int dh = (ds == 1) ? ch : std::max(8, (ch + ds - 1) / ds);
+            std::vector<uint8_t> crop_wall(size_t(dw) * size_t(dh), 0);
+            if (ds == 1) {
+                for (int y = 0; y < ch; ++y) {
+                    const uint8_t* src = mask.wall.data() + size_t(orow + y) * size_t(mask.width) + size_t(oc);
+                    std::copy_n(src, size_t(cw), crop_wall.data() + size_t(y) * size_t(cw));
+                }
+            } else {
+                for (int y = 0; y < ch; ++y) {
+                    const int dy = std::min(dh - 1, y / ds);
+                    const uint8_t* src = mask.wall.data() + size_t(orow + y) * size_t(mask.width) + size_t(oc);
+                    uint8_t* dst = crop_wall.data() + size_t(dy) * size_t(dw);
+                    for (int x = 0; x < cw; ++x)
+                        if (src[x])
+                            dst[std::min(dw - 1, x / ds)] = 1;
+                }
+            }
             FloorplanField field;
-            auto [img, orig_w, orig_h, comp] = core::load_image(png_path, -1, 0);
-            if (!img || orig_w < 8 || orig_h < 8 || comp < 1) {
-                if (img)
-                    core::free_image(img);
-                return field;
-            }
-            const int ds = (orig_w > 2000 || orig_h > 2000) ? 2 : 1;
-            field.width = (orig_w + ds - 1) / ds;
-            field.height = (orig_h + ds - 1) / ds;
-            field.res_m = resolution_m_per_px * double(ds);
-            const size_t npix = size_t(field.width) * size_t(field.height);
-            field.wall_mask.assign(npix, 0);
+            field.width = dw;
+            field.height = dh;
+            field.res_m = mask.res_m * double(ds);
+            field.x0_m = (double(oc) + 0.5 * double(ds - 1)) * mask.res_m;
+            field.y0_m = (double(mask.height - 1 - orow) - 0.5 * double(ds - 1)) * mask.res_m;
+            field.wall_mask = std::move(crop_wall);
+            const size_t npix = size_t(dw) * size_t(dh);
+            field.sdf_m.resize(npix);
             constexpr float kInf = 1e12f;
-            std::vector<float> fgrid(npix, kInf);
-            for (int y = 0; y < orig_h; ++y) {
-                const int dy = y / ds;
-                for (int x = 0; x < orig_w; ++x) {
-                    const uint8_t px = img[(size_t(y) * size_t(orig_w) + size_t(x)) * size_t(comp)];
-                    const bool is_wall = walls_are_dark ? (px < 128) : (px >= 128);
-                    if (is_wall) {
-                        const size_t idx = size_t(dy) * size_t(field.width) + size_t(x / ds);
-                        field.wall_mask[idx] = 1;
-                        fgrid[idx] = 0.0f;
-                    }
+            {
+                std::vector<float> seed(npix, kInf);
+                for (size_t i = 0; i < npix; ++i)
+                    if (field.wall_mask[i])
+                        seed[i] = 0.0f;
+                std::vector<float> dist_sq;
+                compute_2d_edt_sq(seed, dw, dh, dist_sq);
+                for (size_t i = 0; i < npix; ++i)
+                    field.sdf_m[i] = float(std::max(0.0, std::sqrt(double(dist_sq[i])) - 0.5) * field.res_m);
+            }
+            {
+                std::vector<float> seed(npix, kInf);
+                for (size_t i = 0; i < npix; ++i)
+                    if (!field.wall_mask[i])
+                        seed[i] = 0.0f;
+                std::vector<float> dist_sq;
+                compute_2d_edt_sq(seed, dw, dh, dist_sq);
+                for (size_t i = 0; i < npix; ++i) {
+                    const double d_in = std::max(0.0, std::sqrt(double(dist_sq[i])) - 0.5) * field.res_m;
+                    field.sdf_m[i] = float(double(field.sdf_m[i]) - d_in);
                 }
-            }
-            core::free_image(img);
-
-            // Wall boundary pixels (wall adjacent to free space) avoid interior wall-thickness deadzones.
-            for (int y = 0; y < field.height; ++y) {
-                for (int x = 0; x < field.width; ++x) {
-                    const size_t idx = size_t(y) * size_t(field.width) + size_t(x);
-                    if (!field.wall_mask[idx])
-                        continue;
-                    bool adj_free = (x == 0 || y == 0 || x + 1 == field.width || y + 1 == field.height);
-                    if (!adj_free) {
-                        adj_free = !field.wall_mask[idx - 1] || !field.wall_mask[idx + 1] ||
-                                   !field.wall_mask[idx - size_t(field.width)] ||
-                                   !field.wall_mask[idx + size_t(field.width)];
-                    }
-                    fgrid[idx] = adj_free ? 0.0f : kInf;
-                }
-            }
-
-            std::vector<float> tmp(npix, kInf);
-            std::vector<float> col_in(size_t(field.height)), col_out(size_t(field.height));
-            std::vector<int> v;
-            std::vector<float> z;
-            for (int x = 0; x < field.width; ++x) {
-                for (int y = 0; y < field.height; ++y)
-                    col_in[size_t(y)] = fgrid[size_t(y) * size_t(field.width) + size_t(x)];
-                edt_1d(col_in.data(), col_out.data(), field.height, v, z);
-                for (int y = 0; y < field.height; ++y)
-                    tmp[size_t(y) * size_t(field.width) + size_t(x)] = col_out[size_t(y)];
-            }
-            field.dist_m.resize(npix);
-            std::vector<float> row_out(size_t(field.width));
-            for (int y = 0; y < field.height; ++y) {
-                const float* row_in = tmp.data() + size_t(y) * size_t(field.width);
-                edt_1d(row_in, row_out.data(), field.width, v, z);
-                for (int x = 0; x < field.width; ++x)
-                    field.dist_m[size_t(y) * size_t(field.width) + size_t(x)] =
-                        std::sqrt(std::max(0.0f, row_out[size_t(x)])) * float(field.res_m);
             }
             return field;
         }
@@ -1150,16 +1209,17 @@ namespace lfs::slam {
         std::span<const std::array<double, 3>> landmarks_zup,
         std::span<const int> landmark_track_lengths,
         const ViPoseStamped& floorplan_init_pose,
-        const FloorplanLocalizationOptions& options) {
+        const FloorplanLocalizationOptions& options,
+        std::span<const std::array<double, 2>> landmark_view_dirs_zup) {
         FloorplanLocalizationResult result;
         if (metric_zup_poses.size() < 2)
             return result;
 
-        const auto field = load_floorplan_field(floorplan_png, options.resolution_m_per_px, options.walls_are_dark);
-        if (!field.valid())
+        const auto mask = load_floorplan_mask(floorplan_png, options.resolution_m_per_px, options.walls_are_dark);
+        if (!mask.valid())
             return result;
 
-        // 1. Find trajectory pose at floorplan_init_pose timestamp.
+        // 1. Interpolate trajectory pose at floorplan_init_pose timestamp.
         const double t_init = double(floorplan_init_pose.timestamp_ns) * 1e-9;
         auto it = std::lower_bound(metric_zup_poses.begin(), metric_zup_poses.end(), t_init,
                                    [](const TumPose& p, double t) { return p.timestamp_s < t; });
@@ -1182,12 +1242,11 @@ namespace lfs::slam {
         const Eigen::Matrix3d R_fp_init = q_fp_init.normalized().toRotationMatrix();
         const Eigen::Vector3d p_fp_init = to_vec3(floorplan_init_pose.position);
 
-        // Extract yaw around +Z from R_fp_init * R_slam_init^T.
         const Eigen::Matrix3d R_delta = R_fp_init * R_slam_init.transpose();
         const double yaw0 = std::atan2(R_delta(1, 0), R_delta(0, 0));
         const double z_offset = p_fp_init.z() - p_slam_init.z();
 
-        // 2. Extract vertical architectural wall/column cells from sparse 3D landmarks.
+        // 2. Data-driven floor & ceiling height band from landmark Z histogram.
         double z_cam_med = 0.0;
         {
             std::vector<double> zs;
@@ -1197,303 +1256,670 @@ namespace lfs::slam {
             z_cam_med = median_of(std::move(zs));
         }
 
-        struct CellStat {
-            double sx = 0.0;
-            double sy = 0.0;
-            double zmin = 1e9;
-            double zmax = -1e9;
-            int count = 0;
+        double z_band_lo = z_cam_med - 0.85;
+        double z_band_hi = z_cam_med + 0.85;
+        {
+            constexpr double kBin = 0.05;
+            const double lo_min = z_cam_med - 2.30, lo_max = z_cam_med - 0.60;
+            const double mid_min = z_cam_med - 0.50, mid_max = z_cam_med + 0.40;
+            const double hi_min = z_cam_med + 0.50, hi_max = z_cam_med + 2.80;
+            const int n_lo = std::max(1, int(std::ceil((lo_max - lo_min) / kBin)));
+            const int n_mid = std::max(1, int(std::ceil((mid_max - mid_min) / kBin)));
+            const int n_hi = std::max(1, int(std::ceil((hi_max - hi_min) / kBin)));
+            std::vector<int> h_lo(size_t(n_lo), 0), h_mid(size_t(n_mid), 0), h_hi(size_t(n_hi), 0);
+            size_t cnt_lo = 0, cnt_hi = 0;
+            for (const auto& pt : landmarks_zup) {
+                if (!std::isfinite(pt[2]))
+                    continue;
+                if (pt[2] > lo_min && pt[2] < lo_max) {
+                    const int b = std::clamp(int(std::floor((pt[2] - lo_min) / kBin)), 0, n_lo - 1);
+                    ++h_lo[size_t(b)];
+                    ++cnt_lo;
+                } else if (pt[2] >= mid_min && pt[2] <= mid_max) {
+                    const int b = std::clamp(int(std::floor((pt[2] - mid_min) / kBin)), 0, n_mid - 1);
+                    ++h_mid[size_t(b)];
+                } else if (pt[2] > hi_min && pt[2] < hi_max) {
+                    const int b = std::clamp(int(std::floor((pt[2] - hi_min) / kBin)), 0, n_hi - 1);
+                    ++h_hi[size_t(b)];
+                    ++cnt_hi;
+                }
+            }
+            std::vector<double> mid_nz;
+            mid_nz.reserve(h_mid.size());
+            for (const int c : h_mid)
+                if (c > 0)
+                    mid_nz.push_back(double(c));
+            const double wall_ref = mid_nz.empty() ? 0.0 : median_of(std::move(mid_nz));
+
+            double z_floor = z_cam_med - 1.35;
+            double z_ceil = z_cam_med + 1.25;
+            if (cnt_lo > 200) {
+                std::vector<double> vals(h_lo.begin(), h_lo.end());
+                const double med = median_of(std::move(vals));
+                const auto peak = std::max_element(h_lo.begin(), h_lo.end());
+                if (*peak > 3.0 * (med + 1e-9) && *peak > 2.5 * wall_ref)
+                    z_floor = lo_min + (double(std::distance(h_lo.begin(), peak)) + 0.5) * kBin;
+            }
+            if (cnt_hi > 200) {
+                std::vector<double> vals(h_hi.begin(), h_hi.end());
+                const double med = median_of(std::move(vals));
+                const auto peak = std::max_element(h_hi.begin(), h_hi.end());
+                if (*peak > 3.0 * (med + 1e-9) && *peak > 2.5 * wall_ref)
+                    z_ceil = hi_min + (double(std::distance(h_hi.begin(), peak)) + 0.5) * kBin;
+            }
+            if ((z_ceil - 0.30) - (z_floor + 0.30) >= 0.70) {
+                z_band_lo = z_floor + 0.30;
+                z_band_hi = z_ceil - 0.30;
+            }
+        }
+
+        // Subsample trajectory XY for fallback viewing directions and bounding box.
+        std::vector<Eigen::Vector2d> traj_xy_sub;
+        const size_t t_stride = std::max<size_t>(1, metric_zup_poses.size() / 200);
+        for (size_t i = 0; i < metric_zup_poses.size(); i += t_stride)
+            traj_xy_sub.emplace_back(metric_zup_poses[i].position[0], metric_zup_poses[i].position[1]);
+
+        struct EvidencePoint {
+            Eigen::Vector2d xy;
+            Eigen::Vector2d nrm; // unit outward normal for surfels, or unit observing ray direction for cells
+            double weight = 1.0;
+            bool has_normal = false;
         };
-        struct WallPt {
-            double lx = 0.0;
-            double ly = 0.0;
-            double w = 1.0;
+
+        auto pack_key = [](int64_t gx, int64_t gy) noexcept -> int64_t {
+            return (gx << 32) ^ (gy & 0xFFFFFFFFLL);
         };
-        const double cell_sz = std::max(0.04, options.wall_cell_size_m);
-        auto extract_wall_cells = [&](double min_span, int min_pts, int min_track) {
-            std::unordered_map<int64_t, CellStat> cells;
+
+        const bool have_view_dirs = (landmark_view_dirs_zup.size() == landmarks_zup.size());
+        struct BandLm {
+            Eigen::Vector3d p;
+            Eigen::Vector2d cam_dir;
+        };
+        auto gather_band = [&](int min_track) {
+            std::vector<BandLm> out;
+            out.reserve(landmarks_zup.size() / 2 + 16);
             for (size_t i = 0; i < landmarks_zup.size(); ++i) {
                 if (i < landmark_track_lengths.size() && landmark_track_lengths[i] < min_track)
                     continue;
-                const auto& p = landmarks_zup[i];
-                if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]))
+                const auto& pt = landmarks_zup[i];
+                if (!std::isfinite(pt[0]) || !std::isfinite(pt[1]) || !std::isfinite(pt[2]))
                     continue;
-                // Restrict to structural wall height band (exclude floor clutter & ceiling fixtures).
-                const double dz = p[2] - z_cam_med;
-                if (dz < -0.65 || dz > 1.45)
+                if (pt[2] <= z_band_lo || pt[2] >= z_band_hi)
                     continue;
-                const int gx = int(std::floor((p[0] - p_slam_init.x()) / cell_sz));
-                const int gy = int(std::floor((p[1] - p_slam_init.y()) / cell_sz));
-                if (std::abs(gx) > 3000 || std::abs(gy) > 3000)
-                    continue;
-                const int64_t key = (int64_t(gx) << 32) ^ (int64_t(gy) & 0xFFFFFFFFLL);
-                auto& st = cells[key];
-                st.sx += p[0] - p_slam_init.x();
-                st.sy += p[1] - p_slam_init.y();
-                st.zmin = std::min(st.zmin, p[2]);
-                st.zmax = std::max(st.zmax, p[2]);
-                ++st.count;
-            }
-            std::vector<WallPt> out;
-            out.reserve(cells.size() / 4 + 16);
-            for (const auto& [key, st] : cells) {
-                (void)key;
-                if (st.count >= min_pts && (st.zmax - st.zmin) >= min_span)
-                    out.push_back({st.sx / double(st.count), st.sy / double(st.count), 1.0});
+                Eigen::Vector2d cdir = Eigen::Vector2d::Zero();
+                bool got_dir = false;
+                if (have_view_dirs && std::isfinite(landmark_view_dirs_zup[i][0]) &&
+                    std::isfinite(landmark_view_dirs_zup[i][1])) {
+                    cdir = Eigen::Vector2d(landmark_view_dirs_zup[i][0], landmark_view_dirs_zup[i][1]);
+                    const double cn = cdir.norm();
+                    if (cn > 1e-4) {
+                        cdir /= cn;
+                        got_dir = true;
+                    }
+                }
+                if (!got_dir) {
+                    double best_d2 = std::numeric_limits<double>::infinity();
+                    Eigen::Vector2d cxy = traj_xy_sub.front();
+                    for (const auto& tpt : traj_xy_sub) {
+                        const double d2 = (tpt.x() - pt[0]) * (tpt.x() - pt[0]) + (tpt.y() - pt[1]) * (tpt.y() - pt[1]);
+                        if (d2 < best_d2) {
+                            best_d2 = d2;
+                            cxy = tpt;
+                        }
+                    }
+                    cdir = cxy - Eigen::Vector2d(pt[0], pt[1]);
+                    const double cn = cdir.norm();
+                    if (cn > 1e-4)
+                        cdir /= cn;
+                }
+                out.push_back({Eigen::Vector3d(pt[0], pt[1], pt[2]), cdir});
             }
             return out;
         };
 
-        std::vector<WallPt> walls =
-            extract_wall_cells(options.min_vertical_span_m, 3, options.min_landmark_track_length);
-        if (walls.size() < 200) {
-            walls = extract_wall_cells(0.35, 2, std::max(2, options.min_landmark_track_length - 1));
-        }
-        std::sort(walls.begin(), walls.end(), [](const WallPt& a, const WallPt& b) {
-            return (a.lx != b.lx) ? (a.lx < b.lx) : (a.ly < b.ly);
-        });
-        if (walls.size() > 8000) {
-            std::vector<WallPt> sub;
-            sub.reserve(8000);
-            const double step = double(walls.size()) / 8000.0;
-            for (size_t i = 0; i < 8000; ++i)
-                sub.push_back(walls[size_t(double(i) * step)]);
-            walls = std::move(sub);
-        }
-        result.wall_cells_used = walls.size();
+        const double cell_sz = std::max(0.04, options.wall_cell_size_m);
+        auto extract_evidence = [&](int min_track, double min_span, int min_z_bins, size_t& surfels_out,
+                                    size_t& cells_out) {
+            auto band = gather_band(min_track);
+            std::vector<EvidencePoint> ev;
+            surfels_out = 0;
+            cells_out = 0;
+            if (band.empty())
+                return ev;
+            std::sort(band.begin(), band.end(), [](const BandLm& a, const BandLm& b) {
+                if (a.p.x() != b.p.x())
+                    return a.p.x() < b.p.x();
+                if (a.p.y() != b.p.y())
+                    return a.p.y() < b.p.y();
+                if (a.p.z() != b.p.z())
+                    return a.p.z() < b.p.z();
+                if (a.cam_dir.x() != b.cam_dir.x())
+                    return a.cam_dir.x() < b.cam_dir.x();
+                return a.cam_dir.y() < b.cam_dir.y();
+            });
 
-        std::vector<Eigen::Vector2d> traj_local;
-        const size_t traj_stride = std::max<size_t>(1, metric_zup_poses.size() / 150);
-        for (size_t i = 0; i < metric_zup_poses.size(); i += traj_stride) {
-            traj_local.emplace_back(metric_zup_poses[i].position[0] - p_slam_init.x(),
-                                    metric_zup_poses[i].position[1] - p_slam_init.y());
-        }
-
-        double dx = 0.0, dy = 0.0, dyaw = 0.0, ds = 0.0;
-        auto eval_wall_median = [&](double d_x, double d_y, double d_yaw, double d_s) {
-            if (walls.empty())
-                return 0.0;
-            const double c = std::cos(yaw0 + d_yaw);
-            const double s = std::sin(yaw0 + d_yaw);
-            const double sc = 1.0 + d_s;
-            std::vector<double> dists;
-            dists.reserve(walls.size());
-            double gx = 0.0, gy = 0.0;
-            for (const auto& wp : walls) {
-                const double wx = p_fp_init.x() + d_x + sc * (c * wp.lx - s * wp.ly);
-                const double wy = p_fp_init.y() + d_y + sc * (s * wp.lx + c * wp.ly);
-                dists.push_back(field.sample(wx, wy, gx, gy));
+            // 2a. Oriented vertical wall surfels via 5 cm voxel centroids + 25 cm neighborhood PCA.
+            {
+                struct SurfelCell {
+                    double sx = 0.0, sy = 0.0;
+                    int cnt = 0;
+                };
+                std::unordered_map<int64_t, SurfelCell> cell5;
+                cell5.reserve(band.size() / 4 + 16);
+                std::unordered_map<int64_t, std::vector<size_t>> hash25;
+                hash25.reserve(band.size() / 8 + 16);
+                for (size_t i = 0; i < band.size(); ++i) {
+                    const double x = band[i].p.x(), y = band[i].p.y();
+                    const int64_t k5 = pack_key(int64_t(std::floor(x / 0.05)), int64_t(std::floor(y / 0.05)));
+                    auto& c = cell5[k5];
+                    c.sx += x;
+                    c.sy += y;
+                    ++c.cnt;
+                    const int64_t k25 = pack_key(int64_t(std::floor(x / 0.25)), int64_t(std::floor(y / 0.25)));
+                    hash25[k25].push_back(i);
+                }
+                constexpr double kRad2 = 0.25 * 0.25;
+                for (const auto& [k5, cell] : cell5) {
+                    (void)k5;
+                    const Eigen::Vector2d cen(cell.sx / double(cell.cnt), cell.sy / double(cell.cnt));
+                    const int64_t bx = int64_t(std::floor(cen.x() / 0.25));
+                    const int64_t by = int64_t(std::floor(cen.y() / 0.25));
+                    double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0, syy = 0.0;
+                    double cdx = 0.0, cdy = 0.0;
+                    double zmin = 1e9, zmax = -1e9;
+                    int n = 0;
+                    for (int64_t dxi = -1; dxi <= 1; ++dxi) {
+                        for (int64_t dyi = -1; dyi <= 1; ++dyi) {
+                            const auto hit = hash25.find(pack_key(bx + dxi, by + dyi));
+                            if (hit == hash25.end())
+                                continue;
+                            for (const size_t idx : hit->second) {
+                                const auto& bl = band[idx];
+                                const double rx = bl.p.x() - cen.x();
+                                const double ry = bl.p.y() - cen.y();
+                                if (rx * rx + ry * ry > kRad2)
+                                    continue;
+                                sx += bl.p.x();
+                                sy += bl.p.y();
+                                sxx += bl.p.x() * bl.p.x();
+                                sxy += bl.p.x() * bl.p.y();
+                                syy += bl.p.y() * bl.p.y();
+                                cdx += bl.cam_dir.x();
+                                cdy += bl.cam_dir.y();
+                                zmin = std::min(zmin, bl.p.z());
+                                zmax = std::max(zmax, bl.p.z());
+                                ++n;
+                            }
+                        }
+                    }
+                    if (n < 10 || (zmax - zmin) < 0.75)
+                        continue;
+                    const double inv_n = 1.0 / double(n);
+                    const double inv_nm1 = 1.0 / double(n - 1);
+                    const double mx = sx * inv_n, my = sy * inv_n;
+                    const double cxx = (sxx - double(n) * mx * mx) * inv_nm1;
+                    const double cxy = (sxy - double(n) * mx * my) * inv_nm1;
+                    const double cyy = (syy - double(n) * my * my) * inv_nm1;
+                    const double tr = cxx + cyy;
+                    const double diff = cxx - cyy;
+                    const double disc = std::sqrt(std::max(0.0, diff * diff + 4.0 * cxy * cxy));
+                    const double ev0 = std::max(0.0, 0.5 * (tr - disc));
+                    const double ev1 = std::max(0.0, 0.5 * (tr + disc));
+                    if (!std::isfinite(ev0) || !std::isfinite(ev1) || std::sqrt(ev0) > 0.030 || std::sqrt(ev1) < 0.08)
+                        continue;
+                    Eigen::Vector2d n_vec;
+                    if (std::abs(cxy) > 1e-12)
+                        n_vec = Eigen::Vector2d(cxy, ev0 - cxx);
+                    else
+                        n_vec = (cxx <= cyy) ? Eigen::Vector2d(1.0, 0.0) : Eigen::Vector2d(0.0, 1.0);
+                    const double nn = n_vec.norm();
+                    if (!(nn > 1e-12))
+                        continue;
+                    n_vec /= nn;
+                    const Eigen::Vector2d t_vec(-n_vec.y(), n_vec.x());
+                    const Eigen::Vector2d cd(cdx * inv_n, cdy * inv_n);
+                    const double cn = cd.norm();
+                    if (!(cn > 1e-6))
+                        continue;
+                    if (n_vec.dot(cd) < 0.0)
+                        n_vec = -n_vec;
+                    if (n_vec.dot(cd) / cn < 0.20)
+                        continue;
+                    const Eigen::Vector2d mu(mx, my);
+                    const Eigen::Vector2d proj = mu + ((cen - mu).dot(t_vec)) * t_vec;
+                    ev.push_back({proj, n_vec, 2.5, true});
+                    ++surfels_out;
+                }
             }
-            return median_of(std::move(dists));
+
+            // 2b. Vertical-span cells inside clean height band for full building coverage.
+            {
+                struct VCell {
+                    double z_min = 1e9, z_max = -1e9;
+                    double sx = 0.0, sy = 0.0, cdx = 0.0, cdy = 0.0;
+                    uint32_t z_mask = 0;
+                    int count = 0;
+                };
+                std::unordered_map<int64_t, VCell> grid;
+                grid.reserve(band.size() / 4 + 16);
+                const double inv_v = 1.0 / cell_sz;
+                for (const auto& bl : band) {
+                    const int64_t k = pack_key(int64_t(std::floor(bl.p.x() * inv_v)),
+                                               int64_t(std::floor(bl.p.y() * inv_v)));
+                    auto& c = grid[k];
+                    c.z_min = std::min(c.z_min, bl.p.z());
+                    c.z_max = std::max(c.z_max, bl.p.z());
+                    c.sx += bl.p.x();
+                    c.sy += bl.p.y();
+                    c.cdx += bl.cam_dir.x();
+                    c.cdy += bl.cam_dir.y();
+                    const int zb = std::clamp(int(std::floor((bl.p.z() - z_band_lo) / 0.20)), 0, 31);
+                    c.z_mask |= (uint32_t(1) << unsigned(zb));
+                    ++c.count;
+                }
+                for (const auto& [k, c] : grid) {
+                    (void)k;
+                    const int n_bins = std::popcount(c.z_mask);
+                    if (n_bins < min_z_bins || (c.z_max - c.z_min) < min_span)
+                        continue;
+                    Eigen::Vector2d cdir(c.cdx, c.cdy);
+                    const double cn = cdir.norm();
+                    if (cn > 1e-6)
+                        cdir /= cn;
+                    else
+                        cdir = Eigen::Vector2d::Zero();
+                    ev.push_back({Eigen::Vector2d(c.sx / double(c.count), c.sy / double(c.count)), cdir, 0.5, false});
+                    ++cells_out;
+                }
+            }
+
+            // 2c. Spatial density equalization across 0.50 m building tiles.
+            std::unordered_map<int64_t, int> tile_cnt;
+            tile_cnt.reserve(ev.size() / 2 + 16);
+            for (const auto& e : ev) {
+                const int64_t tk = pack_key(int64_t(std::floor(e.xy.x() / 0.50)),
+                                            int64_t(std::floor(e.xy.y() / 0.50)));
+                ++tile_cnt[tk];
+            }
+            for (auto& e : ev) {
+                const int64_t tk = pack_key(int64_t(std::floor(e.xy.x() / 0.50)),
+                                            int64_t(std::floor(e.xy.y() / 0.50)));
+                e.weight /= std::pow(std::max(1.0, double(tile_cnt[tk])), 0.8);
+            }
+
+            std::sort(ev.begin(), ev.end(), [](const EvidencePoint& a, const EvidencePoint& b) {
+                if (a.xy.x() != b.xy.x())
+                    return a.xy.x() < b.xy.x();
+                if (a.xy.y() != b.xy.y())
+                    return a.xy.y() < b.xy.y();
+                if (a.has_normal != b.has_normal)
+                    return a.has_normal < b.has_normal;
+                if (a.nrm.x() != b.nrm.x())
+                    return a.nrm.x() < b.nrm.x();
+                if (a.nrm.y() != b.nrm.y())
+                    return a.nrm.y() < b.nrm.y();
+                return a.weight < b.weight;
+            });
+            return ev;
         };
-        result.initial_wall_median_m = eval_wall_median(0.0, 0.0, 0.0, 0.0);
-        if (walls.size() < 30) {
-            // Insufficient architectural wall cells to verify or refine floorplan alignment.
-            return result;
+
+        size_t surfels_used = 0, cells_used = 0;
+        std::vector<EvidencePoint> evidence =
+            extract_evidence(options.min_landmark_track_length, options.min_vertical_span_m, 3, surfels_used, cells_used);
+        if (evidence.size() < 120) {
+            evidence = extract_evidence(std::max(2, options.min_landmark_track_length - 1), 0.35, 2, surfels_used, cells_used);
         }
+        result.wall_cells_used = evidence.size();
+        result.surfels_used = surfels_used;
+        if (evidence.size() < 30)
+            return result;
 
-        const double max_wx = double(field.width - 1) * field.res_m;
-        const double max_wy = double(field.height - 1) * field.res_m;
-        const double n_eff = std::max(4.0, 0.015 * double(walls.size()));
-        const double w_xy = n_eff / (0.20 * 0.20);
-        const double w_yaw = n_eff / (0.045 * 0.045);
-        const double w_sc = n_eff / (0.025 * 0.025);
-        const double w_traj_cell =
-            (double(walls.size()) / double(std::max<size_t>(1, traj_local.size()))) * 25.0;
-        constexpr double kMaxWallDist = 1.5;
-        constexpr double kTrajClearance = 0.12;
+        // 3. Build cropped full-resolution signed distance field around mapped extent.
+        const Eigen::Vector2d piv_slam(p_slam_init.x(), p_slam_init.y());
+        const Eigen::Vector2d pm0(p_fp_init.x(), p_fp_init.y());
+        const double c0 = std::cos(yaw0), s0 = std::sin(yaw0);
+        Eigen::Matrix2d R0;
+        R0 << c0, -s0, s0, c0;
+        double x_min = pm0.x(), x_max = pm0.x(), y_min = pm0.y(), y_max = pm0.y();
+        for (const auto& pt : traj_xy_sub) {
+            const Eigen::Vector2d mp = pm0 + R0 * (pt - piv_slam);
+            x_min = std::min(x_min, mp.x());
+            x_max = std::max(x_max, mp.x());
+            y_min = std::min(y_min, mp.y());
+            y_max = std::max(y_max, mp.y());
+        }
+        for (const auto& e : evidence) {
+            const Eigen::Vector2d mp = pm0 + R0 * (e.xy - piv_slam);
+            x_min = std::min(x_min, mp.x());
+            x_max = std::max(x_max, mp.x());
+            y_min = std::min(y_min, mp.y());
+            y_max = std::max(y_max, mp.y());
+        }
+        const auto field = build_signed_sdf_crop(mask, x_min, x_max, y_min, y_max, 6.0);
+        if (!field.valid())
+            return result;
 
-        // Unified objective shared verbatim between coarse search, LM normal equations, and step acceptance.
-        auto eval_unified_objective = [&](double d_x, double d_y, double d_yaw, double d_s,
-                                          double sigma, size_t wall_stride) -> double {
-            const double c = std::cos(yaw0 + d_yaw);
-            const double s = std::sin(yaw0 + d_yaw);
-            const double sc = 1.0 + d_s;
-            const double inv_sig2 = 1.0 / (sigma * sigma);
-            const double cap_cost = 0.5 * std::log1p(kMaxWallDist * kMaxWallDist * inv_sig2);
-            double wall_cost = 0.0;
-            size_t cnt = 0;
+        // Weighted evidence centroid decouples translation from yaw and scale.
+        Eigen::Vector2d cen_slam = Eigen::Vector2d::Zero();
+        double total_w = 0.0;
+        for (const auto& e : evidence) {
+            cen_slam += e.weight * e.xy;
+            total_w += e.weight;
+        }
+        if (total_w > 0.0)
+            cen_slam /= total_w;
+        else
+            cen_slam = piv_slam;
+
+        const Eigen::Vector2d cm0 = pm0 + R0 * (cen_slam - piv_slam);
+
+        auto tf_pt = [&](const Eigen::Matrix<double, 5, 1>& xv, const Eigen::Vector2d& p) -> Eigen::Vector2d {
+            const double th = yaw0 + xv[2];
+            const double ct = std::cos(th), st = std::sin(th);
+            const double sc = std::exp(xv[3]);
+            const Eigen::Vector2d q = p - cen_slam;
+            return cm0 + xv.head<2>() + sc * Eigen::Vector2d(ct * q.x() - st * q.y(), st * q.x() + ct * q.y());
+        };
+
+        auto eval_wall_med = [&](const Eigen::Matrix<double, 5, 1>& xv) {
+            std::vector<double> ds;
+            ds.reserve(evidence.size());
             double gx = 0.0, gy = 0.0;
-            for (size_t i = 0; i < walls.size(); i += wall_stride) {
-                const auto& wp = walls[i];
-                const double wx = p_fp_init.x() + d_x + sc * (c * wp.lx - s * wp.ly);
-                const double wy = p_fp_init.y() + d_y + sc * (s * wp.lx + c * wp.ly);
-                if (wx < 0.0 || wy < 0.0 || wx >= max_wx || wy >= max_wy) {
-                    wall_cost += cap_cost;
+            for (const auto& e : evidence) {
+                const Eigen::Vector2d xm = tf_pt(xv, e.xy);
+                ds.push_back(std::abs(field.sample(xm.x(), xm.y(), gx, gy) - xv[4]));
+            }
+            return median_of(std::move(ds));
+        };
+        result.initial_wall_median_m = eval_wall_med(Eigen::Matrix<double, 5, 1>::Zero());
+
+        const double n_eff = std::max(10.0, total_w);
+        const double init_weight = std::min(20.0, 0.10 * n_eff);
+        constexpr double kInitSigXY = 0.06;
+        constexpr double kInitSigYaw = 0.025;
+        constexpr double kInitCauchy = 2.5;
+        const Eigen::Matrix<double, 5, 1> sig_prior(0.20, 0.20, 0.05, 0.025, 0.05);
+
+        auto eval_cost_only = [&](const Eigen::Matrix<double, 5, 1>& xv, double sig, size_t stride,
+                                  bool apply_init) -> double {
+            const double th = yaw0 + xv[2];
+            const double ct = std::cos(th), st = std::sin(th);
+            const double sc = std::exp(xv[3]);
+            const double inv_s2 = 1.0 / (sig * sig);
+            const double k_in = 2.0 * sig;
+            double cost = 0.0;
+            double gx = 0.0, gy = 0.0;
+            for (size_t i = 0; i < evidence.size(); i += stride) {
+                const auto& e = evidence[i];
+                const Eigen::Vector2d q = e.xy - cen_slam;
+                const double yx = sc * (ct * q.x() - st * q.y());
+                const double yy = sc * (st * q.x() + ct * q.y());
+                const double mx = cm0.x() + xv[0] + yx;
+                const double my = cm0.y() + xv[1] + yy;
+                const double phi = std::clamp(field.sample(mx, my, gx, gy), -0.5, 1.5);
+                const double gnorm = std::max(1e-6, std::hypot(gx, gy));
+                const double nmx = ct * e.nrm.x() - st * e.nrm.y();
+                const double nmy = st * e.nrm.x() + ct * e.nrm.y();
+                const double align = (nmx * gx + nmy * gy) / gnorm;
+                double gw = 1.0;
+                if (e.has_normal) {
+                    const double u = std::clamp((align - 0.70) / 0.24, 0.0, 1.0);
+                    gw = u * u;
+                } else if (e.nrm.squaredNorm() > 0.25) {
+                    gw = (align > -0.1) ? 1.0 : 0.10;
+                }
+                const double r = phi - xv[4];
+                double rho = 0.0;
+                if (r >= 0.0) {
+                    rho = 0.5 * sig * sig * std::log1p(r * r * inv_s2);
                 } else {
-                    const double dist = std::min(kMaxWallDist, field.sample(wx, wy, gx, gy));
-                    wall_cost += 0.5 * std::log1p(dist * dist * inv_sig2);
+                    const double a = -r;
+                    rho = (a <= k_in) ? (0.5 * a * a) : (k_in * (a - 0.5 * k_in));
                 }
-                ++cnt;
+                cost += e.weight * gw * rho;
             }
-            const double wall_scale = double(walls.size()) / double(std::max<size_t>(1, cnt));
-            double cost = wall_cost * wall_scale;
-            for (const auto& pt : traj_local) {
-                const double wx = p_fp_init.x() + d_x + sc * (c * pt.x() - s * pt.y());
-                const double wy = p_fp_init.y() + d_y + sc * (s * pt.x() + c * pt.y());
-                if (wx < 0.0 || wy < 0.0 || wx >= max_wx || wy >= max_wy)
-                    continue;
-                const double dist = field.sample(wx, wy, gx, gy);
-                if (dist < kTrajClearance) {
-                    const double pen = kTrajClearance - dist;
-                    cost += 0.5 * w_traj_cell * pen * pen;
-                }
+            if (stride > 1)
+                cost *= double(stride);
+            const double w_sc = (0.005 * n_eff * sig * sig) / (sig_prior[3] * sig_prior[3]);
+            const double w_dl = (0.005 * n_eff * sig * sig) / (sig_prior[4] * sig_prior[4]);
+            cost += 0.5 * (w_sc * xv[3] * xv[3] + w_dl * xv[4] * xv[4]);
+            if (apply_init && init_weight > 0.0) {
+                const double sig_eff = std::min(sig, 0.05);
+                const Eigen::Vector2d perr = tf_pt(xv, piv_slam) - pm0;
+                const double d_xy = std::hypot(perr.x(), perr.y()) / kInitSigXY;
+                const double d_yw = std::abs(xv[2]) / kInitSigYaw;
+                const double c2 = kInitCauchy * kInitCauchy;
+                cost += init_weight * sig_eff * sig_eff * 0.5 * c2 *
+                        (std::log1p((d_xy * d_xy) / c2) + std::log1p((d_yw * d_yw) / c2));
             }
-            cost += 0.5 * w_xy * (d_x * d_x + d_y * d_y);
-            cost += 0.5 * w_yaw * (d_yaw * d_yaw);
-            if (options.optimize_scale)
-                cost += 0.5 * w_sc * (d_s * d_s);
             return cost;
         };
 
-        const size_t coarse_stride = std::max<size_t>(1, walls.size() / 1500);
-        double best_cost = eval_unified_objective(0.0, 0.0, 0.0, 0.0, 0.25, coarse_stride);
-        for (int iy = -5; iy <= 5; ++iy) {
-            const double cand_yaw = double(iy) * (0.75 * std::numbers::pi / 180.0);
-            for (int ix = -3; ix <= 3; ++ix) {
-                const double cand_x = double(ix) * 0.12;
-                for (int iz = -3; iz <= 3; ++iz) {
-                    const double cand_y = double(iz) * 0.12;
-                    const double cval = eval_unified_objective(cand_x, cand_y, cand_yaw, 0.0, 0.25, coarse_stride);
-                    if (cval < best_cost) {
-                        best_cost = cval;
-                        dx = cand_x;
-                        dy = cand_y;
-                        dyaw = cand_yaw;
+        // 4. Coarse local grid search around supplied initial pose.
+        Eigen::Matrix<double, 5, 1> x = Eigen::Matrix<double, 5, 1>::Zero();
+        {
+            const size_t step = std::max<size_t>(1, evidence.size() / 1200);
+            double best_c = eval_cost_only(x, 0.25, step, false);
+            for (int iy = -5; iy <= 5; ++iy) {
+                const double cand_yaw = double(iy) * (0.75 * std::numbers::pi / 180.0);
+                for (int ix = -3; ix <= 3; ++ix) {
+                    const double cand_x = double(ix) * 0.12;
+                    for (int jy = -3; jy <= 3; ++jy) {
+                        const double cand_y = double(jy) * 0.12;
+                        Eigen::Matrix<double, 5, 1> cand;
+                        cand << cand_x, cand_y, cand_yaw, 0.0, 0.0;
+                        const double cval = eval_cost_only(cand, 0.25, step, false);
+                        if (cval < best_c) {
+                            best_c = cval;
+                            x = cand;
+                        }
                     }
                 }
             }
         }
 
-        // Coarse-to-fine 3-stage Cauchy LM with matched objective and per-stage damping reset.
-        const std::array<double, 3> stages = {
-            std::max(0.30, options.wall_sigma_m * 5.0),
-            std::max(0.14, options.wall_sigma_m * 2.3),
-            std::max(0.03, options.wall_sigma_m)};
-
-        for (const double sigma : stages) {
-            double lambda = 1e-2;
-            const double inv_sig2 = 1.0 / (sigma * sigma);
-            double cur_obj = eval_unified_objective(dx, dy, dyaw, ds, sigma, 1);
-            for (int iter = 0; iter < 15; ++iter) {
-                const double c = std::cos(yaw0 + dyaw);
-                const double s = std::sin(yaw0 + dyaw);
-                const double sc = 1.0 + ds;
-                Eigen::Matrix4d H = Eigen::Matrix4d::Zero();
-                Eigen::Vector4d g = Eigen::Vector4d::Zero();
-
-                for (const auto& wp : walls) {
-                    const double rx = c * wp.lx - s * wp.ly;
-                    const double ry = s * wp.lx + c * wp.ly;
-                    const double wx = p_fp_init.x() + dx + sc * rx;
-                    const double wy = p_fp_init.y() + dy + sc * ry;
-                    if (wx < 0.0 || wy < 0.0 || wx >= max_wx || wy >= max_wy)
-                        continue;
-                    double gx = 0.0, gy = 0.0;
-                    const double dist = field.sample(wx, wy, gx, gy);
-                    if (dist >= kMaxWallDist)
-                        continue;
-                    const double w_cauchy = inv_sig2 / (1.0 + dist * dist * inv_sig2);
-                    Eigen::Vector4d J;
+        // 5. Coarse-to-fine 4-stage signed-SDF LM with front-face normal gating and wall standoff.
+        const std::array<double, 4> sigmas = {0.30, 0.12, 0.05, 0.03};
+        for (const double sig : sigmas) {
+            const bool apply_init = (init_weight > 0.0 && sig <= 0.15);
+            const double inv_s2 = 1.0 / (sig * sig);
+            const double k_in = 2.0 * sig;
+            double lam = 1e-3;
+            for (int it_lm = 0; it_lm < 25; ++it_lm) {
+                const double th = yaw0 + x[2];
+                const double ct = std::cos(th), st = std::sin(th);
+                const double sc = std::exp(x[3]);
+                Eigen::Matrix<double, 5, 5> H = Eigen::Matrix<double, 5, 5>::Zero();
+                Eigen::Matrix<double, 5, 1> b = Eigen::Matrix<double, 5, 1>::Zero();
+                double gx = 0.0, gy = 0.0;
+                for (const auto& e : evidence) {
+                    const Eigen::Vector2d q = e.xy - cen_slam;
+                    const double yx = sc * (ct * q.x() - st * q.y());
+                    const double yy = sc * (st * q.x() + ct * q.y());
+                    const double mx = cm0.x() + x[0] + yx;
+                    const double my = cm0.y() + x[1] + yy;
+                    const double phi = std::clamp(field.sample(mx, my, gx, gy), -0.5, 1.5);
+                    const double gnorm = std::max(1e-6, std::hypot(gx, gy));
+                    const double nmx = ct * e.nrm.x() - st * e.nrm.y();
+                    const double nmy = st * e.nrm.x() + ct * e.nrm.y();
+                    const double align = (nmx * gx + nmy * gy) / gnorm;
+                    double gw = 1.0;
+                    if (e.has_normal) {
+                        const double u = std::clamp((align - 0.70) / 0.24, 0.0, 1.0);
+                        gw = u * u;
+                    } else if (e.nrm.squaredNorm() > 0.25) {
+                        gw = (align > -0.1) ? 1.0 : 0.10;
+                    }
+                    const double r = phi - x[4];
+                    const double w_rho = (r >= 0.0)
+                                             ? (1.0 / (1.0 + r * r * inv_s2))
+                                             : std::min(1.0, k_in / std::max(1e-9, -r));
+                    const double w_eff = e.weight * gw * w_rho;
+                    Eigen::Matrix<double, 5, 1> J;
                     J[0] = gx;
                     J[1] = gy;
-                    J[2] = sc * (-gx * ry + gy * rx);
-                    J[3] = options.optimize_scale ? (gx * rx + gy * ry) : 0.0;
-                    H.noalias() += w_cauchy * (J * J.transpose());
-                    g.noalias() += w_cauchy * dist * J;
+                    J[2] = -gx * yy + gy * yx;
+                    J[3] = options.optimize_scale ? (gx * yx + gy * yy) : 0.0;
+                    J[4] = -1.0;
+                    H.noalias() += w_eff * (J * J.transpose());
+                    b.noalias() += w_eff * J * r;
                 }
-
-                for (const auto& pt : traj_local) {
-                    const double rx = c * pt.x() - s * pt.y();
-                    const double ry = s * pt.x() + c * pt.y();
-                    const double wx = p_fp_init.x() + dx + sc * rx;
-                    const double wy = p_fp_init.y() + dy + sc * ry;
-                    if (wx < 0.0 || wy < 0.0 || wx >= max_wx || wy >= max_wy)
-                        continue;
-                    double gx = 0.0, gy = 0.0;
-                    const double dist = field.sample(wx, wy, gx, gy);
-                    if (dist < kTrajClearance) {
-                        const double pen = kTrajClearance - dist;
-                        Eigen::Vector4d J;
-                        J[0] = -gx;
-                        J[1] = -gy;
-                        J[2] = -sc * (-gx * ry + gy * rx);
-                        J[3] = options.optimize_scale ? -(gx * rx + gy * ry) : 0.0;
-                        H.noalias() += w_traj_cell * (J * J.transpose());
-                        g.noalias() += w_traj_cell * pen * J;
-                    }
+                const Eigen::Vector2d perr = tf_pt(x, piv_slam) - pm0;
+                Eigen::Matrix<double, 5, 1> prior_r(perr.x(), perr.y(), x[2], x[3], x[4]);
+                Eigen::Matrix<double, 5, 1> Wp = Eigen::Matrix<double, 5, 1>::Zero();
+                Wp[3] = (0.005 * n_eff * sig * sig) / (sig_prior[3] * sig_prior[3]);
+                Wp[4] = (0.005 * n_eff * sig * sig) / (sig_prior[4] * sig_prior[4]);
+                if (apply_init) {
+                    const double sig_eff = std::min(sig, 0.05);
+                    const double d_xy = std::hypot(perr.x(), perr.y()) / kInitSigXY;
+                    const double d_yw = std::abs(x[2]) / kInitSigYaw;
+                    const double c2 = kInitCauchy * kInitCauchy;
+                    const double m_xy = init_weight * sig_eff * sig_eff / (kInitSigXY * kInitSigXY);
+                    const double m_yw = init_weight * sig_eff * sig_eff / (kInitSigYaw * kInitSigYaw);
+                    Wp[0] = Wp[1] = m_xy / (1.0 + (d_xy * d_xy) / c2);
+                    Wp[2] = m_yw / (1.0 + (d_yw * d_yw) / c2);
                 }
-
-                H(0, 0) += w_xy;
-                g[0] += w_xy * dx;
-                H(1, 1) += w_xy;
-                g[1] += w_xy * dy;
-                H(2, 2) += w_yaw;
-                g[2] += w_yaw * dyaw;
-                if (options.optimize_scale) {
-                    H(3, 3) += w_sc;
-                    g[3] += w_sc * ds;
-                } else {
+                const Eigen::Vector2d qpv = piv_slam - cen_slam;
+                const Eigen::Vector2d dpv(sc * (ct * qpv.x() - st * qpv.y()), sc * (st * qpv.x() + ct * qpv.y()));
+                Eigen::Matrix<double, 5, 5> Jp = Eigen::Matrix<double, 5, 5>::Identity();
+                Jp(0, 2) = -dpv.y();
+                Jp(1, 2) = dpv.x();
+                Jp(0, 3) = options.optimize_scale ? dpv.x() : 0.0;
+                Jp(1, 3) = options.optimize_scale ? dpv.y() : 0.0;
+                H.noalias() += Jp.transpose() * Wp.asDiagonal() * Jp;
+                b.noalias() += Jp.transpose() * (Wp.cwiseProduct(prior_r));
+                if (!options.optimize_scale) {
+                    H.row(3).setZero();
+                    H.col(3).setZero();
                     H(3, 3) = 1.0;
-                    g[3] = 0.0;
+                    b[3] = 0.0;
                 }
 
-                Eigen::Matrix4d H_damp = H;
-                for (int k = 0; k < 4; ++k)
-                    H_damp(k, k) += lambda * std::max(1.0, H(k, k));
-                const Eigen::Vector4d step = H_damp.ldlt().solve(-g);
-                if (!step.allFinite())
-                    break;
-                const double ndx = std::clamp(dx + step[0], -0.45, 0.45);
-                const double ndy = std::clamp(dy + step[1], -0.45, 0.45);
-                const double ndyaw = std::clamp(dyaw + step[2], -0.07, 0.07);
-                const double nds = options.optimize_scale ? std::clamp(ds + step[3], -0.04, 0.04) : 0.0;
-                const double cand_obj = eval_unified_objective(ndx, ndy, ndyaw, nds, sigma, 1);
-                if (cand_obj <= cur_obj + 1e-9) {
-                    dx = ndx;
-                    dy = ndy;
-                    dyaw = ndyaw;
-                    ds = nds;
-                    cur_obj = cand_obj;
-                    lambda = std::max(1e-4, lambda * 0.5);
-                } else {
-                    lambda = std::min(1e3, lambda * 4.0);
+                const double c_cur = eval_cost_only(x, sig, 1, apply_init);
+                bool accepted = false;
+                Eigen::Matrix<double, 5, 1> step = Eigen::Matrix<double, 5, 1>::Zero();
+                for (int ls = 0; ls < 8; ++ls) {
+                    Eigen::Matrix<double, 5, 5> Hd = H;
+                    for (int d = 0; d < 5; ++d)
+                        Hd(d, d) += lam * std::max(1e-9, H(d, d));
+                    step = -Hd.ldlt().solve(b);
+                    if (!step.allFinite()) {
+                        lam *= 10.0;
+                        continue;
+                    }
+                    Eigen::Matrix<double, 5, 1> xn = x + step;
+                    xn[2] = std::clamp(xn[2], -0.10, 0.10);
+                    xn[3] = options.optimize_scale ? std::clamp(xn[3], -0.04, 0.04) : 0.0;
+                    xn[4] = std::clamp(xn[4], 0.0, 0.055);
+                    if (eval_cost_only(xn, sig, 1, apply_init) < c_cur) {
+                        x = xn;
+                        lam = std::max(1e-6, lam * 0.3);
+                        accepted = true;
+                        break;
+                    }
+                    lam *= 5.0;
                 }
-                if (step.norm() < 1e-5)
+                if (!accepted || (std::max(std::abs(step[0]), std::abs(step[1])) < 1e-4 &&
+                                  std::abs(step[2]) < 1e-5 && std::abs(step[3]) < 1e-5))
                     break;
             }
         }
 
-        result.clamp_hit =
-            (std::abs(dx) >= 0.45 - 1e-6) || (std::abs(dy) >= 0.45 - 1e-6) ||
-            (std::abs(dyaw) >= 0.07 - 1e-6) || (options.optimize_scale && std::abs(ds) >= 0.04 - 1e-6);
+        // 6. Prior-whitened observability gate at convergence (guards against clutter / corridor degeneracy).
+        bool clutter_rejected = false;
+        {
+            const double sig = 0.05;
+            const double inv_s2 = 1.0 / (sig * sig);
+            const double k_in = 2.0 * sig;
+            const double th = yaw0 + x[2];
+            const double ct = std::cos(th), st = std::sin(th);
+            const double sc = std::exp(x[3]);
+            Eigen::Matrix<double, 5, 5> H_data = Eigen::Matrix<double, 5, 5>::Zero();
+            size_t inliers = 0;
+            double gx = 0.0, gy = 0.0;
+            for (const auto& e : evidence) {
+                const Eigen::Vector2d q = e.xy - cen_slam;
+                const double yx = sc * (ct * q.x() - st * q.y());
+                const double yy = sc * (st * q.x() + ct * q.y());
+                const double mx = cm0.x() + x[0] + yx;
+                const double my = cm0.y() + x[1] + yy;
+                const double phi = std::clamp(field.sample(mx, my, gx, gy), -0.5, 1.5);
+                const double gnorm = std::max(1e-6, std::hypot(gx, gy));
+                const double nmx = ct * e.nrm.x() - st * e.nrm.y();
+                const double nmy = st * e.nrm.x() + ct * e.nrm.y();
+                const double align = (nmx * gx + nmy * gy) / gnorm;
+                double gw = 1.0;
+                if (e.has_normal) {
+                    const double u = std::clamp((align - 0.70) / 0.24, 0.0, 1.0);
+                    gw = u * u;
+                } else if (e.nrm.squaredNorm() > 0.25) {
+                    gw = (align > -0.1) ? 1.0 : 0.10;
+                }
+                const double r = phi - x[4];
+                if (std::abs(r) < 0.08 && gw > 0.25) {
+                    const double w_rho = (r >= 0.0)
+                                             ? (1.0 / (1.0 + r * r * inv_s2))
+                                             : std::min(1.0, k_in / std::max(1e-9, -r));
+                    const double w_eff = (e.weight * gw * w_rho) / (sig * sig);
+                    Eigen::Matrix<double, 5, 1> J;
+                    J[0] = gx;
+                    J[1] = gy;
+                    J[2] = -gx * yy + gy * yx;
+                    J[3] = options.optimize_scale ? (gx * yx + gy * yy) : 0.0;
+                    J[4] = -1.0;
+                    H_data.noalias() += w_eff * (J * J.transpose());
+                    ++inliers;
+                }
+            }
+            if (inliers >= 20) {
+                const Eigen::Matrix<double, 5, 5> W =
+                    sig_prior.asDiagonal() * H_data * sig_prior.asDiagonal();
+                Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 5, 5>> eig(W);
+                if (eig.info() == Eigen::Success) {
+                    const Eigen::Matrix<double, 5, 1> z = x.cwiseQuotient(sig_prior);
+                    const Eigen::Matrix<double, 5, 1> proj_coeff = eig.eigenvectors().transpose() * z;
+                    Eigen::Matrix<double, 5, 1> filtered = Eigen::Matrix<double, 5, 1>::Zero();
+                    for (int k = 0; k < 5; ++k)
+                        if (eig.eigenvalues()[k] >= 4.0)
+                            filtered[k] = proj_coeff[k];
+                    x = (eig.eigenvectors() * filtered).cwiseProduct(sig_prior);
+                    if (!options.optimize_scale)
+                        x[3] = 0.0;
+                    x[4] = std::clamp(x[4], 0.0, 0.055);
+                }
+            } else {
+                x.setZero();
+                clutter_rejected = true;
+            }
+        }
 
-        // Wall-lock quality gate: on clutter-dominated scenes (final wall median > 15 cm,
-        // e.g. open garages where most 3D cells are unmapped vehicles/furniture while perimeter
-        // walls still constrain yaw cleanly via Cauchy loss), reject large XY shifts (> 30 cm)
-        // away from the initial pose prior to prevent jumping across walls.
-        const double opt_wall_med = eval_wall_median(dx, dy, dyaw, ds);
-        if (opt_wall_med > 0.15 && std::hypot(dx, dy) > 0.30) {
-            dx = 0.0;
-            dy = 0.0;
-            dyaw = 0.0;
-            ds = 0.0;
+        const Eigen::Vector2d final_piv_map = tf_pt(x, piv_slam);
+        const double init_shift = (final_piv_map - pm0).norm();
+        result.clamp_hit =
+            (std::abs(x[2]) >= 0.10 - 1e-6) || (options.optimize_scale && std::abs(x[3]) >= 0.04 - 1e-6);
+
+        const double opt_wall_med = eval_wall_med(x);
+        if (clutter_rejected ||
+            (init_shift > 0.30 && (opt_wall_med > 0.15 || opt_wall_med > result.initial_wall_median_m))) {
+            x.setZero();
             result.refinement_applied = false;
         } else {
             result.refinement_applied = !result.clamp_hit;
         }
 
-        const double final_yaw = yaw0 + dyaw;
-        const double final_scale = 1.0 + ds;
+        const double final_yaw = yaw0 + x[2];
+        const double final_scale = std::exp(x[3]);
         const Eigen::Matrix3d R_z = Eigen::AngleAxisd(final_yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
-        const Eigen::Vector3d t_fp(p_fp_init.x() + dx, p_fp_init.y() + dy, p_slam_init.z() + z_offset);
+        const Eigen::Vector2d final_piv_xy = tf_pt(x, piv_slam);
+        const Eigen::Vector3d t_fp(final_piv_xy.x(), final_piv_xy.y(), p_slam_init.z() + z_offset);
 
         result.valid = true;
         result.scale = final_scale;
         result.yaw_rad = final_yaw;
         result.translation = from_vec3(t_fp);
-        result.init_pose_shift_m = std::hypot(dx, dy);
-        result.final_wall_median_m = eval_wall_median(dx, dy, dyaw, ds);
+        result.init_pose_shift_m = (final_piv_xy - pm0).norm();
+        result.wall_standoff_m = x[4];
+        result.final_wall_median_m = eval_wall_med(x);
 
         result.localized_poses.reserve(metric_zup_poses.size());
         for (const auto& pose : metric_zup_poses) {

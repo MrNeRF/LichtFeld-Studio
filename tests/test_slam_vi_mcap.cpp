@@ -400,6 +400,157 @@ namespace lfs::slam {
         EXPECT_NEAR(res.localized_poses.front().position[1], 3.0, 0.31);
     }
 
+    TEST(SlamViMetricAlignTest, FloorplanLocalizationStandoffDoesNotBiasScale) {
+        constexpr int W = 1600, H = 1600;
+        std::vector<uint8_t> img(size_t(W) * size_t(H), 255);
+        auto drawWall = [&](double x0, double y0, double x1, double y1, double half_thick = 0.08) {
+            const int c0 = std::clamp(int((std::min(x0, x1) - half_thick) / 0.01), 0, W - 1);
+            const int c1 = std::clamp(int((std::max(x0, x1) + half_thick) / 0.01), 0, W - 1);
+            const int r0 = std::clamp(H - 1 - int((std::max(y0, y1) + half_thick) / 0.01), 0, H - 1);
+            const int r1 = std::clamp(H - 1 - int((std::min(y0, y1) - half_thick) / 0.01), 0, H - 1);
+            for (int r = r0; r <= r1; ++r)
+                for (int c = c0; c <= c1; ++c)
+                    img[size_t(r) * size_t(W) + size_t(c)] = 0;
+        };
+        drawWall(2, 2, 14, 2);
+        drawWall(2, 14, 14, 14);
+        drawWall(2, 2, 2, 14);
+        drawWall(14, 2, 14, 14);
+        // Interior partition and pillar break outer-box scale/standoff collinearity.
+        drawWall(8, 2, 8, 10);
+        drawWall(5, 8, 5, 11, 0.30);
+
+        const auto tmp_png = std::filesystem::temp_directory_path() / "test_slam_floorplan_standoff.png";
+        ASSERT_NE(stbi_write_png(tmp_png.string().c_str(), W, H, 1, img.data(), W), 0);
+
+        std::vector<TumPose> slam_poses;
+        for (int i = 0; i < 60; ++i) {
+            const double ang = 2.0 * std::numbers::pi * double(i) / 60.0;
+            slam_poses.push_back(
+                {10005.0 + 0.5 * double(i), {8.0 + 3.0 * std::cos(ang), 8.0 + 3.0 * std::sin(ang), 1.3}, {0, 0, 0, 1}});
+        }
+
+        // Wall landmarks sit 2.5 cm inside free space in front of each CAD wall face.
+        constexpr double kStandoff = 0.025;
+        std::vector<std::array<double, 3>> lms;
+        std::vector<std::array<double, 2>> dirs;
+        std::vector<int> tracks;
+        auto addWallPts = [&](double x0, double y0, double x1, double y1, double nx, double ny, int n_along) {
+            for (int i = 0; i <= n_along; ++i) {
+                const double u = double(i) / double(n_along);
+                const double x = x0 + u * (x1 - x0);
+                const double y = y0 + u * (y1 - y0);
+                for (int iz = 0; iz < 6; ++iz) {
+                    lms.push_back({x, y, 0.55 + 0.28 * double(iz)});
+                    dirs.push_back({nx, ny});
+                    tracks.push_back(6);
+                }
+            }
+        };
+        addWallPts(2.08 + kStandoff, 2.5, 2.08 + kStandoff, 13.5, 1.0, 0.0, 80);
+        addWallPts(13.92 - kStandoff, 2.5, 13.92 - kStandoff, 13.5, -1.0, 0.0, 80);
+        addWallPts(2.5, 2.08 + kStandoff, 13.5, 2.08 + kStandoff, 0.0, 1.0, 80);
+        addWallPts(2.5, 13.92 - kStandoff, 13.5, 13.92 - kStandoff, 0.0, -1.0, 80);
+        addWallPts(7.92 - kStandoff, 2.5, 7.92 - kStandoff, 9.6, -1.0, 0.0, 60);
+        addWallPts(8.08 + kStandoff, 2.5, 8.08 + kStandoff, 9.6, 1.0, 0.0, 60);
+        addWallPts(4.70 - kStandoff, 8.2, 4.70 - kStandoff, 10.8, -1.0, 0.0, 30);
+        addWallPts(5.30 + kStandoff, 8.2, 5.30 + kStandoff, 10.8, 1.0, 0.0, 30);
+
+        ViPoseStamped init_pose;
+        init_pose.timestamp_ns = 10005'000'000'000ULL;
+        init_pose.position = {slam_poses[0].position[0] + 0.05, slam_poses[0].position[1] - 0.04, 1.3};
+        init_pose.quat_xyzw = {0, 0, 0, 1};
+
+        FloorplanLocalizationOptions fopts;
+        fopts.resolution_m_per_px = 0.01;
+        const auto res = localizeToFloorplan(tmp_png, slam_poses, lms, tracks, init_pose, fopts, dirs);
+        std::error_code ec;
+        std::filesystem::remove(tmp_png, ec);
+
+        ASSERT_TRUE(res.valid);
+        EXPECT_GE(res.surfels_used, 40u);
+        EXPECT_NEAR(res.scale, 1.0, 0.0025);
+        EXPECT_GT(res.wall_standoff_m, 0.010);
+        double err_sq = 0.0;
+        for (size_t i = 0; i < slam_poses.size(); ++i) {
+            const double ex = res.localized_poses[i].position[0] - slam_poses[i].position[0];
+            const double ey = res.localized_poses[i].position[1] - slam_poses[i].position[1];
+            err_sq += ex * ex + ey * ey;
+        }
+        EXPECT_LT(std::sqrt(err_sq / double(slam_poses.size())), 0.03);
+    }
+
+    TEST(SlamViMetricAlignTest, FloorplanLocalizationViewingDirectionPreventsBackFaceLock) {
+        constexpr int W = 1600, H = 1600;
+        std::vector<uint8_t> img(size_t(W) * size_t(H), 255);
+        auto drawWall = [&](double x0, double y0, double x1, double y1, double half_thick = 0.06) {
+            const int c0 = std::clamp(int((std::min(x0, x1) - half_thick) / 0.01), 0, W - 1);
+            const int c1 = std::clamp(int((std::max(x0, x1) + half_thick) / 0.01), 0, W - 1);
+            const int r0 = std::clamp(H - 1 - int((std::max(y0, y1) + half_thick) / 0.01), 0, H - 1);
+            const int r1 = std::clamp(H - 1 - int((std::min(y0, y1) - half_thick) / 0.01), 0, H - 1);
+            for (int r = r0; r <= r1; ++r)
+                for (int c = c0; c <= c1; ++c)
+                    img[size_t(r) * size_t(W) + size_t(c)] = 0;
+        };
+        drawWall(2, 2, 14, 2);
+        drawWall(2, 14, 14, 14);
+        drawWall(2, 2, 2, 14);
+        drawWall(8, 2, 8, 14);
+
+        const auto tmp_png = std::filesystem::temp_directory_path() / "test_slam_floorplan_backface.png";
+        ASSERT_NE(stbi_write_png(tmp_png.string().c_str(), W, H, 1, img.data(), W), 0);
+
+        std::vector<TumPose> slam_poses;
+        for (int i = 0; i < 60; ++i) {
+            const double ang = 2.0 * std::numbers::pi * double(i) / 60.0;
+            slam_poses.push_back(
+                {10005.0 + 0.5 * double(i), {5.0 + 1.4 * std::cos(ang), 8.0 + 3.0 * std::sin(ang), 1.3}, {0, 0, 0, 1}});
+        }
+
+        std::vector<std::array<double, 3>> lms;
+        std::vector<std::array<double, 2>> dirs;
+        std::vector<int> tracks;
+        auto addWallPts = [&](double x0, double y0, double x1, double y1, double nx, double ny, int n_along) {
+            for (int i = 0; i <= n_along; ++i) {
+                const double u = double(i) / double(n_along);
+                const double x = x0 + u * (x1 - x0);
+                const double y = y0 + u * (y1 - y0);
+                for (int iz = 0; iz < 6; ++iz) {
+                    lms.push_back({x, y, 0.55 + 0.28 * double(iz)});
+                    dirs.push_back({nx, ny});
+                    tracks.push_back(6);
+                }
+            }
+        };
+        addWallPts(7.94, 2.5, 7.94, 13.5, -1.0, 0.0, 80);
+        addWallPts(2.06, 2.5, 2.06, 13.5, 1.0, 0.0, 80);
+        addWallPts(2.4, 2.06, 7.6, 2.06, 0.0, 1.0, 50);
+        addWallPts(2.4, 13.94, 7.6, 13.94, 0.0, -1.0, 50);
+
+        // Shift initial pose across the 12 cm partition wall onto its back face (+16 cm in X).
+        ViPoseStamped init_pose;
+        init_pose.timestamp_ns = 10005'000'000'000ULL;
+        init_pose.position = {slam_poses[0].position[0] + 0.16, slam_poses[0].position[1] - 0.06, 1.3};
+        init_pose.quat_xyzw = {0, 0, 0, 1};
+
+        FloorplanLocalizationOptions fopts;
+        fopts.resolution_m_per_px = 0.01;
+        fopts.optimize_scale = false;
+        const auto res = localizeToFloorplan(tmp_png, slam_poses, lms, tracks, init_pose, fopts, dirs);
+        std::error_code ec;
+        std::filesystem::remove(tmp_png, ec);
+
+        ASSERT_TRUE(res.valid);
+        EXPECT_GE(res.surfels_used, 40u);
+        double err_sq = 0.0;
+        for (size_t i = 0; i < slam_poses.size(); ++i) {
+            const double ex = res.localized_poses[i].position[0] - slam_poses[i].position[0];
+            const double ey = res.localized_poses[i].position[1] - slam_poses[i].position[1];
+            err_sq += ex * ex + ey * ey;
+        }
+        EXPECT_LT(std::sqrt(err_sq / double(slam_poses.size())), 0.04);
+    }
+
     TEST(SlamBaImuTripletTest, RecoversMetricScaleFromPerturbedInitialPoses) {
         // Build a synthetic 12-pose metric trajectory + landmarks and verify that BaImuTripletPrior
         // pulls a 15% scale-perturbed pose graph back to exact metric scale 1.0!
