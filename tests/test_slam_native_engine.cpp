@@ -8760,3 +8760,107 @@ TEST(SubmapMerge, PerBodyNominalEmbeddedFisheyeSeparatesAndRefinesDistinctBodies
     EXPECT_LT(ref_a.cy, ref_b.cy - 3.5);
     EXPECT_GT(ref_a.fx, ref_b.fx + 5.0);
 }
+
+TEST(SubmapMerge, RobustAutoPinholeClusteringAbsorbsUnlockedOutliersAndSeparatesBodies) {
+    auto make_auto = [](double fx, Calibration::Model model, const std::string& serial = {}) {
+        Calibration c = makePinhole(1280, 960, fx);
+        c.model = model;
+        if (model == Calibration::Model::RadialTangential)
+            c.k = {-0.004, 0.001, 0.0, 0.0};
+        c.source = "Automatic pinhole estimate";
+        c.device_serial = serial;
+        return c;
+    };
+
+    std::mt19937_64 rng(20261217);
+    std::uniform_real_distribution<double> ux(-2.8, 4.8);
+    std::uniform_real_distribution<double> uy(-1.6, 1.6);
+    std::uniform_real_distribution<double> uz(4.0, 8.5);
+    std::vector<Eigen::Vector3d> pts;
+    pts.reserve(180);
+    for (size_t i = 0; i < 180; ++i)
+        pts.emplace_back(ux(rng), uy(rng), uz(rng));
+    const auto descs = makeDistinctDescriptors(pts.size(), 664422);
+
+    std::vector<SE3> poses;
+    for (int k = 0; k < 12; ++k) {
+        const double x = double(k) * 0.25;
+        const double yaw = -0.04 * double(k - 5);
+        const Eigen::Matrix3d R_wc = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        const Eigen::Vector3d center(x, 0.12 * std::sin(double(k) * 0.6), 0.10 * std::cos(double(k) * 0.4));
+        const Eigen::Matrix3d R_cw = R_wc.transpose();
+        poses.push_back(SE3{R_cw, -(R_cw * center)});
+    }
+    const std::vector<SE3> p0(poses.begin(), poses.begin() + 7);
+    const std::vector<SE3> p1(poses.begin() + 2, poses.begin() + 9);
+    const std::vector<SE3> p2(poses.begin() + 4, poses.begin() + 10);
+    const std::vector<SE3> p3(poses.begin() + 5, poses.end());
+
+    // Case 1: Serial-free auto-pinhole clips where one short un-locked Pinhole clip (900, +10.4%
+    // over converged 815) previously tripped the all-or-nothing 8% gate, while a distinct narrow
+    // lens (1320) must remain separate -> 2 cameras total.
+    {
+        const CameraModel cam0 = CameraModel::fromMono(make_auto(815.0, Calibration::Model::RadialTangential));
+        const CameraModel cam1 = CameraModel::fromMono(make_auto(825.0, Calibration::Model::RadialTangential));
+        const CameraModel cam2 = CameraModel::fromMono(make_auto(900.0, Calibration::Model::Pinhole));
+        const CameraModel cam3 = CameraModel::fromMono(make_auto(1320.0, Calibration::Model::RadialTangential));
+        std::vector<TrackedSubmap> submaps;
+        submaps.push_back(buildSyntheticSubmap(0, cam0, p0, pts, descs, Sim3{}, 0.08, 9301));
+        submaps.push_back(buildSyntheticSubmap(1, cam1, p1, pts, descs, Sim3{}, 0.08, 9302));
+        submaps.push_back(buildSyntheticSubmap(2, cam2, p2, pts, descs, Sim3{}, 0.08, 9303));
+        submaps.push_back(buildSyntheticSubmap(3, cam3, p3, pts, descs, Sim3{}, 0.08, 9304));
+
+        SlamMap merged_map;
+        CameraModel merged_cam = submaps[0].camera;
+        SubmapMergeOptions mopts;
+        mopts.fix_scale = true;
+        mopts.min_inliers = 12;
+        mopts.run_global_ba = true;
+        mopts.global_ba_budget_seconds = 10.0;
+        const auto report = mergeSubmaps(merged_map, merged_cam, submaps, mopts);
+        ASSERT_EQ(report.submaps_merged, 4u);
+        ASSERT_EQ(merged_cam.monoCameraCount(), 2u);
+        EXPECT_EQ(merged_cam.monoCalibration(0).model, Calibration::Model::RadialTangential);
+        EXPECT_NEAR(merged_cam.monoCalibration(1).fx / merged_cam.monoCalibration(0).fx, 1320.0 / 820.0, 0.10);
+        for (const uint32_t kid : merged_map.keyframe_order) {
+            const auto kf = merged_map.getKeyframe(kid);
+            ASSERT_NE(kf, nullptr);
+            EXPECT_EQ(kf->mono_camera_index, kf->clip_id == 3 ? 1u : 0u);
+        }
+    }
+
+    // Case 2: Auto-pinhole clips with per-body hardware serials (BODY_A x2 including an un-locked
+    // short clip at 905, BODY_B x2) must unify per physical body into 2 cameras rather than
+    // collapsing across bodies or fragmenting into 4.
+    {
+        const CameraModel cam_a0 = CameraModel::fromMono(make_auto(815.0, Calibration::Model::RadialTangential, "BODY_A"));
+        const CameraModel cam_a1 = CameraModel::fromMono(make_auto(905.0, Calibration::Model::Pinhole, "BODY_A"));
+        const CameraModel cam_b0 = CameraModel::fromMono(make_auto(818.0, Calibration::Model::RadialTangential, "BODY_B"));
+        const CameraModel cam_b1 = CameraModel::fromMono(make_auto(824.0, Calibration::Model::RadialTangential, "BODY_B"));
+        std::vector<TrackedSubmap> submaps;
+        submaps.push_back(buildSyntheticSubmap(0, cam_a0, p0, pts, descs, Sim3{}, 0.08, 9401));
+        submaps.push_back(buildSyntheticSubmap(1, cam_a1, p1, pts, descs, Sim3{}, 0.08, 9402));
+        submaps.push_back(buildSyntheticSubmap(2, cam_b0, p2, pts, descs, Sim3{}, 0.08, 9403));
+        submaps.push_back(buildSyntheticSubmap(3, cam_b1, p3, pts, descs, Sim3{}, 0.08, 9404));
+
+        SlamMap merged_map;
+        CameraModel merged_cam = submaps[0].camera;
+        SubmapMergeOptions mopts;
+        mopts.fix_scale = true;
+        mopts.min_inliers = 12;
+        mopts.run_global_ba = true;
+        mopts.global_ba_budget_seconds = 10.0;
+        const auto report = mergeSubmaps(merged_map, merged_cam, submaps, mopts);
+        ASSERT_EQ(report.submaps_merged, 4u);
+        ASSERT_EQ(merged_cam.monoCameraCount(), 2u);
+        EXPECT_EQ(merged_cam.monoCalibration(0).device_serial, "BODY_A");
+        EXPECT_EQ(merged_cam.monoCalibration(1).device_serial, "BODY_B");
+        EXPECT_EQ(merged_cam.monoCalibration(0).model, Calibration::Model::RadialTangential);
+        EXPECT_EQ(merged_cam.monoCalibration(1).model, Calibration::Model::RadialTangential);
+        for (const uint32_t kid : merged_map.keyframe_order) {
+            const auto kf = merged_map.getKeyframe(kid);
+            ASSERT_NE(kf, nullptr);
+            EXPECT_EQ(kf->mono_camera_index, kf->clip_id < 2 ? 0u : 1u);
+        }
+    }
+}
