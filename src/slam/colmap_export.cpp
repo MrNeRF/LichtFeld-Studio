@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "colmap_export.hpp"
+#include "calibration.hpp"
 #include "io/sharpness_score.hpp"
 #include "video.hpp"
 #include <algorithm>
@@ -146,7 +147,44 @@ namespace lfs::slam {
             int video_stream_index = -1;
             int rotate_cw_turns = 0;
             core::Tensor valid_mask;
+            core::Tensor secondary_valid_mask;
         };
+
+        struct MaskCacheKey {
+            const void* primary = nullptr;
+            const void* secondary = nullptr;
+            int rotate_cw_turns = 0;
+            int width = 0;
+            int height = 0;
+            bool operator==(const MaskCacheKey&) const = default;
+        };
+
+        struct MaskCacheKeyHash {
+            size_t operator()(const MaskCacheKey& k) const noexcept {
+                size_t h = std::hash<const void*>{}(k.primary);
+                h ^= std::hash<const void*>{}(k.secondary) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                h ^= std::hash<int>{}(k.rotate_cw_turns) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                h ^= std::hash<int>{}(k.width) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                h ^= std::hash<int>{}(k.height) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                return h;
+            }
+        };
+
+        core::Tensor rotateImageU8Clockwise(const core::Tensor& src, int cw_turns);
+
+        core::Tensor materializeCombinedValidMask(const ColmapImage& img) {
+            core::Tensor base = img.valid_mask;
+            if (img.secondary_valid_mask.is_valid()) {
+                if (!base.is_valid()) {
+                    base = img.secondary_valid_mask;
+                } else if (base.data_ptr() != img.secondary_valid_mask.data_ptr()) {
+                    base = composeBinaryValidMasks(base, img.secondary_valid_mask);
+                }
+            }
+            if (base.is_valid() && img.rotate_cw_turns)
+                base = rotateImageU8Clockwise(base, img.rotate_cw_turns);
+            return base;
+        }
 
         using ExportUndistortion = std::vector<std::optional<core::UndistortParams>>;
         ExportUndistortion planExportUndistortion(const std::vector<io::ColmapBinaryCameraRecord>& cameras);
@@ -988,6 +1026,8 @@ namespace lfs::slam {
                     s.colmap_params = tmpl->colmap_params;
                     s.colmap_width = tmpl->colmap_width;
                     s.colmap_height = tmpl->colmap_height;
+                    if (!s.native_valid_mask.is_valid() && tmpl->native_valid_mask.is_valid())
+                        s.native_valid_mask = tmpl->native_valid_mask;
                 }
                 pool.push_back(std::move(s));
             }
@@ -2071,18 +2111,23 @@ namespace lfs::slam {
                     : sample->timestamp;
             img.video_stream_index = sample->video_stream_index;
             img.rotate_cw_turns = sample_cw_turns;
-            if (sample->native_valid_mask.is_valid() && sample->native_valid_mask.ndim() == 2 &&
+            const bool has_native_mask =
+                sample->native_valid_mask.is_valid() && sample->native_valid_mask.ndim() == 2 &&
                 sample->native_valid_mask.dtype() == core::DataType::UInt8 &&
                 sample->native_valid_mask.shape()[0] == static_cast<size_t>(sensor_height) &&
-                sample->native_valid_mask.shape()[1] == static_cast<size_t>(sensor_width)) {
-                img.valid_mask = sample_cw_turns ? rotateImageU8Clockwise(sample->native_valid_mask, sample_cw_turns)
-                                                 : sample->native_valid_mask;
-            } else if (sample->depth_valid_mask.is_valid() && sample->depth_valid_mask.ndim() == 2 &&
-                       sample->depth_valid_mask.dtype() == core::DataType::UInt8 &&
+                sample->native_valid_mask.shape()[1] == static_cast<size_t>(sensor_width);
+            const bool has_depth_mask =
+                sample->depth_valid_mask.is_valid() && sample->depth_valid_mask.ndim() == 2 &&
+                sample->depth_valid_mask.dtype() == core::DataType::UInt8 &&
+                sample->depth_valid_mask.shape()[0] > 0 && sample->depth_valid_mask.shape()[1] > 0;
+            if (has_native_mask) {
+                img.valid_mask = sample->native_valid_mask;
+                if (has_depth_mask && sample->depth_valid_mask.data_ptr() != sample->native_valid_mask.data_ptr())
+                    img.secondary_valid_mask = sample->depth_valid_mask;
+            } else if (has_depth_mask &&
                        sample->depth_valid_mask.shape()[0] == static_cast<size_t>(sensor_height) &&
                        sample->depth_valid_mask.shape()[1] == static_cast<size_t>(sensor_width)) {
-                img.valid_mask = sample_cw_turns ? rotateImageU8Clockwise(sample->depth_valid_mask, sample_cw_turns)
-                                                 : sample->depth_valid_mask;
+                img.valid_mask = sample->depth_valid_mask;
             }
             images.push_back(std::move(img));
         }
@@ -2244,18 +2289,21 @@ namespace lfs::slam {
                 "Cannot export COLMAP dataset: only {} native image(s) materialized on disk (need at least 2)",
                 images.size()));
 
-        // Materialize native masks: prefer direct source_mask_path (zero re-encode),
-        // else cache generated mask PNGs per shared immutable valid-mask buffer.
-        std::unordered_map<const void*, std::filesystem::path> mask_cache;
+        // Materialize native masks lazily (O(1) temporary RAM): prefer direct source_mask_path
+        // (zero re-encode) when no secondary valid_mask is attached, else cache generated mask PNGs
+        // by shared (primary, secondary, rotation) buffer identity.
+        std::unordered_map<MaskCacheKey, std::filesystem::path, MaskCacheKeyHash> mask_cache;
         bool created_masks_dir = false;
         const bool report_masks = options.progress && std::any_of(images.begin(), images.end(), [](const ColmapImage& img) {
-                                      return !img.source_mask_path.empty() || img.valid_mask.is_valid();
+                                      return !img.source_mask_path.empty() || img.valid_mask.is_valid() ||
+                                             img.secondary_valid_mask.is_valid();
                                   });
         size_t checked_masks = 0;
         for (const auto& img : images) {
             if (report_masks)
                 report(DatasetExportPhase::Masks, checked_masks++, images.size());
             const auto mask_name = core::utf8_to_path(img.name).stem().concat(".png");
+            const bool has_tensor_mask = img.valid_mask.is_valid() || img.secondary_valid_mask.is_valid();
             if (!img.source_mask_path.empty() && file_exists(img.source_mask_path)) {
                 if (!created_masks_dir) {
                     lfs::core::native_fs::create_directories(masks_dir);
@@ -2264,7 +2312,7 @@ namespace lfs::slam {
                 const auto mask_dest = masks_dir / mask_name;
                 std::string ext = core::path_to_utf8(img.source_mask_path.extension());
                 std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-                if (ext == ".png" && !img.rotate_cw_turns) {
+                if (ext == ".png" && !img.rotate_cw_turns && !has_tensor_mask) {
                     stageImageFile(img.source_mask_path, mask_dest);
                 } else {
                     auto [data, mw, mh, mc] = core::load_image(img.source_mask_path);
@@ -2274,7 +2322,12 @@ namespace lfs::slam {
                         for (size_t i = 0; i < size_t(mw) * size_t(mh); ++i)
                             gray[i] = data[i * size_t(mc)] > 127 ? 255 : 0;
                         core::free_image(data);
-                        const auto oriented = img.rotate_cw_turns ? rotateImageU8Clockwise(gray_t, img.rotate_cw_turns) : gray_t;
+                        auto oriented = img.rotate_cw_turns ? rotateImageU8Clockwise(gray_t, img.rotate_cw_turns) : gray_t;
+                        if (has_tensor_mask) {
+                            const auto combined_valid = materializeCombinedValidMask(img);
+                            if (combined_valid.is_valid())
+                                oriented = composeBinaryValidMasks(oriented, combined_valid);
+                        }
                         const int omh = static_cast<int>(oriented.shape()[0]);
                         const int omw = static_cast<int>(oriented.shape()[1]);
                         if (!core::save_png(mask_dest, oriented.ptr<uint8_t>(), omw, omh, 1, 8, 1))
@@ -2285,16 +2338,22 @@ namespace lfs::slam {
                 }
                 continue;
             }
-            if (!img.valid_mask.is_valid())
+            if (!has_tensor_mask)
                 continue;
-            const void* key_ptr = img.valid_mask.data_ptr();
-            auto cached = mask_cache.find(key_ptr);
+            const MaskCacheKey key{
+                img.valid_mask.is_valid() ? img.valid_mask.data_ptr() : nullptr,
+                img.secondary_valid_mask.is_valid() ? img.secondary_valid_mask.data_ptr() : nullptr,
+                img.rotate_cw_turns, 0, 0};
+            auto cached = mask_cache.find(key);
             if (cached != mask_cache.end()) {
                 if (!cached->second.empty())
                     stageImageFile(cached->second, masks_dir / mask_name);
                 continue;
             }
-            const auto mask_cpu = img.valid_mask.cpu().contiguous();
+            const auto combined_mask = materializeCombinedValidMask(img);
+            if (!combined_mask.is_valid())
+                continue;
+            const auto mask_cpu = combined_mask.cpu().contiguous();
             const int mh = static_cast<int>(mask_cpu.shape()[0]);
             const int mw = static_cast<int>(mask_cpu.shape()[1]);
             const uint8_t* src = mask_cpu.ptr<uint8_t>();
@@ -2307,7 +2366,7 @@ namespace lfs::slam {
                 }
             }
             if (!has_invalid) {
-                mask_cache.emplace(key_ptr, std::filesystem::path{});
+                mask_cache.emplace(key, std::filesystem::path{});
                 continue;
             }
             // Erode invalid boundary by 4 px so JPEG compression ringing across
@@ -2352,7 +2411,7 @@ namespace lfs::slam {
             const auto mask_dest = masks_dir / mask_name;
             if (!core::save_png(mask_dest, out_mask.data(), mw, mh, 1, 8, 1))
                 throw std::runtime_error("Cannot write mask " + core::path_to_utf8(mask_dest));
-            mask_cache.emplace(key_ptr, mask_dest);
+            mask_cache.emplace(key, mask_dest);
         }
 
         // If any exported view required a validity mask, also emit an all-valid (255) mask
@@ -3409,14 +3468,20 @@ namespace lfs::slam {
             img.timestamp = sample->source_local_timestamp >= 0.0 ? sample->source_local_timestamp : sample->timestamp;
             img.video_stream_index = sample->video_stream_index;
             img.rotate_cw_turns = sample_cw_turns;
-            if (sample->native_valid_mask.is_valid() && sample->native_valid_mask.ndim() == 2 &&
-                sample->native_valid_mask.dtype() == core::DataType::UInt8) {
-                img.valid_mask = sample_cw_turns ? rotateImageU8Clockwise(sample->native_valid_mask, sample_cw_turns)
-                                                 : sample->native_valid_mask;
-            } else if (sample->depth_valid_mask.is_valid() && sample->depth_valid_mask.ndim() == 2 &&
-                       sample->depth_valid_mask.dtype() == core::DataType::UInt8) {
-                img.valid_mask = sample_cw_turns ? rotateImageU8Clockwise(sample->depth_valid_mask, sample_cw_turns)
-                                                 : sample->depth_valid_mask;
+            const bool has_native_mask =
+                sample->native_valid_mask.is_valid() && sample->native_valid_mask.ndim() == 2 &&
+                sample->native_valid_mask.dtype() == core::DataType::UInt8 &&
+                sample->native_valid_mask.shape()[0] > 0 && sample->native_valid_mask.shape()[1] > 0;
+            const bool has_depth_mask =
+                sample->depth_valid_mask.is_valid() && sample->depth_valid_mask.ndim() == 2 &&
+                sample->depth_valid_mask.dtype() == core::DataType::UInt8 &&
+                sample->depth_valid_mask.shape()[0] > 0 && sample->depth_valid_mask.shape()[1] > 0;
+            if (has_native_mask) {
+                img.valid_mask = sample->native_valid_mask;
+                if (has_depth_mask && sample->depth_valid_mask.data_ptr() != sample->native_valid_mask.data_ptr())
+                    img.secondary_valid_mask = sample->depth_valid_mask;
+            } else if (has_depth_mask) {
+                img.valid_mask = sample->depth_valid_mask;
             }
             images.push_back(std::move(img));
         }
@@ -3566,7 +3631,7 @@ namespace lfs::slam {
         glm::dvec3 cam_centroid(0.0);
         glm::dvec3 cam_min(std::numeric_limits<double>::infinity());
         glm::dvec3 cam_max(-std::numeric_limits<double>::infinity());
-        std::unordered_map<const void*, std::tuple<int, int, std::filesystem::path>> mask_cache;
+        std::unordered_map<MaskCacheKey, std::filesystem::path, MaskCacheKeyHash> mask_cache;
 
         for (size_t i = 0; i < images.size(); ++i) {
             const auto& img = images[i];
@@ -3603,13 +3668,14 @@ namespace lfs::slam {
                 decoded.cy *= sy;
             }
 
-            // Materialize mask guaranteeing exact mask_w == actual_w && mask_h == actual_h.
+            // Materialize mask lazily (O(1) temporary RAM) guaranteeing exact mask_w == actual_w && mask_h == actual_h.
             std::filesystem::path resolved_mask_path;
+            const bool has_tensor_mask = img.valid_mask.is_valid() || img.secondary_valid_mask.is_valid();
             if (!img.source_mask_path.empty() && file_exists(img.source_mask_path)) {
                 std::string ext = core::path_to_utf8(img.source_mask_path.extension());
                 std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
                 bool direct_ok = false;
-                if (ext == ".png" && img.rotate_cw_turns == 0) {
+                if (ext == ".png" && img.rotate_cw_turns == 0 && !has_tensor_mask) {
                     try {
                         const auto [mw, mh, mc] = core::get_image_info(img.source_mask_path);
                         (void)mc;
@@ -3631,7 +3697,12 @@ namespace lfs::slam {
                         for (size_t k = 0; k < size_t(mw) * size_t(mh); ++k)
                             gray[k] = data[k * size_t(mc)] > 127 ? 255 : 0;
                         core::free_image(data);
-                        const auto oriented = img.rotate_cw_turns ? rotateImageU8Clockwise(gray_t, img.rotate_cw_turns) : gray_t;
+                        auto oriented = img.rotate_cw_turns ? rotateImageU8Clockwise(gray_t, img.rotate_cw_turns) : gray_t;
+                        if (has_tensor_mask) {
+                            const auto combined_valid = materializeCombinedValidMask(img);
+                            if (combined_valid.is_valid())
+                                oriented = composeBinaryValidMasks(oriented, combined_valid);
+                        }
                         const int omw = static_cast<int>(oriented.shape()[1]);
                         const int omh = static_cast<int>(oriented.shape()[0]);
                         const auto resized = resizeMaskNearestU8(oriented.ptr<uint8_t>(), omw, omh, actual_w, actual_h);
@@ -3646,43 +3717,47 @@ namespace lfs::slam {
                         core::free_image(data);
                     }
                 }
-            } else if (img.valid_mask.is_valid()) {
-                const void* key_ptr = img.valid_mask.data_ptr();
-                auto cached = mask_cache.find(key_ptr);
-                if (cached != mask_cache.end() &&
-                    std::get<0>(cached->second) == actual_w &&
-                    std::get<1>(cached->second) == actual_h) {
-                    if (!std::get<2>(cached->second).empty()) {
-                        resolved_mask_path = std::get<2>(cached->second);
+            } else if (has_tensor_mask) {
+                const MaskCacheKey key{
+                    img.valid_mask.is_valid() ? img.valid_mask.data_ptr() : nullptr,
+                    img.secondary_valid_mask.is_valid() ? img.secondary_valid_mask.data_ptr() : nullptr,
+                    img.rotate_cw_turns, actual_w, actual_h};
+                auto cached = mask_cache.find(key);
+                if (cached != mask_cache.end()) {
+                    if (!cached->second.empty()) {
+                        resolved_mask_path = cached->second;
                         ++result.mask_count;
                     }
                 } else {
-                    const auto mask_cpu = img.valid_mask.cpu().contiguous();
-                    const int mh = static_cast<int>(mask_cpu.shape()[0]);
-                    const int mw = static_cast<int>(mask_cpu.shape()[1]);
-                    const uint8_t* src = mask_cpu.ptr<uint8_t>();
-                    const size_t total_px = static_cast<size_t>(mw) * static_cast<size_t>(mh);
-                    bool has_invalid = false;
-                    for (size_t k = 0; k < total_px; ++k) {
-                        if (src[k] == 0) {
-                            has_invalid = true;
-                            break;
+                    const auto combined_mask = materializeCombinedValidMask(img);
+                    if (combined_mask.is_valid()) {
+                        const auto mask_cpu = combined_mask.cpu().contiguous();
+                        const int mh = static_cast<int>(mask_cpu.shape()[0]);
+                        const int mw = static_cast<int>(mask_cpu.shape()[1]);
+                        const uint8_t* src = mask_cpu.ptr<uint8_t>();
+                        const size_t total_px = static_cast<size_t>(mw) * static_cast<size_t>(mh);
+                        bool has_invalid = false;
+                        for (size_t k = 0; k < total_px; ++k) {
+                            if (src[k] == 0) {
+                                has_invalid = true;
+                                break;
+                            }
                         }
-                    }
-                    if (!has_invalid) {
-                        mask_cache[key_ptr] = {actual_w, actual_h, {}};
-                    } else {
-                        constexpr int kErodeRadius = 4;
-                        const auto resized = resizeMaskNearestU8(src, mw, mh, actual_w, actual_h);
-                        const auto eroded = erodeMaskBoundaryU8(resized.data(), actual_w, actual_h, kErodeRadius);
-                        const auto mdir = ensure_cache_dir() / "masks";
-                        lfs::core::native_fs::create_directories(mdir);
-                        resolved_mask_path = mdir / (core::utf8_to_path(img.name).stem().concat(".png"));
-                        if (core::save_png(resolved_mask_path, eroded.data(), actual_w, actual_h, 1, 8, 1)) {
-                            mask_cache[key_ptr] = {actual_w, actual_h, resolved_mask_path};
-                            ++result.mask_count;
+                        if (!has_invalid) {
+                            mask_cache[key] = std::filesystem::path{};
                         } else {
-                            resolved_mask_path.clear();
+                            constexpr int kErodeRadius = 4;
+                            const auto resized = resizeMaskNearestU8(src, mw, mh, actual_w, actual_h);
+                            const auto eroded = erodeMaskBoundaryU8(resized.data(), actual_w, actual_h, kErodeRadius);
+                            const auto mdir = ensure_cache_dir() / "masks";
+                            lfs::core::native_fs::create_directories(mdir);
+                            resolved_mask_path = mdir / (core::utf8_to_path(img.name).stem().concat(".png"));
+                            if (core::save_png(resolved_mask_path, eroded.data(), actual_w, actual_h, 1, 8, 1)) {
+                                mask_cache[key] = resolved_mask_path;
+                                ++result.mask_count;
+                            } else {
+                                resolved_mask_path.clear();
+                            }
                         }
                     }
                 }

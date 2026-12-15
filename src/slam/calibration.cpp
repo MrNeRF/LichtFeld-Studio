@@ -4,6 +4,7 @@
 #include "core/event_bridge/localization_manager.hpp"
 #include "dji_wire.hpp"
 #include "recording_metadata.hpp"
+#include <Eigen/Cholesky>
 #include <Eigen/Geometry>
 #include <core/logger.hpp>
 #include <core/native_fs.hpp>
@@ -16,6 +17,7 @@
 #include <cstring>
 #include <format>
 #include <fstream>
+#include <numbers>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -163,6 +165,10 @@ namespace lfs::slam {
         // swscale maps pixel centers, not the top left corner of each pixel.
         c.cx = (cx + 0.5) * sx - 0.5;
         c.cy = (cy + 0.5) * sy - 0.5;
+        if (detected_cx >= 0.0 && detected_cy >= 0.0) {
+            c.detected_cx = (detected_cx + 0.5) * sx - 0.5;
+            c.detected_cy = (detected_cy + 0.5) * sy - 0.5;
+        }
         c.width = new_width;
         c.height = new_height;
         return c;
@@ -175,8 +181,11 @@ namespace lfs::slam {
             const double r = glm::length(d);
             if (r < 1e-12)
                 return glm::dvec3(0, 0, 1);
-            double theta = std::min(r, 1.55);
-            for (int i = 0; i < 20; ++i) {
+            const bool wide = supportsWideHemisphere();
+            const double max_theta = wide ? 1.85 : 1.56;
+            double theta = std::min(r, wide ? 1.80 : 1.55);
+            const int max_iters = wide ? 25 : 20;
+            for (int i = 0; i < max_iters; ++i) {
                 const double t2 = theta * theta;
                 const double f = theta * (1 + t2 * (k[0] + t2 * (k[1] + t2 * (k[2] + t2 * k[3])))) - r;
                 const double derivative = 1 + t2 * (3 * k[0] + t2 * (5 * k[1] + t2 * (7 * k[2] + t2 * 9 * k[3])));
@@ -186,8 +195,17 @@ namespace lfs::slam {
                 if (std::abs(f) < 1e-10)
                     break;
             }
-            if (!std::isfinite(theta) || theta < 0 || theta >= 1.56)
+            if (!std::isfinite(theta) || theta < 0.0 || theta >= max_theta)
                 return std::nullopt;
+            if (wide) {
+                for (int step = 1; step <= 32; ++step) {
+                    const double ts = theta * (double(step) / 32.0);
+                    const double t2 = ts * ts;
+                    const double dtd = 1 + t2 * (3 * k[0] + t2 * (5 * k[1] + t2 * (7 * k[2] + t2 * 9 * k[3])));
+                    if (!std::isfinite(dtd) || dtd <= 0.05)
+                        return std::nullopt;
+                }
+            }
             ray = glm::dvec3(d * (std::sin(theta) / r), std::cos(theta));
         } else if (model == Model::RadialTangential) {
             glm::dvec2 u = d;
@@ -210,6 +228,38 @@ namespace lfs::slam {
     }
 
     std::optional<glm::dvec2> Calibration::project(const glm::dvec3 point) const {
+        if (supportsWideHemisphere()) {
+            const double r_xy2 = point.x * point.x + point.y * point.y;
+            const double n2 = r_xy2 + point.z * point.z;
+            if (!std::isfinite(n2) || !(n2 > 1e-16))
+                return std::nullopt;
+            const double norm = std::sqrt(n2);
+            const double r_xy = std::sqrt(r_xy2);
+            const double theta = std::atan2(r_xy, point.z);
+            if (!std::isfinite(theta) || theta < 0.0 || theta >= 1.85)
+                return std::nullopt;
+            for (int step = 1; step <= 32; ++step) {
+                const double ts = theta * (double(step) / 32.0);
+                const double t2 = ts * ts;
+                const double dtd = 1 + t2 * (3 * k[0] + t2 * (5 * k[1] + t2 * (7 * k[2] + t2 * 9 * k[3])));
+                if (!std::isfinite(dtd) || dtd <= 0.05)
+                    return std::nullopt;
+            }
+            glm::dvec2 d(0.0, 0.0);
+            if (r_xy > 1e-8 * norm) {
+                const double t2 = theta * theta;
+                const double td = theta * (1 + t2 * (k[0] + t2 * (k[1] + t2 * (k[2] + t2 * k[3]))));
+                d = glm::dvec2(point.x, point.y) * (td / r_xy);
+            } else if (point.z <= 0.0) {
+                return std::nullopt;
+            } else {
+                d = glm::dvec2(point.x, point.y) / point.z;
+            }
+            const glm::dvec2 pixel(d.x * fx + cx, d.y * fy + cy);
+            if (!std::isfinite(pixel.x) || !std::isfinite(pixel.y))
+                return std::nullopt;
+            return pixel;
+        }
         if (point.z <= 1e-8)
             return std::nullopt;
         glm::dvec2 d = glm::dvec2(point) / point.z;
@@ -496,5 +546,351 @@ namespace lfs::slam {
                 ordered.single_lens = static_cast<int>(clip);
         }
         return ordered;
+    }
+
+    CircularFisheyeDetection detectSingleLensCircularFisheye(
+        const std::vector<core::Tensor>& rgb_frames) {
+        CircularFisheyeDetection out;
+        int w = 0;
+        int h = 0;
+        std::vector<core::Tensor> valid_frames;
+        valid_frames.reserve(rgb_frames.size());
+        for (const auto& f : rgb_frames) {
+            if (!f.is_valid() || f.ndim() != 3 || f.shape()[2] != 3 || f.dtype() != core::DataType::UInt8)
+                continue;
+            const int fh = static_cast<int>(f.shape()[0]);
+            const int fw = static_cast<int>(f.shape()[1]);
+            if (fw < 64 || fh < 64)
+                continue;
+            if (w == 0) {
+                w = fw;
+                h = fh;
+            } else if (fw != w || fh != h) {
+                continue;
+            }
+            valid_frames.push_back(f.device() == core::Device::CPU ? f.contiguous() : f.cpu().contiguous());
+        }
+        if (valid_frames.empty() || w < 64 || h < 64)
+            return out;
+
+        const double min_dim = double(std::min(w, h));
+        const double max_dim = double(std::max(w, h));
+        if (max_dim / min_dim > 1.85)
+            return out;
+
+        std::vector<uint8_t> max_v(size_t(w) * size_t(h), 0);
+        for (const auto& f : valid_frames) {
+            const uint8_t* src = f.ptr<uint8_t>();
+            for (size_t i = 0; i < max_v.size(); ++i) {
+                const uint8_t m = std::max({src[3 * i], src[3 * i + 1], src[3 * i + 2]});
+                if (m > max_v[i])
+                    max_v[i] = m;
+            }
+        }
+
+        const int patch = std::clamp(int(min_dim / 40.0), 8, 16);
+        auto patch_max = [&](int x0, int y0) -> uint8_t {
+            uint8_t mx = 0;
+            const int x1 = std::min(w, x0 + patch);
+            const int y1 = std::min(h, y0 + patch);
+            for (int y = std::max(0, y0); y < y1; ++y) {
+                const uint8_t* row = max_v.data() + size_t(y) * size_t(w);
+                for (int x = std::max(0, x0); x < x1; ++x)
+                    mx = std::max(mx, row[x]);
+            }
+            return mx;
+        };
+        constexpr uint8_t kDarkCornerThresh = 20;
+        if (patch_max(0, 0) > kDarkCornerThresh ||
+            patch_max(w - patch, 0) > kDarkCornerThresh ||
+            patch_max(0, h - patch) > kDarkCornerThresh ||
+            patch_max(w - patch, h - patch) > kDarkCornerThresh) {
+            return out;
+        }
+
+        const double cx0 = 0.5 * double(w - 1);
+        const double cy0 = 0.5 * double(h - 1);
+        uint8_t rim_thresh = kDarkCornerThresh;
+        {
+            const int rx = std::max(8, int(0.30 * min_dim));
+            const int cx_i = w / 2;
+            const int cy_i = h / 2;
+            std::vector<uint8_t> center_vals;
+            center_vals.reserve(1024);
+            for (int y = std::max(0, cy_i - rx); y < std::min(h, cy_i + rx); y += 2) {
+                const uint8_t* row = max_v.data() + size_t(y) * size_t(w);
+                for (int x = std::max(0, cx_i - rx); x < std::min(w, cx_i + rx); x += 2)
+                    center_vals.push_back(row[x]);
+            }
+            if (center_vals.size() < 16)
+                return out;
+            const size_t p95_idx = (center_vals.size() * 95) / 100;
+            std::nth_element(center_vals.begin(), center_vals.begin() + p95_idx, center_vals.end());
+            const uint8_t p95_center = center_vals[p95_idx];
+            if (p95_center < 24)
+                return out;
+            rim_thresh = static_cast<uint8_t>(std::clamp(std::lround(0.20 * double(p95_center)), 14L, 20L));
+        }
+
+        const double r_bound = 0.5 * std::hypot(double(w), double(h));
+        const int border_margin = std::max(3, int(std::lround(min_dim / 128.0)));
+        std::vector<Eigen::Vector2d> rim_pts;
+        rim_pts.reserve(72);
+        std::array<size_t, 4> quad_counts{0, 0, 0, 0};
+        for (int ai = 0; ai < 72; ++ai) {
+            const double phi = (2.0 * std::numbers::pi * double(ai)) / 72.0;
+            const double dx = std::cos(phi);
+            const double dy = std::sin(phi);
+            for (int step = int(std::ceil(r_bound)); step >= 16; --step) {
+                const int x = int(std::lround(cx0 + dx * double(step)));
+                const int y = int(std::lround(cy0 + dy * double(step)));
+                if (x < 0 || y < 0 || x >= w || y >= h)
+                    continue;
+                if (max_v[size_t(y) * size_t(w) + size_t(x)] > rim_thresh) {
+                    if (x >= border_margin && x <= w - 1 - border_margin &&
+                        y >= border_margin && y <= h - 1 - border_margin) {
+                        rim_pts.emplace_back(double(x), double(y));
+                        const size_t q = (dx >= 0.0 ? 0u : 1u) | (dy >= 0.0 ? 0u : 2u);
+                        ++quad_counts[q];
+                    }
+                    break;
+                }
+            }
+        }
+        if (rim_pts.size() < 24)
+            return out;
+        for (const size_t qc : quad_counts) {
+            if (qc < 3)
+                return out;
+        }
+
+        auto fit_circle = [](const std::vector<Eigen::Vector2d>& pts, double& cx, double& cy, double& r) -> bool {
+            if (pts.size() < 12)
+                return false;
+            Eigen::Matrix3d A = Eigen::Matrix3d::Zero();
+            Eigen::Vector3d b = Eigen::Vector3d::Zero();
+            for (const auto& p : pts) {
+                const Eigen::Vector3d row(2.0 * p.x(), 2.0 * p.y(), 1.0);
+                const double rhs = p.squaredNorm();
+                A.noalias() += row * row.transpose();
+                b.noalias() += row * rhs;
+            }
+            Eigen::LDLT<Eigen::Matrix3d> ldlt(A);
+            if (ldlt.info() != Eigen::Success)
+                return false;
+            const Eigen::Vector3d sol = ldlt.solve(b);
+            if (!sol.allFinite())
+                return false;
+            cx = sol[0];
+            cy = sol[1];
+            const double r2 = sol[2] + cx * cx + cy * cy;
+            if (!std::isfinite(r2) || !(r2 > 16.0))
+                return false;
+            r = std::sqrt(r2);
+            return std::isfinite(r);
+        };
+
+        double cx = 0.0, cy = 0.0, R = 0.0;
+        if (!fit_circle(rim_pts, cx, cy, R))
+            return out;
+
+        std::vector<double> res1;
+        res1.reserve(rim_pts.size());
+        for (const auto& p : rim_pts)
+            res1.push_back(std::abs((p - Eigen::Vector2d(cx, cy)).norm() - R));
+        std::nth_element(res1.begin(), res1.begin() + res1.size() / 2, res1.end());
+        const double med1 = res1[res1.size() / 2];
+        const double inlier_cut = std::max(6.0, 2.5 * med1);
+        std::vector<Eigen::Vector2d> inlier_pts;
+        inlier_pts.reserve(rim_pts.size());
+        for (const auto& p : rim_pts) {
+            if (std::abs((p - Eigen::Vector2d(cx, cy)).norm() - R) <= inlier_cut)
+                inlier_pts.push_back(p);
+        }
+        if (inlier_pts.size() >= 16)
+            (void)fit_circle(inlier_pts, cx, cy, R);
+
+        std::vector<double> all_res;
+        all_res.reserve(rim_pts.size());
+        for (const auto& p : rim_pts)
+            all_res.push_back(std::abs((p - Eigen::Vector2d(cx, cy)).norm() - R));
+        std::sort(all_res.begin(), all_res.end());
+        const double med_res = all_res[all_res.size() / 2];
+        const double p75_res = all_res[(all_res.size() * 3) / 4];
+
+        if (R < 0.30 * min_dim || R > 0.58 * min_dim)
+            return out;
+        if (std::abs(cx - cx0) > 0.10 * double(w) || std::abs(cy - cy0) > 0.10 * double(h))
+            return out;
+        if (med_res > std::max(2.0, 0.015 * R) || p75_res > std::max(3.5, 0.025 * R))
+            return out;
+
+        const int stride = std::max(2, int(min_dim / 128.0));
+        const double r_in_sq = (0.85 * R) * (0.85 * R);
+        const double r_out_sq = (1.05 * R) * (1.05 * R);
+        const double r_mid_lo_sq = (0.40 * R) * (0.40 * R);
+        const double r_mid_hi_sq = (0.60 * R) * (0.60 * R);
+        const double r_rim_lo_sq = (0.88 * R) * (0.88 * R);
+        const double r_rim_hi_sq = (0.95 * R) * (0.95 * R);
+        const double r_ext_hi_sq = (1.14 * R) * (1.14 * R);
+        const uint8_t ext_thresh = static_cast<uint8_t>(std::max<int>(24, int(rim_thresh) + 4));
+        size_t in_total = 0, in_bright = 0;
+        size_t out_total = 0, out_bright = 0;
+        std::vector<uint8_t> mid_vals, near_in_vals, near_out_vals;
+        mid_vals.reserve(512);
+        near_in_vals.reserve(512);
+        near_out_vals.reserve(512);
+        for (int y = 0; y < h; y += stride) {
+            const double dy = double(y) - cy;
+            const uint8_t* row = max_v.data() + size_t(y) * size_t(w);
+            for (int x = 0; x < w; x += stride) {
+                const double dx = double(x) - cx;
+                const double d2 = dx * dx + dy * dy;
+                const uint8_t v = row[x];
+                if (d2 <= r_in_sq) {
+                    ++in_total;
+                    if (v > rim_thresh)
+                        ++in_bright;
+                } else if (d2 >= r_out_sq) {
+                    ++out_total;
+                    if (v > ext_thresh)
+                        ++out_bright;
+                }
+                if (d2 >= r_mid_lo_sq && d2 <= r_mid_hi_sq)
+                    mid_vals.push_back(v);
+                else if (d2 >= r_rim_lo_sq && d2 <= r_rim_hi_sq)
+                    near_in_vals.push_back(v);
+                else if (d2 >= r_out_sq && d2 <= r_ext_hi_sq)
+                    near_out_vals.push_back(v);
+            }
+        }
+        if (in_total < 32 || out_total < 16)
+            return out;
+        if (double(in_bright) / double(in_total) < 0.30)
+            return out;
+        if (double(out_bright) / double(out_total) > 0.025)
+            return out;
+
+        // Require a sharp brightness step across the circular rim to reject smoothly vignetted
+        // rectilinear lenses whose iso-intensity contours are also circular.
+        if (near_in_vals.size() >= 16 && near_out_vals.size() >= 12 && mid_vals.size() >= 16) {
+            auto p75_of = [](std::vector<uint8_t>& v) -> double {
+                const size_t idx = (v.size() * 3) / 4;
+                std::nth_element(v.begin(), v.begin() + idx, v.end());
+                return double(v[idx]);
+            };
+            const double p75_mid = p75_of(mid_vals);
+            const double p75_in = p75_of(near_in_vals);
+            const double p75_out = p75_of(near_out_vals);
+            if (p75_in < 2.0 * std::max(8.0, p75_out))
+                return out;
+            if ((p75_in - p75_out) < std::max(12.0, 0.22 * (p75_mid - p75_out)))
+                return out;
+        }
+
+        out.detected = true;
+        out.cx = cx;
+        out.cy = cy;
+        out.radius = R;
+        out.fit_median_residual_px = med_res;
+        out.interior_boundary_points = rim_pts.size();
+        return out;
+    }
+
+    core::Tensor buildCircularApertureMask(
+        const int width, const int height,
+        const double cx, const double cy, const double radius, const double inset_px) {
+        if (width <= 0 || height <= 0 || !std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(radius))
+            return {};
+        const double r_keep = std::max(0.0, radius - std::max(0.0, inset_px));
+        if (!(r_keep > 1.0))
+            return {};
+        auto mask = core::Tensor::empty_unpinned({size_t(height), size_t(width)}, core::DataType::UInt8);
+        uint8_t* dst = mask.ptr<uint8_t>();
+        const double r2 = r_keep * r_keep;
+        for (int y = 0; y < height; ++y) {
+            const double dy = double(y) - cy;
+            const double dy2 = dy * dy;
+            uint8_t* row = dst + size_t(y) * size_t(width);
+            for (int x = 0; x < width; ++x) {
+                const double dx = double(x) - cx;
+                row[x] = (dx * dx + dy2 <= r2) ? uint8_t(255) : uint8_t(0);
+            }
+        }
+        return mask;
+    }
+
+    core::Tensor composeBinaryValidMasks(const core::Tensor& a, const core::Tensor& b) {
+        if (!a.is_valid())
+            return b;
+        if (!b.is_valid())
+            return a;
+        const auto ca = a.device() == core::Device::CPU ? a.contiguous() : a.cpu().contiguous();
+        const auto cb = b.device() == core::Device::CPU ? b.contiguous() : b.cpu().contiguous();
+        if (ca.ndim() != 2 || cb.ndim() != 2 ||
+            ca.dtype() != core::DataType::UInt8 || cb.dtype() != core::DataType::UInt8) {
+            LOG_DEBUG("composeBinaryValidMasks: expected 2D UInt8 masks (got {}D and {}D)",
+                      ca.ndim(), cb.ndim());
+            return ca;
+        }
+        const size_t ha = ca.shape()[0], wa = ca.shape()[1];
+        const size_t hb = cb.shape()[0], wb = cb.shape()[1];
+        if (ha == 0 || wa == 0)
+            return cb;
+        if (hb == 0 || wb == 0)
+            return ca;
+        auto out = core::Tensor::empty_unpinned({ha, wa}, core::DataType::UInt8);
+        const uint8_t* pa = ca.ptr<uint8_t>();
+        const uint8_t* pb = cb.ptr<uint8_t>();
+        uint8_t* dst = out.ptr<uint8_t>();
+        if (ha == hb && wa == wb) {
+            const size_t n = ha * wa;
+            for (size_t i = 0; i < n; ++i)
+                dst[i] = (pa[i] != 0 && pb[i] != 0) ? uint8_t(255) : uint8_t(0);
+        } else {
+            for (size_t y = 0; y < ha; ++y) {
+                const size_t sy = std::min(hb - 1, (y * hb) / ha);
+                const uint8_t* ra = pa + y * wa;
+                const uint8_t* rb = pb + sy * wb;
+                uint8_t* rd = dst + y * wa;
+                for (size_t x = 0; x < wa; ++x) {
+                    const size_t sx = std::min(wb - 1, (x * wb) / wa);
+                    rd[x] = (ra[x] != 0 && rb[sx] != 0) ? uint8_t(255) : uint8_t(0);
+                }
+            }
+        }
+        return out;
+    }
+
+    Calibration makeAutoCircularFisheyeCalibration(
+        const CircularFisheyeDetection& det,
+        const int probe_w, const int probe_h,
+        const int native_w, const int native_h) {
+        if (!det.detected || probe_w <= 0 || probe_h <= 0 || native_w <= 0 || native_h <= 0)
+            throw std::invalid_argument("Valid circular fisheye detection and positive dimensions required");
+        const double sx = double(native_w) / double(probe_w);
+        const double sy = double(native_h) / double(probe_h);
+        const double scale = 0.5 * (sx + sy);
+        const double cx_nat = (det.cx + 0.5) * sx - 0.5;
+        const double cy_nat = (det.cy + 0.5) * sy - 0.5;
+        const double r_nat = det.radius * scale;
+        const double f_init = std::max(50.0, r_nat / 1.65);
+
+        Calibration c;
+        c.model = Calibration::Model::Fisheye;
+        c.width = native_w;
+        c.height = native_h;
+        c.fx = f_init;
+        c.fy = f_init;
+        c.cx = std::clamp(cx_nat, 0.2 * double(native_w), 0.8 * double(native_w));
+        c.cy = std::clamp(cy_nat, 0.2 * double(native_h), 0.8 * double(native_h));
+        c.detected_cx = c.cx;
+        c.detected_cy = c.cy;
+        c.k = {0.0, 0.0, 0.0, 0.0};
+        c.p1 = 0.0;
+        c.p2 = 0.0;
+        c.source = "Automatic circular fisheye estimate (self-calibrated)";
+        c.centered_principal_point = false;
+        return c;
     }
 } // namespace lfs::slam

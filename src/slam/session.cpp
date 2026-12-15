@@ -2100,9 +2100,29 @@ namespace lfs::slam {
                 const double initial_local_seek = std::max(0.0, initial_seek_time - probed_offsets[start_clip_idx]);
                 if (initial_local_seek > 0.0 && !options.realtime)
                     active_video->seek(initial_local_seek);
-                const auto calibration = loadCalibration(
+                std::unordered_map<size_t, std::optional<AutoCircularFisheyeProbeResult>> clip_fisheye_probes;
+                auto probe_clip_fisheye = [&](size_t idx, const Calibration& fallback_cal,
+                                              int trk_w, int trk_h)
+                    -> const std::optional<AutoCircularFisheyeProbeResult>& {
+                    auto [it, inserted] = clip_fisheye_probes.try_emplace(idx);
+                    if (inserted && options.calibration.empty()) {
+                        it->second = probeVideoAutoCircularFisheye(
+                            clip_paths[idx], video_options, fallback_cal, trk_w, trk_h, stop);
+                    }
+                    return it->second;
+                };
+
+                auto calibration = loadCalibration(
                     clip_paths[start_clip_idx], options.calibration,
                     active_video->sourceWidth(), active_video->sourceHeight(), options.camera_vendor, stop);
+                core::Tensor initial_tracking_aperture_mask;
+                core::Tensor initial_native_aperture_mask;
+                if (const auto& fisheye_probe = probe_clip_fisheye(
+                        start_clip_idx, calibration, active_video->width(), active_video->height())) {
+                    calibration = fisheye_probe->calibration;
+                    initial_tracking_aperture_mask = fisheye_probe->tracking_mask;
+                    initial_native_aperture_mask = fisheye_probe->native_mask;
+                }
                 state.calibration_source = calibration.source;
                 state.centered_principal_point = calibration.centered_principal_point;
                 state.source_video_path = clip_paths[start_clip_idx];
@@ -2116,6 +2136,11 @@ namespace lfs::slam {
                 state.startup_progress = 0.45;
                 publish(state);
                 Tracker tracker(calibration.scaled(active_video->width(), active_video->height()), options, stop);
+                if (initial_tracking_aperture_mask.is_valid() || initial_native_aperture_mask.is_valid()) {
+                    tracker.setApertureMasks(static_cast<uint32_t>(start_clip_idx),
+                                             std::move(initial_tracking_aperture_mask),
+                                             std::move(initial_native_aperture_mask));
+                }
                 if (start_clip_idx > 0) {
                     tracker.beginNewClip(static_cast<uint32_t>(start_clip_idx), nullptr, probed_offsets[start_clip_idx]);
                 }
@@ -2156,6 +2181,8 @@ namespace lfs::slam {
                     uint32_t clip_id = 0;
                     double clip_time_offset = 0.0;
                     std::optional<Calibration> clip_calibration;
+                    core::Tensor clip_tracking_aperture_mask;
+                    core::Tensor clip_native_valid_mask;
                 };
                 const double total_session_duration = state.duration;
                 const size_t pipeline_queue_capacity = std::max<size_t>(1, options.pipeline_queue_capacity);
@@ -2178,6 +2205,8 @@ namespace lfs::slam {
                         bool has_emitted_frame = false;
                         double last_emitted_global_t = 0.0;
                         std::optional<Calibration> pending_clip_cal;
+                        core::Tensor pending_clip_tracking_mask;
+                        core::Tensor pending_clip_native_mask;
                         AutoDynamicMasker auto_masker;
                         for (;;) {
                             {
@@ -2219,10 +2248,18 @@ namespace lfs::slam {
                                 if (current_epoch + clip_offset_dur > now_tp)
                                     current_epoch = now_tp - clip_offset_dur;
                                 active_video->setSourceEpoch(current_epoch + clip_offset_dur);
-                                const auto clip_cal = loadCalibration(
+                                auto clip_cal = loadCalibration(
                                     clip_paths[clip_idx], options.calibration,
                                     active_video->sourceWidth(), active_video->sourceHeight(),
                                     options.camera_vendor, stop);
+                                pending_clip_tracking_mask = {};
+                                pending_clip_native_mask = {};
+                                if (const auto& fisheye_probe = probe_clip_fisheye(
+                                        clip_idx, clip_cal, active_video->width(), active_video->height())) {
+                                    clip_cal = fisheye_probe->calibration;
+                                    pending_clip_tracking_mask = fisheye_probe->tracking_mask;
+                                    pending_clip_native_mask = fisheye_probe->native_mask;
+                                }
                                 pending_clip_cal = clip_cal.scaled(active_video->width(), active_video->height());
                                 local_next_timestamp = 0.0;
                                 continue;
@@ -2274,10 +2311,18 @@ namespace lfs::slam {
                                             if (current_epoch + clip_offset_dur > now_tp)
                                                 current_epoch = now_tp - clip_offset_dur;
                                             active_video->setSourceEpoch(current_epoch + clip_offset_dur);
-                                            const auto clip_cal = loadCalibration(
+                                            auto clip_cal = loadCalibration(
                                                 clip_paths[clip_idx], options.calibration,
                                                 active_video->sourceWidth(), active_video->sourceHeight(),
                                                 options.camera_vendor, stop);
+                                            pending_clip_tracking_mask = {};
+                                            pending_clip_native_mask = {};
+                                            if (const auto& fisheye_probe = probe_clip_fisheye(
+                                                    clip_idx, clip_cal, active_video->width(), active_video->height())) {
+                                                clip_cal = fisheye_probe->calibration;
+                                                pending_clip_tracking_mask = fisheye_probe->tracking_mask;
+                                                pending_clip_native_mask = fisheye_probe->native_mask;
+                                            }
                                             pending_clip_cal = clip_cal.scaled(active_video->width(), active_video->height());
                                             local_next_timestamp = seek_local;
                                             continue;
@@ -2320,6 +2365,8 @@ namespace lfs::slam {
                             queued.starts_new_clip = (clip_idx != tracker_clip_idx);
                             if (queued.starts_new_clip) {
                                 queued.clip_calibration = std::move(pending_clip_cal);
+                                queued.clip_tracking_aperture_mask = std::move(pending_clip_tracking_mask);
+                                queued.clip_native_valid_mask = std::move(pending_clip_native_mask);
                                 tracker_clip_idx = clip_idx;
                                 auto_masker.reset();
                             }
@@ -2409,6 +2456,9 @@ namespace lfs::slam {
                         tracker.beginNewClip(queued.clip_id,
                                              queued.clip_calibration ? &*queued.clip_calibration : nullptr,
                                              queued.clip_time_offset);
+                        tracker.setApertureMasks(queued.clip_id,
+                                                 std::move(queued.clip_tracking_aperture_mask),
+                                                 std::move(queued.clip_native_valid_mask));
                     }
                     state.active_video_index = frame.source_video_index;
                     if (!frame.source_video_path.empty())

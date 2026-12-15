@@ -59,6 +59,7 @@ namespace lfs::slam {
         std::shared_ptr<PreparedSlamFeatures> prepare(const VideoFrame& frame);
         uint8_t beginNewClip(uint32_t clip_id, const Calibration* mono_calibration = nullptr,
                              double time_offset = 0.0, const RecordingMetadata* rig_metadata = nullptr);
+        void setApertureMasks(uint32_t clip_id, core::Tensor tracking_mask, core::Tensor native_mask);
         void process(const VideoFrame& frame, Snapshot& state,
                      const std::shared_ptr<PreparedSlamFeatures>& prepared = {});
         void finish(Snapshot& state, const std::function<void()>& publish,

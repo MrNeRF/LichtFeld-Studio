@@ -4,6 +4,7 @@
 
 #include <Eigen/Core>
 #include <array>
+#include <core/tensor.hpp>
 #include <filesystem>
 #include <glm/glm.hpp>
 #include <optional>
@@ -28,11 +29,51 @@ namespace lfs::slam {
         double p1 = 0, p2 = 0;
         std::string source;
         bool centered_principal_point = false;
+        double detected_cx = -1.0;
+        double detected_cy = -1.0;
 
         Calibration scaled(int new_width, int new_height) const;
         std::optional<glm::dvec3> bearing(glm::dvec2 pixel) const;
         std::optional<glm::dvec2> project(glm::dvec3 point) const;
+        [[nodiscard]] bool isAutoCircularFisheye() const {
+            return model == Model::Fisheye &&
+                   source.starts_with("Automatic circular fisheye");
+        }
+        [[nodiscard]] bool isAutoEstimated() const {
+            return source.starts_with("Automatic pinhole") || isAutoCircularFisheye();
+        }
+        [[nodiscard]] bool supportsWideHemisphere() const {
+            return isAutoCircularFisheye();
+        }
     };
+
+    struct CircularFisheyeDetection {
+        bool detected = false;
+        double cx = 0.0;
+        double cy = 0.0;
+        double radius = 0.0;
+        double fit_median_residual_px = 0.0;
+        size_t interior_boundary_points = 0;
+    };
+
+    // Inspects one or more RGB UInt8 HxWx3 CPU frames (using per-pixel temporal max) to detect a
+    // single-lens circular fisheye aperture. Rejects rectilinear, letterboxed, pillarboxed, and
+    // dark/low-signal frames via 4-quadrant interior rim circle-fit and exterior darkness checks.
+    [[nodiscard]] CircularFisheyeDetection detectSingleLensCircularFisheye(
+        const std::vector<core::Tensor>& rgb_frames);
+
+    // Builds an immutable {height, width} UInt8 binary valid mask (255 inside, 0 outside) for a
+    // circular fisheye aperture with optional inward inset_px to exclude dark bezel rims.
+    [[nodiscard]] core::Tensor buildCircularApertureMask(
+        int width, int height, double cx, double cy, double radius, double inset_px = 0.0);
+
+    // Logical AND of two optional {H, W} UInt8 CPU masks without mutating either input.
+    [[nodiscard]] core::Tensor composeBinaryValidMasks(const core::Tensor& a, const core::Tensor& b);
+
+    // Constructs an initial equidistant OPENCV_FISHEYE Calibration at native resolution from a
+    // circular aperture detected at probe resolution (probe_w x probe_h).
+    [[nodiscard]] Calibration makeAutoCircularFisheyeCalibration(
+        const CircularFisheyeDetection& det, int probe_w, int probe_h, int native_w, int native_h);
 
     // Single synchronized lens inside an arbitrary N-camera rigid rig.
     // Extrinsics map rig coordinates into sensor coordinates: p_sensor = R_sr * p_rig + t_sr.

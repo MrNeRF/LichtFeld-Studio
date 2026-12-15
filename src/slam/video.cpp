@@ -1453,4 +1453,105 @@ namespace lfs::slam {
             }
         }
     }
+
+    std::optional<AutoCircularFisheyeProbeResult> probeVideoAutoCircularFisheye(
+        const std::filesystem::path& path,
+        const VideoOptions& video_options,
+        const Calibration& fallback_cal,
+        const int tracking_width,
+        const int tracking_height,
+        const std::stop_token stop) {
+        if (stop.stop_requested())
+            return std::nullopt;
+        if (!fallback_cal.source.starts_with("Automatic pinhole"))
+            return std::nullopt;
+        const int nat_w = fallback_cal.width;
+        const int nat_h = fallback_cal.height;
+        if (nat_w < 64 || nat_h < 64 || tracking_width < 32 || tracking_height < 32)
+            return std::nullopt;
+        const double aspect = double(std::max(nat_w, nat_h)) / double(std::min(nat_w, nat_h));
+        if (aspect > 1.85)
+            return std::nullopt;
+
+        try {
+            VideoOptions probe_opts = video_options;
+            probe_opts.causal_replay = false;
+            probe_opts.source_epoch = {};
+            probe_opts.retain_cpu_preview = false;
+            probe_opts.tonemap_preview = false;
+            probe_opts.read_motion_metadata = false;
+            probe_opts.metadata_callback = {};
+
+            Video probe(path, /*max_width=*/512, stop, probe_opts);
+            const int probe_w = probe.width();
+            const int probe_h = probe.height();
+            if (probe_w < 64 || probe_h < 64)
+                return std::nullopt;
+
+            std::vector<core::Tensor> frames;
+            frames.reserve(3);
+            VideoFrame vf;
+            if (probe.next(vf, 0.0) && vf.rgb.is_valid()) {
+                frames.push_back(vf.rgb.device() == core::Device::CPU
+                                     ? vf.rgb.contiguous()
+                                     : vf.rgb.to(core::Device::CPU).contiguous());
+            }
+            const double dur = probe.duration();
+            if (!stop.stop_requested() && std::isfinite(dur) && dur > 2.0) {
+                for (const double frac : {0.20, 0.40}) {
+                    if (stop.stop_requested())
+                        break;
+                    try {
+                        const double target_t = dur * frac;
+                        probe.seek(target_t);
+                        if (probe.next(vf, std::max(0.0, target_t - 0.1)) && vf.rgb.is_valid()) {
+                            frames.push_back(vf.rgb.device() == core::Device::CPU
+                                                 ? vf.rgb.contiguous()
+                                                 : vf.rgb.to(core::Device::CPU).contiguous());
+                        }
+                    } catch (const std::exception& e) {
+                        LOG_DEBUG("Circular fisheye probe seek skipped: {}", e.what());
+                        break;
+                    }
+                }
+            }
+            if (frames.empty())
+                return std::nullopt;
+
+            const CircularFisheyeDetection det = detectSingleLensCircularFisheye(frames);
+            if (!det.detected)
+                return std::nullopt;
+
+            AutoCircularFisheyeProbeResult result;
+            result.detection = det;
+            result.calibration = makeAutoCircularFisheyeCalibration(det, probe_w, probe_h, nat_w, nat_h);
+
+            const double sx_trk = double(tracking_width) / double(probe_w);
+            const double sy_trk = double(tracking_height) / double(probe_h);
+            const double cx_trk = (det.cx + 0.5) * sx_trk - 0.5;
+            const double cy_trk = (det.cy + 0.5) * sy_trk - 0.5;
+            const double r_trk = det.radius * 0.5 * (sx_trk + sy_trk);
+            const double trk_inset = std::max(4.0, 0.015 * double(std::min(tracking_width, tracking_height)));
+            result.tracking_mask =
+                buildCircularApertureMask(tracking_width, tracking_height, cx_trk, cy_trk, r_trk, trk_inset);
+
+            const double sx_nat = double(nat_w) / double(probe_w);
+            const double sy_nat = double(nat_h) / double(probe_h);
+            const double cx_nat = (det.cx + 0.5) * sx_nat - 0.5;
+            const double cy_nat = (det.cy + 0.5) * sy_nat - 0.5;
+            const double r_nat = det.radius * 0.5 * (sx_nat + sy_nat);
+            const double nat_inset = std::max(4.0, 0.008 * double(std::min(nat_w, nat_h)));
+            result.native_mask = buildCircularApertureMask(nat_w, nat_h, cx_nat, cy_nat, r_nat, nat_inset);
+
+            LOG_INFO("Detected single-lens circular fisheye ({}x{}): center=({:.1f},{:.1f}) R={:.1f} px "
+                     "(fit_med={:.2f}px on {} rim pts, init f={:.1f}px)",
+                     nat_w, nat_h, cx_nat, cy_nat, r_nat,
+                     det.fit_median_residual_px * 0.5 * (sx_nat + sy_nat),
+                     det.interior_boundary_points, result.calibration.fx);
+            return result;
+        } catch (const std::exception& e) {
+            LOG_DEBUG("Circular fisheye probe skipped: {}", e.what());
+            return std::nullopt;
+        }
+    }
 } // namespace lfs::slam

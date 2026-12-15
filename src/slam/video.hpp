@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
+#include "calibration.hpp"
 #include <chrono>
 #include <core/tensor.hpp>
 #include <cstdint>
@@ -242,5 +243,23 @@ namespace lfs::slam {
         VideoColorMatrix color_matrix,
         std::vector<NativeFrameRequest> requests,
         const std::function<void(uint64_t user_id, const core::Tensor& rgb_cpu)>& on_frame,
+        std::stop_token stop = {});
+
+    struct AutoCircularFisheyeProbeResult {
+        CircularFisheyeDetection detection;
+        Calibration calibration;    // Native-resolution auto circular fisheye calibration.
+        core::Tensor tracking_mask; // [tracking_h, tracking_w] uint8 CPU binary valid mask.
+        core::Tensor native_mask;   // [native_h, native_w] uint8 CPU binary valid mask.
+    };
+
+    // Probes up to 3 low-resolution frames from a video/sequence when no explicit or metadata
+    // calibration is present, returning an auto-estimated OPENCV_FISHEYE calibration plus tracking
+    // and native circular aperture masks if a single-lens circular fisheye disk is detected.
+    [[nodiscard]] std::optional<AutoCircularFisheyeProbeResult> probeVideoAutoCircularFisheye(
+        const std::filesystem::path& path,
+        const VideoOptions& video_options,
+        const Calibration& fallback_cal,
+        int tracking_width,
+        int tracking_height,
         std::stop_token stop = {});
 } // namespace lfs::slam

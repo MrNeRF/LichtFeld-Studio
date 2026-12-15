@@ -496,10 +496,12 @@ namespace lfs::slam::engine {
         if (n_var == 0 || points.empty() || edges.empty())
             return stats;
 
-        // Joint monocular perspective intrinsics (f, cx, cy, k1, k2) optimization via exact Schur block.
+        // Joint monocular intrinsics (f, cx, cy, k1, k2) optimization via exact Schur block
+        // (supports both pinhole/radial-tangential and monocular OPENCV_FISHEYE).
         const bool opt_mono = options.optimize_mono_intrinsics && refined_camera != nullptr &&
-                              !camera.isRig() && camera.monoCameraCount() == 1 && !camera.isFisheye() &&
+                              !camera.isRig() && camera.monoCameraCount() == 1 &&
                               poses.size() >= 6 && points.size() >= 40;
+        const bool opt_mono_fisheye = opt_mono && camera.isFisheye();
         const bool opt_pp = opt_mono && options.optimize_principal_point;
         const bool opt_dist = opt_mono && options.optimize_distortion;
         CameraModel active_cam = camera;
@@ -509,19 +511,24 @@ namespace lfs::slam::engine {
         const double f0 = 0.5 * (fx0 + fy0);
         const double fx_scale0 = fx0 / f0;
         const double fy_scale0 = fy0 / f0;
-        const bool auto_pinhole_cal = cal0.source.find("Automatic pinhole") != std::string::npos;
-        const double cx0 = auto_pinhole_cal ? 0.5 * double(cal0.width) : cal0.cx;
-        const double cy0 = auto_pinhole_cal ? 0.5 * double(cal0.height) : cal0.cy;
-        const double k1_0 = auto_pinhole_cal ? 0.0 : cal0.k[0];
-        const double k2_0 = auto_pinhole_cal ? 0.0 : cal0.k[1];
+        const bool auto_pinhole_cal = cal0.source.starts_with("Automatic pinhole");
+        const bool auto_fisheye_cal = cal0.isAutoCircularFisheye();
+        const double cx0 = auto_pinhole_cal ? 0.5 * double(cal0.width)
+                                            : ((auto_fisheye_cal && cal0.detected_cx >= 0.0) ? cal0.detected_cx : cal0.cx);
+        const double cy0 = auto_pinhole_cal ? 0.5 * double(cal0.height)
+                                            : ((auto_fisheye_cal && cal0.detected_cy >= 0.0) ? cal0.detected_cy : cal0.cy);
+        const double k1_0 = (auto_pinhole_cal || auto_fisheye_cal) ? 0.0 : cal0.k[0];
+        const double k2_0 = (auto_pinhole_cal || auto_fisheye_cal) ? 0.0 : cal0.k[1];
         const double img_dim0 = std::max(100.0, double(std::max(cal0.width, cal0.height)));
+        const double sigma_k1 = opt_mono_fisheye ? 0.25 : 0.40;
+        const double sigma_k2 = opt_mono_fisheye ? 0.12 : 0.30;
         const Eigen::Matrix<double, kIntrDim, 1> intr_prior_w =
             (Eigen::Matrix<double, kIntrDim, 1>()
                  << 1.0 / ((0.60 * f0) * (0.60 * f0)),
              opt_pp ? 1.0 / ((0.03 * img_dim0) * (0.03 * img_dim0)) : 1.0,
              opt_pp ? 1.0 / ((0.03 * img_dim0) * (0.03 * img_dim0)) : 1.0,
-             opt_dist ? 1.0 / (0.40 * 0.40) : 1.0,
-             opt_dist ? 1.0 / (0.30 * 0.30) : 1.0)
+             opt_dist ? 1.0 / (sigma_k1 * sigma_k1) : 1.0,
+             opt_dist ? 1.0 / (sigma_k2 * sigma_k2) : 1.0)
                 .finished();
 
         auto intr_delta_from_init = [&](const CameraModel& cam) -> Eigen::Matrix<double, kIntrDim, 1> {
@@ -535,21 +542,64 @@ namespace lfs::slam::engine {
         auto apply_intrinsics_step = [&](const CameraModel& base,
                                          const Eigen::Matrix<double, kIntrDim, 1>& di) -> CameraModel {
             Calibration c = base.monoCalibration();
-            const double f_new = std::clamp(0.5 * (c.fx + c.fy) + di[0], 0.32 * f0, 2.5 * f0);
+            const double f_min = opt_mono_fisheye ? 0.35 * f0 : 0.32 * f0;
+            const double f_max = opt_mono_fisheye ? 3.0 * f0 : 2.5 * f0;
+            const double f_new = std::clamp(0.5 * (c.fx + c.fy) + di[0], f_min, f_max);
             const double cx_new =
                 opt_pp ? std::clamp(c.cx + di[1], cx0 - 0.10 * double(c.width), cx0 + 0.10 * double(c.width)) : c.cx;
             const double cy_new =
                 opt_pp ? std::clamp(c.cy + di[2], cy0 - 0.10 * double(c.height), cy0 + 0.10 * double(c.height)) : c.cy;
-            const double k1_new = opt_dist ? std::clamp(c.k[0] + di[3], -0.8, 0.8) : c.k[0];
-            const double k2_new = opt_dist ? std::clamp(c.k[1] + di[4], -0.8, 0.8) : c.k[1];
+            const double k1_lim = opt_mono_fisheye ? 0.5 : 0.8;
+            const double k2_lim = opt_mono_fisheye ? 0.35 : 0.8;
+            double k1_new = opt_dist ? std::clamp(c.k[0] + di[3], -k1_lim, k1_lim) : c.k[0];
+            double k2_new = opt_dist ? std::clamp(c.k[1] + di[4], -k2_lim, k2_lim) : c.k[1];
+            if (opt_mono_fisheye && opt_dist) {
+                const double max_r_px = 0.55 * double(std::min(c.width, c.height));
+                const double check_max_theta = std::clamp(max_r_px / std::max(50.0, f_new), 1.65, 1.85);
+                auto is_fisheye_monotonic = [&](double k1, double k2) -> bool {
+                    constexpr int kCheckSteps = 37;
+                    for (int s = 1; s <= kCheckSteps; ++s) {
+                        const double th = check_max_theta * double(s) / double(kCheckSteps);
+                        const double th2 = th * th;
+                        const double th4 = th2 * th2;
+                        const double th6 = th4 * th2;
+                        const double th8 = th4 * th4;
+                        const double dtd = 1.0 + 3.0 * k1 * th2 + 5.0 * k2 * th4 +
+                                           7.0 * c.k[2] * th6 + 9.0 * c.k[3] * th8;
+                        if (!std::isfinite(dtd) || dtd <= 0.08)
+                            return false;
+                    }
+                    return true;
+                };
+                if (!is_fisheye_monotonic(k1_new, k2_new)) {
+                    double dk1 = k1_new - c.k[0];
+                    double dk2 = k2_new - c.k[1];
+                    bool ok = false;
+                    for (int damp = 0; damp < 8; ++damp) {
+                        dk1 *= 0.5;
+                        dk2 *= 0.5;
+                        if (is_fisheye_monotonic(c.k[0] + dk1, c.k[1] + dk2)) {
+                            k1_new = c.k[0] + dk1;
+                            k2_new = c.k[1] + dk2;
+                            ok = true;
+                            break;
+                        }
+                    }
+                    if (!ok) {
+                        k1_new = c.k[0];
+                        k2_new = c.k[1];
+                    }
+                }
+            }
             c.fx = f_new * fx_scale0;
             c.fy = f_new * fy_scale0;
             c.cx = cx_new;
             c.cy = cy_new;
             c.k[0] = k1_new;
             c.k[1] = k2_new;
-            if (std::abs(k1_new) > 1e-9 || std::abs(k2_new) > 1e-9 || std::abs(c.k[2]) > 1e-9 ||
-                std::abs(c.p1) > 1e-9 || std::abs(c.p2) > 1e-9) {
+            if (!opt_mono_fisheye &&
+                (std::abs(k1_new) > 1e-9 || std::abs(k2_new) > 1e-9 || std::abs(c.k[2]) > 1e-9 ||
+                 std::abs(c.p1) > 1e-9 || std::abs(c.p2) > 1e-9)) {
                 c.model = Calibration::Model::RadialTangential;
             }
             return CameraModel::fromMono(c);
@@ -558,9 +608,63 @@ namespace lfs::slam::engine {
         auto mono_intrinsics_jacobian = [opt_pp, opt_dist, fx_scale0, fy_scale0](
                                             const CameraModel& cam, const Eigen::Vector3d& p_rig,
                                             Eigen::Matrix<double, 2, kIntrDim>& J_i) -> bool {
+            const auto& c = cam.monoCalibration();
+            if (c.model == Calibration::Model::Fisheye) {
+                const double x = p_rig.x();
+                const double y = p_rig.y();
+                const double z = p_rig.z();
+                const double r_xy2 = x * x + y * y;
+                const double norm2 = r_xy2 + z * z;
+                if (!std::isfinite(norm2) || !(norm2 > 1e-12))
+                    return false;
+                if (!c.supportsWideHemisphere() && z <= 1e-6)
+                    return false;
+                const double r_xy = std::sqrt(r_xy2);
+                const double theta = std::atan2(r_xy, z);
+                if (!std::isfinite(theta) || theta > cam.monotonicLimitForSensor(0))
+                    return false;
+                if (r_xy <= 1e-8 * std::sqrt(norm2)) {
+                    if (!(z > 1e-8))
+                        return false;
+                    const double a = x / z;
+                    const double b = y / z;
+                    J_i(0, 0) = fx_scale0 * a;
+                    J_i(0, 1) = opt_pp ? 1.0 : 0.0;
+                    J_i(0, 2) = 0.0;
+                    J_i(0, 3) = 0.0;
+                    J_i(0, 4) = 0.0;
+                    J_i(1, 0) = fy_scale0 * b;
+                    J_i(1, 1) = 0.0;
+                    J_i(1, 2) = opt_pp ? 1.0 : 0.0;
+                    J_i(1, 3) = 0.0;
+                    J_i(1, 4) = 0.0;
+                    return J_i.allFinite();
+                }
+                const double th2 = theta * theta;
+                const double th4 = th2 * th2;
+                const double th6 = th4 * th2;
+                const double th8 = th4 * th4;
+                const double td = theta * (1.0 + c.k[0] * th2 + c.k[1] * th4 + c.k[2] * th6 + c.k[3] * th8);
+                const double ux = x / r_xy;
+                const double uy = y / r_xy;
+                const double dx = td * ux;
+                const double dy = td * uy;
+                const double th3 = theta * th2;
+                const double th5 = theta * th4;
+                J_i(0, 0) = fx_scale0 * dx;
+                J_i(0, 1) = opt_pp ? 1.0 : 0.0;
+                J_i(0, 2) = 0.0;
+                J_i(0, 3) = opt_dist ? (c.fx * ux * th3) : 0.0;
+                J_i(0, 4) = opt_dist ? (c.fx * ux * th5) : 0.0;
+                J_i(1, 0) = fy_scale0 * dy;
+                J_i(1, 1) = 0.0;
+                J_i(1, 2) = opt_pp ? 1.0 : 0.0;
+                J_i(1, 3) = opt_dist ? (c.fy * uy * th3) : 0.0;
+                J_i(1, 4) = opt_dist ? (c.fy * uy * th5) : 0.0;
+                return J_i.allFinite();
+            }
             if (p_rig.z() <= 1e-6)
                 return false;
-            const auto& c = cam.monoCalibration();
             const double inv_z = 1.0 / p_rig.z();
             const double a = p_rig.x() * inv_z;
             const double b = p_rig.y() * inv_z;
@@ -588,7 +692,7 @@ namespace lfs::slam::engine {
         // used to reject optical-center-collapsed edges when reject_outliers is enabled and to keep
         // back-substituted point steps inside the valid projection domain.
         constexpr double kBacksubDampAlpha = 0.25;
-        const bool supports_negative_z = camera.isRig() && !camera.isMultiCameraRig();
+        const bool dual_fisheye_rig = camera.isRig() && !camera.isMultiCameraRig();
         double min_valid_depth = 1e-5;
         {
             const size_t max_samples = std::min<size_t>(4096, edges.size());
@@ -604,9 +708,10 @@ namespace lfs::slam::engine {
                 const Eigen::Vector3d p_rig = poses[e.pose_idx].pose_cw * points[e.point_idx].pos;
                 const Eigen::Vector3d p_s =
                     camera.isRig() ? (camera.R_sr(e.sensor) * p_rig + camera.t_sr(e.sensor)) : p_rig;
-                const bool use_norm = supports_negative_z || camera.isFisheye(e.sensor);
+                const bool sensor_neg_z = dual_fisheye_rig || camera.supportsWideHemisphere(e.sensor);
+                const bool use_norm = sensor_neg_z || camera.isFisheye(e.sensor);
                 const double d = use_norm ? p_s.norm() : p_s.z();
-                if (std::isfinite(d) && d > 1e-6 && (supports_negative_z || p_s.z() > 1e-6))
+                if (std::isfinite(d) && d > 1e-6 && (sensor_neg_z || p_s.z() > 1e-6))
                     dsamples.push_back(d);
             }
             if (!dsamples.empty()) {
@@ -615,7 +720,7 @@ namespace lfs::slam::engine {
                 min_valid_depth = std::clamp(1e-3 * dsamples[mid], 1e-5, 0.05);
             }
         }
-        auto is_depth_collapsed = [supports_negative_z, min_valid_depth](
+        auto is_depth_collapsed = [dual_fisheye_rig, min_valid_depth](
                                       const CameraModel& cam, unsigned sensor, const Eigen::Vector3d& p_rig) -> bool {
             if (!cam.usesSensor(sensor))
                 return true;
@@ -623,7 +728,7 @@ namespace lfs::slam::engine {
                 cam.isRig() ? (cam.R_sr(sensor) * p_rig + cam.t_sr(sensor)) : p_rig;
             if (!p_s.allFinite())
                 return true;
-            if (supports_negative_z)
+            if (dual_fisheye_rig || cam.supportsWideHemisphere(sensor))
                 return !(p_s.norm() > min_valid_depth);
             if (cam.isFisheye(sensor))
                 return !(p_s.z() > 1e-6 && p_s.norm() > min_valid_depth);

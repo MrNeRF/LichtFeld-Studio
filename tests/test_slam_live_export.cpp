@@ -3702,3 +3702,272 @@ TEST(SlamColmapExport, ParallelMultiClipVideoExtractionWritesDeterministicImages
 
     fs::remove_all(root, ec);
 }
+
+TEST(SlamColmapExport, AutoCircularFisheyeExportsNativeMaskToKeyframesAndNonKeyframes) {
+    namespace fs = std::filesystem;
+    using namespace lfs::slam;
+
+    static std::atomic<uint64_t> serial{0};
+    const uint64_t tag =
+        static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
+        (serial.fetch_add(1, std::memory_order_relaxed) * 0x9e3779b97f4a7c15ULL);
+    const fs::path root = fs::temp_directory_path() / std::format("lfs_test_auto_circular_fisheye_{}", tag);
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+
+    // End-to-end probeVideoAutoCircularFisheye check on real image-sequence directories on disk.
+    {
+        const fs::path fish_seq = root / "fisheye_seq";
+        const fs::path rect_seq = root / "rect_seq";
+        fs::create_directories(fish_seq);
+        fs::create_directories(rect_seq);
+        constexpr int kSeqW = 256;
+        constexpr int kSeqH = 256;
+        auto fish_rgb = lfs::core::Tensor::empty({size_t(kSeqH), size_t(kSeqW), size_t{3}},
+                                                 lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        std::memset(fish_rgb.ptr<uint8_t>(), 4, size_t(kSeqW) * size_t(kSeqH) * 3);
+        uint8_t* fpx = fish_rgb.ptr<uint8_t>();
+        for (int y = 0; y < kSeqH; ++y) {
+            for (int x = 0; x < kSeqW; ++x) {
+                if (std::hypot(double(x) - 128.0, double(y) - 128.0) <= 114.0) {
+                    const uint8_t v = uint8_t(130 + ((x * 7 + y * 13) % 70));
+                    uint8_t* p = fpx + (size_t(y) * size_t(kSeqW) + size_t(x)) * 3;
+                    p[0] = v;
+                    p[1] = v;
+                    p[2] = v;
+                }
+            }
+        }
+        auto rect_rgb = lfs::core::Tensor::empty({size_t(kSeqH), size_t(kSeqW), size_t{3}},
+                                                 lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        std::memset(rect_rgb.ptr<uint8_t>(), 140, size_t(kSeqW) * size_t(kSeqH) * 3);
+        for (int i = 0; i < 4; ++i) {
+            lfs::core::save_image_u8(fish_seq / std::format("frame_{:04}.png", i), fish_rgb);
+            lfs::core::save_image_u8(rect_seq / std::format("frame_{:04}.png", i), rect_rgb);
+        }
+
+        VideoOptions vopts;
+        vopts.sequence_fps = 1.0;
+
+        Calibration auto_pinhole;
+        auto_pinhole.width = kSeqW;
+        auto_pinhole.height = kSeqH;
+        auto_pinhole.fx = 220.0;
+        auto_pinhole.fy = 220.0;
+        auto_pinhole.cx = 128.0;
+        auto_pinhole.cy = 128.0;
+        auto_pinhole.source = "Automatic pinhole estimate (self-calibrated)";
+
+        const auto detected = probeVideoAutoCircularFisheye(fish_seq, vopts, auto_pinhole, 128, 128);
+        ASSERT_TRUE(detected.has_value());
+        EXPECT_EQ(detected->calibration.model, Calibration::Model::Fisheye);
+        EXPECT_TRUE(detected->calibration.isAutoCircularFisheye());
+        ASSERT_TRUE(detected->tracking_mask.is_valid());
+        ASSERT_TRUE(detected->native_mask.is_valid());
+        EXPECT_EQ(detected->tracking_mask.shape()[0], 128u);
+        EXPECT_EQ(detected->native_mask.shape()[0], size_t(kSeqH));
+
+        // Explicit or metadata calibrations must bypass auto circular fisheye probing.
+        Calibration explicit_cal = auto_pinhole;
+        explicit_cal.source = "Calibration file: camera.json";
+        EXPECT_FALSE(probeVideoAutoCircularFisheye(fish_seq, vopts, explicit_cal, 128, 128).has_value());
+
+        Calibration meta_cal = auto_pinhole;
+        meta_cal.source = "Embedded metadata calibration";
+        EXPECT_FALSE(probeVideoAutoCircularFisheye(fish_seq, vopts, meta_cal, 128, 128).has_value());
+
+        // Rectilinear image sequence must not trigger false detection.
+        EXPECT_FALSE(probeVideoAutoCircularFisheye(rect_seq, vopts, auto_pinhole, 128, 128).has_value());
+    }
+
+    constexpr int kW = 64;
+    constexpr int kH = 64;
+    auto rgb = lfs::core::Tensor::empty({size_t(kH), size_t(kW), size_t{3}},
+                                        lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    std::memset(rgb.ptr<uint8_t>(), 150, size_t(kW) * size_t(kH) * 3);
+    const fs::path img0 = root / "frame_0.jpg";
+    const fs::path img1 = root / "frame_1.jpg";
+    const fs::path img2 = root / "frame_2.jpg";
+    const fs::path img3 = root / "frame_3.jpg";
+    lfs::core::save_image_u8(img0, rgb, 92);
+    lfs::core::save_image_u8(img1, rgb, 92);
+    lfs::core::save_image_u8(img2, rgb, 92);
+    lfs::core::save_image_u8(img3, rgb, 92);
+
+    const auto aperture_mask = buildCircularApertureMask(kW, kH, 32.0, 32.0, 26.0, 2.0);
+    ASSERT_TRUE(aperture_mask.is_valid());
+
+    // Dynamic mask clearing the top half of the frame (tests AND composition with native_valid_mask).
+    auto dynamic_mask = lfs::core::Tensor::empty({size_t(kH), size_t(kW)},
+                                                 lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    std::memset(dynamic_mask.ptr<uint8_t>(), 255, size_t(kW) * size_t(kH));
+    std::memset(dynamic_mask.ptr<uint8_t>(), 0, size_t(kW) * size_t(kH / 2));
+
+    // User source mask clearing the right half of the frame (tests AND composition with source_mask_path).
+    std::vector<uint8_t> user_mask_buf(size_t(kW) * size_t(kH), 255);
+    for (int y = 0; y < kH; ++y)
+        for (int x = kW / 2; x < kW; ++x)
+            user_mask_buf[size_t(y) * size_t(kW) + size_t(x)] = 0;
+    const fs::path user_mask_path = root / "user_mask_3.png";
+    ASSERT_TRUE(lfs::core::save_png(user_mask_path, user_mask_buf.data(), kW, kH, 1, 8, 1));
+
+    // Verify ParallelSubmapResult propagates clip_native_valid_masks onto exported keyframe samples.
+    {
+        Calibration cal;
+        cal.model = Calibration::Model::Fisheye;
+        cal.width = kW;
+        cal.height = kH;
+        cal.fx = 22.0;
+        cal.fy = 22.0;
+        cal.cx = 32.0;
+        cal.cy = 32.0;
+        cal.k = {0.04, -0.015, 0.0, 0.0};
+        cal.source = "Automatic circular fisheye estimate (self-calibrated)";
+
+        ParallelSubmapResult par;
+        par.merged_map = std::make_unique<engine::SlamMap>();
+        par.merged_camera = engine::CameraModel::fromMono(cal);
+        par.total_frames_processed = 2;
+        par.clip_native_valid_masks[0] = aperture_mask;
+
+        auto make_kf = [&](uint32_t id, double t, const fs::path& p, double x) {
+            auto kf = std::make_shared<engine::Keyframe>();
+            kf->frame_id = id;
+            kf->clip_id = 0;
+            kf->mono_camera_index = 0;
+            kf->timestamp = t;
+            kf->source_local_timestamp = t;
+            kf->source_image_path = p;
+            kf->source_image_width = kW;
+            kf->source_image_height = kH;
+            kf->pose_cw.R = Eigen::Matrix3d::Identity();
+            kf->pose_cw.t = Eigen::Vector3d(-x, 0.0, 0.0);
+            return kf;
+        };
+        par.merged_map->addKeyframe(make_kf(1, 0.0, img0, 0.0));
+        par.merged_map->addKeyframe(make_kf(2, 1.0, img2, 1.0));
+
+        Snapshot par_snap;
+        populateSnapshotFromMergedMap(par, par_snap);
+        ASSERT_EQ(par_snap.cameras.size(), 2u);
+        EXPECT_TRUE(par_snap.fisheye);
+        EXPECT_EQ(par_snap.cameras[0].native_valid_mask.data_ptr(), aperture_mask.data_ptr());
+        EXPECT_EQ(par_snap.cameras[1].native_valid_mask.data_ptr(), aperture_mask.data_ptr());
+    }
+
+    // Export 4 frames: KF0 (aperture only), non-KF1 (propagated aperture), KF2 (aperture AND dynamic),
+    // KF3 (aperture AND user source_mask_path).
+    Snapshot state;
+    state.image_width = kW;
+    state.image_height = kH;
+    state.source_image_width = kW;
+    state.source_image_height = kH;
+    state.fx = 22.0;
+    state.fy = 22.0;
+    state.cx = 32.0;
+    state.cy = 32.0;
+    state.fisheye = true;
+    state.radial_distortion = {0.04, -0.015, 0.0, 0.0};
+    state.calibration_source = "Automatic circular fisheye estimate (self-calibrated)";
+
+    auto make_sample = [&](uint32_t id, double t, const fs::path& p, double x, bool is_kf) {
+        CameraSample s;
+        s.id = id;
+        s.is_slam_keyframe = is_kf;
+        s.timestamp = t;
+        s.source_local_timestamp = t;
+        s.source_video_index = 0;
+        s.source_image_path = p;
+        s.source_image_width = kW;
+        s.source_image_height = kH;
+        s.image_width = kW;
+        s.image_height = kH;
+        s.rotation = glm::dmat3(1.0);
+        s.center = glm::dvec3(x, 0.0, 0.0);
+        s.sharpness = 200.0f;
+        if (is_kf)
+            s.native_valid_mask = aperture_mask;
+        return s;
+    };
+
+    const CameraSample kf0 = make_sample(1, 0.0, img0, 0.0, true);
+    const CameraSample non_kf = make_sample(2, 0.5, img1, 0.5, false);
+    CameraSample kf2 = make_sample(3, 1.0, img2, 1.0, true);
+    kf2.depth_valid_mask = dynamic_mask;
+    CameraSample kf3 = make_sample(4, 1.5, img3, 1.5, true);
+    kf3.source_mask_path = user_mask_path;
+    state.cameras = {kf0, kf2, kf3};
+    state.trajectory = {kf0, non_kf, kf2, kf3};
+
+    const fs::path out_dir = root / "colmap_out";
+    DatasetFrameSelectionOptions sel;
+    sel.enabled = true;
+    sel.use_tracked_trajectory = true;
+    sel.sharp_only = false;
+    sel.spatial_select = false;
+    DatasetExportOptions opts;
+    opts.undistort = false;
+    exportColmapDataset(state, out_dir, 100, sel, nullptr, opts);
+
+    const fs::path masks_dir = out_dir / "masks";
+    ASSERT_TRUE(fs::exists(masks_dir));
+    auto check_px = [&](const std::string& stem, int x, int y, uint8_t expected) {
+        const fs::path mp = masks_dir / stem;
+        ASSERT_TRUE(fs::exists(mp)) << "Missing mask " << stem;
+        auto [data, mw, mh, mc] = lfs::core::load_image(mp);
+        ASSERT_NE(data, nullptr);
+        EXPECT_EQ(mw, kW);
+        EXPECT_EQ(mh, kH);
+        EXPECT_EQ(data[(size_t(y) * size_t(mw) + size_t(x)) * size_t(mc)], expected)
+            << stem << " at (" << x << "," << y << ")";
+        lfs::core::free_image(data);
+    };
+
+    // KF0 and non-KF1: circular aperture propagated cleanly to both.
+    for (const auto& stem : {"frame_0.png", "frame_1.png"}) {
+        check_px(stem, 0, 0, 0);
+        check_px(stem, 32, 32, 255);
+    }
+    // KF2: logical AND of circular aperture and top-half dynamic mask.
+    check_px("frame_2.png", 0, 0, 0);
+    check_px("frame_2.png", 32, 20, 0);   // cleared by dynamic mask
+    check_px("frame_2.png", 32, 42, 255); // valid in both
+    // KF3: logical AND of circular aperture and right-half user mask.
+    check_px("frame_3.png", 0, 0, 0);     // cleared by circular aperture
+    check_px("frame_3.png", 44, 32, 0);   // cleared by user mask
+    check_px("frame_3.png", 20, 32, 255); // valid in both
+
+    // Display rotation = 90 deg rotates an off-center aperture mask 90 deg clockwise
+    // into a completely disjoint footprint from the unrotated disk.
+    {
+        const auto off_mask = buildCircularApertureMask(kW, kH, 16.0, 18.0, 10.0, 0.0);
+        Snapshot rot_state;
+        rot_state.image_width = kW;
+        rot_state.image_height = kH;
+        rot_state.source_image_width = kW;
+        rot_state.source_image_height = kH;
+        rot_state.fx = 22.0;
+        rot_state.fy = 22.0;
+        rot_state.cx = 16.0;
+        rot_state.cy = 18.0;
+        rot_state.fisheye = true;
+        rot_state.display_rotation = 90;
+        CameraSample r0 = make_sample(10, 0.0, img0, 0.0, true);
+        r0.native_valid_mask = off_mask;
+        CameraSample r1 = make_sample(11, 1.0, img1, 1.0, true);
+        r1.native_valid_mask = off_mask;
+        rot_state.cameras = {r0, r1};
+        const fs::path rot_out = root / "colmap_rot";
+        exportColmapDataset(rot_state, rot_out, 100, {}, nullptr, opts);
+        auto [data, mw, mh, mc] = lfs::core::load_image(rot_out / "masks" / "frame_0.png");
+        ASSERT_NE(data, nullptr);
+        // Sensor (16, 18) rotated 90 deg CW in 64x64 maps to (63-18, 16) = (45, 16);
+        // the original unrotated center (16, 18) must be masked out.
+        EXPECT_EQ(data[(size_t(16) * size_t(mw) + size_t(45)) * size_t(mc)], 255);
+        EXPECT_EQ(data[(size_t(18) * size_t(mw) + size_t(16)) * size_t(mc)], 0);
+        lfs::core::free_image(data);
+    }
+
+    fs::remove_all(root, ec);
+}

@@ -355,18 +355,17 @@ namespace lfs::slam {
             return kf.landmark_ids[obs_idx] == lm_id;
         }
 
-        // Unify auto-estimated pinhole calibrations only when every monocular camera in the merged
-        // map shares the same resolution and auto-pinhole source profile within 15% focal spread,
-        // so merged Global BA can jointly optimize one consistent camera model instead of leaving
-        // noisy per-clip self-calibrations frozen separately. Heterogeneous captures (fisheye,
-        // calibrated, or distinct FOV lenses) remain separate.
-        void unifyAutoPinholeCameras(engine::SlamMap& target_map, engine::CameraModel& target_camera) {
+        // Unify auto-estimated calibrations (auto pinhole or auto circular fisheye) only when every
+        // monocular camera in the merged map shares the same model, resolution, and auto-estimated
+        // source profile within 8% focal spread, so merged Global BA can jointly optimize one consistent
+        // camera model instead of leaving noisy per-clip self-calibrations frozen separately.
+        // Heterogeneous captures (mixed pinhole/fisheye, calibrated, or distinct FOV lenses) remain separate.
+        void unifyAutoEstimatedCameras(engine::SlamMap& target_map, engine::CameraModel& target_camera) {
             if (target_camera.isRig() || target_camera.monoCameraCount() <= 1)
                 return;
             const size_t n_cams = target_camera.monoCameraCount();
             const Calibration& c0 = target_camera.monoCalibration(0);
-            if (c0.model == Calibration::Model::Fisheye ||
-                c0.source.find("Automatic pinhole") == std::string::npos ||
+            if (!c0.isAutoEstimated() ||
                 !std::isfinite(c0.fx) || !std::isfinite(c0.fy) ||
                 !(c0.fx > 50.0) || !(c0.fy > 50.0)) {
                 return;
@@ -378,14 +377,26 @@ namespace lfs::slam {
             double max_fy = c0.fy;
             std::vector<std::pair<double, size_t>> ordered_by_fx;
             ordered_by_fx.reserve(n_cams);
+            const double max_center_delta = 0.02 * double(std::min(c0.width, c0.height));
             for (size_t i = 0; i < n_cams; ++i) {
                 const Calibration& ci = target_camera.monoCalibration(unsigned(i));
-                if (ci.model == Calibration::Model::Fisheye ||
+                if (ci.model != c0.model ||
                     ci.width != c0.width || ci.height != c0.height ||
                     ci.source != c0.source ||
                     !std::isfinite(ci.fx) || !std::isfinite(ci.fy) ||
                     !(ci.fx > 50.0) || !(ci.fy > 50.0)) {
                     return;
+                }
+                if (c0.model == Calibration::Model::Fisheye) {
+                    const double cx_ref = c0.detected_cx >= 0.0 ? c0.detected_cx : c0.cx;
+                    const double cy_ref = c0.detected_cy >= 0.0 ? c0.detected_cy : c0.cy;
+                    const double cx_i = ci.detected_cx >= 0.0 ? ci.detected_cx : ci.cx;
+                    const double cy_i = ci.detected_cy >= 0.0 ? ci.detected_cy : ci.cy;
+                    if (std::hypot(cx_i - cx_ref, cy_i - cy_ref) > max_center_delta ||
+                        std::abs(ci.k[0] - c0.k[0]) > 0.08 ||
+                        std::abs(ci.k[1] - c0.k[1]) > 0.08) {
+                        return;
+                    }
                 }
                 min_fx = std::min(min_fx, ci.fx);
                 max_fx = std::max(max_fx, ci.fx);
@@ -424,7 +435,7 @@ namespace lfs::slam {
                 reprojectKeyframeBearings(target_map, target_camera);
                 target_map.bumpGeometryVersion();
             }
-            LOG_INFO("Merged multi-video unified {} auto-pinhole cameras ({}x{}) -> fx={:.1f} fy={:.1f} (spread {:.1f}..{:.1f})",
+            LOG_INFO("Merged multi-video unified {} auto-estimated cameras ({}x{}) -> fx={:.1f} fy={:.1f} (spread {:.1f}..{:.1f})",
                      n_cams, unified.width, unified.height, unified.fx, unified.fy, min_fx, max_fx);
         }
 
@@ -490,7 +501,6 @@ namespace lfs::slam {
 
             const bool actual_opt_mono = opt_mono_intrinsics &&
                                          !target_camera.isRig() && target_camera.monoCameraCount() == 1 &&
-                                         !target_camera.isFisheye() &&
                                          ba_poses.size() >= 6 && ba_points.size() >= 40;
 
             std::vector<engine::BaDistPrior> dist_priors;
@@ -1879,11 +1889,10 @@ namespace lfs::slam {
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_t0).count();
                 return std::max(0.0, total_budget - elapsed);
             };
-            unifyAutoPinholeCameras(target_map, target_camera);
+            unifyAutoEstimatedCameras(target_map, target_camera);
             bool opt_mono_intr =
                 !target_camera.isRig() && target_camera.monoCameraCount() == 1 &&
-                !target_camera.isFisheye() &&
-                target_camera.monoCalibration().source.find("Automatic pinhole") != std::string::npos;
+                target_camera.monoCalibration().isAutoEstimated();
 
             auto run_ba_with_fallback = [&](double pass_budget, int max_iters, int second_iters, bool try_intr) {
                 bool intr_rejected = false;
@@ -2000,6 +2009,16 @@ namespace lfs::slam {
         base_vopts.causal_replay = false;
         base_vopts.sequence_fps = std::max(1.0, options.target_fps);
 
+        struct ClipFisheyeProbeCache {
+            std::once_flag once;
+            std::optional<AutoCircularFisheyeProbeResult> result;
+        };
+        std::unordered_map<size_t, std::unique_ptr<ClipFisheyeProbeCache>> clip_fisheye_probes;
+        for (const auto& ch : chunks) {
+            if (!clip_fisheye_probes.contains(ch.clip_index))
+                clip_fisheye_probes.emplace(ch.clip_index, std::make_unique<ClipFisheyeProbeCache>());
+        }
+
         auto worker_fn = [&] {
             TensorSift sift; // Lightweight SiftLease on shared SlamGpuService (zero VRAM duplication!)
             for (;;) {
@@ -2013,9 +2032,21 @@ namespace lfs::slam {
                     Video video(chunk.path, options.processing_width, stop, base_vopts);
                     if (chunk.local_start_s > 0.05)
                         video.seek(chunk.local_start_s);
-                    const auto cal_raw = loadCalibration(chunk.path, options.calibration,
-                                                         video.sourceWidth(), video.sourceHeight(),
-                                                         options.camera_vendor, stop);
+                    auto cal_raw = loadCalibration(chunk.path, options.calibration,
+                                                   video.sourceWidth(), video.sourceHeight(),
+                                                   options.camera_vendor, stop);
+                    core::Tensor tracking_aperture_mask;
+                    if (options.calibration.empty()) {
+                        auto& entry = *clip_fisheye_probes.at(chunk.clip_index);
+                        std::call_once(entry.once, [&] {
+                            entry.result = probeVideoAutoCircularFisheye(
+                                chunk.path, base_vopts, cal_raw, video.width(), video.height(), stop);
+                        });
+                        if (entry.result) {
+                            cal_raw = entry.result->calibration;
+                            tracking_aperture_mask = entry.result->tracking_mask;
+                        }
+                    }
                     const Calibration cal = cal_raw.scaled(video.width(), video.height());
                     engine::CameraModel cam_model = engine::CameraModel::fromMono(cal);
 
@@ -2110,9 +2141,26 @@ namespace lfs::slam {
                                 }
                             }
                         }
+                        const bool has_aperture =
+                            tracking_aperture_mask.is_valid() && tracking_aperture_mask.device() == core::Device::CPU &&
+                            tracking_aperture_mask.dtype() == core::DataType::UInt8 && tracking_aperture_mask.ndim() == 2 &&
+                            tracking_aperture_mask.shape()[0] > 0 && tracking_aperture_mask.shape()[1] > 0;
+                        const uint8_t* aptr = has_aperture ? tracking_aperture_mask.ptr<uint8_t>() : nullptr;
+                        const int ah = has_aperture ? int(tracking_aperture_mask.shape()[0]) : 0;
+                        const int aw = has_aperture ? int(tracking_aperture_mask.shape()[1]) : 0;
                         const Calibration cur_cal = eng.camera().monoCalibration(0);
 
                         for (size_t i = 0; i < kps.size(); ++i) {
+                            if (aptr && cur_cal.width > 0 && cur_cal.height > 0) {
+                                const int ax = std::clamp(
+                                    int(std::lround((kps[i].pt.x + 0.5) * double(aw) / double(cur_cal.width) - 0.5)),
+                                    0, aw - 1);
+                                const int ay = std::clamp(
+                                    int(std::lround((kps[i].pt.y + 0.5) * double(ah) / double(cur_cal.height) - 0.5)),
+                                    0, ah - 1);
+                                if (!maskSquareClear(aptr, aw, ah, ax, ay, 7))
+                                    continue;
+                            }
                             if (mptr && cur_cal.width > 0 && cur_cal.height > 0) {
                                 const int mx = std::clamp(
                                     int(std::lround((kps[i].pt.x + 0.5) * double(mw) / double(cur_cal.width) - 0.5)),
@@ -2213,6 +2261,11 @@ namespace lfs::slam {
             std::rethrow_exception(first_error);
 
         out.total_frames_processed = total_frames.load(std::memory_order_relaxed);
+        for (const auto& [clip_idx, probe_entry] : clip_fisheye_probes) {
+            if (probe_entry && probe_entry->result && probe_entry->result->native_mask.is_valid()) {
+                out.clip_native_valid_masks[static_cast<uint32_t>(clip_idx)] = probe_entry->result->native_mask;
+            }
+        }
         for (size_t idx = 0; idx < chunks.size(); ++idx) {
             for (auto& [fid, thumb] : worker_thumbs[idx])
                 out.keyframe_thumbnails.emplace(fid, std::move(thumb));
@@ -2358,6 +2411,10 @@ namespace lfs::slam {
             }
             if (const auto mit = result.keyframe_masks.find(kf->frame_id); mit != result.keyframe_masks.end()) {
                 c.depth_valid_mask = mit->second;
+            }
+            if (const auto nmit = result.clip_native_valid_masks.find(kf->clip_id);
+                nmit != result.clip_native_valid_masks.end() && nmit->second.is_valid()) {
+                c.native_valid_mask = nmit->second;
             }
             if (const auto tit = result.keyframe_thumbnails.find(kf->frame_id); tit != result.keyframe_thumbnails.end()) {
                 c.image_rgb = tit->second;
