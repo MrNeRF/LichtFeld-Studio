@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "../src/io/formats/colmap.hpp"
+#include "../src/io/video/video_encoder.hpp"
 #include "../src/slam/colmap_export.hpp"
 #include "../src/slam/depth.hpp"
 #include "../src/slam/engine/map.hpp"
@@ -12,6 +13,7 @@
 #include "../src/slam/sparse_point_buffer.hpp"
 #include "../src/slam/submap_merge.hpp"
 #include "../src/slam/tracker.hpp"
+#include "../src/slam/video.hpp"
 #include "licht_test_support.hpp"
 #include <Eigen/Geometry>
 #include <algorithm>
@@ -3466,6 +3468,237 @@ TEST(SlamColmapExport, ParallelSubmapSnapshotPreservesNativeSourceResolutionInCa
     EXPECT_NEAR(params[2], 32.0, 1e-9);
     EXPECT_NEAR(params[3], 24.0, 1e-9);
     EXPECT_NEAR(params[4], 0.15, 1e-9);
+
+    fs::remove_all(root, ec);
+}
+
+namespace {
+    bool hasCudaDeviceForVideoTests() {
+        int count = 0;
+        return cudaGetDeviceCount(&count) == cudaSuccess && count > 0;
+    }
+
+    void writeSyntheticColorMp4(const std::filesystem::path& path,
+                                const int width,
+                                const int height,
+                                const int fps,
+                                const int frame_count,
+                                const int clip_tag) {
+        lfs::io::video::VideoExportOptions opts;
+        opts.preset = lfs::io::video::VideoPreset::CUSTOM;
+        opts.width = width;
+        opts.height = height;
+        opts.framerate = fps;
+        opts.crf = 18;
+
+        lfs::io::video::VideoEncoder encoder;
+        const auto opened = encoder.open(path, opts);
+        ASSERT_TRUE(opened.has_value()) << opened.error();
+
+        const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+        std::vector<float> rgb(pixels * 3u, 0.0f);
+        float* d_rgb = nullptr;
+        ASSERT_EQ(cudaMalloc(&d_rgb, rgb.size() * sizeof(float)), cudaSuccess);
+        struct CudaDeleter {
+            void operator()(float* p) const {
+                if (p)
+                    (void)cudaFree(p);
+            }
+        };
+        std::unique_ptr<float, CudaDeleter> guard(d_rgb);
+
+        for (int f = 0; f < frame_count; ++f) {
+            const float r = static_cast<float>(30 + clip_tag * 80) / 255.0f;
+            const float g = static_cast<float>(20 + f * 5) / 255.0f;
+            const float b = static_cast<float>(240 - f * 4) / 255.0f;
+            for (size_t p = 0; p < pixels; ++p) {
+                rgb[p * 3 + 0] = r;
+                rgb[p * 3 + 1] = g;
+                rgb[p * 3 + 2] = b;
+            }
+            ASSERT_EQ(cudaMemcpy(d_rgb, rgb.data(), rgb.size() * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+            const auto wrote = encoder.writeFrameGpu(d_rgb, width, height);
+            ASSERT_TRUE(wrote.has_value()) << wrote.error();
+        }
+        const auto closed = encoder.close();
+        ASSERT_TRUE(closed.has_value()) << closed.error();
+    }
+
+    std::array<double, 3> meanRgbCpu(const lfs::core::Tensor& rgb) {
+        const auto cpu = rgb.device() == lfs::core::Device::CPU ? rgb.contiguous() : rgb.to(lfs::core::Device::CPU).contiguous();
+        const size_t n = static_cast<size_t>(cpu.shape()[0]) * static_cast<size_t>(cpu.shape()[1]);
+        const uint8_t* ptr = cpu.ptr<uint8_t>();
+        double sr = 0.0, sg = 0.0, sb = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            sr += ptr[i * 3 + 0];
+            sg += ptr[i * 3 + 1];
+            sb += ptr[i * 3 + 2];
+        }
+        const double inv = n > 0 ? 1.0 / static_cast<double>(n) : 0.0;
+        return {sr * inv, sg * inv, sb * inv};
+    }
+} // namespace
+
+TEST(SlamVideoSeek, KeyframeIndexGuidedSeekAndNativeExtractionMatchExactFrames) {
+    if (!hasCudaDeviceForVideoTests())
+        GTEST_SKIP() << "CUDA device required to encode synthetic MP4 fixture";
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / "lfs_test_video_seek_for_target";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+
+    const fs::path clip_path = root / "clip0.mp4";
+    // 10 fps, 45 frames => 4.5s with 1.0s IDR GOP spacing (keyframes at 0.0, 1.0, 2.0, 3.0, 4.0s).
+    writeSyntheticColorMp4(clip_path, 64, 48, 10, 45, 0);
+
+    VideoOptions vopts;
+    vopts.decoder = VideoDecoder::Software;
+    vopts.read_motion_metadata = false;
+    Video video(clip_path, /*max_width=*/0, std::stop_token{}, vopts);
+    EXPECT_EQ(video.diagnostics().attitude_stream_index, -1);
+
+    // Target inside first GOP needs no initial seek.
+    EXPECT_FALSE(video.seekForTarget(-1.0, 0.2));
+    // Target in a later GOP jumps directly to its IDR keyframe.
+    EXPECT_TRUE(video.seekForTarget(-1.0, 2.3));
+    VideoFrame frame;
+    ASSERT_TRUE(video.next(frame, 2.3 - 0.002));
+    EXPECT_NEAR(frame.timestamp, 2.3, 0.055);
+    const auto rgb23 = meanRgbCpu(frame.rgb);
+    EXPECT_NEAR(rgb23[0], 30.0, 15.0);
+    EXPECT_NEAR(rgb23[1], 20.0 + 23.0 * 5.0, 15.0);
+    EXPECT_NEAR(rgb23[2], 240.0 - 23.0 * 4.0, 15.0);
+
+    // Same-GOP forward step avoids redundant seek.
+    EXPECT_FALSE(video.seekForTarget(frame.timestamp, 2.7));
+    // Crossing into the next GOP triggers keyframe-guided seek even under 3.5s gap.
+    EXPECT_TRUE(video.seekForTarget(frame.timestamp, 3.6));
+    ASSERT_TRUE(video.next(frame, 3.6 - 0.002));
+    EXPECT_NEAR(frame.timestamp, 3.6, 0.055);
+    const auto rgb36 = meanRgbCpu(frame.rgb);
+    EXPECT_NEAR(rgb36[1], 20.0 + 36.0 * 5.0, 15.0);
+
+    // Backward seek rewinds cleanly to the earlier GOP.
+    EXPECT_TRUE(video.seekForTarget(frame.timestamp, 1.2));
+    ASSERT_TRUE(video.next(frame, 1.2 - 0.002));
+    EXPECT_NEAR(frame.timestamp, 1.2, 0.055);
+    const auto rgb12 = meanRgbCpu(frame.rgb);
+    EXPECT_NEAR(rgb12[1], 20.0 + 12.0 * 5.0, 15.0);
+
+    // extractNativeVideoFrames returns exact frames across sparse GOP hops.
+    std::vector<NativeFrameRequest> reqs = {
+        {1u, 0.1, -1},
+        {2u, 1.4, -1},
+        {3u, 2.8, -1},
+        {4u, 4.1, -1},
+    };
+    std::unordered_map<uint64_t, std::array<double, 3>> got;
+    extractNativeVideoFrames(
+        clip_path, std::nullopt, VideoColorMatrix::SoftwareDefault, std::move(reqs),
+        [&](uint64_t id, const lfs::core::Tensor& rgb) { got[id] = meanRgbCpu(rgb); });
+    ASSERT_EQ(got.size(), 4u);
+    EXPECT_NEAR(got[1u][1], 20.0 + 1.0 * 5.0, 15.0);
+    EXPECT_NEAR(got[2u][1], 20.0 + 14.0 * 5.0, 15.0);
+    EXPECT_NEAR(got[3u][1], 20.0 + 28.0 * 5.0, 15.0);
+    EXPECT_NEAR(got[4u][1], 20.0 + 41.0 * 5.0, 15.0);
+
+    fs::remove_all(root, ec);
+}
+
+TEST(SlamColmapExport, ParallelMultiClipVideoExtractionWritesDeterministicImagesAndProgress) {
+    if (!hasCudaDeviceForVideoTests())
+        GTEST_SKIP() << "CUDA device required to encode synthetic MP4 fixtures";
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / "lfs_test_parallel_multiclip_export";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+
+    std::vector<fs::path> clips;
+    for (int c = 0; c < 3; ++c) {
+        const fs::path p = root / std::format("clip{}.mp4", c);
+        writeSyntheticColorMp4(p, 64, 48, 10, 45, c);
+        clips.push_back(p);
+    }
+
+    Snapshot state;
+    state.video_count = 3;
+    state.source_video_paths = clips;
+    state.image_width = 64;
+    state.image_height = 48;
+    state.source_image_width = 64;
+    state.source_image_height = 48;
+    state.fx = 50.0;
+    state.fy = 50.0;
+    state.cx = 32.0;
+    state.cy = 24.0;
+
+    const std::array<int, 3> target_frames = {2, 22, 38};
+    uint64_t next_id = 1;
+    for (int c = 0; c < 3; ++c) {
+        for (size_t k = 0; k < target_frames.size(); ++k) {
+            CameraSample s;
+            s.id = next_id++;
+            s.source_video_index = c;
+            s.source_video_path = clips[static_cast<size_t>(c)];
+            s.timestamp = static_cast<double>(c) * 10.0 + static_cast<double>(target_frames[k]) / 10.0;
+            s.source_local_timestamp = static_cast<double>(target_frames[k]) / 10.0;
+            s.image_width = 64;
+            s.image_height = 48;
+            s.center = glm::dvec3(static_cast<double>(c) * 2.0 + static_cast<double>(k) * 0.4, 0.0, 0.0);
+            s.rotation = glm::dmat3(1.0);
+            state.cameras.push_back(std::move(s));
+        }
+    }
+
+    std::vector<size_t> image_progress_counts;
+    const fs::path out_dir = root / "colmap_out";
+    DatasetExportOptions opts;
+    opts.undistort = false;
+    opts.progress = [&](DatasetExportPhase phase, size_t completed, size_t /*total*/) {
+        if (phase == DatasetExportPhase::Images)
+            image_progress_counts.push_back(completed);
+    };
+    exportColmapDataset(state, out_dir, 100, {}, nullptr, opts);
+
+    ASSERT_FALSE(image_progress_counts.empty());
+    EXPECT_EQ(image_progress_counts.back(), 9u);
+    for (size_t i = 1; i < image_progress_counts.size(); ++i)
+        EXPECT_GE(image_progress_counts[i], image_progress_counts[i - 1]);
+
+    // Verify all 9 exported images match the exact (clip_tag, frame_idx) ground truth colors.
+    std::vector<fs::path> exported_jpgs;
+    for (const auto& entry : fs::directory_iterator(out_dir / "images")) {
+        if (entry.is_regular_file() && entry.path().extension() == ".jpg")
+            exported_jpgs.push_back(entry.path());
+    }
+    std::sort(exported_jpgs.begin(), exported_jpgs.end());
+    ASSERT_EQ(exported_jpgs.size(), 9u);
+    for (int c = 0; c < 3; ++c) {
+        for (size_t k = 0; k < target_frames.size(); ++k) {
+            const size_t idx = static_cast<size_t>(c) * 3u + k;
+            auto [data, w, h, ch] = lfs::core::load_image(exported_jpgs[idx]);
+            ASSERT_NE(data, nullptr);
+            EXPECT_EQ(w, 64);
+            EXPECT_EQ(h, 48);
+            double sr = 0.0, sg = 0.0, sb = 0.0;
+            const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+            for (size_t i = 0; i < n; ++i) {
+                sr += data[i * ch + 0];
+                sg += data[i * ch + 1];
+                sb += data[i * ch + 2];
+            }
+            lfs::core::free_image(data);
+            const double inv = 1.0 / static_cast<double>(n);
+            const int f = target_frames[k];
+            EXPECT_NEAR(sr * inv, 30.0 + c * 80.0, 15.0);
+            EXPECT_NEAR(sg * inv, 20.0 + f * 5.0, 15.0);
+            EXPECT_NEAR(sb * inv, 240.0 - f * 4.0, 15.0);
+        }
+    }
 
     fs::remove_all(root, ec);
 }

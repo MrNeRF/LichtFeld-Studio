@@ -2510,7 +2510,7 @@ if(TARGET lfs_slam)
 
     add_executable(slam_live_export_tests test_slam_live_export.cpp test_main.cpp)
     target_include_directories(slam_live_export_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
-    target_link_libraries(slam_live_export_tests PRIVATE lfs_slam GTest::gtest nlohmann_json::nlohmann_json spdlog::spdlog CUDA::cudart)
+    target_link_libraries(slam_live_export_tests PRIVATE lfs_slam lfs_video GTest::gtest nlohmann_json::nlohmann_json spdlog::spdlog CUDA::cudart)
     target_compile_features(slam_live_export_tests PRIVATE cxx_std_23)
     add_test(NAME slam_live_export_tests COMMAND $<TARGET_FILE:slam_live_export_tests> --gtest_color=no)
     set_tests_properties(slam_live_export_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;live" TIMEOUT 300)

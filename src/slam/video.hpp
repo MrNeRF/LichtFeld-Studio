@@ -66,6 +66,7 @@ namespace lfs::slam {
         // streams are ambiguous and disable attitude ingestion until one is
         // selected explicitly.
         std::optional<int> attitude_stream_index{};
+        bool read_motion_metadata = true;
         std::function<void(const VideoMetadataPacket&)> metadata_callback{};
     };
 
@@ -202,7 +203,11 @@ namespace lfs::slam {
         // minimum_timestamp once that deadline expires. Exact callers omit it.
         bool next(VideoFrame& frame, double minimum_timestamp,
                   std::chrono::steady_clock::time_point preview_deadline = std::chrono::steady_clock::time_point::max());
-        void seek(double timestamp); // Offline image sampling; resets attitude history.
+        void seek(double timestamp);
+        // Seek directly to the container's IDR keyframe preceding `target_timestamp` when that
+        // keyframe lies strictly ahead of `current_timestamp` (avoiding linear decode of wasted
+        // intermediate GOPs) or when moving backward. Returns true if a seek was performed.
+        bool seekForTarget(double current_timestamp, double target_timestamp); // Offline image sampling; resets attitude history.
         int width() const;
         int height() const;
         int sourceWidth() const;

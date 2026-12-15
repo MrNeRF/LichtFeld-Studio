@@ -649,12 +649,14 @@ namespace lfs::slam {
         // container has one candidate, and never concatenate independent lens
         // streams when discovery is ambiguous.
         std::vector<int> attitude_candidates;
-        attitude_candidates.reserve(d.format->nb_streams);
-        for (unsigned i = 0; i < d.format->nb_streams; ++i) {
-            const AVStream* candidate = d.format->streams[i];
-            if (candidate && candidate->codecpar &&
-                candidate->codecpar->codec_tag == MKTAG('d', 'j', 'm', 'd'))
-                attitude_candidates.push_back(static_cast<int>(i));
+        if (options.read_motion_metadata || options.attitude_stream_index) {
+            attitude_candidates.reserve(d.format->nb_streams);
+            for (unsigned i = 0; i < d.format->nb_streams; ++i) {
+                const AVStream* candidate = d.format->streams[i];
+                if (candidate && candidate->codecpar &&
+                    candidate->codecpar->codec_tag == MKTAG('d', 'j', 'm', 'd'))
+                    attitude_candidates.push_back(static_cast<int>(i));
+            }
         }
         d.diagnostics.attitude_stream_candidates = attitude_candidates.size();
         if (options.attitude_stream_index) {
@@ -668,12 +670,27 @@ namespace lfs::slam {
                     "Requested attitude stream is not a DJI djmd data stream");
             d.attitude_stream = selected;
             d.diagnostics.attitude_stream_explicit = true;
-        } else if (attitude_candidates.size() == 1) {
+        } else if (options.read_motion_metadata && attitude_candidates.size() == 1) {
             d.attitude_stream = attitude_candidates.front();
         } else if (attitude_candidates.size() > 1) {
             d.diagnostics.attitude_stream_ambiguous = true;
         }
         d.diagnostics.attitude_stream_index = d.attitude_stream;
+        // Skip demuxing every container stream this decoder will never read (for example the
+        // opposing lens track in dual-fisheye containers, audio, debug/timecode tracks, and
+        // telemetry when motion parsing is disabled) so libavformat avoids wasted disk I/O.
+        for (unsigned i = 0; i < d.format->nb_streams; ++i) {
+            AVStream* candidate = d.format->streams[i];
+            if (!candidate)
+                continue;
+            const bool keep_video = static_cast<int>(i) == d.stream;
+            const bool keep_attitude = d.attitude_stream >= 0 && static_cast<int>(i) == d.attitude_stream;
+            const bool keep_callback =
+                bool(options.metadata_callback) && candidate->codecpar &&
+                candidate->codecpar->codec_tag == MKTAG('d', 'j', 'm', 'd');
+            if (!keep_video && !keep_attitude && !keep_callback)
+                candidate->discard = AVDISCARD_ALL;
+        }
         if (options.causal_replay &&
             (!stream->codecpar || stream->codecpar->codec_id == AV_CODEC_ID_NONE ||
              stream->codecpar->width <= 0 || stream->codecpar->height <= 0 ||
@@ -849,6 +866,49 @@ namespace lfs::slam {
         d.flushing = false;
         d.decoded = static_cast<int64_t>(std::llround(timestamp * d.fps));
         d.motion = Motion{};
+    }
+
+    bool Video::seekForTarget(const double current_timestamp, const double target_timestamp) {
+        auto& d = *impl_;
+        if (d.options.causal_replay || d.is_image_sequence || !d.format || d.stream < 0 || !(d.time_base > 0.0))
+            return false;
+        const bool need_backward = current_timestamp >= 0.0 && current_timestamp > target_timestamp + 0.015;
+        auto* stream = d.format->streams[d.stream];
+        const double search_ts = std::max(0.0, target_timestamp - 0.05);
+        const int64_t search_pts = static_cast<int64_t>(std::llround((search_ts + d.start) / d.time_base));
+        const int idx = av_index_search_timestamp(stream, search_pts, AVSEEK_FLAG_BACKWARD);
+        if (idx >= 0) {
+            const AVIndexEntry* entry = avformat_index_get_entry(stream, idx);
+            if (entry && (entry->flags & AVINDEX_KEYFRAME) != 0) {
+                const double kf_ts = entry->timestamp * d.time_base - d.start;
+                if (std::isfinite(kf_ts)) {
+                    const bool initial_skip = current_timestamp < 0.0 && kf_ts > 0.35;
+                    const bool forward_skip = current_timestamp >= 0.0 && kf_ts > current_timestamp + 0.35;
+                    if (need_backward || initial_skip || forward_skip) {
+                        if (av_seek_frame(d.format, d.stream, entry->timestamp, AVSEEK_FLAG_BACKWARD) >= 0) {
+                            avcodec_flush_buffers(d.codec);
+                            if (d.hdr_preview)
+                                d.hdr_preview->reset();
+                            av_frame_unref(d.frame);
+                            av_frame_unref(d.transfer_frame);
+                            av_packet_unref(d.packet);
+                            d.flushing = false;
+                            d.decoded = static_cast<int64_t>(std::llround(std::max(0.0, kf_ts) * d.fps));
+                            d.motion = Motion{};
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+        // Fallback when container lacks a keyframe index.
+        if (need_backward || (current_timestamp < 0.0 && target_timestamp > 2.0) ||
+            (current_timestamp >= 0.0 && target_timestamp - current_timestamp > 3.5)) {
+            seek(std::max(0.0, target_timestamp - 0.5));
+            return true;
+        }
+        return false;
     }
 
     bool Video::next(VideoFrame& output, const double minimum_timestamp,
@@ -1367,6 +1427,7 @@ namespace lfs::slam {
         vopts.color_matrix = color_matrix;
         vopts.allow_cpu_fallback = true;
         vopts.retain_cpu_preview = false;
+        vopts.read_motion_metadata = false;
         vopts.video_stream_index = video_stream_index;
         Video video(source, /*max_width=*/0, stop, vopts);
 
@@ -1375,18 +1436,10 @@ namespace lfs::slam {
         for (const auto& req : requests) {
             if (stop.stop_requested())
                 break;
-            if (current_ts < 0.0 && req.timestamp > 2.0) {
-                try {
-                    video.seek(std::max(0.0, req.timestamp - 0.5));
-                } catch (...) {
-                    // LFS-CENSUS-OK(empty-catch): fallback to linear decode when container seek fails
-                }
-            } else if (current_ts >= 0.0 && (req.timestamp - current_ts > 3.5 || current_ts > req.timestamp + 0.015)) {
-                try {
-                    video.seek(std::max(0.0, req.timestamp - 0.5));
-                } catch (...) {
-                    // LFS-CENSUS-OK(empty-catch): fallback to linear decode when container seek fails
-                }
+            try {
+                video.seekForTarget(current_ts, req.timestamp);
+            } catch (const std::exception& e) {
+                LOG_DEBUG("Native frame seek fallback to linear decode at t={:.3f}s: {}", req.timestamp, e.what());
             }
             const double min_ts = std::max(0.0, req.timestamp - 0.002);
             if (!video.next(frame, min_ts))
