@@ -210,10 +210,10 @@ namespace lfs::vis {
             std::function<GpuStatus()> gpu_status;
             std::function<void()> cancel_gpu;
             std::function<void(bool)> on_finished;
+            bool defer_first_training_preview = false;
             bool block_input_during_gpu_preparation = true;
         };
         std::optional<DeferredStartup> deferred_startup;
-        bool defer_first_training_preview = false;
     };
 
     class LFS_VIS_API Visualizer {

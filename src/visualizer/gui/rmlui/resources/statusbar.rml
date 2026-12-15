@@ -5,7 +5,7 @@
 <body id="body" data-model="status_bar" data-class-safe-mode="safe_mode">
   <div id="status-row">
     <div id="preparation-status" class="hidden" data-class-hidden="!show_gpu_preparation &amp;&amp; !show_training_preparation">
-        <span class="preparation-track is-active"><span class="preparation-fill" data-style-background-color="show_gpu_preparation ? status_message_color : mode_color"></span></span>
+        <span class="preparation-track" data-class-is-active="show_gpu_preparation || show_training_preparation"><span class="preparation-fill" data-style-background-color="show_gpu_preparation ? status_message_color : mode_color"></span></span>
         <span id="preparation-status-text" data-style-color="show_gpu_preparation ? status_message_color : mode_color">{{ show_gpu_preparation ? status_message_text : mode_text }}</span>
     </div>
     <div id="status-left">

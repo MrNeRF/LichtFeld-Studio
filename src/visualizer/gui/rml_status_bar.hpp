@@ -33,6 +33,7 @@ namespace Rml {
 
 namespace lfs::vis {
     struct Theme;
+    class VisualizerImpl;
 }
 namespace lfs::vis::gui {
 
@@ -97,7 +98,7 @@ namespace lfs::vis::gui {
         void postStatusMessage(std::string text, ErrorNoticeLevel level);
         void shutdown();
         void reloadResources();
-        void pollGpuMemoryQuery(std::chrono::steady_clock::time_point now);
+        void pollGpuMemoryQuery(std::chrono::steady_clock::time_point now, const VisualizerImpl* viewer);
         void render(const PanelDrawContext& ctx, float x, float y, float w, float h,
                     int screen_w, int screen_h);
         [[nodiscard]] LFS_VIS_API bool animationFrameDue(

@@ -3274,7 +3274,8 @@ namespace lfs::vis {
     }
 
     bool VisualizerImpl::trainingPreviewDeferred() const {
-        return options_.defer_first_training_preview && trainer_manager_ &&
+        return options_.deferred_startup && options_.deferred_startup->defer_first_training_preview &&
+               trainer_manager_ &&
                trainer_manager_->isWaitingForFirstTrainingProgress();
     }
     void VisualizerImpl::render() {

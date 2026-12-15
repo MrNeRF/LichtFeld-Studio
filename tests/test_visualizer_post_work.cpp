@@ -1848,10 +1848,14 @@ namespace lfs::vis {
         EXPECT_EQ(before->find_dataset_source(*asset), nullptr);
         viewer.getTrainer()->set_trainer_project_save_policy(
             {.on_completion = true, .on_stop_or_error = false, .at_step_boundaries = false});
+        EXPECT_FALSE(viewer.getTrainer()->hasCompletedFirstTrainingStep());
         ASSERT_TRUE(viewer.startTraining());
         ASSERT_TRUE(wait([&] {
             return viewer.getTrainerManager()->isFinished() && !viewer.getTrainerManager()->isCompletionPending();
         }));
+        EXPECT_TRUE(viewer.getTrainer()->hasCompletedFirstTrainingStep());
+        viewer.getTrainer()->resetFirstTrainingStep();
+        EXPECT_FALSE(viewer.getTrainer()->hasCompletedFirstTrainingStep());
         const auto undo_count = op::undoHistory().undoCount();
         const auto undo = op::undoHistory().undo();
         EXPECT_FALSE(undo.success);
@@ -8733,6 +8737,51 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
                   "injected import failure");
         viewer.jobs().free(*handle);
         tasks.import_state_.job = {};
+    }
+
+    TEST_F(VisualizerImplResetTest, FirstTrainingProgressTracksSessionTransitions) {
+        if (!cuda_device_available()) {
+            GTEST_SKIP() << "CUDA device unavailable";
+        }
+        VisualizerImpl viewer(projectOptions());
+        auto& scene = viewer.getScene();
+        const auto cameras = scene.addGroup("Train cameras");
+        scene.addCamera("camera.png", cameras, make_project_request_test_camera());
+        auto* const manager = viewer.getTrainerManager();
+        manager->setTrainer(std::make_unique<lfs::training::Trainer>(scene));
+        auto* const trainer = viewer.getTrainer();
+        auto& machine = manager->state_machine_;
+
+        EXPECT_FALSE(manager->isWaitingForFirstTrainingProgress());
+        if (machine.getState() == TrainingState::Idle) {
+            ASSERT_TRUE(machine.transitionTo(TrainingState::Ready));
+        }
+        ASSERT_TRUE(machine.transitionTo(TrainingState::Starting));
+        EXPECT_TRUE(manager->isWaitingForFirstTrainingProgress());
+        manager->completion_pending_.store(true, std::memory_order_release);
+        const auto reset_completion = [](TrainerManager* owner) {
+            owner->completion_pending_.store(false, std::memory_order_release);
+        };
+        std::unique_ptr<TrainerManager, decltype(reset_completion)> completion_guard(manager, reset_completion);
+        ASSERT_TRUE(machine.transitionTo(TrainingState::Running));
+        EXPECT_TRUE(manager->isWaitingForFirstTrainingProgress());
+
+        ASSERT_TRUE(machine.transitionTo(TrainingState::Paused));
+        EXPECT_TRUE(manager->isWaitingForFirstTrainingProgress());
+        trainer->is_paused_.store(true);
+        EXPECT_FALSE(manager->isWaitingForFirstTrainingProgress());
+        trainer->is_paused_.store(false);
+        ASSERT_TRUE(machine.transitionTo(TrainingState::Running));
+        EXPECT_TRUE(manager->isWaitingForFirstTrainingProgress());
+        ASSERT_TRUE(machine.transitionTo(TrainingState::Stopping));
+        ASSERT_TRUE(machine.transitionToFinished(FinishReason::Error));
+        EXPECT_FALSE(manager->isWaitingForFirstTrainingProgress());
+
+        ASSERT_TRUE(machine.transitionTo(TrainingState::Ready));
+        trainer->resetFirstTrainingStep();
+        ASSERT_TRUE(machine.transitionTo(TrainingState::Starting));
+        EXPECT_TRUE(manager->isWaitingForFirstTrainingProgress());
+        ASSERT_TRUE(machine.transitionTo(TrainingState::Idle));
     }
 
     TEST_F(VisualizerImplResetTest, DirectSplatLoadRejectsActiveTrainingWithoutConsent) {

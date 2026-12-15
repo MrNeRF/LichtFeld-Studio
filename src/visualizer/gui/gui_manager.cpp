@@ -8629,10 +8629,10 @@ namespace lfs::vis::gui {
             const bool idle = rendering && rendering->isFpsIdleFrame();
             if (idle)
                 perf_sampler_.stop();
-            else
+            else if (!viewer_->isPreparingTrainingPreview())
                 perf_sampler_.start();
             const auto now = std::chrono::steady_clock::now();
-            rml_status_bar_.pollGpuMemoryQuery(now);
+            rml_status_bar_.pollGpuMemoryQuery(now, viewer_);
             if (!vram_hud_sample_policy::shouldPublish(perf_hud_visible_published_,
                                                        last_hud_expanded_ != perf_hud_expanded_,
                                                        now,

@@ -675,7 +675,8 @@ namespace lfs::vis::gui {
 #endif
     }
 
-    void RmlStatusBar::pollGpuMemoryQuery(const std::chrono::steady_clock::time_point now) {
+    void RmlStatusBar::pollGpuMemoryQuery(const std::chrono::steady_clock::time_point now,
+                                          const VisualizerImpl* viewer) {
         if (pending_gpu_mem_.valid() &&
             pending_gpu_mem_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
             try {
@@ -685,7 +686,9 @@ namespace lfs::vis::gui {
             }
         }
 
-        if (pending_gpu_mem_.valid())
+        // Both the status bar and HUD reuse the cache while the driver prepares work.
+        if (pending_gpu_mem_.valid() ||
+            (viewer && (viewer->isPreparingStartupGpu() || viewer->isPreparingTrainingPreview())))
             return;
 
         if (next_gpu_refresh_at_ != std::chrono::steady_clock::time_point{} &&
@@ -1658,9 +1661,7 @@ namespace lfs::vis::gui {
                            colorToRmlAlpha(status_col, status_msg.alpha));
         }
 
-        // Keep telemetry out of the driver until the startup warmup completes.
-        if (!gpu_pending)
-            pollGpuMemoryQuery(now);
+        pollGpuMemoryQuery(now, viewer);
         const auto mem = cached_gpu_mem_;
         float pct = mem.total > 0 ? 100.0f * static_cast<float>(mem.total_used) /
                                         static_cast<float>(mem.total)

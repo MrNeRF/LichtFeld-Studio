@@ -681,18 +681,30 @@ namespace {
         auto* const track = document_->QuerySelector(".preparation-track");
         auto* const label = document_->GetElementById("preparation-status-text");
         ASSERT_TRUE(track);
+        auto* const body = document_->GetElementById("body");
         ASSERT_TRUE(label);
+        ASSERT_TRUE(body);
         for (const int width : {700, 500, 320}) {
             SCOPED_TRACE(width);
             context_->SetDimensions({width, 22});
             context_->Update();
             lfs::vis::gui::RmlStatusBarTestAccess::fit(status_bar_);
+            EXPECT_LE(body->GetScrollWidth(), body->GetClientWidth() + 0.5f);
+            for (auto* const element : {track, label}) {
+                EXPECT_GE(element->GetAbsoluteOffset().x, 0.0f);
+                EXPECT_LE(element->GetAbsoluteOffset().x + element->GetOffsetWidth(), width + 0.5f);
+            }
             EXPECT_TRUE(track->IsVisible(true));
+            EXPECT_TRUE(track->IsClassSet("is-active"));
             EXPECT_TRUE(label->IsVisible(true));
             EXPECT_GT(label->GetOffsetWidth(), 0.0f);
             assertNoVerticalOverflow(document_);
             assertFlexSiblingsDoNotOverlap(document_);
         }
+        model_.show_training_preparation = false;
+        model_handle_.DirtyAllVariables();
+        context_->Update();
+        EXPECT_FALSE(track->IsClassSet("is-active"));
     }
 
     TEST_F(StatusBarFitTest, KeepsSingleLineNonOverlappingLayoutAcrossWidths) {

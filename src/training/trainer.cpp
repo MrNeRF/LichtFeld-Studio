@@ -3674,7 +3674,7 @@ namespace lfs::training {
         if (state == FirstTrainingStep::Complete)
             return true;
         if (state == FirstTrainingStep::NotRecorded ||
-            cudaEventQuery(first_training_step_event_) == cudaErrorNotReady)
+            cudaEventQuery(first_training_step_event_) != cudaSuccess)
             return false;
         first_training_step_.store(FirstTrainingStep::Complete, std::memory_order_release);
         return true;

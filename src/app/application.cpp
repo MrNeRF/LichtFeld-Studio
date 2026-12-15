@@ -2177,13 +2177,12 @@ namespace lfs::app {
                         startup_failed = !success;
                         if (success)
                             start_mcp(); },
-#if !(defined(_WIN32) && defined(LFS_BUILD_CUDA_PTX_ONLY))
+#if defined(_WIN32) && defined(LFS_BUILD_CUDA_PTX_ONLY)
+                    .defer_first_training_preview = true,
+#else
                     .block_input_during_gpu_preparation = false,
 #endif
                 },
-#if defined(_WIN32) && defined(LFS_BUILD_CUDA_PTX_ONLY)
-                .defer_first_training_preview = true,
-#endif
             });
 
             viewer->setParameters(*params);

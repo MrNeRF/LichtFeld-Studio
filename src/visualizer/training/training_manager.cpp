@@ -2138,10 +2138,11 @@ namespace lfs::vis {
         const auto state = getState();
         if (state == TrainingState::Starting)
             return true;
-        if (!isCompletionPending() || !trainer_ || trainer_->hasCompletedFirstTrainingStep())
+        if (!isCompletionPending() || !trainer_)
             return false;
-        return state == TrainingState::Running || state == TrainingState::Stopping ||
-               (state == TrainingState::Paused && !trainer_->is_paused());
+        const bool can_be_in_first_step = state == TrainingState::Running || state == TrainingState::Stopping ||
+                                          (state == TrainingState::Paused && !trainer_->is_paused());
+        return can_be_in_first_step && !trainer_->hasCompletedFirstTrainingStep();
     }
 
     int TrainerManager::getCurrentIteration() const {
