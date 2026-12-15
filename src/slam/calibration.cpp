@@ -89,15 +89,7 @@ namespace lfs::slam {
                 throw std::runtime_error("This DJI recording has no usable fisheye calibration. Choose a calibration file or record a supported mode.");
             Calibration result;
             result.source = "Embedded DJI fisheye calibration";
-            auto serial = field(header, 5).bytes;
-            while (!serial.empty() && serial.back() == '\0')
-                serial.remove_suffix(1);
-            if (!serial.empty() && serial.size() <= 64 &&
-                std::all_of(serial.begin(), serial.end(), [](const unsigned char ch) {
-                    return ch >= 0x21 && ch <= 0x7E;
-                })) {
-                result.device_serial.assign(serial.begin(), serial.end());
-            }
+            result.device_serial = parseDeviceSerial(header);
             result.centered_principal_point = true;
             result.model = Calibration::Model::Fisheye;
             result.width = width;

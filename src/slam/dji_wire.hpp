@@ -1,9 +1,11 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -82,6 +84,20 @@ namespace lfs::slam::dji {
 
     inline int64_t readSigned64(uint64_t raw) {
         return static_cast<int64_t>(raw);
+    }
+
+    inline std::string parseDeviceSerial(std::string_view header) {
+        auto serial = field(header, 5).bytes;
+        while (!serial.empty() && serial.back() == '\0')
+            serial.remove_suffix(1);
+        if (serial.empty() || serial.size() > 64)
+            return {};
+        if (!std::all_of(serial.begin(), serial.end(), [](const unsigned char ch) {
+                return ch >= 0x21 && ch <= 0x7E;
+            })) {
+            return {};
+        }
+        return std::string(serial);
     }
 
 } // namespace lfs::slam::dji

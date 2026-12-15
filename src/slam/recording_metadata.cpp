@@ -375,6 +375,7 @@ namespace lfs::slam {
                                         est.source = "Automatic pinhole estimate (provide calibration JSON for exact intrinsics)";
                                     }
                                     est.centered_principal_point = true;
+                                    est.device_serial = dji::parseDeviceSerial(header);
                                     result.tracking_calibration = est;
                                     report["tracking_calibration_ready"] = true;
                                     report["status"] = est.source;

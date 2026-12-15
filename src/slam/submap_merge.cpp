@@ -383,6 +383,7 @@ namespace lfs::slam {
                 int width = 0;
                 int height = 0;
                 std::string source;
+                std::string device_serial;
                 bool operator==(const AutoGroupKey&) const = default;
             };
             std::vector<std::pair<AutoGroupKey, std::vector<size_t>>> groups;
@@ -393,7 +394,8 @@ namespace lfs::slam {
                     !(ci.fx > 50.0) || !(ci.fy > 50.0)) {
                     continue;
                 }
-                const AutoGroupKey key{ci.model == Calibration::Model::Fisheye, ci.width, ci.height, ci.source};
+                const AutoGroupKey key{
+                    ci.model == Calibration::Model::Fisheye, ci.width, ci.height, ci.source, ci.device_serial};
                 auto it = std::find_if(groups.begin(), groups.end(),
                                        [&](const auto& g) { return g.first == key; });
                 if (it == groups.end()) {
@@ -403,7 +405,10 @@ namespace lfs::slam {
                 }
             }
 
-            // Determine which auto-estimated groups satisfy tight intra-group compatibility.
+            // Form compatible clusters within each (is_fisheye, width, height, source, device_serial)
+            // group seeded by the best-supported converged members. Seeding per-cluster prevents a
+            // single un-converged short clip or distinct focal-length lens from blocking unification
+            // of the remaining compatible clips.
             std::vector<size_t> merged_rep(n_cams);
             std::iota(merged_rep.begin(), merged_rep.end(), size_t(0));
             bool any_merged = false;
@@ -415,70 +420,112 @@ namespace lfs::slam {
             };
             std::vector<MergeLogEntry> merge_logs;
 
+            auto focal_ratio = [](const double a, const double b) {
+                return std::max(a, b) / std::max(1e-9, std::min(a, b));
+            };
+
             for (const auto& [key, members] : groups) {
                 if (members.size() < 2)
                     continue;
-                const Calibration& c_ref = target_camera.monoCalibration(unsigned(members.front()));
-                double min_fx = c_ref.fx;
-                double max_fx = c_ref.fx;
-                double min_fy = c_ref.fy;
-                double max_fy = c_ref.fy;
-                const double max_center_delta = 0.02 * double(std::min(c_ref.width, c_ref.height));
-                const double cx_ref = c_ref.detected_cx >= 0.0 ? c_ref.detected_cx : c_ref.cx;
-                const double cy_ref = c_ref.detected_cy >= 0.0 ? c_ref.detected_cy : c_ref.cy;
-                bool compatible = true;
-                std::vector<double> fxs;
-                fxs.reserve(members.size());
-                for (const size_t idx : members) {
-                    const Calibration& ci = target_camera.monoCalibration(unsigned(idx));
-                    if (key.is_fisheye) {
-                        const double cx_i = ci.detected_cx >= 0.0 ? ci.detected_cx : ci.cx;
-                        const double cy_i = ci.detected_cy >= 0.0 ? ci.detected_cy : ci.cy;
-                        if (std::hypot(cx_i - cx_ref, cy_i - cy_ref) > max_center_delta ||
-                            std::abs(ci.k[0] - c_ref.k[0]) > 0.08 ||
-                            std::abs(ci.k[1] - c_ref.k[1]) > 0.08) {
-                            compatible = false;
-                            break;
+
+                // Prioritize converged calibration models (with distortion estimated) and larger
+                // keyframe counts as cluster seeds so locked clips supersede short un-locked clips.
+                std::vector<size_t> ordered = members;
+                std::stable_sort(ordered.begin(), ordered.end(), [&](size_t a, size_t b) {
+                    const Calibration& ca = target_camera.monoCalibration(unsigned(a));
+                    const Calibration& cb = target_camera.monoCalibration(unsigned(b));
+                    const bool conv_a = key.is_fisheye || ca.model != Calibration::Model::Pinhole;
+                    const bool conv_b = key.is_fisheye || cb.model != Calibration::Model::Pinhole;
+                    if (conv_a != conv_b)
+                        return conv_a > conv_b;
+                    return kf_counts[a] > kf_counts[b];
+                });
+
+                std::vector<uint8_t> assigned(ordered.size(), 0);
+                for (size_t si = 0; si < ordered.size(); ++si) {
+                    if (assigned[si])
+                        continue;
+                    assigned[si] = 1;
+                    const size_t seed_idx = ordered[si];
+                    const Calibration& c_seed = target_camera.monoCalibration(unsigned(seed_idx));
+                    const bool seed_conv = key.is_fisheye || c_seed.model != Calibration::Model::Pinhole;
+                    const double max_center_delta = 0.02 * double(std::min(c_seed.width, c_seed.height));
+                    const double cx_seed = c_seed.detected_cx >= 0.0 ? c_seed.detected_cx : c_seed.cx;
+                    const double cy_seed = c_seed.detected_cy >= 0.0 ? c_seed.detected_cy : c_seed.cy;
+
+                    std::vector<size_t> cluster = {seed_idx};
+                    double min_fx = c_seed.fx;
+                    double max_fx = c_seed.fx;
+                    for (size_t oi = si + 1; oi < ordered.size(); ++oi) {
+                        if (assigned[oi])
+                            continue;
+                        const size_t idx = ordered[oi];
+                        const Calibration& ci = target_camera.monoCalibration(unsigned(idx));
+                        if (key.is_fisheye) {
+                            const double cx_i = ci.detected_cx >= 0.0 ? ci.detected_cx : ci.cx;
+                            const double cy_i = ci.detected_cy >= 0.0 ? ci.detected_cy : ci.cy;
+                            if (std::hypot(cx_i - cx_seed, cy_i - cy_seed) > max_center_delta ||
+                                std::abs(ci.k[0] - c_seed.k[0]) > 0.08 ||
+                                std::abs(ci.k[1] - c_seed.k[1]) > 0.08 ||
+                                focal_ratio(ci.fx, c_seed.fx) > kMaxAutoFocalSpread ||
+                                focal_ratio(ci.fy, c_seed.fy) > kMaxAutoFocalSpread) {
+                                continue;
+                            }
+                        } else {
+                            const bool ci_conv = ci.model != Calibration::Model::Pinhole;
+                            const double max_ratio =
+                                (seed_conv && !ci_conv)
+                                    ? (key.device_serial.empty() ? 1.20 : 1.25)
+                                    : ((!seed_conv && !ci_conv && !key.device_serial.empty()) ? 1.15
+                                                                                              : kMaxAutoFocalSpread);
+                            if (focal_ratio(ci.fx, c_seed.fx) > max_ratio ||
+                                focal_ratio(ci.fy, c_seed.fy) > max_ratio) {
+                                continue;
+                            }
+                        }
+                        assigned[oi] = 1;
+                        cluster.push_back(idx);
+                        min_fx = std::min(min_fx, ci.fx);
+                        max_fx = std::max(max_fx, ci.fx);
+                    }
+                    if (cluster.size() < 2)
+                        continue;
+
+                    // Pick the best-supported converged member (closest to converged median fx on ties).
+                    std::vector<double> ref_fxs;
+                    ref_fxs.reserve(cluster.size());
+                    for (const size_t idx : cluster) {
+                        const Calibration& c = target_camera.monoCalibration(unsigned(idx));
+                        if (key.is_fisheye || !seed_conv || c.model != Calibration::Model::Pinhole)
+                            ref_fxs.push_back(c.fx);
+                    }
+                    std::sort(ref_fxs.begin(), ref_fxs.end());
+                    const double med_fx = ref_fxs[ref_fxs.size() / 2];
+
+                    size_t best_idx = cluster.front();
+                    for (const size_t idx : cluster) {
+                        const Calibration& ca = target_camera.monoCalibration(unsigned(idx));
+                        const Calibration& cb = target_camera.monoCalibration(unsigned(best_idx));
+                        const bool ka_dist = ca.model != Calibration::Model::Pinhole;
+                        const bool kb_dist = cb.model != Calibration::Model::Pinhole;
+                        const double da = std::abs(ca.fx - med_fx);
+                        const double db = std::abs(cb.fx - med_fx);
+                        if (ka_dist != kb_dist) {
+                            if (ka_dist)
+                                best_idx = idx;
+                        } else if (kf_counts[idx] != kf_counts[best_idx]) {
+                            if (kf_counts[idx] > kf_counts[best_idx])
+                                best_idx = idx;
+                        } else if (da < db) {
+                            best_idx = idx;
                         }
                     }
-                    min_fx = std::min(min_fx, ci.fx);
-                    max_fx = std::max(max_fx, ci.fx);
-                    min_fy = std::min(min_fy, ci.fy);
-                    max_fy = std::max(max_fy, ci.fy);
-                    fxs.push_back(ci.fx);
+                    for (const size_t idx : cluster)
+                        merged_rep[idx] = best_idx;
+                    any_merged = true;
+                    merge_logs.push_back(
+                        {cluster.size(), target_camera.monoCalibration(unsigned(best_idx)), min_fx, max_fx});
                 }
-                if (!compatible || !(min_fx > 50.0) || (max_fx / min_fx) > kMaxAutoFocalSpread ||
-                    !(min_fy > 50.0) || (max_fy / min_fy) > kMaxAutoFocalSpread) {
-                    continue;
-                }
-
-                // Prefer the best-supported converged member (largest keyframe count, then converged
-                // distortion over un-locked Pinhole, then closest to median fx) so longer converged
-                // clips supersede shorter un-locked clips.
-                std::sort(fxs.begin(), fxs.end());
-                const double med_fx = fxs[fxs.size() / 2];
-                size_t best_idx = members.front();
-                for (const size_t idx : members) {
-                    const Calibration& ca = target_camera.monoCalibration(unsigned(idx));
-                    const Calibration& cb = target_camera.monoCalibration(unsigned(best_idx));
-                    const bool ka_dist = ca.model != Calibration::Model::Pinhole;
-                    const bool kb_dist = cb.model != Calibration::Model::Pinhole;
-                    const double da = std::abs(ca.fx - med_fx);
-                    const double db = std::abs(cb.fx - med_fx);
-                    if (kf_counts[idx] != kf_counts[best_idx]) {
-                        if (kf_counts[idx] > kf_counts[best_idx])
-                            best_idx = idx;
-                    } else if (ka_dist != kb_dist) {
-                        if (ka_dist)
-                            best_idx = idx;
-                    } else if (da < db) {
-                        best_idx = idx;
-                    }
-                }
-                for (const size_t idx : members)
-                    merged_rep[idx] = best_idx;
-                any_merged = true;
-                merge_logs.push_back({members.size(), target_camera.monoCalibration(unsigned(best_idx)), min_fx, max_fx});
             }
 
             if (!any_merged)
