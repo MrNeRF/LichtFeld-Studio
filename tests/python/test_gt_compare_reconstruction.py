@@ -206,3 +206,22 @@ def test_camera_navigation_and_reference_restoration(comparison):
     restored = _image(endpoint)
     assert ImageChops.difference(_reference(first), _reference(second)).getbbox() is not None
     assert ImageChops.difference(first, restored).getbbox() is None
+
+
+def test_viewport_dof_waits_until_training_has_finished(tmp_path):
+    from crop_role_runtime import finish_training, pause_training, training_app
+
+    with training_app(tmp_path) as endpoint:
+        _python(endpoint, """
+lf.get_render_settings().raster_backend = "3dgut"
+lf.get_render_settings().depth_of_field = True
+assert not lf.viewport_depth_of_field_eligible()
+assert not lf.begin_viewport_focus_pick()
+""")
+        pause_training(endpoint)
+        _python(endpoint, """
+assert not lf.viewport_depth_of_field_eligible()
+assert not lf.begin_viewport_focus_pick()
+""")
+        finish_training(endpoint)
+        _python(endpoint, "assert lf.viewport_depth_of_field_eligible()")
