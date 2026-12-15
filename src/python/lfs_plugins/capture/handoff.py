@@ -481,6 +481,7 @@ class SlamHandoffMixin:
 
     def _on_slam_terminal(self, state: dict[str, Any]) -> None:
         phase_str = str(state.get("phase", "")).lower()
+        startup_failed = phase_str == "error" and self.slam_phase == "starting"
         if phase_str == "finished":
             if self.publisher is not None:
                 self.publisher.publish(self.session, True)
@@ -504,12 +505,14 @@ class SlamHandoffMixin:
             except Exception:
                 self.samples = []
             self.refresh_frame_proposal()
-        elif phase_str == "stopped":
+        elif phase_str == "stopped" or startup_failed:
             self.slam_phase = "stopped"
             self.status[4] = "ready"
             self.collapse_state = "none"
             if self.camera.mode == "chase":
                 self.camera.mode = "idle"
+            if startup_failed:
+                self.error = str(state.get("error") or state.get("message") or "")
             self.set_timeline_mode("range")
         else:
             self.slam_phase = "error"
