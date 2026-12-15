@@ -4184,7 +4184,7 @@ namespace lfs::vis::project {
             return waited;
         }
         if (auto adopted =
-                adoptCompletedTrainingSnapshot();
+                adoptCompletedTrainingSnapshot(TrainingSnapshotAdoption::BeforeExplicitSave);
             !adopted) {
             if (canFlushFinishedTrainerSnapshot()) {
                 LOG_WARN(
@@ -6201,8 +6201,7 @@ namespace lfs::vis::project {
                     ProjectWritePurpose::
                         TrainingCloseSave) {
                 if (auto adopted =
-                        adoptCompletedTrainingSnapshot(
-                            true);
+                        adoptCompletedTrainingSnapshot(TrainingSnapshotAdoption::WriteSettlement);
                     !adopted) {
                     last_project_write_error_code_ =
                         adopted.error().code();
@@ -7000,7 +6999,7 @@ namespace lfs::vis::project {
 
     lfs::Result<void>
     ProjectLifecycle::adoptCompletedTrainingSnapshot(
-        const bool allow_during_application_close) {
+        const TrainingSnapshotAdoption reason) {
         // ForceExit still suppresses adoption. Close-pending
         // only blocks *silent* snapshot adoption (info /
         // hasDirtyProject) so a background trainer write
@@ -7009,7 +7008,7 @@ namespace lfs::vis::project {
         // the in-memory document onto the published head.
         if (suppress_training_adoption_ ||
             (application_close_pending_ &&
-             !allow_during_application_close)) {
+             reason != TrainingSnapshotAdoption::WriteSettlement)) {
             return {};
         }
         auto* trainer = viewer_.getTrainer();
@@ -7030,8 +7029,14 @@ namespace lfs::vis::project {
         if (!counter_advanced) {
             return {};
         }
-        if (counter_advanced &&
-            !metrics.last_writer_error.empty()) {
+        if (!metrics.last_writer_error.empty()) {
+            // A failed first write has no published head to adopt. The write
+            // job reports the error, and the next Save As can retry the bind.
+            if (reason == TrainingSnapshotAdoption::BeforeExplicitSave &&
+                document_ && !document_->source_path() &&
+                metrics.last_failed_request_id > metrics.last_completed_request_id) {
+                return {};
+            }
             return fail<void>(
                 lfs::ErrorCode::Unavailable,
                 "The latest training project generation failed.",
