@@ -1719,12 +1719,23 @@ namespace lfs::io {
                     const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
                     if (shN_float_swizzled.stream() != stream)
                         shN_float_swizzled.set_stream(stream);
-                    const auto q16 = lfs::core::resolve_q16_bind_ptrs(splat_data);
+                    auto q16 = lfs::core::resolve_q16_bind_ptrs(splat_data);
                     if (q16.codes == nullptr || q16.bounds == nullptr) {
                         return make_error(ErrorCode::INVALID_DATASET,
                                           "Invalid q16 SH codes or bounds for SOG export",
                                           options.output_path);
                     }
+                    // Managed exports can own packed SH on the host. Keep the
+                    // codes packed and upload only the decoder inputs.
+                    const auto& bounds = splat_data.shN_value_bounds();
+                    const Tensor codes_cuda = as_cuda_contiguous(shN_raw);
+                    const Tensor bounds_cuda = as_cuda_contiguous(bounds);
+                    if (shN_raw.device() != Device::CUDA)
+                        q16.codes = static_cast<const float*>(codes_cuda.data_ptr());
+                    if (bounds.device() != Device::CUDA)
+                        q16.bounds = bounds_cuda.ptr<float>();
+                    lfs::core::prepare_inputs_for_stream(
+                        {&codes_cuda, &bounds_cuda}, stream);
                     lfs::core::sh_value_quant::decode_shN_u16_to_float4(
                         reinterpret_cast<const std::uint16_t*>(q16.codes),
                         q16.bounds,

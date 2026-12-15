@@ -1510,8 +1510,10 @@ namespace lfs::vis {
         if (shader_service_)
             shader_service_->stop();
 
-        if (gui_manager_)
+        if (gui_manager_) {
             gui_manager_->asyncTasks().shutdownAprilTagScan();
+            gui_manager_->asyncTasks().shutdownExport();
+        }
 
         std::function<void()> shutdown_callback;
         {
@@ -2789,7 +2791,7 @@ namespace lfs::vis {
             consider_timeout(std::max(kScheduledRedrawMinWaitSeconds,
                                       rendering_manager_->secondsUntilTrainingRefresh()),
                              "training_refresh");
-        if (rendering_manager_) {
+        if (rendering_manager_ && !(gui_manager_ && gui_manager_->isViewportExportLocked())) {
             const double scratch_wait = rendering_manager_->secondsUntilVksplatScratchRelease();
             if (std::isfinite(scratch_wait))
                 consider_timeout(scratch_wait, "scratch_release");
@@ -3177,7 +3179,7 @@ namespace lfs::vis {
             ledger_plan.view_flags[0] |= rendering_manager_->pendingDirtyMask();
             ledger_plan.reasons.set(static_cast<std::size_t>(FrameReason::SceneChange));
         }
-        if (!vr_active_ && ledger_plan.render_views == 0 && rendering_manager_)
+        if (!vr_active_ && !viewport_export_locked && ledger_plan.render_views == 0 && rendering_manager_)
             rendering_manager_->releaseIdleVksplatScratch(is_training);
         if (has_rendered_view_fingerprint_ && ledger_plan.present &&
             ledger_plan.render_views == 0 &&

@@ -11,7 +11,7 @@ Use this flow when you need to export one or more scene nodes to `PLY`, `SOG`, `
 1. Read `lichtfeld://scene/nodes` or call `scene_list_nodes`.
 2. Choose either a single `node` or a list of `nodes`.
 3. Call one of the `scene_export_*` tools.
-4. Treat the export as synchronous in the current GUI implementation.
+4. Wait for the tool response before using the exported file.
 
 ## Export To PLY
 
@@ -36,7 +36,7 @@ Other export entry points:
 
 ## Status And Cancellation
 
-These tools document the current execution model:
+Use a separate MCP request to check or cancel a SOG export while its original request waits for the file.
 
 ```json
 {
@@ -51,11 +51,7 @@ These tools document the current execution model:
 }
 ```
 
-In the current GUI implementation:
-
-- exports complete synchronously
-- `scene_export_status` reports idle state
-- `scene_export_cancel` returns an error because there is nothing cancellable once export starts
+`scene_export_sog` runs on the managed GUI export worker. Its response is returned after the export completes or fails. While that worker is active, `scene_export_status` reports the stage, progress and output path. `scene_export_cancel` requests cancellation. A file already published before cancellation remains available. Other MCP scene export tools run synchronously on the GUI thread.
 
 ## SSOG
 

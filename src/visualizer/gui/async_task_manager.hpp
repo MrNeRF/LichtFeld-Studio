@@ -121,14 +121,19 @@ namespace lfs::vis {
             [[nodiscard]] const AprilTagSceneApplyResult& aprilTagScanResult() const { return apriltag_state_.result; }
 
             // Export
-            void performExport(lfs::core::ExportFormat format, const std::filesystem::path& path,
+            using ExportCompletion = std::move_only_function<void(std::string)>;
+            bool performExport(lfs::core::ExportFormat format, const std::filesystem::path& path,
                                const std::vector<std::string>& node_names, int sh_degree,
                                bool rad_flip_y = false,
                                bool rad_streamable = true,
                                int spz_version = 4,
                                bool include_provenance = true,
                                int lod_levels = 4, float lod_ratio = 0.5f, int chunk_count_k = 512,
-                               float chunk_extent = 16.0f, int chunk_min_k = 8, int kmeans_iterations = 10, const lfs::core::TemporalExportOptions& temporal = {});
+                               float chunk_extent = 16.0f, int chunk_min_k = 8, int kmeans_iterations = 10,
+                               const lfs::core::TemporalExportOptions& temporal = {}, ExportCompletion completion = {});
+            lfs::Status performMcpSogExport(const std::filesystem::path& path, const std::vector<std::string>& node_names,
+                                            int sh_degree, bool include_provenance, ExportCompletion completion);
+            void shutdownExport();
             [[nodiscard]] bool isExporting() const {
                 return jobs_.anyRunning(JobType::Export);
             }
@@ -333,9 +338,10 @@ namespace lfs::vis {
                 glm::mat4 transform{1.0f};
                 // The training model with "Crop to ROI at end" on: exported cropped to its crop box.
                 std::optional<lfs::training::TrainingCropBoxGeometry> crop;
+                std::unique_ptr<lfs::core::SplatData> snapshot;
             };
 
-            void startAsyncExport(lfs::core::ExportFormat format, const std::filesystem::path& path,
+            bool startAsyncExport(lfs::core::ExportFormat format, const std::filesystem::path& path,
                                   std::vector<ExportSplatSource> splats,
                                   int sh_degree,
                                   bool borrow_single_identity,
@@ -345,7 +351,7 @@ namespace lfs::vis {
                                   int spz_version,
                                   lfs::core::ProvenanceStamp provenance,
                                   int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations,
-                                  std::optional<glm::vec3> background_color, const lfs::core::TemporalExportOptions& temporal);
+                                  std::optional<glm::vec3> background_color, const lfs::core::TemporalExportOptions& temporal, ExportCompletion completion);
             void startColmapExport(const std::filesystem::path& path);
             void startGalleryPublicationExport(GalleryScenePublishRequest publication,
                                                std::optional<GalleryProjectExportRequest> source = std::nullopt);
