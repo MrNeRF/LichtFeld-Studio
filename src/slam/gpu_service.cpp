@@ -8,8 +8,10 @@
 #include <core/crash_handler.hpp>
 #include <core/logger.hpp>
 #include <core/native_fs.hpp>
-#include <core/nn/models/moge.hpp>
-#include <core/nn/models/moge_default.hpp>
+#include <core/nn/models/anycalib.hpp>
+#include <core/nn/models/anycalib_default.hpp>
+#include <core/nn/models/da3.hpp>
+#include <core/nn/models/da3_default.hpp>
 #include <core/path_utils.hpp>
 #include <core/tensor/internal/cuda_stream_context.hpp>
 #include <core/tensor/internal/memory_pool.hpp>
@@ -40,7 +42,7 @@
 namespace lfs::slam {
     namespace {
         constexpr size_t kMaxSiftBatch = 4;
-        constexpr size_t kMaxMogeBatch = 4;
+        constexpr size_t kMaxDepthBatch = 4;
 
         void checkedCuda(const cudaError_t status) {
             if (status != cudaSuccess)
@@ -278,7 +280,7 @@ namespace lfs::slam {
 
         std::filesystem::path canonicalWeightsPath(const std::filesystem::path& weights) {
             if (weights.empty())
-                return core::nn::models::defaultMogeWeightsPath().lexically_normal();
+                return core::nn::models::defaultDa3WeightsPath().lexically_normal();
             return weights.lexically_normal();
         }
     } // namespace
@@ -288,14 +290,20 @@ namespace lfs::slam {
             SiftExtractRequest req;
             std::promise<SiftExtractResult> promise;
         };
-        struct MogeJobItem {
+        struct DepthJobItem {
             enum class Kind { Infer,
+                              PlaceDescriptor,
+                              CalibProbe,
                               Ensure,
                               Release,
                               ReleaseIfIdle };
             Kind kind = Kind::Infer;
-            MogeInferRequest req;
-            std::promise<MogeInferResult> infer_promise;
+            DepthInferRequest req;
+            NeuralPlaceRequest place_req;
+            CalibProbeRequest calib_req;
+            std::promise<DepthInferResult> infer_promise;
+            std::promise<NeuralPlaceResult> place_promise;
+            std::promise<CalibProbeResult> calib_promise;
             std::promise<bool> ensure_promise;
             std::promise<void> release_promise;
         };
@@ -318,22 +326,22 @@ namespace lfs::slam {
         size_t sift_batches_served = 0;
         std::atomic_bool sift_loaded{false};
 
-        // Shared MoGe-3 worker state.
-        mutable std::mutex moge_mutex;
-        std::condition_variable moge_cv;
-        std::deque<MogeJobItem> moge_queue;
-        bool moge_release_requested = false;
-        bool moge_stop = false;
-        std::jthread moge_thread;
-        std::optional<core::nn::models::Moge> moge_model;
-        std::filesystem::path loaded_moge_weights;
-        cudaStream_t moge_stream = nullptr;
-        int moge_device = 0;
-        size_t active_moge_leases = 0;
-        size_t moge_instances_allocated = 0;
-        size_t moge_requests_served = 0;
-        size_t moge_batches_served = 0;
-        std::atomic_bool moge_loaded{false};
+        // Shared DA3METRIC-LARGE (+ transient AnyCalib startup) worker state.
+        mutable std::mutex depth_mutex;
+        std::condition_variable depth_cv;
+        std::deque<DepthJobItem> depth_queue;
+        bool depth_release_requested = false;
+        bool depth_stop = false;
+        std::jthread depth_thread;
+        std::optional<core::nn::models::Da3Metric> depth_model;
+        std::filesystem::path loaded_depth_weights;
+        cudaStream_t depth_stream = nullptr;
+        int depth_device = 0;
+        size_t active_depth_leases = 0;
+        size_t depth_instances_allocated = 0;
+        size_t depth_requests_served = 0;
+        size_t depth_batches_served = 0;
+        std::atomic_bool depth_loaded{false};
 
         std::atomic_bool shutting_down{false};
 
@@ -344,11 +352,11 @@ namespace lfs::slam {
             sift_thread = std::jthread([this] { siftLoop(); });
         }
 
-        void ensureMogeWorkerLocked() {
-            if (moge_thread.joinable() || shutting_down.load(std::memory_order_acquire))
+        void ensureDepthWorkerLocked() {
+            if (depth_thread.joinable() || shutting_down.load(std::memory_order_acquire))
                 return;
-            moge_stop = false;
-            moge_thread = std::jthread([this] { mogeLoop(); });
+            depth_stop = false;
+            depth_thread = std::jthread([this] { depthLoop(); });
         }
 
         void destroySiftGpuLocked() noexcept {
@@ -650,59 +658,59 @@ namespace lfs::slam {
             destroySiftGpuLocked();
         }
 
-        void destroyMogeGpu() noexcept {
-            if (moge_stream && !core::gpu_process_teardown_started())
-                (void)cudaStreamSynchronize(moge_stream);
-            moge_model.reset();
-            loaded_moge_weights.clear();
-            moge_loaded.store(false, std::memory_order_release);
-            if (moge_stream) {
+        void destroyDepthGpu() noexcept {
+            if (depth_stream && !core::gpu_process_teardown_started())
+                (void)cudaStreamSynchronize(depth_stream);
+            depth_model.reset();
+            loaded_depth_weights.clear();
+            depth_loaded.store(false, std::memory_order_release);
+            if (depth_stream) {
                 if (!core::gpu_process_teardown_started()) {
                     try {
-                        core::CudaMemoryPool::instance().release_stream(moge_stream);
+                        core::CudaMemoryPool::instance().release_stream(depth_stream);
                     } catch (...) {
                         // LFS-CENSUS-OK(empty-catch): noexcept CUDA stream teardown
                     }
-                    (void)cudaStreamDestroy(moge_stream);
+                    (void)cudaStreamDestroy(depth_stream);
                 }
-                moge_stream = nullptr;
+                depth_stream = nullptr;
             }
         }
 
-        void ensureMogeStream() {
-            if (moge_stream)
+        void ensureDepthStream() {
+            if (depth_stream)
                 return;
-            checkedCuda(cudaGetDevice(&moge_device));
-            checkedCuda(cudaSetDevice(moge_device));
+            checkedCuda(cudaGetDevice(&depth_device));
+            checkedCuda(cudaSetDevice(depth_device));
             int least_priority = 0;
             int greatest_priority = 0;
             const bool has_priority =
                 cudaDeviceGetStreamPriorityRange(&least_priority, &greatest_priority) == cudaSuccess;
             auto status = has_priority
-                              ? cudaStreamCreateWithPriority(&moge_stream, cudaStreamNonBlocking, least_priority)
-                              : cudaStreamCreateWithFlags(&moge_stream, cudaStreamNonBlocking);
+                              ? cudaStreamCreateWithPriority(&depth_stream, cudaStreamNonBlocking, least_priority)
+                              : cudaStreamCreateWithFlags(&depth_stream, cudaStreamNonBlocking);
             if (has_priority && status != cudaSuccess)
-                status = cudaStreamCreateWithFlags(&moge_stream, cudaStreamNonBlocking);
+                status = cudaStreamCreateWithFlags(&depth_stream, cudaStreamNonBlocking);
             checkedCuda(status);
         }
 
-        bool ensureMogeLoadedOnWorker(const std::filesystem::path& requested_weights,
-                                      const std::stop_token stop,
-                                      const std::function<void(std::string)>& report_status) {
+        bool ensureDepthLoadedOnWorker(const std::filesystem::path& requested_weights,
+                                       const std::stop_token stop,
+                                       const std::function<void(std::string)>& report_status) {
             const auto normalized = canonicalWeightsPath(requested_weights);
-            if (moge_model && loaded_moge_weights == normalized)
+            if (depth_model && loaded_depth_weights == normalized)
                 return true;
 
-            ensureMogeStream();
-            core::CUDAStreamGuard stream_guard(moge_stream);
+            ensureDepthStream();
+            core::CUDAStreamGuard stream_guard(depth_stream);
 
-            const auto default_weights = core::nn::models::defaultMogeWeightsPath();
+            const auto default_weights = core::nn::models::defaultDa3WeightsPath();
             const bool uses_default_cache =
                 requested_weights.empty() ||
                 (!default_weights.empty() && normalized == default_weights.lexically_normal());
 
             if (uses_default_cache) {
-                auto prepared = preprocessing::ensure_moge_weights(
+                auto prepared = preprocessing::ensure_da3_weights(
                     true,
                     [stop] { return stop.stop_requested(); },
                     [&](const preprocessing::ModelPreparationPhase phase,
@@ -711,19 +719,19 @@ namespace lfs::slam {
                             return;
                         switch (phase) {
                         case preprocessing::ModelPreparationPhase::Waiting:
-                            report_status("Waiting for MoGe-3 weights");
+                            report_status("Waiting for DA3 weights");
                             break;
                         case preprocessing::ModelPreparationPhase::Downloading:
                             if (total > 0) {
                                 const auto pct = static_cast<unsigned>(
                                     std::min<std::uintmax_t>(100, (done * 100) / total));
-                                report_status(std::format("Downloading MoGe-3 ({}%)", pct));
+                                report_status(std::format("Downloading DA3 ({}%)", pct));
                             } else {
-                                report_status("Downloading MoGe-3");
+                                report_status("Downloading DA3");
                             }
                             break;
                         case preprocessing::ModelPreparationPhase::Verifying:
-                            report_status("Verifying MoGe-3 weights");
+                            report_status("Verifying DA3 weights");
                             break;
                         }
                     });
@@ -733,70 +741,275 @@ namespace lfs::slam {
                     throw std::runtime_error(std::string(prepared.error().detail()));
                 }
                 if (report_status)
-                    report_status("Loading MoGe-3");
-                if (moge_model) {
-                    (void)cudaStreamSynchronize(moge_stream);
-                    moge_model.reset();
-                    moge_loaded.store(false, std::memory_order_release);
+                    report_status("Loading DA3METRIC-LARGE");
+                if (depth_model) {
+                    (void)cudaStreamSynchronize(depth_stream);
+                    depth_model.reset();
+                    depth_loaded.store(false, std::memory_order_release);
                 }
-                auto loaded = core::nn::models::Moge::load(*prepared, core::Device::CUDA);
+                auto loaded = core::nn::models::Da3Metric::load(*prepared, core::Device::CUDA);
                 if (!loaded)
                     throw std::runtime_error(std::string(loaded.error().detail()));
-                moge_model = std::move(*loaded);
-                loaded_moge_weights = normalized;
-                moge_loaded.store(true, std::memory_order_release);
-                std::lock_guard lock(moge_mutex);
-                ++moge_instances_allocated;
+                depth_model = std::move(*loaded);
+                loaded_depth_weights = normalized;
+                depth_loaded.store(true, std::memory_order_release);
+                std::lock_guard lock(depth_mutex);
+                ++depth_instances_allocated;
                 return true;
             }
             if (!core::native_fs::is_regular_file(requested_weights))
-                throw std::runtime_error("MoGe-3 native weights are missing: " +
+                throw std::runtime_error("DA3METRIC-LARGE native weights are missing: " +
                                          core::path_to_utf8(requested_weights));
             if (report_status)
-                report_status("Loading MoGe-3");
-            if (moge_model) {
-                (void)cudaStreamSynchronize(moge_stream);
-                moge_model.reset();
-                moge_loaded.store(false, std::memory_order_release);
+                report_status("Loading DA3METRIC-LARGE");
+            if (depth_model) {
+                (void)cudaStreamSynchronize(depth_stream);
+                depth_model.reset();
+                depth_loaded.store(false, std::memory_order_release);
             }
-            auto loaded = core::nn::models::Moge::load(requested_weights, core::Device::CUDA);
+            auto loaded = core::nn::models::Da3Metric::load(requested_weights, core::Device::CUDA);
             if (!loaded)
                 throw std::runtime_error(std::string(loaded.error().detail()));
-            moge_model = std::move(*loaded);
-            loaded_moge_weights = normalized;
-            moge_loaded.store(true, std::memory_order_release);
-            std::lock_guard lock(moge_mutex);
-            ++moge_instances_allocated;
+            depth_model = std::move(*loaded);
+            loaded_depth_weights = normalized;
+            depth_loaded.store(true, std::memory_order_release);
+            std::lock_guard lock(depth_mutex);
+            ++depth_instances_allocated;
             return true;
         }
 
-        void mogeLoop() {
+        CalibProbeResult runCalibProbeOnWorker(const CalibProbeRequest& req) {
+            CalibProbeResult res;
+            if (req.stop.stop_requested() || req.rgb_frames.empty())
+                return res;
+
+            const auto default_weights = core::nn::models::defaultAnyCalibWeightsPath();
+            std::filesystem::path weights_path = req.weights;
+            const bool uses_default_cache =
+                weights_path.empty() ||
+                (!default_weights.empty() &&
+                 weights_path.lexically_normal() == default_weights.lexically_normal());
+            if (weights_path.empty())
+                weights_path = default_weights;
+            std::error_code wec;
+            if (weights_path.empty() || !core::native_fs::is_regular_file(weights_path, wec))
+                return res;
+
+            ensureDepthStream();
+            core::CUDAStreamGuard stream_guard(depth_stream);
+            if (req.report_status)
+                req.report_status("Estimating camera intrinsics (AnyCalib)");
+
+            std::optional<core::nn::models::AnyCalib> loaded;
+            if (uses_default_cache) {
+                auto prepared = preprocessing::ensure_anycalib_weights(
+                    /*allow_download=*/false,
+                    [stop = req.stop] { return stop.stop_requested(); });
+                if (!prepared)
+                    return res;
+                auto res_load = core::nn::models::AnyCalib::load(*prepared, core::Device::CUDA);
+                if (!res_load)
+                    return res;
+                loaded.emplace(std::move(*res_load));
+            } else {
+                auto res_load = core::nn::models::AnyCalib::load(weights_path, core::Device::CUDA);
+                if (!res_load)
+                    return res;
+                loaded.emplace(std::move(*res_load));
+            }
+
+            std::vector<double> sp_focal_ratios, sp_hfovs, sp_vfovs, sp_rms_errs;
+            std::vector<double> sr_focal_ratios, sr_k1s, sr_hfovs, sr_vfovs, sr_rms_errs;
+            sp_focal_ratios.reserve(req.rgb_frames.size());
+            sr_focal_ratios.reserve(req.rgb_frames.size());
+
+            core::nn::models::AnyCalibFitOptions fit_sp;
+            fit_sp.model = core::nn::models::AnyCalibCameraModel::SimplePinhole;
+            fit_sp.fix_principal_point = true;
+            std::vector<core::nn::models::AnyCalibOutputs> views;
+            std::vector<double> dx, dy;
+            auto median_of = [](std::vector<double> v) {
+                std::sort(v.begin(), v.end());
+                return 0.5 * (v[(v.size() - 1) / 2] + v[v.size() / 2]);
+            };
+
+            core::nn::models::AnyCalibFitOptions fit_sr1;
+            fit_sr1.model = core::nn::models::AnyCalibCameraModel::SimpleRadial;
+            fit_sr1.num_radial_coeffs = 1;
+            fit_sr1.fix_principal_point = true;
+
+            for (const auto& frame : req.rgb_frames) {
+                if (req.stop.stop_requested() || !frame.is_valid())
+                    break;
+                core::Tensor gpu_in = frame;
+                if (gpu_in.device() == core::Device::CUDA) {
+                    gpu_in.sync_to_stream(depth_stream);
+                } else {
+                    gpu_in = gpu_in.to(core::Device::CUDA, depth_stream);
+                }
+                if (gpu_in.ndim() != 3 || gpu_in.shape()[0] != 3)
+                    continue;
+                if (gpu_in.dtype() != core::DataType::Float32)
+                    gpu_in = gpu_in.to(core::DataType::Float32);
+                const int h = static_cast<int>(gpu_in.shape()[1]);
+                const int w = static_cast<int>(gpu_in.shape()[2]);
+                auto out = loaded->forward(gpu_in.unsqueeze(0), fit_sp);
+                if (!out || !out->intrinsics.valid)
+                    continue;
+                if (!req.fix_principal_point) {
+                    auto free_center = fit_sp;
+                    free_center.fix_principal_point = false;
+                    const auto fit = core::nn::models::AnyCalib::fit_camera(
+                        out->rays, w, h, out->scale_x, out->scale_y, out->shift_x, out->shift_y, free_center);
+                    if (fit && fit->valid && std::isfinite(fit->cx) && std::isfinite(fit->cy)) {
+                        dx.push_back(fit->cx / w - 0.5);
+                        dy.push_back(fit->cy / h - 0.5);
+                    }
+                }
+                views.push_back(std::move(*out));
+            }
+
+            // Robust shared optical center with a zero-offset prior. Shrink
+            // uncertain estimates according to the between-view dispersion.
+            if (dx.size() >= 3 && dx.size() * 2 > views.size()) {
+                const double mx = median_of(dx), my = median_of(dy);
+                std::vector<double> deviations;
+                for (size_t i = 0; i < dx.size(); ++i)
+                    deviations.push_back(std::hypot(dx[i] - mx, dy[i] - my));
+                const double scatter = median_of(deviations);
+                const double variance = scatter * scatter / dx.size();
+                constexpr double prior_sigma = 0.02;
+                const double weight = 1.0 / (1.0 + variance / (prior_sigma * prior_sigma));
+                std::vector<double> resolution;
+                for (const auto& view : views) {
+                    const auto& fit = view.intrinsics;
+                    const double angular_error = fit.rms_angular_error_deg * std::numbers::pi / 180.0;
+                    resolution.push_back(angular_error * 0.5 * (fit.fx / view.orig_width + fit.fy / view.orig_height));
+                }
+                // Do not move the center by less than the bearing field's own uncertainty.
+                if (weight * std::hypot(mx, my) > std::max(median_of(resolution), 2 * std::sqrt(variance)) &&
+                    std::hypot(mx, my) < 3 * prior_sigma) {
+                    std::vector<core::nn::models::AnyCalibIntrinsics> fits;
+                    size_t improved = 0;
+                    for (const auto& view : views) {
+                        const int w = view.orig_width, h = view.orig_height;
+                        fit_sp.fixed_cxcy = {(0.5 + weight * mx) * w, (0.5 + weight * my) * h};
+                        auto fit = core::nn::models::AnyCalib::fit_camera(
+                            view.rays, w, h, view.scale_x, view.scale_y, view.shift_x, view.shift_y, fit_sp);
+                        if (!fit || !fit->valid)
+                            break;
+                        improved += fit->rms_angular_error_deg < view.intrinsics.rms_angular_error_deg;
+                        fits.push_back(*fit);
+                    }
+                    if (fits.size() == views.size() && improved * 4 >= views.size() * 3) {
+                        res.offset_x = weight * mx;
+                        res.offset_y = weight * my;
+                        for (size_t i = 0; i < views.size(); ++i)
+                            views[i].intrinsics = fits[i];
+                    }
+                }
+            }
+            for (const auto& view : views) {
+                const auto* out = &view;
+                const int w = view.orig_width, h = view.orig_height;
+                fit_sr1.fixed_cxcy = {(0.5 + res.offset_x) * w, (0.5 + res.offset_y) * h};
+                const double diag = std::hypot(static_cast<double>(w), static_cast<double>(h));
+                if (!(diag > 1.0))
+                    continue;
+                const double f_sp = 0.5 * (out->intrinsics.fx + out->intrinsics.fy);
+                const double ratio_sp = f_sp / diag;
+                if (std::isfinite(ratio_sp) && ratio_sp >= 0.25 && ratio_sp <= 2.5) {
+                    sp_focal_ratios.push_back(ratio_sp);
+                    sp_hfovs.push_back(out->intrinsics.hfov_deg);
+                    sp_vfovs.push_back(out->intrinsics.vfov_deg);
+                    sp_rms_errs.push_back(out->intrinsics.rms_angular_error_deg);
+                }
+                auto radial_fit = core::nn::models::AnyCalib::fit_camera(
+                    out->rays, w, h, out->scale_x, out->scale_y, out->shift_x, out->shift_y, fit_sr1);
+                if (radial_fit && radial_fit->valid) {
+                    const double f_sr = 0.5 * (radial_fit->fx + radial_fit->fy);
+                    const double ratio_sr = f_sr / diag;
+                    const double k1 = radial_fit->distortion[0];
+                    if (std::isfinite(ratio_sr) && ratio_sr >= 0.25 && ratio_sr <= 2.5 &&
+                        std::isfinite(k1) && std::abs(k1) <= 0.65) {
+                        sr_focal_ratios.push_back(ratio_sr);
+                        sr_k1s.push_back(k1);
+                        sr_hfovs.push_back(radial_fit->hfov_deg);
+                        sr_vfovs.push_back(radial_fit->vfov_deg);
+                        sr_rms_errs.push_back(radial_fit->rms_angular_error_deg);
+                    }
+                }
+            }
+
+            (void)cudaStreamSynchronize(depth_stream);
+            // AnyCalib goes out of scope immediately here so zero VRAM is retained during SLAM.
+            if (!sp_focal_ratios.empty()) {
+                const double med_sp_rms = median_of(sp_rms_errs);
+                bool prefer_radial = false;
+                double med_sr_rms = med_sp_rms;
+                double med_sr_k1 = 0.0;
+                if (sr_focal_ratios.size() >= 3 && sr_focal_ratios.size() == views.size() &&
+                    sr_focal_ratios.size() == sp_focal_ratios.size()) {
+                    med_sr_rms = median_of(sr_rms_errs);
+                    med_sr_k1 = median_of(sr_k1s);
+                    // Only adopt radial distortion prior when SimpleRadial dramatically cuts
+                    // bearing-field angular error over pure pinhole (genuine wide/distorted optics).
+                    size_t consistent = 0;
+                    for (size_t i = 0; i < sr_k1s.size(); ++i) {
+                        if (std::abs(sr_k1s[i] - med_sr_k1) < 0.5 * std::abs(med_sr_k1) &&
+                            sr_rms_errs[i] < sp_rms_errs[i])
+                            ++consistent;
+                    }
+                    prefer_radial = (consistent * 4 >= views.size() * 3 && med_sr_rms < 0.65 * med_sp_rms &&
+                                     std::abs(med_sr_k1) >= 0.05 && std::abs(med_sr_k1) <= 0.45);
+                }
+                if (prefer_radial) {
+                    res.focal_over_diag = median_of(sr_focal_ratios);
+                    res.radial_k1 = med_sr_k1;
+                    res.has_radial_prior = true;
+                    res.hfov_deg = median_of(sr_hfovs);
+                    res.vfov_deg = median_of(sr_vfovs);
+                    res.rms_angular_error_deg = med_sr_rms;
+                    res.views_used = static_cast<int>(sr_focal_ratios.size());
+                } else {
+                    res.focal_over_diag = median_of(sp_focal_ratios);
+                    res.hfov_deg = median_of(sp_hfovs);
+                    res.vfov_deg = median_of(sp_vfovs);
+                    res.rms_angular_error_deg = med_sp_rms;
+                    res.views_used = static_cast<int>(sp_focal_ratios.size());
+                }
+                res.valid = true;
+            }
+            return res;
+        }
+
+        void depthLoop() {
             for (;;) {
-                std::vector<MogeJobItem> batch;
+                std::vector<DepthJobItem> batch;
                 bool do_release = false;
                 {
-                    std::unique_lock lock(moge_mutex);
-                    moge_cv.wait(lock, [&] {
-                        return moge_stop || moge_release_requested || !moge_queue.empty();
+                    std::unique_lock lock(depth_mutex);
+                    depth_cv.wait(lock, [&] {
+                        return depth_stop || depth_release_requested || !depth_queue.empty();
                     });
-                    if (moge_queue.empty()) {
-                        if (moge_release_requested) {
-                            do_release = (active_moge_leases == 0);
-                            moge_release_requested = false;
-                        } else if (moge_stop) {
+                    if (depth_queue.empty()) {
+                        if (depth_release_requested) {
+                            do_release = (active_depth_leases == 0);
+                            depth_release_requested = false;
+                        } else if (depth_stop) {
                             break;
                         }
                     } else {
-                        const size_t take = std::min(moge_queue.size(), kMaxMogeBatch);
+                        const size_t take = std::min(depth_queue.size(), kMaxDepthBatch);
                         batch.reserve(take);
                         for (size_t i = 0; i < take; ++i) {
-                            batch.push_back(std::move(moge_queue.front()));
-                            moge_queue.pop_front();
+                            batch.push_back(std::move(depth_queue.front()));
+                            depth_queue.pop_front();
                         }
                     }
                 }
                 if (do_release) {
-                    destroyMogeGpu();
+                    destroyDepthGpu();
                     continue;
                 }
                 if (batch.empty())
@@ -804,65 +1017,234 @@ namespace lfs::slam {
 
                 size_t infer_count = 0;
                 for (auto& job : batch) {
-                    if (job.kind == MogeJobItem::Kind::Release ||
-                        job.kind == MogeJobItem::Kind::ReleaseIfIdle) {
-                        bool allow_release = (job.kind == MogeJobItem::Kind::Release);
+                    if (job.kind == DepthJobItem::Kind::Release ||
+                        job.kind == DepthJobItem::Kind::ReleaseIfIdle) {
+                        bool allow_release = (job.kind == DepthJobItem::Kind::Release);
                         if (!allow_release) {
-                            std::lock_guard lock(moge_mutex);
-                            allow_release = (active_moge_leases == 0);
+                            std::lock_guard lock(depth_mutex);
+                            allow_release = (active_depth_leases == 0);
                         }
                         if (allow_release)
-                            destroyMogeGpu();
+                            destroyDepthGpu();
                         job.release_promise.set_value();
                         continue;
                     }
-                    if (job.kind == MogeJobItem::Kind::Ensure) {
+                    if (job.kind == DepthJobItem::Kind::Ensure) {
                         try {
                             const bool ok =
-                                ensureMogeLoadedOnWorker(job.req.weights, job.req.stop, job.req.report_status);
+                                ensureDepthLoadedOnWorker(job.req.weights, job.req.stop, job.req.report_status);
                             job.ensure_promise.set_value(ok);
                         } catch (...) {
-                            LOG_DEBUG("SlamGpuService: forwarding MoGe ensure exception to caller");
+                            LOG_DEBUG("SlamGpuService: forwarding DA3 ensure exception to caller");
                             job.ensure_promise.set_exception(std::current_exception());
+                        }
+                        continue;
+                    }
+                    if (job.kind == DepthJobItem::Kind::CalibProbe) {
+                        try {
+                            auto res = runCalibProbeOnWorker(job.calib_req);
+                            job.calib_promise.set_value(std::move(res));
+                        } catch (...) {
+                            LOG_DEBUG("SlamGpuService: AnyCalib probe failed");
+                            job.calib_promise.set_value(CalibProbeResult{});
+                        }
+                        continue;
+                    }
+                    if (job.kind == DepthJobItem::Kind::PlaceDescriptor) {
+                        try {
+                            NeuralPlaceResult res;
+                            if (!job.place_req.stop.stop_requested() &&
+                                job.place_req.rgb.is_valid() &&
+                                ensureDepthLoadedOnWorker(job.place_req.weights, job.place_req.stop, {})) {
+                                core::CUDAStreamGuard stream_guard(depth_stream);
+                                core::Tensor gpu_in = job.place_req.rgb;
+                                if (gpu_in.device() == core::Device::CUDA) {
+                                    gpu_in.sync_to_stream(depth_stream);
+                                } else {
+                                    gpu_in = gpu_in.to(core::Device::CUDA, depth_stream);
+                                }
+                                core::Tensor chw_f32;
+                                if (gpu_in.ndim() == 3 && gpu_in.shape()[2] == 3 &&
+                                    gpu_in.dtype() == core::DataType::UInt8) {
+                                    chw_f32 = gpu_in.to(core::DataType::Float32)
+                                                  .div(255.0f)
+                                                  .permute({2, 0, 1})
+                                                  .contiguous();
+                                } else if (gpu_in.ndim() == 3 && gpu_in.shape()[0] == 3) {
+                                    chw_f32 = gpu_in.dtype() == core::DataType::Float32
+                                                  ? gpu_in.contiguous()
+                                                  : gpu_in.to(core::DataType::Float32).contiguous();
+                                }
+                                if (chw_f32.is_valid()) {
+                                    auto fill_place_desc = [&](const core::Tensor& enc_gpu) {
+                                        if (!enc_gpu.is_valid() || enc_gpu.ndim() != 2 ||
+                                            enc_gpu.shape()[0] != 2 ||
+                                            enc_gpu.shape()[1] != kNeuralPlaceDescriptorDim)
+                                            return;
+                                        auto cpu_enc = enc_gpu.contiguous().to(core::Device::CPU, depth_stream);
+                                        checkedCuda(cudaStreamSynchronize(depth_stream));
+                                        const float* cls = cpu_enc.ptr<float>();
+                                        const float* pmean = cls + kNeuralPlaceDescriptorDim;
+                                        double cls_n2 = 0.0, mean_n2 = 0.0;
+                                        for (size_t d = 0; d < kNeuralPlaceDescriptorDim; ++d) {
+                                            cls_n2 += double(cls[d]) * double(cls[d]);
+                                            mean_n2 += double(pmean[d]) * double(pmean[d]);
+                                        }
+                                        if (cls_n2 > 1e-12 && mean_n2 > 1e-12) {
+                                            const double inv_cls = 1.0 / std::sqrt(cls_n2);
+                                            const double inv_mean = 1.0 / std::sqrt(mean_n2);
+                                            double comb_n2 = 0.0;
+                                            for (size_t d = 0; d < kNeuralPlaceDescriptorDim; ++d) {
+                                                const double v = 0.40 * (double(cls[d]) * inv_cls) +
+                                                                 0.60 * (double(pmean[d]) * inv_mean);
+                                                res.descriptor[d] = static_cast<float>(v);
+                                                comb_n2 += v * v;
+                                            }
+                                            if (comb_n2 > 1e-12) {
+                                                const float inv_c = static_cast<float>(1.0 / std::sqrt(comb_n2));
+                                                for (float& v : res.descriptor)
+                                                    v *= inv_c;
+                                                res.valid = true;
+                                            }
+                                        }
+                                    };
+                                    core::Tensor nchw = chw_f32.unsqueeze(0);
+                                    if (job.place_req.extract_depth) {
+                                        const int orig_h = static_cast<int>(nchw.shape()[2]);
+                                        const int orig_w = static_cast<int>(nchw.shape()[3]);
+                                        int dh = orig_h;
+                                        int dw = orig_w;
+                                        constexpr double kMaxDepthPixels = 320.0 * 240.0;
+                                        if (double(dh) * double(dw) > kMaxDepthPixels) {
+                                            const double sc = std::sqrt(kMaxDepthPixels / (double(dh) * double(dw)));
+                                            dh = std::max(64, int(std::lround(double(dh) * sc)));
+                                            dw = std::max(64, int(std::lround(double(dw) * sc)));
+                                            nchw = core::nn::resize2d_bilinear_antialiased(nchw, dh, dw);
+                                        }
+                                        core::nn::models::Da3ForwardOptions opts;
+                                        opts.num_tokens = std::max(64, job.place_req.tokens);
+                                        opts.compute_normal = false;
+                                        if (job.place_req.fx > 0.0f && job.place_req.fy > 0.0f &&
+                                            orig_w > 0 && orig_h > 0) {
+                                            const float sx = static_cast<float>(dw) / static_cast<float>(orig_w);
+                                            const float sy = static_cast<float>(dh) / static_cast<float>(orig_h);
+                                            opts.intrinsics.fx = job.place_req.fx * sx;
+                                            opts.intrinsics.fy = job.place_req.fy * sy;
+                                            opts.intrinsics.cx = job.place_req.cx * sx;
+                                            opts.intrinsics.cy = job.place_req.cy * sy;
+                                        } else {
+                                            const float df = 0.85f * std::hypot(float(dw), float(dh));
+                                            opts.intrinsics = {df, df, 0.5f * float(dw), 0.5f * float(dh)};
+                                        }
+                                        auto output = depth_model->forward(nchw, opts);
+                                        if (output) {
+                                            fill_place_desc(output->global_desc);
+                                            auto d_cpu = output->depth.contiguous().to(core::Device::CPU, depth_stream);
+                                            auto m_cpu = output->mask.contiguous().to(core::Device::CPU, depth_stream);
+                                            checkedCuda(cudaStreamSynchronize(depth_stream));
+                                            const size_t npix = size_t(dw) * size_t(dh);
+                                            if (d_cpu.is_valid() && m_cpu.is_valid() &&
+                                                d_cpu.numel() == npix && m_cpu.numel() == npix) {
+                                                const float* dp = d_cpu.ptr<float>();
+                                                const float* mp = m_cpu.ptr<float>();
+                                                std::vector<float> raw_z(npix, 0.0f);
+                                                for (size_t i = 0; i < npix; ++i) {
+                                                    if (!(mp[i] > 0.50f))
+                                                        continue;
+                                                    const float zm = dp[i];
+                                                    if (std::isfinite(zm) && zm >= 0.20f && zm <= 120.0f)
+                                                        raw_z[i] = zm;
+                                                }
+                                                // Suppress depth-discontinuity edges so foreground/background
+                                                // boundaries never inject corrupted depth priors.
+                                                std::vector<float> clean_z(npix, 0.0f);
+                                                for (int y = 1; y + 1 < dh; ++y) {
+                                                    for (int x = 1; x + 1 < dw; ++x) {
+                                                        const size_t idx = size_t(y) * size_t(dw) + size_t(x);
+                                                        const float zc = raw_z[idx];
+                                                        if (!(zc > 0.0f))
+                                                            continue;
+                                                        const float zl = raw_z[idx - 1];
+                                                        const float zr = raw_z[idx + 1];
+                                                        const float zu = raw_z[idx - size_t(dw)];
+                                                        const float zd = raw_z[idx + size_t(dw)];
+                                                        if (!(zl > 0.0f && zr > 0.0f && zu > 0.0f && zd > 0.0f))
+                                                            continue;
+                                                        const float max_rel = std::max(
+                                                                                  {std::abs(zl - zc), std::abs(zr - zc),
+                                                                                   std::abs(zu - zc), std::abs(zd - zc)}) /
+                                                                              zc;
+                                                        if (max_rel < 0.12f)
+                                                            clean_z[idx] = zc;
+                                                    }
+                                                }
+                                                res.depth_w = dw;
+                                                res.depth_h = dh;
+                                                res.canonical_to_metric = output->canonical_to_metric_scale;
+                                                res.encoder_width = output->enc_w;
+                                                res.encoder_height = output->enc_h;
+                                                res.depth_m = std::move(clean_z);
+                                            }
+                                        }
+                                    } else {
+                                        auto enc = depth_model->encode_global_descriptor(
+                                            nchw, std::max(64, job.place_req.tokens));
+                                        if (enc)
+                                            fill_place_desc(*enc);
+                                    }
+                                }
+                            }
+                            ++infer_count;
+                            job.place_promise.set_value(std::move(res));
+                        } catch (...) {
+                            LOG_DEBUG("SlamGpuService: place descriptor extraction failed");
+                            job.place_promise.set_value(NeuralPlaceResult{});
                         }
                         continue;
                     }
                     try {
                         if (job.req.stop.stop_requested() ||
-                            !ensureMogeLoadedOnWorker(job.req.weights, job.req.stop, job.req.report_status)) {
-                            throw std::runtime_error("MoGe-3 inference cancelled");
+                            !ensureDepthLoadedOnWorker(job.req.weights, job.req.stop, job.req.report_status)) {
+                            throw std::runtime_error("DA3METRIC-LARGE inference cancelled");
                         }
-                        core::CUDAStreamGuard stream_guard(moge_stream);
+                        core::CUDAStreamGuard stream_guard(depth_stream);
                         core::Tensor gpu_input = job.req.input_chw_f32;
                         if (gpu_input.device() == core::Device::CUDA) {
-                            gpu_input.sync_to_stream(moge_stream);
+                            gpu_input.sync_to_stream(depth_stream);
                         } else {
-                            gpu_input = gpu_input.to(core::Device::CUDA, moge_stream);
+                            gpu_input = gpu_input.to(core::Device::CUDA, depth_stream);
                         }
-                        auto output = moge_model->forward(gpu_input.unsqueeze(0), job.req.depth_tokens);
+                        core::nn::models::Da3ForwardOptions opts;
+                        opts.num_tokens = job.req.depth_tokens;
+                        opts.compute_normal = job.req.compute_normal;
+                        opts.suppress_depth_edges = true;
+                        if (job.req.fx > 0.0f && job.req.fy > 0.0f) {
+                            opts.intrinsics = {job.req.fx, job.req.fy, job.req.cx, job.req.cy};
+                        }
+                        auto output = depth_model->forward(gpu_input.unsqueeze(0), opts);
                         if (!output)
                             throw std::runtime_error(std::string(output.error().detail()));
-                        MogeInferResult res;
-                        res.points_cpu = output->points.contiguous().to(core::Device::CPU, moge_stream);
-                        res.mask_cpu = output->mask.contiguous().to(core::Device::CPU, moge_stream);
-                        res.normal_cpu = output->normal.contiguous().to(core::Device::CPU, moge_stream);
-                        auto scale_cpu = output->metric_scale.contiguous().to(core::Device::CPU, moge_stream);
-                        checkedCuda(cudaStreamSynchronize(moge_stream));
-                        res.metric_scale = scale_cpu.ptr<float>()[0];
+                        DepthInferResult res;
+                        res.depth_cpu = output->depth.contiguous().to(core::Device::CPU, depth_stream);
+                        res.mask_cpu = output->mask.contiguous().to(core::Device::CPU, depth_stream);
+                        if (output->normal.is_valid())
+                            res.normal_cpu = output->normal.contiguous().to(core::Device::CPU, depth_stream);
+                        res.metric_scale = output->canonical_to_metric_scale;
+                        checkedCuda(cudaStreamSynchronize(depth_stream));
                         ++infer_count;
                         job.infer_promise.set_value(std::move(res));
                     } catch (...) {
-                        LOG_DEBUG("SlamGpuService: forwarding MoGe inference exception to caller");
+                        LOG_DEBUG("SlamGpuService: forwarding DA3 inference exception to caller");
                         job.infer_promise.set_exception(std::current_exception());
                     }
                 }
                 if (infer_count > 0) {
-                    std::lock_guard lock(moge_mutex);
-                    moge_requests_served += infer_count;
-                    ++moge_batches_served;
+                    std::lock_guard lock(depth_mutex);
+                    depth_requests_served += infer_count;
+                    ++depth_batches_served;
                 }
             }
-            destroyMogeGpu();
+            destroyDepthGpu();
         }
     };
 
@@ -883,18 +1265,18 @@ namespace lfs::slam {
         return *this;
     }
 
-    SlamGpuService::MogeLease::~MogeLease() {
+    SlamGpuService::DepthModelLease::~DepthModelLease() {
         if (owner_)
-            owner_->releaseMogeLease();
+            owner_->releaseDepthLease();
     }
-    SlamGpuService::MogeLease::MogeLease(MogeLease&& other) noexcept : owner_(other.owner_) {
+    SlamGpuService::DepthModelLease::DepthModelLease(DepthModelLease&& other) noexcept : owner_(other.owner_) {
         other.owner_ = nullptr;
     }
-    SlamGpuService::MogeLease& SlamGpuService::MogeLease::operator=(MogeLease&& other) noexcept {
+    SlamGpuService::DepthModelLease& SlamGpuService::DepthModelLease::operator=(DepthModelLease&& other) noexcept {
         if (this == &other)
             return *this;
         if (owner_)
-            owner_->releaseMogeLease();
+            owner_->releaseDepthLease();
         owner_ = other.owner_;
         other.owner_ = nullptr;
         return *this;
@@ -922,13 +1304,13 @@ namespace lfs::slam {
         return SiftLease(this);
     }
 
-    SlamGpuService::MogeLease SlamGpuService::acquireMogeLease() {
+    SlamGpuService::DepthModelLease SlamGpuService::acquireDepthLease() {
         {
-            std::lock_guard lock(impl_->moge_mutex);
-            ++impl_->active_moge_leases;
-            impl_->ensureMogeWorkerLocked();
+            std::lock_guard lock(impl_->depth_mutex);
+            ++impl_->active_depth_leases;
+            impl_->ensureDepthWorkerLocked();
         }
-        return MogeLease(this);
+        return DepthModelLease(this);
     }
 
     void SlamGpuService::releaseSiftLease() noexcept {
@@ -948,21 +1330,21 @@ namespace lfs::slam {
             impl_->sift_cv.notify_one();
     }
 
-    void SlamGpuService::releaseMogeLease() noexcept {
+    void SlamGpuService::releaseDepthLease() noexcept {
         if (impl_->shutting_down.load(std::memory_order_acquire) || core::gpu_process_teardown_started())
             return;
         bool should_release = false;
         {
-            std::lock_guard lock(impl_->moge_mutex);
-            if (impl_->active_moge_leases > 0)
-                --impl_->active_moge_leases;
-            if (impl_->active_moge_leases == 0 && impl_->moge_loaded.load(std::memory_order_acquire)) {
-                impl_->moge_release_requested = true;
+            std::lock_guard lock(impl_->depth_mutex);
+            if (impl_->active_depth_leases > 0)
+                --impl_->active_depth_leases;
+            if (impl_->active_depth_leases == 0 && impl_->depth_loaded.load(std::memory_order_acquire)) {
+                impl_->depth_release_requested = true;
                 should_release = true;
             }
         }
         if (should_release)
-            impl_->moge_cv.notify_one();
+            impl_->depth_cv.notify_one();
     }
 
     std::future<SiftExtractResult> SlamGpuService::submitSift(SiftExtractRequest request) {
@@ -1009,50 +1391,100 @@ namespace lfs::slam {
         return results;
     }
 
-    bool SlamGpuService::ensureMoge(const std::filesystem::path& weights,
-                                    const std::stop_token stop,
-                                    const std::function<void(std::string)>& report_status) {
+    bool SlamGpuService::ensureDepthModel(const std::filesystem::path& weights,
+                                          const std::stop_token stop,
+                                          const std::function<void(std::string)>& report_status) {
         std::promise<bool> promise;
         auto future = promise.get_future();
         {
-            std::lock_guard lock(impl_->moge_mutex);
+            std::lock_guard lock(impl_->depth_mutex);
             if (impl_->shutting_down.load(std::memory_order_acquire))
                 return false;
-            impl_->ensureMogeWorkerLocked();
-            impl_->moge_release_requested = false;
-            Impl::MogeJobItem job;
-            job.kind = Impl::MogeJobItem::Kind::Ensure;
+            impl_->ensureDepthWorkerLocked();
+            impl_->depth_release_requested = false;
+            Impl::DepthJobItem job;
+            job.kind = Impl::DepthJobItem::Kind::Ensure;
             job.req.weights = weights;
             job.req.stop = stop;
             job.req.report_status = report_status;
             job.ensure_promise = std::move(promise);
-            impl_->moge_queue.push_back(std::move(job));
+            impl_->depth_queue.push_back(std::move(job));
         }
-        impl_->moge_cv.notify_one();
+        impl_->depth_cv.notify_one();
         return future.get();
     }
 
-    std::future<MogeInferResult> SlamGpuService::submitMoge(MogeInferRequest request) {
-        std::promise<MogeInferResult> promise;
+    std::future<DepthInferResult> SlamGpuService::submitDepth(DepthInferRequest request) {
+        std::promise<DepthInferResult> promise;
         auto future = promise.get_future();
         {
-            std::lock_guard lock(impl_->moge_mutex);
+            std::lock_guard lock(impl_->depth_mutex);
             if (impl_->shutting_down.load(std::memory_order_acquire))
                 throw std::runtime_error("SLAM GPU service is shutting down");
-            impl_->ensureMogeWorkerLocked();
-            impl_->moge_release_requested = false;
-            Impl::MogeJobItem job;
-            job.kind = Impl::MogeJobItem::Kind::Infer;
+            impl_->ensureDepthWorkerLocked();
+            impl_->depth_release_requested = false;
+            Impl::DepthJobItem job;
+            job.kind = Impl::DepthJobItem::Kind::Infer;
             job.req = std::move(request);
             job.infer_promise = std::move(promise);
-            impl_->moge_queue.push_back(std::move(job));
+            impl_->depth_queue.push_back(std::move(job));
         }
-        impl_->moge_cv.notify_one();
+        impl_->depth_cv.notify_one();
         return future;
     }
 
-    MogeInferResult SlamGpuService::inferMoge(MogeInferRequest request) {
-        return submitMoge(std::move(request)).get();
+    DepthInferResult SlamGpuService::inferDepth(DepthInferRequest request) {
+        return submitDepth(std::move(request)).get();
+    }
+
+    std::future<NeuralPlaceResult> SlamGpuService::submitPlaceDescriptor(NeuralPlaceRequest request) {
+        std::promise<NeuralPlaceResult> promise;
+        auto future = promise.get_future();
+        {
+            std::lock_guard lock(impl_->depth_mutex);
+            if (impl_->shutting_down.load(std::memory_order_acquire)) {
+                promise.set_value(NeuralPlaceResult{});
+                return future;
+            }
+            impl_->ensureDepthWorkerLocked();
+            impl_->depth_release_requested = false;
+            Impl::DepthJobItem job;
+            job.kind = Impl::DepthJobItem::Kind::PlaceDescriptor;
+            job.place_req = std::move(request);
+            job.place_promise = std::move(promise);
+            impl_->depth_queue.push_back(std::move(job));
+        }
+        impl_->depth_cv.notify_one();
+        return future;
+    }
+
+    NeuralPlaceResult SlamGpuService::extractPlaceDescriptor(NeuralPlaceRequest request) {
+        return submitPlaceDescriptor(std::move(request)).get();
+    }
+
+    std::future<CalibProbeResult> SlamGpuService::submitCalibProbe(CalibProbeRequest request) {
+        std::promise<CalibProbeResult> promise;
+        auto future = promise.get_future();
+        {
+            std::lock_guard lock(impl_->depth_mutex);
+            if (impl_->shutting_down.load(std::memory_order_acquire)) {
+                promise.set_value(CalibProbeResult{});
+                return future;
+            }
+            impl_->ensureDepthWorkerLocked();
+            impl_->depth_release_requested = false;
+            Impl::DepthJobItem job;
+            job.kind = Impl::DepthJobItem::Kind::CalibProbe;
+            job.calib_req = std::move(request);
+            job.calib_promise = std::move(promise);
+            impl_->depth_queue.push_back(std::move(job));
+        }
+        impl_->depth_cv.notify_one();
+        return future;
+    }
+
+    CalibProbeResult SlamGpuService::estimateCalibration(CalibProbeRequest request) {
+        return submitCalibProbe(std::move(request)).get();
     }
 
     void SlamGpuService::releaseSift() {
@@ -1066,25 +1498,25 @@ namespace lfs::slam {
         impl_->sift_cv.notify_one();
     }
 
-    void SlamGpuService::releaseMoge() {
+    void SlamGpuService::releaseDepthModel() {
         std::future<void> done;
         {
-            std::lock_guard lock(impl_->moge_mutex);
-            if (impl_->shutting_down.load(std::memory_order_acquire) || impl_->moge_stop ||
-                !impl_->moge_thread.joinable())
+            std::lock_guard lock(impl_->depth_mutex);
+            if (impl_->shutting_down.load(std::memory_order_acquire) || impl_->depth_stop ||
+                !impl_->depth_thread.joinable())
                 return;
-            Impl::MogeJobItem job;
-            job.kind = Impl::MogeJobItem::Kind::Release;
+            Impl::DepthJobItem job;
+            job.kind = Impl::DepthJobItem::Kind::Release;
             done = job.release_promise.get_future();
-            impl_->moge_queue.push_back(std::move(job));
+            impl_->depth_queue.push_back(std::move(job));
         }
-        impl_->moge_cv.notify_one();
+        impl_->depth_cv.notify_one();
         done.wait();
     }
 
     void SlamGpuService::releaseIdleResources() {
         bool rel_sift = false;
-        std::future<void> moge_done;
+        std::future<void> depth_done;
         {
             std::lock_guard lock(impl_->sift_mutex);
             if (!impl_->shutting_down.load(std::memory_order_acquire) && !impl_->sift_stop &&
@@ -1097,19 +1529,19 @@ namespace lfs::slam {
         if (rel_sift)
             impl_->sift_cv.notify_one();
         {
-            std::lock_guard lock(impl_->moge_mutex);
-            if (!impl_->shutting_down.load(std::memory_order_acquire) && !impl_->moge_stop &&
-                impl_->moge_thread.joinable() && impl_->active_moge_leases == 0 &&
-                impl_->moge_loaded.load(std::memory_order_acquire)) {
-                Impl::MogeJobItem job;
-                job.kind = Impl::MogeJobItem::Kind::ReleaseIfIdle;
-                moge_done = job.release_promise.get_future();
-                impl_->moge_queue.push_back(std::move(job));
+            std::lock_guard lock(impl_->depth_mutex);
+            if (!impl_->shutting_down.load(std::memory_order_acquire) && !impl_->depth_stop &&
+                impl_->depth_thread.joinable() && impl_->active_depth_leases == 0 &&
+                impl_->depth_loaded.load(std::memory_order_acquire)) {
+                Impl::DepthJobItem job;
+                job.kind = Impl::DepthJobItem::Kind::ReleaseIfIdle;
+                depth_done = job.release_promise.get_future();
+                impl_->depth_queue.push_back(std::move(job));
             }
         }
-        if (moge_done.valid()) {
-            impl_->moge_cv.notify_one();
-            moge_done.wait();
+        if (depth_done.valid()) {
+            impl_->depth_cv.notify_one();
+            depth_done.wait();
         }
     }
 
@@ -1124,12 +1556,12 @@ namespace lfs::slam {
             out.sift_loaded = impl_->sift_loaded.load(std::memory_order_acquire);
         }
         {
-            std::lock_guard lock(impl_->moge_mutex);
-            out.active_moge_leases = impl_->active_moge_leases;
-            out.moge_instances_allocated = impl_->moge_instances_allocated;
-            out.moge_requests_served = impl_->moge_requests_served;
-            out.moge_batches_served = impl_->moge_batches_served;
-            out.moge_loaded = impl_->moge_loaded.load(std::memory_order_acquire);
+            std::lock_guard lock(impl_->depth_mutex);
+            out.active_depth_leases = impl_->active_depth_leases;
+            out.depth_instances_allocated = impl_->depth_instances_allocated;
+            out.depth_requests_served = impl_->depth_requests_served;
+            out.depth_batches_served = impl_->depth_batches_served;
+            out.depth_loaded = impl_->depth_loaded.load(std::memory_order_acquire);
         }
         return out;
     }
@@ -1146,12 +1578,12 @@ namespace lfs::slam {
             impl_->sift_thread.join();
 
         {
-            std::lock_guard lock(impl_->moge_mutex);
-            impl_->moge_stop = true;
+            std::lock_guard lock(impl_->depth_mutex);
+            impl_->depth_stop = true;
         }
-        impl_->moge_cv.notify_all();
-        if (impl_->moge_thread.joinable())
-            impl_->moge_thread.join();
+        impl_->depth_cv.notify_all();
+        if (impl_->depth_thread.joinable())
+            impl_->depth_thread.join();
     }
 
 } // namespace lfs::slam

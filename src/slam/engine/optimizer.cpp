@@ -12,7 +12,6 @@
 #include <cmath>
 #include <core/logger.hpp>
 #include <tbb/blocked_range.h>
-#include <tbb/combinable.h>
 #include <tbb/parallel_for.h>
 #include <tbb/parallel_reduce.h>
 #include <unordered_map>
@@ -469,6 +468,25 @@ namespace lfs::slam::engine {
         return count;
     }
 
+    double frozenReprojectionCost(const CameraModel& camera, const std::vector<BaPose>& poses,
+                                  const std::vector<BaPoint>& points, const std::vector<BaEdge>& observations,
+                                  double cutoff_sq) {
+        // Compare hypotheses on exactly the original support. A failed projection
+        // incurs the saturated loss, never an improvement by dropping an edge.
+        double sum = 0.0;
+        for (const auto& e : observations) {
+            if (e.outlier)
+                continue;
+            Eigen::Vector2d pixel;
+            const auto p = poses.at(e.pose_idx).pose_cw * points.at(e.point_idx).pos;
+            double cost = cutoff_sq;
+            if (camera.projectRig(e.sensor, p, pixel, false) && pixel.allFinite())
+                cost = std::min(cutoff_sq, e.inv_var * (pixel - e.pixel).squaredNorm());
+            sum += cost;
+        }
+        return sum;
+    }
+
     BaStats optimizeBundleAdjustment(
         const CameraModel& camera,
         std::vector<BaPose>& poses,
@@ -509,6 +527,7 @@ namespace lfs::slam::engine {
             unsigned cam_idx = 0;
             Calibration::Model init_model = Calibration::Model::Pinhole;
             bool is_fisheye = false;
+            bool opt_focal = true;
             bool opt_pp = false;
             bool opt_dist = false;
             bool nominal_embedded_fisheye = false;
@@ -588,6 +607,7 @@ namespace lfs::slam::engine {
                 spec.init_model = cal0.model;
                 spec.is_fisheye = cal0.model == Calibration::Model::Fisheye;
                 spec.nominal_embedded_fisheye = nominal_embedded_fisheye;
+                spec.opt_focal = options.optimize_focal;
                 spec.opt_pp = options.optimize_principal_point &&
                               (!explicit_multi ||
                                (nominal_embedded_fisheye
@@ -615,7 +635,7 @@ namespace lfs::slam::engine {
                 const double sigma_c = nominal_embedded_fisheye ? (0.02 * img_dim0) : (0.03 * img_dim0);
                 const double sigma_k1 = nominal_embedded_fisheye ? 0.03 : (spec.is_fisheye ? 0.25 : 0.40);
                 const double sigma_k2 = nominal_embedded_fisheye ? 0.02 : (spec.is_fisheye ? 0.12 : 0.30);
-                spec.prior_w << 1.0 / (sigma_f * sigma_f),
+                spec.prior_w << (spec.opt_focal ? 1.0 / (sigma_f * sigma_f) : 1.0),
                     spec.opt_pp ? 1.0 / (sigma_c * sigma_c) : 1.0,
                     spec.opt_pp ? 1.0 / (sigma_c * sigma_c) : 1.0,
                     spec.opt_dist ? 1.0 / (sigma_k1 * sigma_k1) : 1.0,
@@ -652,7 +672,7 @@ namespace lfs::slam::engine {
         auto intr_delta_from_init = [&](const CameraModel& cam, const MonoIntrSpec& spec) -> Eigen::Matrix<double, kIntrDim, 1> {
             const auto& c = cam.monoCalibration(spec.cam_idx);
             Eigen::Matrix<double, kIntrDim, 1> d;
-            d << 0.5 * (c.fx + c.fy) - spec.f0, spec.opt_pp ? (c.cx - spec.cx0) : 0.0,
+            d << (spec.opt_focal ? (0.5 * (c.fx + c.fy) - spec.f0) : 0.0), spec.opt_pp ? (c.cx - spec.cx0) : 0.0,
                 spec.opt_pp ? (c.cy - spec.cy0) : 0.0, spec.opt_dist ? (c.k[0] - spec.k1_0) : 0.0,
                 spec.opt_dist ? (c.k[1] - spec.k2_0) : 0.0;
             return d;
@@ -668,7 +688,9 @@ namespace lfs::slam::engine {
                                                                    : (spec.is_fisheye ? 0.35 * spec.f0 : 0.32 * spec.f0);
                 const double f_max = spec.nominal_embedded_fisheye ? (1.06 * spec.f0)
                                                                    : (spec.is_fisheye ? 3.0 * spec.f0 : 2.5 * spec.f0);
-                const double f_new = std::clamp(0.5 * (c.fx + c.fy) + di[0], f_min, f_max);
+                const double f_new = spec.opt_focal
+                                         ? std::clamp(0.5 * (c.fx + c.fy) + di[0], f_min, f_max)
+                                         : 0.5 * (c.fx + c.fy);
                 const double pp_frac = spec.nominal_embedded_fisheye ? 0.03 : 0.10;
                 const double cx_new =
                     spec.opt_pp
@@ -766,12 +788,12 @@ namespace lfs::slam::engine {
                         return false;
                     const double a = x / z;
                     const double b = y / z;
-                    J_i(0, 0) = spec.fx_scale0 * a;
+                    J_i(0, 0) = spec.opt_focal ? (spec.fx_scale0 * a) : 0.0;
                     J_i(0, 1) = spec.opt_pp ? 1.0 : 0.0;
                     J_i(0, 2) = 0.0;
                     J_i(0, 3) = 0.0;
                     J_i(0, 4) = 0.0;
-                    J_i(1, 0) = spec.fy_scale0 * b;
+                    J_i(1, 0) = spec.opt_focal ? (spec.fy_scale0 * b) : 0.0;
                     J_i(1, 1) = 0.0;
                     J_i(1, 2) = spec.opt_pp ? 1.0 : 0.0;
                     J_i(1, 3) = 0.0;
@@ -789,12 +811,12 @@ namespace lfs::slam::engine {
                 const double dy = td * uy;
                 const double th3 = theta * th2;
                 const double th5 = theta * th4;
-                J_i(0, 0) = spec.fx_scale0 * dx;
+                J_i(0, 0) = spec.opt_focal ? (spec.fx_scale0 * dx) : 0.0;
                 J_i(0, 1) = spec.opt_pp ? 1.0 : 0.0;
                 J_i(0, 2) = 0.0;
                 J_i(0, 3) = spec.opt_dist ? (c.fx * ux * th3) : 0.0;
                 J_i(0, 4) = spec.opt_dist ? (c.fx * ux * th5) : 0.0;
-                J_i(1, 0) = spec.fy_scale0 * dy;
+                J_i(1, 0) = spec.opt_focal ? (spec.fy_scale0 * dy) : 0.0;
                 J_i(1, 1) = 0.0;
                 J_i(1, 2) = spec.opt_pp ? 1.0 : 0.0;
                 J_i(1, 3) = spec.opt_dist ? (c.fy * uy * th3) : 0.0;
@@ -813,12 +835,12 @@ namespace lfs::slam::engine {
             const double radial = 1.0 + r2 * (c.k[0] + r2 * (c.k[1] + r2 * c.k[2]));
             const double dx = a * radial + 2.0 * c.p1 * a * b + c.p2 * (r2 + 2.0 * a * a);
             const double dy = b * radial + c.p1 * (r2 + 2.0 * b * b) + 2.0 * c.p2 * a * b;
-            J_i(0, 0) = spec.fx_scale0 * dx;
+            J_i(0, 0) = spec.opt_focal ? (spec.fx_scale0 * dx) : 0.0;
             J_i(0, 1) = spec.opt_pp ? 1.0 : 0.0;
             J_i(0, 2) = 0.0;
             J_i(0, 3) = spec.opt_dist ? (c.fx * a * r2) : 0.0;
             J_i(0, 4) = spec.opt_dist ? (c.fx * a * r4) : 0.0;
-            J_i(1, 0) = spec.fy_scale0 * dy;
+            J_i(1, 0) = spec.opt_focal ? (spec.fy_scale0 * dy) : 0.0;
             J_i(1, 1) = 0.0;
             J_i(1, 2) = spec.opt_pp ? 1.0 : 0.0;
             J_i(1, 3) = spec.opt_dist ? (c.fy * b * r2) : 0.0;
@@ -935,12 +957,18 @@ namespace lfs::slam::engine {
                     else
                         huberLoss(e2, delta2, rho, w);
                     sum += rho;
+                    if (e.depth_prior > 0.0 && e.depth_inv_var > 0.0 && p_rig.z() > 1e-4) {
+                        const double rd = std::log(p_rig.z() / e.depth_prior);
+                        double drho = 0.0, dw = 1.0;
+                        huberLoss(e.depth_inv_var * rd * rd, 4.0, drho, dw);
+                        sum += drho;
+                    }
                 }
                 return sum;
             };
             double total = 0.0;
             if (edges.size() >= 1024) {
-                total = tbb::parallel_reduce(
+                total = tbb::parallel_deterministic_reduce(
                     tbb::blocked_range<size_t>(0, edges.size(), 512), 0.0,
                     [&](const tbb::blocked_range<size_t>& r, double init) {
                         return init + edge_cost_range(r.begin(), r.end());
@@ -1454,13 +1482,34 @@ namespace lfs::slam::engine {
                                 edge_blocks[ei].var_c = vc;
                                 edge_blocks[ei].W_cp.noalias() = wi * (J_c.transpose() * J_p);
                             }
+                            if (e.depth_prior > 0.0 && e.depth_inv_var > 0.0 && p_rig.z() > 1e-4) {
+                                const double rd = std::log(p_rig.z() / e.depth_prior);
+                                double drho = 0.0, dw = 1.0;
+                                huberLoss(e.depth_inv_var * rd * rd, 4.0, drho, dw);
+                                const double dwi = dw * e.depth_inv_var;
+                                const double inv_z = 1.0 / p_rig.z();
+                                const Eigen::RowVector3d J_dp = T.R.row(2) * inv_z;
+                                H_pp[p].noalias() += dwi * (J_dp.transpose() * J_dp);
+                                g_p[p].noalias() += dwi * (J_dp.transpose() * rd);
+                                if (vc >= 0) {
+                                    Eigen::Matrix<double, 1, 6> J_dc;
+                                    J_dc << p_rig.y() * inv_z, -p_rig.x() * inv_z, 0.0, 0.0, 0.0, inv_z;
+                                    acc.H_cc[vc].noalias() += dwi * (J_dc.transpose() * J_dc);
+                                    acc.g_c[vc].noalias() += dwi * (J_dc.transpose() * rd);
+                                    edge_blocks[ei].W_cp.noalias() += dwi * (J_dc.transpose() * J_dp);
+                                }
+                            }
                         }
                     }
                 };
 
                 if (points.size() >= 256) {
-                    tbb::combinable<CamAccum> tls([&] {
-                        CamAccum a;
+                    // Partition by point index. Thread-local sums change the LM step
+                    // when the scheduler assigns the same points to different workers.
+                    const size_t parts = std::min<size_t>(16, (points.size() + 127) / 128);
+                    std::vector<CamAccum> partial(parts);
+                    tbb::parallel_for(size_t(0), parts, [&](size_t part) {
+                        auto& a = partial[part];
                         a.H_cc.assign(n_var, Eigen::Matrix<double, 6, 6>::Zero());
                         a.g_c.assign(n_var, Eigen::Matrix<double, 6, 1>::Zero());
                         if (opt_mono) {
@@ -1468,13 +1517,10 @@ namespace lfs::slam::engine {
                             a.H_ii = Eigen::MatrixXd::Zero(intr_dim, intr_dim);
                             a.g_i = Eigen::VectorXd::Zero(intr_dim);
                         }
-                        return a;
+                        assemble_point_range(part * points.size() / parts,
+                                             (part + 1) * points.size() / parts, a);
                     });
-                    tbb::parallel_for(tbb::blocked_range<size_t>(0, points.size(), 128),
-                                      [&](const tbb::blocked_range<size_t>& r) {
-                                          assemble_point_range(r.begin(), r.end(), tls.local());
-                                      });
-                    tls.combine_each([&](const CamAccum& a) {
+                    for (const auto& a : partial) {
                         for (int vc = 0; vc < n_var; ++vc) {
                             H_cc[vc].noalias() += a.H_cc[vc];
                             g_c[vc].noalias() += a.g_c[vc];
@@ -1484,7 +1530,7 @@ namespace lfs::slam::engine {
                             H_ii.noalias() += a.H_ii;
                             g_i.noalias() += a.g_i;
                         }
-                    });
+                    }
                 } else {
                     CamAccum single;
                     single.H_cc.assign(n_var, Eigen::Matrix<double, 6, 6>::Zero());
@@ -1810,8 +1856,12 @@ namespace lfs::slam::engine {
                             S.block<6, 6>(6 * ic.vq, 6 * ic.vp) += ic.H_pq.transpose();
                         }
                         if (points.size() >= 256) {
-                            tbb::combinable<DenseSchurAccum> tls([&] {
-                                DenseSchurAccum a;
+                            // Partition by point index. Thread-local sums change the LM step
+                            // when the scheduler assigns the same points to different workers.
+                            const size_t parts = std::min<size_t>(16, (points.size() + 127) / 128);
+                            std::vector<DenseSchurAccum> partial(parts);
+                            tbb::parallel_for(size_t(0), parts, [&](size_t part) {
+                                auto& a = partial[part];
                                 a.S = Eigen::MatrixXd::Zero(cam_dim, cam_dim);
                                 a.rhs = Eigen::VectorXd::Zero(cam_dim);
                                 if (opt_mono) {
@@ -1819,13 +1869,10 @@ namespace lfs::slam::engine {
                                     a.S_ii = Eigen::MatrixXd::Zero(intr_dim, intr_dim);
                                     a.rhs_i = Eigen::VectorXd::Zero(intr_dim);
                                 }
-                                return a;
+                                dense_point_range(part * points.size() / parts,
+                                                  (part + 1) * points.size() / parts, a);
                             });
-                            tbb::parallel_for(tbb::blocked_range<size_t>(0, points.size(), 128),
-                                              [&](const tbb::blocked_range<size_t>& r) {
-                                                  dense_point_range(r.begin(), r.end(), tls.local());
-                                              });
-                            tls.combine_each([&](const DenseSchurAccum& a) {
+                            for (const auto& a : partial) {
                                 S.noalias() += a.S;
                                 rhs.noalias() += a.rhs;
                                 if (opt_mono) {
@@ -1833,7 +1880,7 @@ namespace lfs::slam::engine {
                                     S_ii.noalias() += a.S_ii;
                                     rhs_i.noalias() += a.rhs_i;
                                 }
-                            });
+                            }
                         } else {
                             DenseSchurAccum single;
                             single.S = std::move(S);
@@ -1952,7 +1999,7 @@ namespace lfs::slam::engine {
                                 cached_point_S_ii.setZero();
                                 cached_point_rhs_i.setZero();
                                 if (points.size() >= 256) {
-                                    const IntrSchurAccum intr_tot = tbb::parallel_reduce(
+                                    const IntrSchurAccum intr_tot = tbb::parallel_deterministic_reduce(
                                         tbb::blocked_range<size_t>(0, points.size(), 128), IntrSchurAccum(intr_dim),
                                         [&](const tbb::blocked_range<size_t>& r, IntrSchurAccum acc) {
                                             phase1_points(r.begin(), r.end(), &acc);
@@ -2468,7 +2515,7 @@ namespace lfs::slam::engine {
                     };
                     BacksubAccum backsub;
                     if (points.size() >= 512) {
-                        backsub = tbb::parallel_reduce(
+                        backsub = tbb::parallel_deterministic_reduce(
                             tbb::blocked_range<size_t>(0, points.size(), 256), BacksubAccum{},
                             [&](const tbb::blocked_range<size_t>& r, BacksubAccum init) {
                                 const auto part = backsub_range(r.begin(), r.end());
@@ -2598,6 +2645,27 @@ namespace lfs::slam::engine {
         return stats;
     }
 
+    double poseGraphTranslationScale(const std::vector<PoseGraphEdge>& edges) {
+        // Normalize pose-graph translation residuals by the median edge translation length so
+        // rotation (rad) and translation stiffness stay consistent across arbitrary and metric map scales.
+        double median_edge_len = 1.0;
+        {
+            std::vector<double> lens;
+            lens.reserve(edges.size());
+            for (const auto& e : edges) {
+                const double len = e.S_ij_meas.t.norm();
+                if (std::isfinite(len) && len > 1e-4)
+                    lens.push_back(len);
+            }
+            if (!lens.empty()) {
+                const size_t mid = lens.size() / 2;
+                std::nth_element(lens.begin(), lens.begin() + ptrdiff_t(mid), lens.end());
+                median_edge_len = std::max(1e-3, lens[mid]);
+            }
+        }
+        return median_edge_len;
+    }
+
     bool optimizePoseGraphSim3(
         std::vector<PoseGraphNode>& nodes,
         const std::vector<PoseGraphEdge>& edges,
@@ -2616,23 +2684,7 @@ namespace lfs::slam::engine {
         const int total_dim = dof * n_var;
         double lambda = 1e-3;
 
-        // Normalize pose-graph translation residuals by the median edge translation length so
-        // rotation (rad) and translation stiffness stay consistent across arbitrary and metric map scales.
-        double median_edge_len = 1.0;
-        {
-            std::vector<double> lens;
-            lens.reserve(edges.size());
-            for (const auto& e : edges) {
-                const double len = e.S_ij_meas.t.norm();
-                if (std::isfinite(len) && len > 1e-4)
-                    lens.push_back(len);
-            }
-            if (!lens.empty()) {
-                const size_t mid = lens.size() / 2;
-                std::nth_element(lens.begin(), lens.begin() + ptrdiff_t(mid), lens.end());
-                median_edge_len = std::max(1e-3, lens[mid]);
-            }
-        }
+        const double median_edge_len = poseGraphTranslationScale(edges);
         const double inv_t_var = 1.0 / (median_edge_len * median_edge_len);
 
         auto eval_cost = [&](const std::vector<PoseGraphNode>& state) {
@@ -2741,8 +2793,29 @@ namespace lfs::slam::engine {
                 const Sim3 E = e.S_ij_meas.inverse() * (nodes[e.idx_i].S_cw * nodes[e.idx_j].S_cw.inverse());
                 const Eigen::Matrix<double, 7, 1> r7 = logSim3(E);
 
-                const Eigen::Matrix<double, 7, 7> Ji7 = adjointSim3(e.S_ij_meas.inverse());
-                const Eigen::Matrix<double, 7, 7> Jj7 = -adjointSim3(E);
+                Eigen::Matrix<double, 7, 7> Ji7 = adjointSim3(e.S_ij_meas.inverse());
+                Eigen::Matrix<double, 7, 7> Jj7 = -adjointSim3(E);
+                // Include the exact Sim(3) inverse left Jacobian J_l^{-1}(r7) whenever an edge
+                // carries a non-trivial residual (e.g. large-scale or wide-gap loop closures) so
+                // the Gauss-Newton gradient and Hessian remain exact far from the identity.
+                const bool large_residual =
+                    std::abs(r7[6]) > 0.05 || r7.head<3>().squaredNorm() > 0.0025 ||
+                    r7.segment<3>(3).squaredNorm() > 0.25 * median_edge_len * median_edge_len;
+                if (large_residual) {
+                    constexpr double kEps = 1e-6;
+                    Eigen::Matrix<double, 7, 7> Jlinv = Eigen::Matrix<double, 7, 7>::Identity();
+                    for (int k = 0; k < 7; ++k) {
+                        Eigen::Matrix<double, 7, 1> d = Eigen::Matrix<double, 7, 1>::Zero();
+                        d[k] = kEps;
+                        const Eigen::Matrix<double, 7, 1> rp = logSim3(expSim3(d) * E);
+                        const Eigen::Matrix<double, 7, 1> rm = logSim3(expSim3(-d) * E);
+                        Jlinv.col(k) = (rp - rm) / (2.0 * kEps);
+                    }
+                    if (Jlinv.allFinite()) {
+                        Ji7 = Jlinv * Ji7;
+                        Jj7 = Jlinv * Jj7;
+                    }
+                }
                 Eigen::Matrix<double, 7, 1> w7 = Eigen::Matrix<double, 7, 1>::Zero();
                 w7.head<3>().setConstant(e.weight);
                 w7.segment<3>(3).setConstant(e.weight * inv_t_var);
@@ -2776,7 +2849,7 @@ namespace lfs::slam::engine {
 
             bool accepted = false;
             double* h_vals = H_sparse.valuePtr();
-            for (int trial = 0; trial < 6; ++trial) {
+            for (int trial = 0; trial < 14; ++trial) {
                 for (size_t bi = 0; bi < blocks.size(); ++bi) {
                     const auto& bo = blk_offsets[bi];
                     const auto& blk = blocks[bi];
@@ -2798,12 +2871,26 @@ namespace lfs::slam::engine {
                 }
                 solver.factorize(H_sparse);
                 if (solver.info() != Eigen::Success) {
-                    lambda *= 5.0;
+                    lambda = std::min(1e8, lambda * 4.0);
                     continue;
                 }
                 const Eigen::VectorXd dx = solver.solve(-g);
                 if (!dx.allFinite()) {
-                    lambda *= 5.0;
+                    lambda = std::min(1e8, lambda * 4.0);
+                    continue;
+                }
+                // Trust-region guard: reject explosive single-step rotation/scale jumps so LM damps
+                // into the quadratic basin instead of collapsing node scales on wide loop closures.
+                bool step_too_large = false;
+                for (int vi = 0; vi < n_var; ++vi) {
+                    if (dx.segment<3>(dof * vi).squaredNorm() > 0.64 ||
+                        (!fix_scale && std::abs(dx[dof * vi + 6]) > 0.75)) {
+                        step_too_large = true;
+                        break;
+                    }
+                }
+                if (step_too_large) {
+                    lambda = std::min(1e8, lambda * 4.0);
                     continue;
                 }
                 std::vector<PoseGraphNode> cand = nodes;
@@ -2829,7 +2916,7 @@ namespace lfs::slam::engine {
                         iter = max_iterations;
                     break;
                 }
-                lambda = std::min(1e7, lambda * 5.0);
+                lambda = std::min(1e8, lambda * 4.0);
             }
             if (!accepted)
                 break;

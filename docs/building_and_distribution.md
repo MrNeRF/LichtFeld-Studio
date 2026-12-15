@@ -243,7 +243,7 @@ manifest before distribution signing.
 
 ## Preprocess Model Downloads
 
-The `preprocess` subcommand and camera tracking download the default MoGe-3
+The `preprocess` subcommand and camera tracking download the default DA3METRIC-LARGE
 native `.lfw` weights on first use when `--model` is not provided. The cached
 model and every downloaded temporary file are SHA-256 verified on Windows and
 Linux before use. A hash mismatch deletes the untrusted temporary file, rejects

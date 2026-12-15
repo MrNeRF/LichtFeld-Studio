@@ -5,12 +5,12 @@
 #include "calibration.hpp"
 #include "capture_motion.hpp"
 #include "colmap_export.hpp"
+#include "depth_orientation.hpp"
 #include "engine/geometry.hpp"
 #include "engine/optimizer.hpp"
 #include "engine/slam_engine.hpp"
 #include "gpu_service.hpp"
 #include "image_sequence.hpp"
-#include "moge_orientation.hpp"
 #include "sift_matcher.hpp"
 #include "tensor_sift.hpp"
 #include "video.hpp"
@@ -3093,7 +3093,7 @@ namespace lfs::slam {
             c.sharpness = kf->sharpness;
             c.spanning_root_id = kf->spanning_root;
             c.map_version = state.map_version;
-            c.depth_image_quarter_turns = mogeQuarterTurnsForDisplayRotation(
+            c.depth_image_quarter_turns = depthQuarterTurnsForDisplayRotation(
                 kf->display_rotation >= 0 ? kf->display_rotation : state.display_rotation);
             if (heterogeneous_mono) {
                 const Calibration& cal = camera.monoCalibration(kf->mono_camera_index);

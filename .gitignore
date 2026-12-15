@@ -54,6 +54,8 @@ tests/data/nn/*
 !tools/*.py
 !tools/nn_export/export_lpips_weights.py
 !tools/nn_export/export_llmdet_weights.py
+!tools/nn_export/export_da3_weights.py
+!tools/nn_export/export_anycalib_weights.py
 !tools/nn_export/lfw.py
 .venv/
 *.png

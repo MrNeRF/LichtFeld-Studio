@@ -4,9 +4,8 @@
 #include "../src/io/video/video_encoder.hpp"
 #include "../src/slam/colmap_export.hpp"
 #include "../src/slam/depth.hpp"
+#include "../src/slam/depth_orientation.hpp"
 #include "../src/slam/engine/map.hpp"
-#include "../src/slam/moge_depth.hpp"
-#include "../src/slam/moge_orientation.hpp"
 #include "../src/slam/preview.hpp"
 #include "../src/slam/recording_metadata.hpp"
 #include "../src/slam/rig_depth_schedule.hpp"
@@ -867,13 +866,13 @@ TEST(SlamCapturePath, AcceptsQuickTimeAndM4vExtensions) {
     fs::remove_all(root);
 }
 
-TEST(MogeOrientation, RectangularQuarterTurnsAndDisplayRotationMatchShiftRecovery) {
+TEST(DepthOrientation, RectangularQuarterTurnsAndDisplayRotationMatchRotatedIntrinsics) {
     using namespace lfs::slam;
-    EXPECT_EQ(mogeQuarterTurnsForDisplayRotation(0), 0u);
-    EXPECT_EQ(mogeQuarterTurnsForDisplayRotation(90), 3u);
-    EXPECT_EQ(mogeQuarterTurnsForDisplayRotation(180), 2u);
-    EXPECT_EQ(mogeQuarterTurnsForDisplayRotation(270), 1u);
-    EXPECT_EQ(mogeQuarterTurnsForDisplayRotation(-90), 1u);
+    EXPECT_EQ(depthQuarterTurnsForDisplayRotation(0), 0u);
+    EXPECT_EQ(depthQuarterTurnsForDisplayRotation(90), 3u);
+    EXPECT_EQ(depthQuarterTurnsForDisplayRotation(180), 2u);
+    EXPECT_EQ(depthQuarterTurnsForDisplayRotation(270), 1u);
+    EXPECT_EQ(depthQuarterTurnsForDisplayRotation(-90), 1u);
 
     constexpr int kW = 96;
     constexpr int kH = 64;
@@ -881,61 +880,37 @@ TEST(MogeOrientation, RectangularQuarterTurnsAndDisplayRotationMatchShiftRecover
     constexpr double kFy = 80.0;
     constexpr double kCx = 49.5;
     constexpr double kCy = 30.25;
-    constexpr double kTrueShift = 0.75;
 
     for (const int display_rot : {0, 90, 180, 270}) {
-        const unsigned quarter = mogeQuarterTurnsForDisplayRotation(display_rot);
-        const glm::ivec2 rot_size = mogeRotatedSize(kW, kH, quarter);
+        const unsigned quarter = depthQuarterTurnsForDisplayRotation(display_rot);
+        const glm::ivec2 rot_size = depthRotatedSize(kW, kH, quarter);
         const DisplayOrientation orient(display_rot);
         EXPECT_EQ(rot_size, orient.size(kW, kH));
+        const auto rot_k = depthRotatedIntrinsics(kFx, kFy, kCx, kCy, kW, kH, quarter);
 
-        // Check pixel bijection and vector basis inverse against DisplayOrientation.
+        // Check pixel bijection, vector basis inverse, and rotated intrinsics consistency.
         std::vector<uint8_t> seen(size_t(kW) * size_t(kH), 0);
         for (int y = 0; y < kH; ++y) {
             for (int x = 0; x < kW; ++x) {
-                const size_t rot_idx = mogeRotatedPixel(x, y, kW, kH, quarter);
+                const size_t rot_idx = depthRotatedPixel(x, y, kW, kH, quarter);
                 ASSERT_LT(rot_idx, seen.size());
                 seen[rot_idx] = 1;
                 const glm::vec2 dp = orient.point(float(x), float(y), kW, kH);
                 const size_t expected_idx = size_t(std::lround(dp.y)) * size_t(rot_size.x) + size_t(std::lround(dp.x));
                 EXPECT_EQ(rot_idx, expected_idx);
+
+                const int rx_px = int(rot_idx % size_t(rot_size.x));
+                const int ry_px = int(rot_idx / size_t(rot_size.x));
+                float ray_x = static_cast<float>((double(rx_px) + 0.5 - rot_k.cx) / rot_k.fx);
+                float ray_y = static_cast<float>((double(ry_px) + 0.5 - rot_k.cy) / rot_k.fy);
+                depthOriginalVectorBasis(ray_x, ray_y, quarter);
+                const float orig_ray_x = static_cast<float>((double(x) + 0.5 - kCx) / kFx);
+                const float orig_ray_y = static_cast<float>((double(y) + 0.5 - kCy) / kFy);
+                EXPECT_NEAR(ray_x, orig_ray_x, 1e-4f);
+                EXPECT_NEAR(ray_y, orig_ray_y, 1e-4f);
             }
         }
         EXPECT_EQ(std::count(seen.begin(), seen.end(), uint8_t{1}), std::ptrdiff_t(kW * kH));
-
-        // Synthesize an upright MoGe point head shifted by -kTrueShift along Z and recover exact shift.
-        const size_t pixels = size_t(kW) * size_t(kH);
-        std::vector<float> upright_points(pixels * 3, 0.f);
-        std::vector<float> upright_mask(pixels, 1.f);
-        std::vector<uint8_t> support(pixels, 1);
-        for (int y = 0; y < kH; ++y) {
-            for (int x = 0; x < kW; ++x) {
-                const double true_z = 2.0 + 0.015 * double(x) + 0.02 * double(y);
-                const double X = (double(x) - kCx) / kFx * true_z;
-                const double Y = (double(y) - kCy) / kFy * true_z;
-                float rx = float(X), ry = float(Y);
-                // Rotate sensor vector into upright MoGe basis (inverse of mogeOriginalVectorBasis).
-                for (unsigned q = 0; q < quarter; ++q) {
-                    const float prev = rx;
-                    rx = ry;
-                    ry = -prev;
-                }
-                const size_t rot_idx = mogeRotatedPixel(x, y, kW, kH, quarter);
-                upright_points[3 * rot_idx + 0] = rx;
-                upright_points[3 * rot_idx + 1] = ry;
-                upright_points[3 * rot_idx + 2] = float(true_z - kTrueShift);
-
-                float restored_x = rx, restored_y = ry;
-                mogeOriginalVectorBasis(restored_x, restored_y, quarter);
-                EXPECT_NEAR(restored_x, float(X), 1e-4f);
-                EXPECT_NEAR(restored_y, float(Y), 1e-4f);
-            }
-        }
-        const auto cal = recoverUprightMogeDepthShift(
-            upright_points, upright_mask, support, kW, kH, kFx, kFy, kCx, kCy, quarter);
-        ASSERT_TRUE(cal.valid) << "display_rot=" << display_rot;
-        EXPECT_NEAR(cal.shift, kTrueShift, 1e-4) << "display_rot=" << display_rot;
-        EXPECT_LT(cal.projection_rmse, 1e-4) << "display_rot=" << display_rot;
     }
 }
 
@@ -2233,6 +2208,76 @@ TEST(SlamQualityPolish, GeometryConfidenceAwarePruningReducesFlatPlaneAndPreserv
             ++corners_kept_budgeted;
     }
     EXPECT_GE(corners_kept_budgeted, size_t(0.90 * double(kCornerCount)));
+}
+
+TEST(SlamQualityPolish, GeometryAwarePruningPreservesTier1FlatSurfaceFloorUnderTightBudget) {
+    using namespace lfs::slam;
+    constexpr size_t kFlatCount = 2500;
+    constexpr size_t kDetailCount = 1200;
+    const size_t total = kFlatCount + kDetailCount;
+
+    auto pts = lfs::core::Tensor::empty({total, 3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+    auto cols = lfs::core::Tensor::empty({total, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    auto nrms = lfs::core::Tensor::empty({total, 3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+    auto tracks = lfs::core::Tensor::empty({total}, lfs::core::Device::CPU, lfs::core::DataType::Int32);
+    auto parallax = lfs::core::Tensor::empty({total}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+
+    float* p = pts.ptr<float>();
+    uint8_t* c = cols.ptr<uint8_t>();
+    float* n = nrms.ptr<float>();
+    int32_t* t = tracks.ptr<int32_t>();
+    float* pa = parallax.ptr<float>();
+
+    // Region A: broad uniform flat wall across x in [0, 2], y in [0, 2], z = 5.0 (tier-1 flat reps).
+    for (size_t i = 0; i < kFlatCount; ++i) {
+        p[3 * i + 0] = 2.0f * float(i % 50) / 49.0f;
+        p[3 * i + 1] = 2.0f * float(i / 50) / 49.0f;
+        p[3 * i + 2] = 5.0f;
+        c[3 * i + 0] = c[3 * i + 1] = c[3 * i + 2] = 140;
+        n[3 * i + 0] = 0.0f;
+        n[3 * i + 1] = 0.0f;
+        n[3 * i + 2] = -1.0f;
+        t[i] = 2;
+        pa[i] = 2.5f;
+    }
+
+    // Region B: 1200 high-curvature detail points across x in [4, 7] (exceeds target_max_points = 500).
+    for (size_t j = 0; j < kDetailCount; ++j) {
+        const size_t idx = kFlatCount + j;
+        p[3 * idx + 0] = 4.0f + 3.0f * float(j % 40) / 39.0f;
+        p[3 * idx + 1] = 2.0f * float(j / 40) / 29.0f;
+        p[3 * idx + 2] = 5.0f + 0.04f * float((j % 2) ? 1 : -1);
+        c[3 * idx + 0] = (j % 2) ? 235 : 25;
+        c[3 * idx + 1] = (j % 3 == 0) ? 210 : 45;
+        c[3 * idx + 2] = 175;
+        n[3 * idx + 0] = (j % 2) ? 0.7071f : -0.7071f;
+        n[3 * idx + 1] = 0.0f;
+        n[3 * idx + 2] = -0.7071f;
+        t[idx] = 12;
+        pa[idx] = 16.0f;
+    }
+
+    PointCloudPruneOptions opts;
+    opts.target_max_points = 500;
+    opts.flat_redundancy_voxel_ratio = 0.015;
+    opts.detail_voxel_ratio = 0.002;
+    const auto pruned = prunePointCloudGeometryAware(pts, cols, nrms, tracks, parallax, opts);
+    EXPECT_LE(pruned.output_points, 500u);
+    EXPECT_GE(pruned.output_points, 450u);
+
+    size_t flat_kept = 0;
+    size_t detail_kept = 0;
+    const float* bp = pruned.means.ptr<float>();
+    for (size_t k = 0; k < pruned.output_points; ++k) {
+        if (bp[3 * k + 0] < 2.5f)
+            ++flat_kept;
+        else if (bp[3 * k + 0] > 3.5f)
+            ++detail_kept;
+    }
+    // Tier-1 structural floor must preserve at least ~20% of the budget for broad flat surfaces
+    // even when high-detail tier-2 points exceed target_max_points.
+    EXPECT_GE(flat_kept, 80u);
+    EXPECT_GE(detail_kept, 350u);
 }
 
 TEST(SlamQualityPolish, ZeroCopyInMemoryHandoffMatchesExportWithoutWritingColmapFiles) {

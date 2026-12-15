@@ -2,7 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
-#include "lidar_moge_fusion.hpp"
+#include "lidar_mono_fusion.hpp"
 
 #include "core/cuda_error.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
@@ -427,7 +427,7 @@ namespace lfs::training {
             w, h, gx, gy,
             cfg.min_depth_m, cfg.max_depth_m, cfg.edge_rel_thresh, cfg.mask_erode_radius,
             reinterpret_cast<float2*>(dev_pairs.ptr<float>()));
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_moge.sample_depth_pairs");
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_mono.sample_depth_pairs");
 
         std::vector<float2> host_raw(static_cast<size_t>(total));
         LFS_CUDA_CHECK(cudaMemcpyAsync(host_raw.data(), dev_pairs.ptr<float>(),
@@ -490,7 +490,7 @@ namespace lfs::training {
             min_prior_norm,
             LidarMonoNormalFusionConfig{}.mask_erode_radius,
             dev_cos.ptr<float>());
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_moge.sample_normal_cos");
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_mono.sample_normal_cos");
 
         std::vector<float> host_cos(static_cast<size_t>(total));
         LFS_CUDA_CHECK(cudaMemcpyAsync(host_cos.data(), dev_cos.ptr<float>(),
@@ -560,7 +560,7 @@ namespace lfs::training {
             cfg.min_depth_m,
             cfg.max_depth_m,
             cfg.far_taper_m);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_moge.fuse_depth");
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_mono.fuse_depth");
     }
 
     void fuse_lidar_mono_normals(
@@ -616,7 +616,7 @@ namespace lfs::training {
             cfg.edge_rel_thresh,
             cfg.mask_erode_radius,
             cfg.min_prior_norm);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_moge.fuse_normals");
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_mono.fuse_normals");
     }
 
     void refine_sky_bwd_mask_with_mono_depth(
@@ -643,7 +643,7 @@ namespace lfs::training {
             mono_depth.ptr<float>(),
             fg_bwd_mask_inout.ptr<uint8_t>(),
             w, h, erode_radius);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_moge.refine_sky_bwd_mask");
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_mono.refine_sky_bwd_mask");
     }
 
 } // namespace lfs::training

@@ -210,4 +210,22 @@ namespace lfs::core::nn::kernels {
     void residual_scale(const void* x, const void* hidden, const void* gamma, void* y, int rows,
                         int cols, DataType dtype, cudaStream_t stream);
 
+    // Edge-aware OpenCV camera-space unit normals [1, H, W, 3] from metric/canonical depth [1, H, W].
+    // Normals point toward the camera (dot(n, ray) < 0); invalid/sky pixels output (0, 0, 0).
+    void depth_to_normal(const float* depth, const float* mask, float* normal,
+                         int height, int width, float fx, float fy, float cx, float cy,
+                         float edge_rel_thresh, cudaStream_t stream);
+
+    // Suppress mask values along 4-neighbor depth discontinuities (linear ramp 1 -> 0 over [rel_lo, rel_hi]).
+    void suppress_depth_edges(const float* depth, const float* mask_in, float* mask_out,
+                              int height, int width, float rel_lo, float rel_hi,
+                              cudaStream_t stream);
+
+    // 3x3 convex upsampling (up_factor x up_factor) of 2D tangent coordinates + Unit3 expmap at (0,0,1).
+    // tangent_low: [1, 2, lh, lw] fp32; weight_logits: [1, 9*up*up, lh, lw] fp32.
+    // rays_out: [1, lh*up, lw*up, 3] fp32; tangent_out (optional): [1, lh*up, lw*up, 2] fp32.
+    void convex_upsample_expmap(const float* tangent_low, const float* weight_logits,
+                                float* rays_out, float* tangent_out,
+                                int lh, int lw, int up_factor, cudaStream_t stream);
+
 } // namespace lfs::core::nn::kernels

@@ -78,6 +78,7 @@ namespace lfs::slam::engine {
         removed_keyframe_pairs.clear();
         dirty_trajectory_indices.clear();
         trajectory_by_ref_kf.clear();
+        loop_measurements.clear();
         next_kf_id = 1;
         next_lm_id = 1;
         next_prov_id = 1;
@@ -112,6 +113,7 @@ namespace lfs::slam::engine {
         removed_keyframe_pairs = std::move(other.removed_keyframe_pairs);
         dirty_trajectory_indices = std::move(other.dirty_trajectory_indices);
         trajectory_by_ref_kf = std::move(other.trajectory_by_ref_kf);
+        loop_measurements = std::move(other.loop_measurements);
         publication_reset = true;
         other.clear();
     }
@@ -133,6 +135,8 @@ namespace lfs::slam::engine {
         keyframes[kf->id] = kf;
         keyframe_order.push_back(kf->id);
         place_db.add(kf->id, kf->place_sig);
+        if (kf->has_neural_place_sig)
+            place_db.addNeural(kf->id, kf->neural_place_sig);
         dirty_keyframes.insert(kf->id);
         dirty_pose_keyframes.insert(kf->id);
         dirty_covisibility_keyframes.insert(kf->id);
@@ -286,6 +290,42 @@ namespace lfs::slam::engine {
         auto it = keyframes.find(kf_id);
         if (it == keyframes.end() || !it->second || it->second->loop_anchor || kf_id <= 2)
             return;
+        eraseKeyframeImpl(kf_id, invalidate_trajectory);
+    }
+
+    void SlamMap::recordLoop(uint32_t i, uint32_t j, const Sim3& i_from_j) {
+        if (i < j)
+            loop_measurements[{j, i}] = i_from_j.inverse();
+        else
+            loop_measurements[{i, j}] = i_from_j;
+    }
+
+    void SlamMap::discardComponent(const std::unordered_set<uint32_t>& ids) {
+        if (ids.empty())
+            return;
+        // Remove records before ordinary culling can reparent them into another gauge.
+        std::erase_if(trajectory, [&](const auto& rec) { return ids.contains(rec.ref_kf_id); });
+        truncateTrajectory(trajectory.size());
+        std::erase_if(provenance, [&](const auto& link) {
+            return ids.contains(link.kf_a) || ids.contains(link.kf_b);
+        });
+        for (const auto id : ids) {
+            if (const auto kf = getKeyframe(id)) {
+                for (const auto peer : kf->loop_edges)
+                    if (auto other = getKeyframe(peer))
+                        other->loop_edges.erase(id);
+                eraseKeyframeImpl(id, true);
+            }
+        }
+        std::erase_if(keyframe_order, [&](uint32_t id) { return ids.contains(id); });
+        std::erase_if(loop_measurements, [&](const auto& item) {
+            return ids.contains(item.first.first) || ids.contains(item.first.second);
+        });
+        bumpGeometryVersion();
+    }
+
+    void SlamMap::eraseKeyframeImpl(const uint32_t kf_id, const bool invalidate_trajectory) {
+        auto it = keyframes.find(kf_id);
         auto kf = it->second;
 
         // Re-parent any tracked trajectory records referencing this keyframe so
@@ -460,20 +500,9 @@ namespace lfs::slam::engine {
             }
         }
 
-        // Remove stale symmetric edges from previous covisibility neighbors.
-        for (const auto& [old_other, w] : kf->covisibility) {
-            if (!counts.contains(old_other)) {
-                if (auto other = getKeyframe(old_other)) {
-                    other->covisibility.erase(kf_id);
-                    std::erase_if(other->ordered_covisibles, [&](const auto& p) { return p.first == kf_id; });
-                    dirty_keyframes.insert(old_other);
-                    dirty_covisibility_keyframes.insert(old_other);
-                }
-            }
-        }
-
-        constexpr uint32_t kMinCovisWeight = 12;
+        auto previous_edges = std::move(kf->covisibility);
         kf->covisibility.clear();
+        constexpr uint32_t kMinCovisWeight = 12;
         kf->ordered_covisibles.clear();
         uint32_t best_other = 0;
         uint32_t best_weight = 0;
@@ -497,6 +526,19 @@ namespace lfs::slam::engine {
                   [](const auto& a, const auto& b) {
                       return a.second != b.second ? a.second > b.second : a.first < b.first;
                   });
+
+        // Reciprocal links must reflect the filtered graph, including the
+        // strongest-neighbor fallback, rather than all nonzero counts.
+        for (const auto& [old_other, w] : previous_edges) {
+            if (!kf->covisibility.contains(old_other)) {
+                if (auto other = getKeyframe(old_other)) {
+                    other->covisibility.erase(kf_id);
+                    std::erase_if(other->ordered_covisibles, [&](const auto& p) { return p.first == kf_id; });
+                    dirty_keyframes.insert(old_other);
+                    dirty_covisibility_keyframes.insert(old_other);
+                }
+            }
+        }
 
         // Symmetrically update neighbors.
         for (const auto& [other_id, w] : kf->ordered_covisibles) {
@@ -523,7 +565,7 @@ namespace lfs::slam::engine {
         }
 
         // Attach to spanning tree if not yet attached and not root.
-        if (kf->id > 1 && kf->spanning_parent == 0 && best_other != 0) {
+        if (kf->id != kf->spanning_root && kf->spanning_parent == 0 && best_other != 0) {
             if (auto parent = getKeyframe(best_other)) {
                 kf->spanning_parent = parent->id;
                 kf->spanning_root = parent->spanning_root;

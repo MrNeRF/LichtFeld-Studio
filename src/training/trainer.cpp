@@ -63,7 +63,7 @@
 #include "lfs/training/screen_share.cuh"
 #include "lfs/training/sh_value_codec.hpp"
 #include "lfs/training/vram_ledger.hpp"
-#include "lidar/lidar_moge_fusion.hpp"
+#include "lidar/lidar_mono_fusion.hpp"
 #include "losses/losses.hpp"
 #include "metrics/eval_mask.hpp"
 #include "noise_infill.hpp"
@@ -11311,7 +11311,7 @@ namespace lfs::training {
                                                     const int total_fitted = lidar_mono_depth_anchors_accepted_ +
                                                                              lidar_mono_depth_anchors_rejected_;
                                                     if (total_fitted == 1 || total_fitted % 100 == 0) {
-                                                        LOG_INFO("LiDAR + MoGe depth anchor fit ({} accepted, {} rejected; "
+                                                        LOG_INFO("LiDAR + monocular depth anchor fit ({} accepted, {} rejected; "
                                                                  "last key={} valid={} model={} corr={:.3f} inliers={})",
                                                                  lidar_mono_depth_anchors_accepted_,
                                                                  lidar_mono_depth_anchors_rejected_,
@@ -11511,7 +11511,7 @@ namespace lfs::training {
                                                     if (n_samples >= 64) {
                                                         const bool ok = mean_cos >= n_cfg.min_alignment_cos;
                                                         lidar_mono_normals_aligned_ = ok;
-                                                        LOG_INFO("LiDAR + MoGe normal alignment check: mean_cos={:.3f} "
+                                                        LOG_INFO("LiDAR + monocular normal alignment check: mean_cos={:.3f} "
                                                                  "over {} samples -> {}",
                                                                  mean_cos, n_samples,
                                                                  ok ? "enabled" : "disabled (convention mismatch)");

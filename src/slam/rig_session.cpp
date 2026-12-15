@@ -3,9 +3,9 @@
 #include "rig_session.hpp"
 #include "colmap_export.hpp"
 #include "depth.hpp"
+#include "depth_orientation.hpp"
 #include "engine/camera_model.hpp"
 #include "gravity_estimator.hpp"
-#include "moge_orientation.hpp"
 #include "preview.hpp"
 #include "recording_calibration.hpp"
 #include "rig_depth.hpp"
@@ -1401,10 +1401,10 @@ namespace lfs::slam {
                         if (image_up)
                             view.depth_image_up = glm::transpose(view.rotation) * glm::dvec3(world_up.x(), world_up.y(), world_up.z());
                         if (image_up)
-                            view.depth_image_quarter_turns = mogeUprightQuarterTurn(
+                            view.depth_image_quarter_turns = depthUprightQuarterTurn(
                                 glm::transpose(view.rotation) * glm::dvec3(world_up.x(), world_up.y(), world_up.z()));
                         view.map_version = job.map_version;
-                        // Keep rectified cubemap faces strictly internal to MoGe depth inference;
+                        // Keep rectified cubemap faces strictly internal to depth inference;
                         // COLMAP 3DGS export uses the native full-resolution lens frames directly.
                         view.depth_image_path = depth_rgb_directory /
                                                 std::format("rig_depth_{:012}_lens{}_face{}.jpg", pose.pair_index, lens + 1, face);
@@ -1412,7 +1412,7 @@ namespace lfs::slam {
                         core::save_image_u8(view.depth_image_path, view.image_rgb, 85);
                         task_jpeg_ms[idx] = elapsed(began) * 1000;
                         // Retain the shared immutable depth_valid_mask (~256 KB per face
-                        // across the entire recording) for MoGe inference, anchor projection,
+                        // across the entire recording) for depth inference, anchor projection,
                         // and learned depth refinement; release per-frame RGB pixels once persisted.
                         view.image_rgb = {};
                         view.physical_rgb = {};

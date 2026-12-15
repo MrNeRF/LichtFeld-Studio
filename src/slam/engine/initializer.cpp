@@ -92,6 +92,7 @@ namespace lfs::slam::engine {
         has_ref_ = false;
         ref_frame_ = {};
         frames_since_ref_ = 0;
+        low_parallax_wait_frames_ = 0;
     }
 
     InitResult Initializer::tryInitialize(const FrameData& curr_frame) {
@@ -104,6 +105,7 @@ namespace lfs::slam::engine {
             ref_frame_ = curr_frame;
             has_ref_ = true;
             frames_since_ref_ = 0;
+            low_parallax_wait_frames_ = 0;
             return result;
         }
         ++frames_since_ref_;
@@ -122,6 +124,7 @@ namespace lfs::slam::engine {
             // Lost overlap before parallax built up; promote current frame as new reference.
             ref_frame_ = curr_frame;
             frames_since_ref_ = 0;
+            low_parallax_wait_frames_ = 0;
             return result;
         }
 
@@ -292,6 +295,7 @@ namespace lfs::slam::engine {
             if (frames_since_ref_ > 60) {
                 ref_frame_ = curr_frame;
                 frames_since_ref_ = 0;
+                low_parallax_wait_frames_ = 0;
             }
             return result;
         }
@@ -417,14 +421,28 @@ namespace lfs::slam::engine {
         }
 
         // Pure-rotation & low-parallax guard: require genuine translational parallax before committing!
+        // For monocular streams, once parallax first crosses the baseline floor (1.5 deg) while
+        // ref-frame overlap is still abundant (>=140 triangulated points), wait up to 10 moving frames
+        // for stronger parallax (>=3.2 deg) so unmodeled lens distortion, slight focal error, or slow
+        // takeoff after a stationary start cannot flip 2-view decomposition at tiny baselines; on fast
+        // motion where overlap drops quickly, commit immediately at 1.5 deg before losing features.
         const size_t min_tri = 55;
-        const double min_med_parallax = camera_.isRig() ? 1.8 : 1.5;
-        const double min_p90_parallax = camera_.isRig() ? 3.5 : 3.0;
+        const bool mono_can_wait =
+            !camera_.isRig() && low_parallax_wait_frames_ < 10 && best_cand.valid && best_cand.points.size() >= 140;
+        const bool passed_floor =
+            best_cand.valid && best_cand.points.size() >= min_tri &&
+            (best_cand.median_parallax_deg >= 1.5 || best_cand.p90_parallax_deg >= 3.0);
+        const double min_med_parallax = camera_.isRig() ? 1.8 : (mono_can_wait ? 3.2 : 1.5);
+        const double min_p90_parallax = camera_.isRig() ? 3.5 : (mono_can_wait ? 6.0 : 3.0);
         if (!best_cand.valid || best_cand.points.size() < min_tri ||
             (best_cand.median_parallax_deg < min_med_parallax && best_cand.p90_parallax_deg < min_p90_parallax)) {
+            if (mono_can_wait && passed_floor) {
+                ++low_parallax_wait_frames_;
+            }
             if (frames_since_ref_ > 75 && matches.size() < 120) {
                 ref_frame_ = curr_frame;
                 frames_since_ref_ = 0;
+                low_parallax_wait_frames_ = 0;
             }
             return result;
         }

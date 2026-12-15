@@ -486,7 +486,7 @@ namespace lfs::slam {
         const auto* pixels = raw.ptr<uint8_t>();
         const auto* mask = sample.depth_valid_mask.ptr<uint8_t>();
         auto* output = sample.image_rgb.ptr<uint8_t>();
-        // Neutral fill avoids presenting the unobserved lens boundary as a scene edge to MoGe.
+        // Neutral fill avoids presenting the unobserved lens boundary as a scene edge to depth inference.
         std::fill_n(output, sample.image_rgb.numel(), uint8_t(128));
         const int width = raw.shape()[1], height = raw.shape()[0];
         const auto& image = impl_->cameras.cameras[sample.lens_index].image;

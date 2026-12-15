@@ -11,7 +11,8 @@
 #include "core/environment.hpp"
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
-#include "core/nn/models/moge.hpp"
+#include "core/nn/models/anycalib_default.hpp"
+#include "core/nn/models/da3.hpp"
 #include "core/path_utils.hpp"
 #include "core/point_cloud.hpp"
 #include "core/tensor.hpp"
@@ -69,9 +70,12 @@ namespace fs = lfs::core::native_fs;
 
 namespace {
 
-    constexpr std::string_view kMogeModelFile = lfs::core::nn::models::kMogeProductionArchive;
-    constexpr std::string_view kMogeModelUrl = lfs::core::nn::models::kMogeProductionUrl;
-    constexpr std::string_view kMogeModelSha256 = lfs::core::nn::models::kMogeProductionSha256;
+    constexpr std::string_view kDa3ModelFile = lfs::core::nn::models::kDa3MetricArchive;
+    constexpr std::string_view kDa3ModelUrl = lfs::core::nn::models::kDa3MetricUrl;
+    constexpr std::string_view kDa3ModelSha256 = lfs::core::nn::models::kDa3MetricSha256;
+    constexpr std::string_view kAnyCalibModelFile = lfs::core::nn::models::kAnyCalibGenArchive;
+    constexpr std::string_view kAnyCalibModelUrl = lfs::core::nn::models::kAnyCalibGenUrl;
+    constexpr std::string_view kAnyCalibModelSha256 = lfs::core::nn::models::kAnyCalibGenSha256;
     constexpr std::string_view kLpipsModelFile = "lpips-vgg16-v0.1.lfw";
     constexpr std::string_view kLpipsModelUrl =
         "https://github.com/MrNeRF/LichtFeld-Studio/releases/download/model-lpips-v1/lpips-vgg16-v0.1.lfw";
@@ -96,7 +100,8 @@ namespace {
     using lfs::preprocessing::ModelPreparationPhase;
     constexpr std::array kModelCatalog = {
         ModelDescriptor{CachedModel::Sam2, "SAM 2.1 Hiera Base+", "preferences.models.masking", kSam2ModelFile, kSam2ModelUrl, kSam2ModelSha256},
-        ModelDescriptor{CachedModel::Moge3, "MoGe-3 ViT-L", "preferences.models.depth", kMogeModelFile, kMogeModelUrl, kMogeModelSha256},
+        ModelDescriptor{CachedModel::Da3Metric, "DA3 Metric Large", "preferences.models.depth", kDa3ModelFile, kDa3ModelUrl, kDa3ModelSha256},
+        ModelDescriptor{CachedModel::AnyCalib, "AnyCalib ViT-L", "preferences.models.calibration", kAnyCalibModelFile, kAnyCalibModelUrl, kAnyCalibModelSha256},
         ModelDescriptor{CachedModel::Lpips, "LPIPS VGG16 v0.1", "preferences.models.quality", kLpipsModelFile, kLpipsModelUrl, kLpipsModelSha256},
         ModelDescriptor{CachedModel::LlmDet, "LLMDet Tiny", "preferences.models.semantic", kLlmDetModelFile, kLlmDetModelUrl, kLlmDetModelHash},
     };
@@ -449,7 +454,7 @@ namespace {
     }
 
     lfs::core::nn::WeightFile ensure_default_model(const bool no_download) {
-        auto result = lfs::preprocessing::prepare_cached_model(CachedModel::Moge3, !no_download);
+        auto result = lfs::preprocessing::prepare_cached_model(CachedModel::Da3Metric, !no_download);
         if (!result)
             throw lfs::Exception(result.error());
         return std::move(*result);
@@ -643,13 +648,13 @@ namespace {
         return SpatialMap{.width = width, .height = height, .values = std::move(values)};
     }
 
-    class NativeMogeSession {
+    class NativeDa3Session {
     public:
-        explicit NativeMogeSession(const fs::path& lfw_path, const lfs::core::nn::WeightFile* prepared) {
-            auto loaded = prepared ? lfs::core::nn::models::Moge::load(*prepared, lfs::core::Device::CUDA)
-                                   : lfs::core::nn::models::Moge::load(lfw_path, lfs::core::Device::CUDA);
+        explicit NativeDa3Session(const fs::path& lfw_path, const lfs::core::nn::WeightFile* prepared) {
+            auto loaded = prepared ? lfs::core::nn::models::Da3Metric::load(*prepared, lfs::core::Device::CUDA)
+                                   : lfs::core::nn::models::Da3Metric::load(lfw_path, lfs::core::Device::CUDA);
             if (!loaded)
-                throw std::runtime_error("Failed to load native MoGe-3 weights from " +
+                throw std::runtime_error("Failed to load native DA3METRIC-LARGE weights from " +
                                          path_to_string(lfw_path) + ": " +
                                          std::string(loaded.error().detail()));
             model_ = std::move(*loaded);
@@ -657,12 +662,13 @@ namespace {
             cudaDeviceProp properties{};
             if (cudaGetDevice(&device) != cudaSuccess ||
                 cudaGetDeviceProperties(&properties, device) != cudaSuccess) {
-                throw std::runtime_error("Failed to query native MoGe CUDA device");
+                throw std::runtime_error("Failed to query native DA3 CUDA device");
             }
-            LOG_INFO("Depth/normal estimation: native MoGe-3 on CUDA device {} ({})", device, properties.name);
+            LOG_INFO("Depth/normal estimation: native DA3METRIC-LARGE on CUDA device {} ({})", device, properties.name);
         }
 
-        HeadMaps run(const Image& image, int64_t num_tokens) {
+        HeadMaps run(const Image& image, int64_t num_tokens,
+                     const lfs::core::nn::models::Da3Intrinsics& intrinsics = {}) {
             auto chw = hwc_to_nchw(image);
             const auto shape = lfs::core::TensorShape(std::vector<std::size_t>{
                 1, 3, static_cast<std::size_t>(image.height),
@@ -675,19 +681,57 @@ namespace {
             }
             LFS_CUDA_CHECK(cudaMemcpyAsync(input_.data_ptr(), chw.data(), input_.bytes(),
                                            cudaMemcpyHostToDevice, input_.stream()));
-            auto result = model_.forward(input_, num_tokens);
+            lfs::core::nn::models::Da3ForwardOptions opts;
+            opts.num_tokens = num_tokens;
+            opts.intrinsics = intrinsics;
+            opts.compute_normal = true;
+            auto result = model_.forward(input_, opts);
             if (!result)
-                throw std::runtime_error("Native MoGe-3 forward failed: " +
+                throw std::runtime_error("Native DA3METRIC-LARGE forward failed: " +
                                          std::string(result.error().detail()));
+
+            auto depth_map = tensor_to_mask(result->depth, image.width, image.height);
+            auto mask_map = tensor_to_mask(result->mask, image.width, image.height);
+            auto normals_map = tensor_to_vector3(result->normal, image.width, image.height);
+
+            const float default_f =
+                0.85f * std::hypot(static_cast<float>(image.width), static_cast<float>(image.height));
+            const float fx = intrinsics.valid() ? intrinsics.fx : default_f;
+            const float fy = intrinsics.valid() ? intrinsics.fy : default_f;
+            const float cx = (intrinsics.valid() && intrinsics.cx > 0.0f)
+                                 ? intrinsics.cx
+                                 : 0.5f * static_cast<float>(image.width);
+            const float cy = (intrinsics.valid() && intrinsics.cy > 0.0f)
+                                 ? intrinsics.cy
+                                 : 0.5f * static_cast<float>(image.height);
+            const float inv_fx = 1.0f / fx;
+            const float inv_fy = 1.0f / fy;
+
+            VectorMap points_map;
+            points_map.width = image.width;
+            points_map.height = image.height;
+            points_map.xyz_hwc.resize(static_cast<std::size_t>(image.width) * image.height * 3);
+            for (int y = 0; y < image.height; ++y) {
+                const float ny = (static_cast<float>(y) + 0.5f - cy) * inv_fy;
+                for (int x = 0; x < image.width; ++x) {
+                    const std::size_t idx = static_cast<std::size_t>(y) * image.width + x;
+                    const float z = depth_map.values[idx];
+                    const float nx = (static_cast<float>(x) + 0.5f - cx) * inv_fx;
+                    points_map.xyz_hwc[idx * 3 + 0] = nx * z;
+                    points_map.xyz_hwc[idx * 3 + 1] = ny * z;
+                    points_map.xyz_hwc[idx * 3 + 2] = z;
+                }
+            }
+
             return HeadMaps{
-                .mask = tensor_to_mask(result->mask, image.width, image.height),
-                .points = tensor_to_vector3(result->points, image.width, image.height),
-                .normals = tensor_to_vector3(result->normal, image.width, image.height),
+                .mask = std::move(mask_map),
+                .points = std::move(points_map),
+                .normals = std::move(normals_map),
             };
         }
 
     private:
-        lfs::core::nn::models::Moge model_;
+        lfs::core::nn::models::Da3Metric model_;
         lfs::core::Tensor input_;
     };
 
@@ -1059,10 +1103,10 @@ namespace {
 
         int cuda_devices = 0;
         if (cudaGetDeviceCount(&cuda_devices) != cudaSuccess || cuda_devices <= 0) {
-            throw std::runtime_error("Native MoGe-3 inference requires a CUDA device");
+            throw std::runtime_error("Native DA3METRIC-LARGE inference requires a CUDA device");
         }
 
-        NativeMogeSession native_session(model_path, prepared ? &*prepared : nullptr);
+        NativeDa3Session native_session(model_path, prepared ? &*prepared : nullptr);
         prepared.reset();
         if (!progress)
             std::cout << "Weights: " << path_to_string(model_path) << "\n";
@@ -1200,7 +1244,7 @@ namespace {
                 fs::path model_path = params.model_path;
                 if (model_path.empty()) {
                     (void)ensure_default_model(params.no_download);
-                    model_path = cached_model_path(model_descriptor(CachedModel::Moge3).filename);
+                    model_path = cached_model_path(model_descriptor(CachedModel::Da3Metric).filename);
                 }
                 if (!progress)
                     std::cout << "Cached model: " << path_to_string(model_path) << "\n";
@@ -1224,7 +1268,7 @@ namespace {
             fs::path model_path = params.model_path;
             if (model_path.empty()) {
                 prepared_weights = ensure_default_model(params.no_download);
-                model_path = cached_model_path(model_descriptor(CachedModel::Moge3).filename);
+                model_path = cached_model_path(model_descriptor(CachedModel::Da3Metric).filename);
             }
 
             if (!prepared_weights && !fs::is_regular_file(model_path))
@@ -1338,11 +1382,18 @@ namespace lfs::preprocessing {
         }
     }
 
-    lfs::Result<core::nn::WeightFile> ensure_moge_weights(
+    lfs::Result<core::nn::WeightFile> ensure_da3_weights(
         const bool allow_download,
         const std::function<bool()>& cancel_requested,
         const ModelPreparationCallback& progress) {
-        return prepare_cached_model(CachedModel::Moge3, allow_download, cancel_requested, progress);
+        return prepare_cached_model(CachedModel::Da3Metric, allow_download, cancel_requested, progress);
+    }
+
+    lfs::Result<core::nn::WeightFile> ensure_anycalib_weights(
+        const bool allow_download,
+        const std::function<bool()>& cancel_requested,
+        const ModelPreparationCallback& progress) {
+        return prepare_cached_model(CachedModel::AnyCalib, allow_download, cancel_requested, progress);
     }
 
     lfs::Result<core::nn::WeightFile> ensure_lpips_weights(const bool allow_download) {

@@ -1406,4 +1406,292 @@ namespace lfs::core::nn::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "nn.deformable_attention");
     }
 
+    namespace {
+
+        __device__ __forceinline__ bool depth_valid_at(const float* __restrict__ depth,
+                                                       const float* __restrict__ mask,
+                                                       const int idx, float& z_out) {
+            const float z = depth[idx];
+            if (!isfinite(z) || !(z > 0.0f))
+                return false;
+            if (mask != nullptr) {
+                const float m = mask[idx];
+                if (!isfinite(m) || m < 0.5f)
+                    return false;
+            }
+            z_out = z;
+            return true;
+        }
+
+        __device__ __forceinline__ float3 unproject_pixel(const int x, const int y, const float z,
+                                                          const float inv_fx, const float inv_fy,
+                                                          const float cx, const float cy) {
+            return make_float3((static_cast<float>(x) + 0.5f - cx) * inv_fx * z,
+                               (static_cast<float>(y) + 0.5f - cy) * inv_fy * z, z);
+        }
+
+        __global__ void depth_to_normal_kernel(const float* __restrict__ depth,
+                                               const float* __restrict__ mask,
+                                               float* __restrict__ normal,
+                                               const int height, const int width,
+                                               const float inv_fx, const float inv_fy,
+                                               const float cx, const float cy,
+                                               const float edge_rel_thresh) {
+            const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+            const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
+            if (x >= width || y >= height)
+                return;
+
+            const int idx = y * width + x;
+            float* out = normal + static_cast<long long>(idx) * 3;
+            float zc = 0.0f;
+            if (!depth_valid_at(depth, mask, idx, zc)) {
+                out[0] = 0.0f;
+                out[1] = 0.0f;
+                out[2] = 0.0f;
+                return;
+            }
+
+            const float3 pc = unproject_pixel(x, y, zc, inv_fx, inv_fy, cx, cy);
+            const float max_edge = fmaxf(edge_rel_thresh, 1e-4f) * zc;
+            const float fallback_edge = 0.25f * zc;
+
+            // Edge-aware horizontal tangent.
+            float zl = 0.0f, zr = 0.0f;
+            const bool vl = (x > 0) && depth_valid_at(depth, mask, idx - 1, zl);
+            const bool vr = (x + 1 < width) && depth_valid_at(depth, mask, idx + 1, zr);
+            const float dl = vl ? fabsf(zl - zc) : FLT_MAX;
+            const float dr = vr ? fabsf(zr - zc) : FLT_MAX;
+            bool ok_x = false;
+            float3 tx = make_float3(0.0f, 0.0f, 0.0f);
+            if (vl && vr && dl <= max_edge && dr <= max_edge) {
+                const float3 pl = unproject_pixel(x - 1, y, zl, inv_fx, inv_fy, cx, cy);
+                const float3 pr = unproject_pixel(x + 1, y, zr, inv_fx, inv_fy, cx, cy);
+                tx = make_float3(pr.x - pl.x, pr.y - pl.y, pr.z - pl.z);
+                ok_x = true;
+            } else if (vl && dl <= dr && dl <= fallback_edge) {
+                const float3 pl = unproject_pixel(x - 1, y, zl, inv_fx, inv_fy, cx, cy);
+                tx = make_float3(pc.x - pl.x, pc.y - pl.y, pc.z - pl.z);
+                ok_x = true;
+            } else if (vr && dr <= fallback_edge) {
+                const float3 pr = unproject_pixel(x + 1, y, zr, inv_fx, inv_fy, cx, cy);
+                tx = make_float3(pr.x - pc.x, pr.y - pc.y, pr.z - pc.z);
+                ok_x = true;
+            }
+
+            // Edge-aware vertical tangent.
+            float zu = 0.0f, zd = 0.0f;
+            const bool vu = (y > 0) && depth_valid_at(depth, mask, idx - width, zu);
+            const bool vd = (y + 1 < height) && depth_valid_at(depth, mask, idx + width, zd);
+            const float du = vu ? fabsf(zu - zc) : FLT_MAX;
+            const float dd = vd ? fabsf(zd - zc) : FLT_MAX;
+            bool ok_y = false;
+            float3 ty = make_float3(0.0f, 0.0f, 0.0f);
+            if (vu && vd && du <= max_edge && dd <= max_edge) {
+                const float3 pu = unproject_pixel(x, y - 1, zu, inv_fx, inv_fy, cx, cy);
+                const float3 pd = unproject_pixel(x, y + 1, zd, inv_fx, inv_fy, cx, cy);
+                ty = make_float3(pd.x - pu.x, pd.y - pu.y, pd.z - pu.z);
+                ok_y = true;
+            } else if (vu && du <= dd && du <= fallback_edge) {
+                const float3 pu = unproject_pixel(x, y - 1, zu, inv_fx, inv_fy, cx, cy);
+                ty = make_float3(pc.x - pu.x, pc.y - pu.y, pc.z - pu.z);
+                ok_y = true;
+            } else if (vd && dd <= fallback_edge) {
+                const float3 pd = unproject_pixel(x, y + 1, zd, inv_fx, inv_fy, cx, cy);
+                ty = make_float3(pd.x - pc.x, pd.y - pc.y, pd.z - pc.z);
+                ok_y = true;
+            }
+
+            if (!ok_x || !ok_y) {
+                out[0] = 0.0f;
+                out[1] = 0.0f;
+                out[2] = 0.0f;
+                return;
+            }
+
+            // OpenCV camera frame (+X right, +Y down, +Z forward): cross(ty, tx) points toward -Z.
+            float nx = ty.y * tx.z - ty.z * tx.y;
+            float ny = ty.z * tx.x - ty.x * tx.z;
+            float nz = ty.x * tx.y - ty.y * tx.x;
+            const float len2 = nx * nx + ny * ny + nz * nz;
+            if (!isfinite(len2) || len2 < 1e-24f) {
+                out[0] = 0.0f;
+                out[1] = 0.0f;
+                out[2] = 0.0f;
+                return;
+            }
+            const float inv_len = rsqrtf(len2);
+            nx *= inv_len;
+            ny *= inv_len;
+            nz *= inv_len;
+            // Enforce camera-facing orientation: dot(n, pc) < 0.
+            if (nx * pc.x + ny * pc.y + nz * pc.z > 0.0f) {
+                nx = -nx;
+                ny = -ny;
+                nz = -nz;
+            }
+            out[0] = nx;
+            out[1] = ny;
+            out[2] = nz;
+        }
+
+        __global__ void suppress_depth_edges_kernel(const float* __restrict__ depth,
+                                                    const float* __restrict__ mask_in,
+                                                    float* __restrict__ mask_out,
+                                                    const int height, const int width,
+                                                    const float rel_lo, const float rel_hi) {
+            const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+            const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
+            if (x >= width || y >= height)
+                return;
+            const int idx = y * width + x;
+            const float m = mask_in[idx];
+            const float zc = depth[idx];
+            if (!isfinite(m) || m <= 0.0f || !isfinite(zc) || !(zc > 0.0f)) {
+                mask_out[idx] = 0.0f;
+                return;
+            }
+            float max_rel = 0.0f;
+            auto check_nbr = [&](int nidx) {
+                const float zn = depth[nidx];
+                if (isfinite(zn) && zn > 0.0f) {
+                    const float denom = fmaxf(fminf(zc, zn), 1e-6f);
+                    max_rel = fmaxf(max_rel, fabsf(zn - zc) / denom);
+                }
+            };
+            if (x > 0)
+                check_nbr(idx - 1);
+            if (x + 1 < width)
+                check_nbr(idx + 1);
+            if (y > 0)
+                check_nbr(idx - width);
+            if (y + 1 < height)
+                check_nbr(idx + width);
+
+            float atten = 1.0f;
+            if (max_rel > rel_lo) {
+                const float span = fmaxf(rel_hi - rel_lo, 1e-6f);
+                atten = fmaxf(0.0f, (rel_hi - max_rel) / span);
+            }
+            mask_out[idx] = m * atten;
+        }
+
+        __global__ void convex_upsample_expmap_kernel(const float* __restrict__ tangent_low,
+                                                      const float* __restrict__ weight_logits,
+                                                      float* __restrict__ rays_out,
+                                                      float* __restrict__ tangent_out,
+                                                      const int lh, const int lw,
+                                                      const int up_factor) {
+            const int out_w = lw * up_factor;
+            const int out_h = lh * up_factor;
+            const int ox = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+            const int oy = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
+            if (ox >= out_w || oy >= out_h)
+                return;
+
+            const int lx = ox / up_factor;
+            const int ly = oy / up_factor;
+            const int dx = ox - lx * up_factor;
+            const int dy = oy - ly * up_factor;
+            const int up2 = up_factor * up_factor;
+            const int sub = dy * up_factor + dx;
+            const long long low_plane = static_cast<long long>(lh) * lw;
+            const long long low_idx = static_cast<long long>(ly) * lw + lx;
+
+            float logits[9];
+            float max_l = -FLT_MAX;
+#pragma unroll
+            for (int k = 0; k < 9; ++k) {
+                const long long ch = static_cast<long long>(k) * up2 + sub;
+                const float v = weight_logits[ch * low_plane + low_idx];
+                logits[k] = v;
+                max_l = fmaxf(max_l, v);
+            }
+            float sum_exp = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 9; ++k) {
+                logits[k] = expf(logits[k] - max_l);
+                sum_exp += logits[k];
+            }
+            const float inv_sum = 1.0f / fmaxf(sum_exp, 1e-20f);
+
+            float t0 = 0.0f;
+            float t1 = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 9; ++k) {
+                const int ky = k / 3;
+                const int kx = k - ky * 3;
+                const int sy = ly + ky - 1;
+                const int sx = lx + kx - 1;
+                if (sy >= 0 && sy < lh && sx >= 0 && sx < lw) {
+                    const float w = logits[k] * inv_sum;
+                    const long long sidx = static_cast<long long>(sy) * lw + sx;
+                    t0 += w * tangent_low[sidx];
+                    t1 += w * tangent_low[low_plane + sidx];
+                }
+            }
+
+            const long long out_idx = static_cast<long long>(oy) * out_w + ox;
+            if (tangent_out != nullptr) {
+                tangent_out[out_idx * 2 + 0] = t0;
+                tangent_out[out_idx * 2 + 1] = t1;
+            }
+            const float theta = hypotf(t0, t1);
+            float rx = t0;
+            float ry = t1;
+            float rz = 1.0f;
+            if (theta > 1.1920929e-7f) {
+                const float s = sinf(theta) / theta;
+                rx = s * t0;
+                ry = s * t1;
+                rz = cosf(theta);
+            }
+            rays_out[out_idx * 3 + 0] = rx;
+            rays_out[out_idx * 3 + 1] = ry;
+            rays_out[out_idx * 3 + 2] = rz;
+        }
+
+    } // namespace
+
+    void depth_to_normal(const float* depth, const float* mask, float* normal,
+                         int height, int width, float fx, float fy, float cx, float cy,
+                         float edge_rel_thresh, cudaStream_t stream) {
+        NvtxRange nvtx("nn.op/depth_to_normal");
+        if (height <= 0 || width <= 0)
+            return;
+        const dim3 block(16, 16);
+        const dim3 grid((width + 15) / 16, (height + 15) / 16);
+        depth_to_normal_kernel<<<grid, block, 0, stream>>>(
+            depth, mask, normal, height, width, 1.0f / fx, 1.0f / fy, cx, cy, edge_rel_thresh);
+        LFS_CUDA_LAUNCH_CHECK(stream, "nn.depth_to_normal");
+    }
+
+    void suppress_depth_edges(const float* depth, const float* mask_in, float* mask_out,
+                              int height, int width, float rel_lo, float rel_hi,
+                              cudaStream_t stream) {
+        NvtxRange nvtx("nn.op/suppress_depth_edges");
+        if (height <= 0 || width <= 0)
+            return;
+        const dim3 block(16, 16);
+        const dim3 grid((width + 15) / 16, (height + 15) / 16);
+        suppress_depth_edges_kernel<<<grid, block, 0, stream>>>(
+            depth, mask_in, mask_out, height, width, rel_lo, rel_hi);
+        LFS_CUDA_LAUNCH_CHECK(stream, "nn.suppress_depth_edges");
+    }
+
+    void convex_upsample_expmap(const float* tangent_low, const float* weight_logits,
+                                float* rays_out, float* tangent_out,
+                                int lh, int lw, int up_factor, cudaStream_t stream) {
+        NvtxRange nvtx("nn.op/convex_upsample_expmap");
+        if (lh <= 0 || lw <= 0 || up_factor <= 0)
+            return;
+        const int out_w = lw * up_factor;
+        const int out_h = lh * up_factor;
+        const dim3 block(16, 16);
+        const dim3 grid((out_w + 15) / 16, (out_h + 15) / 16);
+        convex_upsample_expmap_kernel<<<grid, block, 0, stream>>>(
+            tangent_low, weight_logits, rays_out, tangent_out, lh, lw, up_factor);
+        LFS_CUDA_LAUNCH_CHECK(stream, "nn.convex_upsample_expmap");
+    }
+
 } // namespace lfs::core::nn::kernels

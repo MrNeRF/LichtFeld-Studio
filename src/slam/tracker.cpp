@@ -3,11 +3,12 @@
 #include "tracker.hpp"
 #include "capture_motion.hpp"
 #include "colmap_export.hpp"
+#include "depth_orientation.hpp"
 #include "engine/camera_model.hpp"
 #include "engine/slam_engine.hpp"
+#include "gpu_service.hpp"
 #include "gravity_estimator.hpp"
 #include "image_sequence.hpp"
-#include "moge_orientation.hpp"
 #include "physical_observation.hpp"
 #include "recording_metadata.hpp"
 #include "rig_observation_provenance.hpp"
@@ -24,6 +25,7 @@
 #include <core/image_io.hpp>
 #include <core/logger.hpp>
 #include <core/native_fs.hpp>
+#include <core/nn/models/da3_default.hpp>
 #include <core/path_utils.hpp>
 #include <cstring>
 #include <deque>
@@ -266,6 +268,16 @@ namespace lfs::slam {
         uint8_t active_mono_camera_index = 0;
         uint8_t active_rig_body_index = 0;
 
+        // Optional DINOv2-ViT-L (DA3METRIC-LARGE encoder) neural place recognition state.
+        std::filesystem::path neural_place_weights;
+        SlamGpuService::DepthModelLease neural_place_lease;
+        struct PlaceImage {
+            uint64_t frame;
+            uint8_t camera;
+            core::Tensor rgb;
+        };
+        std::deque<PlaceImage> place_rgb_ring;
+
         static std::optional<rig::RigFrontendOptions> selectInitialRigBody(
             const std::vector<rig::RigFrontendOptions>& bodies, const uint8_t initial_body) {
             if (bodies.empty())
@@ -299,7 +311,70 @@ namespace lfs::slam {
             cfg.deterministic_ordered_mapping = !options.realtime;
             cfg.final_global_ba_budget_seconds = options.final_sparse_ba_budget_seconds;
             cfg.enable_inertial_recovery = (metadata != nullptr && metadata->vi_mcap != nullptr);
+            if (options.ordered_offline_reconstruction && cfg.deterministic_ordered_mapping && rig_bodies.empty() &&
+                !cfg.enable_inertial_recovery && cfg.final_global_ba_budget_seconds > 0)
+                cfg.final_global_ba_budget_seconds = std::numeric_limits<double>::infinity();
             engine = std::make_unique<engine::SlamEngine>(camera, cfg, stop);
+
+            if (rig_bodies.empty()) {
+                std::filesystem::path wpath = options.depth_weights;
+                if (wpath.empty())
+                    wpath = core::nn::models::defaultDa3WeightsPath();
+                std::error_code wec;
+                if (!wpath.empty() && core::native_fs::is_regular_file(wpath, wec)) {
+                    neural_place_weights = std::move(wpath);
+                    neural_place_lease = SlamGpuService::instance().acquireDepthLease();
+                    engine->setNeuralPlaceCallback(
+                        [this](uint64_t fid, bool need_depth, engine::SlamEngine::NeuralPriorOutput& out) -> bool {
+                            if (stop_token.stop_requested() || neural_place_weights.empty())
+                                return false;
+                            core::Tensor rgb;
+                            uint8_t camera_index = 0;
+                            for (auto it = place_rgb_ring.rbegin(); it != place_rgb_ring.rend(); ++it) {
+                                if (it->frame == fid) {
+                                    rgb = it->rgb;
+                                    camera_index = it->camera;
+                                    break;
+                                }
+                            }
+                            if (!rgb.is_valid())
+                                return false;
+                            const auto& cam_cal = engine->camera().monoCalibration(camera_index);
+                            float fx = 0.0f, fy = 0.0f, cx = 0.0f, cy = 0.0f;
+                            if (cam_cal.width > 0 && cam_cal.height > 0 && cam_cal.fx > 0.0 && cam_cal.fy > 0.0 &&
+                                rgb.ndim() == 3) {
+                                const int rgb_h = (rgb.shape()[0] == 3 && rgb.shape()[2] != 3)
+                                                      ? static_cast<int>(rgb.shape()[1])
+                                                      : static_cast<int>(rgb.shape()[0]);
+                                const int rgb_w = (rgb.shape()[0] == 3 && rgb.shape()[2] != 3)
+                                                      ? static_cast<int>(rgb.shape()[2])
+                                                      : static_cast<int>(rgb.shape()[1]);
+                                const double sx = double(rgb_w) / double(cam_cal.width);
+                                const double sy = double(rgb_h) / double(cam_cal.height);
+                                fx = static_cast<float>(cam_cal.fx * sx);
+                                fy = static_cast<float>(cam_cal.fy * sy);
+                                cx = static_cast<float>(cam_cal.cx * sx);
+                                cy = static_cast<float>(cam_cal.cy * sy);
+                            }
+                            const auto res = SlamGpuService::instance().extractPlaceDescriptor(
+                                NeuralPlaceRequest{neural_place_weights, std::move(rgb), /*tokens=*/256,
+                                                   need_depth, fx, fy, cx, cy, stop_token});
+                            if (!res.valid && res.depth_m.empty())
+                                return false;
+                            out.place_desc = res.descriptor;
+                            out.has_place = res.valid;
+                            if (need_depth && res.depth_w > 0 && res.depth_h > 0 && !res.depth_m.empty()) {
+                                out.depth_w = res.depth_w;
+                                out.depth_h = res.depth_h;
+                                out.canonical_to_metric = res.canonical_to_metric;
+                                out.encoder_width = res.encoder_width;
+                                out.encoder_height = res.encoder_height;
+                                out.depth_m = res.depth_m;
+                            }
+                            return out.has_place || !out.depth_m.empty();
+                        });
+                }
+            }
 
             if (!camera_image_directory.empty() && rig_bodies.empty()) {
                 lfs::core::native_fs::create_directories(camera_image_directory);
@@ -622,7 +697,7 @@ namespace lfs::slam {
                 c.snapshot_ns = snap_ns;
                 c.spanning_root_id = k.spanning_root;
                 c.map_version = state.map_version;
-                c.depth_image_quarter_turns = mogeQuarterTurnsForDisplayRotation(
+                c.depth_image_quarter_turns = depthQuarterTurnsForDisplayRotation(
                     k.display_rotation >= 0 ? k.display_rotation : state.display_rotation);
                 if (heterogeneous_mono) {
                     const Calibration& cal = camera.monoCalibration(k.mono_camera_index);
@@ -1305,6 +1380,20 @@ namespace lfs::slam {
 
         const auto pre_live = p.engine->liveMatches();
         const double pre_init_ref_ts = pre_live.ref_keyframe_id == 0 ? pre_live.ref_timestamp : -1.0;
+
+        if (!p.neural_place_weights.empty()) {
+            const core::Tensor& place_img = have_thumb ? thumb : frame.rgb;
+            if (place_img.is_valid()) {
+                p.place_rgb_ring.push_back({fdata.frame_id, fdata.mono_camera_index, place_img});
+                while (p.place_rgb_ring.size() > 24) {
+                    const auto it = std::find_if(p.place_rgb_ring.begin(), p.place_rgb_ring.end(),
+                                                 [&](const auto& entry) { return !p.engine->needsInitializerImage(entry.frame); });
+                    if (it == p.place_rgb_ring.end())
+                        break;
+                    p.place_rgb_ring.erase(it);
+                }
+            }
+        }
 
         const auto metrics = p.engine->processFrame(fdata);
         if (!p.camera_image_directory.empty() && metrics.inserted_keyframe) {
@@ -2017,6 +2106,8 @@ namespace lfs::slam {
         auto& p = *impl_;
         state.message = "Finishing map optimization";
         publish();
+        p.place_rgb_ring.clear();
+        p.neural_place_lease = {};
         const auto ba_start = std::chrono::steady_clock::now();
         const auto ba = p.engine->finish(
             [&] {

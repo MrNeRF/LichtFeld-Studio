@@ -49,6 +49,7 @@ namespace lfs::slam {
         int neighbor_indices[8]{};
         // Negative selects the automatic window; zero is an explicit empty list.
         int neighbor_count = -1;
+        bool monocular = false;
     };
 
     struct SurfaceConsolidationParameters {
@@ -84,6 +85,7 @@ namespace lfs::slam {
         int carve_photo_min_contra = 4;
         float carve_photo_contra_ratio = 1.15f;
         glm::vec3 up_hint{0, 0, 0};
+        bool projective_surfels = false;
     };
 
     struct SurfaceConsolidationDiagnostics {

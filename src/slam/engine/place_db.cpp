@@ -135,12 +135,18 @@ namespace lfs::slam::engine {
         entries_[keyframe_id] = sig;
     }
 
+    void PlaceDatabase::addNeural(const uint32_t keyframe_id, const NeuralSignature& sig) {
+        neural_entries_[keyframe_id] = sig;
+    }
+
     void PlaceDatabase::remove(const uint32_t keyframe_id) {
         entries_.erase(keyframe_id);
+        neural_entries_.erase(keyframe_id);
     }
 
     void PlaceDatabase::clear() {
         entries_.clear();
+        neural_entries_.clear();
     }
 
     std::vector<PlaceDatabase::Candidate> PlaceDatabase::query(
@@ -158,6 +164,46 @@ namespace lfs::slam::engine {
                 continue;
             float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;
             for (size_t i = 0; i < kGlobalDim; i += 4) {
+                dot0 += query_sig[i + 0] * sig[i + 0];
+                dot1 += query_sig[i + 1] * sig[i + 1];
+                dot2 += query_sig[i + 2] * sig[i + 2];
+                dot3 += query_sig[i + 3] * sig[i + 3];
+            }
+            const float score = (dot0 + dot1) + (dot2 + dot3);
+            if (score >= min_score)
+                results.push_back({kf_id, score});
+        }
+
+        if (results.size() > max_candidates) {
+            std::partial_sort(results.begin(), results.begin() + static_cast<ptrdiff_t>(max_candidates), results.end(),
+                              [](const Candidate& a, const Candidate& b) {
+                                  return a.score != b.score ? a.score > b.score : a.keyframe_id < b.keyframe_id;
+                              });
+            results.resize(max_candidates);
+        } else {
+            std::sort(results.begin(), results.end(),
+                      [](const Candidate& a, const Candidate& b) {
+                          return a.score != b.score ? a.score > b.score : a.keyframe_id < b.keyframe_id;
+                      });
+        }
+        return results;
+    }
+
+    std::vector<PlaceDatabase::Candidate> PlaceDatabase::queryNeural(
+        const NeuralSignature& query_sig,
+        const size_t max_candidates,
+        const float min_score,
+        const std::unordered_set<uint32_t>* excluded) const {
+        if (neural_entries_.empty() || max_candidates == 0)
+            return {};
+
+        std::vector<Candidate> results;
+        results.reserve(neural_entries_.size());
+        for (const auto& [kf_id, sig] : neural_entries_) {
+            if (excluded && excluded->contains(kf_id))
+                continue;
+            float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;
+            for (size_t i = 0; i < kNeuralDim; i += 4) {
                 dot0 += query_sig[i + 0] * sig[i + 0];
                 dot1 += query_sig[i + 1] * sig[i + 1];
                 dot2 += query_sig[i + 2] * sig[i + 2];

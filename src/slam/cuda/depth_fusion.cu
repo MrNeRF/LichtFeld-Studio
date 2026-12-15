@@ -75,6 +75,7 @@ namespace lfs::slam {
             int neighbors[8], count;
             int physical_image;
             int candidate_images;
+            bool monocular;
         };
         struct ViewCamera {
             float rotation[9], center[3], fx, fy, cx, cy;
@@ -238,9 +239,9 @@ namespace lfs::slam {
                     checks.have_up != 0 && fabsf(dot(normal, checks.up_dir)) >= 0.85f;
                 // Horizontal ground/road planes are legitimately observed at grazing angles (~8.6 deg),
                 // whereas non-ground surfaces at grazing view angle (< ~15-19 deg) are almost always
-                // MoGe depth-bleeding cones stretched radially off foliage, poles, and wall silhouettes.
+                // Monocular depth-bleeding cones stretched radially off foliage, poles, and wall silhouettes.
                 const float min_grazing_weight =
-                    checks.have_up != 0 ? (is_ground ? 0.15f : (far_pixel ? 0.38f : 0.26f)) : 0.24f;
+                    checks.have_up != 0 ? (is_ground ? 0.15f : (far_pixel ? 0.28f : 0.24f)) : 0.22f;
                 if (weight < min_grazing_weight)
                     return;
                 // Tighten depth cliff rejection for far non-ground edges (kills radial foliage/sky ramps)
@@ -260,6 +261,8 @@ namespace lfs::slam {
                 int support_count = 0, high_parallax_supports = 0, supporting_images[8], refined_support = -1;
                 int see_through_count = 0, see_through_images[8];
                 int photo_contra_count = 0, photo_contra_images[8];
+                bool fill_blocked = false;
+                bool weak_evidence = false;
                 float supporting_z[8];
                 float min_supporter_parallax_cos = 1.f;
                 bool disagreement_rejected = false;
@@ -312,6 +315,16 @@ namespace lfs::slam {
                         duplicate |= supporting_images[n] == other.physical_image;
                     if (duplicate)
                         continue;
+                    // Only a visible, informative check can veto fill. A
+                    // nearer surface occludes this sample. A farther one is
+                    // evidence of free space even at negligible parallax.
+                    const bool visibility_fill = v.monocular && checks.surface_policy == SurfacePolicy::Balanced;
+                    if (!visibility_fill)
+                        fill_blocked = true;
+                    else if (q.z > d * 1.08f)
+                        continue;
+                    else if (d > q.z * 1.08f)
+                        fill_blocked = true;
                     // Best color match over a 3x3 window around (u, w) in the neighbor image so +-1 px
                     // pose/grid jitter on thin tubes, tires, and curbs never causes false rejections, while
                     // genuinely hallucinated background-colored foreground blobs still fail cleanly.
@@ -352,12 +365,19 @@ namespace lfs::slam {
                         if (!(denom > 1e-12f) || !isfinite(denom))
                             continue;
                         parallax_cos = dot(from_source, from_other) * rsqrtf(denom);
-                        if (!isfinite(parallax_cos) || parallax_cos > 0.9999756f) // cos(0.40 deg)
+                        if (!isfinite(parallax_cos))
                             continue;
+                        const bool low_baseline = parallax_cos > 0.9999756f ||
+                                                  (parallax_cos > 0.9996573f &&
+                                                   (!far_pixel || dot(sub(from_source, from_other), sub(from_source, from_other)) < min_far_baseline2));
+                        if (low_baseline) {
+                            weak_evidence = true;
+                            if (d > q.z * 1.05f || chrom_diff > 0.26f || (luma_ratio > 2.f && luma_abs > 55.f))
+                                fill_blocked = true;
+                            continue;
+                        }
+                        fill_blocked = true;
                         if (parallax_cos > 0.9996573f) { // < 1.5 deg parallax -> far-field mode
-                            const float3 baseline_vec = sub(read3(other.center), read3(v.center));
-                            if (!far_pixel || dot(baseline_vec, baseline_vec) < min_far_baseline2)
-                                continue;
                             if (chrom_diff > 0.22f || luma_ratio > 1.85f)
                                 continue;
                             low_parallax_far = true;
@@ -381,7 +401,8 @@ namespace lfs::slam {
                         }
                         continue;
                     }
-                    const float max_depth_ratio = low_parallax_far ? 1.04f : 1.06f;
+                    const float max_depth_ratio =
+                        low_parallax_far ? 1.05f : (source_refined ? 1.06f : 1.08f);
                     if (q.z > d * max_depth_ratio || d > q.z * max_depth_ratio)
                         continue;
                     if (has_surface_guards(checks.surface_policy)) {
@@ -415,10 +436,8 @@ namespace lfs::slam {
                     const float eff_band = (source_refined || other_refined)
                                                ? fminf(surface_band(checks.surface_policy), .030f)
                                                : (textured_unrefined
-                                                      ? fminf(surface_band(checks.surface_policy), .025f)
-                                                      : ((source_has_conf && !is_ground)
-                                                             ? fminf(surface_band(checks.surface_policy), .032f)
-                                                             : surface_band(checks.surface_policy)));
+                                                      ? fminf(surface_band(checks.surface_policy), .028f)
+                                                      : fminf(surface_band(checks.surface_policy), .040f));
                     if (has_surface_guards(checks.surface_policy) &&
                         fabsf(parameter - z) / z > eff_band) {
                         disagreement_rejected = true;
@@ -438,122 +457,158 @@ namespace lfs::slam {
                 if (capture)
                     capture[row].support_count = static_cast<unsigned char>(support_count);
                 if (support_count == 0) {
-                    if (has_surface_guards(checks.surface_policy) && disagreement_rejected) {
-                        atomicAdd(support_histogram + kDroppedThreePercent, 1ull);
-                        if (capture)
-                            capture[row].dropped_three_percent = 1;
+                    const bool allow_uncontradicted_single_view =
+                        checks.surface_policy == SurfacePolicy::Balanced &&
+                        !fill_blocked && !textured_unrefined &&
+                        !disagreement_rejected && !source_mvs_contradicted &&
+                        see_through_count == 0 && photo_contra_count == 0 &&
+                        weight >= 0.35f && z <= 2.5f * view_scale;
+                    if (!allow_uncontradicted_single_view) {
+                        if (has_surface_guards(checks.surface_policy) && disagreement_rejected) {
+                            atomicAdd(support_histogram + kDroppedThreePercent, 1ull);
+                            if (capture)
+                                capture[row].dropped_three_percent = 1;
+                        }
+                        return;
                     }
-                    return;
-                }
-                // Low-parallax far-field surfaces must be corroborated by at least 2 distinct views.
-                if (has_surface_guards(checks.surface_policy) && high_parallax_supports == 0 && support_count < 2) {
-                    atomicAdd(support_histogram + kDroppedSingleSupport, 1ull);
-                    if (capture)
-                        capture[row].dropped_single_support = 1;
-                    return;
-                }
-                if (source_mvs_contradicted && !is_ground && refined_support < 0) {
-                    atomicAdd(support_histogram + kDroppedThreePercent, 1ull);
-                    if (capture)
-                        capture[row].dropped_three_percent = 1;
-                    return;
-                }
-                if (textured_unrefined && refined_support < 0 && (support_count < 2 || see_through_count > 0)) {
-                    atomicAdd(support_histogram + kDroppedThreePercent, 1ull);
-                    if (capture)
-                        capture[row].dropped_three_percent = 1;
-                    return;
-                }
-                if (has_surface_guards(checks.surface_policy) && !source_refined && refined_support < 0 &&
-                    photo_contra_count >= 2 && photo_contra_count >= support_count) {
-                    atomicAdd(support_histogram + kDroppedThreePercent, 1ull);
-                    if (capture)
-                        capture[row].dropped_three_percent = 1;
-                    return;
-                }
-                // Reject floating/doubled ghost pixels seen cleanly through by a strict majority of distinct neighbors.
-                const bool ghost_see_through =
-                    (source_refined || far_pixel)
-                        ? (see_through_count >= 3 && see_through_count > support_count)
-                        : (see_through_count >= 2 && see_through_count > support_count);
-                if (has_surface_guards(checks.surface_policy) && ghost_see_through) {
-                    atomicAdd(support_histogram + kDroppedThreePercent, 1ull);
-                    if (capture)
-                        capture[row].dropped_three_percent = 1;
-                    return;
-                }
-                float consensus[9];
-                consensus[0] = z;
-                for (int i = 0; i < support_count; ++i)
-                    consensus[i + 1] = supporting_z[i];
-                const int size = support_count + 1;
-                for (int i = 1; i < size; ++i) {
-                    const float value = consensus[i];
-                    int j = i;
-                    while (j > 0 && consensus[j - 1] > value) {
-                        consensus[j] = consensus[j - 1];
-                        --j;
-                    }
-                    consensus[j] = value;
-                }
-                const float consensus_z = size % 2 ? consensus[size / 2] : (consensus[size / 2 - 1] + consensus[size / 2]) * .5f;
-                const float displacement = fabsf(consensus_z - z) / z;
-                const float displacement_limit = surface_band(checks.surface_policy);
-                if (!(consensus_z > 0) || !isfinite(consensus_z) || !isfinite(displacement) || displacement > displacement_limit) {
-                    if (has_surface_guards(checks.surface_policy)) {
-                        atomicAdd(support_histogram + kDroppedThreePercent, 1ull);
-                        if (capture)
-                            capture[row].dropped_three_percent = 1;
-                    }
-                    return;
-                }
-                const bool anchor = source_refined || refined_support >= 0;
-                const float deposit_z = support_count >= 2
-                                            ? (source_refined ? .5f * (z + consensus_z) : consensus_z)
-                                            : (source_refined ? z : refined_support >= 0 ? supporting_z[refined_support]
-                                                                                         : consensus_z);
-                const float3 deposit_pc = mul(make_float3((x - v.cx) / v.fx, (y - v.cy) / v.fy, 1.f), deposit_z);
-                world = add(rotate(v, deposit_pc), read3(v.center));
-                single_support = support_count == 1 && v.candidate_images >= 2;
-                const bool weak_single_support =
-                    disagreement_rejected ||
-                    (!anchor && has_surface_guards(checks.surface_policy) && min_supporter_parallax_cos > 0.9990482f); // cos(2.5 deg)
-                if (drops_single_support(checks.surface_policy, v.candidate_images) && single_support &&
-                    weak_single_support) {
-                    atomicAdd(support_histogram + kDroppedSingleSupport, 1ull);
-                    if (capture)
-                        capture[row].dropped_single_support = 1;
-                    return;
-                }
-                if (single_support)
-                    weight *= kSingleSupportWeight;
-                if (has_anchors(checks.surface_policy) && anchor) {
-                    weight *= source_refined ? 3.0f : 2.0f;
-                    atomicAdd(support_histogram + kAnchorDeposit, 1ull);
-                    if (capture)
-                        capture[row].anchor = 1;
-                } else if (textured_unrefined) {
-                    weight *= 0.25f;
-                }
-                // Favor closer, higher-precision camera observations relative to view_scale
-                // when blending shared voxels (invariant to global scene_span).
-                weight /= (deposit_z / view_scale + .25f);
-                record_consensus_displacement(consensus_displacements, displacement_count,
-                                              displacement_capacity, displacement_stride, displacement);
-                if (capture)
-                    capture[row].displacement = displacement;
-                for (int channel = 0; channel < 3; ++channel)
-                    rgb[channel] = v.rgb[3 * pixel + channel];
-                if (v.confidence)
-                    weight *= .25f + .75f * fminf(1.f, fmaxf(0.f, v.confidence[pixel]));
-                if (capture) {
-                    auto& saved = capture[row];
-                    saved.world = world;
-                    saved.normal = normal;
-                    saved.weight = weight;
+                    // Low-weight uncontradicted single-view fill: preserves complete geometry in
+                    // single-view corners/upper walls while letting multi-view/MVS anchors dominate
+                    // every overlapping voxel by ~10x-20x.
+                    weight *= weak_evidence ? 0.10f : 0.15f;
+                    weight /= (z / view_scale + .25f);
                     for (int channel = 0; channel < 3; ++channel)
-                        saved.rgb[channel] = rgb[channel];
-                    saved.valid = 1;
+                        rgb[channel] = v.rgb[3 * pixel + channel];
+                    if (v.confidence)
+                        weight *= .25f + .75f * fminf(1.f, fmaxf(0.f, v.confidence[pixel]));
+                    if (capture) {
+                        auto& saved = capture[row];
+                        saved.world = world;
+                        saved.normal = normal;
+                        saved.weight = weight;
+                        for (int channel = 0; channel < 3; ++channel)
+                            saved.rgb[channel] = rgb[channel];
+                        saved.valid = 1;
+                    }
+                } else {
+                    // A single far supporter also needs an independent photometric
+                    // refinement and must pass the angular and visibility checks.
+                    const bool verified_far_pair =
+                        v.monocular && checks.surface_policy == SurfacePolicy::Balanced &&
+                        (source_refined || refined_support >= 0) && !source_mvs_contradicted &&
+                        !disagreement_rejected && !see_through_count && !photo_contra_count &&
+                        min_supporter_parallax_cos <= 0.9997807f;
+                    if (has_surface_guards(checks.surface_policy) && high_parallax_supports == 0 &&
+                        support_count < 2 && !verified_far_pair) {
+                        atomicAdd(support_histogram + kDroppedSingleSupport, 1ull);
+                        if (capture)
+                            capture[row].dropped_single_support = 1;
+                        return;
+                    }
+                    if (source_mvs_contradicted && !is_ground && refined_support < 0) {
+                        atomicAdd(support_histogram + kDroppedThreePercent, 1ull);
+                        if (capture)
+                            capture[row].dropped_three_percent = 1;
+                        return;
+                    }
+                    if (textured_unrefined && refined_support < 0 &&
+                        (support_count < 2 || see_through_count > 0 || photo_contra_count > 0)) {
+                        atomicAdd(support_histogram + kDroppedThreePercent, 1ull);
+                        if (capture)
+                            capture[row].dropped_three_percent = 1;
+                        return;
+                    }
+                    if (has_surface_guards(checks.surface_policy) && !source_refined && refined_support < 0 &&
+                        photo_contra_count >= 2 && photo_contra_count >= support_count) {
+                        atomicAdd(support_histogram + kDroppedThreePercent, 1ull);
+                        if (capture)
+                            capture[row].dropped_three_percent = 1;
+                        return;
+                    }
+                    // Reject floating/doubled ghost pixels seen cleanly through by a strict majority of distinct neighbors.
+                    const bool ghost_see_through =
+                        (source_refined || far_pixel)
+                            ? (see_through_count >= 3 && see_through_count > support_count)
+                            : (see_through_count >= 2 && see_through_count > support_count);
+                    if (has_surface_guards(checks.surface_policy) && ghost_see_through) {
+                        atomicAdd(support_histogram + kDroppedThreePercent, 1ull);
+                        if (capture)
+                            capture[row].dropped_three_percent = 1;
+                        return;
+                    }
+                    float consensus[9];
+                    consensus[0] = z;
+                    for (int i = 0; i < support_count; ++i)
+                        consensus[i + 1] = supporting_z[i];
+                    const int size = support_count + 1;
+                    for (int i = 1; i < size; ++i) {
+                        const float value = consensus[i];
+                        int j = i;
+                        while (j > 0 && consensus[j - 1] > value) {
+                            consensus[j] = consensus[j - 1];
+                            --j;
+                        }
+                        consensus[j] = value;
+                    }
+                    const float consensus_z = size % 2 ? consensus[size / 2] : (consensus[size / 2 - 1] + consensus[size / 2]) * .5f;
+                    const float displacement = fabsf(consensus_z - z) / z;
+                    const float displacement_limit = surface_band(checks.surface_policy);
+                    if (!(consensus_z > 0) || !isfinite(consensus_z) || !isfinite(displacement) || displacement > displacement_limit) {
+                        if (has_surface_guards(checks.surface_policy)) {
+                            atomicAdd(support_histogram + kDroppedThreePercent, 1ull);
+                            if (capture)
+                                capture[row].dropped_three_percent = 1;
+                        }
+                        return;
+                    }
+                    const bool anchor = source_refined || refined_support >= 0;
+                    const float deposit_z = support_count >= 2
+                                                ? (source_refined ? .5f * (z + consensus_z) : consensus_z)
+                                                : (source_refined ? z : refined_support >= 0 ? supporting_z[refined_support]
+                                                                                             : consensus_z);
+                    const float3 deposit_pc = mul(make_float3((x - v.cx) / v.fx, (y - v.cy) / v.fy, 1.f), deposit_z);
+                    world = add(rotate(v, deposit_pc), read3(v.center));
+                    single_support = support_count == 1 && v.candidate_images >= 2;
+                    const bool weak_single_support =
+                        disagreement_rejected ||
+                        (!anchor && has_surface_guards(checks.surface_policy) &&
+                         min_supporter_parallax_cos > (see_through_count == 0 && photo_contra_count == 0 ? 0.9997807f : 0.9990482f));
+                    if (drops_single_support(checks.surface_policy, v.candidate_images) && single_support &&
+                        weak_single_support) {
+                        atomicAdd(support_histogram + kDroppedSingleSupport, 1ull);
+                        if (capture)
+                            capture[row].dropped_single_support = 1;
+                        return;
+                    }
+                    if (single_support)
+                        weight *= kSingleSupportWeight;
+                    if (has_anchors(checks.surface_policy) && anchor) {
+                        weight *= source_refined ? 3.0f : 2.0f;
+                        atomicAdd(support_histogram + kAnchorDeposit, 1ull);
+                        if (capture)
+                            capture[row].anchor = 1;
+                    } else if (textured_unrefined) {
+                        weight *= 0.25f;
+                    }
+                    // Favor closer, higher-precision camera observations relative to view_scale
+                    // when blending shared voxels (invariant to global scene_span).
+                    weight /= (deposit_z / view_scale + .25f);
+                    record_consensus_displacement(consensus_displacements, displacement_count,
+                                                  displacement_capacity, displacement_stride, displacement);
+                    if (capture)
+                        capture[row].displacement = displacement;
+                    for (int channel = 0; channel < 3; ++channel)
+                        rgb[channel] = v.rgb[3 * pixel + channel];
+                    if (v.confidence)
+                        weight *= .25f + .75f * fminf(1.f, fmaxf(0.f, v.confidence[pixel]));
+                    if (capture) {
+                        auto& saved = capture[row];
+                        saved.world = world;
+                        saved.normal = normal;
+                        saved.weight = weight;
+                        for (int channel = 0; channel < 3; ++channel)
+                            saved.rgb[channel] = rgb[channel];
+                        saved.valid = 1;
+                    }
                 }
             }
             const int a = __float2int_rd(world.x * inverse_voxel),
@@ -704,6 +759,7 @@ namespace lfs::slam {
                      !v.confidence.is_contiguous() || v.confidence.numel() != pixels))
                     throw std::runtime_error("Invalid depth fusion confidence Tensor layout");
                 h.confidence = v.confidence.is_valid() ? v.confidence.ptr<float>() : nullptr;
+                h.monocular = v.monocular;
                 h.width = v.width;
                 h.height = v.height;
                 h.fx = v.fx;
@@ -781,7 +837,7 @@ namespace lfs::slam {
     struct DepthFusionContributionCache {
         struct Dependency {
             std::shared_ptr<const void> identity;
-            std::array<uint64_t, 22> fields{};
+            std::array<uint64_t, 23> fields{};
             bool operator==(const Dependency&) const = default;
         };
         struct Entry {
@@ -823,6 +879,7 @@ namespace lfs::slam {
                 dependency.fields[field++] = std::bit_cast<uint64_t>(input.timestamp);
                 dependency.fields[field++] = input.lens_index;
                 dependency.fields[field++] = input.input_revision;
+                dependency.fields[field++] = input.monocular;
                 result.push_back(std::move(dependency));
             }
             return result;
@@ -2462,6 +2519,8 @@ namespace lfs::slam {
                 rgb = rgb.contiguous();
             return rgb;
         }
+
+#include "projective_surfels.inl"
     } // namespace
 
     void consolidateDepthSurface(DepthFusionResult& result, std::span<const glm::vec3> camera_centers,
@@ -2507,6 +2566,13 @@ namespace lfs::slam {
             return;
         const auto started = std::chrono::steady_clock::now();
         const auto stream = current_stream();
+        if (parameters.projective_surfels &&
+            build_projective_surface(result, views, scene_span, stream, stop)) {
+            result.surface_consolidation.seconds = std::chrono::duration<double>(
+                                                       std::chrono::steady_clock::now() - started)
+                                                       .count();
+            return;
+        }
         home_cuda(result.points, stream);
         home_cuda(result.normals, stream);
         home_cuda(result.colors, stream);
