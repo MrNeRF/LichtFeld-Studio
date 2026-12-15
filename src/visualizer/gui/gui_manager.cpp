@@ -10812,7 +10812,7 @@ namespace lfs::vis::gui {
     }
 
     bool GuiManager::isStartupLoadPending() const {
-        return viewer_ && viewer_->startupLoadPending();
+        return viewer_ && viewer_->startupBlocksInput();
     }
 
     void GuiManager::setStartupPluginLoadState(const bool started,

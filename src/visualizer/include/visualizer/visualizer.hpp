@@ -202,13 +202,15 @@ namespace lfs::vis {
         // platform user-config directory.
         std::optional<std::filesystem::path>
             project_lifecycle_settings_path;
-        // Invoked once on the main thread immediately after showing the window.
-        std::function<void()> on_window_shown;
         struct DeferredStartup {
+            enum class GpuStatus { Pending,
+                                   Ready,
+                                   Failed };
             std::function<void()> prepare_gpu;
-            std::function<bool()> gpu_pending;
+            std::function<GpuStatus()> gpu_status;
             std::function<void()> cancel_gpu;
             std::function<void(bool)> on_finished;
+            bool block_input_during_gpu_preparation = true;
         };
         std::optional<DeferredStartup> deferred_startup;
     };

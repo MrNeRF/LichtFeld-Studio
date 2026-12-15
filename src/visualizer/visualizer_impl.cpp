@@ -1505,7 +1505,7 @@ namespace lfs::vis {
             pending_render_work.swap(render_work_queue_);
         }
 
-        const bool preparing_gpu = isPreparingStartupGpu();
+        const bool preparing_gpu = startup_phase_ == StartupPhase::PreparingGpu;
         if (startupLoadPending())
             startup_phase_ = StartupPhase::Cancelled;
         if (preparing_gpu && options_.deferred_startup->cancel_gpu)
@@ -2341,10 +2341,6 @@ namespace lfs::vis {
             LOG_TIMER("startup.window.showWindow");
             window_manager_->showWindow();
         }
-        if (options_.on_window_shown) {
-            auto on_window_shown = std::exchange(options_.on_window_shown, {});
-            on_window_shown();
-        }
         // InputController requires the GUI focus state to be initialized.
         if (!input_controller_) {
             input_controller_ = std::make_unique<InputController>(
@@ -2399,6 +2395,14 @@ namespace lfs::vis {
         return startup_phase_ != StartupPhase::Ready;
     }
 
+    bool VisualizerImpl::startupBlocksInput() const {
+        if (isPreparingStartupGpu() && !options_.deferred_startup->block_input_during_gpu_preparation) {
+            return options_.startup_project || pending_startup_camera_import_ || pending_startup_checkpoint_ ||
+                   !pending_view_paths_.empty() || !pending_dataset_path_.empty() || !pending_slam_capture_path_.empty();
+        }
+        return startupLoadPending();
+    }
+
     void VisualizerImpl::startStartupGpuPreparation() {
         if (startup_phase_ != StartupPhase::WaitingForFirstPresent)
             return;
@@ -2422,8 +2426,26 @@ namespace lfs::vis {
             if ((flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) != 0 || now >= startup_first_present_deadline_)
                 startStartupGpuPreparation();
         }
-        if (startup_phase_ == StartupPhase::PreparingGpu && !options_.deferred_startup->gpu_pending())
-            startup_phase_ = StartupPhase::LoadingScene;
+        const auto fail_startup = [this] {
+            startup_phase_ = StartupPhase::Failed;
+            if (options_.deferred_startup->on_finished)
+                options_.deferred_startup->on_finished(false);
+            window_manager_->requestClose();
+            wakeMainLoop();
+        };
+        if (startup_phase_ == StartupPhase::PreparingGpu) {
+            using GpuStatus = ViewerOptions::DeferredStartup::GpuStatus;
+            switch (options_.deferred_startup->gpu_status()) {
+            case GpuStatus::Pending:
+                return;
+            case GpuStatus::Ready:
+                startup_phase_ = StartupPhase::LoadingScene;
+                break;
+            case GpuStatus::Failed:
+                fail_startup();
+                return;
+            }
+        }
         if (startup_phase_ != StartupPhase::LoadingScene)
             return;
 
@@ -2432,11 +2454,7 @@ namespace lfs::vis {
             LOG_INFO("Loading checkpoint: {}", lfs::core::path_to_utf8(*path));
             if (const auto result = loadCheckpointForTraining(*path); !result) {
                 LOG_ERROR("Failed to load checkpoint: {}", result.error());
-                startup_phase_ = StartupPhase::Failed;
-                if (options_.deferred_startup->on_finished)
-                    options_.deferred_startup->on_finished(false);
-                window_manager_->requestClose();
-                wakeMainLoop();
+                fail_startup();
                 return;
             }
         }

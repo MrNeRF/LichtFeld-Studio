@@ -1967,12 +1967,14 @@ namespace lfs::app {
             return stop;
         }
 
-        std::atomic<bool> cuda_warmup_finished{false};
+        using StartupGpuStatus = vis::ViewerOptions::DeferredStartup::GpuStatus;
+        std::atomic<StartupGpuStatus> cuda_warmup_status{StartupGpuStatus::Pending};
 
         void warmupCudaAsync() {
             static std::once_flag started;
             std::call_once(started, [] {
                 cudaWarmupFuture() = std::async(std::launch::async, [stop = cudaWarmupStopSource().get_token()] {
+                    auto status = StartupGpuStatus::Ready;
                     try {
                         [&] {
                             LOG_TIMER("startup.cuda.warmup");
@@ -2011,10 +2013,12 @@ namespace lfs::app {
                         }();
                     } catch (const std::exception& error) {
                         LOG_ERROR("CUDA startup preparation failed: {}", error.what());
+                        status = StartupGpuStatus::Failed;
                     } catch (...) {
                         LOG_ERROR("CUDA startup preparation failed");
+                        status = StartupGpuStatus::Failed;
                     }
-                    cuda_warmup_finished.store(true, std::memory_order_release);
+                    cuda_warmup_status.store(status, std::memory_order_release);
                     vis::WindowManager::wakeEventLoop();
                 });
             });
@@ -2081,21 +2085,7 @@ namespace lfs::app {
                 params->optimization.no_splash;
 #endif
 
-#if defined(_WIN32) && defined(LFS_BUILD_CUDA_PTX_ONLY)
-            constexpr bool defer_startup = true;
-#else
-            constexpr bool defer_startup = false;
-#endif
             bool startup_failed = false;
-            const bool has_cli_startup_load = params->import_cameras_path || params->resume_checkpoint;
-            if (has_cli_startup_load && !defer_startup)
-                warmupCudaAsync();
-
-            const auto import_cli_cameras = [&] {
-                const auto& path = *params->import_cameras_path;
-                LOG_INFO("Importing COLMAP cameras: {}", lfs::core::path_to_utf8(path));
-                lfs::core::events::cmd::ImportColmapCameras{.sparse_path = path}.emit();
-            };
 
             lfs::event::CommandCenterBridge::instance().set(&lfs::training::CommandCenter::instance());
 
@@ -2177,20 +2167,18 @@ namespace lfs::app {
                 .gut = params->optimization.gut,
                 .graphics_backend = graphics_backend,
                 .startup_project = startup_project,
-#if defined(_WIN32) && defined(LFS_BUILD_CUDA_PTX_ONLY)
-                .deferred_startup = defer_startup
-                                        ? std::optional{vis::ViewerOptions::DeferredStartup{
-                                              .prepare_gpu = [] { warmupCudaAsync(); },
-                                              .gpu_pending = [] { return !cuda_warmup_finished.load(std::memory_order_acquire); },
-                                              .cancel_gpu = [] { cudaWarmupStopSource().request_stop(); },
-                                              .on_finished = [&](bool success) {
-                                                  startup_failed = !success;
-                                                  if (success)
-                                                      start_mcp(); }}}
-                                        : std::nullopt,
-#else
-                .on_window_shown = [] { warmupCudaAsync(); },
+                .deferred_startup = vis::ViewerOptions::DeferredStartup{
+                    .prepare_gpu = warmupCudaAsync,
+                    .gpu_status = [] { return cuda_warmup_status.load(std::memory_order_acquire); },
+                    .cancel_gpu = [] { cudaWarmupStopSource().request_stop(); },
+                    .on_finished = [&](bool success) {
+                        startup_failed = !success;
+                        if (success)
+                            start_mcp(); },
+#if !(defined(_WIN32) && defined(LFS_BUILD_CUDA_PTX_ONLY))
+                    .block_input_during_gpu_preparation = false,
 #endif
+                },
             });
 
             viewer->setParameters(*params);
@@ -2203,11 +2191,9 @@ namespace lfs::app {
                 // GuiManager drains scheduled Python UI work while tearing down the
                 // viewer. Keep the runtime/GIL available until that work and the
                 // Python-backed UI resources have been released.
-                viewer.reset();
-
-                if (auto& fut = cudaWarmupFuture(); fut.valid()) {
+                if (auto& fut = cudaWarmupFuture(); fut.valid())
                     fut.wait();
-                }
+                viewer.reset();
 
                 python::finalize();
 
@@ -2230,21 +2216,6 @@ namespace lfs::app {
             if (params->slam_capture_path && !lfs::core::native_fs::exists(*params->slam_capture_path)) {
                 LOG_ERROR("Capture not found: {}", lfs::core::path_to_utf8(*params->slam_capture_path));
                 return finish_gui(1);
-            }
-
-            if (has_cli_startup_load && !defer_startup) {
-                if (auto& fut = cudaWarmupFuture(); fut.valid())
-                    fut.wait();
-                if (params->import_cameras_path) {
-                    import_cli_cameras();
-                } else if (params->resume_checkpoint) {
-                    LOG_INFO("Loading checkpoint: {}", lfs::core::path_to_utf8(*params->resume_checkpoint));
-                    if (const auto result = viewer->loadCheckpointForTraining(*params->resume_checkpoint);
-                        !result) {
-                        LOG_ERROR("Failed to load checkpoint: {}", result.error());
-                        return finish_gui(1);
-                    }
-                }
             }
 
             mcp::ToolRegistry::instance().set_lazy_initializer([viewer_ptr = viewer.get()] {
@@ -2304,23 +2275,11 @@ namespace lfs::app {
                 vis::setRuntimeServiceControls({});
                 mcp::setActiveMcpHttpServer(nullptr);
                 mcp_http.stop();
-                if (defer_startup && cudaWarmupStopSource().stop_requested() &&
-                    !cuda_warmup_finished.load(std::memory_order_acquire)) {
-                    // Closing before scene admission can race a synchronous driver
-                    // call. Keep the CUDA context alive until process exit.
-                    LOG_INFO("Closing before CUDA startup preparation completes");
-                    core::mark_clean_exit();
-#ifdef _WIN32
-                    // The CRT exit path invokes DLL detach handlers, which can
-                    // race the active driver call even after the logs are flushed.
-                    core::flush_diagnostics_noexcept();
-                    ::TerminateProcess(::GetCurrentProcess(), 0);
-#endif
-                    core::flush_and_exit(0);
-                }
+                // Keep SDL and the viewer's GPU resources alive until the warmup
+                // worker has left the driver and delivered its final wake event.
+                if (auto& fut = cudaWarmupFuture(); fut.valid())
+                    fut.wait();
             });
-            if (!defer_startup)
-                start_mcp();
 
             viewer->run();
 

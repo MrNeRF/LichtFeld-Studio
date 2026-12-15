@@ -117,6 +117,7 @@ namespace lfs::vis {
             std::function<std::optional<core::nn::WeightFile>(bool allow_download)> preparer) override;
         std::expected<void, std::string> startTraining() override;
         [[nodiscard]] bool isPreparingStartupGpu() const;
+        [[nodiscard]] bool startupBlocksInput() const;
         [[nodiscard]] bool isTrainingStartPending() const {
             return project_lifecycle_ && project_lifecycle_->isTrainingStartPending();
         }
