@@ -1,17 +1,16 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
-#include "core/camera.hpp"
-#include "core/camera_views.hpp"
 #include "core/image_codecs.hpp"
 #include "core/image_io.hpp"
-#include "core/tensor.hpp"
 #include "core/uuid.hpp"
 #include "gui/rmlui/rmlui_vk_backend.hpp"
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <filesystem>
 #include <gtest/gtest.h>
+#include <numbers>
 
 using lfs::vis::gui::PreviewTextureStatus;
 
@@ -175,24 +174,49 @@ TEST_F(PreviewOverlayDecode, UndistortParamsRemapsFisheyePinholeFacesAndRespects
     const auto path = directory / "fisheye_split.png";
     ASSERT_TRUE(lfs::core::save_png(path, source.data(), kSize, kSize, 3, 8, 1));
 
-    const auto eye = lfs::core::Tensor::eye(3, lfs::core::Device::CPU);
-    const auto zero = lfs::core::Tensor::zeros({3}, lfs::core::Device::CPU);
-    const lfs::core::Camera fisheye(
-        eye, zero, 70.0f, 70.0f, 128.0f, 128.0f,
-        lfs::core::Tensor::from_vector({0.0f, 0.0f, 0.0f, 0.0f}, {4}, lfs::core::Device::CPU),
-        lfs::core::Tensor(),
-        lfs::core::CameraModelType::FISHEYE, "fisheye_split.png", path, "", kSize, kSize, 1);
-    const auto plan = lfs::core::plan_camera_views_default(fisheye);
-    ASSERT_EQ(plan.size(), 5u);
+    // Build fisheye +/-X pinhole view parameters directly on CPU (avoiding CUDA allocations in Camera).
+    constexpr double kDeg = std::numbers::pi / 180.0;
+    constexpr float kFocal = 70.0f;
+    constexpr double kTilt = 60.0 * kDeg;
+    constexpr double kOuter = 0.5773502691896257; // tan(30 deg) for a 90 deg hemisphere reach
+    const int along_size = static_cast<int>(std::floor(kFocal * (std::tan(45.0 * kDeg) + kOuter)));
+    const int across_size = static_cast<int>(std::floor(2.0 * kFocal * std::tan(51.0 * kDeg)));
+    auto make_side_face = [&](const int sign) {
+        const float c = static_cast<float>(std::cos(kTilt));
+        const float t = static_cast<float>(sign * std::sin(kTilt));
+        const float centre = sign > 0 ? static_cast<float>(along_size - kFocal * kOuter)
+                                      : static_cast<float>(kFocal * kOuter);
+        return lfs::core::UndistortParams{
+            .src_fx = kFocal,
+            .src_fy = kFocal,
+            .src_cx = kSize * 0.5f,
+            .src_cy = kSize * 0.5f,
+            .dst_fx = kFocal,
+            .dst_fy = kFocal,
+            .dst_cx = centre,
+            .dst_cy = across_size * 0.5f,
+            .src_width = kSize,
+            .src_height = kSize,
+            .dst_width = along_size,
+            .dst_height = across_size,
+            .model_type = lfs::core::CameraModelType::FISHEYE,
+            .distortion = {},
+            .num_distortion = 0,
+            .view = true,
+            .view_rotation = {c, 0.0f, t, 0.0f, 1.0f, 0.0f, -t, 0.0f, c},
+        };
+    };
+    const auto plus_x_params = make_side_face(1);
+    const auto minus_x_params = make_side_face(-1);
 
-    const auto plus_x = RenderInterfaceVKTestAccess::decodeUndistorted(path, 128, plan[1].params);
-    const auto minus_x = RenderInterfaceVKTestAccess::decodeUndistorted(path, 128, plan[2].params);
+    const auto plus_x = RenderInterfaceVKTestAccess::decodeUndistorted(path, 128, plus_x_params);
+    const auto minus_x = RenderInterfaceVKTestAccess::decodeUndistorted(path, 128, minus_x_params);
     ASSERT_GT(plus_x.width, 0);
     ASSERT_GT(plus_x.height, 0);
     EXPECT_LE(std::max(plus_x.width, plus_x.height), 128);
     EXPECT_EQ(plus_x.pixels.size(), static_cast<size_t>(plus_x.width) * plus_x.height * 4u);
     const double expected_aspect =
-        static_cast<double>(plan[1].params.dst_width) / static_cast<double>(plan[1].params.dst_height);
+        static_cast<double>(plus_x_params.dst_width) / static_cast<double>(plus_x_params.dst_height);
     const double decoded_aspect =
         static_cast<double>(plus_x.width) / static_cast<double>(plus_x.height);
     EXPECT_NEAR(decoded_aspect, expected_aspect, 0.05);
