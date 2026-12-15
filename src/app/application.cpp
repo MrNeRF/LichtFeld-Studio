@@ -2310,6 +2310,12 @@ namespace lfs::app {
                     // call. Keep the CUDA context alive until process exit.
                     LOG_INFO("Closing before CUDA startup preparation completes");
                     core::mark_clean_exit();
+#ifdef _WIN32
+                    // The CRT exit path invokes DLL detach handlers, which can
+                    // race the active driver call even after the logs are flushed.
+                    core::flush_diagnostics_noexcept();
+                    ::TerminateProcess(::GetCurrentProcess(), 0);
+#endif
                     core::flush_and_exit(0);
                 }
             });
