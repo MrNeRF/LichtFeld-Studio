@@ -1325,6 +1325,10 @@ namespace lfs::python {
                         });
                     }
                 }
+                if (dof_supersampling != 1 &&
+                    vis::RenderingManager::viewportDepthOfFieldTrainingBlocked(scene_manager)) {
+                    throw std::invalid_argument("Depth of field supersampling requires training to finish");
+                }
                 if (dof_supersampling != 1)
                     throw std::invalid_argument("DoF supersampling requires active depth of field in a supported viewport");
                 auto direct = rendering_manager->renderExportImage(scene_manager, request);

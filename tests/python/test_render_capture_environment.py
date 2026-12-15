@@ -16,6 +16,41 @@ from runtime_test_app import isolated_app
 pytestmark = [pytest.mark.gpu, pytest.mark.integration]
 
 
+def test_dof_supersampling_waits_until_training_has_finished(tmp_path):
+    from PIL import Image
+
+    from crop_role_runtime import finish_training, pause_training, training_app
+
+    with training_app(tmp_path) as endpoint:
+        _editor(endpoint, """import lichtfeld as lf
+s = lf.get_render_settings()
+s.raster_backend = "3dgut"
+s.depth_of_field = True
+lf.set_camera((0., 0., 4.), (0., 0., 0.))
+""")
+
+        def assert_export_rejected(path):
+            _editor(endpoint, f"""try:
+    lf.export_viewport_image({str(path)!r}, width=320, height=240, dof_supersampling=2)
+except ValueError as error:
+    assert "training to finish" in str(error), error
+else:
+    raise AssertionError("Depth of field supersampling unexpectedly succeeded")
+""")
+            assert not path.exists()
+
+        assert_export_rejected(tmp_path / "running.png")
+        pause_training(endpoint)
+        assert_export_rejected(tmp_path / "paused.png")
+        finish_training(endpoint)
+        finished = tmp_path / "finished.png"
+        _editor(endpoint, f"""lf.export_viewport_image(
+    {str(finished)!r}, width=320, height=240, dof_supersampling=2)
+""")
+        with Image.open(finished) as image:
+            assert image.size == (320, 240)
+
+
 def _splat_fixture(path, *, side=5):
     # A translucent colored grid exposes accidental straight-alpha RGB capture.
     properties = ["x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2",
