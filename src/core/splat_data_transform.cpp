@@ -1268,10 +1268,13 @@ namespace lfs::core {
         const size_t layout_rest = splat_data.max_sh_coeffs_rest();
         const bool use_canonical_shN =
             splat_data._shN.is_valid() && splat_data._shN.numel() > 0 && layout_rest > 0 &&
-            (splat_data._shN.dtype() != DataType::Float32 || splat_data.shN_value_quantized() ||
+            (splat_data._shN.device() == Device::CPU || splat_data._shN.dtype() != DataType::Float32 ||
+             splat_data.shN_value_quantized() ||
              splat_data.shN_ieee_f16());
         if (use_canonical_shN) {
-            Tensor canon = splat_data.shN_canonical();
+            Tensor canon = splat_data._shN.device() == Device::CPU
+                               ? splat_data.shN_canonical_cpu()
+                               : splat_data.shN_canonical();
             if (canon.device() != splat_data._means.device()) {
                 canon = canon.to(splat_data._means.device());
             }

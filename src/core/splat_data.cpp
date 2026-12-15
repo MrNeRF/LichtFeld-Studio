@@ -936,6 +936,7 @@ namespace lfs::core {
         copy._densification_info = copied(_densification_info, "splat.densification_info");
         copy._max_screen_share = copied(_max_screen_share, "splat.max_screen_share");
         copy._deleted = copied(_deleted, "splat.deleted_mask");
+        copy._frozen_ranges = _frozen_ranges;
         copy._deleted_count.store(_deleted_count.load(std::memory_order_relaxed),
                                   std::memory_order_relaxed);
         // q16 degree validation requires shN row capacity >= its reserved row count.
@@ -977,6 +978,11 @@ namespace lfs::core {
 
     SplatData SplatData::clone() const {
         return copy_with([](const Tensor& src) { return src.clone(); });
+    }
+
+    int SplatData::sh_degree_for_export(const int requested_degree) const {
+        return requested_degree < 0 ? get_max_sh_degree()
+                                    : std::min({requested_degree, get_active_sh_degree(), get_max_sh_degree()});
     }
 
     SplatData SplatData::to(const Device device) const {

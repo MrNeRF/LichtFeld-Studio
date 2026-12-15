@@ -254,6 +254,7 @@ namespace lfs::core {
         // ========== Simple inline getters ==========
         int get_active_sh_degree() const { return _active_sh_degree; }
         int get_max_sh_degree() const { return _max_sh_degree; }
+        [[nodiscard]] int sh_degree_for_export(int requested_degree) const;
         float get_scene_scale() const { return _scene_scale; }
         void set_scene_scale(float scene_scale) { _scene_scale = scene_scale; }
         unsigned long size() const { return static_cast<unsigned long>(_means.shape()[0]); }

@@ -1012,12 +1012,19 @@ namespace lfs::vis {
                 for (int i = 0; i < node_count; ++i) {
                     names.emplace_back(node_names[i]);
                 }
-                gm->asyncTasks().performExport(static_cast<lfs::core::ExportFormat>(format),
-                                               lfs::core::utf8_to_path(path), names, sh_degree,
-                                               rad_flip_y,
-                                               rad_streamable,
-                                               spz_version,
-                                               include_provenance, lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations, temporal);
+                gm->asyncTasks().performExport(
+                    static_cast<lfs::core::ExportFormat>(format), lfs::core::utf8_to_path(path), names, sh_degree,
+                    {.rad_flip_y = rad_flip_y,
+                     .rad_streamable = rad_streamable,
+                     .spz_version = spz_version,
+                     .include_provenance = include_provenance,
+                     .lod_levels = lod_levels,
+                     .lod_ratio = lod_ratio,
+                     .chunk_count_k = chunk_count_k,
+                     .chunk_extent = chunk_extent,
+                     .chunk_min_k = chunk_min_k,
+                     .kmeans_iterations = kmeans_iterations,
+                     .temporal = temporal});
             }
         });
         callback_cleanup_.add([] { python::set_export_callback(nullptr); });
@@ -1510,8 +1517,10 @@ namespace lfs::vis {
         if (shader_service_)
             shader_service_->stop();
 
-        if (gui_manager_)
+        if (gui_manager_) {
             gui_manager_->asyncTasks().shutdownAprilTagScan();
+            gui_manager_->asyncTasks().shutdownExport();
+        }
 
         std::function<void()> shutdown_callback;
         {

@@ -52,6 +52,7 @@ namespace lfs::core {
 
 namespace lfs::vis {
     class VisualizerImpl;
+    class McpSceneExportTest;
     class VisualizerImplResetTest_ImportWorkerFailureSettlesFailed_Test;
 
     namespace gui {
@@ -60,6 +61,21 @@ namespace lfs::vis {
         struct VideoExportEnvironmentState;
         struct VideoExportMeshRendererState;
         class AssistedMasking;
+
+        struct SceneExportOptions {
+            bool rad_flip_y = false;
+            bool rad_streamable = true;
+            int spz_version = 4;
+            bool include_provenance = true;
+            int lod_levels = 4;
+            float lod_ratio = 0.5f;
+            int chunk_count_k = 512;
+            float chunk_extent = 16.0f;
+            int chunk_min_k = 8;
+            int kmeans_iterations = 10;
+            lfs::core::TemporalExportOptions temporal{};
+            bool export_stored_sh = false;
+        };
 
         class LFS_VIS_API AsyncTaskManager {
         public:
@@ -121,14 +137,14 @@ namespace lfs::vis {
             [[nodiscard]] const AprilTagSceneApplyResult& aprilTagScanResult() const { return apriltag_state_.result; }
 
             // Export
-            void performExport(lfs::core::ExportFormat format, const std::filesystem::path& path,
-                               const std::vector<std::string>& node_names, int sh_degree,
-                               bool rad_flip_y = false,
-                               bool rad_streamable = true,
-                               int spz_version = 4,
-                               bool include_provenance = true,
-                               int lod_levels = 4, float lod_ratio = 0.5f, int chunk_count_k = 512,
-                               float chunk_extent = 16.0f, int chunk_min_k = 8, int kmeans_iterations = 10, const lfs::core::TemporalExportOptions& temporal = {});
+            using ExportCompletion = std::move_only_function<void(std::string)>;
+            lfs::Status performExport(lfs::core::ExportFormat format, const std::filesystem::path& path,
+                                      const std::vector<std::string>& node_names, int sh_degree,
+                                      const SceneExportOptions& options = {}, ExportCompletion completion = {});
+            lfs::Status performMcpExport(lfs::core::ExportFormat format, const std::filesystem::path& path,
+                                         const std::vector<std::string>& node_names, int sh_degree,
+                                         const SceneExportOptions& options, ExportCompletion completion);
+            void shutdownExport();
             [[nodiscard]] bool isExporting() const {
                 return jobs_.anyRunning(JobType::Export);
             }
@@ -325,6 +341,7 @@ namespace lfs::vis {
             std::mutex external_preview_retirement_mutex_;
             std::vector<std::shared_ptr<ExternalPreviewUpdate>> external_preview_retired_;
             friend class CollisionJobsTest;
+            friend class lfs::vis::McpSceneExportTest;
             bool import_cancel_pending_ = false;
             bool importWorkersFinished() const;
             friend class lfs::vis::VisualizerImplResetTest_ImportWorkerFailureSettlesFailed_Test;
@@ -333,19 +350,16 @@ namespace lfs::vis {
                 glm::mat4 transform{1.0f};
                 // The training model with "Crop to ROI at end" on: exported cropped to its crop box.
                 std::optional<lfs::training::TrainingCropBoxGeometry> crop;
+                std::unique_ptr<lfs::core::SplatData> snapshot;
             };
 
-            void startAsyncExport(lfs::core::ExportFormat format, const std::filesystem::path& path,
-                                  std::vector<ExportSplatSource> splats,
-                                  int sh_degree,
-                                  bool borrow_single_identity,
-                                  std::shared_mutex* model_mutex,
-                                  bool rad_flip_y,
-                                  bool rad_streamable,
-                                  int spz_version,
-                                  lfs::core::ProvenanceStamp provenance,
-                                  int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations,
-                                  std::optional<glm::vec3> background_color, const lfs::core::TemporalExportOptions& temporal);
+            lfs::Status startAsyncExport(lfs::core::ExportFormat format, const std::filesystem::path& path,
+                                         std::vector<ExportSplatSource> splats,
+                                         int sh_degree,
+                                         bool borrow_single_identity,
+                                         std::shared_mutex* model_mutex,
+                                         core::ProvenanceStamp provenance, std::optional<glm::vec3> background_color,
+                                         const SceneExportOptions& options, ExportCompletion completion);
             void startColmapExport(const std::filesystem::path& path);
             void startGalleryPublicationExport(GalleryScenePublishRequest publication,
                                                std::optional<GalleryProjectExportRequest> source = std::nullopt);
@@ -427,6 +441,7 @@ namespace lfs::vis {
             [[nodiscard]] bool
             beginJob(JobHandle& handle, JobType type,
                      std::string stage);
+            bool settlePendingJob(JobHandle handle);
             void settlePendingJobs();
             void settleAprilTagScan() noexcept;
 

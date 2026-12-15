@@ -42,6 +42,11 @@
 #pragma pop_macro("PLATFORM")
 #include "input/input_controller.hpp"
 #include "io/exporter.hpp"
+#include "io/formats/rad.hpp"
+#include "io/formats/sogs.hpp"
+#include "io/formats/spz.hpp"
+#include "io/formats/ssog.hpp"
+#include "io/formats/usd.hpp"
 #include "io/loader.hpp"
 #include "io/project_chapters.hpp"
 #include "io/project_container.hpp"
@@ -71,6 +76,7 @@
 #include "training/components/ppisp_file.hpp"
 #include "training/components/temporal_capture.hpp"
 #include "training/dataset.hpp"
+#include "training/noise_infill.hpp"
 #include "training/strategies/mcmc.hpp"
 #include "training/trainer.hpp"
 #include "training/training_setup.hpp"
@@ -24159,6 +24165,505 @@ namespace lfs::vis {
         EXPECT_EQ(cancelled, 1);
         EXPECT_FALSE(viewer.hasPendingRenderWork());
         EXPECT_EQ(viewer.frame_state_.state(), FrameStateMachine::State::RendererDead);
+    }
+
+    class McpSceneExportTest : public VisualizerImplResetTest {
+    protected:
+        using TaskManager = gui::AsyncTaskManager;
+
+        static auto settledExport(TaskManager& tasks) {
+            tasks.settlePendingJobs();
+            return tasks.jobs_.update(tasks.export_state_.job);
+        }
+
+        static std::stop_token exportStopToken(TaskManager& tasks) {
+            return tasks.export_state_.thread->get_stop_token();
+        }
+
+        static lfs::Status startExport(TaskManager& tasks, const std::filesystem::path& path,
+                                       std::future<std::string>& completion, const int sh_degree = 0,
+                                       const core::ExportFormat format = core::ExportFormat::SOG,
+                                       const gui::SceneExportOptions& options = {.include_provenance = false}) {
+            std::promise<std::string> result;
+            completion = result.get_future();
+            return tasks.performMcpExport(format, path, {"source"}, sh_degree, options,
+                                          [result = std::move(result)](std::string error) mutable {
+                                              result.set_value(std::move(error));
+                                          });
+        }
+
+        static std::unique_ptr<core::SplatData> packedModel() {
+            constexpr std::size_t count = 32;
+            const auto base = lfs::test::licht::make_splat(count);
+            auto model = std::make_unique<core::SplatData>(
+                1, base->means().cuda(), base->sh0().cuda(),
+                core::Tensor::from_vector(std::vector<float>(count * 9, 0.125f),
+                                          {count, std::size_t{3}, std::size_t{3}}, core::Device::CUDA),
+                base->scaling_raw().cuda(), base->rotation_raw().cuda(), base->opacity_raw().cuda(), 1.0f);
+            model->set_active_sh_degree(1);
+            if (!model->apply_shN_value_quant() || !model->shN_value_quantized())
+                return nullptr;
+            return model;
+        }
+
+        static void expectPackedCoefficient(const core::SplatData& archived) {
+            const auto coefficients = archived.shN_canonical_cpu().contiguous();
+            ASSERT_TRUE(coefficients.is_valid());
+            ASSERT_GT(coefficients.numel(), 0);
+            EXPECT_NEAR(coefficients.ptr<float>()[0], 0.125f, 0.005f);
+        }
+
+        struct EncoderGate {
+            explicit EncoderGate(const std::filesystem::path& path, const std::string_view prefix = "SOG write: ")
+                : logger(core::Logger::get()),
+                  previous_level(logger.level()) {
+                logger.set_level(core::LogLevel::Info);
+                // The encoder logs after opening the temporary archive and before checking cancellation.
+                handler = logger.add_log_handler(
+                    [state = state, message = std::string(prefix) + core::path_to_utf8(path)](
+                        core::LogLevel, const core::SourceSite&, std::string_view text) {
+                        if (text != message)
+                            return;
+                        std::unique_lock lock(state->mutex);
+                        state->entered.release();
+                        state->changed.wait_for(lock, std::chrono::seconds(30), [&] { return state->resumed; });
+                    });
+            }
+
+            ~EncoderGate() {
+                resume();
+                logger.remove_log_handler(handler);
+                logger.set_level(previous_level);
+            }
+
+            bool waitUntilEntered() {
+                return state->entered.try_acquire_for(std::chrono::seconds(15));
+            }
+
+            void resume() {
+                {
+                    std::lock_guard lock(state->mutex);
+                    state->resumed = true;
+                }
+                state->changed.notify_one();
+            }
+
+        private:
+            struct State {
+                std::binary_semaphore entered{0};
+                std::mutex mutex;
+                std::condition_variable changed;
+                bool resumed = false;
+            };
+
+            std::shared_ptr<State> state = std::make_shared<State>();
+            core::Logger& logger;
+            core::LogLevel previous_level;
+            core::LogHandlerToken handler;
+        };
+    };
+
+    TEST_F(McpSceneExportTest, ConsecutiveExportsPublishReadableArchives) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        VisualizerImpl viewer(projectOptions());
+        auto& tasks = viewer.getGuiManager()->asyncTasks();
+        ASSERT_NE(viewer.getSceneManager()->getScene().addSplat("source", lfs::test::licht::make_splat(32)),
+                  core::NULL_NODE);
+        const auto first = temporary_.path / "first.sog";
+        const auto second = temporary_.path / "second.sog";
+        for (const auto& path : {first, second}) {
+            std::future<std::string> completion;
+            ASSERT_TRUE(startExport(tasks, path, completion));
+            ASSERT_EQ(completion.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+            EXPECT_EQ(completion.get(), "");
+            EXPECT_TRUE(std::filesystem::is_regular_file(path));
+        }
+        for (const auto& path : {first, second}) {
+            auto archived = io::load_sog(path);
+            ASSERT_TRUE(archived);
+            EXPECT_EQ(archived->size(), 32);
+        }
+    }
+
+    TEST_F(McpSceneExportTest, ManagedFormatsPublishReadableOutput) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        VisualizerImpl viewer(projectOptions());
+        auto& tasks = viewer.getGuiManager()->asyncTasks();
+        auto model = packedModel();
+        ASSERT_TRUE(model);
+        const auto reference_rad_path = temporary_.path / "reference.rad";
+        ASSERT_TRUE(io::save_rad(*model, {.output_path = reference_rad_path}));
+        const auto reference_rad = io::load_rad(reference_rad_path);
+        ASSERT_TRUE(reference_rad);
+        ASSERT_NE(viewer.getSceneManager()->getScene().addSplat("source", std::move(model)),
+                  core::NULL_NODE);
+
+        using core::ExportFormat;
+        const gui::SceneExportOptions options{.include_provenance = false, .lod_levels = 1};
+        const auto run = [&](const ExportFormat format, const std::filesystem::path& path) {
+            std::future<std::string> completion;
+            ASSERT_TRUE(startExport(tasks, path, completion, 1, format, options));
+            ASSERT_EQ(completion.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+            ASSERT_EQ(completion.get(), "");
+        };
+        const auto bundle = temporary_.path / "scene.ssog";
+        ASSERT_NO_FATAL_FAILURE(run(ExportFormat::SSOG, bundle));
+        const auto ssog = io::load_ssog(bundle);
+        ASSERT_TRUE(ssog);
+        EXPECT_EQ(ssog->size(), 32);
+        expectPackedCoefficient(*ssog);
+        const auto directory = temporary_.path / "streamed";
+        ASSERT_NO_FATAL_FAILURE(run(ExportFormat::SSOG, directory));
+        EXPECT_TRUE(io::validate_ssog(directory / "lod-meta.json"));
+
+        const auto spz_path = temporary_.path / "scene.spz";
+        ASSERT_NO_FATAL_FAILURE(run(ExportFormat::SPZ, spz_path));
+        const auto spz = io::load_spz(spz_path);
+        ASSERT_TRUE(spz);
+        EXPECT_EQ(spz->size(), 32);
+        expectPackedCoefficient(*spz);
+
+        const auto usd_path = temporary_.path / "scene.usdc";
+        ASSERT_NO_FATAL_FAILURE(run(ExportFormat::USD, usd_path));
+        const auto usd = io::load_usd(usd_path);
+        ASSERT_TRUE(usd);
+        EXPECT_EQ(usd->size(), 32);
+        expectPackedCoefficient(*usd);
+
+        const auto rad_path = temporary_.path / "scene.rad";
+        ASSERT_NO_FATAL_FAILURE(run(ExportFormat::RAD, rad_path));
+        const auto rad = io::load_rad(rad_path);
+        ASSERT_TRUE(rad);
+        ASSERT_TRUE(rad->lod_tree && rad->lod_tree->has_tree());
+        EXPECT_EQ(std::ranges::count(rad->lod_tree->child_count, 0), 32);
+        const auto rad_sh = rad->shN_canonical_cpu();
+        const auto reference_rad_sh = reference_rad->shN_canonical_cpu();
+        ASSERT_EQ(rad_sh.numel(), reference_rad_sh.numel());
+        ASSERT_GT(rad_sh.numel(), 0);
+        EXPECT_NEAR(rad_sh.ptr<float>()[0], reference_rad_sh.ptr<float>()[0], 0.005f);
+
+        const auto html_path = temporary_.path / "scene.html";
+        ASSERT_NO_FATAL_FAILURE(run(ExportFormat::HTML_VIEWER, html_path));
+        std::ifstream html(html_path, std::ios::binary);
+        ASSERT_TRUE(html);
+        const std::string document{std::istreambuf_iterator<char>(html), std::istreambuf_iterator<char>()};
+        EXPECT_NE(document.find("data:application/octet-stream;base64,"), std::string::npos);
+
+        auto& scene = viewer.getSceneManager()->getScene();
+        const auto lod_rows = rad->size();
+        auto lod_model = std::make_unique<core::SplatData>(rad->to(core::Device::CPU));
+        lod_model->lod_tree = std::make_unique<core::SplatLodTree>(*rad->lod_tree);
+        scene.removeNode("source");
+        ASSERT_NE(scene.addSplat("source", std::move(lod_model)), core::NULL_NODE);
+        const auto rad_copy_path = temporary_.path / "copied.rad";
+        ASSERT_NO_FATAL_FAILURE(run(ExportFormat::RAD, rad_copy_path));
+        const auto rad_copy = io::load_rad(rad_copy_path);
+        ASSERT_TRUE(rad_copy);
+        EXPECT_EQ(rad_copy->size(), lod_rows);
+        ASSERT_TRUE(rad_copy->lod_tree);
+        EXPECT_EQ(rad_copy->lod_tree->child_count, rad->lod_tree->child_count);
+
+        const auto flat_path = temporary_.path / "flattened.spz";
+        ASSERT_NO_FATAL_FAILURE(run(ExportFormat::SPZ, flat_path));
+        const auto flat = io::load_spz(flat_path);
+        ASSERT_TRUE(flat);
+        EXPECT_EQ(flat->size(), 32);
+    }
+
+    TEST_F(McpSceneExportTest, FloatShSnapshotsPreserveSceneExportSemantics) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        using namespace core;
+        struct Case {
+            const char* name;
+            bool deleted = false;
+            bool multiple = false;
+            bool translated = false;
+            bool rotated = false;
+            bool noise = false;
+            int degree = 3;
+            int active_degree = 3;
+            bool mcp = true;
+            int rows = 32;
+            ExportFormat format = ExportFormat::SPZ;
+        };
+        for (const auto& test : {Case{.name = "deleted", .deleted = true, .rows = 31},
+                                 Case{.name = "merge", .multiple = true, .rows = 64},
+                                 Case{.name = "translation", .translated = true},
+                                 Case{.name = "rotation", .rotated = true},
+                                 Case{.name = "clamp", .degree = 1},
+                                 Case{.name = "active_below_maximum", .active_degree = 1},
+                                 Case{.name = "mcp_explicit_limit", .degree = 2, .active_degree = 1},
+                                 Case{.name = "ssog_host_float_sh", .format = ExportFormat::SSOG},
+                                 Case{.name = "gui_active_below_maximum", .active_degree = 1, .mcp = false},
+                                 Case{.name = "uncapped", .degree = -1, .active_degree = 1},
+                                 Case{.name = "noise", .noise = true, .rows = 29}}) {
+            SCOPED_TRACE(test.name);
+            VisualizerImpl viewer(projectOptions());
+            auto& scene = viewer.getSceneManager()->getScene();
+            const auto coefficient = [&](const size_t index) {
+                return test.format == ExportFormat::SSOG ? (static_cast<float>(index) - 22.0f) / 64.0f : 0.125f;
+            };
+            const auto make_model = [&] {
+                constexpr size_t count = 32;
+                const auto base = lfs::test::licht::make_splat(count);
+                std::vector<float> sh(count * 45);
+                for (size_t i = 0; i < sh.size(); ++i)
+                    sh[i] = coefficient(i % 45);
+                auto model = std::make_unique<SplatData>(
+                    3, base->means().cuda(), base->sh0().cuda(),
+                    Tensor::from_vector(sh,
+                                        {count, size_t{15}, size_t{3}}, Device::CUDA),
+                    base->scaling_raw().cuda(), base->rotation_raw().cuda(), base->opacity_raw().cuda(), 1.0f);
+                model->set_active_sh_degree(3);
+                return model;
+            };
+            auto model = make_model();
+            model->set_active_sh_degree(test.active_degree);
+            ASSERT_EQ(model->shN_raw().dtype(), DataType::Float32);
+            if (test.deleted) {
+                std::vector<bool> mask(32, false);
+                mask[0] = true;
+                model->soft_delete(Tensor::from_vector(mask, {32}, Device::CUDA));
+            }
+            if (test.noise) {
+                model->opacity_raw().slice(0, 0, 3).fill_(lfs::training::kShownNoiseOpacity);
+                model->set_frozen_ranges({{0, 3}});
+            }
+            const auto id = scene.addSplat("source", std::move(model));
+            ASSERT_NE(id, NULL_NODE);
+            if (test.translated)
+                scene.setNodeTransform(id, glm::translate(glm::mat4(1), glm::vec3(2, 0, 0)));
+            if (test.rotated)
+                scene.setNodeTransform(id, glm::rotate(glm::mat4(1), 0.5f, glm::vec3(0, 1, 0)));
+
+            std::vector<std::string> nodes{"source"};
+            if (test.multiple) {
+                ASSERT_NE(scene.addSplat("second", make_model()), NULL_NODE);
+                nodes.emplace_back("second");
+            }
+            const auto path = temporary_.path / (std::string(test.name) + (test.format == ExportFormat::SSOG ? ".ssog" : ".spz"));
+            std::promise<std::string> completion;
+            auto finished = completion.get_future();
+            auto& tasks = viewer.getGuiManager()->asyncTasks();
+            const gui::SceneExportOptions options{.include_provenance = false, .lod_levels = 1};
+            auto on_complete = [completion = std::move(completion)](std::string error) mutable {
+                completion.set_value(std::move(error));
+            };
+            const auto admitted = test.mcp
+                                      ? tasks.performMcpExport(test.format, path, nodes, test.degree, options, std::move(on_complete))
+                                      : tasks.performExport(test.format, path, nodes, test.degree, options, std::move(on_complete));
+            ASSERT_TRUE(admitted);
+            ASSERT_EQ(finished.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+            ASSERT_EQ(finished.get(), "");
+            const auto verify = [&](const auto& exported) {
+                ASSERT_TRUE(exported);
+                EXPECT_EQ(exported->size(), test.rows);
+                const int degree = test.degree < 0 ? 3 : std::min(test.degree, test.mcp ? 3 : test.active_degree);
+                EXPECT_EQ(exported->get_max_sh_degree(), degree);
+                if (test.format == ExportFormat::SSOG) {
+                    const auto decoded = exported->shN_canonical_cpu().contiguous();
+                    const auto stride = static_cast<size_t>(3 * ((degree + 1) * (degree + 1) - 1));
+                    ASSERT_EQ(decoded.numel(), static_cast<size_t>(test.rows) * stride);
+                    for (size_t i = 0; i < decoded.numel(); ++i)
+                        EXPECT_NEAR(decoded.ptr<float>()[i], coefficient(i % stride), 0.007f) << "Coefficient " << i;
+                } else if (!test.rotated) {
+                    expectPackedCoefficient(*exported);
+                }
+            };
+            if (test.format == ExportFormat::SSOG)
+                verify(io::load_ssog(path));
+            else
+                verify(io::load_spz(path));
+        }
+    }
+
+    TEST_F(McpSceneExportTest, FloatShSnapshotsMatchDirectWriters) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        using namespace core;
+        constexpr size_t count = 32;
+        constexpr size_t coefficients = 45;
+        const auto base = lfs::test::licht::make_splat(count);
+        std::vector<float> sh(count * coefficients);
+        for (size_t i = 0; i < sh.size(); ++i)
+            sh[i] = (static_cast<float>(i % coefficients) - 22.0f) / 64.0f;
+        auto model = std::make_unique<SplatData>(
+            3, base->means().cuda(), base->sh0().cuda(),
+            Tensor::from_vector(sh, {count, size_t{15}, size_t{3}}, Device::CUDA),
+            base->scaling_raw().cuda(), base->rotation_raw().cuda(), base->opacity_raw().cuda(), 1.0f);
+        model->set_active_sh_degree(3);
+        ASSERT_EQ(model->shN_raw().dtype(), DataType::Float32);
+
+        VisualizerImpl viewer(projectOptions());
+        auto& tasks = viewer.getGuiManager()->asyncTasks();
+        auto& scene = viewer.getSceneManager()->getScene();
+        const auto* const direct_source = model.get();
+        ASSERT_NE(scene.addSplat("source", std::move(model)), NULL_NODE);
+        const gui::SceneExportOptions options{.include_provenance = false};
+        const auto verify = [&](const ExportFormat format, const std::string& extension, auto save, auto load) {
+            SCOPED_TRACE(extension);
+            const auto reference_path = temporary_.path / ("direct" + extension);
+            const auto snapshot_path = temporary_.path / ("snapshot" + extension);
+            ASSERT_TRUE(save(*direct_source, reference_path));
+            std::future<std::string> completion;
+            ASSERT_TRUE(startExport(tasks, snapshot_path, completion, 3, format, options));
+            ASSERT_EQ(completion.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+            ASSERT_EQ(completion.get(), "");
+            const auto reference = load(reference_path);
+            const auto snapshot = load(snapshot_path);
+            ASSERT_TRUE(reference);
+            ASSERT_TRUE(snapshot);
+            EXPECT_EQ(reference->get_max_sh_degree(), 3);
+            EXPECT_EQ(snapshot->get_max_sh_degree(), 3);
+            const auto expected = reference->shN_canonical_cpu().contiguous();
+            const auto actual = snapshot->shN_canonical_cpu().contiguous();
+            if (format == ExportFormat::RAD) {
+                ASSERT_TRUE(reference->lod_tree);
+                ASSERT_TRUE(snapshot->lod_tree);
+                EXPECT_EQ(std::ranges::count(reference->lod_tree->child_count, 0), count);
+                EXPECT_EQ(snapshot->lod_tree->child_count, reference->lod_tree->child_count);
+                ASSERT_EQ(expected.numel(), reference->size() * coefficients);
+            } else {
+                ASSERT_EQ(expected.numel(), count * coefficients);
+            }
+            ASSERT_EQ(actual.numel(), expected.numel());
+            for (size_t i = 0; i < actual.numel(); ++i)
+                EXPECT_NEAR(actual.ptr<float>()[i], expected.ptr<float>()[i], 0.007f) << "Coefficient " << i;
+        };
+        ASSERT_NO_FATAL_FAILURE(verify(ExportFormat::SOG, ".sog", [](const auto& data, const auto& path) { return io::save_sog(data, {.output_path = path, .kmeans_iterations = 10}); }, [](const auto& path) { return io::load_sog(path); }));
+        ASSERT_NO_FATAL_FAILURE(verify(ExportFormat::SPZ, ".spz", [](const auto& data, const auto& path) { return io::save_spz(data, {.output_path = path}); }, [](const auto& path) { return io::load_spz(path); }));
+        ASSERT_NO_FATAL_FAILURE(verify(ExportFormat::USD, ".usdc", [](const auto& data, const auto& path) { return io::save_usd(data, {.output_path = path}); }, [](const auto& path) { return io::load_usd(path); }));
+        ASSERT_NO_FATAL_FAILURE(verify(ExportFormat::RAD, ".rad", [](const auto& data, const auto& path) { return io::save_rad(data, {.output_path = path}); }, [](const auto& path) { return io::load_rad(path); }));
+    }
+
+    TEST_F(McpSceneExportTest, InvalidExtensionReportsTheRequestError) {
+        VisualizerImpl viewer(projectOptions());
+        auto& tasks = viewer.getGuiManager()->asyncTasks();
+        ASSERT_NE(viewer.getSceneManager()->getScene().addSplat("source", lfs::test::licht::make_splat(32)),
+                  core::NULL_NODE);
+        const auto output = temporary_.path / "exports";
+        ASSERT_TRUE(std::filesystem::create_directory(output));
+        std::future<std::string> completion;
+        const auto admission = startExport(tasks, output / "wrong.sog", completion, 0, core::ExportFormat::SPZ);
+        ASSERT_FALSE(admission);
+        EXPECT_EQ(admission.error().code(), lfs::ErrorCode::InvalidArgument);
+        EXPECT_FALSE(admission.error().user_message().empty());
+        EXPECT_EQ(tasks.getExportError(), admission.error().user_message());
+        EXPECT_FALSE(tasks.isExporting());
+        EXPECT_TRUE(std::filesystem::is_empty(output));
+    }
+
+    TEST_F(McpSceneExportTest, GuiExportRemainsSuccessfulAfterPublicationAndLateCancel) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        VisualizerImpl viewer(projectOptions());
+        auto& tasks = viewer.getGuiManager()->asyncTasks();
+        auto& scene = viewer.getSceneManager()->getScene();
+        ASSERT_NE(scene.addSplat("source", lfs::test::licht::make_splat(32)), core::NULL_NODE);
+        const auto path = temporary_.path / "late-cancel.spz";
+        EncoderGate published(path, "Export completed: ");
+        ASSERT_TRUE(tasks.performExport(core::ExportFormat::SPZ, path, {"source"}, 0));
+        scene.removeNode("source");
+        ASSERT_TRUE(published.waitUntilEntered());
+        ASSERT_TRUE(std::filesystem::is_regular_file(path));
+        tasks.cancelExport();
+        published.resume();
+        tasks.shutdownExport();
+        const auto job = settledExport(tasks);
+        ASSERT_TRUE(job);
+        EXPECT_EQ(job->status, JobStatus::Completed);
+        const auto spz = io::load_spz(path);
+        ASSERT_TRUE(spz);
+        EXPECT_EQ(spz->size(), 32);
+    }
+
+    TEST_F(McpSceneExportTest, RejectsConcurrentExportAndCancelsActiveArchive) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        VisualizerImpl viewer(projectOptions());
+        auto& tasks = viewer.getGuiManager()->asyncTasks();
+        ASSERT_NE(viewer.getSceneManager()->getScene().addSplat("source", lfs::test::licht::make_splat(32)),
+                  core::NULL_NODE);
+        const auto output = temporary_.path / "exports";
+        ASSERT_TRUE(std::filesystem::create_directory(output));
+        const auto active = output / "active.sog";
+        EncoderGate gate(active);
+        std::future<std::string> completion;
+        ASSERT_TRUE(startExport(tasks, active, completion));
+        ASSERT_TRUE(gate.waitUntilEntered());
+        ASSERT_TRUE(tasks.isExporting());
+        std::future<std::string> rejected;
+        const auto rejection = startExport(tasks, output / "rejected.spz", rejected, 0, core::ExportFormat::SPZ);
+        ASSERT_FALSE(rejection);
+        EXPECT_EQ(rejection.error().user_message(), "Wait for the current export to finish");
+        EXPECT_TRUE(tasks.isExporting());
+        tasks.cancelExport();
+        gate.resume();
+        ASSERT_EQ(completion.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+        EXPECT_EQ(completion.get(), "Export cancelled by user");
+        EXPECT_TRUE(std::filesystem::is_empty(output));
+    }
+
+    TEST_F(McpSceneExportTest, PackedShSnapshotSurvivesSourceRemoval) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        VisualizerImpl viewer(projectOptions());
+        auto& tasks = viewer.getGuiManager()->asyncTasks();
+        auto& scene = viewer.getSceneManager()->getScene();
+        constexpr std::size_t count = 32;
+        auto model = packedModel();
+        ASSERT_TRUE(model);
+        ASSERT_NE(scene.addSplat("source", std::move(model)), core::NULL_NODE);
+
+        const auto path = temporary_.path / "packed.sog";
+        EncoderGate gate(path);
+        std::future<std::string> completion;
+        ASSERT_TRUE(startExport(tasks, path, completion, 1));
+        ASSERT_TRUE(gate.waitUntilEntered());
+        scene.removeNode("source");
+        ASSERT_EQ(scene.getNodeIdByName("source"), core::NULL_NODE);
+        gate.resume();
+        ASSERT_EQ(completion.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+        ASSERT_EQ(completion.get(), "");
+        auto archived = io::load_sog(path);
+        ASSERT_TRUE(archived);
+        EXPECT_EQ(archived->size(), count);
+        const auto coefficients = archived->shN_canonical_cpu().contiguous();
+        ASSERT_TRUE(coefficients.is_valid());
+        ASSERT_EQ(coefficients.numel(), count * 9);
+        EXPECT_NEAR(coefficients.ptr<float>()[0], 0.125f, 0.005f);
+    }
+
+    TEST_F(McpSceneExportTest, ShutdownCancelsAndDrainsActiveArchive) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        VisualizerImpl viewer(projectOptions());
+        auto& tasks = viewer.getGuiManager()->asyncTasks();
+        ASSERT_NE(viewer.getSceneManager()->getScene().addSplat("source", lfs::test::licht::make_splat(32)),
+                  core::NULL_NODE);
+        const auto output = temporary_.path / "exports";
+        ASSERT_TRUE(std::filesystem::create_directory(output));
+        const auto path = output / "shutdown.sog";
+        EncoderGate gate(path);
+        std::future<std::string> completion;
+        ASSERT_TRUE(startExport(tasks, path, completion));
+        ASSERT_TRUE(gate.waitUntilEntered());
+        ASSERT_TRUE(tasks.isExporting());
+        std::stop_callback unblock_encoder(exportStopToken(tasks), [&] { gate.resume(); });
+        bool shutdown_callback_called = false;
+        viewer.setShutdownRequestedCallback([&] {
+            shutdown_callback_called = true;
+            EXPECT_EQ(completion.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+        });
+        viewer.beginShutdown();
+        viewer.setShutdownRequestedCallback({});
+        EXPECT_TRUE(shutdown_callback_called);
+        ASSERT_EQ(completion.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+        EXPECT_EQ(completion.get(), "Export cancelled by user");
+        EXPECT_TRUE(std::filesystem::is_empty(output));
     }
 
     TEST_F(VisualizerImplResetTest, AprilTagJobRequestOwnsCompletionAcrossRestart) {

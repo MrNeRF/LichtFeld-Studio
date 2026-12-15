@@ -5685,8 +5685,7 @@ namespace lfs::core {
         }
 
         const auto storage_degree = [sh_degree_limit](const lfs::core::SplatData& model) {
-            return sh_degree_limit < 0 ? model.get_max_sh_degree()
-                                       : std::min({sh_degree_limit, model.get_active_sh_degree(), model.get_max_sh_degree()});
+            return model.sh_degree_for_export(sh_degree_limit);
         };
         const auto limit_degree = [sh_degree_limit, &storage_degree](std::unique_ptr<lfs::core::SplatData> result) {
             if (result && sh_degree_limit >= 0) {

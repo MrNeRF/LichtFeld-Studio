@@ -331,6 +331,7 @@ namespace lfs::vis {
         friend class project::ProjectLifecycle;
         friend class CollisionProjectOpenTest;
         friend void installSessionTestInputController(VisualizerImpl& viewer);
+        friend class McpSceneExportTest_ShutdownCancelsAndDrainsActiveArchive_Test;
         friend class VisualizerImplResetTest_AprilTagJobShutdownSettlesPendingRequestWaiter_Test;
         friend class VisualizerImplResetTest_DirectSplatLoadRejectsActiveTrainingWithoutConsent_Test;
         friend class VisualizerImplResetTest_DirectSplatLoadWithoutActiveTrainingStillReplacesScene_Test;

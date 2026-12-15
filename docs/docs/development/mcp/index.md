@@ -96,4 +96,4 @@ When a tool can block or keep running, use the runtime APIs instead of sleeping:
 - Do not guess operator ids or modal event shapes.
 - Do not scan the entire source tree before checking `resources/list`, `tools/list`, and the bootstrap resources.
 - Do not poll blindly when `runtime_job_wait` or `runtime_events_tail` can tell you what changed.
-- Do not assume exports are asynchronous in the current GUI implementation.
+- Use a separate status or cancellation request when a managed scene export is in progress.

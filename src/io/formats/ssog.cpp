@@ -420,7 +420,9 @@ namespace lfs::io {
                     };
                     device_means = borrow_cuda(s.means());
                     device_sh0 = borrow_cuda(s.sh0());
-                    device_shN = borrow_cuda(s.shN_canonical());
+                    device_shN = borrow_cuda(s.shN_raw().device() == Device::CPU
+                                                 ? s.shN_canonical_cpu()
+                                                 : s.shN_canonical());
                     device_scaling = borrow_cuda(s.scaling_raw());
                     device_rotation = borrow_cuda(s.rotation_raw());
                     device_opacity = borrow_cuda(s.opacity_raw());

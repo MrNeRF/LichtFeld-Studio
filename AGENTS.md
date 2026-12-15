@@ -35,7 +35,7 @@ Pull narrower resources only when needed:
 - For long-running operations, pair the mutating call with `runtime_job_describe`, `runtime_job_wait`, or `runtime_events_tail` instead of sleeping.
 - Do not guess operator ids, menu paths, panel ids, or UI tool ids. Read `operators/registry`, `ui/tools`, or `ui/menus` first.
 - After selection writes, confirm with `selection_get` or `lichtfeld://selection/current`.
-- Scene exports are synchronous in the current GUI implementation. `scene_export_status` reports idle semantics and `scene_export_cancel` cannot stop an export once started.
+- SOG, SSOG, SPZ, USD, HTML, and RAD use the managed GUI export worker and wait for completion. Call `scene_export_status` or `scene_export_cancel` in a separate request while an export runs.
 - `editor_run` can wait inline. For longer scripts, use `editor_is_running`, `editor_wait`, and `editor_get_output`.
 
 ## Important Runtime Job IDs

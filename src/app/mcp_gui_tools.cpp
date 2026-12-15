@@ -50,7 +50,6 @@
 #include "visualizer/core/editor_context.hpp"
 #include "visualizer/core/services.hpp"
 #include "visualizer/gui/editor/python_editor.hpp"
-#include "visualizer/gui/html_viewer_export.hpp"
 #include "visualizer/gui/panels/python_console_panel.hpp"
 #include "visualizer/gui/string_keys.hpp"
 #include "visualizer/gui_capabilities.hpp"
@@ -1940,13 +1939,68 @@ namespace lfs::app {
             return result;
         }
 
+        std::optional<std::string> export_sh_clamp_warning(const std::optional<int> requested, const int effective) {
+            if (requested && effective != *requested)
+                return LOCF(lichtfeld::Strings::Runtime::EXPORT_SH_DEGREE_CLAMPED, effective);
+            return std::nullopt;
+        }
+
+        json perform_managed_scene_export(vis::VisualizerImpl* viewer_impl, const json& args,
+                                          core::ExportFormat format, std::string_view format_name,
+                                          vis::gui::SceneExportOptions options = {}) {
+            const std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
+            const auto sh_degree = requested_export_sh_degree(args);
+            options.include_provenance = args.value("include_provenance", true);
+
+            auto completion = std::make_shared<std::promise<std::string>>();
+            auto finished = completion->get_future();
+            auto admitted = post_and_wait(viewer_impl, [viewer_impl, args, path, sh_degree, format, format_name, options, completion = std::move(completion)]() -> json {
+                auto* const scene_manager = viewer_impl->getSceneManager();
+                auto* const gui = viewer_impl->getGuiManager();
+                if (!scene_manager || !gui)
+                    return json{{"error", "Scene manager not initialized"}};
+                auto& exports = gui->asyncTasks();
+                auto node_names = resolve_export_nodes(*scene_manager, args);
+                if (!node_names)
+                    return json{{"error", node_names.error()}};
+
+                int max_sh_degree = 3;
+                for (const auto& name : *node_names) {
+                    if (const auto* node = scene_manager->getScene().getNode(name);
+                        node && node->type == core::NodeType::SPLAT && node->model)
+                        max_sh_degree = std::min(max_sh_degree, node->model->get_max_sh_degree());
+                }
+                const int degree = std::clamp(sh_degree.value_or(max_sh_degree), 0, max_sh_degree);
+                auto on_complete = [completion](std::string error) { completion->set_value(std::move(error)); };
+                if (auto admission = exports.performMcpExport(format, path, *node_names, degree, options, std::move(on_complete)); !admission)
+                    return json{{"error", std::string(admission.error().user_message())}};
+                return with_scene_export_warning(json{
+                                                     {"success", true},
+                                                     {"started", false},
+                                                     {"completed", true},
+                                                     {"format", format_name},
+                                                     {"path", core::path_to_utf8(path)},
+                                                     {"nodes", *node_names},
+                                                 },
+                                                 format, path, export_sh_clamp_warning(sh_degree, degree));
+            });
+            if (admitted.contains("error"))
+                return admitted;
+            try {
+                if (auto error = finished.get(); !error.empty())
+                    return json{{"error", std::move(error)}};
+            } catch (const std::future_error& error) {
+                return json{{"error", error.what()}};
+            }
+            return admitted;
+        }
+
         std::expected<std::optional<std::string>, std::string> export_scene_nodes(const vis::SceneManager& scene_manager,
                                                                                   const std::vector<std::string>& node_names,
                                                                                   const core::ExportFormat format,
                                                                                   const std::filesystem::path& path,
                                                                                   const std::optional<int> sh_degree,
-                                                                                  const bool include_provenance = true,
-                                                                                  io::SsogSaveOptions ssog_options = {}) {
+                                                                                  const bool include_provenance = true) {
             if (auto reason = scene_manager.temporalSplatExportError(format, node_names); !reason.empty())
                 return std::unexpected(std::move(reason));
             if (core::scene_export_path_status(format, path) == core::SceneExportPathStatus::Conflict)
@@ -1994,7 +2048,6 @@ namespace lfs::app {
                                 })->first->get_max_sh_degree();
             }
             const int effective_sh_degree = std::clamp(sh_degree.value_or(max_sh_degree), 0, max_sh_degree);
-            const bool sh_degree_was_clamped = sh_degree && effective_sh_degree != *sh_degree;
 
             auto merged = core::Scene::mergeSplatsWithTransforms(splats, borrow_plan.storage_mode);
             if (!merged)
@@ -2022,61 +2075,16 @@ namespace lfs::app {
                     return std::unexpected(result.error().message);
                 break;
             }
-            case core::ExportFormat::SOG: {
-                if (auto result = io::save_sog(*merged, io::SogSaveOptions{.output_path = path, .kmeans_iterations = 10, .provenance = stamp}); !result)
-                    return std::unexpected(result.error().message);
-                break;
-            }
-            case core::ExportFormat::SSOG: {
-                ssog_options.output_path = path;
-                ssog_options.provenance = stamp;
-                if (auto result = io::save_ssog(*merged, ssog_options); !result)
-                    return std::unexpected(result.error().message);
-                break;
-            }
-            case core::ExportFormat::SPZ: {
-                if (auto result = io::save_spz(*merged, io::SpzSaveOptions{.output_path = path, .provenance = stamp}); !result)
-                    return std::unexpected(result.error().message);
-                break;
-            }
-            case core::ExportFormat::HTML_VIEWER: {
-                const auto bg_color = vis::gui::resolve_html_export_background_color();
-                if (auto result = vis::gui::export_html_viewer(*merged, vis::gui::HtmlViewerExportOptions{
-                                                                            .output_path = path,
-                                                                            .provenance = stamp,
-                                                                            .background_color = bg_color});
-                    !result)
-                    return std::unexpected(result.error());
-                break;
-            }
-            case core::ExportFormat::USD: {
-                if (auto result = io::save_usd(*merged, io::UsdSaveOptions{.output_path = path, .provenance = stamp}); !result)
-                    return std::unexpected(result.error().message);
-                break;
-            }
             case core::ExportFormat::NUREC_USDZ: {
                 if (auto result = io::save_nurec_usdz(*merged, io::NurecUsdzSaveOptions{.output_path = path, .provenance = stamp}); !result)
                     return std::unexpected(result.error().message);
                 break;
             }
-            case core::ExportFormat::RAD: {
-                if (auto result = io::save_rad(*merged, io::RadSaveOptions{.output_path = path, .provenance = stamp}); !result)
-                    return std::unexpected(result.error().message);
-                break;
-            }
-            case core::ExportFormat::COLMAP:
-                return std::unexpected("COLMAP export uses scene_export_colmap");
-            case core::ExportFormat::GALLERY_SCENE:
-            case core::ExportFormat::GALLERY_SOG:
-            case core::ExportFormat::GALLERY_SSOG:
-            case core::ExportFormat::GALLERY_SPZ:
-                return std::unexpected("Use prepare_gallery_scene() to prepare a gallery upload.");
+            default:
+                return std::unexpected("Unsupported synchronous scene export format");
             }
 
-            if (sh_degree_was_clamped)
-                return std::optional<std::string>{LOCF(lichtfeld::Strings::Runtime::EXPORT_SH_DEGREE_CLAMPED,
-                                                       effective_sh_degree)};
-            return std::optional<std::string>{};
+            return export_sh_clamp_warning(sh_degree, effective_sh_degree);
         }
 
         io::ColmapWriteFormat parse_colmap_write_format(const std::string& value) {
@@ -4300,7 +4308,7 @@ namespace lfs::app {
         registry.register_tool(
             McpTool{
                 .name = "scene.export_sog",
-                .description = "Start an asynchronous export of one or more scene nodes to SOG",
+                .description = "Export scene nodes to SOG and return when the file is written",
                 .input_schema = {
                     .type = "object",
                     .properties = json{
@@ -4313,39 +4321,13 @@ namespace lfs::app {
                         {"include_provenance", json{{"type", "boolean"}, {"description", "When true (default), write a full provenance stamp; when false, write a minimal build stamp (app version + build commit)"}}}},
                     .required = {"path"}}},
             [viewer_impl](const json& args) -> json {
-                const std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
-                const auto sh_degree = requested_export_sh_degree(args);
-                const bool include_provenance = args.value("include_provenance", true);
-
-                return post_and_wait(viewer_impl, [viewer_impl, args, path, sh_degree, include_provenance]() -> json {
-                    auto* const scene_manager = viewer_impl->getSceneManager();
-                    if (!scene_manager)
-                        return json{{"error", "Scene manager not initialized"}};
-
-                    auto node_names = resolve_export_nodes(*scene_manager, args);
-                    if (!node_names)
-                        return json{{"error", node_names.error()}};
-
-                    auto export_result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::SOG, path, sh_degree, include_provenance);
-                    if (!export_result)
-                        return json{{"error", export_result.error()}};
-
-                    return with_scene_export_warning(json{
-                                                         {"success", true},
-                                                         {"started", false},
-                                                         {"completed", true},
-                                                         {"format", "sog"},
-                                                         {"path", core::path_to_utf8(path)},
-                                                         {"nodes", *node_names},
-                                                     },
-                                                     core::ExportFormat::SOG, path, *export_result);
-                });
+                return perform_managed_scene_export(viewer_impl, args, core::ExportFormat::SOG, "sog");
             });
 
         registry.register_tool(
             McpTool{
                 .name = "scene.export_ssog",
-                .description = "Export scene nodes synchronously to a PlayCanvas multi-LOD SSOG bundle or directory",
+                .description = "Export scene nodes to a PlayCanvas multi-LOD SSOG bundle or directory and return when published",
                 .input_schema = {
                     .type = "object",
                     .properties = json{
@@ -4365,49 +4347,20 @@ namespace lfs::app {
                         {"include_provenance", json{{"type", "boolean"}, {"description", "When true (default), write a full provenance stamp; when false, write a minimal build stamp (app version + build commit)"}}}},
                     .required = {"path"}}},
             [viewer_impl](const json& args) -> json {
-                const std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
-                const auto sh_degree = requested_export_sh_degree(args);
-                const bool include_provenance = args.value("include_provenance", true);
-
-                return post_and_wait(viewer_impl, [viewer_impl, args, path, sh_degree, include_provenance]() -> json {
-                    auto* const scene_manager = viewer_impl->getSceneManager();
-                    if (!scene_manager)
-                        return json{{"error", "Scene manager not initialized"}};
-
-                    auto node_names = resolve_export_nodes(*scene_manager, args);
-                    if (!node_names)
-                        return json{{"error", node_names.error()}};
-
-                    io::SsogSaveOptions options;
-                    options.lod_levels = args.value("lod_levels", 4);
-                    options.lod_ratio = args.value("lod_ratio", 0.5f);
-                    options.chunk_count_k = args.value("chunk_count_k", 512);
-                    options.chunk_extent = args.value("chunk_extent", 16.0f);
-                    options.chunk_min_k = args.value("chunk_min_k", 8);
-                    options.kmeans_iterations = args.value("kmeans_iterations", 10);
-                    if (!options.validate())
-                        return json{{"error", "Invalid SSOG export options"}};
-
-                    auto export_result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::SSOG, path, sh_degree, include_provenance, options);
-                    if (!export_result)
-                        return json{{"error", export_result.error()}};
-
-                    return with_scene_export_warning(json{
-                                                         {"success", true},
-                                                         {"started", false},
-                                                         {"completed", true},
-                                                         {"format", "ssog"},
-                                                         {"path", core::path_to_utf8(path)},
-                                                         {"nodes", *node_names},
-                                                     },
-                                                     core::ExportFormat::SSOG, path, *export_result);
-                });
+                vis::gui::SceneExportOptions options;
+                options.lod_levels = args.value("lod_levels", options.lod_levels);
+                options.lod_ratio = args.value("lod_ratio", options.lod_ratio);
+                options.chunk_count_k = args.value("chunk_count_k", options.chunk_count_k);
+                options.chunk_extent = args.value("chunk_extent", options.chunk_extent);
+                options.chunk_min_k = args.value("chunk_min_k", options.chunk_min_k);
+                options.kmeans_iterations = args.value("kmeans_iterations", options.kmeans_iterations);
+                return perform_managed_scene_export(viewer_impl, args, core::ExportFormat::SSOG, "ssog", options);
             });
 
         registry.register_tool(
             McpTool{
                 .name = "scene.export_spz",
-                .description = "Start an asynchronous export of one or more scene nodes to SPZ",
+                .description = "Export scene nodes to SPZ and return when the file is written",
                 .input_schema = {
                     .type = "object",
                     .properties = json{
@@ -4420,39 +4373,13 @@ namespace lfs::app {
                         {"include_provenance", json{{"type", "boolean"}, {"description", "When true (default), write a full provenance stamp; when false, write a minimal build stamp (app version + build commit)"}}}},
                     .required = {"path"}}},
             [viewer_impl](const json& args) -> json {
-                const std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
-                const auto sh_degree = requested_export_sh_degree(args);
-                const bool include_provenance = args.value("include_provenance", true);
-
-                return post_and_wait(viewer_impl, [viewer_impl, args, path, sh_degree, include_provenance]() -> json {
-                    auto* const scene_manager = viewer_impl->getSceneManager();
-                    if (!scene_manager)
-                        return json{{"error", "Scene manager not initialized"}};
-
-                    auto node_names = resolve_export_nodes(*scene_manager, args);
-                    if (!node_names)
-                        return json{{"error", node_names.error()}};
-
-                    auto export_result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::SPZ, path, sh_degree, include_provenance);
-                    if (!export_result)
-                        return json{{"error", export_result.error()}};
-
-                    return with_scene_export_warning(json{
-                                                         {"success", true},
-                                                         {"started", false},
-                                                         {"completed", true},
-                                                         {"format", "spz"},
-                                                         {"path", core::path_to_utf8(path)},
-                                                         {"nodes", *node_names},
-                                                     },
-                                                     core::ExportFormat::SPZ, path, *export_result);
-                });
+                return perform_managed_scene_export(viewer_impl, args, core::ExportFormat::SPZ, "spz");
             });
 
         registry.register_tool(
             McpTool{
                 .name = "scene.export_usd",
-                .description = "Start an asynchronous export of one or more scene nodes to USD",
+                .description = "Export scene nodes to USD and return when the file is written",
                 .input_schema = {
                     .type = "object",
                     .properties = json{
@@ -4465,33 +4392,7 @@ namespace lfs::app {
                         {"include_provenance", json{{"type", "boolean"}, {"description", "When true (default), write a full provenance stamp; when false, write a minimal build stamp (app version + build commit)"}}}},
                     .required = {"path"}}},
             [viewer_impl](const json& args) -> json {
-                const std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
-                const auto sh_degree = requested_export_sh_degree(args);
-                const bool include_provenance = args.value("include_provenance", true);
-
-                return post_and_wait(viewer_impl, [viewer_impl, args, path, sh_degree, include_provenance]() -> json {
-                    auto* const scene_manager = viewer_impl->getSceneManager();
-                    if (!scene_manager)
-                        return json{{"error", "Scene manager not initialized"}};
-
-                    auto node_names = resolve_export_nodes(*scene_manager, args);
-                    if (!node_names)
-                        return json{{"error", node_names.error()}};
-
-                    auto export_result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::USD, path, sh_degree, include_provenance);
-                    if (!export_result)
-                        return json{{"error", export_result.error()}};
-
-                    return with_scene_export_warning(json{
-                                                         {"success", true},
-                                                         {"started", false},
-                                                         {"completed", true},
-                                                         {"format", "usd"},
-                                                         {"path", core::path_to_utf8(path)},
-                                                         {"nodes", *node_names},
-                                                     },
-                                                     core::ExportFormat::USD, path, *export_result);
-                });
+                return perform_managed_scene_export(viewer_impl, args, core::ExportFormat::USD, "usd");
             });
 
         registry.register_tool(
@@ -4542,7 +4443,7 @@ namespace lfs::app {
         registry.register_tool(
             McpTool{
                 .name = "scene.export_html",
-                .description = "Start an asynchronous export of one or more scene nodes to the standalone HTML viewer",
+                .description = "Export scene nodes to a standalone HTML viewer and return when the file is written",
                 .input_schema = {
                     .type = "object",
                     .properties = json{
@@ -4555,39 +4456,13 @@ namespace lfs::app {
                         {"include_provenance", json{{"type", "boolean"}, {"description", "When true (default), write a full provenance stamp; when false, write a minimal build stamp (app version + build commit)"}}}},
                     .required = {"path"}}},
             [viewer_impl](const json& args) -> json {
-                const std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
-                const auto sh_degree = requested_export_sh_degree(args);
-                const bool include_provenance = args.value("include_provenance", true);
-
-                return post_and_wait(viewer_impl, [viewer_impl, args, path, sh_degree, include_provenance]() -> json {
-                    auto* const scene_manager = viewer_impl->getSceneManager();
-                    if (!scene_manager)
-                        return json{{"error", "Scene manager not initialized"}};
-
-                    auto node_names = resolve_export_nodes(*scene_manager, args);
-                    if (!node_names)
-                        return json{{"error", node_names.error()}};
-
-                    auto export_result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::HTML_VIEWER, path, sh_degree, include_provenance);
-                    if (!export_result)
-                        return json{{"error", export_result.error()}};
-
-                    return with_scene_export_warning(json{
-                                                         {"success", true},
-                                                         {"started", false},
-                                                         {"completed", true},
-                                                         {"format", "html"},
-                                                         {"path", core::path_to_utf8(path)},
-                                                         {"nodes", *node_names},
-                                                     },
-                                                     core::ExportFormat::HTML_VIEWER, path, *export_result);
-                });
+                return perform_managed_scene_export(viewer_impl, args, core::ExportFormat::HTML_VIEWER, "html");
             });
 
         registry.register_tool(
             McpTool{
                 .name = "scene.export_rad",
-                .description = "Export one or more scene nodes to RAD (Random Access Dataset) format",
+                .description = "Export scene nodes to RAD and return when the file is written",
                 .input_schema = {
                     .type = "object",
                     .properties = json{
@@ -4600,33 +4475,7 @@ namespace lfs::app {
                         {"include_provenance", json{{"type", "boolean"}, {"description", "When true (default), write a full provenance stamp; when false, write a minimal build stamp (app version + build commit)"}}}},
                     .required = {"path"}}},
             [viewer_impl](const json& args) -> json {
-                const std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
-                const auto sh_degree = requested_export_sh_degree(args);
-                const bool include_provenance = args.value("include_provenance", true);
-
-                return post_and_wait(viewer_impl, [viewer_impl, args, path, sh_degree, include_provenance]() -> json {
-                    auto* const scene_manager = viewer_impl->getSceneManager();
-                    if (!scene_manager)
-                        return json{{"error", "Scene manager not initialized"}};
-
-                    auto node_names = resolve_export_nodes(*scene_manager, args);
-                    if (!node_names)
-                        return json{{"error", node_names.error()}};
-
-                    auto export_result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::RAD, path, sh_degree, include_provenance);
-                    if (!export_result)
-                        return json{{"error", export_result.error()}};
-
-                    return with_scene_export_warning(json{
-                                                         {"success", true},
-                                                         {"started", false},
-                                                         {"completed", true},
-                                                         {"format", "rad"},
-                                                         {"path", core::path_to_utf8(path)},
-                                                         {"nodes", *node_names},
-                                                     },
-                                                     core::ExportFormat::RAD, path, *export_result);
-                });
+                return perform_managed_scene_export(viewer_impl, args, core::ExportFormat::RAD, "rad");
             });
 
         registry.register_tool(
@@ -4684,27 +4533,31 @@ namespace lfs::app {
         registry.register_tool(
             McpTool{
                 .name = "scene.export_status",
-                .description = "Report the export execution mode for scene exports",
+                .description = "Report the status of the managed scene export worker",
                 .input_schema = {.type = "object", .properties = json::object(), .required = {}}},
             [viewer_impl](const json&) -> json {
-                return post_and_wait(viewer_impl, []() -> json {
-                    return json{
-                        {"success", true},
-                        {"active", false},
-                        {"mode", "synchronous"},
-                        {"stage", "idle"},
-                    };
+                return post_and_wait(viewer_impl, [viewer_impl]() -> json {
+                    const auto* gui = viewer_impl->getGuiManager();
+                    if (!gui || !gui->asyncTasks().isExporting()) {
+                        return json{{"success", true}, {"active", false}, {"mode", "synchronous"}, {"stage", "idle"}};
+                    }
+                    const auto& exports = gui->asyncTasks();
+                    return json{{"success", true}, {"active", true}, {"mode", "asynchronous"}, {"stage", exports.getExportStage()}, {"progress", exports.getExportProgress()}, {"path", core::path_to_utf8(exports.getExportPath())}};
                 });
             });
 
         registry.register_tool(
             McpTool{
                 .name = "scene.export_cancel",
-                .description = "Scene exports run synchronously and cannot be cancelled once started",
+                .description = "Request cancellation of the managed scene export",
                 .input_schema = {.type = "object", .properties = json::object(), .required = {}}},
             [viewer_impl](const json&) -> json {
-                return post_and_wait(viewer_impl, []() -> json {
-                    return json{{"error", "Scene exports run synchronously and cannot be cancelled"}};
+                return post_and_wait(viewer_impl, [viewer_impl]() -> json {
+                    auto* gui = viewer_impl->getGuiManager();
+                    if (!gui || !gui->asyncTasks().isExporting())
+                        return json{{"error", "Scene export is not running"}};
+                    gui->asyncTasks().cancelExport();
+                    return json{{"success", true}};
                 });
             });
 
