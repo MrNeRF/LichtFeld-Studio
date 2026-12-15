@@ -152,7 +152,9 @@ namespace lfs::slam::engine {
 
         // 1) 5-point Essential Matrix RANSAC with adaptive early stopping (fast + handles
         //    perspective, wide fisheye, 360 dual-fisheye rigs, and planar scenes!).
-        std::mt19937_64 rng(0x494E4954ULL ^ curr_frame.frame_id);
+        // Seed on the clip-local frame index (low 32 bits) so parallel submap tracking
+        // initializes identically regardless of clip/chunk index assignment.
+        std::mt19937_64 rng(0x494E4954ULL ^ (curr_frame.frame_id & 0xFFFFFFFFULL));
         std::uniform_int_distribution<size_t> dist(0, n - 1);
 
         Eigen::Matrix3d best_E = Eigen::Matrix3d::Zero();
