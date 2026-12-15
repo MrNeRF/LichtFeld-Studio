@@ -68,6 +68,8 @@ namespace lfs::vis {
 
         [[nodiscard]] bool canClearScene() const;
         [[nodiscard]] bool hasVisibleTemporalSplats() const;
+        [[nodiscard]] bool hasVisiblePointCloud() const;
+        [[nodiscard]] bool hasVisibleSplatModelForRendering() const;
         [[nodiscard]] std::string temporalSplatExportError(core::ExportFormat format, std::span<const std::string> node_names, const core::TemporalExportOptions& temporal = {}) const;
         [[nodiscard]] bool isTemporalSplatExportBlocked(core::ExportFormat format, std::span<const std::string> node_names, const core::TemporalExportOptions& temporal = {}) const;
         [[nodiscard]] bool canApplyCropToNode(core::NodeId id) const;
@@ -564,6 +566,7 @@ namespace lfs::vis {
         bool consolidated_compaction_pending_ = false;
 
         [[nodiscard]] bool shouldUseCombinedModelForDataset() const;
+        [[nodiscard]] bool usesCombinedModelForRendering() const;
         [[nodiscard]] const core::SceneNode* temporalTrainingModelNode() const;
         mutable std::optional<std::uint64_t> visible_temporal_generation_;
         mutable bool visible_temporal_model_ = false;

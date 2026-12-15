@@ -4797,6 +4797,24 @@ namespace lfs::vis {
         return false;
     }
 
+    bool SceneManager::hasVisiblePointCloud() const {
+        return visiblePointCloudPointCount(scene_) != 0;
+    }
+
+    bool SceneManager::usesCombinedModelForRendering() const {
+        return content_type_ == ContentType::SplatFiles ||
+               (content_type_ == ContentType::Dataset && shouldUseCombinedModelForDataset());
+    }
+
+    bool SceneManager::hasVisibleSplatModelForRendering() const {
+        std::lock_guard lock(state_mutex_);
+        if (usesCombinedModelForRendering())
+            return !scene_.getVisibleSplatNodeSlots().empty();
+        return content_type_ == ContentType::Dataset &&
+               hasRenderableGaussians(scene_.getTrainingModel()) &&
+               scene_.isTrainingModelEffectivelyVisible();
+    }
+
     const lfs::core::SplatData* SceneManager::getModelForRendering() const {
         std::lock_guard<std::mutex> lock(state_mutex_);
 
@@ -4821,9 +4839,7 @@ namespace lfs::vis {
         const auto selection_generation = static_cast<std::uint64_t>(selection_.generation());
         const auto gaussian_selection_generation = scene_.selectionGeneration();
         const auto local_scene_generation = scene_.renderGeneration();
-        const bool use_combined_model =
-            content_type_ == ContentType::SplatFiles ||
-            (content_type_ == ContentType::Dataset && shouldUseCombinedModelForDataset());
+        const bool use_combined_model = usesCombinedModelForRendering();
         const auto temporal_camera_frame = scene_.temporalCameraFrame();
         const auto* current_model = options.metadata_only
                                         ? nullptr

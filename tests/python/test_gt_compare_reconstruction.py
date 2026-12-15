@@ -104,13 +104,18 @@ assert not lf.begin_viewport_focus_pick()
 
         extra = tmp_path / "extra-splat.ply"
         _splat_fixture(extra)
-        _python(endpoint, f"""geometry = lf.io.load({str(extra)!r}).splat_data
+        _python(endpoint, f"""lf.ui.toggle_gt_comparison()
+assert not lf.ui.is_gt_comparison_active()
+s = lf.get_render_settings()
+s.point_cloud_mode = False
+lf.set_node_visibility('synthetic', True)
+# With one imported splat and no training model, the dataset still draws its point cloud.
+assert not lf.viewport_depth_of_field_eligible()
+assert not lf.begin_viewport_focus_pick()
+geometry = lf.io.load({str(extra)!r}).splat_data
 lf.get_scene().add_splat('dof-extra', geometry.means_raw, geometry.sh0_raw, geometry.shN_raw,
                          geometry.scaling_raw, geometry.rotation_raw, geometry.opacity_raw,
                          geometry.active_sh_degree, geometry.scene_scale)
-lf.ui.toggle_gt_comparison()
-assert not lf.ui.is_gt_comparison_active()
-s = lf.get_render_settings()
 original_optics = (s.aperture_fstop, s.focus_distance, s.lens_scene_units_per_meter, s.raster_backend)
 s.raster_backend = "3dgut"
 lf.set_node_visibility('synthetic', True)
@@ -143,6 +148,9 @@ assert not lf.begin_viewport_focus_pick()
 
         _python(endpoint, MESH_CODE)
         _python(endpoint, """s.depth_of_field = True
+assert not lf.viewport_depth_of_field_eligible()
+assert not lf.begin_viewport_focus_pick()
+lf.set_node_visibility('PointCloud', False)
 assert lf.viewport_depth_of_field_eligible()
 assert lf.begin_viewport_focus_pick()
 lf.set_node_visibility('QA_mesh', False)
@@ -156,6 +164,7 @@ if any(node.name == 'dof-extra' for node in lf.get_scene().get_nodes()):
     lf.get_scene().remove_node('dof-extra')
 if any(node.name == 'QA_mesh' for node in lf.get_scene().get_nodes()):
     lf.get_scene().remove_node('QA_mesh')
+lf.set_node_visibility('PointCloud', True)
 lf.set_node_visibility('synthetic', True)
 if "original_optics" in globals():
     s.aperture_fstop, s.focus_distance, s.lens_scene_units_per_meter, s.raster_backend = original_optics

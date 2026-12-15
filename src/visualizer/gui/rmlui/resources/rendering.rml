@@ -33,7 +33,7 @@
       <div class="setting-row setting-row--aligned" data-tooltip="tooltip.depth_of_field">
         <span class="setting-row__label-col">{{label_depth_of_field}}</span>
         <label class="setting-row__control-col setting-row__control-col--checkbox">
-          <input type="checkbox" data-checked="depth_of_field" data-attrif-disabled="!dof_eligible" />
+          <input type="checkbox" data-checked="depth_of_field" data-attrif-disabled="!dof_eligible &amp;&amp; !depth_of_field" />
         </label>
       </div>
       <div class="setting-row text-disabled" data-if="!dof_eligible">@tr:main_panel.depth_of_field_unavailable</div>

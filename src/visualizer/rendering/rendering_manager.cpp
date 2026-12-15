@@ -246,7 +246,8 @@ namespace lfs::vis {
         }
 
         const auto& graph = scene->getScene();
-        return !graph.getVisibleSplatNodeSlots().empty() || !graph.getVisibleMeshes().empty();
+        return scene->hasVisibleSplatModelForRendering() ||
+               (!graph.getVisibleMeshes().empty() && !scene->hasVisiblePointCloud());
     }
 
     bool RenderingManager::viewportDepthOfFieldActive(const RenderSettings& s, const SceneManager* scene) {
