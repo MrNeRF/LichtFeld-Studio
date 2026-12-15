@@ -139,9 +139,10 @@ namespace lfs::slam::engine {
         double budget_seconds = 0.0; // 0 = unbounded
         double initial_lambda = 1e-3;
         bool reject_outliers = true;
-        bool optimize_mono_intrinsics = false; // Jointly refine monocular (f, k1, k2[, cx, cy]) in Schur LM.
-        bool optimize_principal_point = true;  // Refine (cx, cy) when optimize_mono_intrinsics is enabled.
-        bool optimize_distortion = true;       // Refine (k1, k2) when optimize_mono_intrinsics is enabled.
+        bool optimize_mono_intrinsics = false;   // Jointly refine monocular (f, k1, k2[, cx, cy]) in Schur LM.
+        unsigned optimize_mono_camera_index = 0; // Monocular camera slot refined when optimize_mono_intrinsics is set.
+        bool optimize_principal_point = true;    // Refine (cx, cy) when optimize_mono_intrinsics is enabled.
+        bool optimize_distortion = true;         // Refine (k1, k2) when optimize_mono_intrinsics is enabled.
     };
 
     struct BaStats {
