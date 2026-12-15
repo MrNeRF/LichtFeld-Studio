@@ -4430,7 +4430,7 @@
     "packed_vertical_tooltip": "Boven elkaar",
     "packed_swap": "Wisselen",
     "packed_swap_tooltip": "Lenzen omwisselen",
-    "packed_calibrate_automatically": "Capture schat de rigkalibratie bij het starten van SLAM. Je kunt ook een kalibratiebestand in JSON-formaat laden.",
+    "packed_calibrate_automatically": "Automatische kalibratie bij het starten van SLAM gaat uit van twee lenzen die in tegengestelde richtingen wijzen. Laad voor andere rigs een passend JSON-kalibratiebestand.",
     "packed_bad_source": "Dubbele fisheye vereist een niet-geherprojecteerde video met één videospoor.",
     "packed_bad_dimensions": "De videoafmetingen komen niet overeen met de gekozen dubbele-fisheye-indeling.",
     "packed_inline_required": "Neem de kalibratieparameters van beide lenzen rechtstreeks op in de rig-JSON.",

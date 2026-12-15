@@ -519,15 +519,9 @@ class SlamHandoffMixin:
                 self.error = str(state.get("error") or state.get("message") or "")
             self.set_timeline_mode("range")
         else:
-            can_retry_packed_start = (
-                self.slam_phase == "starting"
-                and self.metadata.get("packed_fisheye_layout")
-            )
-            self.slam_phase = "stopped" if can_retry_packed_start else "error"
+            self.slam_phase = "error"
             self.status[4] = "error"
             self.error = str(state.get("error") or state.get("message") or "")
-            if can_retry_packed_start:
-                self.set_timeline_mode("range")
         self.touch()
 
     def _update_slam_camera(self) -> None:

@@ -4430,7 +4430,7 @@
     "packed_vertical_tooltip": "Superposés",
     "packed_swap": "Permuter",
     "packed_swap_tooltip": "Permuter les objectifs",
-    "packed_calibrate_automatically": "Capture estime la calibration du rig au démarrage du SLAM. Vous pouvez aussi charger un fichier JSON de calibration.",
+    "packed_calibrate_automatically": "Au démarrage du SLAM, la calibration automatique suppose deux objectifs orientés dans des directions opposées. Pour les autres rigs, chargez un fichier JSON de calibration adapté.",
     "packed_bad_source": "Le double fisheye exige une vidéo non reprojetée contenant une seule piste vidéo.",
     "packed_bad_dimensions": "Les dimensions de la vidéo ne correspondent pas à la disposition fisheye sélectionnée.",
     "packed_inline_required": "Incluez les paramètres d’étalonnage des deux objectifs dans le JSON du rig.",

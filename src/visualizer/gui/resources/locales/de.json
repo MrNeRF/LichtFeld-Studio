@@ -4430,7 +4430,7 @@
     "packed_vertical_tooltip": "Übereinander",
     "packed_swap": "Tauschen",
     "packed_swap_tooltip": "Linsen tauschen",
-    "packed_calibrate_automatically": "Capture schätzt die Rig-Kalibrierung beim SLAM-Start. Du kannst auch eine Kalibrierungsdatei im JSON-Format laden.",
+    "packed_calibrate_automatically": "Die automatische Kalibrierung beim SLAM-Start setzt zwei entgegengesetzt ausgerichtete Objektive voraus. Lade für andere Rigs eine passende Kalibrierungsdatei im JSON-Format.",
     "packed_bad_source": "Dual-Fisheye erfordert ein nicht umprojiziertes Video mit einer einzigen Videospur.",
     "packed_bad_dimensions": "Die Videoabmessungen passen nicht zur ausgewählten Dual-Fisheye-Anordnung.",
     "packed_inline_required": "Hinterlege die Kalibrierparameter beider Linsen direkt in der Rig-JSON-Datei.",

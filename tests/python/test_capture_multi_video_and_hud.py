@@ -243,25 +243,6 @@ def test_capture_retry_after_slam_error(capture_modules, phase, retry):
         assert ctrl.timeline_mode == "range"
 
 
-@pytest.mark.parametrize('calibration', ['', 'packed.rig.json'])
-def test_packed_capture_can_retry_after_start_fails(capture_modules, calibration):
-    ctrl = capture_modules.controller.CaptureController()
-    ctrl.source = object()
-    ctrl.metadata["packed_fisheye_layout"] = "side_by_side"
-    ctrl.calibration_path = calibration
-    ctrl._sync_timeline_dock = Mock()
-    ctrl.slam_phase = "starting"
-    ctrl.stage = 4
-    capture_range = ctrl.capture_range
-
-    ctrl._on_slam_terminal({"phase": "error", "error": "Insufficient cross-lens points"})
-
-    assert ctrl.can_start_slam()
-    assert ctrl.timeline_mode == "range"
-    assert ctrl.capture_range is capture_range
-    assert ctrl.error == "Insufficient cross-lens points"
-
-
 @pytest.mark.parametrize("scene_state", ["owned", "empty", "mixed", "replaced", "saved", "start_failure", "cleanup_failure"])
 def test_capture_restarts_after_stop_with_current_range_and_masks(capture_modules, scene_state):
     ctrl = capture_modules.controller.CaptureController()

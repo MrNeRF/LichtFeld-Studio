@@ -4430,7 +4430,7 @@
     "packed_vertical_tooltip": "Jeden nad drugim",
     "packed_swap": "Zamień",
     "packed_swap_tooltip": "Zamień obiektywy",
-    "packed_calibrate_automatically": "Capture szacuje kalibrację zestawu kamer przy uruchomieniu SLAM. Możesz też wczytać plik kalibracji JSON.",
+    "packed_calibrate_automatically": "Automatyczna kalibracja przy uruchamianiu SLAM zakłada, że dwa obiektywy są skierowane w przeciwne strony. W przypadku innego zestawu kamer wczytaj odpowiedni plik kalibracji JSON.",
     "packed_bad_source": "Podwójne rybie oko wymaga bez ponownej projekcji filmu z jedną ścieżką wideo.",
     "packed_bad_dimensions": "Wymiary filmu nie odpowiadają wybranemu układowi obiektywów.",
     "packed_inline_required": "Umieść parametry kalibracji obu obiektywów bezpośrednio w pliku JSON zestawu.",

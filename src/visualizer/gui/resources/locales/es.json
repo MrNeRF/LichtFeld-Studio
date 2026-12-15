@@ -4430,7 +4430,7 @@
     "packed_vertical_tooltip": "Una sobre otra",
     "packed_swap": "Invertir",
     "packed_swap_tooltip": "Intercambiar lentes",
-    "packed_calibrate_automatically": "Capture estima la calibración del conjunto de cámaras al iniciar SLAM. También puedes cargar un archivo JSON de calibración.",
+    "packed_calibrate_automatically": "La calibración automática al iniciar SLAM presupone dos lentes orientadas en direcciones opuestas. Para otros equipos, carga un archivo JSON de calibración compatible.",
     "packed_bad_source": "El ojo de pez doble requiere un vídeo sin reproyectar y con una sola pista de vídeo.",
     "packed_bad_dimensions": "Las dimensiones del vídeo no coinciden con la disposición de ojo de pez seleccionada.",
     "packed_inline_required": "Incluye los parámetros de calibración de ambas lentes en el JSON del rig.",

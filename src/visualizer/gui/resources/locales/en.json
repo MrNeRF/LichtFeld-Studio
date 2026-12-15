@@ -4430,7 +4430,7 @@
     "packed_vertical_tooltip": "Top and bottom",
     "packed_swap": "Swap",
     "packed_swap_tooltip": "Swap lenses",
-    "packed_calibrate_automatically": "Capture estimates the rig calibration at SLAM startup. You can also load a calibration JSON.",
+    "packed_calibrate_automatically": "At SLAM startup, automatic calibration assumes two opposite-facing lenses. For other rigs, load a matching calibration JSON.",
     "packed_bad_source": "Dual fisheye requires an unprojected video with one video track.",
     "packed_bad_dimensions": "The video dimensions do not match the selected dual-fisheye layout.",
     "packed_inline_required": "Include inline calibration parameters for both lenses in the rig JSON.",
