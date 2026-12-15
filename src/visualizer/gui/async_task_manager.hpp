@@ -62,6 +62,20 @@ namespace lfs::vis {
         struct VideoExportMeshRendererState;
         class AssistedMasking;
 
+        struct SceneExportOptions {
+            bool rad_flip_y = false;
+            bool rad_streamable = true;
+            int spz_version = 4;
+            bool include_provenance = true;
+            int lod_levels = 4;
+            float lod_ratio = 0.5f;
+            int chunk_count_k = 512;
+            float chunk_extent = 16.0f;
+            int chunk_min_k = 8;
+            int kmeans_iterations = 10;
+            lfs::core::TemporalExportOptions temporal{};
+        };
+
         class LFS_VIS_API AsyncTaskManager {
         public:
             explicit AsyncTaskManager(VisualizerImpl* viewer);
@@ -125,13 +139,7 @@ namespace lfs::vis {
             using ExportCompletion = std::move_only_function<void(std::string)>;
             bool performExport(lfs::core::ExportFormat format, const std::filesystem::path& path,
                                const std::vector<std::string>& node_names, int sh_degree,
-                               bool rad_flip_y = false,
-                               bool rad_streamable = true,
-                               int spz_version = 4,
-                               bool include_provenance = true,
-                               int lod_levels = 4, float lod_ratio = 0.5f, int chunk_count_k = 512,
-                               float chunk_extent = 16.0f, int chunk_min_k = 8, int kmeans_iterations = 10,
-                               const lfs::core::TemporalExportOptions& temporal = {}, ExportCompletion completion = {});
+                               const SceneExportOptions& options = {}, ExportCompletion completion = {});
             lfs::Status performMcpSogExport(const std::filesystem::path& path, const std::vector<std::string>& node_names,
                                             int sh_degree, bool include_provenance, ExportCompletion completion);
             void shutdownExport();
@@ -348,12 +356,8 @@ namespace lfs::vis {
                                   int sh_degree,
                                   bool borrow_single_identity,
                                   std::shared_mutex* model_mutex,
-                                  bool rad_flip_y,
-                                  bool rad_streamable,
-                                  int spz_version,
-                                  lfs::core::ProvenanceStamp provenance,
-                                  int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations,
-                                  std::optional<glm::vec3> background_color, const lfs::core::TemporalExportOptions& temporal, ExportCompletion completion);
+                                  core::ProvenanceStamp provenance, std::optional<glm::vec3> background_color,
+                                  const SceneExportOptions& options, ExportCompletion completion);
             void startColmapExport(const std::filesystem::path& path);
             void startGalleryPublicationExport(GalleryScenePublishRequest publication,
                                                std::optional<GalleryProjectExportRequest> source = std::nullopt);
@@ -435,6 +439,7 @@ namespace lfs::vis {
             [[nodiscard]] bool
             beginJob(JobHandle& handle, JobType type,
                      std::string stage);
+            bool settlePendingJob(JobHandle handle);
             void settlePendingJobs();
             void settleAprilTagScan() noexcept;
 

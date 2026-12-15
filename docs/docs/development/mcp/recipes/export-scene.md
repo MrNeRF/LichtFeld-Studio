@@ -51,7 +51,7 @@ Use a separate MCP request to check or cancel a SOG export while its original re
 }
 ```
 
-`scene_export_sog` runs on the managed GUI export worker. Its response is returned after the export completes or fails. While that worker is active, `scene_export_status` reports the stage, progress and output path. `scene_export_cancel` requests cancellation. A file already published before cancellation remains available. Other MCP scene export tools run synchronously on the GUI thread.
+`scene_export_sog` runs on the managed GUI export worker. Its response is returned after the export completes or fails. While that worker is active, `scene_export_status` reports the stage, progress and output path. `scene_export_cancel` requests cancellation. Both controls also apply to exports started from the GUI that use the same worker. A file already published before cancellation remains available. Other MCP scene export tools run synchronously on the GUI thread.
 
 ## SSOG
 

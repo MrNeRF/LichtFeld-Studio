@@ -24171,10 +24171,10 @@ namespace lfs::vis {
         }
 
         static lfs::Status startExport(TaskManager& tasks, const std::filesystem::path& path,
-                                       std::future<std::string>& completion) {
+                                       std::future<std::string>& completion, const int sh_degree = 0) {
             std::promise<std::string> result;
             completion = result.get_future();
-            return tasks.performMcpSogExport(path, {"source"}, 0, false,
+            return tasks.performMcpSogExport(path, {"source"}, sh_degree, false,
                                              [result = std::move(result)](std::string error) mutable {
                                                  result.set_value(std::move(error));
                                              });
@@ -24269,13 +24269,52 @@ namespace lfs::vis {
         ASSERT_TRUE(gate.waitUntilEntered());
         ASSERT_TRUE(tasks.isExporting());
         std::future<std::string> rejected;
-        EXPECT_FALSE(startExport(tasks, output / "rejected.sog", rejected));
+        const auto rejection = startExport(tasks, output / "rejected.sog", rejected);
+        ASSERT_FALSE(rejection);
+        EXPECT_EQ(rejection.error().user_message(), "Wait for the current export to finish");
         EXPECT_TRUE(tasks.isExporting());
         tasks.cancelExport();
         gate.resume();
         ASSERT_EQ(completion.wait_for(std::chrono::seconds(30)), std::future_status::ready);
-        EXPECT_FALSE(completion.get().empty());
+        EXPECT_EQ(completion.get(), "Export cancelled by user");
         EXPECT_TRUE(std::filesystem::is_empty(output));
+    }
+
+    TEST_F(McpSogExportTest, PackedShSnapshotSurvivesSourceRemoval) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        VisualizerImpl viewer(projectOptions());
+        auto& tasks = viewer.getGuiManager()->asyncTasks();
+        auto& scene = viewer.getSceneManager()->getScene();
+        constexpr std::size_t count = 32;
+        const auto base = lfs::test::licht::make_splat(count);
+        auto model = std::make_unique<core::SplatData>(
+            1, base->means().cuda(), base->sh0().cuda(),
+            core::Tensor::from_vector(std::vector<float>(count * 9, 0.125f),
+                                      {count, std::size_t{3}, std::size_t{3}}, core::Device::CUDA),
+            base->scaling_raw().cuda(), base->rotation_raw().cuda(), base->opacity_raw().cuda(), 1.0f);
+        model->set_active_sh_degree(1);
+        ASSERT_TRUE(model->apply_shN_value_quant());
+        ASSERT_TRUE(model->shN_value_quantized());
+        ASSERT_NE(scene.addSplat("source", std::move(model)), core::NULL_NODE);
+
+        const auto path = temporary_.path / "packed.sog";
+        EncoderGate gate(path);
+        std::future<std::string> completion;
+        ASSERT_TRUE(startExport(tasks, path, completion, 1));
+        ASSERT_TRUE(gate.waitUntilEntered());
+        scene.removeNode("source");
+        ASSERT_EQ(scene.getNodeIdByName("source"), core::NULL_NODE);
+        gate.resume();
+        ASSERT_EQ(completion.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+        ASSERT_EQ(completion.get(), "");
+        auto archived = io::load_sog(path);
+        ASSERT_TRUE(archived);
+        EXPECT_EQ(archived->size(), count);
+        const auto coefficients = archived->shN_canonical_cpu().contiguous();
+        ASSERT_TRUE(coefficients.is_valid());
+        ASSERT_EQ(coefficients.numel(), count * 9);
+        EXPECT_NEAR(coefficients.ptr<float>()[0], 0.125f, 0.005f);
     }
 
     TEST_F(McpSogExportTest, ShutdownCancelsAndDrainsActiveArchive) {
@@ -24303,7 +24342,7 @@ namespace lfs::vis {
         viewer.setShutdownRequestedCallback({});
         EXPECT_TRUE(shutdown_callback_called);
         ASSERT_EQ(completion.wait_for(std::chrono::seconds(0)), std::future_status::ready);
-        EXPECT_FALSE(completion.get().empty());
+        EXPECT_EQ(completion.get(), "Export cancelled by user");
         EXPECT_TRUE(std::filesystem::is_empty(output));
     }
 

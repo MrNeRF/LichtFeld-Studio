@@ -1172,36 +1172,29 @@ namespace lfs::vis::gui {
         }
     }
 
+    bool AsyncTaskManager::settlePendingJob(const JobHandle handle) {
+        const auto snapshot = jobs_.update(handle);
+        if (!snapshot || snapshot->status != JobStatus::CompletionPending)
+            return false;
+        if (snapshot->worker_canceled) {
+            jobs_.canceled(handle);
+        } else if (!snapshot->error.empty()) {
+            jobs_.failed(handle, snapshot->error,
+                         handle.type == JobType::Collision ? "Failed" : snapshot->stage);
+        } else {
+            jobs_.completed(handle);
+        }
+        return true;
+    }
+
     void AsyncTaskManager::settlePendingJobs() {
-        const auto settle =
-            [this](const JobHandle handle) {
-                const auto snapshot =
-                    jobs_.update(handle);
-                if (!snapshot ||
-                    snapshot->status !=
-                        JobStatus::CompletionPending) {
-                    return false;
-                }
-                if (snapshot->worker_canceled) {
-                    jobs_.canceled(handle);
-                } else if (!snapshot->error.empty()) {
-                    jobs_.failed(
-                        handle, snapshot->error,
-                        handle.type == JobType::Collision ? "Failed" : snapshot->stage);
-                } else {
-                    jobs_.completed(handle);
-                }
-                return true;
-            };
-        settle(model_cache_job_);
-        if (settle(export_state_.job)) {
+        settlePendingJob(model_cache_job_);
+        if (settlePendingJob(export_state_.job))
             publishExportState();
-        }
-        if (settle(video_export_state_.job)) {
+        if (settlePendingJob(video_export_state_.job))
             publishVideoExportOverlayState();
-        }
         if (!collision_worker_.valid())
-            settle(collision_job_);
+            settlePendingJob(collision_job_);
     }
 
     void AsyncTaskManager::resetVideoExportEnvironmentState() {
@@ -2248,7 +2241,7 @@ namespace lfs::vis::gui {
         };
         const auto previous_job = export_state_.job;
         if (performExport(ExportFormat::SOG, path, node_names, sh_degree,
-                          false, true, 4, include_provenance, 4, 0.5f, 512, 16.0f, 8, 10, {},
+                          {.include_provenance = include_provenance},
                           std::move(completion)))
             return {};
         if (isExporting())
@@ -2262,15 +2255,12 @@ namespace lfs::vis::gui {
 
     bool AsyncTaskManager::performExport(ExportFormat format, const std::filesystem::path& path,
                                          const std::vector<std::string>& node_names, int sh_degree,
-                                         bool rad_flip_y,
-                                         bool rad_streamable,
-                                         int spz_version,
-                                         bool include_provenance,
-                                         int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations, const lfs::core::TemporalExportOptions& temporal, ExportCompletion completion) {
+                                         const SceneExportOptions& options, ExportCompletion completion) {
         if (completion && format != ExportFormat::SOG)
             return false;
         // A caller can submit its next export as soon as the worker reports completion.
-        settlePendingJobs();
+        if (settlePendingJob(export_state_.job))
+            publishExportState();
         if (isExporting()) {
             if (lfs::vis::gui::isGalleryPublicationFormat(format))
                 throw std::runtime_error("Wait for the current export to finish before uploading.");
@@ -2337,7 +2327,7 @@ namespace lfs::vis::gui {
         }
 
         const auto& scene = scene_manager->getScene();
-        if (const auto reason = scene_manager->temporalSplatExportError(format, node_names, temporal); !reason.empty()) {
+        if (const auto reason = scene_manager->temporalSplatExportError(format, node_names, options.temporal); !reason.empty()) {
             publishExportFailureState(format, path, reason);
             return false;
         }
@@ -2373,8 +2363,8 @@ namespace lfs::vis::gui {
         if (completion && trainer_manager && trainer_manager->getTrainer())
             borrow_plan.model_mutex = &trainer_manager->getTrainer()->getRenderMutex();
 
-        auto provenance = include_provenance ? make_gui_export_stamp(*scene_manager)
-                                             : core::make_minimal_provenance_stamp();
+        auto provenance = options.include_provenance ? make_gui_export_stamp(*scene_manager)
+                                                     : core::make_minimal_provenance_stamp();
 
         const auto background_color = resolve_html_export_background_color();
 
@@ -2384,11 +2374,7 @@ namespace lfs::vis::gui {
                                 sh_degree,
                                 borrow_plan.storage_mode == core::Scene::MergeStorageMode::BorrowSingleIdentity,
                                 borrow_plan.model_mutex,
-                                rad_flip_y,
-                                rad_streamable,
-                                spz_version,
-                                std::move(provenance), lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations,
-                                background_color, temporal, std::move(completion));
+                                std::move(provenance), background_color, options, std::move(completion));
     }
 
     void AsyncTaskManager::startColmapExport(const std::filesystem::path& path) {
@@ -2689,12 +2675,8 @@ namespace lfs::vis::gui {
                                             int sh_degree,
                                             bool borrow_single_identity,
                                             std::shared_mutex* model_mutex,
-                                            bool rad_flip_y,
-                                            bool rad_streamable,
-                                            int spz_version,
-                                            core::ProvenanceStamp provenance,
-                                            int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations,
-                                            std::optional<glm::vec3> background_color, const lfs::core::TemporalExportOptions& temporal, ExportCompletion completion) {
+                                            core::ProvenanceStamp provenance, std::optional<glm::vec3> background_color,
+                                            const SceneExportOptions& export_options, ExportCompletion completion) {
         if (splats.empty()) {
             LOG_ERROR("No splat data to export");
             publishExportFailureState(format, path, LOC(lichtfeld::Strings::Runtime::NO_SPLAT_DATA));
@@ -2709,6 +2691,20 @@ namespace lfs::vis::gui {
             return false;
         }
 
+        if (!beginJob(
+                export_state_.job, JobType::Export,
+                LOC(lichtfeld::Strings::Runtime::TASK_STARTING))) {
+            publishExportState();
+            return false;
+        }
+        {
+            const std::lock_guard lock(export_state_.mutex);
+            export_state_.format = format;
+            export_state_.path = path;
+            export_state_.commit_uuid.clear();
+        }
+        publishExportState();
+
         if (completion) {
             // HTTP handlers may mutate the scene as soon as admission returns.
             // Copy under the live model lock and hand only owned data to the worker.
@@ -2722,24 +2718,12 @@ namespace lfs::vis::gui {
                 }
             } catch (const std::exception& e) {
                 LOG_WARN("Could not snapshot the scene for SOG export: {}", e.what());
-                publishExportFailureState(format, path, e.what());
+                jobs_.failed(export_state_.job, e.what());
+                publishExportState();
                 return false;
             }
             model_mutex = nullptr;
         }
-
-        if (!beginJob(
-                export_state_.job, JobType::Export,
-                LOC(lichtfeld::Strings::Runtime::TASK_STARTING))) {
-            return false;
-        }
-        {
-            const std::lock_guard lock(export_state_.mutex);
-            export_state_.format = format;
-            export_state_.path = path;
-            export_state_.commit_uuid.clear();
-        }
-        publishExportState();
 
         LOG_INFO("Export started: {} (format: {})", lfs::core::path_to_utf8(path), static_cast<int>(format));
 
@@ -2753,10 +2737,7 @@ namespace lfs::vis::gui {
              sh_degree,
              borrow_single_identity,
              model_mutex,
-             rad_flip_y,
-             rad_streamable,
-             spz_version,
-             provenance, lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations, background_color, temporal, completion = std::move(completion)](
+             provenance, background_color, export_options, completion = std::move(completion)](
                 std::stop_token stop_token) mutable {
                 bool cancellation_logged = false;
                 jobs_.work(job);
@@ -2843,7 +2824,7 @@ namespace lfs::vis::gui {
                     }
 
                     if (!cancelled && splat_data && format != ExportFormat::ASOG) {
-                        const auto precision = lfs::io::prepare_temporal_export(*splat_data, format, temporal, [&] {
+                        const auto precision = lfs::io::prepare_temporal_export(*splat_data, format, export_options.temporal, [&] {
                             return stop_token.stop_requested();
                         });
                         if (!precision) {
@@ -2867,9 +2848,9 @@ namespace lfs::vis::gui {
                         case ExportFormat::ASOG:
                         case ExportFormat::TRIGSBIN: {
                             const auto result = format == ExportFormat::ASOG
-                                                    ? lfs::io::save_asog(*splat_data, path, temporal.fps, update_progress, temporal,
+                                                    ? lfs::io::save_asog(*splat_data, path, export_options.temporal.fps, update_progress, export_options.temporal,
                                                                          [&] { return stop_token.stop_requested(); })
-                                                    : lfs::io::save_trigsbin(*splat_data, path, temporal.fps, update_progress);
+                                                    : lfs::io::save_trigsbin(*splat_data, path, export_options.temporal.fps, update_progress);
                             success = result.has_value();
                             if (!result) {
                                 error_msg = result.error().message;
@@ -2920,12 +2901,12 @@ namespace lfs::vis::gui {
                         case ExportFormat::SSOG: {
                             const lfs::io::SsogSaveOptions options{
                                 .output_path = path,
-                                .lod_levels = lod_levels,
-                                .lod_ratio = lod_ratio,
-                                .chunk_count_k = chunk_count_k,
-                                .chunk_extent = chunk_extent,
-                                .chunk_min_k = chunk_min_k,
-                                .kmeans_iterations = kmeans_iterations,
+                                .lod_levels = export_options.lod_levels,
+                                .lod_ratio = export_options.lod_ratio,
+                                .chunk_count_k = export_options.chunk_count_k,
+                                .chunk_extent = export_options.chunk_extent,
+                                .chunk_min_k = export_options.chunk_min_k,
+                                .kmeans_iterations = export_options.kmeans_iterations,
                                 .progress_callback = update_progress,
                                 .provenance = provenance};
                             if (auto result = lfs::io::save_ssog(*splat_data, options); result) {
@@ -2940,7 +2921,7 @@ namespace lfs::vis::gui {
                         case ExportFormat::SPZ: {
                             const lfs::io::SpzSaveOptions options{
                                 .output_path = path,
-                                .version = spz_version,
+                                .version = export_options.spz_version,
                                 .progress_callback = update_progress,
                                 .provenance = provenance,
                                 .glb = format == ExportFormat::GLB};
@@ -2997,8 +2978,8 @@ namespace lfs::vis::gui {
                             const lfs::io::RadSaveOptions options{
                                 .output_path = path,
                                 .compression_level = 6,
-                                .flip_y = rad_flip_y,
-                                .chunk_size = rad_streamable
+                                .flip_y = export_options.rad_flip_y,
+                                .chunk_size = export_options.rad_streamable
                                                   ? lfs::io::kRadStreamableChunkSplats
                                                   : lfs::io::kRadNativeChunkSplats,
                                 .progress_callback = update_progress,
@@ -3035,7 +3016,7 @@ namespace lfs::vis::gui {
                 }
 
                 // SOG has atomically installed the archive once save_sog succeeds.
-                const bool published = completion && success;
+                const bool published = format == ExportFormat::SOG && success;
                 if (success && !published && (stop_token.stop_requested() || jobs_.cancelRequested(job))) {
                     success = false;
                     cancelled = true;

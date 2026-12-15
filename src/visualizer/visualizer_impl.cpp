@@ -1012,12 +1012,19 @@ namespace lfs::vis {
                 for (int i = 0; i < node_count; ++i) {
                     names.emplace_back(node_names[i]);
                 }
-                gm->asyncTasks().performExport(static_cast<lfs::core::ExportFormat>(format),
-                                               lfs::core::utf8_to_path(path), names, sh_degree,
-                                               rad_flip_y,
-                                               rad_streamable,
-                                               spz_version,
-                                               include_provenance, lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations, temporal);
+                gm->asyncTasks().performExport(
+                    static_cast<lfs::core::ExportFormat>(format), lfs::core::utf8_to_path(path), names, sh_degree,
+                    {.rad_flip_y = rad_flip_y,
+                     .rad_streamable = rad_streamable,
+                     .spz_version = spz_version,
+                     .include_provenance = include_provenance,
+                     .lod_levels = lod_levels,
+                     .lod_ratio = lod_ratio,
+                     .chunk_count_k = chunk_count_k,
+                     .chunk_extent = chunk_extent,
+                     .chunk_min_k = chunk_min_k,
+                     .kmeans_iterations = kmeans_iterations,
+                     .temporal = temporal});
             }
         });
         callback_cleanup_.add([] { python::set_export_callback(nullptr); });
@@ -2791,7 +2798,7 @@ namespace lfs::vis {
             consider_timeout(std::max(kScheduledRedrawMinWaitSeconds,
                                       rendering_manager_->secondsUntilTrainingRefresh()),
                              "training_refresh");
-        if (rendering_manager_ && !(gui_manager_ && gui_manager_->isViewportExportLocked())) {
+        if (rendering_manager_) {
             const double scratch_wait = rendering_manager_->secondsUntilVksplatScratchRelease();
             if (std::isfinite(scratch_wait))
                 consider_timeout(scratch_wait, "scratch_release");
@@ -3179,7 +3186,7 @@ namespace lfs::vis {
             ledger_plan.view_flags[0] |= rendering_manager_->pendingDirtyMask();
             ledger_plan.reasons.set(static_cast<std::size_t>(FrameReason::SceneChange));
         }
-        if (!vr_active_ && !viewport_export_locked && ledger_plan.render_views == 0 && rendering_manager_)
+        if (!vr_active_ && ledger_plan.render_views == 0 && rendering_manager_)
             rendering_manager_->releaseIdleVksplatScratch(is_training);
         if (has_rendered_view_fingerprint_ && ledger_plan.present &&
             ledger_plan.render_views == 0 &&
