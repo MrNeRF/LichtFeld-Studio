@@ -7178,8 +7178,9 @@ namespace lfs::training {
                 params.optimization.bg_mode == lfs::core::param::BackgroundMode::Image ||
                 params.optimization.bg_mode == lfs::core::param::BackgroundMode::Equirectangular;
 
-            // Load/reload background image if needed
-            if (bg_mode_is_image && (bg_image_path_changed || !bg_image_base_.is_valid()) &&
+            // Load/reload background image if needed. Before initialization the image loader may not exist yet, and a
+            // failure here would silently train on a solid color; initialize() loads the image itself.
+            if (initialized_ && bg_mode_is_image && (bg_image_path_changed || !bg_image_base_.is_valid()) &&
                 !params.optimization.bg_image_path.empty() &&
                 lfs::core::native_fs::exists(params.optimization.bg_image_path)) {
                 try {
