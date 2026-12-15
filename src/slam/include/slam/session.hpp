@@ -80,12 +80,12 @@ namespace lfs::slam {
         std::filesystem::path video;
         std::vector<std::filesystem::path> videos; // Optional explicit multi-video list (N >= 1); falls back to `video` when empty.
         std::filesystem::path calibration;
-        std::filesystem::path work_directory;                       // Optional per-run directory for Capture working files.
-        std::filesystem::path camera_image_directory;               // Persistent GUI camera images; empty for headless tracking.
-        std::filesystem::path depth_weights;                        // DA3METRIC-LARGE .lfw weights for monocular and dual-fisheye rig depth.
-        std::filesystem::path calib_weights;                        // AnyCalib .lfw weights for uncalibrated startup camera intrinsics.
-        int depth_tokens = core::nn::models::kDa3ProductionTokens;  // Requested DA3 patch-token budget.
-        std::string decoder = "auto";                               // auto, software, nvdec; fallback is reported.
+        std::filesystem::path work_directory;                      // Optional per-run directory for Capture working files.
+        std::filesystem::path camera_image_directory;              // Persistent GUI camera images; empty for headless tracking.
+        std::filesystem::path depth_weights;                       // DA3METRIC-LARGE .lfw weights for monocular and dual-fisheye rig depth.
+        std::filesystem::path calib_weights;                       // AnyCalib .lfw weights for uncalibrated startup camera intrinsics.
+        int depth_tokens = core::nn::models::kDa3ProductionTokens; // Requested DA3 patch-token budget.
+        std::string decoder = "auto";                              // auto, software, nvdec; fallback is reported.
         CameraVendor camera_vendor = CameraVendor::Auto;
         std::string color_matrix = "legacy"; // legacy swscale default, bt601, bt709.
         int processing_width = 1920;
