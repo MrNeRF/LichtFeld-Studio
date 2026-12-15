@@ -5,11 +5,13 @@
 #include "gui/gpu_memory_query.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cuda_runtime.h>
 #include <format>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <nvml.h>
 #include <vector>
@@ -25,6 +27,8 @@
 namespace lfs::vis::gui {
 
     namespace {
+
+        std::atomic<std::shared_ptr<const GpuMemoryInfo>> latest_gpu_memory;
 
         std::string shortenGpuDeviceName(std::string name) {
             if (name.rfind("NVIDIA ", 0) == 0)
@@ -311,13 +315,12 @@ namespace lfs::vis::gui {
 
     GpuMemoryInfo queryGpuMemory() {
         static std::mutex cache_mutex;
-        static GpuMemoryInfo cached;
         static auto last_sample = std::chrono::steady_clock::time_point{};
         std::lock_guard lock(cache_mutex);
         const auto now = std::chrono::steady_clock::now();
         if (last_sample != std::chrono::steady_clock::time_point{} &&
             now - last_sample < std::chrono::milliseconds(500))
-            return cached;
+            return cachedGpuMemory();
         std::string device_name;
         size_t physical_total = 0;
         int cuda_device = 0;
@@ -351,9 +354,14 @@ namespace lfs::vis::gui {
         info.device_name = std::move(device_name);
         info.gpu_utilization_percent = nvmlState().getUtilization();
         info.gpu_utilization_valid = info.gpu_utilization_percent >= 0.f;
-        cached = info;
+        latest_gpu_memory.store(std::make_shared<const GpuMemoryInfo>(info), std::memory_order_release);
         last_sample = now;
         return info;
+    }
+
+    GpuMemoryInfo cachedGpuMemory() {
+        const auto snapshot = latest_gpu_memory.load(std::memory_order_acquire);
+        return snapshot ? *snapshot : GpuMemoryInfo{};
     }
 
     float queryGpuUtilization() {

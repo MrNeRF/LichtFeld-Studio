@@ -2819,6 +2819,7 @@
     "reload": "再読み込み"
   },
   "status_bar": {
+    "gpu_preparation": "GPU を準備中",
     "preview_reduced": "プレビュー解像度を低下（GPUメモリ）",
     "safe_mode": "セーフモード",
     "mcp_preferences": "編集",

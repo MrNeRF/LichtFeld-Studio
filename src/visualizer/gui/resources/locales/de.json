@@ -2819,6 +2819,7 @@
     "reload": "Neu laden"
   },
   "status_bar": {
+    "gpu_preparation": "GPU wird vorbereitet",
     "preview_reduced": "Vorschauauflösung reduziert (GPU-Speicher)",
     "safe_mode": "ABGESICHERTER MODUS",
     "mcp_preferences": "Bearbeiten",

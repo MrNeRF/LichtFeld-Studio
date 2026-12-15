@@ -313,6 +313,7 @@ namespace lfs::vis {
 
     VisualizerImpl::VisualizerImpl(const ViewerOptions& options)
         : options_(options),
+          startup_phase_(options.on_first_gui_present ? StartupPhase::WaitingForFirstPresent : StartupPhase::Ready),
           viewport_(options.width, options.height),
           window_manager_(std::make_unique<WindowManager>(options.title, options.width, options.height,
                                                           options.monitor_x, options.monitor_y,
@@ -2335,9 +2336,9 @@ namespace lfs::vis {
             window_manager_->showWindow();
         }
         if (options_.on_window_shown) {
-            options_.on_window_shown();
+            auto on_window_shown = std::exchange(options_.on_window_shown, {});
+            on_window_shown();
         }
-
         // InputController requires the GUI focus state to be initialized.
         if (!input_controller_) {
             input_controller_ = std::make_unique<InputController>(
@@ -2372,21 +2373,55 @@ namespace lfs::vis {
             }
         }
         fully_initialized_ = true;
-        if (!startup_project_open_attempted_) {
-            startup_project_open_attempted_ = true;
-            if (project_lifecycle_) {
-                project_lifecycle_->openStartupProject(
-                    options_.startup_project,
-                    true);
-            }
-        }
+        openStartupProjectIfNeeded();
         return true;
+    }
+
+    void VisualizerImpl::openStartupProjectIfNeeded() {
+        if (startup_project_open_attempted_ || (options_.startup_project && isPreparingStartupGpu()))
+            return;
+        startup_project_open_attempted_ = true;
+        if (project_lifecycle_)
+            project_lifecycle_->openStartupProject(options_.startup_project, true);
+    }
+
+    bool VisualizerImpl::isPreparingStartupGpu() const {
+        return startup_phase_ == StartupPhase::WaitingForFirstPresent || startup_phase_ == StartupPhase::PreparingGpu;
+    }
+
+    bool VisualizerImpl::startupLoadPending() const {
+        return options_.startup_camera_import.has_value();
+    }
+
+    void VisualizerImpl::advanceStartupLoad() {
+        if (startup_phase_ == StartupPhase::PreparingGpu &&
+            (!options_.gpu_preparation_pending || !options_.gpu_preparation_pending()))
+            startup_phase_ = StartupPhase::Ready;
+
+        if (!gui_frame_rendered_ || isPreparingStartupGpu())
+            return;
+        openStartupProjectIfNeeded();
+        if (!startupLoadPending())
+            return;
+
+        auto path = std::exchange(options_.startup_camera_import, std::nullopt);
+        LOG_INFO("Importing COLMAP cameras: {}", lfs::core::path_to_utf8(*path));
+        lfs::core::events::cmd::ImportColmapCameras{.sparse_path = *path}.emit();
+        if (options_.startup_load_finished)
+            options_.startup_load_finished();
+        if (project_lifecycle_)
+            project_lifecycle_->runStartupRecoveryScan();
     }
 
     void VisualizerImpl::update() {
         const auto update_started_at = std::chrono::steady_clock::now();
         const bool preload_running_at_start = python::is_plugin_preload_running();
         window_manager_->updateWindowSize();
+
+        const auto previous_startup_phase = startup_phase_;
+        advanceStartupLoad();
+        const bool startup_scene_ready =
+            gui_frame_rendered_ && !isPreparingStartupGpu() && !startupLoadPending();
 
         // Completion and allocation validation must also run while minimized.
         if (gui_manager_ && gui_manager_->asyncTasks().hasPendingMainThreadCompletions())
@@ -2398,7 +2433,8 @@ namespace lfs::vis {
         // Shader compiles and publications wake the loop without input.
         rendering_manager_->syncCustomPrograms();
 
-        motion_only_wake_skipped_ = !vr_active_ && isMotionOnlyWake();
+        motion_only_wake_skipped_ =
+            !vr_active_ && previous_startup_phase == startup_phase_ && isMotionOnlyWake();
         if (motion_only_wake_skipped_)
             return;
 
@@ -2409,7 +2445,8 @@ namespace lfs::vis {
                 context->flushPipelineCache();
         }
 
-        if (fully_initialized_ && gui_frame_rendered_ && !startup_plugin_preload_started_) {
+        if (fully_initialized_ && startup_scene_ready &&
+            !startup_plugin_preload_started_) {
             startup_plugin_preload_started_ = true;
             LOG_TIMER("startup.python.preload_plugins_async");
             python::preload_user_plugins_async();
@@ -2493,8 +2530,8 @@ namespace lfs::vis {
                 scale_distance_tool_->update(*tool_context_);
         }
 
-        if (!gui_frame_rendered_) {
-            // Wait for at least one GUI frame to render before loading data
+        if (!startup_scene_ready) {
+            // Wait for the first GUI frame, GPU preparation and any preceding CLI load.
         } else if (!pending_view_paths_.empty()) {
             auto paths = std::exchange(pending_view_paths_, {});
             LOG_INFO("Loading {} splat file(s)", paths.size());
@@ -2529,7 +2566,7 @@ namespace lfs::vis {
         }
 
         // Auto-start training if --train flag was passed
-        if (pending_auto_train_ && trainer_manager_ && trainer_manager_->canStart()) {
+        if (pending_auto_train_ && startup_scene_ready && trainer_manager_ && trainer_manager_->canStart()) {
             pending_auto_train_ = false;
             LOG_INFO("Auto-starting training (--train flag)");
             cmd::StartTraining{}.emit();
@@ -2768,6 +2805,8 @@ namespace lfs::vis {
         // A wake for posted work can be consumed while a frame is paced.
         if (hasPendingWork())
             consider_timeout(0.0, "viewer_work");
+        if (startup_phase_ == StartupPhase::PreparingGpu)
+            consider_timeout(0.1, "startup_gpu_preparation");
         if (continuous_animation) {
             const double elapsed = std::chrono::duration<double>(
                                        std::chrono::high_resolution_clock::now() - last_frame_time_)
@@ -2797,11 +2836,12 @@ namespace lfs::vis {
             if (std::isfinite(settle_wait))
                 consider_timeout(std::max(kScheduledRedrawMinWaitSeconds, settle_wait), "camera_settle");
         }
-        if (rendering_manager_ && trainer_manager_ && trainer_manager_->isRunning())
+        if (rendering_manager_ && trainer_manager_ && trainer_manager_->isRunning()) {
             consider_timeout(std::max(kScheduledRedrawMinWaitSeconds,
                                       rendering_manager_->secondsUntilTrainingRefresh()),
                              "training_refresh");
-        if (rendering_manager_) {
+        }
+        if (rendering_manager_ && !isPreparingStartupGpu()) {
             const double scratch_wait = rendering_manager_->secondsUntilVksplatScratchRelease();
             if (std::isfinite(scratch_wait))
                 consider_timeout(scratch_wait, "scratch_release");
@@ -3399,8 +3439,12 @@ namespace lfs::vis {
             ledger_plan.view_flags[0] |= rendering_manager_->pendingDirtyMask();
             ledger_plan.reasons.set(static_cast<std::size_t>(FrameReason::SceneChange));
         }
-        if (!vr_active_ && ledger_plan.render_views == 0 && rendering_manager_)
+        // Idle scratch maintenance can release CUDA allocations.
+        // Leave it until the warmup worker releases the driver.
+        if (!vr_active_ && ledger_plan.render_views == 0 && rendering_manager_ &&
+            !isPreparingStartupGpu()) {
             rendering_manager_->releaseIdleVksplatScratch(is_training);
+        }
         if (has_rendered_view_fingerprint_ && ledger_plan.present &&
             ledger_plan.render_views == 0 &&
             !frame_demand.viewport_export_locked && !frame_demand.viewport_resize_deferring &&
@@ -3589,7 +3633,7 @@ namespace lfs::vis {
             tryApplyProjectSessionRestore();
         }
         gui_frame_rendered_ = true;
-        if (first_gui_frame && project_lifecycle_) {
+        if (first_gui_frame && project_lifecycle_ && !startupLoadPending()) {
             project_lifecycle_->runStartupRecoveryScan();
         }
         if (first_gui_frame) {
@@ -3614,6 +3658,19 @@ namespace lfs::vis {
         if (presented_gui_frame && !vr_active_) {
             if (auto* const vulkan_context = window_manager_->getVulkanContext())
                 static_cast<void>(vulkan_context->waitForNextFrameSlot());
+        }
+        if (presented_gui_frame && options_.on_first_gui_present) {
+            auto on_first_gui_present = std::exchange(options_.on_first_gui_present, {});
+            on_first_gui_present();
+            startup_phase_ = StartupPhase::PreparingGpu;
+            // The status bar must observe the newly started worker even if the UI is idle.
+            if (rendering_manager_) {
+                rendering_manager_->frameDemandLedger().request(FrameRequest{
+                    .reason = FrameReason::Startup,
+                    .scope = FrameScope::Gui,
+                    .detail = "cuda_warmup_started"});
+            }
+            wakeMainLoop();
         }
         waitForNextEvent(is_training, next_demand.needsContinuousLoop());
     }
@@ -3795,6 +3852,7 @@ namespace lfs::vis {
 
         beginShutdown();
 
+
         // Retire any in-flight Vulkan frames and detach VkSplat/viewport descriptors
         // from CUDA external memory BEFORE hiding the window or destroying the trainer.
         // Otherwise destroying Trainer/SplatData/GlobalArenaManager while a Vulkan frame
@@ -3935,15 +3993,18 @@ namespace lfs::vis {
 
         LOG_INFO("Loading checkpoint for training: {}", lfs::core::path_to_utf8(path));
         auto result = data_loader_->loadCheckpointForTraining(path);
-        if (result) {
-            pending_view_paths_.clear();
-            pending_dataset_path_.clear();
-            pending_slam_capture_path_.clear();
-            pending_slam_calibration_path_.clear();
-            pending_slam_output_path_.clear();
-            pending_slam_auto_start_ = false;
-        }
+        if (result)
+            clearPendingStartupScenePaths();
         return result;
+    }
+
+    void VisualizerImpl::clearPendingStartupScenePaths() {
+        pending_view_paths_.clear();
+        pending_dataset_path_.clear();
+        pending_slam_capture_path_.clear();
+        pending_slam_calibration_path_.clear();
+        pending_slam_output_path_.clear();
+        pending_slam_auto_start_ = false;
     }
 
     void VisualizerImpl::consolidateModels() {

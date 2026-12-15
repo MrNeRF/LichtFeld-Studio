@@ -352,6 +352,7 @@ namespace lichtfeld::Strings {
         inline constexpr const char* PRIMARY_VIEW = "status_bar.primary_view";
         inline constexpr const char* SECONDARY_VIEW = "status_bar.secondary_view";
         inline constexpr const char* GPU = "status_bar.gpu";
+        inline constexpr const char* GPU_PREPARATION = "status_bar.gpu_preparation";
         inline constexpr const char* STRATEGY_DEFAULT = "status_bar.strategy_default";
         inline constexpr const char* EXPORT_CANCELLED = "status_bar.export_cancelled";
     } // namespace StatusBar

@@ -181,6 +181,8 @@ namespace lfs::vis::gui {
         bool wantsInput() const { return wants_input_; }
         bool isOpen() const { return open_menu_index_ >= 0; }
         float barHeight() const;
+        [[nodiscard]] bool handleStartupWindowControlPointer(float x, float y, bool pressed);
+        void cancelStartupWindowControlPress() { startup_window_control_.clear(); }
 
         // Keeps the render-on-demand loop ticking while a tooltip is counting
         // down so it reveals on time without needing a mouse jiggle.
@@ -316,6 +318,7 @@ namespace lfs::vis::gui {
         bool render_needed_ = true;
         bool mouse_pos_valid_ = false;
         bool pointer_suspended_ = false;
+        Rml::String startup_window_control_;
         int last_mouse_x_ = 0;
         int last_mouse_y_ = 0;
         int last_hovered_label_ = -1;

@@ -116,6 +116,7 @@ namespace lfs::vis {
         void set_evaluation_weights_preparer(
             std::function<std::optional<core::nn::WeightFile>(bool allow_download)> preparer) override;
         std::expected<void, std::string> startTraining() override;
+        [[nodiscard]] bool isPreparingStartupGpu() const;
         [[nodiscard]] bool isTrainingStartPending() const {
             return project_lifecycle_ && project_lifecycle_->isTrainingStartPending();
         }
@@ -577,6 +578,10 @@ namespace lfs::vis {
         // Main loop callbacks
         bool initialize();
         void update();
+        [[nodiscard]] bool startupLoadPending() const;
+        void advanceStartupLoad();
+        void openStartupProjectIfNeeded();
+        void clearPendingStartupScenePaths();
         void render();
         void shutdown();
         bool allowclose();
@@ -728,7 +733,11 @@ namespace lfs::vis {
         };
 
         // Options
+        enum class StartupPhase { WaitingForFirstPresent,
+                                  PreparingGpu,
+                                  Ready };
         ViewerOptions options_;
+        StartupPhase startup_phase_;
 
         // Core components
         Viewport viewport_;

@@ -894,6 +894,7 @@ namespace lfs::vis::gui {
     }
 
     void RmlMenuBar::suspend() {
+        cancelStartupWindowControlPress();
         portal_transfer_animation_active_ = false;
         wants_input_ = false;
         mouse_pos_valid_ = false;
@@ -1530,6 +1531,7 @@ namespace lfs::vis::gui {
     }
 
     void RmlMenuBar::onPointerLeave() {
+        cancelStartupWindowControlPress();
         pointer_suspended_ = true;
         if (rml_context_)
             rml_context_->ProcessMouseLeave();
@@ -2277,6 +2279,27 @@ namespace lfs::vis::gui {
         if (auto* button = find_button(menu_toolbar_))
             return button;
         return find_button(menu_window_controls_);
+    }
+
+    bool RmlMenuBar::handleStartupWindowControlPointer(const float x, const float y, const bool pressed) {
+        const auto* button = ui_hidden_ || pointer_suspended_ ? nullptr : toolbarButtonAtPoint(x, y);
+        const auto action = button && button->GetParentNode() == menu_window_controls_ &&
+                                    !button->IsClassSet("disabled")
+                                ? button->GetAttribute<Rml::String>("data-action", "")
+                                : Rml::String{};
+        if (pressed) {
+            startup_window_control_.clear();
+            if (action == "window_minimize" || action == "window_toggle_maximize" || action == "window_close")
+                startup_window_control_ = action;
+            return !startup_window_control_.empty();
+        }
+        if (startup_window_control_.empty())
+            return false;
+        const bool clicked = startup_window_control_ == action;
+        startup_window_control_.clear();
+        if (clicked)
+            dispatchToolbarAction(action, button->GetAttribute<Rml::String>("data-value", ""));
+        return true;
     }
 
     bool RmlMenuBar::projectTitleAtPoint(const float x, const float y) const {

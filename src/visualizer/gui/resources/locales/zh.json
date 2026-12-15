@@ -2819,6 +2819,7 @@
     "reload": "重新加载"
   },
   "status_bar": {
+    "gpu_preparation": "正在准备 GPU",
     "preview_reduced": "预览分辨率已降低（GPU 显存）",
     "safe_mode": "安全模式",
     "mcp_preferences": "编辑",

@@ -2819,6 +2819,7 @@
     "reload": "Przeładuj"
   },
   "status_bar": {
+    "gpu_preparation": "Przygotowywanie GPU",
     "preview_reduced": "Obniżona rozdzielczość podglądu (pamięć GPU)",
     "safe_mode": "TRYB BEZPIECZNY",
     "mcp_preferences": "Edytuj",

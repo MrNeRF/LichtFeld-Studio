@@ -123,7 +123,8 @@ body,
     color: @{text_dim};
 }
 
-#progress-container {
+#progress-container,
+.preparation-track {
     background-color: @{statusbar.progress_bg};
 }
 

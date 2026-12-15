@@ -461,6 +461,62 @@ body.fit-1 #status-message-section > .separator:first-child {
     margin-left: 10dp;
 }
 
+#preparation-status {
+    display: flex;
+    flex-shrink: 0;
+    flex-direction: row;
+    align-items: center;
+    max-width: 55%;
+    min-width: 0;
+    overflow: hidden;
+    margin-right: 6dp;
+}
+
+#preparation-status.hidden {
+    display: none;
+}
+
+#preparation-status-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.preparation-track {
+    position: relative;
+    flex-shrink: 0;
+    align-self: center;
+    width: 44dp;
+    height: 5dp;
+    margin-right: 6dp;
+    overflow: hidden;
+    border-radius: 2dp;
+}
+
+.preparation-track.is-active {
+    display: inline-block;
+    vertical-align: middle;
+}
+
+.preparation-fill {
+    position: absolute;
+    top: 0;
+    left: 0;
+    height: 100%;
+    width: 15dp;
+    border-radius: 2dp;
+}
+
+.preparation-track.is-active .preparation-fill {
+    animation: gpu-preparation-sweep 0.9s quadratic-in-out infinite alternate;
+}
+
+@keyframes gpu-preparation-sweep {
+    from { transform: translateX(0dp); }
+    to { transform: translateX(29dp); }
+}
+
 body.fit-2 #gpu-model {
     display: none;
 }

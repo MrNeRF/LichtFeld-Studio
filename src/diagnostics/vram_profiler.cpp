@@ -1282,6 +1282,14 @@ namespace lfs::diagnostics {
             process.shared_scratch_bytes = impl_->shared_scratch_bytes;
             process.cuda_context_baseline = impl_->cuda_context_baseline;
             process.cuda_warmup_bytes = impl_->cuda_warmup_bytes;
+            // Keep fields published by the GUI while the driver queries were in flight.
+            process.device_name = impl_->process.device_name;
+#ifdef _WIN32
+            process.process_used = impl_->process.process_used;
+            process.total_used = impl_->process.total_used;
+            process.total = impl_->process.total;
+            process.process_memory_valid = impl_->process.process_memory_valid;
+#endif
             impl_->process = std::move(process);
             impl_->sequence.fetch_add(1, std::memory_order_relaxed);
         }

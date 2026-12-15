@@ -252,9 +252,8 @@ namespace lfs::vis {
             [[nodiscard]] std::optional<double> secondsUntilTooltipReveal() const;
             [[nodiscard]] bool isStartupVisible() const { return startup_overlay_.isVisible(); }
             void dismissStartupOverlay() { startup_overlay_.dismiss(); }
-            [[nodiscard]] bool isStartupBlockingInput() const {
-                return startup_overlay_.blocksUnderlayInput();
-            }
+            [[nodiscard]] bool isStartupBlockingInput() const;
+            [[nodiscard]] bool isStartupLoadPending() const;
             void setStartupPluginLoadState(bool started, bool active, float progress,
                                            const std::string& stage);
             // Rebuild static @tr: RML content after a runtime language switch.

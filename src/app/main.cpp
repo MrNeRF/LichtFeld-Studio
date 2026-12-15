@@ -162,9 +162,8 @@ namespace {
                     !mode.params->optimization.headless && !mode.params->render_path;
                 preflightGpuOrExit(interactive);
 
-                // In interactive GUI mode, primary CUDA context creation and stack-limit tuning
-                // run asynchronously in warmupCudaAsync() in parallel with window creation so
-                // startup reaches first paint without blocking on CUDA driver init.
+                // Normal interactive startup defers CUDA warmup until the first GUI presentation.
+                // Headless operations prepare CUDA before running their requested work.
                 if (!interactive) {
                     lfs::app::analyzeCudaContextDistribution();
                 }

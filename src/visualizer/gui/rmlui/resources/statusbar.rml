@@ -4,6 +4,10 @@
 </head>
 <body id="body" data-model="status_bar" data-class-safe-mode="safe_mode">
   <div id="status-row">
+    <div id="preparation-status" class="hidden" data-class-hidden="!show_gpu_preparation">
+        <span class="preparation-track is-active"><span class="preparation-fill" data-style-background-color="status_message_color"></span></span>
+        <span id="preparation-status-text" data-style-color="status_message_color">{{ status_message_text }}</span>
+    </div>
     <div id="status-left">
         <span id="safe-mode-badge" class="hidden" data-class-hidden="!safe_mode" data-attr-title="safe_mode_text">{{ safe_mode_text }}</span>
         <span id="mode-text" data-style-color="mode_color">{{ mode_text }}</span>
@@ -75,7 +79,7 @@
             <span class="separator">|</span>
             <span>{{ preview_reduced_text }}</span>
         </div>
-        <div id="status-message-section" class="hidden" data-class-hidden="!show_status_message">
+        <div id="status-message-section" class="hidden" data-class-hidden="!show_status_message || show_gpu_preparation">
             <span class="separator">|</span>
             <span id="status-message" data-style-color="status_message_color">{{ status_message_text }}</span>
         </div>

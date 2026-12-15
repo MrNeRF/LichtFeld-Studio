@@ -202,8 +202,14 @@ namespace lfs::vis {
         // platform user-config directory.
         std::optional<std::filesystem::path>
             project_lifecycle_settings_path;
-        // Invoked once on the main thread right after the window becomes visible.
+        // Invoked once on the main thread immediately after showing the window.
         std::function<void()> on_window_shown;
+        // Invoked once on the main thread after the first successful GUI presentation.
+        std::function<void()> on_first_gui_present;
+        std::function<bool()> gpu_preparation_pending;
+        // Optional CLI camera import, run on the main thread once GPU preparation finishes.
+        std::optional<std::filesystem::path> startup_camera_import;
+        std::function<void()> startup_load_finished;
     };
 
     class LFS_VIS_API Visualizer {
