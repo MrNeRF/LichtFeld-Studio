@@ -68,12 +68,12 @@ namespace lfs::slam::engine {
             };
             auto matches = [&](const Calibration& existing) {
                 return existing.model == cal.model && existing.width == cal.width &&
-                       existing.height == cal.height && approx(existing.fx, cal.fx) &&
-                       approx(existing.fy, cal.fy) && approx(existing.cx, cal.cx) &&
-                       approx(existing.cy, cal.cy) && approx(existing.p1, cal.p1) &&
-                       approx(existing.p2, cal.p2) && approx(existing.k[0], cal.k[0]) &&
-                       approx(existing.k[1], cal.k[1]) && approx(existing.k[2], cal.k[2]) &&
-                       approx(existing.k[3], cal.k[3]);
+                       existing.height == cal.height && existing.device_serial == cal.device_serial &&
+                       approx(existing.fx, cal.fx) && approx(existing.fy, cal.fy) &&
+                       approx(existing.cx, cal.cx) && approx(existing.cy, cal.cy) &&
+                       approx(existing.p1, cal.p1) && approx(existing.p2, cal.p2) &&
+                       approx(existing.k[0], cal.k[0]) && approx(existing.k[1], cal.k[1]) &&
+                       approx(existing.k[2], cal.k[2]) && approx(existing.k[3], cal.k[3]);
             };
             const size_t count = mono_count_.load(std::memory_order_acquire);
             for (size_t i = 0; i < count; ++i) {
@@ -255,6 +255,13 @@ namespace lfs::slam::engine {
                 return multi_rig_.sensors[s].calibration;
             if (s < mono_count_.load(std::memory_order_acquire))
                 return mono_cameras_[s];
+            return mono_;
+        }
+        [[nodiscard]] const Calibration& monoInitialCalibration(unsigned s = 0) const {
+            if (is_rig_ && multi_camera_rig_ && s < multi_rig_.sensors.size())
+                return multi_rig_.sensors[s].calibration;
+            if (s < mono_count_.load(std::memory_order_acquire) && s < mono_initial_cameras_.size())
+                return mono_initial_cameras_[s];
             return mono_;
         }
         [[nodiscard]] const rig::RigFrontendOptions& rigOptions() const { return rig_; }

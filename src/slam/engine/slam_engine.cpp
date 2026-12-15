@@ -8730,11 +8730,13 @@ namespace lfs::slam::engine {
 
         const auto ba_start = std::chrono::steady_clock::now();
         const double total_budget = config_.final_global_ba_budget_seconds;
-        // Refine monocular intrinsics automatically only for auto-estimated profiles
-        // (auto pinhole or auto circular fisheye); preserve supplied calibrations intact.
+        // Refine monocular intrinsics automatically for auto-estimated profiles
+        // (auto pinhole or auto circular fisheye) and nominal embedded fisheye profiles
+        // (anchored tightly to their factory prior); preserve supplied calibration files intact.
         const bool opt_mono_intrinsics =
             !camera_.isRig() && camera_.monoCameraCount() == 1 &&
-            camera_.monoCalibration().isAutoEstimated();
+            (camera_.monoCalibration().isAutoEstimated() ||
+             camera_.monoCalibration().isNominalEmbeddedFisheye());
 
         struct ViMetricState {
             bool active = false;
@@ -9191,8 +9193,11 @@ namespace lfs::slam::engine {
             opts.outlier_chi2 = outlier_chi2;
             opts.budget_seconds = budget_seconds;
             opts.reject_outliers = true;
+            const bool opt_nominal_embedded = opt_mono && camera_.monoCalibration().isNominalEmbeddedFisheye();
             opts.optimize_mono_intrinsics = opt_mono;
-            opts.optimize_principal_point = opt_mono && ba_poses.size() >= 15 && ba_points.size() >= 500;
+            opts.optimize_principal_point =
+                opt_mono && (opt_nominal_embedded ? (ba_poses.size() >= 10 && ba_points.size() >= 80)
+                                                  : (ba_poses.size() >= 15 && ba_points.size() >= 500));
             opts.initial_lambda = initial_lambda;
 
             CameraModel refined_cam = camera_;

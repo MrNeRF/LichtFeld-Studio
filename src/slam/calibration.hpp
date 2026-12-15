@@ -28,6 +28,7 @@ namespace lfs::slam {
         std::array<double, 4> k{};
         double p1 = 0, p2 = 0;
         std::string source;
+        std::string device_serial;
         bool centered_principal_point = false;
         double detected_cx = -1.0;
         double detected_cy = -1.0;
@@ -41,6 +42,10 @@ namespace lfs::slam {
         }
         [[nodiscard]] bool isAutoEstimated() const {
             return source.starts_with("Automatic pinhole") || isAutoCircularFisheye();
+        }
+        [[nodiscard]] bool isNominalEmbeddedFisheye() const {
+            return model == Model::Fisheye && centered_principal_point &&
+                   !device_serial.empty() && source.starts_with("Embedded ");
         }
         [[nodiscard]] bool supportsWideHemisphere() const {
             return isAutoCircularFisheye();
