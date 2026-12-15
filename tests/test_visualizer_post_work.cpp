@@ -24170,6 +24170,11 @@ namespace lfs::vis {
     protected:
         using TaskManager = gui::AsyncTaskManager;
 
+        static auto settledExport(TaskManager& tasks) {
+            tasks.settlePendingJobs();
+            return tasks.jobs_.update(tasks.export_state_.job);
+        }
+
         static std::stop_token exportStopToken(TaskManager& tasks) {
             return tasks.export_state_.thread->get_stop_token();
         }
@@ -24186,14 +24191,35 @@ namespace lfs::vis {
                                           });
         }
 
+        static std::unique_ptr<core::SplatData> packedModel() {
+            constexpr std::size_t count = 32;
+            const auto base = lfs::test::licht::make_splat(count);
+            auto model = std::make_unique<core::SplatData>(
+                1, base->means().cuda(), base->sh0().cuda(),
+                core::Tensor::from_vector(std::vector<float>(count * 9, 0.125f),
+                                          {count, std::size_t{3}, std::size_t{3}}, core::Device::CUDA),
+                base->scaling_raw().cuda(), base->rotation_raw().cuda(), base->opacity_raw().cuda(), 1.0f);
+            model->set_active_sh_degree(1);
+            if (!model->apply_shN_value_quant() || !model->shN_value_quantized())
+                return nullptr;
+            return model;
+        }
+
+        static void expectPackedCoefficient(const core::SplatData& archived) {
+            const auto coefficients = archived.shN_canonical_cpu().contiguous();
+            ASSERT_TRUE(coefficients.is_valid());
+            ASSERT_GT(coefficients.numel(), 0);
+            EXPECT_NEAR(coefficients.ptr<float>()[0], 0.125f, 0.005f);
+        }
+
         struct EncoderGate {
-            explicit EncoderGate(const std::filesystem::path& path)
+            explicit EncoderGate(const std::filesystem::path& path, const std::string_view prefix = "SOG write: ")
                 : logger(core::Logger::get()),
                   previous_level(logger.level()) {
                 logger.set_level(core::LogLevel::Info);
                 // The encoder logs after opening the temporary archive and before checking cancellation.
                 handler = logger.add_log_handler(
-                    [state = state, message = "SOG write: " + core::path_to_utf8(path)](
+                    [state = state, message = std::string(prefix) + core::path_to_utf8(path)](
                         core::LogLevel, const core::SourceSite&, std::string_view text) {
                         if (text != message)
                             return;
@@ -24264,14 +24290,20 @@ namespace lfs::vis {
             GTEST_SKIP() << "CUDA device unavailable";
         VisualizerImpl viewer(projectOptions());
         auto& tasks = viewer.getGuiManager()->asyncTasks();
-        ASSERT_NE(viewer.getSceneManager()->getScene().addSplat("source", lfs::test::licht::make_splat(32)),
+        auto model = packedModel();
+        ASSERT_TRUE(model);
+        const auto reference_rad_path = temporary_.path / "reference.rad";
+        ASSERT_TRUE(io::save_rad(*model, {.output_path = reference_rad_path}));
+        const auto reference_rad = io::load_rad(reference_rad_path);
+        ASSERT_TRUE(reference_rad);
+        ASSERT_NE(viewer.getSceneManager()->getScene().addSplat("source", std::move(model)),
                   core::NULL_NODE);
 
         using core::ExportFormat;
         const gui::SceneExportOptions options{.include_provenance = false, .lod_levels = 1};
         const auto run = [&](const ExportFormat format, const std::filesystem::path& path) {
             std::future<std::string> completion;
-            ASSERT_TRUE(startExport(tasks, path, completion, 0, format, options));
+            ASSERT_TRUE(startExport(tasks, path, completion, 1, format, options));
             ASSERT_EQ(completion.wait_for(std::chrono::seconds(30)), std::future_status::ready);
             ASSERT_EQ(completion.get(), "");
         };
@@ -24280,6 +24312,7 @@ namespace lfs::vis {
         const auto ssog = io::load_ssog(bundle);
         ASSERT_TRUE(ssog);
         EXPECT_EQ(ssog->size(), 32);
+        expectPackedCoefficient(*ssog);
         const auto directory = temporary_.path / "streamed";
         ASSERT_NO_FATAL_FAILURE(run(ExportFormat::SSOG, directory));
         EXPECT_TRUE(io::validate_ssog(directory / "lod-meta.json"));
@@ -24289,12 +24322,14 @@ namespace lfs::vis {
         const auto spz = io::load_spz(spz_path);
         ASSERT_TRUE(spz);
         EXPECT_EQ(spz->size(), 32);
+        expectPackedCoefficient(*spz);
 
         const auto usd_path = temporary_.path / "scene.usdc";
         ASSERT_NO_FATAL_FAILURE(run(ExportFormat::USD, usd_path));
         const auto usd = io::load_usd(usd_path);
         ASSERT_TRUE(usd);
         EXPECT_EQ(usd->size(), 32);
+        expectPackedCoefficient(*usd);
 
         const auto rad_path = temporary_.path / "scene.rad";
         ASSERT_NO_FATAL_FAILURE(run(ExportFormat::RAD, rad_path));
@@ -24302,6 +24337,11 @@ namespace lfs::vis {
         ASSERT_TRUE(rad);
         ASSERT_TRUE(rad->lod_tree && rad->lod_tree->has_tree());
         EXPECT_EQ(std::ranges::count(rad->lod_tree->child_count, 0), 32);
+        const auto rad_sh = rad->shN_canonical_cpu();
+        const auto reference_rad_sh = reference_rad->shN_canonical_cpu();
+        ASSERT_EQ(rad_sh.numel(), reference_rad_sh.numel());
+        ASSERT_GT(rad_sh.numel(), 0);
+        EXPECT_NEAR(rad_sh.ptr<float>()[0], reference_rad_sh.ptr<float>()[0], 0.005f);
 
         const auto html_path = temporary_.path / "scene.html";
         ASSERT_NO_FATAL_FAILURE(run(ExportFormat::HTML_VIEWER, html_path));
@@ -24309,6 +24349,67 @@ namespace lfs::vis {
         ASSERT_TRUE(html);
         const std::string document{std::istreambuf_iterator<char>(html), std::istreambuf_iterator<char>()};
         EXPECT_NE(document.find("data:application/octet-stream;base64,"), std::string::npos);
+
+        auto& scene = viewer.getSceneManager()->getScene();
+        const auto lod_rows = rad->size();
+        auto lod_model = std::make_unique<core::SplatData>(rad->to(core::Device::CPU));
+        lod_model->lod_tree = std::make_unique<core::SplatLodTree>(*rad->lod_tree);
+        scene.removeNode("source");
+        ASSERT_NE(scene.addSplat("source", std::move(lod_model)), core::NULL_NODE);
+        const auto rad_copy_path = temporary_.path / "copied.rad";
+        ASSERT_NO_FATAL_FAILURE(run(ExportFormat::RAD, rad_copy_path));
+        const auto rad_copy = io::load_rad(rad_copy_path);
+        ASSERT_TRUE(rad_copy);
+        EXPECT_EQ(rad_copy->size(), lod_rows);
+        ASSERT_TRUE(rad_copy->lod_tree);
+        EXPECT_EQ(rad_copy->lod_tree->child_count, rad->lod_tree->child_count);
+
+        const auto flat_path = temporary_.path / "flattened.spz";
+        ASSERT_NO_FATAL_FAILURE(run(ExportFormat::SPZ, flat_path));
+        const auto flat = io::load_spz(flat_path);
+        ASSERT_TRUE(flat);
+        EXPECT_EQ(flat->size(), 32);
+    }
+
+    TEST_F(McpSceneExportTest, InvalidExtensionReportsTheRequestError) {
+        VisualizerImpl viewer(projectOptions());
+        auto& tasks = viewer.getGuiManager()->asyncTasks();
+        ASSERT_NE(viewer.getSceneManager()->getScene().addSplat("source", lfs::test::licht::make_splat(32)),
+                  core::NULL_NODE);
+        const auto output = temporary_.path / "exports";
+        ASSERT_TRUE(std::filesystem::create_directory(output));
+        std::future<std::string> completion;
+        const auto admission = startExport(tasks, output / "wrong.sog", completion, 0, core::ExportFormat::SPZ);
+        ASSERT_FALSE(admission);
+        EXPECT_EQ(admission.error().code(), lfs::ErrorCode::InvalidArgument);
+        EXPECT_FALSE(admission.error().user_message().empty());
+        EXPECT_EQ(tasks.getExportError(), admission.error().user_message());
+        EXPECT_FALSE(tasks.isExporting());
+        EXPECT_TRUE(std::filesystem::is_empty(output));
+    }
+
+    TEST_F(McpSceneExportTest, GuiExportRemainsSuccessfulAfterPublicationAndLateCancel) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        VisualizerImpl viewer(projectOptions());
+        auto& tasks = viewer.getGuiManager()->asyncTasks();
+        auto& scene = viewer.getSceneManager()->getScene();
+        ASSERT_NE(scene.addSplat("source", lfs::test::licht::make_splat(32)), core::NULL_NODE);
+        const auto path = temporary_.path / "late-cancel.spz";
+        EncoderGate published(path, "Export completed: ");
+        ASSERT_TRUE(tasks.performExport(core::ExportFormat::SPZ, path, {"source"}, 0));
+        scene.removeNode("source");
+        ASSERT_TRUE(published.waitUntilEntered());
+        ASSERT_TRUE(std::filesystem::is_regular_file(path));
+        tasks.cancelExport();
+        published.resume();
+        tasks.shutdownExport();
+        const auto job = settledExport(tasks);
+        ASSERT_TRUE(job);
+        EXPECT_EQ(job->status, JobStatus::Completed);
+        const auto spz = io::load_spz(path);
+        ASSERT_TRUE(spz);
+        EXPECT_EQ(spz->size(), 32);
     }
 
     TEST_F(McpSceneExportTest, RejectsConcurrentExportAndCancelsActiveArchive) {
@@ -24345,15 +24446,8 @@ namespace lfs::vis {
         auto& tasks = viewer.getGuiManager()->asyncTasks();
         auto& scene = viewer.getSceneManager()->getScene();
         constexpr std::size_t count = 32;
-        const auto base = lfs::test::licht::make_splat(count);
-        auto model = std::make_unique<core::SplatData>(
-            1, base->means().cuda(), base->sh0().cuda(),
-            core::Tensor::from_vector(std::vector<float>(count * 9, 0.125f),
-                                      {count, std::size_t{3}, std::size_t{3}}, core::Device::CUDA),
-            base->scaling_raw().cuda(), base->rotation_raw().cuda(), base->opacity_raw().cuda(), 1.0f);
-        model->set_active_sh_degree(1);
-        ASSERT_TRUE(model->apply_shN_value_quant());
-        ASSERT_TRUE(model->shN_value_quantized());
+        auto model = packedModel();
+        ASSERT_TRUE(model);
         ASSERT_NE(scene.addSplat("source", std::move(model)), core::NULL_NODE);
 
         const auto path = temporary_.path / "packed.sog";

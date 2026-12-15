@@ -54,6 +54,8 @@ Use a separate MCP request to check or cancel a SOG, SSOG, SPZ, USD, HTML, or RA
 
 These formats use the managed GUI export worker. The original request responds after the export completes or fails. While that worker is active, `scene_export_status` reports the stage, progress and output path. `scene_export_cancel` requests cancellation. Both controls also apply to exports started from the GUI that use the same worker. A file already published before cancellation remains available. Other MCP scene export tools run synchronously on the GUI thread.
 
+The worker exports a snapshot of the requested nodes. Changes made to the scene after export admission do not change the output. The same export rules apply in the GUI and through MCP, including the configured training crop and rejection of external previews or incomplete streamed LODs.
+
 ## SSOG
 
 `scene_export_ssog` writes SSOG (.ssog, lod-meta.json). A path ending in `.ssog` creates a ZIP bundle with `lod-meta.json` at its root and each unit in its own folder. Unzipping the bundle produces a valid PlayCanvas streamed SOG directory. Otherwise, `path` is

@@ -137,9 +137,9 @@ namespace lfs::vis {
 
             // Export
             using ExportCompletion = std::move_only_function<void(std::string)>;
-            bool performExport(lfs::core::ExportFormat format, const std::filesystem::path& path,
-                               const std::vector<std::string>& node_names, int sh_degree,
-                               const SceneExportOptions& options = {}, ExportCompletion completion = {});
+            lfs::Status performExport(lfs::core::ExportFormat format, const std::filesystem::path& path,
+                                      const std::vector<std::string>& node_names, int sh_degree,
+                                      const SceneExportOptions& options = {}, ExportCompletion completion = {});
             lfs::Status performMcpExport(lfs::core::ExportFormat format, const std::filesystem::path& path,
                                          const std::vector<std::string>& node_names, int sh_degree,
                                          const SceneExportOptions& options, ExportCompletion completion);
@@ -352,13 +352,13 @@ namespace lfs::vis {
                 std::unique_ptr<lfs::core::SplatData> snapshot;
             };
 
-            bool startAsyncExport(lfs::core::ExportFormat format, const std::filesystem::path& path,
-                                  std::vector<ExportSplatSource> splats,
-                                  int sh_degree,
-                                  bool borrow_single_identity,
-                                  std::shared_mutex* model_mutex,
-                                  core::ProvenanceStamp provenance, std::optional<glm::vec3> background_color,
-                                  const SceneExportOptions& options, ExportCompletion completion);
+            lfs::Status startAsyncExport(lfs::core::ExportFormat format, const std::filesystem::path& path,
+                                         std::vector<ExportSplatSource> splats,
+                                         int sh_degree,
+                                         bool borrow_single_identity,
+                                         std::shared_mutex* model_mutex,
+                                         core::ProvenanceStamp provenance, std::optional<glm::vec3> background_color,
+                                         const SceneExportOptions& options, ExportCompletion completion);
             void startColmapExport(const std::filesystem::path& path);
             void startGalleryPublicationExport(GalleryScenePublishRequest publication,
                                                std::optional<GalleryProjectExportRequest> source = std::nullopt);
