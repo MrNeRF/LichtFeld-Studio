@@ -65,6 +65,8 @@
 #include "visualizer/gui/windows/video_extractor_dialog.hpp"
 #include "visualizer/input/input_bindings.hpp"
 #include "visualizer/preferences.hpp"
+#include "visualizer/window/window_manager.hpp"
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cuda_runtime.h>
@@ -1965,42 +1967,54 @@ namespace lfs::app {
             return stop;
         }
 
+        std::atomic<bool> cuda_warmup_finished{false};
+
         void warmupCudaAsync() {
             static std::once_flag started;
             std::call_once(started, [] {
                 cudaWarmupFuture() = std::async(std::launch::async, [stop = cudaWarmupStopSource().get_token()] {
-                    LOG_TIMER("startup.cuda.warmup");
-                    auto& profiler = lfs::diagnostics::VramProfiler::instance();
-                    // Create the primary context and lower cudaLimitStackSize off the UI thread
-                    // after the initial GUI presentation on normal interactive startup.
-                    analyzeCudaContextDistribution();
-                    if (stop.stop_requested())
-                        return;
+                    try {
+                        [&] {
+                            LOG_TIMER("startup.cuda.warmup");
+                            auto& profiler = lfs::diagnostics::VramProfiler::instance();
+                            // Create the primary context and lower cudaLimitStackSize off the UI thread
+                            // after the initial GUI presentation on normal interactive startup.
+                            analyzeCudaContextDistribution();
+                            if (stop.stop_requested())
+                                return;
 
-                    const auto process_used_now = [] {
-                        return lfs::vis::gui::queryGpuMemory().process_used;
-                    };
-                    const std::size_t before_curand = process_used_now();
-                    profiler.recordCudaPhaseBytes("primary_context", 0);
+                            const auto process_used_now = [] {
+                                return lfs::vis::gui::queryGpuMemory().process_used;
+                            };
+                            const std::size_t before_curand = process_used_now();
+                            profiler.recordCudaPhaseBytes("primary_context", 0);
 
-                    curandGenerator_t generator = nullptr;
-                    if (curandCreateGenerator(&generator, CURAND_RNG_PSEUDO_DEFAULT) ==
-                        CURAND_STATUS_SUCCESS) {
-                        curandDestroyGenerator(generator);
-                    }
-                    const std::size_t after_curand = process_used_now();
-                    profiler.recordCudaPhaseBytes(
-                        "curand_load",
-                        after_curand > before_curand ? after_curand - before_curand : 0);
-                    profiler.setCudaContextBaselineBytes(after_curand);
-                    // Windows PTX compiles FastGS at the first training step.
-                    // An unused viewer should not wait for that JIT when closing.
+                            curandGenerator_t generator = nullptr;
+                            if (curandCreateGenerator(&generator, CURAND_RNG_PSEUDO_DEFAULT) ==
+                                CURAND_STATUS_SUCCESS) {
+                                curandDestroyGenerator(generator);
+                            }
+                            const std::size_t after_curand = process_used_now();
+                            profiler.recordCudaPhaseBytes(
+                                "curand_load",
+                                after_curand > before_curand ? after_curand - before_curand : 0);
+                            profiler.setCudaContextBaselineBytes(after_curand);
+                            // Windows PTX compiles FastGS at the first training step.
+                            // An unused viewer should not wait for that JIT when closing.
 #if !defined(_WIN32) || !defined(LFS_BUILD_CUDA_PTX_ONLY)
-                    if (!stop.stop_requested())
-                        fast_lfs::rasterization::warmup_kernels();
+                            if (!stop.stop_requested())
+                                fast_lfs::rasterization::warmup_kernels();
 #endif
-                    if (!stop.stop_requested())
-                        profiler.captureCudaWarmupDelta();
+                            if (!stop.stop_requested())
+                                profiler.captureCudaWarmupDelta();
+                        }();
+                    } catch (const std::exception& error) {
+                        LOG_ERROR("CUDA startup preparation failed: {}", error.what());
+                    } catch (...) {
+                        LOG_ERROR("CUDA startup preparation failed");
+                    }
+                    cuda_warmup_finished.store(true, std::memory_order_release);
+                    vis::WindowManager::wakeEventLoop();
                 });
             });
         }
@@ -2071,10 +2085,9 @@ namespace lfs::app {
 #else
             constexpr bool defer_startup = false;
 #endif
-            const bool defer_cli_load = defer_startup;
             bool startup_failed = false;
             const bool has_cli_startup_load = params->import_cameras_path || params->resume_checkpoint;
-            if (has_cli_startup_load && !defer_cli_load)
+            if (has_cli_startup_load && !defer_startup)
                 warmupCudaAsync();
 
             const auto import_cli_cameras = [&] {
@@ -2164,11 +2177,10 @@ namespace lfs::app {
                 .graphics_backend = graphics_backend,
                 .startup_project = startup_project,
 #if defined(_WIN32) && defined(LFS_BUILD_CUDA_PTX_ONLY)
-                .deferred_startup = defer_cli_load
+                .deferred_startup = defer_startup
                                         ? std::optional{vis::ViewerOptions::DeferredStartup{
                                               .prepare_gpu = [] { warmupCudaAsync(); },
-                                              .gpu_pending = [] { return cudaWarmupFuture().wait_for(std::chrono::seconds{0}) ==
-                                                                         std::future_status::timeout; },
+                                              .gpu_pending = [] { return !cuda_warmup_finished.load(std::memory_order_acquire); },
                                               .cancel_gpu = [] { cudaWarmupStopSource().request_stop(); },
                                               .on_finished = [&](bool success) {
                                                   startup_failed = !success;
@@ -2219,7 +2231,7 @@ namespace lfs::app {
                 return finish_gui(1);
             }
 
-            if (has_cli_startup_load && !defer_cli_load) {
+            if (has_cli_startup_load && !defer_startup) {
                 if (auto& fut = cudaWarmupFuture(); fut.valid())
                     fut.wait();
                 if (params->import_cameras_path) {
@@ -2292,7 +2304,7 @@ namespace lfs::app {
                 mcp::setActiveMcpHttpServer(nullptr);
                 mcp_http.stop();
             });
-            if (!defer_cli_load)
+            if (!defer_startup)
                 start_mcp();
 
             viewer->run();

@@ -741,7 +741,8 @@ namespace lfs::vis {
                                   PreparingGpu,
                                   LoadingScene,
                                   Ready,
-                                  Failed };
+                                  Failed,
+                                  Cancelled };
         ViewerOptions options_;
         StartupPhase startup_phase_;
         std::optional<std::filesystem::path> pending_startup_camera_import_;

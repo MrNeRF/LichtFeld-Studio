@@ -24809,6 +24809,9 @@ namespace lfs::vis {
         });
         viewer.beginShutdown();
         EXPECT_TRUE(shutdown_called);
+        EXPECT_FALSE(viewer.isPreparingStartupGpu());
+        viewer.advanceStartupLoad();
+        viewer.finishStartupLoad();
         EXPECT_EQ(ready, 0);
         viewer.setShutdownRequestedCallback({});
     }

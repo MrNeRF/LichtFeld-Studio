@@ -1505,7 +1505,10 @@ namespace lfs::vis {
             pending_render_work.swap(render_work_queue_);
         }
 
-        if (isPreparingStartupGpu() && options_.deferred_startup->cancel_gpu)
+        const bool preparing_gpu = isPreparingStartupGpu();
+        if (startupLoadPending())
+            startup_phase_ = StartupPhase::Cancelled;
+        if (preparing_gpu && options_.deferred_startup->cancel_gpu)
             options_.deferred_startup->cancel_gpu();
 
         python::request_plugin_preload_stop();
@@ -2854,8 +2857,6 @@ namespace lfs::vis {
                                                startup_first_present_deadline_ - std::chrono::steady_clock::now())
                                                .count()),
                              "startup_first_present");
-        if (startup_phase_ == StartupPhase::PreparingGpu)
-            consider_timeout(0.1, "startup_gpu_preparation");
         if (continuous_animation) {
             const double elapsed = std::chrono::duration<double>(
                                        std::chrono::high_resolution_clock::now() - last_frame_time_)
