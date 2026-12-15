@@ -522,7 +522,6 @@ class SlamHandoffMixin:
             can_retry_packed_start = (
                 self.slam_phase == "starting"
                 and self.metadata.get("packed_fisheye_layout")
-                and not self.calibration_path
             )
             self.slam_phase = "stopped" if can_retry_packed_start else "error"
             self.status[4] = "error"

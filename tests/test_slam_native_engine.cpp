@@ -670,6 +670,29 @@ TEST(RigVideo, PackedMp4DecodesAndSeeksBothLensesTogether) {
             EXPECT_EQ(sought.cameras[lens].rgb.cpu().ptr<uint8_t>()[0], rgb.ptr<uint8_t>()[0]);
         }
 
+        RigVideoFrame last;
+        ASSERT_TRUE(reader.next(last));
+        EXPECT_GT(last.timestamp, sought.timestamp);
+        EXPECT_FALSE(reader.next(last));
+        EXPECT_TRUE(reader.diagnostics().finished);
+        reader.seek(0.0);
+        ASSERT_TRUE(reader.next(sought));
+        EXPECT_EQ(sought.cameras[0].source_pts, first.cameras[0].source_pts);
+
+        std::array<int, 3> samples{-1, -1, -1};
+        extractNativeVideoFrames(path, 0, VideoColorMatrix::SoftwareDefault,
+                                 {{0, first.timestamp, first.cameras[0].source_pts},
+                                  {1, first.timestamp, first.cameras[0].source_pts},
+                                  {2, second.timestamp, second.cameras[0].source_pts}},
+                                 [&](const uint64_t id, const lfs::core::Tensor& frame) {
+                                     EXPECT_EQ(frame.size(0), height);
+                                     EXPECT_EQ(frame.size(1), width);
+                                     samples.at(id) = frame.ptr<uint8_t>()[0];
+                                 });
+        EXPECT_GE(samples[0], 0);
+        EXPECT_EQ(samples[0], samples[1]);
+        EXPECT_GT(samples[2], samples[0]);
+
         RecordingPlayback playback;
         const auto opened_snapshot = [&] {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);

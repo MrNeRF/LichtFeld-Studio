@@ -500,13 +500,15 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self._confirm_source_change(lambda: self._open_source(
             self.clips[0]["path"], 1, False, self._cli_output_path, "", (),
             False, packed_layout=layout, reverse_packed_lenses=reverse),
-            has_source_assets=bool(self.calibration_path or self.dropped_mask_paths))
+            has_source_assets=bool(self.calibration_path or self.dropped_mask_paths),
+            warning_key="capture.packed_change_warning")
 
     def source_change_blocked(self) -> bool:
         return (self.loading or self._people_range is not None or self.slam_in_progress()
                 or self.handoff_phase in ("exporting", "loading", "settling"))
 
-    def _confirm_source_change(self, action, *, has_source_assets: bool = False) -> None:
+    def _confirm_source_change(self, action, *, has_source_assets: bool = False,
+                               warning_key: str = "exit_popup.unsaved_warning") -> None:
         source = self.source
         if self.source_change_blocked():
             self.error = lf.ui.tr("capture.err_source_busy")
@@ -531,7 +533,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             if button == discard and self.source is source and not self.source_change_blocked():
                 action()
 
-        lf.ui.confirm_dialog(tr("capture.stage_source"), tr("exit_popup.unsaved_warning"),
+        lf.ui.confirm_dialog(tr("capture.stage_source"), tr(warning_key),
                              [discard, tr("common.cancel")], confirm)
 
     def active_clip_index(self) -> int:
@@ -823,10 +825,15 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                                               video_paths_only, bundle)
                 )
 
-        if append_videos and has_primary and not (auto_start or calibration_path or mask_paths) and self.can_edit_videos():
-            candidates = [paths] if isinstance(paths, str) else list(paths)
-            self._probe_source_folder(lf.slam.classify_capture_drop, candidates, accept)
-            return
+        if append_videos and has_primary and not (auto_start or calibration_path or mask_paths):
+            if self.metadata.get("packed_fisheye_layout"):
+                self.error = lf.ui.tr("capture.packed_append_blocked")
+                self.touch()
+                return
+            if self.can_edit_videos():
+                candidates = [paths] if isinstance(paths, str) else list(paths)
+                self._probe_source_folder(lf.slam.classify_capture_drop, candidates, accept)
+                return
         accept()
 
     def _open_source(self, path, initial_stage, auto_start, output_path, calibration_path, mask_paths,
@@ -983,7 +990,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             first = self._decode_frame_preview(src, 0)
             candidate = meta.get("packed_fisheye_candidate")
             if candidate and first[0] is not None:
-                meta["packed_fisheye_suggested"] = self._looks_like_packed_fisheye(first[0], candidate)
+                try:
+                    meta["packed_fisheye_suggested"] = self._looks_like_packed_fisheye(first[0], candidate)
+                except (AttributeError, IndexError, TypeError, ValueError, RuntimeError):
+                    # An optional hint must not reject an otherwise usable source.
+                    meta["packed_fisheye_suggested"] = False
             resolved = norm
             if not multi_paths:
                 try:

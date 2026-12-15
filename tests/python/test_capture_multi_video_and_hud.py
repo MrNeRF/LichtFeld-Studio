@@ -129,6 +129,49 @@ def test_packed_layout_change_preserves_cli_output_destination(capture_modules):
     assert ctrl._open_source.call_args.args[3] == "dataset"
 
 
+def test_packed_reverse_and_return_require_confirmation_with_calibration(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.source_kind = "video"
+    ctrl.clips = [{"path": "packed.mp4"}]
+    ctrl.metadata = {"packed_fisheye_layout": "top_bottom", "reverse_packed_lenses": False}
+    ctrl.calibration_path = "packed.rig.json"
+    ctrl._open_source = Mock()
+    dialog = Mock()
+    monkeypatch.setattr(capture_modules.lf.ui, "confirm_dialog", dialog, raising=False)
+
+    ctrl.change_packed_layout("top_bottom", reverse=True)
+    _, message, buttons, respond = dialog.call_args.args
+    assert message == "capture.packed_change_warning"
+    respond(buttons[1])
+    ctrl._open_source.assert_not_called()
+    assert ctrl.calibration_path == "packed.rig.json"
+
+    ctrl.change_packed_layout("top_bottom", reverse=True)
+    _, _, buttons, respond = dialog.call_args.args
+    respond(buttons[0])
+    assert ctrl._open_source.call_args.kwargs == {"packed_layout": "top_bottom", "reverse_packed_lenses": True}
+
+    ctrl.change_packed_layout("")
+    _, _, buttons, respond = dialog.call_args.args
+    respond(buttons[0])
+    assert ctrl._open_source.call_args.kwargs == {"packed_layout": "", "reverse_packed_lenses": False}
+
+
+def test_packed_drop_does_not_replace_the_source(capture_modules):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = source = object()
+    ctrl.source_kind = "video"
+    ctrl.metadata = {"packed_fisheye_layout": "top_bottom"}
+    ctrl._open_source = Mock()
+
+    ctrl.open("another.mp4", append_videos=True)
+
+    ctrl._open_source.assert_not_called()
+    assert ctrl.source is source
+    assert ctrl.error == "capture.packed_append_blocked"
+
+
 def test_packed_fisheye_calibration_is_not_resolved_as_multiple_video_files(capture_modules):
     ctrl = capture_modules.controller.CaptureController()
     ctrl.source = Mock()
@@ -199,10 +242,13 @@ def test_capture_retry_after_slam_error(capture_modules, phase, retry):
     if retry:
         assert ctrl.timeline_mode == "range"
 
-def test_packed_capture_can_retry_after_automatic_calibration_fails(capture_modules):
+
+@pytest.mark.parametrize('calibration', ['', 'packed.rig.json'])
+def test_packed_capture_can_retry_after_start_fails(capture_modules, calibration):
     ctrl = capture_modules.controller.CaptureController()
     ctrl.source = object()
     ctrl.metadata["packed_fisheye_layout"] = "side_by_side"
+    ctrl.calibration_path = calibration
     ctrl._sync_timeline_dock = Mock()
     ctrl.slam_phase = "starting"
     ctrl.stage = 4
