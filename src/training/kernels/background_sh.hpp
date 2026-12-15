@@ -79,6 +79,10 @@ namespace lfs::training::kernels {
         float lambda_l2 = 1.0e-4f;
         float min_hits = 2.0f;
         float unhit_decay = 0.9995f;
+        float* confidence = nullptr;
+        const float* consensus = nullptr;
+        float repeat = 0.f;
+        float view_count = 0.f;
         float el_min = -0.04f;
     };
 
@@ -147,6 +151,19 @@ namespace lfs::training::kernels {
         int az_bins = 64;
         int el_bins = 32;
     };
+
+    void launch_complete_sphere(const SkyResidualGrid& grid, const float* coefficients, int degree,
+                                const float* confidence, float* scratch, float* output, bool bake, cudaStream_t stream);
+
+    inline constexpr int kSupportPatch = 16;
+
+    void launch_sfm_ray_labels(const BackgroundShCamera& camera, float3 up,
+                               const float* points, int count, bool enclosed, float* scratch,
+                               const float* photo, uint8_t* raw, uint8_t* clear,
+                               uint8_t* seal, uint8_t* blocked, float* labels, cudaStream_t stream, bool refine = false);
+
+    void launch_sfm_ray_gradients(const float* labels, const float* alpha, float* rgb_grad,
+                                  float* alpha_grad, float* error, int pixels, float repeat, cudaStream_t stream);
 
     // Builds 3-state per-pixel SfM foreground/sky masks directly on GPU using the multi-view
     // parallax sky prior + SH3 (+ optional R_sky) radiance + smoothness + mountain-occlusion column scan.

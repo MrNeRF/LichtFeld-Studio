@@ -74,7 +74,7 @@ namespace lfs::training {
             lfs::core::Tensor values_cpu; // [3, K, 3] CPU Float32 contiguous
             lfs::core::Tensor c_init_cpu; // [K, 3] CPU Float32 contiguous
             std::array<float, 3> up_axis{0.0f, -1.0f, 0.0f};
-            // Optional v2/v3 directional sky residual map & parallax sky prior fields.
+            // Optional directional sky residual map & parallax sky prior fields.
             std::int64_t res_step = 0;
             std::int64_t res_warmup_start = 0;
             std::int64_t res_warmup_ramp = 0;
@@ -85,6 +85,7 @@ namespace lfs::training {
             std::array<float, 3> res_e1{1.0f, 0.0f, 0.0f};
             std::array<float, 3> res_e2{0.0f, 0.0f, 1.0f};
             std::array<float, 3> res_u{0.0f, -1.0f, 0.0f};
+            lfs::core::Tensor confidence_cpu;
             lfs::core::Tensor res_state_cpu;     // optional [3, H, W, 3] CPU Float32
             lfs::core::Tensor res_baked_cpu;     // optional [H, W, 3] CPU Float32 (for fast snapshot load)
             lfs::core::Tensor sky_prior_p_cpu;   // optional [el_bins, az_bins] CPU Float32
@@ -110,6 +111,7 @@ namespace lfs::training {
             std::array<float, 3> res_e1{1.0f, 0.0f, 0.0f};
             std::array<float, 3> res_e2{0.0f, 0.0f, 1.0f};
             std::array<float, 3> res_u{0.0f, -1.0f, 0.0f};
+            lfs::core::Tensor confidence;
             lfs::core::Tensor res_state; // optional [3, H, W, 3] CUDA
             lfs::core::Tensor sky_prior_p;
             lfs::core::Tensor sky_prior_rgb;
@@ -154,7 +156,7 @@ namespace lfs::training {
         }
         [[nodiscard]] float residual_strength() const noexcept;
 
-        // Enables the upper-hemisphere directional infinity sky residual map on top of SH3.
+        // Enables the directional infinity sky residual map on top of SH3.
         void enable_residual_map(bool use_prior_gate, int width = 1024, int height = 256,
                                  std::int64_t warmup_start_step = 2000, std::int64_t warmup_ramp_steps = 1000);
 
@@ -178,7 +180,20 @@ namespace lfs::training {
             const std::array<float, 3>& origin,
             float min_dist) const;
 
-        // Builds 3-state SfM foreground/sky masks for a training camera from the parallax sky prior + SH3/R_sky.
+        void set_sfm_support(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+                             const lfs::core::Tensor& means);
+        // Bootstrap from visibility before refining occupancy. A repeat
+        // observation must not count as another independent point of view.
+        [[nodiscard]] float refinement_weight() const noexcept {
+            if (!confidence_.is_valid() || !sfm_view_count_ || step_ <= 0)
+                return 0.f;
+            const float passes = static_cast<float>(step_) / static_cast<float>(sfm_view_count_);
+            return passes > 1.f ? 1.f - 1.f / passes : 0.f;
+        }
+        [[nodiscard]] bool has_sfm_support() const noexcept { return sfm_points_.is_valid(); }
+
+        // Label finite, ambiguous and clear rays from fixed landmarks, falling
+        // back to the directional prior when no pinhole projection is available.
         bool build_sfm_sky_masks(const lfs::core::Camera& camera,
                                  const lfs::core::Tensor& photo_chw,
                                  lfs::core::Tensor& fg_seal_out,
@@ -263,6 +278,11 @@ namespace lfs::training {
         lfs::core::Tensor sky_prior_rgb_;
         std::vector<float> sky_prior_p_cpu_;
         std::vector<float> sky_prior_rgb_cpu_;
+        // Immutable SfM evidence, independent of the opacity and position optimizer.
+        size_t sfm_view_count_ = 0;
+        lfs::core::Tensor sfm_points_;
+        bool sfm_enclosed_ = false;
+        mutable lfs::core::Tensor sfm_patch_scratch_;
         mutable lfs::core::Tensor sfm_raw_scratch_;
         mutable lfs::core::Tensor sfm_clear_scratch_;
         std::array<float, 3> sky_frame_e1_{1.0f, 0.0f, 0.0f};
@@ -270,7 +290,7 @@ namespace lfs::training {
         std::array<float, 3> sky_frame_u_{0.0f, -1.0f, 0.0f};
         std::array<float, 3> up_axis_{0.0f, -1.0f, 0.0f};
         bool closed_black_ = false;
-        // High-resolution upper-hemisphere directional sky residual map (optional).
+        // High-resolution directional sky residual map (optional).
         bool res_enabled_ = false;
         bool res_use_prior_gate_ = false;
         int res_width_ = 0;
@@ -282,7 +302,16 @@ namespace lfs::training {
         lfs::core::Tensor res_state_; // [3, H, W, 3] CUDA: params, exp_avg, exp_avg_sq
         lfs::core::Tensor res_grad_;  // [H, W, 3] CUDA
         lfs::core::Tensor res_hits_;  // [H, W] CUDA
+        // Independent observation weight, not optimizer state. Keep the
+        // interpolated radiance separate from the trainable control values.
+        lfs::core::Tensor confidence_;
+        mutable lfs::core::Tensor completion_scratch_;
+        lfs::core::Tensor completed_residual_;
         mutable lfs::core::Tensor res_baked_scratch_;
+        void complete_sphere(lfs::core::Tensor& result, bool bake) const;
+        [[nodiscard]] const lfs::core::Tensor& render_residual() const {
+            return completed_residual_.is_valid() ? completed_residual_ : res_state_;
+        }
     };
 
 } // namespace lfs::training

@@ -6,6 +6,7 @@
 #include "background_sh_math.hpp"
 #include "core/assert.hpp"
 #include "core/cuda_error.hpp"
+#include "core/skybox_sh_snapshot.hpp"
 #include "kernel_stream.hpp"
 #include "lfs/core/warp_reduce.cuh"
 #include "mask_preprocess.hpp"
@@ -89,7 +90,7 @@ namespace lfs::training::kernels {
             const float el = asinf(sin_el);
             if (el < res.el_min)
                 return tap;
-            const float w_el = smoothstep_f(-0.02f, 0.06f, el);
+            const float w_el = res.el_min <= -kHalfPiF ? 1.f : smoothstep_f(-0.02f, 0.06f, el);
             if (!(w_el > 0.0f))
                 return tap;
             const float ex = wx * res.e1[0] + wy * res.e1[1] + wz * res.e1[2];
@@ -287,7 +288,7 @@ namespace lfs::training::kernels {
                     for (int c = 0; c < 3; ++c)
                         acc[3 * k + c] = fmaf(g[c], basis[k], acc[3 * k + c]);
                 }
-                if (learn_res && tap.gate > 0.0f && photo_w > 0.35f) {
+                if (learn_res && tap.gate > 0.0f && photo_w > (residual.el_min <= -kHalfPiF ? 0.97f : 0.35f)) {
                     const float h00 = photo_w * tap.gate * tap.w00;
                     const float h10 = photo_w * tap.gate * tap.w10;
                     const float h01 = photo_w * tap.gate * tap.w01;
@@ -518,6 +519,15 @@ namespace lfs::training::kernels {
             const size_t stride_state = n_tex * 3u;
             const float hit = hits[idx];
             hits[idx] = 0.0f;
+            if (adam.confidence) {
+                // Cap each view's influence independently of its focal length.
+                // Finite memory allows old, contaminated observations to expire.
+                const float weight = hit >= adam.min_hits ? fminf(1.f, hit / 4.f) : 0.f;
+                // Limit memory to one pass so a frequently revisited
+                // photograph cannot indefinitely certify its own residual.
+                const float decay = 1.f - 1.f / fminf(2000.f, fmaxf(1.f, adam.view_count));
+                adam.confidence[idx] = adam.confidence[idx] * decay + weight;
+            }
 
             if (hit < adam.min_hits) {
                 for (int c = 0; c < 3; ++c) {
@@ -534,7 +544,11 @@ namespace lfs::training::kernels {
             for (int c = 0; c < 3; ++c) {
                 const size_t p = idx * 3u + static_cast<size_t>(c);
                 const float rc = state[p];
-                const float g = grad[p] + adam.lambda_l2 * rc;
+                // Penalize disagreement with the screened field. Without
+                // this term the optimizer can learn an inverse filter that
+                // amplifies a single photograph's exposure at its boundary.
+                const float disagreement = adam.consensus ? rc - adam.consensus[p] : 0.f;
+                const float g = grad[p] + adam.lambda_l2 * rc + adam.repeat * hit * disagreement / n_tex;
                 grad[p] = 0.0f;
                 if (!isfinite(g))
                     continue;
@@ -562,7 +576,7 @@ namespace lfs::training::kernels {
             const float el_span = fmaxf(kHalfPiF - res.el_min, 1e-4f);
             const float el = res.el_min + (static_cast<float>(y) / fmaxf(static_cast<float>(res.height - 1), 1.0f)) * el_span;
             const float az = (static_cast<float>(x) + 0.5f) / static_cast<float>(res.width) * (2.0f * kPiF) - kPiF;
-            const float w_el = smoothstep_f(-0.02f, 0.06f, el);
+            const float w_el = res.el_min <= -kHalfPiF ? 1.f : smoothstep_f(-0.02f, 0.06f, el);
             float w_prior = 1.0f;
             if (res.prior_p != nullptr && res.prior_az_bins > 0 && res.prior_el_bins > 0) {
                 const float p_val = sample_prior_p_bilinear(res.prior_p, res.prior_az_bins, res.prior_el_bins, az, el);
@@ -826,6 +840,248 @@ namespace lfs::training::kernels {
             }
         }
 
+        // Project the frozen landmarks, never the current fit. An opaque floater must
+        // not be able to turn its own ray into evidence for a finite surface.
+        __global__ void project_support(BackgroundShCamera cam, const float* points, int count,
+                                        int stride, float* hits) {
+            const int i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i >= count)
+                return;
+            const float* m = cam.world_to_camera;
+            const float x = points[3 * i], y = points[3 * i + 1], z = points[3 * i + 2];
+            const float depth = m[8] * x + m[9] * y + m[10] * z + m[11];
+            if (!(depth > 0))
+                return;
+            const float u = cam.fx * (m[0] * x + m[1] * y + m[2] * z + m[3]) / depth + cam.cx;
+            const float v = cam.fy * (m[4] * x + m[5] * y + m[6] * z + m[7]) / depth + cam.cy;
+            if (u >= 0 && u < cam.width && v >= 0 && v < cam.height)
+                atomicAdd(hits + (int(v) / kSupportPatch) * stride + int(u) / kSupportPatch, 1.f);
+        }
+
+        // Estimate a local infinity radiance in the photograph's own exposure.
+        // Only unstructured patches without a cluster of triangulated points vote.
+        __global__ void infinity_seeds(BackgroundShCamera cam, float3 up, const float* hits,
+                                       const float* photo, float4* seeds) {
+            constexpr int side = kSupportPatch;
+            const int bx = blockIdx.x, by = blockIdx.y, t = threadIdx.x;
+            const int cell = by * gridDim.x + bx;
+            const int x = bx * side + t % side, y = by * side + t / side;
+            const int n = cam.width * cam.height, i = y * cam.width + x;
+            const float* m = cam.world_to_camera;
+            const float u = (bx * side + side / 2 - cam.cx) / cam.fx;
+            const float v = (by * side + side / 2 - cam.cy) / cam.fy;
+            const float elevation = up.x * (u * m[0] + v * m[4] + m[8]) +
+                                    up.y * (u * m[1] + v * m[5] + m[9]) +
+                                    up.z * (u * m[2] + v * m[6] + m[10]);
+            if (hits[cell] > 1.f || elevation < -side / cam.fy) {
+                if (t == 0)
+                    seeds[cell] = {};
+                return;
+            }
+            __shared__ float4 values[side * side];
+            float4 a{};
+            if (x < cam.width && y < cam.height) {
+                const float r = photo[i], g = photo[i + n], b = photo[i + 2 * n];
+                a = make_float4(r, g, b, r * r + g * g + b * b);
+            }
+            values[t] = a;
+            __syncthreads();
+            for (int k = side * side / 2; k; k /= 2) {
+                if (t < k) {
+                    const auto b = values[t + k];
+                    a.x += b.x;
+                    a.y += b.y;
+                    a.z += b.z;
+                    a.w += b.w;
+                    values[t] = a;
+                }
+                __syncthreads();
+            }
+            if (t == 0) {
+                const int size = min(side, cam.width - bx * side) * min(side, cam.height - by * side);
+                const float inv = 1.f / size;
+                a.x *= inv;
+                a.y *= inv;
+                a.z *= inv;
+                const float energy = a.x * a.x + a.y * a.y + a.z * a.z;
+                const float variance = fmaxf(0.f, a.w * inv - energy);
+                a.w = size >= side * side / 2 && variance < 0.0009f * energy ? energy : 0.f;
+                seeds[cell] = a;
+            }
+        }
+
+        // Requiring support on both image axes prevents an isolated, thin
+        // surface from explaining itself as its own infinity reference.
+        __global__ void consensus_seeds(const float4* seeds, float4* consensus, int cols, int rows) {
+            const int i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i >= cols * rows)
+                return;
+            const int x = i % cols, y = i / cols;
+            const float4 a = seeds[i];
+            int votes = 0;
+            for (int py = max(0, y - 1); py <= min(rows - 1, y + 1); ++py) {
+                for (int px = max(0, x - 1); px <= min(cols - 1, x + 1); ++px) {
+                    const auto b = seeds[py * cols + px];
+                    const float dr = a.x - b.x, dg = a.y - b.y, db = a.z - b.z;
+                    votes += b.w > 0.f && dr * dr + dg * dg + db * db < 0.01f * a.w;
+                }
+            }
+            consensus[i] = votes >= 4 ? a : float4{};
+        }
+
+        // Wide support only proposes a local background color for matting.
+        // It must never be sufficient for carving or a sky learning signal.
+        __global__ void extend_seeds(const float4* seeds, float4* nearby, int cols, int rows, int radius) {
+            const int i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i >= cols * rows)
+                return;
+            const int x = i % cols, y = i / cols;
+            int best = radius * radius + 1;
+            float4 nearest = seeds[i];
+            if (nearest.w == 0.f) {
+                for (int py = max(0, y - radius); py <= min(rows - 1, y + radius); ++py) {
+                    for (int px = max(0, x - radius); px <= min(cols - 1, x + radius); ++px) {
+                        const int d = (x - px) * (x - px) + (y - py) * (y - py);
+                        const auto s = seeds[py * cols + px];
+                        if (d < best && s.w > 0.f) {
+                            nearest = s;
+                            best = d;
+                        }
+                    }
+                }
+            }
+            nearby[i] = nearest;
+        }
+
+        // A repeated transition between a dark occluder and the surrounding
+        // sky contains information even when no whole patch sees through it.
+        // Estimate coverage from the two local modes along a crossing.
+        template <int Radius>
+        __device__ float crossing_alpha(const float* photo, int n, int i, int stride, float value, float background) {
+            float lo = value, hi = value;
+            int dark = 0, light = 0;
+            static_assert(Radius <= 15);
+            for (int j = -Radius; j <= Radius; ++j) {
+                const int p = i + j * stride;
+                const float v = photo[p] + photo[p + n] + photo[p + 2 * n];
+                lo = fminf(lo, v);
+                hi = fmaxf(hi, v);
+                dark |= (v < 0.55f * background) << (j + Radius);
+                light |= (v > 0.82f * background) << (j + Radius);
+            }
+            // At least two distinct dark runs separated by a light interval.
+            if (!dark || !light || hi > 1.2f * background)
+                return -1.f;
+            const int first = __ffs(dark) - 1, last = 31 - __clz(dark);
+            if (!(light & (((1 << last) - 1) & ~((1 << first) - 1))))
+                return -1.f;
+            return (hi - value) / (hi - lo);
+        }
+
+        // Local color propagation bridges patch boundaries and narrow gaps. A
+        // native resolution edge always vetoes free space, even inside one cell.
+        __global__ void label_rays(BackgroundShCamera cam, const float* photo, const float4* seeds,
+                                   const float4* nearby, int cols, int rows, uint8_t* raw, uint8_t* clear, bool refine) {
+            const int i = blockIdx.x * blockDim.x + threadIdx.x;
+            const int w = cam.width, h = cam.height, n = w * h;
+            if (i >= n)
+                return;
+            const int x = i % w, y = i / w, bx = x / kSupportPatch, by = y / kSupportPatch;
+            const float r = photo[i], g = photo[i + n], b = photo[i + 2 * n];
+            const auto distance = [&](float4 s) {
+                const float dr = s.x - r, dg = s.y - g, db = s.z - b;
+                return s.w > 0 ? (dr * dr + dg * dg + db * db) / s.w : 1.f;
+            };
+            float cost = distance(seeds[by * cols + bx]);
+            constexpr int radius = 4;
+            if (cost > 0.0025f) {
+                for (int py = max(0, by - radius); py <= min(rows - 1, by + radius); ++py)
+                    for (int px = max(0, bx - radius); px <= min(cols - 1, bx + radius); ++px)
+                        cost = fminf(cost, distance(seeds[py * cols + px]));
+            }
+            const int cell = by * cols + bx;
+            const auto sky = nearby[cell];
+            if (sky.w > 0.f && x >= 6 && y >= 6 && x + 6 < w && y + 6 < h) {
+                const float background = sky.x + sky.y + sky.z;
+                const float value = r + g + b;
+                float coverage = crossing_alpha<6>(photo, n, i, 1, value, background);
+                if (coverage < 0.f)
+                    coverage = crossing_alpha<6>(photo, n, i, w, value, background);
+                // Once initial visibility has been fitted, also check
+                // intervals as wide as a support patch. Missing the second
+                // transition at the fine scale is not evidence of a surface.
+                if (refine && coverage < 0.f && distance(sky) < 0.04f &&
+                    x >= 15 && y >= 15 && x + 15 < w && y + 15 < h) {
+                    coverage = crossing_alpha<15>(photo, n, i, 1, value, background);
+                    if (coverage < 0.f)
+                        coverage = crossing_alpha<15>(photo, n, i, w, value, background);
+                }
+                if (coverage >= 0.f) {
+                    // Only a near-background peak may request a gap. These
+                    // pixels never send evidence to the multi-view pruner.
+                    const bool gap = coverage < 0.2f && distance(sky) < 0.04f;
+                    raw[i] = gap ? 64 : (coverage > 0.8f ? 192 : 128);
+                    clear[i] = 0;
+                    return;
+                }
+            }
+            float contrast = 0.f;
+            if (cost < 0.01f) {
+                for (int c = 0; c < 3; ++c) {
+                    const auto* channel = photo + c * n;
+                    const float dx = channel[y * w + min(w - 1, x + 1)] - channel[y * w + max(0, x - 1)];
+                    const float dy = channel[min(h - 1, y + 1) * w + x] - channel[max(0, y - 1) * w + x];
+                    contrast += dx * dx + dy * dy;
+                }
+            }
+            const bool open = cost < 0.01f && contrast < 0.004f * (r * r + g * g + b * b);
+            // An extrapolated match has insufficient support to certify
+            // either free space or an opaque interior.
+            const bool uncertain = cost < 0.0225f || (refine && distance(sky) < 0.0225f);
+            raw[i] = open ? 0 : (uncertain ? 128 : 255);
+            // A propagated match may establish visibility. Only a directly
+            // observed consensus patch can train the environment itself.
+            clear[i] = open ? (seeds[cell].w > 0.f ? 2 : 1) : 0;
+        }
+
+        __global__ void route_ray_gradients(const float* labels, const float* alpha, float* rgb_grad,
+                                            float* alpha_grad, float* error, int n, float repeat) {
+            const int i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i >= n)
+                return;
+            // Penalize coverage defects in optical depth. At a silhouette
+            // use both the color and occupancy residual for adaptive sampling.
+            const float a = alpha[i];
+            const bool mixed = labels[i] == -1.25f || labels[i] == -0.25f;
+            if (mixed) {
+                const float gap = labels[i] == -0.25f ? 1.f : 0.f;
+                const float defect = gap > 0.f ? a : 1.f - a;
+                if (defect > 0.05f)
+                    alpha_grad[i] += (2.f * gap - 1.f) / (n * fmaxf(1.f - defect, 0.05f));
+                // Preserve the photometric edge derivative on both sides.
+                // A gap should not attract new finite samples.
+                if (error)
+                    error[i] = (1.f - gap * repeat) * (error[i] + 4.f * defect);
+            } else if (labels[i] == -1.f && a < 0.995f) {
+                // Bootstrap with the hit likelihood. After one pass also
+                // minimize the remaining optical depth deficit. Unlike the
+                // hit likelihood, this keeps a gradient on nearly solid rays.
+                const float hit = 0.25f / fmaxf(a, 0.01f);
+                const float density = 0.75f * repeat / fmaxf(1.f - a, 0.01f);
+                alpha_grad[i] -= (hit + density) / n;
+                if (error)
+                    error[i] += 4.f * repeat * (1.f - a);
+            }
+            if (labels[i] >= -1.5f)
+                return;
+            // The atmosphere and camera have already received their photometric
+            // derivatives. Only optical thickness -log(1-A) belongs to the scene.
+            rgb_grad[i] = rgb_grad[n + i] = rgb_grad[2 * n + i] = 0.f;
+            alpha_grad[i] += 1.f / (n * fmaxf(1.f - alpha[i], 0.01f));
+            if (error)
+                error[i] = 0.f;
+        }
+
         __global__ void __launch_bounds__(kThreads) finalize_sfm_sky_masks_kernel(
             const uint8_t* __restrict__ raw_state,
             const uint8_t* __restrict__ clear_sky,
@@ -833,7 +1089,8 @@ namespace lfs::training::kernels {
             uint8_t* __restrict__ fg_bwd_out,
             float* __restrict__ seal_depth_out,
             const int W,
-            const int H) {
+            const int H,
+            const bool supervise_edges) {
             const size_t n = static_cast<size_t>(W) * static_cast<size_t>(H);
             const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
             for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride) {
@@ -860,9 +1117,24 @@ namespace lfs::training::kernels {
 
                 fg_seal_out[idx] = fg_eroded ? 255u : 0u;
                 fg_bwd_out[idx] = any_non_sky ? 255u : 0u;
+                if (supervise_edges && (c == 64u || c == 192u)) {
+                    seal_depth_out[idx] = c == 64u ? -0.25f : -1.25f;
+                    continue;
+                }
 
-                if (fg_eroded) {
-                    seal_depth_out[idx] = -1.0f;
+                // A one-pixel interior suffices for coverage supervision on
+                // thin objects. Keep the wider margin for randomized compositing.
+                bool interior = fg_eroded;
+                if (supervise_edges && !fg_eroded && c == 255u) {
+                    interior = true;
+                    for (int ny = max(0, y - 1); ny <= min(H - 1, y + 1); ++ny)
+                        for (int nx = max(0, x - 1); nx <= min(W - 1, x + 1); ++nx)
+                            interior &= raw_state[ny * W + nx] == 255u;
+                }
+                if (supervise_edges)
+                    fg_bwd_out[idx] = 255u;
+                if (interior) {
+                    seal_depth_out[idx] = supervise_edges && !fg_eroded ? -1.25f : -1.f;
                 } else if (!any_non_sky && clear_sky[idx] != 0u) {
                     bool clear_eroded = true;
                     const int cy0 = max(0, y - 3);
@@ -879,6 +1151,8 @@ namespace lfs::training::kernels {
                         }
                     }
                     seal_depth_out[idx] = clear_eroded ? -2.0f : 0.0f;
+                    if (supervise_edges && clear_eroded && clear_sky[idx] == 2)
+                        fg_bwd_out[idx] = 0u;
                 } else {
                     seal_depth_out[idx] = 0.0f;
                 }
@@ -1343,6 +1617,215 @@ namespace lfs::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.bake_residual");
     }
 
+    namespace {
+        // Completion acts on radiance, not SH coefficients. A constant sky is
+        // therefore a fixed point even if the SH extrapolant is nonuniform.
+        __device__ float3 sky_base(const SkyResidualGrid& grid, const float* coeffs, int degree, int x, int y) {
+            const float az = (x + 0.5f) * (2 * kPiF / grid.width) - kPiF;
+            const float el = y * (kPiF / (grid.height - 1)) - kHalfPiF;
+            const float a = cosf(az) * cosf(el), b = sinf(az) * cosf(el), c = sinf(el);
+            float dir[3], rgb[3];
+            for (int j = 0; j < 3; ++j)
+                dir[j] = a * grid.e1[j] + b * grid.e2[j] + c * grid.u[j];
+            lfs::core::eval_skybox_sh_rgb_unclamped(coeffs, degree, dir[0], dir[1], dir[2], rgb);
+            return make_float3(rgb[0], rgb[1], rgb[2]);
+        }
+
+        __device__ float4 blend(float4 a, float4 b, float t) {
+            return make_float4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t,
+                               a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t);
+        }
+
+        __global__ void sphere_observations(SkyResidualGrid grid, const float* coeffs, int degree,
+                                            const float* confidence, float4* observations) {
+            const int i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i >= grid.width * grid.height)
+                return;
+            const int y = i / grid.width;
+            const auto base = sky_base(grid, coeffs, degree, i % grid.width, y);
+            const auto* r = grid.res_rgb + 3 * i;
+            // Require repeated open observations. The solid angle of a cell
+            // shrinks towards the poles, which must not dominate coarser levels.
+            const float mass = sinf(kPiF * (y + 0.5f) / grid.height) * smoothstep_f(1.f, 8.f, confidence[i]);
+            observations[i] = make_float4(base.x + r[0], base.y + r[1], base.z + r[2], mass);
+        }
+
+        __global__ void restrict_sphere(const float4* src, float4* dst, int w, int h) {
+            const int i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i >= w * h)
+                return;
+            const int p = 2 * (i % w) + 4 * w * (i / w);
+            float4 sum{};
+            for (int j = 0; j < 4; ++j) {
+                const float4 s = src[p + (j & 1) + (j >> 1) * 2 * w];
+                sum.x += s.x * s.w;
+                sum.y += s.y * s.w;
+                sum.z += s.z * s.w;
+                sum.w += s.w;
+            }
+            const float inv = 1.f / fmaxf(sum.w, 1.e-12f);
+            dst[i] = make_float4(sum.x * inv, sum.y * inv, sum.z * inv, sum.w * 0.25f);
+        }
+
+        __global__ void solve_sphere_level(const float4* observations, const float4* src, float4* dst,
+                                           int w, int h, bool prolong) {
+            const int i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i >= w * h)
+                return;
+            const int x = i % w, y = i / w;
+            const float d = kPiF / h;
+            const float cos_el = sinf(d * (y + 0.5f));
+            float4 estimate;
+            if (prolong) {
+                const int pw = w / 2, ph = h / 2;
+                const int l = x / 2, r = (l + ((x & 1) ? 1 : pw - 1)) % pw;
+                const int a = y / 2, b = max(0, min(ph - 1, a + ((y & 1) ? 1 : -1)));
+                estimate = blend(blend(src[a * pw + l], src[a * pw + r], 0.25f),
+                                 blend(src[b * pw + l], src[b * pw + r], 0.25f), 0.25f);
+                if (ph == 1)
+                    estimate = blend(src[0], src[1], src[1].w / fmaxf(src[0].w + src[1].w, 1.e-12f));
+            } else {
+                // Finite-volume Laplace-Beltrami stencil. Take a longer
+                // longitude step near the poles to keep angular lengths similar.
+                const int dx = min(w / 2, __float2int_rn(1.f / cos_el));
+                const float lon = 1.f / (cos_el * dx * dx);
+                const float south = y ? sinf(y * d) : 0.f;
+                const float north = y + 1 < h ? sinf((y + 1) * d) : 0.f;
+                const float4 ew = blend(src[y * w + (x + w - dx) % w], src[y * w + (x + dx) % w], 0.5f);
+                const float4 ns = blend(src[max(y - 1, 0) * w + x], src[min(y + 1, h - 1) * w + x], north / (south + north));
+                estimate = blend(ew, ns, (south + north) / (south + north + 2 * lon));
+                estimate = blend(src[i], estimate, 0.8f);
+            }
+            const auto sample = observations[i];
+            // Screened diffusion. The data precision scales with the
+            // observed solid angle. Stiffness scales inversely with squared
+            // angular spacing, keeping smoothing independent of resolution.
+            const float precision = fminf(sample.w / cos_el, 1.f);
+            const float stiffness = (h / 64.f) * (h / 64.f);
+            dst[i] = blend(estimate, sample, precision / (precision + stiffness));
+        }
+
+        // All azimuths at an end point of the latitude grid are the same ray.
+        __global__ void collapse_poles(float4* field, int w, int h) {
+            __shared__ float3 sums[256];
+            const int t = threadIdx.x;
+            const int row = blockIdx.x * (h - 1) * w;
+            float3 s{};
+            for (int x = t; x < w; x += blockDim.x) {
+                const auto c = field[row + x];
+                s.x += c.x;
+                s.y += c.y;
+                s.z += c.z;
+            }
+            sums[t] = s;
+            __syncthreads();
+            for (int step = blockDim.x / 2; step; step /= 2) {
+                if (t < step) {
+                    sums[t].x += sums[t + step].x;
+                    sums[t].y += sums[t + step].y;
+                    sums[t].z += sums[t + step].z;
+                }
+                __syncthreads();
+            }
+            for (int x = t; x < w; x += blockDim.x)
+                field[row + x] = make_float4(sums[0].x / w, sums[0].y / w, sums[0].z / w, 1.f);
+        }
+
+        __global__ void sphere_to_residual(SkyResidualGrid grid, const float* coeffs, int degree,
+                                           const float4* root, const float4* field, float* result) {
+            const int i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i >= grid.width * grid.height)
+                return;
+            const auto base = sky_base(grid, coeffs, degree, i % grid.width, i / grid.width);
+            const float scale = root[0].w + root[1].w > 0.f ? grid.strength : 0.f;
+            result[3 * i] = scale * (field[i].x - base.x);
+            result[3 * i + 1] = scale * (field[i].y - base.y);
+            result[3 * i + 2] = scale * (field[i].z - base.z);
+        }
+    } // namespace
+
+    void launch_complete_sphere(const SkyResidualGrid& grid, const float* coefficients, int degree,
+                                const float* confidence, float* scratch, float* output, bool bake, cudaStream_t stream) {
+        int w = grid.width, h = grid.height;
+        LFS_ASSERT_MSG(w == 2 * h && h >= 2 && (h & (h - 1)) == 0, "invalid spherical grid dimensions");
+        const int count = w * h;
+        auto* level = reinterpret_cast<float4*>(scratch);
+        auto* a = level + 2 * count;
+        auto* b = a + count;
+        sphere_observations<<<(count + 255) / 256, 256, 0, stream>>>(grid, coefficients, degree, confidence, level);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.complete_sphere.observations");
+        while (h > 1) {
+            auto* parent = level + w * h;
+            w /= 2;
+            h /= 2;
+            restrict_sphere<<<(w * h + 255) / 256, 256, 0, stream>>>(level, parent, w, h);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.complete_sphere.restrict");
+            level = parent;
+        }
+        // Start the solve at the weighted global mean even when only
+        // one side of the longitude seam has been observed.
+        const auto* root = level;
+        while (h < grid.height) {
+            w *= 2;
+            h *= 2;
+            level -= w * h;
+            const int blocks = (w * h + 255) / 256;
+            solve_sphere_level<<<blocks, 256, 0, stream>>>(level, h == 2 ? root : a, b, w, h, true);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.complete_sphere.prolong");
+            std::swap(a, b);
+            for (int j = 0; j < (bake ? 48 : 6); ++j) {
+                solve_sphere_level<<<blocks, 256, 0, stream>>>(level, a, b, w, h, false);
+                LFS_CUDA_LAUNCH_CHECK(stream, "training.complete_sphere.relax");
+                std::swap(a, b);
+            }
+            collapse_poles<<<2, 256, 0, stream>>>(a, w, h);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.complete_sphere.poles");
+        }
+        sphere_to_residual<<<(count + 255) / 256, 256, 0, stream>>>(grid, coefficients, degree, root, a, output);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.complete_sphere");
+    }
+
+    void launch_sfm_ray_labels(const BackgroundShCamera& camera, float3 up, const float* points,
+                               int count, bool enclosed, float* scratch, const float* photo,
+                               uint8_t* raw, uint8_t* clear, uint8_t* seal, uint8_t* blocked,
+                               float* labels, cudaStream_t stream, bool refine) {
+        const int w = camera.width, h = camera.height;
+        const int cols = (w + kSupportPatch - 1) / kSupportPatch, rows = (h + kSupportPatch - 1) / kSupportPatch;
+        if (enclosed) {
+            LFS_CUDA_CHECK(cudaMemsetAsync(raw, 255, w * h, stream));
+            LFS_CUDA_CHECK(cudaMemsetAsync(clear, 0, w * h, stream));
+        } else {
+            auto* seeds = reinterpret_cast<float4*>(scratch);
+            auto* nearby = seeds + cols * rows;
+            auto* hits = scratch + 8 * cols * rows;
+            LFS_CUDA_CHECK(cudaMemsetAsync(hits, 0, cols * rows * sizeof(float), stream));
+            project_support<<<(count + 255) / 256, 256, 0, stream>>>(camera, points, count, cols, hits);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.project");
+            infinity_seeds<<<dim3(cols, rows), kSupportPatch * kSupportPatch, 0, stream>>>(
+                camera, up, hits, photo, seeds);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.seeds");
+            consensus_seeds<<<(cols * rows + 255) / 256, 256, 0, stream>>>(seeds, nearby, cols, rows);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.consensus");
+            std::swap(seeds, nearby);
+            extend_seeds<<<(cols * rows + 255) / 256, 256, 0, stream>>>(
+                seeds, nearby, cols, rows, std::max(4, std::min(cols, rows) / 3));
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.extend");
+            label_rays<<<(w * h + 255) / 256, 256, 0, stream>>>(
+                camera, photo, seeds, nearby, cols, rows, raw, clear, refine);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.label");
+        }
+        finalize_sfm_sky_masks_kernel<<<blocks_for(camera, kMaxForwardBlocks), kThreads, 0, stream>>>(
+            raw, clear, seal, blocked, labels, w, h, true);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels");
+    }
+
+    void launch_sfm_ray_gradients(const float* labels, const float* alpha, float* rgb_grad,
+                                  float* alpha_grad, float* error, int pixels, float repeat, cudaStream_t stream) {
+        route_ray_gradients<<<(pixels + 255) / 256, 256, 0, stream>>>(
+            labels, alpha, rgb_grad, alpha_grad, error, pixels, repeat);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_gradients");
+    }
+
     void launch_build_sfm_sky_masks(
         const float* coeffs,
         const int degree,
@@ -1373,7 +1856,7 @@ namespace lfs::training::kernels {
             camera, prior, raw_scratch, clear_scratch);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.sfm_sky_seal_valley");
         finalize_sfm_sky_masks_kernel<<<blocks, kThreads, 0, stream>>>(
-            raw_scratch, clear_scratch, fg_seal_out, fg_bwd_out, seal_depth_out, camera.width, camera.height);
+            raw_scratch, clear_scratch, fg_seal_out, fg_bwd_out, seal_depth_out, camera.width, camera.height, false);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.sfm_sky_finalize");
     }
 

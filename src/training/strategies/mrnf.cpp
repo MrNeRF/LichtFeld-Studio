@@ -2516,7 +2516,12 @@ namespace lfs::training {
         // In LiDAR surfel mode, keep scale_decay_rendered_only (never shrink unrendered walls into
         // pinholes) and grant verified planar wall surfels (_planar_surfel_mask) opaque/scale decay
         // relief while keeping non-planar/floater decay full so stale floaters recycle cleanly.
-        const bool opaque_preserving_decay = flat_ratio_set && !surfel_mode();
+        // A supported foreground competes with an explicit environment.
+        // Taper the opacity prior at solid coverage while keeping its full
+        // recycling pressure on translucent particles.
+        const bool environment = _params->bg_mode == lfs::core::param::BackgroundMode::Skysphere &&
+                                 !_params->use_lidar_priors && !_params->random;
+        const bool opaque_preserving_decay = (flat_ratio_set || environment) && !surfel_mode();
         const bool use_planar_decay_mask =
             surfel_mode() && _planar_surfel_mask.is_valid() &&
             _planar_surfel_mask.device() == lfs::core::Device::CUDA &&

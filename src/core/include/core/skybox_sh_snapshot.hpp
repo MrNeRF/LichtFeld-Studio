@@ -170,7 +170,10 @@ namespace lfs::core {
             const float dc2 = coeffs[2] * kShC0 + kSkyboxShColorOffset;
             const float dc_max = dc0 > dc1 ? (dc0 > dc2 ? dc0 : dc2) : (dc1 > dc2 ? dc1 : dc2);
             const float nadir_grey = dc_max <= 0.0f ? 0.0f : (dc_max < 0.20f ? dc_max : 0.20f);
-            if (sin_el <= -kNadirFadeSpan) {
+            // Legacy upper-hemisphere maps need a lower cap. A complete
+            // sphere already contains the interpolated radiance at the nadir.
+            const bool full_sphere = res_el_min <= -kHalfPi;
+            if (!full_sphere && sin_el <= -kNadirFadeSpan) {
                 out_rgb[0] = out_rgb[1] = out_rgb[2] = nadir_grey;
                 return;
             }
@@ -179,7 +182,7 @@ namespace lfs::core {
             // across [-20 deg, 0 deg] so the lower-hemisphere blend fades monotonically to nadir_grey
             // without a mid-band bump from residual taper fighting the nadir blend.
             constexpr float kLowerTaperSpan = 0.30f;
-            const float taper_top = res_el_min <= 0.0f ? -0.36f : res_el_min;
+            const float taper_top = full_sphere ? -kHalfPi : (res_el_min <= 0.0f ? -0.36f : res_el_min);
             const float taper_min = taper_top - kLowerTaperSpan;
             if (el > taper_min) {
                 float res_fade = 1.0f;
@@ -220,7 +223,7 @@ namespace lfs::core {
             out_rgb[0] = out_rgb[0] > 0.0f ? out_rgb[0] : 0.0f;
             out_rgb[1] = out_rgb[1] > 0.0f ? out_rgb[1] : 0.0f;
             out_rgb[2] = out_rgb[2] > 0.0f ? out_rgb[2] : 0.0f;
-            if (sin_el < 0.0f) {
+            if (!full_sphere && sin_el < 0.0f) {
                 float a = 1.0f + sin_el / kNadirFadeSpan;
                 a = a < 0.0f ? 0.0f : (a > 1.0f ? 1.0f : a);
                 a = a * a * (3.0f - 2.0f * a);
