@@ -42,7 +42,11 @@
 #pragma pop_macro("PLATFORM")
 #include "input/input_controller.hpp"
 #include "io/exporter.hpp"
+#include "io/formats/rad.hpp"
 #include "io/formats/sogs.hpp"
+#include "io/formats/spz.hpp"
+#include "io/formats/ssog.hpp"
+#include "io/formats/usd.hpp"
 #include "io/loader.hpp"
 #include "io/project_chapters.hpp"
 #include "io/project_container.hpp"
@@ -24162,7 +24166,7 @@ namespace lfs::vis {
         EXPECT_EQ(viewer.frame_state_.state(), FrameStateMachine::State::RendererDead);
     }
 
-    class McpSogExportTest : public VisualizerImplResetTest {
+    class McpSceneExportTest : public VisualizerImplResetTest {
     protected:
         using TaskManager = gui::AsyncTaskManager;
 
@@ -24171,13 +24175,15 @@ namespace lfs::vis {
         }
 
         static lfs::Status startExport(TaskManager& tasks, const std::filesystem::path& path,
-                                       std::future<std::string>& completion, const int sh_degree = 0) {
+                                       std::future<std::string>& completion, const int sh_degree = 0,
+                                       const core::ExportFormat format = core::ExportFormat::SOG,
+                                       const gui::SceneExportOptions& options = {.include_provenance = false}) {
             std::promise<std::string> result;
             completion = result.get_future();
-            return tasks.performMcpSogExport(path, {"source"}, sh_degree, false,
-                                             [result = std::move(result)](std::string error) mutable {
-                                                 result.set_value(std::move(error));
-                                             });
+            return tasks.performMcpExport(format, path, {"source"}, sh_degree, options,
+                                          [result = std::move(result)](std::string error) mutable {
+                                              result.set_value(std::move(error));
+                                          });
         }
 
         struct EncoderGate {
@@ -24230,7 +24236,7 @@ namespace lfs::vis {
         };
     };
 
-    TEST_F(McpSogExportTest, ConsecutiveExportsPublishReadableArchives) {
+    TEST_F(McpSceneExportTest, ConsecutiveExportsPublishReadableArchives) {
         if (!cuda_device_available())
             GTEST_SKIP() << "CUDA device unavailable";
         VisualizerImpl viewer(projectOptions());
@@ -24253,7 +24259,59 @@ namespace lfs::vis {
         }
     }
 
-    TEST_F(McpSogExportTest, RejectsConcurrentExportAndCancelsActiveArchive) {
+    TEST_F(McpSceneExportTest, ManagedFormatsPublishReadableOutput) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        VisualizerImpl viewer(projectOptions());
+        auto& tasks = viewer.getGuiManager()->asyncTasks();
+        ASSERT_NE(viewer.getSceneManager()->getScene().addSplat("source", lfs::test::licht::make_splat(32)),
+                  core::NULL_NODE);
+
+        using core::ExportFormat;
+        const gui::SceneExportOptions options{.include_provenance = false, .lod_levels = 1};
+        const auto run = [&](const ExportFormat format, const std::filesystem::path& path) {
+            std::future<std::string> completion;
+            ASSERT_TRUE(startExport(tasks, path, completion, 0, format, options));
+            ASSERT_EQ(completion.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+            ASSERT_EQ(completion.get(), "");
+        };
+        const auto bundle = temporary_.path / "scene.ssog";
+        ASSERT_NO_FATAL_FAILURE(run(ExportFormat::SSOG, bundle));
+        const auto ssog = io::load_ssog(bundle);
+        ASSERT_TRUE(ssog);
+        EXPECT_EQ(ssog->size(), 32);
+        const auto directory = temporary_.path / "streamed";
+        ASSERT_NO_FATAL_FAILURE(run(ExportFormat::SSOG, directory));
+        EXPECT_TRUE(io::validate_ssog(directory / "lod-meta.json"));
+
+        const auto spz_path = temporary_.path / "scene.spz";
+        ASSERT_NO_FATAL_FAILURE(run(ExportFormat::SPZ, spz_path));
+        const auto spz = io::load_spz(spz_path);
+        ASSERT_TRUE(spz);
+        EXPECT_EQ(spz->size(), 32);
+
+        const auto usd_path = temporary_.path / "scene.usdc";
+        ASSERT_NO_FATAL_FAILURE(run(ExportFormat::USD, usd_path));
+        const auto usd = io::load_usd(usd_path);
+        ASSERT_TRUE(usd);
+        EXPECT_EQ(usd->size(), 32);
+
+        const auto rad_path = temporary_.path / "scene.rad";
+        ASSERT_NO_FATAL_FAILURE(run(ExportFormat::RAD, rad_path));
+        const auto rad = io::load_rad(rad_path);
+        ASSERT_TRUE(rad);
+        ASSERT_TRUE(rad->lod_tree && rad->lod_tree->has_tree());
+        EXPECT_EQ(std::ranges::count(rad->lod_tree->child_count, 0), 32);
+
+        const auto html_path = temporary_.path / "scene.html";
+        ASSERT_NO_FATAL_FAILURE(run(ExportFormat::HTML_VIEWER, html_path));
+        std::ifstream html(html_path, std::ios::binary);
+        ASSERT_TRUE(html);
+        const std::string document{std::istreambuf_iterator<char>(html), std::istreambuf_iterator<char>()};
+        EXPECT_NE(document.find("data:application/octet-stream;base64,"), std::string::npos);
+    }
+
+    TEST_F(McpSceneExportTest, RejectsConcurrentExportAndCancelsActiveArchive) {
         if (!cuda_device_available())
             GTEST_SKIP() << "CUDA device unavailable";
         VisualizerImpl viewer(projectOptions());
@@ -24269,7 +24327,7 @@ namespace lfs::vis {
         ASSERT_TRUE(gate.waitUntilEntered());
         ASSERT_TRUE(tasks.isExporting());
         std::future<std::string> rejected;
-        const auto rejection = startExport(tasks, output / "rejected.sog", rejected);
+        const auto rejection = startExport(tasks, output / "rejected.spz", rejected, 0, core::ExportFormat::SPZ);
         ASSERT_FALSE(rejection);
         EXPECT_EQ(rejection.error().user_message(), "Wait for the current export to finish");
         EXPECT_TRUE(tasks.isExporting());
@@ -24280,7 +24338,7 @@ namespace lfs::vis {
         EXPECT_TRUE(std::filesystem::is_empty(output));
     }
 
-    TEST_F(McpSogExportTest, PackedShSnapshotSurvivesSourceRemoval) {
+    TEST_F(McpSceneExportTest, PackedShSnapshotSurvivesSourceRemoval) {
         if (!cuda_device_available())
             GTEST_SKIP() << "CUDA device unavailable";
         VisualizerImpl viewer(projectOptions());
@@ -24317,7 +24375,7 @@ namespace lfs::vis {
         EXPECT_NEAR(coefficients.ptr<float>()[0], 0.125f, 0.005f);
     }
 
-    TEST_F(McpSogExportTest, ShutdownCancelsAndDrainsActiveArchive) {
+    TEST_F(McpSceneExportTest, ShutdownCancelsAndDrainsActiveArchive) {
         if (!cuda_device_available())
             GTEST_SKIP() << "CUDA device unavailable";
         VisualizerImpl viewer(projectOptions());

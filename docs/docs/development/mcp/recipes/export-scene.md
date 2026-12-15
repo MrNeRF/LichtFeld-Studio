@@ -33,10 +33,11 @@ Other export entry points:
 - `scene_export_spz`
 - `scene_export_usd`
 - `scene_export_html`
+- `scene_export_rad`
 
 ## Status And Cancellation
 
-Use a separate MCP request to check or cancel a SOG export while its original request waits for the file.
+Use a separate MCP request to check or cancel a SOG, SSOG, SPZ, USD, HTML, or RAD export while its original request waits for the output.
 
 ```json
 {
@@ -51,7 +52,7 @@ Use a separate MCP request to check or cancel a SOG export while its original re
 }
 ```
 
-`scene_export_sog` runs on the managed GUI export worker. Its response is returned after the export completes or fails. While that worker is active, `scene_export_status` reports the stage, progress and output path. `scene_export_cancel` requests cancellation. Both controls also apply to exports started from the GUI that use the same worker. A file already published before cancellation remains available. Other MCP scene export tools run synchronously on the GUI thread.
+These formats use the managed GUI export worker. The original request responds after the export completes or fails. While that worker is active, `scene_export_status` reports the stage, progress and output path. `scene_export_cancel` requests cancellation. Both controls also apply to exports started from the GUI that use the same worker. A file already published before cancellation remains available. Other MCP scene export tools run synchronously on the GUI thread.
 
 ## SSOG
 
@@ -61,6 +62,6 @@ required and names the output directory. Optional settings are `lod_levels` (4,
 `chunk_min_k` (8), and `kmeans_iterations` (10). Node selection accepts `node`,
 `nodes`, `uuid`, `uuids`, or session-local integer `node_ids`, with the same
 selection fallback as SOG. `sh_degree` defaults to the selected model's stored degree and `include_provenance`
-to true. The call completes synchronously; `scene_export_status` reports idle after completion.
+to true. The response arrives after the bundle or directory is published.
 
 Import the `.ssog` bundle, directory, or its `lod-meta.json` with `lf.io.load(path)` in Python or `scene_load_ply`.

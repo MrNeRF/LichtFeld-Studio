@@ -2227,10 +2227,20 @@ namespace lfs::vis::gui {
                     JobStatus::CompletionPending);
     }
 
-    lfs::Status AsyncTaskManager::performMcpSogExport(const std::filesystem::path& path,
-                                                      const std::vector<std::string>& node_names,
-                                                      const int sh_degree, const bool include_provenance,
-                                                      ExportCompletion completion) {
+    static lfs::io::SsogSaveOptions ssog_export_options(const std::filesystem::path& path,
+                                                        const SceneExportOptions& options) {
+        return {.output_path = path,
+                .lod_levels = options.lod_levels,
+                .lod_ratio = options.lod_ratio,
+                .chunk_count_k = options.chunk_count_k,
+                .chunk_extent = options.chunk_extent,
+                .chunk_min_k = options.chunk_min_k,
+                .kmeans_iterations = options.kmeans_iterations};
+    }
+
+    lfs::Status AsyncTaskManager::performMcpExport(const ExportFormat format, const std::filesystem::path& path,
+                                                   const std::vector<std::string>& node_names, const int sh_degree,
+                                                   const SceneExportOptions& options, ExportCompletion completion) {
         const auto rejected = [](std::string message) {
             return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
                 .code = lfs::ErrorCode::Unavailable,
@@ -2239,10 +2249,12 @@ namespace lfs::vis::gui {
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             }));
         };
+        if (!completion)
+            return rejected("Scene export requires a completion callback");
+        if (format == ExportFormat::SSOG && !ssog_export_options(path, options).validate())
+            return rejected("Invalid SSOG export options");
         const auto previous_job = export_state_.job;
-        if (performExport(ExportFormat::SOG, path, node_names, sh_degree,
-                          {.include_provenance = include_provenance},
-                          std::move(completion)))
+        if (performExport(format, path, node_names, sh_degree, options, std::move(completion)))
             return {};
         if (isExporting())
             return rejected("Wait for the current export to finish");
@@ -2250,14 +2262,25 @@ namespace lfs::vis::gui {
             if (auto error = getExportError(); !error.empty())
                 return rejected(std::move(error));
         }
-        return rejected("Could not start SOG export");
+        return rejected("Could not start scene export");
     }
 
     bool AsyncTaskManager::performExport(ExportFormat format, const std::filesystem::path& path,
                                          const std::vector<std::string>& node_names, int sh_degree,
                                          const SceneExportOptions& options, ExportCompletion completion) {
-        if (completion && format != ExportFormat::SOG)
-            return false;
+        if (completion) {
+            switch (format) {
+            case ExportFormat::SOG:
+            case ExportFormat::SSOG:
+            case ExportFormat::SPZ:
+            case ExportFormat::HTML_VIEWER:
+            case ExportFormat::USD:
+            case ExportFormat::RAD:
+                break;
+            default:
+                return false;
+            }
+        }
         // A caller can submit its next export as soon as the worker reports completion.
         if (settlePendingJob(export_state_.job))
             publishExportState();
@@ -2899,16 +2922,9 @@ namespace lfs::vis::gui {
                             break;
                         }
                         case ExportFormat::SSOG: {
-                            const lfs::io::SsogSaveOptions options{
-                                .output_path = path,
-                                .lod_levels = export_options.lod_levels,
-                                .lod_ratio = export_options.lod_ratio,
-                                .chunk_count_k = export_options.chunk_count_k,
-                                .chunk_extent = export_options.chunk_extent,
-                                .chunk_min_k = export_options.chunk_min_k,
-                                .kmeans_iterations = export_options.kmeans_iterations,
-                                .progress_callback = update_progress,
-                                .provenance = provenance};
+                            auto options = ssog_export_options(path, export_options);
+                            options.progress_callback = update_progress;
+                            options.provenance = provenance;
                             if (auto result = lfs::io::save_ssog(*splat_data, options); result) {
                                 success = true;
                             } else {
@@ -2943,7 +2959,7 @@ namespace lfs::vis::gui {
                             if (auto result = lfs::io::export_html(*splat_data, options); result) {
                                 success = true;
                             } else {
-                                error_msg = result.error().message;
+                                error_msg = completion ? result.error().format() : result.error().message;
                                 cancelled = result.error().code == lfs::io::ErrorCode::CANCELLED;
                             }
                             break;
@@ -3015,8 +3031,8 @@ namespace lfs::vis::gui {
                     LOG_ERROR("{}", error_msg);
                 }
 
-                // SOG has atomically installed the archive once save_sog succeeds.
-                const bool published = format == ExportFormat::SOG && success;
+                // A successful managed writer has already installed its output.
+                const bool published = success && (completion || format == ExportFormat::SOG);
                 if (success && !published && (stop_token.stop_requested() || jobs_.cancelRequested(job))) {
                     success = false;
                     cancelled = true;

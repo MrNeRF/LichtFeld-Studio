@@ -52,7 +52,7 @@ namespace lfs::core {
 
 namespace lfs::vis {
     class VisualizerImpl;
-    class McpSogExportTest;
+    class McpSceneExportTest;
     class VisualizerImplResetTest_ImportWorkerFailureSettlesFailed_Test;
 
     namespace gui {
@@ -140,8 +140,9 @@ namespace lfs::vis {
             bool performExport(lfs::core::ExportFormat format, const std::filesystem::path& path,
                                const std::vector<std::string>& node_names, int sh_degree,
                                const SceneExportOptions& options = {}, ExportCompletion completion = {});
-            lfs::Status performMcpSogExport(const std::filesystem::path& path, const std::vector<std::string>& node_names,
-                                            int sh_degree, bool include_provenance, ExportCompletion completion);
+            lfs::Status performMcpExport(lfs::core::ExportFormat format, const std::filesystem::path& path,
+                                         const std::vector<std::string>& node_names, int sh_degree,
+                                         const SceneExportOptions& options, ExportCompletion completion);
             void shutdownExport();
             [[nodiscard]] bool isExporting() const {
                 return jobs_.anyRunning(JobType::Export);
@@ -339,7 +340,7 @@ namespace lfs::vis {
             std::mutex external_preview_retirement_mutex_;
             std::vector<std::shared_ptr<ExternalPreviewUpdate>> external_preview_retired_;
             friend class CollisionJobsTest;
-            friend class lfs::vis::McpSogExportTest;
+            friend class lfs::vis::McpSceneExportTest;
             bool import_cancel_pending_ = false;
             bool importWorkersFinished() const;
             friend class lfs::vis::VisualizerImplResetTest_ImportWorkerFailureSettlesFailed_Test;
