@@ -1979,6 +1979,7 @@ namespace lfs::app {
                             auto& profiler = lfs::diagnostics::VramProfiler::instance();
                             // Create the primary context and lower cudaLimitStackSize off the UI thread
                             // after the initial GUI presentation on normal interactive startup.
+                            LOG_DEBUG("Starting CUDA context preparation");
                             analyzeCudaContextDistribution();
                             if (stop.stop_requested())
                                 return;
@@ -2299,10 +2300,18 @@ namespace lfs::app {
                     return true; },
                 .mcp_port_override = mcp_port_override,
             });
-            viewer->setShutdownRequestedCallback([&mcp_http]() {
+            viewer->setShutdownRequestedCallback([&]() {
                 vis::setRuntimeServiceControls({});
                 mcp::setActiveMcpHttpServer(nullptr);
                 mcp_http.stop();
+                if (defer_startup && cudaWarmupStopSource().stop_requested() &&
+                    !cuda_warmup_finished.load(std::memory_order_acquire)) {
+                    // Closing before scene admission can race a synchronous driver
+                    // call. Keep the CUDA context alive until process exit.
+                    LOG_INFO("Closing before CUDA startup preparation completes");
+                    core::mark_clean_exit();
+                    core::flush_and_exit(0);
+                }
             });
             if (!defer_startup)
                 start_mcp();
