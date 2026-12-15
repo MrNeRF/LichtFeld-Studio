@@ -24480,6 +24480,65 @@ namespace lfs::vis {
         }
     }
 
+    TEST_F(McpSceneExportTest, FloatShSnapshotsMatchDirectWriters) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        using namespace core;
+        constexpr size_t count = 32;
+        constexpr size_t coefficients = 45;
+        const auto base = lfs::test::licht::make_splat(count);
+        std::vector<float> sh(count * coefficients);
+        for (size_t i = 0; i < sh.size(); ++i)
+            sh[i] = (static_cast<float>(i % coefficients) - 22.0f) / 64.0f;
+        auto model = std::make_unique<SplatData>(
+            3, base->means().cuda(), base->sh0().cuda(),
+            Tensor::from_vector(sh, {count, size_t{15}, size_t{3}}, Device::CUDA),
+            base->scaling_raw().cuda(), base->rotation_raw().cuda(), base->opacity_raw().cuda(), 1.0f);
+        model->set_active_sh_degree(3);
+        ASSERT_EQ(model->shN_raw().dtype(), DataType::Float32);
+
+        VisualizerImpl viewer(projectOptions());
+        auto& tasks = viewer.getGuiManager()->asyncTasks();
+        auto& scene = viewer.getSceneManager()->getScene();
+        const auto* const direct_source = model.get();
+        ASSERT_NE(scene.addSplat("source", std::move(model)), NULL_NODE);
+        const gui::SceneExportOptions options{.include_provenance = false};
+        const auto verify = [&](const ExportFormat format, const std::string& extension, auto save, auto load) {
+            SCOPED_TRACE(extension);
+            const auto reference_path = temporary_.path / ("direct" + extension);
+            const auto snapshot_path = temporary_.path / ("snapshot" + extension);
+            ASSERT_TRUE(save(*direct_source, reference_path));
+            std::future<std::string> completion;
+            ASSERT_TRUE(startExport(tasks, snapshot_path, completion, 3, format, options));
+            ASSERT_EQ(completion.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+            ASSERT_EQ(completion.get(), "");
+            const auto reference = load(reference_path);
+            const auto snapshot = load(snapshot_path);
+            ASSERT_TRUE(reference);
+            ASSERT_TRUE(snapshot);
+            EXPECT_EQ(reference->get_max_sh_degree(), 3);
+            EXPECT_EQ(snapshot->get_max_sh_degree(), 3);
+            const auto expected = reference->shN_canonical_cpu().contiguous();
+            const auto actual = snapshot->shN_canonical_cpu().contiguous();
+            if (format == ExportFormat::RAD) {
+                ASSERT_TRUE(reference->lod_tree);
+                ASSERT_TRUE(snapshot->lod_tree);
+                EXPECT_EQ(std::ranges::count(reference->lod_tree->child_count, 0), count);
+                EXPECT_EQ(snapshot->lod_tree->child_count, reference->lod_tree->child_count);
+                ASSERT_EQ(expected.numel(), reference->size() * coefficients);
+            } else {
+                ASSERT_EQ(expected.numel(), count * coefficients);
+            }
+            ASSERT_EQ(actual.numel(), expected.numel());
+            for (size_t i = 0; i < actual.numel(); ++i)
+                EXPECT_NEAR(actual.ptr<float>()[i], expected.ptr<float>()[i], 0.007f) << "Coefficient " << i;
+        };
+        ASSERT_NO_FATAL_FAILURE(verify(ExportFormat::SOG, ".sog", [](const auto& data, const auto& path) { return io::save_sog(data, {.output_path = path, .kmeans_iterations = 10}); }, [](const auto& path) { return io::load_sog(path); }));
+        ASSERT_NO_FATAL_FAILURE(verify(ExportFormat::SPZ, ".spz", [](const auto& data, const auto& path) { return io::save_spz(data, {.output_path = path}); }, [](const auto& path) { return io::load_spz(path); }));
+        ASSERT_NO_FATAL_FAILURE(verify(ExportFormat::USD, ".usdc", [](const auto& data, const auto& path) { return io::save_usd(data, {.output_path = path}); }, [](const auto& path) { return io::load_usd(path); }));
+        ASSERT_NO_FATAL_FAILURE(verify(ExportFormat::RAD, ".rad", [](const auto& data, const auto& path) { return io::save_rad(data, {.output_path = path}); }, [](const auto& path) { return io::load_rad(path); }));
+    }
+
     TEST_F(McpSceneExportTest, InvalidExtensionReportsTheRequestError) {
         VisualizerImpl viewer(projectOptions());
         auto& tasks = viewer.getGuiManager()->asyncTasks();
