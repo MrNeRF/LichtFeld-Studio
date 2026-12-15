@@ -4338,15 +4338,36 @@ namespace lfs::vis {
         if (!manager || manager->hasTrainer() || !isEmpty())
             throw std::runtime_error("Scene changed before the startup checkpoint was ready");
 
-        auto allocator = makeViewerSplatTensorAllocator();
+        // The worker prepares ordinary CUDA tensors. Import Vulkan-external storage on
+        // the viewer thread while the scene is still private, so a failed migration
+        // leaves the live scene untouched. Keep float SH in external storage too.
+        auto allocator = makeViewerSplatTensorAllocator(/*preserve_float_shN=*/true);
+        if (allocator) {
+            auto* const model = prepared.scene->getTrainingModel();
+            if (!model)
+                throw std::runtime_error("Checkpoint restore stage has no training model");
+            if (auto result = lfs::training::migrateTrainingModelToAllocator(prepared.params, *model, allocator);
+                !result) {
+                throw std::runtime_error(result.error());
+            }
+            if (const auto status = cudaDeviceSynchronize(); status != cudaSuccess)
+                throw std::runtime_error(std::format("Checkpoint viewer migration failed: {}", cudaGetErrorString(status)));
+        }
         auto retired = scene_.commitRestoreStage(std::move(prepared.scene));
-        {
+        try {
             core::Scene::Transaction transaction(scene_);
             scene_.notifyMutation(core::Scene::MutationType::NODE_ADDED);
             scene_.notifyMutation(core::Scene::MutationType::CAMERA_TRAINING_CHANGED);
             prepared.trainer->adoptRestoredScene(scene_);
             prepared.trainer->setSplatTensorAllocator(std::move(allocator));
             installTrainingCheckpoint(path, prepared);
+        } catch (const std::exception&) {
+            // Admission required an empty scene. Release the trainer before
+            // discarding tensors, including when installation had not moved it yet.
+            prepared.trainer.reset();
+            if (!resetToEmptyState(false, true))
+                LOG_ERROR("Could not clear the scene after a failed startup checkpoint installation");
+            throw;
         }
         try {
             if (auto* const trainer = manager->getTrainer())

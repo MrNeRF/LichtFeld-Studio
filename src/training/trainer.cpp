@@ -4567,6 +4567,7 @@ namespace lfs::training {
         scene_->setLiveModelMutex(nullptr);
         scene_ = &scene;
         scene_->setLiveModelMutex(&render_mutex_);
+        staged_initialization_ = false;
         activateInitializationGlobals();
         configureTrainingImageCache();
     }
@@ -4637,6 +4638,7 @@ namespace lfs::training {
         std::vector<std::shared_ptr<core::Camera>> capture_cameras,
         std::optional<TemporalInitialization> temporal,
         const bool defer_initial_publication) {
+        staged_initialization_ = defer_initial_publication;
         if (temporal && !params.temporal_training)
             return std::unexpected("Temporal initialization requires temporal training mode");
         if (const auto validation_error = params.validate(); !validation_error.empty()) {
@@ -5329,7 +5331,8 @@ namespace lfs::training {
     Trainer::~Trainer() {
         shutdown();
         // The step measurement must not outlive the training that made it.
-        lfs::core::set_measured_frame_headroom_bytes(0);
+        if (!staged_initialization_)
+            lfs::core::set_measured_frame_headroom_bytes(0);
         releaseInitializationGlobals();
     }
 
@@ -5630,7 +5633,8 @@ namespace lfs::training {
         }
         stop_requested_ = true;
 
-        lfs::core::image_io::wait_for_pending_saves();
+        if (!staged_initialization_)
+            lfs::core::image_io::wait_for_pending_saves();
 
         if (callback_stream_) {
             LFS_CUDA_LOG_TEARDOWN(cudaStreamSynchronize(callback_stream_), callback_stream_,
@@ -5753,7 +5757,7 @@ namespace lfs::training {
             training_stream_ = nullptr;
         }
 
-        if (!exiting_headless) {
+        if (!exiting_headless && !staged_initialization_) {
             // Never let a
             // poisoned CUDA context turn arena full_reset into std::terminate.
             try {

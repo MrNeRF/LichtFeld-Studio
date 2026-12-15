@@ -1363,6 +1363,7 @@ namespace lfs::training {
         void configureTrainingImageCache();
         void releaseInitializationGlobals();
         bool owns_training_pool_budget_ = false;
+        bool staged_initialization_ = false;
         std::atomic<bool> initialized_{false};
         std::atomic<bool> shutdown_complete_{false};
 
