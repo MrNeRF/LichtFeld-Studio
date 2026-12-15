@@ -9909,3 +9909,123 @@ TEST(EmbeddedGpsMotion, SlamEnginePlainPositionEnuPreservesLegacyAdmissionOnShor
     EXPECT_LT(rep.median_err_m, 4.0);
     eng.stopWorkers();
 }
+
+TEST(SubmapMerge, RelaxedRetrievalRescuesLowBowOverlapWhileRejectingDisjointSubmaps) {
+    const CameraModel cam = CameraModel::fromMono(makePinhole(1280, 960, 820.0));
+    std::mt19937_64 rng(20261218);
+    std::uniform_real_distribution<double> ux(-2.5, 4.5);
+    std::uniform_real_distribution<double> uy(-1.5, 1.5);
+    std::uniform_real_distribution<double> uz(4.0, 8.5);
+    std::vector<Eigen::Vector3d> pts;
+    pts.reserve(160);
+    for (size_t i = 0; i < 160; ++i)
+        pts.emplace_back(ux(rng), uy(rng), uz(rng));
+    const auto descs_scene_a = makeDistinctDescriptors(pts.size(), 314159);
+    const auto descs_scene_b = makeDistinctDescriptors(pts.size(), 998877);
+
+    std::vector<SE3> poses;
+    for (int k = 0; k < 10; ++k) {
+        const Eigen::Matrix3d R_wc = Eigen::AngleAxisd(-0.04 * double(k - 4), Eigen::Vector3d::UnitY()).toRotationMatrix();
+        const Eigen::Vector3d center(double(k) * 0.25, 0.10 * std::sin(double(k)), 0.08 * std::cos(double(k)));
+        const Eigen::Matrix3d R_cw = R_wc.transpose();
+        poses.push_back(SE3{R_cw, -(R_cw * center)});
+    }
+    const std::vector<SE3> p0(poses.begin(), poses.begin() + 6);
+    const std::vector<SE3> p1(poses.begin() + 3, poses.end());
+
+    // Submap 0 & 1 observe the exact same 3D scene, while submap 2 observes completely disjoint
+    // descriptors. Setting min_place_score above any real BoW score forces the strict pass to
+    // return zero candidates; the relaxed rescue pass must attach submap 1 via geometric Sim(3)
+    // verification while keeping disjoint submap 2 disconnected.
+    std::vector<TrackedSubmap> submaps;
+    submaps.push_back(buildSyntheticSubmap(0, cam, p0, pts, descs_scene_a, Sim3{}, 0.08, 9501));
+    submaps.push_back(buildSyntheticSubmap(1, cam, p1, pts, descs_scene_a, Sim3{}, 0.08, 9502));
+    submaps.push_back(buildSyntheticSubmap(2, cam, p1, pts, descs_scene_b, Sim3{}, 0.08, 9503));
+
+    SlamMap merged_map;
+    CameraModel merged_cam = cam;
+    SubmapMergeOptions mopts;
+    mopts.fix_scale = true;
+    mopts.min_place_score = 1.01f; // Impossible in strict pass; triggers relaxed rescue pass.
+    mopts.min_inliers = 12;
+    mopts.run_global_ba = false;
+
+    const auto report = mergeSubmaps(merged_map, merged_cam, submaps, mopts);
+    EXPECT_EQ(report.submaps_merged, 2u);
+    EXPECT_EQ(report.submaps_disconnected, 1u);
+}
+
+TEST(NativeSlamEngine, ChunkEncodedFrameIdTracksIdenticallyToLocalFrameId) {
+    const Calibration cal = makePinhole(1280, 960, 820.0);
+    const CameraModel cam = CameraModel::fromMono(cal);
+
+    std::vector<Eigen::Vector3d> pts;
+    pts.reserve(240);
+    for (int i = 0; i < 240; ++i) {
+        const double u = double(i + 1);
+        const double x = -3.2 + 6.4 * std::fmod(u * 0.61803398875, 1.0);
+        const double y = -2.2 + 4.4 * std::fmod(u * 0.38196601125 + 0.13, 1.0);
+        const double z = 3.5 + 4.5 * std::fmod(u * 0.75487766625 + 0.27, 1.0);
+        pts.emplace_back(x, y, z);
+    }
+    const auto descs = makeDistinctDescriptors(pts.size(), 424242);
+
+    auto run_with_chunk_prefix = [&](uint64_t chunk_index) {
+        EngineConfig cfg;
+        cfg.enable_loop_closure = false;
+        cfg.deterministic_ordered_mapping = true;
+        cfg.final_global_ba_budget_seconds = 0.0;
+        SlamEngine engine(cam, cfg, std::stop_token{});
+
+        for (int f = 0; f < 18; ++f) {
+            const double t = double(f) * 0.25;
+            const Eigen::Matrix3d R_wc = Eigen::AngleAxisd(-0.03 * double(f), Eigen::Vector3d::UnitY()).toRotationMatrix();
+            const Eigen::Vector3d center(double(f) * 0.18, 0.06 * std::sin(double(f) * 0.5), 0.04 * std::cos(double(f) * 0.4));
+            const SE3 T_cw{R_wc.transpose(), -(R_wc.transpose() * center)};
+
+            FrameData fd;
+            fd.frame_id = (chunk_index << 32) | uint64_t(f);
+            fd.clip_id = uint32_t(chunk_index);
+            fd.timestamp = t;
+            fd.observations.reserve(pts.size());
+            fd.descriptors.reserve(pts.size() * kRootSiftDim);
+            for (size_t i = 0; i < pts.size(); ++i) {
+                Eigen::Vector2d uv;
+                if (!cam.projectRig(0, T_cw * pts[i], uv, true, 6.0))
+                    continue;
+                const auto b = cam.unprojectSensor(0, uv);
+                if (!b)
+                    continue;
+                Observation obs;
+                obs.pixel = uv;
+                obs.bearing_sensor = *b;
+                obs.rig_dir = *b;
+                obs.sigma_px = 1.0f;
+                obs.physical_group = uint32_t(i);
+                obs.raw_index = uint32_t(i);
+                fd.observations.push_back(obs);
+                fd.descriptors.insert(fd.descriptors.end(), descs[i].begin(), descs[i].end());
+            }
+            fd.grids[0].build(fd.observations, 0, cal.width, cal.height);
+            (void)engine.processFrame(fd);
+        }
+        engine.stopWorkers();
+        std::vector<SE3> poses;
+        std::lock_guard lock(engine.map().mutex);
+        poses.reserve(engine.map().keyframe_order.size());
+        for (const uint32_t kid : engine.map().keyframe_order) {
+            if (const auto kf = engine.map().getKeyframe(kid); kf && !kf->erased)
+                poses.push_back(kf->pose_cw);
+        }
+        return poses;
+    };
+
+    const auto poses_solo = run_with_chunk_prefix(0);
+    const auto poses_chunk5 = run_with_chunk_prefix(5);
+    ASSERT_GE(poses_solo.size(), 4u);
+    ASSERT_EQ(poses_solo.size(), poses_chunk5.size());
+    for (size_t i = 0; i < poses_solo.size(); ++i) {
+        EXPECT_LT((poses_solo[i].R - poses_chunk5[i].R).norm(), 1e-12);
+        EXPECT_LT((poses_solo[i].t - poses_chunk5[i].t).norm(), 1e-12);
+    }
+}

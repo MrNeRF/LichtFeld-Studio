@@ -3,6 +3,7 @@
 #include "submap_merge.hpp"
 
 #include "calibration.hpp"
+#include "capture_motion.hpp"
 #include "colmap_export.hpp"
 #include "engine/geometry.hpp"
 #include "engine/optimizer.hpp"
@@ -999,7 +1000,9 @@ namespace lfs::slam {
                     return x_low > y_low;
                 if (x.cov != y.cov)
                     return x.cov < y.cov;
-                return x.dist < y.dist;
+                if (x.dist != y.dist)
+                    return x.dist < y.dist;
+                return std::tie(x.a, x.b) < std::tie(y.a, y.b);
             });
             std::vector<CandPair> chosen;
             chosen.reserve(std::min(max_pairs, raw_cands.size()));
@@ -1509,7 +1512,7 @@ namespace lfs::slam {
                             vf.gps_position_enu->x, vf.gps_position_enu->y, vf.gps_position_enu->z);
                     }
                     if (vf.rgb.is_valid()) {
-                        batch.push_back(SiftExtractRequest{vf.rgb, false, false, false});
+                        batch.push_back(SiftExtractRequest{vf.rgb, true, false, false});
                     }
                 }
                 if (!batch.empty()) {
@@ -1580,10 +1583,13 @@ namespace lfs::slam {
             for (const uint32_t kid : target_map.keyframe_order)
                 kf_to_submap[kid] = UINT32_MAX;
         }
-        // Merge in greedy passes so submaps that connect indirectly through another submap also align!
-        bool progress = true;
-        while (progress && !stop.stop_requested()) {
-            progress = false;
+        // Merge in greedy passes so submaps that connect indirectly through another submap also align.
+        // If strict PlaceDB retrieval stalls with submaps still unmerged (for example cross-FOV
+        // fisheye vs rectilinear seams with depressed global BoW cosine), run a relaxed retrieval
+        // rescue pass under the exact same geometric Sim(3)/SE(3) RANSAC verification gate.
+        bool relaxed_retrieval = false;
+        while (!stop.stop_requested()) {
+            bool progress = false;
             for (size_t si = 0; si < submaps.size() && !stop.stop_requested(); ++si) {
                 if (merged_flags[si] || !submaps[si].map)
                     continue;
@@ -1612,6 +1618,10 @@ namespace lfs::slam {
                     };
                     std::vector<CandPair> raw_candidates;
                     size_t sub_kf_count = 0;
+                    const size_t query_k = relaxed_retrieval
+                                               ? std::max<size_t>(16, options.max_place_candidates * 2)
+                                               : options.max_place_candidates;
+                    const float query_min_score = relaxed_retrieval ? 0.0f : options.min_place_score;
                     {
                         std::scoped_lock lock(target_map.mutex, sub_map.mutex);
                         sub_kf_count = sub_map.keyframe_order.size();
@@ -1621,48 +1631,57 @@ namespace lfs::slam {
                             if (!skf || skf->observations.empty())
                                 continue;
                             const auto hits = target_map.place_db.query(
-                                skf->place_sig, options.max_place_candidates, options.min_place_score);
+                                skf->place_sig, query_k, query_min_score);
                             for (const auto& hit : hits) {
                                 raw_candidates.push_back({sub_id, hit.keyframe_id, hit.score, ord});
                             }
                         }
                     }
-                    // Enforce per-keyframe diversity (max 2 hits per sub_kf) and blend global top scores
-                    // with temporally stratified candidates so repetitive facades never starve clip-boundary seams.
+                    // Enforce per-keyframe diversity and blend global top scores with temporally
+                    // stratified candidates so repetitive facades never starve clip-boundary seams.
+                    const size_t max_per_sub = relaxed_retrieval ? 4 : 2;
+                    const size_t max_per_tgt = relaxed_retrieval ? 8 : 4;
+                    const size_t max_global = relaxed_retrieval ? 128 : 64;
+                    const size_t max_total = relaxed_retrieval ? 256 : 96;
+                    const size_t max_per_bin = relaxed_retrieval ? 8 : 2;
                     std::sort(raw_candidates.begin(), raw_candidates.end(),
-                              [](const CandPair& a, const CandPair& b) { return a.score > b.score; });
+                              [](const CandPair& a, const CandPair& b) {
+                                  if (a.score != b.score)
+                                      return a.score > b.score;
+                                  return std::tie(a.sub_kf, a.tgt_kf) < std::tie(b.sub_kf, b.tgt_kf);
+                              });
                     std::vector<CandPair> diverse;
                     diverse.reserve(raw_candidates.size());
                     std::unordered_map<uint32_t, size_t> per_sub_count;
                     std::unordered_map<uint32_t, size_t> per_tgt_count;
                     for (const auto& c : raw_candidates) {
-                        if (per_sub_count[c.sub_kf] >= 2 || per_tgt_count[c.tgt_kf] >= 4)
+                        if (per_sub_count[c.sub_kf] >= max_per_sub || per_tgt_count[c.tgt_kf] >= max_per_tgt)
                             continue;
                         ++per_sub_count[c.sub_kf];
                         ++per_tgt_count[c.tgt_kf];
                         diverse.push_back(c);
                     }
                     std::vector<CandPair> candidates;
-                    candidates.reserve(96);
+                    candidates.reserve(max_total);
                     std::unordered_set<uint64_t> chosen_pairs;
                     auto add_cand = [&](const CandPair& c) {
                         const uint64_t key = (uint64_t(c.sub_kf) << 32) | uint64_t(c.tgt_kf);
                         if (chosen_pairs.insert(key).second)
                             candidates.push_back(c);
                     };
-                    for (size_t i = 0; i < diverse.size() && candidates.size() < 64; ++i)
+                    for (size_t i = 0; i < diverse.size() && candidates.size() < max_global; ++i)
                         add_cand(diverse[i]);
-                    if (diverse.size() > 64 && sub_kf_count > 0) {
+                    if (diverse.size() > max_global && sub_kf_count > 0) {
                         constexpr size_t kBins = 16;
                         std::array<std::vector<size_t>, kBins> bins;
-                        for (size_t i = 64; i < diverse.size(); ++i) {
+                        for (size_t i = max_global; i < diverse.size(); ++i) {
                             const size_t b = std::min(kBins - 1, (diverse[i].sub_ord * kBins) / sub_kf_count);
-                            if (bins[b].size() < 2)
+                            if (bins[b].size() < max_per_bin)
                                 bins[b].push_back(i);
                         }
                         for (const auto& bin : bins) {
                             for (const size_t idx : bin) {
-                                if (candidates.size() >= 96)
+                                if (candidates.size() >= max_total)
                                     break;
                                 add_cand(diverse[idx]);
                             }
@@ -2063,6 +2082,22 @@ namespace lfs::slam {
                 ++report.submaps_merged;
                 progress = true;
             }
+            if (progress) {
+                relaxed_retrieval = false;
+                continue;
+            }
+            if (relaxed_retrieval)
+                break;
+            bool any_remaining = false;
+            for (size_t si = 0; si < submaps.size(); ++si) {
+                if (!merged_flags[si] && submaps[si].map && submaps[si].map->numKeyframes() > 0) {
+                    any_remaining = true;
+                    break;
+                }
+            }
+            if (!any_remaining)
+                break;
+            relaxed_retrieval = true;
         }
 
         // Count any submaps that shared zero geometric overlap with the merged map.
@@ -2299,6 +2334,7 @@ namespace lfs::slam {
                     const double step_s = 1.0 / std::max(1.0, options.target_fps);
                     size_t local_frames = 0;
                     AutoDynamicMasker auto_masker;
+                    CaptureMotion clip_motion(options.use_orientation);
                     VideoFrame vf;
                     while (!stop.stop_requested() && video.next(vf, next_t)) {
                         if (chunk.local_end_s > 0.0 && vf.timestamp > chunk.local_end_s + 1e-3)
@@ -2336,6 +2372,8 @@ namespace lfs::slam {
                         fd.display_rotation = vf.display_rotation;
                         fd.source_image_width = vf.source_image_width > 0 ? vf.source_image_width : video.sourceWidth();
                         fd.source_image_height = vf.source_image_height > 0 ? vf.source_image_height : video.sourceHeight();
+                        fd.motion = clip_motion.frame(fd.timestamp, vf.orientation, vf.gps_position_enu,
+                                                      vf.attitude_is_gimbal, vf.attitude_is_stabilized);
                         fd.observations.reserve(kps.size());
                         fd.descriptors.reserve(kps.size() * kRootSiftDim);
 
@@ -2417,7 +2455,7 @@ namespace lfs::slam {
                             obs.pixel = {kps[i].pt.x, kps[i].pt.y};
                             obs.bearing_sensor = Eigen::Vector3d(b->x, b->y, b->z).normalized();
                             obs.rig_dir = obs.bearing_sensor;
-                            obs.sigma_px = 1.0f + 0.15f * float(std::clamp(kps[i].octave, 0, 8));
+                            obs.sigma_px = 1.0f + 0.08f * float(std::clamp(kps[i].octave, 0, 9));
                             obs.angle_deg = kps[i].angle;
                             obs.octave = kps[i].octave;
                             obs.sensor = 0;
@@ -2438,6 +2476,9 @@ namespace lfs::slam {
                         const double fts = fd.timestamp;
                         const uint32_t fclip = fd.clip_id;
                         const auto tm = eng.processFrame(fd);
+                        clip_motion.observe(
+                            fd.motion, tm.pose_cw.R,
+                            tm.pose_valid && tm.status == engine::TrackingStatus::Tracking);
                         if (tm.inserted_keyframe) {
                             if (!options.no_dense && thumb_rgb.is_valid()) {
                                 worker_thumbs[idx][fid] = thumb_rgb.clone();

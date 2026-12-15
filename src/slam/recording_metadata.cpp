@@ -357,11 +357,13 @@ namespace lfs::slam {
                                     est.model = Calibration::Model::Pinhole;
                                     est.width = w;
                                     est.height = h;
-                                    // Action cameras with EIS active crop/dewarp an ultra-wide fisheye sensor
-                                    // to a ~95-115 deg rectilinear FOV scaled by digital zoom, rather than a
-                                    // generic 72 deg smartphone/DSLR FOV (0.60 * diag).
+                                    // Action cameras falling back to pinhole (either EIS active or
+                                    // in-camera dewarp without an embedded fisheye polynomial)
+                                    // crop/dewarp an ultra-wide sensor to a ~95-115 deg rectilinear
+                                    // FOV scaled by digital zoom, rather than a generic 72 deg
+                                    // smartphone/DSLR FOV (0.60 * diag).
                                     const double diag_factor =
-                                        (is_action_cam && eis_known && eis_status != 0)
+                                        is_action_cam
                                             ? std::clamp(0.38 * digital_zoom, 0.30, 1.50)
                                             : 0.60;
                                     const double focal = diag_factor * std::hypot(double(w), double(h));

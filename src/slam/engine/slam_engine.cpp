@@ -2359,7 +2359,7 @@ namespace lfs::slam::engine {
         if (distinct_matched < min_gate)
             return false;
 
-        const auto pnp = solvePnpRansac(camera_, pnp_obs, 3.5, 220, 0x50524556ULL ^ frame.frame_id);
+        const auto pnp = solvePnpRansac(camera_, pnp_obs, 3.5, 220, 0x50524556ULL ^ (frame.frame_id & 0xFFFFFFFFULL));
         const size_t pnp_distinct_inliers =
             pnp.success ? count_distinct_lms(match_lm_ids, [&](size_t i) { return pnp.inliers[i] != 0; }) : 0;
         if (!pnp.success || pnp_distinct_inliers < min_gate)
@@ -2649,7 +2649,7 @@ namespace lfs::slam::engine {
             }
             if (count_distinct_lms(match_lm_ids, [](size_t) { return true; }) < 8)
                 continue;
-            const auto pnp = solvePnpRansac(camera_, pnp_obs, 4.5, 220, 0x524546ULL ^ frame.frame_id ^ uint64_t(k));
+            const auto pnp = solvePnpRansac(camera_, pnp_obs, 4.5, 220, 0x524546ULL ^ (frame.frame_id & 0xFFFFFFFFULL) ^ uint64_t(k));
             const size_t pnp_distinct_inliers =
                 pnp.success ? count_distinct_lms(match_lm_ids, [&](size_t i) { return pnp.inliers[i] != 0; }) : 0;
             if (!pnp.success || pnp_distinct_inliers < 8)
@@ -3233,7 +3233,7 @@ namespace lfs::slam::engine {
                 pnp_obs.push_back({cd.lm_pos.at(lm_id), obs.rig_dir, obs.pixel, obs.sensor, ci});
                 match_lm_ids.push_back(lm_id);
             }
-            const auto pnp = solvePnpRansac(camera_, pnp_obs, 3.5, 220, 0x52454CULL ^ frame.frame_id ^ cd.kf_id);
+            const auto pnp = solvePnpRansac(camera_, pnp_obs, 3.5, 220, 0x52454CULL ^ (frame.frame_id & 0xFFFFFFFFULL) ^ cd.kf_id);
             if (!pnp.success || pnp.inlier_count < min_reloc_matches)
                 continue;
 
