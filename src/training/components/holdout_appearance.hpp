@@ -6,9 +6,11 @@
 #include "core/exif.hpp"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace lfs::training {
@@ -32,11 +34,20 @@ namespace lfs::training {
             using namespace std::chrono;
             std::map<std::pair<int, local_days>, Group> days;
             std::map<std::pair<int, std::filesystem::path>, Group> folders;
+            // A split photograph has a single exposure and occupies one position
+            // in capture order. Only representative view IDs enter the index.
+            std::map<std::pair<int, int>, int> representatives;
             for (const auto& frame : capture) {
                 const int id = frame.camera->camera_id();
+                const auto [it, first] = representatives.try_emplace(
+                    std::pair{id, frame.camera->photograph_uid()}, frame.camera->uid());
+                if (!first) {
+                    siblings_.emplace(frame.camera->uid(), it->second);
+                    continue;
+                }
                 if (frame.exif.capture_time)
                     days[{id, floor<std::chrono::days>(*frame.exif.capture_time)}].push_back(&frame);
-                // The positions of all frames contribute to filename-based interpolation.
+                // The positions of all photographs contribute to filename-based interpolation.
                 folders[{id, frame.camera->image_path().parent_path().lexically_normal()}].push_back(&frame);
             }
             for (auto& [_, group] : days)
@@ -45,7 +56,55 @@ namespace lfs::training {
                 index_group(group, false);
         }
 
+        // Independently calibrated photos can have unique camera identifiers.
+        // Use the closest training frustum in the same folder and lens family.
+        // Pose and calibration are available at inference without a target image.
+        void add_pose_neighbors(const std::vector<HoldoutAppearanceFrame>& capture, float radius) {
+            if (!(radius > 0.f))
+                return;
+            struct Pose {
+                const lfs::core::Camera* camera;
+                std::vector<float> center;
+                std::vector<float> rotation;
+                float focal;
+            };
+            std::vector<Pose> train, queries;
+            for (const auto& frame : capture) {
+                const auto* c = frame.camera;
+                if (siblings_.contains(c->uid()) || frame.exif.capture_time || c->camera_width() <= 0 || c->focal_x() <= 0)
+                    continue;
+                Pose pose{c, c->cam_position().cpu().to_vector(), c->R().cpu().to_vector(),
+                          c->focal_x() / c->camera_width()};
+                if (pose.center.size() == 3 && pose.rotation.size() == 9)
+                    (frame.training ? train : queries).push_back(std::move(pose));
+            }
+            for (const auto& q : queries) {
+                if (selections_.contains(q.camera->uid()))
+                    continue;
+                float best = std::numeric_limits<float>::infinity();
+                for (const auto& t : train) {
+                    if (q.camera->camera_model_type() != t.camera->camera_model_type() ||
+                        q.camera->image_path().parent_path() != t.camera->image_path().parent_path() ||
+                        std::abs(std::log(q.focal / t.focal)) > 0.1f)
+                        continue;
+                    float score = 0.f;
+                    for (int j = 0; j < 3; ++j) {
+                        const float dx = (q.center[j] - t.center[j]) / radius;
+                        const float dd = q.rotation[6 + j] - t.rotation[6 + j];
+                        score += dx * dx + dd * dd;
+                    }
+                    if (score < best) {
+                        best = score;
+                        selections_[q.camera->uid()] = HoldoutAppearanceSelection{
+                            t.camera->uid(), t.camera->uid(), t.camera->camera_id(), 0.f, std::nullopt};
+                    }
+                }
+            }
+        }
+
         [[nodiscard]] std::optional<HoldoutAppearanceSelection> lookup(int uid) const {
+            if (const auto sibling = siblings_.find(uid); sibling != siblings_.end())
+                uid = sibling->second;
             const auto it = selections_.find(uid);
             if (it == selections_.end())
                 return std::nullopt;
@@ -54,6 +113,7 @@ namespace lfs::training {
 
     private:
         using Group = std::vector<const HoldoutAppearanceFrame*>;
+        std::unordered_map<int, int> siblings_;
         std::unordered_map<int, HoldoutAppearanceSelection> selections_;
 
         void index_group(Group& group, bool timed) {

@@ -52,6 +52,7 @@
 #include "io/project_recovery.hpp"
 #include "io/scene_chapter_adapter.hpp"
 #include "io/splat_chapter.hpp"
+#include "kernels/background_sh.hpp"
 #include "kernels/densification_kernels.hpp"
 #include "kernels/image_kernels.hpp"
 #include "lfs/kernels/regularization.cuh"
@@ -1735,6 +1736,14 @@ namespace lfs::training {
                 }
             }
 
+            // A calibration per image provides no repeated measurements from
+            // which to distinguish radial lens falloff from scene illumination.
+            std::unordered_set<int> camera_ids;
+            for (const auto& [uid, id] : unique_frames)
+                camera_ids.insert(id);
+            const bool independent_intrinsics =
+                exposure_correction && params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere &&
+                !shared_photos && camera_ids.size() == unique_frames.size();
             PPISPConfig config;
             config.lr = params_.optimization.ppisp_lr;
             config.warmup_steps = params_.optimization.ppisp_warmup_steps;
@@ -1743,7 +1752,10 @@ namespace lfs::training {
                     config.warmup_steps == lfs::core::param::OptimizationParameters{}.ppisp_warmup_steps) {
                     config.warmup_steps = std::min(config.warmup_steps, 100);
                 }
-                if (lidar_exposure) {
+                // All faces update one exposure. Advance the optimizer clock
+                // on observations of the photograph, including split views.
+                if (lidar_exposure || independent_intrinsics ||
+                    (has_multiview_undistort && params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere)) {
                     config.final_lr_factor = 0.10;
                     config.sparse_frame_adam = true;
                     config.exposure_lr_scale = std::clamp(static_cast<double>(unique_frames.size()) / 25.0, 2.0, 40.0);
@@ -1770,7 +1782,7 @@ namespace lfs::training {
             for (const auto& [fuid, cam_id] : unique_frames) {
                 ppisp_->register_frame(fuid, cam_id);
             }
-            if (has_multiview_undistort) {
+            if (has_multiview_undistort || independent_intrinsics) {
                 // Multi-view undistortion splits each wide-FOV lens into off-axis pinhole cube faces.
                 // Radial image-centered vignetting on each face is physically invalid and causes edge darkening.
                 ppisp_->set_train_vignetting(false);
@@ -3524,6 +3536,11 @@ namespace lfs::training {
             add(trainer.train_dataset_, true);
             add(trainer.val_dataset_, false);
             index.emplace(frames);
+            if (trainer.params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere &&
+                trainer.params_.optimization.use_exposure_correction &&
+                model->num_cameras() == model->num_frames()) {
+                index->add_pose_neighbors(frames, trainer.sky_capture_radius_);
+            }
         }
 
         void fit(const PPISP& ppisp, float seed_mean) {
@@ -4475,6 +4492,33 @@ namespace lfs::training {
     }
 
     namespace {
+        // At depth z the available disparity is proportional to baseline/z.
+        // The angular spacing of the surface samples is proportional to spacing/z.
+        // If spacing exceeds the capture radius, a typical center-to-view
+        // displacement is smaller than one reconstructed neighborhood.
+        size_t suppress_unresolved_seeds(lfs::core::SplatData& model, float radius) {
+            if (!(radius > 0) || model.has_frozen_ranges())
+                return 0;
+            const auto means = model.means().contiguous();
+            const size_t n = means.shape()[0];
+            auto spacing = lfs::core::Tensor::empty({n}, lfs::core::Device::CUDA);
+            lfs::core::cuda::mean_knn_distances(means, spacing);
+            const auto distances = spacing.cpu().contiguous();
+            auto logits = model.opacity_raw().cpu().contiguous();
+            const float* distance = distances.ptr<float>();
+            float* opacity = logits.ptr<float>();
+            size_t rejected = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if (distance[i] > radius) {
+                    opacity[i] = -10.f;
+                    ++rejected;
+                }
+            }
+            if (rejected)
+                model.opacity_raw().copy_from(logits.cuda());
+            return rejected;
+        }
+
         lfs::core::param::TrainingParameters with_colors_only(lfs::core::param::TrainingParameters params) {
             if (params.optimization.colors_only)
                 params.optimization.freeze_all_but_colors();
@@ -4838,10 +4882,20 @@ namespace lfs::training {
                         skybox_disable_nullspace_reg_ = summary.narrow_sky;
                     }
                     if (!sky.is_closed_black()) {
-                        const bool use_prior_gate = !params_.optimization.use_lidar_priors && sky.has_sky_prior();
-                        sky.enable_residual_map(use_prior_gate, /*width=*/1024, /*height=*/256,
+                        if (!params_.optimization.use_lidar_priors && !sky_masks && strategy_ &&
+                            !params_.optimization.random && !params_.init_path) {
+                            sky.set_sfm_support(train_dataset_->get_cameras(), strategy_->get_model().means());
+                            if (sky.has_sfm_support())
+                                skybox_disable_nullspace_reg_ = true;
+                        }
+                        const bool use_prior_gate = !sky.has_sfm_support() &&
+                                                    !params_.optimization.use_lidar_priors && sky.has_sky_prior();
+                        sky.enable_residual_map(use_prior_gate, /*width=*/1024, sky.has_sfm_support() ? 512 : 256,
                                                 /*warmup_start_step=*/400, /*warmup_ramp_steps=*/600);
-                        if (!params_.optimization.use_lidar_priors && sky.has_sky_prior() && strategy_) {
+                        if (sky.has_sfm_support()) {
+                            const auto rejected = suppress_unresolved_seeds(strategy_->get_model(), sky_capture_radius_);
+                            LOG_INFO("SfM parallax support rejected {} isolated seeds", rejected);
+                        } else if (!params_.optimization.use_lidar_priors && sky.has_sky_prior() && strategy_) {
                             auto& model = strategy_->get_model();
                             const size_t suppressed = sky.filter_sfm_sky_init_points(
                                 model.means(), model.sh0(), model.opacity_raw(),
@@ -4860,7 +4914,7 @@ namespace lfs::training {
                             : std::max(30.0f, 4.0f * sky_capture_radius_);
                     strategy_->set_blob_seed_reject_filter(
                         [this, min_blob_sky_dist](const float pos[3], const float rgb[3]) {
-                            return skybox_ && !skybox_->is_closed_black() &&
+                            return skybox_ && !skybox_->is_closed_black() && !skybox_->has_sfm_support() &&
                                    skybox_->is_sky_prior_point(pos, rgb, sky_capture_center_,
                                                                min_blob_sky_dist);
                         });
@@ -8994,7 +9048,7 @@ namespace lfs::training {
                                         .mask = lidar_fg_mask_,
                                         .segment_and_ignore = false};
                                 }
-                            } else if (!skybox_mask && !use_lidar_solid_sky_mask && skybox.has_sky_prior()) {
+                            } else if (!skybox_mask && !use_lidar_solid_sky_mask && (skybox.has_sky_prior() || skybox.has_sfm_support())) {
                                 // SfM 3-state foreground/sky separation: seal eroded FG (ground, objects,
                                 // mountains, valley fog) over random background, block all non-sky gradients
                                 // into BackgroundSH backward, and keep silhouettes/clouds clean over sky.
@@ -10861,6 +10915,7 @@ namespace lfs::training {
                                 }
                             }
                         } else if (run_fastgs_gaussian_backward && !lidar_solid_labels_valid && sfm_seal_labels_valid &&
+                                   skybox_ && !skybox_->has_sfm_support() &&
                                    !in_popspa && !in_sparsification &&
                                    (cam->is_undistort_prepared() ||
                                     cam->camera_model_type() == lfs::core::CameraModelType::PINHOLE) &&
@@ -12035,6 +12090,21 @@ namespace lfs::training {
                                               skybox_bwd_mask ? &*skybox_bwd_mask : nullptr);
                             skybox_grad_accumulated = true;
                             nvtxRangePop();
+                        }
+
+                        if (sfm_seal_labels_valid && skybox_ && skybox_->has_sfm_support() &&
+                            output.alpha.is_valid() && sfm_seal_depth_buffer_.numel() == output.alpha.numel() &&
+                            raster_grad.numel() == 3 * output.alpha.numel() && !in_popspa && !in_sparsification &&
+                            (!tile_grad_alpha.is_valid() || tile_grad_alpha.numel() == output.alpha.numel())) {
+                            if (!tile_grad_alpha.is_valid())
+                                tile_grad_alpha = lfs::core::Tensor::zeros_like(output.alpha);
+                            auto* error = tile_error_map.is_valid() && tile_error_map.numel() == output.alpha.numel()
+                                              ? tile_error_map.ptr<float>()
+                                              : nullptr;
+                            kernels::launch_sfm_ray_gradients(
+                                sfm_seal_depth_buffer_.ptr<float>(), output.alpha.ptr<float>(), raster_grad.ptr<float>(),
+                                tile_grad_alpha.ptr<float>(), error, static_cast<int>(output.alpha.numel()), skybox_->refinement_weight(),
+                                lfs::core::getCurrentCUDAStream());
                         }
 
                         current_phase = StepPhase::Backward;
@@ -13241,6 +13311,27 @@ namespace lfs::training {
                 .user_message = "Temporal training requires initialized motion and capture camera timestamps",
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             })));
+        }
+
+        // Recover the fixed support from the original reconstruction on resume.
+        // The fitted Gaussian centers would feed opacity errors back into the prior.
+        if (skybox_active() && skybox_ && !skybox_->has_sfm_support() && train_dataset_ &&
+            current_iteration_.load() > 0 && !params_.optimization.use_lidar_priors &&
+            !params_.optimization.random && !params_.init_path && !has_skybox_segment_masks()) {
+            auto cloud = scene_ ? scene_->getInitialPointCloud() : nullptr;
+            if (!cloud || !cloud->means.is_valid()) {
+                const auto origin = scene_ ? scene_->getTrainingDataOrigin() : glm::vec3(0.f);
+                if (auto loaded = loadInitialPointCloud(params_, origin))
+                    cloud = *loaded;
+            }
+            if (cloud && cloud->means.is_valid()) {
+                skybox_->set_sfm_support(train_dataset_->get_cameras(),
+                                         cloud->means.to(lfs::core::Device::CUDA).to(lfs::core::DataType::Float32));
+                if (skybox_->has_sfm_support())
+                    skybox_disable_nullspace_reg_ = true;
+            } else {
+                LOG_WARN("Original SfM support unavailable on resume, retaining the saved directional prior");
+            }
         }
 
         // An existing --save-project-at-iter file fails the run before it trains.
@@ -14965,7 +15056,9 @@ namespace lfs::training {
                     ppisp_->set_color_lr_scale(std::clamp(nf / 150.0, 1.0, 6.0));
                 }
             }
-            if (has_multiview_undistort_views()) {
+            if (has_multiview_undistort_views() ||
+                (skybox_active() && params_.optimization.use_exposure_correction &&
+                 ppisp_->num_cameras() == ppisp_->num_frames())) {
                 ppisp_->set_train_vignetting(false);
             }
             ppisp_exif_exposure_mean_ = ppisp_->exif_exposure_mean();
