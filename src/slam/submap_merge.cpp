@@ -2037,8 +2037,7 @@ namespace lfs::slam {
                         if (!lm)
                             continue;
                         const Eigen::Vector3d p_rig = skf->pose_cw * lm->position;
-                        const unsigned s_begin = target_camera.isRig() ? 0u : unsigned(skf->mono_camera_index);
-                        const unsigned s_end = target_camera.isRig() ? target_camera.sensorCount() : s_begin + 1u;
+                        const auto [s_begin, s_end] = target_camera.activeSensorRange(skf->mono_camera_index);
                         for (unsigned s = s_begin; s < s_end; ++s) {
                             if (!target_camera.usesSensor(s))
                                 continue;

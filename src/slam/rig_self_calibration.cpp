@@ -2739,10 +2739,12 @@ namespace lfs::slam {
                                          const bool optimize_intrinsics,
                                          RigSelfCalibrationReport* report,
                                          std::stop_token stop,
-                                         const bool factory_calibrated_priors) {
+                                         const bool factory_calibrated_priors,
+                                         const uint8_t body_index) {
         if (stop.stop_requested())
             return false;
 
+        const unsigned sensor_base = unsigned(body_index) * 2u;
         SelfCalibProblem problem;
         problem.cameras = cameras.cameras;
 
@@ -2753,7 +2755,8 @@ namespace lfs::slam {
             std::vector<uint32_t> alive_kfs;
             alive_kfs.reserve(map.keyframe_order.size());
             for (const uint32_t id : map.keyframe_order) {
-                if (const auto kf = map.getKeyframe(id); kf && !kf->erased)
+                if (const auto kf = map.getKeyframe(id);
+                    kf && !kf->erased && kf->mono_camera_index == body_index)
                     alive_kfs.push_back(id);
             }
             if (alive_kfs.size() < 6)
@@ -2803,13 +2806,14 @@ namespace lfs::slam {
                     if (!kf || oidx >= kf->observations.size())
                         continue;
                     const auto& o = kf->observations[oidx];
-                    if (o.sensor >= 2)
+                    if (o.sensor < sensor_base || o.sensor >= sensor_base + 2u)
                         continue;
-                    if (o.sensor == 0)
+                    const uint8_t local_lens = static_cast<uint8_t>(o.sensor - sensor_base);
+                    if (local_lens == 0)
                         seen0 = true;
                     else
                         seen1 = true;
-                    obs.push_back({pit->second, -1, o.sensor, o.pixel, 1.0});
+                    obs.push_back({pit->second, -1, local_lens, o.pixel, 1.0});
                 }
                 if (obs.size() < 2)
                     continue;
@@ -3023,9 +3027,9 @@ namespace lfs::slam {
             const Eigen::AngleAxisd aa(cameras.cameras[1].R_sr);
             report->extrinsic_rotation_deg = aa.angle() * 180.0 / std::numbers::pi;
         }
-        LOG_INFO("Post-SLAM rig calibration polish: median reproj {:.3f}->{:.3f} px (cam0={:.3f}, cam1={:.3f}), "
+        LOG_INFO("Post-SLAM rig calibration polish (body {}): median reproj {:.3f}->{:.3f} px (cam0={:.3f}, cam1={:.3f}), "
                  "axis_angle={:.2f}deg, cam0 f=({:.1f},{:.1f}), cam1 f=({:.1f},{:.1f})",
-                 before_med, after_med, after_res.median_reproj_px[0], after_res.median_reproj_px[1],
+                 unsigned(body_index), before_med, after_med, after_res.median_reproj_px[0], after_res.median_reproj_px[1],
                  Eigen::AngleAxisd(cameras.cameras[1].R_sr).angle() * 180.0 / std::numbers::pi,
                  cameras.cameras[0].calibration.camera_matrix(0, 0),
                  cameras.cameras[0].calibration.camera_matrix(1, 1),
