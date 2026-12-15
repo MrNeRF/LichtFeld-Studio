@@ -92,6 +92,27 @@ def test_capture_locks_preparation_and_sends_one_stop_while_slam_is_active(captu
     assert ctrl.can_start_slam()
 
 
+@pytest.mark.parametrize(("phase", "retry"), [("starting", True), ("running", False)])
+def test_capture_retry_after_slam_error(capture_modules, phase, retry):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.calibration_path = "rig.json"
+    ctrl.slam_phase = phase
+    ctrl.stage = 4
+    ctrl._sync_timeline_dock = Mock()
+    capture_range = ctrl.capture_range
+
+    ctrl._on_slam_terminal({"phase": "error", "error": "Source could not be decoded"})
+
+    assert ctrl.can_start_slam() is retry
+    assert ctrl.status[4] == ("ready" if retry else "error")
+    assert ctrl.capture_range is capture_range
+    assert ctrl.calibration_path == "rig.json"
+    assert ctrl.error == "Source could not be decoded"
+    if retry:
+        assert ctrl.timeline_mode == "range"
+
+
 @pytest.mark.parametrize("scene_state", ["owned", "empty", "mixed", "replaced", "saved", "start_failure", "cleanup_failure"])
 def test_capture_restarts_after_stop_with_current_range_and_masks(capture_modules, scene_state):
     ctrl = capture_modules.controller.CaptureController()
