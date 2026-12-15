@@ -8864,3 +8864,1048 @@ TEST(SubmapMerge, RobustAutoPinholeClusteringAbsorbsUnlockedOutliersAndSeparates
         }
     }
 }
+
+TEST(EmbeddedGpsMotion, CaptureMotionParsesEnuInterpolatesAndSharesOriginAcrossClips) {
+    constexpr double kLat0 = 10.0;
+    constexpr double kLon0 = 20.0;
+    constexpr double kAlt0 = 100.0;
+    constexpr double kDegToRad = std::numbers::pi / 180.0;
+    constexpr double kWgs84A = 6378137.0;
+    constexpr double kWgs84F = 1.0 / 298.257223563;
+    constexpr double kWgs84E2 = kWgs84F * (2.0 - kWgs84F);
+    const double lat0_rad = kLat0 * kDegToRad;
+    const double s_lat = std::sin(lat0_rad);
+    const double c_lat = std::cos(lat0_rad);
+    const double rn = kWgs84A / std::sqrt(1.0 - kWgs84E2 * s_lat * s_lat);
+    const double rm = rn * (1.0 - kWgs84E2) / (1.0 - kWgs84E2 * s_lat * s_lat);
+
+    auto make_fix = [&](double unix_s, char fix, double east_m, double north_m, double up_m) {
+        InsvGpsSample s;
+        s.unix_timestamp = unix_s;
+        s.fix = fix;
+        s.latitude_degrees = kLat0 + north_m / (rm * kDegToRad);
+        s.longitude_degrees = kLon0 + east_m / (rn * c_lat * kDegToRad);
+        s.altitude_m = kAlt0 + up_m;
+        return s;
+    };
+
+    const double base_unix = 1700000000.0;
+    auto insv0 = std::make_shared<InsvMetadata>();
+    insv0->maker.emplace();
+    insv0->maker->first_gps_timestamp_raw = static_cast<uint64_t>((base_unix + 1.5) * 1000.0);
+    insv0->gps.usable_fix_present = true;
+    auto& s0 = insv0->gps.samples;
+    s0.push_back(make_fix(base_unix - 1.0, 'V', 999.0, 999.0, 999.0));
+    {
+        InsvGpsSample null_island;
+        null_island.unix_timestamp = base_unix - 0.5;
+        null_island.fix = 'A';
+        s0.push_back(null_island);
+    }
+    s0.push_back(make_fix(base_unix + 0.0, 'A', 0.0, 0.0, 0.0));
+    s0.push_back(make_fix(base_unix + 0.0, 'A', 0.0, 0.0, 0.0));
+    s0.push_back(make_fix(base_unix + 0.0, 'A', 0.0, 0.0, 0.0));
+    s0.push_back(make_fix(base_unix + 1.6, 'A', 10.0, 20.0, 2.0));
+    s0.push_back(make_fix(base_unix + 3.2, 'A', 30.0, 40.0, 6.0));
+    s0.push_back(make_fix(base_unix + 4.8, 'A', 50.0, 60.0, 10.0));
+    s0.push_back(make_fix(base_unix + 16.8, 'A', 90.0, 100.0, 14.0));
+    insv0->gps.acquired_count = 7;
+    RecordingMetadata meta0;
+    meta0.insta360 = insv0;
+
+    {
+        CaptureMotion disabled(/*enabled=*/false, &meta0, nullptr);
+        const auto m = disabled.frame(0.9);
+        EXPECT_FALSE(m.position_enu.has_value());
+        EXPECT_EQ(m.gps_track, nullptr);
+    }
+
+    CaptureMotion cm(/*enabled=*/true, &meta0, nullptr);
+    const auto m_mid = cm.frame(0.9);
+    ASSERT_TRUE(m_mid.position_enu.has_value());
+    ASSERT_NE(m_mid.gps_track, nullptr);
+    EXPECT_NEAR(m_mid.position_enu->x(), 20.0, 0.05);
+    EXPECT_NEAR(m_mid.position_enu->y(), 30.0, 0.05);
+    EXPECT_NEAR(m_mid.position_enu->z(), 4.0, 0.05);
+
+    EXPECT_FALSE(cm.frame(9.3).position_enu.has_value());
+    EXPECT_FALSE(cm.frame(30.0).position_enu.has_value());
+    EXPECT_FALSE(m_mid.gps_track->positionAt(-2.0, /*allow_extrapolation=*/false).has_value());
+
+    const auto m_override = cm.frame(0.9, std::nullopt, glm::dvec3(1.0, 2.0, 3.0));
+    ASSERT_TRUE(m_override.position_enu.has_value());
+    EXPECT_NEAR(m_override.position_enu->x(), 1.0, 1e-9);
+    EXPECT_EQ(m_override.gps_track, nullptr);
+
+    // Header timestamp units: seconds and microseconds.
+    for (const uint64_t raw_ts : {static_cast<uint64_t>(base_unix), static_cast<uint64_t>(base_unix * 1e6)}) {
+        auto insv_u = std::make_shared<InsvMetadata>();
+        insv_u->maker.emplace();
+        insv_u->maker->first_gps_timestamp_raw = raw_ts;
+        insv_u->gps.usable_fix_present = true;
+        insv_u->gps.samples.push_back(make_fix(base_unix + 0.0, 'A', 0.0, 0.0, 0.0));
+        insv_u->gps.samples.push_back(make_fix(base_unix + 2.0, 'A', 20.0, 0.0, 0.0));
+        insv_u->gps.acquired_count = 2;
+        RecordingMetadata meta_u;
+        meta_u.insta360 = insv_u;
+        CaptureMotion cm_u(/*enabled=*/true, &meta_u, nullptr);
+        const auto mu = cm_u.frame(1.0);
+        ASSERT_TRUE(mu.position_enu.has_value());
+        EXPECT_NEAR(mu.position_enu->x(), 10.0, 0.05);
+    }
+
+    // Cold-start late-fix GPS tracks covering <75% of total_time_raw must be rejected both when
+    // unanchored and when header timestamp equals the first fix (no independent video t=0 anchor).
+    for (const bool with_first_fix_header : {false, true}) {
+        auto insv_late = std::make_shared<InsvMetadata>();
+        insv_late->maker.emplace();
+        insv_late->maker->total_time_raw = 120;
+        if (with_first_fix_header)
+            insv_late->maker->first_gps_timestamp_raw = static_cast<uint64_t>((base_unix + 90.0) * 1000.0);
+        insv_late->gps.usable_fix_present = true;
+        insv_late->gps.samples.push_back(make_fix(base_unix + 90.0, 'A', 0.0, 0.0, 0.0));
+        insv_late->gps.samples.push_back(make_fix(base_unix + 120.0, 'A', 30.0, 0.0, 0.0));
+        insv_late->gps.acquired_count = 2;
+        RecordingMetadata meta_late;
+        meta_late.insta360 = insv_late;
+        CaptureMotion cm_late(/*enabled=*/true, &meta_late, nullptr);
+        EXPECT_EQ(cm_late.frame(10.0).gps_track, nullptr);
+    }
+
+    // Second clip with bogus first_gps_timestamp_raw=0 falls back to first fix and shares Clip 0 ENU origin.
+    auto insv1 = std::make_shared<InsvMetadata>();
+    insv1->maker.emplace();
+    insv1->maker->first_gps_timestamp_raw = 0;
+    insv1->gps.usable_fix_present = true;
+    insv1->gps.samples.push_back(make_fix(base_unix + 500.0, 'A', 120.0, -30.0, 8.0));
+    insv1->gps.samples.push_back(make_fix(base_unix + 502.0, 'A', 130.0, -20.0, 10.0));
+    insv1->gps.acquired_count = 2;
+    RecordingMetadata meta1;
+    meta1.insta360 = insv1;
+
+    cm.resetForClip(/*time_offset=*/60.0, &meta1, nullptr);
+    const auto m_clip1 = cm.frame(61.0);
+    ASSERT_TRUE(m_clip1.position_enu.has_value());
+    EXPECT_NEAR(m_clip1.position_enu->x(), 125.0, 0.1);
+    EXPECT_NEAR(m_clip1.position_enu->y(), -25.0, 0.1);
+    EXPECT_NEAR(m_clip1.position_enu->z(), 9.0, 0.05);
+}
+
+TEST(EmbeddedGpsMotion, SlamEngineRecoversGpsTimeOffsetAndRescalesToMetricMeters) {
+    Calibration cal;
+    cal.model = Calibration::Model::Pinhole;
+    cal.width = 640;
+    cal.height = 480;
+    cal.fx = 480.0;
+    cal.fy = 480.0;
+    cal.cx = 320.0;
+    cal.cy = 240.0;
+    cal.source = "Calibration file: unit_test_metric_gps.json";
+
+    const CameraModel cam = CameraModel::fromMono(cal);
+    EngineConfig cfg;
+    cfg.deterministic_ordered_mapping = true;
+    cfg.enable_loop_closure = false;
+    cfg.final_global_ba_budget_seconds = 4.0;
+    std::stop_source stop;
+    SlamEngine eng(cam, cfg, stop.get_token());
+
+    // Curved 3D metric trajectory (40s, ~110m span) rotated relative to ENU so Sim(3) & dt are both well-conditioned.
+    const double true_scale_inv = 0.15; // map initially at 0.15 units/meter (needs 6.667x rescale to 1.0 m/unit)
+    const double true_dt_shift = -0.80; // gps_track(t - 0.80) == true_enu(t)
+    const Eigen::Matrix3d R_enu_from_world =
+        Eigen::AngleAxisd(0.65, Eigen::Vector3d::UnitZ()).toRotationMatrix() *
+        Eigen::AngleAxisd(0.12, Eigen::Vector3d::UnitX()).toRotationMatrix();
+    const Eigen::Vector3d t_enu_offset(15.0, -22.0, 7.0);
+
+    auto true_center_m = [](double t) -> Eigen::Vector3d {
+        const double w = 0.14 * t;
+        return Eigen::Vector3d(
+            45.0 * std::sin(w) + 12.0 * std::sin(2.0 * w),
+            10.0 * std::sin(0.25 * t) + 0.30 * t,
+            32.0 * std::sin(2.0 * w) + 1.0 * t);
+    };
+    auto true_enu_m = [&](double t) -> Eigen::Vector3d {
+        return R_enu_from_world * true_center_m(t) + t_enu_offset;
+    };
+
+    auto gps_track = std::make_shared<GpsTrack>();
+    gps_track->max_gap = 4.0;
+    gps_track->max_extrapolation = 1.6;
+    for (int i = -1; i <= 28; ++i) {
+        const double t_gps = double(i) * 1.6;
+        Eigen::Vector3d p = true_enu_m(t_gps - true_dt_shift);
+        if (i == 9 || i == 19)
+            p += Eigen::Vector3d(25.0, -18.0, 12.0);
+        gps_track->samples.push_back({t_gps, p});
+    }
+
+    std::mt19937 rng(42110);
+    std::uniform_real_distribution<double> u_d(12.0, 45.0);
+    std::uniform_real_distribution<double> u_xy(-15.0, 15.0);
+    std::vector<Eigen::Vector3d> world_pts_m;
+    world_pts_m.reserve(720);
+    for (int k = 0; k < 40; ++k) {
+        const double t = 1.0 + double(k) * 0.95;
+        const Eigen::Vector3d c = true_center_m(t);
+        const Eigen::Vector3d fwd = (true_center_m(t + 0.5) - c).normalized();
+        const Eigen::Vector3d right = Eigen::Vector3d::UnitY().cross(fwd).normalized();
+        const Eigen::Vector3d down = fwd.cross(right).normalized();
+        for (int j = 0; j < 18; ++j)
+            world_pts_m.emplace_back(c + fwd * u_d(rng) + right * u_xy(rng) + down * u_xy(rng));
+    }
+    const auto descs = makeDistinctDescriptors(world_pts_m.size(), 5151);
+
+    auto& map = eng.map();
+    std::vector<std::shared_ptr<Keyframe>> kfs;
+    std::vector<Eigen::Vector3d> gt_centers_m;
+    std::vector<SE3> scaled_poses;
+    kfs.reserve(40);
+    for (int k = 0; k < 40; ++k) {
+        const double t = 1.0 + double(k) * 0.95;
+        const Eigen::Vector3d c_m = true_center_m(t);
+        const Eigen::Vector3d c_next = true_center_m(t + 0.5);
+        Eigen::Vector3d fwd = (c_next - c_m).normalized();
+        Eigen::Vector3d right = Eigen::Vector3d::UnitY().cross(fwd).normalized();
+        Eigen::Vector3d down = fwd.cross(right).normalized();
+        Eigen::Matrix3d R_cw;
+        R_cw.row(0) = right.transpose();
+        R_cw.row(1) = down.transpose();
+        R_cw.row(2) = fwd.transpose();
+        const SE3 pose_scaled(R_cw, -(R_cw * (true_scale_inv * c_m)));
+
+        auto kf = std::make_shared<Keyframe>();
+        kf->frame_id = uint64_t(k + 1);
+        kf->timestamp = t;
+        kf->pose_cw = pose_scaled;
+        kf->motion.timestamp = t;
+        kf->motion.gps_track = gps_track;
+        kf->motion.position_enu = gps_track->positionAt(t);
+        kf->ensureGridCount(1);
+        map.addKeyframe(kf);
+        kfs.push_back(kf);
+        gt_centers_m.push_back(c_m);
+        scaled_poses.push_back(pose_scaled);
+
+        // Add a non-KF trajectory sample right after KF k to verify trajectory rescaling as well.
+        TrackedPoseRecord rec;
+        rec.frame_id = uint64_t(1000 + k);
+        rec.timestamp = t + 0.1;
+        rec.ref_kf_id = kf->id;
+        rec.rel_pose_from_ref = SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(0.0, 0.0, -0.5 * true_scale_inv));
+        rec.cached_pose_cw = rec.rel_pose_from_ref * pose_scaled;
+        map.trajectory.push_back(rec);
+    }
+    std::vector<uint32_t> lm_ids(world_pts_m.size(), 0);
+    for (size_t i = 0; i < world_pts_m.size(); ++i) {
+        auto lm = map.createLandmark(true_scale_inv * world_pts_m[i], kfs[0]->id, {0.5f, 0.5f, 0.5f});
+        lm_ids[i] = lm->id;
+    }
+    for (size_t k = 0; k < kfs.size(); ++k) {
+        auto& kf = kfs[k];
+        for (size_t i = 0; i < world_pts_m.size(); ++i) {
+            Eigen::Vector2d uv;
+            if (!cam.projectRig(0, scaled_poses[k] * (true_scale_inv * world_pts_m[i]), uv, true, 6.0))
+                continue;
+            const auto b = cam.unprojectSensor(0, uv);
+            if (!b)
+                continue;
+            Observation obs;
+            obs.pixel = uv;
+            obs.bearing_sensor = *b;
+            obs.rig_dir = *b;
+            obs.sigma_px = 1.0f;
+            obs.sensor = 0;
+            const uint32_t obs_idx = uint32_t(kf->observations.size());
+            kf->observations.push_back(obs);
+            kf->descriptors.insert(kf->descriptors.end(), descs[i].begin(), descs[i].end());
+            kf->landmark_ids.push_back(0);
+            map.addObservation(kf->id, obs_idx, lm_ids[i]);
+        }
+        kf->grids[0].build(kf->observations, 0, cal.width, cal.height);
+    }
+    for (uint32_t lid : lm_ids) {
+        if (auto lm = map.getLandmark(lid)) {
+            if (lm->observations.size() < 2)
+                map.eraseLandmark(lid, 2);
+            else
+                map.updateLandmarkGeometry(*lm);
+        }
+    }
+    for (const auto& kf : kfs)
+        map.updateCovisibility(kf->id);
+
+    (void)eng.finish();
+
+    const auto& gps_rep = eng.lastGpsMetricReport();
+    EXPECT_TRUE(gps_rep.valid);
+    EXPECT_TRUE(gps_rep.rescaled);
+    EXPECT_NEAR(gps_rep.time_offset_s, true_dt_shift, 0.10);
+
+    double gt_chord = 0.0;
+    double est_chord = 0.0;
+    for (size_t i = 1; i < kfs.size(); ++i) {
+        gt_chord += (gt_centers_m[i] - gt_centers_m[i - 1]).norm();
+        est_chord += (kfs[i]->pose_cw.center() - kfs[i - 1]->pose_cw.center()).norm();
+    }
+    const double scale_ratio = est_chord / std::max(1e-6, gt_chord);
+    EXPECT_NEAR(scale_ratio, 1.0, 0.03);
+
+    // Non-KF trajectory record must also have been rescaled to metric scale (~0.5 m step).
+    ASSERT_FALSE(map.trajectory.empty());
+    EXPECT_NEAR(map.trajectory.front().rel_pose_from_ref.t.norm(), 0.5, 0.05);
+
+    // Reprojection accuracy must remain sub-pixel after rescaling.
+    std::vector<double> errs;
+    for (const auto& kf : kfs) {
+        for (size_t oi = 0; oi < kf->landmark_ids.size(); ++oi) {
+            if (kf->landmark_ids[oi] == 0)
+                continue;
+            if (const auto lm = map.getLandmark(kf->landmark_ids[oi])) {
+                Eigen::Vector2d uv;
+                if (cam.projectRig(0, kf->pose_cw * lm->position, uv, false))
+                    errs.push_back((uv - kf->observations[oi].pixel).norm());
+            }
+        }
+    }
+    ASSERT_GT(errs.size(), 500u);
+    std::nth_element(errs.begin(), errs.begin() + ptrdiff_t(errs.size() / 2), errs.end());
+    EXPECT_LT(errs[errs.size() / 2], 0.5);
+    eng.stopWorkers();
+}
+
+TEST(EmbeddedGpsMotion, SlamEngineRejectsNoisyUrbanGpsWithoutCorruptingScale) {
+    Calibration cal;
+    cal.model = Calibration::Model::Pinhole;
+    cal.width = 640;
+    cal.height = 480;
+    cal.fx = 480.0;
+    cal.fy = 480.0;
+    cal.cx = 320.0;
+    cal.cy = 240.0;
+    cal.source = "Calibration file: unit_test_urban_gps.json";
+
+    const CameraModel cam = CameraModel::fromMono(cal);
+    EngineConfig cfg;
+    cfg.deterministic_ordered_mapping = true;
+    cfg.enable_loop_closure = false;
+    cfg.final_global_ba_budget_seconds = 3.0;
+    std::stop_source stop;
+    SlamEngine eng(cam, cfg, stop.get_token());
+
+    const double init_scale = 0.35;
+    std::mt19937 rng(88221);
+    std::normal_distribution<double> noise_m(0.0, 1.6);
+    std::uniform_real_distribution<double> u_ang(0.0, 2.0 * std::numbers::pi);
+    std::uniform_real_distribution<double> u_rad(4.0, 12.0);
+    std::uniform_real_distribution<double> u_y(-3.0, 4.0);
+
+    auto walk_m = [](int k) -> Eigen::Vector3d {
+        return Eigen::Vector3d(0.85 * double(k), 0.3 * std::sin(0.3 * double(k)), 0.2 * double(k));
+    };
+
+    auto noisy_track = std::make_shared<GpsTrack>();
+    noisy_track->max_gap = 3.0;
+    noisy_track->max_extrapolation = 1.5;
+    for (int k = 0; k < 30; ++k) {
+        Eigen::Vector3d p = walk_m(k) + Eigen::Vector3d(noise_m(rng), noise_m(rng), noise_m(rng));
+        if (k % 6 == 3)
+            p += Eigen::Vector3d(9.5, -7.0, 6.0);
+        noisy_track->samples.push_back({double(k), p});
+    }
+
+    std::vector<Eigen::Vector3d> pts_m;
+    for (int k = 0; k < 30; ++k) {
+        const Eigen::Vector3d c = walk_m(k);
+        for (int j = 0; j < 10; ++j) {
+            const double a = u_ang(rng);
+            const double r = u_rad(rng);
+            pts_m.emplace_back(c.x() + r * std::cos(a), c.y() + u_y(rng), c.z() + r * std::sin(a));
+        }
+    }
+    const auto descs = makeDistinctDescriptors(pts_m.size(), 88229);
+
+    auto& map = eng.map();
+    std::vector<std::shared_ptr<Keyframe>> kfs;
+    for (int k = 0; k < 30; ++k) {
+        const Eigen::Vector3d c_m = walk_m(k);
+        const SE3 pose(Eigen::Matrix3d::Identity(), -(init_scale * c_m));
+        auto kf = std::make_shared<Keyframe>();
+        kf->frame_id = uint64_t(k + 1);
+        kf->timestamp = double(k);
+        kf->pose_cw = pose;
+        kf->motion.timestamp = double(k);
+        kf->motion.gps_track = noisy_track;
+        kf->motion.position_enu = noisy_track->positionAt(double(k));
+        kf->ensureGridCount(1);
+        map.addKeyframe(kf);
+        kfs.push_back(kf);
+    }
+    std::vector<uint32_t> lm_ids(pts_m.size(), 0);
+    for (size_t i = 0; i < pts_m.size(); ++i) {
+        auto lm = map.createLandmark(init_scale * pts_m[i], kfs[0]->id, {0.5f, 0.5f, 0.5f});
+        lm_ids[i] = lm->id;
+    }
+    for (size_t k = 0; k < kfs.size(); ++k) {
+        auto& kf = kfs[k];
+        for (size_t i = 0; i < pts_m.size(); ++i) {
+            Eigen::Vector2d uv;
+            if (!cam.projectRig(0, kf->pose_cw * (init_scale * pts_m[i]), uv, true, 6.0))
+                continue;
+            const auto b = cam.unprojectSensor(0, uv);
+            if (!b)
+                continue;
+            Observation obs;
+            obs.pixel = uv;
+            obs.bearing_sensor = *b;
+            obs.rig_dir = *b;
+            obs.sigma_px = 1.0f;
+            obs.sensor = 0;
+            const uint32_t obs_idx = uint32_t(kf->observations.size());
+            kf->observations.push_back(obs);
+            kf->descriptors.insert(kf->descriptors.end(), descs[i].begin(), descs[i].end());
+            kf->landmark_ids.push_back(0);
+            map.addObservation(kf->id, obs_idx, lm_ids[i]);
+        }
+        kf->grids[0].build(kf->observations, 0, cal.width, cal.height);
+    }
+    for (uint32_t lid : lm_ids) {
+        if (auto lm = map.getLandmark(lid)) {
+            if (lm->observations.size() < 2)
+                map.eraseLandmark(lid, 2);
+            else
+                map.updateLandmarkGeometry(*lm);
+        }
+    }
+    for (const auto& kf : kfs)
+        map.updateCovisibility(kf->id);
+
+    double pre_len = 0.0;
+    for (size_t i = 1; i < kfs.size(); ++i)
+        pre_len += (kfs[i]->pose_cw.center() - kfs[i - 1]->pose_cw.center()).norm();
+
+    (void)eng.finish();
+
+    const auto& gps_rep = eng.lastGpsMetricReport();
+    EXPECT_FALSE(gps_rep.valid);
+    EXPECT_FALSE(gps_rep.rescaled);
+
+    double post_len = 0.0;
+    for (size_t i = 1; i < kfs.size(); ++i)
+        post_len += (kfs[i]->pose_cw.center() - kfs[i - 1]->pose_cw.center()).norm();
+
+    EXPECT_NEAR(post_len / std::max(1e-6, pre_len), 1.0, 0.08);
+    eng.stopWorkers();
+}
+
+TEST(EmbeddedGpsMotion, SlamEngineMetricRigSkipsGpsRescale) {
+    MultiCameraRigOptions mrig;
+    mrig.sensors.resize(2);
+    for (unsigned s = 0; s < 2; ++s) {
+        auto& sens = mrig.sensors[s];
+        sens.calibration.model = Calibration::Model::Pinhole;
+        sens.calibration.width = 640;
+        sens.calibration.height = 480;
+        sens.calibration.fx = 480.0;
+        sens.calibration.fy = 480.0;
+        sens.calibration.cx = 320.0;
+        sens.calibration.cy = 240.0;
+        sens.R_sr = Eigen::Matrix3d::Identity();
+        sens.t_sr = (s == 0) ? Eigen::Vector3d::Zero() : Eigen::Vector3d(-0.50, 0.0, 0.0); // 0.50 m stereo baseline
+    }
+    const CameraModel cam = CameraModel::fromMultiCameraRig(mrig);
+    ASSERT_GE(cam.maxPairwiseBaseline(), 0.49);
+
+    EngineConfig cfg;
+    cfg.deterministic_ordered_mapping = true;
+    cfg.enable_loop_closure = false;
+    cfg.final_global_ba_budget_seconds = 2.0;
+    std::stop_source stop;
+    SlamEngine eng(cam, cfg, stop.get_token());
+
+    std::mt19937 rng(73731);
+    std::uniform_real_distribution<double> ux(-15.0, 40.0);
+    std::uniform_real_distribution<double> uy(-6.0, 6.0);
+    std::uniform_real_distribution<double> uz(6.0, 28.0);
+    std::vector<Eigen::Vector3d> pts;
+    for (int i = 0; i < 320; ++i)
+        pts.emplace_back(ux(rng), uy(rng), uz(rng));
+    const auto descs = makeDistinctDescriptors(pts.size(), 73739);
+
+    auto& map = eng.map();
+    std::vector<std::shared_ptr<Keyframe>> kfs;
+    for (int k = 0; k < 25; ++k) {
+        const Eigen::Vector3d c(1.2 * double(k), 0.2 * std::sin(0.2 * double(k)), 0.1 * double(k));
+        const SE3 pose(Eigen::Matrix3d::Identity(), -c);
+        auto kf = std::make_shared<Keyframe>();
+        kf->frame_id = uint64_t(k + 1);
+        kf->timestamp = double(k);
+        kf->pose_cw = pose;
+        kf->motion.timestamp = double(k);
+        // Deliberately attach a 2x-scaled GPS track to confirm calibrated wide-baseline rigs ignore GPS rescale.
+        kf->motion.position_enu = 2.0 * c;
+        kf->ensureGridCount(2);
+        map.addKeyframe(kf);
+        kfs.push_back(kf);
+    }
+    std::vector<uint32_t> lm_ids(pts.size(), 0);
+    for (size_t i = 0; i < pts.size(); ++i) {
+        auto lm = map.createLandmark(pts[i], kfs[0]->id, {0.5f, 0.5f, 0.5f});
+        lm_ids[i] = lm->id;
+    }
+    for (size_t k = 0; k < kfs.size(); ++k) {
+        auto& kf = kfs[k];
+        for (size_t i = 0; i < pts.size(); ++i) {
+            for (unsigned s = 0; s < 2; ++s) {
+                Eigen::Vector2d uv;
+                if (!cam.projectRig(s, kf->pose_cw * pts[i], uv, true, 6.0))
+                    continue;
+                const auto b = cam.unprojectSensor(s, uv);
+                const auto r = cam.unprojectRig(s, uv);
+                if (!b || !r)
+                    continue;
+                Observation obs;
+                obs.pixel = uv;
+                obs.bearing_sensor = *b;
+                obs.rig_origin = cam.sensorOriginInRig(s);
+                obs.rig_dir = *r;
+                obs.sigma_px = 1.0f;
+                obs.sensor = uint8_t(s);
+                const uint32_t obs_idx = uint32_t(kf->observations.size());
+                kf->observations.push_back(obs);
+                kf->descriptors.insert(kf->descriptors.end(), descs[i].begin(), descs[i].end());
+                kf->landmark_ids.push_back(0);
+                map.addObservation(kf->id, obs_idx, lm_ids[i]);
+            }
+        }
+        for (unsigned s = 0; s < 2; ++s)
+            kf->grids[s].build(kf->observations, s, 640, 480);
+    }
+    for (uint32_t lid : lm_ids) {
+        if (auto lm = map.getLandmark(lid)) {
+            if (lm->observations.size() < 2)
+                map.eraseLandmark(lid, 2);
+            else
+                map.updateLandmarkGeometry(*lm);
+        }
+    }
+    for (const auto& kf : kfs)
+        map.updateCovisibility(kf->id);
+
+    double pre_len = 0.0;
+    for (size_t i = 1; i < kfs.size(); ++i)
+        pre_len += (kfs[i]->pose_cw.center() - kfs[i - 1]->pose_cw.center()).norm();
+
+    (void)eng.finish();
+
+    EXPECT_FALSE(eng.lastGpsMetricReport().rescaled);
+
+    double post_len = 0.0;
+    for (size_t i = 1; i < kfs.size(); ++i)
+        post_len += (kfs[i]->pose_cw.center() - kfs[i - 1]->pose_cw.center()).norm();
+
+    EXPECT_NEAR(post_len / std::max(1e-6, pre_len), 1.0, 0.03);
+    eng.stopWorkers();
+}
+
+TEST(EmbeddedGpsMotion, SlamEngineNonZeroSmallBaselineRigSkipsPureGpsRescale) {
+    rig::RigFrontendOptions rig_opts;
+    rig_opts.processing_width_per_camera = 640;
+    rig_opts.processing_height_per_camera = 640;
+    for (unsigned s = 0; s < 2; ++s) {
+        auto& c = rig_opts.cameras[s];
+        c.calibration.model = rig::LensModel::ThetaPolynomial4;
+        c.calibration.width = 640;
+        c.calibration.height = 640;
+        c.calibration.camera_matrix = Eigen::Matrix3d::Identity();
+        c.calibration.camera_matrix(0, 0) = 240.0;
+        c.calibration.camera_matrix(1, 1) = 240.0;
+        c.calibration.camera_matrix(0, 2) = 320.0;
+        c.calibration.camera_matrix(1, 2) = 320.0;
+        c.calibration.theta_polynomial = {0.0, 0.0, 0.0, 0.0};
+        c.calibration.theta_max = 1.75;
+        c.image = rig::ImageAffine{1.0, 1.0, 0.0, 0.0, 640, 640};
+    }
+    rig_opts.cameras[0].R_sr = Eigen::Matrix3d::Identity();
+    rig_opts.cameras[0].t_sr = Eigen::Vector3d::Zero();
+    rig_opts.cameras[1].R_sr = Eigen::DiagonalMatrix<double, 3>(-1.0, 1.0, -1.0).toDenseMatrix();
+    rig_opts.cameras[1].t_sr = Eigen::Vector3d(0.0, 0.0, -0.048); // 4.8 cm non-zero rig baseline
+    const CameraModel cam = CameraModel::fromRig(rig_opts);
+    ASSERT_GT(cam.maxPairwiseBaseline(), 0.04);
+    ASSERT_LT(cam.maxPairwiseBaseline(), 0.10);
+
+    EngineConfig cfg;
+    cfg.deterministic_ordered_mapping = true;
+    cfg.enable_loop_closure = false;
+    cfg.final_global_ba_budget_seconds = 2.0;
+    std::stop_source stop;
+    SlamEngine eng(cam, cfg, stop.get_token());
+
+    std::mt19937 rng(61231);
+    std::uniform_real_distribution<double> u_ang(0.0, 2.0 * std::numbers::pi);
+    std::uniform_real_distribution<double> u_rad(4.0, 18.0);
+    std::uniform_real_distribution<double> u_y(-5.0, 5.0);
+    std::vector<Eigen::Vector3d> pts;
+    for (int k = 0; k < 24; ++k) {
+        const Eigen::Vector3d c(1.0 * double(k), 0.2 * std::sin(0.3 * double(k)), 0.1 * double(k));
+        for (int j = 0; j < 12; ++j) {
+            const double a = u_ang(rng);
+            const double r = u_rad(rng);
+            pts.emplace_back(c.x() + r * std::cos(a), c.y() + u_y(rng), c.z() + r * std::sin(a));
+        }
+    }
+    const auto descs = makeDistinctDescriptors(pts.size(), 61239);
+
+    auto& map = eng.map();
+    std::vector<std::shared_ptr<Keyframe>> kfs;
+    for (int k = 0; k < 24; ++k) {
+        const Eigen::Vector3d c(1.0 * double(k), 0.2 * std::sin(0.3 * double(k)), 0.1 * double(k));
+        const SE3 pose(Eigen::Matrix3d::Identity(), -c);
+        auto kf = std::make_shared<Keyframe>();
+        kf->frame_id = uint64_t(k + 1);
+        kf->timestamp = double(k);
+        kf->pose_cw = pose;
+        kf->motion.timestamp = double(k);
+        kf->motion.position_enu = 3.0 * c;
+        kf->ensureGridCount(2);
+        map.addKeyframe(kf);
+        kfs.push_back(kf);
+    }
+    std::vector<uint32_t> lm_ids(pts.size(), 0);
+    for (size_t i = 0; i < pts.size(); ++i)
+        lm_ids[i] = map.createLandmark(pts[i], kfs[0]->id, {0.5f, 0.5f, 0.5f})->id;
+    for (const auto& kf : kfs) {
+        for (size_t i = 0; i < pts.size(); ++i) {
+            for (unsigned s = 0; s < 2; ++s) {
+                Eigen::Vector2d uv;
+                if (!cam.projectRig(s, kf->pose_cw * pts[i], uv, true, 6.0))
+                    continue;
+                const auto b = cam.unprojectSensor(s, uv);
+                const auto r = cam.unprojectRig(s, uv);
+                if (!b || !r)
+                    continue;
+                Observation obs;
+                obs.pixel = uv;
+                obs.bearing_sensor = *b;
+                obs.rig_origin = cam.sensorOriginInRig(s);
+                obs.rig_dir = *r;
+                obs.sigma_px = 1.0f;
+                obs.sensor = uint8_t(s);
+                const uint32_t oi = uint32_t(kf->observations.size());
+                kf->observations.push_back(obs);
+                kf->descriptors.insert(kf->descriptors.end(), descs[i].begin(), descs[i].end());
+                kf->landmark_ids.push_back(0);
+                map.addObservation(kf->id, oi, lm_ids[i]);
+            }
+        }
+        for (unsigned s = 0; s < 2; ++s)
+            kf->grids[s].build(kf->observations, s, 640, 640);
+    }
+    for (uint32_t lid : lm_ids) {
+        if (auto lm = map.getLandmark(lid)) {
+            if (lm->observations.size() < 2)
+                map.eraseLandmark(lid, 2);
+            else
+                map.updateLandmarkGeometry(*lm);
+        }
+    }
+    for (const auto& kf : kfs)
+        map.updateCovisibility(kf->id);
+
+    double pre_len = 0.0;
+    for (size_t i = 1; i < kfs.size(); ++i)
+        pre_len += (kfs[i]->pose_cw.center() - kfs[i - 1]->pose_cw.center()).norm();
+
+    (void)eng.finish();
+
+    EXPECT_FALSE(eng.lastGpsMetricReport().rescaled);
+    double post_len = 0.0;
+    for (size_t i = 1; i < kfs.size(); ++i)
+        post_len += (kfs[i]->pose_cw.center() - kfs[i - 1]->pose_cw.center()).norm();
+    EXPECT_NEAR(post_len / std::max(1e-6, pre_len), 1.0, 0.05);
+    eng.stopWorkers();
+}
+
+TEST(EmbeddedGpsMotion, SlamEngineRecoversIndependentPerClipGpsTimeOffsets) {
+    Calibration cal;
+    cal.model = Calibration::Model::Pinhole;
+    cal.width = 640;
+    cal.height = 480;
+    cal.fx = 480.0;
+    cal.fy = 480.0;
+    cal.cx = 320.0;
+    cal.cy = 240.0;
+    cal.source = "Calibration file: unit_test_multiclip_gps.json";
+
+    const CameraModel cam = CameraModel::fromMono(cal);
+    EngineConfig cfg;
+    cfg.deterministic_ordered_mapping = true;
+    cfg.enable_loop_closure = false;
+    cfg.final_global_ba_budget_seconds = 3.0;
+    std::stop_source stop;
+    SlamEngine eng(cam, cfg, stop.get_token());
+
+    const double scale_inv = 0.25;
+    const double dt_clip0 = -0.75;
+    const double dt_clip1 = 0.55;
+
+    auto pos_m = [](double t) -> Eigen::Vector3d {
+        const double w = 0.22 * t;
+        return Eigen::Vector3d(
+            42.0 * std::sin(w) + 12.0 * std::sin(2.0 * w),
+            8.0 * std::sin(0.35 * t) + 0.25 * t,
+            32.0 * std::sin(2.0 * w) + 1.4 * t);
+    };
+
+    auto make_track = [&](double t_start, double t_end, double dt_shift) {
+        auto tr = std::make_shared<GpsTrack>();
+        tr->max_gap = 3.0;
+        tr->max_extrapolation = 1.5;
+        for (double t = t_start - 3.0; t <= t_end + 3.0; t += 1.0)
+            tr->samples.push_back({t, pos_m(t - dt_shift)});
+        return tr;
+    };
+    const auto track0 = make_track(0.0, 22.0, dt_clip0);
+    const auto track1 = make_track(22.0, 44.0, dt_clip1);
+
+    std::mt19937 rng(93110);
+    std::uniform_real_distribution<double> u_d(12.0, 40.0);
+    std::uniform_real_distribution<double> u_xy(-14.0, 14.0);
+    std::vector<Eigen::Vector3d> pts_m;
+    pts_m.reserve(528);
+    for (int k = 0; k < 44; ++k) {
+        const double t = double(k) + 0.5;
+        const Eigen::Vector3d c = pos_m(t);
+        const Eigen::Vector3d fwd = (pos_m(t + 0.5) - c).normalized();
+        const Eigen::Vector3d right = Eigen::Vector3d::UnitY().cross(fwd).normalized();
+        const Eigen::Vector3d down = fwd.cross(right).normalized();
+        for (int j = 0; j < 12; ++j)
+            pts_m.emplace_back(c + fwd * u_d(rng) + right * u_xy(rng) + down * u_xy(rng));
+    }
+    const auto descs = makeDistinctDescriptors(pts_m.size(), 93119);
+
+    auto& map = eng.map();
+    std::vector<std::shared_ptr<Keyframe>> kfs;
+    std::vector<Eigen::Vector3d> gt_m;
+    for (int k = 0; k < 44; ++k) {
+        const double t = double(k) + 0.5;
+        const Eigen::Vector3d c = pos_m(t);
+        const Eigen::Vector3d cn = pos_m(t + 0.5);
+        Eigen::Vector3d fwd = (cn - c).normalized();
+        Eigen::Vector3d right = Eigen::Vector3d::UnitY().cross(fwd).normalized();
+        Eigen::Vector3d down = fwd.cross(right).normalized();
+        Eigen::Matrix3d R_cw;
+        R_cw.row(0) = right.transpose();
+        R_cw.row(1) = down.transpose();
+        R_cw.row(2) = fwd.transpose();
+        const SE3 pose(R_cw, -(R_cw * (scale_inv * c)));
+
+        auto kf = std::make_shared<Keyframe>();
+        kf->frame_id = uint64_t(k + 1);
+        kf->clip_id = k < 22 ? 0u : 1u;
+        kf->timestamp = t;
+        kf->pose_cw = pose;
+        kf->motion.timestamp = t;
+        kf->motion.gps_track = (k < 22) ? track0 : track1;
+        kf->motion.position_enu = kf->motion.gps_track->positionAt(t);
+        kf->ensureGridCount(1);
+        map.addKeyframe(kf);
+        kfs.push_back(kf);
+        gt_m.push_back(c);
+    }
+    std::vector<uint32_t> lm_ids(pts_m.size(), 0);
+    for (size_t i = 0; i < pts_m.size(); ++i)
+        lm_ids[i] = map.createLandmark(scale_inv * pts_m[i], kfs[0]->id, {0.5f, 0.5f, 0.5f})->id;
+    for (const auto& kf : kfs) {
+        for (size_t i = 0; i < pts_m.size(); ++i) {
+            Eigen::Vector2d uv;
+            if (!cam.projectRig(0, kf->pose_cw * (scale_inv * pts_m[i]), uv, true, 6.0))
+                continue;
+            const auto b = cam.unprojectSensor(0, uv);
+            if (!b)
+                continue;
+            Observation obs;
+            obs.pixel = uv;
+            obs.bearing_sensor = *b;
+            obs.rig_dir = *b;
+            obs.sigma_px = 1.0f;
+            obs.sensor = 0;
+            const uint32_t oi = uint32_t(kf->observations.size());
+            kf->observations.push_back(obs);
+            kf->descriptors.insert(kf->descriptors.end(), descs[i].begin(), descs[i].end());
+            kf->landmark_ids.push_back(0);
+            map.addObservation(kf->id, oi, lm_ids[i]);
+        }
+        kf->grids[0].build(kf->observations, 0, cal.width, cal.height);
+    }
+    for (uint32_t lid : lm_ids) {
+        if (auto lm = map.getLandmark(lid)) {
+            if (lm->observations.size() < 2)
+                map.eraseLandmark(lid, 2);
+            else
+                map.updateLandmarkGeometry(*lm);
+        }
+    }
+    for (const auto& kf : kfs)
+        map.updateCovisibility(kf->id);
+
+    (void)eng.finish();
+
+    const auto& rep = eng.lastGpsMetricReport();
+    EXPECT_TRUE(rep.valid);
+    EXPECT_TRUE(rep.rescaled);
+    ASSERT_TRUE(rep.clip_time_offsets.contains(0u));
+    ASSERT_TRUE(rep.clip_time_offsets.contains(1u));
+    EXPECT_NEAR(rep.clip_time_offsets.at(0u), dt_clip0, 0.12);
+    EXPECT_NEAR(rep.clip_time_offsets.at(1u), dt_clip1, 0.12);
+
+    double gt_len = 0.0;
+    double est_len = 0.0;
+    for (size_t i = 1; i < kfs.size(); ++i) {
+        gt_len += (gt_m[i] - gt_m[i - 1]).norm();
+        est_len += (kfs[i]->pose_cw.center() - kfs[i - 1]->pose_cw.center()).norm();
+    }
+    EXPECT_NEAR(est_len / std::max(1e-6, gt_len), 1.0, 0.03);
+    eng.stopWorkers();
+}
+
+TEST(EmbeddedGpsMotion, SlamEngineExplicitMonoGpsRescalesExactWithoutReprojDrift) {
+    Calibration cal;
+    cal.model = Calibration::Model::Pinhole;
+    cal.width = 640;
+    cal.height = 480;
+    cal.fx = 480.0;
+    cal.fy = 480.0;
+    cal.cx = 320.0;
+    cal.cy = 240.0;
+    cal.source = "Calibration file: unit_test_explicit_mono_gps.json";
+
+    const CameraModel cam = CameraModel::fromMono(cal);
+    EngineConfig cfg;
+    cfg.deterministic_ordered_mapping = true;
+    cfg.enable_loop_closure = false;
+    cfg.final_global_ba_budget_seconds = 2.0;
+    std::stop_source stop;
+    SlamEngine eng(cam, cfg, stop.get_token());
+
+    const double scale_inv = 0.20;
+    auto pos_m = [](int k) {
+        const double ang = 0.15 * double(k);
+        return Eigen::Vector3d(30.0 * std::sin(ang), 2.0 * std::cos(ang), 30.0 * (1.0 - std::cos(ang)));
+    };
+    std::mt19937 rng(54321);
+    std::uniform_real_distribution<double> u_d(12.0, 36.0);
+    std::uniform_real_distribution<double> u_xy(-12.0, 12.0);
+    std::vector<Eigen::Vector3d> pts_m;
+    pts_m.reserve(300);
+    for (int k = 0; k < 25; ++k) {
+        const Eigen::Vector3d c = pos_m(k);
+        const Eigen::Vector3d fwd = (pos_m(k + 1) - c).normalized();
+        const Eigen::Vector3d right = Eigen::Vector3d::UnitY().cross(fwd).normalized();
+        const Eigen::Vector3d down = fwd.cross(right).normalized();
+        for (int j = 0; j < 12; ++j)
+            pts_m.emplace_back(c + fwd * u_d(rng) + right * u_xy(rng) + down * u_xy(rng));
+    }
+    const auto descs = makeDistinctDescriptors(pts_m.size(), 54329);
+
+    auto& map = eng.map();
+    std::vector<std::shared_ptr<Keyframe>> kfs;
+    std::vector<Eigen::Vector3d> gt_m;
+    for (int k = 0; k < 25; ++k) {
+        const Eigen::Vector3d c = pos_m(k);
+        const Eigen::Vector3d cn = pos_m(k + 1);
+        const Eigen::Vector3d fwd = (cn - c).normalized();
+        const Eigen::Vector3d right = Eigen::Vector3d::UnitY().cross(fwd).normalized();
+        const Eigen::Vector3d down = fwd.cross(right).normalized();
+        Eigen::Matrix3d R_cw;
+        R_cw.row(0) = right.transpose();
+        R_cw.row(1) = down.transpose();
+        R_cw.row(2) = fwd.transpose();
+        const SE3 pose(R_cw, -(R_cw * (scale_inv * c)));
+        auto kf = std::make_shared<Keyframe>();
+        kf->frame_id = uint64_t(k + 1);
+        kf->timestamp = double(k);
+        kf->pose_cw = pose;
+        kf->motion.timestamp = double(k);
+        kf->motion.position_enu = c; // explicit per-frame ENU (no gps_track)
+        kf->ensureGridCount(1);
+        map.addKeyframe(kf);
+        kfs.push_back(kf);
+        gt_m.push_back(c);
+    }
+    std::vector<uint32_t> lm_ids(pts_m.size(), 0);
+    for (size_t i = 0; i < pts_m.size(); ++i)
+        lm_ids[i] = map.createLandmark(scale_inv * pts_m[i], kfs[0]->id, {0.5f, 0.5f, 0.5f})->id;
+    for (const auto& kf : kfs) {
+        for (size_t i = 0; i < pts_m.size(); ++i) {
+            Eigen::Vector2d uv;
+            if (!cam.projectRig(0, kf->pose_cw * (scale_inv * pts_m[i]), uv, true, 6.0))
+                continue;
+            const auto b = cam.unprojectSensor(0, uv);
+            if (!b)
+                continue;
+            Observation obs;
+            obs.pixel = uv;
+            obs.bearing_sensor = *b;
+            obs.rig_dir = *b;
+            obs.sigma_px = 1.0f;
+            obs.sensor = 0;
+            const uint32_t oi = uint32_t(kf->observations.size());
+            kf->observations.push_back(obs);
+            kf->descriptors.insert(kf->descriptors.end(), descs[i].begin(), descs[i].end());
+            kf->landmark_ids.push_back(0);
+            map.addObservation(kf->id, oi, lm_ids[i]);
+        }
+        kf->grids[0].build(kf->observations, 0, cal.width, cal.height);
+    }
+    for (uint32_t lid : lm_ids) {
+        if (auto lm = map.getLandmark(lid)) {
+            if (lm->observations.size() < 2)
+                map.eraseLandmark(lid, 2);
+            else
+                map.updateLandmarkGeometry(*lm);
+        }
+    }
+    for (const auto& kf : kfs)
+        map.updateCovisibility(kf->id);
+
+    (void)eng.finish();
+
+    const auto& rep = eng.lastGpsMetricReport();
+    EXPECT_TRUE(rep.valid);
+    EXPECT_TRUE(rep.rescaled);
+    EXPECT_DOUBLE_EQ(rep.time_offset_s, 0.0);
+
+    double gt_len = 0.0;
+    double est_len = 0.0;
+    for (size_t i = 1; i < kfs.size(); ++i) {
+        gt_len += (gt_m[i] - gt_m[i - 1]).norm();
+        est_len += (kfs[i]->pose_cw.center() - kfs[i - 1]->pose_cw.center()).norm();
+    }
+    EXPECT_NEAR(est_len / std::max(1e-6, gt_len), 1.0, 0.02);
+
+    std::vector<double> errs;
+    for (const auto& kf : kfs) {
+        for (size_t oi = 0; oi < kf->landmark_ids.size(); ++oi) {
+            if (kf->landmark_ids[oi] == 0)
+                continue;
+            if (const auto lm = map.getLandmark(kf->landmark_ids[oi])) {
+                Eigen::Vector2d uv;
+                if (cam.projectRig(0, kf->pose_cw * lm->position, uv, false))
+                    errs.push_back((uv - kf->observations[oi].pixel).norm());
+            }
+        }
+    }
+    ASSERT_GT(errs.size(), 200u);
+    std::nth_element(errs.begin(), errs.begin() + ptrdiff_t(errs.size() / 2), errs.end());
+    EXPECT_LT(errs[errs.size() / 2], 0.05);
+    eng.stopWorkers();
+}
+
+TEST(EmbeddedGpsMotion, SlamEnginePlainPositionEnuPreservesLegacyAdmissionOnShortNoisyOrbit) {
+    Calibration cal;
+    cal.model = Calibration::Model::Pinhole;
+    cal.width = 640;
+    cal.height = 480;
+    cal.fx = 480.0;
+    cal.fy = 480.0;
+    cal.cx = 320.0;
+    cal.cy = 240.0;
+    cal.source = "Calibration file: unit_test_plain_enu_admission.json";
+
+    const CameraModel cam = CameraModel::fromMono(cal);
+    EngineConfig cfg;
+    cfg.deterministic_ordered_mapping = true;
+    cfg.enable_loop_closure = false;
+    cfg.final_global_ba_budget_seconds = 2.0;
+    std::stop_source stop;
+    SlamEngine eng(cam, cfg, stop.get_token());
+
+    // 18m-diameter orbit with ~1.7m median plain position_enu noise (exceeds 0.06*18=1.08m gps_track gate,
+    // but must still be accepted by the preserved plain position_enu gate max(4.0, 0.12*span)).
+    auto pos_m = [](int k) {
+        const double ang = 0.25 * double(k);
+        return Eigen::Vector3d(9.0 * std::sin(ang), 1.5 * std::cos(ang), 9.0 * (1.0 - std::cos(ang)));
+    };
+    std::mt19937 rng(77411);
+    std::normal_distribution<double> gps_noise(0.0, 1.15);
+    std::uniform_real_distribution<double> u_d(8.0, 22.0);
+    std::uniform_real_distribution<double> u_xy(-7.0, 7.0);
+    std::vector<Eigen::Vector3d> pts_m;
+    for (int k = 0; k < 24; ++k) {
+        const Eigen::Vector3d c = pos_m(k);
+        const Eigen::Vector3d fwd = (pos_m(k + 1) - c).normalized();
+        const Eigen::Vector3d right = Eigen::Vector3d::UnitY().cross(fwd).normalized();
+        const Eigen::Vector3d down = fwd.cross(right).normalized();
+        for (int j = 0; j < 12; ++j)
+            pts_m.emplace_back(c + fwd * u_d(rng) + right * u_xy(rng) + down * u_xy(rng));
+    }
+    const auto descs = makeDistinctDescriptors(pts_m.size(), 77419);
+
+    auto& map = eng.map();
+    std::vector<std::shared_ptr<Keyframe>> kfs;
+    for (int k = 0; k < 24; ++k) {
+        const Eigen::Vector3d c = pos_m(k);
+        const Eigen::Vector3d fwd = (pos_m(k + 1) - c).normalized();
+        const Eigen::Vector3d right = Eigen::Vector3d::UnitY().cross(fwd).normalized();
+        const Eigen::Vector3d down = fwd.cross(right).normalized();
+        Eigen::Matrix3d R_cw;
+        R_cw.row(0) = right.transpose();
+        R_cw.row(1) = down.transpose();
+        R_cw.row(2) = fwd.transpose();
+        const SE3 pose(R_cw, -(R_cw * c));
+        auto kf = std::make_shared<Keyframe>();
+        kf->frame_id = uint64_t(k + 1);
+        kf->timestamp = double(k);
+        kf->pose_cw = pose;
+        kf->motion.timestamp = double(k);
+        kf->motion.position_enu = c + Eigen::Vector3d(gps_noise(rng), gps_noise(rng), gps_noise(rng));
+        kf->ensureGridCount(1);
+        map.addKeyframe(kf);
+        kfs.push_back(kf);
+    }
+    std::vector<uint32_t> lm_ids(pts_m.size(), 0);
+    for (size_t i = 0; i < pts_m.size(); ++i)
+        lm_ids[i] = map.createLandmark(pts_m[i], kfs[0]->id, {0.5f, 0.5f, 0.5f})->id;
+    for (const auto& kf : kfs) {
+        for (size_t i = 0; i < pts_m.size(); ++i) {
+            Eigen::Vector2d uv;
+            if (!cam.projectRig(0, kf->pose_cw * pts_m[i], uv, true, 6.0))
+                continue;
+            const auto b = cam.unprojectSensor(0, uv);
+            if (!b)
+                continue;
+            Observation obs;
+            obs.pixel = uv;
+            obs.bearing_sensor = *b;
+            obs.rig_dir = *b;
+            obs.sigma_px = 1.0f;
+            obs.sensor = 0;
+            const uint32_t oi = uint32_t(kf->observations.size());
+            kf->observations.push_back(obs);
+            kf->descriptors.insert(kf->descriptors.end(), descs[i].begin(), descs[i].end());
+            kf->landmark_ids.push_back(0);
+            map.addObservation(kf->id, oi, lm_ids[i]);
+        }
+        kf->grids[0].build(kf->observations, 0, cal.width, cal.height);
+    }
+    for (uint32_t lid : lm_ids) {
+        if (auto lm = map.getLandmark(lid)) {
+            if (lm->observations.size() < 2)
+                map.eraseLandmark(lid, 2);
+            else
+                map.updateLandmarkGeometry(*lm);
+        }
+    }
+    for (const auto& kf : kfs)
+        map.updateCovisibility(kf->id);
+
+    (void)eng.finish();
+
+    const auto& rep = eng.lastGpsMetricReport();
+    EXPECT_TRUE(rep.valid);
+    EXPECT_FALSE(rep.rescaled);
+    EXPECT_GT(rep.median_err_m, 1.1);
+    EXPECT_LT(rep.median_err_m, 4.0);
+    eng.stopWorkers();
+}

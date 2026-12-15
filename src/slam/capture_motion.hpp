@@ -36,8 +36,16 @@ namespace lfs::slam {
         nlohmann::json diagnostics() const;
 
     private:
+        struct GpsOrigin {
+            double lat_deg = 0.0;
+            double lon_deg = 0.0;
+            double alt_m = 0.0;
+        };
+
         bool requested_ = false, qualified_ = false, calibrated_vi_ = false;
         std::shared_ptr<const engine::ImuMeasurements> source_;
+        std::shared_ptr<const engine::GpsTrack> gps_track_;
+        std::optional<GpsOrigin> gps_origin_;
         std::string source_status_;
         std::optional<engine::FrameMotion> anchor_;
         Eigen::Matrix3d anchor_rotation_ = Eigen::Matrix3d::Identity();

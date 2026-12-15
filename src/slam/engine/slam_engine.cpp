@@ -11,6 +11,7 @@
 #include <core/logger.hpp>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <numbers>
 #include <numeric>
 #include <unordered_map>
@@ -43,35 +44,106 @@ namespace lfs::slam::engine {
             return vals[mid];
         }
 
+        using ClipTimeOffsets = std::vector<std::pair<uint32_t, double>>;
+
+        [[nodiscard]] double lookupClipOffset(const ClipTimeOffsets& offsets, const uint32_t clip_id,
+                                              const double fallback = 0.0) {
+            for (const auto& [cid, dt] : offsets) {
+                if (cid == clip_id)
+                    return dt;
+            }
+            return fallback;
+        }
+
+        void setClipOffset(ClipTimeOffsets& offsets, const uint32_t clip_id, const double dt) {
+            for (auto& [cid, val] : offsets) {
+                if (cid == clip_id) {
+                    val = dt;
+                    return;
+                }
+            }
+            offsets.emplace_back(clip_id, dt);
+        }
+
         struct GpsSim3Fit {
             bool valid = false;
+            bool uses_gps_track = false;
             double scale = 1.0; // map_units per meter
             Eigen::Matrix3d R_map_from_enu = Eigen::Matrix3d::Identity();
             Eigen::Vector3d t_map = Eigen::Vector3d::Zero();
+            double time_offset_s = 0.0;
+            ClipTimeOffsets clip_time_offsets;
             double median_err_m = 0.0;
+            double p90_err_m = 0.0;
             double span_m = 0.0;
             size_t inliers = 0;
+            size_t total_samples = 0;
 
             [[nodiscard]] Eigen::Vector3d mapCenter(const Eigen::Vector3d& p_enu) const {
                 return scale * (R_map_from_enu * p_enu) + t_map;
             }
+            [[nodiscard]] double timeOffsetFor(const uint32_t clip_id, const FrameMotion& motion) const {
+                if (!motion.gps_track)
+                    return 0.0;
+                return lookupClipOffset(clip_time_offsets, clip_id, 0.0);
+            }
         };
 
-        GpsSim3Fit fitGpsSim3(const std::vector<std::shared_ptr<Keyframe>>& kfs) {
+        [[nodiscard]] bool acceptsLiveGpsFit(const GpsSim3Fit& fit, const double min_span_override = 0.0) {
+            if (!fit.valid)
+                return false;
+            if (!fit.uses_gps_track)
+                return fit.span_m >= std::max(8.0, min_span_override) && fit.median_err_m < 4.5;
+            return fit.span_m >= std::max(12.0, min_span_override) &&
+                   fit.median_err_m < std::min(3.5, 0.06 * fit.span_m);
+        }
+
+        [[nodiscard]] double effectiveGpsSigmaM(const double base_sigma_m, const double median_err_m,
+                                                const double noise_mult = 1.5) {
+            if (!std::isfinite(median_err_m) || median_err_m <= 1.0)
+                return base_sigma_m;
+            return std::max(base_sigma_m, noise_mult * std::min(4.0, median_err_m));
+        }
+
+        [[nodiscard]] double quantileOf(std::vector<double> vals, const double q) {
+            if (vals.empty())
+                return 0.0;
+            const size_t idx = std::min(vals.size() - 1, static_cast<size_t>(q * double(vals.size() - 1)));
+            std::nth_element(vals.begin(), vals.begin() + std::ptrdiff_t(idx), vals.end());
+            return vals[idx];
+        }
+
+        GpsSim3Fit fitGpsSim3WithOffsets(const std::vector<std::shared_ptr<Keyframe>>& kfs,
+                                         const ClipTimeOffsets& offsets,
+                                         const double default_dt = 0.0,
+                                         const bool allow_extrapolation = true) {
             GpsSim3Fit out;
+            out.time_offset_s = default_dt;
+            out.clip_time_offsets = offsets;
             std::vector<Eigen::Vector3d> enu_pts;
             std::vector<Eigen::Vector3d> map_pts;
             enu_pts.reserve(kfs.size());
             map_pts.reserve(kfs.size());
+            size_t track_samples = 0;
             for (const auto& kf : kfs) {
-                if (!kf || kf->erased || !kf->motion.position_enu)
+                if (!kf || kf->erased)
+                    continue;
+                const double dt = kf->motion.gps_track
+                                      ? lookupClipOffset(offsets, kf->clip_id, default_dt)
+                                      : 0.0;
+                const auto p_enu = framePositionEnu(kf->motion, dt, allow_extrapolation);
+                if (!p_enu)
                     continue;
                 const Eigen::Vector3d c = kf->pose_cw.center();
-                if (!c.allFinite() || !kf->motion.position_enu->allFinite())
+                if (!c.allFinite() || !p_enu->allFinite())
                     continue;
-                enu_pts.push_back(*kf->motion.position_enu);
+                enu_pts.push_back(*p_enu);
                 map_pts.push_back(c);
+                if (kf->motion.gps_track)
+                    ++track_samples;
             }
+            out.total_samples = enu_pts.size();
+            out.uses_gps_track = track_samples >= 10;
             if (enu_pts.size() < 10)
                 return out;
 
@@ -134,7 +206,6 @@ namespace lfs::slam::engine {
             if (!solve_umeyama(all_idx, s, R, t))
                 return out;
 
-            // Robust IRLS pass 2: reject outlier KFs / GPS glitches before finalizing alignment.
             std::vector<double> errs(enu_pts.size());
             for (size_t i = 0; i < enu_pts.size(); ++i)
                 errs[i] = (s * (R * enu_pts[i]) + t - map_pts[i]).norm() / s;
@@ -154,17 +225,237 @@ namespace lfs::slam::engine {
             for (size_t i = 0; i < enu_pts.size(); ++i)
                 final_errs.push_back((s * (R * enu_pts[i]) + t - map_pts[i]).norm() / s);
             const double med_final = medianOf(final_errs);
-            if (!std::isfinite(med_final) || med_final > std::max(4.0, 0.12 * span_m))
+            const double p90_final = quantileOf(final_errs, 0.90);
+            if (!std::isfinite(med_final) || !std::isfinite(p90_final))
                 return out;
+            if (out.uses_gps_track) {
+                if (med_final > std::max(1.2, 0.06 * span_m) ||
+                    p90_final > std::max(4.0, 0.18 * span_m))
+                    return out;
+            } else {
+                if (med_final > std::max(4.0, 0.12 * span_m))
+                    return out;
+            }
 
             out.valid = true;
             out.scale = s;
             out.R_map_from_enu = R;
             out.t_map = t;
             out.median_err_m = med_final;
+            out.p90_err_m = p90_final;
             out.span_m = span_m;
             out.inliers = inlier_idx.empty() ? enu_pts.size() : inlier_idx.size();
             return out;
+        }
+
+        GpsSim3Fit fitGpsSim3(
+            const std::vector<std::shared_ptr<Keyframe>>& kfs,
+            const ClipTimeOffsets* fixed_offsets = nullptr,
+            const ClipTimeOffsets* prior_offsets = nullptr) {
+            static const ClipTimeOffsets kEmptyOffsets;
+            if (fixed_offsets)
+                return fitGpsSim3WithOffsets(kfs, *fixed_offsets, 0.0, true);
+
+            const GpsSim3Fit zero_fit = fitGpsSim3WithOffsets(kfs, kEmptyOffsets, 0.0, true);
+
+            std::map<uint32_t, std::vector<std::shared_ptr<Keyframe>>> by_clip;
+            for (const auto& kf : kfs) {
+                if (kf && !kf->erased && kf->motion.gps_track)
+                    by_clip[kf->clip_id].push_back(kf);
+            }
+            if (by_clip.empty())
+                return zero_fit;
+
+            constexpr double kMaxDt = 1.5;
+            constexpr double kInteriorDtMax = 1.40;
+            auto common_subset = [](const std::vector<std::shared_ptr<Keyframe>>& src) {
+                std::vector<std::shared_ptr<Keyframe>> common;
+                common.reserve(src.size());
+                for (const auto& kf : src) {
+                    if (!kf || kf->erased || !kf->motion.gps_track)
+                        continue;
+                    if (framePositionEnu(kf->motion, -kMaxDt, false) &&
+                        framePositionEnu(kf->motion, 0.0, false) &&
+                        framePositionEnu(kf->motion, kMaxDt, false)) {
+                        common.push_back(kf);
+                    }
+                }
+                if (common.size() > 240) {
+                    const size_t stride = (common.size() + 239) / 240;
+                    std::vector<std::shared_ptr<Keyframe>> sub;
+                    sub.reserve(240);
+                    for (size_t i = 0; i < common.size(); i += stride)
+                        sub.push_back(std::move(common[i]));
+                    return sub;
+                }
+                return common;
+            };
+
+            ClipTimeOffsets solved_offsets;
+            if (by_clip.size() == 1) {
+                const auto& [clip_id, clip_kfs] = *by_clip.begin();
+                const auto common = common_subset(clip_kfs);
+                if (common.size() < 10)
+                    return zero_fit;
+
+                auto score_dt = [&](const double dt) -> std::pair<bool, double> {
+                    const auto f = fitGpsSim3WithOffsets(common, kEmptyOffsets, dt, false);
+                    return {f.valid, f.median_err_m};
+                };
+
+                const auto [zero_ok, zero_med] = score_dt(0.0);
+                bool found_best = zero_ok;
+                double best_dt = 0.0;
+                double best_med = zero_ok ? zero_med : 1e9;
+                for (int k = -6; k <= 6; ++k) {
+                    if (k == 0)
+                        continue;
+                    const double dt = 0.25 * double(k);
+                    const auto [ok, med] = score_dt(dt);
+                    if (ok && med < best_med) {
+                        found_best = true;
+                        best_dt = dt;
+                        best_med = med;
+                    }
+                }
+                if (found_best) {
+                    const double coarse_dt = best_dt;
+                    for (int k = -4; k <= 4; ++k) {
+                        if (k == 0)
+                            continue;
+                        const double dt = std::clamp(coarse_dt + 0.05 * double(k), -kMaxDt, kMaxDt);
+                        const auto [ok, med] = score_dt(dt);
+                        if (ok && med < best_med) {
+                            best_dt = dt;
+                            best_med = med;
+                        }
+                    }
+                }
+                if (!found_best || std::abs(best_dt) < 0.05 || std::abs(best_dt) > kInteriorDtMax)
+                    return zero_fit;
+
+                double chosen_dt = best_dt;
+                if (prior_offsets) {
+                    const double prev_dt = lookupClipOffset(*prior_offsets, clip_id, 0.0);
+                    if (std::abs(prev_dt) >= 0.05) {
+                        const auto [pok, pmed] = score_dt(prev_dt);
+                        if (pok && best_med + std::max(0.15, 0.05 * pmed) >= pmed)
+                            chosen_dt = prev_dt;
+                    }
+                }
+                if (zero_ok && best_med + std::max(0.20, 0.08 * zero_med) >= zero_med &&
+                    std::abs(chosen_dt - best_dt) < 1e-6)
+                    return zero_fit;
+
+                setClipOffset(solved_offsets, clip_id, chosen_dt);
+                GpsSim3Fit full_best = fitGpsSim3WithOffsets(kfs, solved_offsets, 0.0, true);
+                if (full_best.valid &&
+                    (!zero_fit.valid ||
+                     full_best.median_err_m + std::max(0.20, 0.08 * zero_fit.median_err_m) < zero_fit.median_err_m)) {
+                    full_best.time_offset_s = chosen_dt;
+                    return full_best;
+                }
+                return zero_fit;
+            }
+
+            GpsSim3Fit seed_fit = zero_fit;
+            if (!seed_fit.valid) {
+                for (int k = -6; k <= 6; ++k) {
+                    if (k == 0)
+                        continue;
+                    const GpsSim3Fit cand = fitGpsSim3WithOffsets(kfs, kEmptyOffsets, 0.25 * double(k), true);
+                    if (cand.valid && (!seed_fit.valid || cand.median_err_m < seed_fit.median_err_m))
+                        seed_fit = cand;
+                }
+            }
+            if (!seed_fit.valid)
+                return zero_fit;
+
+            std::map<uint32_t, std::vector<std::shared_ptr<Keyframe>>> clip_commons;
+            for (const auto& [clip_id, clip_kfs] : by_clip) {
+                setClipOffset(solved_offsets, clip_id, 0.0);
+                clip_commons[clip_id] = common_subset(clip_kfs);
+            }
+
+            GpsSim3Fit cur_fit = seed_fit;
+            for (int outer = 0; outer < 3; ++outer) {
+                bool changed = false;
+                for (const auto& [clip_id, common] : clip_commons) {
+                    if (common.size() < 10)
+                        continue;
+                    auto clip_med_err = [&](const double dt) -> double {
+                        std::vector<double> e;
+                        e.reserve(common.size());
+                        for (const auto& kf : common) {
+                            const auto p = framePositionEnu(kf->motion, dt, false);
+                            if (!p)
+                                return 1e9;
+                            e.push_back((cur_fit.mapCenter(*p) - kf->pose_cw.center()).norm() / cur_fit.scale);
+                        }
+                        return medianOf(e);
+                    };
+                    const double med0 = clip_med_err(0.0);
+                    double best_dt = 0.0;
+                    double best_med = med0;
+                    for (int k = -6; k <= 6; ++k) {
+                        if (k == 0)
+                            continue;
+                        const double dt = 0.25 * double(k);
+                        const double m = clip_med_err(dt);
+                        if (m < best_med) {
+                            best_dt = dt;
+                            best_med = m;
+                        }
+                    }
+                    const double coarse_dt = best_dt;
+                    for (int k = -4; k <= 4; ++k) {
+                        if (k == 0)
+                            continue;
+                        const double dt = std::clamp(coarse_dt + 0.05 * double(k), -kMaxDt, kMaxDt);
+                        const double m = clip_med_err(dt);
+                        if (m < best_med) {
+                            best_dt = dt;
+                            best_med = m;
+                        }
+                    }
+                    double chosen_dt = 0.0;
+                    if (std::abs(best_dt) >= 0.05 && std::abs(best_dt) <= kInteriorDtMax &&
+                        best_med + std::max(0.20, 0.08 * med0) < med0) {
+                        chosen_dt = best_dt;
+                    }
+                    if (prior_offsets) {
+                        const double prev_dt = lookupClipOffset(*prior_offsets, clip_id, 0.0);
+                        if (std::abs(prev_dt) >= 0.05) {
+                            const double pmed = clip_med_err(prev_dt);
+                            const double chosen_med = clip_med_err(chosen_dt);
+                            if (pmed < med0 - 0.10 && chosen_med + std::max(0.15, 0.05 * pmed) >= pmed)
+                                chosen_dt = prev_dt;
+                        }
+                    }
+                    const double prev_solved = lookupClipOffset(solved_offsets, clip_id, 0.0);
+                    if (std::abs(chosen_dt - prev_solved) >= 0.04) {
+                        setClipOffset(solved_offsets, clip_id, chosen_dt);
+                        changed = true;
+                    }
+                }
+                if (!changed)
+                    break;
+                const GpsSim3Fit next_fit = fitGpsSim3WithOffsets(kfs, solved_offsets, 0.0, true);
+                if (!next_fit.valid)
+                    break;
+                cur_fit = next_fit;
+            }
+            bool any_shifted = false;
+            for (const auto& [cid, dt] : solved_offsets) {
+                if (std::abs(dt) >= 0.05)
+                    any_shifted = true;
+            }
+            if (!any_shifted)
+                return zero_fit;
+            if (cur_fit.valid &&
+                (!zero_fit.valid || cur_fit.median_err_m + std::max(0.20, 0.08 * zero_fit.median_err_m) < zero_fit.median_err_m))
+                return cur_fit;
+            return zero_fit;
         }
 
         struct GimbalWorldFit {
@@ -1119,10 +1410,12 @@ namespace lfs::slam::engine {
 
         std::optional<PositionPrior> pos_prior;
         std::optional<Eigen::Vector3d> gps_center;
-        if (gps_anchor.valid && frame.motion.position_enu) {
-            gps_center = gps_anchor.mapCenter(*frame.motion.position_enu);
-            const double sigma_map = gps_anchor.scale * 2.0;
-            pos_prior = PositionPrior{*gps_center, 1.0 / std::max(1e-8, sigma_map * sigma_map), 2.5};
+        if (gps_anchor.valid) {
+            if (const auto frame_enu = framePositionEnu(frame.motion, gps_anchor.timeOffsetFor(frame.clip_id, frame.motion))) {
+                gps_center = gps_anchor.mapCenter(*frame_enu);
+                const double sigma_map = gps_anchor.scale * effectiveGpsSigmaM(2.0, gps_anchor.median_err_m, 1.5);
+                pos_prior = PositionPrior{*gps_center, 1.0 / std::max(1e-8, sigma_map * sigma_map), 2.5};
+            }
         }
 
         auto make_gps_gimbal_seed = [&](const Eigen::Matrix3d& fallback_R) -> SE3 {
@@ -1139,12 +1432,16 @@ namespace lfs::slam::engine {
         if (status_ == TrackingStatus::Tracking && gps_center && has_prev_frame_) {
             const Eigen::Vector3d c_pred = predicted_pose.center();
             const double pred_err_m = (c_pred - *gps_center).norm() / std::max(1e-8, gps_anchor.scale);
-            if (pred_err_m > 3.0) {
+            const double pred_gate_m = gps_anchor.uses_gps_track
+                                           ? std::max(5.0, 3.0 * gps_anchor.median_err_m)
+                                           : 3.0;
+            if (pred_err_m > pred_gate_m) {
                 Eigen::Vector3d c_guided = *gps_center;
-                if (prev_frame_.motion.position_enu) {
-                    const Eigen::Vector3d prev_gps = gps_anchor.mapCenter(*prev_frame_.motion.position_enu);
+                if (const auto prev_enu =
+                        framePositionEnu(prev_frame_.motion, gps_anchor.timeOffsetFor(prev_frame_.clip_id, prev_frame_.motion))) {
+                    const Eigen::Vector3d prev_gps = gps_anchor.mapCenter(*prev_enu);
                     const Eigen::Vector3d c_step = prev_frame_.pose_cw.center() + (*gps_center - prev_gps);
-                    if ((c_step - *gps_center).norm() / std::max(1e-8, gps_anchor.scale) < 3.5)
+                    if ((c_step - *gps_center).norm() / std::max(1e-8, gps_anchor.scale) < pred_gate_m + 0.5)
                         c_guided = c_step;
                 }
                 predicted_pose.t = -(predicted_pose.R * c_guided);
@@ -1309,17 +1606,19 @@ namespace lfs::slam::engine {
                     ok = false;
                 }
             }
-            // Hard GPS runaway guard: if visual pose jumped >6m from GPS or failed completely,
-            // immediately reseed from GPS+gimbal and lock onto GPS-nearby map landmarks.
             if (gps_center) {
-                const bool runaway =
-                    ok && frame.pose_valid &&
-                    ((frame.pose_cw.center() - *gps_center).norm() / std::max(1e-8, gps_anchor.scale) > 6.0);
+                const double vis_err_m =
+                    (ok && frame.pose_valid)
+                        ? (frame.pose_cw.center() - *gps_center).norm() / std::max(1e-8, gps_anchor.scale)
+                        : 0.0;
+                const double runaway_gate_m = gps_anchor.uses_gps_track
+                                                  ? std::max(12.0, 5.0 * gps_anchor.median_err_m)
+                                                  : 6.0;
+                const bool runaway = ok && frame.pose_valid && vis_err_m > runaway_gate_m;
                 if (runaway || !ok) {
                     if (runaway) {
                         LOG_WARN("GPS runaway guard: frame {} visual center {:.1f}m from GPS; reseeding from GPS+gimbal",
-                                 frame.frame_id,
-                                 (frame.pose_cw.center() - *gps_center).norm() / std::max(1e-8, gps_anchor.scale));
+                                 frame.frame_id, vis_err_m);
                     }
                     FrameData seeded = frame;
                     std::fill(seeded.landmark_ids.begin(), seeded.landmark_ids.end(), 0);
@@ -1329,17 +1628,17 @@ namespace lfs::slam::engine {
                     if (trackLocalMap(seeded, rot_prior, seeded_metrics, pos_prior, /*wide_gps_search=*/true)) {
                         const double seeded_err =
                             (seeded.pose_cw.center() - *gps_center).norm() / std::max(1e-8, gps_anchor.scale);
-                        if (seeded_err <= 8.0) {
+                        if (seeded_err <= runaway_gate_m + 2.0) {
                             frame.pose_cw = seeded.pose_cw;
                             frame.pose_valid = true;
                             frame.landmark_ids = std::move(seeded.landmark_ids);
                             metrics = seeded_metrics;
                             ok = true;
                             gps_reseeded = true;
-                        } else {
+                        } else if (!gps_anchor.uses_gps_track || !runaway || vis_err_m > 2.0 * runaway_gate_m) {
                             ok = false;
                         }
-                    } else if (runaway) {
+                    } else if (runaway && (!gps_anchor.uses_gps_track || vis_err_m > 2.0 * runaway_gate_m)) {
                         ok = false;
                     }
                 }
@@ -1390,8 +1689,12 @@ namespace lfs::slam::engine {
                          ((metrics.inliers >= 40 && metrics.rmse_px < 3.2) ||
                           (metrics.inliers >= 18 && metrics.rmse_px < 2.2) ||
                           (low_texture && metrics.inliers >= 10 && metrics.rmse_px < 1.85));
+                    const double reloc_gps_gate_m = gps_anchor.uses_gps_track
+                                                        ? std::max(12.0, 5.0 * gps_anchor.median_err_m)
+                                                        : 10.0;
                     if (ok && gps_center &&
-                        (frame.pose_cw.center() - *gps_center).norm() / std::max(1e-8, gps_anchor.scale) > 10.0) {
+                        (frame.pose_cw.center() - *gps_center).norm() / std::max(1e-8, gps_anchor.scale) >
+                            reloc_gps_gate_m) {
                         ok = false;
                     }
                     // Require spatial spread on relocalization inliers so repetitive local patches
@@ -2476,31 +2779,41 @@ namespace lfs::slam::engine {
             // When GPS telemetry is available, also include spatially nearby keyframes from
             // earlier passes/rings with compatible viewing direction so multi-orbit flights
             // lock directly onto existing landmarks and never drift or lose tracking.
-            if (live_gps_anchor_.valid && frame.motion.position_enu) {
-                const Eigen::Vector3d frame_enu = *frame.motion.position_enu;
+            const auto frame_enu_opt =
+                live_gps_anchor_.valid
+                    ? framePositionEnu(frame.motion, live_gps_anchor_.timeOffsetFor(frame.clip_id, frame.motion))
+                    : std::nullopt;
+            if (frame_enu_opt) {
+                const Eigen::Vector3d frame_enu = *frame_enu_opt;
                 const Eigen::Vector3d frame_z = frame.pose_cw.R.row(2).transpose();
+                const bool omnidirectional_rig = camera_.isRig() && !camera_.hasOverlappingRigSensors();
                 std::vector<std::pair<double, uint32_t>> gps_kfs;
                 gps_kfs.reserve(map_.keyframe_order.size());
                 for (const uint32_t id : map_.keyframe_order) {
                     if (local_kfs.contains(id))
                         continue;
                     const auto kf = map_.getKeyframe(id);
-                    if (!kf || kf->erased || !kf->motion.position_enu)
+                    if (!kf || kf->erased)
                         continue;
-                    const double dist_m = (*kf->motion.position_enu - frame_enu).norm();
+                    const auto kf_enu = framePositionEnu(kf->motion, live_gps_anchor_.timeOffsetFor(kf->clip_id, kf->motion));
+                    if (!kf_enu)
+                        continue;
+                    const double dist_m = (*kf_enu - frame_enu).norm();
                     if (dist_m > 45.0)
                         continue;
-                    double cos_dir = kf->pose_cw.R.row(2).dot(frame_z);
-                    if (kf->motion.attitude_is_gimbal && frame.motion.attitude_is_gimbal &&
-                        kf->motion.world_from_camera_attitude && frame.motion.world_from_camera_attitude) {
-                        const double cos_gim = kf->motion.world_from_camera_attitude->col(2).dot(
-                            frame.motion.world_from_camera_attitude->col(2));
-                        if (cos_gim < 0.35)
+                    if (!omnidirectional_rig) {
+                        double cos_dir = kf->pose_cw.R.row(2).dot(frame_z);
+                        if (kf->motion.attitude_is_gimbal && frame.motion.attitude_is_gimbal &&
+                            kf->motion.world_from_camera_attitude && frame.motion.world_from_camera_attitude) {
+                            const double cos_gim = kf->motion.world_from_camera_attitude->col(2).dot(
+                                frame.motion.world_from_camera_attitude->col(2));
+                            if (cos_gim < 0.35)
+                                continue;
+                            cos_dir = std::max(cos_dir, cos_gim);
+                        }
+                        if (cos_dir < 0.35)
                             continue;
-                        cos_dir = std::max(cos_dir, cos_gim);
                     }
-                    if (cos_dir < 0.35)
-                        continue;
                     gps_kfs.emplace_back(dist_m, id);
                 }
                 const size_t max_gps_kfs = wide_gps_search ? 16 : 10;
@@ -4022,21 +4335,33 @@ namespace lfs::slam::engine {
                 if (auto k = map_.getKeyframe(id); k && !k->erased)
                     all_kfs.push_back(std::move(k));
             }
-            const GpsSim3Fit gps_fit = fitGpsSim3(all_kfs);
-            if (gps_fit.valid && gps_fit.span_m >= 8.0 && gps_fit.median_err_m < 4.5) {
-                live_gps_anchor_ = {true, gps_fit.scale, gps_fit.R_map_from_enu, gps_fit.t_map,
+            const bool search_dt =
+                !live_gps_anchor_.valid || all_kfs.size() >= last_gps_dt_search_kfs_ + 20;
+            const GpsSim3Fit gps_fit =
+                search_dt ? fitGpsSim3(all_kfs, nullptr, live_gps_anchor_.valid ? &live_gps_anchor_.clip_time_offsets : nullptr)
+                          : fitGpsSim3(all_kfs, &live_gps_anchor_.clip_time_offsets);
+            if (search_dt)
+                last_gps_dt_search_kfs_ = all_kfs.size();
+            if (acceptsLiveGpsFit(gps_fit)) {
+                live_gps_anchor_ = {true, gps_fit.uses_gps_track, gps_fit.scale, gps_fit.R_map_from_enu,
+                                    gps_fit.t_map, gps_fit.time_offset_s, gps_fit.clip_time_offsets,
                                     gps_fit.median_err_m, gps_fit.span_m};
+            } else if (live_gps_anchor_.valid && live_gps_anchor_.uses_gps_track && all_kfs.size() >= 25 &&
+                       (!gps_fit.valid || gps_fit.median_err_m >= std::min(4.0, 0.08 * gps_fit.span_m))) {
+                live_gps_anchor_ = {};
             }
             if (live_gps_anchor_.valid) {
-                constexpr double kLiveGpsSigmaM = 1.8;
-                const double sigma_map = live_gps_anchor_.scale * kLiveGpsSigmaM;
+                const double eff_sigma_m = effectiveGpsSigmaM(1.8, live_gps_anchor_.median_err_m, 1.5);
+                const double sigma_map = live_gps_anchor_.scale * eff_sigma_m;
                 const double inv_var = 1.0 / std::max(1e-8, sigma_map * sigma_map);
                 for (size_t i = 0; i < ba_poses.size(); ++i) {
                     if (ba_poses[i].fixed)
                         continue;
-                    if (auto k = map_.getKeyframe(ba_poses[i].kf_id); k && k->motion.position_enu) {
-                        pos_priors.push_back(
-                            {int(i), live_gps_anchor_.mapCenter(*k->motion.position_enu), inv_var, 2.5});
+                    if (auto k = map_.getKeyframe(ba_poses[i].kf_id)) {
+                        if (const auto p_enu = framePositionEnu(k->motion, live_gps_anchor_.timeOffsetFor(k->clip_id, k->motion))) {
+                            pos_priors.push_back(
+                                {int(i), live_gps_anchor_.mapCenter(*p_enu), inv_var, 2.5});
+                        }
                     }
                 }
             }
@@ -4117,17 +4442,24 @@ namespace lfs::slam::engine {
         {
             std::lock_guard lock(map_.mutex);
             const size_t n_kfs = map_.numKeyframes();
-            if (n_kfs < 20 || n_kfs < last_live_gps_ba_kfs_ + 35)
+            const size_t gps_ba_interval = std::max<size_t>(35, n_kfs / 10);
+            if (n_kfs < 20 || n_kfs < last_live_gps_ba_kfs_ + gps_ba_interval)
                 return;
             ordered_kfs.reserve(n_kfs);
             for (const uint32_t id : map_.keyframe_order) {
                 if (auto kf = map_.getKeyframe(id); kf && !kf->erased)
                     ordered_kfs.push_back(std::move(kf));
             }
-            gps_fit = fitGpsSim3(ordered_kfs);
-            if (gps_fit.valid && gps_fit.span_m >= 8.0 && gps_fit.median_err_m < 4.5) {
-                live_gps_anchor_ = {true, gps_fit.scale, gps_fit.R_map_from_enu, gps_fit.t_map,
+            gps_fit = fitGpsSim3(ordered_kfs, nullptr,
+                                 live_gps_anchor_.valid ? &live_gps_anchor_.clip_time_offsets : nullptr);
+            last_gps_dt_search_kfs_ = ordered_kfs.size();
+            if (acceptsLiveGpsFit(gps_fit)) {
+                live_gps_anchor_ = {true, gps_fit.uses_gps_track, gps_fit.scale, gps_fit.R_map_from_enu,
+                                    gps_fit.t_map, gps_fit.time_offset_s, gps_fit.clip_time_offsets,
                                     gps_fit.median_err_m, gps_fit.span_m};
+            } else if (live_gps_anchor_.valid && live_gps_anchor_.uses_gps_track && ordered_kfs.size() >= 25 &&
+                       (!gps_fit.valid || gps_fit.median_err_m >= std::min(4.0, 0.08 * gps_fit.span_m))) {
+                live_gps_anchor_ = {};
             }
             if (!live_gps_anchor_.valid)
                 return;
@@ -4173,13 +4505,15 @@ namespace lfs::slam::engine {
                 }
             }
 
-            const double sigma_map = active_gps.scale * 1.5;
+            const double eff_sigma_m = effectiveGpsSigmaM(1.5, active_gps.median_err_m, 1.5);
+            const double sigma_map = active_gps.scale * eff_sigma_m;
             const double pos_iv = 1.0 / std::max(1e-8, sigma_map * sigma_map);
             pos_priors.reserve(ordered_kfs.size());
             for (size_t i = 0; i < ordered_kfs.size(); ++i) {
-                if (ordered_kfs[i]->motion.position_enu) {
+                if (const auto p_enu = framePositionEnu(
+                        ordered_kfs[i]->motion, active_gps.timeOffsetFor(ordered_kfs[i]->clip_id, ordered_kfs[i]->motion))) {
                     pos_priors.push_back(
-                        {int(i), active_gps.mapCenter(*ordered_kfs[i]->motion.position_enu), pos_iv, 2.5});
+                        {int(i), active_gps.mapCenter(*p_enu), pos_iv, 2.5});
                 }
             }
 
@@ -4211,7 +4545,7 @@ namespace lfs::slam::engine {
         opts.second_pass_iterations = 2;
         opts.huber_delta_px = 2.447;
         opts.outlier_chi2 = 5.991;
-        opts.budget_seconds = 1.2;
+        opts.budget_seconds = ba_poses.size() > 350 ? 2.0 : 1.2;
         opts.reject_outliers = true;
         opts.optimize_mono_intrinsics = false;
 
@@ -4285,9 +4619,11 @@ namespace lfs::slam::engine {
                 if (auto kf = map_.getKeyframe(id); kf && !kf->erased)
                     ordered_kfs.push_back(std::move(kf));
             }
-            gps_fit = fitGpsSim3(ordered_kfs);
-            if (gps_fit.valid && gps_fit.span_m >= 15.0) {
-                live_gps_anchor_ = {true, gps_fit.scale, gps_fit.R_map_from_enu, gps_fit.t_map,
+            gps_fit = fitGpsSim3(ordered_kfs, nullptr,
+                                 live_gps_anchor_.valid ? &live_gps_anchor_.clip_time_offsets : nullptr);
+            if (acceptsLiveGpsFit(gps_fit, 15.0)) {
+                live_gps_anchor_ = {true, gps_fit.uses_gps_track, gps_fit.scale, gps_fit.R_map_from_enu,
+                                    gps_fit.t_map, gps_fit.time_offset_s, gps_fit.clip_time_offsets,
                                     gps_fit.median_err_m, gps_fit.span_m};
             }
             const bool use_gps = live_gps_anchor_.valid;
@@ -4378,12 +4714,15 @@ namespace lfs::slam::engine {
                 }
             }
             if (use_gps) {
-                const double sigma_map = live_gps_anchor_.scale * 1.2;
+                const double sigma_map =
+                    live_gps_anchor_.scale * effectiveGpsSigmaM(1.2, live_gps_anchor_.median_err_m, 1.5);
                 const double pos_iv = 1.0 / std::max(1e-8, sigma_map * sigma_map);
                 for (size_t i = 0; i < ordered_kfs.size(); ++i) {
-                    if (ordered_kfs[i]->motion.position_enu) {
+                    if (const auto p_enu = framePositionEnu(
+                            ordered_kfs[i]->motion,
+                            live_gps_anchor_.timeOffsetFor(ordered_kfs[i]->clip_id, ordered_kfs[i]->motion))) {
                         pos_priors.push_back(
-                            {int(i), live_gps_anchor_.mapCenter(*ordered_kfs[i]->motion.position_enu), pos_iv, 2.5});
+                            {int(i), live_gps_anchor_.mapCenter(*p_enu), pos_iv, 2.5});
                     }
                 }
             }
@@ -4532,8 +4871,9 @@ namespace lfs::slam::engine {
                         }
                     }
                     const auto post_gps = fitGpsSim3(ordered_kfs);
-                    if (post_gps.valid && post_gps.median_err_m < 4.5) {
-                        live_gps_anchor_ = {true, post_gps.scale, post_gps.R_map_from_enu, post_gps.t_map,
+                    if (acceptsLiveGpsFit(post_gps)) {
+                        live_gps_anchor_ = {true, post_gps.uses_gps_track, post_gps.scale, post_gps.R_map_from_enu,
+                                            post_gps.t_map, post_gps.time_offset_s, post_gps.clip_time_offsets,
                                             post_gps.median_err_m, post_gps.span_m};
                     }
                     const auto post_gimbal = fitGimbalWorldRotation(ordered_kfs);
@@ -4726,6 +5066,7 @@ namespace lfs::slam::engine {
             }
             // Invalidate pre-rescale coordinate-frame anchors and loop streak entries.
             live_gps_anchor_ = {};
+            last_gps_dt_search_kfs_ = 0;
             live_gimbal_anchor_ = {};
             loop_consistency_.clear();
             map_.advanceWarpEpoch();
@@ -5213,6 +5554,7 @@ namespace lfs::slam::engine {
                 }
             }
             live_gps_anchor_ = {};
+            last_gps_dt_search_kfs_ = 0;
             live_gimbal_anchor_ = {};
             loop_consistency_.clear();
             map_.advanceWarpEpoch();
@@ -6967,10 +7309,14 @@ namespace lfs::slam::engine {
             for (size_t j = i + 8; j < kfs.size(); j += stride) {
                 const auto& kb = kfs[j];
                 double d_use = (ka.center - kb.center).norm();
-                if (gps_fit.valid && ka.kf->motion.position_enu && kb.kf->motion.position_enu) {
-                    const double d_gps = (*ka.kf->motion.position_enu - *kb.kf->motion.position_enu).norm() * gps_fit.scale;
-                    if (std::isfinite(d_gps))
-                        d_use = std::min(d_use, d_gps);
+                if (gps_fit.valid) {
+                    const auto ea = framePositionEnu(ka.kf->motion, gps_fit.timeOffsetFor(ka.kf->clip_id, ka.kf->motion));
+                    const auto eb = framePositionEnu(kb.kf->motion, gps_fit.timeOffsetFor(kb.kf->clip_id, kb.kf->motion));
+                    if (ea && eb) {
+                        const double d_gps = (*ea - *eb).norm() * gps_fit.scale;
+                        if (std::isfinite(d_gps))
+                            d_use = std::min(d_use, d_gps);
+                    }
                 }
                 if (d_use > max_dist || d_use < 1e-4)
                     continue;
@@ -7233,9 +7579,11 @@ namespace lfs::slam::engine {
                 }
                 double center_diff = (pnp.pose_cw.center() - kfb->pose_cw.center()).norm();
                 const double raw_center_diff = center_diff;
-                if (gps_fit.valid && kfb->motion.position_enu) {
-                    const double c_gps = (pnp.pose_cw.center() - gps_fit.mapCenter(*kfb->motion.position_enu)).norm();
-                    center_diff = std::min(center_diff, c_gps);
+                if (gps_fit.valid) {
+                    if (const auto eb = framePositionEnu(kfb->motion, gps_fit.timeOffsetFor(kfb->clip_id, kfb->motion))) {
+                        const double c_gps = (pnp.pose_cw.center() - gps_fit.mapCenter(*eb)).norm();
+                        center_diff = std::min(center_diff, c_gps);
+                    }
                 }
                 double sx = 0.0, sy = 0.0, sxx = 0.0, syy = 0.0;
                 Eigen::Vector3d pnp_bearing_sum = Eigen::Vector3d::Zero();
@@ -8762,7 +9110,8 @@ namespace lfs::slam::engine {
                                       double initial_lambda,
                                       double outlier_chi2 = 5.991,
                                       double imu_weight_mult = 75.0,
-                                      bool lock_metric_scale = false) -> BaStats {
+                                      bool lock_metric_scale = false,
+                                      double gps_noise_mult = 1.5) -> BaStats {
             BaStats pass_stats;
             if (!(budget_seconds > 0.25) || stop_.stop_requested())
                 return pass_stats;
@@ -9049,13 +9398,16 @@ namespace lfs::slam::engine {
                 // Soft global GPS ENU position priors and global gimbal attitude priors (if present & verified).
                 gps_fit = fitGpsSim3(ordered_kfs);
                 if (gps_fit.valid && gps_sigma_m > 0.0) {
-                    const double sigma_map = gps_fit.scale * gps_sigma_m;
+                    const double eff_sigma_m =
+                        effectiveGpsSigmaM(gps_sigma_m, gps_fit.median_err_m, gps_noise_mult);
+                    const double sigma_map = gps_fit.scale * eff_sigma_m;
                     const double inv_var = 1.0 / std::max(1e-8, sigma_map * sigma_map);
                     pos_priors.reserve(ordered_kfs.size());
                     for (size_t i = 0; i < ordered_kfs.size(); ++i) {
-                        if (ordered_kfs[i]->motion.position_enu) {
-                            pos_priors.push_back({int(i), gps_fit.mapCenter(*ordered_kfs[i]->motion.position_enu),
-                                                  inv_var, 2.5});
+                        if (const auto p_enu = framePositionEnu(
+                                ordered_kfs[i]->motion,
+                                gps_fit.timeOffsetFor(ordered_kfs[i]->clip_id, ordered_kfs[i]->motion))) {
+                            pos_priors.push_back({int(i), gps_fit.mapCenter(*p_enu), inv_var, 2.5});
                         }
                     }
                 }
@@ -9081,10 +9433,11 @@ namespace lfs::slam::engine {
             if (ba_poses.size() < 3 || ba_points.size() < 30)
                 return pass_stats;
 
-            LOG_INFO("Global BA pass: {} KFs, {} pts, {} edges (pre_ba_out={}), {} rot priors, {} IMU triplets, {} GPS priors (med={:.2f}m, s={:.4f}), {} gimbal priors (med={:.2f}deg)",
+            LOG_INFO("Global BA pass: {} KFs, {} pts, {} edges (pre_ba_out={}), {} rot priors, {} IMU triplets, {} GPS priors (med={:.2f}m, s={:.4f}, dt={:+.2f}s), {} gimbal priors (med={:.2f}deg)",
                      ba_poses.size(), ba_points.size(), ba_edges.size(), pre_ba_outliers.size(),
                      rot_priors.size(), imu_triplets.size(),
                      pos_priors.size(), gps_fit.valid ? gps_fit.median_err_m : 0.0, gps_fit.valid ? gps_fit.scale : 0.0,
+                     gps_fit.valid ? gps_fit.time_offset_s : 0.0,
                      abs_rot_priors.size(), gimbal_fit.valid ? gimbal_fit.median_err_deg : 0.0);
 
             // Measure pre-BA median consecutive KF baseline for monocular / concentric-rig scale gauge preservation.
@@ -9969,7 +10322,8 @@ namespace lfs::slam::engine {
                         1e-5,
                         4.0,
                         vi_state.active ? 25.0 : 0.0,
-                        /*lock_metric_scale=*/vi_state.active);
+                        /*lock_metric_scale=*/vi_state.active,
+                        /*gps_noise_mult=*/2.5);
                     if (pass_r.applied) {
                         stats.iterations += pass_r.iterations;
                         stats.outlier_edges += pass_r.outlier_edges;
@@ -10043,6 +10397,73 @@ namespace lfs::slam::engine {
                     map_.eraseKeyframe(id, true);
                 map_.bumpGeometryVersion();
                 LOG_WARN("Pruned {} degenerate keyframe(s) with <12 valid observations after Global BA", to_prune.size());
+            }
+        }
+
+        // Stage 4.5: Pure metric gauge rescaling (1.0 m/unit) for free-scale and concentric
+        // maps when global GPS alignment is verified. Rigs with a non-zero calibrated baseline
+        // (maxPairwiseBaseline >= 1e-3) keep their physical rig scale untouched.
+        last_gps_metric_report_ = {};
+        if (!stop_.stop_requested() && !vi_state.active &&
+            (!camera_.isRig() || camera_.maxPairwiseBaseline() < 1e-3)) {
+            std::vector<std::shared_ptr<Keyframe>> final_kfs;
+            {
+                std::lock_guard lock(map_.mutex);
+                final_kfs.reserve(map_.keyframe_order.size());
+                for (const uint32_t id : map_.keyframe_order) {
+                    if (auto kf = map_.getKeyframe(id); kf && !kf->erased)
+                        final_kfs.push_back(std::move(kf));
+                }
+            }
+            const GpsSim3Fit final_gps = fitGpsSim3(final_kfs);
+            last_gps_metric_report_.valid = final_gps.valid;
+            last_gps_metric_report_.median_err_m = final_gps.median_err_m;
+            last_gps_metric_report_.span_m = final_gps.span_m;
+            last_gps_metric_report_.time_offset_s = final_gps.time_offset_s;
+            last_gps_metric_report_.clip_time_offsets.clear();
+            for (const auto& [cid, dt] : final_gps.clip_time_offsets)
+                last_gps_metric_report_.clip_time_offsets[cid] = dt;
+            const double max_metric_err_m = std::min(3.5, 0.06 * final_gps.span_m);
+            if (final_gps.valid && final_gps.span_m >= 15.0 && final_gps.inliers >= 15 &&
+                final_gps.median_err_m <= max_metric_err_m) {
+                const double sc = 1.0 / final_gps.scale;
+                if (std::isfinite(sc) && sc >= 1e-3 && sc <= 1e3 && std::abs(sc - 1.0) > 1e-3) {
+                    {
+                        std::lock_guard lock(map_.mutex);
+                        for (auto& [id, kf] : map_.keyframes) {
+                            if (!kf)
+                                continue;
+                            kf->pose_cw.t *= sc;
+                            if (!kf->erased)
+                                map_.markKeyframePoseDirty(kf->id);
+                        }
+                        for (auto& [id, lm] : map_.landmarks) {
+                            if (!lm || lm->erased)
+                                continue;
+                            lm->position *= sc;
+                            map_.updateLandmarkGeometry(*lm);
+                            map_.dirty_landmarks.insert(lm->id);
+                        }
+                        for (auto& rec : map_.trajectory) {
+                            rec.rel_pose_from_ref.t *= sc;
+                            rec.cached_pose_cw.t *= sc;
+                        }
+                        if (live_gps_anchor_.valid) {
+                            live_gps_anchor_.scale *= sc;
+                            live_gps_anchor_.t_map *= sc;
+                        }
+                        loop_consistency_.clear();
+                        map_.advanceWarpEpoch();
+                        map_.publication_reset = true;
+                        map_.bumpGeometryVersion();
+                    }
+                    prev_median_depth_ *= sc;
+                    has_velocity_ = false;
+                    last_gps_metric_report_.rescaled = true;
+                    last_gps_metric_report_.scale_applied = sc;
+                    LOG_INFO("GPS metric map rescaling: s={:.5f} m/unit (span={:.1f}m, inliers={}, med={:.2f}m, dt={:+.2f}s)",
+                             sc, final_gps.span_m, final_gps.inliers, final_gps.median_err_m, final_gps.time_offset_s);
+                }
             }
         }
 

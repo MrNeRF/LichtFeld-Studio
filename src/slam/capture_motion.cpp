@@ -185,6 +185,130 @@ namespace lfs::slam {
                 gyro_noise, acceleration_noise, max_gap,
                 "A1 raw IMU; first_frame_timestamp_us; lens0=[X,Z,-Y]");
         }
+
+        struct RawGpsFix {
+            double unix_s = 0.0;
+            double lat_deg = 0.0;
+            double lon_deg = 0.0;
+            double alt_m = 0.0;
+        };
+
+        std::shared_ptr<const engine::GpsTrack> buildInsta360GpsTrack(
+            const InsvMetadata& capture,
+            const double time_offset,
+            std::optional<std::array<double, 3>>& origin_lla) {
+            if (!capture.gps.usable_fix_present || capture.gps.samples.empty())
+                return nullptr;
+
+            std::vector<RawGpsFix> valid;
+            valid.reserve(capture.gps.samples.size());
+            for (const auto& s : capture.gps.samples) {
+                if (s.fix != 'A')
+                    continue;
+                if (!std::isfinite(s.unix_timestamp) || !std::isfinite(s.latitude_degrees) ||
+                    !std::isfinite(s.longitude_degrees) || !std::isfinite(s.altitude_m))
+                    continue;
+                if (std::abs(s.latitude_degrees) > 90.0 || std::abs(s.longitude_degrees) > 180.0)
+                    continue;
+                if (std::abs(s.latitude_degrees) <= 1e-6 && std::abs(s.longitude_degrees) <= 1e-6)
+                    continue;
+                valid.push_back({s.unix_timestamp, s.latitude_degrees, s.longitude_degrees, s.altitude_m});
+            }
+            if (valid.size() < 2)
+                return nullptr;
+
+            std::stable_sort(valid.begin(), valid.end(),
+                             [](const RawGpsFix& a, const RawGpsFix& b) { return a.unix_s < b.unix_s; });
+
+            // Merge duplicate / sample-and-hold timestamps so interpolation always sees strictly increasing times.
+            std::vector<RawGpsFix> dedup;
+            dedup.reserve(valid.size());
+            for (size_t i = 0; i < valid.size();) {
+                size_t j = i + 1;
+                double lat_sum = valid[i].lat_deg;
+                double lon_sum = valid[i].lon_deg;
+                double alt_sum = valid[i].alt_m;
+                while (j < valid.size() && valid[j].unix_s - valid[i].unix_s <= 1e-6) {
+                    lat_sum += valid[j].lat_deg;
+                    lon_sum += valid[j].lon_deg;
+                    alt_sum += valid[j].alt_m;
+                    ++j;
+                }
+                const double inv_n = 1.0 / double(j - i);
+                dedup.push_back({valid[i].unix_s, lat_sum * inv_n, lon_sum * inv_n, alt_sum * inv_n});
+                i = j;
+            }
+            if (dedup.size() < 2)
+                return nullptr;
+
+            const double first_ts = dedup.front().unix_s;
+            const double last_ts = dedup.back().unix_s;
+            double unix_origin_s = first_ts;
+            bool anchored_by_header = false;
+            if (capture.maker && capture.maker->first_gps_timestamp_raw) {
+                const uint64_t raw = *capture.maker->first_gps_timestamp_raw;
+                double cand = double(raw);
+                if (raw >= 100000000000000ull)
+                    cand *= 1e-6;
+                else if (raw >= 100000000000ull)
+                    cand *= 1e-3;
+                if (std::isfinite(cand) && cand >= first_ts - 600.0 && cand <= first_ts + 15.0) {
+                    unix_origin_s = cand;
+                    anchored_by_header = true;
+                }
+            }
+            if ((!anchored_by_header || std::abs(unix_origin_s - first_ts) < 1.0) &&
+                capture.maker && capture.maker->total_time_raw &&
+                *capture.maker->total_time_raw >= 10) {
+                const double gps_span_s = last_ts - first_ts;
+                if (gps_span_s < 0.75 * double(*capture.maker->total_time_raw))
+                    return nullptr;
+            }
+
+            if (!origin_lla)
+                origin_lla = std::array<double, 3>{dedup.front().lat_deg, dedup.front().lon_deg, dedup.front().alt_m};
+
+            constexpr double kWgs84A = 6378137.0;
+            constexpr double kWgs84F = 1.0 / 298.257223563;
+            constexpr double kWgs84E2 = kWgs84F * (2.0 - kWgs84F);
+            const double lat0_rad = (*origin_lla)[0] * kDegToRad;
+            const double s_lat = std::sin(lat0_rad);
+            const double c_lat = std::cos(lat0_rad);
+            const double denom = std::sqrt(1.0 - kWgs84E2 * s_lat * s_lat);
+            const double rn = kWgs84A / denom;
+            const double rm = rn * (1.0 - kWgs84E2) / (1.0 - kWgs84E2 * s_lat * s_lat);
+
+            auto track = std::make_shared<engine::GpsTrack>();
+            track->samples.reserve(dedup.size());
+            std::vector<double> dts;
+            dts.reserve(dedup.size());
+            for (const auto& f : dedup) {
+                const double east = (f.lon_deg - (*origin_lla)[1]) * kDegToRad * rn * c_lat;
+                const double north = (f.lat_deg - (*origin_lla)[0]) * kDegToRad * rm;
+                const double up = f.alt_m - (*origin_lla)[2];
+                const double t_s = (f.unix_s - unix_origin_s) + time_offset;
+                if (!std::isfinite(t_s) || !std::isfinite(east) || !std::isfinite(north) || !std::isfinite(up))
+                    continue;
+                const Eigen::Vector3d enu(east, north, up);
+                if (enu.norm() > 1e6)
+                    continue;
+                if (!track->samples.empty()) {
+                    const double dt = t_s - track->samples.back().time;
+                    if (!(dt > 1e-6))
+                        continue;
+                    if (dt < 30.0)
+                        dts.push_back(dt);
+                }
+                track->samples.push_back({t_s, enu});
+            }
+            if (track->samples.size() < 2)
+                return nullptr;
+
+            const double median_dt = dts.empty() ? 1.0 : quantile(std::move(dts), 0.5);
+            track->max_gap = std::clamp(2.5 * median_dt, 2.0, 6.0);
+            track->max_extrapolation = std::clamp(median_dt, 1.0, 2.0);
+            return track;
+        }
     } // namespace
 
     CaptureMotion::CaptureMotion(bool enabled, const RecordingMetadata* metadata, const rig::RigFrontendOptions* rig)
@@ -192,6 +316,12 @@ namespace lfs::slam {
         if (!enabled) {
             source_status_ = "Capture motion disabled";
             return;
+        }
+        if (metadata && metadata->insta360) {
+            std::optional<std::array<double, 3>> origin_lla;
+            gps_track_ = buildInsta360GpsTrack(*metadata->insta360, 0.0, origin_lla);
+            if (origin_lla)
+                gps_origin_ = GpsOrigin{(*origin_lla)[0], (*origin_lla)[1], (*origin_lla)[2]};
         }
         if (!rig) {
             source_status_ = "Waiting for supported DJI attitude";
@@ -222,6 +352,15 @@ namespace lfs::slam {
         anchor_rotation_ = Eigen::Matrix3d::Identity();
         if (!requested_)
             return;
+        gps_track_.reset();
+        if (metadata && metadata->insta360) {
+            std::optional<std::array<double, 3>> origin_lla;
+            if (gps_origin_)
+                origin_lla = std::array<double, 3>{gps_origin_->lat_deg, gps_origin_->lon_deg, gps_origin_->alt_m};
+            gps_track_ = buildInsta360GpsTrack(*metadata->insta360, time_offset, origin_lla);
+            if (origin_lla && !gps_origin_)
+                gps_origin_ = GpsOrigin{(*origin_lla)[0], (*origin_lla)[1], (*origin_lla)[2]};
+        }
         if (!rig)
             return;
         source_.reset();
@@ -276,6 +415,9 @@ namespace lfs::slam {
         if (position_enu && std::isfinite(position_enu->x) &&
             std::isfinite(position_enu->y) && std::isfinite(position_enu->z)) {
             motion.position_enu = Eigen::Vector3d(position_enu->x, position_enu->y, position_enu->z);
+        } else if (gps_track_) {
+            motion.gps_track = gps_track_;
+            motion.position_enu = gps_track_->positionAt(time);
         }
         return motion;
     }
@@ -414,6 +556,10 @@ namespace lfs::slam {
             result["video_clock_seconds"] = {source_->samples.front().time, source_->samples.back().time};
             result["gyro_sample_noise_rad_s"] = source_->gyro_noise;
             result["acceleration_sample_noise_m_s2"] = source_->accel_noise;
+        }
+        if (gps_track_) {
+            result["gps_samples"] = gps_track_->samples.size();
+            result["gps_clock_seconds"] = {gps_track_->samples.front().time, gps_track_->samples.back().time};
         }
         return result;
     }

@@ -86,6 +86,47 @@ namespace lfs::slam::engine {
         return static_cast<size_t>(it - samples.begin());
     }
 
+    std::optional<Eigen::Vector3d> GpsTrack::positionAt(const double time,
+                                                        const bool allow_extrapolation) const {
+        if (samples.empty() || !std::isfinite(time))
+            return std::nullopt;
+        const double extrap = allow_extrapolation ? max_extrapolation : 0.0;
+        if (samples.size() == 1) {
+            if (std::abs(time - samples.front().time) <= extrap)
+                return samples.front().position_enu;
+            return std::nullopt;
+        }
+        if (time < samples.front().time) {
+            if (samples.front().time - time <= extrap)
+                return samples.front().position_enu;
+            return std::nullopt;
+        }
+        if (time > samples.back().time) {
+            if (time - samples.back().time <= extrap)
+                return samples.back().position_enu;
+            return std::nullopt;
+        }
+        const auto it = std::lower_bound(
+            samples.begin(), samples.end(), time,
+            [](const GpsEnuSample& s, const double t) { return s.time < t; });
+        if (it == samples.end())
+            return std::nullopt;
+        if (it == samples.begin() || std::abs(it->time - time) <= 1e-9)
+            return it->position_enu;
+        const auto& a = *(it - 1);
+        const auto& b = *it;
+        const double dt = b.time - a.time;
+        if (!(dt > 0.0) || dt > max_gap) {
+            if (time - a.time <= extrap && time - a.time <= b.time - time)
+                return a.position_enu;
+            if (b.time - time <= extrap)
+                return b.position_enu;
+            return std::nullopt;
+        }
+        const double alpha = (time - a.time) / dt;
+        return (1.0 - alpha) * a.position_enu + alpha * b.position_enu;
+    }
+
     std::optional<RelativeRotationInterval> integrateRelativeRotation(
         const FrameMotion& previous,
         const FrameMotion& current,
