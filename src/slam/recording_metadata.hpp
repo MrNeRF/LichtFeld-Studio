@@ -3,6 +3,7 @@
 #pragma once
 
 #include "calibration.hpp"
+#include "gpmf_metadata.hpp"
 #include "insv_metadata.hpp"
 #include "osmo_metadata.hpp"
 #include <functional>
@@ -24,6 +25,7 @@ namespace lfs::slam {
         CameraVendor detected_vendor = CameraVendor::Auto;
         std::optional<Calibration> tracking_calibration;
         std::shared_ptr<const InsvMetadata> insta360;
+        std::shared_ptr<const GpmfMetadata> gpmf;
         std::shared_ptr<const ViMcapMetadata> vi_mcap;
         std::vector<osmo::OsmoMetadata> dji_osmo;
         std::optional<DjiRecordingIdentity> dji_identity;

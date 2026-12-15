@@ -48,7 +48,8 @@ namespace lfs::slam {
 
     class Tracker {
     public:
-        Tracker(const Calibration& calibration, const Options& options, std::stop_token stop);
+        Tracker(const Calibration& calibration, const Options& options, std::stop_token stop,
+                const RecordingMetadata* metadata = nullptr);
         Tracker(const rig::RigFrontendOptions& cameras, const Options& options, std::stop_token stop,
                 const RecordingMetadata& metadata);
         Tracker(const std::vector<rig::RigFrontendOptions>& rig_bodies, uint8_t initial_body_index,

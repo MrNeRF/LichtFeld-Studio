@@ -1232,6 +1232,7 @@ namespace lfs::slam::engine {
             kf1->grids = init.ref_frame.grids;
             kf1->landmark_ids.assign(kf1->observations.size(), 0);
             kf1->motion = init.ref_frame.motion;
+            kf1->sensor_subframe_R = init.ref_frame.sensor_subframe_R;
             kf1->place_sig = map_.place_db.computeSignature(kf1->descriptors, kf1->observations.size());
             if (neural_place_fn_) {
                 NeuralPriorOutput prio;
@@ -1261,6 +1262,7 @@ namespace lfs::slam::engine {
             kf2->grids = frame.grids;
             kf2->landmark_ids.assign(kf2->observations.size(), 0);
             kf2->motion = frame.motion;
+            kf2->sensor_subframe_R = frame.sensor_subframe_R;
             kf2->place_sig = map_.place_db.computeSignature(kf2->descriptors, kf2->observations.size());
             if (neural_place_fn_) {
                 NeuralPriorOutput prio;
@@ -1373,11 +1375,13 @@ namespace lfs::slam::engine {
                 const TrackedPoseMeta meta1{added1->source_local_timestamp, added1->source_pts,
                                             added1->source_image_width, added1->source_image_height,
                                             added1->display_rotation, added1->sharpness,
-                                            added1->source_image_path, added1->source_mask_path};
+                                            added1->source_image_path, added1->source_mask_path,
+                                            added1->sensor_subframe_R};
                 const TrackedPoseMeta meta2{added2->source_local_timestamp, added2->source_pts,
                                             added2->source_image_width, added2->source_image_height,
                                             added2->display_rotation, added2->sharpness,
-                                            added2->source_image_path, added2->source_mask_path};
+                                            added2->source_image_path, added2->source_mask_path,
+                                            added2->sensor_subframe_R};
                 map_.recordTrackedPose(added1->frame_id, added1->timestamp, added1->id, added1->pose_cw, true,
                                        added1->clip_id, added1->mono_camera_index, &meta1);
                 map_.recordTrackedPose(added2->frame_id, added2->timestamp, added2->id, added2->pose_cw, false,
@@ -2213,7 +2217,8 @@ namespace lfs::slam::engine {
                     const TrackedPoseMeta meta{frame.source_local_timestamp, frame.source_pts,
                                                frame.source_image_width, frame.source_image_height,
                                                frame.display_rotation, frame.sharpness,
-                                               frame.source_image_path, frame.source_mask_path};
+                                               frame.source_image_path, frame.source_mask_path,
+                                               frame.sensor_subframe_R};
                     std::vector<TrackedPoseAnchor> anchors;
                     {
                         if (camera_.isMultiCameraRig() && camera_.sensorCount() >= 2) {
@@ -3883,6 +3888,7 @@ namespace lfs::slam::engine {
         kf->grids = frame.grids;
         kf->landmark_ids.assign(kf->observations.size(), 0);
         kf->motion = frame.motion;
+        kf->sensor_subframe_R = frame.sensor_subframe_R;
         kf->place_sig = map_.place_db.computeSignature(kf->descriptors, kf->observations.size());
         if (neural_place_fn_) {
             NeuralPriorOutput prio;
@@ -10065,11 +10071,18 @@ namespace lfs::slam::engine {
                 const auto& kf = ordered_kfs[ki];
                 for (size_t si = 0; si < n_active; ++si) {
                     const unsigned s = active_sensors[si];
-                    const SE3 pose_sw = (s < kf->sensor_poses_cw.size() && kf->sensor_poses_cw[s].R.allFinite() &&
-                                         kf->sensor_poses_cw[s].t.allFinite())
-                                            ? kf->sensor_poses_cw[s]
-                                            : SE3{camera_.R_sr(s) * kf->pose_cw.R,
-                                                  camera_.R_sr(s) * kf->pose_cw.t + camera_.t_sr(s)};
+                    SE3 pose_sw;
+                    if (s < kf->sensor_poses_cw.size() && kf->sensor_poses_cw[s].R.allFinite() &&
+                        kf->sensor_poses_cw[s].t.allFinite()) {
+                        pose_sw = kf->sensor_poses_cw[s];
+                    } else if (s < kf->sensor_subframe_R.size() && kf->sensor_subframe_R[s].allFinite()) {
+                        const Eigen::Matrix3d& dR = kf->sensor_subframe_R[s];
+                        pose_sw = SE3{dR * camera_.R_sr(s) * kf->pose_cw.R,
+                                      dR * (camera_.R_sr(s) * kf->pose_cw.t + camera_.t_sr(s))};
+                    } else {
+                        pose_sw = SE3{camera_.R_sr(s) * kf->pose_cw.R,
+                                      camera_.R_sr(s) * kf->pose_cw.t + camera_.t_sr(s)};
+                    }
                     const bool fixed = (ki == 0 && si == 0);
                     ba_poses.push_back({kf->id, pose_sw, fixed});
                     init_sensor_poses.push_back(pose_sw);
@@ -10151,7 +10164,16 @@ namespace lfs::slam::engine {
                     }
                 }
                 if (si1 > 0) {
-                    const Eigen::Matrix3d R_rel = camera_.R_sr(s1) * camera_.R_sr(s0).transpose();
+                    const auto& sub_R = ordered_kfs[ki]->sensor_subframe_R;
+                    const Eigen::Matrix3d R_sr0 =
+                        (s0 < sub_R.size() && sub_R[s0].allFinite())
+                            ? Eigen::Matrix3d(sub_R[s0] * camera_.R_sr(s0))
+                            : camera_.R_sr(s0);
+                    const Eigen::Matrix3d R_sr1 =
+                        (s1 < sub_R.size() && sub_R[s1].allFinite())
+                            ? Eigen::Matrix3d(sub_R[s1] * camera_.R_sr(s1))
+                            : camera_.R_sr(s1);
+                    const Eigen::Matrix3d R_rel = R_sr1 * R_sr0.transpose();
                     const bool well_observed = (pose_obs_count[size_t(p1)] >= 25 && pose_obs_count[size_t(p0)] >= 25);
                     const double sigma_rot_rad = (well_observed ? 3.5 : 0.40) * kDegToRad;
                     rel_rot_priors.push_back(

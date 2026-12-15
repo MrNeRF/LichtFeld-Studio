@@ -9,6 +9,7 @@
 #include "engine/geometry.hpp"
 #include "engine/optimizer.hpp"
 #include "engine/slam_engine.hpp"
+#include "gpmf_metadata.hpp"
 #include "gpu_service.hpp"
 #include "image_sequence.hpp"
 #include "sift_matcher.hpp"
@@ -2777,6 +2778,13 @@ namespace lfs::slam {
                     size_t local_frames = 0;
                     AutoDynamicMasker auto_masker;
                     CaptureMotion clip_motion(options.use_orientation);
+                    if (options.use_orientation) {
+                        if (auto gpmf = readGpmfMetadata(chunk.path, stop)) {
+                            clip_motion.setGpmfSource(
+                                std::make_shared<const GpmfMetadata>(std::move(*gpmf)),
+                                Eigen::Matrix3d::Identity(), chunk.global_offset_s);
+                        }
+                    }
                     VideoFrame vf;
                     while (!stop.stop_requested() && video.next(vf, next_t)) {
                         if (chunk.local_end_s > 0.0 && vf.timestamp > chunk.local_end_s + 1e-3)

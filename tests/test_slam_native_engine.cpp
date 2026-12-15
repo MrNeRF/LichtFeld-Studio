@@ -11,6 +11,7 @@
 #include "engine/optimizer.hpp"
 #include "engine/place_db.hpp"
 #include "engine/slam_engine.hpp"
+#include "gpmf_metadata.hpp"
 #include "gpu_service.hpp"
 #include "image_sequence.hpp"
 #include "insv_metadata.hpp"
@@ -11790,4 +11791,127 @@ TEST(SlamTrajectoryEpoch, AtlasRootDoesNotAcquireItsOwnChildAsParent) {
     }
     map.updateCovisibility(root->id);
     EXPECT_EQ(root->spanning_parent, 0u);
+}
+
+TEST(GpmfTelemetry, SynchronizeRecoversFractionalOffsetsRotationsAndRejectsGravityMismatch) {
+    constexpr double kDeg = std::numbers::pi / 180.0;
+    const Eigen::Matrix3d R_10 =
+        Eigen::AngleAxisd(27.25 * kDeg, Eigen::Vector3d(0.15, -0.95, 0.25).normalized()).toRotationMatrix();
+    const Eigen::Matrix3d R_20 =
+        Eigen::AngleAxisd(23.30 * kDeg, Eigen::Vector3d(-0.20, 0.90, 0.38).normalized()).toRotationMatrix();
+    const double off1 = 0.052;
+    const double off2 = 0.301;
+
+    auto omega_ref = [](const double t) -> Eigen::Vector3d {
+        return {
+            0.55 * std::sin(1.9 * t) + 0.35 * std::cos(4.7 * t + 0.4),
+            0.70 * std::cos(1.3 * t + 0.2) - 0.40 * std::sin(5.3 * t),
+            0.45 * std::sin(2.6 * t + 0.8) + 0.30 * std::cos(6.1 * t),
+        };
+    };
+
+    // Integrate true gravity g_ref(t) via dg/dt = -omega x g so kinematics are exact.
+    constexpr double dt = 0.005;
+    constexpr int N = 2400; // 12 seconds at 200 Hz
+    std::vector<Eigen::Vector3d> g_ref(N);
+    Eigen::Matrix3d R_cw = Eigen::Matrix3d::Identity();
+    const Eigen::Vector3d g_world(0.0, 1.0, 0.0);
+    for (int i = 0; i < N; ++i) {
+        const double t = double(i) * dt;
+        g_ref[size_t(i)] = R_cw * g_world;
+        const Eigen::Vector3d w = omega_ref(t + 0.5 * dt);
+        R_cw = expSO3(-w * dt) * R_cw;
+    }
+
+    auto make_clip = [&](const double offset_s, const Eigen::Matrix3d& R_s0, const bool invert_gravity) {
+        GpmfMetadata m;
+        m.recognized = true;
+        m.stabilization_known = true;
+        m.stabilization_off = true;
+        m.video_fps = 30.0;
+        m.duration_seconds = 10.0;
+        for (int i = 0; i < 2000; ++i) {
+            const double t_local = double(i) * dt;
+            const double t_common = t_local + offset_s;
+            if (t_common < 0.0 || t_common >= double(N - 1) * dt)
+                continue;
+            const Eigen::Vector3d w = R_s0 * omega_ref(t_common);
+            const size_t gi = static_cast<size_t>(std::clamp(t_common / dt, 0.0, double(N - 1)));
+            const Eigen::Vector3d g = (invert_gravity ? -1.0 : 1.0) * (R_s0 * g_ref[gi]);
+            m.gyroscope.push_back({t_local, w});
+            m.accelerometer.push_back({t_local, -9.80665 * g});
+            if (i % 7 == 0)
+                m.gravity.push_back({t_local, g});
+        }
+        return m;
+    };
+
+    std::vector<std::optional<GpmfMetadata>> clips;
+    clips.push_back(make_clip(0.0, Eigen::Matrix3d::Identity(), false));
+    clips.push_back(make_clip(off1, R_10, false));
+    clips.push_back(make_clip(off2, R_20, false));
+
+    const GpmfRigSync sync = synchronizeGpmfRig(clips);
+    ASSERT_TRUE(sync.valid);
+    ASSERT_EQ(sync.offsets_s.size(), 3u);
+    EXPECT_NEAR(sync.offsets_s[0], 0.0, 1e-9);
+    EXPECT_NEAR(sync.offsets_s[1], off1, 0.0015);
+    EXPECT_NEAR(sync.offsets_s[2], off2, 0.0015);
+    EXPECT_LT(Eigen::AngleAxisd(sync.R_s_from_ref[1] * R_10.transpose()).angle() / kDeg, 0.5);
+    EXPECT_LT(Eigen::AngleAxisd(sync.R_s_from_ref[2] * R_20.transpose()).angle() / kDeg, 0.5);
+    EXPECT_LT(sync.gravity_median_deg[1], 1.5);
+    EXPECT_LT(sync.gravity_median_deg[2], 1.5);
+
+    // Mismatched gravity must fail closed.
+    clips[2] = make_clip(off2, R_20, true);
+    const GpmfRigSync bad_sync = synchronizeGpmfRig(clips);
+    EXPECT_FALSE(bad_sync.valid);
+}
+
+TEST(GpmfTelemetry, IntegrateRotationRoundTripAndCaptureMotionQualification) {
+    GpmfMetadata m;
+    m.recognized = true;
+    m.stabilization_known = true;
+    m.stabilization_off = true;
+    m.video_fps = 30.0;
+    m.duration_seconds = 8.0;
+    constexpr double dt = 0.005;
+    Eigen::Matrix3d R_cw = Eigen::Matrix3d::Identity();
+    std::vector<std::pair<double, Eigen::Matrix3d>> gt_poses;
+    for (int i = 0; i <= 1600; ++i) {
+        const double t = double(i) * dt;
+        const Eigen::Vector3d w(0.30 * std::sin(1.7 * t), 0.45 * std::cos(1.1 * t), 0.25 * std::sin(2.3 * t));
+        m.gyroscope.push_back({t, w});
+        m.accelerometer.push_back({t, R_cw * Eigen::Vector3d(0.0, -9.80665, 0.0)});
+        if (i % 7 == 0)
+            gt_poses.emplace_back(t, R_cw);
+        const Eigen::Vector3d w_mid(0.30 * std::sin(1.7 * (t + 0.5 * dt)),
+                                    0.45 * std::cos(1.1 * (t + 0.5 * dt)),
+                                    0.25 * std::sin(2.3 * (t + 0.5 * dt)));
+        R_cw = expSO3(-w_mid * dt) * R_cw;
+    }
+
+    const auto dR_fwd = m.integrateRotation(1.203, 1.218);
+    const auto dR_bwd = m.integrateRotation(1.218, 1.203);
+    ASSERT_TRUE(dR_fwd.has_value());
+    ASSERT_TRUE(dR_bwd.has_value());
+    EXPECT_LT(logSO3((*dR_fwd) * (*dR_bwd)).norm(), 1e-6);
+
+    const auto gpmf_ptr = std::make_shared<const GpmfMetadata>(m);
+    CaptureMotion good_motion(true);
+    good_motion.setGpmfSource(gpmf_ptr, Eigen::Matrix3d::Identity(), 0.0);
+    for (const auto& [t, R] : gt_poses) {
+        const auto fm = good_motion.frame(t);
+        good_motion.observe(fm, R, true);
+    }
+    EXPECT_TRUE(good_motion.diagnostics().value("rotation_qualified", false));
+
+    // Inverted visual rotation must be rejected.
+    CaptureMotion bad_motion(true);
+    bad_motion.setGpmfSource(gpmf_ptr, Eigen::Matrix3d::Identity(), 0.0);
+    for (const auto& [t, R] : gt_poses) {
+        const auto fm = bad_motion.frame(t);
+        bad_motion.observe(fm, R.transpose(), true);
+    }
+    EXPECT_FALSE(bad_motion.diagnostics().value("rotation_qualified", false));
 }

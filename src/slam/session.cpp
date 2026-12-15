@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "calibration.hpp"
+#include "capture_motion.hpp"
 #include "colmap_export.hpp"
 #include "core/event_bridge/localization_manager.hpp"
 #include "cuda/depth_fusion.cuh"
@@ -9,7 +10,9 @@
 #include "depth_orientation.hpp"
 #include "engine/camera_model.hpp"
 #include "engine/slam_engine.hpp"
+#include "gpmf_metadata.hpp"
 #include "gpu_service.hpp"
+#include "gravity_estimator.hpp"
 #include "image_sequence.hpp"
 #include "lidar_inertial_slam.hpp"
 #include "preview.hpp"
@@ -1349,6 +1352,62 @@ namespace lfs::slam {
             const double rig_duration = std::isfinite(min_duration) ? min_duration : 0.0;
             const auto cam_model = engine::CameraModel::fromMultiCameraRig(scaled_rig);
 
+            // Inspect embedded GPMF (`gpmd`) telemetry across all rig streams for automatic
+            // gyroscope time synchronization, sub-frame rotation compensation, IMU prior, and gravity.
+            std::vector<std::optional<GpmfMetadata>> gpmfs(n_cams);
+            std::vector<double> frame_period_s(n_cams, 1.0 / 30.0);
+            for (size_t s = 0; s < n_cams; ++s) {
+                gpmfs[s] = readGpmfMetadata(clip_paths[s], stop);
+                if (gpmfs[s] && gpmfs[s]->video_fps > 1.0 && std::isfinite(gpmfs[s]->video_fps))
+                    frame_period_s[s] = 1.0 / gpmfs[s]->video_fps;
+            }
+            const GpmfRigSync gpmf_sync = synchronizeGpmfRig(gpmfs);
+            if (gpmf_sync.valid) {
+                LOG_INFO("Multi-camera rig: {}", gpmf_sync.summary);
+                constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
+                for (size_t s = 1; s < n_cams; ++s) {
+                    const Eigen::Matrix3d R_cal_s0 = cam_model.R_sr(unsigned(s)) * cam_model.R_sr(0).transpose();
+                    const double cal_diff_deg =
+                        Eigen::AngleAxisd(gpmf_sync.R_s_from_ref[s] * R_cal_s0.transpose()).angle() * kRadToDeg;
+                    LOG_INFO("  cam[{}] '{}' offset={:+.4f}s ({:+.2f} frames), gyro_corr={:.4f}, "
+                             "gyro_vs_rig_rot_err={:.2f} deg, grav_med={:.2f} deg",
+                             s, core::path_to_utf8(clip_paths[s].filename()), gpmf_sync.offsets_s[s],
+                             gpmf_sync.offsets_s[s] / frame_period_s[s], gpmf_sync.correlation[s], cal_diff_deg,
+                             gpmf_sync.gravity_median_deg[s]);
+                }
+            }
+
+            CaptureMotion rig_motion(options.use_orientation);
+            GravityEstimator rig_gravity;
+            bool rig_gravity_stabilized = false;
+            if (gpmfs[0] && gpmfs[0]->recognized) {
+                const auto gpmf0 = std::make_shared<const GpmfMetadata>(*gpmfs[0]);
+                const Eigen::Matrix3d R_rig_from_cam0 = cam_model.R_sr(0).transpose();
+                rig_motion.setGpmfSource(gpmf0, R_rig_from_cam0, 0.0);
+                const auto insert_rig_grav = [&](const double t_s, const Eigen::Vector3d& g_cam0) {
+                    const double n = g_cam0.norm();
+                    if (!std::isfinite(t_s) || !g_cam0.allFinite() || !(n > 0.5))
+                        return;
+                    const Eigen::Vector3d g_rig = R_rig_from_cam0 * (g_cam0 / n);
+                    rig_gravity.down_camera[t_s] = glm::dvec3(g_rig.x(), g_rig.y(), g_rig.z());
+                };
+                if (!gpmf0->gravity.empty()) {
+                    for (const auto& gs : gpmf0->gravity)
+                        insert_rig_grav(gs.time_s, gs.value);
+                } else if (gpmf0->accelerometer.size() >= 20) {
+                    const double t0 = gpmf0->accelerometer.front().time_s;
+                    const double t1 = gpmf0->accelerometer.back().time_s;
+                    for (double t = t0; t <= t1 + 1e-6; t += 0.1) {
+                        if (const auto g = gpmf0->gravityAt(t))
+                            insert_rig_grav(t, *g);
+                    }
+                }
+                if (!rig_gravity.down_camera.empty()) {
+                    rig_gravity_stabilized = !gpmf0->stabilization_off;
+                    rig_gravity.source = "Embedded GPMF telemetry gravity";
+                }
+            }
+
             state.lens_count = static_cast<unsigned>(n_cams);
             state.lens_inliers.assign(n_cams, 0);
             state.calibration_source = scaled_rig.source;
@@ -1369,7 +1428,17 @@ namespace lfs::slam {
 
             const double step_s = 1.0 / std::max(1.0, options.target_fps);
             double next_t = std::max(0.0, options.start_timestamp);
-            if (next_t > 0.05) {
+            if (gpmf_sync.valid) {
+                double min_common_start = 0.0;
+                for (size_t s = 0; s < n_cams; ++s)
+                    min_common_start = std::max(min_common_start, gpmf_sync.offsets_s[s]);
+                next_t = std::max(next_t, min_common_start);
+                for (size_t s = 0; s < n_cams; ++s) {
+                    const double local_start = std::max(0.0, next_t - gpmf_sync.offsets_s[s]);
+                    if (local_start > 0.5)
+                        videos[s]->seek(local_start);
+                }
+            } else if (next_t > 0.05) {
                 for (auto& v : videos)
                     v->seek(next_t);
             }
@@ -1393,6 +1462,7 @@ namespace lfs::slam {
             Clock::time_point last_bulk{};
             Clock::time_point last_rig_preview{};
             std::vector<VideoFrame> frames(n_cams);
+            std::vector<bool> has_cached_frame(n_cams, false);
 
             auto export_rig_state = [&](const bool force_publish) {
                 const auto now = Clock::now();
@@ -1545,6 +1615,10 @@ namespace lfs::slam {
                             (s < kf->sensor_poses_cw.size() && kf->sensor_poses_cw[s].R.allFinite() &&
                              kf->sensor_poses_cw[s].t.allFinite())
                                 ? kf->sensor_poses_cw[s]
+                            : (s < kf->sensor_subframe_R.size() && kf->sensor_subframe_R[s].allFinite())
+                                ? engine::SE3{kf->sensor_subframe_R[s] * cur_cam.R_sr(s) * kf->pose_cw.R,
+                                              kf->sensor_subframe_R[s] *
+                                                  (cur_cam.R_sr(s) * kf->pose_cw.t + cur_cam.t_sr(s))}
                                 : engine::SE3{cur_cam.R_sr(s) * kf->pose_cw.R,
                                               cur_cam.R_sr(s) * kf->pose_cw.t + cur_cam.t_sr(s)};
                         const RigKfSensorMeta* smeta =
@@ -1612,6 +1686,10 @@ namespace lfs::slam {
                             } else if (s < rec.sensor_poses_cw.size() && rec.sensor_poses_cw[s].R.allFinite() &&
                                        rec.sensor_poses_cw[s].t.allFinite()) {
                                 pose_sw = rec.sensor_poses_cw[s];
+                            } else if (s < rec.sensor_subframe_R.size() && rec.sensor_subframe_R[s].allFinite()) {
+                                pose_sw = engine::SE3{rec.sensor_subframe_R[s] * cur_cam.R_sr(s) * pose.R,
+                                                      rec.sensor_subframe_R[s] *
+                                                          (cur_cam.R_sr(s) * pose.t + cur_cam.t_sr(s))};
                             } else {
                                 pose_sw = engine::SE3{cur_cam.R_sr(s) * pose.R,
                                                       cur_cam.R_sr(s) * pose.t + cur_cam.t_sr(s)};
@@ -1662,9 +1740,16 @@ namespace lfs::slam {
                     }
                 }
                 if (force_publish || !state.gravity_alignment.available) {
-                    const auto visual_grav = estimateVisualGravityFromPoses(state.trajectorySamples());
-                    if (visual_grav.available)
-                        state.gravity_alignment = visual_grav;
+                    const auto traj_samples = state.trajectorySamples();
+                    auto imu_grav = rig_gravity.estimate(traj_samples);
+                    imu_grav.stabilized_imu = rig_gravity_stabilized;
+                    if (imu_grav.available && !imu_grav.stabilized_imu) {
+                        state.gravity_alignment = imu_grav;
+                    } else {
+                        const auto visual_grav = estimateVisualGravityFromPoses(traj_samples);
+                        if (visual_grav.available)
+                            state.gravity_alignment = visual_grav;
+                    }
                 }
             };
 
@@ -1677,10 +1762,36 @@ namespace lfs::slam {
                     break;
 
                 bool all_ok = true;
-                for (size_t s = 0; s < n_cams; ++s) {
-                    if (!videos[s]->next(frames[s], next_t)) {
+                if (gpmf_sync.valid) {
+                    if (!videos[0]->next(frames[0], next_t)) {
                         all_ok = false;
-                        break;
+                    } else {
+                        has_cached_frame[0] = true;
+                        const double t_common = frames[0].timestamp;
+                        for (size_t s = 1; s < n_cams; ++s) {
+                            const double t_ref_local_s = t_common - gpmf_sync.offsets_s[s];
+                            if (t_ref_local_s < -0.5 * frame_period_s[s]) {
+                                all_ok = false;
+                                break;
+                            }
+                            if (has_cached_frame[s] &&
+                                std::abs(frames[s].timestamp - t_ref_local_s) <= 0.50 * frame_period_s[s]) {
+                                continue;
+                            }
+                            const double target_min_s = std::max(0.0, t_ref_local_s - 0.49 * frame_period_s[s]);
+                            if (!videos[s]->next(frames[s], target_min_s)) {
+                                all_ok = false;
+                                break;
+                            }
+                            has_cached_frame[s] = true;
+                        }
+                    }
+                } else {
+                    for (size_t s = 0; s < n_cams; ++s) {
+                        if (!videos[s]->next(frames[s], next_t)) {
+                            all_ok = false;
+                            break;
+                        }
                     }
                 }
                 if (!all_ok)
@@ -1692,6 +1803,22 @@ namespace lfs::slam {
                 fd.frame_id = pair_idx;
                 fd.timestamp = frame_ts;
                 fd.ensureGridCount(n_cams);
+                fd.motion = rig_motion.frame(frame_ts);
+                fd.sensor_subframe_R.assign(n_cams, Eigen::Matrix3d::Identity());
+                if (gpmf_sync.valid) {
+                    for (size_t s = 1; s < n_cams; ++s) {
+                        if (!gpmfs[s])
+                            continue;
+                        const double t_ref_local_s = frame_ts - gpmf_sync.offsets_s[s];
+                        const double dt_s = frames[s].timestamp - t_ref_local_s;
+                        if (std::abs(dt_s) >= 1e-4 && std::abs(dt_s) <= 0.15) {
+                            if (const auto dR = gpmfs[s]->integrateRotation(t_ref_local_s, frames[s].timestamp)) {
+                                if (dR->allFinite())
+                                    fd.sensor_subframe_R[s] = *dR;
+                            }
+                        }
+                    }
+                }
 
                 std::vector<std::vector<uint8_t>> sensor_descs(n_cams);
                 std::vector<std::vector<uint32_t>> sensor_obs_indices(n_cams);
@@ -1770,6 +1897,7 @@ namespace lfs::slam {
                     const Calibration& cal = scaled_rig.sensors[s].calibration;
                     const Eigen::Vector3d origin_rig = cam_model.sensorOriginInRig(s);
                     const Eigen::Matrix3d R_rs = cam_model.R_sr(s).transpose();
+                    const Eigen::Matrix3d R_sub_inv = fd.sensor_subframe_R[s].transpose();
 
                     for (size_t i = 0; i < kps.size(); ++i) {
                         if (mptr && cal.width > 0 && cal.height > 0) {
@@ -1789,7 +1917,7 @@ namespace lfs::slam {
                         obs.pixel = {kps[i].pt.x, kps[i].pt.y};
                         obs.bearing_sensor = *b;
                         obs.rig_origin = origin_rig;
-                        obs.rig_dir = (R_rs * (*b)).normalized();
+                        obs.rig_dir = (R_rs * (R_sub_inv * (*b))).normalized();
                         obs.sigma_px = 1.0f + 0.15f * float(std::clamp(kps[i].octave, 0, 8));
                         obs.angle_deg = kps[i].angle;
                         obs.octave = kps[i].octave;
@@ -1878,9 +2006,15 @@ namespace lfs::slam {
                                 id_pose, o2.rig_origin, o2.rig_dir);
                             if (!tri.valid)
                                 continue;
+                            const Eigen::Vector3d p_s1 =
+                                fd.sensor_subframe_R[s1] *
+                                (cam_model.R_sr(s1) * tri.position + cam_model.t_sr(s1));
+                            const Eigen::Vector3d p_s2 =
+                                fd.sensor_subframe_R[s2] *
+                                (cam_model.R_sr(s2) * tri.position + cam_model.t_sr(s2));
                             Eigen::Vector2d uv1, uv2;
-                            if (!cam_model.projectRig(s1, tri.position, uv1, true) ||
-                                !cam_model.projectRig(s2, tri.position, uv2, true))
+                            if (!cam_model.projectSensor(s1, p_s1, uv1, true) ||
+                                !cam_model.projectSensor(s2, p_s2, uv2, true))
                                 continue;
                             if ((uv1 - o1.pixel).squaredNorm() <= 6.25 &&
                                 (uv2 - o2.pixel).squaredNorm() <= 6.25) {
@@ -1907,6 +2041,11 @@ namespace lfs::slam {
                     }
                 }
                 const auto tm = eng.processFrame(fd);
+                rig_motion.observe(fd.motion, tm.pose_cw.R,
+                                   tm.pose_valid && tm.status == engine::TrackingStatus::Tracking);
+                state.orientation_status = rig_motion.status();
+                if (tm.imu_prior_used)
+                    ++state.orientation_predictions;
                 if (tm.inserted_keyframe) {
                     auto& meta_for_kf = saved_kf_meta[pair_idx];
                     meta_for_kf.resize(n_cams);
@@ -2411,7 +2550,8 @@ namespace lfs::slam {
                 state.message = "Preparing GPU SIFT and place recognition";
                 state.startup_progress = 0.45;
                 publish(state);
-                Tracker tracker(calibration.scaled(active_video->width(), active_video->height()), options, stop);
+                Tracker tracker(calibration.scaled(active_video->width(), active_video->height()),
+                                options, stop, &refreshed_metadata);
                 if (initial_tracking_aperture_mask.is_valid() || initial_native_aperture_mask.is_valid()) {
                     tracker.setApertureMasks(static_cast<uint32_t>(start_clip_idx),
                                              std::move(initial_tracking_aperture_mask),
