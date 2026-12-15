@@ -29,6 +29,7 @@
 #include "io/sidecar_discovery.hpp"
 #include "kernels/depth_loss.hpp"
 #include "kernels/gradient_residual.hpp"
+#include "kernels/multiview.hpp"
 #include "kernels/thin_structure.hpp"
 #include "lfs/kernels/ssim.cuh"
 #include "lidar_prior_projector.hpp"
@@ -738,7 +739,7 @@ namespace lfs::training {
         struct RawGradientResidual {
             lfs::core::Tensor raw;
             lfs::core::Tensor target;
-            lfs::core::Tensor pixel_weight;
+            lfs::core::Tensor pixel_weight, measure;
         };
 
         struct PhotometricLossResult {
@@ -766,7 +767,7 @@ namespace lfs::training {
             const core::Tensor& corrected, const core::Tensor& target,
             const core::Tensor& raw, const core::Tensor& pixel_weight,
             const core::param::OptimizationParameters& params, int iteration,
-            core::Tensor& loss, core::Tensor& grad_corrected, std::optional<RawGradientResidual>& raw_residual);
+            core::Tensor& loss, core::Tensor& grad_corrected, std::optional<RawGradientResidual>& raw_residual, const core::Tensor& measure = {});
 
         struct MaskLossResult {
             lfs::core::Tensor loss;
@@ -789,7 +790,7 @@ namespace lfs::training {
             const lfs::core::param::OptimizationParameters& opt_params,
             const lfs::core::Tensor& raw_rendered,
             const lfs::core::Tensor& structure_map = {},
-            int iteration = 0, CalibrationCorrection* fit = nullptr);
+            int iteration = 0, CalibrationCorrection* fit = nullptr, const FaceWeights& face = {});
 
         // Refresh and validate masks exist for all cameras when mask mode is enabled
         lfs::Status refresh_masks_from_dataset();
@@ -1242,6 +1243,21 @@ namespace lfs::training {
         std::optional<std::uint64_t> depth_anchor_seed_;
         // View uid -> the uid earlier versions gave that view, for views whose uid changed.
         std::unordered_map<int, int> legacy_view_uids_;
+        struct ParentCharts {
+            std::vector<core::UndistortParams> lenses;
+            std::vector<int> views;
+            std::vector<core::Camera*> cameras;
+            float domain_area = 0;
+            float retained_scale = 1;
+            std::vector<uint64_t> mask_revisions;
+            float threshold = 0;
+            bool invert = false;
+            bool use_alpha = false;
+            core::param::MaskMode mode = core::param::MaskMode::None;
+        };
+        std::unordered_map<int, ParentCharts> parent_charts_;
+        int grid_tv_samples_ = 0;
+        void update_mask_area(ParentCharts& group, const core::param::OptimizationParameters& opt);
         bool depth_anchor_fit_attempted_ = false;
         lfs::training::kernels::DepthPriorType resolved_depth_prior_ =
             lfs::training::kernels::DepthPriorType::Auto;

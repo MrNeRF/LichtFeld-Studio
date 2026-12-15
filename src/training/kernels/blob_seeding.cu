@@ -3,6 +3,7 @@
 
 #include "blob_seeding.hpp"
 #include "core/cuda_error.hpp"
+#include "parent_projection.cuh"
 
 #include <algorithm>
 #include <cassert>
@@ -116,7 +117,7 @@ namespace lfs::training::kernels::blob_seeding {
 
         __global__ void emit_peaks(const float2* contrast, const float2* window_max, const float* image,
                                    uint8_t* mask, float* peaks, int* count, const int capacity,
-                                   const int height, const int width, const float view) {
+                                   const int height, const int width, const float view, core::UndistortParams lens, float limit) {
             const size_t n = static_cast<size_t>(height) * width;
             const size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
             if (i >= n)
@@ -125,6 +126,22 @@ namespace lfs::training::kernels::blob_seeding {
             const float2 m = window_max[i];
             const bool bright = c.x == m.x && c.x >= BRIGHT_CONTRAST_MIN;
             const bool dark = c.y == m.y && c.y >= DARK_CONTRAST_MIN;
+            // Reject peaks whose detection stencil touches a folded ray or
+            // leaves the sensor. Do this before populating either peak list.
+            if ((bright || dark) && lens.view && !parent::periodic(lens)) {
+                constexpr int radius = SMOOTH_RADIUS + 2 * MORPHOLOGY_RADIUS + PEAK_NMS_RADIUS;
+                for (int dy = -radius; dy <= radius; ++dy)
+                    for (int dx = -radius; dx <= radius; ++dx) {
+                        const float x = min(width - 1, max(0, int(i % width) + dx)) + .5f;
+                        const float y = min(height - 1, max(0, int(i / width) + dy)) + .5f;
+                        const auto src = core::detail::source_position(x, y, lens);
+                        if (src.x < -.5f || src.x >= lens.src_width - .5f || src.y < -.5f || src.y >= lens.src_height - .5f ||
+                            !(parent::density(lens, parent::ray(lens, x, y), limit) > 0)) {
+                            mask[i] = 0;
+                            return;
+                        }
+                    }
+            }
             mask[i] = static_cast<uint8_t>(bright) | static_cast<uint8_t>(dark) << 1;
             for (int polarity = 0; polarity < 2; ++polarity) {
                 if (!(polarity == 0 ? bright : dark))
@@ -349,7 +366,7 @@ namespace lfs::training::kernels::blob_seeding {
         return output;
     }
 
-    ViewPeaks detect_peaks(const Tensor& image, const int view, DetectionWorkspace& workspace) {
+    ViewPeaks detect_peaks(const Tensor& image, const int view, DetectionWorkspace& workspace, const core::UndistortParams* lens) {
         assert(image.device() == Device::CUDA && image.dtype() == DataType::Float32);
         assert(image.ndim() == 3 && image.shape()[0] >= 3);
         nvtxRangePush("blob_seeding.detect_peaks");
@@ -414,7 +431,7 @@ namespace lfs::training::kernels::blob_seeding {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.blob_seeding.peak_window");
         emit_peaks<<<blocks_for(n), BLOCK_SIZE, 0, stream>>>(pa, pc, source.ptr<float>(), mask.ptr<uint8_t>(),
                                                              workspace.peaks.ptr<float>(), counters.ptr<int>(), capacity,
-                                                             height, width, static_cast<float>(view));
+                                                             height, width, static_cast<float>(view), lens ? *lens : core::UndistortParams{}, lens ? core::fisheye_radial_limit(lens->distortion) : 0.f);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.blob_seeding.emit_peaks");
         pack_dilated_peaks<<<blocks_for(words), BLOCK_SIZE, 0, stream>>>(
             mask.ptr<uint8_t>(), bitmap.ptr<uint32_t>(), reinterpret_cast<unsigned int*>(counters.ptr<int>() + 1),

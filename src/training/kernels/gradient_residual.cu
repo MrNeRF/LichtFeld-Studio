@@ -50,7 +50,7 @@ namespace lfs::training::kernels {
         template <typename T, typename M>
         __global__ void gradient_residual_forward(
             const float* image, const T* target, const M* mask, float* partial,
-            const int height, const int width, const float epsilon) {
+            const int height, const int width, const float epsilon, const float* measure) {
             const int n = height * width;
             float loss_sum = 0.0f, weight_sum = 0.0f;
             for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) {
@@ -68,11 +68,11 @@ namespace lfs::training::kernels {
                         }
                     }
                 }
-                const float m = valid ? mask_weight(mask, i) : 0.0f;
+                const float m = valid ? mask_weight(mask, i) * (measure ? measure[i] : 1.f) : 0.0f;
                 const float hx = hypotf(gx, epsilon);
                 const float hy = hypotf(gy, epsilon);
                 loss_sum += m * (hx + hy - 2.0f * epsilon);
-                weight_sum += m;
+                weight_sum += measure ? 1.f : m;
             }
             loss_sum = lfs::core::warp_ops::block_reduce_sum(loss_sum);
             __syncthreads();
@@ -105,7 +105,7 @@ namespace lfs::training::kernels {
         template <typename T, typename M>
         __global__ void gradient_residual_backward(const float* image, const T* target, const M* mask,
                                                    const float* totals, float* gradient,
-                                                   const int height, const int width, const float epsilon) {
+                                                   const int height, const int width, const float epsilon, const float* measure) {
             __shared__ float residual[TILE_Y + 4][TILE_X + 4];
             __shared__ float weight[TILE_Y + 4][TILE_X + 4];
             __shared__ float coefficient_x[TILE_Y + 2][TILE_X + 2];
@@ -135,7 +135,7 @@ namespace lfs::training::kernels {
                         }
                     }
                 }
-                const float m = valid ? weight[ly + 1][lx + 1] : 0.0f;
+                const float m = valid ? weight[ly + 1][lx + 1] * (measure ? measure[(y0 + ly - 1) * width + x0 + lx - 1] : 1.f) : 0.0f;
                 coefficient_x[ly][lx] = m * gx / hypotf(gx, epsilon);
                 coefficient_y[ly][lx] = m * gy / hypotf(gy, epsilon);
             }
@@ -174,7 +174,7 @@ namespace lfs::training::kernels {
     static lfs::core::Tensor run_gradient_residual(
         const lfs::core::Tensor& image, const lfs::core::Tensor& target,
         const lfs::core::Tensor& pixel_weight, lfs::core::Tensor* gradient,
-        const float weight, GradientResidualWorkspace& workspace) {
+        const float weight, GradientResidualWorkspace& workspace, const core::Tensor& measure) {
         using namespace lfs::core;
         if (weight == 0.0f)
             return {};
@@ -198,6 +198,11 @@ namespace lfs::training::kernels {
         }
         workspace.ensure_allocated();
         const auto stream = image.stream();
+        if (measure.is_valid()) {
+            LFS_ASSERT((measure.shape() == TensorShape{size_t(height), size_t(width)}));
+            LFS_ASSERT(measure.device() == Device::CUDA && measure.is_contiguous() && measure.dtype() == DataType::Float32);
+            measure.sync_to_stream(stream);
+        }
         workspace.partial.set_stream(stream);
         workspace.totals.set_stream(stream);
         workspace.loss.set_stream(stream);
@@ -208,7 +213,7 @@ namespace lfs::training::kernels {
         const dim3 tile_threads(TILE_X, TILE_Y);
         auto launch = [&]<typename T, typename M>(const T* target_ptr, const M* mask) {
             gradient_residual_forward<<<blocks, BLOCK_SIZE, 0, stream>>>(
-                image.ptr<float>(), target_ptr, mask, workspace.partial.ptr<float>(), height, width, GRADIENT_LOSS_EPSILON);
+                image.ptr<float>(), target_ptr, mask, workspace.partial.ptr<float>(), height, width, GRADIENT_LOSS_EPSILON, measure.is_valid() ? measure.ptr<float>() : nullptr);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.gradient_residual.forward");
             gradient_residual_reduce<<<1, BLOCK_SIZE, 0, stream>>>(
                 workspace.partial.ptr<float>(), workspace.totals.ptr<float>(), workspace.loss.ptr<float>(), blocks, weight);
@@ -217,7 +222,7 @@ namespace lfs::training::kernels {
                 return;
             gradient_residual_backward<<<tiles, tile_threads, 0, stream>>>(
                 image.ptr<float>(), target_ptr, mask, workspace.totals.ptr<float>(), gradient->ptr<float>(),
-                height, width, GRADIENT_LOSS_EPSILON);
+                height, width, GRADIENT_LOSS_EPSILON, measure.is_valid() ? measure.ptr<float>() : nullptr);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.gradient_residual.backward");
         };
         auto launch_masked = [&]<typename T>(const T* target_ptr) {
@@ -236,13 +241,13 @@ namespace lfs::training::kernels {
     lfs::core::Tensor gradient_residual_loss_gradient(
         const lfs::core::Tensor& image, const lfs::core::Tensor& target,
         const lfs::core::Tensor& pixel_weight, lfs::core::Tensor& gradient,
-        const float weight, GradientResidualWorkspace& workspace) {
-        return run_gradient_residual(image, target, pixel_weight, &gradient, weight, workspace);
+        const float weight, GradientResidualWorkspace& workspace, const core::Tensor& measure) {
+        return run_gradient_residual(image, target, pixel_weight, &gradient, weight, workspace, measure);
     }
 
     lfs::core::Tensor gradient_residual_loss(
         const lfs::core::Tensor& image, const lfs::core::Tensor& target,
         const lfs::core::Tensor& pixel_weight, const float weight, GradientResidualWorkspace& workspace) {
-        return run_gradient_residual(image, target, pixel_weight, nullptr, weight, workspace);
+        return run_gradient_residual(image, target, pixel_weight, nullptr, weight, workspace, {});
     }
 } // namespace lfs::training::kernels

@@ -208,6 +208,32 @@ namespace {
         return out;
     }
 
+    TEST_F(BilateralGridProjectionTest, PeriodicTvAdjointAndSlotInvariance) {
+        const auto evaluate = [](int slots, float last) {
+            BilateralGrid grid(slots, 3, 3, 3, 20);
+            auto& tensor = grid.grids();
+            auto data = cpu_copy(tensor);
+            for (int i = 0; i < 27; i += 3)
+                data[i + 2] += last;
+            tensor.copy_from(Tensor::from_vector(data, tensor.shape(), Device::CUDA));
+            const float loss = grid.tv_loss_gpu(0, 6, true).cpu().item<float>();
+            grid.zero_grad();
+            grid.tv_backward(1.f, 0, 6, true);
+            auto grad = cpu_copy(grid.grad_slice());
+            float derivative = 0;
+            for (int i = 0; i < 27; i += 3)
+                derivative += grad[i + 2];
+            EXPECT_NEAR(grad[0], -2.f * last / (12 * 6 * 27), 1.e-6f);
+            return std::pair{loss, derivative};
+        };
+        const auto [loss, gradient] = evaluate(1, 1.f);
+        EXPECT_NEAR(loss, 2.f / (3 * 12 * 6), 1.e-6f);
+        const auto other = evaluate(6, 1.f);
+        EXPECT_FLOAT_EQ(loss, other.first);
+        EXPECT_FLOAT_EQ(gradient, other.second);
+        EXPECT_NEAR(gradient, (evaluate(1, 1.01f).first - evaluate(1, .99f).first) / .02f, 1.e-5f);
+    }
+
     TEST_F(BilateralGridProjectionTest, TvC12MatchesCpuReference) {
         BilateralGrid grid(2, 3, 3, 3, 20);
         auto& grids = grid.grids();

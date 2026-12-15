@@ -86,6 +86,8 @@ namespace lfs::io {
         size_t io_threads = config::DEFAULT_IO_THREADS;
         size_t cold_process_threads = config::DEFAULT_COLD_THREADS;
         size_t max_cache_bytes = config::DEFAULT_MAX_CACHE_BYTES;
+        // Estimated bytes for all derived RGB and normal tensors in this run.
+        size_t derived_working_set_bytes = 0;
         int cache_jpeg_quality = config::DEFAULT_JPEG_QUALITY;
         // Maximum total size of on-disk run-spill blobs (0 = unbounded, still bounded by min_spill_free_bytes).
         size_t max_spill_bytes = config::DEFAULT_MAX_SPILL_BYTES;
@@ -609,6 +611,7 @@ namespace lfs::io {
         void publish_loader_vram_gauges() const;
 
         PipelinedLoaderConfig config_;
+        size_t derived_budget_ = 0;
         std::atomic<bool> running_{false};
         std::vector<std::thread> io_threads_;
         std::thread gpu_decode_thread_;

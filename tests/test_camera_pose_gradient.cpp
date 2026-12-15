@@ -280,7 +280,7 @@ TEST(CameraPoseOffsetsTest, DrawnViewsShareOneMovingPhotograph) {
             "photo.png", "photo.png", std::filesystem::path{}, 64, 48, 4);
         const auto plan = plan_camera_views(*photograph, std::numbers::pi_v<float>);
         const auto views = make_camera_views(*photograph, plan, 31);
-        ASSERT_EQ(views.size(), model == CameraModelType::FISHEYE ? 5u : 6u);
+        ASSERT_EQ(views.size(), 6u);
         std::vector<std::shared_ptr<Camera>> draws{ordinary};
         draws.insert(draws.end(), views.begin(), views.end());
         auto groups = group_camera_views(draws, std::array{ordinary, photograph});

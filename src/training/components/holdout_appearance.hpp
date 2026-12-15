@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 
-#include "core/camera.hpp"
+#include "core/camera_views.hpp"
 #include "core/exif.hpp"
 #include <algorithm>
 #include <cmath>
@@ -38,11 +38,16 @@ namespace lfs::training {
             // in capture order. Only representative view IDs enter the index.
             std::map<std::pair<int, int>, int> representatives;
             for (const auto& frame : capture) {
+                const auto key = std::pair{frame.camera->camera_id(), frame.camera->photograph_uid()};
+                auto [it, first] = representatives.try_emplace(key, frame.camera->uid());
+                if (!first)
+                    it->second = std::min(it->second, frame.camera->uid());
+            }
+            for (const auto& frame : capture) {
                 const int id = frame.camera->camera_id();
-                const auto [it, first] = representatives.try_emplace(
-                    std::pair{id, frame.camera->photograph_uid()}, frame.camera->uid());
-                if (!first) {
-                    siblings_.emplace(frame.camera->uid(), it->second);
+                const int representative = representatives.at({id, frame.camera->photograph_uid()});
+                if (frame.camera->uid() != representative) {
+                    siblings_.emplace(frame.camera->uid(), representative);
                     continue;
                 }
                 if (frame.exif.capture_time)
@@ -67,6 +72,7 @@ namespace lfs::training {
                 std::vector<float> center;
                 std::vector<float> rotation;
                 float focal;
+                core::CameraModelType model;
             };
             std::vector<Pose> train, queries;
             for (const auto& frame : capture) {
@@ -74,7 +80,15 @@ namespace lfs::training {
                 if (siblings_.contains(c->uid()) || frame.exif.capture_time || c->camera_width() <= 0 || c->focal_x() <= 0)
                     continue;
                 Pose pose{c, c->cam_position().cpu().to_vector(), c->R().cpu().to_vector(),
-                          c->focal_x() / c->camera_width()};
+                          c->focal_x() / c->camera_width(), c->camera_model_type()};
+                if (c->is_undistort_prepared() && is_view(c->undistort_params()) && pose.rotation.size() == 9) {
+                    const auto& p = c->undistort_params();
+                    pose.model = p.model_type;
+                    pose.focal = p.src_fx / p.src_width;
+                    const auto chart = pose.rotation;
+                    for (int j = 0; j < 3; ++j)
+                        pose.rotation[6 + j] = p.view_rotation[6] * chart[j] + p.view_rotation[7] * chart[3 + j] + p.view_rotation[8] * chart[6 + j];
+                }
                 if (pose.center.size() == 3 && pose.rotation.size() == 9)
                     (frame.training ? train : queries).push_back(std::move(pose));
             }
@@ -83,7 +97,7 @@ namespace lfs::training {
                     continue;
                 float best = std::numeric_limits<float>::infinity();
                 for (const auto& t : train) {
-                    if (q.camera->camera_model_type() != t.camera->camera_model_type() ||
+                    if (q.model != t.model ||
                         q.camera->image_path().parent_path() != t.camera->image_path().parent_path() ||
                         std::abs(std::log(q.focal / t.focal)) > 0.1f)
                         continue;
@@ -93,7 +107,7 @@ namespace lfs::training {
                         const float dd = q.rotation[6 + j] - t.rotation[6 + j];
                         score += dx * dx + dd * dd;
                     }
-                    if (score < best) {
+                    if (score < best || (score == best && selections_.contains(q.camera->uid()) && t.camera->uid() < selections_.at(q.camera->uid()).left_uid)) {
                         best = score;
                         selections_[q.camera->uid()] = HoldoutAppearanceSelection{
                             t.camera->uid(), t.camera->uid(), t.camera->camera_id(), 0.f, std::nullopt};
@@ -120,9 +134,12 @@ namespace lfs::training {
             std::sort(group.begin(), group.end(), [timed](const auto* a, const auto* b) {
                 if (timed && a->exif.capture_time != b->exif.capture_time)
                     return a->exif.capture_time < b->exif.capture_time;
-                if (a->camera->image_name() != b->camera->image_name())
-                    return a->camera->image_name() < b->camera->image_name();
-                return a->camera->uid() < b->camera->uid();
+                const auto name = [](const core::Camera& c) {
+                    return c.is_undistort_prepared() && is_view(c.undistort_params()) ? core::photograph_image_name(c.image_name()) : c.image_name();
+                };
+                if (const auto order = name(*a->camera).compare(name(*b->camera)); order != 0)
+                    return order < 0;
+                return a->camera->photograph_uid() < b->camera->photograph_uid();
             });
             const auto end = group.size();
             size_t left = end;
