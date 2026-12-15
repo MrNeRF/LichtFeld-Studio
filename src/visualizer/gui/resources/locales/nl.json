@@ -3284,6 +3284,7 @@
     "viewport_export_saved_dimensions": "Opgeslagen: {width} x {height}",
     "viewport_export_saved": "Opgeslagen",
     "viewport_export_failed": "Exporteren mislukt.",
+    "viewport_export_camera_effects_unsupported": "De huidige grafische configuratie kan camera-effecten niet exporteren. Schakel de effecten uit om de afbeelding op te slaan.",
     "counters_this_iter": "Tellers (deze iteratie)",
     "none": "(geen)",
     "live_allocations": "Actieve toewijzingen",

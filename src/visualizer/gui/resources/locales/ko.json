@@ -3284,6 +3284,7 @@
     "viewport_export_saved_dimensions": "저장됨: {width} x {height}",
     "viewport_export_saved": "저장됨",
     "viewport_export_failed": "내보내기에 실패했습니다.",
+    "viewport_export_camera_effects_unsupported": "현재 그래픽 구성에서는 카메라 효과를 내보낼 수 없습니다. 이미지를 저장하려면 효과를 끄세요.",
     "counters_this_iter": "카운터(이번 반복)",
     "none": "(없음)",
     "live_allocations": "활성 할당",

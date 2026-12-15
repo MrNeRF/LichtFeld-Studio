@@ -3284,6 +3284,7 @@
     "viewport_export_saved_dimensions": "Zapisano: {width} x {height}",
     "viewport_export_saved": "Zapisano",
     "viewport_export_failed": "Eksport nie powiódł się.",
+    "viewport_export_camera_effects_unsupported": "Bieżąca konfiguracja grafiki nie pozwala eksportować efektów kamery. Wyłącz efekty, aby zapisać obraz.",
     "counters_this_iter": "Liczniki (bieżąca iteracja)",
     "none": "(brak)",
     "live_allocations": "Aktywne alokacje",

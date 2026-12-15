@@ -3296,6 +3296,7 @@
     "viewport_export_saved_dimensions": "Saved {width} x {height}",
     "viewport_export_saved": "Saved",
     "viewport_export_failed": "Export failed.",
+    "viewport_export_camera_effects_unsupported": "The current graphics configuration cannot export camera effects. Turn off the effects to save the image.",
     "counters_this_iter": "Counters (this iter)",
     "none": "(none)",
     "live_allocations": "Live allocations",

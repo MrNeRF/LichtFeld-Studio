@@ -3021,10 +3021,11 @@ namespace lfs::vis {
         }
         auto* const context = window_manager_->getVulkanContext();
         auto settings = rendering_manager_->getSettings();
-        if (!context || !context->supportsOffscreenDepthCapture() ||
-            !RenderingManager::viewportDepthOfFieldActive(settings, scene_manager_.get())) {
+        if (!context || !RenderingManager::viewportDepthOfFieldActive(settings, scene_manager_.get())) {
             return {};
         }
+        if (!context->validateOffscreenDepthCapture())
+            throw std::runtime_error(LOC("ui.viewport_export_camera_effects_unsupported"));
         if (context->hasActiveFrame())
             throw std::runtime_error("Cannot export depth of field during an active Vulkan frame");
         VkPhysicalDeviceProperties properties{};

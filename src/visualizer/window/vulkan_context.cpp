@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <chrono>
 #include <cstdlib>
@@ -53,6 +54,27 @@
 
 namespace lfs::vis {
     namespace {
+        enum class CaptureByteOrder { Rgba,
+                                      Bgra };
+
+        constexpr std::optional<CaptureByteOrder> captureByteOrder(const VkFormat format) {
+            switch (format) {
+            case VK_FORMAT_R8G8B8A8_UNORM:
+            case VK_FORMAT_R8G8B8A8_SRGB:
+                return CaptureByteOrder::Rgba;
+            case VK_FORMAT_B8G8R8A8_UNORM:
+            case VK_FORMAT_B8G8R8A8_SRGB:
+                return CaptureByteOrder::Bgra;
+            case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+            case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+                // R occupies the least significant byte of the packed word.
+                if constexpr (std::endian::native == std::endian::little)
+                    return CaptureByteOrder::Rgba;
+                return std::nullopt;
+            default:
+                return std::nullopt;
+            }
+        }
 #ifdef _WIN32
         constexpr VkExternalMemoryHandleTypeFlagBits kExternalMemoryHandleType =
             VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
@@ -1474,12 +1496,13 @@ namespace lfs::vis {
         return true;
     }
 
-    bool VulkanContext::supportsOffscreenDepthCapture() const {
-        return depth_sampling_supported_ && swapchain_ != VK_NULL_HANDLE &&
-               (swapchain_format_ == VK_FORMAT_B8G8R8A8_UNORM ||
-                swapchain_format_ == VK_FORMAT_B8G8R8A8_SRGB ||
-                swapchain_format_ == VK_FORMAT_R8G8B8A8_UNORM ||
-                swapchain_format_ == VK_FORMAT_R8G8B8A8_SRGB);
+    bool VulkanContext::validateOffscreenDepthCapture() const {
+        if (!depth_sampling_supported_ || swapchain_ == VK_NULL_HANDLE || !captureByteOrder(swapchain_format_)) {
+            LOG_WARN("Camera effects cannot be exported with the current Vulkan configuration (format={}, depth sampling={})",
+                     vkFormatToString(swapchain_format_), depth_sampling_supported_);
+            return false;
+        }
+        return true;
     }
 
     void VulkanContext::discardOffscreenFrame() {
@@ -2002,13 +2025,8 @@ namespace lfs::vis {
                     : 0));
         }
 
-        const bool bgra =
-            swapchain_format_ == VK_FORMAT_B8G8R8A8_UNORM ||
-            swapchain_format_ == VK_FORMAT_B8G8R8A8_SRGB;
-        const bool rgba =
-            swapchain_format_ == VK_FORMAT_R8G8B8A8_UNORM ||
-            swapchain_format_ == VK_FORMAT_R8G8B8A8_SRGB;
-        if (!bgra && !rgba) {
+        const auto byte_order = captureByteOrder(swapchain_format_);
+        if (!byte_order) {
             return fail_capture(std::format("Full-window capture does not support swapchain format {}",
                                             vkFormatToString(swapchain_format_)));
         }
@@ -2175,7 +2193,7 @@ namespace lfs::vis {
         }
 
         const auto* src = static_cast<const std::uint8_t*>(mapped);
-        if (rgba) {
+        if (*byte_order == CaptureByteOrder::Rgba) {
             std::memcpy(capture.rgba.data(), src, capture.rgba.size());
         } else {
             for (std::size_t i = 0; i < capture.rgba.size(); i += 4) {
