@@ -2033,7 +2033,7 @@ Args:
         m.def("viewport_depth_of_field_eligible", [] { return withFocusViewport(false, [](vis::VisualizerImpl& viewer) {
                                                            const auto* const rendering = viewer.getRenderingManager();
                                                            const auto* const scene = viewer.getSceneManager();
-                                                           return rendering && scene && vis::RenderingManager::viewportDepthOfFieldEligible(rendering->getSettings());
+                                                           return rendering && scene && vis::RenderingManager::viewportDepthOfFieldEligible(rendering->getSettings(), scene);
                                                        }); }, "Return whether the current viewport mode supports depth of field.");
         m.def("viewport_focus_state", [] { return withFocusViewport(std::tuple{false, false, 0.0f}, [](vis::VisualizerImpl& viewer) {
                                                const auto* const input = viewer.getInputController();

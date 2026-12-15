@@ -224,8 +224,19 @@ namespace lfs::vis {
         viewportInterop().prepareFrame(context, isViewportResizeDeferring());
     }
 
-    bool RenderingManager::viewportDepthOfFieldEligible(const RenderSettings& s) {
-        return !s.orthographic && !s.equirectangular && !s.depth_view && !s.normal_view &&
+    bool RenderingManager::viewportDepthOfFieldTrainingBlocked(const SceneManager* scene) {
+        const auto* trainer = scene ? scene->getTrainerManager() : nullptr;
+        if (!trainer)
+            return false;
+        const auto state = trainer->getState();
+        return state == TrainingState::Starting || state == TrainingState::Running ||
+               state == TrainingState::Paused || state == TrainingState::Stopping ||
+               trainer->isCompletionPending();
+    }
+
+    bool RenderingManager::viewportDepthOfFieldEligible(const RenderSettings& s, const SceneManager* scene) {
+        return !viewportDepthOfFieldTrainingBlocked(scene) &&
+               !s.orthographic && !s.equirectangular && !s.depth_view && !s.normal_view &&
                !s.point_cloud_mode && !s.show_rings && !s.show_center_markers &&
                s.split_view_mode == SplitViewMode::Disabled &&
                sceneUpscalerBackendFromId(s.scene_upscaler).value_or(SceneUpscalerBackend::Native) == SceneUpscalerBackend::Native &&
@@ -233,8 +244,8 @@ namespace lfs::vis {
                lfs::rendering::isVkSplatBackend(s.raster_backend);
     }
 
-    bool RenderingManager::viewportDepthOfFieldActive(const RenderSettings& s) {
-        return s.depth_of_field && viewportDepthOfFieldEligible(s);
+    bool RenderingManager::viewportDepthOfFieldActive(const RenderSettings& s, const SceneManager* scene) {
+        return s.depth_of_field && viewportDepthOfFieldEligible(s, scene);
     }
 
     void RenderingManager::bindViewportInteropParams(VulkanViewportPassParams& params,

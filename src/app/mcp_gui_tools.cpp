@@ -492,7 +492,7 @@ namespace lfs::app {
             // Meshes are composited after the offscreen splat image. Read the
             // scene before viewport overlays whenever that pass contributes.
             const bool composed_scene = rendering_manager->hasVulkanMeshItems() ||
-                                        (vis::RenderingManager::viewportDepthOfFieldActive(rendering_manager->getSettings()) &&
+                                        (vis::RenderingManager::viewportDepthOfFieldActive(rendering_manager->getSettings(), viewer_impl->getSceneManager()) &&
                                          rendering_manager->getVulkanMeshFrame().dof_color_generation != 0);
             if (!composed_scene) {
                 if (auto image = rendering_manager->captureViewportImage(); image && image->is_valid())

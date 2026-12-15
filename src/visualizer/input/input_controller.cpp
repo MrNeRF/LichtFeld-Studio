@@ -999,7 +999,7 @@ namespace lfs::vis {
             const auto* const scene = services().sceneOrNull();
             return !vr_viewing && !op::operators().hasModalOperator() &&
                    rendering && scene &&
-                   RenderingManager::viewportDepthOfFieldActive(rendering->getSettings());
+                   RenderingManager::viewportDepthOfFieldActive(rendering->getSettings(), scene);
         }
     } // namespace
 
