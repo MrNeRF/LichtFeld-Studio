@@ -42,6 +42,7 @@
 #pragma pop_macro("PLATFORM")
 #include "input/input_controller.hpp"
 #include "io/exporter.hpp"
+#include "io/formats/sogs.hpp"
 #include "io/loader.hpp"
 #include "io/project_chapters.hpp"
 #include "io/project_container.hpp"
@@ -24159,6 +24160,151 @@ namespace lfs::vis {
         EXPECT_EQ(cancelled, 1);
         EXPECT_FALSE(viewer.hasPendingRenderWork());
         EXPECT_EQ(viewer.frame_state_.state(), FrameStateMachine::State::RendererDead);
+    }
+
+    class McpSogExportTest : public VisualizerImplResetTest {
+    protected:
+        using TaskManager = gui::AsyncTaskManager;
+
+        static std::stop_token exportStopToken(TaskManager& tasks) {
+            return tasks.export_state_.thread->get_stop_token();
+        }
+
+        static lfs::Status startExport(TaskManager& tasks, const std::filesystem::path& path,
+                                       std::future<std::string>& completion) {
+            std::promise<std::string> result;
+            completion = result.get_future();
+            return tasks.performMcpSogExport(path, {"source"}, 0, false,
+                                             [result = std::move(result)](std::string error) mutable {
+                                                 result.set_value(std::move(error));
+                                             });
+        }
+
+        struct EncoderGate {
+            explicit EncoderGate(const std::filesystem::path& path)
+                : logger(core::Logger::get()),
+                  previous_level(logger.level()) {
+                logger.set_level(core::LogLevel::Info);
+                // The encoder logs after opening the temporary archive and before checking cancellation.
+                handler = logger.add_log_handler(
+                    [state = state, message = "SOG write: " + core::path_to_utf8(path)](
+                        core::LogLevel, const core::SourceSite&, std::string_view text) {
+                        if (text != message)
+                            return;
+                        std::unique_lock lock(state->mutex);
+                        state->entered.release();
+                        state->changed.wait_for(lock, std::chrono::seconds(30), [&] { return state->resumed; });
+                    });
+            }
+
+            ~EncoderGate() {
+                resume();
+                logger.remove_log_handler(handler);
+                logger.set_level(previous_level);
+            }
+
+            bool waitUntilEntered() {
+                return state->entered.try_acquire_for(std::chrono::seconds(15));
+            }
+
+            void resume() {
+                {
+                    std::lock_guard lock(state->mutex);
+                    state->resumed = true;
+                }
+                state->changed.notify_one();
+            }
+
+        private:
+            struct State {
+                std::binary_semaphore entered{0};
+                std::mutex mutex;
+                std::condition_variable changed;
+                bool resumed = false;
+            };
+
+            std::shared_ptr<State> state = std::make_shared<State>();
+            core::Logger& logger;
+            core::LogLevel previous_level;
+            core::LogHandlerToken handler;
+        };
+    };
+
+    TEST_F(McpSogExportTest, ConsecutiveExportsPublishReadableArchives) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        VisualizerImpl viewer(projectOptions());
+        auto& tasks = viewer.getGuiManager()->asyncTasks();
+        ASSERT_NE(viewer.getSceneManager()->getScene().addSplat("source", lfs::test::licht::make_splat(32)),
+                  core::NULL_NODE);
+        const auto first = temporary_.path / "first.sog";
+        const auto second = temporary_.path / "second.sog";
+        for (const auto& path : {first, second}) {
+            std::future<std::string> completion;
+            ASSERT_TRUE(startExport(tasks, path, completion));
+            ASSERT_EQ(completion.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+            EXPECT_EQ(completion.get(), "");
+            EXPECT_TRUE(std::filesystem::is_regular_file(path));
+        }
+        for (const auto& path : {first, second}) {
+            auto archived = io::load_sog(path);
+            ASSERT_TRUE(archived);
+            EXPECT_EQ(archived->size(), 32);
+        }
+    }
+
+    TEST_F(McpSogExportTest, RejectsConcurrentExportAndCancelsActiveArchive) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        VisualizerImpl viewer(projectOptions());
+        auto& tasks = viewer.getGuiManager()->asyncTasks();
+        ASSERT_NE(viewer.getSceneManager()->getScene().addSplat("source", lfs::test::licht::make_splat(32)),
+                  core::NULL_NODE);
+        const auto output = temporary_.path / "exports";
+        ASSERT_TRUE(std::filesystem::create_directory(output));
+        const auto active = output / "active.sog";
+        EncoderGate gate(active);
+        std::future<std::string> completion;
+        ASSERT_TRUE(startExport(tasks, active, completion));
+        ASSERT_TRUE(gate.waitUntilEntered());
+        ASSERT_TRUE(tasks.isExporting());
+        std::future<std::string> rejected;
+        EXPECT_FALSE(startExport(tasks, output / "rejected.sog", rejected));
+        EXPECT_TRUE(tasks.isExporting());
+        tasks.cancelExport();
+        gate.resume();
+        ASSERT_EQ(completion.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+        EXPECT_FALSE(completion.get().empty());
+        EXPECT_TRUE(std::filesystem::is_empty(output));
+    }
+
+    TEST_F(McpSogExportTest, ShutdownCancelsAndDrainsActiveArchive) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        VisualizerImpl viewer(projectOptions());
+        auto& tasks = viewer.getGuiManager()->asyncTasks();
+        ASSERT_NE(viewer.getSceneManager()->getScene().addSplat("source", lfs::test::licht::make_splat(32)),
+                  core::NULL_NODE);
+        const auto output = temporary_.path / "exports";
+        ASSERT_TRUE(std::filesystem::create_directory(output));
+        const auto path = output / "shutdown.sog";
+        EncoderGate gate(path);
+        std::future<std::string> completion;
+        ASSERT_TRUE(startExport(tasks, path, completion));
+        ASSERT_TRUE(gate.waitUntilEntered());
+        ASSERT_TRUE(tasks.isExporting());
+        std::stop_callback unblock_encoder(exportStopToken(tasks), [&] { gate.resume(); });
+        bool shutdown_callback_called = false;
+        viewer.setShutdownRequestedCallback([&] {
+            shutdown_callback_called = true;
+            EXPECT_EQ(completion.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+        });
+        viewer.beginShutdown();
+        viewer.setShutdownRequestedCallback({});
+        EXPECT_TRUE(shutdown_callback_called);
+        ASSERT_EQ(completion.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+        EXPECT_FALSE(completion.get().empty());
+        EXPECT_TRUE(std::filesystem::is_empty(output));
     }
 
     TEST_F(VisualizerImplResetTest, AprilTagJobRequestOwnsCompletionAcrossRestart) {

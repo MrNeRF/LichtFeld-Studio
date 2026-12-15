@@ -52,6 +52,7 @@ namespace lfs::core {
 
 namespace lfs::vis {
     class VisualizerImpl;
+    class McpSogExportTest;
     class VisualizerImplResetTest_ImportWorkerFailureSettlesFailed_Test;
 
     namespace gui {
@@ -330,6 +331,7 @@ namespace lfs::vis {
             std::mutex external_preview_retirement_mutex_;
             std::vector<std::shared_ptr<ExternalPreviewUpdate>> external_preview_retired_;
             friend class CollisionJobsTest;
+            friend class lfs::vis::McpSogExportTest;
             bool import_cancel_pending_ = false;
             bool importWorkersFinished() const;
             friend class lfs::vis::VisualizerImplResetTest_ImportWorkerFailureSettlesFailed_Test;
