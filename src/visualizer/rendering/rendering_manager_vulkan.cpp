@@ -4813,6 +4813,7 @@ namespace lfs::vis {
                                     viewportDepthOfFieldActive(frame_settings, scene_manager);
             if (dof_active && !request.gut) {
                 request.require_exact_depth = true;
+                request.exact_depth_sample_mask.clear();
             }
             std::vector<std::uint32_t> lod_touched_chunks;
             if (lfs::rendering::isVkSplatBackend(request.raster_backend) &&

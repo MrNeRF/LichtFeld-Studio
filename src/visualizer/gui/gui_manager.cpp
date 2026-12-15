@@ -6668,6 +6668,7 @@ namespace lfs::vis::gui {
             params.scene_upscaler = sceneUpscalerBackendFromId(settings.scene_upscaler)
                                         .value_or(SceneUpscalerBackend::Native);
             const auto* const scene = viewer_->getSceneManager();
+            params.camera_dof_enabled = settings.depth_of_field;
             if (!export_locked && scene &&
                 RenderingManager::viewportDepthOfFieldActive(settings, scene)) {
                 params.camera_dof = {settings.focusDistanceForView(viewer_->getViewport().getViewMatrix()),

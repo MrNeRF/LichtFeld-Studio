@@ -465,6 +465,8 @@ namespace lfs::python {
                 return nb::cast(store.render_settings_generation.get());
             if (field == "viewport_toolbar_generation")
                 return nb::cast(store.viewport_toolbar_generation.get());
+            if (field == "viewport_focus_generation")
+                return nb::cast(store.viewport_focus_generation.get());
             throw_unknown_field(field);
         }
 
@@ -542,6 +544,8 @@ namespace lfs::python {
                 return subscribe_observable(store.render_settings_generation, std::move(callback));
             if (field == "viewport_toolbar_generation")
                 return subscribe_observable(store.viewport_toolbar_generation, std::move(callback));
+            if (field == "viewport_focus_generation")
+                return subscribe_observable(store.viewport_focus_generation, std::move(callback));
             throw_unknown_field(field);
         }
 

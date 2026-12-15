@@ -28,6 +28,7 @@
 #include "rendering/rendering_manager.hpp"
 #include "scene/scene_manager.hpp"
 #include "tools/tool_base.hpp"
+#include "visualizer/app_store.hpp"
 #include "visualizer/visualizer.hpp"
 #include <algorithm>
 #include <array>
@@ -169,6 +170,34 @@ namespace lfs::vis {
                 1.0f);
         }
     } // namespace
+
+    TEST_F(InputControllerFocusTest, FocusPickPublishesCancellationOnEscapeAndFocusLoss) {
+        SceneManager scene_manager;
+        scene_manager.getScene().addMesh("mesh", lfs::test::licht::make_triangle_mesh());
+        services().set(&scene_manager);
+        RenderingManager rendering;
+        services().set(&rendering);
+        auto settings = rendering.getSettings();
+        settings.depth_of_field = true;
+        rendering.updateSettings(settings);
+        Viewport viewport(200, 200);
+        InputController controller(nullptr, viewport);
+        const auto& generation = app_store().viewport_focus_generation;
+
+        auto before = generation.get();
+        ASSERT_TRUE(controller.beginFocusPick());
+        EXPECT_GT(generation.get(), before);
+        before = generation.get();
+        controller.handleKey(input::KEY_ESCAPE, input::ACTION_PRESS, input::MODIFIER_NONE);
+        EXPECT_FALSE(controller.focusPickPending());
+        EXPECT_GT(generation.get(), before);
+
+        ASSERT_TRUE(controller.beginFocusPick());
+        before = generation.get();
+        controller.onWindowFocusLost();
+        EXPECT_FALSE(controller.focusPickPending());
+        EXPECT_GT(generation.get(), before);
+    }
 
     TEST_F(InputControllerFocusTest, DroppedTemporalFolderOpensDatasetImport) {
         lfs::test::licht::TemporaryDirectory directory;

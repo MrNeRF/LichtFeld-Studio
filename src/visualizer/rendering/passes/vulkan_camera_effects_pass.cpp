@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "vulkan_camera_effects_pass.hpp"
+#include "diagnostics/vram_profiler.hpp"
 #include "rendering/render_constants.hpp"
 #include "vulkan_depth_blit_pass.hpp"
 #include "window/vulkan_result.hpp"
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <format>
 
 namespace lfs::vis {
     namespace {
@@ -89,7 +91,9 @@ namespace lfs::vis {
     }
 
     bool VulkanCameraEffectsPass::prepareColor(Slot& slot, VkExtent2D extent) {
-        if (slot.view != VK_NULL_HANDLE && slot.extent.width >= extent.width && slot.extent.height >= extent.height)
+        const auto format = context_->swapchainFormat();
+        if (slot.view != VK_NULL_HANDLE && slot.format == format &&
+            slot.extent.width >= extent.width && slot.extent.height >= extent.height)
             return true;
         // The viewport waits for this frame slot before recording. Other slots
         // have their own image and descriptor set.
@@ -102,7 +106,7 @@ namespace lfs::vis {
 
         VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         image.imageType = VK_IMAGE_TYPE_2D;
-        image.format = context_->swapchainFormat();
+        image.format = format;
         image.extent = {slot.extent.width, slot.extent.height, 1};
         image.mipLevels = 1;
         image.arrayLayers = 1;
@@ -111,7 +115,8 @@ namespace lfs::vis {
         image.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         VmaAllocationCreateInfo alloc{};
         alloc.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-        if (!vk_try_bool(vmaCreateImage(context_->allocator(), &image, &alloc, &slot.color, &slot.allocation, nullptr),
+        VmaAllocationInfo allocation_info{};
+        if (!vk_try_bool(vmaCreateImage(context_->allocator(), &image, &alloc, &slot.color, &slot.allocation, &allocation_info),
                          "vmaCreateImage", std::format("Camera scene copy {}×{}", slot.extent.width, slot.extent.height)))
             return false;
 
@@ -125,6 +130,14 @@ namespace lfs::vis {
             destroyColor(slot);
             return false;
         }
+        slot.format = format;
+        const auto label = std::format("camera.scene_copy[{}]", &slot - slots_.data());
+        context_->setDebugObjectNamef(VK_OBJECT_TYPE_IMAGE, slot.color, "{}", label);
+        context_->setDebugObjectNamef(VK_OBJECT_TYPE_IMAGE_VIEW, slot.view, "{}.view", label);
+        vmaSetAllocationName(context_->allocator(), slot.allocation, label.c_str());
+        lfs::diagnostics::VramProfiler::instance().recordCurrentBytes(
+            "vulkan.camera.scene_copy", std::format("{}@{}", label, static_cast<const void*>(this)),
+            static_cast<std::size_t>(allocation_info.size));
         return true;
     }
 
@@ -135,6 +148,7 @@ namespace lfs::vis {
         if (!context.hasActiveFrame() || frame.command_buffer == VK_NULL_HANDLE ||
             frame.swapchain_image == VK_NULL_HANDLE || frame.swapchain_image_view == VK_NULL_HANDLE ||
             frame.depth_stencil_image_view == VK_NULL_HANDLE || frame.extent.width == 0 || frame.extent.height == 0 ||
+            rect.extent.width == 0 || rect.extent.height == 0 ||
             dof.focus_distance <= 0.0f ||
             !std::isfinite(dof.focus_distance) || !std::isfinite(dof.pupil_radius) ||
             !std::isfinite(dof.focal_length_mm) || dof.pupil_radius <= 0.0f || dof.focal_length_mm <= 0.0f)
@@ -229,11 +243,22 @@ namespace lfs::vis {
             LOG_ERROR("Unable to resume Vulkan rendering after depth of field: {}", context.lastError());
     }
 
+    void VulkanCameraEffectsPass::releaseFrameColor(const std::size_t frame_slot) {
+        if (frame_slot < slots_.size() && slots_[frame_slot].color != VK_NULL_HANDLE)
+            destroyColor(slots_[frame_slot]);
+    }
+
     void VulkanCameraEffectsPass::destroyColor(Slot& slot) {
         if (slot.view != VK_NULL_HANDLE)
             vkDestroyImageView(context_->device(), slot.view, nullptr);
-        if (slot.color != VK_NULL_HANDLE)
+        if (slot.color != VK_NULL_HANDLE) {
+            if (slot.format != VK_FORMAT_UNDEFINED) {
+                lfs::diagnostics::VramProfiler::instance().recordCurrentBytes(
+                    "vulkan.camera.scene_copy",
+                    std::format("camera.scene_copy[{}]@{}", &slot - slots_.data(), static_cast<const void*>(this)), 0);
+            }
             vmaDestroyImage(context_->allocator(), slot.color, slot.allocation);
+        }
         const auto descriptors = slot.descriptors;
         slot = {};
         slot.descriptors = descriptors;

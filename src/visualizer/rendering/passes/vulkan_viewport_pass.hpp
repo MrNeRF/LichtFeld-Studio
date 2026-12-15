@@ -191,6 +191,7 @@ namespace lfs::vis {
         std::vector<VulkanMeshDrawItem> mesh_items;
         std::vector<VulkanMeshViewportPanel> mesh_panels;
         CameraDepthOfField camera_dof;
+        bool camera_dof_enabled = false;
         bool camera_dof_depth_ready = false;
         const VulkanContext::Frame* camera_effects_frame = nullptr;
         [[nodiscard]] bool needsComposedSceneCapture() const {

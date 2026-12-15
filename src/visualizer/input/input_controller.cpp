@@ -531,7 +531,7 @@ namespace lfs::vis {
             }
         });
         scene_cleared_handler_id_ = state::SceneCleared::when([this](const auto&) {
-            focus_pick_pending_ = false;
+            setFocusPickPending(false);
             suspendGamepadNavigation();
             clearViewportDragState();
             clearWasdMomentumViewport();
@@ -540,7 +540,7 @@ namespace lfs::vis {
             resetSplitPanelFocus();
         });
         scene_loaded_handler_id_ = state::SceneLoaded::when([this](const auto&) {
-            focus_pick_pending_ = false;
+            setFocusPickPending(false);
             suspendGamepadNavigation();
             clearViewportDragState();
             clearWasdMomentumViewport();
@@ -883,7 +883,7 @@ namespace lfs::vis {
     }
 
     void InputController::onWindowFocusLost() {
-        focus_pick_pending_ = false;
+        setFocusPickPending(false);
         focus_pick_consumed_press_ = false;
         pauseGamepadNavigation();
         if (current_cursor_ != CursorType::Default) {
@@ -1003,9 +1003,30 @@ namespace lfs::vis {
         }
     } // namespace
 
+    void InputController::setFocusPickPending(const bool pending) {
+        if (std::exchange(focus_pick_pending_, pending) != pending)
+            publishFocusDisplayChange();
+    }
+
+    void InputController::publishFocusDisplayChange() {
+        auto& generation = app_store().viewport_focus_generation;
+        generation.set(generation.get() + 1);
+    }
+
+    void InputController::updateLockedFocusDisplay() {
+        const auto view = viewport_.getViewMatrix();
+        if (std::exchange(last_focus_view_, view) == view)
+            return;
+        if (const auto* rendering = services().renderingOrNull()) {
+            const auto settings = rendering->getSettings();
+            if (settings.depth_of_field && settings.focus_point_locked)
+                publishFocusDisplayChange();
+        }
+    }
+
     // Core handlers
     bool InputController::beginFocusPick() {
-        focus_pick_pending_ = canPickFocusPoint(vr_viewing_);
+        setFocusPickPending(canPickFocusPoint(vr_viewing_));
         if (focus_pick_pending_)
             services().renderingOrNull()->markDirty(DirtyFlag::OVERLAY, FrameReason::Overlay);
         return focus_pick_pending_;
@@ -1041,11 +1062,13 @@ namespace lfs::vis {
             return;
         if (focus_pick_pending_ && is_left_button && action == input::ACTION_PRESS &&
             input_router_ && input_router_->pointerTarget(x, y) == input::InputTarget::Viewport &&
-            isInViewport(x, y) && beginFocusPick()) {
+            isInViewport(x, y) && canPickFocusPoint(vr_viewing_)) {
             auto* const rendering = services().renderingOrNull();
             auto* const scene = services().sceneOrNull();
             focus_pick_consumed_press_ = true;
-            auto point = unprojectScreenPoint(x, y, std::numeric_limits<float>::quiet_NaN(), true);
+            auto point = scene->hasVisibleSplatModelForRendering()
+                             ? unprojectScreenPoint(x, y, std::numeric_limits<float>::quiet_NaN(), true)
+                             : glm::vec3(Viewport::INVALID_WORLD_POS);
             if (rendering->hasVulkanMeshItems()) {
                 const auto [origin, direction] = computePickRay(x, y);
                 if (const auto mesh = scene->pickMeshPointByRay(origin, direction);
@@ -1059,7 +1082,7 @@ namespace lfs::vis {
                 settings.focus_point_locked = true;
                 settings.focus_point = point;
                 rendering->updateSettings(settings, DirtyFlag::OVERLAY);
-                focus_pick_pending_ = false;
+                setFocusPickPending(false);
                 if (viewer_)
                     viewer_->projectMarkSessionChapterCommitted("VIEW");
             }
@@ -2128,7 +2151,7 @@ namespace lfs::vis {
         }
         if (action == input::ACTION_PRESS && logical_key == input::KEY_ESCAPE && focus_pick_pending_) {
             const bool consume_escape = canPickFocusPoint(vr_viewing_);
-            focus_pick_pending_ = false;
+            setFocusPickPending(false);
             if (consume_escape)
                 return;
         }
@@ -3129,7 +3152,7 @@ namespace lfs::vis {
 
     void InputController::update(float delta_time) {
         if (focus_pick_pending_ && !canPickFocusPoint(vr_viewing_))
-            focus_pick_pending_ = false;
+            setFocusPickPending(false);
         if (vr_viewing_)
             return;
         updateCameraBrowseRepeat();
@@ -3253,6 +3276,7 @@ namespace lfs::vis {
 
         if (updateGamepadNavigation(delta_time)) {
             checkCameraMovementTimeout();
+            updateLockedFocusDisplay();
             return;
         }
 
@@ -3455,6 +3479,8 @@ namespace lfs::vis {
 
         // Check if camera movement has timed out and should resume training
         checkCameraMovementTimeout();
+
+        updateLockedFocusDisplay();
     }
 
     void InputController::handleFileDrop(const std::vector<std::string>& paths) {

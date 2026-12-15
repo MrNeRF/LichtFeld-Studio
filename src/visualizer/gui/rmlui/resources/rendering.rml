@@ -40,7 +40,7 @@
     </div>
     <div class="section-header text-accent" id="hdr-depth-of-field" data-if="depth_of_field &amp;&amp; dof_eligible" data-event-click="toggle_section('depth_of_field')">
       <span class="section-arrow text-accent" id="arrow-depth-of-field">▶</span>
-      <span class="text-accent">{{label_depth_of_field}}</span>
+      <span class="text-accent">{{label_hdr_depth_of_field}}</span>
     </div>
     <div class="section-content collapsed" id="sec-depth-of-field" data-if="depth_of_field &amp;&amp; dof_eligible">
       <div>

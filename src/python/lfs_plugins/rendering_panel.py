@@ -431,6 +431,9 @@ class RenderingPanel(Panel):
             RuntimeState.pivot_mode,
             RuntimeState.language_generation,
             RuntimeState.viewport_toolbar_generation,
+            RuntimeState.viewport_focus_generation,
+            RuntimeState.training_state,
+            RuntimeState.training_running,
         )
         self._reactive_binding.set_handle(self._handle).watch(*native_signals)
         self._reactive_binding.watch(RuntimeState.render_settings_generation, dirty="*")
@@ -583,6 +586,7 @@ class RenderingPanel(Panel):
 
         model.bind_func("label_hdr_quality", lambda: tr("rendering_panel.section_quality"))
         model.bind_func("label_hdr_environment", lambda: tr("rendering_panel.section_environment"))
+        model.bind_func("label_hdr_depth_of_field", lambda: tr("main_panel.depth_of_field"))
         model.bind_func("label_hdr_advanced", lambda: tr("rendering_panel.advanced"))
         model.bind_func("label_hdr_viewport",
                          lambda: _tr_fallback("rendering_panel.section_viewport", "Viewport & Guides"))

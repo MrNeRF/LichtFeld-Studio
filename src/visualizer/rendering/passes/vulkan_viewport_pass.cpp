@@ -2953,6 +2953,8 @@ namespace lfs::vis {
         void record(VkCommandBuffer command_buffer,
                     const VkExtent2D extent,
                     const VulkanViewportPassParams& params) {
+            if (params.camera_effects_frame && !params.camera_dof_enabled)
+                camera_effects_pass.releaseFrameColor(params.frame_slot);
             auto& frame = resourcesForFrame(params.frame_slot);
             const FramebufferRect rect = toFramebufferRect(params, extent);
             if (rect.width == 0 || rect.height == 0 || quad_buffer == VK_NULL_HANDLE) {

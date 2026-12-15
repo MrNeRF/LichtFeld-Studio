@@ -96,7 +96,20 @@ assert not lf.begin_viewport_focus_pick()
     # The disabled capture can use the splat-only image. For sharpness
     # compare two focus distances through the same composed capture path.
     initial_capture = _image(endpoint)
-    _editor(endpoint, "lf.get_render_settings().depth_of_field = True")
+    response = _tool(endpoint, "render_settings_set", {
+        "depth_of_field": True,
+        "focus_distance": 2.0,
+        "aperture_fstop": 1.4,
+        "lens_scene_units_per_meter": 5.0,
+        "show_focus_point": False,
+    })
+    assert response["success"], response
+    settings = _tool(endpoint, "render_settings_get")["settings"]
+    assert settings["depth_of_field"]
+    assert settings["focus_distance"] == pytest.approx(2.0)
+    assert settings["aperture_fstop"] == pytest.approx(1.4)
+    assert settings["lens_scene_units_per_meter"] == pytest.approx(5.0)
+    assert not settings["show_focus_point"]
     focused_capture = _image(endpoint)
     assert _difference(focused_capture, _image(endpoint)) == 0
     _editor(endpoint, "lf.get_render_settings().focus_distance = 0.6")

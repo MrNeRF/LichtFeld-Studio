@@ -297,6 +297,9 @@ namespace lfs::vis {
         void updateCameraSpeed(bool increase);
         void updateZoomSpeed(bool increase);
         void publishCameraMove(Viewport* target_viewport = nullptr);
+        void setFocusPickPending(bool pending);
+        static void publishFocusDisplayChange();
+        void updateLockedFocusDisplay();
         bool isNearSplitter(double x, double y) const;
         void refreshSplitDividerCache() const;
         int getModifierKeys() const;
@@ -349,6 +352,7 @@ namespace lfs::vis {
         Visualizer* viewer_ = nullptr;
 
         bool focus_pick_pending_ = false;
+        glm::mat4 last_focus_view_{1.0f};
         bool focus_pick_consumed_press_ = false;
 
         // Viewport bounds for focus detection

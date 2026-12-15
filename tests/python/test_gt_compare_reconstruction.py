@@ -117,6 +117,7 @@ lf.get_scene().add_splat('dof-extra', geometry.means_raw, geometry.sh0_raw, geom
                          geometry.scaling_raw, geometry.rotation_raw, geometry.opacity_raw,
                          geometry.active_sh_degree, geometry.scene_scale)
 original_optics = (s.aperture_fstop, s.focus_distance, s.lens_scene_units_per_meter, s.raster_backend)
+original_frustums = s.show_camera_frustums
 s.raster_backend = "3dgut"
 lf.set_node_visibility('synthetic', True)
 lf.select_node('synthetic')
@@ -132,6 +133,22 @@ s.depth_of_field = False
         _python(endpoint, "s.depth_of_field = True")
         blurred = viewport_image(endpoint, tmp_path, "dataset-blur", require_green=False)
         assert ImageChops.difference(sharp, blurred).getbbox() is not None
+
+        # 3DGS also needs full exact depth when the frustum overlay requests
+        # exact depth only at its sample pixels.
+        _python(endpoint, """s.raster_backend = "3dgs"
+s.show_camera_frustums = True
+lf.set_camera((0.23, -0.17, 6), (0.23, -0.17, 0))
+s.focus_distance = 6.0
+""")
+        focused_frustums = viewport_image(endpoint, tmp_path, "frustums-focused", require_green=False)
+        _python(endpoint, "s.focus_distance = 0.6")
+        blurred_frustums = viewport_image(endpoint, tmp_path, "frustums-blurred", require_green=False)
+        assert ImageChops.difference(focused_frustums, blurred_frustums).getbbox() is not None
+        _python(endpoint, """s.show_camera_frustums = original_frustums
+s.raster_backend = "3dgut"
+lf.set_camera((0.23, -0.17, 2), (0.23, -0.17, 0))
+""")
 
         _python(endpoint, """s.point_cloud_mode = True
 assert not lf.viewport_depth_of_field_eligible()
@@ -168,6 +185,7 @@ lf.set_node_visibility('PointCloud', True)
 lf.set_node_visibility('synthetic', True)
 if "original_optics" in globals():
     s.aperture_fstop, s.focus_distance, s.lens_scene_units_per_meter, s.raster_backend = original_optics
+    s.show_camera_frustums = original_frustums
 lf.ui.go_to_camera_view(0)
 if not lf.ui.is_gt_comparison_active():
     lf.ui.toggle_gt_comparison()

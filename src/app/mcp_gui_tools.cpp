@@ -491,9 +491,11 @@ namespace lfs::app {
 
             // Meshes are composited after the offscreen splat image. Read the
             // scene before viewport overlays whenever that pass contributes.
-            const bool composed_scene = rendering_manager->hasVulkanMeshItems() ||
-                                        (vis::RenderingManager::viewportDepthOfFieldActive(rendering_manager->getSettings(), viewer_impl->getSceneManager()) &&
-                                         rendering_manager->getVulkanMeshFrame().dof_color_generation != 0);
+            const auto* gui = viewer_impl->getGuiManager();
+            const bool composed_scene = (!gui || !gui->isViewportExportLocked()) &&
+                                        (rendering_manager->hasVulkanMeshItems() ||
+                                         (vis::RenderingManager::viewportDepthOfFieldActive(rendering_manager->getSettings(), viewer_impl->getSceneManager()) &&
+                                          rendering_manager->getVulkanMeshFrame().dof_color_generation != 0));
             if (!composed_scene) {
                 if (auto image = rendering_manager->captureViewportImage(); image && image->is_valid())
                     return mcp::encode_render_tensor_to_base64(*image, width, height);
@@ -1034,6 +1036,11 @@ namespace lfs::app {
                 {"success", true},
                 {"settings", {
                                  {"focal_length_mm", settings.focal_length_mm},
+                                 {"depth_of_field", settings.depth_of_field},
+                                 {"focus_distance", settings.focus_distance},
+                                 {"aperture_fstop", settings.aperture_fstop},
+                                 {"lens_scene_units_per_meter", settings.lens_scene_units_per_meter},
+                                 {"show_focus_point", settings.show_focus_point},
                                  {"scaling_modifier", settings.scaling_modifier},
                                  {"antialiasing", settings.antialiasing},
                                  {"mip_filter", settings.mip_filter},
@@ -1229,6 +1236,11 @@ namespace lfs::app {
             };
 
             set_float("focal_length_mm", settings.focal_length_mm);
+            set_bool("depth_of_field", settings.depth_of_field);
+            set_float("focus_distance", settings.focus_distance);
+            set_float("aperture_fstop", settings.aperture_fstop);
+            set_float("lens_scene_units_per_meter", settings.lens_scene_units_per_meter);
+            set_bool("show_focus_point", settings.show_focus_point);
             set_float("scaling_modifier", settings.scaling_modifier);
             set_bool("antialiasing", settings.antialiasing);
             set_bool("mip_filter", settings.mip_filter);
@@ -3753,6 +3765,11 @@ namespace lfs::app {
                     .type = "object",
                     .properties = json{
                         {"focal_length_mm", json{{"type", "number"}}},
+                        {"depth_of_field", json{{"type", "boolean"}}},
+                        {"focus_distance", json{{"type", "number"}}},
+                        {"aperture_fstop", json{{"type", "number"}}},
+                        {"lens_scene_units_per_meter", json{{"type", "number"}}},
+                        {"show_focus_point", json{{"type", "boolean"}}},
                         {"render_scale", json{{"type", "number"}}},
                         {"scene_upscaler", json{{"type", "string"}, {"enum", scene_upscaler_backend_enum}}},
                         {"scene_upscaler_preset", json{{"type", "string"}, {"enum", scene_upscaler_preset_enum}}},

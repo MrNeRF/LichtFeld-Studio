@@ -31,6 +31,8 @@ namespace lfs::vis {
         void record(VulkanContext&, const VulkanContext::Frame&, VkRect2D, CameraDepthOfField,
                     const VulkanDepthBlitParams&, VkImageView splat_depth,
                     const CreatePipeline&);
+        // The acquired frame slot has finished its previous GPU submission.
+        void releaseFrameColor(std::size_t frame_slot);
         // The viewport owner retires its outstanding frame submissions first.
         void shutdown();
 
@@ -40,6 +42,7 @@ namespace lfs::vis {
             VkImageView view = VK_NULL_HANDLE;
             VmaAllocation allocation = VK_NULL_HANDLE;
             VkExtent2D extent{};
+            VkFormat format = VK_FORMAT_UNDEFINED;
             VkDescriptorSet descriptors = VK_NULL_HANDLE;
             bool initialized = false;
         };

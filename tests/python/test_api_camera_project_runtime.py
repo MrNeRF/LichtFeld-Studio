@@ -241,6 +241,24 @@ assert not lf.viewport_focus_state()[0]
 locked, pending, distance = lf.viewport_focus_state()
 assert locked and not pending and abs(distance - 2) < 0.01
 """)
+    _editor(camera_runtime, """from lfs_plugins.ui.store import RuntimeState
+generation = RuntimeState.viewport_focus_generation.value
+assert lf.begin_viewport_focus_pick()
+assert lf.viewport_focus_state()[1]
+assert RuntimeState.viewport_focus_generation.value > generation
+generation = RuntimeState.viewport_focus_generation.value
+lf.get_render_settings().point_cloud_mode = True
+""")
+    _editor(camera_runtime, """assert not lf.viewport_focus_state()[1]
+assert RuntimeState.viewport_focus_generation.value > generation
+lf.get_render_settings().point_cloud_mode = False
+generation = RuntimeState.viewport_focus_generation.value
+lf.set_camera((0, 0, 3), (0, 0, 0))
+""")
+    _editor(camera_runtime, """assert abs(lf.viewport_focus_state()[2] - 3) < 0.01
+assert RuntimeState.viewport_focus_generation.value > generation
+lf.set_camera((0, 0, 2), (0, 0, 0))
+""")
     round_trip = tmp_path / "picked-round-trip.licht"
     assert _tool(camera_runtime, "project_save_as", {"path": str(round_trip)}).get("success", True)
     _editor(camera_runtime, "assert lf.release_viewport_focus_point()")
