@@ -91,7 +91,7 @@ def comparison(tmp_path_factory):
 def test_depth_of_field_leaves_ground_truth_comparison_unchanged(comparison, tmp_path):
     from PIL import ImageChops
 
-    from viewer_mesh_test_support import viewport_image
+    from viewer_mesh_test_support import MESH_CODE, viewport_image
     endpoint = comparison
     _python(endpoint, "lf.get_render_settings().depth_of_field = False")
     before = _image(endpoint)
@@ -134,15 +134,28 @@ assert not lf.begin_viewport_focus_pick()
 s.point_cloud_mode = False
 lf.get_scene().remove_node('dof-extra')
 lf.set_node_visibility('synthetic', False)
+assert not lf.viewport_depth_of_field_eligible()
+assert not lf.begin_viewport_focus_pick()
 """)
         points = _image(endpoint)
         _python(endpoint, "s.depth_of_field = False")
         assert ImageChops.difference(points, _image(endpoint)).getbbox() is None
+
+        _python(endpoint, MESH_CODE)
+        _python(endpoint, """s.depth_of_field = True
+assert lf.viewport_depth_of_field_eligible()
+assert lf.begin_viewport_focus_pick()
+lf.set_node_visibility('QA_mesh', False)
+assert not lf.viewport_depth_of_field_eligible()
+assert not lf.begin_viewport_focus_pick()
+""")
     finally:
         _python(endpoint, """lf.get_render_settings().depth_of_field = False
 lf.get_render_settings().point_cloud_mode = False
 if any(node.name == 'dof-extra' for node in lf.get_scene().get_nodes()):
     lf.get_scene().remove_node('dof-extra')
+if any(node.name == 'QA_mesh' for node in lf.get_scene().get_nodes()):
+    lf.get_scene().remove_node('QA_mesh')
 lf.set_node_visibility('synthetic', True)
 if "original_optics" in globals():
     s.aperture_fstop, s.focus_distance, s.lens_scene_units_per_meter, s.raster_backend = original_optics

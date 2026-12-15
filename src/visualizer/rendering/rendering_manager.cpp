@@ -235,13 +235,18 @@ namespace lfs::vis {
     }
 
     bool RenderingManager::viewportDepthOfFieldEligible(const RenderSettings& s, const SceneManager* scene) {
-        return !viewportDepthOfFieldTrainingBlocked(scene) &&
-               !s.orthographic && !s.equirectangular && !s.depth_view && !s.normal_view &&
-               !s.point_cloud_mode && !s.show_rings && !s.show_center_markers &&
-               s.split_view_mode == SplitViewMode::Disabled &&
-               sceneUpscalerBackendFromId(s.scene_upscaler).value_or(SceneUpscalerBackend::Native) == SceneUpscalerBackend::Native &&
-               s.transparency_mode == lfs::rendering::GaussianTransparencyMode::AlphaBlend &&
-               lfs::rendering::isVkSplatBackend(s.raster_backend);
+        if (!scene || viewportDepthOfFieldTrainingBlocked(scene) ||
+            s.orthographic || s.equirectangular || s.depth_view || s.normal_view ||
+            s.point_cloud_mode || s.show_rings || s.show_center_markers ||
+            s.split_view_mode != SplitViewMode::Disabled ||
+            sceneUpscalerBackendFromId(s.scene_upscaler).value_or(SceneUpscalerBackend::Native) != SceneUpscalerBackend::Native ||
+            s.transparency_mode != lfs::rendering::GaussianTransparencyMode::AlphaBlend ||
+            !lfs::rendering::isVkSplatBackend(s.raster_backend)) {
+            return false;
+        }
+
+        const auto& graph = scene->getScene();
+        return !graph.getVisibleSplatNodeSlots().empty() || !graph.getVisibleMeshes().empty();
     }
 
     bool RenderingManager::viewportDepthOfFieldActive(const RenderSettings& s, const SceneManager* scene) {
