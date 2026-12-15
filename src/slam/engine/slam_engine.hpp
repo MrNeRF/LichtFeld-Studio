@@ -119,6 +119,26 @@ namespace lfs::slam::engine {
         // Update the active camera model (e.g., after post-SLAM rig refinement) and re-unproject KF bearings.
         void updateCameraModel(const CameraModel& camera);
 
+        // Optional neural global place descriptor + metric depth prior callback (DA3METRIC-LARGE).
+        // Invoked on the tracking thread only when creating a keyframe (`need_depth=true`)
+        // or relocalizing while lost (`need_depth=false`).
+        struct NeuralPriorOutput {
+            PlaceDatabase::NeuralSignature place_desc{};
+            bool has_place = false;
+            int depth_w = 0;
+            int depth_h = 0;
+            float canonical_to_metric = 1.0f;
+            int encoder_width = 0, encoder_height = 0;
+            std::vector<float> depth_m; // [depth_h * depth_w] metric depth in meters (0 = invalid/edge).
+        };
+        using NeuralPlaceFn = std::function<bool(uint64_t frame_id, bool need_depth, NeuralPriorOutput& out)>;
+        [[nodiscard]] bool needsInitializerImage(uint64_t id) const {
+            return (status_ == TrackingStatus::Initializing && initializer_.hasReference() &&
+                    initializer_.referenceFrame().frame_id == id) ||
+                   (submap_initializer_.hasReference() && submap_initializer_.referenceFrame().frame_id == id);
+        }
+        void setNeuralPlaceCallback(NeuralPlaceFn fn) { neural_place_fn_ = std::move(fn); }
+
         // Stop background threads immediately.
         void stopWorkers();
 
@@ -185,6 +205,8 @@ namespace lfs::slam::engine {
         void mappingLoop();
         void processKeyframeMapping(uint32_t kf_id);
         void triangulateWithNeighbors(uint32_t kf_id);
+        void seedMonocularDepthLandmarks(uint32_t kf_id);
+        void applyNeuralPriorToKeyframe(Keyframe& kf, const NeuralPriorOutput& prior) const;
         void fuseWithNeighbors(uint32_t kf_id);
         void runLocalBA(uint32_t kf_id);
         void runLiveGpsGlobalBA();
@@ -233,6 +255,7 @@ namespace lfs::slam::engine {
 
         SlamMap map_;
         Initializer initializer_;
+        Initializer submap_initializer_;
 
         TrackingStatus status_ = TrackingStatus::Initializing;
         FrameData curr_frame_;
@@ -354,6 +377,10 @@ namespace lfs::slam::engine {
         CachedGimbalAnchor live_gimbal_anchor_;
         bool early_mono_calibrated_ = false;
         int early_mono_calib_passes_ = 0;
+        double early_mono_initial_fx_ = 0.0;
+        std::unordered_set<uint32_t> atlas_submap_roots_;
+        NeuralPlaceFn neural_place_fn_;
+        std::atomic<bool> mono_metric_scale_initialized_{false};
         std::atomic<bool> early_vi_rescaled_{false};
         size_t next_early_vi_kf_attempt_ = 25;
         std::atomic<bool> early_stereo_scale_confirmed_{false};
@@ -381,6 +408,12 @@ namespace lfs::slam::engine {
     };
 
     namespace detail {
+        [[nodiscard]] double fixedDepthScale(double measured, double relative_mad, double gauge);
+        [[nodiscard]] std::vector<uint32_t> recoveryCandidates(
+            const std::vector<PlaceDatabase::Candidate>& neural, const std::vector<PlaceDatabase::Candidate>& visual,
+            const std::vector<uint32_t>& recent);
+        [[nodiscard]] std::vector<int> spatialDepthSeeds(const std::array<int, 80>& cells, size_t budget);
+
         struct LoopScaleInterval {
             int lo_idx = 0;
             int hi_idx = 0;

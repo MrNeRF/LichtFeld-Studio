@@ -1101,6 +1101,7 @@ namespace lfs::app {
             slam_options.video = capture_path;
             slam_options.target_fps = std::clamp(params.slam_fps, 1.0, 60.0);
             slam_options.realtime = false;
+            slam_options.ordered_offline_reconstruction = true;
             slam_options.no_dense = params.slam_no_dense;
             slam_options.trajectory_output_dir = params.dataset.output_path;
             if (!params.slam_calibration.empty()) {

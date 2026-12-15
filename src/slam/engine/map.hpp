@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -154,6 +155,29 @@ namespace lfs::slam::engine {
         }
         std::vector<uint32_t> landmark_ids; // 0 = unmapped
         PlaceDatabase::Signature place_sig{};
+        PlaceDatabase::NeuralSignature neural_place_sig{};
+        bool has_neural_place_sig = false;
+        std::vector<float> obs_mono_depth; // Per-observation monocular metric depth in meters (0 = invalid/edge).
+        bool has_mono_depth = false;
+        std::vector<float> canonical_depth;
+        double inference_fx = 0.0, inference_fy = 0.0;
+        double inference_metric_factor = 1.0;
+        // Independent unit conversion set by metric initialization and Sim(3)
+        // gauge changes. Zero means the component has no metric observation.
+        double map_units_per_meter = 0.0;
+        double encoder_scale_x = 1.0, encoder_scale_y = 1.0;
+        void refreshDepthScale(const Calibration& cal) {
+            if (!has_mono_depth || canonical_depth.empty() || inference_fx <= 0 || inference_fy <= 0)
+                return;
+            // DA3 averages the two focal lengths after encoder resizing.
+            const double factor = inference_metric_factor * (cal.fx * encoder_scale_x + cal.fy * encoder_scale_y) /
+                                  (inference_fx * encoder_scale_x + inference_fy * encoder_scale_y);
+            if (!(factor > 0) || !std::isfinite(factor))
+                return;
+            obs_mono_depth.resize(canonical_depth.size());
+            for (size_t i = 0; i < canonical_depth.size(); ++i)
+                obs_mono_depth[i] = float(canonical_depth[i] * factor);
+        }
         FrameMotion motion;
 
         uint32_t spanning_parent = 0;
@@ -199,6 +223,7 @@ namespace lfs::slam::engine {
         std::vector<std::pair<uint32_t, uint32_t>> observations; // (kf_id, obs_idx)
         bool descriptor_dirty = true;
         bool erased = false;
+        bool mono_depth_seeded = false;
     };
 
     struct TrackedPoseMeta {
@@ -291,7 +316,28 @@ namespace lfs::slam::engine {
         void eraseLandmark(uint32_t lm_id, uint8_t reason = 0);
         void replaceLandmark(uint32_t old_lm_id, uint32_t new_lm_id);
         void eraseKeyframe(uint32_t kf_id, bool invalidate_trajectory = false);
+        // Called under the map lock only after identifying an entire disconnected component.
+        void discardComponent(const std::unordered_set<uint32_t>& ids);
 
+        // One independent measurement per pair, expressed in current camera units.
+        std::map<std::pair<uint32_t, uint32_t>, Sim3> loop_measurements;
+        void recordLoop(uint32_t i, uint32_t j, const Sim3& i_from_j);
+        template <typename CameraScale>
+        void rescaleCameraUnits(CameraScale factor) {
+            for (auto& [id, kf] : keyframes)
+                if (kf && kf->map_units_per_meter > 0)
+                    kf->map_units_per_meter *= factor(id);
+            for (auto& [pair, measurement] : loop_measurements) {
+                const double fi = factor(pair.first);
+                measurement.s *= fi / factor(pair.second);
+                measurement.t *= fi;
+            }
+        }
+
+    private:
+        void eraseKeyframeImpl(uint32_t kf_id, bool invalidate_trajectory);
+
+    public:
         void updateLandmarkGeometry(Landmark& lm);
         void updateCovisibility(uint32_t kf_id);
         void recordProvenance(uint32_t kf_a, uint32_t obs_a, uint32_t kf_b, uint32_t obs_b,

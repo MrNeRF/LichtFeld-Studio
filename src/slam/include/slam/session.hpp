@@ -4,7 +4,8 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
-#include <core/nn/models/moge_default.hpp>
+#include <core/nn/models/anycalib_default.hpp>
+#include <core/nn/models/da3_default.hpp>
 #include <core/tensor.hpp>
 #include <cstdint>
 #include <filesystem>
@@ -81,8 +82,9 @@ namespace lfs::slam {
         std::filesystem::path calibration;
         std::filesystem::path work_directory;                       // Optional per-run directory for Capture working files.
         std::filesystem::path camera_image_directory;               // Persistent GUI camera images; empty for headless tracking.
-        std::filesystem::path depth_weights;                        // MoGe-3 .lfw weights for monocular and dual-fisheye rig depth.
-        int depth_tokens = core::nn::models::kMogeProductionTokens; // Requested MoGe patch-token budget.
+        std::filesystem::path depth_weights;                        // DA3METRIC-LARGE .lfw weights for monocular and dual-fisheye rig depth.
+        std::filesystem::path calib_weights;                        // AnyCalib .lfw weights for uncalibrated startup camera intrinsics.
+        int depth_tokens = core::nn::models::kDa3ProductionTokens;  // Requested DA3 patch-token budget.
         std::string decoder = "auto";                               // auto, software, nvdec; fallback is reported.
         CameraVendor camera_vendor = CameraVendor::Auto;
         std::string color_matrix = "legacy"; // legacy swscale default, bt601, bt709.
@@ -102,7 +104,7 @@ namespace lfs::slam {
         int sift_filter_max_extrema = 4000;
         bool sift_pipeline_overlap = true;                 // Decode/preprocess/detect on separate CUDA streams and PopSift jobs.
         bool tracker_cpu_affinity = false;                 // Pin the decoder/SIFT worker so mapping/tracking cores stay free.
-        DepthMethod depth_method = DepthMethod::Automatic; // Resolves to Learned (MoGe-3) whenever !no_dense.
+        DepthMethod depth_method = DepthMethod::Automatic; // Resolves to Learned (DA3METRIC-LARGE) whenever !no_dense.
         bool learned_depth_refinement = true;              // Image-supported local refinement of learned depth, agreement gated.
         int learned_depth_refinement_sources = 5;
         bool learned_depth_refinement_diverse = true;
@@ -128,6 +130,7 @@ namespace lfs::slam {
         double floorplan_resolution = 0.01;                   // Meters per floorplan pixel.
         // Thread-safe notification only; scene mutations remain on the GUI thread.
         std::function<void()> on_update;
+        bool ordered_offline_reconstruction = false; // Iteration-limited BA and final-map depth admission for offline mono.
 
         void resolveDepthDefaults() {
             if (depth_method == DepthMethod::None)
@@ -139,7 +142,7 @@ namespace lfs::slam {
             if (depth_method == DepthMethod::Automatic)
                 depth_method = DepthMethod::Learned;
             if (depth_weights.empty())
-                depth_weights = core::nn::models::defaultMogeWeightsPath();
+                depth_weights = core::nn::models::defaultDa3WeightsPath();
         }
     };
 
@@ -271,7 +274,7 @@ namespace lfs::slam {
         core::Tensor depth_valid_mask; // Optional immutable CPU uint8 [H,W], zero outside the physical lens domain.
         core::Tensor depth_anchors;    // Consistent live observations in this camera's optical frame.
         core::Tensor image_rgb;        // Immutable small RGB image; captured once, no decoder seek.
-        // Immutable CPU HWC uint8 source image for boundary-driven MoGe
+        // Immutable CPU HWC uint8 source image for boundary-driven depth inference
         // layouts. All stable faces of one physical exposure share this
         // tensor handle; rectified face views use image_rgb.
         core::Tensor physical_rgb;

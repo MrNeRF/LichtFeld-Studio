@@ -12,7 +12,7 @@
 #include "losses/mask_loss.hpp"
 #include "training/kernels/densification_kernels.hpp"
 #include "training/kernels/mrnf_kernels.hpp"
-#include "training/lidar/lidar_moge_fusion.hpp"
+#include "training/lidar/lidar_mono_fusion.hpp"
 #include "training/lidar_prior_projector.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/rasterization/fast_rasterizer.hpp"
@@ -3981,7 +3981,7 @@ namespace {
             }
         }
         // Simulate a masked close foreground distractor (e.g. operator hand) in [64..95, 64..95]
-        // plus corrupt near-depth MoGe bleed inside the masked region AND on a LiDAR-overlapping
+        // plus corrupt near-depth monocular bleed inside the masked region AND on a LiDAR-overlapping
         // masked strip [20..44, 64..95].
         for (int y = 64; y < H; ++y) {
             for (int x = 20; x < W; ++x) {
@@ -4010,16 +4010,16 @@ namespace {
         EXPECT_FLOAT_EQ(fw[80 * W + 30], 0.0f);
         EXPECT_FLOAT_EQ(fw[80 * W + 80], 0.0f);
 
-        // 2) Unmasked MoGe blind-spot pixel inside the 12px halo band (y=58, x=75, 6px above mask)
-        //    is suppressed so MoGe receptive-field halos cannot bleed into adjacent ground.
+        // 2) Unmasked monocular blind-spot pixel inside the 12px halo band (y=58, x=75, 6px above mask)
+        //    is suppressed so receptive-field halos cannot bleed into adjacent ground.
         EXPECT_FLOAT_EQ(fw[58 * W + 75], 0.0f);
 
         // 3) Unmasked LiDAR pixel right next to the mask (y=62, x=30, 2px above mask) KEEPS exact
-        //    LiDAR depth at full weight 1.0 (only MoGe fallback is eroded!).
+        //    LiDAR depth at full weight 1.0 (only monocular fallback is eroded!).
         EXPECT_FLOAT_EQ(fd[62 * W + 30], lidar_h[62 * W + 30]);
         EXPECT_FLOAT_EQ(fw[62 * W + 30], 1.0f);
 
-        // 4) Unmasked MoGe blind-spot pixel far from mask (y=20, x=75) keeps calibrated MoGe depth.
+        // 4) Unmasked monocular blind-spot pixel far from mask (y=20, x=75) keeps calibrated depth.
         EXPECT_GT(fw[20 * W + 75], 0.05f);
         EXPECT_NEAR(fd[20 * W + 75], 2.0f + 15.0f * mono_h[20 * W + 75], 0.08f);
     }

@@ -179,7 +179,7 @@ namespace lfs::python {
             }
             return result; }, nb::arg("path"), nb::arg("videos"));
         module.def("_validate_work_directory", [](const std::string& path) { (void)validateSlamWorkDirectory(path); }, nb::arg("path"));
-        module.attr("MOGE_PRODUCTION_TOKENS") = lfs::core::nn::models::kMogeProductionTokens;
+        module.attr("DEPTH_PRODUCTION_TOKENS") = lfs::core::nn::models::kDa3ProductionTokens;
         module.def(
             "inspect_recording",
             [](const std::string& video, const std::string& vendor) {
@@ -423,7 +423,7 @@ namespace lfs::python {
                         options.camera_image_directory = options.work_directory / "images";
                     }
                     if (depth_detail && !no_dense)
-                        options.depth_weights = lfs::core::nn::models::defaultMogeWeightsPath();
+                        options.depth_weights = lfs::core::nn::models::defaultDa3WeightsPath();
 
                     nb::gil_scoped_release release;
                     session.start(options);
@@ -461,7 +461,7 @@ namespace lfs::python {
                 nb::arg("gravity_leveling") = true,
                 nb::arg("depth_calibration") = "scale",
                 nb::arg("depth_view_gate") = "permissive",
-                nb::arg("depth_tokens") = lfs::core::nn::models::kMogeProductionTokens,
+                nb::arg("depth_tokens") = lfs::core::nn::models::kDa3ProductionTokens,
                 nb::arg("surface_consolidation") = "on",
                 nb::arg("rig_face_size") = 512,
                 nb::arg("capture_range") = std::nullopt,

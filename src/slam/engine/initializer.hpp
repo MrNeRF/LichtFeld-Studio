@@ -47,6 +47,7 @@ namespace lfs::slam::engine {
         bool has_ref_ = false;
         FrameData ref_frame_;
         size_t frames_since_ref_ = 0;
+        size_t low_parallax_wait_frames_ = 0;
     };
 
 } // namespace lfs::slam::engine

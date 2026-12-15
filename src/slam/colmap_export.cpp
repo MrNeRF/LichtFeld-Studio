@@ -381,22 +381,75 @@ namespace lfs::slam {
                 if (out_metrics && n > kept.size())
                     out_metrics->flat_pruned = n - kept.size();
             } else {
-                // Budget-constrained mode: prioritize tier 2 (corners/detail) > tier 1 (flat reps) > tier 0.
-                const auto rank_better = [](const RankedPoint& a, const RankedPoint& b) {
-                    if (a.tier != b.tier)
-                        return a.tier > b.tier;
+                // Budget-constrained mode: preserve a structural floor of tier-1 flat surface
+                // representatives so flat walls/floors/desks are never wiped out to zero when
+                // tier-2 fine detail alone exceeds target_max_points, while still dedicating
+                // >= 80% of the budget to corners/edges/textured detail.
+                const auto score_better = [](const RankedPoint& a, const RankedPoint& b) {
                     if (a.score != b.score)
                         return a.score > b.score;
                     return a.idx < b.idx;
                 };
-                std::nth_element(
-                    ranked.begin(),
-                    ranked.begin() + static_cast<std::ptrdiff_t>(opts.target_max_points),
-                    ranked.end(),
-                    rank_better);
+                const auto rank_better = [&](const RankedPoint& a, const RankedPoint& b) {
+                    if (a.tier != b.tier)
+                        return a.tier > b.tier;
+                    return score_better(a, b);
+                };
+
+                size_t tier1_count = 0;
+                size_t tier2_count = 0;
+                for (const auto& rp : ranked) {
+                    if (rp.tier == 1)
+                        ++tier1_count;
+                    else if (rp.tier == 2)
+                        ++tier2_count;
+                }
+
                 kept.reserve(opts.target_max_points);
-                for (size_t k = 0; k < opts.target_max_points; ++k)
-                    kept.push_back(ranked[k].idx);
+                if (primary_count > opts.target_max_points && tier1_count > 0 && tier2_count > 0) {
+                    const size_t min_tier1_floor =
+                        std::min(tier1_count, std::max<size_t>(1, (opts.target_max_points * 20) / 100));
+                    const size_t tier2_quota =
+                        std::min(tier2_count, opts.target_max_points - min_tier1_floor);
+                    const size_t tier1_quota =
+                        std::min(tier1_count, opts.target_max_points - tier2_quota);
+
+                    std::vector<RankedPoint> t2_pts, t1_pts;
+                    t2_pts.reserve(tier2_count);
+                    t1_pts.reserve(tier1_count);
+                    for (const auto& rp : ranked) {
+                        if (rp.tier == 2)
+                            t2_pts.push_back(rp);
+                        else if (rp.tier == 1)
+                            t1_pts.push_back(rp);
+                    }
+                    if (t2_pts.size() > tier2_quota) {
+                        std::nth_element(
+                            t2_pts.begin(),
+                            t2_pts.begin() + static_cast<std::ptrdiff_t>(tier2_quota),
+                            t2_pts.end(),
+                            score_better);
+                    }
+                    if (t1_pts.size() > tier1_quota) {
+                        std::nth_element(
+                            t1_pts.begin(),
+                            t1_pts.begin() + static_cast<std::ptrdiff_t>(tier1_quota),
+                            t1_pts.end(),
+                            score_better);
+                    }
+                    for (size_t k = 0; k < tier2_quota; ++k)
+                        kept.push_back(t2_pts[k].idx);
+                    for (size_t k = 0; k < tier1_quota; ++k)
+                        kept.push_back(t1_pts[k].idx);
+                } else {
+                    std::nth_element(
+                        ranked.begin(),
+                        ranked.begin() + static_cast<std::ptrdiff_t>(opts.target_max_points),
+                        ranked.end(),
+                        rank_better);
+                    for (size_t k = 0; k < opts.target_max_points; ++k)
+                        kept.push_back(ranked[k].idx);
+                }
                 if (out_metrics) {
                     out_metrics->flat_pruned = n > primary_count ? (n - primary_count) : 0;
                     out_metrics->budget_pruned = primary_count > opts.target_max_points
@@ -2614,10 +2667,8 @@ namespace lfs::slam {
                     confidence_boost.push_back(conf);
                 }
 
-                // For visual-only (non-LiDAR) default COLMAP export (>=100k budget), combine our full
-                // multi-view triangulated SfM landmark skeleton (~30k-55k exact points across foreground
-                // and far background) with a clean ~45k planar/foreground MoGe fill so 3DGS starts with
-                // ~75k-95k balanced points (never slamming into 5M splats early or starving the background).
+                // Preserve dense reconstruction coverage alongside triangulated landmarks.
+                // The training seed budget applies only to the in-memory handoff.
                 // Metric LiDAR clouds are already uniformly voxelized (3.5cm near / 8cm far); disable
                 // relative-span flat pruning so flat ground & walls never thin out or get dropped first.
                 const bool is_lidar_cloud =
@@ -2628,7 +2679,14 @@ namespace lfs::slam {
                     state.points.is_valid() && state.points.ndim() == 2 &&
                     state.points.shape()[1] == 3 && state.points.shape()[0] >= 500;
                 PointCloudPruneOptions prune_opts;
-                prune_opts.target_max_points = mono_hybrid_export ? 45'000 : effective_max_points;
+                if (mono_hybrid_export) {
+                    // Reconstruction export honors the caller's point budget.
+                    prune_opts.target_max_points = effective_max_points;
+                    prune_opts.flat_redundancy_voxel_ratio = 0.0022;
+                    prune_opts.detail_voxel_ratio = 0.0018;
+                } else {
+                    prune_opts.target_max_points = effective_max_points;
+                }
                 if (is_lidar_cloud)
                     prune_opts.enable_geometry_pruning = false;
                 const double scene_ref_r = std::max({dense_p98_r, cam_span, 1e-2});
@@ -3953,7 +4011,7 @@ namespace lfs::slam {
             const double scene_ref_r = std::max({dense_p98_r, cam_span, 1e-2});
             // For visual-only (non-LiDAR) in-memory 3DGS handoff, build a balanced hybrid seed:
             // ALL clean multi-view triangulated SfM landmarks (exact foreground + complete far
-            // background) + ~45k geometry-ranked MoGe planar/foreground fill points.
+            // background) plus a bounded set of geometry-ranked training seeds.
             // Metric LiDAR clouds are already uniformly voxelized (3.5cm near / 8cm far): bypass
             // relative-span flat pruning so large outdoor scans never decimate flat ground/walls to
             // meter-scale gaps, and default to kDefaultColmapExportMaxPoints matching disk export.
@@ -3968,8 +4026,12 @@ namespace lfs::slam {
             const bool mono_dense_auto_seed =
                 use_depth && !is_lidar_cloud && state.lens_count != 2 &&
                 prune_options.enable_geometry_pruning && prune_options.target_max_points == 0;
-            if (mono_dense_auto_seed)
-                effective_prune_options.target_max_points = 45'000;
+            if (mono_dense_auto_seed) {
+                constexpr size_t kTrainingSeedBudget = 360'000;
+                effective_prune_options.target_max_points = kTrainingSeedBudget;
+                effective_prune_options.flat_redundancy_voxel_ratio = 0.0022;
+                effective_prune_options.detail_voxel_ratio = 0.0018;
+            }
             PruneCandidateMetrics pmetrics;
             const auto kept_indices = selectGeometryAwareIndices(
                 candidates, confidence_boost, cam_centroid, scene_ref_r, effective_prune_options, &pmetrics);
@@ -3993,7 +4055,7 @@ namespace lfs::slam {
             }
 
             // Supplement dense depth clouds with uncovered, well-triangulated, cluster-supported sparse
-            // background landmarks (walls, fences, trees, distant buildings beyond MoGe-3 depth range).
+            // background landmarks (walls, fences, trees, distant buildings beyond dense depth range).
             if (use_depth && !state.visual_points.is_valid() &&
                 state.points.is_valid() && state.points.ndim() == 2 &&
                 state.points.shape()[1] == 3 && state.points.shape()[0] > 0 &&

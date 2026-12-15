@@ -1,0 +1,14 @@
+{
+  "model_id": "javrtg/AnyCalib",
+  "model_revision": "660ab9b7924ccca12d1e353585594e34f1251341",
+  "checkpoint_file": "anycalib_gen.pt",
+  "checkpoint_sha256": "65d375de971456d0bcc2c8dcdeb711e4f2ac892366b8ae7dd4351868a9d4d940",
+  "archive_sha256": "d6e5a433c640612afe26c46daa3c8191fd8d5e8d2807a5ea2c1e265e5f113fbf",
+  "archive_bytes": 643778176,
+  "licenses": {"anycalib": "Apache-2.0", "dinov2": "Apache-2.0"},
+  "native_map": {
+    "anycalib.model.anycalib_pretrained.AnyCalib": "src/core/nn/models/anycalib.cpp",
+    "anycalib.model.dpt_light_decoder.LightDPTDecoder": "src/core/nn/models/anycalib.cpp",
+    "anycalib.model.ray_decoder.ConvexTangentDecoder": "src/core/nn/models/anycalib.cpp and src/core/nn/elementwise.cu"
+  }
+}

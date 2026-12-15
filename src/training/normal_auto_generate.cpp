@@ -165,7 +165,7 @@ namespace lfs::training {
 
         // One preprocess run per output combination so a camera that already has
         // one map never gets it overwritten while the other is generated.
-        std::expected<void, lfs::Error> run_moge_estimator(
+        std::expected<void, lfs::Error> run_depth_prior_estimator(
             const lfs::core::param::TrainingParameters& params,
             const std::filesystem::path& dataset_root,
             const std::string& images_folder,
@@ -404,9 +404,9 @@ namespace lfs::training {
 
         const auto generated = estimator
                                    ? estimator(jobs, progress)
-                                   : run_moge_estimator(params, dataset_root, source_folder,
-                                                        lfs::core::path_to_utf8(depth_dir.filename()),
-                                                        lfs::core::path_to_utf8(normal_dir.filename()), jobs, progress);
+                                   : run_depth_prior_estimator(params, dataset_root, source_folder,
+                                                               lfs::core::path_to_utf8(depth_dir.filename()),
+                                                               lfs::core::path_to_utf8(normal_dir.filename()), jobs, progress);
         if (generate_depth)
             associate_depth_maps(cameras, dataset_root, source_images_dir);
         if (generate_normal)

@@ -2755,7 +2755,7 @@ class OptimizationParams:
     @property
     def depth_auto_generate(self) -> bool:
         """
-        Generate missing or size-mismatched depth maps with MoGe-3 from the full-resolution images/ folder
+        Generate missing or size-mismatched depth maps with DA3 from the full-resolution images/ folder
         """
 
     @depth_auto_generate.setter
@@ -2853,7 +2853,7 @@ class OptimizationParams:
     @property
     def normal_auto_generate(self) -> bool:
         """
-        Generate missing or size-mismatched maps with MoGe-3 from the full-resolution images/ folder so they work at every training resolution
+        Generate missing or size-mismatched maps with DA3 from the full-resolution images/ folder so they work at every training resolution
         """
 
     @normal_auto_generate.setter

@@ -3,9 +3,8 @@
 #include "depth.hpp"
 #include "cuda/depth_fusion.cuh"
 #include "cuda/learned_depth_refine.cuh"
+#include "depth_orientation.hpp"
 #include "gpu_service.hpp"
-#include "moge_depth.hpp"
-#include "moge_orientation.hpp"
 #include "rig_depth_schedule.hpp"
 #include <algorithm>
 #include <array>
@@ -16,7 +15,7 @@
 #include <core/image_io.hpp>
 #include <core/logger.hpp>
 #include <core/native_fs.hpp>
-#include <core/nn/models/moge.hpp>
+#include <core/nn/models/da3.hpp>
 #include <core/path_utils.hpp>
 #include <core/tensor/internal/cuda_stream_context.hpp>
 #include <cstdlib>
@@ -617,13 +616,13 @@ namespace lfs::slam {
                    a.image_path == b.image_path && a.depth_image_path == b.depth_image_path && a.image_width == b.image_width && a.image_height == b.image_height &&
                    depth_projection_equal(a, b) && tensors_equal_exact(a.depth_valid_mask, b.depth_valid_mask);
         }
-        unsigned resolved_moge_quarter_turns(const Snapshot& state, const CameraSample& camera) {
+        unsigned resolved_depth_quarter_turns(const Snapshot& state, const CameraSample& camera) {
             if (camera.depth_image_quarter_turns != 0)
                 return camera.depth_image_quarter_turns;
             if (!camera.depth_rectified && camera.source_display_rotation >= 0)
-                return mogeQuarterTurnsForDisplayRotation(camera.source_display_rotation);
+                return depthQuarterTurnsForDisplayRotation(camera.source_display_rotation);
             if (!camera.depth_rectified && state.display_rotation != 0)
-                return mogeQuarterTurnsForDisplayRotation(state.display_rotation);
+                return depthQuarterTurnsForDisplayRotation(state.display_rotation);
             return 0;
         }
         struct DepthCalibrationSignature {
@@ -650,7 +649,7 @@ namespace lfs::slam {
                    a.radial == b.radial && a.tangential == b.tangential && a.quarter_turns == b.quarter_turns;
         }
         DepthCalibrationSignature calibration_signature(const Snapshot& state, const CameraSample& camera) {
-            const unsigned quarter = resolved_moge_quarter_turns(state, camera);
+            const unsigned quarter = resolved_depth_quarter_turns(state, camera);
             if (camera.depth_rectified)
                 return {camera.image_width, camera.image_height, camera.fx, camera.fy, camera.cx, camera.cy, false, {}, {}, quarter};
             if (camera.image_width > 0 && camera.image_height > 0 && camera.fx > 0.0 && camera.fy > 0.0) {
@@ -887,7 +886,7 @@ namespace lfs::slam {
                     const int x = int(i - size_t(y) * stride);
                     if (is_far && (x < 2 || x >= width - 2 || y < 2 || y >= height - 2))
                         continue;
-                    // Erode around MoGe sky/invalid boundaries at all depths so flying depth-interpolated
+                    // Erode around sky/invalid boundaries at all depths so flying depth-interpolated
                     // sky halos along tree branches and rooflines never seed points; keep angular erosion
                     // consistent on <=720px working grids so thin distant structures remain intact.
                     const float n1_min = is_far ? kDepthFarFieldNeighbor1MinMask : 0.50f;
@@ -1013,8 +1012,7 @@ namespace lfs::slam {
             size_t learned_refinement_checks = 0, learned_refinement_attempts = 0;
             std::string learned_refinement_seed_reason;
             Tensor learned_refinement_confidence, learned_refinement_depth;
-            double moge_metric_scale = 0;
-            MogeDepthCalibration moge_calibration;
+            double depth_metric_scale = 1.0;
             Tensor normal, rgb;
             Tensor source_rgb;
             uint64_t source_rgb_hash = 0;
@@ -1611,7 +1609,7 @@ namespace lfs::slam {
             out.scales.assign(views.size(), 1.0);
             auto index = index_pair_provenance(views, supplied);
             out.provenance = index.stats;
-            out.provenance.residual_weighting = "uncalibrated_frontend_mean_w2_x_moge_mask_not_covariance";
+            out.provenance.residual_weighting = "uncalibrated_frontend_mean_w2_x_depth_mask_not_covariance";
             uint64_t identity = mix64(0xD3B07E11ULL ^ mix64(views.size()));
             for (const auto& view : views)
                 identity = mix64(identity ^ mix64(view.id));
@@ -2010,14 +2008,8 @@ namespace lfs::slam {
                 out.reason = reason_with_metrics("rejected_insufficient_sparse_holdout");
                 return out;
             }
-            const double sparse_med_limit = std::max(
-                m.sparse_median_before + (very_strong_dense_gain ? 0.025 : (strong_dense_gain ? 0.018 : 0.012)),
-                m.sparse_median_before * (very_strong_dense_gain ? 1.55 : (strong_dense_gain ? 1.45 : 1.20)));
-            const double sparse_p90_limit = std::max(
-                m.sparse_p90_before + (very_strong_dense_gain ? 0.035 : (strong_dense_gain ? 0.030 : 0.020)),
-                m.sparse_p90_before * (very_strong_dense_gain ? 1.22 : (strong_dense_gain ? 1.18 : 1.10)));
-            if (!(m.sparse_median_after <= sparse_med_limit) ||
-                !(m.sparse_p90_after <= sparse_p90_limit)) {
+            if (!preservesSparseHoldout(m.sparse_median_before, m.sparse_median_after,
+                                        m.sparse_p90_before, m.sparse_p90_after)) {
                 out.reason = reason_with_metrics("rejected_sparse_holdout_degraded");
                 return out;
             }
@@ -2057,7 +2049,7 @@ namespace lfs::slam {
                 return base;
             const double span = request.processed_capture_span.value_or(state.duration);
             if (std::isfinite(span) && span > 0.0)
-                return std::max(base, span / 24.0);
+                return std::max(0.25, span / 64.0);
             return base;
         }
 
@@ -2226,7 +2218,88 @@ namespace lfs::slam {
             in.keyframe_id = v.id;
             in.timestamp = v.camera.timestamp;
             in.lens_index = v.camera.lens_index;
+            in.monocular = !v.camera.depth_rectified;
             return in;
+        }
+
+        // Fit a smooth multiplicative correction to residual depth bias after
+        // MVS. Each cell shrinks toward the unmodified prediction with sparse
+        // support. Validate on physical observations excluded from fitting.
+        bool correct_projective_depth(DepthFusionInput& input, const CameraSample& camera) {
+            if (!input.monocular || !camera.depth_anchors.is_valid() || camera.depth_anchors.shape()[0] < 80)
+                return false;
+            auto planes = input.materialize_depth_normal ? input.materialize_depth_normal()
+                                                         : std::pair{input.depth, input.normal};
+            const auto& depth = planes.first;
+            if (!depth.is_valid() || depth.device() != Device::CPU || !depth.is_contiguous() ||
+                depth.dtype() != DataType::Float32 || depth.numel() != size_t(input.width) * input.height)
+                return false;
+            struct Sample {
+                double u, v, residual;
+            };
+            std::vector<Sample> train, validation;
+            const auto& obs = camera.depthObservations();
+            const auto* xyz = camera.depth_anchors.ptr<float>();
+            const auto* z = depth.ptr<float>();
+            constexpr int cols = 9, rows = 7;
+            const double sx = double(cols - 1) / input.width, sy = double(rows - 1) / input.height;
+            std::unordered_set<uint64_t> seen;
+            for (size_t i = 0; i < camera.depth_anchors.shape()[0]; ++i) {
+                if (i >= obs.physical_observation_ids.size() || !seen.insert(obs.physical_observation_ids[i]).second)
+                    continue;
+                const glm::dvec3 pc(xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]);
+                int x, y;
+                if (!project(input.width, input.height, input.fx, input.fy, input.cx, input.cy, pc, x, y))
+                    continue;
+                const double pred = z[y * input.width + x];
+                if (!(pred > 0 && std::isfinite(pred) && std::isfinite(pc.z)))
+                    continue;
+                auto& set = physical_observation_held_out(obs, i) ? validation : train;
+                set.push_back({sx * x, sy * y, std::log(pc.z / pred)});
+            }
+            if (train.size() < 64 || validation.size() < 16)
+                return false;
+            std::array<double, cols * rows> field{};
+            for (int y = 0; y < rows; ++y) {
+                for (int x = 0; x < cols; ++x) {
+                    double sum = 0, mass = 2;
+                    for (const auto& a : train) {
+                        const double dx = a.u - x, dy = a.v - y;
+                        const double w = std::exp(-(dx * dx + dy * dy)) / (1 + 100 * a.residual * a.residual);
+                        mass += w;
+                        sum += w * a.residual;
+                    }
+                    field[y * cols + x] = std::clamp(sum / mass, -0.08, 0.08);
+                }
+            }
+            const auto correction = [&](double u, double v) {
+                const int ix = std::clamp(int(u), 0, cols - 2);
+                const int iy = std::clamp(int(v), 0, rows - 2);
+                const int i = iy * cols + ix;
+                const double fx = std::clamp(u - ix, 0.0, 1.0);
+                const double fy = std::clamp(v - iy, 0.0, 1.0);
+                return std::lerp(std::lerp(field[i], field[i + 1], fx),
+                                 std::lerp(field[i + cols], field[i + cols + 1], fx), fy);
+            };
+            double before = 0, after = 0;
+            for (const auto& a : validation) {
+                before += std::min(0.20, std::abs(a.residual));
+                after += std::min(0.20, std::abs(a.residual - correction(a.u, a.v)));
+            }
+            if (!(after < 0.98 * before))
+                return false;
+            auto corrected = Tensor::empty_unpinned({size_t(input.height), size_t(input.width)});
+            auto* out = corrected.ptr<float>();
+            for (int y = 0; y < input.height; ++y) {
+                for (int x = 0; x < input.width; ++x) {
+                    const int i = y * input.width + x;
+                    out[i] = z[i] * float(std::exp(correction(sx * x, sy * y)));
+                }
+            }
+            input.materialize_depth_normal = {};
+            input.depth = std::move(corrected);
+            input.normal = std::move(planes.second);
+            return true;
         }
 
         double typical_positive_depth(const CachedView& view) {
@@ -2734,7 +2807,7 @@ namespace lfs::slam {
         std::filesystem::path weights;
         std::string depth_calibration = "scale";
         std::string depth_view_gate = "permissive";
-        SlamGpuService::MogeLease moge_lease;
+        SlamGpuService::DepthModelLease depth_lease;
         bool model_ready = false;
         std::unordered_map<uint32_t, CachedView> cache;
         std::unordered_map<uint32_t, std::pair<int, int>> camera_dims_cache;
@@ -2935,21 +3008,21 @@ namespace lfs::slam {
                           const std::function<void(std::string)>& report_status) {
             if (model_ready)
                 return true;
-            if (!moge_lease_held) {
-                moge_lease = SlamGpuService::instance().acquireMogeLease();
-                moge_lease_held = true;
+            if (!depth_lease_held) {
+                depth_lease = SlamGpuService::instance().acquireDepthLease();
+                depth_lease_held = true;
             }
-            const bool ok = SlamGpuService::instance().ensureMoge(weights, stop, report_status);
+            const bool ok = SlamGpuService::instance().ensureDepthModel(weights, stop, report_status);
             model_ready = ok;
             return ok;
         }
         void release_model() {
             model_ready = false;
-            moge_lease = {};
-            moge_lease_held = false;
+            depth_lease = {};
+            depth_lease_held = false;
             SlamGpuService::instance().releaseIdleResources();
         }
-        bool moge_lease_held = false;
+        bool depth_lease_held = false;
         void retain_surface(Snapshot& state, DepthStepDiagnostics& diag, bool stale, const std::function<void()>& publish, std::string message) {
             diag.previous_surface_retained = have_surface;
             diag.surface_views = surface_views;
@@ -3301,7 +3374,7 @@ namespace lfs::slam {
             view.initial_fit_inliers = fit.samples;
             if (fit.valid && fit.scale > 0 && view.fit_pairs.size() > view.measured_fit_samples) {
                 // A map projection may be behind the visible surface. Its own
-                // MoGe residual is a strictly positive Cauchy weight in training,
+                // Depth residual is a strictly positive Cauchy weight in training,
                 // never a visibility gate and never a holdout weight.
                 const auto projected_weight = [](const float2& pair, double scale, double shift) {
                     const double residual = (scale * pair.x + shift - pair.y) / pair.y;
@@ -3402,8 +3475,8 @@ namespace lfs::slam {
             const size_t total_sparse_pairs = view.fit_pairs.size() + view.held_out.size();
             const size_t min_sparse_total = camera.depth_rectified ? kDepthRigSparseMinTotal : 16;
             if (!view.affine_valid && scale_only && total_sparse_pairs >= min_sparse_total) {
-                // Sparse view (< 64/16 anchors): fit THIS view's own MoGe scale robustly
-                // (never blindly copy a sibling face's independent MoGe metric head), then require
+                // Sparse view (< 64/16 anchors): fit THIS view's own depth scale robustly
+                // (never blindly copy a sibling face's independent metric head), then require
                 // BOTH tight internal/holdout agreement AND consistency with nearby peer scales.
                 std::vector<float> same_pair_logs;
                 std::vector<float> peer_logs;
@@ -3550,7 +3623,7 @@ namespace lfs::slam {
             view.anchor_pairs_aligned = true;
             // Derive depth clip bounds from measured own-view anchors when available.
             // Allow solid far-field background structures (trees, buildings, hills) up to
-            // a wide horizon cap while gating far depths behind higher MoGe mask confidence
+            // a wide horizon cap while gating far depths behind higher depth mask confidence
             // so sky and low-confidence far halos stay excluded.
             const bool has_shift = std::abs(fit.shift) > 1e-6f;
             const size_t measured_anchors =
@@ -3592,38 +3665,38 @@ namespace lfs::slam {
             view.affine_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
             return true;
         }
-        Tensor rotate_hwc_for_moge(const Tensor& tensor, int width, int height, unsigned quarter) {
+        Tensor rotate_hwc_for_depth(const Tensor& tensor, int width, int height, unsigned quarter) {
             if (!quarter)
                 return tensor;
             if (quarter > 3 || width <= 0 || height <= 0 || tensor.device() != Device::CPU || !tensor.is_contiguous() ||
                 tensor.ndim() != 3 || tensor.shape()[0] != size_t(height) || tensor.shape()[1] != size_t(width) ||
                 tensor.shape()[2] != 3 || (tensor.dtype() != DataType::UInt8 && tensor.dtype() != DataType::Float32))
-                throw std::runtime_error("Upright MoGe input requires a contiguous HWC RGB view");
-            const auto rot_size = mogeRotatedSize(width, height, quarter);
+                throw std::runtime_error("Upright depth input requires a contiguous HWC RGB view");
+            const auto rot_size = depthRotatedSize(width, height, quarter);
             auto rotated = Tensor::empty_unpinned({size_t(rot_size.y), size_t(rot_size.x), size_t{3}}, tensor.dtype());
             const size_t bytes = size_t{3} * (tensor.dtype() == DataType::Float32 ? sizeof(float) : size_t{1});
             const auto* source = static_cast<const uint8_t*>(tensor.data_ptr());
             auto* target = static_cast<uint8_t*>(rotated.data_ptr());
             for (int y = 0; y < height; ++y)
                 for (int x = 0; x < width; ++x)
-                    std::memcpy(target + mogeRotatedPixel(x, y, width, height, quarter) * bytes,
+                    std::memcpy(target + depthRotatedPixel(x, y, width, height, quarter) * bytes,
                                 source + (size_t(y) * size_t(width) + size_t(x)) * bytes, bytes);
             return rotated;
         }
-        Tensor restore_moge_head(const Tensor& tensor, int orig_width, int orig_height, unsigned quarter,
-                                 bool vectors = false) {
+        Tensor restore_depth_head(const Tensor& tensor, int orig_width, int orig_height, unsigned quarter,
+                                  bool vectors = false) {
             if (!quarter)
                 return tensor;
             if (quarter > 3 || orig_width <= 0 || orig_height <= 0 || tensor.device() != Device::CPU ||
                 !tensor.is_contiguous())
-                throw std::runtime_error("MoGe orientation requires a contiguous host head");
-            const auto rot_size = mogeRotatedSize(orig_width, orig_height, quarter);
+                throw std::runtime_error("Depth orientation requires a contiguous host head");
+            const auto rot_size = depthRotatedSize(orig_width, orig_height, quarter);
             const size_t pixels = size_t(orig_width) * size_t(orig_height);
             const size_t channels = pixels ? tensor.numel() / pixels : 0;
             if (tensor.numel() != pixels * channels || !channels ||
                 (tensor.dtype() != DataType::Float32 && tensor.dtype() != DataType::UInt8) ||
                 (vectors && (channels != 3 || tensor.dtype() != DataType::Float32)))
-                throw std::runtime_error("Unexpected MoGe orientation head");
+                throw std::runtime_error("Unexpected depth orientation head");
             std::vector<size_t> dims;
             dims.reserve(tensor.ndim());
             for (size_t d = 0; d < tensor.ndim(); ++d)
@@ -3636,7 +3709,7 @@ namespace lfs::slam {
                 h_dim = 0;
                 w_dim = 1;
             } else {
-                throw std::runtime_error("Unexpected MoGe orientation head shape");
+                throw std::runtime_error("Unexpected depth orientation head shape");
             }
             dims[h_dim] = size_t(orig_height);
             dims[w_dim] = size_t(orig_width);
@@ -3647,11 +3720,11 @@ namespace lfs::slam {
             for (int y = 0; y < orig_height; ++y)
                 for (int x = 0; x < orig_width; ++x) {
                     const size_t original = size_t(y) * size_t(orig_width) + size_t(x);
-                    const size_t rotated = mogeRotatedPixel(x, y, orig_width, orig_height, quarter);
+                    const size_t rotated = depthRotatedPixel(x, y, orig_width, orig_height, quarter);
                     std::memcpy(destination + original * bytes, source + rotated * bytes, bytes);
                     if (vectors) {
                         auto* value = restored.ptr<float>() + 3 * original;
-                        mogeOriginalVectorBasis(value[0], value[1], quarter);
+                        depthOriginalVectorBasis(value[0], value[1], quarter);
                     }
                 }
             return restored;
@@ -3705,7 +3778,7 @@ namespace lfs::slam {
             auto raw = rgb_for(camera, req, width, height);
             view.source_rgb = raw.contiguous();
             view.source_rgb_hash = tensor_content_hash(view.source_rgb);
-            // Monocular views evicted to full-resolution JPEGs on disk would otherwise run MoGe upsampling,
+            // Monocular views evicted to full-resolution JPEGs on disk would otherwise run DA3 upsampling,
             // undistortion, MVS NCC, and voxel fusion at 9x native pixel count. Keep every monocular depth
             // view at uniform <=640px working resolution (matching live preview thumbnails) while keeping
             // calibrated rig/LiDAR paths untouched.
@@ -3721,7 +3794,7 @@ namespace lfs::slam {
             const auto& calibration = view.calibration;
             const unsigned quarter = calibration.quarter_turns;
             if (quarter > 3)
-                throw std::runtime_error("Invalid MoGe orientation quarter turn");
+                throw std::runtime_error("Invalid depth orientation quarter turn");
             const auto stream = core::getCurrentCUDAStream();
             const double sx = double(width) / calibration.image_width, sy = double(height) / calibration.image_height;
             view.width = width;
@@ -3764,31 +3837,27 @@ namespace lfs::slam {
                     const auto sync_status = cudaStreamSynchronize(stream);
                     if (sync_status != cudaSuccess)
                         throw std::runtime_error(cudaGetErrorString(sync_status));
-                    oriented_host = rotate_hwc_for_moge(input_hwc, view.width, view.height, quarter);
+                    oriented_host = rotate_hwc_for_depth(input_hwc, view.width, view.height, quarter);
                     model_input = oriented_host.to(Device::CUDA, stream).permute({2, 0, 1}).contiguous();
                 } else {
                     model_input = std::move(input);
                 }
             } else {
                 if (quarter)
-                    oriented_host = rotate_hwc_for_moge(view.source_rgb, width, height, quarter);
+                    oriented_host = rotate_hwc_for_depth(view.source_rgb, width, height, quarter);
                 const auto& oriented_raw = quarter ? oriented_host : view.source_rgb;
                 model_input = oriented_raw.to(Device::CUDA, stream).to(DataType::Float32).div(255.f).permute({2, 0, 1}).contiguous();
                 view.rgb = view.source_rgb;
             }
-            // For monocular depth at <=640px working resolution, 1200 ViT tokens (~560x420 encoder grid)
-            // preserves sharp far-field structures while running ~2x faster than 1800 tokens. Explicit
-            // non-default depth_tokens overrides and calibrated rig views keep their requested token count.
             const int effective_tokens =
-                (!camera.depth_rectified && req.depth_tokens == core::nn::models::kMogeProductionTokens)
-                    ? 1200
-                    : req.depth_tokens;
-            auto moge_res = SlamGpuService::instance().inferMoge(
-                MogeInferRequest{weights, std::move(model_input), effective_tokens, {}, {}});
-            auto point_head = std::move(moge_res.points_cpu);
-            auto mask = std::move(moge_res.mask_cpu);
-            view.normal = std::move(moge_res.normal_cpu);
-            const float moge_scale_val = moge_res.metric_scale;
+                req.depth_tokens > 0 ? req.depth_tokens : core::nn::models::kDa3ProductionTokens;
+            const auto rot_k = depthRotatedIntrinsics(view.fx, view.fy, view.cx, view.cy,
+                                                      view.width, view.height, quarter);
+            auto depth_res = SlamGpuService::instance().inferDepth(
+                DepthInferRequest{weights, std::move(model_input), effective_tokens, rot_k.fx, rot_k.fy, rot_k.cx, rot_k.cy, /*compute_normal=*/true, {}, {}});
+            auto depth_head = std::move(depth_res.depth_cpu);
+            auto mask = std::move(depth_res.mask_cpu);
+            view.normal = std::move(depth_res.normal_cpu);
             const size_t count = size_t(view.width) * view.height;
             view.raw_depth.resize(count);
             view.mask.resize(count);
@@ -3823,17 +3892,13 @@ namespace lfs::slam {
                     }
                 }
             }
-            view.moge_metric_scale = moge_scale_val;
-            view.moge_calibration = recoverUprightMogeDepthShift(
-                {point_head.ptr<float>(), count * 3}, {mask.ptr<float>(), count},
-                domain ? std::span<const uint8_t>(domain, count) : std::span<const uint8_t>{},
-                view.width, view.height, view.fx, view.fy, view.cx, view.cy, quarter);
+            view.depth_metric_scale = depth_res.metric_scale;
             if (quarter) {
-                point_head = restore_moge_head(point_head, view.width, view.height, quarter, true);
-                mask = restore_moge_head(mask, view.width, view.height, quarter);
-                view.normal = restore_moge_head(view.normal, view.width, view.height, quarter, true);
+                depth_head = restore_depth_head(depth_head, view.width, view.height, quarter, false);
+                mask = restore_depth_head(mask, view.width, view.height, quarter, false);
+                view.normal = restore_depth_head(view.normal, view.width, view.height, quarter, true);
             }
-            const auto* p = point_head.ptr<float>();
+            const auto* depth_ptr = depth_head.ptr<float>();
             const auto* valid = mask.ptr<float>();
             for (size_t i = 0; i < count; ++i)
                 view.mask[i] = domain && !domain[i] ? 0.f : valid[i];
@@ -3853,17 +3918,13 @@ namespace lfs::slam {
                 }
             }
             view.source_rgb = {};
-            const bool calibrated = view.moge_calibration.valid && std::isfinite(view.moge_metric_scale) && view.moge_metric_scale > 0;
-            // Complete upstream MoGe inference: shift the affine point map to the
-            // optical camera, then apply the model's metric-scale head. Alignment
-            // to the tracker still estimates the map-unit conversion from observations.
+            // DA3METRIC-LARGE outputs metric depth directly in camera Z (zero affine shift).
+            // Alignment to the tracker still estimates the map-unit conversion from observations.
             for (size_t i = 0; i < count; ++i) {
-                const double z = (p[3 * i + 2] + view.moge_calibration.shift) * view.moge_metric_scale;
-                // Empty/invalid model support rejects this view; it must not stop
-                // the whole capture or erase an already published surface.
-                view.raw_depth[i] = calibrated && std::isfinite(z) && z > 0 ? float(z) : 0;
+                const float z = depth_ptr[i];
+                view.raw_depth[i] = std::isfinite(z) && z > 0.0f ? z : 0.0f;
                 if (!view.raw_depth[i])
-                    view.mask[i] = 0;
+                    view.mask[i] = 0.0f;
             }
             view.inference_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
         }
@@ -4906,7 +4967,7 @@ namespace lfs::slam {
                 try {
                     LearnedDepthRefineOptions refine_options;
                     if (!view->camera.depth_rectified) {
-                        // Monocular MoGe views (<=640px) run fast single-pass NCC over 9 log-spaced
+                        // Monocular depth views (<=640px) run fast single-pass NCC over 9 log-spaced
                         // levels [-18%, +22%] across up to 3 wide-baseline sources (~0.02s/view) with
                         // 3.5% inter-source agreement so textured surfaces lock cleanly while
                         // hallucinated foreground veils fail MVS cleanly.
@@ -5277,7 +5338,7 @@ namespace lfs::slam {
                 ping();
             };
             if (!p.model_ready)
-                report_model_status("Loading MoGe-3");
+                report_model_status("Loading DA3METRIC-LARGE");
             if (!p.ensure_model(stop, report_model_status)) {
                 state.depth_message = "Depth stopped";
                 flush_ping();
@@ -5888,6 +5949,41 @@ namespace lfs::slam {
             diag.fusion_progress_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         };
 
+        // The preview volume accumulates atomically. For an ordered projective
+        // export, derive leveling from the final ray-ordered normals instead.
+        const auto update_visual_gravity = [&](const DepthFusionResult& result) {
+            if ((state.gravity_alignment.source != GravitySource::Imu || state.gravity_alignment.stabilized_imu) &&
+                result.normals.is_valid() && result.normals.ndim() == 2 &&
+                result.normals.shape()[0] >= 500 && result.normals.shape()[1] == 3) {
+                const auto normals_cpu = result.normals.cpu().contiguous();
+                const auto visual = estimateVisualGravityFromPoses(
+                    state.trajectorySamples(), normals_cpu.ptr<float>(), normals_cpu.shape()[0], state.display_rotation);
+                if (visual.available && visual.source == GravitySource::VisualNormals)
+                    state.gravity_alignment = visual;
+            }
+        };
+
+        const auto prepare_projective_surface = [&](std::vector<DepthFusionInput>& fusion,
+                                                    SurfaceConsolidationParameters& parameters) {
+            if (rig_fusion || !parameters.remove_outliers || p.fusion_consistency.surface_policy != SurfacePolicy::Balanced)
+                return;
+            size_t pixels = 0;
+            for (const auto& v : fusion) {
+                if (!v.monocular)
+                    return;
+                pixels += size_t(v.width) * v.height;
+            }
+            if (pixels > 90'000'000 || fusion.size() < 3)
+                return;
+            const std::vector<const CachedView*> sources(accepted.begin(), accepted.end());
+            assign_fusion_neighbors(fusion, sources, float(span));
+            size_t corrected = 0;
+            for (size_t i = 0; i < sources.size() && !stop.stop_requested(); ++i)
+                corrected += correct_projective_depth(fusion[i], sources[i]->camera);
+            LOG_INFO("Validated local depth corrections on {} of {} views", corrected, sources.size());
+            parameters.projective_surfels = true;
+        };
+
         diag.fusion_new_views = new_unfused;
         diag.fusion_dirty_refit = want_rebuild && dirty_refit && bounded_dirty_refit;
         diag.fusion_deferred = request.defer_fusion;
@@ -6002,15 +6098,9 @@ namespace lfs::slam {
                     }
                     SurfaceConsolidationParameters consolidation_parameters;
                     consolidation_parameters.remove_outliers = p.surface_consolidation == SurfaceConsolidationMode::On;
-                    if ((state.gravity_alignment.source != GravitySource::Imu || state.gravity_alignment.stabilized_imu) &&
-                        result.normals.is_valid() && result.normals.ndim() == 2 &&
-                        result.normals.shape()[0] >= 500 && result.normals.shape()[1] == 3) {
-                        const auto normals_cpu = result.normals.cpu().contiguous();
-                        const auto visual = estimateVisualGravityFromPoses(
-                            state.trajectorySamples(), normals_cpu.ptr<float>(), normals_cpu.shape()[0], state.display_rotation);
-                        if (visual.available && visual.source == GravitySource::VisualNormals)
-                            state.gravity_alignment = visual;
-                    }
+                    prepare_projective_surface(fusion, consolidation_parameters);
+                    if (!consolidation_parameters.projective_surfels)
+                        update_visual_gravity(result);
                     if (state.gravity_alignment.available && gravityDirectionValid(state.gravity_alignment.down_map)) {
                         const glm::dvec3 up = -state.gravity_alignment.down_map;
                         consolidation_parameters.up_hint = glm::vec3(float(up.x), float(up.y), float(up.z));
@@ -6018,6 +6108,8 @@ namespace lfs::slam {
                     state.depth_message = "Carving & consolidating surface...";
                     ping();
                     consolidateDepthSurface(result, camera_centers, float(span), stop, consolidation_parameters, fusion);
+                    if (consolidation_parameters.projective_surfels && !stop.stop_requested())
+                        update_visual_gravity(result);
                     diag.fusion_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - consolidation_began).count();
                     if (!stop.stop_requested() && result.points.is_valid()) {
                         const auto producing_map_version = p.surface_map_version;
@@ -6182,15 +6274,9 @@ namespace lfs::slam {
                     }
                     SurfaceConsolidationParameters consolidation_parameters;
                     consolidation_parameters.remove_outliers = p.surface_consolidation == SurfaceConsolidationMode::On;
-                    if ((state.gravity_alignment.source != GravitySource::Imu || state.gravity_alignment.stabilized_imu) &&
-                        result.normals.is_valid() && result.normals.ndim() == 2 &&
-                        result.normals.shape()[0] >= 500 && result.normals.shape()[1] == 3) {
-                        const auto normals_cpu = result.normals.cpu().contiguous();
-                        const auto visual = estimateVisualGravityFromPoses(
-                            state.trajectorySamples(), normals_cpu.ptr<float>(), normals_cpu.shape()[0], state.display_rotation);
-                        if (visual.available && visual.source == GravitySource::VisualNormals)
-                            state.gravity_alignment = visual;
-                    }
+                    prepare_projective_surface(fusion, consolidation_parameters);
+                    if (!consolidation_parameters.projective_surfels)
+                        update_visual_gravity(result);
                     if (state.gravity_alignment.available && gravityDirectionValid(state.gravity_alignment.down_map)) {
                         const glm::dvec3 up = -state.gravity_alignment.down_map;
                         consolidation_parameters.up_hint = glm::vec3(float(up.x), float(up.y), float(up.z));
@@ -6198,6 +6284,8 @@ namespace lfs::slam {
                     state.depth_message = "Carving & consolidating surface...";
                     ping();
                     consolidateDepthSurface(result, camera_centers, float(span), stop, consolidation_parameters, fusion);
+                    if (consolidation_parameters.projective_surfels && !stop.stop_requested())
+                        update_visual_gravity(result);
                     diag.fusion_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - consolidation_began).count();
                     double refine_sup_sum = 0.0;
                     size_t refine_sup_n = 0;

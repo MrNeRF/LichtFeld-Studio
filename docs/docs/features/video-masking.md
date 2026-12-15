@@ -131,7 +131,7 @@ Models are managed in **Preferences > Models**. The first semantic search downlo
 [`llmdet-tiny-v1.lfw`](https://github.com/MrNeRF/LichtFeld-Studio/releases/tag/model-llmdet-tiny-v1)
 from the LichtFeld Studio model release and verifies its pinned SHA-256. The
 application uses the same managed download, cancellation and atomic publication
-path as SAM, MoGe and LPIPS. It does not convert weights or require Python for
+path as SAM, DA3 and LPIPS. It does not convert weights or require Python for
 model preparation.
 
 The existing model cache is used: `%USERPROFILE%/.lichtfeld/onnx` on Windows and
@@ -229,4 +229,4 @@ The default asset is [`sam2.1-hiera-base-plus-video.lfw`](https://github.com/MrN
 b4a981065f3d64fe98cd882f28e5bd3a076b39f5f0c696c7885dbe404bc18fed
 ```
 
-Weights use the existing model cache at `~/.lichtfeld/onnx/`, shared with LPIPS and MoGe. The historical folder name does not indicate a runtime dependency: inference reads `.lfw` directly.
+Weights use the existing model cache at `~/.lichtfeld/onnx/`, shared with LPIPS and DA3. The historical folder name does not indicate a runtime dependency: inference reads `.lfw` directly.

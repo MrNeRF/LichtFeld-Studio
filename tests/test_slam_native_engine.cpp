@@ -3,6 +3,7 @@
 #include "calibration.hpp"
 #include "capture_motion.hpp"
 #include "cuda/depth_fusion.cuh"
+#include "depth.hpp"
 #include "engine/camera_model.hpp"
 #include "engine/geometry.hpp"
 #include "engine/imu.hpp"
@@ -24,6 +25,7 @@
 #include "sift_matcher.hpp"
 #include "submap_merge.hpp"
 #include "vi_mcap.hpp"
+#include <core/nn/models/anycalib.hpp>
 
 #include <core/event_bridge/localization_manager.hpp>
 #include <core/image_io.hpp>
@@ -3018,22 +3020,22 @@ TEST(SharedGpuService, DescriptorCompactionAndHistoricalKeyframeMemoryDiet) {
     EXPECT_EQ(map.compactHistoricalKeyframes(8), 0u);
 }
 
-TEST(SharedGpuService, MogeLeaseLifecycleAndErrorRecovery) {
+TEST(SharedGpuService, DepthLeaseLifecycleAndErrorRecovery) {
     auto& service = SlamGpuService::instance();
     const auto base = service.stats();
     {
-        auto lease1 = service.acquireMogeLease();
-        auto lease2 = service.acquireMogeLease();
-        EXPECT_EQ(service.stats().active_moge_leases, base.active_moge_leases + 2);
+        auto lease1 = service.acquireDepthLease();
+        auto lease2 = service.acquireDepthLease();
+        EXPECT_EQ(service.stats().active_depth_leases, base.active_depth_leases + 2);
         EXPECT_THROW(
-            (void)service.ensureMoge("/nonexistent/path/moge_missing.lfw"),
+            (void)service.ensureDepthModel("/nonexistent/path/da3_missing.lfw"),
             std::runtime_error);
         // Worker thread must survive error and continue handling requests cleanly.
         EXPECT_THROW(
-            (void)service.ensureMoge("/nonexistent/path/moge_still_missing.lfw"),
+            (void)service.ensureDepthModel("/nonexistent/path/da3_still_missing.lfw"),
             std::runtime_error);
     }
-    EXPECT_EQ(service.stats().active_moge_leases, base.active_moge_leases);
+    EXPECT_EQ(service.stats().active_depth_leases, base.active_depth_leases);
 }
 
 TEST(SharedGpuService, OverlappingBatchLowTextureBoostDoesNotCorruptSiblingFeatures) {
@@ -3092,12 +3094,12 @@ TEST(SharedGpuService, OverlappingBatchLowTextureBoostDoesNotCorruptSiblingFeatu
     service.releaseIdleResources();
     EXPECT_TRUE(service.stats().sift_loaded);
 
-    // Cancelled stop_token on inferMoge must fail immediately with cancellation.
+    // Cancelled stop_token on inferDepth must fail immediately with cancellation.
     std::stop_source cancelled;
     cancelled.request_stop();
-    MogeInferRequest mreq;
-    mreq.stop = cancelled.get_token();
-    EXPECT_THROW((void)service.inferMoge(std::move(mreq)), std::runtime_error);
+    DepthInferRequest dreq;
+    dreq.stop = cancelled.get_token();
+    EXPECT_THROW((void)service.inferDepth(std::move(dreq)), std::runtime_error);
 }
 
 TEST(SubmapMerge, PreScanAutoOrdersOverlappingClipsAndDetectsSimultaneousCameras) {
@@ -11242,4 +11244,550 @@ TEST(NativeSlamOptimizer, LargeSparseJointIntrinsicsPcgConverges) {
     EXPECT_NEAR(out1.cy, true_c1.cy, 2.0);
     EXPECT_NEAR(out1.k[0], true_c1.k[0], 0.01);
     EXPECT_NEAR(out1.k[1], true_c1.k[1], 0.01);
+}
+
+TEST(NativeSlamOptimizer, PoseGraphSim3ExactInverseLeftJacobianClosesLargeScaleLoop) {
+    // Verify the exact Sim(3) inverse left Jacobian and trust-region LM trials close extreme
+    // multi-fold scale drifts (both 6.0x expansion and 0.16x contraction) cleanly without stalling.
+    constexpr int kN = 30;
+    constexpr double kRadius = 12.0;
+
+    for (const double seg2_scale : {6.0, 0.16}) {
+        std::vector<Eigen::Vector3d> gt_centers(kN);
+        std::vector<Eigen::Matrix3d> gt_rot(kN);
+        std::vector<Sim3> gt(kN);
+        for (int i = 0; i < kN; ++i) {
+            const double ang = 2.0 * std::numbers::pi * i / kN;
+            gt_centers[i] = Eigen::Vector3d(kRadius * std::cos(ang), 0.3 * std::sin(2.0 * ang), kRadius * std::sin(ang));
+            gt_rot[i] = Eigen::AngleAxisd(-ang, Eigen::Vector3d::UnitY()).toRotationMatrix();
+            const double s = (i < kN / 2) ? 1.0 : seg2_scale;
+            gt[i] = {s, gt_rot[i], -s * gt_rot[i] * gt_centers[i]};
+        }
+
+        std::vector<PoseGraphNode> nodes(kN);
+        for (int i = 0; i < kN; ++i) {
+            nodes[i].kf_id = uint32_t(i + 1);
+            nodes[i].fixed = (i == 0);
+            if (i < kN / 2) {
+                nodes[i].S_cw = gt[i];
+            } else {
+                const Eigen::Vector3d ci_drift =
+                    gt_centers[kN / 2 - 1] + seg2_scale * (gt_centers[i] - gt_centers[kN / 2 - 1]);
+                nodes[i].S_cw = {1.0, gt_rot[i], -gt_rot[i] * ci_drift};
+            }
+        }
+
+        std::vector<PoseGraphEdge> edges;
+        for (int i = 0; i + 1 < kN; ++i) {
+            PoseGraphEdge e;
+            e.idx_i = i + 1;
+            e.idx_j = i;
+            if (i == kN / 2 - 1) {
+                e.S_ij_meas = nodes[i + 1].S_cw * nodes[i].S_cw.inverse();
+                e.weight = 1e-4;
+                e.scale_weight = 1e-4;
+            } else {
+                e.S_ij_meas = gt[i + 1] * gt[i].inverse();
+                e.weight = 4.0;
+                e.scale_weight = 4.0;
+            }
+            edges.push_back(e);
+        }
+        PoseGraphEdge loop_edge;
+        loop_edge.idx_i = kN - 1;
+        loop_edge.idx_j = 0;
+        loop_edge.S_ij_meas = gt[kN - 1] * gt[0].inverse();
+        loop_edge.weight = 12.0;
+        loop_edge.scale_weight = 16.0;
+        edges.push_back(loop_edge);
+
+        ASSERT_TRUE(optimizePoseGraphSim3(nodes, edges, /*fix_scale=*/false, /*max_iterations=*/65))
+            << "seg2_scale=" << seg2_scale;
+        double max_pos_err = 0.0;
+        double max_log_s_err = 0.0;
+        for (int i = 0; i < kN; ++i) {
+            ASSERT_TRUE(std::isfinite(nodes[i].S_cw.s) && nodes[i].S_cw.s > 0.0);
+            const Eigen::Vector3d c_opt =
+                -(1.0 / nodes[i].S_cw.s) * (nodes[i].S_cw.R.transpose() * nodes[i].S_cw.t);
+            max_pos_err = std::max(max_pos_err, (c_opt - gt_centers[i]).norm());
+            max_log_s_err = std::max(max_log_s_err, std::abs(std::log(nodes[i].S_cw.s / gt[i].s)));
+        }
+        EXPECT_LT(max_log_s_err, 5e-3) << "seg2_scale=" << seg2_scale;
+        EXPECT_LT(max_pos_err, 5e-2) << "seg2_scale=" << seg2_scale;
+    }
+}
+
+TEST(NativeSlamOptimizer, PoseGraphSim3MultiComponentAnchoredGraphStaysWellConditioned) {
+    // Two disjoint components (primary component + unmerged submap component), each with one
+    // anchored root node. Optimizing the combined graph must close the primary loop cleanly
+    // while leaving the disconnected submap finite and well-conditioned.
+    std::vector<PoseGraphNode> nodes;
+    std::vector<PoseGraphEdge> edges;
+    for (int i = 0; i < 10; ++i) {
+        const double ang = 2.0 * std::numbers::pi * i / 10.0;
+        const Eigen::Vector3d c(5.0 * std::cos(ang), 0.0, 5.0 * std::sin(ang));
+        const Eigen::Matrix3d R = Eigen::AngleAxisd(-ang, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        const double s = (i == 0) ? 1.0 : 1.05;
+        nodes.push_back({uint32_t(i + 1), Sim3{s, R, -s * R * c}, i == 0});
+    }
+    for (int i = 0; i < 9; ++i) {
+        const double ang0 = 2.0 * std::numbers::pi * i / 10.0;
+        const double ang1 = 2.0 * std::numbers::pi * (i + 1) / 10.0;
+        const Eigen::Vector3d c0(5.0 * std::cos(ang0), 0.0, 5.0 * std::sin(ang0));
+        const Eigen::Vector3d c1(5.0 * std::cos(ang1), 0.0, 5.0 * std::sin(ang1));
+        const Eigen::Matrix3d R0 = Eigen::AngleAxisd(-ang0, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        const Eigen::Matrix3d R1 = Eigen::AngleAxisd(-ang1, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        const Sim3 S0{1.0, R0, -R0 * c0};
+        const Sim3 S1{1.0, R1, -R1 * c1};
+        edges.push_back({i + 1, i, S1 * S0.inverse(), 4.0, 2.0});
+    }
+    {
+        const double ang9 = 2.0 * std::numbers::pi * 9.0 / 10.0;
+        const Eigen::Vector3d c0(5.0, 0.0, 0.0);
+        const Eigen::Vector3d c9(5.0 * std::cos(ang9), 0.0, 5.0 * std::sin(ang9));
+        const Eigen::Matrix3d R0 = Eigen::Matrix3d::Identity();
+        const Eigen::Matrix3d R9 = Eigen::AngleAxisd(-ang9, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        edges.push_back({9, 0, Sim3{1.0, R9, -R9 * c9} * Sim3{1.0, R0, -R0 * c0}.inverse(), 12.0, 16.0});
+    }
+    // Disconnected submap component (nodes 10..13) with node 10 anchored.
+    for (int i = 0; i < 4; ++i) {
+        const Eigen::Vector3d c(20.0 + double(i), 0.0, 0.0);
+        nodes.push_back({uint32_t(100 + i), Sim3{1.0, Eigen::Matrix3d::Identity(), -c}, i == 0});
+    }
+    for (int i = 0; i < 3; ++i) {
+        edges.push_back({10 + i + 1, 10 + i, nodes[10 + i + 1].S_cw * nodes[10 + i].S_cw.inverse(), 4.0, 4.0});
+    }
+
+    ASSERT_TRUE(optimizePoseGraphSim3(nodes, edges, /*fix_scale=*/false, /*max_iterations=*/40));
+    for (int i = 0; i < 10; ++i) {
+        EXPECT_NEAR(nodes[i].S_cw.s, 1.0, 1e-2);
+    }
+    for (int i = 10; i < 14; ++i) {
+        EXPECT_NEAR(nodes[i].S_cw.s, 1.0, 1e-3);
+        const Eigen::Vector3d c = -(1.0 / nodes[i].S_cw.s) * (nodes[i].S_cw.R.transpose() * nodes[i].S_cw.t);
+        EXPECT_NEAR(c.x(), 20.0 + double(i - 10), 1e-2);
+    }
+}
+
+TEST(NativeSlamCalib, AnyCalibFitCameraAccurateAcrossFovsAndRadialDistortion) {
+    constexpr int kW = 160;
+    constexpr int kH = 120;
+    const double cx = 0.5 * kW;
+    const double cy = 0.5 * kH;
+
+    for (const double f_true : {85.0, 145.0, 225.0, 350.0, 520.0}) {
+        std::vector<float> rays_vec(size_t(kW) * kH * 3, 0.0f);
+        for (int y = 0; y < kH; ++y) {
+            const double my = (double(y) + 0.5 - cy) / f_true;
+            for (int x = 0; x < kW; ++x) {
+                const double mx = (double(x) + 0.5 - cx) / f_true;
+                const double inv_r = 1.0 / std::sqrt(mx * mx + my * my + 1.0);
+                const size_t idx = (size_t(y) * kW + x) * 3;
+                rays_vec[idx + 0] = static_cast<float>(mx * inv_r);
+                rays_vec[idx + 1] = static_cast<float>(my * inv_r);
+                rays_vec[idx + 2] = static_cast<float>(inv_r);
+            }
+        }
+        auto rays = lfs::core::Tensor::from_vector(
+            rays_vec, lfs::core::TensorShape({1, size_t(kH), size_t(kW), 3}), lfs::core::Device::CPU);
+        auto est = lfs::core::nn::models::AnyCalib::fit_camera(
+            rays, kW, kH, 1.0, 1.0, 0.0, 0.0,
+            {.model = lfs::core::nn::models::AnyCalibCameraModel::SimplePinhole,
+             .fix_principal_point = true});
+        ASSERT_TRUE(est.has_value() && est->valid) << "f_true=" << f_true;
+        EXPECT_NEAR(est->fx, f_true, 0.005 * f_true) << "f_true=" << f_true;
+        EXPECT_LT(est->rms_angular_error_deg, 0.01);
+    }
+}
+
+TEST(NativeSlamPlaceDb, NeuralQueryAndRemoval) {
+    lfs::slam::engine::PlaceDatabase db;
+    auto make_unit = [](uint32_t seed) {
+        std::mt19937 rng(seed);
+        std::normal_distribution<float> dist(0.0f, 1.0f);
+        lfs::slam::engine::PlaceDatabase::NeuralSignature sig{};
+        double n2 = 0.0;
+        for (float& v : sig) {
+            v = dist(rng);
+            n2 += double(v) * double(v);
+        }
+        const float inv = float(1.0 / std::sqrt(n2));
+        for (float& v : sig)
+            v *= inv;
+        return sig;
+    };
+    const auto base = make_unit(101);
+    auto near = base;
+    const auto noise = make_unit(202);
+    double n2 = 0.0;
+    for (size_t i = 0; i < near.size(); ++i) {
+        near[i] = 0.92f * base[i] + 0.39f * noise[i];
+        n2 += double(near[i]) * double(near[i]);
+    }
+    for (float& v : near)
+        v /= float(std::sqrt(n2));
+    const auto far = make_unit(303);
+
+    db.addNeural(10, base);
+    db.addNeural(20, near);
+    db.addNeural(30, far);
+    EXPECT_EQ(db.neuralSize(), 3u);
+
+    std::unordered_set<uint32_t> excl{10};
+    const auto hits = db.queryNeural(base, 5, 0.55f, &excl);
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits[0].keyframe_id, 20u);
+    EXPECT_GT(hits[0].score, 0.85f);
+
+    db.remove(20);
+    EXPECT_EQ(db.neuralSize(), 2u);
+    EXPECT_TRUE(db.queryNeural(base, 5, 0.55f, &excl).empty());
+    db.clear();
+    EXPECT_EQ(db.neuralSize(), 0u);
+}
+
+TEST(NativeSlamOptimizer, BaEdgeLogDepthPriorRecoversScaleAndConvergesCleanly) {
+    Calibration cal;
+    cal.width = 640;
+    cal.height = 480;
+    cal.fx = 520.0;
+    cal.fy = 520.0;
+    cal.cx = 320.0;
+    cal.cy = 240.0;
+    const auto cam = lfs::slam::engine::CameraModel::fromMono(cal);
+
+    std::vector<lfs::slam::engine::SE3> gt_poses(6);
+    for (int i = 0; i < 6; ++i) {
+        gt_poses[i].R = Eigen::Matrix3d::Identity();
+        gt_poses[i].t = Eigen::Vector3d(-0.6 * double(i), 0.0, 0.0); // Camera moves +X by 0.6 m per KF
+    }
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<double> ux(-1.5, 4.5);
+    std::uniform_real_distribution<double> uy(-1.4, 1.4);
+    std::uniform_real_distribution<double> uz(2.5, 6.0);
+    std::vector<Eigen::Vector3d> gt_pts;
+    for (int k = 0; k < 80; ++k)
+        gt_pts.emplace_back(ux(rng), uy(rng), uz(rng));
+
+    // Start from a 0.45x collapsed scale estimate (pure monocular nullspace with only pose 0 fixed).
+    constexpr double kInitScale = 0.45;
+    std::vector<lfs::slam::engine::BaPose> poses(6);
+    for (int i = 0; i < 6; ++i) {
+        poses[i].kf_id = uint32_t(i + 1);
+        poses[i].pose_cw.R = gt_poses[i].R;
+        poses[i].pose_cw.t = gt_poses[i].t * kInitScale;
+        poses[i].fixed = (i == 0);
+    }
+    std::vector<lfs::slam::engine::BaPoint> points(gt_pts.size());
+    for (size_t k = 0; k < gt_pts.size(); ++k) {
+        points[k].lm_id = uint32_t(k + 1);
+        points[k].pos = gt_pts[k] * kInitScale;
+    }
+    std::vector<lfs::slam::engine::BaEdge> edges;
+    for (int i = 0; i < 6; ++i) {
+        for (size_t k = 0; k < gt_pts.size(); ++k) {
+            const Eigen::Vector3d pc = gt_poses[i] * gt_pts[k];
+            Eigen::Vector2d uv;
+            if (!cam.projectRig(0, pc, uv, true))
+                continue;
+            edges.push_back({i, int(k), uint32_t(edges.size()), 0u, uv, 1.0, false, pc.z(), 4.0});
+        }
+    }
+    ASSERT_GT(edges.size(), 200u);
+
+    lfs::slam::engine::BaOptions opts;
+    opts.max_iterations = 25;
+    opts.second_pass_iterations = 5;
+    opts.reject_outliers = false;
+    const auto stats = lfs::slam::engine::optimizeBundleAdjustment(cam, poses, points, edges, {}, opts);
+    ASSERT_TRUE(stats.applied);
+    EXPECT_LT(stats.final_cost, 1e-4 * stats.initial_cost);
+    for (int i = 1; i < 6; ++i) {
+        EXPECT_NEAR(poses[i].pose_cw.center().x(), 0.6 * double(i), 1e-3);
+        EXPECT_NEAR(poses[i].pose_cw.center().y(), 0.0, 1e-3);
+        EXPECT_NEAR(poses[i].pose_cw.center().z(), 0.0, 1e-3);
+    }
+}
+
+TEST(NativeSlamOptimizer, OptimizeFocalFalseHoldsFocalWhileSolvingDistortion) {
+    Calibration gt_cal;
+    gt_cal.width = 640;
+    gt_cal.height = 480;
+    gt_cal.fx = 600.0;
+    gt_cal.fy = 600.0;
+    gt_cal.cx = 320.0;
+    gt_cal.cy = 240.0;
+    gt_cal.model = Calibration::Model::RadialTangential;
+    gt_cal.k = {-0.18, 0.05, 0.0, 0.0};
+    const auto gt_cam = lfs::slam::engine::CameraModel::fromMono(gt_cal);
+
+    Calibration init_cal = gt_cal;
+    init_cal.fx = 600.0;
+    init_cal.fy = 600.0;
+    init_cal.k = {0.0, 0.0, 0.0, 0.0};
+    const auto init_cam = lfs::slam::engine::CameraModel::fromMono(init_cal);
+
+    std::vector<lfs::slam::engine::SE3> gt_poses(8);
+    for (int i = 0; i < 8; ++i) {
+        const double ang = -0.18 + 0.05 * double(i);
+        gt_poses[i].R = Eigen::AngleAxisd(ang, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        gt_poses[i].t = Eigen::Vector3d(-0.45 * double(i), 0.12 * std::sin(double(i)), 0.15 * double(i % 3));
+    }
+    std::mt19937 rng(9001);
+    std::uniform_real_distribution<double> ux(-2.2, 5.0);
+    std::uniform_real_distribution<double> uy(-1.8, 1.8);
+    std::uniform_real_distribution<double> uz(2.2, 5.5);
+    std::vector<Eigen::Vector3d> gt_pts;
+    for (int k = 0; k < 140; ++k)
+        gt_pts.emplace_back(ux(rng), uy(rng), uz(rng));
+
+    std::vector<lfs::slam::engine::BaPose> poses(8);
+    for (int i = 0; i < 8; ++i) {
+        poses[i].kf_id = uint32_t(i + 1);
+        poses[i].pose_cw = gt_poses[i];
+        poses[i].fixed = (i == 0 || i == 1);
+    }
+    std::vector<lfs::slam::engine::BaPoint> points(gt_pts.size());
+    for (size_t k = 0; k < gt_pts.size(); ++k) {
+        points[k].lm_id = uint32_t(k + 1);
+        points[k].pos = gt_pts[k];
+    }
+    std::vector<lfs::slam::engine::BaEdge> edges;
+    for (int i = 0; i < 8; ++i) {
+        for (size_t k = 0; k < gt_pts.size(); ++k) {
+            const Eigen::Vector3d pc = gt_poses[i] * gt_pts[k];
+            Eigen::Vector2d uv;
+            if (!gt_cam.projectRig(0, pc, uv, true))
+                continue;
+            edges.push_back({i, int(k), uint32_t(edges.size()), 0u, uv, 1.0, false});
+        }
+    }
+    ASSERT_GT(edges.size(), 300u);
+
+    lfs::slam::engine::CameraModel refined = init_cam;
+    lfs::slam::engine::BaOptions opts;
+    opts.max_iterations = 35;
+    opts.second_pass_iterations = 10;
+    opts.reject_outliers = false;
+    opts.optimize_mono_intrinsics = true;
+    opts.optimize_focal = false;
+    opts.optimize_principal_point = false;
+    opts.optimize_distortion = true;
+    const auto stats = lfs::slam::engine::optimizeBundleAdjustment(init_cam, poses, points, edges, {}, opts, {}, &refined);
+    ASSERT_TRUE(stats.applied);
+    EXPECT_DOUBLE_EQ(refined.monoCalibration().fx, 600.0);
+    EXPECT_DOUBLE_EQ(refined.monoCalibration().fy, 600.0);
+    EXPECT_NEAR(refined.monoCalibration().k[0], -0.18, 1e-2);
+    EXPECT_NEAR(refined.monoCalibration().k[1], 0.05, 2e-2);
+    EXPECT_LT(stats.final_cost, 1e-3 * stats.initial_cost);
+}
+
+TEST(SlamTrajectoryEpoch, DiscardComponentRemovesProtectedRootsAndReindexesSurvivors) {
+    SlamMap map;
+    for (uint32_t i = 1; i <= 5; ++i) {
+        auto k = map.addKeyframe(std::make_shared<Keyframe>());
+        k->frame_id = i;
+        k->loop_anchor = (i == 3);
+        map.recordTrackedPose(i, 0.1 * i, k->id, SE3{}, i == 1 || i == 4);
+    }
+    map.eraseKeyframe(1);
+    EXPECT_TRUE(map.getKeyframe(1));
+    map.discardComponent({1, 2, 3});
+    EXPECT_EQ(map.keyframes.size(), 2u);
+    EXPECT_EQ(map.place_db.size(), 2u);
+    ASSERT_EQ(map.trajectory.size(), 2u);
+    EXPECT_EQ(map.trajectory[0].frame_id, 4u);
+    EXPECT_TRUE(map.trajectory[0].starts_segment);
+    EXPECT_EQ(map.trajectory_by_ref_kf.at(4), std::vector<size_t>{0});
+    EXPECT_EQ(map.trajectory_by_ref_kf.at(5), std::vector<size_t>{1});
+    EXPECT_TRUE(map.publication_reset);
+    EXPECT_TRUE(map.dirty_trajectory_indices.empty());
+    map.eraseKeyframe(5, true);
+    EXPECT_TRUE(map.trajectory.back().pruned);
+}
+
+TEST(NativeSlamGeometry, CanonicalDepthIsIndependentOfCalibrationUpdateOrder) {
+    Keyframe k;
+    k.has_mono_depth = true;
+    k.inference_fx = k.inference_fy = 500;
+    k.inference_metric_factor = 0.5;
+    k.canonical_depth = {0, 4, 8};
+    k.map_units_per_meter = 3;
+    k.refreshDepthScale(makePinhole(640, 480, 750));
+    EXPECT_DOUBLE_EQ(k.map_units_per_meter, 3);
+    EXPECT_EQ(k.obs_mono_depth, (std::vector<float>{0, 3, 6}));
+    k.refreshDepthScale(makePinhole(640, 480, 500));
+    EXPECT_DOUBLE_EQ(k.map_units_per_meter, 3);
+    EXPECT_EQ(k.obs_mono_depth, (std::vector<float>{0, 2, 4}));
+}
+
+TEST(NativeSlamOptimizer, FrozenCostPenalizesDroppedAndInvalidProjections) {
+    const auto camera = CameraModel::fromMono(makePinhole());
+    std::vector<BaPose> poses(1);
+    std::vector<BaPoint> points{{1, {0, 0, 2}}};
+    std::vector<BaEdge> observations{{0, 0, 0, 0, {642, 360}}};
+    EXPECT_DOUBLE_EQ(frozenReprojectionCost(camera, poses, points, observations, 6), 4);
+    points[0].outlier = true;
+    EXPECT_DOUBLE_EQ(frozenReprojectionCost(camera, poses, points, observations, 6), 4);
+    points[0].pos.z() = -1;
+    EXPECT_DOUBLE_EQ(frozenReprojectionCost(camera, poses, points, observations, 6), 6);
+}
+
+TEST(NativeSlamOptimizer, LoopMeasurementSurvivesIndependentChangesOfCameraUnits) {
+    SlamMap map;
+    const Sim3 m{2, Eigen::Matrix3d::Identity(), {1, 2, 3}};
+    map.recordLoop(1, 2, m);
+    map.rescaleCameraUnits([](uint32_t id) { return id == 1 ? 3.0 : 0.5; });
+    const auto rebased = map.loop_measurements.at({2, 1}).inverse();
+    const Eigen::Vector3d x(2, 1, 4);
+    EXPECT_LT((rebased * Eigen::Vector3d(0.5 * x) - 3 * (m * x)).norm(), 1e-10);
+    map.discardComponent({1});
+    EXPECT_TRUE(map.loop_measurements.empty());
+}
+
+TEST(NativeSlamDepthFusion, SparseHoldoutLimitsApplyEvenWithStrongDenseGain) {
+    EXPECT_TRUE(preservesSparseHoldout(.02, .021, .08, .083));
+    EXPECT_FALSE(preservesSparseHoldout(.02, .027, .08, .083));
+    EXPECT_FALSE(preservesSparseHoldout(.02, .021, .08, .10));
+}
+
+TEST(NativeSlamDepthFusion, CoverageReplacesRedundantInteriorViewsAndRetainsEndpoints) {
+    std::vector<RigDepthAdmissionCamera> cameras;
+    for (uint32_t i = 0; i < 6; ++i) {
+        RigDepthAdmissionCamera c;
+        c.id = i;
+        c.timestamp = i;
+        c.has_anchors = c.has_image = true;
+        c.center.x = i == 2 ? 1.001 : double(i);
+        cameras.push_back(c);
+    }
+    cameras.back().forward = {0, 0, -1};
+    const auto pick = monoCoveragePick(cameras, {0, 1, 2, 3}, 4, 0.5);
+    EXPECT_EQ(pick.add, 5u);
+    EXPECT_TRUE(pick.retire == 1 || pick.retire == 2);
+    for (auto& c : cameras)
+        c.center *= 100;
+    EXPECT_EQ(monoCoveragePick(cameras, {0, 1, 2, 3}, 4, 0.5).add, pick.add);
+}
+
+TEST(NativeSlamDepthFusion, WeakBaselineAllowsFillButFreeSpaceVetoesForeground) {
+    for (const float z : {4.f, 6.f}) {
+        std::vector<DepthFusionInput> views;
+        for (unsigned i = 0; i < 2; ++i) {
+            auto& v = views.emplace_back(makeSyntheticPlaneFusionView(
+                96, 96, 120, {i * 0.01f, 0, 0}, i ? z : 4.f, i + 1));
+            v.monocular = true;
+            v.neighbor_count = 1;
+            v.neighbor_indices[0] = 1 - i;
+        }
+        DepthFusionAccumulator accumulator({SurfacePolicy::Balanced});
+        auto result = accumulator.rebuild(views, 1.f, std::stop_token{}, {});
+        ASSERT_TRUE(result.rebuilt);
+        ASSERT_GT(result.output_count, 0u);
+        auto points = result.points.cpu().contiguous();
+        size_t foreground = 0, background = 0;
+        for (size_t i = 0; i < points.shape()[0]; ++i) {
+            const auto* p = points.ptr<float>() + 3 * i;
+            if (std::abs(p[0]) < 0.5 && std::abs(p[1]) < 0.5) {
+                foreground += p[2] < 5;
+                background += p[2] > 5;
+            }
+        }
+        if (z == 4)
+            EXPECT_GT(foreground, 0u);
+        else {
+            EXPECT_EQ(foreground, 0u);
+            EXPECT_GT(background, 0u);
+        }
+    }
+}
+
+TEST(NativeSlamGeometry, DepthSeedsSkipEmptyCellsAndSpanTheGrid) {
+    std::array<int, 80> cells;
+    cells.fill(-1);
+    cells[3] = 11;
+    cells[79] = 22;
+    auto seeds = lfs::slam::engine::detail::spatialDepthSeeds(cells, 3);
+    std::sort(seeds.begin(), seeds.end());
+    EXPECT_EQ(seeds, (std::vector<int>{11, 22}));
+    for (size_t i = 0; i < cells.size(); ++i)
+        cells[i] = int(i);
+    const auto partial = lfs::slam::engine::detail::spatialDepthSeeds(cells, 4);
+    EXPECT_EQ(partial.size(), 4u);
+    EXPECT_GT(*std::max_element(partial.begin(), partial.end()), 60);
+}
+
+TEST(NativeSlamGeometry, RecoveryRetainsRecentCandidatesAfterBothRetrievalListsFill) {
+    std::vector<PlaceDatabase::Candidate> neural, visual;
+    for (uint32_t i = 1; i <= 6; ++i) {
+        neural.push_back({i, 1});
+        visual.push_back({i + 6, 1});
+    }
+    const auto ids = lfs::slam::engine::detail::recoveryCandidates(neural, visual, {5, 15, 14, 13, 11});
+    ASSERT_EQ(ids.size(), 15u);
+    EXPECT_EQ(std::vector<uint32_t>(ids.end() - 3, ids.end()), (std::vector<uint32_t>{15, 14, 13}));
+}
+
+TEST(NativeSlamGeometry, DepthConversionAccountsForAnisotropicEncoderResize) {
+    Keyframe k;
+    k.has_mono_depth = true;
+    k.inference_fx = k.inference_fy = 500;
+    k.encoder_scale_x = 0.5;
+    k.encoder_scale_y = 0.25;
+    k.canonical_depth = {3};
+    auto cal = makePinhole(640, 480, 500);
+    cal.fx = 750;
+    k.map_units_per_meter = 2;
+    k.refreshDepthScale(cal);
+    EXPECT_DOUBLE_EQ(k.map_units_per_meter, 2);
+    EXPECT_FLOAT_EQ(k.obs_mono_depth.front(), 4);
+}
+
+TEST(NativeSlamGeometry, DepthScaleIsGaugeEquivariantAndRejectsMapCollapse) {
+    using lfs::slam::engine::detail::fixedDepthScale;
+    EXPECT_DOUBLE_EQ(fixedDepthScale(12, .05, 0), 12);
+    EXPECT_DOUBLE_EQ(fixedDepthScale(.01, .05, 2), 0);
+    EXPECT_DOUBLE_EQ(fixedDepthScale(1.01, .05, 1), 1);
+    EXPECT_DOUBLE_EQ(fixedDepthScale(1, .31, 1), 0);
+    EXPECT_NEAR(fixedDepthScale(12.6, .05, 12), 12 * fixedDepthScale(1.05, .05, 1), 1e-10);
+}
+
+TEST(SlamTrajectoryEpoch, CovisibilityDropsBothDirectionsWhenSharedWeightFalls) {
+    SlamMap map;
+    for (int i = 0; i < 3; ++i) {
+        auto k = map.addKeyframe(std::make_shared<Keyframe>());
+        k->observations.resize(26);
+        k->landmark_ids.resize(26);
+    }
+    for (uint32_t i = 0; i < 26; ++i) {
+        const auto lm = map.createLandmark({0, 0, 1}, 1, {});
+        map.addObservation(1, i, lm->id);
+        map.addObservation(i < 13 ? 2 : 3, i, lm->id);
+    }
+    map.updateCovisibility(1);
+    ASSERT_TRUE(map.getKeyframe(2)->covisibility.contains(1));
+    map.removeObservation(1, 0);
+    map.removeObservation(1, 1);
+    map.updateCovisibility(1);
+    EXPECT_FALSE(map.getKeyframe(1)->covisibility.contains(2));
+    EXPECT_FALSE(map.getKeyframe(2)->covisibility.contains(1));
+    EXPECT_TRUE(map.getKeyframe(2)->ordered_covisibles.empty());
+    EXPECT_TRUE(map.getKeyframe(3)->covisibility.contains(1));
+}
+
+TEST(SlamTrajectoryEpoch, AtlasRootDoesNotAcquireItsOwnChildAsParent) {
+    SlamMap map;
+    map.addKeyframe(std::make_shared<Keyframe>());
+    auto root = map.addKeyframe(std::make_shared<Keyframe>());
+    auto child = map.addKeyframe(std::make_shared<Keyframe>());
+    root->spanning_root = root->id;
+    child->spanning_root = child->spanning_parent = root->id;
+    auto lm = map.createLandmark({0, 0, 1}, root->id, {});
+    for (auto k : {root, child}) {
+        k->observations.resize(1);
+        k->landmark_ids.resize(1);
+        map.addObservation(k->id, 0, lm->id);
+    }
+    map.updateCovisibility(root->id);
+    EXPECT_EQ(root->spanning_parent, 0u);
 }

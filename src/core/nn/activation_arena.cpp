@@ -49,10 +49,15 @@ namespace lfs::core::nn {
 
     void ActivationArena::commit() {
         std::size_t bytes = align_up(high_water_ < kAlign ? kAlign : high_water_);
-        void* ptr = allocate_cuda_storage(bytes, stream_);
+        if (owner_ && stream_ != nullptr) {
+            // Ensure any prior work on stream_ has finished before releasing the previous buffer.
+            LFS_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        }
+        // Allocate and release the persistent arena buffer on the default stream so the
+        // model can safely outlive any caller-owned CUDA stream passed to begin().
+        void* ptr = allocate_cuda_storage(bytes, nullptr);
         LFS_ASSERT_MSG(ptr != nullptr, "activation arena failed to allocate");
-        const cudaStream_t s = stream_;
-        owner_ = std::shared_ptr<void>(ptr, [s](void* p) { safe_cuda_pool_deallocate(p, s); });
+        owner_ = std::shared_ptr<void>(ptr, [](void* p) { safe_cuda_pool_deallocate(p, nullptr); });
         base_ = static_cast<char*>(ptr);
         cap_ = bytes;
         used_ = 0;

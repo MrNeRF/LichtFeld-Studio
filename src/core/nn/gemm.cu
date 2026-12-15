@@ -984,7 +984,7 @@ namespace lfs::core::nn::kernels {
                                int activation, bool trans_c, cudaStream_t stream,
                                const __half* residual, const __half* scale, int scatter_h,
                                int scatter_w) {
-            // Linear / NT encoder GEMMs (SAM2 Hiera, MoGe ViT): K is a multiple of
+            // Linear / NT encoder GEMMs (SAM2 Hiera, DINOv2 ViT): K is a multiple of
             // 8 so every 16-byte vector is fully in-bounds or fully OOB. Keep the
             // generic 128×64 kernel for trans_a (1×1 NCHW), scatter (conv-transpose),
             // and odd-K shapes used by the parity tests.

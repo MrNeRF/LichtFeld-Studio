@@ -7,6 +7,7 @@
 
 #include <core/tensor.hpp>
 
+#include <array>
 #include <cstddef>
 #include <filesystem>
 #include <functional>
@@ -20,15 +21,15 @@ namespace lfs::slam {
 
     struct SlamGpuServiceStats {
         size_t active_sift_leases = 0;
-        size_t active_moge_leases = 0;
+        size_t active_depth_leases = 0;
         size_t sift_instances_allocated = 0;
         size_t sift_requests_served = 0;
         size_t sift_batches_served = 0;
-        size_t moge_instances_allocated = 0;
-        size_t moge_requests_served = 0;
-        size_t moge_batches_served = 0;
+        size_t depth_instances_allocated = 0;
+        size_t depth_requests_served = 0;
+        size_t depth_batches_served = 0;
         bool sift_loaded = false;
-        bool moge_loaded = false;
+        bool depth_loaded = false;
     };
 
     struct SiftExtractRequest {
@@ -44,25 +45,75 @@ namespace lfs::slam {
         SiftFingerprint fingerprint;
     };
 
-    struct MogeInferRequest {
+    struct DepthInferRequest {
         std::filesystem::path weights;
         core::Tensor input_chw_f32; // [3, H, W] float32 in [0, 1], CPU or CUDA.
         int depth_tokens = 0;
+        float fx = 0.0f;
+        float fy = 0.0f;
+        float cx = 0.0f;
+        float cy = 0.0f;
+        bool compute_normal = true;
         std::stop_token stop;
         std::function<void(std::string)> report_status;
     };
 
-    struct MogeInferResult {
-        core::Tensor points_cpu;
-        core::Tensor mask_cpu;
-        core::Tensor normal_cpu;
-        float metric_scale = 0.0f;
+    struct DepthInferResult {
+        core::Tensor depth_cpu;  // [1, H, W] float32 metric/canonical depth.
+        core::Tensor mask_cpu;   // [1, H, W] float32 non-sky confidence [0, 1].
+        core::Tensor normal_cpu; // [1, H, W, 3] float32 OpenCV camera-space unit normals.
+        float metric_scale = 1.0f;
     };
 
-    // Centralized process-wide GPU worker service for PopSIFT feature extraction
-    // and MoGe-3 dense depth inference. Serializes and micro-batches concurrent
-    // worker requests onto one shared PopSIFT context and one shared MoGe-3 model
-    // so multiple trackers/sessions never duplicate VRAM.
+    inline constexpr size_t kNeuralPlaceDescriptorDim = 1024;
+
+    struct NeuralPlaceRequest {
+        std::filesystem::path weights;
+        core::Tensor rgb; // [H, W, 3] uint8 or [3, H, W] float32 in [0, 1], CPU or CUDA.
+        int tokens = 256;
+        bool extract_depth = false; // Also recover compact edge-filtered metric depth map (meters).
+        float fx = 0.0f;            // Intrinsics at `rgb` resolution for DA3 metric depth scaling.
+        float fy = 0.0f;
+        float cx = 0.0f;
+        float cy = 0.0f;
+        std::stop_token stop;
+    };
+
+    struct NeuralPlaceResult {
+        std::array<float, kNeuralPlaceDescriptorDim> descriptor{};
+        bool valid = false;
+        int depth_w = 0;
+        int depth_h = 0;
+        float canonical_to_metric = 1.0f;
+        int encoder_width = 0, encoder_height = 0;
+        std::vector<float> depth_m; // [depth_h * depth_w] metric depth in meters (0 = invalid/edge/sky).
+    };
+
+    struct CalibProbeRequest {
+        std::filesystem::path weights;
+        std::vector<core::Tensor> rgb_frames; // Startup frames [3, H, W] float32 in [0, 1], CPU or CUDA.
+        bool fix_principal_point = true;
+        std::stop_token stop;
+        std::function<void(std::string)> report_status;
+    };
+
+    struct CalibProbeResult {
+        double focal_over_diag = 0.0; // Median f / hypot(w, h) across valid probe frames.
+        double offset_x = 0.0;        // Shared principal point offset as a fraction of image width/height.
+        double offset_y = 0.0;
+        double radial_k1 = 0.0; // Optional Brown-Conrady k1 when radial fit strongly beats pinhole.
+        bool has_radial_prior = false;
+        double hfov_deg = 0.0;
+        double vfov_deg = 0.0;
+        double rms_angular_error_deg = 0.0;
+        int views_used = 0;
+        bool valid = false;
+    };
+
+    // Centralized process-wide GPU worker service for PopSIFT feature extraction,
+    // DA3METRIC-LARGE dense depth/place inference, and AnyCalib startup intrinsics.
+    // Serializes and micro-batches concurrent worker requests onto one shared
+    // PopSIFT context and one shared DA3 model so sessions never duplicate VRAM.
     class SlamGpuService {
     public:
         class SiftLease {
@@ -80,38 +131,42 @@ namespace lfs::slam {
             SlamGpuService* owner_ = nullptr;
         };
 
-        class MogeLease {
+        class DepthModelLease {
         public:
-            MogeLease() = default;
-            ~MogeLease();
-            MogeLease(const MogeLease&) = delete;
-            MogeLease& operator=(const MogeLease&) = delete;
-            MogeLease(MogeLease&& other) noexcept;
-            MogeLease& operator=(MogeLease&& other) noexcept;
+            DepthModelLease() = default;
+            ~DepthModelLease();
+            DepthModelLease(const DepthModelLease&) = delete;
+            DepthModelLease& operator=(const DepthModelLease&) = delete;
+            DepthModelLease(DepthModelLease&& other) noexcept;
+            DepthModelLease& operator=(DepthModelLease&& other) noexcept;
 
         private:
             friend class SlamGpuService;
-            explicit MogeLease(SlamGpuService* owner) noexcept : owner_(owner) {}
+            explicit DepthModelLease(SlamGpuService* owner) noexcept : owner_(owner) {}
             SlamGpuService* owner_ = nullptr;
         };
 
         static SlamGpuService& instance();
 
         [[nodiscard]] SiftLease acquireSiftLease();
-        [[nodiscard]] MogeLease acquireMogeLease();
+        [[nodiscard]] DepthModelLease acquireDepthLease();
 
         std::future<SiftExtractResult> submitSift(SiftExtractRequest request);
         SiftExtractResult extractSift(SiftExtractRequest request);
         std::vector<SiftExtractResult> extractSiftBatch(std::vector<SiftExtractRequest> requests);
 
-        bool ensureMoge(const std::filesystem::path& weights,
-                        std::stop_token stop = {},
-                        const std::function<void(std::string)>& report_status = {});
-        std::future<MogeInferResult> submitMoge(MogeInferRequest request);
-        MogeInferResult inferMoge(MogeInferRequest request);
+        bool ensureDepthModel(const std::filesystem::path& weights,
+                              std::stop_token stop = {},
+                              const std::function<void(std::string)>& report_status = {});
+        std::future<DepthInferResult> submitDepth(DepthInferRequest request);
+        DepthInferResult inferDepth(DepthInferRequest request);
+        std::future<NeuralPlaceResult> submitPlaceDescriptor(NeuralPlaceRequest request);
+        NeuralPlaceResult extractPlaceDescriptor(NeuralPlaceRequest request);
+        std::future<CalibProbeResult> submitCalibProbe(CalibProbeRequest request);
+        CalibProbeResult estimateCalibration(CalibProbeRequest request);
 
         void releaseSift();
-        void releaseMoge();
+        void releaseDepthModel();
         void releaseIdleResources();
         [[nodiscard]] SlamGpuServiceStats stats() const;
         void shutdown() noexcept;
@@ -124,7 +179,7 @@ namespace lfs::slam {
         SlamGpuService& operator=(const SlamGpuService&) = delete;
 
         void releaseSiftLease() noexcept;
-        void releaseMogeLease() noexcept;
+        void releaseDepthLease() noexcept;
 
         std::unique_ptr<Impl> impl_;
     };

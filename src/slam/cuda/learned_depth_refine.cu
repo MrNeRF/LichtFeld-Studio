@@ -540,7 +540,7 @@ namespace lfs::slam {
                 witness_pair = 0;
                 witness_cost = std::numeric_limits<float>::infinity();
                 // Flag high-texture pixels (e.g. background surfaces smeared onto thin spoked frames or
-                // foliage gaps) where at least 2 in-bounds source views actively reject MoGe's depth
+                // foliage gaps) where at least 2 in-bounds source views actively reject the monocular depth
                 // with high NCC error across the entire search band, while leaving textureless walls
                 // and occluded borders neutral (confidence = 0).
                 if (statistics[pixel].variance >= 0.0025f && valid_seed(pixel, width, height, seed, seed_normal)) {

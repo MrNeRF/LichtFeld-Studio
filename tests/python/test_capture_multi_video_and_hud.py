@@ -295,7 +295,7 @@ def legacy_tracking(capture_modules, monkeypatch):
     publisher = SimpleNamespace(name="", publish=lambda *_: False, render_cache_stats=lambda: {})
     monkeypatch.setattr(lf, "slam", SimpleNamespace(
         Session=lambda: native_session, ScenePublisher=lambda: publisher,
-        RecordingPlayback=Mock, MOGE_PRODUCTION_TOKENS=1500,
+        RecordingPlayback=Mock, DEPTH_PRODUCTION_TOKENS=972,
     ), raising=False)
     panel = capture_modules.legacy.SlamPanel()
     panel._video = "source.mp4"

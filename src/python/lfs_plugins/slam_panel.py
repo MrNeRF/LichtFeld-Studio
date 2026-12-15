@@ -323,7 +323,7 @@ class SlamPanel(Panel):
         self._live_dense_sample_interval = "0.5"
         self._learned_depth_refinement = True
         self._surface_policy = "balanced"
-        self._depth_tokens = lf.slam.MOGE_PRODUCTION_TOKENS
+        self._depth_tokens = lf.slam.DEPTH_PRODUCTION_TOKENS
         self._maximum_frames = 0
         self._viewport_mode = "chase"
         self._color_mode = "live_rgb"

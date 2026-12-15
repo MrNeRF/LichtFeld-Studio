@@ -1,6 +1,6 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
-#include "moge_depth.hpp"
+#include "depth_orientation.hpp"
 #include "rig_depth.hpp"
 #include <Eigen/Geometry>
 #include <array>
@@ -333,46 +333,24 @@ TEST(SlamRigRectify, SessionWritesBothImageAssets) {
     record({{"test", "both_session_assets"}, {"file_pairs", pairs.size()}, {"jpeg_mean_absolute_difference", difference / png.numel()}});
 }
 
-TEST(SlamRigRectify, ShiftDomainAndAdaptiveBracketAuditWitnesses) {
+TEST(SlamRigRectify, DepthOrientationRotatedIntrinsicsRoundTrip) {
     constexpr int side = 64;
     const double f = 32. / std::tan(50. * M_PI / 180.);
-    std::vector<float> points(side * side * 3), mask(side * side, 1.f);
-    const auto field = [&](double xy_scale) {
-        for (int y = 0; y < side; ++y)
-            for (int x = 0; x < side; ++x) {
-                const size_t p = size_t(y) * side + x;
-                points[3 * p] = float((x - 31.5) / f * xy_scale);
-                points[3 * p + 1] = float((y - 31.5) / f * xy_scale);
-                points[3 * p + 2] = 1.f;
+    for (unsigned q = 0; q < 4; ++q) {
+        const auto rot_k = depthRotatedIntrinsics(f, f, 31.5, 31.5, side, side, q);
+        for (int y = 0; y < side; y += 7) {
+            for (int x = 0; x < side; x += 7) {
+                const size_t rot_idx = depthRotatedPixel(x, y, side, side, q);
+                const int rx = int(rot_idx % side);
+                const int ry = int(rot_idx / side);
+                float vx = static_cast<float>((rx + 0.5 - rot_k.cx) / rot_k.fx);
+                float vy = static_cast<float>((ry + 0.5 - rot_k.cy) / rot_k.fy);
+                depthOriginalVectorBasis(vx, vy, q);
+                EXPECT_NEAR(vx, static_cast<float>((x + 0.5 - 31.5) / f), 1e-4f);
+                EXPECT_NEAR(vy, static_cast<float>((y + 0.5 - 31.5) / f), 1e-4f);
             }
-    };
-    const auto solve = [&] { return recoverMogeDepthShift(points, mask, side, side, f, f, 31.5, 31.5); };
-    for (double expected : {-.8, 0., .5, 20., 200.}) {
-        field(1 + expected);
-        const auto result = solve();
-        ASSERT_TRUE(result.valid) << int(result.status);
-        EXPECT_EQ(result.status, MogeDepthCalibrationStatus::Converged);
-        EXPECT_NEAR(result.shift, expected, 1e-5);
-        EXPECT_GT(result.minimum_shifted_depth, result.positive_margin);
+        }
     }
-    field(.5);
-    const size_t p = 32 * side + 32;
-    points[3 * p] = points[3 * p + 1] = 0;
-    points[3 * p + 2] = .1f;
-    auto result = solve();
-    EXPECT_FALSE(result.valid);
-    EXPECT_EQ(result.status, MogeDepthCalibrationStatus::DomainViolation);
-    EXPECT_LE(result.minimum_shifted_depth, result.positive_margin);
-    record({{"test", "negative_shift_witness"}, {"shift", result.shift}, {"valid", result.valid}, {"status", int(result.status)}, {"minimum_shifted_depth", result.minimum_shifted_depth}});
-    field(-.1);
-    result = solve();
-    EXPECT_FALSE(result.valid);
-    EXPECT_EQ(result.status, MogeDepthCalibrationStatus::NoFiniteMinimum);
-    record({{"test", "divergent_shift_witness"}, {"shift", result.shift}, {"valid", result.valid}, {"status", int(result.status)}});
-    mask.assign(mask.size(), 0.f);
-    EXPECT_EQ(solve().status, MogeDepthCalibrationStatus::InsufficientSamples);
-    EXPECT_EQ(recoverMogeDepthShift(points, mask, side, side, 0, f, 31.5, 31.5).status,
-              MogeDepthCalibrationStatus::InvalidInput);
 }
 
 TEST(SlamRigRectify, LaterExposureCannotExpandRecordingSupport) {

@@ -1379,8 +1379,10 @@ install(TARGETS lfs_mcp
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(FILES "${CMAKE_SOURCE_DIR}/LICENSE" "${CMAKE_SOURCE_DIR}/LICENSE-EXCEPTION.txt" DESTINATION ".")
-install(DIRECTORY "${CMAKE_SOURCE_DIR}/external/moge/"
-        DESTINATION "${CMAKE_INSTALL_DATADIR}/LichtFeld-Studio/licenses/moge")
+install(DIRECTORY "${CMAKE_SOURCE_DIR}/external/da3/"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/LichtFeld-Studio/licenses/da3")
+install(DIRECTORY "${CMAKE_SOURCE_DIR}/external/anycalib/"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/LichtFeld-Studio/licenses/anycalib")
 install(DIRECTORY "${CMAKE_SOURCE_DIR}/resources/licenses/"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/LichtFeld-Studio/licenses")
 
