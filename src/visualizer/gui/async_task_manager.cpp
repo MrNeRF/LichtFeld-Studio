@@ -2807,6 +2807,18 @@ namespace lfs::vis::gui {
                             if (!source.data)
                                 continue;
                             const lfs::core::SplatData* data = source.data;
+                            // Scene merge and transform kernels expect device-resident swizzled SH.
+                            // Keep the single-node writer fast path on the host.
+                            if (source.snapshot && data->means_raw().device() == core::Device::CPU &&
+                                (!borrow_single_identity || source.transform != glm::mat4(1.0f) ||
+                                 data->has_deleted_mask() || source.crop ||
+                                 !data->frozen_ranges().empty() ||
+                                 (sh_degree >= 0 && sh_degree < data->get_max_sh_degree()))) {
+                                auto& staged = cropped.emplace_back(data->to(core::Device::CUDA));
+                                if (data->lod_tree)
+                                    staged.lod_tree = std::make_unique<core::SplatLodTree>(*data->lod_tree);
+                                data = &staged;
+                            }
                             if (auto without_noise = lfs::training::without_noise_infill(*data))
                                 data = &cropped.emplace_back(std::move(*without_noise));
                             if (source.crop) {

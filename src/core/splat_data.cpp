@@ -936,6 +936,7 @@ namespace lfs::core {
         copy._densification_info = copied(_densification_info, "splat.densification_info");
         copy._max_screen_share = copied(_max_screen_share, "splat.max_screen_share");
         copy._deleted = copied(_deleted, "splat.deleted_mask");
+        copy._frozen_ranges = _frozen_ranges;
         copy._deleted_count.store(_deleted_count.load(std::memory_order_relaxed),
                                   std::memory_order_relaxed);
         // q16 degree validation requires shN row capacity >= its reserved row count.

@@ -76,6 +76,7 @@
 #include "training/components/ppisp_file.hpp"
 #include "training/components/temporal_capture.hpp"
 #include "training/dataset.hpp"
+#include "training/noise_infill.hpp"
 #include "training/strategies/mcmc.hpp"
 #include "training/trainer.hpp"
 #include "training/training_setup.hpp"
@@ -24369,6 +24370,80 @@ namespace lfs::vis {
         const auto flat = io::load_spz(flat_path);
         ASSERT_TRUE(flat);
         EXPECT_EQ(flat->size(), 32);
+    }
+
+    TEST_F(McpSceneExportTest, FloatShSnapshotsPreserveSceneExportSemantics) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        using namespace core;
+        struct Case {
+            const char* name;
+            bool deleted = false;
+            bool multiple = false;
+            bool translated = false;
+            bool rotated = false;
+            bool noise = false;
+            int degree = 3;
+            int rows = 32;
+        };
+        for (const auto& test : {Case{.name = "deleted", .deleted = true, .rows = 31},
+                                 Case{.name = "merge", .multiple = true, .rows = 64},
+                                 Case{.name = "translation", .translated = true},
+                                 Case{.name = "rotation", .rotated = true},
+                                 Case{.name = "clamp", .degree = 1},
+                                 Case{.name = "noise", .noise = true, .rows = 29}}) {
+            SCOPED_TRACE(test.name);
+            VisualizerImpl viewer(projectOptions());
+            auto& scene = viewer.getSceneManager()->getScene();
+            const auto make_model = [] {
+                constexpr size_t count = 32;
+                const auto base = lfs::test::licht::make_splat(count);
+                auto model = std::make_unique<SplatData>(
+                    3, base->means().cuda(), base->sh0().cuda(),
+                    Tensor::from_vector(std::vector<float>(count * 45, 0.125f),
+                                        {count, size_t{15}, size_t{3}}, Device::CUDA),
+                    base->scaling_raw().cuda(), base->rotation_raw().cuda(), base->opacity_raw().cuda(), 1.0f);
+                model->set_active_sh_degree(3);
+                return model;
+            };
+            auto model = make_model();
+            ASSERT_EQ(model->shN_raw().dtype(), DataType::Float32);
+            if (test.deleted) {
+                std::vector<bool> mask(32, false);
+                mask[0] = true;
+                model->soft_delete(Tensor::from_vector(mask, {32}, Device::CUDA));
+            }
+            if (test.noise) {
+                model->opacity_raw().slice(0, 0, 3).fill_(lfs::training::kShownNoiseOpacity);
+                model->set_frozen_ranges({{0, 3}});
+            }
+            const auto id = scene.addSplat("source", std::move(model));
+            ASSERT_NE(id, NULL_NODE);
+            if (test.translated)
+                scene.setNodeTransform(id, glm::translate(glm::mat4(1), glm::vec3(2, 0, 0)));
+            if (test.rotated)
+                scene.setNodeTransform(id, glm::rotate(glm::mat4(1), 0.5f, glm::vec3(0, 1, 0)));
+
+            std::vector<std::string> nodes{"source"};
+            if (test.multiple) {
+                ASSERT_NE(scene.addSplat("second", make_model()), NULL_NODE);
+                nodes.emplace_back("second");
+            }
+            const auto path = temporary_.path / (std::string(test.name) + ".spz");
+            std::promise<std::string> completion;
+            auto finished = completion.get_future();
+            ASSERT_TRUE(viewer.getGuiManager()->asyncTasks().performMcpExport(
+                ExportFormat::SPZ, path, nodes, test.degree, {.include_provenance = false},
+                [completion = std::move(completion)](std::string error) mutable { completion.set_value(std::move(error)); }));
+            ASSERT_EQ(finished.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+            ASSERT_EQ(finished.get(), "");
+            const auto exported = io::load_spz(path);
+            ASSERT_TRUE(exported);
+            EXPECT_EQ(exported->size(), test.rows);
+            EXPECT_EQ(exported->get_max_sh_degree(), test.degree);
+            if (!test.rotated)
+                expectPackedCoefficient(*exported);
+        }
     }
 
     TEST_F(McpSceneExportTest, InvalidExtensionReportsTheRequestError) {
