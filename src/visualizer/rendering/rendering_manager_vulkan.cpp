@@ -2003,7 +2003,7 @@ namespace lfs::vis {
         LOG_TIMER("renderVulkanFrame");
         if (context.deterministic_export && !context.offscreen_capture)
             markDirty(DirtyFlag::ALL, FrameReason::AsyncCompletion, "deterministic_capture");
-        if (vksplat_stale_frame_guard_.takeRecoveryRequest() && vksplat_viewport_renderer_) {
+        if (!context.offscreen_capture && vksplat_stale_frame_guard_.takeRecoveryRequest() && vksplat_viewport_renderer_) {
             // clear_external_backing waits for the arena to be idle. Do this
             // before taking either trainer lock, after the failed frame's borrow
             // publisher has run, so training can finish its active frame. Detach

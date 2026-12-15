@@ -3025,9 +3025,6 @@ namespace lfs::vis {
             !RenderingManager::viewportDepthOfFieldActive(settings, scene_manager_.get())) {
             return {};
         }
-        const auto& scene = scene_manager_->getScene();
-        if (scene.getVisibleMeshes().empty() && scene.getVisibleSplatNodeSlots().empty())
-            return {};
         if (context->hasActiveFrame())
             throw std::runtime_error("Cannot export depth of field during an active Vulkan frame");
         VkPhysicalDeviceProperties properties{};
