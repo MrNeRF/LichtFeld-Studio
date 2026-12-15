@@ -2458,17 +2458,14 @@ namespace lfs::vis {
                 return;
             }
         }
-        const auto fail_restore = [&](std::string_view detail) {
-            LOG_ERROR("Failed to load checkpoint: {}", detail);
-            fail_startup();
-        };
         if (startup_phase_ == StartupPhase::RestoringCheckpoint) {
             auto result = data_loader_->pollStartupCheckpoint(
                 !project_lifecycle_ || project_lifecycle_->isBlankUntitledSession());
             if (!result)
                 return;
             if (!*result) {
-                fail_restore(lfs::format_for_developer(result->error()));
+                LOG_ERROR("Failed to load checkpoint: {}", lfs::format_for_developer(result->error()));
+                fail_startup();
                 return;
             }
             clearPendingStartupScenePaths();
@@ -2484,7 +2481,8 @@ namespace lfs::vis {
                 data_loader_->startStartupCheckpoint(*path);
                 startup_phase_ = StartupPhase::RestoringCheckpoint;
             } catch (const std::exception& e) {
-                fail_restore(e.what());
+                LOG_ERROR("Could not queue startup checkpoint restore: {}", e.what());
+                fail_startup();
             }
             return;
         }
