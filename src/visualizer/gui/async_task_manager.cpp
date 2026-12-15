@@ -2813,7 +2813,7 @@ namespace lfs::vis::gui {
                                 (!borrow_single_identity || source.transform != glm::mat4(1.0f) ||
                                  data->has_deleted_mask() || source.crop ||
                                  !data->frozen_ranges().empty() ||
-                                 (sh_degree >= 0 && sh_degree < data->get_max_sh_degree()))) {
+                                 data->sh_degree_for_export(sh_degree) < data->get_max_sh_degree())) {
                                 auto& staged = cropped.emplace_back(data->to(core::Device::CUDA));
                                 if (data->lod_tree)
                                     staged.lod_tree = std::make_unique<core::SplatLodTree>(*data->lod_tree);

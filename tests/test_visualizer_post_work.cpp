@@ -24384,6 +24384,7 @@ namespace lfs::vis {
             bool rotated = false;
             bool noise = false;
             int degree = 3;
+            int active_degree = 3;
             int rows = 32;
         };
         for (const auto& test : {Case{.name = "deleted", .deleted = true, .rows = 31},
@@ -24391,6 +24392,8 @@ namespace lfs::vis {
                                  Case{.name = "translation", .translated = true},
                                  Case{.name = "rotation", .rotated = true},
                                  Case{.name = "clamp", .degree = 1},
+                                 Case{.name = "active_below_maximum", .active_degree = 1},
+                                 Case{.name = "uncapped", .degree = -1, .active_degree = 1},
                                  Case{.name = "noise", .noise = true, .rows = 29}}) {
             SCOPED_TRACE(test.name);
             VisualizerImpl viewer(projectOptions());
@@ -24407,6 +24410,7 @@ namespace lfs::vis {
                 return model;
             };
             auto model = make_model();
+            model->set_active_sh_degree(test.active_degree);
             ASSERT_EQ(model->shN_raw().dtype(), DataType::Float32);
             if (test.deleted) {
                 std::vector<bool> mask(32, false);
@@ -24440,7 +24444,7 @@ namespace lfs::vis {
             const auto exported = io::load_spz(path);
             ASSERT_TRUE(exported);
             EXPECT_EQ(exported->size(), test.rows);
-            EXPECT_EQ(exported->get_max_sh_degree(), test.degree);
+            EXPECT_EQ(exported->get_max_sh_degree(), test.degree < 0 ? 3 : std::min(test.degree, test.active_degree));
             if (!test.rotated)
                 expectPackedCoefficient(*exported);
         }

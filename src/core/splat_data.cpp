@@ -980,6 +980,11 @@ namespace lfs::core {
         return copy_with([](const Tensor& src) { return src.clone(); });
     }
 
+    int SplatData::sh_degree_for_export(const int requested_degree) const {
+        return requested_degree < 0 ? get_max_sh_degree()
+                                    : std::min({requested_degree, get_active_sh_degree(), get_max_sh_degree()});
+    }
+
     SplatData SplatData::to(const Device device) const {
         return copy_with([device](const Tensor& src) { return src.device() == device ? src.clone() : src.to(device); });
     }
