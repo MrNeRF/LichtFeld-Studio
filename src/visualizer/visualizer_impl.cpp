@@ -3022,7 +3022,7 @@ namespace lfs::vis {
         auto* const context = window_manager_->getVulkanContext();
         auto settings = rendering_manager_->getSettings();
         if (!context || !context->supportsOffscreenDepthCapture() ||
-            !RenderingManager::viewportDepthOfFieldActive(settings)) {
+            !RenderingManager::viewportDepthOfFieldActive(settings, scene_manager_.get())) {
             return {};
         }
         const auto& scene = scene_manager_->getScene();
