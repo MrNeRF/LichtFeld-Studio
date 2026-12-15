@@ -743,6 +743,7 @@ namespace lfs::vis {
         enum class StartupPhase { WaitingForFirstPresent,
                                   PreparingGpu,
                                   LoadingScene,
+                                  RestoringCheckpoint,
                                   Ready,
                                   Failed,
                                   Cancelled };

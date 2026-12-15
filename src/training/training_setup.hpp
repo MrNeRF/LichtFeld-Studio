@@ -148,7 +148,7 @@ namespace lfs::training {
 
     /// Parse training data without changing the active scene or trainer.
     [[nodiscard]] lfs::io::Result<lfs::io::LoadResult> loadTrainingData(
-        const lfs::core::param::TrainingParameters& params);
+        const lfs::core::param::TrainingParameters& params, std::stop_token stop = {});
 
     [[nodiscard]] lfs::io::Result<lfs::io::LoadResult> loadTemporalDatasetPreview(
         const lfs::core::param::TrainingParameters& params, std::stop_token stop = {});

@@ -4187,145 +4187,206 @@ namespace lfs::vis {
         return associated->masks_bound;
     }
 
-    void SceneManager::loadCheckpointForTraining(const std::filesystem::path& path,
-                                                 const lfs::core::param::TrainingParameters& params) {
-        LOG_TIMER("SceneManager::loadCheckpointForTraining");
+    SceneManager::PreparedTrainingCheckpoint SceneManager::prepareTrainingCheckpoint(
+        std::unique_ptr<core::Scene> stage, const std::filesystem::path& path,
+        const lfs::core::param::TrainingParameters& params, const std::stop_token stop) {
+        auto prepared = restoreTrainingCheckpoint(path, params, [&]() -> core::Scene& { return *stage; }, true, stop);
+        // The scene and trainer join the graphics thread only after worker GPU work settles.
+        if (const auto status = cudaDeviceSynchronize(); status != cudaSuccess)
+            throw std::runtime_error(std::format("Checkpoint GPU staging failed: {}", cudaGetErrorString(status)));
+        stage->installRestoreSelectionState({});
+        prepared.scene = std::move(stage);
+        return prepared;
+    }
 
-        try {
-            // === Phase 1: Validate checkpoint BEFORE clearing scene ===
-            const auto header_result = lfs::core::load_checkpoint_header(path);
-            if (!header_result) {
-                throw std::runtime_error("Failed to load checkpoint header: " + header_result.error());
-            }
-            const int checkpoint_iteration = header_result->iteration;
+    SceneManager::PreparedTrainingCheckpoint SceneManager::restoreTrainingCheckpoint(
+        const std::filesystem::path& path, const lfs::core::param::TrainingParameters& params,
+        const std::function<core::Scene&()>& acquire_scene, const bool staged, const std::stop_token stop) {
+        LOG_TIMER("SceneManager::restoreTrainingCheckpoint");
+        const auto check_cancelled = [&] {
+            if (stop.stop_requested())
+                throw std::runtime_error("Checkpoint restore cancelled");
+        };
+        const auto check_cancelled_after_gpu_work = [&] {
+            if (!stop.stop_requested())
+                return;
+            // Keep the staged tensors alive until their CUDA work has settled.
+            if (const auto status = cudaDeviceSynchronize(); status != cudaSuccess)
+                LOG_WARN("Checkpoint cancellation GPU drain failed: {}", cudaGetErrorString(status));
+            check_cancelled();
+        };
+        check_cancelled();
 
-            auto params_result = lfs::core::load_checkpoint_params(path);
-            if (!params_result) {
-                throw std::runtime_error("Failed to load checkpoint params: " + params_result.error());
-            }
-            auto checkpoint_params = *params_result;
-            // Standalone checkpoints load their cameras from a disk dataset.
-            checkpoint_params.dataset.colmap_from_scene = false;
-
-            // CLI path overrides
-            if (!params.dataset.data_path.empty()) {
-                checkpoint_params.dataset.data_path = params.dataset.data_path;
-            }
-            if (!params.dataset.output_path.empty()) {
-                checkpoint_params.dataset.output_path = params.dataset.output_path;
-            }
-
-            if (checkpoint_params.dataset.data_path.empty()) {
-                throw std::runtime_error("Checkpoint has no dataset path and none provided");
-            }
-            if (!lfs::core::native_fs::exists(checkpoint_params.dataset.data_path)) {
-                throw std::runtime_error("Dataset path does not exist: " +
-                                         lfs::core::path_to_utf8(checkpoint_params.dataset.data_path));
-            }
-
-            // Validate dataset structure before clearing
-            const auto validation_result = lfs::training::validateDatasetPath(checkpoint_params);
-            if (!validation_result) {
-                throw std::runtime_error("Failed to load training data: " + validation_result.error());
-            }
-
-            // Parse the checkpoint's dataset before discarding the current scene.
-            // Its model replaces initialization data after the dataset is installed.
-            auto load_params = checkpoint_params;
-            load_params.init_path = std::nullopt;
-            load_params.resume_checkpoint = path;
-            auto prepared = lfs::training::loadTrainingData(load_params);
-            if (!prepared) {
-                throw std::runtime_error("Failed to load training data: Failed to load dataset: " +
-                                         prepared.error().format());
-            }
-
-            // === Phase 2: Clear scene (dataset parsed) ===
-            core::Scene::Transaction txn(scene_);
-
-            if (services().trainerOrNull()) {
-                if (!services().trainerOrNull()->clearTrainer()) {
-                    throw std::runtime_error("Previous training worker is still stopping");
-                }
-            }
-            if (!clear()) {
-                throw std::runtime_error("Failed to clear existing scene");
-            }
-
-            cached_params_ = checkpoint_params;
-
-            // === Phase 3: Load data ===
-            // Clear init_path to prevent loading the initial PLY again - we use the checkpoint model instead
-            checkpoint_params.init_path = std::nullopt;
-            checkpoint_params.resume_checkpoint = path;
-            const auto load_result = lfs::training::applyLoadResultToScene(checkpoint_params, scene_, std::move(*prepared));
-            if (!load_result) {
-                throw std::runtime_error("Failed to load training data: " + load_result.error());
-            }
-
-            for (const auto* node : scene_.getNodes()) {
-                if (node->type == lfs::core::NodeType::CAMERA && node->camera &&
-                    std::ranges::contains(checkpoint_params.disabled_camera_uids, node->camera->uid())) {
-                    scene_.setCameraTrainingEnabled(node->name, false);
-                }
-            }
-
-            // Remove POINTCLOUD node (checkpoint model replaces it)
-            for (const auto* node : scene_.getNodes()) {
-                if (node->type == lfs::core::NodeType::POINTCLOUD) {
-                    scene_.removeNode(node->name, false);
-                    break;
-                }
-            }
-
-            auto tensor_allocator = makeViewerSplatTensorAllocator();
-            auto splat_result = lfs::core::load_checkpoint_splat_data(path, tensor_allocator);
-            if (!splat_result) {
-                throw std::runtime_error("Failed to load checkpoint SplatData: " + splat_result.error());
-            }
-
-            auto splat_data = std::make_unique<lfs::core::SplatData>(std::move(*splat_result));
-            const size_t num_gaussians = splat_data->size();
-            constexpr const char* MODEL_NAME = "Model";
-
-            scene_.setTrainingModel(std::move(splat_data), MODEL_NAME);
-            selection_.invalidateNodeMask();
-
-            auto trainer = std::make_unique<lfs::training::Trainer>(scene_);
-            trainer->setSplatTensorAllocator(tensor_allocator);
-            const auto init_result = trainer->initialize(checkpoint_params);
-            if (!init_result) {
-                throw std::runtime_error("Failed to initialize trainer: " + init_result.error());
-            }
-
-            if (!services().trainerOrNull()) {
-                throw std::runtime_error("No trainer manager available");
-            }
-            services().trainerOrNull()->setScene(&scene_);
-            services().trainerOrNull()->setTrainerFromCheckpoint(std::move(trainer), checkpoint_iteration);
-
-            // Keep the viewer's editable state aligned with the restored trainer state.
-            if (auto* param_mgr = services().paramsOrNull()) {
-                param_mgr->importTrainingParams(checkpoint_params);
-            }
-
-            LOG_INFO("Checkpoint loaded: {} gaussians, iteration {}", num_gaussians, checkpoint_iteration);
-
-            finalizeDatasetSceneLoad(
-                checkpoint_params.dataset.data_path,
-                path,
-                state::SceneLoaded::Type::Checkpoint,
-                num_gaussians,
-                checkpoint_iteration);
-
-            ui::PointCloudModeChanged{.enabled = false, .voxel_size = DEFAULT_VOXEL_SIZE}.emit();
-            selectNode(scene_.getTrainingModelNodeId());
-            ui::FocusTrainingPanel{}.emit();
-
-        } catch (const std::exception& e) {
-            LOG_ERROR("Failed to load checkpoint: {}", e.what());
-            throw;
+        const auto header_result = lfs::core::load_checkpoint_header(path);
+        if (!header_result) {
+            throw std::runtime_error("Failed to load checkpoint header: " + header_result.error());
         }
+        const int checkpoint_iteration = header_result->iteration;
+
+        auto params_result = lfs::core::load_checkpoint_params(path);
+        if (!params_result) {
+            throw std::runtime_error("Failed to load checkpoint params: " + params_result.error());
+        }
+        auto checkpoint_params = *params_result;
+        // Standalone checkpoints load their cameras from a disk dataset.
+        checkpoint_params.dataset.colmap_from_scene = false;
+
+        checkpoint_params.no_download = params.no_download;
+
+        // Explicit path overrides
+        if (!params.dataset.data_path.empty()) {
+            checkpoint_params.dataset.data_path = params.dataset.data_path;
+        }
+        if (!params.dataset.output_path.empty()) {
+            checkpoint_params.dataset.output_path = params.dataset.output_path;
+        }
+
+        if (checkpoint_params.dataset.data_path.empty()) {
+            throw std::runtime_error("Checkpoint has no dataset path and none provided");
+        }
+        if (!lfs::core::native_fs::exists(checkpoint_params.dataset.data_path)) {
+            throw std::runtime_error("Dataset path does not exist: " +
+                                     lfs::core::path_to_utf8(checkpoint_params.dataset.data_path));
+        }
+
+        // Validate dataset structure before clearing
+        const auto validation_result = lfs::training::validateDatasetPath(checkpoint_params);
+        if (!validation_result) {
+            throw std::runtime_error("Failed to load training data: " + validation_result.error());
+        }
+
+        // Parse the checkpoint's dataset before discarding the current scene.
+        // Its model replaces initialization data after the dataset is installed.
+        auto load_params = checkpoint_params;
+        load_params.init_path = std::nullopt;
+        load_params.resume_checkpoint = path;
+        check_cancelled();
+        auto prepared = lfs::training::loadTrainingData(load_params, stop);
+        if (!prepared) {
+            throw std::runtime_error("Failed to load training data: Failed to load dataset: " +
+                                     prepared.error().format());
+        }
+
+        check_cancelled_after_gpu_work();
+        auto& scene = acquire_scene();
+        const auto load_result = lfs::training::applyLoadResultToScene(load_params, scene, std::move(*prepared));
+        if (!load_result) {
+            throw std::runtime_error("Failed to load training data: " + load_result.error());
+        }
+
+        for (const auto* node : scene.getNodes()) {
+            if (node->type == lfs::core::NodeType::CAMERA && node->camera &&
+                std::ranges::contains(checkpoint_params.disabled_camera_uids, node->camera->uid())) {
+                scene.setCameraTrainingEnabled(node->name, false);
+            }
+        }
+
+        // Remove POINTCLOUD node (checkpoint model replaces it)
+        for (const auto* node : scene.getNodes()) {
+            if (node->type == lfs::core::NodeType::POINTCLOUD) {
+                scene.removeNode(node->name, false);
+                break;
+            }
+        }
+
+        // Staging runs off-thread, so it must not import or destroy Vulkan external buffers.
+        auto tensor_allocator = staged ? core::SplatTensorAllocator{} : makeViewerSplatTensorAllocator();
+        check_cancelled_after_gpu_work();
+        auto splat_result = lfs::core::load_checkpoint_splat_data(path, tensor_allocator);
+        if (!splat_result) {
+            throw std::runtime_error("Failed to load checkpoint SplatData: " + splat_result.error());
+        }
+
+        auto splat_data = std::make_unique<lfs::core::SplatData>(std::move(*splat_result));
+        const size_t num_gaussians = splat_data->size();
+        constexpr const char* MODEL_NAME = "Model";
+
+        scene.setTrainingModel(std::move(splat_data), MODEL_NAME);
+
+        check_cancelled_after_gpu_work();
+        auto trainer = std::make_unique<lfs::training::Trainer>(scene);
+        trainer->setSplatTensorAllocator(tensor_allocator);
+        const auto init_result = trainer->initialize(load_params, {}, std::nullopt, staged);
+        if (!init_result) {
+            throw std::runtime_error("Failed to initialize trainer: " + init_result.error());
+        }
+
+        return {nullptr, std::move(trainer), std::move(checkpoint_params), checkpoint_iteration, num_gaussians};
+    }
+
+    lfs::core::param::TrainingParameters SceneManager::loadCheckpointForTraining(
+        const std::filesystem::path& path, const lfs::core::param::TrainingParameters& overrides) {
+        core::Scene::Transaction transaction(scene_);
+        auto prepared = restoreTrainingCheckpoint(path, overrides, [&]() -> core::Scene& {
+            auto* const manager = services().trainerOrNull();
+            if (!manager)
+                throw std::runtime_error("No trainer manager available");
+            if (!manager->clearTrainer())
+                throw std::runtime_error("Previous training worker is still stopping");
+            if (!clear())
+                throw std::runtime_error("Failed to clear existing scene");
+            return scene_; }, false);
+        installTrainingCheckpoint(path, prepared);
+        return std::move(prepared.params);
+    }
+
+    void SceneManager::commitTrainingCheckpoint(
+        const std::filesystem::path& path, PreparedTrainingCheckpoint prepared) {
+        LOG_TIMER("SceneManager::commitTrainingCheckpoint");
+
+        auto* const manager = services().trainerOrNull();
+        if (!manager || manager->hasTrainer() || !isEmpty())
+            throw std::runtime_error("Scene changed before the startup checkpoint was ready");
+
+        auto allocator = makeViewerSplatTensorAllocator();
+        auto retired = scene_.commitRestoreStage(std::move(prepared.scene));
+        {
+            core::Scene::Transaction transaction(scene_);
+            scene_.notifyMutation(core::Scene::MutationType::NODE_ADDED);
+            scene_.notifyMutation(core::Scene::MutationType::CAMERA_TRAINING_CHANGED);
+            prepared.trainer->adoptRestoredScene(scene_);
+            prepared.trainer->setSplatTensorAllocator(std::move(allocator));
+            installTrainingCheckpoint(path, prepared);
+        }
+        try {
+            if (auto* const trainer = manager->getTrainer())
+                trainer->publishInitialTrainingState();
+        } catch (const std::exception& e) {
+            LOG_WARN("Checkpoint restored, but publishing its initial training state failed: {}", e.what());
+        }
+    }
+
+    void SceneManager::installTrainingCheckpoint(
+        const std::filesystem::path& path, PreparedTrainingCheckpoint& prepared) {
+        selection_.invalidateNodeMask();
+        auto* const manager = services().trainerOrNull();
+        assert(manager);
+        const auto checkpoint_iteration = prepared.iteration;
+        const auto num_gaussians = prepared.num_gaussians;
+        cached_params_ = prepared.params;
+        auto checkpoint_params = prepared.params;
+        checkpoint_params.init_path = std::nullopt;
+        checkpoint_params.resume_checkpoint = path;
+        manager->setScene(&scene_);
+        manager->setTrainerFromCheckpoint(std::move(prepared.trainer), checkpoint_iteration);
+
+        // Keep the viewer's editable state aligned with the restored trainer state.
+        if (auto* param_mgr = services().paramsOrNull()) {
+            param_mgr->importTrainingParams(checkpoint_params);
+        }
+
+        LOG_INFO("Checkpoint loaded: {} gaussians, iteration {}", num_gaussians, checkpoint_iteration);
+
+        finalizeDatasetSceneLoad(
+            checkpoint_params.dataset.data_path,
+            path,
+            state::SceneLoaded::Type::Checkpoint,
+            num_gaussians,
+            checkpoint_iteration);
+
+        ui::PointCloudModeChanged{.enabled = false, .voxel_size = DEFAULT_VOXEL_SIZE}.emit();
+        selectNode(scene_.getTrainingModelNodeId());
+        ui::FocusTrainingPanel{}.emit();
     }
 
     bool SceneManager::clear(const bool internal_import) {

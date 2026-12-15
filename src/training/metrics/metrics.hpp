@@ -453,7 +453,7 @@ namespace lfs::training {
     // Main evaluator class that handles all metrics computation and visualization
     class MetricsEvaluator {
     public:
-        explicit MetricsEvaluator(const lfs::core::param::TrainingParameters& params);
+        explicit MetricsEvaluator(const lfs::core::param::TrainingParameters& params, bool defer_reporter = false);
 
         using AppearanceFn =
             std::function<lfs::core::Tensor(const lfs::core::Tensor& rgb_chw, const lfs::core::Camera& cam)>;
@@ -503,7 +503,7 @@ namespace lfs::training {
         bool should_evaluate(int iteration, int final_iteration) const;
 
         // Records the configuration the run trains with next to the per-image results
-        void write_training_config(const lfs::core::param::TrainingParameters& params) const;
+        void write_training_config(const lfs::core::param::TrainingParameters& params);
 
         // Main evaluation method
         EvalMetrics evaluate(const int iteration,
@@ -552,6 +552,7 @@ namespace lfs::training {
         std::optional<lfs::core::nn::models::Lpips> _lpips_metric;
         std::function<std::optional<core::nn::WeightFile>()> _lpips_weights_preparer;
         bool _lpips_load_attempted = false;
+        void ensure_reporter();
         std::unique_ptr<MetricsReporter> _reporter;
         AppearanceFn appearance_;
         BackgroundImageFn background_image_;

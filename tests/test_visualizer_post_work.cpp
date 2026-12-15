@@ -9285,6 +9285,27 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         EXPECT_TRUE(viewer.getScene().getNodes().empty());
     }
 
+    TEST_F(VisualizerImplResetTest, StartupCheckpointCanRestartAfterCancellationAndFailure) {
+        VisualizerImpl viewer(projectOptions());
+        auto& loader = *viewer.getDataLoader();
+        const auto missing = temporary_.path / "missing.ckpt";
+
+        loader.startStartupCheckpoint(missing);
+        loader.discardStartupCheckpoint();
+        EXPECT_FALSE(loader.pollStartupCheckpoint(true));
+
+        loader.startStartupCheckpoint(missing);
+        std::optional<lfs::Status> result;
+        ASSERT_TRUE(waitUntil([&] {
+            if (!result)
+                result = loader.pollStartupCheckpoint(true);
+            return result.has_value();
+        }));
+        EXPECT_FALSE(result->has_value());
+        EXPECT_TRUE(viewer.getScene().getNodes().empty());
+        EXPECT_FALSE(loader.pollStartupCheckpoint(true));
+    }
+
     TEST_F(VisualizerImplResetTest, FailedProjectOpenPreservesQueuedDrop) {
         VisualizerImpl viewer(projectOptions());
         Viewport viewport(200, 200);

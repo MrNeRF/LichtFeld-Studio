@@ -29,6 +29,7 @@
 #include <glm/vec2.hpp>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -265,8 +266,27 @@ namespace lfs::vis {
             lfs::io::LoadResult&& load_result,
             bool* storage_adopted = nullptr);
 
-        void loadCheckpointForTraining(const std::filesystem::path& path,
-                                       const lfs::core::param::TrainingParameters& params);
+        struct PreparedTrainingCheckpoint {
+            std::unique_ptr<core::Scene> scene;
+            std::unique_ptr<lfs::training::Trainer> trainer;
+            lfs::core::param::TrainingParameters params;
+            int iteration = 0;
+            size_t num_gaussians = 0;
+        };
+        static PreparedTrainingCheckpoint prepareTrainingCheckpoint(
+            std::unique_ptr<core::Scene> stage, const std::filesystem::path& path,
+            const lfs::core::param::TrainingParameters& overrides, std::stop_token stop);
+        lfs::core::param::TrainingParameters loadCheckpointForTraining(
+            const std::filesystem::path& path, const lfs::core::param::TrainingParameters& overrides);
+        void commitTrainingCheckpoint(const std::filesystem::path& path, PreparedTrainingCheckpoint prepared);
+
+    private:
+        static PreparedTrainingCheckpoint restoreTrainingCheckpoint(
+            const std::filesystem::path& path, const lfs::core::param::TrainingParameters& overrides,
+            const std::function<core::Scene&()>& acquire_scene, bool staged, std::stop_token stop = {});
+        void installTrainingCheckpoint(const std::filesystem::path& path, PreparedTrainingCheckpoint& prepared);
+
+    public:
         [[nodiscard]] bool clear(bool internal_import = false);
         [[nodiscard]] bool hasTemporalCapture() const;
         [[nodiscard]] bool canDetachTrainingMotion() const;

@@ -1064,8 +1064,8 @@ namespace lfs::training {
     }
 
     lfs::io::Result<lfs::io::LoadResult> loadTrainingData(
-        const lfs::core::param::TrainingParameters& params) {
-        return loadTrainingDataWithSeedPolicy(params, {}, true);
+        const lfs::core::param::TrainingParameters& params, const std::stop_token stop) {
+        return loadTrainingDataWithSeedPolicy(params, stop, true);
     }
 
     static std::expected<std::vector<TemporalTrainingFrame>, lfs::Error> loadSynchronizedColmapCapture(

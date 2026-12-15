@@ -422,6 +422,8 @@ namespace lfs::vis {
     VisualizerImpl::~VisualizerImpl() {
         if (vksplat_spirv_preload_future_.valid())
             vksplat_spirv_preload_future_.wait();
+        if (data_loader_)
+            data_loader_->discardStartupCheckpoint();
         // ProjectLifecycle owns worker threads and calls back into the viewer
         // while shutting down. Destroy it before invalidating the service
         // locator or releasing any of the components it observes.
@@ -2392,7 +2394,7 @@ namespace lfs::vis {
     }
 
     bool VisualizerImpl::isPreparingTrainingPreview() const {
-        return trainingPreviewDeferred();
+        return trainingPreviewDeferred() || startup_phase_ == StartupPhase::RestoringCheckpoint;
     }
 
     bool VisualizerImpl::startupLoadPending() const {
@@ -2454,17 +2456,35 @@ namespace lfs::vis {
                 return;
             }
         }
+        const auto fail_restore = [&](std::string_view detail) {
+            LOG_ERROR("Failed to load checkpoint: {}", detail);
+            fail_startup();
+        };
+        if (startup_phase_ == StartupPhase::RestoringCheckpoint) {
+            auto result = data_loader_->pollStartupCheckpoint(
+                !project_lifecycle_ || project_lifecycle_->isBlankUntitledSession());
+            if (!result)
+                return;
+            if (!*result) {
+                fail_restore(lfs::format_for_developer(result->error()));
+                return;
+            }
+            clearPendingStartupScenePaths();
+            startup_phase_ = StartupPhase::LoadingScene;
+        }
         if (startup_phase_ != StartupPhase::LoadingScene)
             return;
 
         openStartupProjectIfNeeded();
         if (const auto path = std::exchange(pending_startup_checkpoint_, std::nullopt)) {
             LOG_INFO("Loading checkpoint: {}", lfs::core::path_to_utf8(*path));
-            if (const auto result = loadCheckpointForTraining(*path); !result) {
-                LOG_ERROR("Failed to load checkpoint: {}", result.error());
-                fail_startup();
-                return;
+            try {
+                data_loader_->startStartupCheckpoint(*path);
+                startup_phase_ = StartupPhase::RestoringCheckpoint;
+            } catch (const std::exception& e) {
+                fail_restore(e.what());
             }
+            return;
         }
         if (const auto path = std::exchange(pending_startup_camera_import_, std::nullopt)) {
             LOG_INFO("Importing COLMAP cameras: {}", lfs::core::path_to_utf8(*path));
@@ -2492,6 +2512,8 @@ namespace lfs::vis {
 
         const auto previous_startup_phase = startup_phase_;
         advanceStartupLoad();
+        if (startup_phase_ == StartupPhase::Failed)
+            return;
         const bool startup_scene_ready =
             (startup_phase_ == StartupPhase::Ready && gui_frame_rendered_) || startup_phase_ == StartupPhase::LoadingScene;
 
@@ -2885,6 +2907,11 @@ namespace lfs::vis {
                                                startup_first_present_deadline_ - std::chrono::steady_clock::now())
                                                .count()),
                              "startup_first_present");
+        if (startup_phase_ == StartupPhase::RestoringCheckpoint) {
+            const auto restore = jobs().active(JobType::StartupCheckpointRestore);
+            if (restore && restore->status == JobStatus::CompletionPending)
+                consider_timeout(0.0, "startup_checkpoint_completion");
+        }
         if (continuous_animation) {
             const double elapsed = std::chrono::duration<double>(
                                        std::chrono::high_resolution_clock::now() - last_frame_time_)
@@ -3937,9 +3964,11 @@ namespace lfs::vis {
             return;
         }
 
-        if (isPreparingStartupGpu() && window_manager_)
+        if ((isPreparingStartupGpu() || startup_phase_ == StartupPhase::RestoringCheckpoint) && window_manager_)
             window_manager_->hideWindow();
         beginShutdown();
+        if (data_loader_)
+            data_loader_->discardStartupCheckpoint();
 
         // Retire any in-flight Vulkan frames and detach VkSplat/viewport descriptors
         // from CUDA external memory BEFORE hiding the window or destroying the trainer.
