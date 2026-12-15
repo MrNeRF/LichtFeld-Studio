@@ -531,6 +531,55 @@ namespace lfs::slam {
                                                      core::path_to_utf8(destination),
                                                      ec.message()));
         }
+
+        template <typename Fn>
+        void runParallelExtractJobs(const size_t job_count, const size_t max_workers, Fn&& fn) {
+            if (job_count == 0)
+                return;
+            const size_t workers = std::min(job_count, std::max<size_t>(1, max_workers));
+            if (workers <= 1) {
+                for (size_t i = 0; i < job_count; ++i)
+                    fn(i, std::stop_token{});
+                return;
+            }
+            std::atomic<size_t> next_job{0};
+            std::mutex err_mutex;
+            std::exception_ptr first_error;
+            std::stop_source stop_source;
+            std::vector<std::jthread> threads;
+            threads.reserve(workers);
+            for (size_t w = 0; w < workers; ++w) {
+                threads.emplace_back([&] {
+                    const auto token = stop_source.get_token();
+                    while (!token.stop_requested()) {
+                        const size_t idx = next_job.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= job_count)
+                            break;
+                        try {
+                            fn(idx, token);
+                        } catch (const std::exception& e) {
+                            LOG_ERROR("Parallel video frame extraction worker failed on group {}: {}", idx, e.what());
+                            std::lock_guard lock(err_mutex);
+                            if (!first_error)
+                                first_error = std::current_exception();
+                            stop_source.request_stop();
+                            break;
+                        } catch (...) {
+                            LOG_ERROR("Parallel video frame extraction worker failed on group {} with unknown error", idx);
+                            std::lock_guard lock(err_mutex);
+                            if (!first_error)
+                                first_error = std::current_exception();
+                            stop_source.request_stop();
+                            break;
+                        }
+                    }
+                });
+            }
+            threads.clear();
+            if (first_error)
+                std::rethrow_exception(first_error);
+        }
+
         struct BoundedJpegWriter {
             struct Job {
                 std::filesystem::path path;
@@ -1235,8 +1284,14 @@ namespace lfs::slam {
                     g.indices.push_back(idx);
                 }
                 const VideoColorMatrix cm = parseColorMatrix(state.source_color_matrix);
+                std::vector<const VideoExtractGroup*> group_list;
+                group_list.reserve(groups.size());
                 for (const auto& [gk, g] : groups) {
                     (void)gk;
+                    group_list.push_back(&g);
+                }
+                runParallelExtractJobs(group_list.size(), 3, [&](const size_t gi, const std::stop_token stop) {
+                    const auto& g = *group_list[gi];
                     std::vector<NativeFrameRequest> reqs;
                     reqs.reserve(g.indices.size());
                     for (const size_t idx : g.indices) {
@@ -1257,12 +1312,13 @@ namespace lfs::slam {
                                 const size_t idx = size_t(user_id);
                                 if (idx < sample_scores.size())
                                     sample_scores[idx] = computeTensorSharpness(rgb_cpu);
-                            });
+                            },
+                            stop);
                     } catch (const std::exception& e) {
                         LOG_WARN("Frame sharpness fallback extraction failed for '{}': {}",
                                  core::path_to_utf8(g.video_path), e.what());
                     }
-                }
+                });
             }
 
             if (sharpness_cache) {
@@ -2127,9 +2183,16 @@ namespace lfs::slam {
 
         if (!video_extract_groups.empty()) {
             const VideoColorMatrix cm = parseColorMatrix(state.source_color_matrix);
-            BoundedJpegWriter writer(4, 8, 95);
+            BoundedJpegWriter writer(4, 10, 95);
+            std::vector<const VideoExtractGroup*> group_list;
+            group_list.reserve(video_extract_groups.size());
             for (const auto& [group_key, group] : video_extract_groups) {
                 (void)group_key;
+                group_list.push_back(&group);
+            }
+            std::mutex progress_mutex;
+            runParallelExtractJobs(group_list.size(), 3, [&](const size_t gi, const std::stop_token stop) {
+                const auto& group = *group_list[gi];
                 std::vector<NativeFrameRequest> reqs;
                 reqs.reserve(group.indices.size());
                 for (const size_t idx : group.indices) {
@@ -2150,9 +2213,12 @@ namespace lfs::slam {
                                                   ? rotateImageU8Clockwise(rgb_cpu, images[idx].rotate_cw_turns)
                                                   : rgb_cpu;
                         writer.push(images_dir / core::utf8_to_path(images[idx].name), oriented);
-                        report(DatasetExportPhase::Images, ++materialized, images.size());
-                    });
-            }
+                        std::lock_guard lock(progress_mutex);
+                        ++materialized;
+                        report(DatasetExportPhase::Images, materialized, images.size());
+                    },
+                    stop);
+            });
             writer.finish();
             writer.rethrowIfError();
         }
@@ -3457,9 +3523,15 @@ namespace lfs::slam {
             const auto images_dir = ensure_cache_dir() / "images";
             lfs::core::native_fs::create_directories(images_dir);
             const VideoColorMatrix cm = parseColorMatrix(state.source_color_matrix);
-            BoundedJpegWriter writer(4, 8, 95);
+            BoundedJpegWriter writer(4, 10, 95);
+            std::vector<const VideoExtractGroup*> group_list;
+            group_list.reserve(video_extract_groups.size());
             for (const auto& [group_key, group] : video_extract_groups) {
                 (void)group_key;
+                group_list.push_back(&group);
+            }
+            runParallelExtractJobs(group_list.size(), 3, [&](const size_t gi, const std::stop_token stop) {
+                const auto& group = *group_list[gi];
                 std::vector<NativeFrameRequest> reqs;
                 reqs.reserve(group.indices.size());
                 for (const size_t idx : group.indices)
@@ -3482,8 +3554,9 @@ namespace lfs::slam {
                         resolved_heights[idx] = static_cast<int>(oriented.shape()[0]);
                         resolved_widths[idx] = static_cast<int>(oriented.shape()[1]);
                         writer.push(dest, oriented);
-                    });
-            }
+                    },
+                    stop);
+            });
             writer.finish();
             writer.rethrowIfError();
         }
