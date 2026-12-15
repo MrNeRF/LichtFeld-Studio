@@ -1554,7 +1554,7 @@ namespace lfs::training {
         // Report files go to the output folder; without one, results are only returned.
         if (!_reporter && is_enabled() && !_params.dataset.output_path.empty())
             _reporter = std::make_unique<MetricsReporter>(_params.dataset.output_path,
-                                                         _params.optimization.calibration_correction);
+                                                          _params.optimization.calibration_correction);
     }
 
     void MetricsEvaluator::write_training_config(const lfs::core::param::TrainingParameters& params) {

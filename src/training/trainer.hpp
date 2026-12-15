@@ -259,7 +259,7 @@ namespace lfs::training {
         // A staged checkpoint keeps the model and camera objects when the
         // graph is transferred to the live scene.
         void adoptRestoredScene(lfs::core::Scene& scene);
-        void publishInitialTrainingState();
+        void publishInitialTrainingState(bool reporting_best_effort = false);
 
         [[nodiscard]] std::optional<core::TemporalSplatTimeRange> temporal_observation_range() const { return temporal_range_; }
 
@@ -1360,6 +1360,7 @@ namespace lfs::training {
         std::atomic<bool> saving_model_{false};
         std::atomic<bool> ready_to_start_{false};
         void activateInitializationGlobals();
+        void configureTrainingImageCache();
         void releaseInitializationGlobals();
         bool owns_training_pool_budget_ = false;
         std::atomic<bool> initialized_{false};

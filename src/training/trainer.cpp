@@ -4568,14 +4568,27 @@ namespace lfs::training {
         scene_ = &scene;
         scene_->setLiveModelMutex(&render_mutex_);
         activateInitializationGlobals();
+        configureTrainingImageCache();
     }
 
     void Trainer::activateInitializationGlobals() {
         lfs::core::SizeBucketedPool::instance().set_training_active(true);
         owns_training_pool_budget_ = true;
         PerfBenchCollector::configure(params_.optimization.perf_bench,
-                                     params_.optimization.perf_bench_warmup);
+                                      params_.optimization.perf_bench_warmup);
         PerfBenchCollector::instance().set_timing_stream(training_stream_);
+    }
+
+    void Trainer::configureTrainingImageCache() {
+        auto& cache_loader = lfs::io::CacheLoader::getInstance(
+            params_.dataset.loading_params.use_cpu_memory);
+        cache_loader.update_cache_params(
+            params_.dataset.loading_params.use_cpu_memory,
+            train_dataset_size_,
+            params_.dataset.loading_params.min_cpu_free_GB,
+            params_.dataset.loading_params.min_cpu_free_memory_ratio,
+            params_.dataset.loading_params.print_cache_status,
+            params_.dataset.loading_params.print_status_freq_num);
     }
 
     void Trainer::releaseInitializationGlobals() {
@@ -4585,9 +4598,15 @@ namespace lfs::training {
         }
     }
 
-    void Trainer::publishInitialTrainingState() {
+    void Trainer::publishInitialTrainingState(const bool reporting_best_effort) {
         if (evaluator_->is_enabled()) {
-            evaluator_->write_training_config(params_);
+            try {
+                evaluator_->write_training_config(params_);
+            } catch (const std::exception& e) {
+                if (!reporting_best_effort)
+                    throw;
+                LOG_WARN("Checkpoint restored, but writing its training config failed: {}", e.what());
+            }
             std::string unreachable;
             for (const size_t step : lfs::training::unreachable_eval_steps(
                      params_.optimization.eval_steps, static_cast<size_t>(get_total_iterations())))
@@ -5023,29 +5042,24 @@ namespace lfs::training {
                 background_ = background_.to(lfs::core::Device::CUDA);
             }
 
-            // Initialize image cache loader before any code path that calls getInstance()
-            if (!defer_initial_publication) {
-                auto& cache_loader = lfs::io::CacheLoader::getInstance(
-                    params_.dataset.loading_params.use_cpu_memory);
-                cache_loader.update_cache_params(
-                    params_.dataset.loading_params.use_cpu_memory,
-                    train_dataset_size_,
-                    params_.dataset.loading_params.min_cpu_free_GB,
-                    params_.dataset.loading_params.min_cpu_free_memory_ratio,
-                    params_.dataset.loading_params.print_cache_status,
-                    params_.dataset.loading_params.print_status_freq_num);
-            }
+            if (!defer_initial_publication)
+                configureTrainingImageCache();
+
+            const auto load_background_image = [defer_initial_publication](const auto& path, const lfs::io::LoadParams& load_params) {
+                return defer_initial_publication
+                           ? lfs::io::load_rgb_image_cpu_decoded(path, load_params)
+                           : lfs::io::CacheLoader::getInstance().load_cached_image(path, load_params);
+            };
 
             // Load background image if specified
             if (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Image &&
                 !params_.optimization.bg_image_path.empty()) {
                 try {
-                    auto& loader = lfs::io::CacheLoader::getInstance();
                     lfs::io::LoadParams load_params{
                         .resize_factor = 1,
                         .max_width = 0, // No max width limit
                         .cuda_stream = nullptr};
-                    bg_image_base_ = loader.load_cached_image(params_.optimization.bg_image_path, load_params);
+                    bg_image_base_ = load_background_image(params_.optimization.bg_image_path, load_params);
                     if (bg_image_base_.device() != lfs::core::Device::CUDA) {
                         bg_image_base_ = bg_image_base_.to(lfs::core::Device::CUDA);
                     }
@@ -5164,9 +5178,8 @@ namespace lfs::training {
                                 params_.optimization.bg_image_path)));
                     }
                     try {
-                        auto& loader = lfs::io::CacheLoader::getInstance();
                         lfs::io::LoadParams load_params{.resize_factor = 1, .max_width = 0, .cuda_stream = nullptr};
-                        bg_image_base_ = loader.load_cached_image(params_.optimization.bg_image_path, load_params);
+                        bg_image_base_ = load_background_image(params_.optimization.bg_image_path, load_params);
                         if (bg_image_base_.device() != lfs::core::Device::CUDA) {
                             bg_image_base_ = bg_image_base_.to(lfs::core::Device::CUDA);
                         }

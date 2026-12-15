@@ -4350,7 +4350,7 @@ namespace lfs::vis {
         }
         try {
             if (auto* const trainer = manager->getTrainer())
-                trainer->publishInitialTrainingState();
+                trainer->publishInitialTrainingState(true);
         } catch (const std::exception& e) {
             LOG_WARN("Checkpoint restored, but publishing its initial training state failed: {}", e.what());
         }

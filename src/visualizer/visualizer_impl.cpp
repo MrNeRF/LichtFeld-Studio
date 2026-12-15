@@ -1508,6 +1508,8 @@ namespace lfs::vis {
         }
 
         const bool preparing_gpu = startup_phase_ == StartupPhase::PreparingGpu;
+        if (startup_phase_ == StartupPhase::RestoringCheckpoint && window_manager_)
+            window_manager_->hideWindow();
         if (startupLoadPending())
             startup_phase_ = StartupPhase::Cancelled;
         if (preparing_gpu && options_.deferred_startup->cancel_gpu)
@@ -3964,7 +3966,7 @@ namespace lfs::vis {
             return;
         }
 
-        if ((isPreparingStartupGpu() || startup_phase_ == StartupPhase::RestoringCheckpoint) && window_manager_)
+        if (isPreparingStartupGpu() && window_manager_)
             window_manager_->hideWindow();
         beginShutdown();
         if (data_loader_)
