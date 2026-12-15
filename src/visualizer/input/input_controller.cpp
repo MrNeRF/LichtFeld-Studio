@@ -1001,7 +1001,7 @@ namespace lfs::vis {
                    rendering && scene &&
                    RenderingManager::viewportDepthOfFieldActive(rendering->getSettings(), scene->hasDataset());
         }
-    }
+    } // namespace
 
     // Core handlers
     bool InputController::beginFocusPick() {
@@ -3128,6 +3128,8 @@ namespace lfs::vis {
     }
 
     void InputController::update(float delta_time) {
+        if (focus_pick_pending_ && !canPickFocusPoint(vr_viewing_))
+            focus_pick_pending_ = false;
         if (vr_viewing_)
             return;
         updateCameraBrowseRepeat();

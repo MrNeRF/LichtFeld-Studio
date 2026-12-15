@@ -11,6 +11,7 @@ import pytest
 
 from runtime_test_app import isolated_app
 from test_api_camera_project_runtime import _editor
+from test_render_capture_camera import _capture
 from test_render_on_demand_idle import _tool
 from viewer_mesh_test_support import viewport_image
 
@@ -132,3 +133,27 @@ lf.set_camera((0.,0.,6.), (0.,0.,0.), (0.,1.,0.), panel='right')
     assert _green(single.getpixel((w // 2, y))), single.getpixel((w // 2, y))
     for x in (w // 4, 3 * w // 4):
         assert _green(split.getpixel((x, y))), split.getpixel((x, y))
+
+
+def test_viewport_mesh_occlusion_preserves_depth_when_toggling_dof(tmp_path):
+    model = tmp_path / "front.ply"
+    _front_splats(model)
+    with isolated_app(tmp_path) as endpoint:
+        _tool(endpoint, "scene_load_ply", {"path": str(model)})
+        job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+        assert job["success"], job
+        _editor(endpoint, MESH)
+        _tool(endpoint, "render_settings_set", {
+            "show_grid": False, "show_coord_axes": False, "show_pivot": False,
+            "render_scale": 1., "raster_backend": "3dgut",
+        })
+        _tool(endpoint, "camera_set_view", {
+            "eye": [0., 0., 6.], "target": [0., 0., 0.], "up": [0., 1., 0.],
+        })
+        _editor(endpoint, "lf.get_render_settings().focus_distance = 5.")
+        for enabled in (False, True, False):
+            _editor(endpoint, f"lf.get_render_settings().depth_of_field = {enabled!r}")
+            result, image = _capture(endpoint, {})
+            assert image is not None, result
+            center = image.getpixel((image.width // 2, image.height // 2))
+            assert _red(center), (enabled, center)

@@ -202,3 +202,53 @@ uids = {n.name: n.camera_uid for n in scene.get_nodes() if n.has_camera}
 print(uids["given uid"], uids["auto uid a"], uids["auto uid b"])
 ''')
     assert output.split()[-3:] == ["7", "8", "9"], output
+
+
+def test_viewport_focus_round_trip_and_missing_fields(camera_runtime, tmp_path):
+    import shutil
+    from test_render_capture_environment import _splat_fixture
+
+    model = tmp_path / "focus-grid.ply"
+    _splat_fixture(model)
+    _tool(camera_runtime, "scene_load_ply", {"path": str(model)})
+    job = _tool(camera_runtime, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+    assert job["success"], job
+    _editor(camera_runtime, """import lichtfeld as lf
+s = lf.get_render_settings()
+s.raster_backend = "3dgut"
+s.depth_of_field = True
+s.focus_distance = 3.25
+""")
+    project = tmp_path / "focus.licht"
+    saved = _tool(camera_runtime, "project_save_as", {"path": str(project)})
+    assert saved.get("success", True) and project.is_file(), saved
+    earlier = tmp_path / "earlier.licht"
+    shutil.copyfile(Path(__file__).parents[1] / "data" / "portable-ply.licht", earlier)
+    for path, enabled in ((earlier, False), (project, True)):
+        result = _tool(camera_runtime, "project_open", {"path": str(path), "discard_changes": True})
+        assert result.get("success", True), result
+        _editor(camera_runtime, f"""s = lf.get_render_settings()
+assert s.depth_of_field == {enabled!r}
+assert not lf.viewport_focus_state()[0]
+""")
+    _editor(camera_runtime, "assert abs(s.focus_distance - 3.25) < 0.001")
+    from test_portable_project import rewrite_chapter
+    picked = tmp_path / "picked.licht"
+    picked.write_bytes(rewrite_chapter(earlier.read_bytes(), b"VIEW", lambda view:
+        view["render_settings"].update(focus_point_locked=True, focus_point=[0, 0, 0], depth_of_field=True)))
+    assert _tool(camera_runtime, "project_open", {"path": str(picked), "discard_changes": True}).get("success", True)
+    _editor(camera_runtime, """lf.set_camera((0, 0, 2), (0, 0, 0))
+locked, pending, distance = lf.viewport_focus_state()
+assert locked and not pending and abs(distance - 2) < 0.01
+""")
+    round_trip = tmp_path / "picked-round-trip.licht"
+    assert _tool(camera_runtime, "project_save_as", {"path": str(round_trip)}).get("success", True)
+    _editor(camera_runtime, "assert lf.release_viewport_focus_point()")
+    assert _tool(camera_runtime, "project_open", {"path": str(round_trip), "discard_changes": True}).get("success", True)
+    _editor(camera_runtime, """locked, pending, distance = lf.viewport_focus_state()
+assert locked and not pending and abs(distance - 2) < 0.01
+""")
+    assert _tool(camera_runtime, "project_open", {"path": str(earlier), "discard_changes": True}).get("success", True)
+    _editor(camera_runtime, """assert not lf.viewport_focus_state()[0]
+assert lf.get_render_settings().focus_distance == 5.0
+""")
