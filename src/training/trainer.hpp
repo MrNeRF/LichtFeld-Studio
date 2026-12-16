@@ -96,6 +96,7 @@ namespace lfs::vis {
     class VisualizerImplResetTest_FailedFreshTrainingStartSaveAsPreservesSourceHistory_Test;
     class VisualizerImplResetTest_CompletedAutoCreatedTrainingSavesRealMasterOnClose_Test;
     class VisualizerImplResetTest_SaveAsAfterUntitledTrainingRoutesThroughFinishedTrainer_Test;
+    class VisualizerImplResetTest_StandaloneCheckpointFirstBindingRetriesAfterWriterLockFailure_Test;
     class VisualizerImplResetTest_FinishedTrainingStartReportsOverwriteConflict_Test;
 } // namespace lfs::vis
 
@@ -194,6 +195,7 @@ namespace lfs::training {
             TrainingSnapshotServiceMetrics capture;
             std::filesystem::path last_path;
             std::string last_writer_error;
+            std::optional<lfs::Error> last_writer_typed_error;
             double pre_snapshot_step_mean_ms = 0.0;
             double post_resume_step_mean_ms = 0.0;
             double post_resume_step_regression_percent = 0.0;
@@ -585,6 +587,7 @@ namespace lfs::training {
         friend class lfs::vis::VisualizerImplResetTest_FailedFreshTrainingStartSaveAsPreservesSourceHistory_Test;
         friend class lfs::vis::VisualizerImplResetTest_CompletedAutoCreatedTrainingSavesRealMasterOnClose_Test;
         friend class lfs::vis::VisualizerImplResetTest_SaveAsAfterUntitledTrainingRoutesThroughFinishedTrainer_Test;
+        friend class lfs::vis::VisualizerImplResetTest_StandaloneCheckpointFirstBindingRetriesAfterWriterLockFailure_Test;
         friend class lfs::vis::VisualizerImplResetTest_FinishedTrainingStartReportsOverwriteConflict_Test;
         friend class lfs::vis::project::ProjectLifecycle;
         friend struct TrainerBilateralGridTestAccess;

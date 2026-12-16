@@ -4184,7 +4184,7 @@ namespace lfs::vis::project {
             return waited;
         }
         if (auto adopted =
-                adoptCompletedTrainingSnapshot();
+                adoptCompletedTrainingSnapshot(TrainingSnapshotAdoption::BeforeExplicitSave);
             !adopted) {
             if (canFlushFinishedTrainerSnapshot()) {
                 LOG_WARN(
@@ -4960,6 +4960,8 @@ namespace lfs::vis::project {
                             viewer_.jobs();
                         jobs.work(handle);
                         std::string error;
+                        std::optional<lfs::ErrorCode> error_code;
+                        std::optional<lfs::Error> typed_error;
                         bool canceled = false;
                         while (true) {
                             if (stop.stop_requested() ||
@@ -4979,8 +4981,10 @@ namespace lfs::vis::project {
                                     ->cancel_project_snapshot_request(
                                         request_id,
                                         cancellation);
+                                error_code = cancellation.code();
                                 error = developerError(
                                     cancellation);
+                                typed_error = std::move(cancellation);
                                 break;
                             }
                             const auto metrics =
@@ -4989,6 +4993,10 @@ namespace lfs::vis::project {
                             if (metrics
                                     .last_failed_request_id >=
                                 request_id) {
+                                typed_error = metrics.last_writer_typed_error;
+                                if (typed_error) {
+                                    error_code = typed_error->code();
+                                }
                                 error =
                                     metrics
                                             .last_writer_error
@@ -5022,7 +5030,9 @@ namespace lfs::vis::project {
                         jobs.finishWork(
                             handle,
                             canceled,
-                            std::move(error));
+                            std::move(error),
+                            error_code,
+                            std::move(typed_error));
                         queueProjectWriteSettlement(
                             handle);
                     });
@@ -6201,8 +6211,7 @@ namespace lfs::vis::project {
                     ProjectWritePurpose::
                         TrainingCloseSave) {
                 if (auto adopted =
-                        adoptCompletedTrainingSnapshot(
-                            true);
+                        adoptCompletedTrainingSnapshot(TrainingSnapshotAdoption::WriteSettlement);
                     !adopted) {
                     last_project_write_error_code_ =
                         adopted.error().code();
@@ -7000,7 +7009,7 @@ namespace lfs::vis::project {
 
     lfs::Result<void>
     ProjectLifecycle::adoptCompletedTrainingSnapshot(
-        const bool allow_during_application_close) {
+        const TrainingSnapshotAdoption reason) {
         // ForceExit still suppresses adoption. Close-pending
         // only blocks *silent* snapshot adoption (info /
         // hasDirtyProject) so a background trainer write
@@ -7009,7 +7018,7 @@ namespace lfs::vis::project {
         // the in-memory document onto the published head.
         if (suppress_training_adoption_ ||
             (application_close_pending_ &&
-             !allow_during_application_close)) {
+             reason != TrainingSnapshotAdoption::WriteSettlement)) {
             return {};
         }
         auto* trainer = viewer_.getTrainer();
@@ -7030,8 +7039,15 @@ namespace lfs::vis::project {
         if (!counter_advanced) {
             return {};
         }
-        if (counter_advanced &&
-            !metrics.last_writer_error.empty()) {
+        if (!metrics.last_writer_error.empty()) {
+            // A failed first write has no published head to adopt. The write
+            // job reports the error, and the next Save As can retry the bind.
+            if (reason == TrainingSnapshotAdoption::BeforeExplicitSave &&
+                document_ && !hasSourcePath() &&
+                metrics.last_completed_request_id == 0 &&
+                metrics.last_failed_request_id > 0) {
+                return {};
+            }
             return fail<void>(
                 lfs::ErrorCode::Unavailable,
                 "The latest training project generation failed.",
@@ -10213,25 +10229,32 @@ namespace lfs::vis::project {
                 "first project binding requires a live project document",
                 "project.document");
         }
-        if (auto synchronized = synchronizeDocumentFromViewer();
-            !synchronized) {
-            return synchronized;
-        }
-        ProjectDocumentSaveOptions options;
-        options.commit.kind =
-            lfs::io::project::CommitKind::Explicit;
-        options.commit.commit_uuid =
-            lfs::core::generate_uuid_v4();
-        options.file_uuid = lfs::core::generate_uuid_v4();
-        options.index_compression =
-            lfs::io::project::IndexCompression::Zstd;
-        options.disk_reserve_bytes = 64ull * 1024 * 1024;
-        options.allow_existing_destination_replacement =
-            allow_existing_destination_replacement;
-        options.leave_unbound = false;
-        auto started = startDocumentWrite(
-            ProjectWritePurpose::SaveAs,
-            document_, destination, std::move(options));
+        auto started = [&]() -> lfs::Result<void> {
+            // Standalone restores can carry a live model without a project CKPT.
+            // Save As owns the decision to capture that trainer's snapshot.
+            if (const auto* trainer = viewer_.getTrainer(); trainer && trainer->getParams().resume_checkpoint) {
+                return saveAs(destination, false, allow_existing_destination_replacement);
+            }
+            if (auto synchronized = synchronizeDocumentFromViewer();
+                !synchronized) {
+                return synchronized;
+            }
+            ProjectDocumentSaveOptions options;
+            options.commit.kind =
+                lfs::io::project::CommitKind::Explicit;
+            options.commit.commit_uuid =
+                lfs::core::generate_uuid_v4();
+            options.file_uuid = lfs::core::generate_uuid_v4();
+            options.index_compression =
+                lfs::io::project::IndexCompression::Zstd;
+            options.disk_reserve_bytes = 64ull * 1024 * 1024;
+            options.allow_existing_destination_replacement =
+                allow_existing_destination_replacement;
+            options.leave_unbound = false;
+            return startDocumentWrite(
+                ProjectWritePurpose::SaveAs,
+                document_, destination, std::move(options));
+        }();
         if (!started) {
             return started;
         }
@@ -10242,7 +10265,7 @@ namespace lfs::vis::project {
             project_write_thread_.join();
             settleProjectWrite();
         }
-        if (!document_->source_path()) {
+        if (!hasSourcePath()) {
             return fail<void>(
                 last_project_write_error_code_.value_or(
                     lfs::ErrorCode::Unavailable),

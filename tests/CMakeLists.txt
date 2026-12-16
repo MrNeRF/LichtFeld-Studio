@@ -394,6 +394,10 @@ if(BUILD_VISUALIZER_TESTS)
         --gtest_filter=TemporalAutoScheduleTest.*)
     set_tests_properties(lichtfeld.temporal_auto_schedule_gpu PROPERTIES
         LABELS "gpu;training" TIMEOUT 120 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    add_test(NAME lichtfeld.standalone_checkpoint_binding_gpu COMMAND lichtfeld_visualizer_tests
+        --gtest_filter=VisualizerImplResetTest.StandaloneCheckpointFirstBindingRetriesAfterWriterLockFailure)
+    set_tests_properties(lichtfeld.standalone_checkpoint_binding_gpu PROPERTIES
+        LABELS "gpu;training" TIMEOUT 120 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
     add_test(NAME lichtfeld.mcp_scene_export_gpu COMMAND lichtfeld_visualizer_tests
         --gtest_filter=McpSceneExportTest.*)
     set_tests_properties(lichtfeld.mcp_scene_export_gpu PROPERTIES

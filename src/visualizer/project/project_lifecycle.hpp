@@ -145,6 +145,7 @@ namespace lfs::vis {
     class VisualizerImplResetTest_RecoverLegacyScratchThenSaveAsRemovesLegacyFile_Test;
     class VisualizerImplResetTest_StartTrainingWaitsOutInFlightScratchAutosave_Test;
     class VisualizerImplResetTest_SaveAsAfterUntitledTrainingRoutesThroughFinishedTrainer_Test;
+    class VisualizerImplResetTest_StandaloneCheckpointFirstBindingRetriesAfterWriterLockFailure_Test;
     class VisualizerImplResetTest_ForceExitDiscardOnAutoCreatedProjectLeavesProjectAndNoAutosave_Test;
     class VisualizerImplResetTest_DatasetLoadIntoTitledProjectStartsUntitledSessionAndKeepsProjectFile_Test;
     class VisualizerImplResetTest_DatasetLoadIntoTrainedAutoCreatedProjectStartsUntitledSessionAndKeepsProjectFile_Test;
@@ -509,6 +510,7 @@ namespace lfs::vis::project {
         friend class lfs::vis::VisualizerImplResetTest_RecoverLegacyScratchThenSaveAsRemovesLegacyFile_Test;
         friend class lfs::vis::VisualizerImplResetTest_StartTrainingWaitsOutInFlightScratchAutosave_Test;
         friend class lfs::vis::VisualizerImplResetTest_SaveAsAfterUntitledTrainingRoutesThroughFinishedTrainer_Test;
+        friend class lfs::vis::VisualizerImplResetTest_StandaloneCheckpointFirstBindingRetriesAfterWriterLockFailure_Test;
         friend class lfs::vis::VisualizerImplResetTest_ForceExitDiscardOnAutoCreatedProjectLeavesProjectAndNoAutosave_Test;
         friend class lfs::vis::VisualizerImplResetTest_DatasetLoadIntoTitledProjectStartsUntitledSessionAndKeepsProjectFile_Test;
         friend class lfs::vis::VisualizerImplResetTest_DatasetLoadIntoTrainedAutoCreatedProjectStartsUntitledSessionAndKeepsProjectFile_Test;
@@ -753,9 +755,13 @@ namespace lfs::vis::project {
         void cleanupRecoverySession();
         void removeDiscardedAutosaveArtifacts(
             const std::filesystem::path& master);
+        enum class TrainingSnapshotAdoption {
+            Automatic,
+            BeforeExplicitSave,
+            WriteSettlement
+        };
         [[nodiscard]] lfs::Result<void>
-        adoptCompletedTrainingSnapshot(
-            bool allow_during_application_close = false);
+        adoptCompletedTrainingSnapshot(TrainingSnapshotAdoption reason = TrainingSnapshotAdoption::Automatic);
         [[nodiscard]] lfs::Result<void>
         bindUntitledSessionToMaster(
             const std::filesystem::path& destination,

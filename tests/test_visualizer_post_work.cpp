@@ -17580,6 +17580,93 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         }
     }
 
+    TEST_F(VisualizerImplResetTest, StandaloneCheckpointFirstBindingRetriesAfterWriterLockFailure) {
+        if (!cuda_device_available()) {
+            GTEST_SKIP() << "CUDA device unavailable";
+        }
+        const auto destination = temporary_.path / "standalone-first-bind.licht";
+        VisualizerImpl viewer(projectOptions());
+        ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
+        viewer.input_controller_ = std::make_unique<InputController>(nullptr, viewer.getViewport());
+        auto* const lifecycle = viewer.project_lifecycle_.get();
+        ASSERT_FALSE(lifecycle->hasSourcePath());
+
+        auto& scene = viewer.getScene();
+        const auto cameras = scene.addGroup("Train cameras");
+        scene.addCamera("camera.png", cameras, make_project_request_test_camera());
+        const auto model = scene.addSplat("Train model", lfs::test::licht::make_splat(2));
+        ASSERT_NE(model, lfs::core::NULL_NODE);
+        scene.setTrainingModelNode(model);
+        const auto model_uuid = scene.getTrainingModelNodeUuid();
+        auto* const splat = scene.getTrainingModel();
+        ASSERT_NE(splat, nullptr);
+
+        auto restored = std::make_unique<lfs::training::Trainer>(scene);
+        auto params = restored->getParams();
+        params.resume_checkpoint = temporary_.path / "standalone.resume";
+        params.optimization = lfs::core::param::OptimizationParameters::mcmc_defaults();
+        params.optimization.max_cap = 2;
+        params.optimization.sh_degree = 0;
+        restored->setParams(params);
+        restored->strategy_ = std::make_unique<lfs::training::MCMC>(*splat);
+        restored->strategy_->initialize(params.optimization);
+        const auto snapshot_ready = restored->initialize_project_snapshot_service();
+        ASSERT_TRUE(snapshot_ready) << lfs::format_for_developer(snapshot_ready.error());
+        auto* const manager = viewer.getTrainerManager();
+        manager->setTrainerFromCheckpoint(std::move(restored), 0);
+        ASSERT_TRUE(manager->isPausedAtCheckpointBaseline());
+        auto* const trainer = viewer.getTrainer();
+
+        {
+            auto lease = lfs::io::project::WriterLockLease::acquire(destination);
+            ASSERT_TRUE(lease) << lfs::format_for_developer(lease.error());
+            const auto failed = lifecycle->bindUntitledSessionToMaster(destination, false);
+            ASSERT_FALSE(failed);
+            const auto metrics = trainer->get_project_snapshot_metrics();
+            EXPECT_GT(metrics.last_failed_request_id, 0u);
+            EXPECT_NE(metrics.last_writer_error.find("writer_lock"), std::string::npos)
+                << metrics.last_writer_error;
+            EXPECT_FALSE(lifecycle->hasSourcePath());
+            EXPECT_FALSE(lfs::core::native_fs::exists(destination));
+            EXPECT_FALSE(viewer.jobs().anyRunning(JobType::ProjectWrite));
+            EXPECT_EQ(viewer.getTrainer(), trainer);
+            EXPECT_EQ(scene.getTrainingModelNodeUuid(), model_uuid);
+            const auto edit = lifecycle->prepareForEditModeTransition();
+            ASSERT_FALSE(edit);
+            EXPECT_NE(lfs::format_for_developer(edit.error()).find("writer_lock"), std::string::npos);
+            EXPECT_TRUE(manager->isPausedAtCheckpointBaseline());
+        }
+
+        // Verify AlreadyExists propagates through startTrainingWrite for
+        // filename-collision retries when replacement is disallowed.
+        {
+            const auto occupied = temporary_.path / "occupied_standalone.licht";
+            {
+                std::ofstream out(lfs::core::native_fs::native_path(occupied), std::ios::binary);
+                out << "occupied";
+            }
+            const auto collision = lifecycle->bindUntitledSessionToMaster(occupied, false);
+            ASSERT_FALSE(collision);
+            EXPECT_EQ(collision.error().code(), lfs::ErrorCode::AlreadyExists);
+            EXPECT_FALSE(lifecycle->hasSourcePath());
+        }
+
+        const auto saved = lifecycle->bindUntitledSessionToMaster(destination, false);
+        ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
+        ASSERT_TRUE(lifecycle->hasSourcePath());
+        auto document = lfs::io::project::ProjectDocument::open(destination);
+        ASSERT_TRUE(document) << lfs::format_for_developer(document.error());
+        const auto checkpoint = document->bound_checkpoint_uuid();
+        ASSERT_TRUE(checkpoint && *checkpoint);
+        const auto training_model = document->scene_graph().training_model_uuid();
+        ASSERT_TRUE(training_model && *training_model);
+        EXPECT_EQ(**training_model, scene.getTrainingModelNodeUuid());
+        EXPECT_EQ(viewer.getTrainer(), trainer);
+        EXPECT_TRUE(manager->isPausedAtCheckpointBaseline());
+        const auto edit_ready = lifecycle->prepareForEditModeTransition();
+        ASSERT_TRUE(edit_ready) << lfs::format_for_developer(edit_ready.error());
+    }
+
     TEST_F(VisualizerImplResetTest,
            SaveWhilePausedTrainingRoutesThroughLiveTrainer) {
         // Treating completion_pending_ as "publishing the final
