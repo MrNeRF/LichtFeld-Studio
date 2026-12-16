@@ -38,8 +38,8 @@ namespace lfs::core {
         constexpr float COLMAP_MIN_SCALE = 0.2f;
         constexpr float COLMAP_MAX_SCALE = 2.0f;
         constexpr int AREA_QUADRATURE = 8;
-        // Bound on area samples per axis of a panorama face pixel near a pole, where the columns converge.
-        constexpr int MAX_POLAR_QUADRATURE = 64;
+        // Bound on adaptive quadrature samples per axis (panorama poles and distorted corners).
+        constexpr int MAX_ADAPTIVE_QUADRATURE = 64;
         constexpr int OUTPUT_TILE_ROWS = 256;
         constexpr float MIN_SIGNED_WEIGHT_RATIO = 1.0e-4f;
         constexpr float EVALUATION_MIN_COVERAGE = 0.999f;
@@ -155,16 +155,12 @@ namespace lfs::core {
             w[5] = n2 / (d5 * d5);
         }
 
-        __device__ __forceinline__ int quadrature_count_for_span(
-            const float span, const bool cap_polar) {
+        __device__ __forceinline__ int quadrature_count_for_span(const float span) {
             if (!isfinite(span) || span <= 1.15f)
                 return 2; // 2-point Gauss-Legendre (exact to degree 3)
             if (span <= 2.25f)
                 return 3; // 3-point Gauss-Legendre (exact to degree 5)
-            int q = max(4, static_cast<int>(ceilf(span)));
-            if (cap_polar)
-                q = min(q, MAX_POLAR_QUADRATURE);
-            return q;
+            return min(max(4, static_cast<int>(ceilf(span))), MAX_ADAPTIVE_QUADRATURE);
         }
 
         __device__ __forceinline__ void quadrature_node(
@@ -232,7 +228,7 @@ namespace lfs::core {
                 const float z = r[6] * nx + r[7] * ny + r[8];
                 const float cos_latitude = hypotf(x, z) / sqrtf(x * x + y * y + z * z);
                 const float columns = fmaxf(params.src_fx / params.dst_fx, params.src_fy / params.dst_fy) /
-                                      fmaxf(cos_latitude, 1.0f / MAX_POLAR_QUADRATURE);
+                                      fmaxf(cos_latitude, 1.0f / MAX_ADAPTIVE_QUADRATURE);
                 span_x = fmaxf(span_x, columns);
                 if (cos_latitude < 0.25f)
                     span_y = fmaxf(span_y, columns);
@@ -383,7 +379,6 @@ namespace lfs::core {
                 float* __restrict__ dst,
                 const int channels,
                 const int output_y_offset,
-                const int quadrature,
                 const UndistortParams params) {
             const int ox = blockIdx.x * BLOCK_DIM + threadIdx.x;
             const int oy = output_y_offset + blockIdx.y * BLOCK_DIM + threadIdx.y;
@@ -391,53 +386,32 @@ namespace lfs::core {
                 return;
 
             const bool panorama = params.model_type == CameraModelType::EQUIRECTANGULAR;
+            float span_x = 1.0f;
+            float span_y = 1.0f;
+            pixel_source_span(ox, oy, params, panorama, span_x, span_y);
+            const int qx_count = quadrature_count_for_span(span_x);
+            const int qy_count = quadrature_count_for_span(span_y);
+
             float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            if (is_view(params)) {
-                float span_x = 1.0f;
-                float span_y = 1.0f;
-                pixel_source_span(ox, oy, params, panorama, span_x, span_y);
-                const int qx_count = quadrature_count_for_span(span_x, panorama);
-                const int qy_count = quadrature_count_for_span(span_y, panorama);
-                for (int qy = 0; qy < qy_count; ++qy) {
-                    float off_y, wy;
-                    quadrature_node(qy_count, qy, off_y, wy);
-                    const float pixel_y = static_cast<float>(oy) + off_y;
-                    for (int qx = 0; qx < qx_count; ++qx) {
-                        float off_x, wx;
-                        quadrature_node(qx_count, qx, off_x, wx);
-                        const float pixel_x = static_cast<float>(ox) + off_x;
-                        const float2 source = source_position(pixel_x, pixel_y, params);
-                        float sample[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                        float absolute_inside = 0.0f;
-                        float absolute_full = 0.0f;
-                        (void)lanczos3_sample(
-                            src, params.src_width, params.src_height, channels,
-                            source.x, source.y, sample, absolute_inside, absolute_full, panorama);
-                        const float qw = wx * wy;
-                        for (int channel = 0; channel < channels; ++channel)
-                            result[channel] = fmaf(sample[channel], qw, result[channel]);
-                    }
+            for (int qy = 0; qy < qy_count; ++qy) {
+                float off_y, wy;
+                quadrature_node(qy_count, qy, off_y, wy);
+                const float pixel_y = static_cast<float>(oy) + off_y;
+                for (int qx = 0; qx < qx_count; ++qx) {
+                    float off_x, wx;
+                    quadrature_node(qx_count, qx, off_x, wx);
+                    const float pixel_x = static_cast<float>(ox) + off_x;
+                    const float2 source = source_position(pixel_x, pixel_y, params);
+                    float sample[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    float absolute_inside = 0.0f;
+                    float absolute_full = 0.0f;
+                    (void)lanczos3_sample(
+                        src, params.src_width, params.src_height, channels,
+                        source.x, source.y, sample, absolute_inside, absolute_full, panorama);
+                    const float qw = wx * wy;
+                    for (int channel = 0; channel < channels; ++channel)
+                        result[channel] = fmaf(sample[channel], qw, result[channel]);
                 }
-            } else {
-                const float inv_q = 1.0f / static_cast<float>(quadrature);
-                for (int qy = 0; qy < quadrature; ++qy) {
-                    const float pixel_y = static_cast<float>(oy) + (static_cast<float>(qy) + 0.5f) * inv_q;
-                    for (int qx = 0; qx < quadrature; ++qx) {
-                        const float pixel_x = static_cast<float>(ox) + (static_cast<float>(qx) + 0.5f) * inv_q;
-                        const float2 source = source_position(pixel_x, pixel_y, params);
-                        float sample[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                        float absolute_inside = 0.0f;
-                        float absolute_full = 0.0f;
-                        (void)lanczos3_sample(
-                            src, params.src_width, params.src_height, channels,
-                            source.x, source.y, sample, absolute_inside, absolute_full, false);
-                        for (int channel = 0; channel < channels; ++channel)
-                            result[channel] += sample[channel];
-                    }
-                }
-                const float inverse_samples = inv_q * inv_q;
-                for (int channel = 0; channel < channels; ++channel)
-                    result[channel] *= inverse_samples;
             }
 
             const int output_index = oy * params.dst_width + ox;
@@ -850,7 +824,6 @@ namespace lfs::core {
                 const int channels,
                 const AreaFilterMode mode,
                 const int output_y_offset,
-                const int /*quadrature_unused*/,
                 const UndistortParams params) {
             const int ox = blockIdx.x * BLOCK_DIM + threadIdx.x;
             const int oy = output_y_offset + blockIdx.y * BLOCK_DIM + threadIdx.y;
@@ -861,8 +834,8 @@ namespace lfs::core {
             float span_x = 1.0f;
             float span_y = 1.0f;
             pixel_source_span(ox, oy, params, panorama, span_x, span_y);
-            const int qx_count = quadrature_count_for_span(span_x, panorama);
-            const int qy_count = quadrature_count_for_span(span_y, panorama);
+            const int qx_count = quadrature_count_for_span(span_x);
+            const int qy_count = quadrature_count_for_span(span_y);
 
             float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             float valid_samples = 0.0f;
@@ -987,14 +960,6 @@ namespace lfs::core {
             }
             for (int channel = 0; channel < channels; ++channel)
                 dst[channel * output_plane + output_index] = result[channel];
-        }
-
-        // At least one sample per source pixel along each axis, so strong minification still
-        // integrates the whole footprint instead of aliasing on a fixed sample lattice.
-        int area_quadrature(const UndistortParams& params) {
-            const float minification = std::max(params.src_fx / params.dst_fx,
-                                                params.src_fy / params.dst_fy);
-            return std::max(AREA_QUADRATURE, static_cast<int>(std::ceil(minification)));
         }
 
         bool is_identity_resample(const UndistortParams& params) {
@@ -1223,8 +1188,7 @@ namespace lfs::core {
                 (params.dst_width + BLOCK_DIM - 1) / BLOCK_DIM,
                 (tile_rows + BLOCK_DIM - 1) / BLOCK_DIM);
             undistort_image_kernel<<<grid, block, 0, stream>>>(
-                input.ptr<float>(), dst.ptr<float>(), channels, output_y,
-                area_quadrature(params), params);
+                input.ptr<float>(), dst.ptr<float>(), channels, output_y, params);
         }
         const cudaError_t error = cudaGetLastError();
         assert(error == cudaSuccess && "undistort_image_kernel launch failed");
@@ -1302,8 +1266,7 @@ namespace lfs::core {
                     (params.dst_width + BLOCK_DIM - 1) / BLOCK_DIM,
                     (tile_rows + BLOCK_DIM - 1) / BLOCK_DIM);
                 undistort_area_kernel<<<grid, block, 0, stream>>>(
-                    input.ptr<float>(), dst.ptr<float>(), channels, mode, output_y,
-                    area_quadrature(params), params);
+                    input.ptr<float>(), dst.ptr<float>(), channels, mode, output_y, params);
             }
             const cudaError_t error = cudaGetLastError();
             assert(error == cudaSuccess && "undistort_area_kernel launch failed");

@@ -195,7 +195,7 @@ namespace lfs::training::kernels {
         const uint8_t* fg_bwd,
         const float* rendered_alpha,
         const float* rendered_depth,
-        const float cam_center[3],
+        const float* cam_center, // Device pointer to 3 floats (world-space camera center)
         const float cap_center[3],
         float min_cap_radius,
         const float up_axis[3],
@@ -245,7 +245,7 @@ namespace lfs::training::kernels {
         const float* valid_mask,
         const float* rendered_alpha,
         const float* rendered_depth,
-        const float cam_center[3],
+        const float* cam_center, // Device pointer to 3 floats (world-space camera center)
         const float up_axis[3],
         uint32_t* vis_cnt,
         uint32_t* sky_cnt,
