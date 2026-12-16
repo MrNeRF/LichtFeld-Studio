@@ -1019,7 +1019,8 @@ namespace lfs::vis {
             return;
         if (const auto* rendering = services().renderingOrNull()) {
             const auto settings = rendering->getSettings();
-            if (settings.depth_of_field && settings.focus_point_locked)
+            if (settings.focus_point_locked &&
+                RenderingManager::viewportDepthOfFieldActive(settings, services().sceneOrNull()))
                 publishFocusDisplayChange();
         }
     }

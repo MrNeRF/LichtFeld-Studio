@@ -776,6 +776,10 @@ namespace lfs::vis {
             std::lock_guard lock(vulkan_mesh_frame_mutex_);
             return !vulkan_mesh_frame_.items.empty();
         }
+        [[nodiscard]] bool hasViewportDepthOfFieldSource() const {
+            std::lock_guard lock(vulkan_mesh_frame_mutex_);
+            return vulkan_mesh_frame_.dof_color_generation != 0;
+        }
         [[nodiscard]] static bool viewportDepthOfFieldTrainingBlocked(const SceneManager*);
         [[nodiscard]] static bool viewportDepthOfFieldEligible(const RenderSettings&, const SceneManager*);
         [[nodiscard]] static bool viewportDepthOfFieldActive(const RenderSettings&, const SceneManager*);
