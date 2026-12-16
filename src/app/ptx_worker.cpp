@@ -9,6 +9,7 @@
 #include "app/ptx_precompile.hpp"
 
 #include "core/executable_path.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 
 #include <algorithm>
@@ -226,8 +227,8 @@ namespace lfs::app::ptx {
                 std::error_code ec;
                 std::ifstream file;
                 if (path)
-                    file.open(*path, std::ios::binary);
-                if (!path || !file || std::filesystem::file_size(*path, ec) != artifact.file_size || ec) {
+                    file.open(lfs::core::native_fs::native_path(*path), std::ios::binary);
+                if (!path || !file || lfs::core::native_fs::file_size(*path, ec) != artifact.file_size || ec) {
                     error = std::format("{} is missing or differs from the inventory", artifact.rel_path);
                     return std::nullopt;
                 }
@@ -382,7 +383,7 @@ namespace lfs::app::ptx {
         Dl_info info{};
         std::error_code ec;
         const auto path = dladdr(reinterpret_cast<void*>(api->init), &info) && info.dli_fname
-                              ? std::filesystem::canonical(info.dli_fname, ec)
+                              ? lfs::core::native_fs::canonical(info.dli_fname, ec)
                               : std::filesystem::path{};
         struct stat status {};
         if (path.empty() || stat(path.c_str(), &status) != 0) {

@@ -7,6 +7,7 @@
 #include "core/environment.hpp"
 #include "core/executable_path.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/user_paths.hpp"
 
@@ -65,7 +66,7 @@ namespace lfs::app {
                 return;
             const auto dir = paths->cacheDir() / "cuda_jit_cache";
             std::error_code ec;
-            std::filesystem::create_directories(dir, ec);
+            lfs::core::native_fs::create_directories(dir, ec);
             if (ec || !env::set_value("CUDA_CACHE_PATH", core::path_to_utf8(dir)))
                 return;
         }
@@ -215,12 +216,12 @@ namespace lfs::app::ptx {
     lfs::Result<Inventory> load_inventory(const std::filesystem::path& path) {
         const auto where = core::path_to_utf8(path);
         std::error_code ec;
-        const auto size = std::filesystem::file_size(path, ec);
+        const auto size = lfs::core::native_fs::file_size(path, ec);
         if (ec)
             return inventory_error(lfs::ErrorCode::NotFound, std::format("{}: {}", where, ec.message()));
         if (size > kMaxInventoryBytes)
             return inventory_error(lfs::ErrorCode::BoundsViolation, std::format("{}: too large", where));
-        std::ifstream file(path, std::ios::binary);
+        std::ifstream file(lfs::core::native_fs::native_path(path), std::ios::binary);
         std::string text(static_cast<std::size_t>(size), '\0');
         if (!file.read(text.data(), static_cast<std::streamsize>(text.size())))
             return inventory_error(lfs::ErrorCode::DataLoss, std::format("{}: read failed", where));
@@ -392,21 +393,21 @@ namespace lfs::app::ptx {
         return std::min<std::uint64_t>(status.ullAvailPhys, status.ullAvailPageFile);
 #else
         std::optional<std::uint64_t> available;
-        std::ifstream meminfo("/proc/meminfo");
+        std::ifstream meminfo(lfs::core::native_fs::native_path("/proc/meminfo"));
         std::string key;
         std::string unit;
         for (std::uint64_t kib = 0; !available && meminfo >> key >> kib >> unit;)
             if (key == "MemAvailable:")
                 available = kib * 1024;
         // cgroup v2: the tightest memory.max - memory.current up the hierarchy.
-        std::ifstream cgroups("/proc/self/cgroup");
+        std::ifstream cgroups(lfs::core::native_fs::native_path("/proc/self/cgroup"));
         for (std::string line; available && std::getline(cgroups, line);) {
             if (!line.starts_with("0::"))
                 continue;
             for (std::filesystem::path group = line.substr(3);; group = group.parent_path()) {
                 const auto dir = std::filesystem::path("/sys/fs/cgroup") / group.relative_path();
-                std::ifstream max_file(dir / "memory.max");
-                std::ifstream current_file(dir / "memory.current");
+                std::ifstream max_file(lfs::core::native_fs::native_path(dir / "memory.max"));
+                std::ifstream current_file(lfs::core::native_fs::native_path(dir / "memory.current"));
                 std::string max_text;
                 std::uint64_t limit = 0;
                 std::uint64_t current = 0;
@@ -432,7 +433,7 @@ namespace lfs::app::ptx {
 
         // "failures <count> <unix seconds of the last failure>"
         std::pair<int, std::int64_t> read_backoff(const CacheStamp& stamp) {
-            std::ifstream file(stamp_file(stamp, "backoff"));
+            std::ifstream file(lfs::core::native_fs::native_path(stamp_file(stamp, "backoff")));
             std::string key;
             int failures = 0;
             std::int64_t last = 0;
@@ -444,7 +445,7 @@ namespace lfs::app::ptx {
 
     bool CacheStamp::warm() const {
         std::error_code ec;
-        return std::filesystem::is_regular_file(stamp_file(*this, "ok"), ec);
+        return lfs::core::native_fs::is_regular_file(stamp_file(*this, "ok"), ec);
     }
 
     bool CacheStamp::write(const std::string_view summary) const {
@@ -452,14 +453,14 @@ namespace lfs::app::ptx {
         auto temporary = target;
         temporary += ".tmp";
         {
-            std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
+            std::ofstream file(lfs::core::native_fs::native_path(temporary), std::ios::binary | std::ios::trunc);
             if (!(file << summary) || !file.flush())
                 return false;
         }
         std::error_code ec;
-        std::filesystem::rename(temporary, target, ec);
+        lfs::core::native_fs::rename(temporary, target, ec);
         if (ec) {
-            std::filesystem::remove(temporary, ec);
+            lfs::core::native_fs::remove(temporary, ec);
             return false;
         }
         return warm();
@@ -473,13 +474,13 @@ namespace lfs::app::ptx {
 
     void CacheStamp::record_failure(const std::chrono::system_clock::time_point now) const {
         const int failures = std::min(read_backoff(*this).first + 1, 1 << 20);
-        std::ofstream(stamp_file(*this, "backoff"), std::ios::trunc) << std::format(
+        std::ofstream(lfs::core::native_fs::native_path(stamp_file(*this, "backoff")), std::ios::trunc) << std::format(
             "failures {} {}\n", failures, std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count());
     }
 
     void CacheStamp::clear_backoff() const {
         std::error_code ec;
-        std::filesystem::remove(stamp_file(*this, "backoff"), ec);
+        lfs::core::native_fs::remove(stamp_file(*this, "backoff"), ec);
     }
 
     // ---- Cache lock ----
@@ -501,7 +502,8 @@ namespace lfs::app::ptx {
                                          const std::function<void()>& on_contended) {
         release();
 #ifdef _WIN32
-        const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+        const auto native_lock = lfs::core::native_fs::native_path(path);
+        const HANDLE file = CreateFileW(native_lock.c_str(), GENERIC_READ | GENERIC_WRITE,
                                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
                                         FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE)
@@ -924,7 +926,7 @@ namespace lfs::app::ptx {
         publish({.stage = Stage::Checking});
 
         std::error_code ec;
-        std::filesystem::create_directories(cache_dir, ec);
+        lfs::core::native_fs::create_directories(cache_dir, ec);
         CacheLock lock;
         switch (lock.acquire(cache_dir / "lfs-ptx.lock", stop, [&] { publish({.stage = Stage::WaitingForLock}); })) {
         case CacheLock::Status::Acquired: break;
