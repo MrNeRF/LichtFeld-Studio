@@ -5483,8 +5483,8 @@ namespace lfs::core {
             } else if (src_type == NodeType::POINTCLOUD && src->point_cloud) {
                 auto cloned = std::make_shared<PointCloud>(*src->point_cloud);
                 for (auto member : {&PointCloud::means, &PointCloud::colors, &PointCloud::normals,
-                                    &PointCloud::sh0, &PointCloud::shN, &PointCloud::opacity,
-                                    &PointCloud::scaling, &PointCloud::rotation}) {
+                                    &PointCloud::reflectivity, &PointCloud::sh0, &PointCloud::shN,
+                                    &PointCloud::opacity, &PointCloud::scaling, &PointCloud::rotation}) {
                     auto& tensor = cloned.get()->*member;
                     if (tensor.is_valid())
                         tensor = tensor.clone();

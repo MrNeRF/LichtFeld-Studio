@@ -213,6 +213,8 @@ namespace lfs::slam {
             std::array<double, 3> xyz{};
             std::array<float, 3> normal{};
             bool has_normal = false;
+            float reflectivity = 0.0f;
+            bool has_reflectivity = false;
             std::array<uint8_t, 3> rgb{166, 166, 166};
         };
 
@@ -502,17 +504,22 @@ namespace lfs::slam {
 
         void savePointCloudPly(const std::filesystem::path& path,
                                const std::vector<ColmapPoint3D>& points,
-                               const bool include_normals) {
+                               const bool include_normals,
+                               const bool include_reflectivity = false) {
             const size_t n = points.size();
             auto means = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::Float32);
             auto colors = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::UInt8);
             core::Tensor normals;
             if (include_normals)
                 normals = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::Float32);
+            core::Tensor reflectivity;
+            if (include_reflectivity)
+                reflectivity = core::Tensor::empty({n}, core::Device::CPU, core::DataType::Float32);
 
             float* m_ptr = means.ptr<float>();
             uint8_t* c_ptr = colors.ptr<uint8_t>();
             float* n_ptr = include_normals ? normals.ptr<float>() : nullptr;
+            float* r_ptr = include_reflectivity ? reflectivity.ptr<float>() : nullptr;
             for (size_t i = 0; i < n; ++i) {
                 const auto& pt = points[i];
                 m_ptr[3 * i + 0] = static_cast<float>(pt.xyz[0]);
@@ -526,11 +533,16 @@ namespace lfs::slam {
                     n_ptr[3 * i + 1] = pt.has_normal ? pt.normal[1] : 0.0f;
                     n_ptr[3 * i + 2] = pt.has_normal ? pt.normal[2] : 0.0f;
                 }
+                if (r_ptr) {
+                    r_ptr[i] = pt.has_reflectivity ? pt.reflectivity : 0.0f;
+                }
             }
 
             core::PointCloud pc(std::move(means), std::move(colors));
             if (include_normals)
                 pc.normals = std::move(normals);
+            if (include_reflectivity)
+                pc.reflectivity = std::move(reflectivity);
             const auto res = io::save_ply(pc, io::PlySaveOptions{.output_path = path, .binary = true});
             if (!res)
                 throw std::runtime_error(res.error().format());
@@ -2608,7 +2620,9 @@ namespace lfs::slam {
         const core::Tensor& raw_points = use_depth ? state.depth_points : state.points;
         const core::Tensor& raw_colors = use_depth ? state.depth_colors : state.colors;
         const core::Tensor& raw_normals = use_depth ? state.depth_normals : core::Tensor{};
+        const core::Tensor& raw_reflectivity = use_depth ? state.depth_reflectivity : core::Tensor{};
         bool exported_any_normals = false;
+        bool exported_any_reflectivity = false;
 
         // Compute exported camera bounding centroid & span to reject distant sky/air floaters.
         glm::dvec3 cam_centroid(0.0);
@@ -2645,6 +2659,15 @@ namespace lfs::slam {
                                       raw_normals.shape()[0] == total && raw_normals.shape()[1] == 3 &&
                                       raw_normals.dtype() == core::DataType::Float32;
             const auto normals_cpu = have_normals ? raw_normals.cpu().contiguous() : core::Tensor{};
+            const bool have_reflectivity = raw_reflectivity.is_valid() && raw_reflectivity.ndim() == 1 &&
+                                           raw_reflectivity.shape()[0] == total &&
+                                           (raw_reflectivity.dtype() == core::DataType::Float32 ||
+                                            raw_reflectivity.dtype() == core::DataType::UInt8);
+            const auto refl_cpu = have_reflectivity ? raw_reflectivity.cpu().contiguous() : core::Tensor{};
+            const float* r_f32 =
+                (have_reflectivity && refl_cpu.dtype() == core::DataType::Float32) ? refl_cpu.ptr<float>() : nullptr;
+            const uint8_t* r_u8 =
+                (have_reflectivity && refl_cpu.dtype() == core::DataType::UInt8) ? refl_cpu.ptr<uint8_t>() : nullptr;
             const size_t effective_max_points = max_points;
             const bool points_f32 = points_cpu.dtype() == core::DataType::Float32;
             const bool colors_f32 = have_colors && colors_cpu.dtype() == core::DataType::Float32;
@@ -2736,6 +2759,18 @@ namespace lfs::slam {
                                 exported_any_normals = true;
                             }
                         }
+                    }
+                    if (r_f32) {
+                        const float rv = r_f32[idx];
+                        if (std::isfinite(rv)) {
+                            pt.reflectivity = std::clamp(rv, 0.0f, 1.0f);
+                            pt.has_reflectivity = true;
+                            exported_any_reflectivity = true;
+                        }
+                    } else if (r_u8) {
+                        pt.reflectivity = static_cast<float>(r_u8[idx]) * (1.0f / 255.0f);
+                        pt.has_reflectivity = true;
+                        exported_any_reflectivity = true;
                     }
                     if (c_f32) {
                         for (int ch = 0; ch < 3; ++ch) {
@@ -3044,8 +3079,9 @@ namespace lfs::slam {
             io::write_colmap_sparse_text(sparse_dir, cameras, image_records, point_records);
         }
 
-        if (!exported_points.empty() && exported_any_normals) {
-            savePointCloudPly(sparse_dir / "points3D.ply", exported_points, true);
+        if (!exported_points.empty() && (exported_any_normals || exported_any_reflectivity)) {
+            savePointCloudPly(sparse_dir / "points3D.ply", exported_points, exported_any_normals,
+                              exported_any_reflectivity);
         }
 
         // Optional Zone-B far-field visual landmarks sidecar (sparse/0/points3D_visual.ply):
@@ -3983,6 +4019,7 @@ namespace lfs::slam {
         const core::Tensor& raw_points = use_depth ? state.depth_points : state.points;
         const core::Tensor& raw_colors = use_depth ? state.depth_colors : state.colors;
         const core::Tensor& raw_normals = use_depth ? state.depth_normals : state.point_normals;
+        const core::Tensor& raw_reflectivity = use_depth ? state.depth_reflectivity : core::Tensor{};
         const core::Tensor& raw_tracks = use_depth ? core::Tensor{} : state.point_track_lengths;
         const core::Tensor& raw_parallax = use_depth ? core::Tensor{} : state.point_parallax_deg;
 
@@ -4004,6 +4041,16 @@ namespace lfs::slam {
                                       raw_normals.dtype() == core::DataType::Float32;
             const auto nrms_cpu = have_normals ? raw_normals.cpu().contiguous() : core::Tensor{};
             const float* n_f32 = have_normals ? nrms_cpu.ptr<float>() : nullptr;
+
+            const bool have_reflectivity = raw_reflectivity.is_valid() && raw_reflectivity.ndim() == 1 &&
+                                           raw_reflectivity.shape()[0] == n_pts &&
+                                           (raw_reflectivity.dtype() == core::DataType::Float32 ||
+                                            raw_reflectivity.dtype() == core::DataType::UInt8);
+            const auto refl_cpu = have_reflectivity ? raw_reflectivity.cpu().contiguous() : core::Tensor{};
+            const float* r_f32 =
+                (have_reflectivity && refl_cpu.dtype() == core::DataType::Float32) ? refl_cpu.ptr<float>() : nullptr;
+            const uint8_t* r_u8 =
+                (have_reflectivity && refl_cpu.dtype() == core::DataType::UInt8) ? refl_cpu.ptr<uint8_t>() : nullptr;
 
             const bool have_tracks = raw_tracks.is_valid() && raw_tracks.ndim() == 1 &&
                                      raw_tracks.shape()[0] == n_pts &&
@@ -4049,6 +4096,7 @@ namespace lfs::slam {
             candidates.reserve(n_pts);
             confidence_boost.reserve(n_pts);
             bool any_normals = false;
+            bool any_reflectivity = false;
             for (size_t idx = 0; idx < n_pts; ++idx) {
                 const float rx = p_ptr[3 * idx + 0];
                 const float ry = p_ptr[3 * idx + 1];
@@ -4079,6 +4127,18 @@ namespace lfs::slam {
                             any_normals = true;
                         }
                     }
+                }
+                if (r_f32) {
+                    const float rv = r_f32[idx];
+                    if (std::isfinite(rv)) {
+                        pt.reflectivity = std::clamp(rv, 0.0f, 1.0f);
+                        pt.has_reflectivity = true;
+                        any_reflectivity = true;
+                    }
+                } else if (r_u8) {
+                    pt.reflectivity = static_cast<float>(r_u8[idx]) * (1.0f / 255.0f);
+                    pt.has_reflectivity = true;
+                    any_reflectivity = true;
                 }
                 if (c_f32) {
                     for (int ch = 0; ch < 3; ++ch) {
@@ -4358,9 +4418,12 @@ namespace lfs::slam {
                 pc->colors = core::Tensor::empty({m, 3}, core::Device::CPU, core::DataType::UInt8);
                 if (any_normals)
                     pc->normals = core::Tensor::empty({m, 3}, core::Device::CPU, core::DataType::Float32);
+                if (any_reflectivity)
+                    pc->reflectivity = core::Tensor::empty({m}, core::Device::CPU, core::DataType::Float32);
                 float* mp = pc->means.ptr<float>();
                 uint8_t* cp = pc->colors.ptr<uint8_t>();
                 float* np = any_normals ? pc->normals.ptr<float>() : nullptr;
+                float* rp = any_reflectivity ? pc->reflectivity.ptr<float>() : nullptr;
                 for (size_t k = 0; k < m; ++k) {
                     const auto& pt = selected[k];
                     mp[3 * k + 0] = static_cast<float>(pt.xyz[0]);
@@ -4373,6 +4436,9 @@ namespace lfs::slam {
                         np[3 * k + 0] = pt.has_normal ? pt.normal[0] : 0.0f;
                         np[3 * k + 1] = pt.has_normal ? pt.normal[1] : 0.0f;
                         np[3 * k + 2] = pt.has_normal ? pt.normal[2] : 0.0f;
+                    }
+                    if (rp) {
+                        rp[k] = pt.has_reflectivity ? pt.reflectivity : 0.0f;
                     }
                 }
             }
