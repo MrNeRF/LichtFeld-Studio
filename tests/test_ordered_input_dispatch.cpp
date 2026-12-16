@@ -533,6 +533,67 @@ namespace lfs::vis {
         view->setEditor(nullptr);
     }
 
+    TEST_F(RmlPointerReplayTest, PythonEditorPasteAndUndoUsePrintedLettersAcrossLayouts) {
+        ASSERT_TRUE(SDL_InitSubSystem(SDL_INIT_VIDEO) || SDL_WasInit(SDL_INIT_VIDEO) != 0);
+        static Rml::ElementInstancerGeneric<gui::PythonEditorElement> instancer;
+        Rml::Factory::RegisterElementInstancer("python-editor", &instancer);
+        editor::PythonEditor editor;
+        auto element = document_->CreateElement("python-editor");
+        auto* view = dynamic_cast<gui::PythonEditorElement*>(element.get());
+        ASSERT_NE(view, nullptr);
+        view->setEditor(&editor);
+        document_->AppendChild(std::move(element));
+        context_->Update();
+
+        struct LayoutShortcuts {
+            const char* name;
+            SDL_Scancode undo_scancode;
+            SDL_Scancode redo_scancode;
+            SDL_Scancode select_all_scancode;
+        };
+        const std::string pasted = "x = 1\r\nprint(x)";
+        for (const LayoutShortcuts layout : {
+                 LayoutShortcuts{"QWERTY", SDL_SCANCODE_Z, SDL_SCANCODE_Y, SDL_SCANCODE_A},
+                 LayoutShortcuts{"AZERTY", SDL_SCANCODE_W, SDL_SCANCODE_Y, SDL_SCANCODE_Q},
+                 LayoutShortcuts{"QWERTZ", SDL_SCANCODE_Y, SDL_SCANCODE_Z, SDL_SCANCODE_A},
+             }) {
+            SCOPED_TRACE(layout.name);
+            editor.setText("");
+            ASSERT_TRUE(view->Focus());
+            ASSERT_TRUE(SDL_SetClipboardText(pasted.c_str()));
+
+            // Paste into empty buffer, undo, redo, and undo again.
+            gui::rml_input::processKeyboardEvent(
+                *context_, {.scancode = SDL_SCANCODE_V, .keycode = SDLK_V, .modifiers = SDL_KMOD_CTRL});
+            EXPECT_EQ(editor.getText(), pasted);
+
+            gui::rml_input::processKeyboardEvent(
+                *context_, {.scancode = layout.undo_scancode, .keycode = SDLK_Z, .modifiers = SDL_KMOD_CTRL});
+            EXPECT_TRUE(editor.getText().empty());
+
+            gui::rml_input::processKeyboardEvent(
+                *context_, {.scancode = layout.redo_scancode, .keycode = SDLK_Y, .modifiers = SDL_KMOD_CTRL});
+            EXPECT_EQ(editor.getText(), pasted);
+
+            gui::rml_input::processKeyboardEvent(
+                *context_, {.scancode = layout.undo_scancode, .keycode = SDLK_Z, .modifiers = SDL_KMOD_CTRL});
+            EXPECT_TRUE(editor.getText().empty());
+
+            // Select-all + paste replacement + undo restores previous content.
+            editor.setText("original()");
+            gui::rml_input::processKeyboardEvent(
+                *context_, {.scancode = layout.select_all_scancode, .keycode = SDLK_A, .modifiers = SDL_KMOD_CTRL});
+            gui::rml_input::processKeyboardEvent(
+                *context_, {.scancode = SDL_SCANCODE_V, .keycode = SDLK_V, .modifiers = SDL_KMOD_CTRL});
+            EXPECT_EQ(editor.getText(), pasted);
+
+            gui::rml_input::processKeyboardEvent(
+                *context_, {.scancode = layout.undo_scancode, .keycode = SDLK_Z, .modifiers = SDL_KMOD_CTRL});
+            EXPECT_EQ(editor.getText(), "original()");
+        }
+        view->setEditor(nullptr);
+    }
+
     TEST_F(RmlPointerReplayTest, ShaderDocumentRendersEditsAndUndoesWithoutPythonAnalysis) {
         static Rml::ElementInstancerGeneric<gui::PythonEditorElement> instancer;
         Rml::Factory::RegisterElementInstancer("python-editor", &instancer);

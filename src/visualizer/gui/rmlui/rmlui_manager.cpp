@@ -2086,7 +2086,10 @@ namespace lfs::vis::gui {
                     result.consumed = released_owner.gui && (!context || !released_owner.element);
                     if (context && released_owner.element && released_owner.element.get() != context->GetFocusElement()) {
                         Rml::Dictionary parameters;
-                        parameters["key_identifier"] = sdlScancodeToRml(event.key.scancode);
+                        parameters["key_identifier"] =
+                            rml_input::wantsTextInput(released_owner.element.get())
+                                ? sdlTextShortcutToRml(event.key.scancode, event.key.key, event.key.mod)
+                                : sdlScancodeToRml(event.key.scancode);
                         parameters["ctrl_key"] = bool(event.key.mod & SDL_KMOD_CTRL);
                         parameters["shift_key"] = bool(event.key.mod & SDL_KMOD_SHIFT);
                         parameters["alt_key"] = bool(event.key.mod & SDL_KMOD_ALT);

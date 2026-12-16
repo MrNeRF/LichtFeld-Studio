@@ -234,6 +234,54 @@ namespace {
         }
     }
 
+    TEST_F(RmlTextInputNativeKeysTest, CustomTextInputShortcutsUsePrintedLetters) {
+        using namespace lfs::vis;
+        struct KeydownRecorder final : Rml::EventListener {
+            void ProcessEvent(Rml::Event& event) override {
+                last_key = static_cast<Rml::Input::KeyIdentifier>(
+                    event.GetParameter("key_identifier", static_cast<int>(Rml::Input::KI_UNKNOWN)));
+            }
+            Rml::Input::KeyIdentifier last_key = Rml::Input::KI_UNKNOWN;
+        };
+
+        auto element = document_->CreateElement("div");
+        element->SetAttribute("tabindex", "0");
+        element->SetAttribute("data-text-input", "true");
+        auto* custom = element.get();
+        KeydownRecorder recorder;
+        custom->AddEventListener(Rml::EventId::Keydown, &recorder);
+        document_->AppendChild(std::move(element));
+        context_->Update();
+        ASSERT_TRUE(custom->Focus());
+
+        struct ShortcutCase {
+            SDL_Scancode scancode;
+            SDL_Keycode keycode;
+            Rml::Input::KeyIdentifier expected;
+        };
+        // Z sits on physical W on AZERTY and physical Y on QWERTZ; A sits on Q on AZERTY.
+        for (const ShortcutCase test_case : {
+                 ShortcutCase{SDL_SCANCODE_W, SDLK_Z, Rml::Input::KI_Z},
+                 ShortcutCase{SDL_SCANCODE_Y, SDLK_Z, Rml::Input::KI_Z},
+                 ShortcutCase{SDL_SCANCODE_Z, SDLK_Y, Rml::Input::KI_Y},
+                 ShortcutCase{SDL_SCANCODE_Q, SDLK_A, Rml::Input::KI_A},
+             }) {
+            recorder.last_key = Rml::Input::KI_UNKNOWN;
+            FrameInputBuffer buffer;
+            SDL_Event key{};
+            key.type = SDL_EVENT_KEY_DOWN;
+            key.key.scancode = test_case.scancode;
+            key.key.key = test_case.keycode;
+            key.key.mod = SDL_KMOD_CTRL;
+            buffer.processEvent(key);
+            ASSERT_EQ(buffer.input_events.size(), 1u);
+            gui::rml_input::processKeyboardEvent(*context_, buffer.input_events.front(), &text_input_handler_);
+            EXPECT_EQ(recorder.last_key, test_case.expected) << static_cast<int>(test_case.scancode);
+        }
+
+        custom->RemoveEventListener(Rml::EventId::Keydown, &recorder);
+    }
+
     TEST_F(RmlTextInputNativeKeysTest, SdlTextInputPreservesUtf8) {
         using namespace lfs::vis;
         for (const char* text : {"é", "é", "漢字"}) {
