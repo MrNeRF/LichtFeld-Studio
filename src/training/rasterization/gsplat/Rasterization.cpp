@@ -75,24 +75,9 @@ namespace gsplat_lfs {
 
         switch (channels) {
             __LAUNCH_KERNEL__(1)
-            __LAUNCH_KERNEL__(2)
             __LAUNCH_KERNEL__(3)
             __LAUNCH_KERNEL__(4)
-            __LAUNCH_KERNEL__(5)
             __LAUNCH_KERNEL__(8)
-            __LAUNCH_KERNEL__(9)
-            __LAUNCH_KERNEL__(16)
-            __LAUNCH_KERNEL__(17)
-            __LAUNCH_KERNEL__(32)
-            __LAUNCH_KERNEL__(33)
-            __LAUNCH_KERNEL__(64)
-            __LAUNCH_KERNEL__(65)
-            __LAUNCH_KERNEL__(128)
-            __LAUNCH_KERNEL__(129)
-            __LAUNCH_KERNEL__(256)
-            __LAUNCH_KERNEL__(257)
-            __LAUNCH_KERNEL__(512)
-            __LAUNCH_KERNEL__(513)
         default:
             fprintf(stderr, "GSPLAT ERROR: Unsupported number of channels: %u\n", channels);
             assert(false && "Unsupported number of channels");
@@ -185,24 +170,9 @@ namespace gsplat_lfs {
 
         switch (channels) {
             __LAUNCH_KERNEL__(1)
-            __LAUNCH_KERNEL__(2)
             __LAUNCH_KERNEL__(3)
             __LAUNCH_KERNEL__(4)
-            __LAUNCH_KERNEL__(5)
             __LAUNCH_KERNEL__(8)
-            __LAUNCH_KERNEL__(9)
-            __LAUNCH_KERNEL__(16)
-            __LAUNCH_KERNEL__(17)
-            __LAUNCH_KERNEL__(32)
-            __LAUNCH_KERNEL__(33)
-            __LAUNCH_KERNEL__(64)
-            __LAUNCH_KERNEL__(65)
-            __LAUNCH_KERNEL__(128)
-            __LAUNCH_KERNEL__(129)
-            __LAUNCH_KERNEL__(256)
-            __LAUNCH_KERNEL__(257)
-            __LAUNCH_KERNEL__(512)
-            __LAUNCH_KERNEL__(513)
         default:
             fprintf(stderr, "GSPLAT ERROR: Unsupported number of channels: %u\n", channels);
             assert(false && "Unsupported number of channels");
