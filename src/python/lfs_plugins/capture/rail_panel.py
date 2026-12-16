@@ -261,8 +261,10 @@ class CaptureRailPanel(Panel):
             "clear_source": lambda: st().clear_source(),
             "toggle_packed_options": self._toggle_packed_options,
             "packed_flat": lambda: st().change_packed_layout(""),
-            "packed_side_by_side": lambda: st().change_packed_layout("side_by_side"),
-            "packed_top_bottom": lambda: st().change_packed_layout("top_bottom"),
+            "packed_side_by_side": lambda: st().change_packed_layout(
+                "side_by_side", st().metadata.get("reverse_packed_lenses", False)),
+            "packed_top_bottom": lambda: st().change_packed_layout(
+                "top_bottom", st().metadata.get("reverse_packed_lenses", False)),
             "packed_swap": lambda: st().change_packed_layout(
                 st().metadata.get("packed_fisheye_layout", ""),
                 not st().metadata.get("reverse_packed_lenses", False)),

@@ -207,6 +207,10 @@ namespace lfs::slam {
             VideoFrame frame;
             if (!video.next(frame, minimum, deadline))
                 return false;
+            if (frame.rgb.ndim() != 3 || frame.rgb.shape()[2] != 3 ||
+                frame.rgb.shape()[0] == 0 || frame.rgb.shape()[1] != frame.rgb.shape()[0] * 2) {
+                throw std::runtime_error("Recording playback proxy frame dimensions are invalid");
+            }
             auto views = splitPackedFisheye(frame.rgb, PackedFisheyeLayout::SideBySide, reverse_lenses);
             for (size_t lens = 0; lens < 2; ++lens) {
                 auto image = views[lens].contiguous();

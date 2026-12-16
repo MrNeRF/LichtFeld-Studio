@@ -466,7 +466,9 @@ namespace lfs::slam {
         const bool horizontal = packed->layout == PackedFisheyeLayout::SideBySide;
         const int width = lens_track.at("width").get<int>();
         const int height = lens_track.at("height").get<int>();
-        const auto lens_size = packedFisheyeLensSize(width, height, packed->layout);
+        if (width <= 0 || height <= 0)
+            throw std::invalid_argument(LOC("capture.packed_bad_dimensions"));
+        const auto lens_size = packedFisheyeLensSize(static_cast<size_t>(width), static_cast<size_t>(height), packed->layout);
         lens_track["width"] = lens_size;
         lens_track["height"] = lens_size;
         tracks = nlohmann::json::array({lens_track, lens_track});
@@ -502,7 +504,7 @@ namespace lfs::slam {
             info.assumed_sdr = !all([](const auto& track) { return track.value("color_known", false); });
         }
         info.projection = metadata.report.value("spherical_projection", std::string{});
-        if (tracks.size() == 2 && metadata.detected_vendor != CameraVendor::Auto &&
+        if (tracks.size() == 2 && (metadata.detected_vendor != CameraVendor::Auto || metadata.packed_fisheye.has_value()) &&
             all([](const auto& track) {
                 const auto width = track.find("width");
                 const auto height = track.find("height");

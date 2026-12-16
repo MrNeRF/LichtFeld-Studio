@@ -607,6 +607,13 @@ TEST(RigVideo, PackedMp4DecodesAndSeeksBothLensesTogether) {
     const auto root = lfs::core::native_fs::temp_directory_path() /
                       ("lfs_packed_rig_" + lfs::core::generate_uuid_v4().to_string());
     lfs::core::native_fs::create_directories(root);
+    struct RootCleanup {
+        std::filesystem::path dir;
+        ~RootCleanup() {
+            std::error_code ec;
+            lfs::core::native_fs::remove_all(dir, ec);
+        }
+    } cleanup{root};
     for (const auto [horizontal, spherical] : {std::pair{true, false}, std::pair{false, false}, std::pair{true, true}}) {
         const auto path = root / (spherical ? "spherical.mp4" : horizontal ? "horizontal.mp4"
                                                                            : "vertical.mp4");
@@ -773,7 +780,7 @@ TEST(RigVideo, PackedMp4DecodesAndSeeksBothLensesTogether) {
             cameras.push_back({{"profile_id", "inline"}, {"stream_index", 0}, {"lens_calibration", lens_calibration}, {"sensor_from_rig_rotation", {{1., 0., 0.}, {0., 1., 0.}, {0., 0., 1.}}}, {"sensor_from_rig_translation", {-0.06 * lens, 0., 0.}}});
         }
         {
-            std::ofstream file(calibration);
+            std::ofstream file(lfs::core::native_fs::native_path(calibration));
             file << nlohmann::json{{"schema", "lichtfeld-rig-v1"}, {"provenance", "synthetic fixture"}, {"cameras", cameras}};
         }
         EXPECT_NO_THROW(source->validatePackedCalibration(calibration));
@@ -781,7 +788,7 @@ TEST(RigVideo, PackedMp4DecodesAndSeeksBothLensesTogether) {
         invalid_cameras[1]["stream_index"] = 1;
         const auto invalid_calibration = root / "packed-invalid.rig.json";
         {
-            std::ofstream file(invalid_calibration);
+            std::ofstream file(lfs::core::native_fs::native_path(invalid_calibration));
             file << nlohmann::json{{"schema", "lichtfeld-rig-v1"}, {"provenance", "synthetic fixture"}, {"cameras", invalid_cameras}};
         }
         EXPECT_THROW(source->validatePackedCalibration(invalid_calibration), std::invalid_argument);

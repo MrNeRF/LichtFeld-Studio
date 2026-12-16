@@ -762,7 +762,7 @@ namespace lfs::slam {
             const auto deadline = Clock::now() + std::chrono::seconds(2);
             while (Clock::now() < deadline) {
                 const auto snap = impl_->playback->snapshot();
-                if (snap->revision != before_rev && (!impl_->packed_fisheye || !snap->loading) &&
+                if (snap->revision != before_rev && !snap->loading &&
                     !impl_->playback->hasPendingSeek(snap->revision)) {
                     if (!snap->error.empty())
                         return {};

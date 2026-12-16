@@ -143,7 +143,7 @@ class SlamHandoffMixin:
         layout = self.metadata.get("packed_fisheye_layout")
         if layout:
             start_kwargs["packed_fisheye_layout"] = layout
-            start_kwargs["reverse_packed_lenses"] = self.metadata["reverse_packed_lenses"]
+            start_kwargs["reverse_packed_lenses"] = bool(self.metadata.get("reverse_packed_lenses", False))
         if len(vpaths) > 1:
             start_kwargs["videos"] = vpaths
             slam_target = vpaths[0]

@@ -494,8 +494,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def change_packed_layout(self, layout: str, reverse: bool = False) -> None:
         if not self.can_change_packed_layout() or layout not in ("", self.packed_layout_choice()):
             return
+        reverse = bool(reverse and layout)
         if (layout == self.metadata.get("packed_fisheye_layout", "")
-                and reverse == self.metadata.get("reverse_packed_lenses", False)):
+                and reverse == bool(self.metadata.get("reverse_packed_lenses", False))):
             return
         self._confirm_source_change(lambda: self._open_source(
             self.clips[0]["path"], 1, False, self._cli_output_path, "", (),
@@ -807,6 +808,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         def accept(bundle=None):
             if (bundle and bundle["videos"] and bundle["is_clean_slam_drop"] and
                     not (bundle["mcap"] or bundle["image_sequences"] or bundle["calibration"] or bundle["masks"])):
+                if self.metadata.get("packed_fisheye_layout"):
+                    self.error = lf.ui.tr("capture.packed_append_blocked")
+                    self.touch()
+                    return
                 self.append_videos(bundle["videos"])
                 return
             # Video list edits reopen the composite source. Extract Video Frames
@@ -826,14 +831,21 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 )
 
         if append_videos and has_primary and not (auto_start or calibration_path or mask_paths):
-            if self.metadata.get("packed_fisheye_layout"):
-                self.error = lf.ui.tr("capture.packed_append_blocked")
-                self.touch()
-                return
-            if self.can_edit_videos():
-                candidates = [paths] if isinstance(paths, str) else list(paths)
-                self._probe_source_folder(lf.slam.classify_capture_drop, candidates, accept)
-                return
+            can_probe_packed = (
+                self.source_kind == "video" and self.slam_phase in ("ready", "stopped", "error")
+                and bool(self.metadata.get("packed_fisheye_layout"))
+                and not self.source_change_blocked()
+            )
+            if self.can_edit_videos() or can_probe_packed:
+                classify_fn = getattr(getattr(lf, "slam", None), "classify_capture_drop", None)
+                if callable(classify_fn):
+                    candidates = [paths] if isinstance(paths, str) else list(paths)
+                    self._probe_source_folder(classify_fn, candidates, accept)
+                    return
+                if can_probe_packed:
+                    self.error = lf.ui.tr("capture.packed_append_blocked")
+                    self.touch()
+                    return
         accept()
 
     def _open_source(self, path, initial_stage, auto_start, output_path, calibration_path, mask_paths,
@@ -1437,9 +1449,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if layout == "side_by_side":
             rows, cols = height, width // 2
             origins = ((0, 0), (0, cols))
-        else:
+        elif layout == "top_bottom":
             rows, cols = height // 2, width
             origins = ((0, 0), (rows, 0))
+        else:
+            return False
 
         if min(rows, cols) < 32:
             return False

@@ -557,8 +557,11 @@ namespace lfs::slam {
             }
             return result;
         }
-        if (!lfs::core::native_fs::is_regular_file(path) || lfs::core::native_fs::file_size(path) > 1024 * 1024)
+        if (!lfs::core::native_fs::is_regular_file(path) || lfs::core::native_fs::file_size(path) > 1024 * 1024) {
+            if (metadata.packed_fisheye.has_value())
+                throw std::invalid_argument("Two-lens tracking needs a valid rig calibration JSON for packed dual-fisheye video.");
             throw std::invalid_argument("Two-lens tracking needs a fixed rig calibration JSON. Lens intrinsics were imported from the video.");
+        }
         std::ifstream input(lfs::core::native_fs::native_path(path));
         const auto config = json::parse(input);
         if (config.at("schema") != "lichtfeld-rig-v1" || config.at("cameras").size() != 2 ||

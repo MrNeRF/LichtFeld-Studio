@@ -171,6 +171,34 @@ def test_packed_drop_does_not_replace_the_source(capture_modules):
     assert ctrl.source is source
     assert ctrl.error == "capture.packed_append_blocked"
 
+    # Non-video drops (e.g., MCAP) must fall through to normal source replacement instead of packed_append_blocked.
+    ctrl.error = ""
+    ctrl._confirm_source_change = lambda action, **_: action()
+    ctrl._probe_source_folder = lambda fn, paths, cb: cb(fn(paths))
+    capture_modules.lf.slam.classify_capture_drop = Mock(return_value={
+        "videos": [], "mcap": ["scan.mcap"], "image_sequences": [],
+        "calibration": "", "masks": [], "is_clean_slam_drop": True,
+    })
+    ctrl.open("scan.mcap", append_videos=True)
+    ctrl._open_source.assert_called_once()
+    assert ctrl.error == ""
+
+
+def test_packed_layout_no_op_preserves_swap_and_normalizes_flat_reverse(capture_modules):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source_kind = "video"
+    ctrl.clips = [{"path": "packed.mp4"}]
+    ctrl.metadata = {"packed_fisheye_layout": "top_bottom", "reverse_packed_lenses": True}
+    ctrl._open_source = Mock()
+    ctrl._confirm_source_change = Mock()
+
+    ctrl.change_packed_layout("top_bottom", reverse=True)
+    ctrl._confirm_source_change.assert_not_called()
+
+    ctrl.metadata = {"packed_fisheye_layout": "", "packed_fisheye_candidate": "top_bottom", "reverse_packed_lenses": False}
+    ctrl.change_packed_layout("", reverse=True)
+    ctrl._confirm_source_change.assert_not_called()
+
 
 def test_packed_fisheye_calibration_is_not_resolved_as_multiple_video_files(capture_modules):
     ctrl = capture_modules.controller.CaptureController()
