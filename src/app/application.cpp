@@ -1223,6 +1223,7 @@ namespace lfs::app {
                     sel_opts.spatial_select = params.slam_spatial_select;
                     sel_opts.max_overlap_pct = params.slam_max_overlap_pct;
                     sel_opts.target_max_frames = params.slam_max_frames;
+                    sel_opts.target_export_fps = params.slam_export_fps;
                     session.exportColmap(params.dataset.output_path, 4000000, sel_opts);
                 } catch (const std::exception& e) {
                     progress_bar.abort();

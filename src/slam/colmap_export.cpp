@@ -24,6 +24,7 @@
 #include <deque>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <glm/gtc/quaternion.hpp>
 #include <io/atomic_output.hpp>
 #include <io/cache_image_loader.hpp>
@@ -33,6 +34,7 @@
 #include <map>
 #include <mutex>
 #include <numeric>
+#include <queue>
 #include <stdexcept>
 #include <string>
 #include <tbb/blocked_range.h>
@@ -1295,18 +1297,20 @@ namespace lfs::slam {
         }
         const bool has_video_source = !state.source_video_path.empty() || !state.source_video_paths.empty();
         const bool is_video_capture = has_video_source && tracked_duration_sec > 0.5;
-        const float export_fps = std::clamp(options.default_export_fps, 0.25f, 30.0f);
-        constexpr size_t kAutoMaxVideoFrames = 300;
+        const bool explicit_fps = std::isfinite(options.target_export_fps) && options.target_export_fps > 0.0f;
+        const float export_fps = explicit_fps
+                                     ? std::clamp(options.target_export_fps, 0.1f, 30.0f)
+                                     : std::clamp(options.default_export_fps, 0.1f, 30.0f);
         size_t auto_target = 0;
         if (is_video_capture && units.size() > 2) {
             const double raw_count = std::max(2.0, std::round(tracked_duration_sec * double(export_fps)));
-            const size_t capped = std::min<size_t>(static_cast<size_t>(raw_count), kAutoMaxVideoFrames);
             auto_target = std::clamp<size_t>(
-                capped,
+                static_cast<size_t>(raw_count),
                 std::min<size_t>(units.size(), 2),
                 units.size());
         }
         proposal.auto_target_frames = auto_target;
+        proposal.tracked_duration_sec = is_video_capture ? tracked_duration_sec : 0.0;
 
         if (!options.enabled || units.size() <= 2) {
             proposal.proposed_keyframes = units.size();
@@ -1744,16 +1748,19 @@ namespace lfs::slam {
                 // their full ~240-view Auto budget; scale ref_spacing by 0.55 so target spacing lands
                 // comfortably below the 70% Auto overlap cutoff (~40%) while stationary pauses (~100%)
                 // still terminate immediately.
-                const float eff_path = std::min(path_len, 10.0f * scene_radius);
+                const float min_spacing_ratio = std::min(0.004f, 0.5f / std::max<float>(float(desired_budget), 1.0f));
                 const float ref_spacing = std::max({
-                    0.55f * eff_path / std::max<float>(float(desired_budget), 1.0f),
-                    scene_radius * 0.004f,
+                    0.55f * path_len / std::max<float>(float(desired_budget), 1.0f),
+                    scene_radius * min_spacing_ratio,
                     1e-5f,
                 });
-                const float cutoff_dist_sq = (6.0f * ref_spacing) * (6.0f * ref_spacing);
+                const float cutoff_dist = 6.0f * ref_spacing;
+                const float cutoff_dist_sq = cutoff_dist * cutoff_dist;
 
                 std::vector<SpatialCameraSnapshot> cams;
+                std::vector<float> base_bonus;
                 cams.reserve(sharp_count);
+                base_bonus.reserve(sharp_count);
                 size_t seed = 0;
                 float best_seed_score = -1.0f;
                 for (size_t i = 0; i < sharp_count; ++i) {
@@ -1761,6 +1768,8 @@ namespace lfs::slam {
                     const auto& u = units[ui];
                     cams.push_back(u.spatial);
                     const float norm_s = std::clamp(local_sharpness_ratio(ui), 0.0f, 1.5f) / 1.5f;
+                    const float kf_bonus = u.is_keyframe ? 0.15f : 0.0f;
+                    base_bonus.push_back(6.0f * norm_s + kf_bonus);
                     const float seed_score = norm_s + (u.is_keyframe ? 0.02f : 0.0f);
                     if (seed_score > best_seed_score) {
                         best_seed_score = seed_score;
@@ -1774,53 +1783,123 @@ namespace lfs::slam {
                 budgeted.reserve(desired_budget);
                 const float auto_stop_overlap = std::clamp(options.max_overlap_pct, 1.0f, 100.0f);
 
-                auto add_choice = [&](size_t idx) {
-                    chosen[idx] = 1;
-                    budgeted.push_back(sharp_unit_indices[idx]);
-                    const auto& ci = cams[idx];
-                    if (!ci.pose_valid)
-                        return;
-                    for (size_t j = 0; j < sharp_count; ++j) {
+                if (sharp_count > 1024) {
+                    // Spatial hash grid + lazy min-heap keeps live scrubbing < 15 ms on 20k+ frame captures.
+                    using GridCell = core::camera_selection::CameraSelectionGridCell;
+                    using GridHash = core::camera_selection::CameraSelectionGridCellHash;
+                    const float cell_size = std::max(cutoff_dist, 1e-5f);
+                    const auto cell_for = [cell_size](const glm::vec3& pt) {
+                        return GridCell{
+                            static_cast<int>(std::floor(pt.x / cell_size)),
+                            static_cast<int>(std::floor(pt.y / cell_size)),
+                            static_cast<int>(std::floor(pt.z / cell_size))};
+                    };
+                    std::unordered_map<GridCell, std::vector<size_t>, GridHash> grid;
+                    grid.reserve(sharp_count);
+                    for (size_t i = 0; i < sharp_count; ++i) {
+                        if (cams[i].pose_valid)
+                            grid[cell_for(cams[i].center)].push_back(i);
+                        else
+                            max_ov[i] = 100.0f;
+                    }
+                    struct HeapEntry {
+                        float cost;
+                        size_t idx;
+                        bool operator>(const HeapEntry& o) const {
+                            return cost != o.cost ? (cost > o.cost) : (idx > o.idx);
+                        }
+                    };
+                    std::priority_queue<HeapEntry, std::vector<HeapEntry>, std::greater<HeapEntry>> heap;
+                    for (size_t i = 0; i < sharp_count; ++i)
+                        heap.push({max_ov[i] - base_bonus[i], i});
+
+                    auto add_choice_fast = [&](size_t idx) {
+                        chosen[idx] = 1;
+                        budgeted.push_back(sharp_unit_indices[idx]);
+                        const auto& ci = cams[idx];
+                        if (!ci.pose_valid)
+                            return;
+                        const auto c0 = cell_for(ci.center);
+                        for (int dx = -1; dx <= 1; ++dx)
+                            for (int dy = -1; dy <= 1; ++dy)
+                                for (int dz = -1; dz <= 1; ++dz) {
+                                    const auto it = grid.find({c0.x + dx, c0.y + dy, c0.z + dz});
+                                    if (it == grid.end())
+                                        continue;
+                                    for (const size_t j : it->second) {
+                                        if (chosen[j])
+                                            continue;
+                                        const glm::vec3 d = cams[j].center - ci.center;
+                                        if (glm::dot(d, d) > cutoff_dist_sq)
+                                            continue;
+                                        const float ov = core::camera_selection::camera_selection_overlap(cams[j], ci, ref_spacing);
+                                        if (ov > max_ov[j]) {
+                                            max_ov[j] = ov;
+                                            heap.push({max_ov[j] - base_bonus[j], j});
+                                        }
+                                    }
+                                }
+                    };
+
+                    add_choice_fast(seed);
+                    while (budgeted.size() < desired_budget && !heap.empty()) {
+                        const auto top = heap.top();
+                        heap.pop();
+                        const size_t j = top.idx;
                         if (chosen[j])
                             continue;
-                        const auto& cj = cams[j];
-                        if (!cj.pose_valid) {
-                            max_ov[j] = 100.0f;
+                        const float cur_cost = max_ov[j] - base_bonus[j];
+                        if (top.cost + 1e-5f < cur_cost)
                             continue;
-                        }
-                        const glm::vec3 d = cj.center - ci.center;
-                        const float d2 = glm::dot(d, d);
-                        if (d2 > cutoff_dist_sq && max_ov[j] >= 6.0f)
-                            continue;
-                        const float ov = core::camera_selection::camera_selection_overlap(cj, ci, ref_spacing);
-                        if (ov > max_ov[j])
-                            max_ov[j] = ov;
+                        if (!explicit_target && budgeted.size() >= 2 && max_ov[j] >= auto_stop_overlap)
+                            break;
+                        add_choice_fast(j);
                     }
-                };
-                add_choice(seed);
-                while (budgeted.size() < desired_budget) {
-                    size_t best_j = sharp_count;
-                    float best_cost = std::numeric_limits<float>::infinity();
-                    for (size_t j = 0; j < sharp_count; ++j) {
-                        if (chosen[j])
-                            continue;
-                        const size_t ui = sharp_unit_indices[j];
-                        const auto& u = units[ui];
-                        const float norm_s = std::clamp(local_sharpness_ratio(ui), 0.0f, 1.5f) / 1.5f;
-                        const float kf_bonus = u.is_keyframe ? 0.15f : 0.0f;
-                        const float cost = max_ov[j] - 6.0f * norm_s - kf_bonus;
-                        if (cost < best_cost) {
-                            best_cost = cost;
-                            best_j = j;
+                } else {
+                    auto add_choice = [&](size_t idx) {
+                        chosen[idx] = 1;
+                        budgeted.push_back(sharp_unit_indices[idx]);
+                        const auto& ci = cams[idx];
+                        if (!ci.pose_valid)
+                            return;
+                        for (size_t j = 0; j < sharp_count; ++j) {
+                            if (chosen[j])
+                                continue;
+                            const auto& cj = cams[j];
+                            if (!cj.pose_valid) {
+                                max_ov[j] = 100.0f;
+                                continue;
+                            }
+                            const glm::vec3 d = cj.center - ci.center;
+                            const float d2 = glm::dot(d, d);
+                            if (d2 > cutoff_dist_sq && max_ov[j] >= 6.0f)
+                                continue;
+                            const float ov = core::camera_selection::camera_selection_overlap(cj, ci, ref_spacing);
+                            if (ov > max_ov[j])
+                                max_ov[j] = ov;
                         }
+                    };
+                    add_choice(seed);
+                    while (budgeted.size() < desired_budget) {
+                        size_t best_j = sharp_count;
+                        float best_cost = std::numeric_limits<float>::infinity();
+                        for (size_t j = 0; j < sharp_count; ++j) {
+                            if (chosen[j])
+                                continue;
+                            const float cost = max_ov[j] - base_bonus[j];
+                            if (cost < best_cost) {
+                                best_cost = cost;
+                                best_j = j;
+                            }
+                        }
+                        if (best_j == sharp_count)
+                            break;
+                        // In Auto or explicit-FPS mode (no explicit hard count), stop adding redundant frames once every
+                        // remaining view already exceeds the user's max_overlap_pct threshold.
+                        if (!explicit_target && budgeted.size() >= 2 && max_ov[best_j] >= auto_stop_overlap)
+                            break;
+                        add_choice(best_j);
                     }
-                    if (best_j == sharp_count)
-                        break;
-                    // In Auto mode (no explicit count), stop adding redundant frames once every
-                    // remaining view already exceeds the user's max_overlap_pct threshold.
-                    if (!explicit_target && budgeted.size() >= 2 && max_ov[best_j] >= auto_stop_overlap)
-                        break;
-                    add_choice(best_j);
                 }
                 selected_unit_indices = std::move(budgeted);
             } else {

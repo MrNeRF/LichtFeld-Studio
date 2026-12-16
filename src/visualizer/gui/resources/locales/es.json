@@ -4609,6 +4609,7 @@
     "fs_min_sharpness": "Nitidez",
     "fs_max_overlap": "Solapamiento máx.",
     "fs_max_frames": "Máx. fotogramas",
+    "fs_export_fps": "FPS de extracción",
     "hold_r_ref": "Mantén R · Ref",
     "crumb_track": "Rastrear",
     "crumb_loops": "Bucles",

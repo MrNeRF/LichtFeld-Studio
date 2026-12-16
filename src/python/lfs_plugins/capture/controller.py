@@ -298,6 +298,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.frame_sel_spatial: bool = True
         self.frame_sel_max_overlap_pct: float = 70.0
         self.frame_sel_max_frames: int = 0
+        self.frame_sel_export_fps: float = 2.0
         self.frame_proposal: dict[str, Any] | None = None
         self._proposal_future = None
         self._proposal_seq: int = 0
@@ -1672,11 +1673,14 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.slam_fps = clamped
         self.touch(timeline=False)
 
+    EXPORT_FPS_STOPS: tuple[float, ...] = (0.1, 0.2, 0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 10.0, 20.0, 30.0)
+
     def frame_selection_dict(self) -> dict[str, Any]:
         enabled = bool(
             self.frame_sel_sharp_only
             or self.frame_sel_spatial
             or self.frame_sel_max_frames > 0
+            or self.frame_sel_export_fps > 0.0
         )
         return {
             "enabled": enabled,
@@ -1685,7 +1689,53 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             "spatial_select": bool(self.frame_sel_spatial),
             "max_overlap_pct": float(self.frame_sel_max_overlap_pct),
             "target_max_frames": int(max(0, self.frame_sel_max_frames)),
+            "target_export_fps": float(max(0.0, self.frame_sel_export_fps)),
         }
+
+    def frame_sel_export_fps_index(self) -> int:
+        fps = float(self.frame_sel_export_fps)
+        best_idx = 0
+        best_err = abs(self.EXPORT_FPS_STOPS[0] - fps)
+        for i in range(1, len(self.EXPORT_FPS_STOPS)):
+            err = abs(self.EXPORT_FPS_STOPS[i] - fps)
+            if err < best_err:
+                best_err = err
+                best_idx = i
+        return best_idx
+
+    def set_frame_sel_export_fps_index(self, idx: float) -> None:
+        clamped_idx = max(0, min(len(self.EXPORT_FPS_STOPS) - 1, int(round(float(idx)))))
+        self.set_frame_sel_export_fps(self.EXPORT_FPS_STOPS[clamped_idx])
+
+    def set_frame_sel_export_fps(self, fps: float) -> None:
+        val = float(fps)
+        clamped = max(0.1, min(30.0, val))
+        if abs(clamped - self.frame_sel_export_fps) < 1e-6 and self.frame_sel_max_frames == 0:
+            return
+        self.frame_sel_export_fps = clamped
+        self.frame_sel_max_frames = 0
+        self.refresh_frame_proposal()
+        self.touch(timeline=False)
+
+    def tracked_video_duration_sec(self) -> float:
+        p = self.frame_proposal
+        if isinstance(p, dict):
+            dur = float(p.get("tracked_duration_sec", 0.0) or 0.0)
+            if dur > 0.5:
+                return dur
+        return float(self.duration or 0.0) if float(self.duration or 0.0) > 0.5 else 0.0
+
+    def estimated_export_frames(self) -> int:
+        p = self.frame_proposal if isinstance(self.frame_proposal, dict) else None
+        dur = self.tracked_video_duration_sec()
+        if dur <= 0.5:
+            return int(p.get("auto_target_frames", 0) or 0) if p else 0
+        tot = int(p.get("total_keyframes", 0) or 0) if p else 0
+        if tot <= 0:
+            tot = int(self.kept_count() if self.frame_count else 0)
+        fps = max(0.1, float(self.frame_sel_export_fps or 2.0))
+        est = max(2, int(round(dur * fps)))
+        return min(tot, est) if tot > 0 else est
 
     def toggle_frame_sel_sharp_only(self) -> None:
         self.frame_sel_sharp_only = not self.frame_sel_sharp_only
@@ -1714,7 +1764,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.touch(timeline=False)
 
     def set_frame_sel_max_frames(self, count: float) -> None:
-        clamped = int(max(0, min(2000, round(float(count)))))
+        clamped = int(max(0, round(float(count))))
         if clamped == self.frame_sel_max_frames:
             return
         self.frame_sel_max_frames = clamped
@@ -1768,6 +1818,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                     spatial_select=sel["spatial_select"],
                     max_overlap_pct=sel["max_overlap_pct"],
                     target_max_frames=sel["target_max_frames"],
+                    target_export_fps=sel["target_export_fps"],
                 )
                 if isinstance(res, dict):
                     self.frame_proposal = res
@@ -1782,6 +1833,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             spatial_select=sel["spatial_select"],
             max_overlap_pct=sel["max_overlap_pct"],
             target_max_frames=sel["target_max_frames"],
+            target_export_fps=sel["target_export_fps"],
         )
         fut.add_done_callback(lambda _f: lf.ui.request_redraw())
         self._proposal_future = fut

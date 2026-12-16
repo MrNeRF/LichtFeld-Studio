@@ -4609,6 +4609,7 @@
     "fs_min_sharpness": "鮮明度",
     "fs_max_overlap": "最大重複",
     "fs_max_frames": "最大フレーム数",
+    "fs_export_fps": "抽出 FPS",
     "hold_r_ref": "R長押し · 参照",
     "crumb_track": "追跡",
     "crumb_loops": "ループ",

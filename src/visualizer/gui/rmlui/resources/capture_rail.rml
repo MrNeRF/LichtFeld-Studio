@@ -249,9 +249,9 @@
             <div class="cs-stage-slider-head"><label class="cs-k" for="cs-fs-max-overlap">@tr:capture.fs_max_overlap</label><span class="cs-v cs-alpha-v">{{fs_max_overlap_text}}</span></div>
             <input type="range" id="cs-fs-max-overlap" class="cs-alpha" min="20" max="100" step="1" data-value="fs_max_overlap_pct"/>
           </div>
-          <div class="cs-stage-slider">
-            <div class="cs-stage-slider-head"><label class="cs-k" for="cs-fs-max-frames">@tr:capture.fs_max_frames</label><span class="cs-v cs-alpha-v">{{fs_max_frames_text}}</span></div>
-            <input type="range" id="cs-fs-max-frames" class="cs-alpha" min="0" max="1000" step="5" data-value="fs_max_frames"/>
+          <div class="cs-stage-slider" data-if="fs_has_fps">
+            <div class="cs-stage-slider-head"><label class="cs-k" for="cs-fs-export-fps">@tr:capture.fs_export_fps</label><span class="cs-v cs-alpha-v">{{fs_export_fps_text}}</span></div>
+            <input type="range" id="cs-fs-export-fps" class="cs-alpha" min="0" max="10" step="1" data-value="fs_export_fps_idx"/>
           </div>
           <span class="cs-readout" data-if="proposal_text != ''">{{proposal_text}}</span>
         </div>

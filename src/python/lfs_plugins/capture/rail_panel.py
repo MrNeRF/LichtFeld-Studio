@@ -220,9 +220,10 @@ class CaptureRailPanel(Panel):
         model.bind("fs_max_overlap_pct", lambda: st().frame_sel_max_overlap_pct,
                    lambda v: st().set_frame_sel_max_overlap_pct(float(v)))
         b("fs_max_overlap_text", lambda: f"{int(round(st().frame_sel_max_overlap_pct))} %")
-        model.bind("fs_max_frames", lambda: float(st().frame_sel_max_frames),
-                   lambda v: st().set_frame_sel_max_frames(float(v)))
-        b("fs_max_frames_text", self._max_frames_text)
+        b("fs_has_fps", lambda: st().tracked_video_duration_sec() > 0.5)
+        model.bind("fs_export_fps_idx", lambda: float(st().frame_sel_export_fps_index()),
+                   lambda v: st().set_frame_sel_export_fps_index(float(v)))
+        b("fs_export_fps_text", self._export_fps_text)
         b("proposal_text", self._proposal_text)
         b("handoff_busy", lambda: st().handoff_phase in ("exporting", "loading", "settling"))
         b("handoff_progress", self._handoff_progress)
@@ -931,13 +932,12 @@ class CaptureRailPanel(Panel):
         return f"Training range: {kept} / {s.frame_count} {unit}"
 
     @staticmethod
-    def _max_frames_text() -> str:
+    def _export_fps_text() -> str:
         s = controller_mod.get()
-        if s.frame_sel_max_frames > 0:
-            return str(int(s.frame_sel_max_frames))
-        p = s.frame_proposal
-        auto_n = int(p.get("auto_target_frames", 0) or 0) if isinstance(p, dict) else 0
-        return f"Auto (~{auto_n})" if auto_n > 0 else "Auto"
+        fps = max(0.1, float(s.frame_sel_export_fps or 2.0))
+        est = s.estimated_export_frames()
+        rate = f"{fps:g} fps"
+        return f"{rate} (~{est:,})" if est > 0 else rate
 
     @staticmethod
     def _proposal_text() -> str:
@@ -951,19 +951,16 @@ class CaptureRailPanel(Panel):
         prop = int(p.get("proposed_keyframes", 0) or 0)
         blur = int(p.get("blurry_rejected", 0) or 0)
         spat = int(p.get("spatial_rejected", 0) or 0)
-        auto_n = int(p.get("auto_target_frames", 0) or 0)
         unit = "pairs" if s.lens_count > 1 else "frames"
         if tot <= 0:
             return ""
         parts = []
-        if s.frame_sel_max_frames <= 0 and auto_n > 0:
-            parts.append(f"Auto ~{auto_n}")
         if blur > 0:
-            parts.append(f"{blur} blurry")
+            parts.append(f"{blur:,} blurry")
         if spat > 0:
-            parts.append(f"{spat} skipped")
+            parts.append(f"{spat:,} skipped")
         suffix = f" ({' · '.join(parts)})" if parts else ""
-        return f"Proposed: {prop} / {tot} {unit}{suffix}"
+        return f"Proposed: {prop:,} / {tot:,} {unit}{suffix}"
 
     @staticmethod
     def _handoff_progress() -> str:

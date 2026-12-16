@@ -672,8 +672,9 @@ namespace lfs::slam {
         float min_sharpness_ratio = 0.80f;  // Relative sharpness floor (0.0..1.5; default 0.80).
         bool spatial_select = true;         // Sharpness-prioritized spatial-angular overlap selection.
         float max_overlap_pct = 70.0f;      // Spatial-angular overlap cutoff (0..100%; lower = sparser/more distinct).
-        size_t target_max_frames = 0;       // Target image count (0 = Auto: ~default_export_fps for video, capped at 300).
-        float default_export_fps = 6.0f;    // Default sharp-frame video extraction rate (~240 frames on a 40s clip) when target_max_frames == 0.
+        size_t target_max_frames = 0;       // Optional explicit frame count override (0 = derive from target_export_fps / default_export_fps).
+        float default_export_fps = 2.0f;    // Default video extraction rate in fps when target_max_frames == 0 and target_export_fps == 0.
+        float target_export_fps = 0.0f;     // Explicit video extraction rate in fps (0 = use default_export_fps; >0 = duration * target_export_fps, no frame cap).
         bool use_tracked_trajectory = true; // Select post-hoc across all BA-resolved tracked frames when available.
     };
 
@@ -684,8 +685,9 @@ namespace lfs::slam {
         size_t blurry_rejected = 0;                // Rejected by sharp_only threshold.
         size_t spatial_rejected = 0;               // Rejected by spatial-angular overlap / target budget.
         float median_sharpness = 0.0f;             // Median optical Laplacian sharpness score across all candidates.
-        size_t auto_target_frames = 0;             // Computed Auto target count for video captures (0 if non-video).
+        size_t auto_target_frames = 0;             // Computed Auto or explicit-FPS target count for video captures (0 if non-video).
         size_t total_tracked_frames = 0;           // Total tracked frames in the candidate pool.
+        double tracked_duration_sec = 0.0;         // Total tracked video duration in seconds across clips (0 if non-video).
     };
 
     class Session {
