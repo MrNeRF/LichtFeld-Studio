@@ -584,6 +584,7 @@ bool fast_lfs::rasterization::backward(
             {
                 kernels::backward::SparseInvisGeomArgs invis_adam{};
                 invis_adam.means = fused_adam.means;
+                invis_adam.means.hold_invisible = fused_adam.mrnf_fold.hold_invisible_means;
                 invis_adam.sh0 = fused_adam.sh0;
                 invis_adam.scaling = fused_adam.scaling;
                 invis_adam.rotation = fused_adam.rotation;

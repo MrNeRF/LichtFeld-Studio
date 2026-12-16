@@ -73,6 +73,32 @@ namespace lfs::training {
                iter < static_cast<int>(_params->stop_refine);
     }
 
+    bool MRNF::persistent_growth() const {
+        return _params && _params->max_cap > 0 && !surfel_mode() && _views &&
+               _views->size() > base_peak_half_life;
+    }
+
+    lfs::core::Tensor MRNF::growth_visibility() const {
+        return _opportunity_error.is_valid() ? _exchange_importance_sum : visibility_accumulator();
+    }
+
+    // Refinement precedes the draw at iter. Release the last slot no
+    // later than the final growth barrier, even for a partial pass.
+    int MRNF::growth_capacity(const int iter) const {
+        const int cap = _params->max_cap;
+        if (!_views || surfel_mode() || cap <= 0 || _initial_active >= static_cast<size_t>(cap) ||
+            !growth_exchange_active(iter))
+            return cap;
+        const size_t every = std::max<size_t>(1, _params->refine_every);
+        const size_t stop = std::min({_params->iterations, _params->grow_until_iter, _params->stop_refine});
+        const size_t last = stop > 0 ? ((stop - 1) / every) * every : 0;
+        const size_t horizon = std::min(_views->size(), last > 0 ? last - 1 : 0);
+        const size_t draws = static_cast<size_t>(std::max(0, iter - 1));
+        if (draws >= horizon)
+            return cap;
+        return static_cast<int>(_initial_active + (cap - _initial_active) * draws / horizon);
+    }
+
     bool MRNF::at_cap(const size_t active) const {
         return _params && _params->max_cap > 0 &&
                static_cast<double>(active) >= MRNF_EXCHANGE_MIN_CAP_FILL * static_cast<double>(_params->max_cap);
@@ -101,8 +127,10 @@ namespace lfs::training {
     }
 
     int MRNF::exchange_warmup_windows() const {
-        // Rank only after the memory has seen every training view once.
+        // With opportunity counts we can qualify each donor separately.
         constexpr int MIN_WINDOWS = 2;
+        if (persistent_growth())
+            return MIN_WINDOWS;
         const size_t views = _views ? _views->size() : 0;
         const size_t every = std::max<size_t>(1, _params->refine_every);
         return std::max(MIN_WINDOWS, static_cast<int>((views + every - 1) / every));
@@ -119,7 +147,9 @@ namespace lfs::training {
         const auto quota = static_cast<size_t>(std::floor(MRNF_EXCHANGE_SHARE * 0.5 * (1.0 + std::cos(pi * u)) *
                                                           static_cast<double>(active)));
         const auto credit = static_cast<size_t>(std::floor(MRNF_EXCHANGE_FREED_CREDIT * static_cast<double>(freed)));
-        return quota > credit ? quota - credit : 0;
+        // During a long pass, exchange at most one population per pass.
+        const size_t remaining = quota > credit ? quota - credit : 0;
+        return persistent_growth() ? std::min(remaining, active * _params->refine_every / _views->size()) : remaining;
     }
 
     // A splat's contribution: its summed blend weight over about one pass over the training views,
@@ -145,6 +175,20 @@ namespace lfs::training {
             }
             return dst;
         };
+        if (persistent_growth()) {
+            if (!_opportunity_error.is_valid()) {
+                _opportunity_error = Tensor::zeros_direct({n}, cap, dev);
+                _exchange_importance_sum = Tensor::zeros_direct({n}, cap, dev);
+                _exchange_view_count = Tensor::zeros_direct({n}, cap, dev);
+                _exchange_birth = Tensor::zeros_direct({n}, cap, dev);
+            }
+            mrnf_strategy::launch_update_opportunities(
+                _opportunity_error.ptr<float>(), _exchange_importance_sum.ptr<float>(),
+                _exchange_view_count.ptr<float>(), _refine_weight_max.ptr<float>(),
+                window_coverage.ptr<float>(), window_views.ptr<float>(), exchange_view_floor(), n);
+            ++_exchange_windows;
+            return;
+        }
         if (!_exchange_importance_sum.is_valid()) {
             _exchange_importance_sum = make_direct_copy(window_coverage);
             _exchange_view_count = make_direct_copy(window_views);
@@ -200,11 +244,16 @@ namespace lfs::training {
                            "MRNF growth exchange: exclusion mask does not match the splat count");
             eligible = eligible.logical_and(excluded.logical_not());
         }
-        // A splat is ranked only after a full pass over the training views since its birth.
+        // Apply the birth delay before testing exposure.
         eligible = eligible.logical_and(
             _exchange_birth < static_cast<float>(_exchange_windows - exchange_warmup_windows()));
         const bool has_views = _exchange_view_count.is_valid() && _exchange_view_count.numel() == n;
         const Tensor views = has_views ? _exchange_view_count : Tensor::zeros({n}, Device::CUDA);
+        if (persistent_growth()) {
+            eligible = eligible.logical_and(views >= exchange_view_floor());
+            if (_blend_peak.is_valid() && _blend_peak.numel() == n)
+                eligible = eligible.logical_and(_blend_peak < MRNF_GHOST_PEAK_THRESHOLD);
+        }
         const bool use_surfel_guard = surfel_mode();
         if (use_surfel_guard && has_views) {
             // Never exchange unobserved or barely-observed surfels (e.g. rarely-viewed arcades, recesses,
@@ -286,7 +335,7 @@ namespace lfs::training {
                            (!_exchange_view_count.is_valid() || _exchange_view_count.numel() == before),
                        "MRNF growth exchange: importance does not match the splat count");
         // Children landed in previously free slots or in appended rows. They start without
-        // importance and are ranked once a full pass has scored them.
+        // importance and must earn their own coverage.
         Tensor born = _free_mask.is_valid()
                           ? _exchange_free_before_growth.logical_and(_free_mask.slice(0, 0, before).logical_not())
                           : Tensor::zeros_bool({before}, Device::CUDA);
@@ -297,6 +346,10 @@ namespace lfs::training {
         if (split_parents.is_valid() && split_parents.numel() > 0) {
             mrnf_strategy::launch_fill_index_mask(
                 split_parents.ptr<int64_t>(), split_parents.numel(), born.ptr<bool>());
+        }
+        if (_opportunity_error.is_valid()) {
+            extend_splat_vector_with_zeros(_opportunity_error, n, cap);
+            _opportunity_error.masked_fill_(born, 0.0f);
         }
         extend_splat_vector_with_zeros(_exchange_importance_sum, n, cap);
         extend_splat_vector_with_zeros(_exchange_view_count, n, cap);
@@ -314,6 +367,7 @@ namespace lfs::training {
     }
 
     void MRNF::reset_exchange_state() {
+        _opportunity_error = lfs::core::Tensor();
         _exchange_importance_sum = lfs::core::Tensor();
         _exchange_view_count = lfs::core::Tensor();
         _exchange_birth = lfs::core::Tensor();

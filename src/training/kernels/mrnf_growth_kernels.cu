@@ -19,6 +19,34 @@ namespace lfs::training::mrnf_strategy {
 
     } // namespace
 
+    // Bound the old sample count on observation only. An absent window
+    // carries the estimate intact. A correct visible prediction votes zero.
+    __global__ void update_opportunities(float* error, float* mass, float* views,
+                                         float* window_error, const float* window_mass,
+                                         const float* window_views, float history, size_t n) {
+        const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i >= n)
+            return;
+        if (window_views[i] > 0.0f) {
+            const float keep = history / fmaxf(history, views[i]);
+            error[i] = keep * error[i] + window_error[i];
+            mass[i] = keep * mass[i] + window_mass[i];
+            views[i] = keep * views[i] + window_views[i];
+        }
+        window_error[i] = error[i] / fmaxf(1.0f, views[i]);
+    }
+
+    void launch_update_opportunities(float* error, float* mass, float* views,
+                                     float* window_error, const float* window_mass,
+                                     const float* window_views, float history, size_t n) {
+        if (!n)
+            return;
+        const auto stream = lfs::core::getCurrentCUDAStream();
+        update_opportunities<<<(n + 255) / 256, 256, 0, stream>>>(
+            error, mass, views, window_error, window_mass, window_views, history, n);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.mrnf.update_opportunities");
+    }
+
     __global__ void fold_need_kernel(float* __restrict__ error, const float error_scale, const float error_max,
                                      const float power, const size_t N) {
         const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
