@@ -14035,6 +14035,19 @@ namespace lfs::training {
             const size_t epoch2_loader_sample_count =
                 train_dataset_ ? train_dataset_->size() * size_t{2} : size_t{0};
             std::optional<POPSpaPhase> popspa_sampler_phase;
+            // Leave every complete permutation intact. Only prioritize a partial
+            // second pass (1 < T / N < 2), where deciding which views receive a
+            // second visit avoids starving hard views without overfitting late
+            // remainders on converged multi-epoch captures.
+            const size_t horizon = static_cast<size_t>(get_regular_iterations());
+            const size_t views = train_dataset_->size();
+            const size_t tail = views ? horizon % views : 0;
+            const size_t coverage = horizon - tail;
+            bool prioritize_tail = tail && coverage == views && !camera_groups &&
+                                   core::param::is_mrnf_strategy(params_.optimization.strategy) &&
+                                   !params_.optimization.ppisp_use_controller &&
+                                   !params_.optimization.use_lidar_priors &&
+                                   photograph_sampler(*train_dataset_, dataloader_seed, 0).size() == views;
             const auto popspa_project_hook = getParams().save_project_at_iteration;
             unsigned oom_steps_in_a_row = 0;
             CameraBatch camera_batch;
@@ -14075,6 +14088,26 @@ namespace lfs::training {
                         std::lock_guard lock(project_snapshot_mutex_);
                         if (!popspa_cli_project_chapters_)
                             popspa_cli_project_chapters_ = std::move(*chapters);
+                    }
+                }
+                if (prioritize_tail && static_cast<size_t>(iter) == coverage + 1) {
+                    prioritize_tail = false;
+                    if (const auto heatmap = getCameraLossHeatmap()) {
+                        // One readback at the pass boundary, before regularizers
+                        // unrelated to image quality enter the training loss.
+                        heatmap->ema_loss_gpu.set_stream(heatmap->producer_stream);
+                        const auto ema = heatmap->ema_loss_gpu.cpu().to_vector();
+                        std::vector<float> losses(views);
+                        for (size_t i = 0; i < views; ++i) {
+                            const auto slot = heatmap->uid_to_slot.find(train_dataset_->get_camera(i)->uid());
+                            if (slot != heatmap->uid_to_slot.end())
+                                losses[i] = ema[slot->second];
+                        }
+                        auto draws = residual_draws(losses, tail, dataloader_seed + coverage);
+                        if (!draws.empty()) {
+                            LOG_INFO("MRNF sampling {} repeat views after {} uniform draws", draws.size(), coverage);
+                            train_dataloader->restart(InfiniteRandomSampler(std::move(draws), dataloader_seed + coverage + 1, 0));
+                        }
                     }
                 }
                 if (popspa_optimizing() && popspa_sampler_phase != popspa_controller_.phase()) {

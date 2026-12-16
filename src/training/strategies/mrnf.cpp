@@ -1262,6 +1262,7 @@ namespace lfs::training {
         const size_t pruned_count = prune_mask.is_valid() ? prune_mask.count_nonzero() : 0;
         if (pruned_count > 0) {
             soft_delete_rows(compact_bool_indices(prune_mask, pruned_count));
+            LOG_INFO("MRNF prune at step {} removed {} rows, {} live", iter, pruned_count, active_count());
             LFS_COUNTER_ADD("strategy.mrnf.pruned", static_cast<int64_t>(pruned_count));
         }
     }
