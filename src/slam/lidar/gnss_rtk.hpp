@@ -30,6 +30,7 @@ namespace lfs::slam::lidar {
         double longitude_deg = 0.0;        // WGS84 longitude (+E, -W).
         double altitude_ellipsoid_m = 0.0; // Orthometric MSL + geoid separation (m).
         double geoid_sep_m = 0.0;
+        bool has_geoid_sep = false;
         bool has_altitude = false;
         int fix_quality = 0; // 0=invalid, 1=GPS/SPS, 2=DGPS, 4=RTK Fixed, 5=RTK Float.
         int num_sats = 0;
@@ -159,13 +160,19 @@ namespace lfs::slam::lidar {
         size_t min_matches = 6;
         double min_baseline_m = 10.0;
         double max_median_residual_m = 25.0;
+        Eigen::Vector3d lever_arm_imu = Eigen::Vector3d::Zero();
+        const std::vector<TimedPose>* continuous_poses = nullptr;
     };
 
     struct EnuAlignmentMatch {
         size_t kf_id = 0;
-        Eigen::Vector3d p_world = Eigen::Vector3d::Zero();
+        uint64_t t_ns = 0;
+        Eigen::Vector3d p_world = Eigen::Vector3d::Zero(); // Antenna position in SLAM world frame
+        Eigen::Vector3d eff_lever_arm_imu = Eigen::Vector3d::Zero();
         Eigen::Vector3d p_enu = Eigen::Vector3d::Zero();
         double sigma_h_m = 0.0;
+        double sigma_e_m = 0.0;
+        double sigma_n_m = 0.0;
         double sigma_v_m = 0.0;
         double horiz_residual_m = 0.0;
         bool has_altitude = false;
@@ -178,27 +185,31 @@ namespace lfs::slam::lidar {
         Eigen::Vector3d t_enu_from_world = Eigen::Vector3d::Zero();
         double yaw_rad = 0.0;
         size_t matched_keyframes = 0;
+        size_t inlier_count = 0;
         double baseline_m = 0.0;
         double median_residual_m = 0.0;
+        double inlier_median_residual_m = 0.0;
         double p90_residual_m = 0.0;
         bool step_consistent = false;
         std::vector<EnuAlignmentMatch> matches;
     };
 
     // Aligns gravity-leveled SLAM keyframes to local ENU via deterministic 2-point RANSAC
-    // followed by 4-DOF Huber IRLS (scale = 1.0, Z-up fixed).
+    // followed by robust IRLS and optional bounded small-tilt 3D Kabsch refinement.
     [[nodiscard]] EnuAlignmentResult alignTrajectoryToEnu(
         const std::vector<LidarKeyframe>& lidar_kfs,
         const std::vector<GnssEpoch>& gnss_epochs,
         const EnuAlignmentConfig& config = {});
 
     // Builds strictly gated cm/dm RTK pose graph factors in SLAM world frame.
-    // Returns empty unless >= 6 keyframes have genuine RTK precision (fix_quality in {4, 5}
-    // or GST horizontal sigma <= 0.25 m) AND post-fit median residual < 0.50 m.
+    // Rejects meter-level single-point GPS while retaining valid post-dropout RTK re-entry segments
+    // when local kinematic step consistency and a drift-free RTK inlier segment are verified.
     [[nodiscard]] std::vector<GnssPriorFactor> buildRtkPoseGraphFactors(
         const std::vector<LidarKeyframe>& lidar_kfs,
         const std::vector<GnssEpoch>& gnss_epochs,
-        EnuAlignmentResult* alignment_out = nullptr);
+        EnuAlignmentResult* alignment_out = nullptr,
+        const Eigen::Vector3d& lever_arm_imu = Eigen::Vector3d::Zero(),
+        const std::vector<TimedPose>* continuous_poses = nullptr);
 
     // Builds georeferencing anchor metadata for Snapshot (valid even for single-point GNSS
     // with quality >= 1 when >= 6 matches span >= 10 m baseline and converge cleanly).
@@ -206,7 +217,10 @@ namespace lfs::slam::lidar {
         const std::vector<LidarKeyframe>& lidar_kfs,
         const std::vector<GnssEpoch>& gnss_epochs,
         bool rtk_pgo_applied = false,
-        size_t rtk_factors_used = 0);
+        size_t rtk_factors_used = 0,
+        const Eigen::Vector3d& lever_arm_imu = Eigen::Vector3d::Zero(),
+        const EnuAlignmentResult* rtk_alignment = nullptr,
+        const std::vector<TimedPose>* continuous_poses = nullptr);
 
     // Parses 10 Hz /system_info JSON telemetry messages into RigSystemTelemetry diagnostics.
     class TersusSystemInfoParser {

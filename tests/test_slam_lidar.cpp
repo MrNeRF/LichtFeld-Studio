@@ -2938,3 +2938,268 @@ TEST(ReflectivityPipelineTest, ColmapExportAndInMemoryHandoffThreadReflectivityW
     ASSERT_NE(scene_plain.point_cloud, nullptr);
     EXPECT_FALSE(scene_plain.point_cloud->reflectivity.is_valid());
 }
+
+TEST(IeskfAndColorTest, StateCloneRelativeCovarianceAndBiasVarianceFaithfulness) {
+    // 1. Build a 6-plane room surfel map and initialize a static NavState.
+    std::vector<Eigen::Vector3d> room;
+    for (double a = -4.0; a <= 4.0; a += 0.25) {
+        for (double b = -4.0; b <= 4.0; b += 0.25) {
+            room.emplace_back(a, b, -1.5);
+            room.emplace_back(a, b, 2.5);
+        }
+        for (double z = -1.5; z <= 2.5; z += 0.25) {
+            room.emplace_back(-4.0, a, z);
+            room.emplace_back(4.0, a, z);
+            room.emplace_back(a, -4.0, z);
+            room.emplace_back(a, 4.0, z);
+        }
+    }
+    VoxelSurfelMap map(0.30, 20, 0.08, 50'000);
+    map.insert(room);
+    map.finalizePlanes();
+
+    LioParams params;
+    std::vector<Ros1ImuSample> init_samples;
+    const uint64_t t0 = 10'000'000'000ULL;
+    for (int i = 0; i < 80; ++i) {
+        Ros1ImuSample s;
+        s.timestamp_ns = t0 + uint64_t(i) * 5'000'000ULL;
+        s.accel = {0.0, 0.0, params.gravity_mag};
+        s.gyro = {0.0, 0.0, 0.0};
+        init_samples.push_back(s);
+    }
+    NavState nav;
+    const auto init = initImuFromStatic(init_samples, params, nav, false);
+    ASSERT_TRUE(init.initialized);
+    ASSERT_TRUE(init.static_verified);
+
+    // 2. Verify IMU gap sub-stepping (> 0.2 s) propagates smoothly and updates KeyframePoseClone.
+    KeyframePoseClone clone;
+    clone.resetFrom(nav);
+    Ros1ImuSample gap_imu;
+    gap_imu.timestamp_ns = t0 + 1'000'000'000ULL;
+    gap_imu.accel = {0.0, 0.0, params.gravity_mag};
+    gap_imu.gyro = {0.0, 0.0, 0.10};
+    propagateImuStep(nav, gap_imu, init.accel_scale, 0.35, &clone);
+    EXPECT_TRUE(nav.R.allFinite());
+    EXPECT_TRUE(nav.p.allFinite());
+    EXPECT_NEAR(engine::logSO3(nav.R).z(), 0.035, 1e-3);
+
+    Eigen::Matrix<double, 6, 6> Sigma_rel = Eigen::Matrix<double, 6, 6>::Zero();
+    ASSERT_TRUE(computeRelativePoseCovariance(clone, nav, Sigma_rel));
+    EXPECT_TRUE(Sigma_rel.allFinite());
+    EXPECT_LT((Sigma_rel - Sigma_rel.transpose()).norm(), 1e-12);
+    const Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> es(Sigma_rel);
+    ASSERT_EQ(es.info(), Eigen::Success);
+    EXPECT_GT(es.eigenvalues().minCoeff(), 0.0);
+
+    // 3. Run 30 stationary scans and verify bias covariance stays tightly bounded (no 1e-7 * I inflation).
+    nav.R.setIdentity();
+    nav.p.setZero();
+    nav.v.setZero();
+    nav.P.block<3, 3>(9, 9) = Eigen::Matrix3d::Identity() * 1e-7;
+    nav.P.block<3, 3>(12, 12) = Eigen::Matrix3d::Identity() * 1e-6;
+    const double ba_var_start = nav.P.block<3, 3>(12, 12).diagonal().maxCoeff();
+
+    std::deque<Ros1ImuSample> imu_q;
+    uint64_t last_end = t0;
+    for (int s_idx = 0; s_idx < 30; ++s_idx) {
+        const uint64_t scan_start = last_end;
+        const uint64_t scan_end = scan_start + 100'000'000ULL;
+        for (int k = 1; k <= 20; ++k) {
+            Ros1ImuSample im;
+            im.timestamp_ns = scan_start + uint64_t(k) * 5'000'000ULL;
+            im.accel = {0.0, 0.0, params.gravity_mag};
+            im.gyro = {0.0, 0.0, 0.0};
+            imu_q.push_back(im);
+        }
+        LivoxLidarScan scan;
+        scan.timebase_ns = scan_start;
+        scan.points.reserve(room.size());
+        for (size_t i = 0; i < room.size(); ++i) {
+            scan.points.push_back({static_cast<uint32_t>((i * 95'000'000ULL) / room.size()),
+                                   float(room[i].x()), float(room[i].y()), float(room[i].z()),
+                                   80u, 0u, 0u});
+        }
+        const auto upd = propagateDeskewAndUpdateIeskf(
+            scan, imu_q, last_end, init.accel_scale,
+            Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(), params, map, nav, &clone);
+        ASSERT_TRUE(upd.accepted);
+    }
+    const double ba_var_end = nav.P.block<3, 3>(12, 12).diagonal().maxCoeff();
+    EXPECT_LT(ba_var_end, ba_var_start * 1.5);
+    EXPECT_LT(nav.v.norm(), 0.05);
+}
+
+TEST(GnssRtkTest, LeverArmAnisotropicSigmaMissingGeoidAndMultipathRejection) {
+    // 1. GGA missing geoid separation must mark has_altitude = false.
+    {
+        auto makeNmea = [](const std::string& body) {
+            uint8_t x = 0;
+            for (const char c : body)
+                x ^= static_cast<uint8_t>(c);
+            char buf[8];
+            std::snprintf(buf, sizeof(buf), "*%02X\r\n", x);
+            return "$" + body + buf;
+        };
+        TersusGnssParser parser;
+        parser.feedNmea(makeNmea("GNGGA,120001.00,4700.0000,N,00800.0000,E,4,12,0.8,450.0,M,,M,1.0,0000"),
+                        1'000'000'000ULL);
+        const auto epochs = parser.finalize();
+        ASSERT_EQ(epochs.size(), 1u);
+        EXPECT_FALSE(epochs.front().has_altitude);
+    }
+
+    // 2. Verify lever-arm, anisotropic sigma_e/sigma_n, stationary jump rejection, and pruning.
+    const LocalEnuFrame enu = LocalEnuFrame::fromOrigin(47.0, 8.0, 450.0);
+    const Eigen::Vector3d lever_imu(0.15, -0.05, 0.30);
+    const double yaw = 0.4;
+    const Eigen::Matrix3d R_ew = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+
+    std::vector<LidarKeyframe> kfs;
+    std::vector<GnssEpoch> epochs;
+    const uint64_t t0 = 100'000'000'000ULL;
+    for (size_t i = 0; i < 30; ++i) {
+        LidarKeyframe kf;
+        kf.id = i;
+        kf.t_ns = t0 + i * 1'000'000'000ULL;
+        kf.end_t_ns = kf.t_ns;
+        kf.R_WI = Eigen::AngleAxisd(0.05 * double(i), Eigen::Vector3d::UnitZ()).toRotationMatrix();
+        // Hold stationary on keyframes 14 and 15 to test stationary GNSS jump rejection.
+        const double x = (i == 15) ? 14.0 : double(i);
+        kf.p_WI = Eigen::Vector3d(x, 0.2 * std::sin(0.2 * double(i)), 0.0);
+        kfs.push_back(kf);
+
+        Eigen::Vector3d p_ant_enu = R_ew * (kf.p_WI + kf.R_WI * lever_imu);
+        if (i == 15) {
+            // Inject a 0.45 m multipath jump while physically stationary at kf 14/15.
+            p_ant_enu += Eigen::Vector3d(0.45, 0.0, 0.0);
+        }
+        double lat = 0.0, lon = 0.0, alt = 0.0;
+        enu.enuToGeodetic(p_ant_enu, lat, lon, alt);
+
+        GnssEpoch ge;
+        ge.timestamp_ns = kf.t_ns;
+        ge.log_time_ns = kf.t_ns;
+        ge.latitude_deg = lat;
+        ge.longitude_deg = lon;
+        ge.altitude_ellipsoid_m = alt;
+        ge.has_altitude = true;
+        ge.fix_quality = 4;
+        ge.has_gst = true;
+        ge.sigma_lon_m = 0.02;
+        ge.sigma_lat_m = 0.06;
+        ge.sigma_alt_m = 0.04;
+        epochs.push_back(ge);
+    }
+
+    EnuAlignmentResult align;
+    auto priors = buildRtkPoseGraphFactors(kfs, epochs, &align, lever_imu);
+    ASSERT_TRUE(align.valid);
+    ASSERT_GE(priors.size(), 25u);
+    for (const auto& f : priors) {
+        EXPECT_NE(f.kf_id, 15u) << "Stationary multipath jump must be rejected";
+        EXPECT_NEAR(f.sigma_e_m, 0.02, 1e-6);
+        EXPECT_NEAR(f.sigma_n_m, 0.06, 1e-6);
+        EXPECT_NEAR((f.lever_arm_imu - lever_imu).norm(), 0.0, 1e-9);
+    }
+
+    // Inject one post-hoc inconsistent GNSS prior and verify pruneInconsistentGnssPriors drops only it.
+    std::vector<Eigen::Matrix3d> R_list;
+    std::vector<Eigen::Vector3d> p_list;
+    for (const auto& kf : kfs) {
+        R_list.push_back(kf.R_WI);
+        p_list.push_back(kf.p_WI);
+    }
+    GnssPriorFactor bad = priors.front();
+    bad.p_world_target += Eigen::Vector3d(2.0, 0.0, 0.0);
+    priors.push_back(bad);
+    const size_t n_pruned = pruneInconsistentGnssPriors(R_list, p_list, priors);
+    EXPECT_EQ(n_pruned, 1u);
+}
+
+TEST(LoopClosureAndGravityTest, FullInfo6x6PoseGraphAndStationarySubmapRegistration) {
+    // Build a textured 6-plane room and simulate two stationary dwells whose odometry drifted by 0.45 m.
+    std::vector<Eigen::Vector3d> room;
+    for (double a = -5.0; a <= 5.0; a += 0.11) {
+        for (double b = -5.0; b <= 5.0; b += 0.11) {
+            room.emplace_back(a, b, -1.5);
+            room.emplace_back(a, b, 3.0);
+        }
+        for (double z = -1.5; z <= 3.0; z += 0.11) {
+            room.emplace_back(-5.0, a, z);
+            room.emplace_back(5.0, a, z);
+            room.emplace_back(a, -5.0, z);
+            room.emplace_back(a, 5.0, z);
+        }
+    }
+
+    const Eigen::Vector3d p_true_0(0.0, 0.0, 0.0);
+    const Eigen::Vector3d p_true_1(2.5, 0.4, 0.0);
+    const Eigen::Vector3d odom_drift(0.45, -0.10, 0.05);
+
+    constexpr size_t kNumKfs = 16;
+    std::vector<LidarKeyframe> kfs(kNumKfs);
+    const uint64_t t0 = 1'000'000'000ULL;
+    for (size_t i = 0; i < kNumKfs; ++i) {
+        const double alpha = double(i) / double(kNumKfs - 1);
+        kfs[i].id = i;
+        kfs[i].t_ns = t0 + i * 2'000'000'000ULL;
+        kfs[i].end_t_ns = kfs[i].t_ns;
+        kfs[i].R_WI = Eigen::Matrix3d::Identity();
+        kfs[i].p_WI = (1.0 - alpha) * p_true_0 + alpha * (p_true_1 + odom_drift);
+    }
+
+    auto scanFromPose = [&](const Eigen::Vector3d& p_true) {
+        std::vector<Eigen::Vector3d> pts;
+        pts.reserve(room.size());
+        for (const auto& pw : room)
+            pts.push_back(pw - p_true);
+        return pts;
+    };
+    const auto scan0 = scanFromPose(p_true_0);
+    const auto scan1 = scanFromPose(p_true_1);
+
+    StationarySubmapBuilder builder;
+    const Eigen::Vector3d calm_up(0.0, 0.0, 9.80665 * 10.0);
+    for (int i = 0; i < 20; ++i) {
+        builder.feedScan(t0 + uint64_t(i) * 100'000'000ULL, scan0, kfs.front().R_WI, kfs.front().p_WI,
+                         static_cast<uint32_t>(i + 1), 10, calm_up, kfs.front());
+    }
+    // Moving scan closes dwell 0 cleanly.
+    builder.feedScan(t0 + 5'000'000'000ULL, scan0, kfs[1].R_WI, kfs[1].p_WI, 0, 0, Eigen::Vector3d::Zero(), kfs[1]);
+    for (int i = 0; i < 20; ++i) {
+        builder.feedScan(kfs.back().t_ns + uint64_t(i) * 100'000'000ULL, scan1, kfs.back().R_WI, kfs.back().p_WI,
+                         static_cast<uint32_t>(i + 1), 10, calm_up, kfs.back());
+    }
+    builder.flush();
+    const auto& submaps = builder.submaps();
+    ASSERT_EQ(submaps.size(), 2u);
+
+    const auto stat_edges = registerStationarySubmaps(kfs, submaps);
+    ASSERT_EQ(stat_edges.size(), 1u);
+    const auto& se = stat_edges.front();
+    EXPECT_TRUE(se.use_info_6x6);
+    EXPECT_LT((se.t_from_to - (p_true_1 - p_true_0)).norm(), 0.04);
+    const Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> es(se.info_6x6);
+    ASSERT_EQ(es.info(), Eigen::Success);
+    EXPECT_GT(es.eigenvalues().minCoeff(), 0.0);
+
+    // Feed odometry + stationary 6x6 constraint into optimizePoseGraph (both cold and warm_start).
+    std::vector<PoseGraphEdge> edges;
+    for (size_t i = 1; i < kNumKfs; ++i)
+        edges.push_back(makeOdometryEdge(kfs[i - 1], kfs[i]));
+    edges.push_back(se);
+
+    std::vector<Eigen::Matrix3d> R_opt;
+    std::vector<Eigen::Vector3d> p_opt;
+    for (const auto& kf : kfs) {
+        R_opt.push_back(kf.R_WI);
+        p_opt.push_back(kf.p_WI);
+    }
+    const std::vector<Eigen::Vector3d> grav_b(kNumKfs, Eigen::Vector3d(0.0, 0.0, -1.0));
+    const std::vector<uint8_t> has_grav(kNumKfs, 1u);
+    optimizePoseGraph(R_opt, p_opt, edges, grav_b, &has_grav, nullptr, false);
+    optimizePoseGraph(R_opt, p_opt, edges, grav_b, &has_grav, nullptr, true);
+    EXPECT_LT(((p_opt.back() - p_opt.front()) - (p_true_1 - p_true_0)).norm(), 0.15);
+}

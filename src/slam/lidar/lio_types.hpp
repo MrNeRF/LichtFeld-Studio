@@ -34,7 +34,7 @@ namespace lfs::slam::lidar {
         double gravity_mag = 9.80665;
         double min_range_m = 0.5;
         double max_range_m = 65.0;
-        double surfel_max_range_m = 30.0;
+        double surfel_max_range_m = 45.0;
         double reg_voxel_m = 0.25;
         double surfel_voxel_m = 0.40;
         size_t surfel_max_pts_per_voxel = 20;

@@ -22,6 +22,7 @@ namespace lfs::slam::lidar {
         Eigen::Vector3d g = Eigen::Vector3d(0.0, 0.0, -9.80665); // Z-up world gravity
         Eigen::Matrix<double, 18, 18> P = Eigen::Matrix<double, 18, 18>::Identity() * 1e-4;
         bool gravity_locked = false;
+        uint32_t static_imu_streak = 0;
     };
 
     struct ImuInitResult {
@@ -41,12 +42,39 @@ namespace lfs::slam::lidar {
         NavState& nav_out,
         bool allow_moving_fallback = false);
 
+    // Stochastic clone of the previous keyframe's 6-DOF pose and its cross-covariance with the
+    // live 18-DOF IESKF state, used to compute exact anisotropic 6x6 relative-pose covariances
+    // for pose-graph odometry edges.
+    struct KeyframePoseClone {
+        bool active = false;
+        Eigen::Matrix3d R_anchor = Eigen::Matrix3d::Identity();
+        Eigen::Vector3d p_anchor = Eigen::Vector3d::Zero();
+        Eigen::Matrix<double, 6, 6> P_ii = Eigen::Matrix<double, 6, 6>::Zero();
+        Eigen::Matrix<double, 18, 6> P_xi = Eigen::Matrix<double, 18, 6>::Zero();
+
+        void resetFrom(const NavState& nav) noexcept {
+            active = true;
+            R_anchor = nav.R;
+            p_anchor = nav.p;
+            P_ii = 0.5 * (nav.P.block<6, 6>(0, 0) + nav.P.block<6, 6>(0, 0).transpose());
+            P_xi = nav.P.block<18, 6>(0, 0);
+        }
+    };
+
+    // Computes the exact 6x6 relative-pose covariance Sigma_ij = J_i P_ii J_i^T + J_j P_jj J_j^T
+    // + J_i P_ji^T J_j^T + J_j P_ji J_i^T in the pose-graph edge tangent space (er, et).
+    [[nodiscard]] bool computeRelativePoseCovariance(
+        const KeyframePoseClone& clone,
+        const NavState& nav,
+        Eigen::Matrix<double, 6, 6>& Sigma_ij_out) noexcept;
+
     // Propagates NavState and 18x18 covariance across [t_prev, t_curr] using one IMU sample.
     void propagateImuStep(
         NavState& nav,
         const Ros1ImuSample& imu,
         double accel_scale,
-        double dt);
+        double dt,
+        KeyframePoseClone* kf_clone = nullptr);
 
     struct ScanUpdateResult {
         bool accepted = false;
@@ -54,6 +82,9 @@ namespace lfs::slam::lidar {
         bool innovation_rejected = false;
         size_t inliers = 0;
         double rmse_m = 0.0;
+        double min_trans_eig = 0.0;
+        double mid_trans_eig = 0.0;
+        double max_trans_eig = 0.0;
         size_t extrapolated_imu_steps = 0;
         Eigen::Vector3d calm_accel_body_sum = Eigen::Vector3d::Zero();
         size_t calm_accel_count = 0;
@@ -109,6 +140,7 @@ namespace lfs::slam::lidar {
         const Eigen::Vector3d& t_imu_lidar,
         const LioParams& params,
         const VoxelSurfelMap& surfel_map,
-        NavState& nav);
+        NavState& nav,
+        KeyframePoseClone* kf_clone = nullptr);
 
 } // namespace lfs::slam::lidar
