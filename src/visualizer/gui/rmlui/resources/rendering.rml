@@ -327,6 +327,87 @@
           <span class="slider-value">{{environment_rotation_degrees | format_float(1)}}°</span>
         </div>
       </div>
+      <div class="setting-row setting-row--aligned" data-if="dof_eligible || haze_enabled" data-tooltip="tooltip.haze_enabled">
+        <span class="setting-row__label-col" data-reset-prop="haze_enabled">{{label_haze_enabled}}</span>
+        <label class="setting-row__control-col setting-row__control-col--checkbox">
+          <input type="checkbox" data-checked="haze_enabled" />
+        </label>
+      </div>
+      <div class="setting-row text-disabled" data-if="!dof_eligible &amp;&amp; haze_enabled">@tr:main_panel.haze_unavailable</div>
+      <div data-if="dof_eligible &amp;&amp; haze_enabled">
+        <div class="setting-row setting-row--aligned" data-tooltip="tooltip.haze_mode">
+          <span class="setting-row__label-col" data-reset-prop="haze_mode">{{label_haze_mode}}</span>
+          <div class="setting-row__control-col setting-row__control-col--fill">
+            <select data-value="haze_mode">
+              <option value="haze">@tr:main_panel.haze_light</option>
+              <option value="fog">@tr:main_panel.haze_dense</option>
+            </select>
+          </div>
+        </div>
+        <div class="setting-row setting-row--aligned" data-tooltip="tooltip.haze_color">
+          <span class="setting-row__label-col" data-reset-prop="haze_color">{{label_haze_color}}</span>
+          <div class="setting-row__control-col setting-row__control-col--color color-compact-control">
+            <div class="color-swatch" id="swatch-haze_color" data-event-click="color_click('haze_color')" />
+            <input type="text" class="color-hex visible" data-value="haze_color_hex" />
+          </div>
+        </div>
+        <div class="setting-row setting-row--aligned" data-tooltip="tooltip.haze_strength">
+          <span class="setting-row__label-col" data-reset-prop="haze_strength">{{label_haze_strength}}</span>
+          <div class="setting-row__control-col setting-row__control-col--slider">
+            <input type="range" class="setting-slider" data-value="haze_strength" min="0" max="100" step="1" />
+            <span class="slider-value">{{haze_strength | format_float(0)}}</span>
+          </div>
+        </div>
+        <div class="setting-row setting-row--aligned" data-tooltip="tooltip.haze_start">
+          <span class="setting-row__label-col" data-reset-prop="haze_start">{{label_haze_start}}</span>
+          <div class="setting-row__control-col setting-row__control-col--slider">
+            <input type="range" class="setting-slider" data-value="haze_start" min="0" max="100000" step="0.01" />
+            <span class="slider-value">{{haze_start | format_float(2)}}</span>
+          </div>
+        </div>
+        <div class="setting-row setting-row--aligned" data-tooltip="tooltip.haze_visibility">
+          <span class="setting-row__label-col" data-reset-prop="haze_visibility">{{label_haze_visibility}}</span>
+          <div class="setting-row__control-col setting-row__control-col--slider">
+            <input type="range" class="setting-slider" data-value="haze_visibility" min="0.01" max="100000" step="0.01" />
+            <span class="slider-value">{{haze_visibility | format_float(2)}}</span>
+          </div>
+        </div>
+        <div class="setting-row setting-row--aligned" data-tooltip="tooltip.haze_variation">
+          <span class="setting-row__label-col" data-reset-prop="haze_variation">{{label_haze_variation}}</span>
+          <div class="setting-row__control-col setting-row__control-col--slider">
+            <input type="range" class="setting-slider" data-value="haze_variation" min="0" max="100" step="1" />
+            <span class="slider-value">{{haze_variation | format_float(0)}}</span>
+          </div>
+        </div>
+        <div class="setting-row setting-row--aligned" data-if="haze_variation &gt; 0" data-tooltip="tooltip.haze_scale">
+          <span class="setting-row__label-col" data-reset-prop="haze_scale">{{label_haze_scale}}</span>
+          <div class="setting-row__control-col setting-row__control-col--slider">
+            <input type="range" class="setting-slider" data-value="haze_scale" min="25" max="300" step="1" />
+            <span class="slider-value">{{haze_scale | format_float(0)}}</span>
+          </div>
+        </div>
+        <div class="setting-row setting-row--aligned" data-if="haze_variation &gt; 0" data-tooltip="tooltip.haze_turbulence">
+          <span class="setting-row__label-col" data-reset-prop="haze_turbulence">{{label_haze_turbulence}}</span>
+          <div class="setting-row__control-col setting-row__control-col--slider">
+            <input type="range" class="setting-slider" data-value="haze_turbulence" min="0" max="100" step="1" />
+            <span class="slider-value">{{haze_turbulence | format_float(0)}}</span>
+          </div>
+        </div>
+        <div class="setting-row setting-row--aligned" data-if="haze_variation &gt; 0" data-tooltip="tooltip.haze_speed">
+          <span class="setting-row__label-col" data-reset-prop="haze_speed">{{label_haze_speed}}</span>
+          <div class="setting-row__control-col setting-row__control-col--slider">
+            <input type="range" class="setting-slider" data-value="haze_speed" min="0" max="100" step="1" />
+            <span class="slider-value">{{haze_speed | format_float(0)}}</span>
+          </div>
+        </div>
+        <div class="setting-row setting-row--aligned" data-if="haze_variation &gt; 0" data-tooltip="tooltip.haze_direction">
+          <span class="setting-row__label-col" data-reset-prop="haze_direction">{{label_haze_direction}}</span>
+          <div class="setting-row__control-col setting-row__control-col--slider">
+            <input type="range" class="setting-slider" data-value="haze_direction" min="0" max="360" step="1" />
+            <span class="slider-value">{{haze_direction | format_float(0)}}</span>
+          </div>
+        </div>
+      </div>
     </div>
     <div class="section-header text-accent" id="hdr-post-process" data-event-click="toggle_section('post_process')">
       <span class="section-arrow text-accent" id="arrow-post-process">▶</span>
@@ -733,6 +814,13 @@
           <input type="text" class="color-channel" data-value="background_color_r" />
           <input type="text" class="color-channel" data-value="background_color_g" />
           <input type="text" class="color-channel" data-value="background_color_b" />
+        </div>
+      </div>
+      <div class="color-popup-fields" data-if="editing_haze_color">
+        <div class="color-rgb-row">
+          <input type="text" class="color-channel" data-value="haze_color_r" />
+          <input type="text" class="color-channel" data-value="haze_color_g" />
+          <input type="text" class="color-channel" data-value="haze_color_b" />
         </div>
       </div>
     </div>

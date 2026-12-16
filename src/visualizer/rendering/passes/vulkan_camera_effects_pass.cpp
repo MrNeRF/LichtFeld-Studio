@@ -25,10 +25,16 @@ namespace lfs::vis {
             std::uint32_t flags;
             float render_scale;
             glm::vec2 chromatic;
+            glm::vec4 air;
+            glm::vec4 atmosphere;
+            glm::vec4 camera_rotation;
+            glm::vec4 atmosphere_origin;
         };
         static_assert(offsetof(OpticsPush, flags) == 48);
         static_assert(offsetof(OpticsPush, render_scale) == 52);
         static_assert(offsetof(OpticsPush, chromatic) == 56);
+        static_assert(offsetof(OpticsPush, air) == 64);
+        static_assert(sizeof(OpticsPush) == 128);
 
         void transitionColor(VkCommandBuffer cmd, VkImage image, VkImageLayout old_layout,
                              VkImageLayout new_layout, VkPipelineStageFlags src_stage,
@@ -159,16 +165,26 @@ namespace lfs::vis {
             rect.offset.x < 0 || rect.offset.y < 0 ||
             static_cast<std::uint64_t>(rect.offset.x) + rect.extent.width > frame.extent.width ||
             static_cast<std::uint64_t>(rect.offset.y) + rect.extent.height > frame.extent.height ||
-            (!dof.pupil_radius && !dof.chromatic.x) ||
+            (!dof.needsDepth() && dof.chromatic.x == 0.0f) ||
             !std::isfinite(dof.chromatic.x) || !std::isfinite(dof.chromatic.y) ||
-            !std::isfinite(dof.pupil_radius) || dof.pupil_radius < 0.0f)
+            !std::isfinite(dof.pupil_radius) || dof.pupil_radius < 0.0f ||
+            !std::isfinite(dof.air.w) || dof.air.w < 0.0f)
             return false;
-        if (dof.pupil_radius > 0.0f &&
-            (!(dof.focus_distance > 0.0f) || !std::isfinite(dof.focus_distance) ||
-             !(dof.focal_length_mm > 0.0f) || !std::isfinite(dof.focal_length_mm) ||
+        if (dof.air.w > 0.0f) {
+            const auto finite = [](const glm::vec4& value) {
+                return !glm::any(glm::isnan(value)) && !glm::any(glm::isinf(value));
+            };
+            if (!finite(dof.air) || !finite(dof.atmosphere) || !finite(dof.camera_rotation) ||
+                !finite(dof.atmosphere_origin) || dof.atmosphere.y == 0.0f || dof.atmosphere.z <= 0.0f)
+                return false;
+        }
+        if (dof.needsDepth() &&
+            (!(dof.focal_length_mm > 0.0f) || !std::isfinite(dof.focal_length_mm) ||
              !(dof.render_scale > 0.0f) || !std::isfinite(dof.render_scale)))
             return false;
-        const bool use_depth = dof.pupil_radius > 0.0f;
+        if (dof.pupil_radius > 0.0f && (!(dof.focus_distance > 0.0f) || !std::isfinite(dof.focus_distance)))
+            return false;
+        const bool use_depth = dof.needsDepth();
         const VkImageView hardware_depth = use_depth ? context.sceneDepthSampleView(frame) : VK_NULL_HANDLE;
         if (use_depth && hardware_depth == VK_NULL_HANDLE)
             return false;
@@ -251,7 +267,11 @@ namespace lfs::vis {
              near_plane, far_plane},
             (has_splat_depth ? 1u : 0u) | (depth.flip_y ? 2u : 0u) | (srgb ? 4u : 0u),
             dof.render_scale,
-            dof.chromatic};
+            dof.chromatic,
+            dof.air,
+            dof.atmosphere,
+            dof.camera_rotation,
+            dof.atmosphere_origin};
         const auto draw = [&](const OpticsPush& push_constants) {
             copy_scene();
             vkCmdBeginRendering(cmd, &rendering_info);
@@ -267,7 +287,14 @@ namespace lfs::vis {
                                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_DEPENDENCY_BY_REGION_BIT,
                                  1, &color_write, 0, nullptr, 0, nullptr);
         };
-        if (use_depth)
+        if (dof.air.w > 0.0f) {
+            auto atmosphere = push;
+            atmosphere.flags |= 16u;
+            atmosphere.optics.y = dof.focal_length_mm * static_cast<float>(rect.extent.height) /
+                                  rendering::SENSOR_HEIGHT_35MM;
+            draw(atmosphere);
+        }
+        if (dof.pupil_radius > 0.0f)
             draw(push);
         if (dof.chromatic.x != 0.0f) {
             auto chromatic = push;

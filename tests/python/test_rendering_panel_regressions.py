@@ -695,6 +695,25 @@ def test_selection_group_color_picker_stays_inside_panel(rendering_panel_module)
     assert popup.props["left"] == "90px"
 
 
+@pytest.mark.parametrize("eligible,haze_enabled", [(False, True), (True, False), (True, True)])
+def test_haze_picker_tracks_atmosphere_availability(rendering_panel_module, monkeypatch, eligible, haze_enabled):
+    module = rendering_panel_module
+    settings = _RenderSettingsStub(haze_enabled=True, **dict.fromkeys(module.COLOR_PROPS, (0.0, 0.0, 0.0)))
+    monkeypatch.setattr(module.lf, "get_render_settings", lambda: settings)
+    monkeypatch.setattr(module.lf, "viewport_depth_of_field_eligible", lambda: eligible)
+    panel = module.RenderingPanel()
+    panel._collapsed.add("selection")
+    panel._popup_el = _PickerPopup()
+    panel._popup_el.set_class("visible", True)
+    panel._color_edit_prop = "haze_color"
+    settings.haze_enabled = haze_enabled
+
+    assert panel.on_update(SimpleNamespace(get_element_by_id=lambda _name: None))
+    available = eligible and haze_enabled
+    assert panel._popup_el.classes["visible"] is available
+    assert panel._color_edit_prop == ("haze_color" if available else None)
+
+
 @pytest.mark.parametrize("prop,value", [("axes_size", 2.0), ("show_grid", True),
     ("mesh_shadow_resolution", "2048"), ("lod_max_splats", 0),
     ("selection_outline", False), ("selection_outline_color", [0.0, .604, .733]),

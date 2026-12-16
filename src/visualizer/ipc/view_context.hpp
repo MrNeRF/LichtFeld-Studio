@@ -76,6 +76,17 @@ namespace lfs::vis {
         }
 
         float focal_length_mm = 35.0f;
+        bool haze_enabled = false;
+        int haze_mode = 0;
+        float haze_strength = 100.0f;
+        float haze_visibility = 20.0f;
+        float haze_start = 0.0f;
+        float haze_variation = 30.0f;
+        float haze_scale = 100.0f;
+        float haze_turbulence = 45.0f;
+        float haze_direction = 0.0f;
+        float haze_speed = 0.0f;
+        std::array<float, 3> haze_color{default_haze_color.r, default_haze_color.g, default_haze_color.b};
         bool chromatic_aberration_enabled = false;
         float chromatic_shift = default_chromatic_shift;
         float chromatic_edge_bias = default_chromatic_edge_bias;

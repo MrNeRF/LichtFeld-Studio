@@ -255,7 +255,16 @@ namespace lfs::vis {
     }
 
     bool RenderingManager::viewportCameraEffectsActive(const RenderSettings& s, const SceneManager* scene) {
-        return (s.depth_of_field || hasChromaticAberration(s)) && viewportDepthOfFieldEligible(s, scene);
+        return (cameraEffectsNeedDepth(s) || hasChromaticAberration(s)) &&
+               viewportDepthOfFieldEligible(s, scene);
+    }
+
+    void RenderingManager::advanceCameraAtmosphere(const double seconds) {
+        std::lock_guard lock(settings_mutex_);
+        const double angle = glm::radians(static_cast<double>(settings_.haze_direction));
+        const double travel = seconds * settings_.haze_speed * 0.0015;
+        settings_.haze_offset_x += std::cos(angle) * travel;
+        settings_.haze_offset_z += std::sin(angle) * travel;
     }
 
     void RenderingManager::bindViewportInteropParams(VulkanViewportPassParams& params,
@@ -468,7 +477,7 @@ namespace lfs::vis {
         // The viewport can use the HiGS macro-tile replay for interactive DOF.
         // Still exports need the same full-resolution depth as explicit depth captures.
         const bool capture_exact_depth = context.offscreen_capture &&
-                                         context.settings.depth_of_field &&
+                                         cameraEffectsNeedDepth(context.settings) &&
                                          !rendering::isGutBackend(rendering::normalizeViewerRasterBackend(
                                              context.settings.raster_backend, context.settings.gut));
         struct DepthCaptureGuard {
@@ -828,9 +837,9 @@ namespace lfs::vis {
             } else {
                 projection_settings.orthographic = false;
             }
-            updateSettings(projection_settings);
+            applySettings(projection_settings, DirtyFlag::ALL, true);
         } else {
-            updateSettings(new_settings);
+            applySettings(new_settings, DirtyFlag::ALL, true);
         }
         return {};
     }
@@ -980,8 +989,12 @@ namespace lfs::vis {
         updateSettings(new_settings, DirtyFlag::ALL);
     }
 
-    void RenderingManager::updateSettings(const RenderSettings& new_settings,
-                                          const DirtyMask dirty_flags) {
+    void RenderingManager::updateSettings(const RenderSettings& new_settings, const DirtyMask dirty_flags) {
+        applySettings(new_settings, dirty_flags, false);
+    }
+
+    void RenderingManager::applySettings(const RenderSettings& new_settings, const DirtyMask dirty_flags,
+                                         const bool preserve_atmosphere_phase) {
         RenderSettings sanitized_settings = new_settings;
         // Restored settings retain panorama's rendering priority. Input must
         // use that same projection even when an older project saved both flags.
@@ -1052,7 +1065,31 @@ namespace lfs::vis {
                 environment_map_path_ =
                     std::make_shared<const std::filesystem::path>(sanitized_settings.environment_map_path);
             }
+            // Edits can carry an older snapshot than the rendered frame. Keep
+            // live wind displacement in scene units when changing the range.
+            const glm::dvec2 wind_displacement =
+                glm::dvec2(settings_.haze_offset_x, settings_.haze_offset_z) *
+                static_cast<double>(settings_.haze_visibility);
             settings_ = sanitized_settings;
+            settings_.haze_mode = std::clamp(settings_.haze_mode, 0, 1);
+            settings_.haze_strength = lens_value(settings_.haze_strength, 100.0f, 0.0f, 100.0f);
+            settings_.haze_visibility = lens_value(settings_.haze_visibility, 20.0f, 0.01f, 100000.0f);
+            if (preserve_atmosphere_phase) {
+                settings_.haze_offset_x = wind_displacement.x / settings_.haze_visibility;
+                settings_.haze_offset_z = wind_displacement.y / settings_.haze_visibility;
+            }
+            for (double* offset : {&settings_.haze_offset_x, &settings_.haze_offset_z}) {
+                if (!std::isfinite(*offset) || std::abs(*offset) > 1.0e6)
+                    *offset = 0.0;
+            }
+            settings_.haze_start = lens_value(settings_.haze_start, 0.0f, 0.0f, 100000.0f);
+            settings_.haze_variation = lens_value(settings_.haze_variation, 30.0f, 0.0f, 100.0f);
+            settings_.haze_scale = lens_value(settings_.haze_scale, 100.0f, 25.0f, 300.0f);
+            settings_.haze_turbulence = lens_value(settings_.haze_turbulence, 45.0f, 0.0f, 100.0f);
+            settings_.haze_direction = lens_value(settings_.haze_direction, 0.0f, 0.0f, 360.0f);
+            settings_.haze_speed = lens_value(settings_.haze_speed, 0.0f, 0.0f, 100.0f);
+            for (int i = 0; i < 3; ++i)
+                settings_.haze_color[i] = lens_value(settings_.haze_color[i], default_haze_color[i], 0.0f, 1.0f);
             settings_.chromatic_shift = std::isfinite(settings_.chromatic_shift)
                                             ? std::clamp(settings_.chromatic_shift, 0.0f, max_chromatic_shift)
                                             : default_chromatic_shift;

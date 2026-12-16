@@ -744,6 +744,8 @@ namespace lfs::vis {
         std::unique_ptr<ViewportInteropService> offscreen_interop_;
         DemandToken gui_animation_demand_;
         DemandToken python_animation_demand_;
+        DemandToken atmosphere_animation_demand_;
+        std::optional<FrameClock::time_point> last_atmosphere_present_;
         std::unique_ptr<SceneManager> scene_manager_;
         // Reads the scene; declared after it so it is destroyed first.
         std::unique_ptr<shaders::ShaderService> shader_service_;

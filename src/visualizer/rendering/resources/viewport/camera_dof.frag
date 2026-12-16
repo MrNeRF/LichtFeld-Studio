@@ -13,9 +13,13 @@ layout(push_constant) uniform Optics {
     ivec2 extent;
     vec4 depth_uv;
     vec4 optics; // inverse focus, pupil radius times focal length in pixels, near, far
-    uint flags; // bit 0: linear splat depth available, bit 1: flip depth Y, bit 2: sRGB attachment, bit 3: chromatic pass
+    uint flags; // bit 0: linear splat depth available, bit 1: flip depth Y, bit 2: sRGB attachment, bit 3: chromatic pass, bit 4: atmosphere pass
     float render_scale;
     vec2 chromatic;
+    vec4 air; // Display color and strength.
+    vec4 atmosphere; // Clear distance, signed reciprocal range, bank scale, turbulence.
+    vec4 camera_rotation;
+    vec4 atmosphere_origin; // Camera position relative to the wind, in range units; variation.
 } pc;
 
 ivec2 valid_pixel(ivec2 p) {
@@ -94,9 +98,79 @@ vec3 lateral_chromatic_aberration(ivec2 pixel, vec3 color) {
     return color;
 }
 
+float bank_hash(vec3 p) {
+    p = fract(p * vec3(0.1031, 0.11369, 0.13787));
+    p += dot(p, p.yzx + 19.19);
+    return fract((p.x + p.y) * p.z);
+}
+
+float bank_noise(vec3 p) {
+    vec3 cell = floor(p);
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    vec4 a = vec4(bank_hash(cell), bank_hash(cell + vec3(0, 1, 0)),
+                  bank_hash(cell + vec3(0, 0, 1)), bank_hash(cell + vec3(0, 1, 1)));
+    vec4 b = vec4(bank_hash(cell + vec3(1, 0, 0)), bank_hash(cell + vec3(1, 1, 0)),
+                  bank_hash(cell + vec3(1, 0, 1)), bank_hash(cell + vec3(1, 1, 1)));
+    vec4 x = mix(a, b, f.x);
+    return mix(mix(x.x, x.y, f.y), mix(x.z, x.w, f.y), f.z);
+}
+
+vec3 camera_atmosphere(ivec2 pixel, vec3 color) {
+    vec2 offset = (vec2(pixel) + 0.5 - 0.5 * vec2(pc.extent)) / pc.optics.y;
+    vec3 eye_ray = normalize(vec3(offset.x, -offset.y, -1.0));
+    float q = reciprocal_depth(pixel);
+    // A background ray spans the whole bank and reaches full opacity.
+    bool background = q <= 0.0;
+    float path = background ? 1.0
+                            : max(1.0 / (q * abs(eye_ray.z)) - pc.atmosphere.x, 0.0) * abs(pc.atmosphere.y);
+    if (path <= 0.0)
+        return color;
+
+    float optical = path;
+    float airlight = 1.0;
+    if (pc.atmosphere_origin.w > 0.0) {
+        vec3 axis = pc.camera_rotation.xyz;
+        vec3 ray = eye_ray + 2.0 * cross(axis, cross(axis, eye_ray) + pc.camera_rotation.w * eye_ray);
+        float frequency = 3.2 / pc.atmosphere.z;
+        float start = pc.atmosphere.x * abs(pc.atmosphere.y);
+        vec3 origin = (pc.atmosphere_origin.xyz + ray * start) * frequency;
+        float span = min(path, 1.0);
+        vec4 density;
+        // A fixed density profile belongs to the camera ray, not to the hit.
+        // Its integral increases continuously as the visible depth changes.
+        for (int i = 0; i < 4; ++i) {
+            float t = (float(i) + 0.5) * 0.25;
+            vec3 p = origin + ray * (t * frequency);
+            float footprint = (start + t) * frequency * pc.render_scale / pc.optics.y;
+            float detail = pc.atmosphere.w * (1.0 - smoothstep(0.12, 0.45, footprint));
+            float bank = bank_noise(p) + detail * 0.45 * (bank_noise(p * 2.07) - 0.5);
+            bank = mix(smoothstep(0.22, 0.82, bank), 0.5, smoothstep(0.12, 0.65, footprint));
+            density[i] = mix(1.0, 0.22 + 1.9 * bank, pc.atmosphere_origin.w);
+        }
+        // Integral of a cubic Bezier with positive density control points.
+        vec4 integral = vec4(density.x, 1.5 * (density.y - density.x),
+                             density.x - 2.0 * density.y + density.z,
+                             0.25 * (density.w - density.x + 3.0 * (density.y - density.z)));
+        optical = span * (integral.x + span * (integral.y + span * (integral.z + span * integral.w))) +
+                  path - span;
+        // Keep a subtle structure in airlight even behind an opaque bank.
+        float cover = dot(density, vec4(0.22, 0.42, 0.26, 0.10));
+        airlight -= 0.15 * pc.atmosphere_origin.w * (1.0 - smoothstep(0.4, 1.45, cover));
+    }
+    if (pc.atmosphere.y < 0.0)
+        optical *= path;
+    float opacity = background ? pc.air.a : pc.air.a * (1.0 - exp(-3.912023 * optical));
+    return to_display(mix(to_light(color), pow(max(pc.air.rgb, vec3(0.0)), vec3(2.2)) * airlight, opacity));
+}
+
 void main() {
     ivec2 p = ivec2(gl_FragCoord.xy) - pc.origin;
     vec4 center = texelFetch(scene_color, p, 0);
+    if ((pc.flags & 16u) != 0u) {
+        FragColor = vec4(camera_atmosphere(p, center.rgb), center.a);
+        return;
+    }
     if ((pc.flags & 8u) != 0u) {
         FragColor = vec4(lateral_chromatic_aberration(p, center.rgb), center.a);
         return;

@@ -23,6 +23,12 @@ namespace lfs::vis {
         float far_plane = 0.0f;
         float render_scale = 1.0f;
         glm::vec2 chromatic{0.0f};
+        glm::vec4 air{0.0f};
+        glm::vec4 atmosphere{0.0f};
+        glm::vec4 camera_rotation{0.0f};
+        glm::vec4 atmosphere_origin{0.0f};
+
+        [[nodiscard]] bool needsDepth() const { return pupil_radius > 0.0f || air.w > 0.0f; }
     };
 
     // Optional post-process over the composed scene. It owns only its copied
