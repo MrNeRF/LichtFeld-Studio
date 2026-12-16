@@ -1847,6 +1847,13 @@ TEST(MetricsEvaluatorJson, WritesTheTrainingConfigAndPerImageMetricsNextToTheCsv
     EXPECT_GT(close.at("evaluations")[1].at("psnr").get<float>(),
               far_metrics.at("evaluations")[1].at("psnr").get<float>() + 10.0f);
 
+    auto report_only_params = make_eval_params(tmp / "report_only");
+    std::filesystem::create_directories(report_only_params.dataset.output_path);
+    MetricsEvaluator report_only_evaluator(report_only_params, /*defer_reporter=*/true);
+    EXPECT_FALSE(std::filesystem::exists(report_only_params.dataset.output_path / "metrics.csv"));
+    report_only_evaluator.save_report();
+    EXPECT_TRUE(std::filesystem::exists(report_only_params.dataset.output_path / "metrics_report.txt"));
+
     std::filesystem::remove_all(tmp);
 }
 

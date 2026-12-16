@@ -2445,8 +2445,11 @@ namespace lfs::training {
         }
         if (evaluated_images == 0) {
             LOG_WARN("Eval: no images were successfully evaluated at iteration {}", iteration);
-            if (_reporter && source.report_scores)
-                _reporter->write_view_evaluations(result, evaluated_split());
+            if (source.report_scores) {
+                ensure_reporter();
+                if (_reporter)
+                    _reporter->write_view_evaluations(result, evaluated_split());
+            }
             return result;
         }
 

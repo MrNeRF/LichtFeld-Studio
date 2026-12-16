@@ -57,6 +57,7 @@ namespace lfs::vis {
             const std::filesystem::path& output_path = {});
         void startStartupCheckpoint(const std::filesystem::path& checkpoint_path);
         std::optional<lfs::Status> pollStartupCheckpoint(bool session_empty);
+        void cancelStartupCheckpoint();
         void discardStartupCheckpoint();
         void addSplatFileToScene(const std::filesystem::path& path);
         [[nodiscard]] bool clearScene();

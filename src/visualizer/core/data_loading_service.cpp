@@ -709,8 +709,7 @@ namespace lfs::vis {
                     }
                     // Store the result before the registry publishes CompletionPending.
                     jobs.finishWork(job->handle, stop.stop_requested(), std::move(error));
-                    if (auto* const window = viewer->getWindowManager())
-                        window->wakeEventLoop();
+                    WindowManager::wakeEventLoop();
                 });
         } catch (const std::exception& e) {
             jobs.failed(job->handle, e.what());
@@ -766,6 +765,13 @@ namespace lfs::vis {
             LOG_ERROR("Could not commit startup checkpoint: {}", e.what());
             return fail(lfs::ErrorCode::Internal, e.what());
         }
+    }
+
+    void DataLoadingService::cancelStartupCheckpoint() {
+        if (!startup_checkpoint_)
+            return;
+        viewer_->jobs().requestCancel(startup_checkpoint_->handle);
+        startup_checkpoint_->worker.request_stop();
     }
 
     void DataLoadingService::discardStartupCheckpoint() {

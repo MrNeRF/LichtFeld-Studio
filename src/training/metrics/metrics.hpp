@@ -525,7 +525,8 @@ namespace lfs::training {
                                    std::function<bool()> on_view_boundary = {});
 
         // Save final report
-        void save_report() const {
+        void save_report() {
+            ensure_reporter();
             if (_reporter)
                 _reporter->save_report();
         }
