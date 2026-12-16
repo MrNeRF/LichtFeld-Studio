@@ -130,7 +130,7 @@ class SlamHandoffMixin:
         slam_target = self.resolved_slam_path or self.capture_path
         start_kwargs: dict[str, Any] = {
             "fps": float(getattr(self, "slam_fps", 30.0) or 30.0),
-            "save_camera_images": True,
+            "save_camera_images": not self.metadata.get("equirectangular_tracking", False),
             "capture_masks": mask_spec,
             "bulk_publish_interval": SLAM_BULK_PUBLISH_INTERVAL_S,
         }
