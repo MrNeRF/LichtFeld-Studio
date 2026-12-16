@@ -1329,6 +1329,7 @@ namespace lfs::slam {
             options.resolveDepthDefaults();
             applyTrackingBudget(options);
             const bool panorama = panorama_clip.has_value();
+            state.equirectangular = panorama;
             if (!panorama && (raw_rig_opts.sensors.size() < 2 || clip_paths.size() < raw_rig_opts.sensors.size()))
                 throw std::invalid_argument("Multi-camera rigid rig requires one video stream per calibrated sensor");
 

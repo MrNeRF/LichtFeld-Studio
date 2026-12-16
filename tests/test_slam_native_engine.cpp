@@ -648,6 +648,33 @@ TEST(RigVideo, PackedMp4DecodesAndSeeksBothLensesTogether) {
             EXPECT_THROW(readMultiVideoMetadata({root / "horizontal.mp4", path}, CameraVendor::Auto), std::invalid_argument);
             EXPECT_THROW(CaptureSource::open(path, PackedFisheyeSource{PackedFisheyeLayout::SideBySide}),
                          std::invalid_argument);
+
+            Snapshot panorama;
+            panorama.equirectangular = true;
+            panorama.lens_count = 6;
+            panorama.source_video_paths = {path};
+            CameraSample face;
+            face.id = 1;
+            face.video_stream_index = 0;
+            face.colmap_model_id = 1;
+            face.colmap_width = face.colmap_height = lens_size;
+            face.colmap_params = {16., 16., 15.5, 15.5};
+            face.source_image_path = root / "face.jpg";
+            const auto face_rgb = lfs::core::Tensor::zeros(
+                {lens_size, lens_size, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+            lfs::core::save_image_u8(face.source_image_path, face_rgb, 95);
+            panorama.cameras.push_back(face);
+            face.id = 2;
+            face.lens_index = 1;
+            face.source_image_path.clear();
+            panorama.cameras.push_back(face);
+
+            const auto export_dir = root / "incomplete-panorama";
+            const auto cache_dir = root / "incomplete-panorama-cache";
+            EXPECT_THROW(exportColmapDataset(panorama, export_dir), std::runtime_error);
+            EXPECT_THROW((void)buildLoadedSceneFromSnapshot(panorama, cache_dir), std::runtime_error);
+            EXPECT_FALSE(lfs::core::native_fs::exists(export_dir));
+            EXPECT_FALSE(lfs::core::native_fs::exists(cache_dir));
             continue;
         }
         EXPECT_FALSE(readRecordingMetadata(path, CameraVendor::Auto).report.value("equirectangular_tracking", false));
