@@ -1666,6 +1666,8 @@ namespace lfs::slam {
                         cs.source_mask_path = smeta->source_mask_path;
                         cs.source_pts = smeta->source_pts;
                         cs.source_local_timestamp = smeta->source_local_timestamp;
+                        if (panorama)
+                            cs.source_frame_index = smeta->source_frame_index;
                         cs.source_image_width = target_w;
                         cs.source_image_height = target_h;
                         if (smeta->valid_mask.is_valid())
@@ -1713,7 +1715,7 @@ namespace lfs::slam {
 
                 state.trajectory.clear();
                 state.trajectory.reserve(map.trajectory.size());
-                if (force_publish) {
+                if (force_publish && !panorama) {
                     state.tracked_rig_cameras.clear();
                     state.tracked_rig_cameras.reserve(map.trajectory.size() * n_cams);
                 }
@@ -1740,7 +1742,7 @@ namespace lfs::slam {
                     tc.center = {c.x(), c.y(), c.z()};
                     state.trajectory.push_back(std::move(tc));
 
-                    if (force_publish) {
+                    if (force_publish && !panorama) {
                         const auto kfit = kf_by_frame.find(rec.frame_id);
                         const auto kf = (kfit != kf_by_frame.end()) ? kfit->second : nullptr;
                         const auto kf_meta_it = kf ? saved_kf_meta.find(rec.frame_id) : saved_kf_meta.end();
@@ -3475,7 +3477,7 @@ namespace lfs::slam {
             const auto& packed_path = options.videos.empty() ? options.video : options.videos.front();
             if (options.videos.size() > 1 || !core::native_fs::is_regular_file(packed_path))
                 throw std::invalid_argument(LOC("capture.packed_bad_source"));
-        } else {
+        } else if (!options.assume_equirectangular) {
             multi_rig = resolveMultiCameraRigCalibration(
                 options.calibration, options.videos.empty() ? std::vector{options.video} : options.videos, &positional_rig);
             if (multi_rig && (options.range.in_time > 0.0 || options.range.out_time >= 0.0 || !options.range.excluded_spans.empty()))

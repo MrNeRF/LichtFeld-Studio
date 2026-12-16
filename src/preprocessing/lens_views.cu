@@ -134,11 +134,11 @@ namespace lfs::preprocessing {
                 (panorama || (sx >= 0.0f && sx <= width - 1.0f)) && sy >= 0.0f && sy <= height - 1.0f) {
                 // Longitude is periodic. Interpolate across the two outer columns.
                 const int x_floor = static_cast<int>(floorf(sx));
-                const int x0 = panorama ? (x_floor + width) % width : min(x_floor, width - 1);
+                const int x0 = panorama ? (x_floor + width) % width : min(static_cast<int>(sx), width - 2 > 0 ? width - 2 : 0);
                 const int y0 = min(static_cast<int>(sy), height - 2 > 0 ? height - 2 : 0);
                 const int x1 = panorama ? (x0 + 1) % width : min(x0 + 1, width - 1);
                 const int y1 = min(y0 + 1, height - 1);
-                const float fx = sx - x_floor;
+                const float fx = sx - (panorama ? x_floor : x0);
                 const float fy = sy - y0;
                 const int near_x = fx < 0.5f ? x0 : x1;
                 const int near_y = fy < 0.5f ? y0 : y1;

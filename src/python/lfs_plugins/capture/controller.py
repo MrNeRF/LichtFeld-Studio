@@ -384,8 +384,15 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def can_edit_videos(self) -> bool:
         return (self.source_kind == "video" and self.slam_phase in ("ready", "stopped", "error")
-                and not self.metadata.get("packed_fisheye_layout")
+                and not self._append_video_error()
                 and not self.source_change_blocked())
+
+    def _append_video_error(self) -> str:
+        if self.metadata.get("packed_fisheye_layout"):
+            return "capture.packed_append_blocked"
+        if self.metadata.get("equirectangular_tracking"):
+            return "capture.err_panorama_source"
+        return ""
 
     def add_videos(self) -> None:
         if self.can_edit_videos():
@@ -417,7 +424,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def append_videos(self, picked: Sequence[str]) -> None:
         if not self.can_edit_videos():
-            self.error = lf.ui.tr("capture.err_source_busy")
+            self.error = lf.ui.tr(self._append_video_error() or "capture.err_source_busy")
             self.touch()
             return
         existing = self._ordered_clip_paths()
@@ -820,8 +827,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         def accept(bundle=None):
             if (bundle and bundle["videos"] and bundle["is_clean_slam_drop"] and
                     not (bundle["mcap"] or bundle["image_sequences"] or bundle["calibration"] or bundle["masks"])):
-                if self.metadata.get("packed_fisheye_layout"):
-                    self.error = lf.ui.tr("capture.packed_append_blocked")
+                if append_error := self._append_video_error():
+                    self.error = lf.ui.tr(append_error)
                     self.touch()
                     return
                 self.append_videos(bundle["videos"])
@@ -843,19 +850,20 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 )
 
         if append_videos and has_primary and not (auto_start or calibration_path or mask_paths):
-            can_probe_packed = (
+            append_error = self._append_video_error()
+            can_probe_single_source = (
                 self.source_kind == "video" and self.slam_phase in ("ready", "stopped", "error")
-                and bool(self.metadata.get("packed_fisheye_layout"))
+                and bool(append_error)
                 and not self.source_change_blocked()
             )
-            if self.can_edit_videos() or can_probe_packed:
+            if self.can_edit_videos() or can_probe_single_source:
                 classify_fn = getattr(getattr(lf, "slam", None), "classify_capture_drop", None)
                 if callable(classify_fn):
                     candidates = [paths] if isinstance(paths, str) else list(paths)
                     self._probe_source_folder(classify_fn, candidates, accept)
                     return
-                if can_probe_packed:
-                    self.error = lf.ui.tr("capture.packed_append_blocked")
+                if can_probe_single_source:
+                    self.error = lf.ui.tr(append_error)
                     self.touch()
                     return
         accept()
