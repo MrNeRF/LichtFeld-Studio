@@ -1301,6 +1301,64 @@ TEST(SlamCapturePath, DiscoversFlatAndSubdirAndWrapperMultiVideoFolders) {
     fs::remove_all(root);
 }
 
+TEST(SlamCapturePath, PlainVideoOnlyBundleClassification) {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_slam_plain_video_bundle_test";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code rm_ec;
+            fs::remove_all(dir, rm_ec);
+        }
+    } cleanup{root};
+
+    // 1. Folder with a single plain video -> plain-video-only bundle.
+    const auto single_dir = root / "single";
+    fs::create_directories(single_dir);
+    std::ofstream(single_dir / "clip_1.mp4", std::ios::binary) << "ftypmp42";
+    const auto single_bundle = lfs::core::classify_slam_capture_drop({single_dir});
+    EXPECT_TRUE(single_bundle.is_plain_video_only());
+    ASSERT_EQ(single_bundle.videos.size(), 1u);
+
+    // 2. Folder with multiple plain videos -> plain-video-only bundle in natural order.
+    const auto multi_dir = root / "multi";
+    fs::create_directories(multi_dir);
+    std::ofstream(multi_dir / "clip_10.MOV", std::ios::binary) << "ftypqt  ";
+    std::ofstream(multi_dir / "clip_2.mp4", std::ios::binary) << "ftypmp42";
+    const auto multi_bundle = lfs::core::classify_slam_capture_drop({multi_dir});
+    EXPECT_TRUE(multi_bundle.is_plain_video_only());
+    ASSERT_EQ(multi_bundle.videos.size(), 2u);
+    EXPECT_EQ(multi_bundle.videos[0].filename(), "clip_2.mp4");
+    EXPECT_EQ(multi_bundle.videos[1].filename(), "clip_10.MOV");
+
+    // 3. Rig videos (.insv/.osv) are never plain-video-only.
+    const auto rig_dir = root / "rig";
+    fs::create_directories(rig_dir);
+    std::ofstream(rig_dir / "VID_1.insv", std::ios::binary) << "ftypmp42";
+    EXPECT_FALSE(lfs::core::classify_slam_capture_drop({rig_dir}).is_plain_video_only());
+
+    // 4. Plain videos + auxiliary calibration JSON or masks/ are not plain-video-only.
+    const auto cal_dir = root / "with_cal";
+    fs::create_directories(cal_dir);
+    std::ofstream(cal_dir / "clip.mp4", std::ios::binary) << "ftypmp42";
+    std::ofstream(cal_dir / "calibration.json") << R"({"projection_model":"OPENCV","width":1920,"height":1080,"fx":1000})";
+    EXPECT_FALSE(lfs::core::classify_slam_capture_drop({cal_dir}).is_plain_video_only());
+
+    const auto mask_dir = root / "with_masks";
+    fs::create_directories(mask_dir / "masks");
+    std::ofstream(mask_dir / "clip.mp4", std::ios::binary) << "ftypmp42";
+    std::ofstream(mask_dir / "masks" / "mask_0001.png", std::ios::binary) << "\x89PNG";
+    EXPECT_FALSE(lfs::core::classify_slam_capture_drop({mask_dir}).is_plain_video_only());
+
+    // 5. Mixed drop with unhandled non-SLAM item is not plain-video-only.
+    const auto splat = root / "scene.ply";
+    std::ofstream(splat) << "ply\n";
+    EXPECT_FALSE(lfs::core::classify_slam_capture_drop({multi_dir, splat}).is_plain_video_only());
+}
+
 TEST(SlamColmapExport, MultiVideoPerSampleSourcesAndDistinctCameras) {
     namespace fs = std::filesystem;
     using namespace lfs::slam;

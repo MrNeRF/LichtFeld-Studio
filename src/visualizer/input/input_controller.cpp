@@ -3416,6 +3416,8 @@ namespace lfs::vis {
 
         if (paths.size() == 1) {
             const std::filesystem::path dropped_path = lfs::core::utf8_to_path(paths.front());
+            std::error_code dir_ec;
+            const bool dropped_is_dir = lfs::core::native_fs::is_directory(dropped_path, dir_ec) && !dir_ec;
             auto extension = lfs::core::path_to_utf8(dropped_path.extension());
             std::ranges::transform(
                 extension, extension.begin(),
@@ -3423,7 +3425,7 @@ namespace lfs::vis {
                     return static_cast<char>(
                         std::tolower(character));
                 });
-            if (extension == ".licht") {
+            if (!dropped_is_dir && extension == ".licht") {
                 auto& panels = gui::PanelRegistry::instance();
                 if (panels.is_panel_enabled("lfs.asset_manager")) {
                     if (const auto panel = panels.get_panel_instance("lfs.asset_manager");
@@ -3443,13 +3445,13 @@ namespace lfs::vis {
                         dropped_path.filename()));
                 return;
             }
-            if (extension == ".mcap" || extension == ".insv" || extension == ".osv") {
+            if (!dropped_is_dir && (extension == ".mcap" || extension == ".insv" || extension == ".osv")) {
                 cmd::OpenSlamCapture{.path = dropped_path}.emit();
                 LOG_INFO("Opening SLAM capture via drag-and-drop: {}",
                          lfs::core::path_to_utf8(dropped_path.filename()));
                 return;
             }
-            if (lfs::io::video::is_supported_video_extension(extension)) {
+            if (!dropped_is_dir && lfs::io::video::is_supported_video_extension(extension)) {
                 if (gui::PanelRegistry::instance().is_panel_enabled("lfs.slam")) {
                     cmd::OpenSlamCapture{.path = dropped_path}.emit();
                     LOG_INFO("Opening video in Camera Tracking via drag-and-drop: {}",
@@ -3467,23 +3469,12 @@ namespace lfs::vis {
 
             auto bundle = lfs::core::classify_slam_capture_drop(dropped_paths);
             if (bundle.is_clean_slam_drop()) {
-                const bool all_plain_videos =
-                    !bundle.videos.empty() &&
-                    bundle.mcap_paths.empty() &&
-                    bundle.image_sequence_dirs.empty() &&
-                    !bundle.has_auxiliary_slam_inputs() &&
-                    std::ranges::all_of(dropped_paths, [](const std::filesystem::path& p) {
-                        std::error_code ec;
-                        if (lfs::core::native_fs::is_directory(p, ec))
-                            return false;
-                        return lfs::io::video::is_supported_video_extension(
-                            lfs::core::path_to_utf8(p.extension()));
-                    });
-                if (all_plain_videos && !gui::PanelRegistry::instance().is_panel_enabled("lfs.slam")) {
+                if (bundle.is_plain_video_only() &&
+                    !gui::PanelRegistry::instance().is_panel_enabled("lfs.slam")) {
                     const auto primary = bundle.videos.front();
                     cmd::ChooseVideoDropAction{
                         .path = primary,
-                        .paths = std::move(bundle.videos)}
+                        .paths = bundle.videos.size() > 1 ? std::move(bundle.videos) : std::vector<std::filesystem::path>{}}
                         .emit();
                     return;
                 }
@@ -3607,7 +3598,24 @@ namespace lfs::vis {
                         splat_files.push_back(filepath);
                         LOG_DEBUG("Detected SOG directory: {}", lfs::core::path_to_utf8(filepath));
                     } else if (const auto slam_capture = lfs::core::resolve_slam_capture_path(filepath)) {
+                        if (paths.size() > 1) {
+                            skipped_files.push_back(path_str);
+                            skipped_video_or_project = true;
+                            continue;
+                        }
                         auto bundle = lfs::core::classify_slam_capture_drop({filepath});
+                        if (bundle.is_plain_video_only() &&
+                            !gui::PanelRegistry::instance().is_panel_enabled("lfs.slam")) {
+                            const auto primary = bundle.videos.front();
+                            const size_t video_count = bundle.videos.size();
+                            cmd::ChooseVideoDropAction{
+                                .path = primary,
+                                .paths = video_count > 1 ? std::move(bundle.videos) : std::vector<std::filesystem::path>{}}
+                                .emit();
+                            LOG_INFO("Offering video drop action for {} video(s) in folder: {}",
+                                     video_count, lfs::core::path_to_utf8(filepath));
+                            continue;
+                        }
                         cmd::OpenSlamCapture{
                             .path = *slam_capture,
                             .paths = bundle.videos.size() > 1 ? std::move(bundle.videos) : std::vector<std::filesystem::path>{},
