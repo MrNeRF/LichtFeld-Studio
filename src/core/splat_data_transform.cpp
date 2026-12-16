@@ -32,21 +32,79 @@ namespace lfs::core {
 
     namespace {
 
+        constexpr bool kDefaultHostPercentileBounds =
+#if defined(_WIN32) && defined(LFS_BUILD_CUDA_PTX_ONLY)
+            true;
+#else
+            false;
+#endif
+
+        constexpr bool use_host_percentile_cuda(const BoundsBackend backend) {
+            return backend == BoundsBackend::Host ||
+                   (backend == BoundsBackend::Auto && kDefaultHostPercentileBounds);
+        }
+
+        Tensor download_percentile_sample(const Tensor& means, const size_t step, const size_t samples) {
+            if (step == 1 && means.stride(1) == 1 && means.stride(0) == 3 &&
+                samples == static_cast<size_t>(means.size(0))) {
+                return means.to_pageable_host();
+            }
+            constexpr size_t row_bytes = 3 * sizeof(float);
+            const auto* source = means.ptr<float>();
+            const auto stream = prepare_inputs_for_stream({&means}, nullptr);
+            const auto rows_to_copy = means.stride(0) == 0 ? 1 : samples;
+            auto host = Tensor::empty_pageable_host({rows_to_copy, 3}, DataType::Float32);
+            auto* destination = host.ptr<float>();
+            if (means.stride(1) == 1 && means.stride(0) >= 3) {
+                LFS_CUDA_CHECK(cudaMemcpy2DAsync(destination, row_bytes, source,
+                                                 step * means.stride(0) * sizeof(float), row_bytes, rows_to_copy,
+                                                 cudaMemcpyDeviceToHost, stream));
+            } else {
+                // Views can have strided columns or a broadcast row. Copy their
+                // values directly without launching a device gather.
+                const auto pitch = std::max<size_t>(1, step * means.stride(0)) * sizeof(float);
+                for (size_t axis = 0; axis < 3; ++axis) {
+                    LFS_CUDA_CHECK(cudaMemcpy2DAsync(destination + axis, row_bytes,
+                                                     source + axis * means.stride(1), pitch,
+                                                     sizeof(float), rows_to_copy, cudaMemcpyDeviceToHost, stream));
+                }
+            }
+            means.record_stream(stream);
+            LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (rows_to_copy != samples) {
+                auto expanded = Tensor::empty_pageable_host({samples, 3}, DataType::Float32);
+                auto* out = expanded.ptr<float>();
+                for (size_t row = 0; row < samples; ++row) {
+                    out[row * 3] = destination[0];
+                    out[row * 3 + 1] = destination[1];
+                    out[row * 3 + 2] = destination[2];
+                }
+                return expanded;
+            }
+            return host;
+        }
+
         // Bounds between the 1st and 99th percentile of every axis of [N, 3] positions.
-        // Clouds up to 512K points use exact order statistics; larger clouds use a uniform
-        // 262K-point stride sample so bounds computation stays ~1-2 ms even at 50M points.
-        void percentile_bounds(const Tensor& means, glm::vec3& min_bounds, glm::vec3& max_bounds, const float padding) {
+        // Clouds up to 512K points use exact order statistics; larger clouds use a
+        // uniform stride sample to bound transfer size and selection cost.
+        bool percentile_bounds(const Tensor& means, glm::vec3& min_bounds, glm::vec3& max_bounds, const float padding,
+                               const bool prefer_host_cuda, const Tensor* deleted_mask = nullptr) {
             LFS_ASSERT(means.ndim() == 2 && means.size(1) == 3 && means.dtype() == DataType::Float32);
             constexpr int64_t kExactPercentileLimit = 524288;
             constexpr int64_t kTargetPercentileSamples = 262144;
-            const int64_t n = means.size(0);
+            const int64_t rows = means.size(0);
+            const auto* const deleted = deleted_mask ? deleted_mask->ptr<uint8_t>() : nullptr;
+            const int64_t n = deleted ? std::count(deleted, deleted + rows, uint8_t{0}) : rows;
+            if (n == 0)
+                return false;
             const int64_t step = (n > kExactPercentileLimit) ? (n / kTargetPercentileSamples) : 1;
 
-            if (means.device() == Device::CUDA) {
+            const int64_t sn = (n + step - 1) / step;
+            const bool on_cuda = means.device() == Device::CUDA;
+            if (on_cuda && !prefer_host_cuda) {
                 const Tensor sampled =
                     step > 1 ? means.slice(0, 0, static_cast<size_t>(n), static_cast<size_t>(step)).contiguous()
                              : means;
-                const int64_t sn = sampled.size(0);
                 const int64_t lo = sn / 100;
                 const int64_t hi = sn - 1 - lo;
                 for (int i = 0; i < 3; ++i) {
@@ -54,30 +112,56 @@ namespace lfs::core {
                     min_bounds[i] = sorted[lo].item() - padding;
                     max_bounds[i] = sorted[hi].item() + padding;
                 }
-                return;
+                return true;
             }
-            const auto host = means.is_contiguous() ? means : means.contiguous();
+            // Bound the transfer and avoid a first-use GPU sort when host selection is active.
+            const Tensor host = on_cuda ? download_percentile_sample(means, step, sn)
+                                        : (means.is_contiguous() ? means : means.contiguous());
+            const int64_t host_step = on_cuda ? 1 : step;
             const float* const data = host.ptr<float>();
-            const int64_t sn = (n + step - 1) / step;
-            const int64_t lo = sn / 100;
-            const int64_t hi = sn - 1 - lo;
-            // NaN orders last so the comparison stays a strict weak ordering.
-            const auto less = [](const float a, const float b) { return a < b || (!std::isnan(a) && std::isnan(b)); };
             std::array<std::vector<float>, 3> columns;
             for (auto& column : columns)
-                column.resize(static_cast<size_t>(sn));
+                column.reserve(static_cast<size_t>(sn));
+            const auto append_finite = [&](const float* xyz) {
+                if (!std::isfinite(xyz[0]) || !std::isfinite(xyz[1]) || !std::isfinite(xyz[2]))
+                    return;
+                for (size_t axis = 0; axis < 3; ++axis)
+                    columns[axis].push_back(xyz[axis]);
+            };
+            if (deleted) {
+                // Sample by visible row index, preserving the order of the
+                // original gather without allocating a dense copy of the scene.
+                int64_t until_sample = 0;
+                for (int64_t row = 0; row < rows; ++row) {
+                    if (deleted[row])
+                        continue;
+                    if (until_sample == 0) {
+                        append_finite(data + row * 3);
+                        until_sample = step;
+                    }
+                    --until_sample;
+                }
+            } else {
+                for (int64_t sample = 0; sample < sn; ++sample)
+                    append_finite(data + sample * host_step * 3);
+            }
+            const auto count = columns.front().size();
+            if (count == 0)
+                return false;
+            const auto lo = n > 100 ? count / 100 : 0;
+            const auto hi = count - 1 - lo;
 #pragma omp parallel for num_threads(3) if (sn > 50000)
             for (int axis = 0; axis < 3; ++axis) {
                 auto& column = columns[static_cast<size_t>(axis)];
-                for (int64_t s = 0; s < sn; ++s)
-                    column[static_cast<size_t>(s)] = data[static_cast<size_t>(s * step) * 3 + axis];
                 const auto lower = column.begin() + lo;
                 const auto upper = column.begin() + hi;
-                std::nth_element(column.begin(), lower, column.end(), less);
-                std::nth_element(lower + 1, upper, column.end(), less);
+                std::nth_element(column.begin(), lower, column.end());
+                if (upper != lower)
+                    std::nth_element(lower + 1, upper, column.end());
                 min_bounds[axis] = *lower - padding;
                 max_bounds[axis] = *upper + padding;
             }
+            return true;
         }
 
         constexpr double SH_C1 = 0.48860251190291987;
@@ -1085,7 +1169,8 @@ namespace lfs::core {
                         glm::vec3& min_bounds,
                         glm::vec3& max_bounds,
                         const float padding,
-                        const bool use_percentile) {
+                        const bool use_percentile,
+                        const BoundsBackend backend) {
         const auto& means = splat_data.means();
         if (!means.is_valid() || means.size(0) == 0) {
             return false;
@@ -1118,13 +1203,27 @@ namespace lfs::core {
             return true;
         }
 
-        // Filter deleted gaussians (index_select preserves [N,3] shape)
         Tensor visible_means = means;
-        if (splat_data.has_deleted_mask()) {
-            const auto visible_indices = splat_data.deleted().logical_not().nonzero().squeeze(1);
+        Tensor deleted_mask = deleted;
+        const bool prefer_host_cuda = use_host_percentile_cuda(backend);
+        if (use_percentile && masked && (means.device() == Device::CPU || prefer_host_cuda)) {
+            if (means.device() == Device::CUDA)
+                visible_means = download_percentile_sample(means, 1, means.size(0));
+            if (deleted_mask.device() == Device::CUDA)
+                deleted_mask = deleted_mask.to_pageable_host();
+            if (deleted_mask.ndim() == 1 && deleted_mask.numel() == static_cast<size_t>(means.size(0)) &&
+                (deleted_mask.dtype() == DataType::Bool || deleted_mask.dtype() == DataType::UInt8)) {
+                if (!deleted_mask.is_contiguous())
+                    deleted_mask = deleted_mask.contiguous();
+                return percentile_bounds(visible_means, min_bounds, max_bounds, padding, prefer_host_cuda,
+                                         &deleted_mask);
+            }
+        }
+        if (masked) {
+            const auto visible_indices = deleted_mask.logical_not().nonzero().squeeze(1);
             if (visible_indices.size(0) == 0)
                 return false;
-            visible_means = means.index_select(0, visible_indices);
+            visible_means = visible_means.index_select(0, visible_indices);
         }
 
         if (visible_means.size(0) == 0) {
@@ -1133,8 +1232,8 @@ namespace lfs::core {
 
         const int64_t n = visible_means.size(0);
 
-        if (use_percentile && n > 100) {
-            percentile_bounds(visible_means, min_bounds, max_bounds, padding);
+        if (use_percentile && (n > 100 || (prefer_host_cuda && (visible_means.device() == Device::CUDA || masked)))) {
+            return percentile_bounds(visible_means, min_bounds, max_bounds, padding, prefer_host_cuda);
         } else {
             for (int i = 0; i < 3; ++i) {
                 const auto col = visible_means.slice(1, i, i + 1).squeeze(1);
@@ -1146,21 +1245,38 @@ namespace lfs::core {
         return true;
     }
 
+    bool compute_bounds(const SplatData& splat_data,
+                        glm::vec3& min_bounds,
+                        glm::vec3& max_bounds,
+                        const float padding,
+                        const bool use_percentile) {
+        return compute_bounds(splat_data, min_bounds, max_bounds, padding, use_percentile, BoundsBackend::Auto);
+    }
+
     bool compute_bounds(const PointCloud& point_cloud,
                         glm::vec3& min_bounds,
                         glm::vec3& max_bounds,
                         const float padding,
                         const bool use_percentile) {
+        return compute_bounds(point_cloud, min_bounds, max_bounds, padding, use_percentile, BoundsBackend::Auto);
+    }
+
+    bool compute_bounds(const PointCloud& point_cloud,
+                        glm::vec3& min_bounds,
+                        glm::vec3& max_bounds,
+                        const float padding,
+                        const bool use_percentile,
+                        const BoundsBackend backend) {
         const auto& means = point_cloud.means;
         if (!means.is_valid() || means.size(0) == 0) {
             return false;
         }
 
         const int64_t n = means.size(0);
+        const bool prefer_host_cuda = use_host_percentile_cuda(backend);
 
-        if (use_percentile && n > 100) {
-            percentile_bounds(means, min_bounds, max_bounds, padding);
-            return true;
+        if (use_percentile && (n > 100 || (prefer_host_cuda && means.device() == Device::CUDA))) {
+            return percentile_bounds(means, min_bounds, max_bounds, padding, prefer_host_cuda);
         }
 
         if (means.ndim() == 2 && means.size(1) == 3 && means.dtype() == DataType::Float32) {

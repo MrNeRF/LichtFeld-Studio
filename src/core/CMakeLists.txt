@@ -134,7 +134,10 @@ add_library(lfs_core SHARED ${CORE_SOURCES} ${TENSOR_SOURCES})
 add_dependencies(lfs_core lfs_core_abi_stamp)
 target_include_directories(lfs_core BEFORE PRIVATE "${LFS_CORE_ABI_INCLUDE_DIR}")
 
-target_compile_definitions(lfs_core PRIVATE LFS_CORE_EXPORTS)
+target_compile_definitions(lfs_core PRIVATE
+    LFS_CORE_EXPORTS
+    $<$<BOOL:${BUILD_CUDA_PTX_ONLY}>:LFS_BUILD_CUDA_PTX_ONLY=1>
+)
 
 target_include_directories(lfs_core
     PUBLIC

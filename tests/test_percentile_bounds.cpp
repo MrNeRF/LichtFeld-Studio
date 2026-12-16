@@ -59,6 +59,123 @@ TEST(PercentileBounds, MatchSortedOrderStatisticsOnRealPoints) {
     }
 }
 
+TEST(PercentileBounds, MatchOrderStatisticsForLargeCudaStrideSample) {
+    using namespace lfs::core;
+    constexpr size_t rows = 786434;
+    constexpr size_t stride = 3;
+    constexpr size_t samples = (rows + stride - 1) / stride;
+    constexpr size_t trim = samples / 100;
+    std::vector<float> positions(rows * 3);
+    for (size_t row = 0; row < rows; ++row) {
+        const float value = static_cast<float>(row);
+        positions[row * 3] = value;
+        positions[row * 3 + 1] = -value;
+        positions[row * 3 + 2] = 15.0f;
+    }
+
+    const PointCloud cloud(Tensor::from_vector(positions, {rows, 3}, Device::CUDA),
+                           Tensor::zeros({rows, 3}, Device::CUDA));
+    glm::vec3 lower{0.0f};
+    glm::vec3 upper{0.0f};
+    ASSERT_TRUE(compute_bounds(cloud, lower, upper, 0.0f, true));
+    const auto first = static_cast<float>(trim * stride);
+    const auto last = static_cast<float>((samples - 1 - trim) * stride);
+    EXPECT_EQ(lower, glm::vec3(first, -last, 15.0f));
+    EXPECT_EQ(upper, glm::vec3(last, -first, 15.0f));
+
+    // Removing three rows crosses the stride threshold. Sampling must
+    // use visible row indices and the sample count after masking.
+    constexpr size_t deleted_prefix = 3;
+    constexpr size_t visible = rows - deleted_prefix;
+    constexpr size_t masked_stride = visible / 262144;
+    constexpr size_t masked_samples = (visible + masked_stride - 1) / masked_stride;
+    constexpr size_t masked_trim = masked_samples / 100;
+    SplatData model(0, cloud.means, Tensor::empty({rows, 1, 3}, Device::CUDA),
+                    Tensor::empty({rows, 0, 3}, Device::CUDA), Tensor::empty({rows, 3}, Device::CUDA),
+                    Tensor::empty({rows, 4}, Device::CUDA), Tensor::empty({rows, 1}, Device::CUDA), 1.0f);
+    auto mask = Tensor::zeros({rows}, Device::CPU, DataType::Bool);
+    mask.slice(0, 0, deleted_prefix).fill_(1.0f);
+    model.deleted() = mask.to(Device::CUDA);
+    ASSERT_TRUE(compute_bounds(model, lower, upper, 0.0f, true));
+    const auto masked_first = static_cast<float>(deleted_prefix + masked_trim * masked_stride);
+    const auto masked_last = static_cast<float>(deleted_prefix + (masked_samples - 1 - masked_trim) * masked_stride);
+    EXPECT_EQ(lower, glm::vec3(masked_first, -masked_last, 15.0f));
+    EXPECT_EQ(upper, glm::vec3(masked_last, -masked_first, 15.0f));
+}
+
+TEST(PercentileBounds, ReadsTransposedCudaPositions) {
+    using namespace lfs::core;
+    constexpr size_t rows = 200;
+    const PointCloud cloud(Tensor::arange(0, rows * 3, 1, Device::CUDA).reshape({3, rows}).transpose(0, 1),
+                           Tensor::zeros({rows, 3}, Device::CUDA));
+    ASSERT_FALSE(cloud.means.is_contiguous());
+    for (const auto backend : {BoundsBackend::Auto, BoundsBackend::Host}) {
+        glm::vec3 lower{}, upper{};
+        ASSERT_TRUE(compute_bounds(cloud, lower, upper, 0.0f, true, backend));
+        EXPECT_EQ(lower, glm::vec3(2.0f, 202.0f, 402.0f));
+        EXPECT_EQ(upper, glm::vec3(197.0f, 397.0f, 597.0f));
+    }
+}
+
+TEST(PercentileBounds, HostBackendMatchesCudaForMaskedAndBroadcastInputs) {
+    using namespace lfs::core;
+    constexpr size_t rows = 104;
+    std::vector<float> positions(rows * 3);
+    for (size_t row = 0; row < rows; ++row) {
+        const auto value = static_cast<float>(row);
+        positions[row * 3] = value;
+        positions[row * 3 + 1] = -value;
+        positions[row * 3 + 2] = 15.0f;
+    }
+    positions[3] = std::numeric_limits<float>::quiet_NaN();
+    positions[6] = std::numeric_limits<float>::infinity();
+
+    SplatData cuda_model(0, Tensor::from_vector(positions, {rows, 3}, Device::CUDA),
+                         Tensor::zeros({rows, 1, 3}, Device::CUDA), Tensor::zeros({rows, 0, 3}, Device::CUDA),
+                         Tensor::zeros({rows, 3}, Device::CUDA), Tensor::zeros({rows, 4}, Device::CUDA),
+                         Tensor::zeros({rows, 1}, Device::CUDA), 1.0f);
+    cuda_model.deleted() = Tensor::zeros({rows}, Device::CUDA, DataType::Bool);
+    cuda_model.deleted().slice(0, 0, 1).fill_(1.0f);
+
+    glm::vec3 lower{}, upper{};
+    ASSERT_TRUE(compute_bounds(cuda_model, lower, upper, 0.0f, true, BoundsBackend::Host));
+    EXPECT_EQ(lower, glm::vec3(4.0f, -102.0f, 15.0f));
+    EXPECT_EQ(upper, glm::vec3(102.0f, -4.0f, 15.0f));
+
+    // Exercise small-count (<= 100) and broadcast (stride 0) CUDA views through the host download path.
+    const auto single_row = Tensor::from_vector(std::vector<float>{3.0f, -5.0f, 7.0f}, {1, 3}, Device::CUDA);
+    const PointCloud broadcast_cloud(single_row.expand({32, 3}), Tensor::zeros({32, 3}, Device::CUDA));
+    ASSERT_TRUE(compute_bounds(broadcast_cloud, lower, upper, 0.25f, true, BoundsBackend::Host));
+    EXPECT_EQ(lower, glm::vec3(2.75f, -5.25f, 6.75f));
+    EXPECT_EQ(upper, glm::vec3(3.25f, -4.75f, 7.25f));
+}
+
+TEST(PercentileBounds, HostBoundsSkipDeletedAndNonFiniteRows) {
+    using namespace lfs::core;
+    constexpr size_t rows = 104;
+    std::vector<float> positions(rows * 3);
+    for (size_t row = 0; row < rows; ++row) {
+        const auto value = static_cast<float>(row);
+        positions[row * 3] = value;
+        positions[row * 3 + 1] = -value;
+        positions[row * 3 + 2] = 15.0f;
+    }
+    positions[3] = std::numeric_limits<float>::quiet_NaN();
+    positions[6] = std::numeric_limits<float>::infinity();
+
+    SplatData model(0, Tensor::from_vector(positions, {rows, 3}, Device::CPU),
+                    Tensor::zeros({rows, 1, 3}, Device::CPU), Tensor::zeros({rows, 0, 3}, Device::CPU),
+                    Tensor::zeros({rows, 3}, Device::CPU), Tensor::zeros({rows, 4}, Device::CPU),
+                    Tensor::zeros({rows, 1}, Device::CPU), 1.0f);
+    model.deleted() = Tensor::zeros({rows}, Device::CPU, DataType::Bool);
+    model.deleted().slice(0, 0, 1).fill_(1.0f);
+
+    glm::vec3 lower{}, upper{};
+    ASSERT_TRUE(compute_bounds(model, lower, upper, 0.0f, true));
+    EXPECT_EQ(lower, glm::vec3(4.0f, -102.0f, 15.0f));
+    EXPECT_EQ(upper, glm::vec3(102.0f, -4.0f, 15.0f));
+}
+
 TEST(SplatBounds, CudaReductionSkipsDeletedAndNonFiniteRows) {
     using namespace lfs::core;
     constexpr size_t n = 300000;
