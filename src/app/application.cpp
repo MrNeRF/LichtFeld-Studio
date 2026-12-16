@@ -5,6 +5,7 @@
 #include "app/application.hpp"
 #include "app/headless_recovery_document.hpp"
 #include "app/headless_run_coordinator.hpp"
+#include "app/ptx_precompile.hpp"
 #include "app/slam_cli_progress.hpp"
 #include "app/terminal_progress_bar.hpp"
 #include "control/command_api.hpp"
@@ -1971,6 +1972,47 @@ namespace lfs::app {
         using StartupGpuStatus = vis::ViewerOptions::DeferredStartup::GpuStatus;
         std::atomic<StartupGpuStatus> cuda_warmup_status{StartupGpuStatus::Pending};
 
+        std::mutex cuda_warmup_progress_mutex;
+        std::optional<vis::GpuProgress> cuda_warmup_progress;
+
+        std::optional<vis::GpuProgress> cudaWarmupProgress() {
+            std::lock_guard lock(cuda_warmup_progress_mutex);
+            return cuda_warmup_progress;
+        }
+
+#if defined(LFS_BUILD_CUDA_PTX_ONLY)
+        void publishCudaWarmupProgress(const std::optional<vis::GpuProgress> progress) {
+            {
+                std::lock_guard lock(cuda_warmup_progress_mutex);
+                if (cuda_warmup_progress == progress)
+                    return;
+                cuda_warmup_progress = progress;
+            }
+            vis::WindowManager::wakeEventLoop();
+        }
+
+        // Fills the private CUDA kernel cache before this process loads any module.
+        void prepareGpuKernels(const std::stop_token& stop) {
+            LOG_TIMER("startup.cuda.ptx_precompile");
+            const auto result = ptx::precompile(stop, publishCudaWarmupProgress);
+            publishCudaWarmupProgress(std::nullopt);
+            const auto detail = result.detail.empty() ? std::string{} : ": " + result.detail;
+            switch (result.outcome) {
+            case ptx::Outcome::Warm:
+            case ptx::Outcome::Cancelled:
+                LOG_DEBUG("GPU kernel cache {}{}", ptx::outcome_name(result.outcome), detail);
+                break;
+            case ptx::Outcome::Complete:
+                LOG_INFO("Prepared {} GPU kernel modules in {:.1f} s", result.jobs, result.seconds);
+                break;
+            case ptx::Outcome::Disabled: LOG_INFO("GPU kernel preparation skipped{}", detail); break;
+            case ptx::Outcome::Failed:
+                LOG_WARN("GPU kernel preparation failed{}; kernels compile on first use", detail);
+                break;
+            }
+        }
+#endif
+
         void warmupCudaAsync() {
             static std::once_flag started;
             std::call_once(started, [] {
@@ -1979,6 +2021,13 @@ namespace lfs::app {
                     try {
                         [&] {
                             LOG_TIMER("startup.cuda.warmup");
+#if defined(LFS_BUILD_CUDA_PTX_ONLY)
+                            // Before the context exists, so that even CUDA_MODULE_LOADING=EAGER
+                            // creates it from cached modules.
+                            prepareGpuKernels(stop);
+                            if (stop.stop_requested())
+                                return;
+#endif
                             auto& profiler = lfs::diagnostics::VramProfiler::instance();
                             // Create the primary context and lower cudaLimitStackSize off the UI thread
                             // after the initial GUI presentation on normal interactive startup.
@@ -2005,9 +2054,9 @@ namespace lfs::app {
                                 "curand_load",
                                 after_curand > before_curand ? after_curand - before_curand : 0);
                             profiler.setCudaContextBaselineBytes(after_curand);
-                            // Windows PTX compiles FastGS at the first training step.
-                            // An unused viewer should not wait for that JIT when closing.
-#if !defined(_WIN32) || !defined(LFS_BUILD_CUDA_PTX_ONLY)
+                            // PTX-only builds took their kernels from the prepared cache above;
+                            // launching them here would only repeat that work in this process.
+#if !defined(LFS_BUILD_CUDA_PTX_ONLY)
                             if (!stop.stop_requested())
                                 fast_lfs::rasterization::warmup_kernels();
 #endif
@@ -2173,13 +2222,18 @@ namespace lfs::app {
                 .deferred_startup = vis::ViewerOptions::DeferredStartup{
                     .prepare_gpu = warmupCudaAsync,
                     .gpu_status = [] { return cuda_warmup_status.load(std::memory_order_acquire); },
+                    .gpu_progress = cudaWarmupProgress,
                     .cancel_gpu = [] { cudaWarmupStopSource().request_stop(); },
                     .on_finished = [&](bool success) {
                         startup_failed = !success;
                         if (success)
                             start_mcp(); },
-#if defined(_WIN32) && defined(LFS_BUILD_CUDA_PTX_ONLY)
+#if defined(LFS_BUILD_CUDA_PTX_ONLY)
+#if defined(_WIN32)
                     .defer_first_training_preview = true,
+#endif
+                    // Kernel preparation keeps input blocked until the cache is ready.
+                    .block_input_during_gpu_preparation = true,
 #else
                     .block_input_during_gpu_preparation = false,
 #endif

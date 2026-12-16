@@ -6,11 +6,6 @@
     border-radius: @{radius.round}dp;
 }
 
-#plugin-load-row.is-complete #plugin-load-track {
-    background-color: transparent;
-    border-color: transparent;
-}
-
 #plugin-load-fill {
     background-color: @{primary};
     border-radius: @{radius.round}dp;
@@ -34,12 +29,12 @@
 
 #plugin-load-stage {
     color: @{text};
-    font-size: 10dp;
+    font-size: 11dp;
 }
 
 #plugin-load-percent {
     color: @{text_dim};
-    font-size: 10dp;
+    font-size: 11dp;
 }
 
 .hint-text {

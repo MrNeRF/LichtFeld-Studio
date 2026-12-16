@@ -2428,6 +2428,23 @@ namespace lfs::vis {
         wakeMainLoop();
     }
 
+    void VisualizerImpl::syncStartupGpuProgress() {
+        std::optional<GpuProgress> progress;
+        if (startup_phase_ == StartupPhase::PreparingGpu && options_.deferred_startup->gpu_progress)
+            progress = options_.deferred_startup->gpu_progress();
+        if (progress == startup_gpu_progress_)
+            return;
+        startup_gpu_progress_ = progress;
+        if (gui_manager_)
+            gui_manager_->setStartupGpuProgress(progress);
+        if (rendering_manager_) {
+            rendering_manager_->frameDemandLedger().request(FrameRequest{
+                .reason = FrameReason::Startup,
+                .scope = FrameScope::Gui,
+                .detail = "gpu_kernel_progress"});
+        }
+    }
+
     void VisualizerImpl::advanceStartupLoad() {
         if (startup_phase_ == StartupPhase::WaitingForFirstPresent) {
             const auto now = std::chrono::steady_clock::now();
@@ -2516,6 +2533,8 @@ namespace lfs::vis {
         advanceStartupLoad();
         if (startup_phase_ == StartupPhase::Failed)
             return;
+        if (options_.deferred_startup)
+            syncStartupGpuProgress();
         const bool startup_scene_ready =
             (startup_phase_ == StartupPhase::Ready && gui_frame_rendered_) || startup_phase_ == StartupPhase::LoadingScene;
 

@@ -9,6 +9,7 @@
 #include "gui/panel_layout.hpp"
 #include "gui/rmlui/rmlui_manager.hpp"
 #include "gui/startup_overlay_geometry.hpp"
+#include "visualizer/gpu_progress.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -40,7 +41,10 @@ namespace lfs::vis::gui {
                     float window_height, bool drag_hovering);
         void dismiss();
         void setPluginLoadState(bool started, bool active, float progress, std::string stage);
-        [[nodiscard]] bool isVisible() const { return visible_; }
+        // GPU kernel compilation (UI thread). While set, the card shows its progress, even after
+        // a dismissal or with --no-splash, and ignores dismissal input; nullopt ends that.
+        void setGpuProgress(std::optional<GpuProgress> progress);
+        [[nodiscard]] bool isVisible() const { return visible_ || gpu_progress_.has_value(); }
         [[nodiscard]] bool blocksUnderlayInput() const;
         [[nodiscard]] bool blocksPointerInput(float window_x, float window_y) const;
         [[nodiscard]] bool isPluginLoadComplete() const;
@@ -59,6 +63,8 @@ namespace lfs::vis::gui {
         void updateTheme();
         void updateLocalizedText();
         bool updatePluginLoadUI();
+        bool updateGpuProgressUI(const GpuProgress& progress);
+        void hide();
         void updateClickHintUI();
         void ensureLanguageDropdownFontsLoaded();
         [[nodiscard]] bool isLanguageSelectOpen() const;
@@ -106,6 +112,8 @@ namespace lfs::vis::gui {
         bool has_applied_plugin_load_state_ = false;
         bool plugin_load_state_started_ = false;
         bool plugin_load_complete_ = true;
+        std::optional<GpuProgress> gpu_progress_;
+        std::optional<GpuProgress> applied_gpu_progress_;
 
         Rml::EventListener* link_listener_ = nullptr;
         Rml::EventListener* lang_listener_ = nullptr;

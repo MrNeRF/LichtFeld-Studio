@@ -660,6 +660,11 @@ namespace lichtfeld::Strings {
         inline constexpr const char* PLUGIN_INVALID_MANIFEST = "startup.plugin_invalid_manifest";
         inline constexpr const char* PLUGIN_INCOMPATIBLE_API = "startup.plugin_incompatible_api";
         inline constexpr const char* PLUGIN_LOAD_FAILED = "startup.plugin_load_failed";
+        inline constexpr const char* GPU_KERNELS_CHECKING = "startup.gpu_kernels_checking";
+        inline constexpr const char* GPU_KERNELS_WAITING = "startup.gpu_kernels_waiting";
+        inline constexpr const char* GPU_KERNELS_PROGRESS = "startup.gpu_kernels_progress";
+        inline constexpr const char* GPU_KERNELS_FINALIZING = "startup.gpu_kernels_finalizing";
+        inline constexpr const char* GPU_KERNELS_HINT = "startup.gpu_kernels_hint";
         inline constexpr const char* DROP_FILES_TITLE = "startup.drop_files_title";
         inline constexpr const char* DROP_FILES_SUBTITLE = "startup.drop_files_subtitle";
         inline constexpr const char* DROP_FILES_HINT = "startup.drop_files_hint";

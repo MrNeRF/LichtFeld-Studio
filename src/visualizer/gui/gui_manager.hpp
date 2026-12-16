@@ -256,6 +256,7 @@ namespace lfs::vis {
             [[nodiscard]] bool isStartupLoadPending() const;
             void setStartupPluginLoadState(bool started, bool active, float progress,
                                            const std::string& stage);
+            void setStartupGpuProgress(std::optional<GpuProgress> progress);
             // Rebuild static @tr: RML content after a runtime language switch.
             // The reload is deferred until no RML interaction is active.
             void requestLocalizationUiRefresh();

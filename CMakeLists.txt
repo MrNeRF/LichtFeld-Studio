@@ -685,6 +685,8 @@ add_executable(${PROJECT_NAME}
     src/app/licht_command.cpp
     src/app/converter_output_paths.cpp
     src/app/converter_overwrite.cpp
+    src/app/ptx_precompile.cpp
+    src/app/ptx_worker.cpp
     resources/lichtfeld-studio.rc
     resources/lichtfeld-studio.manifest
 )
@@ -773,10 +775,25 @@ target_link_libraries(${PROJECT_NAME}
 
         CUDA::cudart
         CUDA::curand
+        OpenSSL::Crypto
         spdlog::spdlog
         taywee::args
         SDL3::SDL3
 )
+if(WIN32)
+    # WerSetFlags keeps a crashed PTX worker from raising an error dialog.
+    target_link_libraries(${PROJECT_NAME} PRIVATE wer)
+endif()
+
+# PTX-only Windows builds point CUDA_CACHE_PATH at the application cache in
+# main(); the driver reads it once, when nvcuda.dll loads. Delay-loading the
+# driver in every image the EXE loads at startup keeps that load after main().
+if(MSVC AND BUILD_CUDA_PTX_ONLY)
+    foreach(_lfs_driver_user IN ITEMS ${PROJECT_NAME} lfs_core lfs_visualizer lfs_mcp lfs_py)
+        target_link_options(${_lfs_driver_user} PRIVATE "/DELAYLOAD:nvcuda.dll")
+        target_link_libraries(${_lfs_driver_user} PRIVATE delayimp)
+    endforeach()
+endif()
 
 target_link_libraries(${PROJECT_NAME}
         PRIVATE
@@ -1711,4 +1728,10 @@ if(BUILD_SPLAT_TRANSFER_TESTS)
         endif()
         set_tests_properties(x11_drag_contract PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "GDK_BACKEND=x11" TIMEOUT 30)
     endif()
+endif()
+
+# Must stay last: the installed inventory is regenerated after every other
+# install step has written its binaries.
+if(BUILD_CUDA_PTX_ONLY)
+    include(cmake/PtxFatbinInventory.cmake)
 endif()

@@ -10839,6 +10839,10 @@ namespace lfs::vis::gui {
         startup_overlay_.setPluginLoadState(started, active, progress, stage);
     }
 
+    void GuiManager::setStartupGpuProgress(const std::optional<GpuProgress> progress) {
+        startup_overlay_.setGpuProgress(progress);
+    }
+
     void GuiManager::requestExitConfirmation(
         const bool training_in_progress) {
         exit_confirmation_requested_ = true;
