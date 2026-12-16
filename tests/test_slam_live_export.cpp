@@ -4155,3 +4155,105 @@ TEST(SlamColmapExport, AutoCircularFisheyeExportsNativeMaskToKeyframesAndNonKeyf
 
     fs::remove_all(root, ec);
 }
+
+TEST(SlamLiveExportTest, ExplicitExportFpsUncappedAndRespectsOverlap) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_explicit_export_fps";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(dir, e);
+        }
+    } cleanup{root};
+
+    constexpr uint32_t kClips = 3;
+    constexpr size_t kPerClip = 1200;
+
+    Snapshot snap;
+    snap.video_count = kClips;
+    for (uint32_t clip = 0; clip < kClips; ++clip) {
+        const auto p = root / std::format("clip_{}.mp4", clip);
+        std::ofstream ofs(p, std::ios::binary);
+        ofs << "placeholder";
+        snap.source_video_paths.push_back(p);
+    }
+    snap.source_video_path = snap.source_video_paths.front();
+    snap.image_width = 640;
+    snap.image_height = 480;
+    snap.fx = 500.0;
+    snap.fy = 500.0;
+    snap.cx = 320.0;
+    snap.cy = 240.0;
+
+    // 3 clips x 1200 s = 3600 s total tracked duration at 1 Hz (3600 tracked frames).
+    // Moving smoothly along a long corridor so frames are spatially distinct.
+    uint32_t next_id = 1;
+    for (uint32_t clip = 0; clip < kClips; ++clip) {
+        for (size_t i = 0; i < kPerClip; ++i) {
+            const double t = static_cast<double>(i);
+            const double x = static_cast<double>(clip) * 500.0 + static_cast<double>(i) * 0.4;
+            CameraSample s;
+            s.id = next_id++;
+            s.source_video_index = clip;
+            s.source_video_path = snap.source_video_paths[clip];
+            s.timestamp = t;
+            s.source_local_timestamp = t;
+            s.source_pts = static_cast<int64_t>(i * 1000);
+            s.rotation = glm::dmat3(1.0);
+            s.center = glm::dvec3(x, 0.0, 0.0);
+            s.image_width = 640;
+            s.image_height = 480;
+            s.sharpness = (i % 10 == 0) ? 10.0f : 120.0f; // 10% blurry, 90% sharp (3240 sharp)
+            s.is_slam_keyframe = (i % 20 == 0);
+            snap.trajectory.push_back(s);
+            if (s.is_slam_keyframe)
+                snap.cameras.push_back(s);
+        }
+    }
+
+    // 1. Default extraction rate (2 fps, no artificial 300/1000 cap): target scales with duration, bounded only by tracked frames.
+    DatasetFrameSelectionOptions default_opts;
+    default_opts.enabled = true;
+    default_opts.sharp_only = true;
+    default_opts.min_sharpness_ratio = 0.80f;
+    default_opts.spatial_select = true;
+    default_opts.max_overlap_pct = 70.0f;
+    const auto default_prop = proposeDatasetKeyframes(snap, default_opts);
+    EXPECT_NEAR(default_prop.tracked_duration_sec, 3597.0, 5.0);
+    EXPECT_EQ(default_prop.auto_target_frames, kClips * kPerClip);
+    EXPECT_GT(default_prop.proposed_keyframes, 1200u);
+    EXPECT_LE(default_prop.proposed_keyframes, 3240u); // blurry frames still rejected
+
+    // 2. Explicit 0.5 fps on 3600s capture -> ~1800 target (exceeds old 1000 cap!) and fast via spatial grid.
+    DatasetFrameSelectionOptions half_fps = default_opts;
+    half_fps.target_export_fps = 0.5f;
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto p_half = proposeDatasetKeyframes(snap, half_fps);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    EXPECT_NEAR(static_cast<double>(p_half.auto_target_frames), 1799.0, 5.0);
+    EXPECT_GT(p_half.proposed_keyframes, 1200u);
+    EXPECT_LE(p_half.proposed_keyframes, p_half.auto_target_frames);
+    EXPECT_LT(ms, 2000);
+
+    // 3. Explicit 0.1 fps is honored (not clamped up to 0.25 fps).
+    DatasetFrameSelectionOptions low_fps = default_opts;
+    low_fps.target_export_fps = 0.1f;
+    const auto p_low = proposeDatasetKeyframes(snap, low_fps);
+    EXPECT_NEAR(static_cast<double>(p_low.auto_target_frames), 360.0, 5.0);
+    EXPECT_LE(p_low.proposed_keyframes, p_low.auto_target_frames);
+
+    // 4. Tight overlap threshold can still reduce extracted frames below the explicit FPS estimate.
+    DatasetFrameSelectionOptions tight_ov = default_opts;
+    tight_ov.target_export_fps = 1.0f;
+    tight_ov.max_overlap_pct = 20.0f;
+    const auto p_tight = proposeDatasetKeyframes(snap, tight_ov);
+    EXPECT_NEAR(static_cast<double>(p_tight.auto_target_frames), 3597.0, 5.0);
+    EXPECT_LT(p_tight.proposed_keyframes, p_tight.auto_target_frames);
+}

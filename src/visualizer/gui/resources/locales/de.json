@@ -4609,6 +4609,7 @@
     "fs_min_sharpness": "Schärfe",
     "fs_max_overlap": "Max. Überlappung",
     "fs_max_frames": "Max. Bilder",
+    "fs_export_fps": "Extraktions-FPS",
     "hold_r_ref": "R halten · Ref",
     "crumb_track": "Track",
     "crumb_loops": "Schleifen",

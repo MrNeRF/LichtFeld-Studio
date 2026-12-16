@@ -4609,6 +4609,7 @@
     "fs_min_sharpness": "Ostrość",
     "fs_max_overlap": "Maks. nakładanie",
     "fs_max_frames": "Maks. klatek",
+    "fs_export_fps": "FPS ekstrakcji",
     "hold_r_ref": "Przytrzymaj R · Ref",
     "crumb_track": "Śledź",
     "crumb_loops": "Pętle",

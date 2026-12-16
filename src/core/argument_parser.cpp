@@ -802,6 +802,7 @@ namespace {
             ::args::ValueFlag<float> slam_min_sharpness(mode_group, "ratio", "Minimum sharpness ratio vs median (0.0..1.5, default 0.80) for --slam-frame-select", {"slam-min-sharpness"});
             ::args::ValueFlag<float> slam_max_overlap(mode_group, "pct", "Maximum spatial-angular overlap % (0..100, default 70) for --slam-frame-select", {"slam-max-overlap"});
             ::args::ValueFlag<size_t> slam_max_frames(mode_group, "count", "Maximum proposed keyframes (0 = auto) for --slam-frame-select", {"slam-max-frames"});
+            ::args::ValueFlag<float> slam_export_fps(mode_group, "fps", "Target extraction frame rate in fps (0.1..30, 0 = auto) for --slam-frame-select", {"slam-export-fps"});
             ::args::CompletionFlag completion(parser, {"complete"});
 
             // =============================================================================
@@ -1325,7 +1326,7 @@ namespace {
                     }
                     params.slam_floorplan_resolution = r;
                 }
-                if (slam_sharp_spatial || slam_min_sharpness || slam_max_overlap || slam_max_frames) {
+                if (slam_sharp_spatial || slam_min_sharpness || slam_max_overlap || slam_max_frames || slam_export_fps) {
                     params.slam_frame_select = true;
                 }
                 if (slam_min_sharpness) {
@@ -1346,6 +1347,13 @@ namespace {
                 }
                 if (slam_max_frames) {
                     params.slam_max_frames = ::args::get(slam_max_frames);
+                }
+                if (slam_export_fps) {
+                    const float v = ::args::get(slam_export_fps);
+                    if (!std::isfinite(v) || (v != 0.0f && (v < 0.1f || v > 30.0f))) {
+                        return std::unexpected("ERROR: --slam-export-fps must be 0 (auto) or between 0.1 and 30");
+                    }
+                    params.slam_export_fps = v;
                 }
                 params.dataset.output_path = lfs::core::utf8_to_path(::args::get(output_path));
                 params.dataset.output_path_explicit = true;

@@ -4609,6 +4609,7 @@
     "fs_min_sharpness": "선명도",
     "fs_max_overlap": "최대 중첩",
     "fs_max_frames": "최대 프레임",
+    "fs_export_fps": "추출 FPS",
     "hold_r_ref": "R 길게 · 기준",
     "crumb_track": "추적",
     "crumb_loops": "루프",

@@ -725,6 +725,7 @@ namespace lfs::core {
             bool slam_spatial_select = true;
             float slam_max_overlap_pct = 70.0f;
             size_t slam_max_frames = 0;
+            float slam_export_fps = 0.0f;
 
             // Headless/integration-test trigger for the production training
             // snapshot path, at each of these sorted iterations. Empty

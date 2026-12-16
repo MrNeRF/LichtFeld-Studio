@@ -4609,6 +4609,7 @@
     "fs_min_sharpness": "Scherpte",
     "fs_max_overlap": "Max. overlap",
     "fs_max_frames": "Max. frames",
+    "fs_export_fps": "Extractie-FPS",
     "hold_r_ref": "Houd R · Ref",
     "crumb_track": "Track",
     "crumb_loops": "Lussen",
