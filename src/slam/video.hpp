@@ -243,7 +243,8 @@ namespace lfs::slam {
         VideoColorMatrix color_matrix,
         std::vector<NativeFrameRequest> requests,
         const std::function<void(uint64_t user_id, const core::Tensor& rgb_cpu)>& on_frame,
-        std::stop_token stop = {});
+        std::stop_token stop = {},
+        bool reuse_identical_requests = false);
 
     struct AutoCircularFisheyeProbeResult {
         CircularFisheyeDetection detection;

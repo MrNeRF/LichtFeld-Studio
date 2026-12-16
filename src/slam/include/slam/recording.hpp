@@ -45,6 +45,16 @@ namespace lfs::slam {
     CameraVendor cameraVendorFromString(std::string_view value);
     const char* cameraVendorName(CameraVendor vendor);
 
+    enum class PackedFisheyeLayout { SideBySide,
+                                     TopBottom };
+
+    struct PackedFisheyeSource {
+        PackedFisheyeLayout layout;
+        bool reverse_lenses = false;
+    };
+    PackedFisheyeSource packedFisheyeFromString(std::string_view layout, bool reverse_lenses);
+    size_t packedFisheyeLensSize(size_t width, size_t height, PackedFisheyeLayout layout);
+
     // Bounded metadata inspection, without video decoding or GPU work. The
     // report distinguishes supplied calibration from validated tracking input.
     std::string inspectRecordingMetadata(const std::filesystem::path& video,

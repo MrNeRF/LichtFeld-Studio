@@ -716,6 +716,7 @@ class CaptureTimelinePanel(Panel):
                 self._film_clips[path] = (
                     path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns,
                     tuple(clip.get("stream_indices", ())), s.lens_count,
+                    clip.get("packed_fisheye_layout"), clip.get("reverse_packed_lenses"),
                 )
         retained = set(self._film_clips.values())
         for key in tuple(self._film_cache):
@@ -773,7 +774,7 @@ class CaptureTimelinePanel(Panel):
                             if playback is None:
                                 playback = lf.slam.RecordingPlayback()
                             if clip_index != active_clip:
-                                playback.open(clip["path"], width=160, allow_proxy=True)
+                                CaptureTimelinePanel._open_clip_playback(playback, clip, 160)
                                 active_clip = clip_index
                             before = playback.snapshot().revision
                             playback.seek(max(0.0, timestamp - float(clip["start_time"])), approximate=True)
@@ -1493,7 +1494,7 @@ class CaptureTimelinePanel(Panel):
             self._transport_source = s.source
         if self._transport_clip != index:
             try:
-                self._transport.open(clip["path"], width=320, allow_proxy=True)
+                self._open_clip_playback(self._transport, clip, 320)
             except (RuntimeError, ValueError):
                 self._recover_transport(s)
                 return
@@ -1513,6 +1514,14 @@ class CaptureTimelinePanel(Panel):
             self._recover_transport(s)
             return
         self._request_update()
+
+    @staticmethod
+    def _open_clip_playback(playback, clip, width):
+        layout = clip.get("packed_fisheye_layout")
+        if layout:
+            playback._open_packed_fisheye(clip["path"], width, layout, clip["reverse_packed_lenses"])
+        else:
+            playback.open(clip["path"], width=width, allow_proxy=True)
 
     def _recover_transport(self, s):
         self._close_transport()

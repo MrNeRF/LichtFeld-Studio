@@ -59,6 +59,164 @@ def capture_modules():
         )
 
 
+@pytest.fixture(scope="module")
+def numpy_arrays():
+    return pytest.importorskip("numpy")
+
+
+@pytest.mark.parametrize(("layout", "axis"), [("side_by_side", 1), ("top_bottom", 0)])
+def test_packed_fisheye_hint_requires_two_illuminated_discs(numpy_arrays, capture_modules, layout, axis):
+    np = numpy_arrays
+    y, x = np.ogrid[-32:32, -32:32]
+    lens = np.zeros((64, 64, 3), dtype=np.uint8)
+    lens[x * x + y * y <= 31 * 31] = 128
+    has_hint = capture_modules.controller.CaptureController._looks_like_packed_fisheye
+
+    assert has_hint(np.concatenate((lens, lens), axis=axis), layout)
+    assert not has_hint(np.concatenate((lens, np.zeros_like(lens)), axis=axis), layout)
+    assert not has_hint(np.full((64 * (2 - axis), 64 * (1 + axis), 3), 128, dtype=np.uint8), layout)
+
+
+def test_packed_source_opens_and_retries_when_initial_preview_is_unavailable(capture_modules, tmp_path):
+    from concurrent.futures import Future
+
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.close_capture = Mock()
+    ctrl._sync_range_fields = Mock()
+    ctrl._update_coverage = Mock()
+    ctrl._start_background_analysis = Mock()
+    ctrl.request_frame_decode = Mock()
+    path = tmp_path / "packed.mp4"
+    path.touch()
+    source = SimpleNamespace(
+        kind="video", duration=1, lens_count=2, video_paths=[str(path)],
+        metadata=lambda: {"packed_fisheye_layout": "top_bottom", "reverse_packed_lenses": False},
+        clips=lambda: [{"path": str(path)}],
+        lenses=lambda: [], frame_times=lambda _: [0.0], frame_count=lambda _: 1,
+        odometry=lambda: None, read_preview=lambda *_: None,
+    )
+    capture_modules.lf.capture._open_packed_fisheye = Mock(return_value=source)
+    capture_modules.lf.capture.CaptureRange = Mock()
+    capture_modules.lf.Tensor = SimpleNamespace(full=Mock())
+    job = Future()
+    ctrl.pool = Mock()
+    ctrl.pool.submit.return_value = job
+
+    ctrl._open_source(str(path), 1, False, "", "", (), False, packed_layout="top_bottom")
+    job.set_result(ctrl.pool.submit.call_args.args[0]())
+    assert ctrl._poll_jobs()
+
+    assert ctrl.source is source
+    assert ctrl.lens_count == 2
+    assert not ctrl.loading
+    assert not ctrl.error
+    ctrl.request_frame_decode.assert_called_once_with(0)
+
+
+def test_packed_layout_change_preserves_cli_output_destination(capture_modules):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source_kind = "video"
+    ctrl.clips = [{"path": "packed.mp4"}]
+    ctrl.metadata = {"packed_fisheye_candidate": "top_bottom"}
+    ctrl._cli_output_path = "dataset"
+    ctrl._open_source = Mock()
+    ctrl._confirm_source_change = lambda action, **_: action()
+
+    ctrl.change_packed_layout("top_bottom")
+
+    assert ctrl._open_source.call_args.kwargs["packed_layout"] == "top_bottom"
+    assert ctrl._open_source.call_args.args[3] == "dataset"
+
+
+def test_packed_reverse_and_return_require_confirmation_with_calibration(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.source_kind = "video"
+    ctrl.clips = [{"path": "packed.mp4"}]
+    ctrl.metadata = {"packed_fisheye_layout": "top_bottom", "reverse_packed_lenses": False}
+    ctrl.calibration_path = "packed.rig.json"
+    ctrl._open_source = Mock()
+    dialog = Mock()
+    monkeypatch.setattr(capture_modules.lf.ui, "confirm_dialog", dialog, raising=False)
+
+    ctrl.change_packed_layout("top_bottom", reverse=True)
+    _, message, buttons, respond = dialog.call_args.args
+    assert message == "capture.packed_change_warning"
+    respond(buttons[1])
+    ctrl._open_source.assert_not_called()
+    assert ctrl.calibration_path == "packed.rig.json"
+
+    ctrl.change_packed_layout("top_bottom", reverse=True)
+    _, _, buttons, respond = dialog.call_args.args
+    respond(buttons[0])
+    assert ctrl._open_source.call_args.kwargs == {"packed_layout": "top_bottom", "reverse_packed_lenses": True}
+
+    ctrl.change_packed_layout("")
+    _, _, buttons, respond = dialog.call_args.args
+    respond(buttons[0])
+    assert ctrl._open_source.call_args.kwargs == {"packed_layout": "", "reverse_packed_lenses": False}
+
+
+def test_packed_drop_does_not_replace_the_source(capture_modules):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = source = object()
+    ctrl.source_kind = "video"
+    ctrl.metadata = {"packed_fisheye_layout": "top_bottom"}
+    ctrl._open_source = Mock()
+
+    ctrl.open("another.mp4", append_videos=True)
+
+    ctrl._open_source.assert_not_called()
+    assert ctrl.source is source
+    assert ctrl.error == "capture.packed_append_blocked"
+
+    # Non-video drops (e.g., MCAP) must fall through to normal source replacement instead of packed_append_blocked.
+    ctrl.error = ""
+    ctrl._confirm_source_change = lambda action, **_: action()
+    ctrl._probe_source_folder = lambda fn, paths, cb: cb(fn(paths))
+    capture_modules.lf.slam.classify_capture_drop = Mock(return_value={
+        "videos": [], "mcap": ["scan.mcap"], "image_sequences": [],
+        "calibration": "", "masks": [], "is_clean_slam_drop": True,
+    })
+    ctrl.open("scan.mcap", append_videos=True)
+    ctrl._open_source.assert_called_once()
+    assert ctrl.error == ""
+
+
+def test_packed_layout_no_op_preserves_swap_and_normalizes_flat_reverse(capture_modules):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source_kind = "video"
+    ctrl.clips = [{"path": "packed.mp4"}]
+    ctrl.metadata = {"packed_fisheye_layout": "top_bottom", "reverse_packed_lenses": True}
+    ctrl._open_source = Mock()
+    ctrl._confirm_source_change = Mock()
+
+    ctrl.change_packed_layout("top_bottom", reverse=True)
+    ctrl._confirm_source_change.assert_not_called()
+
+    ctrl.metadata = {"packed_fisheye_layout": "", "packed_fisheye_candidate": "top_bottom", "reverse_packed_lenses": False}
+    ctrl.change_packed_layout("", reverse=True)
+    ctrl._confirm_source_change.assert_not_called()
+
+
+def test_packed_fisheye_calibration_is_not_resolved_as_multiple_video_files(capture_modules):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = Mock()
+    ctrl.capture_path = "packed.mp4"
+    ctrl.calibration_path = "packed.rig.json"
+    ctrl.lens_count = 2
+    ctrl.metadata = {"packed_fisheye_layout": "top_bottom"}
+    resolve = Mock(side_effect=ValueError("Rig cameras do not match the video inputs"))
+    capture_modules.lf.slam._resolve_rig_calibration = resolve
+
+    ctrl._refresh_calibration()
+
+    resolve.assert_not_called()
+    ctrl.source._validate_packed_calibration.assert_called_once_with("packed.rig.json")
+    assert ctrl.calibration_error == ""
+
+
 def test_capture_locks_preparation_and_sends_one_stop_while_slam_is_active(capture_modules):
     from concurrent.futures import Future
 

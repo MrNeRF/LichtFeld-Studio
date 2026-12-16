@@ -64,6 +64,8 @@ class CaptureRailPanel(Panel):
         self._shelf_built = False
         self._clips_sig = None
         self._thumb_path = ""
+        self._layout_options_source = None
+        self._layout_options_override = None
 
     @staticmethod
     def _choose_calibration():
@@ -90,6 +92,15 @@ class CaptureRailPanel(Panel):
         b("can_edit_videos", lambda: st().can_edit_videos())
         b("clear_source_label", lambda: lf.ui.tr("capture.clear_source"))
         b("source_change_blocked", lambda: st().source_change_blocked())
+        b("packed_layout_available", lambda: bool(st().can_change_packed_layout()))
+        b("packed_options_open", lambda: self._packed_options_open(st()))
+        b("packed_options_expanded", lambda: "true" if self._packed_options_open(st()) else "false")
+        b("packed_layout_choice", lambda: st().packed_layout_choice())
+        b("packed_layout", lambda: st().metadata.get("packed_fisheye_layout", ""))
+        b("packed_reversed", lambda: st().metadata.get("reverse_packed_lenses", False))
+        b("packed_horizontal_tooltip", lambda: lf.ui.tr("capture.packed_horizontal_tooltip"))
+        b("packed_vertical_tooltip", lambda: lf.ui.tr("capture.packed_vertical_tooltip"))
+        b("packed_swap_tooltip", lambda: lf.ui.tr("capture.packed_swap_tooltip"))
         b("has_video_clips", lambda: st().source_kind == "video" and bool(st().clips))
         b("single_video_clip", lambda: st().source_kind == "video" and len(st().clips) == 1)
         b("ready", lambda: st().status[1] == "done" and not st().loading)
@@ -248,6 +259,15 @@ class CaptureRailPanel(Panel):
             "choose_calibration": self._choose_calibration,
             "clear_calibration": lambda: st().set_calibration(""),
             "clear_source": lambda: st().clear_source(),
+            "toggle_packed_options": self._toggle_packed_options,
+            "packed_flat": lambda: st().change_packed_layout(""),
+            "packed_side_by_side": lambda: st().change_packed_layout(
+                "side_by_side", st().metadata.get("reverse_packed_lenses", False)),
+            "packed_top_bottom": lambda: st().change_packed_layout(
+                "top_bottom", st().metadata.get("reverse_packed_lenses", False)),
+            "packed_swap": lambda: st().change_packed_layout(
+                st().metadata.get("packed_fisheye_layout", ""),
+                not st().metadata.get("reverse_packed_lenses", False)),
             "continue1": lambda: st().open_stage(2),
             "continue2": lambda: st().open_stage(3),
             "continue3": lambda: st().open_stage(4),
@@ -537,6 +557,21 @@ class CaptureRailPanel(Panel):
         self._shelf_built = False
         s.touch(timeline=False)
 
+    def _packed_options_open(self, controller):
+        if controller.metadata.get("packed_fisheye_layout"):
+            return True
+        if self._layout_options_source == controller.capture_path and self._layout_options_override is not None:
+            return self._layout_options_override
+        return bool(controller.metadata.get("packed_fisheye_suggested"))
+
+    def _toggle_packed_options(self):
+        s = controller_mod.get()
+        if not s.can_change_packed_layout() or s.source_change_blocked():
+            return
+        self._layout_options_override = not self._packed_options_open(s)
+        self._layout_options_source = s.capture_path
+        s.touch(timeline=False)
+
     def _open_recent(self, path):
         s = controller_mod.get()
         self._recent_rows = None
@@ -626,6 +661,8 @@ class CaptureRailPanel(Panel):
     @staticmethod
     def _pill_calib() -> str:
         s = controller_mod.get()
+        if s.metadata.get("packed_fisheye_layout") and not s.calibration_path:
+            return lf.ui.tr("common.auto")
         cal = str((s.metadata or {}).get("calibration_time") or "")
         if cal:
             return lf.ui.tr("capture.calibration_factory").format(date=cal[:10])

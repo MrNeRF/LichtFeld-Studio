@@ -80,6 +80,7 @@ namespace lfs::slam {
         std::filesystem::path video;
         std::vector<std::filesystem::path> videos; // Optional explicit multi-video list (N >= 1); falls back to `video` when empty.
         std::filesystem::path calibration;
+        std::optional<PackedFisheyeSource> packed_fisheye;
         std::filesystem::path work_directory;                      // Optional per-run directory for Capture working files.
         std::filesystem::path camera_image_directory;              // Persistent GUI camera images; empty for headless tracking.
         std::filesystem::path depth_weights;                       // DA3METRIC-LARGE .lfw weights for monocular and dual-fisheye rig depth.
@@ -583,6 +584,7 @@ namespace lfs::slam {
         int source_image_width = 0, source_image_height = 0;
         std::filesystem::path source_video_path;
         std::vector<std::filesystem::path> source_video_paths;
+        std::optional<PackedFisheyeSource> packed_fisheye;
         size_t active_video_index = 0;
         size_t video_count = 1;
         std::string source_color_matrix = "legacy";

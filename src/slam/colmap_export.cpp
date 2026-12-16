@@ -3,6 +3,7 @@
 #include "colmap_export.hpp"
 #include "calibration.hpp"
 #include "io/sharpness_score.hpp"
+#include "rig_video.hpp"
 #include "video.hpp"
 #include <algorithm>
 #include <array>
@@ -145,6 +146,7 @@ namespace lfs::slam {
             int64_t source_pts = std::numeric_limits<int64_t>::min();
             double timestamp = 0.0;
             int video_stream_index = -1;
+            unsigned lens_index = 0;
             int rotate_cw_turns = 0;
             core::Tensor valid_mask;
             core::Tensor secondary_valid_mask;
@@ -184,6 +186,13 @@ namespace lfs::slam {
             if (base.is_valid() && img.rotate_cw_turns)
                 base = rotateImageU8Clockwise(base, img.rotate_cw_turns);
             return base;
+        }
+
+        core::Tensor nativeLensView(const core::Tensor& frame, const Snapshot& state, const unsigned lens) {
+            if (!state.packed_fisheye)
+                return frame;
+            const auto& packed = *state.packed_fisheye;
+            return splitPackedFisheye(frame, packed.layout, packed.reverse_lenses).at(lens).contiguous();
         }
 
         using ExportUndistortion = std::vector<std::optional<core::UndistortParams>>;
@@ -1422,9 +1431,9 @@ namespace lfs::slam {
                             [&](uint64_t user_id, const core::Tensor& rgb_cpu) {
                                 const size_t idx = size_t(user_id);
                                 if (idx < sample_scores.size())
-                                    sample_scores[idx] = computeTensorSharpness(rgb_cpu);
+                                    sample_scores[idx] = computeTensorSharpness(nativeLensView(rgb_cpu, state, candidates[idx]->lens_index));
                             },
-                            stop);
+                            stop, state.packed_fisheye.has_value());
                     } catch (const std::exception& e) {
                         LOG_WARN("Frame sharpness fallback extraction failed for '{}': {}",
                                  core::path_to_utf8(g.video_path), e.what());
@@ -2181,6 +2190,7 @@ namespace lfs::slam {
                     ? sample->source_local_timestamp
                     : sample->timestamp;
             img.video_stream_index = sample->video_stream_index;
+            img.lens_index = sample->lens_index;
             img.rotate_cw_turns = sample_cw_turns;
             const bool has_native_mask =
                 sample->native_valid_mask.is_valid() && sample->native_valid_mask.ndim() == 2 &&
@@ -2325,15 +2335,16 @@ namespace lfs::slam {
                         if (idx >= images.size() || !rgb_cpu.is_valid())
                             return;
                         image_materialized[idx] = 1;
+                        const auto lens_rgb = nativeLensView(rgb_cpu, state, images[idx].lens_index);
                         const auto oriented = images[idx].rotate_cw_turns
-                                                  ? rotateImageU8Clockwise(rgb_cpu, images[idx].rotate_cw_turns)
-                                                  : rgb_cpu;
+                                                  ? rotateImageU8Clockwise(lens_rgb, images[idx].rotate_cw_turns)
+                                                  : lens_rgb;
                         writer.push(images_dir / core::utf8_to_path(images[idx].name), oriented);
                         std::lock_guard lock(progress_mutex);
                         ++materialized;
                         report(DatasetExportPhase::Images, materialized, images.size());
                     },
-                    stop);
+                    stop, state.packed_fisheye.has_value());
             });
             writer.finish();
             writer.rethrowIfError();
@@ -3543,6 +3554,7 @@ namespace lfs::slam {
             img.source_pts = sample->source_pts;
             img.timestamp = sample->source_local_timestamp >= 0.0 ? sample->source_local_timestamp : sample->timestamp;
             img.video_stream_index = sample->video_stream_index;
+            img.lens_index = sample->lens_index;
             img.rotate_cw_turns = sample_cw_turns;
             const bool has_native_mask =
                 sample->native_valid_mask.is_valid() && sample->native_valid_mask.ndim() == 2 &&
@@ -3687,16 +3699,17 @@ namespace lfs::slam {
                         const size_t idx = size_t(user_id);
                         if (idx >= images.size() || !rgb_cpu.is_valid())
                             return;
+                        const auto lens_rgb = nativeLensView(rgb_cpu, state, images[idx].lens_index);
                         const auto oriented = images[idx].rotate_cw_turns
-                                                  ? rotateImageU8Clockwise(rgb_cpu, images[idx].rotate_cw_turns)
-                                                  : rgb_cpu;
+                                                  ? rotateImageU8Clockwise(lens_rgb, images[idx].rotate_cw_turns)
+                                                  : lens_rgb;
                         const auto dest = images_dir / core::utf8_to_path(images[idx].name);
                         resolved_image_paths[idx] = dest;
                         resolved_heights[idx] = static_cast<int>(oriented.shape()[0]);
                         resolved_widths[idx] = static_cast<int>(oriented.shape()[1]);
                         writer.push(dest, oriented);
                     },
-                    stop);
+                    stop, state.packed_fisheye.has_value());
             });
             writer.finish();
             writer.rethrowIfError();

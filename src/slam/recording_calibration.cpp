@@ -6,6 +6,7 @@
 #include "vi_mcap.hpp"
 #include <Eigen/Geometry>
 #include <Eigen/LU>
+#include <core/event_bridge/localization_manager.hpp>
 #include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
 
@@ -556,8 +557,11 @@ namespace lfs::slam {
             }
             return result;
         }
-        if (!lfs::core::native_fs::is_regular_file(path) || lfs::core::native_fs::file_size(path) > 1024 * 1024)
+        if (!lfs::core::native_fs::is_regular_file(path) || lfs::core::native_fs::file_size(path) > 1024 * 1024) {
+            if (metadata.packed_fisheye.has_value())
+                throw std::invalid_argument("Two-lens tracking needs a valid rig calibration JSON for packed dual-fisheye video.");
             throw std::invalid_argument("Two-lens tracking needs a fixed rig calibration JSON. Lens intrinsics were imported from the video.");
+        }
         std::ifstream input(lfs::core::native_fs::native_path(path));
         const auto config = json::parse(input);
         if (config.at("schema") != "lichtfeld-rig-v1" || config.at("cameras").size() != 2 ||
@@ -593,6 +597,8 @@ namespace lfs::slam {
         const bool all_inline =
             config.at("cameras").at(0).contains("lens_calibration") &&
             config.at("cameras").at(1).contains("lens_calibration");
+        if (metadata.packed_fisheye && !all_inline)
+            throw std::invalid_argument(LOC("capture.packed_inline_required"));
         const bool allow_zero_baseline = all_inline && config.value("allow_zero_baseline", false);
         const Eigen::Vector3d origin0 = -rotations[0].transpose() * translations[0];
         const Eigen::Vector3d origin1 = -rotations[1].transpose() * translations[1];
@@ -603,12 +609,14 @@ namespace lfs::slam {
         });
         if (track == tracks.end())
             throw std::invalid_argument("Rig video stream does not exist");
+        if (metadata.packed_fisheye)
+            width = std::min(width, track->at("width").get<int>());
         const int height = width * track->at("height").get<int>() / track->at("width").get<int>();
 
         // Support self-calibrated rig JSONs that carry explicit inline lens calibration
         // (e.g., dual-camera image sequences without vendor metadata).
         if (all_inline) {
-            if (selections[0].video_stream_index == selections[1].video_stream_index)
+            if (!metadata.packed_fisheye && selections[0].video_stream_index == selections[1].video_stream_index)
                 throw std::invalid_argument("A two-lens frontend requires two distinct video streams");
             rig::RigFrontendOptions result;
             result.processing_width_per_camera = width;

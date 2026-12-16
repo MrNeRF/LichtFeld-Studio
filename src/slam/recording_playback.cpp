@@ -25,6 +25,7 @@ namespace lfs::slam {
             CameraVendor vendor;
             int width;
             bool allow_proxy;
+            std::optional<PackedFisheyeSource> packed;
             uint64_t generation, timeline;
         };
         mutable std::mutex mutex;
@@ -79,7 +80,7 @@ namespace lfs::slam {
                          Clock::time_point deadline = Clock::time_point::max()) {
             if (rig) {
                 RigVideoFrame frame;
-                if (!rig->next(frame, minimum))
+                if (!rig->next(frame, minimum, deadline))
                     return false;
                 fill(frame.cameras[0], 0, state);
                 fill(frame.cameras[1], 1, state);
@@ -206,13 +207,13 @@ namespace lfs::slam {
             VideoFrame frame;
             if (!video.next(frame, minimum, deadline))
                 return false;
-            const auto& rgb = frame.rgb;
-            const size_t half = rgb.size(1) / 2;
-            if (half == 0 || rgb.size(1) != 2 * half || rgb.size(0) != half)
-                throw std::runtime_error("Recording playback proxy has an unexpected layout");
+            if (frame.rgb.ndim() != 3 || frame.rgb.shape()[2] != 3 ||
+                frame.rgb.shape()[0] == 0 || frame.rgb.shape()[1] != frame.rgb.shape()[0] * 2) {
+                throw std::runtime_error("Recording playback proxy frame dimensions are invalid");
+            }
+            auto views = splitPackedFisheye(frame.rgb, PackedFisheyeLayout::SideBySide, reverse_lenses);
             for (size_t lens = 0; lens < 2; ++lens) {
-                const size_t start = (reverse_lenses ? 1 - lens : lens) * half;
-                auto image = rgb.slice(1, start, start + half).contiguous();
+                auto image = views[lens].contiguous();
                 state.preview[lens] = frame.display_rotation == 0 ? std::move(image)
                                                                   : orientPlaybackPreview(image, frame.display_rotation);
                 state.source_pts[lens] = frame.source_pts;
@@ -286,7 +287,7 @@ namespace lfs::slam {
                             if (!discovered.empty())
                                 playback_path = discovered.front();
                         }
-                        const auto metadata = readRecordingMetadata(playback_path, input->vendor, stop);
+                        const auto metadata = readRecordingMetadata(playback_path, input->vendor, stop, input->packed);
                         const auto& tracks = metadata.report.at("video_tracks");
                         const bool dual_image_sequence =
                             metadata.report.value("input_kind", "") == "dual_image_sequence";
@@ -294,10 +295,10 @@ namespace lfs::slam {
                             metadata.report.value("self_calibration_supported", false);
                         if (tracks.empty() || tracks.size() > 2 ||
                             (tracks.size() == 2 && metadata.detected_vendor == CameraVendor::Auto &&
-                             !dual_image_sequence && !dual_self_calib))
+                             !dual_image_sequence && !dual_self_calib && !metadata.packed_fisheye))
                             throw std::runtime_error("Recording does not identify one camera or a supported two-lens input");
                         current.lens_count = tracks.size();
-                        for (size_t i = 0; i < tracks.size(); ++i)
+                        for (size_t i = 0; i < current.lens_count; ++i)
                             current.stream_indices[i] = tracks[i].at("stream_index").get<int>();
                         VideoOptions decode;
                         decode.decoder = VideoDecoder::Auto;
@@ -305,12 +306,12 @@ namespace lfs::slam {
                         decode.tonemap_preview = true;
                         decode.retain_cpu_preview = !interactive_preview;
                         decode.preview_max_width = input->width;
-                        if (tracks.size() == 1) {
+                        if (current.lens_count == 1) {
                             decode.video_stream_index = current.stream_indices[0];
                             video = std::make_unique<Video>(playback_path, input->width, stop, decode);
                             current.duration = video->duration();
                         } else {
-                            if (input->allow_proxy && std::ranges::none_of(tracks, [](const auto& track) {
+                            if (!input->packed && input->allow_proxy && std::ranges::none_of(tracks, [](const auto& track) {
                                     return track.value("hdr", false);
                                 }))
                                 proxy = openPlaybackProxy(metadata, input->width, stop);
@@ -318,6 +319,10 @@ namespace lfs::slam {
                             RigVideoOptions options;
                             options.processing_width_per_camera = input->width;
                             options.decoding = decode;
+                            if (input->packed) {
+                                options.packed_layout = input->packed->layout;
+                                options.reverse_packed_lenses = input->packed->reverse_lenses;
+                            }
                             for (size_t i = 0; i < 2; ++i) {
                                 options.cameras[i].path = playback_path;
                                 options.cameras[i].video_stream_index = current.stream_indices[i];
@@ -591,6 +596,11 @@ namespace lfs::slam {
     RecordingPlayback::RecordingPlayback(std::function<void()> callback) : impl_(std::make_unique<Impl>(std::move(callback))) {}
     RecordingPlayback::~RecordingPlayback() = default;
     void RecordingPlayback::open(const std::filesystem::path& requested_video, CameraVendor vendor, int width, const bool allow_proxy) {
+        open(requested_video, vendor, width, allow_proxy, std::nullopt);
+    }
+
+    void RecordingPlayback::open(const std::filesystem::path& requested_video, CameraVendor vendor, int width, const bool allow_proxy,
+                                 std::optional<PackedFisheyeSource> packed) {
         if (requested_video.empty() || width <= 0 || width > 4096)
             throw std::invalid_argument("Invalid playback input");
         cameraVendorName(vendor);
@@ -607,7 +617,7 @@ namespace lfs::slam {
                 throw std::runtime_error("Playback object is closed");
             ++d.generation;
             ++d.timeline;
-            d.requested_input = Impl::Input{video, vendor, width, allow_proxy, d.generation, d.timeline};
+            d.requested_input = Impl::Input{video, vendor, width, allow_proxy, packed, d.generation, d.timeline};
             d.settled_timeline = d.timeline;
             d.settled_seek_revision = 0;
             d.requested_seek.reset();

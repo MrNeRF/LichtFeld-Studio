@@ -55,9 +55,23 @@
           <span class="cs-section-label" data-if="has_multi_video">{{clips_label}}</span>
           <div id="cs-clips" class="cs-clips" data-if="has_video_clips"></div>
           <span class="cs-note" data-if="source_note != ''">{{source_note}}</span>
+          <button type="button" class="btn btn--secondary" data-if="packed_layout_available &amp;&amp; packed_layout == ''"
+                  data-event-click="toggle_packed_options" data-attr-aria-expanded="packed_options_expanded"
+                  data-attrif-disabled="source_change_blocked">@tr:capture.packed_layout</button>
+          <div data-if="packed_layout_available &amp;&amp; packed_options_open">
+            <span class="cs-section-label" data-if="packed_layout != ''">@tr:capture.packed_layout</span>
+            <div class="cs-btn-row">
+              <button type="button" class="btn btn--secondary cs-layout-option" data-event-click="packed_flat" data-class-is-on="packed_layout == ''" data-attrif-disabled="source_change_blocked" data-attr-aria-pressed="packed_layout == '' ? 'true' : 'false'">@tr:capture.packed_single</button>
+              <button type="button" class="btn btn--secondary cs-layout-option" data-if="packed_layout_choice == 'side_by_side'" data-event-click="packed_side_by_side" data-attr-title="packed_horizontal_tooltip" data-attr-aria-label="packed_horizontal_tooltip" data-class-is-on="packed_layout == 'side_by_side'" data-attrif-disabled="source_change_blocked" data-attr-aria-pressed="packed_layout == 'side_by_side' ? 'true' : 'false'">@tr:capture.packed_horizontal</button>
+              <button type="button" class="btn btn--secondary cs-layout-option" data-if="packed_layout_choice == 'top_bottom'" data-event-click="packed_top_bottom" data-attr-title="packed_vertical_tooltip" data-attr-aria-label="packed_vertical_tooltip" data-class-is-on="packed_layout == 'top_bottom'" data-attrif-disabled="source_change_blocked" data-attr-aria-pressed="packed_layout == 'top_bottom' ? 'true' : 'false'">@tr:capture.packed_vertical</button>
+            </div>
+            <button type="button" class="btn btn--secondary cs-layout-option" data-if="packed_layout == 'top_bottom'" data-event-click="packed_swap" data-attr-title="packed_swap_tooltip" data-attr-aria-label="packed_swap_tooltip"
+                    data-class-is-on="packed_reversed" data-attrif-disabled="source_change_blocked" data-attr-aria-pressed="packed_reversed ? 'true' : 'false'">@tr:capture.packed_swap</button>
+          </div>
         </div>
         <div class="cs-source-calibration">
           <span class="cs-section-label">@tr:capture.pill_calibration</span>
+          <span class="cs-note" data-if="packed_layout != '' &amp;&amp; calibration_file == ''">@tr:capture.packed_calibrate_automatically</span>
           <span class="cs-note" data-if="calibration_file != ''" data-attr-title="calibration_file">{{calibration_name}}</span>
           <span class="cs-note" data-if="calibration_file != '' &amp;&amp; (!has_capture || loading)">@tr:capture.calibration_waiting</span>
           <span class="cs-note cs-calibration-mapping" data-if="calibration_mapping != '' &amp;&amp; !loading">{{calibration_mapping}}</span>

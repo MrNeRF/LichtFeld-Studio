@@ -3,10 +3,12 @@
 #include "recording_metadata.hpp"
 #include "dji_wire.hpp"
 #include "image_sequence.hpp"
+#include "io/video/stream_display_rotation.hpp"
 #include "io/video/video_metadata.hpp"
 #include "recording_calibration.hpp"
 #include "tersus_mvp_s1.hpp"
 #include "vi_mcap.hpp"
+#include <core/event_bridge/localization_manager.hpp>
 #include <core/logger.hpp>
 #include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
@@ -28,6 +30,23 @@ extern "C" {
 #include <stdexcept>
 
 namespace lfs::slam {
+    PackedFisheyeSource packedFisheyeFromString(const std::string_view layout, const bool reverse_lenses) {
+        if (layout == "side_by_side")
+            return {PackedFisheyeLayout::SideBySide, reverse_lenses};
+        if (layout == "top_bottom")
+            return {PackedFisheyeLayout::TopBottom, reverse_lenses};
+        throw std::invalid_argument("Unknown packed fisheye layout");
+    }
+
+    size_t packedFisheyeLensSize(const size_t width, const size_t height, const PackedFisheyeLayout layout) {
+        const bool horizontal = layout == PackedFisheyeLayout::SideBySide;
+        const size_t lens_size = horizontal ? height : width;
+        const size_t packed_size = horizontal ? width : height;
+        if (lens_size == 0 || packed_size % 2 != 0 || packed_size / 2 != lens_size)
+            throw std::invalid_argument(LOC("capture.packed_bad_dimensions"));
+        return lens_size;
+    }
+
     CameraVendor cameraVendorFromString(const std::string_view value) {
         if (value == "auto")
             return CameraVendor::Auto;
@@ -204,6 +223,8 @@ namespace lfs::slam {
                 io::video::VideoMetadata color;
                 io::video::readVideoHdrMetadata(stream->codecpar, color);
                 report[camera_image ? "video_tracks" : "auxiliary_video_tracks"].push_back({{"stream_index", i}, {"hdr", color.is_hdr}, {"hdr_type", io::hdrFormatLabel(color.hdr_format)}, {"color_known", color.is_hdr || stream->codecpar->color_trc != AVCOL_TRC_UNSPECIFIED}, {"width", stream->codecpar->width}, {"height", stream->codecpar->height}, {"time_base", {stream->time_base.num, stream->time_base.den}}, {"average_frame_rate", {stream->avg_frame_rate.num, stream->avg_frame_rate.den}}, {"duration_seconds", std::isfinite(duration) && duration > 0 ? duration : 0.0}});
+                if (const int rotation = io::video::streamDisplayRotation(*stream); rotation != 0)
+                    report[camera_image ? "video_tracks" : "auxiliary_video_tracks"].back()["display_rotation"] = rotation;
             }
             if (stream->codecpar->codec_tag == MKTAG('d', 'j', 'm', 'd'))
                 dji_tracks.insert(int(i));
@@ -259,6 +280,12 @@ namespace lfs::slam {
                     const int w = track.at("width").get<int>();
                     const int h = track.at("height").get<int>();
                     if (w > 0 && h > 0) {
+                        if (track.value("display_rotation", 0) == 0) {
+                            if (w % 2 == 0 && w / 2 == h)
+                                report["packed_fisheye_candidate"] = "side_by_side";
+                            else if (h % 2 == 0 && h / 2 == w)
+                                report["packed_fisheye_candidate"] = "top_bottom";
+                        }
                         Calibration est;
                         est.model = Calibration::Model::Pinhole;
                         est.width = w;
@@ -419,6 +446,44 @@ namespace lfs::slam {
         return result;
     }
 
+    RecordingMetadata readRecordingMetadata(const std::filesystem::path& video, const CameraVendor vendor,
+                                            const std::stop_token stop, const std::optional<PackedFisheyeSource> packed) {
+        auto metadata = readRecordingMetadata(video, vendor, stop);
+        if (!packed)
+            return metadata;
+
+        auto& report = metadata.report;
+        auto& tracks = report.at("video_tracks");
+        if (tracks.size() != 1 || vendor != CameraVendor::Auto ||
+            metadata.detected_vendor != CameraVendor::Auto ||
+            !report.value("spherical_projection", std::string{}).empty() ||
+            report.value("input_kind", std::string{}) == "image_sequence")
+            throw std::invalid_argument(LOC("capture.packed_bad_source"));
+
+        auto lens_track = tracks.front();
+        if (lens_track.value("display_rotation", 0) != 0 || !core::native_fs::is_regular_file(metadata.source))
+            throw std::invalid_argument(LOC("capture.packed_bad_source"));
+        const bool horizontal = packed->layout == PackedFisheyeLayout::SideBySide;
+        const int width = lens_track.at("width").get<int>();
+        const int height = lens_track.at("height").get<int>();
+        if (width <= 0 || height <= 0)
+            throw std::invalid_argument(LOC("capture.packed_bad_dimensions"));
+        const auto lens_size = packedFisheyeLensSize(static_cast<size_t>(width), static_cast<size_t>(height), packed->layout);
+        lens_track["width"] = lens_size;
+        lens_track["height"] = lens_size;
+        tracks = nlohmann::json::array({lens_track, lens_track});
+        metadata.packed_fisheye = packed;
+        report["packed_fisheye_layout"] = horizontal ? "side_by_side" : "top_bottom";
+        report["reverse_packed_lenses"] = packed->reverse_lenses;
+        metadata.tracking_calibration.reset();
+        report["lenses"] = nlohmann::json::array();
+        report["has_per_lens_calibration"] = false;
+        report["self_calibration_supported"] = true;
+        report["tracking_calibration_ready"] = true;
+        report["status"] = LOC("capture.packed_calibrate_automatically");
+        return metadata;
+    }
+
     RecordingPreviewInfo recordingPreviewInfo(const RecordingMetadata& metadata) {
         RecordingPreviewInfo info;
         const auto tracks_it = metadata.report.find("video_tracks");
@@ -439,7 +504,7 @@ namespace lfs::slam {
             info.assumed_sdr = !all([](const auto& track) { return track.value("color_known", false); });
         }
         info.projection = metadata.report.value("spherical_projection", std::string{});
-        if (tracks.size() == 2 && metadata.detected_vendor != CameraVendor::Auto &&
+        if (tracks.size() == 2 && (metadata.detected_vendor != CameraVendor::Auto || metadata.packed_fisheye.has_value()) &&
             all([](const auto& track) {
                 const auto width = track.find("width");
                 const auto height = track.find("height");

@@ -381,6 +381,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def can_edit_videos(self) -> bool:
         return (self.source_kind == "video" and self.slam_phase in ("ready", "stopped", "error")
+                and not self.metadata.get("packed_fisheye_layout")
                 and not self.source_change_blocked())
 
     def add_videos(self) -> None:
@@ -481,18 +482,41 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def _default_mask_presets(is_fisheye: bool) -> dict[str, bool]:
         return {"circle": is_fisheye, "rim": is_fisheye, "operator": False}
 
+    def can_change_packed_layout(self) -> bool:
+        return bool(self.packed_layout_choice())
+
+    def packed_layout_choice(self) -> str:
+        if self.source_kind != "video" or len(self.clips) != 1:
+            return ""
+        return (self.metadata.get("packed_fisheye_layout")
+                or self.metadata.get("packed_fisheye_candidate", ""))
+
+    def change_packed_layout(self, layout: str, reverse: bool = False) -> None:
+        if not self.can_change_packed_layout() or layout not in ("", self.packed_layout_choice()):
+            return
+        reverse = bool(reverse and layout)
+        if (layout == self.metadata.get("packed_fisheye_layout", "")
+                and reverse == bool(self.metadata.get("reverse_packed_lenses", False))):
+            return
+        self._confirm_source_change(lambda: self._open_source(
+            self.clips[0]["path"], 1, False, self._cli_output_path, "", (),
+            False, packed_layout=layout, reverse_packed_lenses=reverse),
+            has_source_assets=bool(self.calibration_path or self.dropped_mask_paths),
+            warning_key="capture.packed_change_warning")
+
     def source_change_blocked(self) -> bool:
         return (self.loading or self._people_range is not None or self.slam_in_progress()
                 or self.handoff_phase in ("exporting", "loading", "settling"))
 
-    def _confirm_source_change(self, action) -> None:
+    def _confirm_source_change(self, action, *, has_source_assets: bool = False,
+                               warning_key: str = "exit_popup.unsaved_warning") -> None:
         source = self.source
         if self.source_change_blocked():
             self.error = lf.ui.tr("capture.err_source_busy")
             self.touch()
             return
         has_edits = source is not None and (
-            (self.slam_phase == "done" and self.handoff_phase != "handed_off")
+            has_source_assets or (self.slam_phase == "done" and self.handoff_phase != "handed_off")
             or self.range_in != 0.0 or self.range_out != self.duration or self.excluded or self.density != "all" or self.capture_range.clip_density
             or self.mask_presets != self._default_mask_presets(self.is_fisheye)
             or self.sam_clip_enabled or self.sam_single or self.sam_points or self.sam_boxes or self.mask_range_jobs
@@ -510,7 +534,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             if button == discard and self.source is source and not self.source_change_blocked():
                 action()
 
-        lf.ui.confirm_dialog(tr("capture.stage_source"), tr("exit_popup.unsaved_warning"),
+        lf.ui.confirm_dialog(tr("capture.stage_source"), tr(warning_key),
                              [discard, tr("common.cancel")], confirm)
 
     def active_clip_index(self) -> int:
@@ -713,6 +737,12 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.calibration_info = {}
         self.calibration_error = ""
         if self.calibration_path and self.source is not None and not self.loading:
+            if self.metadata.get("packed_fisheye_layout"):
+                try:
+                    self.source._validate_packed_calibration(self.calibration_path)
+                except (RuntimeError, ValueError) as error:
+                    self.calibration_error = str(error)
+                return
             paths = self.video_paths or [self.resolved_slam_path or self.capture_path]
             try:
                 info = lf.slam._resolve_rig_calibration(self.calibration_path, paths)
@@ -778,6 +808,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         def accept(bundle=None):
             if (bundle and bundle["videos"] and bundle["is_clean_slam_drop"] and
                     not (bundle["mcap"] or bundle["image_sequences"] or bundle["calibration"] or bundle["masks"])):
+                if self.metadata.get("packed_fisheye_layout"):
+                    self.error = lf.ui.tr("capture.packed_append_blocked")
+                    self.touch()
+                    return
                 self.append_videos(bundle["videos"])
                 return
             # Video list edits reopen the composite source. Extract Video Frames
@@ -796,14 +830,27 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                                               video_paths_only, bundle)
                 )
 
-        if append_videos and has_primary and not (auto_start or calibration_path or mask_paths) and self.can_edit_videos():
-            candidates = [paths] if isinstance(paths, str) else list(paths)
-            self._probe_source_folder(lf.slam.classify_capture_drop, candidates, accept)
-            return
+        if append_videos and has_primary and not (auto_start or calibration_path or mask_paths):
+            can_probe_packed = (
+                self.source_kind == "video" and self.slam_phase in ("ready", "stopped", "error")
+                and bool(self.metadata.get("packed_fisheye_layout"))
+                and not self.source_change_blocked()
+            )
+            if self.can_edit_videos() or can_probe_packed:
+                classify_fn = getattr(getattr(lf, "slam", None), "classify_capture_drop", None)
+                if callable(classify_fn):
+                    candidates = [paths] if isinstance(paths, str) else list(paths)
+                    self._probe_source_folder(classify_fn, candidates, accept)
+                    return
+                if can_probe_packed:
+                    self.error = lf.ui.tr("capture.packed_append_blocked")
+                    self.touch()
+                    return
         accept()
 
     def _open_source(self, path, initial_stage, auto_start, output_path, calibration_path, mask_paths,
-                     video_paths_only, bundle=None, *, on_commit=None) -> None:
+                     video_paths_only, bundle=None, *, on_commit=None,
+                     packed_layout="", reverse_packed_lenses=False) -> None:
         self.ensure_hooks()
 
         resolved_calib = os.path.abspath(logical_path(str(calibration_path))) if str(calibration_path or "").strip() else ""
@@ -930,7 +977,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                     removed_index = index
 
         def _open_job():
-            if removed_index is not None:
+            if packed_layout:
+                src = lf.capture._open_packed_fisheye(norm, packed_layout, reverse_packed_lenses)
+            elif removed_index is not None:
                 src = previous.without_video(removed_index)
             elif previous is not None and multi_paths and callable(getattr(previous, "with_videos", None)):
                 src = previous.with_videos(multi_paths)
@@ -941,12 +990,23 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             times = [float(t) for t in src.frame_times(0)]
             vpaths = list(getattr(src, "video_paths", []) or multi_paths)
             clips = list(src.clips()) if hasattr(src, "clips") else []
+            if meta.get("packed_fisheye_layout"):
+                for clip in clips:
+                    clip["packed_fisheye_layout"] = meta["packed_fisheye_layout"]
+                    clip["reverse_packed_lenses"] = meta["reverse_packed_lenses"]
             odo = src.odometry()
             if odo is not None:
                 odo["times_s"] = [float(t) for t in odo.get("times_s", [])]
                 odo["speeds_mps"] = [float(v) for v in odo.get("speeds_mps", [])]
                 odo["positions_dataset"] = [tuple(map(float, p)) for p in odo.get("positions_dataset", [])]
             first = self._decode_frame_preview(src, 0)
+            candidate = meta.get("packed_fisheye_candidate")
+            if candidate and first[0] is not None:
+                try:
+                    meta["packed_fisheye_suggested"] = self._looks_like_packed_fisheye(first[0], candidate)
+                except (AttributeError, IndexError, TypeError, ValueError, RuntimeError):
+                    # An optional hint must not reject an otherwise usable source.
+                    meta["packed_fisheye_suggested"] = False
             resolved = norm
             if not multi_paths:
                 try:
@@ -1378,6 +1438,40 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             self._frame_worker_busy = True
         fut = self._scrub_pool.submit(self._drain_frame_decode)
         fut.add_done_callback(lambda _f: lf.ui.request_redraw())
+
+    @staticmethod
+    def _looks_like_packed_fisheye(rgb, layout):
+        # A visual hint only. The image alone cannot establish rig geometry.
+        shape = rgb.shape
+        if len(shape) != 3 or shape[2] != 3:
+            return False
+        height, width = shape[:2]
+        if layout == "side_by_side":
+            rows, cols = height, width // 2
+            origins = ((0, 0), (0, cols))
+        elif layout == "top_bottom":
+            rows, cols = height // 2, width
+            origins = ((0, 0), (rows, 0))
+        else:
+            return False
+
+        if min(rows, cols) < 32:
+            return False
+
+        def brightness(origin, point):
+            y, x = point
+            row = origin[0] + round(y * (rows - 1))
+            col = origin[1] + round(x * (cols - 1))
+            return max(rgb[row, col, channel].item() for channel in range(3))
+
+        corners = ((.08, .08), (.08, .92), (.92, .08), (.92, .92))
+        interior = ((.5, .2), (.2, .5), (.5, .5), (.8, .5), (.5, .8))
+        for origin in origins:
+            if any(brightness(origin, point) > 24 for point in corners):
+                return False
+            if sum(brightness(origin, point) >= 48 for point in interior) < 3:
+                return False
+        return True
 
     @staticmethod
     def _decode_frame_preview(source, index, max_dim=0):

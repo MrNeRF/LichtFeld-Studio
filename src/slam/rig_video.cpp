@@ -62,7 +62,19 @@ namespace lfs::slam {
                 return RigMetadataFormat::Osmo360;
             return RigMetadataFormat::None;
         }
+
     } // namespace
+
+    std::array<core::Tensor, 2> splitPackedFisheye(
+        const core::Tensor& frame, const PackedFisheyeLayout layout, const bool reverse_lenses) {
+        const int axis = layout == PackedFisheyeLayout::SideBySide ? 1 : 0;
+        if (!frame.is_valid() || (frame.ndim() != 2 && frame.ndim() != 3))
+            throw std::invalid_argument("Packed fisheye image must use HW or HWC layout");
+        const auto lens_size = packedFisheyeLensSize(frame.size(1), frame.size(0), layout);
+        const auto first = reverse_lenses ? lens_size : 0;
+        const auto second = reverse_lenses ? 0 : lens_size;
+        return {frame.slice(axis, first, first + lens_size), frame.slice(axis, second, second + lens_size)};
+    }
 
     struct RigVideo::Impl {
         RigVideoOptions options;
@@ -74,6 +86,8 @@ namespace lfs::slam {
         std::array<std::optional<int64_t>, 2> previous_pts_ns;
         std::chrono::steady_clock::time_point source_epoch{};
         tbb::task_arena pair_decode_arena{2};
+
+        size_t stream_count() const { return options.packed_layout ? 1 : videos.size(); }
 
         void ingest_metadata(const size_t camera, const VideoMetadataPacket& packet) {
             const auto started = std::chrono::steady_clock::now();
@@ -137,8 +151,15 @@ namespace lfs::slam {
             d.options.cameras[0].path, d.options.cameras[1].path, ec);
         if (ec)
             throw std::runtime_error("Cannot inspect rig video input paths: " + ec.message());
-        if (d.counters.shared_container_clock &&
-            d.options.cameras[0].video_stream_index == d.options.cameras[1].video_stream_index)
+        const bool same_track = d.counters.shared_container_clock &&
+                                d.options.cameras[0].video_stream_index == d.options.cameras[1].video_stream_index;
+        if (d.options.packed_layout &&
+            (!same_track ||
+             d.options.cameras[0].source_to_rig_offset_ns.value_or(0) !=
+                 d.options.cameras[1].source_to_rig_offset_ns.value_or(0) ||
+             d.options.cameras[0].attitude_stream_index != d.options.cameras[1].attitude_stream_index))
+            throw std::invalid_argument("Packed rig lenses require the same video track and clock");
+        if (same_track && !d.options.packed_layout)
             throw std::invalid_argument("A rig requires two distinct video tracks, not two copies of the same track");
         if (!d.counters.shared_container_clock &&
             (!d.options.cameras[0].source_to_rig_offset_ns ||
@@ -146,7 +167,7 @@ namespace lfs::slam {
             throw std::invalid_argument("Separate rig video files require explicit source-to-rig clock offsets");
 
         std::array<int64_t, 2> starts_in_rig_clock{};
-        for (size_t i = 0; i < d.videos.size(); ++i) {
+        for (size_t i = 0; i < d.stream_count(); ++i) {
             const auto& input = d.options.cameras[i];
             d.metadata.formats[i] = metadata_format(input);
             if (d.metadata.formats[i] == RigMetadataFormat::Insv) {
@@ -171,8 +192,16 @@ namespace lfs::slam {
             }
             // Establish both stream starts before mapping the common epoch.
             decoding.source_epoch = {};
-            d.videos[i] = std::make_unique<Video>(input.path,
-                                                  d.options.processing_width_per_camera, stop, decoding);
+            int processing_width = d.options.processing_width_per_camera;
+            if (d.options.packed_layout == PackedFisheyeLayout::SideBySide) {
+                if (processing_width > std::numeric_limits<int>::max() / 2)
+                    throw std::invalid_argument("Packed rig processing width is too large");
+                processing_width *= 2;
+                if (decoding.preview_max_width > std::numeric_limits<int>::max() / 2)
+                    throw std::invalid_argument("Packed rig preview width is too large");
+                decoding.preview_max_width *= 2;
+            }
+            d.videos[i] = std::make_unique<Video>(input.path, processing_width, stop, decoding);
             const auto video = d.videos[i]->diagnostics();
             d.counters.source_to_rig_offsets_ns[i] = input.source_to_rig_offset_ns.value_or(0);
             if (video.video_start_pts == unknown_timestamp) {
@@ -191,6 +220,27 @@ namespace lfs::slam {
             d.counters.source_heights[i] = d.videos[i]->sourceHeight();
             d.counters.processing_widths[i] = d.videos[i]->width();
             d.counters.processing_heights[i] = d.videos[i]->height();
+            if (d.options.packed_layout) {
+                const auto source_size = packedFisheyeLensSize(d.counters.source_widths[i], d.counters.source_heights[i],
+                                                               *d.options.packed_layout);
+                const auto processing_size = packedFisheyeLensSize(d.counters.processing_widths[i], d.counters.processing_heights[i],
+                                                                   *d.options.packed_layout);
+                d.counters.source_widths[i] = d.counters.source_heights[i] = int(source_size);
+                d.counters.processing_widths[i] = d.counters.processing_heights[i] = int(processing_size);
+            }
+        }
+        if (d.options.packed_layout) {
+            if (metadata_format(d.options.cameras[1]) != d.metadata.formats[0])
+                throw std::invalid_argument("Packed rig lenses require the same metadata format");
+            d.metadata.formats[1] = d.metadata.formats[0];
+            d.metadata.insv[1] = d.metadata.insv[0];
+            d.stream_start_ns[1] = d.stream_start_ns[0];
+            starts_in_rig_clock[1] = starts_in_rig_clock[0];
+            d.counters.source_to_rig_offsets_ns[1] = d.counters.source_to_rig_offsets_ns[0];
+            d.counters.source_widths[1] = d.counters.source_widths[0];
+            d.counters.source_heights[1] = d.counters.source_heights[0];
+            d.counters.processing_widths[1] = d.counters.processing_widths[0];
+            d.counters.processing_heights[1] = d.counters.processing_heights[0];
         }
         d.counters.rig_time_origin_ns = d.options.rig_time_origin_ns.value_or(
             std::min(starts_in_rig_clock[0], starts_in_rig_clock[1]));
@@ -200,7 +250,8 @@ namespace lfs::slam {
 
     RigVideo::~RigVideo() = default;
 
-    bool RigVideo::next(RigVideoFrame& output, const double minimum_timestamp) {
+    bool RigVideo::next(RigVideoFrame& output, const double minimum_timestamp,
+                        const std::chrono::steady_clock::time_point preview_deadline) {
         output = {};
         auto& d = *impl_;
         validate_time(minimum_timestamp);
@@ -213,7 +264,32 @@ namespace lfs::slam {
         try {
             RigVideoFrame candidate;
             std::array<bool, 2> have_frame{};
-            if (d.videos[0]->isImageSequence() && d.videos[1]->isImageSequence()) {
+            if (d.options.packed_layout) {
+                VideoFrame packed;
+                if (d.videos[0]->next(packed, d.camera_timestamp(0, minimum_timestamp), preview_deadline)) {
+                    if (packed.display_rotation != 0)
+                        throw std::invalid_argument("Packed fisheye video requires unrotated source frames");
+                    auto rgb = splitPackedFisheye(packed.rgb, *d.options.packed_layout, d.options.reverse_packed_lenses);
+                    std::array<core::Tensor, 2> preview;
+                    std::array<core::Tensor, 2> masks;
+                    if (packed.preview_rgb.is_valid())
+                        preview = splitPackedFisheye(packed.preview_rgb, *d.options.packed_layout, d.options.reverse_packed_lenses);
+                    if (packed.mask.is_valid())
+                        masks = splitPackedFisheye(packed.mask, *d.options.packed_layout, d.options.reverse_packed_lenses);
+                    for (size_t i = 0; i < candidate.cameras.size(); ++i) {
+                        auto& camera = candidate.cameras[i];
+                        camera = packed;
+                        camera.rgb = rgb[i].contiguous();
+                        camera.preview_rgb = preview[i].is_valid() ? preview[i].contiguous() : core::Tensor{};
+                        camera.mask = masks[i].is_valid() ? masks[i].contiguous() : core::Tensor{};
+                        camera.source_image_path.clear();
+                        camera.source_mask_path.clear();
+                        camera.source_image_width = d.counters.source_widths[i];
+                        camera.source_image_height = d.counters.source_heights[i];
+                    }
+                    have_frame.fill(true);
+                }
+            } else if (d.videos[0]->isImageSequence() && d.videos[1]->isImageSequence()) {
                 std::array<std::exception_ptr, 2> decode_errors{};
                 const double t0 = d.camera_timestamp(0, minimum_timestamp);
                 const double t1 = d.camera_timestamp(1, minimum_timestamp);
@@ -319,7 +395,7 @@ namespace lfs::slam {
             // For offline seeking only, read a bounded prefix before moving the
             // demuxer past those headers. These decoded frames remain counted
             // by Video; none is emitted as a rig pair or used by tracking.
-            for (size_t i = 0; i < d.videos.size(); ++i) {
+            for (size_t i = 0; i < d.stream_count(); ++i) {
                 if (d.metadata.formats[i] != RigMetadataFormat::Osmo360 ||
                     (i == 1 && d.counters.shared_container_clock &&
                      d.metadata.formats[0] == RigMetadataFormat::Osmo360))
@@ -339,7 +415,7 @@ namespace lfs::slam {
                 if (uint64_t(known()) != expected)
                     throw std::runtime_error("Initial Osmo metadata was unavailable within the bounded seek prefix");
             }
-            for (size_t i = 0; i < d.videos.size(); ++i)
+            for (size_t i = 0; i < d.stream_count(); ++i)
                 d.videos[i]->seek(d.camera_timestamp(i, timestamp));
             // Keep the validated static headers, but do not expose pre-seek
             // dynamic history as observations from the new playback position.
@@ -362,7 +438,7 @@ namespace lfs::slam {
 
     void RigVideo::setSourceEpoch(const std::chrono::steady_clock::time_point epoch) {
         auto& d = *impl_;
-        for (size_t i = 0; i < d.videos.size(); ++i) {
+        for (size_t i = 0; i < d.stream_count(); ++i) {
             const auto offset = checked_difference(
                 checked_add(d.stream_start_ns[i], d.counters.source_to_rig_offsets_ns[i]),
                 d.counters.rig_time_origin_ns);
@@ -373,15 +449,15 @@ namespace lfs::slam {
 
     void RigVideo::shiftSourceEpoch(const std::chrono::steady_clock::duration delta) {
         auto& d = *impl_;
-        for (auto& video : d.videos)
-            video->shiftSourceEpoch(delta);
+        for (size_t i = 0; i < d.stream_count(); ++i)
+            d.videos[i]->shiftSourceEpoch(delta);
         if (d.source_epoch.time_since_epoch().count() != 0)
             d.source_epoch += delta;
     }
 
     RigVideoDiagnostics RigVideo::diagnostics() const {
         auto result = impl_->counters;
-        for (size_t i = 0; i < impl_->videos.size(); ++i)
+        for (size_t i = 0; i < impl_->stream_count(); ++i)
             result.cameras[i] = impl_->videos[i]->diagnostics();
         return result;
     }

@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "calibration.hpp"
 #include "capture_motion.hpp"
+#include "colmap_export.hpp"
 #include "cuda/depth_fusion.cuh"
 #include "depth.hpp"
 #include "engine/camera_model.hpp"
@@ -15,6 +16,7 @@
 #include "gpu_service.hpp"
 #include "image_sequence.hpp"
 #include "insv_metadata.hpp"
+#include "io/video/video_encoder.hpp"
 #include "motion.hpp"
 #include "recording_calibration.hpp"
 #include "recording_metadata.hpp"
@@ -36,6 +38,8 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <slam/capture_mask.hpp>
+#include <slam/capture_source.hpp>
+#include <slam/recording_playback.hpp>
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
@@ -43,6 +47,7 @@
 #include <cstring>
 #include <numbers>
 #include <random>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -592,6 +597,244 @@ TEST(ImageSequenceAndMasks, DualSequenceDiscoveryAndStaticMaskReuse) {
     EXPECT_EQ(f0.cameras[0].mask.data_ptr(), f1.cameras[0].mask.data_ptr());
     EXPECT_EQ(f1.cameras[0].mask.data_ptr(), f2.cameras[0].mask.data_ptr());
     EXPECT_EQ(f0.cameras[1].mask.data_ptr(), f1.cameras[1].mask.data_ptr());
+}
+
+TEST(RigVideo, PackedMp4DecodesAndSeeksBothLensesTogether) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA is required by VideoEncoder";
+    constexpr int lens_size = 32;
+    const auto root = lfs::core::native_fs::temp_directory_path() /
+                      ("lfs_packed_rig_" + lfs::core::generate_uuid_v4().to_string());
+    lfs::core::native_fs::create_directories(root);
+    struct RootCleanup {
+        std::filesystem::path dir;
+        ~RootCleanup() {
+            std::error_code ec;
+            lfs::core::native_fs::remove_all(dir, ec);
+        }
+    } cleanup{root};
+    for (const auto [horizontal, spherical] : {std::pair{true, false}, std::pair{false, false}, std::pair{true, true}}) {
+        const auto path = root / (spherical ? "spherical.mp4" : horizontal ? "horizontal.mp4"
+                                                                           : "vertical.mp4");
+        const int width = horizontal ? 2 * lens_size : lens_size;
+        const int height = horizontal ? lens_size : 2 * lens_size;
+        lfs::io::video::VideoEncoder encoder;
+        const auto opened = encoder.open(path, {.preset = lfs::io::video::VideoPreset::CUSTOM,
+                                                .width = width,
+                                                .height = height,
+                                                .framerate = 4,
+                                                .spherical_video = spherical});
+        ASSERT_TRUE(opened) << opened.error();
+        std::vector<float> image(size_t(width) * height * 3);
+        for (const int step : {0, 40, 80}) {
+            for (int y = 0; y < height; ++y) {
+                for (int x = 0; x < width; ++x) {
+                    const float level = float(((horizontal ? x : y) < lens_size ? 24 : 142) + step) / 255.0f;
+                    std::fill_n(image.data() + (y * width + x) * 3, 3, level);
+                }
+            }
+            const auto rgb = lfs::core::Tensor::from_vector(
+                image, {size_t(height), size_t(width), 3}, lfs::core::Device::CUDA);
+            const auto written = encoder.writeFrameGpu(rgb.ptr<float>(), width, height);
+            ASSERT_TRUE(written) << written.error();
+        }
+        const auto closed = encoder.close();
+        ASSERT_TRUE(closed) << closed.error();
+        if (spherical) {
+            EXPECT_THROW(CaptureSource::open(path, PackedFisheyeSource{PackedFisheyeLayout::SideBySide}),
+                         std::invalid_argument);
+            continue;
+        }
+
+        RigVideoOptions options;
+        options.packed_layout = horizontal ? PackedFisheyeLayout::SideBySide : PackedFisheyeLayout::TopBottom;
+        options.reverse_packed_lenses = !horizontal;
+        options.processing_width_per_camera = lens_size;
+        options.decoding.decoder = VideoDecoder::Software;
+        for (auto& camera : options.cameras) {
+            camera.path = path;
+            camera.video_stream_index = 0;
+        }
+
+        RigVideo reader(options);
+        RigVideoFrame first, second, sought;
+        ASSERT_TRUE(reader.next(first));
+        ASSERT_TRUE(reader.next(second));
+        EXPECT_EQ(second.pair_skew_ns, 0);
+        EXPECT_EQ(second.cameras[0].source_pts, second.cameras[1].source_pts);
+        EXPECT_GT(second.cameras[0].source_pts, first.cameras[0].source_pts);
+        EXPECT_EQ(reader.diagnostics().cameras[0].converted_frames, 2u);
+        EXPECT_EQ(reader.diagnostics().cameras[1].converted_frames, 0u);
+        reader.seek(second.timestamp);
+        ASSERT_TRUE(reader.next(sought, second.timestamp));
+        for (int lens = 0; lens < 2; ++lens) {
+            const auto rgb = second.cameras[lens].rgb.cpu();
+            EXPECT_EQ(rgb.size(0), lens_size);
+            EXPECT_EQ(rgb.size(1), lens_size);
+            EXPECT_NEAR(rgb.ptr<uint8_t>()[0], (lens == 0) == horizontal ? 64 : 182, 8);
+            EXPECT_EQ(sought.cameras[lens].source_pts, second.cameras[lens].source_pts);
+            EXPECT_EQ(sought.cameras[lens].rgb.cpu().ptr<uint8_t>()[0], rgb.ptr<uint8_t>()[0]);
+        }
+
+        RigVideoFrame last;
+        ASSERT_TRUE(reader.next(last));
+        EXPECT_GT(last.timestamp, sought.timestamp);
+        EXPECT_FALSE(reader.next(last));
+        EXPECT_TRUE(reader.diagnostics().finished);
+        reader.seek(0.0);
+        ASSERT_TRUE(reader.next(sought));
+        EXPECT_EQ(sought.cameras[0].source_pts, first.cameras[0].source_pts);
+
+        std::array<int, 3> samples{-1, -1, -1};
+        const auto record_sample = [&](const uint64_t id, const lfs::core::Tensor& frame) {
+            EXPECT_EQ(frame.size(0), height);
+            EXPECT_EQ(frame.size(1), width);
+            samples.at(id) = frame.ptr<uint8_t>()[0];
+        };
+        extractNativeVideoFrames(path, 0, VideoColorMatrix::SoftwareDefault,
+                                 {{0, first.timestamp, first.cameras[0].source_pts},
+                                  {1, first.timestamp, first.cameras[0].source_pts},
+                                  {2, second.timestamp, second.cameras[0].source_pts}},
+                                 record_sample, {}, true);
+        EXPECT_GE(samples[0], 0);
+        EXPECT_EQ(samples[0], samples[1]);
+        EXPECT_GT(samples[2], samples[0]);
+
+        RecordingPlayback playback;
+        const auto opened_snapshot = [&] {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            auto snapshot = playback.snapshot();
+            while (snapshot->loading && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                snapshot = playback.snapshot();
+            }
+            return snapshot;
+        };
+        playback.open(path, CameraVendor::Auto, lens_size);
+        const auto flat = opened_snapshot();
+        ASSERT_FALSE(flat->loading);
+        ASSERT_TRUE(flat->error.empty()) << flat->error;
+        ASSERT_EQ(flat->lens_count, 1u);
+
+        playback.open(path, CameraVendor::Auto, lens_size, false,
+                      PackedFisheyeSource{*options.packed_layout, options.reverse_packed_lenses});
+        const auto packed = opened_snapshot();
+        ASSERT_FALSE(packed->loading);
+        ASSERT_TRUE(packed->error.empty()) << packed->error;
+        ASSERT_EQ(packed->lens_count, 2u);
+        EXPECT_EQ(packed->source_pts[0], packed->source_pts[1]);
+        for (size_t lens = 0; lens < 2; ++lens) {
+            const auto rgb = packed->preview[lens].cpu();
+            ASSERT_TRUE(rgb.is_valid());
+            EXPECT_EQ(rgb.size(0), lens_size);
+            EXPECT_EQ(rgb.size(1), lens_size);
+            EXPECT_NEAR(rgb.ptr<uint8_t>()[0], (lens == 0) == horizontal ? 24 : 142, 8);
+        }
+
+        const PackedFisheyeSource layout{*options.packed_layout, options.reverse_packed_lenses};
+        const auto source = CaptureSource::open(path, layout);
+        ASSERT_EQ(source->lensCount(), 2u);
+        for (size_t lens = 0; lens < 2; ++lens) {
+            const auto view = source->readPreview(lens, 0, lens_size).cpu();
+            ASSERT_TRUE(view.is_valid());
+            EXPECT_EQ(view.size(0), lens_size);
+            EXPECT_EQ(view.size(1), lens_size);
+            EXPECT_NEAR(view.ptr<uint8_t>()[0], (lens == 0) == horizontal ? 24 : 142, 8);
+        }
+        lfs::io::CaptureRange range;
+        range.reset(source->duration());
+        const auto output = root / (horizontal ? "horizontal-export" : "vertical-export");
+        const auto exported = source->exportFrames(range, output, "png");
+        EXPECT_EQ(exported.written_frames, 6u);
+        for (const int lens : {0, 1}) {
+            const auto file = output / std::format("frame_000000_lens{}.png", lens + 1);
+            const auto [data, width, height, channels] = lfs::core::load_image(file);
+            ASSERT_NE(data, nullptr);
+            EXPECT_EQ(width, lens_size);
+            EXPECT_EQ(height, lens_size);
+            EXPECT_EQ(channels, 3);
+            EXPECT_NEAR(data[0], (lens == 0) == horizontal ? 24 : 142, 8);
+            lfs::core::free_image(data);
+        }
+
+        Options tracking;
+        tracking.packed_fisheye = layout;
+        tracking.video = root / "missing.mp4";
+        Session session;
+        EXPECT_THROW(session.start(tracking), std::invalid_argument);
+        EXPECT_FALSE(session.snapshot()->running);
+
+        const auto metadata = readRecordingMetadata(path, CameraVendor::Auto, {}, layout);
+        EXPECT_TRUE(metadata.report.value("self_calibration_supported", false));
+        const auto calibration = root / "packed.rig.json";
+        const auto lens_calibration = nlohmann::json{
+            {"model", "ThetaPolynomial4"},
+            {"width", lens_size},
+            {"height", lens_size},
+            {"theta_polynomial4", {0.0, 0.0, 0.0, 0.0}},
+            {"theta_max", 1.8},
+            {"camera_matrix", {{10., 0., 16.}, {0., 10., 16.}, {0., 0., 1.}}}};
+        nlohmann::json cameras = nlohmann::json::array();
+        for (const int lens : {0, 1}) {
+            cameras.push_back({{"profile_id", "inline"}, {"stream_index", 0}, {"lens_calibration", lens_calibration}, {"sensor_from_rig_rotation", {{1., 0., 0.}, {0., 1., 0.}, {0., 0., 1.}}}, {"sensor_from_rig_translation", {-0.06 * lens, 0., 0.}}});
+        }
+        {
+            std::ofstream file(lfs::core::native_fs::native_path(calibration));
+            file << nlohmann::json{{"schema", "lichtfeld-rig-v1"}, {"provenance", "synthetic fixture"}, {"cameras", cameras}};
+        }
+        EXPECT_NO_THROW(source->validatePackedCalibration(calibration));
+        auto invalid_cameras = cameras;
+        invalid_cameras[1]["stream_index"] = 1;
+        const auto invalid_calibration = root / "packed-invalid.rig.json";
+        {
+            std::ofstream file(lfs::core::native_fs::native_path(invalid_calibration));
+            file << nlohmann::json{{"schema", "lichtfeld-rig-v1"}, {"provenance", "synthetic fixture"}, {"cameras", invalid_cameras}};
+        }
+        EXPECT_THROW(source->validatePackedCalibration(invalid_calibration), std::invalid_argument);
+        const auto rig = loadRecordingRigConfiguration(metadata, calibration, lens_size);
+        EXPECT_EQ(rig.cameras[0].video_stream_index, rig.cameras[1].video_stream_index);
+        EXPECT_NEAR(rig.cameras[1].t_sr.x(), -0.06, 1e-8);
+
+        Snapshot state;
+        state.lens_count = 2;
+        state.packed_fisheye = layout;
+        state.source_video_path = path;
+        for (const auto* pair : {&first, &second}) {
+            for (const unsigned lens : {0, 1}) {
+                CameraSample sample;
+                sample.id = uint32_t(state.cameras.size());
+                sample.pair_index = pair->pair_index;
+                sample.timestamp = pair->timestamp;
+                sample.source_pts = pair->cameras[lens].source_pts;
+                sample.video_stream_index = 0;
+                sample.lens_index = lens;
+                sample.center = {0.06 * lens, 0., 0.};
+                sample.image_width = sample.colmap_width = lens_size;
+                sample.image_height = sample.colmap_height = lens_size;
+                sample.colmap_model_id = 5;
+                sample.colmap_params = {10., 10., 16., 16., 0., 0., 0., 0.};
+                state.cameras.push_back(std::move(sample));
+            }
+        }
+        const auto colmap = root / (horizontal ? "horizontal-colmap" : "vertical-colmap");
+        exportColmapDataset(state, colmap);
+        for (const unsigned pair : {0, 1}) {
+            for (const unsigned lens : {0, 1}) {
+                const auto image_path = colmap / "images" / std::format("rig_{:012}_lens{}.jpg", pair, lens + 1);
+                const auto [data, width, height, channels] = lfs::core::load_image(image_path);
+                ASSERT_NE(data, nullptr);
+                EXPECT_EQ(width, lens_size);
+                EXPECT_EQ(height, lens_size);
+                EXPECT_EQ(channels, 3);
+                EXPECT_NEAR(data[0], ((lens == 0) == horizontal ? 24 : 142) + 40 * pair, 8);
+                lfs::core::free_image(data);
+            }
+        }
+
+        options.packed_layout = horizontal ? PackedFisheyeLayout::TopBottom : PackedFisheyeLayout::SideBySide;
+        EXPECT_THROW((void)RigVideo{options}, std::invalid_argument);
+    }
 }
 
 TEST(ImageSequenceAndMasks, RigFrontendMaskRejectsMaskedKeypointsAndRectifyIntersectsMask) {

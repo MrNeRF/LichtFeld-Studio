@@ -2199,7 +2199,7 @@ namespace lfs::slam {
                 const auto metadata =
                     clip_paths.size() > 1
                         ? readMultiVideoMetadata(clip_paths, options.camera_vendor, stop)
-                        : readRecordingMetadata(options.video, options.camera_vendor, stop);
+                        : readRecordingMetadata(options.video, options.camera_vendor, stop, options.packed_fisheye);
                 if (clip_paths.size() > 1 && metadata.report.contains("video_paths") &&
                     metadata.report.at("video_paths").is_array()) {
                     std::vector<std::filesystem::path> valid_paths;
@@ -3216,13 +3216,20 @@ namespace lfs::slam {
         if (options.parallel_submap_workers < 0 || options.parallel_submap_workers > 4)
             throw std::invalid_argument("parallel_submap_workers must be between 0 (auto) and 4");
         bool positional_rig = false;
-        auto multi_rig = resolveMultiCameraRigCalibration(
-            options.calibration, options.videos.empty() ? std::vector{options.video} : options.videos, &positional_rig);
-        if (multi_rig && (options.range.in_time > 0.0 || options.range.out_time >= 0.0 || !options.range.excluded_spans.empty()))
-            throw std::invalid_argument(LOC("capture.err_rig_range"));
-        if (positional_rig)
-            LOG_WARN("Rig camera names do not identify the videos. Pairing cameras and videos in input order ({})",
-                     multi_rig->source);
+        std::optional<MultiCameraRigOptions> multi_rig;
+        if (options.packed_fisheye) {
+            const auto& packed_path = options.videos.empty() ? options.video : options.videos.front();
+            if (options.videos.size() > 1 || !core::native_fs::is_regular_file(packed_path))
+                throw std::invalid_argument(LOC("capture.packed_bad_source"));
+        } else {
+            multi_rig = resolveMultiCameraRigCalibration(
+                options.calibration, options.videos.empty() ? std::vector{options.video} : options.videos, &positional_rig);
+            if (multi_rig && (options.range.in_time > 0.0 || options.range.out_time >= 0.0 || !options.range.excluded_spans.empty()))
+                throw std::invalid_argument(LOC("capture.err_rig_range"));
+            if (positional_rig)
+                LOG_WARN("Rig camera names do not identify the videos. Pairing cameras and videos in input order ({})",
+                         multi_rig->source);
+        }
         applyTrackingSessionOptions(options);
         if (snapshot()->running)
             throw std::runtime_error("Stop the current tracking session first");
