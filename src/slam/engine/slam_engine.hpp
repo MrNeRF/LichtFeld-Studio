@@ -36,6 +36,7 @@ namespace lfs::slam::engine {
         double final_global_ba_budget_seconds = 10.0;
         bool enable_inertial_recovery = false;
         size_t max_local_ba_keyframes = 14;
+        bool enable_soft_rig_refinement = true; // Fixed virtual views share one optical center.
     };
 
     struct LoopReceipt {

@@ -11911,7 +11911,7 @@ namespace lfs::slam::engine {
         // preserving physical baseline scale. For all other camera modes, run post-BA wide-baseline
         // retriangulation and tight final BA polish.
         bool soft_rig_refined = false;
-        if (is_multi_cam_rig && stats.applied && !stop_.stop_requested()) {
+        if (is_multi_cam_rig && config_.enable_soft_rig_refinement && stats.applied && !stop_.stop_requested()) {
             const double elapsed_sr =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
             const double sr_total = std::min(30.0, std::max(6.0, total_budget - elapsed_sr));

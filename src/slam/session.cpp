@@ -1486,6 +1486,7 @@ namespace lfs::slam {
             ecfg.enable_loop_closure = true;
             ecfg.deterministic_ordered_mapping = !options.realtime;
             ecfg.final_global_ba_budget_seconds = options.final_sparse_ba_budget_seconds;
+            ecfg.enable_soft_rig_refinement = !panorama;
             engine::SlamEngine eng(cam_model, ecfg, stop);
             TensorSift sift;
 
@@ -1610,7 +1611,7 @@ namespace lfs::slam {
                     const Calibration& cal = cur_cam.multiCameraSensorCalibration(s);
                     CameraSample cs;
                     cs.id = sample_id;
-                    cs.pair_index = frame_id;
+                    cs.pair_index = panorama ? panorama_frames.at(frame_id).source_index : frame_id;
                     cs.lens_index = s;
                     cs.source_video_index = panorama ? 0 : s;
                     if (!panorama)
