@@ -491,7 +491,6 @@ body.fit-1 #status-message-section > .separator:first-child {
     height: 5dp;
     margin-right: 6dp;
     overflow: hidden;
-    border-radius: 2dp;
 }
 
 .preparation-track.is-active {
@@ -505,7 +504,6 @@ body.fit-1 #status-message-section > .separator:first-child {
     left: 0;
     height: 100%;
     width: 15dp;
-    border-radius: 2dp;
 }
 
 .preparation-track.is-active .preparation-fill {

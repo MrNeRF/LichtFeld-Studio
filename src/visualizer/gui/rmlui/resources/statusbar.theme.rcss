@@ -28,6 +28,14 @@
     border-radius: 2dp;
 }
 
+.preparation-track {
+    border-radius: 2dp;
+}
+
+.preparation-fill {
+    border-radius: 2dp;
+}
+
 .progress-marker {
     border-radius: 2dp;
 }
