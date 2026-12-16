@@ -315,6 +315,17 @@ def test_atmosphere_project_defaults(camera_runtime, tmp_path):
 
     from test_render_capture_environment import _difference, _splat_fixture
 
+    def open_project(path):
+        result = _tool(camera_runtime, "project_open", {"path": str(path), "discard_changes": True})
+        assert result.get("success", True), result
+        deadline = time.monotonic() + 20
+        while True:
+            info = _tool(camera_runtime, "project_get_info")
+            if info.get("hydration_state") == "complete":
+                return
+            assert info.get("hydration_state") != "failed" and time.monotonic() < deadline, info
+            time.sleep(0.05)
+
     model = tmp_path / "atmosphere-grid.ply"
     _splat_fixture(model)
     _tool(camera_runtime, "scene_load_ply", {"path": str(model)})
@@ -333,8 +344,7 @@ s.haze_speed = 0
     earlier = tmp_path / "no-atmosphere.licht"
     shutil.copyfile(Path(__file__).parents[1] / "data" / "portable-ply.licht", earlier)
     for path, enabled in ((earlier, False), (project, True)):
-        result = _tool(camera_runtime, "project_open", {"path": str(path), "discard_changes": True})
-        assert result.get("success", True), result
+        open_project(path)
         _editor(camera_runtime, f"""s = lf.get_render_settings()
 assert s.haze_enabled == {enabled!r}
 assert abs(s.haze_visibility - {6.25 if enabled else 20.0}) < 0.001
@@ -373,8 +383,7 @@ s.haze_scale = 45
     target = tmp_path / "resized.licht"
     saved = _tool(camera_runtime, "project_save_as", {"path": str(target)})
     assert saved.get("success", True) and target.is_file(), saved
-    result = _tool(camera_runtime, "project_open", {"path": str(target), "discard_changes": True})
-    assert result.get("success", True), result
+    open_project(target)
     assert _difference(resized, render("reopened")) <= 0.1
     restored = render("restored", "lf.get_render_settings().haze_visibility = 6.25")
     assert _difference(stopped, restored) <= 0.1

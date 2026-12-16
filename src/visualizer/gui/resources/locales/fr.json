@@ -1368,6 +1368,7 @@
   "tooltip.chromatic_edge_bias": "Combine le grossissement linéaire et la distorsion radiale cubique.",
   "tooltip.chromatic_reverse": "Inverse le sens des franges rouges et bleues.",
   "tooltip.haze_enabled": "Simule la diffusion de la lumière selon la distance à la caméra active.",
+  "tooltip.haze_color": "Couleur de la lumière diffusée vers la caméra.",
   "tooltip.haze_mode": "La brume préserve les détails lointains. Le brouillard dense peut masquer le fond.",
   "tooltip.haze_strength": "Contribution maximale du profil choisi.",
   "tooltip.haze_visibility": "Distance en unités de scène à partir de la fin de la zone dégagée pour atteindre 98 % de l’effet en air uniforme.",
@@ -1379,6 +1380,7 @@
   "tooltip.haze_speed": "À zéro, l’air est immobile. Le mouvement nécessite un rendu continu.",
   "main_panel": {
     "haze_enabled": "Atmosphère",
+    "haze_unavailable": "L’atmosphère est indisponible dans ce mode d’affichage.",
     "haze_mode": "Type",
     "haze_light": "Brume",
     "haze_dense": "Brouillard dense",

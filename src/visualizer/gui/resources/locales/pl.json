@@ -1368,6 +1368,7 @@
   "tooltip.chromatic_edge_bias": "Łączy liniowe powiększenie z sześciennym zniekształceniem radialnym.",
   "tooltip.chromatic_reverse": "Zamienia kierunki czerwonych i niebieskich obwódek.",
   "tooltip.haze_enabled": "Symuluje rozproszenie światła zależnie od odległości od aktywnej kamery.",
+  "tooltip.haze_color": "Kolor światła rozproszonego w kierunku kamery.",
   "tooltip.haze_mode": "Zamglenie zachowuje odległe szczegóły. Gęsta mgła może zasłonić tło.",
   "tooltip.haze_strength": "Maksymalny udział wybranego profilu.",
   "tooltip.haze_visibility": "Odległość w jednostkach sceny od końca przejrzystej strefy do 98% efektu przy jednolitej gęstości.",
@@ -1379,6 +1380,7 @@
   "tooltip.haze_speed": "Przy zerze powietrze jest nieruchome. Ruch wymaga ciągłego renderowania.",
   "main_panel": {
     "haze_enabled": "Atmosfera",
+    "haze_unavailable": "Efekt atmosfery jest niedostępny w tym trybie widoku.",
     "haze_mode": "Typ",
     "haze_light": "Zamglenie",
     "haze_dense": "Gęsta mgła",

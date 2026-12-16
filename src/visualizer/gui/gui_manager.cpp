@@ -6743,8 +6743,7 @@ namespace lfs::vis::gui {
             params.scene_upscaler = sceneUpscalerBackendFromId(settings.scene_upscaler)
                                         .value_or(SceneUpscalerBackend::Native);
             const auto* const scene = viewer_->getSceneManager();
-            params.camera_effects_enabled = settings.depth_of_field || hasChromaticAberration(settings) ||
-                                            hasCameraAtmosphere(settings);
+            params.camera_effects_enabled = cameraEffectsNeedDepth(settings) || hasChromaticAberration(settings);
             if (!export_locked && RenderingManager::viewportCameraEffectsActive(settings, scene)) {
                 params.camera_dof = viewportOptics(settings, viewer_->getViewport().getViewMatrix());
             }
@@ -6989,8 +6988,7 @@ namespace lfs::vis::gui {
         params.framebuffer_scale = {1.f, 1.f};
         params.background_color = settings.background_color;
         params.camera_effects_frame = &frame;
-        params.camera_effects_enabled = settings.depth_of_field || hasChromaticAberration(settings) ||
-                                        hasCameraAtmosphere(settings);
+        params.camera_effects_enabled = cameraEffectsNeedDepth(settings) || hasChromaticAberration(settings);
         params.camera_dof = viewportOptics(settings, view);
         params.camera_dof.render_scale = static_cast<float>(render_scale);
         bindViewportSceneLayers(params, mesh);

@@ -3032,7 +3032,7 @@ namespace lfs::vis {
         }
         if (context->rendererTerminalState() != RendererTerminalState::Running)
             throw std::runtime_error(context->lastError().empty() ? "Vulkan renderer is unavailable" : context->lastError());
-        if (!context->validateOffscreenCapture(settings.depth_of_field || hasCameraAtmosphere(settings)))
+        if (!context->validateOffscreenCapture(cameraEffectsNeedDepth(settings)))
             throw std::runtime_error(LOC("ui.viewport_export_camera_effects_unsupported"));
         if (context->hasActiveFrame())
             throw std::runtime_error("Cannot export camera effects during an active Vulkan frame");

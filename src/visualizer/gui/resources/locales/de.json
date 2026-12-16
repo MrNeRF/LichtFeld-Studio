@@ -1368,6 +1368,7 @@
   "tooltip.chromatic_edge_bias": "Mischt lineare Vergrößerung mit kubischer radialer Verzerrung.",
   "tooltip.chromatic_reverse": "Vertauscht die Richtung der roten und blauen Farbsäume.",
   "tooltip.haze_enabled": "Simuliert die Lichtstreuung mit zunehmender Entfernung zur aktiven Kamera.",
+  "tooltip.haze_color": "Farbe des Lichts, das durch die Atmosphäre zum Betrachter gestreut wird.",
   "tooltip.haze_mode": "Dunst erhält ferne Details. Dichter Nebel kann den Hintergrund verdecken.",
   "tooltip.haze_strength": "Maximaler Anteil des gewählten Profils.",
   "tooltip.haze_visibility": "Strecke in Szeneneinheiten ab dem Ende des klaren Bereichs bis zu 98 % der Wirkung bei gleichmäßiger Dichte.",
@@ -1379,6 +1380,7 @@
   "tooltip.haze_speed": "Bei null ruht die Luft. Bewegung erfordert kontinuierliches Rendern.",
   "main_panel": {
     "haze_enabled": "Atmosphäre",
+    "haze_unavailable": "Die Atmosphäre ist in diesem Ansichtsmodus nicht verfügbar.",
     "haze_mode": "Typ",
     "haze_light": "Dunst",
     "haze_dense": "Dichter Nebel",

@@ -856,7 +856,8 @@ namespace lfs::python {
         add_float(&Proxy::haze_turbulence, "haze_turbulence", "Turbulence", "Detail and deformation of cloud banks in percent", 45.0, 0.0, 100.0);
         add_float(&Proxy::haze_direction, "haze_direction", "Wind direction", "Wind angle in degrees in the world XZ plane", 0.0, 0.0, 360.0);
         add_float(&Proxy::haze_speed, "haze_speed", "Drift speed", "Relative motion speed in percent, zero for still air", 0.0, 0.0, 100.0);
-        add_color3(&Proxy::haze_color, "haze_color", "Atmosphere color", "Scattered light color", {0.78f, 0.80f, 0.82f});
+        add_color3(&Proxy::haze_color, "haze_color", "Atmosphere color", "Scattered light color",
+                   {vis::default_haze_color.r, vis::default_haze_color.g, vis::default_haze_color.b});
         add_bool(&Proxy::chromatic_aberration_enabled, "chromatic_aberration_enabled", "Chromatic Aberration", "Simulate lateral chromatic aberration", false);
         add_float(&Proxy::chromatic_shift, "chromatic_shift", "Corner Shift", "Red and blue shift per channel as a percentage of the center-to-corner distance", vis::default_chromatic_shift, 0.0, vis::max_chromatic_shift);
         add_float(&Proxy::chromatic_edge_bias, "chromatic_edge_bias", "Edge Bias", "Blend linear magnification into cubic radial distortion in percent", vis::default_chromatic_edge_bias, 0.0, 100.0);

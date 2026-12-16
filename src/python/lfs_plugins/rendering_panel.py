@@ -1247,7 +1247,7 @@ class RenderingPanel(Panel):
             body = self._doc.get_element_by_id("body")
             if body is not None:
                 panel_height = float(body.client_height)
-        height = _COLOR_PICKER_POPUP_HEIGHT + (32 if self._color_edit_prop in ENVIRONMENT_COLORS else 0)
+        height = _COLOR_PICKER_POPUP_HEIGHT + (32 if self._color_edit_prop == "haze_color" else 0)
         top = color_picker_popup_top(my, panel_height, height * scale)
         self._popup_el.set_property("left", f"{left}px")
         self._popup_el.set_property("top", f"{top}px")

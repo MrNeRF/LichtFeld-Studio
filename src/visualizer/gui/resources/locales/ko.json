@@ -1368,6 +1368,7 @@
   "tooltip.chromatic_edge_bias": "선형 확대와 세제곱 방사 왜곡을 혼합합니다.",
   "tooltip.chromatic_reverse": "빨간색과 파란색의 이동 방향을 서로 바꿉니다.",
   "tooltip.haze_enabled": "현재 카메라와의 거리에 따른 빛의 산란을 표현합니다.",
+  "tooltip.haze_color": "카메라 방향으로 산란되는 빛의 색상입니다.",
   "tooltip.haze_mode": "연무는 먼 곳의 세부 묘사를 유지하고 짙은 안개는 배경을 가릴 수 있습니다.",
   "tooltip.haze_strength": "선택한 효과의 최대 강도입니다.",
   "tooltip.haze_visibility": "균일한 대기에서 시작 지점부터 효과가 98%에 이르는 거리입니다. 장면 단위로 지정합니다.",
@@ -1379,6 +1380,7 @@
   "tooltip.haze_speed": "0이면 정지합니다. 움직이려면 연속 렌더링이 필요합니다.",
   "main_panel": {
     "haze_enabled": "대기 효과",
+    "haze_unavailable": "이 뷰포트 모드에서는 대기 효과를 사용할 수 없습니다.",
     "haze_mode": "유형",
     "haze_light": "연무",
     "haze_dense": "짙은 안개",

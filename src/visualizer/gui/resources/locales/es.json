@@ -1368,6 +1368,7 @@
   "tooltip.chromatic_edge_bias": "Mezcla la ampliación lineal con la distorsión radial cúbica.",
   "tooltip.chromatic_reverse": "Intercambia las direcciones de las franjas rojas y azules.",
   "tooltip.haze_enabled": "Simula la dispersión de la luz según la distancia a la cámara activa.",
+  "tooltip.haze_color": "Color de la luz dispersada hacia la cámara.",
   "tooltip.haze_mode": "La bruma conserva los detalles lejanos. La niebla densa puede ocultar el fondo.",
   "tooltip.haze_strength": "Contribución máxima del perfil seleccionado.",
   "tooltip.haze_visibility": "Distancia en unidades de escena desde el final de la zona despejada hasta el 98 % del efecto con aire uniforme.",
@@ -1379,6 +1380,7 @@
   "tooltip.haze_speed": "Con cero el aire queda inmóvil. El movimiento requiere renderizado continuo.",
   "main_panel": {
     "haze_enabled": "Atmósfera",
+    "haze_unavailable": "La atmósfera no está disponible en este modo de vista.",
     "haze_mode": "Tipo",
     "haze_light": "Bruma",
     "haze_dense": "Niebla densa",

@@ -249,6 +249,7 @@ else:
 @pytest.mark.parametrize("backend", ["3dgs", "3dgut"])
 def test_camera_atmosphere_respects_clear_zone_and_export_depth(tmp_path, backend):
     from PIL import Image, ImageStat
+    from test_lod_budget_recovery_runtime import _quiet
 
     model = tmp_path / "fog-grid.ply"
     _splat_fixture(model)
@@ -293,11 +294,10 @@ lf.export_viewport_image({str(path)!r}, width=512, height=512, include_provenanc
         still = _image(endpoint)
         assert _difference(still, _image(endpoint)) == 0
         _editor(endpoint, "s.haze_speed = 100")
-        deadline = time.monotonic() + 3.0
-        while _difference(still, _image(endpoint)) == 0:
-            assert time.monotonic() < deadline, "Camera fog did not drift in a stationary viewport"
 
-        before = _ledger(endpoint)
+        # The settings update can render the view once. Observe playback after
+        # that frame and without repeatedly requesting composed captures.
+        before = _quiet(endpoint)
         assert any(holder["detail"] == "camera_atmosphere" and holder["scope"] == "gui"
                    for holder in before["live_holders"]), before
         deadline = time.monotonic() + 3.0
@@ -308,6 +308,22 @@ lf.export_viewport_image({str(path)!r}, width=512, height=512, include_provenanc
             assert time.monotonic() < deadline, "Camera fog presentation did not advance"
             time.sleep(0.02)
         assert after["view_renders_by_reason"]["Playback"] == before["view_renders_by_reason"]["Playback"]
+        assert _difference(still, _image(endpoint)) > 0
+
+        if backend == "3dgut":
+            # Private raster scratch is eligible for release after three seconds.
+            # Keep the camera still beyond that deadline and sample the drift again.
+            before_idle = _quiet(endpoint)
+            time.sleep(5)
+            settled = _ledger(endpoint)
+            assert settled["presents_by_reason"]["Playback"] > before_idle["presents_by_reason"]["Playback"]
+            assert settled["views_rendered"] == before_idle["views_rendered"]
+            settled_fog = _image(endpoint)
+            assert _difference(still, settled_fog) > 0.1
+            time.sleep(0.5)
+            assert _difference(settled_fog, _image(endpoint)) > 0, "Camera fog stopped drifting after scratch retirement"
+            _editor(endpoint, "s.haze_enabled = False")
+            assert _difference(settled_fog, _image(endpoint)) > 0.1
 
 
 def test_standalone_ppisp_resets_manual_color_in_free_view(tmp_path):

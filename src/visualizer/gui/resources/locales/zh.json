@@ -1368,6 +1368,7 @@
   "tooltip.chromatic_edge_bias": "在线性放大与三次径向畸变之间混合。",
   "tooltip.chromatic_reverse": "互换红色和蓝色色边的偏移方向。",
   "tooltip.haze_enabled": "根据到当前相机的距离模拟光的散射。",
+  "tooltip.haze_color": "向相机方向散射的光的颜色。",
   "tooltip.haze_mode": "薄雾保留远处细节，浓雾可以遮住背景。",
   "tooltip.haze_strength": "所选效果的最大强度。",
   "tooltip.haze_visibility": "在均匀大气中，从清晰区域末端到效果达到 98% 的距离，以场景单位计。",
@@ -1379,6 +1380,7 @@
   "tooltip.haze_speed": "设为零时保持静止。漂移需要连续渲染。",
   "main_panel": {
     "haze_enabled": "大气效果",
+    "haze_unavailable": "当前视口模式不支持大气效果。",
     "haze_mode": "类型",
     "haze_light": "薄雾",
     "haze_dense": "浓雾",

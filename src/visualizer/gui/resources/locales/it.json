@@ -1381,6 +1381,7 @@
   "tooltip.chromatic_edge_bias": "Miscela l’ingrandimento lineare con la distorsione radiale cubica.",
   "tooltip.chromatic_reverse": "Scambia la direzione delle frange rosse e blu.",
   "tooltip.haze_enabled": "Simula la diffusione della luce in base alla distanza dalla camera attiva.",
+  "tooltip.haze_color": "Colore della luce diffusa verso la camera.",
   "tooltip.haze_mode": "La foschia conserva i dettagli lontani. La nebbia fitta può nascondere lo sfondo.",
   "tooltip.haze_strength": "Contributo massimo del profilo scelto.",
   "tooltip.haze_visibility": "Distanza in unità di scena oltre la zona limpida per raggiungere il 98% dell’effetto con aria uniforme.",
@@ -1392,6 +1393,7 @@
   "tooltip.haze_speed": "A zero l’aria è ferma. Il movimento richiede il rendering continuo.",
   "main_panel": {
     "haze_enabled": "Atmosfera",
+    "haze_unavailable": "L’atmosfera non è disponibile in questa modalità di visualizzazione.",
     "haze_mode": "Tipo",
     "haze_light": "Foschia",
     "haze_dense": "Nebbia fitta",

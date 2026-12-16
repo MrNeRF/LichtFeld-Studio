@@ -255,7 +255,7 @@ namespace lfs::vis {
     }
 
     bool RenderingManager::viewportCameraEffectsActive(const RenderSettings& s, const SceneManager* scene) {
-        return (s.depth_of_field || hasChromaticAberration(s) || hasCameraAtmosphere(s)) &&
+        return (cameraEffectsNeedDepth(s) || hasChromaticAberration(s)) &&
                viewportDepthOfFieldEligible(s, scene);
     }
 
@@ -1071,12 +1071,9 @@ namespace lfs::vis {
                 glm::dvec2(settings_.haze_offset_x, settings_.haze_offset_z) *
                 static_cast<double>(settings_.haze_visibility);
             settings_ = sanitized_settings;
-            const auto bounded = [](float value, float lo, float hi, float fallback) {
-                return std::isfinite(value) ? std::clamp(value, lo, hi) : fallback;
-            };
             settings_.haze_mode = std::clamp(settings_.haze_mode, 0, 1);
-            settings_.haze_strength = bounded(settings_.haze_strength, 0.0f, 100.0f, 100.0f);
-            settings_.haze_visibility = bounded(settings_.haze_visibility, 0.01f, 100000.0f, 20.0f);
+            settings_.haze_strength = lens_value(settings_.haze_strength, 100.0f, 0.0f, 100.0f);
+            settings_.haze_visibility = lens_value(settings_.haze_visibility, 20.0f, 0.01f, 100000.0f);
             if (preserve_atmosphere_phase) {
                 settings_.haze_offset_x = wind_displacement.x / settings_.haze_visibility;
                 settings_.haze_offset_z = wind_displacement.y / settings_.haze_visibility;
@@ -1085,14 +1082,14 @@ namespace lfs::vis {
                 if (!std::isfinite(*offset) || std::abs(*offset) > 1.0e6)
                     *offset = 0.0;
             }
-            settings_.haze_start = bounded(settings_.haze_start, 0.0f, 100000.0f, 0.0f);
-            settings_.haze_variation = bounded(settings_.haze_variation, 0.0f, 100.0f, 30.0f);
-            settings_.haze_scale = bounded(settings_.haze_scale, 25.0f, 300.0f, 100.0f);
-            settings_.haze_turbulence = bounded(settings_.haze_turbulence, 0.0f, 100.0f, 45.0f);
-            settings_.haze_direction = bounded(settings_.haze_direction, 0.0f, 360.0f, 0.0f);
-            settings_.haze_speed = bounded(settings_.haze_speed, 0.0f, 100.0f, 0.0f);
+            settings_.haze_start = lens_value(settings_.haze_start, 0.0f, 0.0f, 100000.0f);
+            settings_.haze_variation = lens_value(settings_.haze_variation, 30.0f, 0.0f, 100.0f);
+            settings_.haze_scale = lens_value(settings_.haze_scale, 100.0f, 25.0f, 300.0f);
+            settings_.haze_turbulence = lens_value(settings_.haze_turbulence, 45.0f, 0.0f, 100.0f);
+            settings_.haze_direction = lens_value(settings_.haze_direction, 0.0f, 0.0f, 360.0f);
+            settings_.haze_speed = lens_value(settings_.haze_speed, 0.0f, 0.0f, 100.0f);
             for (int i = 0; i < 3; ++i)
-                settings_.haze_color[i] = bounded(settings_.haze_color[i], 0.0f, 1.0f, 0.8f);
+                settings_.haze_color[i] = lens_value(settings_.haze_color[i], default_haze_color[i], 0.0f, 1.0f);
             settings_.chromatic_shift = std::isfinite(settings_.chromatic_shift)
                                             ? std::clamp(settings_.chromatic_shift, 0.0f, max_chromatic_shift)
                                             : default_chromatic_shift;

@@ -1377,6 +1377,7 @@
   "tooltip.chromatic_edge_bias": "Blend linear magnification into cubic radial distortion.",
   "tooltip.chromatic_reverse": "Swap the directions of the red and blue fringes.",
   "tooltip.haze_enabled": "Add distance-based scattering to this camera view.",
+  "tooltip.haze_color": "Color of the light scattered toward the camera.",
   "tooltip.haze_mode": "Haze preserves distant detail. Dense fog can hide the background.",
   "tooltip.haze_strength": "Maximum contribution of the selected profile.",
   "tooltip.haze_visibility": "Distance in scene units beyond the clear zone to reach 98% of the effect in uniform air.",
@@ -1388,6 +1389,7 @@
   "tooltip.haze_speed": "Set to zero for still air. Motion requires continuous rendering.",
   "main_panel": {
     "haze_enabled": "Atmosphere",
+    "haze_unavailable": "Atmosphere is unavailable in this viewport mode.",
     "haze_mode": "Type",
     "haze_light": "Haze",
     "haze_dense": "Dense fog",

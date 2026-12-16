@@ -1368,6 +1368,7 @@
   "tooltip.chromatic_edge_bias": "線形の拡大と三次の放射状歪みを混合します。",
   "tooltip.chromatic_reverse": "赤と青の色ずれの向きを入れ替えます。",
   "tooltip.haze_enabled": "現在のカメラからの距離に応じて光の散乱を再現します。",
+  "tooltip.haze_color": "カメラに向かって散乱する光の色です。",
   "tooltip.haze_mode": "かすみは遠景の細部を残し、濃霧は背景を覆います。",
   "tooltip.haze_strength": "選択した効果の最大の強さです。",
   "tooltip.haze_visibility": "大気が均一なとき、開始位置から効果が98%に達するまでの距離です。シーン単位で指定します。",
@@ -1379,6 +1380,7 @@
   "tooltip.haze_speed": "ゼロで静止します。動かすには連続描画が必要です。",
   "main_panel": {
     "haze_enabled": "大気効果",
+    "haze_unavailable": "このビューポートモードでは大気効果を使用できません。",
     "haze_mode": "種類",
     "haze_light": "かすみ",
     "haze_dense": "濃霧",

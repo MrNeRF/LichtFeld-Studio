@@ -301,9 +301,14 @@ namespace lfs::vis {
     inline constexpr float default_chromatic_shift = 0.05f;
     inline constexpr float max_chromatic_shift = 0.8f;
     inline constexpr float default_chromatic_edge_bias = 75.0f;
+    inline constexpr glm::vec3 default_haze_color{0.78f, 0.80f, 0.82f};
 
     constexpr bool hasCameraAtmosphere(const auto& settings) {
         return settings.haze_enabled && settings.haze_strength > 0.0f;
+    }
+
+    constexpr bool cameraEffectsNeedDepth(const auto& settings) {
+        return settings.depth_of_field || hasCameraAtmosphere(settings);
     }
 
     constexpr bool hasChromaticAberration(const auto& settings) {
@@ -332,7 +337,7 @@ namespace lfs::vis {
         // Wind displacement in units of atmosphere range, including a paused view.
         double haze_offset_x = 0.0;
         double haze_offset_z = 0.0;
-        glm::vec3 haze_color{0.78f, 0.80f, 0.82f};
+        glm::vec3 haze_color = default_haze_color;
         bool chromatic_aberration_enabled = false;
         float chromatic_shift = default_chromatic_shift;
         float chromatic_edge_bias = default_chromatic_edge_bias;

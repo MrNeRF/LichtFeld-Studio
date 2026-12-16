@@ -333,6 +333,7 @@
           <input type="checkbox" data-checked="haze_enabled" />
         </label>
       </div>
+      <div class="setting-row text-disabled" data-if="!dof_eligible &amp;&amp; haze_enabled">@tr:main_panel.haze_unavailable</div>
       <div data-if="dof_eligible &amp;&amp; haze_enabled">
         <div class="setting-row setting-row--aligned" data-tooltip="tooltip.haze_mode">
           <span class="setting-row__label-col" data-reset-prop="haze_mode">{{label_haze_mode}}</span>
@@ -343,7 +344,7 @@
             </select>
           </div>
         </div>
-        <div class="setting-row setting-row--aligned">
+        <div class="setting-row setting-row--aligned" data-tooltip="tooltip.haze_color">
           <span class="setting-row__label-col" data-reset-prop="haze_color">{{label_haze_color}}</span>
           <div class="setting-row__control-col setting-row__control-col--color color-compact-control">
             <div class="color-swatch" id="swatch-haze_color" data-event-click="color_click('haze_color')" />

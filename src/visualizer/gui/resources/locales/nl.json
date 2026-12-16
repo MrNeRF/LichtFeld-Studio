@@ -1368,6 +1368,7 @@
   "tooltip.chromatic_edge_bias": "Mengt lineaire vergroting met kubische radiale vervorming.",
   "tooltip.chromatic_reverse": "Verwisselt de richting van de rode en blauwe kleurzomen.",
   "tooltip.haze_enabled": "Simuleert lichtverstrooiing op basis van de afstand tot de actieve camera.",
+  "tooltip.haze_color": "Kleur van het licht dat naar de camera wordt verstrooid.",
   "tooltip.haze_mode": "Nevel behoudt verre details. Dichte mist kan de achtergrond verbergen.",
   "tooltip.haze_strength": "Maximale bijdrage van het gekozen profiel.",
   "tooltip.haze_visibility": "Afstand in scène-eenheden vanaf het einde van het heldere gebied tot 98% van het effect bij gelijkmatige dichtheid.",
@@ -1379,6 +1380,7 @@
   "tooltip.haze_speed": "Bij nul staat de lucht stil. Beweging vereist continu renderen.",
   "main_panel": {
     "haze_enabled": "Atmosfeer",
+    "haze_unavailable": "Atmosfeer is in deze weergavemodus niet beschikbaar.",
     "haze_mode": "Type",
     "haze_light": "Nevel",
     "haze_dense": "Dichte mist",

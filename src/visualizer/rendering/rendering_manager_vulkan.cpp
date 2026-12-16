@@ -4831,7 +4831,7 @@ namespace lfs::vis {
                 request.frame_view.rasterization_scale = offscreen_rasterization_scale;
             // HiGS preview may use a representative depth for a macro-tile batch.
             const bool depth_effect = (context.on_screen || context.offscreen_capture) &&
-                                      (frame_settings.depth_of_field || hasCameraAtmosphere(frame_settings)) &&
+                                      cameraEffectsNeedDepth(frame_settings) &&
                                       viewportDepthOfFieldEligible(frame_settings, scene_manager);
             if (depth_effect && !request.gut) {
                 request.require_exact_depth = true;
