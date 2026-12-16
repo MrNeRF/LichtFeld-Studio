@@ -499,6 +499,9 @@ namespace lfs::diagnostics {
             impl_->pinned_host_used = 0;
             impl_->pinned_host_cached = 0;
             impl_->pinned_host_peak = 0;
+            impl_->process.pinned_host_used = 0;
+            impl_->process.pinned_host_cached = 0;
+            impl_->process.pinned_host_peak = 0;
             // Keep VMA process gauges: long-lived vulkan.* ownership rows and the
             // free-in-blocks sampler stay live when detailed profiling is off, so the
             // blockBytes / budget totals must remain coherent with those rows.
@@ -506,6 +509,9 @@ namespace lfs::diagnostics {
             impl_->exportable_splat_bytes = 0;
             impl_->shared_scratch_bytes = 0;
             impl_->cuda_slab_reserved_bytes = 0;
+            impl_->process.exportable_splat_bytes = 0;
+            impl_->process.shared_scratch_bytes = 0;
+            impl_->process.cuda_slab_reserved_bytes = 0;
             // cuda_context_baseline intentionally preserved: it captures the irreducible
             // runtime overhead once at process startup and is valid for the session.
             impl_->sequence.fetch_add(1, std::memory_order_relaxed);

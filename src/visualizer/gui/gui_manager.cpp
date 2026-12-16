@@ -148,21 +148,38 @@ namespace lfs::vis::gui {
         return renderer ? renderer->previewTextureStatus(source) : PreviewTextureStatus::Unknown;
     }
     RmlUIManager::InputDispatchResult GuiManager::dispatchInputEvent(const SDL_Event& event) {
+        const bool startup_blocks_input =
+            isStartupLoadPending() && !isModalWindowOpen() &&
+            (!rml_modal_overlay_ || !rml_modal_overlay_->hasPendingRequest());
         if (auto* window = rmlui_manager_.mainWindow()) {
             const auto window_id = SDL_GetWindowID(window);
             rml_menu_bar_.onWindowPointerEvent(event, window_id);
-            if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
-                event.button.windowID == window_id && event.button.button == SDL_BUTTON_LEFT) {
-                if (isStartupLoadPending() && rml_modal_overlay_ &&
-                    !isModalWindowOpen() && !rml_modal_overlay_->hasPendingRequest()) {
-                    const auto scale = input::windowPixelScale(window);
-                    if (rml_menu_bar_.handleStartupWindowControlPointer(
-                            event.button.x * scale.x, event.button.y * scale.y,
-                            event.type == SDL_EVENT_MOUSE_BUTTON_DOWN))
-                        return {.consumed = true};
-                } else {
-                    rml_menu_bar_.cancelStartupWindowControlPress();
-                }
+            if (!startup_blocks_input || event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+                rml_menu_bar_.cancelStartupWindowControlPress();
+            } else if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+                       event.button.windowID == window_id && event.button.button == SDL_BUTTON_LEFT) {
+                const auto scale = input::windowPixelScale(window);
+                if (rml_menu_bar_.handleStartupWindowControlPointer(
+                        event.button.x * scale.x, event.button.y * scale.y,
+                        event.type == SDL_EVENT_MOUSE_BUTTON_DOWN))
+                    return {.consumed = true};
+            }
+        } else if (!startup_blocks_input) {
+            rml_menu_bar_.cancelStartupWindowControlPress();
+        }
+        if (startup_blocks_input) {
+            switch (event.type) {
+            case SDL_EVENT_MOUSE_MOTION:
+            case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            case SDL_EVENT_MOUSE_BUTTON_UP:
+            case SDL_EVENT_MOUSE_WHEEL:
+            case SDL_EVENT_KEY_DOWN:
+            case SDL_EVENT_KEY_UP:
+            case SDL_EVENT_TEXT_INPUT:
+            case SDL_EVENT_TEXT_EDITING:
+                return {.consumed = true};
+            default:
+                break;
             }
         }
         return rmlui_manager_.dispatchInputEvent(event);

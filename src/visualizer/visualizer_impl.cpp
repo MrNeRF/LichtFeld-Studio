@@ -2407,7 +2407,8 @@ namespace lfs::vis {
         if (startup_phase_ != StartupPhase::WaitingForFirstPresent)
             return;
         startup_phase_ = StartupPhase::PreparingGpu;
-        options_.deferred_startup->prepare_gpu();
+        if (options_.deferred_startup->prepare_gpu)
+            options_.deferred_startup->prepare_gpu();
         if (rendering_manager_) {
             rendering_manager_->frameDemandLedger().request(FrameRequest{
                 .reason = FrameReason::Startup,
@@ -2435,7 +2436,10 @@ namespace lfs::vis {
         };
         if (startup_phase_ == StartupPhase::PreparingGpu) {
             using GpuStatus = ViewerOptions::DeferredStartup::GpuStatus;
-            switch (options_.deferred_startup->gpu_status()) {
+            const auto gpu_status = options_.deferred_startup->gpu_status
+                                        ? options_.deferred_startup->gpu_status()
+                                        : GpuStatus::Ready;
+            switch (gpu_status) {
             case GpuStatus::Pending:
                 return;
             case GpuStatus::Ready:
@@ -3262,6 +3266,8 @@ namespace lfs::vis {
     }
 
     void VisualizerImpl::render() {
+        if (startup_phase_ == StartupPhase::Failed || startup_phase_ == StartupPhase::Cancelled)
+            return;
 
         if (auto* const ctx = window_manager_ ? window_manager_->getVulkanContext() : nullptr)
             applyFrameStateEffects(frame_state_.on_renderer_terminal(ctx->rendererTerminalState()));

@@ -24789,6 +24789,33 @@ namespace lfs::vis {
             EXPECT_EQ(viewer.startupLoadPending(), outcome == GpuStatus::Failed);
             EXPECT_EQ(viewer.getWindowManager()->shouldClose(), outcome == GpuStatus::Failed);
         }
+
+        // Default-constructed DeferredStartup callbacks must not throw, and input dispatch must block
+        // pointer/keyboard events while startup input blocking is active.
+        auto default_options = projectOptions();
+        default_options.deferred_startup = ViewerOptions::DeferredStartup{
+            .block_input_during_gpu_preparation = true,
+        };
+        VisualizerImpl default_viewer(default_options);
+        auto* const gui = default_viewer.getGuiManager();
+        ASSERT_NE(gui, nullptr);
+        ASSERT_TRUE(gui->isStartupLoadPending());
+        for (const SDL_EventType type : {SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_MOUSE_BUTTON_UP,
+                                         SDL_EVENT_MOUSE_MOTION, SDL_EVENT_MOUSE_WHEEL,
+                                         SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP,
+                                         SDL_EVENT_TEXT_INPUT, SDL_EVENT_TEXT_EDITING}) {
+            SDL_Event event{};
+            event.type = type;
+            EXPECT_TRUE(gui->dispatchInputEvent(event).consumed) << "event type " << static_cast<int>(type);
+        }
+        default_viewer.startStartupGpuPreparation();
+        default_viewer.advanceStartupLoad();
+        default_viewer.finishStartupLoad();
+        EXPECT_FALSE(gui->isStartupLoadPending());
+
+        SDL_Event key_event{};
+        key_event.type = SDL_EVENT_KEY_DOWN;
+        EXPECT_FALSE(gui->dispatchInputEvent(key_event).consumed);
     }
 
     TEST_F(VisualizerImplResetTest, BackgroundWarmupKeepsOrdinaryStartupInputAvailable) {

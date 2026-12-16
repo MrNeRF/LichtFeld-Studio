@@ -1637,7 +1637,7 @@ namespace lfs::vis::gui {
         // Transient StatusOnly message (ErrorBus)
         const auto status_msg = status_message_.snapshot(now);
         const bool show_gpu_preparation = gpu_preparation_indicator_.update(now, gpu_pending, status_msg.visible);
-        const bool show_status_message = status_msg.visible || show_gpu_preparation;
+        const bool show_status_message = status_msg.visible;
         setModelBool("show_gpu_preparation", model_.show_gpu_preparation, show_gpu_preparation);
         setModelBool("show_status_message", model_.show_status_message, show_status_message);
         if (show_gpu_preparation) {

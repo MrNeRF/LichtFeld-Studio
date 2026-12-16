@@ -1997,6 +1997,8 @@ namespace lfs::app {
                                 CURAND_STATUS_SUCCESS) {
                                 curandDestroyGenerator(generator);
                             }
+                            if (stop.stop_requested())
+                                return;
                             const std::size_t after_curand = process_used_now();
                             profiler.recordCudaPhaseBytes(
                                 "curand_load",
