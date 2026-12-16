@@ -2226,6 +2226,9 @@ namespace lfs::vis {
                 bindings_, tool_mode, physical_key, logical_key, mods);
         }
 
+        if (gui && gui->isStartupLoadPending())
+            return;
+
         const bool gui_keyboard_focus = input_router_
                                             ? input_router_->keyboardFocus() == input::InputTarget::Gui
                                             : gui::guiFocusState().want_capture_keyboard;
@@ -3485,6 +3488,9 @@ namespace lfs::vis {
     }
 
     void InputController::handleFileDrop(const std::vector<std::string>& paths) {
+        if (const auto* gui = services().guiOrNull(); gui && gui->isStartupLoadPending())
+            return;
+
         suspendGamepadNavigation();
         using namespace lfs::core::events;
         ui::FileDropReceived{}.emit();

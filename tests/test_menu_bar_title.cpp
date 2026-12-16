@@ -942,6 +942,27 @@ namespace {
         }
     }
 
+    TEST_F(MenuBarToolbarTest, StartupOnlyConsumesWindowChromeGestures) {
+        const auto pointer = [&](const char* id, const bool pressed) {
+            auto* element = el(id);
+            const auto origin = element->GetAbsoluteOffset(Rml::BoxArea::Border);
+            const auto size = element->GetBox().GetSize(Rml::BoxArea::Border);
+            return bar_.handleStartupWindowControlPointer(
+                origin.x + size.x / 2.0f, origin.y + size.y / 2.0f, pressed);
+        };
+        for (const auto* id : {"menu-window-minimize", "menu-window-maximize", "menu-window-close"}) {
+            SCOPED_TRACE(id);
+            ASSERT_NE(el(id), nullptr);
+            EXPECT_FALSE(pointer(id, false));
+            EXPECT_TRUE(pointer(id, true));
+            EXPECT_TRUE(pointer(id, false));
+            EXPECT_FALSE(pointer(id, false));
+        }
+        ASSERT_NE(el("menu-window-toggle-ui"), nullptr);
+        EXPECT_FALSE(pointer("menu-window-toggle-ui", true));
+        EXPECT_FALSE(pointer("menu-window-toggle-ui", false));
+    }
+
     TEST_F(MenuBarTitleTest, ToolbarStaysReachableAcrossWindowSizesAndScales) {
         bar_.updateLabels({"File", "Edit", "Select", "Tools", "View", "Help"},
                           {"file", "edit", "select", "tools", "view", "help"});

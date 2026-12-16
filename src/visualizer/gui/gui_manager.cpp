@@ -148,8 +148,40 @@ namespace lfs::vis::gui {
         return renderer ? renderer->previewTextureStatus(source) : PreviewTextureStatus::Unknown;
     }
     RmlUIManager::InputDispatchResult GuiManager::dispatchInputEvent(const SDL_Event& event) {
-        if (auto* window = rmlui_manager_.mainWindow())
-            rml_menu_bar_.onWindowPointerEvent(event, SDL_GetWindowID(window));
+        const bool startup_blocks_input =
+            isStartupLoadPending() && !isModalWindowOpen() &&
+            (!rml_modal_overlay_ || !rml_modal_overlay_->hasPendingRequest());
+        if (auto* window = rmlui_manager_.mainWindow()) {
+            const auto window_id = SDL_GetWindowID(window);
+            rml_menu_bar_.onWindowPointerEvent(event, window_id);
+            if (!startup_blocks_input || event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+                rml_menu_bar_.cancelStartupWindowControlPress();
+            } else if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+                       event.button.windowID == window_id && event.button.button == SDL_BUTTON_LEFT) {
+                const auto scale = input::windowPixelScale(window);
+                if (rml_menu_bar_.handleStartupWindowControlPointer(
+                        event.button.x * scale.x, event.button.y * scale.y,
+                        event.type == SDL_EVENT_MOUSE_BUTTON_DOWN))
+                    return {.consumed = true};
+            }
+        } else if (!startup_blocks_input) {
+            rml_menu_bar_.cancelStartupWindowControlPress();
+        }
+        if (startup_blocks_input) {
+            switch (event.type) {
+            case SDL_EVENT_MOUSE_MOTION:
+            case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            case SDL_EVENT_MOUSE_BUTTON_UP:
+            case SDL_EVENT_MOUSE_WHEEL:
+            case SDL_EVENT_KEY_DOWN:
+            case SDL_EVENT_KEY_UP:
+            case SDL_EVENT_TEXT_INPUT:
+            case SDL_EVENT_TEXT_EDITING:
+                return {.consumed = true};
+            default:
+                break;
+            }
+        }
         return rmlui_manager_.dispatchInputEvent(event);
     }
 
@@ -7557,7 +7589,7 @@ namespace lfs::vis::gui {
         bool context_menu_open = false;
         bool startup_overlay_blocking = startup_overlay_.blocksUnderlayInput();
         bool startup_overlay_blocks_pointer = false;
-        bool block_underlay_input = startup_overlay_blocking;
+        bool block_underlay_input = isStartupBlockingInput();
         {
             LOG_TIMER_THRESHOLD("gui_render.panel_setup.frame_state", 0.25);
             rmlui_manager_.serviceEmojiFont();
@@ -7747,9 +7779,10 @@ namespace lfs::vis::gui {
             LOG_TIMER_THRESHOLD("gui_render.panel_setup.frame_input", 0.25);
             frame_input = buildPanelInputFromSDL(sdl_input);
             startup_overlay_input = frame_input;
-            if (modal_overlay_open || modal_overlay_pending || context_menu_open)
+            const bool startup_import_pending = isStartupLoadPending();
+            if (modal_overlay_open || modal_overlay_pending || context_menu_open || startup_import_pending)
                 startup_overlay_input = maskInputForBlockedUi(std::move(startup_overlay_input));
-            if (startup_overlay_blocking)
+            if (startup_overlay_blocking || startup_import_pending)
                 frame_input = maskInputForBlockedUi(std::move(frame_input));
             else if (startup_overlay_blocks_pointer || menu_blocks_underlay_pointer)
                 frame_input = maskPointerInputForUnderlay(std::move(frame_input));
@@ -8582,7 +8615,7 @@ namespace lfs::vis::gui {
             published_gt_metrics_overlay_config_ = gt_metrics_config;
         }
         const auto update_vram_hud_overlay = [&]() {
-            if (!isVramHudOverlayVisible()) {
+            if (!isVramHudOverlayVisible() || viewer_->isPreparingStartupGpu()) {
                 perf_sampler_.stop();
                 if (perf_hud_visible_published_) {
                     app_store().perf_hud.set(AppStore::PerfHud{});
@@ -8599,6 +8632,7 @@ namespace lfs::vis::gui {
             else
                 perf_sampler_.start();
             const auto now = std::chrono::steady_clock::now();
+            rml_status_bar_.pollGpuMemoryQuery(now);
             if (!vram_hud_sample_policy::shouldPublish(perf_hud_visible_published_,
                                                        last_hud_expanded_ != perf_hud_expanded_,
                                                        now,
@@ -8609,7 +8643,7 @@ namespace lfs::vis::gui {
 
             {
                 RmlViewportOverlay::VramHudOverlayState overlay;
-                const auto memory = queryGpuMemory();
+                const auto memory = cachedGpuMemory();
                 auto perf_snapshot = std::make_shared<AppStore::PerfHudSnapshot>();
                 perf_snapshot->vram_process_bytes = memory.process_used;
                 perf_snapshot->vram_used_bytes = memory.total_used;
@@ -8634,13 +8668,14 @@ namespace lfs::vis::gui {
                 auto& profiler = lfs::diagnostics::VramProfiler::instance();
                 if (profiler.enabled()) {
                     LOG_TIMER("gui_render.vram_hud_sample");
-                    profiler.sampleCudaMemory();
                     // Design trap 4: process memory + VMA must land BEFORE the
                     // single snapshot used for both the strip badge and Ledger tab.
-                    profiler.updateProcessMemory(memory.process_used,
-                                                 memory.total_used,
-                                                 memory.total,
-                                                 memory.device_name);
+                    if (memory.total != 0) {
+                        profiler.updateProcessMemory(memory.process_used,
+                                                     memory.total_used,
+                                                     memory.total,
+                                                     memory.device_name);
+                    }
                     if (auto* const wm = viewer_ ? viewer_->getWindowManager() : nullptr) {
                         if (auto* const vk = wm->getVulkanContext()) {
                             const auto rmlui_vma = rmlui_manager_.getVulkanRenderInterface()
@@ -9745,7 +9780,7 @@ namespace lfs::vis::gui {
     }
 
     GuiHitTestResult GuiManager::hitTestPointer(const double x, const double y) const {
-        if (isCapturingInput() || isModalWindowOpen() || startup_overlay_.blocksUnderlayInput() ||
+        if (isCapturingInput() || isModalWindowOpen() || isStartupBlockingInput() ||
             (global_context_menu_ && global_context_menu_->isOpen())) {
             return {.blocks_pointer = true, .takes_keyboard_focus = true};
         }
@@ -9787,7 +9822,7 @@ namespace lfs::vis::gui {
         const bool modal_open =
             isCapturingInput() ||
             isModalWindowOpen() ||
-            startup_overlay_.blocksUnderlayInput() ||
+            isStartupBlockingInput() ||
             (global_context_menu_ && global_context_menu_->isOpen()) ||
             rmlui_manager_.wantsModalKeyboardCapture() ||
             isViewportExportLocked() ||
@@ -10328,7 +10363,7 @@ namespace lfs::vis::gui {
             return false;
 
         const bool ui_popup_open = global_context_menu_ && global_context_menu_->isOpen();
-        if (isCapturingInput() || ui_popup_open || startup_overlay_.blocksUnderlayInput() || drag_drop_hovering_) {
+        if (isCapturingInput() || ui_popup_open || isStartupBlockingInput() || drag_drop_hovering_) {
             return true;
         }
 
@@ -10632,7 +10667,7 @@ namespace lfs::vis::gui {
             return true;
         if (rml_bottom_dock_.needsAnimationFrame())
             return true;
-        if (rml_status_bar_.animationFrameDue(now))
+        if (!ui_hidden_ && rml_status_bar_.animationFrameDue(now))
             return true;
         if (!python::is_plugin_preload_running() &&
             PanelRegistry::instance().needsAnimationFrameForVisiblePanels(
@@ -10695,7 +10730,7 @@ namespace lfs::vis::gui {
                 result += ',';
             result += bottom_dock_demand;
         }
-        add(rml_status_bar_.animationFrameDue(now), "status_bar");
+        add(!ui_hidden_ && rml_status_bar_.animationFrameDue(now), "status_bar");
 
         if (!python::is_plugin_preload_running()) {
             const auto panel_sources = PanelRegistry::instance().describeAnimationDemand(
@@ -10767,8 +10802,8 @@ namespace lfs::vis::gui {
 
         result = min_delay(result, rml_viewport_overlay_.nextScheduledUpdateDelay(),
                            "viewport_overlay");
-        result = min_delay(result, rml_status_bar_.secondsUntilAnimationFrame(now),
-                           "status_bar");
+        if (!ui_hidden_)
+            result = min_delay(result, rml_status_bar_.secondsUntilAnimationFrame(now), "status_bar");
 
         if (camera_thumbnail_refresh_pending_.load(std::memory_order_acquire)) {
             const auto due_ns = camera_thumbnail_refresh_due_ns_.load(std::memory_order_acquire);
@@ -10787,6 +10822,14 @@ namespace lfs::vis::gui {
 
     bool GuiManager::isViewportExportLocked() const {
         return (async_tasks_.isExporting() && !async_tasks_.isDragExport()) || async_tasks_.isExportingVideo();
+    }
+
+    bool GuiManager::isStartupBlockingInput() const {
+        return startup_overlay_.blocksUnderlayInput() || isStartupLoadPending();
+    }
+
+    bool GuiManager::isStartupLoadPending() const {
+        return viewer_ && viewer_->startupBlocksInput();
     }
 
     void GuiManager::setStartupPluginLoadState(const bool started,

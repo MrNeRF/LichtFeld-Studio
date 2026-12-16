@@ -63,6 +63,31 @@ namespace lfs::vis::gui {
         bool has_message_ = false;
     };
 
+    class GpuPreparationIndicator {
+    public:
+        using Clock = std::chrono::steady_clock;
+
+        bool update(Clock::time_point now, bool pending, bool preempted) {
+            if (!pending) {
+                observed_at_.reset();
+                deadline_.reset();
+                return false;
+            }
+            if (!observed_at_)
+                observed_at_ = now;
+            const auto reveal = *observed_at_ + std::chrono::milliseconds{500};
+            const bool elapsed = now >= reveal;
+            deadline_ = elapsed ? std::nullopt : std::optional{reveal};
+            return elapsed && !preempted;
+        }
+
+        [[nodiscard]] std::optional<Clock::time_point> deadline() const { return deadline_; }
+
+    private:
+        std::optional<Clock::time_point> observed_at_;
+        std::optional<Clock::time_point> deadline_;
+    };
+
     class RmlStatusBar {
     public:
         void init(RmlUIManager* mgr, bool safe_mode,
@@ -72,6 +97,7 @@ namespace lfs::vis::gui {
         void postStatusMessage(std::string text, ErrorNoticeLevel level);
         void shutdown();
         void reloadResources();
+        void pollGpuMemoryQuery(std::chrono::steady_clock::time_point now);
         void render(const PanelDrawContext& ctx, float x, float y, float w, float h,
                     int screen_w, int screen_h);
         [[nodiscard]] LFS_VIS_API bool animationFrameDue(
@@ -114,7 +140,6 @@ namespace lfs::vis::gui {
         void trackRenderedContextFrame(float bar_x, float bar_y, float overlay_height) {
             trackContextFrame(bar_x, bar_y - overlay_height);
         }
-        void pollGpuMemoryQuery(std::chrono::steady_clock::time_point now);
         void setModelString(const char* name, std::string& field, std::string value);
         void setModelBool(const char* name, bool& field, bool value);
         void setProgressMarkersRml(std::string value);
@@ -283,6 +308,7 @@ namespace lfs::vis::gui {
             std::string mcp_success_text;
             std::string mcp_error_text;
             bool show_status_message = false;
+            bool show_gpu_preparation = false;
             std::string status_message_text;
             std::string status_message_color;
         };
@@ -292,6 +318,7 @@ namespace lfs::vis::gui {
         std::uint64_t split_info_generation_ = 0;
         std::function<RuntimeServiceStatus()> mcp_status_provider_;
         StatusMessageState status_message_;
+        GpuPreparationIndicator gpu_preparation_indicator_;
         GpuMemoryInfo cached_gpu_mem_;
         std::future<GpuMemoryInfo> pending_gpu_mem_;
         std::chrono::steady_clock::time_point next_refresh_at_{};

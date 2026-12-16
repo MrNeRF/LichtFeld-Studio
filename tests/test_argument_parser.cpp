@@ -4177,3 +4177,9 @@ TEST(ArgumentParserTest, SlamCalibrationFlagValidatesJsonAndRequiresSlamCapture)
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+TEST(ArgumentParserTest, RejectsCameraImportCombinedWithResume) {
+    const char* argv[] = {"lichtfeld-studio", "--import-cameras", "cameras", "--resume", "checkpoint.resume"};
+    const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+    ASSERT_FALSE(parsed);
+    EXPECT_EQ(parsed.error(), "--import-cameras cannot be used together with --resume");
+}

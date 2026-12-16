@@ -31,6 +31,8 @@ namespace lfs::vis::gui {
     };
 
     LFS_VIS_API GpuMemoryInfo queryGpuMemory();
+    // The last completed sample. UI readers never enter the driver here.
+    GpuMemoryInfo cachedGpuMemory();
     LFS_VIS_API float queryGpuUtilization();
     LFS_VIS_API GpuMemoryInfo selectGpuMemory(size_t compute_bytes, size_t graphics_bytes,
                                               size_t dxgi_bytes, size_t cuda_used,

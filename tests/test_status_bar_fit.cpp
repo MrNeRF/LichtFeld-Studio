@@ -9,7 +9,9 @@
 #include "gui/status_bar_progress.hpp"
 #include "gui/status_bar_slam.hpp"
 #include "gui/status_bar_training.hpp"
+#include "gui/ui_context.hpp"
 #include "visualizer/app_store.hpp"
+#include "visualizer_impl.hpp"
 
 #include <RmlUi/Core.h>
 #include <RmlUi/Core/Element.h>
@@ -103,6 +105,17 @@ namespace lfs::vis::gui {
 
         static const RmlStatusBar::ModelState& model(const RmlStatusBar& status_bar) {
             return status_bar.model_;
+        }
+
+        static void passPreparationDeadline(RmlStatusBar& status_bar) {
+            auto& indicator = status_bar.gpu_preparation_indicator_;
+            const auto past = GpuPreparationIndicator::Clock::now() - std::chrono::seconds(1);
+            (void)indicator.update(past, false, false);
+            (void)indicator.update(past, true, false);
+        }
+
+        static void postError(RmlStatusBar& status_bar) {
+            status_bar.status_message_.post("startup error", ErrorNoticeLevel::Error);
         }
     };
 
@@ -221,6 +234,7 @@ namespace {
         std::string mcp_success_text = "2 successful";
         std::string mcp_error_text = "0 errors";
         bool show_status_message = false;
+        bool show_gpu_preparation = false;
         std::string status_message_text = "A long transient status message that must remain on one line";
         std::string status_message_color = "#ffffff";
     };
@@ -266,7 +280,14 @@ namespace {
 
     class StatusBarFitTest : public ::testing::Test {
     protected:
+        struct TestClock : Rml::SystemInterface {
+            double elapsed;
+            double GetElapsedTime() override { return elapsed; }
+        };
+        inline static TestClock clock_{};
+
         static void SetUpTestSuite() {
+            Rml::SetSystemInterface(&clock_);
             ASSERT_TRUE(Rml::Initialise());
             const auto font_path = std::filesystem::path(PROJECT_ROOT_PATH) /
                                    "src/visualizer/gui/assets/fonts/Inter-Regular.ttf";
@@ -277,9 +298,11 @@ namespace {
 
         static void TearDownTestSuite() {
             Rml::Shutdown();
+            Rml::SetSystemInterface(nullptr);
         }
 
         void SetUp() override {
+            clock_.elapsed = 0.0;
             context_ = Rml::CreateContext("status_bar_fit", {2400, 22}, &render_interface_);
             ASSERT_TRUE(context_);
             context_->SetDensityIndependentPixelRatio(1.0f);
@@ -367,6 +390,7 @@ namespace {
             bound &= constructor.Bind("mcp_success_text", &model_.mcp_success_text);
             bound &= constructor.Bind("mcp_error_text", &model_.mcp_error_text);
             bound &= constructor.Bind("show_status_message", &model_.show_status_message);
+            bound &= constructor.Bind("show_gpu_preparation", &model_.show_gpu_preparation);
             bound &= constructor.Bind("status_message_text", &model_.status_message_text);
             bound &= constructor.Bind("status_message_color", &model_.status_message_color);
             ASSERT_TRUE(bound);
@@ -592,6 +616,60 @@ namespace {
         loc.reset();
     }
 
+    TEST_F(StatusBarFitTest, GpuPreparationUsesInlineSpaceInTheStatusBar) {
+        model_.show_status_message = true;
+        model_.show_gpu_preparation = true;
+        model_.status_message_text = "Preparing GPU";
+        model_handle_.DirtyAllVariables();
+        context_->SetDimensions({2400, 22});
+        context_->Update();
+
+        EXPECT_EQ(lfs::vis::gui::RmlStatusBarTestAccess::fit(status_bar_), 0);
+        auto* const track = document_->QuerySelector(".preparation-track");
+        ASSERT_TRUE(track);
+        EXPECT_TRUE(track->IsVisible(true));
+        EXPECT_GT(track->GetOffsetWidth(), 0.0f);
+        assertNoVerticalOverflow(document_);
+        assertFlexSiblingsDoNotOverlap(document_);
+        auto* const fill = track->QuerySelector(".preparation-fill");
+        ASSERT_TRUE(fill);
+        const auto initial_transform = fill->GetProperty("transform")->ToString();
+        clock_.elapsed += 0.4;
+        context_->Update();
+        EXPECT_NE(fill->GetProperty("transform")->ToString(), initial_transform);
+
+        model_.show_gpu_preparation = false;
+        model_handle_.DirtyVariable("show_gpu_preparation");
+        context_->Update();
+        EXPECT_FALSE(track->IsVisible(true));
+        EXPECT_FALSE(track->IsClassSet("is-active"));
+    }
+
+    TEST_F(StatusBarFitTest, StartupFeedbackSchedulesRevealAndYieldsToStatusError) {
+        using namespace lfs::vis;
+        using namespace lfs::vis::gui;
+        VisualizerImpl viewer(ViewerOptions{.deferred_startup = ViewerOptions::DeferredStartup{}});
+        const UIContext ui{.viewer = &viewer};
+        const PanelDrawContext ctx{.ui = &ui};
+        RmlStatusBarTestAccess::updateContent(status_bar_, ctx);
+        EXPECT_FALSE(RmlStatusBarTestAccess::model(status_bar_).show_gpu_preparation);
+        const auto delay = status_bar_.secondsUntilAnimationFrame(std::chrono::steady_clock::now());
+        ASSERT_TRUE(delay);
+        EXPECT_GT(*delay, 0.0);
+        EXPECT_LE(*delay, 0.5);
+
+        RmlStatusBarTestAccess::passPreparationDeadline(status_bar_);
+        RmlStatusBarTestAccess::updateContent(status_bar_, ctx);
+        EXPECT_TRUE(RmlStatusBarTestAccess::model(status_bar_).show_gpu_preparation);
+
+        RmlStatusBarTestAccess::postError(status_bar_);
+        RmlStatusBarTestAccess::updateContent(status_bar_, ctx);
+        const auto& model = RmlStatusBarTestAccess::model(status_bar_);
+        EXPECT_FALSE(model.show_gpu_preparation);
+        EXPECT_TRUE(model.show_status_message);
+        EXPECT_EQ(model.status_message_text, "startup error");
+    }
+
     TEST_F(StatusBarFitTest, KeepsSingleLineNonOverlappingLayoutAcrossWidths) {
         const std::vector<int> widths = {2400, 1600, 1200, 900, 700, 500, 320};
         int previous_fit_level = 0;
@@ -710,6 +788,29 @@ namespace {
 
         lfs::vis::gui::RmlStatusBarTestAccess::setMcpExpanded(status_bar_, false);
         EXPECT_EQ(status_bar_.overlayHeight(), 0.0f);
+    }
+
+    TEST(GpuPreparationIndicatorTest, SchedulesOneRevealAndYieldsToErrorBus) {
+        using namespace std::chrono_literals;
+        using namespace lfs::vis::gui;
+        GpuPreparationIndicator indicator;
+        const auto start = GpuPreparationIndicator::Clock::time_point{};
+        EXPECT_FALSE(indicator.update(start, true, false));
+        EXPECT_EQ(indicator.deadline(), start + 500ms);
+        EXPECT_FALSE(indicator.update(start + 499ms, true, false));
+        EXPECT_EQ(indicator.deadline(), start + 500ms);
+
+        StatusMessageState errors;
+        errors.post("test error", ErrorNoticeLevel::Error);
+        const auto posted = GpuPreparationIndicator::Clock::now();
+        ASSERT_TRUE(errors.snapshot(posted).visible);
+        EXPECT_FALSE(indicator.update(start + 500ms, true, errors.snapshot(posted).visible));
+        EXPECT_FALSE(indicator.deadline());
+        EXPECT_TRUE(indicator.update(start + 501ms, true, errors.snapshot(posted + StatusMessageState::kDuration + 1ms).visible));
+        EXPECT_FALSE(indicator.update(start + 502ms, false, false));
+        EXPECT_FALSE(indicator.deadline());
+        EXPECT_FALSE(indicator.update(start + 503ms, true, false));
+        EXPECT_EQ(indicator.deadline(), start + 1003ms);
     }
 
     TEST(RuntimeServiceControlsTest, DispatchesMcpActionsThroughVisualizerBoundary) {

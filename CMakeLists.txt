@@ -708,7 +708,10 @@ lfs_add_windows_version_resource(lfs_py "LichtFeld Studio Python module")
 
 # The binary only carries code for these architectures; the app refuses to start on anything
 # lower instead of dying inside the first kernel launch (#1540).
-target_compile_definitions(${PROJECT_NAME} PRIVATE LFS_MIN_SM=${LFS_RUNTIME_MIN_SM})
+target_compile_definitions(${PROJECT_NAME} PRIVATE
+    LFS_MIN_SM=${LFS_RUNTIME_MIN_SM}
+    $<$<BOOL:${BUILD_CUDA_PTX_ONLY}>:LFS_BUILD_CUDA_PTX_ONLY=1>
+)
 
 foreach(_lfs_git_version_consumer IN ITEMS
         ${PROJECT_NAME}

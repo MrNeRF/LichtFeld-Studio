@@ -116,6 +116,8 @@ namespace lfs::vis {
         void set_evaluation_weights_preparer(
             std::function<std::optional<core::nn::WeightFile>(bool allow_download)> preparer) override;
         std::expected<void, std::string> startTraining() override;
+        [[nodiscard]] bool isPreparingStartupGpu() const;
+        [[nodiscard]] bool startupBlocksInput() const;
         [[nodiscard]] bool isTrainingStartPending() const {
             return project_lifecycle_ && project_lifecycle_->isTrainingStartPending();
         }
@@ -334,6 +336,8 @@ namespace lfs::vis {
         friend void installSessionTestInputController(VisualizerImpl& viewer);
         friend class McpSceneExportTest_ShutdownCancelsAndDrainsActiveArchive_Test;
         friend class VisualizerImplResetTest_AprilTagJobShutdownSettlesPendingRequestWaiter_Test;
+        friend class VisualizerImplResetTest_StartupReadinessDefersSceneAndServices_Test;
+        friend class VisualizerImplResetTest_ClosingStartupCancelsPreparationBeforeServices_Test;
         friend class VisualizerImplResetTest_DirectSplatLoadRejectsActiveTrainingWithoutConsent_Test;
         friend class VisualizerImplResetTest_DirectSplatLoadWithoutActiveTrainingStillReplacesScene_Test;
         friend class VisualizerImplResetTest_ActiveProjectPreviewWritePreservesEditsAndQueuesSave_Test;
@@ -577,6 +581,12 @@ namespace lfs::vis {
         // Main loop callbacks
         bool initialize();
         void update();
+        [[nodiscard]] bool startupLoadPending() const;
+        void startStartupGpuPreparation();
+        void advanceStartupLoad();
+        void finishStartupLoad();
+        void openStartupProjectIfNeeded();
+        void clearPendingStartupScenePaths();
         void render();
         void shutdown();
         bool allowclose();
@@ -728,7 +738,17 @@ namespace lfs::vis {
         };
 
         // Options
+        enum class StartupPhase { WaitingForFirstPresent,
+                                  PreparingGpu,
+                                  LoadingScene,
+                                  Ready,
+                                  Failed,
+                                  Cancelled };
         ViewerOptions options_;
+        StartupPhase startup_phase_;
+        std::optional<std::filesystem::path> pending_startup_camera_import_;
+        std::optional<std::filesystem::path> pending_startup_checkpoint_;
+        std::chrono::steady_clock::time_point startup_first_present_deadline_{};
 
         // Core components
         Viewport viewport_;

@@ -2830,6 +2830,7 @@
     "reload": "Reload"
   },
   "status_bar": {
+    "gpu_preparation": "Preparing GPU",
     "preview_reduced": "Preview resolution reduced (GPU memory)",
     "safe_mode": "SAFE MODE",
     "mcp_preferences": "Edit",

@@ -384,6 +384,7 @@ namespace lfs::vis::gui {
         ctor.Bind("mcp_success_text", &model_.mcp_success_text);
         ctor.Bind("mcp_error_text", &model_.mcp_error_text);
         ctor.Bind("show_status_message", &model_.show_status_message);
+        ctor.Bind("show_gpu_preparation", &model_.show_gpu_preparation);
         ctor.Bind("status_message_text", &model_.status_message_text);
         ctor.Bind("status_message_color", &model_.status_message_color);
         model_handle_ = ctor.GetModelHandle();
@@ -553,19 +554,18 @@ namespace lfs::vis::gui {
 
     bool RmlStatusBar::animationFrameDue(
         const std::chrono::steady_clock::time_point now) const {
-        return animation_active_ &&
-               (next_refresh_at_ == std::chrono::steady_clock::time_point{} ||
-                now >= next_refresh_at_);
+        const auto delay = secondsUntilAnimationFrame(now);
+        return delay && *delay == 0.0;
     }
 
     std::optional<double> RmlStatusBar::secondsUntilAnimationFrame(
         const std::chrono::steady_clock::time_point now) const {
-        if (!animation_active_)
+        auto deadline = gpu_preparation_indicator_.deadline();
+        if (animation_active_)
+            deadline = deadline ? std::min(*deadline, next_refresh_at_) : next_refresh_at_;
+        if (!deadline)
             return std::nullopt;
-        if (next_refresh_at_ == std::chrono::steady_clock::time_point{} ||
-            now >= next_refresh_at_)
-            return 0.0;
-        return std::chrono::duration<double>(next_refresh_at_ - now).count();
+        return std::max(0.0, std::chrono::duration<double>(*deadline - now).count());
     }
 
     void RmlStatusBar::postStatusMessage(std::string text, const ErrorNoticeLevel level) {
@@ -694,6 +694,8 @@ namespace lfs::vis::gui {
 
         next_gpu_refresh_at_ = now + kGpuRefreshInterval;
         pending_gpu_mem_ = std::async(std::launch::async, [] {
+            auto& profiler = lfs::diagnostics::VramProfiler::instance();
+            profiler.sampleCudaMemory();
             return queryGpuMemory();
         });
     }
@@ -1631,10 +1633,18 @@ namespace lfs::vis::gui {
         setModelString("preview_reduced_text", model_.preview_reduced_text,
                        LOC("status_bar.preview_reduced"));
 
+        const bool gpu_pending = viewer && viewer->isPreparingStartupGpu();
         // Transient StatusOnly message (ErrorBus)
         const auto status_msg = status_message_.snapshot(now);
-        setModelBool("show_status_message", model_.show_status_message, status_msg.visible);
-        if (status_msg.visible) {
+        const bool show_gpu_preparation = gpu_preparation_indicator_.update(now, gpu_pending, status_msg.visible);
+        const bool show_status_message = status_msg.visible;
+        setModelBool("show_gpu_preparation", model_.show_gpu_preparation, show_gpu_preparation);
+        setModelBool("show_status_message", model_.show_status_message, show_status_message);
+        if (show_gpu_preparation) {
+            setModelString("status_message_text", model_.status_message_text,
+                           LOC(lichtfeld::Strings::StatusBar::GPU_PREPARATION));
+            setModelString("status_message_color", model_.status_message_color, colorToRml(p.info));
+        } else if (status_msg.visible) {
             setModelString("status_message_text", model_.status_message_text, status_msg.text);
             const ThemeColor& status_col = status_msg.level == ErrorNoticeLevel::Error     ? p.error
                                            : status_msg.level == ErrorNoticeLevel::Warning ? p.warning
@@ -1643,8 +1653,9 @@ namespace lfs::vis::gui {
                            colorToRmlAlpha(status_col, status_msg.alpha));
         }
 
-        // Right section: GPU memory
-        pollGpuMemoryQuery(now);
+        // Keep telemetry out of the driver until the startup warmup completes.
+        if (!gpu_pending)
+            pollGpuMemoryQuery(now);
         const auto mem = cached_gpu_mem_;
         float pct = mem.total > 0 ? 100.0f * static_cast<float>(mem.total_used) /
                                         static_cast<float>(mem.total)
@@ -1712,7 +1723,8 @@ namespace lfs::vis::gui {
             (model_.preview_reduced ? uint32_t{1} << 10 : 0) |
             (model_.show_gaussians_metric ? uint32_t{1} << 11 : 0) |
             (model_.show_time_metric ? uint32_t{1} << 12 : 0) |
-            (model_.show_eta ? uint32_t{1} << 13 : 0);
+            (model_.show_eta ? uint32_t{1} << 13 : 0) |
+            (model_.show_gpu_preparation ? uint32_t{1} << 14 : 0);
 
         // Freeze themed progress animations while paused; keep live SLAM timers ticking while running.
         const bool progress_animation_visible =
@@ -1720,7 +1732,7 @@ namespace lfs::vis::gui {
             progress_running;
         const bool slam_timer_active = show_slam_progress && slam_state.running && !slam_state.paused;
         model_animation_active_ = wasd_visible || zoom_visible || status_msg.visible ||
-                                  progress_animation_visible || slam_timer_active;
+                                  progress_animation_visible || slam_timer_active || show_gpu_preparation;
         animation_active_ = model_animation_active_ || rml_animation_active_;
         next_refresh_at_ = now + (progress_animation_visible || slam_timer_active
                                       ? kBusyRefreshInterval

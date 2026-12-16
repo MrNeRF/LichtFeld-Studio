@@ -24753,6 +24753,122 @@ namespace lfs::vis {
         EXPECT_TRUE(std::filesystem::is_empty(output));
     }
 
+    TEST_F(VisualizerImplResetTest, StartupReadinessDefersSceneAndServices) {
+        using GpuStatus = ViewerOptions::DeferredStartup::GpuStatus;
+        for (const auto outcome : {GpuStatus::Ready, GpuStatus::Failed}) {
+            SCOPED_TRACE(static_cast<int>(outcome));
+            int started = 0;
+            auto gpu_status = GpuStatus::Pending;
+            std::vector<bool> completions;
+            auto options = projectOptions();
+            options.deferred_startup = ViewerOptions::DeferredStartup{
+                .prepare_gpu = [&] { ++started; },
+                .gpu_status = [&] { return gpu_status; },
+                .on_finished = [&](bool success) { completions.push_back(success); },
+            };
+            VisualizerImpl viewer(options);
+
+            viewer.advanceStartupLoad();
+            EXPECT_EQ(started, 0);
+            EXPECT_TRUE(viewer.startupLoadPending());
+            viewer.startStartupGpuPreparation();
+            viewer.startStartupGpuPreparation();
+            EXPECT_EQ(started, 1);
+            viewer.advanceStartupLoad();
+            viewer.finishStartupLoad();
+            EXPECT_TRUE(viewer.isPreparingStartupGpu());
+            EXPECT_TRUE(completions.empty());
+
+            gpu_status = outcome;
+            viewer.advanceStartupLoad();
+            EXPECT_FALSE(viewer.isPreparingStartupGpu());
+            viewer.finishStartupLoad();
+            viewer.advanceStartupLoad();
+            viewer.finishStartupLoad();
+            EXPECT_EQ(completions, std::vector<bool>{outcome == GpuStatus::Ready});
+            EXPECT_EQ(viewer.startupLoadPending(), outcome == GpuStatus::Failed);
+            EXPECT_EQ(viewer.getWindowManager()->shouldClose(), outcome == GpuStatus::Failed);
+        }
+
+        // Default-constructed DeferredStartup callbacks must not throw, and input dispatch must block
+        // pointer/keyboard events while startup input blocking is active.
+        auto default_options = projectOptions();
+        default_options.deferred_startup = ViewerOptions::DeferredStartup{
+            .block_input_during_gpu_preparation = true,
+        };
+        VisualizerImpl default_viewer(default_options);
+        auto* const gui = default_viewer.getGuiManager();
+        ASSERT_NE(gui, nullptr);
+        ASSERT_TRUE(gui->isStartupLoadPending());
+        for (const SDL_EventType type : {SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_MOUSE_BUTTON_UP,
+                                         SDL_EVENT_MOUSE_MOTION, SDL_EVENT_MOUSE_WHEEL,
+                                         SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP,
+                                         SDL_EVENT_TEXT_INPUT, SDL_EVENT_TEXT_EDITING}) {
+            SDL_Event event{};
+            event.type = type;
+            EXPECT_TRUE(gui->dispatchInputEvent(event).consumed) << "event type " << static_cast<int>(type);
+        }
+        default_viewer.startStartupGpuPreparation();
+        default_viewer.advanceStartupLoad();
+        default_viewer.finishStartupLoad();
+        EXPECT_FALSE(gui->isStartupLoadPending());
+
+        SDL_Event key_event{};
+        key_event.type = SDL_EVENT_KEY_DOWN;
+        EXPECT_FALSE(gui->dispatchInputEvent(key_event).consumed);
+    }
+
+    TEST_F(VisualizerImplResetTest, BackgroundWarmupKeepsOrdinaryStartupInputAvailable) {
+        auto options = projectOptions();
+        options.deferred_startup = ViewerOptions::DeferredStartup{
+            .prepare_gpu = [] {},
+            .gpu_status = [] { return ViewerOptions::DeferredStartup::GpuStatus::Pending; },
+            .block_input_during_gpu_preparation = false,
+        };
+        VisualizerImpl viewer(options);
+        ASSERT_TRUE(viewer.isPreparingStartupGpu());
+        EXPECT_FALSE(viewer.getGuiManager()->isStartupLoadPending());
+
+        core::param::TrainingParameters params;
+        params.dataset.data_path = temporary_.path / "dataset";
+        viewer.setParameters(params);
+        EXPECT_TRUE(viewer.getGuiManager()->isStartupLoadPending());
+    }
+
+    TEST_F(VisualizerImplResetTest, ClosingStartupCancelsPreparationBeforeServices) {
+        for (const bool preparation_started : {false, true}) {
+            SCOPED_TRACE(preparation_started);
+            bool started = false;
+            bool cancelled = false;
+            bool shutdown_called = false;
+            auto options = projectOptions();
+            options.deferred_startup = ViewerOptions::DeferredStartup{
+                .prepare_gpu = [&] { started = true; },
+                .gpu_status = [] { return ViewerOptions::DeferredStartup::GpuStatus::Pending; },
+                .cancel_gpu = [&] { cancelled = true; },
+                .on_finished = [](bool) { ADD_FAILURE() << "Startup completed after shutdown"; },
+            };
+            VisualizerImpl viewer(options);
+            if (preparation_started)
+                viewer.startStartupGpuPreparation();
+            viewer.setShutdownRequestedCallback([&] {
+                shutdown_called = true;
+                EXPECT_EQ(cancelled, preparation_started);
+            });
+
+            viewer.beginShutdown();
+            viewer.startStartupGpuPreparation();
+            viewer.advanceStartupLoad();
+            viewer.finishStartupLoad();
+
+            EXPECT_TRUE(shutdown_called);
+            EXPECT_EQ(started, preparation_started);
+            EXPECT_EQ(cancelled, preparation_started);
+            EXPECT_FALSE(viewer.isPreparingStartupGpu());
+            viewer.setShutdownRequestedCallback({});
+        }
+    }
+
     TEST_F(VisualizerImplResetTest, AprilTagJobRequestOwnsCompletionAcrossRestart) {
         VisualizerImpl viewer(projectOptions());
         auto& tasks = viewer.getGuiManager()->asyncTasks();

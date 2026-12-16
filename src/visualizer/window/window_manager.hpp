@@ -80,7 +80,7 @@ namespace lfs::vis {
         bool shouldClose() const;
         void requestClose() { should_close_ = true; }
         void cancelClose();
-        void wakeEventLoop();
+        static void wakeEventLoop();
         void refreshResizeCursor();
         [[nodiscard]] unsigned manualResizeEdgeMask() const;
 
