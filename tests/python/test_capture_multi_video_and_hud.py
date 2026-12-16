@@ -158,27 +158,31 @@ def test_packed_reverse_and_return_require_confirmation_with_calibration(capture
     assert ctrl._open_source.call_args.kwargs == {"packed_layout": "", "reverse_packed_lenses": False}
 
 
-def test_packed_drop_does_not_replace_the_source(capture_modules):
+@pytest.mark.parametrize(("metadata", "error_key"), [
+    ({"packed_fisheye_layout": "top_bottom"}, "capture.packed_append_blocked"),
+    ({"equirectangular_tracking": True}, "capture.err_panorama_source"),
+])
+def test_single_video_layout_drop_does_not_replace_source(capture_modules, metadata, error_key, monkeypatch):
     ctrl = capture_modules.controller.CaptureController()
     ctrl.source = source = object()
     ctrl.source_kind = "video"
-    ctrl.metadata = {"packed_fisheye_layout": "top_bottom"}
+    ctrl.metadata = metadata
     ctrl._open_source = Mock()
 
     ctrl.open("another.mp4", append_videos=True)
 
     ctrl._open_source.assert_not_called()
     assert ctrl.source is source
-    assert ctrl.error == "capture.packed_append_blocked"
+    assert ctrl.error == error_key
 
-    # Non-video drops (e.g., MCAP) must fall through to normal source replacement instead of packed_append_blocked.
+    # Non-video drops (e.g., MCAP) must fall through to normal source replacement with the usual confirmation.
     ctrl.error = ""
     ctrl._confirm_source_change = lambda action, **_: action()
     ctrl._probe_source_folder = lambda fn, paths, cb: cb(fn(paths))
-    capture_modules.lf.slam.classify_capture_drop = Mock(return_value={
+    monkeypatch.setattr(capture_modules.lf.slam, "classify_capture_drop", Mock(return_value={
         "videos": [], "mcap": ["scan.mcap"], "image_sequences": [],
         "calibration": "", "masks": [], "is_clean_slam_drop": True,
-    })
+    }), raising=False)
     ctrl.open("scan.mcap", append_videos=True)
     ctrl._open_source.assert_called_once()
     assert ctrl.error == ""

@@ -285,7 +285,7 @@ namespace lfs::slam {
                     const int width = track.at("width").get<int>();
                     const int height = track.at("height").get<int>();
                     const bool tracking = spherical_projection == "equirectangular" && !spherical_stereo && !spherical_cropped &&
-                                          width % 2 == 0 && width / 2 == height &&
+                                          width > 0 && height > 0 && width % 2 == 0 && width / 2 == height &&
                                           track.value("display_rotation", 0) == 0;
                     report["equirectangular_tracking"] = tracking;
                     report["tracking_calibration_ready"] = tracking;
