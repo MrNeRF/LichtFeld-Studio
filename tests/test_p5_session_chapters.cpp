@@ -80,6 +80,9 @@ namespace {
         lfs::vis::RenderSettings settings;
         settings.haze_enabled = true;
         settings.haze_mode = 1;
+        settings.haze_strength = 64.0f;
+        settings.haze_visibility = 35.0f;
+        settings.haze_variation = 55.0f;
         settings.haze_color = {0.35f, 0.55f, 0.65f};
         settings.haze_speed = 45.0f;
         settings.haze_offset_x = -0.123456789;
@@ -93,6 +96,9 @@ namespace {
         ASSERT_TRUE(restored);
         EXPECT_TRUE(restored->haze_enabled);
         EXPECT_EQ(restored->haze_mode, 1);
+        EXPECT_FLOAT_EQ(restored->haze_strength, 64.0f);
+        EXPECT_FLOAT_EQ(restored->haze_visibility, 35.0f);
+        EXPECT_FLOAT_EQ(restored->haze_variation, 55.0f);
         EXPECT_EQ(restored->haze_color, settings.haze_color);
         EXPECT_FLOAT_EQ(restored->haze_speed, 45.0f);
         EXPECT_DOUBLE_EQ(restored->haze_offset_x, settings.haze_offset_x);
@@ -102,19 +108,26 @@ namespace {
         EXPECT_FLOAT_EQ(restored->haze_turbulence, 85.0f);
         EXPECT_FLOAT_EQ(restored->haze_start, 1.5f);
 
-        for (const auto* key : {"haze_enabled", "haze_mode", "haze_color", "haze_speed", "haze_start",
-                                "haze_direction", "haze_scale", "haze_turbulence", "haze_offset_x", "haze_offset_z"})
+        for (const auto* key : {"haze_enabled", "haze_mode", "haze_strength", "haze_visibility", "haze_variation",
+                                "haze_color", "haze_speed", "haze_start", "haze_direction", "haze_scale",
+                                "haze_turbulence", "haze_offset_x", "haze_offset_z"})
             json.erase(key);
         restored = renderSettingsFromProjectJson(json, settings);
         ASSERT_TRUE(restored);
+        const lfs::vis::RenderSettings defaults;
         EXPECT_FALSE(restored->haze_enabled);
-        EXPECT_FLOAT_EQ(restored->haze_speed, 0.0f);
-        EXPECT_EQ(restored->haze_offset_x, 0.0);
-        EXPECT_EQ(restored->haze_offset_z, 0.0);
-        EXPECT_FLOAT_EQ(restored->haze_direction, 0.0f);
-        EXPECT_FLOAT_EQ(restored->haze_scale, 100.0f);
-        EXPECT_FLOAT_EQ(restored->haze_turbulence, 45.0f);
-        EXPECT_EQ(restored->haze_color, lfs::vis::RenderSettings{}.haze_color);
+        EXPECT_EQ(restored->haze_mode, defaults.haze_mode);
+        EXPECT_FLOAT_EQ(restored->haze_strength, defaults.haze_strength);
+        EXPECT_FLOAT_EQ(restored->haze_visibility, defaults.haze_visibility);
+        EXPECT_FLOAT_EQ(restored->haze_variation, defaults.haze_variation);
+        EXPECT_FLOAT_EQ(restored->haze_start, defaults.haze_start);
+        EXPECT_FLOAT_EQ(restored->haze_speed, defaults.haze_speed);
+        EXPECT_EQ(restored->haze_offset_x, defaults.haze_offset_x);
+        EXPECT_EQ(restored->haze_offset_z, defaults.haze_offset_z);
+        EXPECT_FLOAT_EQ(restored->haze_direction, defaults.haze_direction);
+        EXPECT_FLOAT_EQ(restored->haze_scale, defaults.haze_scale);
+        EXPECT_FLOAT_EQ(restored->haze_turbulence, defaults.haze_turbulence);
+        EXPECT_EQ(restored->haze_color, defaults.haze_color);
     }
 
     TEST(P5SessionChapterTest, ChromaticAberrationRestoresPerView) {

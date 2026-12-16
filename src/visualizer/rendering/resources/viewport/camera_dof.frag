@@ -161,7 +161,7 @@ vec3 camera_atmosphere(ivec2 pixel, vec3 color) {
     if (pc.atmosphere.y < 0.0)
         optical *= path;
     float opacity = background ? pc.air.a : pc.air.a * (1.0 - exp(-3.912023 * optical));
-    return to_display(mix(to_light(color), pow(pc.air.rgb, vec3(2.2)) * airlight, opacity));
+    return to_display(mix(to_light(color), pow(max(pc.air.rgb, vec3(0.0)), vec3(2.2)) * airlight, opacity));
 }
 
 void main() {
