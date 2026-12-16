@@ -2702,6 +2702,7 @@ namespace lfs::io {
             }
 
             const size_t rows = static_cast<size_t>(pc.means.size(0));
+            constexpr std::array rank1_or_2{1, 2};
             constexpr std::array rank2{2};
             constexpr std::array rank2_or_3{2, 3};
             if (auto result = validate_float_export_tensor(
@@ -2724,6 +2725,15 @@ namespace lfs::io {
 
             if (auto result = validate_optional(pc.normals, "PointCloud.normals", rank2, 3); !result)
                 return result;
+            if (auto result = validate_optional(pc.reflectivity, "PointCloud.reflectivity", rank1_or_2, std::nullopt);
+                !result)
+                return result;
+            if (pc.reflectivity.is_valid() && pc.reflectivity.ndim() == 2 && pc.reflectivity.size(1) != 1) {
+                return make_error(ErrorCode::INTERNAL_ERROR,
+                                  std::format("PointCloud.reflectivity must be shaped [N] or [N,1] (shape={})",
+                                              pc.reflectivity.shape().str()),
+                                  output_path);
+            }
             if (auto result = validate_optional(pc.sh0, "PointCloud.sh0", rank2_or_3, std::nullopt); !result)
                 return result;
             if (auto result = validate_optional(
@@ -2757,6 +2767,7 @@ namespace lfs::io {
                 };
                 download(pc.means);
                 download(pc.normals);
+                download(pc.reflectivity);
                 download(pc.sh0);
                 download(pc.shN);
                 download(pc.opacity);
@@ -2768,7 +2779,7 @@ namespace lfs::io {
             repair_export_opacity(pc.opacity);
 
             std::vector<FloatValidationTarget> finite_targets;
-            finite_targets.reserve(7);
+            finite_targets.reserve(8);
             const auto add_finite_target = [&](const Tensor& values, const std::string_view label) {
                 // An empty SH-rest tensor is the normal SH-degree-0 representation. It has
                 // no payload to scan and, importantly, must not be handed to ptr()/numel()
@@ -2778,6 +2789,7 @@ namespace lfs::io {
             };
             add_finite_target(pc.means, "PointCloud.means");
             add_finite_target(pc.normals, "PointCloud.normals");
+            add_finite_target(pc.reflectivity, "PointCloud.reflectivity");
             add_finite_target(pc.sh0, "PointCloud.sh0");
             add_finite_target(pc.shN, "PointCloud.shN");
             add_finite_target(pc.opacity, "PointCloud.opacity");
@@ -3394,6 +3406,12 @@ namespace lfs::io {
                     auto t = as_cpu_contiguous(pc.rotation);
                     const auto cols = static_cast<size_t>(t.size(1));
                     append_builtin_block(std::move(t), make_indexed_names("rot_", cols));
+                }
+                if (pc.reflectivity.is_valid() && pc.reflectivity.numel() > 0) {
+                    auto t = as_cpu_contiguous(pc.reflectivity);
+                    if (t.ndim() == 1)
+                        t = t.unsqueeze(1);
+                    append_builtin_block(std::move(t), {"intensity"});
                 }
                 extra_block_offset = float_blocks.size();
                 for (const auto& extra_attribute : extra_attributes) {
@@ -4207,6 +4225,8 @@ namespace lfs::io {
                 floats_per_vertex += 3;
             if (prepared_point_cloud.rotation.is_valid())
                 floats_per_vertex += 4;
+            if (prepared_point_cloud.reflectivity.is_valid() && prepared_point_cloud.reflectivity.numel() > 0)
+                floats_per_vertex += 1;
             for (const auto& extra_attribute : options.extra_attributes) {
                 if (!extra_attribute.values.is_valid() || extra_attribute.values.numel() == 0)
                     continue;
@@ -4409,6 +4429,9 @@ namespace lfs::io {
             PointCloudScalarType col_type[3] = {};
             size_t nrm_off[3] = {SIZE_MAX, SIZE_MAX, SIZE_MAX};
             PointCloudScalarType nrm_type[3] = {};
+            size_t int_off = SIZE_MAX;
+            PointCloudScalarType int_type = PointCloudScalarType::None;
+            bool int_is_primary = false;
 
             std::unordered_set<std::string_view> prop_names;
             size_t lines = 0;
@@ -4529,6 +4552,13 @@ namespace lfs::io {
                     } else if (pname == "nz") {
                         nrm_off[2] = vertex_stride;
                         nrm_type[2] = stype;
+                    } else if (pname == "intensity") {
+                        int_off = vertex_stride;
+                        int_type = stype;
+                        int_is_primary = true;
+                    } else if (pname == "reflectivity" && !int_is_primary) {
+                        int_off = vertex_stride;
+                        int_type = stype;
                     }
                     if (vertex_stride > std::numeric_limits<size_t>::max() - psize) {
                         return std::nullopt;
@@ -4602,10 +4632,18 @@ namespace lfs::io {
                                        : Tensor();
             float* const nrm_dst = normal_tensor.is_valid() ? normal_tensor.ptr<float>() : nullptr;
 
+            const bool decode_f32_intensity = int_off != SIZE_MAX && int_type == PointCloudScalarType::Float32;
+            const bool decode_f64_intensity = int_off != SIZE_MAX && int_type == PointCloudScalarType::Float64;
+            const bool decode_u8_intensity = int_off != SIZE_MAX && int_type == PointCloudScalarType::UInt8;
+            Tensor reflectivity_tensor = (decode_f32_intensity || decode_f64_intensity || decode_u8_intensity)
+                                             ? Tensor::empty({N}, Device::CPU, DataType::Float32)
+                                             : Tensor();
+            float* const int_dst = reflectivity_tensor.is_valid() ? reflectivity_tensor.ptr<float>() : nullptr;
+
             const char* const payload = base + data_offset;
             const bool pos_is_f32 = pos_type[0] == PointCloudScalarType::Float32;
             const bool fast_xyz_rgb_u8 =
-                pos_is_f32 && decode_u8_colors && !nrm_dst &&
+                pos_is_f32 && decode_u8_colors && !nrm_dst && !int_dst &&
                 pos_off[0] == 0 && pos_off[1] == 4 && pos_off[2] == 8 &&
                 col_off[0] == 12 && col_off[1] == 13 && col_off[2] == 14;
 
@@ -4613,10 +4651,12 @@ namespace lfs::io {
             std::atomic<size_t> bad_pos_idx{SIZE_MAX};
             std::atomic<size_t> bad_col_idx{SIZE_MAX};
             std::atomic<size_t> bad_nrm_idx{SIZE_MAX};
+            std::atomic<size_t> bad_int_idx{SIZE_MAX};
             std::mutex bad_val_mutex;
             float bad_pos_val = 0.0f;
             float bad_col_val = 0.0f;
             float bad_nrm_val = 0.0f;
+            float bad_int_val = 0.0f;
 
             const auto record_bad = [&](std::atomic<size_t>& slot, float& out_val,
                                         const size_t flat_idx, const float val) {
@@ -4721,6 +4761,20 @@ namespace lfs::io {
                                 }
                             }
                         }
+                        if (int_dst) {
+                            float iv = 0.0f;
+                            if (decode_f32_intensity) {
+                                iv = read_f32(row + int_off);
+                            } else if (decode_f64_intensity) {
+                                iv = read_f64_as_f32(row + int_off);
+                            } else {
+                                iv = static_cast<float>(static_cast<uint8_t>(row[int_off])) * (1.0f / 255.0f);
+                            }
+                            int_dst[i] = iv;
+                            if (!std::isfinite(iv)) {
+                                record_bad(bad_int_idx, bad_int_val, i, iv);
+                            }
+                        }
                     }
                 });
 
@@ -4742,9 +4796,15 @@ namespace lfs::io {
                                                              "PLY normals must be finite (flat_index={}, value={}, shape={})",
                                                              idx, bad_nrm_val, normal_tensor.shape().str()));
             }
+            if (const size_t idx = bad_int_idx.load(std::memory_order_relaxed); idx != SIZE_MAX) {
+                return failure(lfs::ErrorCode::DataLoss, std::format(
+                                                             "PLY intensity values must be finite (flat_index={}, value={}, shape={})",
+                                                             idx, bad_int_val, reflectivity_tensor.shape().str()));
+            }
 
             PointCloud point_cloud(std::move(positions), std::move(color_tensor));
             point_cloud.normals = std::move(normal_tensor);
+            point_cloud.reflectivity = std::move(reflectivity_tensor);
             point_cloud.render_cache_revision = 1;
             return lfs::Result<lfs::core::PointCloud>{std::move(point_cloud)};
         }
@@ -4801,6 +4861,28 @@ namespace lfs::io {
                 normals = ply.request_properties_from_element("vertex", {"nx", "ny", "nz"});
                 has_normals = true;
             } catch (...) {}
+
+            std::string intensity_prop_name;
+            for (const auto& elem : ply.get_elements()) {
+                if (elem.name != "vertex")
+                    continue;
+                for (const auto& prop : elem.properties) {
+                    if (prop.isList)
+                        continue;
+                    if (prop.name == "intensity") {
+                        intensity_prop_name = "intensity";
+                        break;
+                    }
+                    if (prop.name == "reflectivity" && intensity_prop_name.empty()) {
+                        intensity_prop_name = "reflectivity";
+                    }
+                }
+                break;
+            }
+            std::shared_ptr<tinyply::PlyData> intensity_data;
+            if (!intensity_prop_name.empty()) {
+                intensity_data = ply.request_properties_from_element("vertex", {intensity_prop_name});
+            }
 
             throw_if_load_cancel_requested(options, "PLY read cancelled");
             ply.read(file);
@@ -4919,9 +5001,40 @@ namespace lfs::io {
                 }
             }
 
+            Tensor reflectivity_tensor;
+            if (intensity_data && intensity_data->count == N) {
+                reflectivity_tensor = Tensor::zeros({N}, Device::CPU, DataType::Float32);
+                float* const refl_ptr = reflectivity_tensor.ptr<float>();
+                if (intensity_data->t == tinyply::Type::FLOAT32 &&
+                    intensity_data->buffer.size_bytes() == N * sizeof(float)) {
+                    std::memcpy(refl_ptr, intensity_data->buffer.get(), N * sizeof(float));
+                } else if (intensity_data->t == tinyply::Type::FLOAT64 &&
+                           intensity_data->buffer.size_bytes() == N * sizeof(double)) {
+                    const auto* src = reinterpret_cast<const double*>(intensity_data->buffer.get());
+                    for (size_t i = 0; i < N; ++i)
+                        refl_ptr[i] = static_cast<float>(src[i]);
+                } else if (intensity_data->t == tinyply::Type::UINT8 &&
+                           intensity_data->buffer.size_bytes() == N) {
+                    const auto* src = reinterpret_cast<const uint8_t*>(intensity_data->buffer.get());
+                    for (size_t i = 0; i < N; ++i)
+                        refl_ptr[i] = static_cast<float>(src[i]) * (1.0f / 255.0f);
+                } else {
+                    reflectivity_tensor = Tensor();
+                }
+                if (reflectivity_tensor.is_valid()) {
+                    if (const auto invalid = find_non_finite_float_value(reflectivity_tensor)) {
+                        return std::unexpected(std::format("PLY intensity values must be finite "
+                                                           "(flat_index={}, value={}, shape={})",
+                                                           invalid->index, invalid->value,
+                                                           reflectivity_tensor.shape().str()));
+                    }
+                }
+            }
+
             throw_if_load_cancel_requested(options, "PLY point cloud load cancelled");
             PointCloud point_cloud(std::move(positions), std::move(color_tensor));
             point_cloud.normals = std::move(normal_tensor);
+            point_cloud.reflectivity = std::move(reflectivity_tensor);
             point_cloud.render_cache_revision = 1;
             return point_cloud;
         } catch (const LoadCancelledError& e) {

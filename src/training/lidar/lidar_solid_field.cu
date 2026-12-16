@@ -1081,8 +1081,12 @@ namespace lfs::training {
 
         __global__ void assign_point_solid_kernel(
             const float* __restrict__ positions,
+            const float* __restrict__ reflectivity,
+            const float* __restrict__ planarity,
             const size_t num_points,
             const float inv_fine_voxel,
+            const float retroreflector_threshold,
+            const float zero_intensity_planarity_guard,
             const uint64_t* __restrict__ fine_table,
             const int32_t* __restrict__ fine_payload_idx,
             const uint8_t* __restrict__ fine_solid,
@@ -1107,7 +1111,22 @@ namespace lfs::training {
                 return;
             }
             const int32_t vid = fine_payload_idx[slot];
-            point_solid_out[i] = (vid >= 0) ? fine_solid[vid] : kSolidPorous;
+            uint8_t state = (vid >= 0) ? fine_solid[vid] : kSolidPorous;
+            if (reflectivity != nullptr && state != kSolidPorous && state != kSolidTransient) {
+                const float rv = reflectivity[i];
+                if (isfinite(rv)) {
+                    const float p_val = (planarity != nullptr && isfinite(planarity[i])) ? planarity[i] : 0.0f;
+                    const bool saturated_retro =
+                        (retroreflector_threshold > 0.0f && rv >= retroreflector_threshold);
+                    const bool zero_edge_ghost =
+                        (rv <= 0.0f && zero_intensity_planarity_guard > 0.0f &&
+                         p_val < zero_intensity_planarity_guard);
+                    if (saturated_retro || zero_edge_ghost) {
+                        state = kSolidPorous;
+                    }
+                }
+            }
+            point_solid_out[i] = state;
         }
 
         __global__ void build_bridge_voxel_hash_kernel(
@@ -1454,8 +1473,12 @@ namespace lfs::training {
         const int pt_blocks = static_cast<int>((count_ + kThreads - 1) / kThreads);
         assign_point_solid_kernel<<<pt_blocks, kThreads, 0, stream>>>(
             positions_.ptr<float>(),
+            reflectivity_.is_valid() ? reflectivity_.ptr<float>() : nullptr,
+            planarity_.is_valid() ? planarity_.ptr<float>() : nullptr,
             count_,
             1.0f / fine_voxel_size_,
+            config_.retroreflector_threshold,
+            config_.zero_intensity_planarity_guard,
             reinterpret_cast<const uint64_t*>(fine_voxel_keys_.data_ptr()),
             fine_voxel_payload_idx_.ptr<int32_t>(),
             fine_solid_.ptr<uint8_t>(),
@@ -1653,8 +1676,12 @@ namespace lfs::training {
             const int pt_blocks = static_cast<int>((count_ + kThreads - 1) / kThreads);
             assign_point_solid_kernel<<<pt_blocks, kThreads, 0, stream>>>(
                 positions_.ptr<float>(),
+                reflectivity_.is_valid() ? reflectivity_.ptr<float>() : nullptr,
+                planarity_.is_valid() ? planarity_.ptr<float>() : nullptr,
                 count_,
                 1.0f / fine_voxel_size_,
+                config_.retroreflector_threshold,
+                config_.zero_intensity_planarity_guard,
                 reinterpret_cast<const uint64_t*>(fine_voxel_keys_.data_ptr()),
                 fine_voxel_payload_idx_.ptr<int32_t>(),
                 fine_solid_.ptr<uint8_t>(),
