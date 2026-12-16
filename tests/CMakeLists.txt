@@ -119,6 +119,37 @@ target_link_libraries(lichtfeld_batch_process_tests PRIVATE GTest::gtest_main)
 add_test(NAME lichtfeld.batch_process COMMAND lichtfeld_batch_process_tests)
 set_tests_properties(lichtfeld.batch_process PROPERTIES LABELS "cpu;batch" TIMEOUT 60)
 
+# PTX startup precompiler. The executable is its own worker and carries two
+# compute_75 PTX-only modules, so the real precompiler runs in every build type.
+add_subdirectory(ptx_precompile_kernels)
+add_executable(lichtfeld_ptx_precompile_tests
+    test_ptx_precompile.cpp
+    ../src/app/ptx_precompile.cpp
+    ../src/app/ptx_worker.cpp)
+target_compile_features(lichtfeld_ptx_precompile_tests PRIVATE cxx_std_23)
+target_compile_definitions(lichtfeld_ptx_precompile_tests PRIVATE LFS_BUILD_CUDA_PTX_ONLY=1)
+target_include_directories(lichtfeld_ptx_precompile_tests PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/visualizer/include)
+target_link_libraries(lichtfeld_ptx_precompile_tests PRIVATE
+    lfs_ptx_precompile_test_kernels lfs_core OpenSSL::Crypto CUDA::cudart GTest::gtest)
+if(WIN32)
+    target_link_libraries(lichtfeld_ptx_precompile_tests PRIVATE wer)
+endif()
+# Its own directory: the generated inventory must never replace the application's.
+set_target_properties(lichtfeld_ptx_precompile_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/ptx_precompile")
+add_custom_command(TARGET lichtfeld_ptx_precompile_tests POST_BUILD
+    COMMAND "${Python_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/generate_ptx_inventory.py"
+        --exe "$<TARGET_FILE:lichtfeld_ptx_precompile_tests>" --ptx-arch 75
+    VERBATIM)
+add_test(NAME lichtfeld.ptx_precompile COMMAND lichtfeld_ptx_precompile_tests --gtest_filter=-PtxWorkerGpu.*)
+add_test(NAME lichtfeld.ptx_precompile_gpu COMMAND lichtfeld_ptx_precompile_tests --gtest_filter=PtxWorkerGpu.*)
+set_tests_properties(lichtfeld.ptx_precompile PROPERTIES LABELS "cpu;ptx" TIMEOUT 120)
+set_tests_properties(lichtfeld.ptx_precompile_gpu PROPERTIES LABELS "gpu;ptx" TIMEOUT 300)
+if(WIN32)
+    set_tests_properties(lichtfeld.ptx_precompile lichtfeld.ptx_precompile_gpu PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:lfs_core>")
+endif()
+
 add_executable(lichtfeld_collision_tests test_collision.cpp
     ../src/app/converter.cpp ../src/app/converter_overwrite.cpp ../src/app/converter_output_paths.cpp)
 target_compile_features(lichtfeld_collision_tests PRIVATE cxx_std_23)

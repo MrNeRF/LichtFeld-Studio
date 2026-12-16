@@ -7,6 +7,7 @@
 #include "app/compare.hpp"
 #include "app/converter.hpp"
 #include "app/licht_command.hpp"
+#include "app/ptx_precompile.hpp"
 #include "core/abi.hpp"
 #include "core/argument_parser.hpp"
 #include "core/crash_handler.hpp"
@@ -91,7 +92,16 @@ namespace {
             } else if constexpr (std::is_same_v<T, lfs::core::args::WarmupMode>) {
                 applyCudaContextTuning();
                 preflightGpuOrExit(false);
+#if defined(LFS_BUILD_CUDA_PTX_ONLY)
+                // Fill the kernel cache before this process creates a context, so
+                // even CUDA_MODULE_LOADING=EAGER starts from cached modules.
+                if (const int code = lfs::app::ptx::run_warmup_command(); code != 0) {
+                    lfs::core::mark_clean_exit();
+                    return code;
+                }
+#endif
                 lfs::app::analyzeCudaContextDistribution();
+                lfs::core::mark_clean_exit();
                 return 0;
             } else if constexpr (std::is_same_v<T, lfs::core::args::ConvertMode>) {
                 preflightGpuOrExit(false);
@@ -208,6 +218,13 @@ int main(int argc, char* argv[]) {
         return 2;
     }
 
+#if defined(LFS_BUILD_CUDA_PTX_ONLY)
+    // PTX precompiler children skip crash handlers, the session breadcrumb, GUI,
+    // Python and MCP: they only talk to the CUDA driver and their parent.
+    if (argc > 1 && lfs::app::ptx::is_worker_invocation(argv[1]))
+        return lfs::app::ptx::run_worker(argc, argv);
+#endif
+
     lfs::core::install_crash_handlers();
     lfs::core::record_session_start();
     lfs::core::initialize_cuda_diagnostics();
@@ -219,6 +236,8 @@ int main(int argc, char* argv[]) {
     }
 
     publishResolvedUserPaths();
+    // Before anything loads the CUDA driver, which reads the cache settings once.
+    lfs::app::configure_cuda_jit_cache();
 
     const int exit_code = lfs::core::run_with_exception_firewall(
         [&result] { return run_mode(std::move(*result)); });

@@ -5166,11 +5166,21 @@ namespace lfs::vis::gui {
         gizmo_manager_.setupEvents();
     }
 
+    bool GuiManager::shouldDeferFileAssociationPrompt() const {
+        if (startup_overlay_.isVisible())
+            return true;
+        if (viewer_ && (viewer_->isPreparingStartupGpu() || viewer_->startupLoadPending()))
+            return true;
+        if (rml_modal_overlay_ && (rml_modal_overlay_->isOpen() || rml_modal_overlay_->hasPendingRequest()))
+            return true;
+        return false;
+    }
+
     void GuiManager::promptFileAssociation() {
-#ifdef _WIN32
-        if (file_association_checked_)
+        if (file_association_checked_ || shouldDeferFileAssociationPrompt())
             return;
         file_association_checked_ = true;
+#ifdef _WIN32
 
         LayoutState state;
         state.load();
@@ -7599,7 +7609,7 @@ namespace lfs::vis::gui {
             context_menu_open = global_context_menu_ && global_context_menu_->isOpen();
             if ((modal_overlay_open || modal_overlay_pending) && startup_overlay_.isVisible()) {
                 startup_overlay_.dismiss();
-                startup_overlay_blocking = false;
+                startup_overlay_blocking = startup_overlay_.blocksUnderlayInput();
             }
             startup_overlay_blocks_pointer =
                 startup_overlay_.blocksPointerInput(sdl_input.mouse_x, sdl_input.mouse_y);
@@ -9077,6 +9087,8 @@ namespace lfs::vis::gui {
                                         static_cast<float>(panel_input.screen_w),
                                         static_cast<float>(panel_input.screen_h),
                                         drag_drop_hovering_);
+                if (!startup_overlay_.isVisible() && !file_association_checked_)
+                    lfs::python::request_redraw();
             }
             if (global_context_menu_->hasPendingRenderWork()) {
                 LOG_TIMER_THRESHOLD("gui_render.menu_context_modal_render.context_menu", 0.25);
@@ -10837,6 +10849,10 @@ namespace lfs::vis::gui {
                                                const float progress,
                                                const std::string& stage) {
         startup_overlay_.setPluginLoadState(started, active, progress, stage);
+    }
+
+    void GuiManager::setStartupGpuProgress(const std::optional<GpuProgress> progress) {
+        startup_overlay_.setGpuProgress(progress);
     }
 
     void GuiManager::requestExitConfirmation(

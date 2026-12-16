@@ -94,6 +94,7 @@ namespace lfs::vis {
     class VisualizerImplResetTest_StartupScansLegacyRecoveryDirectory_Test;
     class VisualizerImplResetTest_RecoverTempWithSidecarThenDiscardExitLeavesNoTempFiles_Test;
     class VisualizerImplResetTest_RecoverLegacyScratchThenSaveAsRemovesLegacyFile_Test;
+    class VisualizerImplResetTest_FileAssociationPromptDefersUntilStartupAndSplashFinish_Test;
 
     namespace gui {
         class NativeScenePanel;
@@ -254,8 +255,10 @@ namespace lfs::vis {
             void dismissStartupOverlay() { startup_overlay_.dismiss(); }
             [[nodiscard]] bool isStartupBlockingInput() const;
             [[nodiscard]] bool isStartupLoadPending() const;
+            [[nodiscard]] bool shouldDeferFileAssociationPrompt() const;
             void setStartupPluginLoadState(bool started, bool active, float progress,
                                            const std::string& stage);
+            void setStartupGpuProgress(std::optional<GpuProgress> progress);
             // Rebuild static @tr: RML content after a runtime language switch.
             // The reload is deferred until no RML interaction is active.
             void requestLocalizationUiRefresh();
@@ -312,6 +315,7 @@ namespace lfs::vis {
             friend class lfs::vis::VisualizerImplResetTest_StartupScansLegacyRecoveryDirectory_Test;
             friend class lfs::vis::VisualizerImplResetTest_RecoverTempWithSidecarThenDiscardExitLeavesNoTempFiles_Test;
             friend class lfs::vis::VisualizerImplResetTest_RecoverLegacyScratchThenSaveAsRemovesLegacyFile_Test;
+            friend class lfs::vis::VisualizerImplResetTest_FileAssociationPromptDefersUntilStartupAndSplashFinish_Test;
             [[nodiscard]] bool isPositionOverRightPanelResizeEdge(double x, double y) const;
             friend class lfs::vis::OrthographicZoomTest;
             void bindViewportScene(VulkanViewportPassParams& params, RenderingManager& rendering,

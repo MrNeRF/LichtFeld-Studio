@@ -104,17 +104,24 @@ body {
 
 #plugin-load-row {
     display: flex;
-    align-items: center;
-    justify-content: center;
+    flex-direction: column;
+    align-items: stretch;
     margin-top: 14dp;
     width: 360dp;
-    height: 16dp;
+    gap: 6dp;
+}
+
+#plugin-load-header {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    width: 100%;
     gap: 8dp;
 }
 
 #plugin-load-track {
-    width: 300dp;
-    height: 14dp;
+    width: 100%;
+    height: 6dp;
     border-width: 1dp;
     overflow: hidden;
 }
@@ -126,12 +133,9 @@ body {
 
 #plugin-load-stage {
     display: block;
-    width: 286dp;
-    height: 14dp;
-    margin-left: 7dp;
-    margin-top: -14dp;
-    line-height: 14dp;
-    text-align: center;
+    flex: 1;
+    line-height: 15dp;
+    text-align: left;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -139,27 +143,21 @@ body {
 
 #plugin-load-percent {
     display: block;
-    width: 52dp;
+    flex-shrink: 0;
+    line-height: 15dp;
     text-align: right;
 }
 
 #plugin-load-row.is-complete {
-    height: 18dp;
+    gap: 0dp;
+}
+
+#plugin-load-row.is-complete #plugin-load-stage {
+    line-height: 18dp;
+    text-align: center;
 }
 
 #plugin-load-row.is-complete #plugin-load-track,
-#plugin-load-row.is-complete #plugin-load-stage {
-    width: 360dp;
-    height: 18dp;
-}
-
-#plugin-load-row.is-complete #plugin-load-stage {
-    margin-left: 0;
-    margin-top: 0;
-    line-height: 18dp;
-}
-
-#plugin-load-row.is-complete #plugin-load-fill,
 #plugin-load-row.is-complete #plugin-load-percent {
     display: none;
 }

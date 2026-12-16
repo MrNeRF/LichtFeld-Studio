@@ -216,6 +216,12 @@ namespace lfs::vis::gui {
                 lfs::vis::saveLanguagePreference(language);
         }
         visible_ = false;
+        // While GPU kernels compile, the card stays until they are ready.
+        if (!gpu_progress_)
+            hide();
+    }
+
+    void StartupOverlay::hide() {
         if (rml_manager_ && rml_context_)
             rml_manager_->deactivateInput(rml_context_);
         input_ = nullptr;
@@ -240,8 +246,20 @@ namespace lfs::vis::gui {
         content_dirty_ = true;
     }
 
+    void StartupOverlay::setGpuProgress(std::optional<GpuProgress> progress) {
+        if (progress)
+            progress->fraction = std::clamp(progress->fraction, 0.0f, 1.0f);
+        if (gpu_progress_ == progress)
+            return;
+        const bool ended = gpu_progress_ && !progress;
+        gpu_progress_ = progress;
+        content_dirty_ = true;
+        if (ended && !visible_)
+            hide(); // --no-splash or dismissed meanwhile: straight on to the scene
+    }
+
     bool StartupOverlay::needsAnimationFrame() const {
-        if (!visible_)
+        if (!isVisible())
             return false;
         if (shown_frames_ < 3 || content_dirty_)
             return true;
@@ -265,8 +283,10 @@ namespace lfs::vis::gui {
     }
 
     bool StartupOverlay::blocksUnderlayInput() const {
-        if (!visible_)
+        if (!isVisible())
             return false;
+        if (gpu_progress_)
+            return true;
         std::lock_guard lock(plugin_load_mutex_);
         return !plugin_load_state_started_;
     }
@@ -371,6 +391,7 @@ namespace lfs::vis::gui {
         set_text("getting-started-link", lichtfeld::Strings::GettingStarted::TITLE);
         set_text("preferences-link", lichtfeld::Strings::Preferences::TITLE);
         has_applied_plugin_load_state_ = false;
+        applied_gpu_progress_.reset();
         updateClickHintUI();
     }
 
@@ -382,13 +403,11 @@ namespace lfs::vis::gui {
         if (!hint)
             return;
 
-        if (visible_ && shown_frames_ > 2) {
-            hint->SetInnerRML(LOC(lichtfeld::Strings::Startup::CLICK_TO_CONTINUE));
-            hint->SetProperty("visibility", "visible");
-        } else {
-            hint->SetInnerRML(LOC(lichtfeld::Strings::Startup::CLICK_TO_CONTINUE));
-            hint->SetProperty("visibility", "hidden");
-        }
+        // Never asks for a click that would be ignored while GPU kernels compile.
+        const bool compiling = gpu_progress_.has_value();
+        hint->SetInnerRML(LOC(compiling ? lichtfeld::Strings::Startup::GPU_KERNELS_HINT
+                                        : lichtfeld::Strings::Startup::CLICK_TO_CONTINUE));
+        hint->SetProperty("visibility", compiling || (visible_ && shown_frames_ > 2) ? "visible" : "hidden");
     }
 
     bool StartupOverlay::updatePluginLoadUI() {
@@ -396,9 +415,20 @@ namespace lfs::vis::gui {
             return false;
 
         PluginLoadState current;
+        bool plugins_started = false;
         {
             std::lock_guard lock(plugin_load_mutex_);
             current = plugin_load_state_;
+            plugins_started = plugin_load_state_started_;
+        }
+
+        // GPU kernel preparation finishes before plugins start loading; once
+        // they do, the row belongs to them.
+        if (gpu_progress_ && !plugins_started)
+            return updateGpuProgressUI(*gpu_progress_);
+        if (applied_gpu_progress_) {
+            applied_gpu_progress_.reset();
+            has_applied_plugin_load_state_ = false;
         }
 
         if (has_applied_plugin_load_state_ &&
@@ -453,6 +483,38 @@ namespace lfs::vis::gui {
         }
         percent->SetInnerRML(std::format("{:.0f}%", current.progress * 100.0f));
         fill->SetProperty("width", std::format("{:.1f}%", current.progress * 100.0f));
+        updateClickHintUI();
+        return true;
+    }
+
+    bool StartupOverlay::updateGpuProgressUI(const GpuProgress& progress) {
+        if (applied_gpu_progress_ == progress)
+            return false;
+        applied_gpu_progress_ = progress;
+        has_applied_plugin_load_state_ = false;
+
+        auto* row = document_->GetElementById("plugin-load-row");
+        auto* stage = document_->GetElementById("plugin-load-stage");
+        auto* percent = document_->GetElementById("plugin-load-percent");
+        auto* fill = document_->GetElementById("plugin-load-fill");
+        if (!row || !stage || !percent || !fill)
+            return true;
+
+        namespace keys = lichtfeld::Strings::Startup;
+        std::string text;
+        switch (progress.stage) {
+        case GpuPrepStage::Checking: text = LOC(keys::GPU_KERNELS_CHECKING); break;
+        case GpuPrepStage::WaitingForLock: text = LOC(keys::GPU_KERNELS_WAITING); break;
+        case GpuPrepStage::Compiling: text = LOC(keys::GPU_KERNELS_PROGRESS); break;
+        case GpuPrepStage::Finalizing: text = LOC(keys::GPU_KERNELS_FINALIZING); break;
+        }
+        // Completed work only: never shows 100 % before the last module is done.
+        const int whole_percent = static_cast<int>(progress.fraction * 100.0f);
+        row->SetProperty("display", "flex");
+        row->SetClass("is-complete", false);
+        stage->SetInnerRML(escapeRmlText(text));
+        percent->SetInnerRML(std::format("{}%", whole_percent));
+        fill->SetProperty("width", std::format("{:.1f}%", progress.fraction * 100.0f));
         updateClickHintUI();
         return true;
     }
@@ -560,7 +622,7 @@ namespace lfs::vis::gui {
     }
 
     bool StartupOverlay::blocksPointerInput(const float window_x, const float window_y) const {
-        if (!visible_ || !document_)
+        if (!isVisible() || !document_)
             return false;
 
         const auto card = elementBorderRect(document_->GetElementById("overlay-box"));
@@ -673,7 +735,7 @@ namespace lfs::vis::gui {
                 result.event_forwarded |= rml_input::processKeyboardEvent(*rml_context_, event);
                 if (event.kind == FrameInputEventKind::KeyDown && !event.repeat &&
                     !select_was_open && !isLanguageSelectOpen() && shown_frames_ > 2 &&
-                    isPluginLoadComplete() && !drag_hovering_ &&
+                    isPluginLoadComplete() && !gpu_progress_ && !drag_hovering_ &&
                     (event.scancode == SDL_SCANCODE_ESCAPE || event.scancode == SDL_SCANCODE_SPACE ||
                      event.scancode == SDL_SCANCODE_RETURN || event.scancode == SDL_SCANCODE_KP_ENTER)) {
                     dismiss();
@@ -732,7 +794,7 @@ namespace lfs::vis::gui {
     void StartupOverlay::render(const float window_x, const float window_y,
                                 const float window_width, const float window_height,
                                 const bool drag_hovering) {
-        if (!visible_)
+        if (!isVisible())
             return;
 
         if (!rml_context_ || !document_)
@@ -840,7 +902,7 @@ namespace lfs::vis::gui {
                 clicked_panel = attributeAt(local_x, local_y, "data-panel");
         }
 
-        if (shown_frames_ > 2 && !drag_hovering && input_) {
+        if (shown_frames_ > 2 && !drag_hovering && input_ && !gpu_progress_) {
             const bool mouse_clicked =
                 input_->mouse_clicked[0] || input_->mouse_clicked[1] || input_->mouse_clicked[2];
             if (mouse_clicked && !rml_select_was_open && !clicked_language_select &&
@@ -856,7 +918,7 @@ namespace lfs::vis::gui {
             }
         }
 
-        if (!visible_)
+        if (!isVisible())
             return;
 
         const float offset_x = window_x;

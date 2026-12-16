@@ -8,6 +8,7 @@
 #include "core/export.hpp"
 #include "core/nn/weight_file.hpp"
 #include "io/project_chapters.hpp"
+#include "visualizer/gpu_progress.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -208,6 +209,9 @@ namespace lfs::vis {
                                    Failed };
             std::function<void()> prepare_gpu;
             std::function<GpuStatus()> gpu_status;
+            // Polled on the UI thread while the GPU is prepared; nullopt when
+            // there is no measurable work (warm cache, native builds).
+            std::function<std::optional<GpuProgress>()> gpu_progress;
             std::function<void()> cancel_gpu;
             std::function<void(bool)> on_finished;
             bool defer_first_training_preview = false;

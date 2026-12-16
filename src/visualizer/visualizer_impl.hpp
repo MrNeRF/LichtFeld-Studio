@@ -339,6 +339,7 @@ namespace lfs::vis {
         friend class VisualizerImplResetTest_AprilTagJobShutdownSettlesPendingRequestWaiter_Test;
         friend class VisualizerImplResetTest_StartupReadinessDefersSceneAndServices_Test;
         friend class VisualizerImplResetTest_ClosingStartupCancelsPreparationBeforeServices_Test;
+        friend class VisualizerImplResetTest_FileAssociationPromptDefersUntilStartupAndSplashFinish_Test;
         friend class VisualizerImplResetTest_DirectSplatLoadRejectsActiveTrainingWithoutConsent_Test;
         friend class VisualizerImplResetTest_DirectSplatLoadWithoutActiveTrainingStillReplacesScene_Test;
         friend class VisualizerImplResetTest_ActiveProjectPreviewWritePreservesEditsAndQueuesSave_Test;
@@ -585,6 +586,7 @@ namespace lfs::vis {
         [[nodiscard]] bool trainingPreviewDeferred() const;
         [[nodiscard]] bool startupLoadPending() const;
         void startStartupGpuPreparation();
+        void syncStartupGpuProgress();
         void advanceStartupLoad();
         void finishStartupLoad();
         void openStartupProjectIfNeeded();
@@ -872,6 +874,7 @@ namespace lfs::vis {
             force_exit_completion_timeout_{30000};
         bool gui_panels_ready_emitted_ = false;
         std::uint64_t startup_plugin_load_status_revision_ = 0;
+        std::optional<GpuProgress> startup_gpu_progress_;
         bool plugin_preload_timing_active_ = false;
         std::chrono::nanoseconds plugin_preload_max_update_stall_{};
         std::chrono::high_resolution_clock::time_point last_frame_time_ = std::chrono::high_resolution_clock::now();

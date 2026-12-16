@@ -25001,6 +25001,83 @@ namespace lfs::vis {
         }
     }
 
+    TEST_F(VisualizerImplResetTest, FileAssociationPromptDefersUntilStartupAndSplashFinish) {
+        using GpuStatus = ViewerOptions::DeferredStartup::GpuStatus;
+        auto gpu_status = GpuStatus::Pending;
+        auto options = projectOptions();
+        options.show_startup_overlay = true;
+        options.deferred_startup = ViewerOptions::DeferredStartup{
+            .prepare_gpu = [] {},
+            .gpu_status = [&] { return gpu_status; },
+            .block_input_during_gpu_preparation = false,
+        };
+        VisualizerImpl viewer(options);
+        auto* const gui = viewer.getGuiManager();
+        ASSERT_NE(gui, nullptr);
+
+        // Deferred during WaitingForFirstPresent with splash visible.
+        ASSERT_TRUE(viewer.isPreparingStartupGpu());
+        ASSERT_TRUE(gui->isStartupVisible());
+        EXPECT_TRUE(gui->shouldDeferFileAssociationPrompt());
+        gui->promptFileAssociation();
+        EXPECT_FALSE(gui->file_association_checked_);
+
+        // Deferred during active GPU kernel compilation even if the splash was dismissed (--no-splash).
+        viewer.startStartupGpuPreparation();
+        gui->setStartupGpuProgress(GpuProgress{.fraction = 0.25f, .done = 1, .total = 4, .stage = GpuPrepStage::Compiling});
+        gui->dismissStartupOverlay();
+        EXPECT_TRUE(gui->isStartupVisible());
+        EXPECT_TRUE(gui->shouldDeferFileAssociationPrompt());
+        gui->promptFileAssociation();
+        EXPECT_FALSE(gui->file_association_checked_);
+
+        // Still deferred if GPU progress clears while GPU preparation is still pending.
+        gui->setStartupGpuProgress(std::nullopt);
+        EXPECT_FALSE(gui->isStartupVisible());
+        EXPECT_TRUE(viewer.isPreparingStartupGpu());
+        EXPECT_TRUE(gui->shouldDeferFileAssociationPrompt());
+        gui->promptFileAssociation();
+        EXPECT_FALSE(gui->file_association_checked_);
+
+        // Still deferred if startup finishes while the splash overlay is still visible.
+        {
+            auto splash_options = projectOptions();
+            splash_options.show_startup_overlay = true;
+            VisualizerImpl splash_viewer(splash_options);
+            auto* const splash_gui = splash_viewer.getGuiManager();
+            ASSERT_NE(splash_gui, nullptr);
+            ASSERT_FALSE(splash_viewer.isPreparingStartupGpu());
+            ASSERT_FALSE(splash_viewer.startupLoadPending());
+            ASSERT_TRUE(splash_gui->isStartupVisible());
+            EXPECT_TRUE(splash_gui->shouldDeferFileAssociationPrompt());
+            splash_gui->promptFileAssociation();
+            EXPECT_FALSE(splash_gui->file_association_checked_);
+
+            // Also deferred while another modal is pending.
+            splash_gui->dismissStartupOverlay();
+            ASSERT_FALSE(splash_gui->isStartupVisible());
+            lfs::core::ModalRequest blocker;
+            blocker.title = "Recovery";
+            blocker.body_rml = "<p>Test</p>";
+            blocker.buttons = {{"OK", "primary"}};
+            splash_gui->enqueueModal(std::move(blocker));
+            EXPECT_TRUE(splash_gui->shouldDeferFileAssociationPrompt());
+            splash_gui->promptFileAssociation();
+            EXPECT_FALSE(splash_gui->file_association_checked_);
+        }
+
+        // Once GPU prep + startup load finish and splash is gone with no modal open, the prompt runs once.
+        gpu_status = GpuStatus::Ready;
+        viewer.advanceStartupLoad();
+        viewer.finishStartupLoad();
+        ASSERT_FALSE(viewer.isPreparingStartupGpu());
+        ASSERT_FALSE(viewer.startupLoadPending());
+        ASSERT_FALSE(gui->isStartupVisible());
+        EXPECT_FALSE(gui->shouldDeferFileAssociationPrompt());
+        gui->promptFileAssociation();
+        EXPECT_TRUE(gui->file_association_checked_);
+    }
+
     TEST_F(VisualizerImplResetTest, AprilTagJobRequestOwnsCompletionAcrossRestart) {
         VisualizerImpl viewer(projectOptions());
         auto& tasks = viewer.getGuiManager()->asyncTasks();
