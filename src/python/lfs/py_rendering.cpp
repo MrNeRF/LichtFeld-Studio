@@ -25,6 +25,7 @@
 #include "rendering/render_constants.hpp"
 #include "rendering/rendering.hpp"
 #include "scene/scene_render_state.hpp"
+#include "visualizer/input/input_controller.hpp"
 #include "visualizer/internal/viewport.hpp"
 #include "visualizer/ipc/render_settings_convert.hpp"
 #include "visualizer/ipc/view_context.hpp"
@@ -32,6 +33,7 @@
 #include "visualizer/rendering/rendering_manager.hpp"
 #include "visualizer/rendering/viewport_appearance_correction.hpp"
 #include "visualizer/visualizer.hpp"
+#include "visualizer/visualizer_impl.hpp"
 
 #include <algorithm>
 #include <array>
@@ -54,6 +56,22 @@ namespace nb = nanobind;
 namespace lfs::python {
 
     namespace {
+        template <typename Result, typename Function>
+        Result withFocusViewport(Result fallback, Function fn) {
+            auto* const viewer = dynamic_cast<vis::VisualizerImpl*>(get_visualizer());
+            if (!viewer)
+                return fallback;
+            auto run = [viewer, fn = std::move(fn)] { return fn(*viewer); };
+            if (viewer->isOnViewerThread())
+                return run();
+            if (!viewer->acceptsPostedWork())
+                return fallback;
+            nb::gil_scoped_release release;
+            return vis::post_work_and_wait(
+                [viewer](vis::Visualizer::WorkItem work) { return viewer->postWork(std::move(work)); },
+                std::move(run), [fallback] { return fallback; });
+        }
+
         constexpr std::uintmax_t MAX_RENDERED_ASSET_PREVIEW_BYTES =
             2ull * 1024ull * 1024ull * 1024ull;
 
@@ -825,6 +843,11 @@ namespace lfs::python {
                  "Hide Gaussians outside the selection depth box", false);
 
         // View Settings
+        add_bool(&Proxy::show_focus_point, "show_focus_point", "Show Focus Point", "Show the marker for the locked point", true);
+        add_bool(&Proxy::depth_of_field, "depth_of_field", "Depth of Field", "Apply camera depth of field to the viewport", false);
+        add_float(&Proxy::focus_distance, "focus_distance", "Focus Distance", "Axial focus distance in scene units", 5.0, 0.01, 100000.0);
+        add_float(&Proxy::aperture_fstop, "aperture_fstop", "Aperture (f/)", "Lens f-number", 4.0, 0.7, 64.0);
+        add_float(&Proxy::lens_scene_units_per_meter, "lens_scene_units_per_meter", "Scene units per meter", "Scene scale for the physical lens", 1.0, 0.001, 1000.0);
         add_float(&Proxy::focal_length_mm, "focal_length_mm", "Focal Length", "Focal length in mm", 35.0, 10.0, 200.0);
         add_int_enum(&Proxy::sh_degree, "sh_degree", "SH Degree", "Spherical harmonics degree",
                      {{"0", "0", 0}, {"1", "1", 1}, {"2", "2", 2}, {"3", "3", 3}}, 3);
@@ -2003,6 +2026,35 @@ Args:
             .def("__dir__", &PyRenderSettings::python_dir);
 
         m.def("get_render_settings", &get_render_settings);
+        m.def("begin_viewport_focus_pick", [] { return withFocusViewport(false, [](vis::VisualizerImpl& viewer) {
+                                                    auto* const input = viewer.getInputController();
+                                                    return input && input->beginFocusPick();
+                                                }); }, "Arm the next viewport click to lock the camera focus point.");
+        m.def("viewport_depth_of_field_eligible", [] { return withFocusViewport(false, [](vis::VisualizerImpl& viewer) {
+                                                           const auto* const rendering = viewer.getRenderingManager();
+                                                           const auto* const scene = viewer.getSceneManager();
+                                                           return rendering && scene && vis::RenderingManager::viewportDepthOfFieldEligible(rendering->getSettings(), scene);
+                                                       }); }, "Return whether the current viewport mode supports depth of field.");
+        m.def("viewport_focus_state", [] { return withFocusViewport(std::tuple{false, false, 0.0f}, [](vis::VisualizerImpl& viewer) {
+                                               const auto* const input = viewer.getInputController();
+                                               const auto* const rendering = viewer.getRenderingManager();
+                                               const auto settings = rendering ? rendering->getSettings() : vis::RenderSettings{};
+                                               return std::tuple{settings.focus_point_locked, input && input->focusPickPending(),
+                                                                 settings.focusDistanceForView(viewer.getViewport().getViewMatrix())};
+                                           }); }, "Return whether focus is locked, whether a pick is pending, and the axial distance.");
+        m.def("release_viewport_focus_point", [] { return withFocusViewport(false, [](vis::VisualizerImpl& viewer) {
+                                                       auto* const rendering = viewer.getRenderingManager();
+                                                       if (!rendering)
+                                                           return false;
+                                                       auto settings = rendering->getSettings();
+                                                       if (!settings.focus_point_locked)
+                                                           return false;
+                                                       settings.focus_point_locked = false;
+                                                       rendering->updateSettings(settings, vis::DirtyFlag::OVERLAY);
+                                                       viewer.projectMarkSessionChapterCommitted("VIEW");
+                                                       return true;
+                                                   }); }, "Release the picked point and return to the manual focus distance.");
+
         m.def("get_lod_stats", &get_lod_stats,
               "Get LOD statistics: {enabled, selected, budget, levels:[{level, count}, ...]}");
     }

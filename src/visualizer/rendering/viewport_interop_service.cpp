@@ -980,6 +980,7 @@ namespace lfs::vis {
                                                     const bool resize_deferring) const {
         const auto& scene = channels_->scene;
         params.scene_image = scene.source_image;
+        params.scene_source_generation = scene.source_generation;
         params.scene_image_size = scene.source_size;
         params.scene_image_flip_y = scene.flip_y;
         params.scene_image_crop_to_fill = scene_image_crop_to_fill_;
@@ -1034,6 +1035,7 @@ namespace lfs::vis {
             }
 
             params.scene_image_flip_y = upload_queued || current ? scene.flip_y : target->uploaded_flip_y;
+            params.scene_source_generation = upload_queued ? scene.source_generation : target->uploaded_source_generation;
             params.external_scene_image = target->unit->image.image;
             params.external_scene_image_view = target->unit->image.view;
             params.external_scene_image_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;

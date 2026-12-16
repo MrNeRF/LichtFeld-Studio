@@ -137,3 +137,49 @@ def test_committed_reset_discards_stale_text_before_blur(mounted_scrubs):
     controller.sync_all()
     controller._on_input_blur(prop, None)
     assert values[prop] == 56 and not state.editing
+
+
+def test_focus_distance_fill_is_visible_and_tracks_large_and_small_distances(mounted_scrubs):
+    from lfs_plugins.scrub_fields import ScrubFieldSpec
+
+    controller, values, _, _ = mounted_scrubs
+    prop = "histogram_bin_count"
+    values[prop] = 3.0
+    controller.set_spec(prop, ScrubFieldSpec(0.01, 100000.0, 0.01, "%.2f", logarithmic=True))
+    fill = controller._fields[prop].fill
+    default_width = float(fill.attrs["data-fill-width"].rstrip("%"))
+    assert 20.0 < default_width < 50.0
+
+    values[prop] = 30.0
+    controller.sync_all()
+    assert default_width < float(fill.attrs["data-fill-width"].rstrip("%")) < 100.0
+
+    values[prop] = 100000.0
+    controller.sync_all()
+    assert fill.attrs["data-fill-width"] == "100.000%"
+
+
+
+def test_focus_distance_drag_scales_with_the_current_distance(mounted_scrubs):
+    from lfs_plugins.scrub_fields import ScrubFieldSpec
+
+    controller, values, _, _ = mounted_scrubs
+    prop = "histogram_bin_count"
+    state = controller._fields[prop]
+    state.field.absolute_width = 300.0
+    controller.set_spec(prop, ScrubFieldSpec(0.01, 100000.0, 0.01, "%.2f", logarithmic=True))
+
+    def drag(start, pixels):
+        values[prop] = start
+        state.drag_value = start
+        state.drag_last_mouse_x = 0.0
+        event = SimpleNamespace(get_bool_parameter=lambda name, default=False: default)
+        controller._apply_drag_position(state, pixels, event)
+        return values[prop]
+
+    near = drag(3.0, 20.0)
+    far = drag(30.0, 20.0)
+    assert 4.0 < near < 5.0
+    assert far == pytest.approx(near * 10, abs=0.1)
+    assert drag(near, -20.0) == pytest.approx(3.0, abs=0.01)
+    assert drag(30.0, 1_000_000.0) == pytest.approx(100000.0)

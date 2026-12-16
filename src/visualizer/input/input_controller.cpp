@@ -531,6 +531,7 @@ namespace lfs::vis {
             }
         });
         scene_cleared_handler_id_ = state::SceneCleared::when([this](const auto&) {
+            setFocusPickPending(false);
             suspendGamepadNavigation();
             clearViewportDragState();
             clearWasdMomentumViewport();
@@ -539,6 +540,7 @@ namespace lfs::vis {
             resetSplitPanelFocus();
         });
         scene_loaded_handler_id_ = state::SceneLoaded::when([this](const auto&) {
+            setFocusPickPending(false);
             suspendGamepadNavigation();
             clearViewportDragState();
             clearWasdMomentumViewport();
@@ -881,6 +883,8 @@ namespace lfs::vis {
     }
 
     void InputController::onWindowFocusLost() {
+        setFocusPickPending(false);
+        focus_pick_consumed_press_ = false;
         pauseGamepadNavigation();
         if (current_cursor_ != CursorType::Default) {
             SDL_SetCursor(SDL_GetDefaultCursor());
@@ -989,7 +993,46 @@ namespace lfs::vis {
                std::abs(x - *cached_split_divider_screen_x_) < SPLITTER_HIT_HALF_WIDTH;
     }
 
+    namespace {
+        bool canPickFocusPoint(const bool vr_viewing) {
+            const auto* const rendering = services().renderingOrNull();
+            const auto* const scene = services().sceneOrNull();
+            return !vr_viewing && !op::operators().hasModalOperator() &&
+                   rendering && scene &&
+                   RenderingManager::viewportDepthOfFieldActive(rendering->getSettings(), scene);
+        }
+    } // namespace
+
+    void InputController::setFocusPickPending(const bool pending) {
+        if (std::exchange(focus_pick_pending_, pending) != pending)
+            publishFocusDisplayChange();
+    }
+
+    void InputController::publishFocusDisplayChange() {
+        auto& generation = app_store().viewport_focus_generation;
+        generation.set(generation.get() + 1);
+    }
+
+    void InputController::updateLockedFocusDisplay() {
+        const auto view = viewport_.getViewMatrix();
+        if (std::exchange(last_focus_view_, view) == view)
+            return;
+        if (const auto* rendering = services().renderingOrNull()) {
+            const auto settings = rendering->getSettings();
+            if (settings.focus_point_locked &&
+                RenderingManager::viewportDepthOfFieldActive(settings, services().sceneOrNull()))
+                publishFocusDisplayChange();
+        }
+    }
+
     // Core handlers
+    bool InputController::beginFocusPick() {
+        setFocusPickPending(canPickFocusPoint(vr_viewing_));
+        if (focus_pick_pending_)
+            services().renderingOrNull()->markDirty(DirtyFlag::OVERLAY, FrameReason::Overlay);
+        return focus_pick_pending_;
+    }
+
     void InputController::handleMouseButton(int button, int action, double x, double y) {
         if (vr_viewing_)
             return;
@@ -1016,6 +1059,36 @@ namespace lfs::vis {
                  button, action, x, y, static_cast<int>(drag_mode_));
         auto* gui = services().guiOrNull();
         const bool is_left_button = button == static_cast<int>(input::AppMouseButton::LEFT);
+        if (is_left_button && action == input::ACTION_RELEASE && std::exchange(focus_pick_consumed_press_, false))
+            return;
+        if (focus_pick_pending_ && is_left_button && action == input::ACTION_PRESS &&
+            input_router_ && input_router_->pointerTarget(x, y) == input::InputTarget::Viewport &&
+            isInViewport(x, y) && canPickFocusPoint(vr_viewing_)) {
+            auto* const rendering = services().renderingOrNull();
+            auto* const scene = services().sceneOrNull();
+            focus_pick_consumed_press_ = true;
+            auto point = scene->hasVisibleSplatModelForRendering()
+                             ? unprojectScreenPoint(x, y, std::numeric_limits<float>::quiet_NaN(), true)
+                             : glm::vec3(Viewport::INVALID_WORLD_POS);
+            if (rendering->hasVulkanMeshItems()) {
+                const auto [origin, direction] = computePickRay(x, y);
+                if (const auto mesh = scene->pickMeshPointByRay(origin, direction);
+                    mesh && (!Viewport::isValidWorldPosition(point) ||
+                             glm::distance(origin, *mesh) < glm::distance(origin, point))) {
+                    point = *mesh;
+                }
+            }
+            if (Viewport::isValidWorldPosition(point)) {
+                auto settings = rendering->getSettings();
+                settings.focus_point_locked = true;
+                settings.focus_point = point;
+                rendering->updateSettings(settings, DirtyFlag::OVERLAY);
+                setFocusPickPending(false);
+                if (viewer_)
+                    viewer_->projectMarkSessionChapterCommitted("VIEW");
+            }
+            return;
+        }
         // A left release ends a value drag wherever the hidden pointer is.
         if (action == input::ACTION_RELEASE && is_left_button)
             endValueDrag();
@@ -2077,6 +2150,12 @@ namespace lfs::vis {
         if (physical_key == input::KEY_LEFT_ALT || physical_key == input::KEY_RIGHT_ALT) {
             key_alt_pressed_ = (action != input::ACTION_RELEASE);
         }
+        if (action == input::ACTION_PRESS && logical_key == input::KEY_ESCAPE && focus_pick_pending_) {
+            const bool consume_escape = canPickFocusPoint(vr_viewing_);
+            setFocusPickPending(false);
+            if (consume_escape)
+                return;
+        }
         if (action == input::ACTION_PRESS && logical_key == input::KEY_ESCAPE && isValueDragActive()) {
             cancelValueDrag(true);
             return;
@@ -3073,6 +3152,8 @@ namespace lfs::vis {
     }
 
     void InputController::update(float delta_time) {
+        if (focus_pick_pending_ && !canPickFocusPoint(vr_viewing_))
+            setFocusPickPending(false);
         if (vr_viewing_)
             return;
         updateCameraBrowseRepeat();
@@ -3196,6 +3277,7 @@ namespace lfs::vis {
 
         if (updateGamepadNavigation(delta_time)) {
             checkCameraMovementTimeout();
+            updateLockedFocusDisplay();
             return;
         }
 
@@ -3398,6 +3480,8 @@ namespace lfs::vis {
 
         // Check if camera movement has timed out and should resume training
         checkCameraMovementTimeout();
+
+        updateLockedFocusDisplay();
     }
 
     void InputController::handleFileDrop(const std::vector<std::string>& paths) {
@@ -4566,7 +4650,8 @@ namespace lfs::vis {
         }
     }
 
-    glm::vec3 InputController::unprojectScreenPoint(double x, double y, float fallback_distance) const {
+    glm::vec3 InputController::unprojectScreenPoint(double x, double y, float fallback_distance,
+                                                    const bool use_visible_depth) const {
         auto* const rendering = services().renderingOrNull();
         const auto interaction = rendering
                                      ? rendering->resolveViewerPanel(
@@ -4595,7 +4680,9 @@ namespace lfs::vis {
         const int sample_y = static_cast<int>(local_y);
         float depth = -1.0f;
         const bool wipe = rendering->isSplitWipeActive();
-        if (wipe) {
+        if (use_visible_depth) {
+            depth = rendering->getDepthAtPixel(sample_x, sample_y, interaction->panel);
+        } else if (wipe) {
             // Wipe depth uses full viewport coordinates and one output slot per side.
             const glm::ivec2 rendered_size{interaction->render_width, interaction->render_height};
             const glm::ivec2 pixel{local_x * rendered_size.x / interaction->width,
@@ -4614,7 +4701,7 @@ namespace lfs::vis {
                     .panel = interaction->panel,
                 });
         }
-        if (depth <= 0.0f && !wipe) {
+        if (depth <= 0.0f && !wipe && !use_visible_depth) {
             depth = rendering->getDepthAtPixel(sample_x, sample_y, interaction->panel);
         }
 
@@ -4625,6 +4712,9 @@ namespace lfs::vis {
                 return world;
             }
         }
+
+        if (!std::isfinite(fallback_distance))
+            return glm::vec3(Viewport::INVALID_WORLD_POS);
 
         const glm::vec3 fallback_world =
             projection_viewport.unprojectPixel(

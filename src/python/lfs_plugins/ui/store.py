@@ -324,6 +324,7 @@ class RuntimeState:
     language_generation = StateSignal[int]("language_generation", 0)
     render_settings_generation = StateSignal[int]("render_settings_generation", 0)
     viewport_toolbar_generation = StateSignal[int]("viewport_toolbar_generation", 0)
+    viewport_focus_generation = StateSignal[int]("viewport_focus_generation", 0)
 
     # Compatibility names from the old AppState surface.
     is_training = training_running

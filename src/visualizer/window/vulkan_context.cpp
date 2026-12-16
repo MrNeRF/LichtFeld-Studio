@@ -1835,6 +1835,46 @@ namespace lfs::vis {
         scene_capture_staging_ = {};
     }
 
+    VkImageView VulkanContext::sceneDepthSampleView(const Frame& frame) {
+        if (!depth_sampling_supported_ || !frame_active_ || frame.frame_slot != active_frame_index_)
+            return VK_NULL_HANDLE;
+        auto& resource = depth_stencil_resources_.at(frame.frame_slot);
+        if (resource.depth_sample_view == VK_NULL_HANDLE) {
+            VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            view.image = resource.image;
+            view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            view.format = depth_stencil_format_;
+            view.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+            VkImageView sampled = VK_NULL_HANDLE;
+            if (vkCreateImageView(device_, &view, nullptr, &sampled) != VK_SUCCESS)
+                return VK_NULL_HANDLE;
+            resource.depth_sample_view = sampled;
+        }
+        return resource.depth_sample_view;
+    }
+
+    void VulkanContext::copyComposedSceneColor(const Frame& frame, VkRect2D rect, VkImage destination) {
+        const VkCommandBuffer cmd = frame.command_buffer;
+        image_barriers_.transitionImage(cmd, frame.swapchain_image, swapchain_epoch_,
+                                        VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkImageCopy copy{};
+        copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.dstSubresource = copy.srcSubresource;
+        copy.srcOffset = {rect.offset.x, rect.offset.y, 0};
+        copy.extent = {rect.extent.width, rect.extent.height, 1};
+        vkCmdCopyImage(cmd, frame.swapchain_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       destination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        image_barriers_.transitionImage(cmd, frame.swapchain_image, swapchain_epoch_,
+                                        VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    }
+
+    void VulkanContext::transitionSceneDepthForSampling(const Frame& frame, bool sampling) {
+        image_barriers_.transitionImage(frame.command_buffer, depth_stencil_resources_.at(frame.frame_slot).image,
+                                        swapchain_epoch_, depthStencilAspectMask(),
+                                        sampling ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                                 : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    }
+
     bool VulkanContext::recordSceneCapture(const VkCommandBuffer command_buffer,
                                            const Frame& frame) {
         if (!scene_capture_requested_.exchange(false, std::memory_order_acq_rel))
@@ -5024,6 +5064,16 @@ namespace lfs::vis {
         image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
         image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         image_info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        VkImageFormatProperties sampling_properties{};
+        depth_sampling_supported_ =
+            vkGetPhysicalDeviceImageFormatProperties(physical_device_, depth_stencil_format_, VK_IMAGE_TYPE_2D,
+                                                     VK_IMAGE_TILING_OPTIMAL,
+                                                     image_info.usage | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
+                                                     &sampling_properties) == VK_SUCCESS &&
+            swapchain_extent_.width <= sampling_properties.maxExtent.width &&
+            swapchain_extent_.height <= sampling_properties.maxExtent.height;
+        if (depth_sampling_supported_)
+            image_info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
         image_info.samples = VK_SAMPLE_COUNT_1_BIT;
         image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
@@ -5422,6 +5472,10 @@ namespace lfs::vis {
             recordCurrentVulkanBytes("vulkan.swapchain.depth_stencil",
                                      std::format("frame#{}", resource_index),
                                      0);
+            if (resource.depth_sample_view != VK_NULL_HANDLE) {
+                vkDestroyImageView(device_, resource.depth_sample_view, nullptr);
+                resource.depth_sample_view = VK_NULL_HANDLE;
+            }
             if (resource.view != VK_NULL_HANDLE) {
                 vkDestroyImageView(device_, resource.view, nullptr);
                 resource.view = VK_NULL_HANDLE;

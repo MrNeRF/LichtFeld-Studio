@@ -5,6 +5,7 @@
 import json
 import math
 import struct
+import time
 from contextlib import contextmanager
 
 from runtime_test_app import isolated_app
@@ -85,3 +86,42 @@ def set_volume(endpoint, role, owner="PointCloud", **changes):
     """crop_volume_set, returning the raw response so callers can check rejections."""
     return _call(endpoint, "tools/call", {"name": "crop_volume_set",
                                           "arguments": {"owner": owner, "role": role, **changes}})
+
+
+def wait_for_training_state(endpoint, predicate):
+    deadline = time.monotonic() + 60
+    while True:
+        state = _tool(endpoint, "training_get_state")
+        if predicate(state):
+            return state
+        assert time.monotonic() < deadline, state
+        time.sleep(0.1)
+
+
+@contextmanager
+def training_app(directory):
+    with pretraining_app(directory) as endpoint:
+        _tool(endpoint, "training_params_set", {"values": {
+            "strategy": "mrnf", "iterations": 1000, "max_cap": 2000, "sh_degree": 0,
+        }})
+        assert _tool(endpoint, "training_start").get("success", True)
+        try:
+            wait_for_training_state(endpoint, lambda state: state["is_running"] and state["iteration"] > 0)
+            yield endpoint
+        finally:
+            job = _tool(endpoint, "runtime_job_describe", {"job_id": "training.main"})
+            if job["active"]:
+                _tool(endpoint, "runtime_job_control", {"job_id": "training.main", "action": "cancel"})
+
+
+def pause_training(endpoint):
+    assert _tool(endpoint, "runtime_job_control", {"job_id": "training.main", "action": "pause"})["success"]
+    wait_for_training_state(endpoint, lambda state: state["is_paused"])
+
+
+def finish_training(endpoint):
+    assert _tool(endpoint, "runtime_job_control", {"job_id": "training.main", "action": "resume"})["success"]
+    job = _tool(endpoint, "runtime_job_wait", {"job_id": "training.main", "until": "inactive", "timeout_ms": 60000})
+    assert not job["active"] and not job.get("timed_out"), job
+    state = _tool(endpoint, "training_get_state")
+    assert state["iteration"] == state["max_iterations"] == 1000, state

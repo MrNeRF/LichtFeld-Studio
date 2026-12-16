@@ -637,6 +637,13 @@ namespace lfs::vis::project {
         const auto& render_settings_fields() {
             static const std::vector<JsonField<RenderSettings>> fields{
                 required_field("focal_length_mm", &RenderSettings::focal_length_mm),
+                optional_field("depth_of_field", &RenderSettings::depth_of_field),
+                optional_field("focus_distance", &RenderSettings::focus_distance),
+                optional_field("aperture_fstop", &RenderSettings::aperture_fstop),
+                optional_field("lens_scene_units_per_meter", &RenderSettings::lens_scene_units_per_meter),
+                optional_field("focus_point_locked", &RenderSettings::focus_point_locked),
+                optional_field("show_focus_point", &RenderSettings::show_focus_point),
+                optional_vec3_field("focus_point", &RenderSettings::focus_point),
                 required_field("scaling_modifier", &RenderSettings::scaling_modifier),
                 required_field("antialiasing", &RenderSettings::antialiasing),
                 required_field("mip_filter", &RenderSettings::mip_filter),
@@ -954,6 +961,14 @@ namespace lfs::vis::project {
         // A restored project uses only its own saved projection override. In particular,
         // never carry an unsaved override from the project that was open previously.
         settings.raster_backend_before_equirectangular.reset();
+        const RenderSettings defaults;
+        settings.depth_of_field = defaults.depth_of_field;
+        settings.aperture_fstop = defaults.aperture_fstop;
+        settings.focus_distance = defaults.focus_distance;
+        settings.lens_scene_units_per_meter = defaults.lens_scene_units_per_meter;
+        settings.focus_point_locked = defaults.focus_point_locked;
+        settings.show_focus_point = defaults.show_focus_point;
+        settings.focus_point = defaults.focus_point;
         if (auto status = read_fields(
                 json,
                 settings,

@@ -2901,10 +2901,27 @@ namespace lfs::vis {
     } // namespace
 
     std::string SceneManager::pickNodeByRay(const glm::vec3& ray_origin, const glm::vec3& ray_dir) const {
+        return closestNodeRayHit(ray_origin, ray_dir, false).first;
+    }
+
+    std::optional<glm::vec3> SceneManager::pickMeshPointByRay(
+        const glm::vec3& ray_origin, const glm::vec3& ray_dir) const {
+        if (glm::dot(ray_dir, ray_dir) == 0.0f)
+            return std::nullopt;
+        const auto [name, distance] = closestNodeRayHit(ray_origin, ray_dir, true);
+        if (name.empty())
+            return std::nullopt;
+        return ray_origin + glm::normalize(ray_dir) * distance;
+    }
+
+    std::pair<std::string, float> SceneManager::closestNodeRayHit(
+        const glm::vec3& ray_origin, const glm::vec3& ray_dir, bool mesh_only) const {
         float closest_world_dist = std::numeric_limits<float>::max();
         std::string closest_name;
 
         for (const auto* node : scene_.getNodes()) {
+            if (mesh_only && (node->type != core::NodeType::MESH || !node->mesh))
+                continue;
             if (node->type != core::NodeType::SPLAT && node->type != core::NodeType::MESH && node->type != core::NodeType::POINTCLOUD)
                 continue;
             if (!scene_.isNodeEffectivelyVisible(node->id))
@@ -2957,7 +2974,7 @@ namespace lfs::vis {
                 }
             }
         }
-        return closest_name;
+        return {std::move(closest_name), closest_world_dist};
     }
 
     std::vector<std::string> SceneManager::pickNodesInScreenRect(
@@ -4780,6 +4797,24 @@ namespace lfs::vis {
         return false;
     }
 
+    bool SceneManager::hasVisiblePointCloud() const {
+        return visiblePointCloudPointCount(scene_) != 0;
+    }
+
+    bool SceneManager::usesCombinedModelForRendering() const {
+        return content_type_ == ContentType::SplatFiles ||
+               (content_type_ == ContentType::Dataset && shouldUseCombinedModelForDataset());
+    }
+
+    bool SceneManager::hasVisibleSplatModelForRendering() const {
+        std::lock_guard lock(state_mutex_);
+        if (usesCombinedModelForRendering())
+            return !scene_.getVisibleSplatNodeSlots().empty();
+        return content_type_ == ContentType::Dataset &&
+               hasRenderableGaussians(scene_.getTrainingModel()) &&
+               scene_.isTrainingModelEffectivelyVisible();
+    }
+
     const lfs::core::SplatData* SceneManager::getModelForRendering() const {
         std::lock_guard<std::mutex> lock(state_mutex_);
 
@@ -4804,9 +4839,7 @@ namespace lfs::vis {
         const auto selection_generation = static_cast<std::uint64_t>(selection_.generation());
         const auto gaussian_selection_generation = scene_.selectionGeneration();
         const auto local_scene_generation = scene_.renderGeneration();
-        const bool use_combined_model =
-            content_type_ == ContentType::SplatFiles ||
-            (content_type_ == ContentType::Dataset && shouldUseCombinedModelForDataset());
+        const bool use_combined_model = usesCombinedModelForRendering();
         const auto temporal_camera_frame = scene_.temporalCameraFrame();
         const auto* current_model = options.metadata_only
                                         ? nullptr

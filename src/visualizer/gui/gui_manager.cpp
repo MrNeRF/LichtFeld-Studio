@@ -4765,6 +4765,11 @@ namespace lfs::vis::gui {
                     rendering_manager.setPivotAnimationEndTime(
                         std::chrono::steady_clock::now() + std::chrono::milliseconds(remaining_ms));
                 }
+                if (scene_manager && settings.focus_point_locked && settings.show_focus_point &&
+                    RenderingManager::viewportDepthOfFieldActive(settings, scene_manager) &&
+                    (panel.viewport->getViewMatrix() * glm::vec4(settings.focus_point, 1.0f)).z < 0.0f) {
+                    appendPivotShaderOverlay(params, panel, settings, settings.focus_point, 1.0f);
+                }
                 if (settings.show_pivot || pivot_animation_active) {
                     const float opacity = settings.show_pivot
                                               ? 1.0f
@@ -6662,6 +6667,20 @@ namespace lfs::vis::gui {
             const auto settings = rendering_manager->getSettings();
             params.scene_upscaler = sceneUpscalerBackendFromId(settings.scene_upscaler)
                                         .value_or(SceneUpscalerBackend::Native);
+            const auto* const scene = viewer_->getSceneManager();
+            params.camera_dof_enabled = settings.depth_of_field;
+            if (!export_locked && scene &&
+                RenderingManager::viewportDepthOfFieldActive(settings, scene)) {
+                params.camera_dof = {
+                    .focus_distance = settings.focusDistanceForView(viewer_->getViewport().getViewMatrix()),
+                    .pupil_radius = settings.focal_length_mm * settings.lens_scene_units_per_meter /
+                                    (2000.0f * settings.aperture_fstop),
+                    .focal_length_mm = settings.focal_length_mm,
+                    .near_plane = lfs::rendering::DEFAULT_NEAR_PLANE,
+                    .far_plane = settings.depth_clip_enabled ? settings.depth_clip_far
+                                                             : lfs::rendering::DEFAULT_FAR_PLANE,
+                };
+            }
             params.background_color = settings.background_color;
             params.grid_enabled =
                 settings.show_grid &&
@@ -6772,12 +6791,28 @@ namespace lfs::vis::gui {
             params.mesh_items = std::move(mesh_frame.items);
             params.mesh_panels = std::move(mesh_frame.panels);
             params.environment = std::move(mesh_frame.environment);
-            params.depth_blit = std::move(mesh_frame.depth_blit);
+            params.depth_blit = mesh_frame.depth_blit;
             params.split_view = std::move(mesh_frame.split_view);
             // Late bind: interop-owned scene / depth-blit / split-view fields. Must
             // run after params.split_view is populated (split stitching is gated on
             // params.split_view.enabled).
             rendering_manager->bindViewportInteropParams(params, frame_slot, export_locked);
+            const bool has_scene_image = params.external_scene_image_view != VK_NULL_HANDLE ||
+                                         params.scene_image;
+            const bool matched_color = mesh_frame.dof_color_generation != 0 &&
+                                       (mesh_frame.dof_color_view != VK_NULL_HANDLE
+                                            ? params.external_scene_image_view == mesh_frame.dof_color_view &&
+                                                  params.external_scene_image_generation == mesh_frame.dof_color_generation
+                                            : params.scene_image &&
+                                                  params.scene_source_generation == mesh_frame.dof_color_generation);
+            const bool matched_depth = params.depth_blit.external_image_view != VK_NULL_HANDLE &&
+                                       !params.depth_blit.depth_is_ndc &&
+                                       params.depth_blit.external_image_view == mesh_frame.depth_blit.external_image_view &&
+                                       params.depth_blit.external_image_generation == mesh_frame.depth_blit.external_image_generation;
+            // The scene capture still reads the composed frame if depth is missing.
+            params.camera_dof_depth_ready = has_scene_image
+                                                ? matched_color && matched_depth
+                                                : params.depth_blit.external_image_view == VK_NULL_HANDLE;
         }
 
         // Use the same window-relative snapshot as cursor selection and hit tests.
@@ -9023,6 +9058,7 @@ namespace lfs::vis::gui {
                 {
                     LOG_TIMER_THRESHOLD("gui_render.buildVulkanViewportParams", 0.25);
                     viewport_params = buildVulkanViewportParams(frame.extent, frame.frame_slot);
+                    viewport_params.camera_effects_frame = &frame;
                 }
                 if (auto* const window_manager = viewer_ ? viewer_->getWindowManager() : nullptr) {
                     const auto& input = window_manager->frameInput();
@@ -9048,7 +9084,7 @@ namespace lfs::vis::gui {
                         VulkanContext* context;
                         const VulkanContext::Frame* frame;
                     } scene_capture_context{vulkan_context, &frame};
-                    const bool capture_armed = !viewport_params.mesh_items.empty() && viewer_ &&
+                    const bool capture_armed = viewport_params.needsComposedSceneCapture() && viewer_ &&
                                                viewer_->hasActiveSceneCaptureJob();
                     if (capture_armed) {
                         vulkan_context->requestSceneCapture();

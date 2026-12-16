@@ -224,6 +224,36 @@ namespace lfs::vis {
         viewportInterop().prepareFrame(context, isViewportResizeDeferring());
     }
 
+    bool RenderingManager::viewportDepthOfFieldTrainingBlocked(const SceneManager* scene) {
+        const auto* trainer = scene ? scene->getTrainerManager() : nullptr;
+        if (!trainer)
+            return false;
+        const auto state = trainer->getState();
+        return state == TrainingState::Starting || state == TrainingState::Running ||
+               state == TrainingState::Paused || state == TrainingState::Stopping ||
+               trainer->isCompletionPending();
+    }
+
+    bool RenderingManager::viewportDepthOfFieldEligible(const RenderSettings& s, const SceneManager* scene) {
+        if (!scene || viewportDepthOfFieldTrainingBlocked(scene) ||
+            s.orthographic || s.equirectangular || s.depth_view || s.normal_view ||
+            s.point_cloud_mode || s.show_rings || s.show_center_markers ||
+            s.split_view_mode != SplitViewMode::Disabled ||
+            sceneUpscalerBackendFromId(s.scene_upscaler).value_or(SceneUpscalerBackend::Native) != SceneUpscalerBackend::Native ||
+            s.transparency_mode != lfs::rendering::GaussianTransparencyMode::AlphaBlend ||
+            !lfs::rendering::isVkSplatBackend(s.raster_backend)) {
+            return false;
+        }
+
+        const auto& graph = scene->getScene();
+        return scene->hasVisibleSplatModelForRendering() ||
+               (!graph.getVisibleMeshes().empty() && !scene->hasVisiblePointCloud());
+    }
+
+    bool RenderingManager::viewportDepthOfFieldActive(const RenderSettings& s, const SceneManager* scene) {
+        return s.depth_of_field && viewportDepthOfFieldEligible(s, scene);
+    }
+
     void RenderingManager::bindViewportInteropParams(VulkanViewportPassParams& params,
                                                      const std::size_t frame_slot,
                                                      const bool export_locked) {
@@ -936,6 +966,13 @@ namespace lfs::vis {
         RenderSettings sanitized_settings = new_settings;
         // Restored settings retain panorama's rendering priority. Input must
         // use that same projection even when an older project saved both flags.
+        const auto lens_value = [](float value, float fallback, float low, float high) {
+            return std::isfinite(value) ? std::clamp(value, low, high) : fallback;
+        };
+        sanitized_settings.focus_distance = lens_value(sanitized_settings.focus_distance, 5.0f, 0.01f, 100000.0f);
+        sanitized_settings.aperture_fstop = lens_value(sanitized_settings.aperture_fstop, 4.0f, 0.7f, 64.0f);
+        sanitized_settings.lens_scene_units_per_meter =
+            lens_value(sanitized_settings.lens_scene_units_per_meter, 1.0f, 0.001f, 1000.0f);
         if (sanitized_settings.equirectangular) {
             sanitized_settings.orthographic = false;
         }

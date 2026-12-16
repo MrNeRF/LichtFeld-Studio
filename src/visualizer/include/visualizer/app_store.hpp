@@ -308,6 +308,7 @@ namespace lfs::vis {
             LanguageGeneration,
             RenderSettingsGeneration,
             ViewportToolbarGeneration,
+            ViewportFocusGeneration,
             GalleryStateValue,
             AlignStateGeneration,
             ScaleDistanceStateGeneration,
@@ -355,6 +356,7 @@ namespace lfs::vis {
         lfs::core::reactive::Observable<std::uint64_t> language_generation;
         lfs::core::reactive::Observable<std::uint64_t> render_settings_generation;
         lfs::core::reactive::Observable<std::uint64_t> viewport_toolbar_generation;
+        lfs::core::reactive::Observable<std::uint64_t> viewport_focus_generation;
         lfs::core::reactive::Observable<std::uint64_t> align_state_generation;
         lfs::core::reactive::Observable<std::uint64_t> scale_distance_state_generation;
         lfs::core::reactive::Observable<VrState> vr_state;

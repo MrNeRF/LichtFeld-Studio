@@ -1,0 +1,66 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#pragma once
+
+#include "window/vulkan_context.hpp"
+
+#include <cstddef>
+#include <functional>
+#include <glm/glm.hpp>
+#include <span>
+#include <vector>
+
+namespace lfs::vis {
+    struct VulkanDepthBlitParams;
+
+    struct CameraDepthOfField {
+        float focus_distance = 0.0f;
+        float pupil_radius = 0.0f;
+        float focal_length_mm = 0.0f;
+        float near_plane = 0.0f;
+        float far_plane = 0.0f;
+    };
+
+    // Optional post-process over the composed scene. It owns only its copied
+    // colour and descriptors. VulkanContext owns swapchain attachment layouts.
+    class VulkanCameraEffectsPass {
+    public:
+        using CreatePipeline = std::function<bool(std::span<const std::uint32_t>,
+                                                  VkDescriptorSetLayout, const VkPushConstantRange&,
+                                                  VkPipelineLayout&, VkPipeline&)>;
+
+        void record(VulkanContext&, const VulkanContext::Frame&, VkRect2D, CameraDepthOfField,
+                    const VulkanDepthBlitParams&, VkImageView splat_depth,
+                    const CreatePipeline&);
+        // The acquired frame slot has finished its previous GPU submission.
+        void releaseFrameColor(std::size_t frame_slot);
+        // The viewport owner retires its outstanding frame submissions first.
+        void shutdown();
+
+    private:
+        struct Slot {
+            VkImage color = VK_NULL_HANDLE;
+            VkImageView view = VK_NULL_HANDLE;
+            VmaAllocation allocation = VK_NULL_HANDLE;
+            VkExtent2D extent{};
+            VkFormat format = VK_FORMAT_UNDEFINED;
+            VkDescriptorSet descriptors = VK_NULL_HANDLE;
+            bool initialized = false;
+        };
+
+        bool init(const CreatePipeline&);
+        bool prepareColor(Slot&, VkExtent2D);
+        void destroyColor(Slot&);
+
+        VulkanContext* context_ = nullptr;
+        bool attempted_init_ = false;
+        VkSampler sampler_ = VK_NULL_HANDLE;
+        VkDescriptorSetLayout descriptors_ = VK_NULL_HANDLE;
+        VkDescriptorPool pool_ = VK_NULL_HANDLE;
+        VkPipelineLayout layout_ = VK_NULL_HANDLE;
+        VkPipeline pipeline_ = VK_NULL_HANDLE;
+        std::vector<Slot> slots_;
+    };
+} // namespace lfs::vis
