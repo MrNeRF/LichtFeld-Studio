@@ -21,7 +21,8 @@ namespace lfs::core {
         Tensor colors; // [N, 3] uint8 or float32
 
         // For Gaussian point clouds (optional, can be empty for basic point clouds)
-        Tensor normals; // [N, 3] float32
+        Tensor normals;      // [N, 3] float32
+        Tensor reflectivity; // Optional [N] float32 normalized in [0, 1]
         // PLY export may request the conventional zero normal columns without
         // materialising an [N,3] tensor. This is intentionally separate from
         // `normals`: callers that provide actual normals still take precedence.
@@ -111,6 +112,7 @@ namespace lfs::core {
             pc.means = means.is_valid() ? means.to(device) : means;
             pc.colors = colors.is_valid() ? colors.to(device) : colors;
             pc.normals = normals.is_valid() ? normals.to(device) : normals;
+            pc.reflectivity = reflectivity.is_valid() ? reflectivity.to(device) : reflectivity;
             pc.emit_zero_normals = emit_zero_normals;
             pc.sh0 = sh0.is_valid() ? sh0.to(device) : sh0;
             pc.shN = shN.is_valid() ? shN.to(device) : shN;
@@ -121,6 +123,34 @@ namespace lfs::core {
             pc.render_dirty_history = render_dirty_history;
             pc.render_dirty_history_len = render_dirty_history_len;
             pc.render_dirty_history_head = render_dirty_history_head;
+            pc.attribute_names = attribute_names;
+            return pc;
+        }
+
+        PointCloud cpu() const { return to(Device::CPU); }
+        PointCloud cuda() const { return to(Device::CUDA); }
+
+        PointCloud select_rows(const Tensor& selector) const {
+            PointCloud pc;
+            const auto sel = (means.is_valid() && selector.device() != means.device())
+                                 ? selector.to(means.device())
+                                 : selector;
+            const bool is_mask = sel.dtype() == DataType::Bool || sel.dtype() == DataType::UInt8;
+            const auto pick = [&](const Tensor& t) -> Tensor {
+                if (!t.is_valid())
+                    return t;
+                return is_mask ? static_cast<Tensor>(t[sel]) : t.index_select(0, sel);
+            };
+            pc.means = pick(means);
+            pc.colors = pick(colors);
+            pc.normals = pick(normals);
+            pc.reflectivity = pick(reflectivity);
+            pc.emit_zero_normals = emit_zero_normals;
+            pc.sh0 = pick(sh0);
+            pc.shN = pick(shN);
+            pc.opacity = pick(opacity);
+            pc.scaling = pick(scaling);
+            pc.rotation = pick(rotation);
             pc.attribute_names = attribute_names;
             return pc;
         }

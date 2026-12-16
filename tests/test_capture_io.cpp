@@ -2,6 +2,9 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include <core/point_cloud.hpp>
+#include <io/exporter.hpp>
+#include <io/loader.hpp>
 #include <io/pcd.hpp>
 #include <io/tersus_capture_io.hpp>
 
@@ -271,6 +274,123 @@ namespace {
             out.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
         }
         EXPECT_THROW((void)loadBinaryLas(laz_path, 1), std::runtime_error);
+        std::filesystem::remove_all(dir);
+    }
+
+    TEST(CaptureIoTest, PointCloudReflectivityHelpersAndPlyRoundTrip) {
+        const auto dir = std::filesystem::temp_directory_path() / "lfs_test_capture_io_ply_refl";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+
+        constexpr size_t kN = 5;
+        auto means = lfs::core::Tensor::from_vector(
+            {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, -1.5f, 0.25f, 2.5f, 0.0f, 1.0f, -2.0f, 3.5f, -0.5f, 4.0f},
+            {kN, 3}, lfs::core::Device::CPU);
+        auto colors = lfs::core::Tensor::empty({kN, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        uint8_t* cptr = colors.ptr<uint8_t>();
+        for (size_t i = 0; i < kN; ++i) {
+            cptr[3 * i + 0] = static_cast<uint8_t>(20 + 40 * i);
+            cptr[3 * i + 1] = static_cast<uint8_t>(50 + 30 * i);
+            cptr[3 * i + 2] = static_cast<uint8_t>(200 - 25 * i);
+        }
+        auto normals = lfs::core::Tensor::from_vector(
+            {0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, -1.0f, 0.0f},
+            {kN, 3}, lfs::core::Device::CPU);
+        const std::vector<float> expected_refl = {0.0f, 0.125f, 0.5f, 0.875f, 1.0f};
+        auto refl = lfs::core::Tensor::from_vector(expected_refl, {kN}, lfs::core::Device::CPU);
+
+        lfs::core::PointCloud pc(means, colors);
+        pc.normals = normals;
+        pc.reflectivity = refl;
+
+        // 1. PointCloud::cpu() and select_rows() (both bool mask and integer index tensor) preserve reflectivity.
+        const auto pc_cpu = pc.cpu();
+        ASSERT_TRUE(pc_cpu.reflectivity.is_valid());
+        ASSERT_EQ(pc_cpu.reflectivity.shape()[0], kN);
+
+        auto mask = lfs::core::Tensor::from_vector(std::vector<bool>{false, true, false, true, true},
+                                                   {kN}, lfs::core::Device::CPU);
+        const auto pc_masked = pc.select_rows(mask);
+        ASSERT_EQ(pc_masked.size(), 3);
+        ASSERT_EQ(pc_masked.means.shape()[1], 3u);
+        ASSERT_TRUE(pc_masked.reflectivity.is_valid());
+        ASSERT_EQ(pc_masked.reflectivity.shape()[0], 3u);
+        EXPECT_FLOAT_EQ(pc_masked.reflectivity.ptr<float>()[0], 0.125f);
+        EXPECT_FLOAT_EQ(pc_masked.reflectivity.ptr<float>()[1], 0.875f);
+        EXPECT_FLOAT_EQ(pc_masked.reflectivity.ptr<float>()[2], 1.0f);
+
+        auto indices = lfs::core::Tensor::from_vector(std::vector<int32_t>{4, 1}, {2}, lfs::core::Device::CPU);
+        const auto pc_indexed = pc.select_rows(indices);
+        ASSERT_EQ(pc_indexed.size(), 2);
+        ASSERT_EQ(pc_indexed.means.shape()[1], 3u);
+        ASSERT_TRUE(pc_indexed.reflectivity.is_valid());
+        EXPECT_FLOAT_EQ(pc_indexed.means.ptr<float>()[0], 3.5f);
+        EXPECT_FLOAT_EQ(pc_indexed.reflectivity.ptr<float>()[0], 1.0f);
+        EXPECT_FLOAT_EQ(pc_indexed.reflectivity.ptr<float>()[1], 0.125f);
+
+        auto readPlyHeader = [](const std::filesystem::path& path) {
+            std::ifstream in(path, std::ios::binary);
+            std::string header;
+            std::string line;
+            while (std::getline(in, line)) {
+                header += line;
+                header.push_back('\n');
+                if (line == "end_header" || line == "end_header\r")
+                    break;
+            }
+            return header;
+        };
+
+        // 2. Binary PLY round-trip WITH reflectivity writes standard `property float intensity` and reloads cleanly.
+        const auto bin_with_path = dir / "cloud_with_intensity_bin.ply";
+        const auto save_bin_res = save_ply(pc, PlySaveOptions{.output_path = bin_with_path, .binary = true});
+        ASSERT_TRUE(save_bin_res.has_value()) << save_bin_res.error().format();
+        const std::string bin_hdr = readPlyHeader(bin_with_path);
+        EXPECT_NE(bin_hdr.find("property float intensity"), std::string::npos);
+
+        const auto loaded_bin = load_ply_point_cloud(bin_with_path);
+        ASSERT_TRUE(loaded_bin.has_value()) << loaded_bin.error();
+        ASSERT_EQ(loaded_bin->size(), static_cast<int64_t>(kN));
+        ASSERT_TRUE(loaded_bin->reflectivity.is_valid());
+        ASSERT_EQ(loaded_bin->reflectivity.ndim(), 1u);
+        ASSERT_EQ(loaded_bin->reflectivity.shape()[0], kN);
+        ASSERT_EQ(loaded_bin->reflectivity.dtype(), lfs::core::DataType::Float32);
+        for (size_t i = 0; i < kN; ++i) {
+            EXPECT_NEAR(loaded_bin->reflectivity.ptr<float>()[i], expected_refl[i], 1e-6f);
+        }
+
+        // 3. ASCII PLY round-trip WITH reflectivity (tinyply reader fallback) preserves exact intensity.
+        const auto ascii_with_path = dir / "cloud_with_intensity_ascii.ply";
+        const auto save_ascii_res = save_ply(pc, PlySaveOptions{.output_path = ascii_with_path, .binary = false});
+        ASSERT_TRUE(save_ascii_res.has_value()) << save_ascii_res.error().format();
+        const std::string ascii_hdr = readPlyHeader(ascii_with_path);
+        EXPECT_NE(ascii_hdr.find("property float intensity"), std::string::npos);
+
+        const auto loaded_ascii = load_ply_point_cloud(ascii_with_path);
+        ASSERT_TRUE(loaded_ascii.has_value()) << loaded_ascii.error();
+        ASSERT_TRUE(loaded_ascii->reflectivity.is_valid());
+        ASSERT_EQ(loaded_ascii->reflectivity.shape()[0], kN);
+        for (size_t i = 0; i < kN; ++i) {
+            EXPECT_NEAR(loaded_ascii->reflectivity.ptr<float>()[i], expected_refl[i], 1e-5f);
+        }
+
+        // 4. Binary PLY WITHOUT reflectivity keeps output schema untouched (no `intensity` property).
+        lfs::core::PointCloud pc_plain(means, colors);
+        pc_plain.normals = normals;
+        const auto plain_masked = pc_plain.select_rows(mask);
+        EXPECT_FALSE(plain_masked.reflectivity.is_valid());
+
+        const auto bin_plain_path = dir / "cloud_plain_bin.ply";
+        const auto save_plain_res = save_ply(pc_plain, PlySaveOptions{.output_path = bin_plain_path, .binary = true});
+        ASSERT_TRUE(save_plain_res.has_value()) << save_plain_res.error().format();
+        const std::string plain_hdr = readPlyHeader(bin_plain_path);
+        EXPECT_EQ(plain_hdr.find("intensity"), std::string::npos);
+
+        const auto loaded_plain = load_ply_point_cloud(bin_plain_path);
+        ASSERT_TRUE(loaded_plain.has_value()) << loaded_plain.error();
+        EXPECT_EQ(loaded_plain->size(), static_cast<int64_t>(kN));
+        EXPECT_FALSE(loaded_plain->reflectivity.is_valid());
+
         std::filesystem::remove_all(dir);
     }
 } // namespace
