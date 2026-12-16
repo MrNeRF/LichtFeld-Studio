@@ -54,6 +54,7 @@ namespace lfs::vis {
         [[nodiscard]] bool init(VulkanContext& context, VkFormat color_format,
                                 VkFormat depth_format, VkBuffer screen_quad_buffer);
         void prepare(const VulkanDepthBlitParams& params, std::size_t frame_slot);
+        void clearFrameBinding(std::size_t frame_slot);
         void record(VkCommandBuffer cb, VkRect2D rect, const VulkanDepthBlitParams& params,
                     std::size_t frame_slot);
         void recordSurfaceHover(VkCommandBuffer cb, VkRect2D rect, const VulkanDepthBlitParams& params,

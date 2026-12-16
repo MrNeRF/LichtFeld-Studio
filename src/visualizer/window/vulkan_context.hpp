@@ -491,6 +491,7 @@ namespace lfs::vis {
         bool createCommandPool();
         bool createCommandBuffers();
         bool createSyncObjects();
+        void resetFrameTimelineWaits();
         bool replaceFrameFenceSignaled(std::size_t frame_slot);
         bool createDebugMessenger();
         bool createPipelineCache();

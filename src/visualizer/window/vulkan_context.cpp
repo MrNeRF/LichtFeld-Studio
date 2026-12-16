@@ -1118,6 +1118,17 @@ namespace lfs::vis {
         return endFrame();
     }
 
+    void VulkanContext::resetFrameTimelineWaits() {
+        {
+            const std::lock_guard lock(timeline_value_tracker_mutex_);
+            for (auto& entry : frame_timeline_wait_cursors_) {
+                entry.second.submit_rejected();
+            }
+        }
+        frame_timeline_waits_.clear();
+        frame_timeline_waits_valid_ = true;
+    }
+
     bool VulkanContext::beginFrame(const VkClearValue& clear_value, Frame& frame) {
         if (rendererTerminalState() != RendererTerminalState::Running)
             return false;
@@ -1132,14 +1143,7 @@ namespace lfs::vis {
                 active_image_index_,
                 active_acquire_index_));
         }
-        {
-            const std::lock_guard lock(timeline_value_tracker_mutex_);
-            for (auto& entry : frame_timeline_wait_cursors_) {
-                entry.second.submit_rejected();
-            }
-        }
-        frame_timeline_waits_.clear();
-        frame_timeline_waits_valid_ = true;
+        resetFrameTimelineWaits();
         // Do not reset immediate_submits_this_frame_ here: prepareFrame runs before
         // beginFrame and is the primary source of steady-state immediates (#1575).
         frame = {};
@@ -1482,7 +1486,7 @@ namespace lfs::vis {
         retireCaptureStaging(slot);
         active_frame_index_ = slot;
         active_image_index_ = 0;
-        frame_timeline_waits_.clear();
+        resetFrameTimelineWaits();
         frame = offscreen_target_;
         frame.frame_slot = slot;
         frame.command_buffer = command_buffers_[slot];
@@ -1589,19 +1593,33 @@ namespace lfs::vis {
                 active_image_index_));
         }
 
-        if (!drainCompletedImmediateSubmits()) {
+        const bool present = !offscreen_frame_;
+        const auto reject_frame = [&] {
             frame_active_ = false;
             frame_rendering_active_ = false;
-            framebuffer_resized_ = true;
+            if (present) {
+                framebuffer_resized_ = true;
+            } else {
+                offscreen_frame_ = false;
+                // The rejected commands never applied their recorded layout transitions.
+                // The next offscreen frame clears both attachments before use.
+                image_barriers_.registerImage(offscreen_target_.swapchain_image, swapchain_epoch_,
+                                              VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
+                image_barriers_.registerImage(offscreen_target_.depth_stencil_image, swapchain_epoch_,
+                                              depthStencilAspectMask(), VK_IMAGE_LAYOUT_UNDEFINED);
+            }
+            resetFrameTimelineWaits();
+        };
+
+        if (!drainCompletedImmediateSubmits()) {
+            reject_frame();
             return false;
         }
 
         const std::size_t current_frame = active_frame_index_;
         if (current_frame >= kFramesInFlight || current_frame >= command_buffers_.size() ||
             current_frame >= in_flight_.size() || current_frame >= frame_submit_serials_.size()) {
-            frame_active_ = false;
-            frame_rendering_active_ = false;
-            framebuffer_resized_ = true;
+            reject_frame();
             return fail(std::format(
                 "endFrame active frame slot is outside a per-frame array (active_frame_index={}, frames_in_flight={}, command_buffers={}, fences={}, submit_serials={})",
                 current_frame,
@@ -1610,14 +1628,11 @@ namespace lfs::vis {
                 in_flight_.size(),
                 frame_submit_serials_.size()));
         }
-        const bool present = !offscreen_frame_;
         if (present && (active_image_index_ >= swapchain_images_.size() ||
                         active_image_index_ >= swapchain_images_in_flight_.size() ||
                         active_image_index_ >= render_finished_.size() ||
                         active_acquire_index_ >= image_available_.size())) {
-            frame_active_ = false;
-            frame_rendering_active_ = false;
-            framebuffer_resized_ = true;
+            reject_frame();
             return fail(std::format(
                 "endFrame active swapchain indices are outside their arrays (active_image_index={}, images={}, image_fences={}, render_finished={}, active_acquire_index={}, acquire_semaphores={})",
                 active_image_index_,
@@ -1628,16 +1643,12 @@ namespace lfs::vis {
                 image_available_.size()));
         }
         if (!frame_timeline_waits_valid_) {
-            frame_active_ = false;
-            frame_rendering_active_ = false;
-            framebuffer_resized_ = true;
+            reject_frame();
             return false;
         }
         VkCommandBuffer command_buffer = command_buffers_[current_frame];
         if (command_buffer == VK_NULL_HANDLE) {
-            frame_active_ = false;
-            frame_rendering_active_ = false;
-            framebuffer_resized_ = true;
+            reject_frame();
             return fail(std::format(
                 "endFrame requires a recorded command buffer (frame_slot={}, command_buffer={:#x}, image_index={}, rendering_active={})",
                 current_frame,
@@ -1646,8 +1657,7 @@ namespace lfs::vis {
                 frame_rendering_active_));
         }
         if (!finishActiveRendering(command_buffer)) {
-            frame_active_ = false;
-            framebuffer_resized_ = true;
+            reject_frame();
             return false;
         }
         if (present)
@@ -1659,8 +1669,7 @@ namespace lfs::vis {
 
         VkResult result = vkEndCommandBuffer(command_buffer);
         if (result != VK_SUCCESS) {
-            frame_active_ = false;
-            framebuffer_resized_ = true;
+            reject_frame();
             return setVkFailure(std::format(
                                     "vkEndCommandBuffer failed for the active frame (frame_slot={}, command_buffer={:#x}, image_index={}, result={}({}))",
                                     current_frame,
@@ -1714,8 +1723,7 @@ namespace lfs::vis {
         const VkSemaphore render_finished = present ? render_finished_[active_image_index_] : VK_NULL_HANDLE;
         if (present && (render_finished == VK_NULL_HANDLE ||
                         image_available_[active_acquire_index_] == VK_NULL_HANDLE)) {
-            frame_active_ = false;
-            framebuffer_resized_ = true;
+            reject_frame();
             return fail(std::format(
                 "endFrame submission requires valid acquire and render-finished semaphores (image_index={}, render_finished={:#x}, acquire_index={}, image_available={:#x})",
                 active_image_index_,
@@ -1727,8 +1735,7 @@ namespace lfs::vis {
 
         VkFence frame_fence = in_flight_[current_frame];
         if (frame_fence == VK_NULL_HANDLE) {
-            frame_active_ = false;
-            framebuffer_resized_ = true;
+            reject_frame();
             return fail(std::format(
                 "endFrame submission requires a non-null frame fence (frame_slot={}, fence={:#x}, image_index={}, prior_submit_id={})",
                 current_frame,
@@ -1742,8 +1749,7 @@ namespace lfs::vis {
             wait_semaphores.size() != wait_values.size() ||
             timeline_submit_info.waitSemaphoreValueCount != submit_info.waitSemaphoreCount ||
             timeline_submit_info.signalSemaphoreValueCount != submit_info.signalSemaphoreCount) {
-            frame_active_ = false;
-            framebuffer_resized_ = true;
+            reject_frame();
             return fail(std::format(
                 "endFrame submit arrays disagree with VkSubmitInfo counts (wait_handles={}, wait_stages={}, wait_values={}, submit_wait_count={}, timeline_wait_count={}, submit_signal_count={}, timeline_signal_count={}, command_buffer_count={}, command_buffer_pointer={:#x})",
                 wait_semaphores.size(),
@@ -1759,15 +1765,14 @@ namespace lfs::vis {
         const std::uint64_t submit_id = ++frame_submit_serial_;
         result = vkResetFences(device_, 1, &frame_fence);
         if (result != VK_SUCCESS) {
-            frame_active_ = false;
-            framebuffer_resized_ = true;
+            reject_frame();
             const bool fence_recovered = result != VK_ERROR_DEVICE_LOST &&
                                          replaceFrameFenceSignaled(current_frame);
             return setVkFailure(std::format("vkResetFences(frame slot {}, submit_id {}) failed: {}",
                                             current_frame,
                                             submit_id,
                                             vkResultToString(result)) +
-                                    (fence_recovered ? "; frame fence replaced and swapchain retirement scheduled"
+                                    (fence_recovered ? "; frame fence replaced"
                                                      : "; frame fence recovery failed"),
                                 result);
         }
@@ -1793,11 +1798,9 @@ namespace lfs::vis {
         }
         frame_timeline_waits_.clear();
         if (result != VK_SUCCESS) {
-            frame_active_ = false;
-            // The acquire semaphore was signaled but never consumed, and the acquired image cannot
-            // be returned directly. Retire the swapchain before another acquire; replace the reset
-            // frame fence now so recreation cannot block forever waiting on an unsignaled fence.
-            framebuffer_resized_ = true;
+            // Replace the reset fence so the next frame can reuse the slot.
+            // Live frames also need to retire the unconsumed swapchain acquisition.
+            reject_frame();
             const bool fence_recovered = result != VK_ERROR_DEVICE_LOST &&
                                          replaceFrameFenceSignaled(current_frame);
             return setVkFailure(std::format("vkQueueSubmit(frame slot {}, submit_id {}, image {}) failed: {}",
@@ -1805,7 +1808,7 @@ namespace lfs::vis {
                                             submit_id,
                                             active_image_index_,
                                             vkResultToString(result)) +
-                                    (fence_recovered ? "; frame fence replaced and swapchain retirement scheduled"
+                                    (fence_recovered ? "; frame fence replaced"
                                                      : "; frame fence recovery failed"),
                                 result);
         }
@@ -1830,8 +1833,7 @@ namespace lfs::vis {
         present_info.pSwapchains = &swapchain_;
         present_info.pImageIndices = &active_image_index_;
         if (present_queue_ == VK_NULL_HANDLE || swapchain_ == VK_NULL_HANDLE) {
-            frame_active_ = false;
-            framebuffer_resized_ = true;
+            reject_frame();
             return fail(std::format(
                 "endFrame presentation requires a valid queue and swapchain (present_queue={:#x}, swapchain={:#x}, image_index={}, wait_semaphore={:#x})",
                 vkHandleValue(present_queue_),

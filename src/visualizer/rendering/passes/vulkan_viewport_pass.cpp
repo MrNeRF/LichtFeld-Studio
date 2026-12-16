@@ -3140,6 +3140,12 @@ namespace lfs::vis {
 
     void VulkanViewportPass::releaseOffscreenResources(const std::size_t frame_slot) {
         if (impl_) {
+            if (frame_slot < impl_->frame_resources.size()) {
+                auto& frame = impl_->frame_resources[frame_slot];
+                if (frame.shape_overlay_descriptor_set != VK_NULL_HANDLE)
+                    impl_->bindShapeOverlayDepth(frame, VK_NULL_HANDLE);
+            }
+            impl_->depth_blit_pass.clearFrameBinding(frame_slot);
             impl_->offscreen_scene_image_uploader.shutdown();
             impl_->camera_effects_pass.releaseFrameColor(frame_slot);
         }

@@ -8,7 +8,6 @@
 #include "core/export.hpp"
 #include "core/nn/weight_file.hpp"
 #include "io/project_chapters.hpp"
-#include <glm/vec2.hpp>
 
 #include <cstddef>
 #include <cstdint>

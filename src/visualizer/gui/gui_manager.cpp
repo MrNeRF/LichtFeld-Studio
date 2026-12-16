@@ -6970,6 +6970,7 @@ namespace lfs::vis::gui {
         params.framebuffer_scale = {1.f, 1.f};
         params.background_color = settings.background_color;
         params.camera_effects_frame = &frame;
+        params.camera_dof_enabled = settings.depth_of_field;
         params.camera_dof = viewportOptics(settings, view);
         bindViewportSceneLayers(params, mesh);
         interop.bindViewportParams(params, frame.frame_slot, false, false);

@@ -4843,7 +4843,12 @@ namespace lfs::vis {
             }
 
             const bool has_lod_tree = model && model->lod_tree && model->lod_tree->has_tree();
-            if (has_lod_tree) {
+            std::shared_ptr<const lfs::core::SplatData> offscreen_leaves;
+            if (context.offscreen_capture) {
+                offscreen_leaves = lodLeafRenderView(*model);
+                if (offscreen_leaves)
+                    model = offscreen_leaves.get();
+            } else if (has_lod_tree) {
                 // Debug colors stay on the GPU path: the selector emits
                 // per-node levels alongside indices.
                 const bool prefer_gpu_lod =
