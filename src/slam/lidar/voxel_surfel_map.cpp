@@ -13,6 +13,7 @@ namespace lfs::slam::lidar {
         struct DownsampleScratch {
             struct Acc {
                 Eigen::Vector3d sum = Eigen::Vector3d::Zero();
+                uint32_t refl_sum = 0;
                 uint32_t count = 0;
             };
             std::vector<uint64_t> keys;
@@ -71,7 +72,7 @@ namespace lfs::slam::lidar {
                     scratch.keys[slot] = key;
                     scratch.vals[slot] = idx;
                     scratch.used_slots.push_back(slot);
-                    scratch.accs.push_back({p, 1u});
+                    scratch.accs.push_back({p, 0u, 1u});
                     break;
                 }
                 slot = (slot + 1) & scratch.mask;
@@ -81,6 +82,65 @@ namespace lfs::slam::lidar {
         out.reserve(scratch.accs.size());
         for (const auto& a : scratch.accs)
             out.push_back(a.sum / double(a.count));
+        scratch.clearUsed();
+        return out;
+    }
+
+    DownsampledCloud voxelDownsampleWithReflectivity(
+        const std::vector<Eigen::Vector3d>& pts,
+        const std::vector<uint8_t>& reflectivity,
+        const double leaf_size) {
+        DownsampledCloud out;
+        if (reflectivity.size() != pts.size()) {
+            out.points = voxelDownsample(pts, leaf_size);
+            return out;
+        }
+        if (pts.empty() || leaf_size <= 0.0) {
+            out.points = pts;
+            out.reflectivity = reflectivity;
+            return out;
+        }
+        const double inv = 1.0 / leaf_size;
+        thread_local DownsampleScratch scratch;
+        scratch.ensureCapacity(pts.size());
+        scratch.accs.reserve(pts.size());
+        scratch.used_slots.reserve(pts.size());
+
+        const VoxelKeyHash hasher{};
+        for (size_t i = 0; i < pts.size(); ++i) {
+            const auto& p = pts[i];
+            if (!p.allFinite())
+                continue;
+            const uint32_t refl = reflectivity[i];
+            const uint64_t key = voxelKeyFor(p, inv);
+            size_t slot = hasher(key) & scratch.mask;
+            while (true) {
+                const uint64_t cur = scratch.keys[slot];
+                if (cur == key) {
+                    auto& a = scratch.accs[scratch.vals[slot]];
+                    a.sum += p;
+                    a.refl_sum += refl;
+                    ++a.count;
+                    break;
+                }
+                if (cur == FlatVoxelIndex::kEmptyKey) {
+                    const uint32_t idx = static_cast<uint32_t>(scratch.accs.size());
+                    scratch.keys[slot] = key;
+                    scratch.vals[slot] = idx;
+                    scratch.used_slots.push_back(slot);
+                    scratch.accs.push_back({p, refl, 1u});
+                    break;
+                }
+                slot = (slot + 1) & scratch.mask;
+            }
+        }
+        out.points.reserve(scratch.accs.size());
+        out.reflectivity.reserve(scratch.accs.size());
+        for (const auto& a : scratch.accs) {
+            out.points.push_back(a.sum / double(a.count));
+            const uint32_t mean_r = (a.refl_sum + (a.count / 2u)) / a.count;
+            out.reflectivity.push_back(static_cast<uint8_t>(std::min<uint32_t>(mean_r, 255u)));
+        }
         scratch.clearUsed();
         return out;
     }
@@ -98,9 +158,28 @@ namespace lfs::slam::lidar {
         points_.reserve(hint);
     }
 
-    void VoxelSurfelMap::insert(const std::vector<Eigen::Vector3d>& world_pts) {
+    void VoxelSurfelMap::insert(const std::vector<Eigen::Vector3d>& world_pts,
+                                const std::vector<uint8_t>* reflectivity) {
         ++epoch_;
-        for (const auto& p : world_pts) {
+        const bool has_refl = (reflectivity != nullptr && reflectivity->size() == world_pts.size());
+        constexpr uint32_t kMaxReflSamples = 1024u;
+        auto updatePlaneRefl = [](SurfelPlane& pln, const SurfelPoints& sp) {
+            if (sp.reflectivity_count == 0u) {
+                pln.mean_reflectivity = 0.0f;
+                pln.reflectivity_var = 0.0f;
+                pln.has_reflectivity = 0;
+                return;
+            }
+            const double inv_c = 1.0 / double(sp.reflectivity_count);
+            const double mean_r = sp.reflectivity_sum * inv_c;
+            const double var_r = std::max(0.0, sp.reflectivity_sq_sum * inv_c - mean_r * mean_r);
+            pln.mean_reflectivity = static_cast<float>(mean_r);
+            pln.reflectivity_var = static_cast<float>(var_r);
+            pln.has_reflectivity = 1;
+        };
+
+        for (size_t i = 0; i < world_pts.size(); ++i) {
+            const auto& p = world_pts[i];
             if (!p.allFinite())
                 continue;
             const uint64_t key = voxelKeyFor(p, inv_voxel_);
@@ -112,6 +191,12 @@ namespace lfs::slam::lidar {
                 sp.last_touched_epoch = epoch_;
                 sp.pts.reserve(std::min<size_t>(max_pts_, 8));
                 sp.pts.push_back(p);
+                if (has_refl) {
+                    const double r = double((*reflectivity)[i]);
+                    sp.reflectivity_sum = r;
+                    sp.reflectivity_sq_sum = r * r;
+                    sp.reflectivity_count = 1u;
+                }
                 points_.push_back(std::move(sp));
                 planes_[idx].dirty = 1;
                 dirty_indices_.push_back(idx);
@@ -119,6 +204,14 @@ namespace lfs::slam::lidar {
             }
             auto& sp = points_[idx];
             sp.last_touched_epoch = epoch_;
+            if (has_refl && sp.reflectivity_count < kMaxReflSamples) {
+                const double r = double((*reflectivity)[i]);
+                sp.reflectivity_sum += r;
+                sp.reflectivity_sq_sum += r * r;
+                ++sp.reflectivity_count;
+                if (!planes_[idx].dirty && planes_[idx].valid_plane)
+                    updatePlaneRefl(planes_[idx], sp);
+            }
             if (sp.pts.size() >= max_pts_)
                 continue;
             sp.pts.push_back(p);
@@ -135,8 +228,21 @@ namespace lfs::slam::lidar {
             if (idx >= planes_.size())
                 continue;
             auto& pln = planes_[idx];
-            const auto& pts = points_[idx].pts;
+            const auto& sp = points_[idx];
+            const auto& pts = sp.pts;
             pln.dirty = 0;
+            if (sp.reflectivity_count > 0u) {
+                const double inv_rc = 1.0 / double(sp.reflectivity_count);
+                const double mean_r = sp.reflectivity_sum * inv_rc;
+                const double var_r = std::max(0.0, sp.reflectivity_sq_sum * inv_rc - mean_r * mean_r);
+                pln.mean_reflectivity = static_cast<float>(mean_r);
+                pln.reflectivity_var = static_cast<float>(var_r);
+                pln.has_reflectivity = 1;
+            } else {
+                pln.mean_reflectivity = 0.0f;
+                pln.reflectivity_var = 0.0f;
+                pln.has_reflectivity = 0;
+            }
             if (pts.size() < 5) {
                 pln.valid_plane = 0;
                 pln.weight = 0.0f;
@@ -228,7 +334,9 @@ namespace lfs::slam::lidar {
         Eigen::Vector3d& center_out,
         Eigen::Vector3d& normal_out,
         const int max_voxel_radius,
-        float* weight_out) const {
+        float* weight_out,
+        float* reflectivity_out,
+        bool* has_reflectivity_out) const {
         if (index_.keys.empty())
             return false;
         const int64_t ix = static_cast<int64_t>(std::floor(q.x() * inv_voxel_));
@@ -258,6 +366,10 @@ namespace lfs::slam::lidar {
                 normal_out = pln.normal;
                 if (weight_out)
                     *weight_out = pln.weight;
+                if (reflectivity_out)
+                    *reflectivity_out = pln.mean_reflectivity;
+                if (has_reflectivity_out)
+                    *has_reflectivity_out = (pln.has_reflectivity != 0);
                 found = true;
             }
         };

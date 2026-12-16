@@ -58,7 +58,9 @@ namespace lfs::slam::lidar {
         Eigen::Vector3d calm_accel_body_sum = Eigen::Vector3d::Zero();
         size_t calm_accel_count = 0;
         std::vector<Eigen::Vector3d> deskewed_imu;
+        std::vector<uint8_t> deskewed_reflectivity;
         std::vector<Eigen::Vector3d> scan_reg;
+        std::vector<uint8_t> scan_reg_reflectivity;
         std::vector<TimedPose> scan_imu_poses;
     };
 

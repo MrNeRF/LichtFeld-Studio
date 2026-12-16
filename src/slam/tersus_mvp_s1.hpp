@@ -63,6 +63,9 @@ namespace lfs::slam {
         std::vector<TersusCameraCalibration> cameras; // Ordered [left, right]
         std::string imu_topic = "/livox/imu";
         std::string lidar_topic = "/livox/lidar";
+        std::string rtk_nmea_topic = "/rtk/nmea";
+        std::string rtk_time_topic = "/rtk/time";
+        std::string system_info_topic = "/system_info";
     };
 
     // Computes the monotonic angular limit for a 4-term equidistant fisheye polynomial.

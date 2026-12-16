@@ -43,14 +43,29 @@ namespace lfs::io {
         double time_s = 0.0;
         std::array<double, 3> pos_world{0.0, 0.0, 0.0};
         std::array<double, 3> pos_dataset{0.0, 0.0, 0.0};
+        std::array<double, 4> quat_xyzw{0.0, 0.0, 0.0, 1.0};
         double yaw_rad = 0.0;
         double speed_mps = 0.0;
+        int points = 0;
+        int rtk_ppk_fix = 0;
+        int ctrl_pt_idx = 0;
+    };
+
+    struct TersusControlPointVisit {
+        int ctrl_pt_idx = 0;
+        double start_time_s = 0.0;
+        double end_time_s = 0.0;
+        std::array<double, 3> pos_world{0.0, 0.0, 0.0};
+        std::array<double, 3> pos_dataset{0.0, 0.0, 0.0};
+        size_t sample_count = 0;
     };
 
     struct TersusOdometry {
         std::vector<TersusOdometrySample> samples;
         double path_length_m = 0.0;
         std::vector<std::pair<double, double>> at_rest_spans;
+        size_t rtk_ppk_fixed_samples = 0;
+        std::vector<TersusControlPointVisit> control_points;
     };
 
     [[nodiscard]] TersusMetadataYaml loadTersusMetadataYaml(const std::filesystem::path& path);

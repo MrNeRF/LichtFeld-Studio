@@ -23,12 +23,17 @@ namespace lfs::slam::lidar {
         const Eigen::Matrix3d& init_R,
         const Eigen::Vector3d& init_t,
         const double max_trans_corr_m,
-        const double max_rot_corr_rad) {
+        const double max_rot_corr_rad,
+        const std::vector<uint8_t>* src_reflectivity) {
         IcpResult out;
         out.R_target_from_src = engine::orthonormalizeSO3(init_R);
         out.t_target_from_src = init_t;
         if (src_pts.size() < 200 || target_map.voxelCount() < 80)
             return out;
+
+        const bool has_src_refl =
+            (src_reflectivity != nullptr && src_reflectivity->size() == src_pts.size());
+        constexpr double kIcpReflSigma = 40.0;
 
         std::vector<double> stages;
         if (max_trans_corr_m > 4.0)
@@ -62,13 +67,22 @@ namespace lfs::slam::lidar {
                         const Eigen::Vector3d& pb = src_pts[i];
                         const Eigen::Vector3d pw = R_cur * pb + t_cur;
                         Eigen::Vector3d c, n;
-                        if (!target_map.findNearestPlane(pw, max_dist_sq, c, n, search_rad))
+                        float tgt_refl = 0.0f;
+                        bool has_tgt_refl = false;
+                        if (!target_map.findNearestPlane(pw, max_dist_sq, c, n, search_rad,
+                                                         nullptr,
+                                                         has_src_refl ? &tgt_refl : nullptr,
+                                                         has_src_refl ? &has_tgt_refl : nullptr))
                             continue;
                         const double r = n.dot(pw - c);
                         const double ar = std::abs(r);
                         if (ar > max_dist)
                             continue;
-                        const double w = ar <= huber ? 1.0 : (huber / ar);
+                        double w = ar <= huber ? 1.0 : (huber / ar);
+                        if (has_src_refl && has_tgt_refl) {
+                            const double dr = (double((*src_reflectivity)[i]) - double(tgt_refl)) / kIcpReflSigma;
+                            w *= 1.0 / (1.0 + dr * dr);
+                        }
                         Eigen::Matrix<double, 6, 1> J;
                         J.head<3>() = pb.cross(R_cur_T * n);
                         J.tail<3>() = n;
@@ -113,18 +127,41 @@ namespace lfs::slam::lidar {
             }
         }
 
-        // Strict verification pass (0.20 m tight plane residual).
+        // Strict verification pass (0.20 m tight plane residual + optional reflectivity consistency).
         abs_res.clear();
         size_t tight_inliers = 0;
-        for (const auto& pb : src_pts) {
+        std::vector<double> refl_diffs;
+        if (has_src_refl)
+            refl_diffs.reserve(src_pts.size());
+        double refl_sum_s = 0.0;
+        double refl_sum_t = 0.0;
+        double refl_sum_ss = 0.0;
+        double refl_sum_tt = 0.0;
+        double refl_sum_st = 0.0;
+        for (size_t i = 0; i < src_pts.size(); ++i) {
+            const Eigen::Vector3d& pb = src_pts[i];
             const Eigen::Vector3d pw = out.R_target_from_src * pb + out.t_target_from_src;
             Eigen::Vector3d c, n;
-            if (!target_map.findNearestPlane(pw, 0.45 * 0.45, c, n))
+            float tgt_refl = 0.0f;
+            bool has_tgt_refl = false;
+            if (!target_map.findNearestPlane(pw, 0.45 * 0.45, c, n, 1, nullptr,
+                                             has_src_refl ? &tgt_refl : nullptr,
+                                             has_src_refl ? &has_tgt_refl : nullptr))
                 continue;
             const double ar = std::abs(n.dot(pw - c));
             if (ar < 0.20) {
                 abs_res.push_back(ar);
                 ++tight_inliers;
+                if (has_src_refl && has_tgt_refl) {
+                    const double rs = double((*src_reflectivity)[i]);
+                    const double rt = double(tgt_refl);
+                    refl_diffs.push_back(std::abs(rs - rt));
+                    refl_sum_s += rs;
+                    refl_sum_t += rt;
+                    refl_sum_ss += rs * rs;
+                    refl_sum_tt += rt * rt;
+                    refl_sum_st += rs * rt;
+                }
             }
         }
         if (abs_res.size() < 350)
@@ -147,6 +184,43 @@ namespace lfs::slam::lidar {
                         rot_corr < max_rot_corr_rad &&
                         min_t_eig > 35.0 &&
                         min_t_eig > 0.03 * std::max(max_t_eig, 1.0));
+
+        // Intensity-assisted false-loop discrimination: reject geometrically ambiguous twin
+        // loops only when reflectivity mismatch is stark and statistically well-supported,
+        // never when reflectivity is uniform or absent.
+        out.reflectivity_inliers = refl_diffs.size();
+        if (refl_diffs.size() >= 150) {
+            const double n_rp = double(refl_diffs.size());
+            const double mean_s = refl_sum_s / n_rp;
+            const double mean_t = refl_sum_t / n_rp;
+            const double var_s = std::max(0.0, refl_sum_ss / n_rp - mean_s * mean_s);
+            const double var_t = std::max(0.0, refl_sum_tt / n_rp - mean_t * mean_t);
+            const double std_s = std::sqrt(var_s);
+            const double std_t = std::sqrt(var_t);
+            const bool both_textured = (std_s >= 15.0 && std_t >= 15.0);
+            if (both_textured) {
+                const double cov = refl_sum_st / n_rp - mean_s * mean_t;
+                out.reflectivity_corr = std::clamp(cov / (std_s * std_t), -1.0, 1.0);
+            }
+            std::nth_element(refl_diffs.begin(),
+                             refl_diffs.begin() + ptrdiff_t(refl_diffs.size() / 2),
+                             refl_diffs.end());
+            out.reflectivity_mad = refl_diffs[refl_diffs.size() / 2];
+
+            if (out.accepted) {
+                const bool stark_level_mismatch = (out.reflectivity_mad > 65.0);
+                const bool stark_pattern_mismatch =
+                    (both_textured && out.reflectivity_corr < 0.15 && out.reflectivity_mad > 40.0);
+                const bool marginal_geom = (out.inlier_ratio < 0.50 || out.median_res > 0.035);
+                const bool marginal_refl_mismatch =
+                    marginal_geom && ((both_textured && out.reflectivity_corr < 0.25 && out.reflectivity_mad > 35.0) ||
+                                      out.reflectivity_mad > 50.0);
+                if (stark_level_mismatch || stark_pattern_mismatch || marginal_refl_mismatch) {
+                    out.accepted = false;
+                    out.rejected_by_reflectivity = true;
+                }
+            }
+        }
         return out;
     }
 
@@ -159,7 +233,8 @@ namespace lfs::slam::lidar {
         bool* had_candidate_out,
         const double max_dz_m,
         const double max_trans_corr_m,
-        const std::vector<std::pair<size_t, size_t>>* existing_loops) {
+        const std::vector<std::pair<size_t, size_t>>* existing_loops,
+        const std::vector<uint8_t>* query_reflectivity) {
         if (had_candidate_out)
             *had_candidate_out = false;
         if (cur_id < min_kf_gap || cur_id >= lidar_kfs.size())
@@ -259,13 +334,27 @@ namespace lfs::slam::lidar {
                     submap_z_sum += q.z();
                     ++submap_z_cnt;
                 }
-                submap.insert(pts_j);
+                const std::vector<uint8_t>* kf_refl =
+                    (!lidar_kfs[k].scan_imu_icp_refl.empty() &&
+                     lidar_kfs[k].scan_imu_icp_refl.size() == pts_j.size())
+                        ? &lidar_kfs[k].scan_imu_icp_refl
+                        : nullptr;
+                submap.insert(pts_j, kf_refl);
                 if (coarse_submap)
-                    coarse_submap->insert(pts_j);
+                    coarse_submap->insert(pts_j, kf_refl);
             }
             submap.finalizePlanes();
             if (coarse_submap)
                 coarse_submap->finalizePlanes();
+
+            const std::vector<uint8_t>* cur_refl =
+                (query_reflectivity != nullptr &&
+                 query_reflectivity->size() == lidar_kfs[cur_id].scan_imu_icp.size())
+                    ? query_reflectivity
+                    : ((!lidar_kfs[cur_id].scan_imu_icp_refl.empty() &&
+                        lidar_kfs[cur_id].scan_imu_icp_refl.size() == lidar_kfs[cur_id].scan_imu_icp.size())
+                           ? &lidar_kfs[cur_id].scan_imu_icp_refl
+                           : nullptr);
 
             const Eigen::Matrix3d init_R = Rj_T * lidar_kfs[cur_id].R_WI;
             const Eigen::Vector3d init_t = Rj_T * (lidar_kfs[cur_id].p_WI - pj);
@@ -277,7 +366,8 @@ namespace lfs::slam::lidar {
                 bool coarse_seeded = false;
                 if (coarse_submap && coarse_submap->voxelCount() >= 40) {
                     const auto coarse = runPointToPlaneIcp(
-                        *coarse_submap, lidar_kfs[cur_id].scan_imu_icp, start_R, start_t, max_trans_corr_m, rot_gate);
+                        *coarse_submap, lidar_kfs[cur_id].scan_imu_icp, start_R, start_t,
+                        max_trans_corr_m, rot_gate, cur_refl);
                     if (coarse.t_target_from_src.allFinite() &&
                         (coarse.t_target_from_src - init_t).norm() < max_trans_corr_m &&
                         engine::logSO3(init_R.transpose() * coarse.R_target_from_src).norm() < rot_gate) {
@@ -288,7 +378,8 @@ namespace lfs::slam::lidar {
                 }
                 const double fine_trans_gate = coarse_seeded ? std::min(max_trans_corr_m, 4.0) : max_trans_corr_m;
                 auto res = runPointToPlaneIcp(
-                    submap, lidar_kfs[cur_id].scan_imu_icp, seed_R, seed_t, fine_trans_gate, rot_gate);
+                    submap, lidar_kfs[cur_id].scan_imu_icp, seed_R, seed_t,
+                    fine_trans_gate, rot_gate, cur_refl);
                 // Enforce total displacement gate relative to original odometry init_R/init_t.
                 if (res.accepted) {
                     const double tot_t = (res.t_target_from_src - init_t).norm();
@@ -374,18 +465,41 @@ namespace lfs::slam::lidar {
         std::vector<Eigen::Vector3d>& p_list,
         const std::vector<PoseGraphEdge>& edges,
         const std::vector<Eigen::Vector3d>& gravity_body_down,
-        const std::vector<uint8_t>* has_gravity_obs) {
+        const std::vector<uint8_t>* has_gravity_obs,
+        const std::vector<GnssPriorFactor>* gnss_priors) {
         const size_t N = R_list.size();
         if (N < 3 || edges.empty())
             return;
         const int dim = int(6 * N);
+
+        size_t valid_gnss_count = 0;
+        bool any_gnss_vertical = false;
+        if (gnss_priors != nullptr) {
+            for (const auto& g : *gnss_priors) {
+                if (g.kf_id < N && g.sigma_h_m > 0.0 && g.p_world_target.allFinite() &&
+                    g.R_enu_from_world.allFinite()) {
+                    ++valid_gnss_count;
+                    if (g.use_vertical && g.sigma_v_m > 0.0)
+                        any_gnss_vertical = true;
+                }
+            }
+        }
+        bool any_gravity_obs = false;
+        for (size_t i = 0; i < N; ++i) {
+            if (has_gravity_obs && (i >= has_gravity_obs->size() || (*has_gravity_obs)[i] == 0))
+                continue;
+            if (i < gravity_body_down.size() && gravity_body_down[i].squaredNorm() >= 0.5) {
+                any_gravity_obs = true;
+                break;
+            }
+        }
 
         for (int iter = 0; iter < 35; ++iter) {
             // Graduated non-convexity Cauchy scale: lets valid meter-scale loops pull the graph
             // together in early iterations before tightening to reject inconsistent outliers.
             const double loop_cauchy = (iter < 8) ? 1e6 : ((iter < 16) ? 2500.0 : ((iter < 24) ? 100.0 : 25.0));
             std::vector<Eigen::Triplet<double>> triplets;
-            triplets.reserve(edges.size() * 144 + N * 36);
+            triplets.reserve(edges.size() * 144 + N * 36 + valid_gnss_count * 9);
             Eigen::VectorXd b = Eigen::VectorXd::Zero(dim);
 
             auto addBlock = [&](const int bi, const int bj, const Eigen::Matrix<double, 6, 6>& M) {
@@ -395,12 +509,26 @@ namespace lfs::slam::lidar {
                             triplets.emplace_back(bi + r, bj + c, M(r, c));
             };
 
-            // Anchor keyframe 0 tightly.
-            for (int k = 0; k < 6; ++k)
-                triplets.emplace_back(k, k, 1e9);
+            if (valid_gnss_count < 3) {
+                // Anchor keyframe 0 tightly when no absolute RTK position gauge is active.
+                for (int k = 0; k < 6; ++k)
+                    triplets.emplace_back(k, k, 1e9);
+            } else {
+                // RTK position priors constrain global translation and yaw; keep minimal gauge anchors
+                // only for any unconstrained DOFs (vertical if 2D-only, roll/pitch if no gravity obs).
+                if (!any_gravity_obs) {
+                    triplets.emplace_back(0, 0, 1e6);
+                    triplets.emplace_back(1, 1, 1e6);
+                }
+                if (!any_gnss_vertical)
+                    triplets.emplace_back(5, 5, 1e9);
+                for (int k = 0; k < 6; ++k)
+                    triplets.emplace_back(k, k, 1e-3);
+            }
 
-            // Gravity tilt anchor preserving Z-up leveling only on keyframes with calm IMU gravity.
-            for (size_t i = 1; i < N; ++i) {
+            // Gravity tilt anchor preserving Z-up leveling on keyframes with calm IMU gravity.
+            const size_t grav_start = (valid_gnss_count < 3) ? 1 : 0;
+            for (size_t i = grav_start; i < N; ++i) {
                 if (has_gravity_obs && (i >= has_gravity_obs->size() || (*has_gravity_obs)[i] == 0))
                     continue;
                 if (i >= gravity_body_down.size() || gravity_body_down[i].squaredNorm() < 0.5)
@@ -417,6 +545,43 @@ namespace lfs::slam::lidar {
                     for (int c = 0; c < 3; ++c)
                         if (H_rr(r, c) != 0.0)
                             triplets.emplace_back(bi + r, bi + c, H_rr(r, c));
+                }
+            }
+
+            // Optional RTK GNSS position priors with ENU-rotated diagonal information and Huber reweighting.
+            if (gnss_priors != nullptr && valid_gnss_count > 0) {
+                constexpr double kGnssHuberChi = 3.0;
+                for (const auto& g : *gnss_priors) {
+                    if (g.kf_id >= N || !(g.sigma_h_m > 0.0) || !g.p_world_target.allFinite() ||
+                        !g.R_enu_from_world.allFinite()) {
+                        continue;
+                    }
+                    const double sh = std::max(0.02, g.sigma_h_m);
+                    const double sv = std::max(0.05, g.sigma_v_m);
+                    const double wh = 1.0 / (sh * sh);
+                    const double wv = (g.use_vertical && g.sigma_v_m > 0.0) ? (1.0 / (sv * sv)) : 0.0;
+                    const Eigen::Vector3d err_w = p_list[g.kf_id] - g.p_world_target;
+                    const Eigen::Vector3d err_enu = g.R_enu_from_world * err_w;
+                    const double chi2 =
+                        wh * (err_enu.x() * err_enu.x() + err_enu.y() * err_enu.y()) +
+                        wv * (err_enu.z() * err_enu.z());
+                    const double chi = std::sqrt(std::max(0.0, chi2));
+                    const double w_huber = (chi <= kGnssHuberChi) ? 1.0 : (kGnssHuberChi / chi);
+
+                    Eigen::Matrix3d W_enu = Eigen::Matrix3d::Zero();
+                    W_enu(0, 0) = wh * w_huber;
+                    W_enu(1, 1) = wh * w_huber;
+                    W_enu(2, 2) = wv * w_huber;
+                    const Eigen::Matrix3d H_pp = g.R_enu_from_world.transpose() * W_enu * g.R_enu_from_world;
+                    const Eigen::Vector3d g_p = H_pp * err_w;
+                    const int bp = int(6 * g.kf_id + 3);
+                    for (int r = 0; r < 3; ++r) {
+                        b(bp + r) += g_p(r);
+                        for (int c = 0; c < 3; ++c) {
+                            if (H_pp(r, c) != 0.0)
+                                triplets.emplace_back(bp + r, bp + c, H_pp(r, c));
+                        }
+                    }
                 }
             }
 
@@ -620,17 +785,20 @@ namespace lfs::slam::lidar {
         const std::vector<Eigen::Vector3d>& scan_imu,
         const Eigen::Matrix3d& scan_R_WI,
         const Eigen::Vector3d& scan_p_WI,
-        const uint64_t scan_t_ns) {
+        const uint64_t scan_t_ns,
+        const std::vector<uint8_t>* scan_reflectivity) {
         if (!active_ || scan_imu.empty())
             return;
         if (scan_t_ns > last_scan_t_ns_)
             last_scan_t_ns_ = scan_t_ns;
 
+        const bool has_refl = (scan_reflectivity != nullptr && scan_reflectivity->size() == scan_imu.size());
         const Eigen::Matrix3d R_kf_scan = kf_R_WI_.transpose() * scan_R_WI;
         const Eigen::Vector3d t_kf_scan = kf_R_WI_.transpose() * (scan_p_WI - kf_p_WI_);
         const double far_r2_thresh = far_preserve_range_m_ * far_preserve_range_m_;
 
-        for (const auto& pb : scan_imu) {
+        for (size_t i = 0; i < scan_imu.size(); ++i) {
+            const auto& pb = scan_imu[i];
             if (!pb.allFinite())
                 continue;
             const double r2 = pb.squaredNorm();
@@ -659,6 +827,10 @@ namespace lfs::slam::lidar {
             const float range_f = static_cast<float>(range);
             if (range_f < v.min_range)
                 v.min_range = range_f;
+            if (has_refl) {
+                v.refl_sum += static_cast<float>((*scan_reflectivity)[i]);
+                ++v.refl_count;
+            }
             ++v.count;
         }
     }
@@ -689,13 +861,32 @@ namespace lfs::slam::lidar {
             }
         }
 
+        bool any_refl = false;
+        for (const auto& v : near_voxels_) {
+            if (v.refl_count > 0u) {
+                any_refl = true;
+                break;
+            }
+        }
+        if (!any_refl) {
+            for (const auto& v : far_voxels_) {
+                if (v.refl_count > 0u) {
+                    any_refl = true;
+                    break;
+                }
+            }
+        }
+
         const size_t total_keep = keep_far + keep_near;
         kf.scan_imu_dense.clear();
         kf.scan_imu_nrm.clear();
         kf.scan_imu_is_far.clear();
+        kf.scan_imu_dense_refl.clear();
         kf.scan_imu_dense.reserve(total_keep);
         kf.scan_imu_nrm.resize(total_keep);
         kf.scan_imu_is_far.reserve(total_keep);
+        if (any_refl)
+            kf.scan_imu_dense_refl.reserve(total_keep);
 
         auto pushVoxel = [&](const LocalVoxel& v, const uint8_t is_far_flag) {
             const float inv_c = 1.0f / static_cast<float>(std::max<uint32_t>(1, v.count));
@@ -703,6 +894,14 @@ namespace lfs::slam::lidar {
             const size_t out_i = kf.scan_imu_dense.size();
             kf.scan_imu_dense.push_back(p_kf);
             kf.scan_imu_is_far.push_back(is_far_flag);
+            if (any_refl) {
+                const uint8_t r_u8 =
+                    v.refl_count > 0u
+                        ? static_cast<uint8_t>(std::clamp<long>(
+                              std::lround(double(v.refl_sum) / double(v.refl_count)), 0L, 255L))
+                        : 0u;
+                kf.scan_imu_dense_refl.push_back(r_u8);
+            }
             kf.scan_imu_nrm[out_i] =
                 v.view_sum.squaredNorm() > 1e-8f
                     ? Eigen::Vector3f(v.view_sum.normalized())

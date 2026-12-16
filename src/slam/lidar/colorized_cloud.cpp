@@ -260,12 +260,22 @@ namespace lfs::slam::lidar {
         }
 
         template <typename MapT>
+        [[nodiscard]] bool hasAnyReflectivity(const MapT& voxels) noexcept {
+            for (const auto& [_, v] : voxels) {
+                if (v.refl_count > 0u)
+                    return true;
+            }
+            return false;
+        }
+
+        template <typename MapT>
         void appendVoxelMap(
             const MapT& voxels,
             const Eigen::Matrix3f& R_dw_f,
             float* pp,
             float* cp,
             float* np,
+            float* rp,
             size_t& idx,
             const std::unordered_map<uint64_t, uint32_t, VoxelKeyHash>* coarse_counts = nullptr,
             const uint32_t min_coarse_hits = 3u) {
@@ -290,6 +300,10 @@ namespace lfs::slam::lidar {
                 np[3 * idx + 0] = nrm.x();
                 np[3 * idx + 1] = nrm.y();
                 np[3 * idx + 2] = nrm.z();
+                if (rp != nullptr) {
+                    const float mean_r = v.refl_count > 0u ? (v.refl_sum / float(v.refl_count)) : 0.0f;
+                    rp[idx] = std::clamp(mean_r * (1.0f / 255.0f), 0.0f, 1.0f);
+                }
                 ++idx;
             }
         }
@@ -329,6 +343,7 @@ namespace lfs::slam::lidar {
             core::Tensor&& pts,
             core::Tensor&& cols,
             core::Tensor&& nrms,
+            core::Tensor&& refls,
             const size_t n,
             Snapshot& state) {
             const float* pp = pts.ptr<float>();
@@ -354,6 +369,7 @@ namespace lfs::slam::lidar {
             state.depth_points = std::move(pts);
             state.depth_colors = std::move(cols);
             state.depth_normals = std::move(nrms);
+            state.depth_reflectivity = std::move(refls);
             state.depth_point_count = n;
             ++state.depth_revision;
             ++state.depth_updates;
@@ -874,9 +890,14 @@ namespace lfs::slam::lidar {
         auto pts = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::Float32);
         auto cols = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::Float32);
         auto nrms = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::Float32);
+        const bool emit_refl = hasAnyReflectivity(dense_voxels);
+        core::Tensor refls = emit_refl
+                                 ? core::Tensor::empty({n}, core::Device::CPU, core::DataType::Float32)
+                                 : core::Tensor{};
         size_t idx = 0;
-        appendVoxelMap(dense_voxels, R_DW.cast<float>(), pts.ptr<float>(), cols.ptr<float>(), nrms.ptr<float>(), idx);
-        finalizeSnapshotCloud(std::move(pts), std::move(cols), std::move(nrms), n, state);
+        appendVoxelMap(dense_voxels, R_DW.cast<float>(), pts.ptr<float>(), cols.ptr<float>(), nrms.ptr<float>(),
+                       emit_refl ? refls.ptr<float>() : nullptr, idx);
+        finalizeSnapshotCloud(std::move(pts), std::move(cols), std::move(nrms), std::move(refls), n, state);
     }
 
     void exportVoxelCloudsToSnapshot(
@@ -918,13 +939,18 @@ namespace lfs::slam::lidar {
         auto pts = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::Float32);
         auto cols = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::Float32);
         auto nrms = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::Float32);
+        const bool emit_refl = hasAnyReflectivity(near_voxels) || hasAnyReflectivity(far_voxels);
+        core::Tensor refls = emit_refl
+                                 ? core::Tensor::empty({n}, core::Device::CPU, core::DataType::Float32)
+                                 : core::Tensor{};
+        float* rp = emit_refl ? refls.ptr<float>() : nullptr;
         const Eigen::Matrix3f R_dw_f = R_DW.cast<float>();
         size_t idx = 0;
-        appendVoxelMap(near_voxels, R_dw_f, pts.ptr<float>(), cols.ptr<float>(), nrms.ptr<float>(), idx,
+        appendVoxelMap(near_voxels, R_dw_f, pts.ptr<float>(), cols.ptr<float>(), nrms.ptr<float>(), rp, idx,
                        use_near_filter ? &near_coarse : nullptr, kMinCoarseHits);
-        appendVoxelMap(far_voxels, R_dw_f, pts.ptr<float>(), cols.ptr<float>(), nrms.ptr<float>(), idx,
+        appendVoxelMap(far_voxels, R_dw_f, pts.ptr<float>(), cols.ptr<float>(), nrms.ptr<float>(), rp, idx,
                        use_far_filter ? &far_coarse : nullptr, kMinCoarseHits);
-        finalizeSnapshotCloud(std::move(pts), std::move(cols), std::move(nrms), idx, state);
+        finalizeSnapshotCloud(std::move(pts), std::move(cols), std::move(nrms), std::move(refls), idx, state);
     }
 
 } // namespace lfs::slam::lidar

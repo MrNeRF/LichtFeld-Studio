@@ -5,6 +5,7 @@
 #include "colmap_export.hpp"
 #include "image_sequence.hpp"
 #include "lidar/colorized_cloud.hpp"
+#include "lidar/gnss_rtk.hpp"
 #include "lidar/ieskf.hpp"
 #include "lidar/lio_types.hpp"
 #include "lidar/loop_closure.hpp"
@@ -330,6 +331,9 @@ namespace lfs::slam {
 
         const auto ch_left = cap.cameras.size() > 0 ? summary.findChannelByTopic(cap.cameras[0].topic) : std::nullopt;
         const auto ch_right = cap.cameras.size() > 1 ? summary.findChannelByTopic(cap.cameras[1].topic) : std::nullopt;
+        const auto ch_rtk_nmea = summary.findChannelByTopic(cap.rtk_nmea_topic);
+        const auto ch_rtk_time = summary.findChannelByTopic(cap.rtk_time_topic);
+        const auto ch_sys_info = summary.findChannelByTopic(cap.system_info_topic);
 
         auto isFoxgloveSchema = [&](const std::optional<uint16_t> cid) {
             if (!cid)
@@ -433,6 +437,8 @@ namespace lfs::slam {
         std::vector<std::pair<size_t, size_t>> loop_pairs_found;
         std::vector<CalmImuGravitySample> calm_gravity_samples;
         calm_gravity_samples.reserve(4096);
+        TersusGnssParser gnss_parser;
+        TersusSystemInfoParser sys_info_parser;
 
         std::vector<CapturedCameraFrame> cam_frames;
         cam_frames.reserve(1400);
@@ -1168,15 +1174,23 @@ namespace lfs::slam {
 
             if (scan_reliable_for_map) {
                 const double surfel_max_r2 = params.surfel_max_range_m * params.surfel_max_range_m;
+                const bool has_reg_refl = (upd.scan_reg_reflectivity.size() == upd.scan_reg.size());
                 std::vector<Eigen::Vector3d> world_reg;
+                std::vector<uint8_t> world_refl;
                 world_reg.reserve(upd.scan_reg.size());
-                for (const auto& pb : upd.scan_reg) {
-                    if (pb.squaredNorm() <= surfel_max_r2)
+                if (has_reg_refl)
+                    world_refl.reserve(upd.scan_reg.size());
+                for (size_t i = 0; i < upd.scan_reg.size(); ++i) {
+                    const auto& pb = upd.scan_reg[i];
+                    if (pb.squaredNorm() <= surfel_max_r2) {
                         world_reg.push_back(nav.R * pb + nav.p);
+                        if (has_reg_refl)
+                            world_refl.push_back(upd.scan_reg_reflectivity[i]);
+                    }
                 }
                 if (!world_reg.empty())
                     ++seeded_map_scans;
-                surfel_map.insert(world_reg);
+                surfel_map.insert(world_reg, has_reg_refl ? &world_refl : nullptr);
                 surfel_map.finalizePlanes();
                 surfel_map.evictIfNeeded(nav.p);
             }
@@ -1238,7 +1252,12 @@ namespace lfs::slam {
                     kf.gravity_body_down.setZero();
                     kf.has_gravity_obs = false;
                 }
-                kf.scan_imu_icp = voxelDownsample(upd.deskewed_imu, params.keyframe_icp_voxel_m);
+                {
+                    auto icp_ds = voxelDownsampleWithReflectivity(
+                        upd.deskewed_imu, upd.deskewed_reflectivity, params.keyframe_icp_voxel_m);
+                    kf.scan_imu_icp = std::move(icp_ds.points);
+                    kf.scan_imu_icp_refl = std::move(icp_ds.reflectivity);
+                }
 
                 if (!lidar_kfs.empty()) {
                     const auto& prev = lidar_kfs.back();
@@ -1290,8 +1309,11 @@ namespace lfs::slam {
             // Accumulate every deskewed 10 Hz scan into the active keyframe's local IMU frame so
             // intermediate scans preserve sparse 12-65 m background returns while rigidly warping
             // with kf.R_WI / kf.p_WI after loop closure + 6-DOF pose graph optimization.
-            if (scan_reliable_for_map && !lidar_kfs.empty())
-                active_kf_acc.accumulate(upd.deskewed_imu, nav.R, nav.p, scan_end_ns);
+            if (scan_reliable_for_map && !lidar_kfs.empty()) {
+                active_kf_acc.accumulate(
+                    upd.deskewed_imu, nav.R, nav.p, scan_end_ns,
+                    upd.deskewed_reflectivity.size() == upd.deskewed_imu.size() ? &upd.deskewed_reflectivity : nullptr);
+            }
 
             ++scans_processed;
             const double scan_ms = std::chrono::duration<double, std::milli>(Clock::now() - scan_wall_start).count();
@@ -1337,6 +1359,12 @@ namespace lfs::slam {
             wanted.push_back(*ch_left);
         if (ch_right)
             wanted.push_back(*ch_right);
+        if (ch_rtk_nmea)
+            wanted.push_back(*ch_rtk_nmea);
+        if (ch_rtk_time)
+            wanted.push_back(*ch_rtk_time);
+        if (ch_sys_info)
+            wanted.push_back(*ch_sys_info);
 
         streamMcapMessages(
             cap.mcap_path, summary, wanted,
@@ -1389,6 +1417,18 @@ namespace lfs::slam {
                         pending_cam_bytes += img.data.size();
                         pending_cams.push_back({lens, src_frame_idx, msg.log_time_ns, std::move(img)});
                     }
+                } else if (ch_rtk_nmea && msg.channel_id == *ch_rtk_nmea) {
+                    std::string text;
+                    if (decodeRos1String(msg.data, text))
+                        gnss_parser.feedNmea(text, msg.log_time_ns);
+                } else if (ch_rtk_time && msg.channel_id == *ch_rtk_time) {
+                    std::string text;
+                    if (decodeRos1String(msg.data, text))
+                        gnss_parser.feedRtkTime(text, msg.log_time_ns);
+                } else if (ch_sys_info && msg.channel_id == *ch_sys_info) {
+                    std::string text;
+                    if (decodeRos1String(msg.data, text))
+                        sys_info_parser.feedJson(text, msg.log_time_ns);
                 }
                 if (active_range.out_time > 0.0 && imu_initialized && msg.log_time_ns > first_ts_ns) {
                     const double rel_msg_t = double(msg.log_time_ns - first_ts_ns) * 1e-9;
@@ -1462,6 +1502,27 @@ namespace lfs::slam {
             grav.applied) {
             LOG_INFO("Global gravity leveling (pre-loop): {:.2f} deg ({} calm IMU windows)",
                      grav.tilt_deg, grav.samples_used);
+        }
+
+        // Finalize /system_info telemetry and /rtk/nmea + /rtk/time GNSS epochs.
+        state.rig_telemetry = sys_info_parser.summary();
+        if (state.rig_telemetry.available) {
+            LOG_INFO("Tersus /system_info telemetry: {} msgs, model='{}', time_sync_ok={} (false={}), "
+                     "temp=[{:.1f},{:.1f}] C, rtk_max_sats={}, rtcm={}",
+                     state.rig_telemetry.message_count, state.rig_telemetry.lidar_model,
+                     state.rig_telemetry.lidar_time_sync_all_ok, state.rig_telemetry.lidar_time_sync_false_count,
+                     state.rig_telemetry.lidar_temp_min_c, state.rig_telemetry.lidar_temp_max_c,
+                     state.rig_telemetry.rtk_max_sats, state.rig_telemetry.rtk_rtcm_ever_received);
+            for (const auto& warn : state.rig_telemetry.warnings)
+                LOG_WARN("Tersus telemetry warning: {}", warn);
+        }
+
+        GnssParserStats gnss_stats;
+        const auto gnss_epochs = gnss_parser.finalize(&gnss_stats);
+        const auto rtk_priors = buildRtkPoseGraphFactors(lidar_kfs, gnss_epochs);
+        if (!gnss_epochs.empty()) {
+            LOG_INFO("Tersus GNSS parsed: {} GGA epochs ({} GST paired, {} time syncs), RTK PGO factors={}",
+                     gnss_epochs.size(), gnss_stats.gst_paired, gnss_stats.valid_time_syncs, rtk_priors.size());
         }
 
         // Stage 3: Iterative multi-pass global loop zipper + 6-DOF GNC pose graph optimization + outlier pruning.
@@ -1574,10 +1635,11 @@ namespace lfs::slam {
             return;
         }
 
-        if (!loop_pairs_found.empty()) {
+        if (!loop_pairs_found.empty() || !rtk_priors.empty()) {
             state.phase = SlamPhase::LoopClosure;
             state.state = "Loop optimization";
-            state.message = std::format("Optimizing 6-DOF pose graph ({} loop closures)", loop_pairs_found.size());
+            state.message = std::format("Optimizing 6-DOF pose graph ({} loop closures, {} RTK priors)",
+                                        loop_pairs_found.size(), rtk_priors.size());
             publish(state);
 
             std::vector<Eigen::Matrix3d> R_orig(lidar_kfs.size()), R_opt(lidar_kfs.size());
@@ -1591,11 +1653,12 @@ namespace lfs::slam {
                 has_grav[i] = lidar_kfs[i].has_gravity_obs ? 1 : 0;
             }
 
+            const std::vector<GnssPriorFactor>* gnss_prior_ptr = rtk_priors.empty() ? nullptr : &rtk_priors;
             constexpr int kMaxZipperPasses = 5;
             double max_pg_corr = 0.0;
             for (int pass = 1; pass <= kMaxZipperPasses && !stop.stop_requested(); ++pass) {
                 const std::vector<Eigen::Vector3d> p_before = p_opt;
-                optimizePoseGraph(R_opt, p_opt, pg_edges, grav_b, &has_grav);
+                optimizePoseGraph(R_opt, p_opt, pg_edges, grav_b, &has_grav, gnss_prior_ptr);
 
                 double pass_corr = 0.0;
                 max_pg_corr = 0.0;
@@ -1612,13 +1675,13 @@ namespace lfs::slam {
                 const size_t added_next = runGlobalLoopSweep(pass + 1, &p_before);
                 if (added_next == 0)
                     break;
-                state.message = std::format("Re-optimizing 6-DOF pose graph ({} loop closures, pass {})",
-                                            loop_pairs_found.size(), pass + 1);
+                state.message = std::format("Re-optimizing 6-DOF pose graph ({} loop closures, {} RTK priors, pass {})",
+                                            loop_pairs_found.size(), rtk_priors.size(), pass + 1);
                 publish(state);
             }
 
             // Prune any loop edge strongly inconsistent with global pose-graph consensus and re-solve cleanly.
-            if (!stop.stop_requested()) {
+            if (!stop.stop_requested() && !loop_pairs_found.empty()) {
                 const size_t pruned = pruneInconsistentLoopEdges(R_opt, p_opt, pg_edges, 0.35, 0.08);
                 if (pruned > 0) {
                     LOG_WARN("Pruned {} inconsistent LiDAR loop edges after PGO; re-solving cleanly", pruned);
@@ -1641,7 +1704,7 @@ namespace lfs::slam {
                     state.loop_closures = loop_pairs_found.size();
                     R_opt = R_orig;
                     p_opt = p_orig;
-                    optimizePoseGraph(R_opt, p_opt, pg_edges, grav_b, &has_grav);
+                    optimizePoseGraph(R_opt, p_opt, pg_edges, grav_b, &has_grav, gnss_prior_ptr);
                     max_pg_corr = 0.0;
                     for (size_t i = 0; i < lidar_kfs.size(); ++i) {
                         max_pg_corr = std::max(max_pg_corr, (p_opt[i] - p_orig[i]).norm());
@@ -1651,8 +1714,8 @@ namespace lfs::slam {
                 }
             }
 
-            LOG_INFO("Pose graph converged: {} KFs, {} loop edges, max correction {:.3f} m",
-                     lidar_kfs.size(), loop_pairs_found.size(), max_pg_corr);
+            LOG_INFO("Pose graph converged: {} KFs, {} loop edges, {} RTK priors, max correction {:.3f} m",
+                     lidar_kfs.size(), loop_pairs_found.size(), rtk_priors.size(), max_pg_corr);
 
             for (auto& tp : continuous_poses) {
                 warpPoseWithKeyframeCorrections(lidar_kfs, R_orig, p_orig, R_opt, p_opt, tp.t_ns, tp.R, tp.p);
@@ -1692,6 +1755,20 @@ namespace lfs::slam {
                 }
                 ++state.pose_revision;
                 publish(state);
+            }
+        }
+
+        // Compute georeferencing anchor (populated even for single-point GNSS when RTK PGO is gated off).
+        if (!gnss_epochs.empty()) {
+            state.geo_reference = buildGeoReferenceInfo(lidar_kfs, gnss_epochs, !rtk_priors.empty(), rtk_priors.size());
+            if (state.geo_reference.valid) {
+                LOG_INFO("Georeferencing anchor ready: origin=({:.6f}, {:.6f}, {:.2f} m), max_fix_q={}, "
+                         "rtk_fixed={:.1f}%, med_hrms={:.3f} m, align_res={:.3f} m, rtk_pgo={} ({} factors)",
+                         state.geo_reference.origin_lat_deg, state.geo_reference.origin_lon_deg,
+                         state.geo_reference.origin_alt_m, state.geo_reference.max_fix_quality,
+                         100.0 * state.geo_reference.rtk_fixed_fraction, state.geo_reference.median_hrms_m,
+                         state.geo_reference.alignment_residual_m, state.geo_reference.rtk_pgo_applied,
+                         state.geo_reference.rtk_factors_used);
             }
         }
 
@@ -1750,7 +1827,11 @@ namespace lfs::slam {
                 wpts.reserve(kf.scan_imu_icp.size());
                 for (const auto& pt : kf.scan_imu_icp)
                     wpts.push_back(kf.R_WI * pt + kf.p_WI);
-                global_ba_surfels.insert(wpts);
+                const auto* kf_refl = (!kf.scan_imu_icp_refl.empty() &&
+                                       kf.scan_imu_icp_refl.size() == wpts.size())
+                                          ? &kf.scan_imu_icp_refl
+                                          : nullptr;
+                global_ba_surfels.insert(wpts, kf_refl);
             }
             global_ba_surfels.finalizePlanes();
 
@@ -1816,6 +1897,10 @@ namespace lfs::slam {
 
                     state.final_ba_attempted = true;
                     state.final_ba_applied = true;
+                    if (!gnss_epochs.empty()) {
+                        state.geo_reference =
+                            buildGeoReferenceInfo(lidar_kfs, gnss_epochs, !rtk_priors.empty(), rtk_priors.size());
+                    }
                     state.image_rmse = ba_stats.reproj_after_rmse_px;
                     state.reprojection_median_px = ba_stats.reproj_after_median_px;
                     state.rmse = ba_stats.reproj_after_median_px;
@@ -2030,6 +2115,10 @@ namespace lfs::slam {
                     auto& v = vit->second;
                     v.pos_sum += pw.cast<float>();
                     v.nrm_sum += nw;
+                    if (i < kf.scan_imu_dense_refl.size()) {
+                        v.refl_sum += static_cast<float>(kf.scan_imu_dense_refl[i]);
+                        ++v.refl_count;
+                    }
                     ++v.count;
                 }
             }
@@ -2065,6 +2154,10 @@ namespace lfs::slam {
                     auto& v = vit->second;
                     v.pos_sum += pw.cast<float>();
                     v.nrm_sum += nw;
+                    if (i < kf.scan_imu_dense_refl.size()) {
+                        v.refl_sum += static_cast<float>(kf.scan_imu_dense_refl[i]);
+                        ++v.refl_count;
+                    }
                     ++v.count;
                 }
             }
@@ -2095,6 +2188,10 @@ namespace lfs::slam {
                         auto& v = final_near.emplace(key, ColorVoxel{}).first->second;
                         v.pos_sum += pw.cast<float>();
                         v.nrm_sum += nw;
+                        if (i < kf.scan_imu_dense_refl.size()) {
+                            v.refl_sum += static_cast<float>(kf.scan_imu_dense_refl[i]);
+                            ++v.refl_count;
+                        }
                         ++v.count;
                     }
                 }

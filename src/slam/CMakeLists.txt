@@ -25,6 +25,7 @@ add_library(lfs_slam STATIC
     lidar/voxel_surfel_map.cpp
     lidar/ieskf.cpp
     lidar/loop_closure.cpp
+    lidar/gnss_rtk.cpp
     lidar/colorized_cloud.cpp
     lidar/visual_lidar_refinement.cpp
     lidar_inertial_slam.cpp

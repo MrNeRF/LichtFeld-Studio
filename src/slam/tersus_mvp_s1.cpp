@@ -3,9 +3,11 @@
 #include "tersus_mvp_s1.hpp"
 
 #include "engine/geometry.hpp"
+#include "lidar/gnss_rtk.hpp"
 
 #include <Eigen/LU>
 #include <Eigen/SVD>
+#include <core/logger.hpp>
 #include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
 #include <io/tersus_capture_io.hpp>
@@ -315,6 +317,10 @@ namespace lfs::slam {
         if (!ch_lidar)
             ch_lidar = summary.findChannelBySchemaSuffix("/CustomMsg");
 
+        const auto ch_rtk_nmea = summary.findChannelByTopic(cap.rtk_nmea_topic);
+        const auto ch_rtk_time = summary.findChannelByTopic(cap.rtk_time_topic);
+        const auto ch_sys_info = summary.findChannelByTopic(cap.system_info_topic);
+
         if (ch_imu)
             requireRos1Encoding(summary, *ch_imu, "IMU");
         if (ch_lidar)
@@ -322,10 +328,65 @@ namespace lfs::slam {
 
         const uint64_t imu_count = ch_imu ? summary.channelMessageCount(*ch_imu) : 0;
         const uint64_t lidar_count = ch_lidar ? summary.channelMessageCount(*ch_lidar) : 0;
+        const uint64_t rtk_nmea_count = ch_rtk_nmea ? summary.channelMessageCount(*ch_rtk_nmea) : 0;
+        const uint64_t rtk_time_count = ch_rtk_time ? summary.channelMessageCount(*ch_rtk_time) : 0;
+        const uint64_t sys_info_count = ch_sys_info ? summary.channelMessageCount(*ch_sys_info) : 0;
         const bool has_stats = !summary.channel_message_counts.empty();
         const bool has_imu = ch_imu.has_value() && (!has_stats || imu_count > 0);
         const bool has_lidar = ch_lidar.has_value() && (!has_stats || lidar_count > 0);
+        const bool has_gnss = ch_rtk_nmea.has_value() && (!has_stats || rtk_nmea_count > 0);
+        const bool has_system_info = ch_sys_info.has_value() && (!has_stats || sys_info_count > 0);
         const bool ready = has_lidar && has_imu && !cap.cameras.empty();
+
+        RigSystemTelemetry sys_telemetry;
+        if (has_system_info && !summary.chunks.empty()) {
+            try {
+                lidar::TersusSystemInfoParser sys_parser;
+                uint64_t total_chunk_bytes = 0;
+                bool all_uncompressed_indexed = true;
+                for (const auto& ci : summary.chunks) {
+                    total_chunk_bytes += ci.chunk_length;
+                    if (!ci.compression.empty() || ci.message_index_offsets.empty())
+                        all_uncompressed_indexed = false;
+                }
+                constexpr uint64_t kFullReadCapBytes = 32ULL * 1024ULL * 1024ULL;
+                if (total_chunk_bytes <= kFullReadCapBytes) {
+                    streamMcapMessages(
+                        cap.mcap_path, summary, {*ch_sys_info},
+                        [&](const McapMessageView& msg) {
+                            std::string text;
+                            if (decodeRos1String(msg.data, text))
+                                sys_parser.feedJson(text, msg.log_time_ns);
+                            return !stop.stop_requested();
+                        },
+                        stop);
+                } else if (all_uncompressed_indexed) {
+                    const auto idx = buildMcapChannelIndex(cap.mcap_path, summary, *ch_sys_info);
+                    if (!idx.entries.empty()) {
+                        McapRandomReader reader(cap.mcap_path, summary);
+                        constexpr size_t kMaxSamples = 32;
+                        const size_t n = idx.entries.size();
+                        const size_t step = std::max<size_t>(1, n / kMaxSamples);
+                        std::vector<uint8_t> payload;
+                        auto sampleAt = [&](const size_t pos) {
+                            uint64_t lt = idx.entries[pos].log_time_ns;
+                            if (reader.readMessagePayload(idx.entries[pos], payload, &lt)) {
+                                std::string text;
+                                if (decodeRos1String(payload, text))
+                                    sys_parser.feedJson(text, lt);
+                            }
+                        };
+                        for (size_t pos = 0; pos < n && !stop.stop_requested(); pos += step)
+                            sampleAt(pos);
+                        if (!stop.stop_requested() && (n - 1) % step != 0)
+                            sampleAt(n - 1);
+                    }
+                }
+                sys_telemetry = sys_parser.summary();
+            } catch (const std::exception& err) {
+                LOG_WARN("Failed to sample Tersus /system_info telemetry: {}", err.what());
+            }
+        }
 
         const io::TersusMetadataYaml yaml_meta =
             !cap.metadata_yaml_path.empty() ? io::loadTersusMetadataYaml(cap.metadata_yaml_path) : io::TersusMetadataYaml{};
@@ -334,6 +395,17 @@ namespace lfs::slam {
         json at_rest_json = json::array();
         for (const auto& [t0, t1] : odom.at_rest_spans)
             at_rest_json.push_back({t0, t1});
+        json ctrl_pts_json = json::array();
+        for (const auto& cp : odom.control_points) {
+            ctrl_pts_json.push_back({
+                {"ctrl_pt_idx", cp.ctrl_pt_idx},
+                {"start_time_s", cp.start_time_s},
+                {"end_time_s", cp.end_time_s},
+                {"sample_count", cp.sample_count},
+                {"pos_world", cp.pos_world},
+                {"pos_dataset", cp.pos_dataset},
+            });
+        }
 
         RecordingMetadata meta;
         meta.source = cap.root_dir;
@@ -358,11 +430,21 @@ namespace lfs::slam {
             {"odometry_path", cap.odometry_path.empty() ? std::string{} : core::path_to_utf8(cap.odometry_path)},
             {"path_length_m", odom.path_length_m},
             {"at_rest_spans", std::move(at_rest_json)},
+            {"rtk_ppk_fixed_samples", odom.rtk_ppk_fixed_samples},
+            {"control_point_count", odom.control_points.size()},
+            {"control_points", std::move(ctrl_pts_json)},
             {"folder_bytes", computeFolderBytes(cap.root_dir)},
             {"has_lidar", has_lidar},
             {"has_imu", has_imu},
+            {"has_gnss", has_gnss},
+            {"has_system_info", has_system_info},
             {"lidar_scans", lidar_count},
             {"imu_samples", imu_count},
+            {"rtk_nmea_messages", rtk_nmea_count},
+            {"rtk_time_messages", rtk_time_count},
+            {"system_info_messages", sys_info_count},
+            {"system_info", lidar::systemTelemetryToJson(sys_telemetry)},
+            {"warnings", sys_telemetry.warnings},
             {"duration_seconds", duration},
             {"video_tracks", json::array()},
             {"auxiliary_video_tracks", json::array()},
