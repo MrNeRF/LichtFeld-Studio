@@ -321,14 +321,24 @@ namespace lfs::vis::gui {
         if (last_sample != std::chrono::steady_clock::time_point{} &&
             now - last_sample < std::chrono::milliseconds(500))
             return cachedGpuMemory();
+        static int cached_cuda_device = -1;
+        static std::string cached_device_name;
+        static size_t cached_physical_total = 0;
         std::string device_name;
         size_t physical_total = 0;
         int cuda_device = 0;
         if (cudaGetDevice(&cuda_device) == cudaSuccess) {
-            cudaDeviceProp prop{};
-            if (cudaGetDeviceProperties(&prop, cuda_device) == cudaSuccess) {
-                device_name = shortenGpuDeviceName(prop.name);
-                physical_total = prop.totalGlobalMem;
+            if (cuda_device != cached_cuda_device) {
+                cudaDeviceProp prop{};
+                if (cudaGetDeviceProperties(&prop, cuda_device) == cudaSuccess) {
+                    cached_cuda_device = cuda_device;
+                    cached_device_name = shortenGpuDeviceName(prop.name);
+                    cached_physical_total = prop.totalGlobalMem;
+                }
+            }
+            if (cuda_device == cached_cuda_device) {
+                device_name = cached_device_name;
+                physical_total = cached_physical_total;
             }
         }
 

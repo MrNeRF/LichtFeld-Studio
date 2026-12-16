@@ -521,6 +521,41 @@ TEST(UndistortResampling, MatchesEightByEightOracle) {
     EXPECT_LE(hf_ratio, 1.10);
 }
 
+TEST(UndistortResampling, BarrelDistortedSingleViewMatchesOracleAtFullScale) {
+    const auto native = compute_undistort_params(
+        100.0f, 100.0f, 96.0f, 54.0f, 192, 108,
+        Tensor::from_vector({-0.24f, 0.06f}, {2}, Device::CPU),
+        Tensor::from_vector({0.0f, 0.0f}, {2}, Device::CPU),
+        CameraModelType::PINHOLE, 0.0f);
+    const auto params = prepare_undistort_params(native, 192, 108, 1, 0);
+
+    std::vector<float> source(static_cast<size_t>(params.src_width) * params.src_height);
+    for (int y = 0; y < params.src_height; ++y) {
+        for (int x = 0; x < params.src_width; ++x) {
+            const float value = 0.5f + 0.22f * std::sin(2.0f * std::numbers::pi_v<float> * 0.16f * x) +
+                                0.17f * std::cos(2.0f * std::numbers::pi_v<float> * 0.13f * y);
+            source[static_cast<size_t>(y) * params.src_width + x] = std::clamp(value, 0.0f, 1.0f);
+        }
+    }
+    const auto reference = oracle_undistort_lanczos3_8x8(source, params);
+    const auto input = Tensor::from_vector(
+        source, {1, static_cast<size_t>(params.src_height), static_cast<size_t>(params.src_width)},
+        Device::CUDA);
+    const auto output = undistort_image(input, params, nullptr).cpu().contiguous();
+    const float* const actual = output.ptr<float>();
+    double squared_error = 0.0;
+    for (size_t i = 0; i < reference.size(); ++i) {
+        const double difference = static_cast<double>(actual[i]) - reference[i];
+        squared_error += difference * difference;
+    }
+    const double psnr = -10.0 * std::log10(squared_error / static_cast<double>(reference.size()));
+    const double hf_ratio = laplacian_energy(actual, params.dst_width, params.dst_height) /
+                            laplacian_energy(reference.data(), params.dst_width, params.dst_height);
+    EXPECT_GE(psnr, 58.0);
+    EXPECT_GE(hf_ratio, 0.95);
+    EXPECT_LE(hf_ratio, 1.10);
+}
+
 TEST(UndistortResampling, PreservesConstantWithDistortionAndBorderRenormalization) {
     const auto native = compute_undistort_params(
         62.5f, 62.5f, 32.0f, 20.0f, 64, 40,

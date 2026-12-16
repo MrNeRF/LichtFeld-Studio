@@ -1172,7 +1172,7 @@ namespace lfs::training::kernels {
             const uint8_t* __restrict__ fg_bwd,
             const float* __restrict__ rendered_alpha,
             const float* __restrict__ rendered_depth,
-            const float3 cam_center,
+            const float* __restrict__ cam_center,
             const float3 cap_center,
             const float min_cap_radius2,
             const float3 up_axis,
@@ -1180,8 +1180,11 @@ namespace lfs::training::kernels {
             uint32_t* __restrict__ sky_cnt,
             uint32_t* __restrict__ fg_cnt) {
             __shared__ float s_w2c[12];
+            __shared__ float s_cam_pos[3];
             if (threadIdx.x < 12)
                 s_w2c[threadIdx.x] = camera.world_to_camera[threadIdx.x];
+            if (threadIdx.x < 3)
+                s_cam_pos[threadIdx.x] = cam_center[threadIdx.x];
             __syncthreads();
 
             const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1208,9 +1211,9 @@ namespace lfs::training::kernels {
                     return;
             }
 
-            const float vx = mx - cam_center.x;
-            const float vy = my - cam_center.y;
-            const float vz = mz - cam_center.z;
+            const float vx = mx - s_cam_pos[0];
+            const float vy = my - s_cam_pos[1];
+            const float vz = mz - s_cam_pos[2];
             const float dist2 = vx * vx + vy * vy + vz * vz;
             if (!(dist2 > 0.25f))
                 return;
@@ -1345,16 +1348,19 @@ namespace lfs::training::kernels {
             const float* __restrict__ valid_mask,
             const float* __restrict__ rendered_alpha,
             const float* __restrict__ rendered_depth,
-            const float3 cam_center,
+            const float* __restrict__ cam_center,
             const float3 up_axis,
             uint32_t* __restrict__ vis_cnt,
             uint32_t* __restrict__ sky_cnt,
             uint32_t* __restrict__ fg_cnt) {
             constexpr int K = sky::num_coeffs(Degree);
             __shared__ float s_w2c[12];
+            __shared__ float s_cam_pos[3];
             __shared__ float shared_coeffs[3 * K];
             if (threadIdx.x < 12)
                 s_w2c[threadIdx.x] = camera.world_to_camera[threadIdx.x];
+            if (threadIdx.x < 3)
+                s_cam_pos[threadIdx.x] = cam_center[threadIdx.x];
             for (int t = threadIdx.x; t < 3 * K; t += blockDim.x)
                 shared_coeffs[t] = coeffs[t];
             __syncthreads();
@@ -1373,9 +1379,9 @@ namespace lfs::training::kernels {
             if (!isfinite(mx) || !isfinite(my) || !isfinite(mz))
                 return;
 
-            const float vx = mx - cam_center.x;
-            const float vy = my - cam_center.y;
-            const float vz = mz - cam_center.z;
+            const float vx = mx - s_cam_pos[0];
+            const float vy = my - s_cam_pos[1];
+            const float vz = mz - s_cam_pos[2];
             const float dist2 = vx * vx + vy * vy + vz * vz;
             if (!(dist2 > 0.25f))
                 return;
@@ -1514,7 +1520,7 @@ namespace lfs::training::kernels {
 
         using SfmEvidenceKernel = void (*)(const float*, const float*, size_t, BackgroundShCamera, const float*,
                                            SkyResidualGrid, const float*, const float*, const float*, const float*,
-                                           const float*, const float*, const float*, float3, float3,
+                                           const float*, const float*, const float*, const float*, float3,
                                            uint32_t*, uint32_t*, uint32_t*);
         constexpr SfmEvidenceKernel kSfmEvidenceKernels[] = {
             accumulate_sfm_sky_evidence_kernel<0>, accumulate_sfm_sky_evidence_kernel<1>,
@@ -1873,7 +1879,7 @@ namespace lfs::training::kernels {
         const uint8_t* fg_bwd,
         const float* rendered_alpha,
         const float* rendered_depth,
-        const float cam_center[3],
+        const float* cam_center,
         const float cap_center[3],
         const float min_cap_radius,
         const float up_axis[3],
@@ -1882,13 +1888,14 @@ namespace lfs::training::kernels {
         uint32_t* fg_cnt,
         cudaStream_t stream) {
         if (num_splats == 0 || camera.model != sky::kModelPinhole || means == nullptr || raw_opacities == nullptr ||
-            seal_depth == nullptr || fg_bwd == nullptr || vis_cnt == nullptr || sky_cnt == nullptr || fg_cnt == nullptr)
+            seal_depth == nullptr || fg_bwd == nullptr || cam_center == nullptr || vis_cnt == nullptr ||
+            sky_cnt == nullptr || fg_cnt == nullptr)
             return;
         stream = resolve_stream(stream);
         const int blocks = static_cast<int>((num_splats + kThreads - 1) / kThreads);
         accumulate_sky_floater_votes_kernel<<<blocks, kThreads, 0, stream>>>(
             means, raw_opacities, zone_flags, zone_flags_n, core_mask, core_mask_n, num_splats, camera, seal_depth,
-            fg_bwd, rendered_alpha, rendered_depth, make_float3(cam_center[0], cam_center[1], cam_center[2]),
+            fg_bwd, rendered_alpha, rendered_depth, cam_center,
             make_float3(cap_center[0], cap_center[1], cap_center[2]), min_cap_radius * min_cap_radius,
             make_float3(up_axis[0], up_axis[1], up_axis[2]), vis_cnt, sky_cnt, fg_cnt);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.sky_floater_votes");
@@ -1941,7 +1948,7 @@ namespace lfs::training::kernels {
         const float* valid_mask,
         const float* rendered_alpha,
         const float* rendered_depth,
-        const float cam_center[3],
+        const float* cam_center,
         const float up_axis[3],
         uint32_t* vis_cnt,
         uint32_t* sky_cnt,
@@ -1949,7 +1956,7 @@ namespace lfs::training::kernels {
         cudaStream_t stream) {
         if (num_splats == 0 || camera.model != sky::kModelPinhole || means == nullptr || raw_opacities == nullptr ||
             coeffs == nullptr || raw_render_chw == nullptr || corr_render_chw == nullptr || photo_chw == nullptr ||
-            vis_cnt == nullptr || sky_cnt == nullptr || fg_cnt == nullptr)
+            cam_center == nullptr || vis_cnt == nullptr || sky_cnt == nullptr || fg_cnt == nullptr)
             return;
         LFS_ASSERT_MSG(degree >= 0 && degree <= sky::kMaxDegree, "sky degree must be within 0..3");
         stream = resolve_stream(stream);
@@ -1957,8 +1964,7 @@ namespace lfs::training::kernels {
         const int blocks = static_cast<int>((num_splats + kThreads - 1) / kThreads);
         kSfmEvidenceKernels[degree]<<<blocks, kThreads, 0, stream>>>(
             means, raw_opacities, num_splats, camera, coeffs, res, raw_render_chw, corr_render_chw, photo_chw,
-            seal_depth, valid_mask, rendered_alpha, rendered_depth,
-            make_float3(cam_center[0], cam_center[1], cam_center[2]),
+            seal_depth, valid_mask, rendered_alpha, rendered_depth, cam_center,
             make_float3(up_axis[0], up_axis[1], up_axis[2]), vis_cnt, sky_cnt, fg_cnt);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.sfm_sky_evidence");
     }

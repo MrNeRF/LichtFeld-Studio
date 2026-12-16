@@ -6,6 +6,8 @@
 #include "core/skybox_shell.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
+#include "core/tensor/internal/memory_pool.hpp"
 #include "training/components/background_sh.hpp"
 #include "training/kernels/background_sh.hpp"
 #include "training/kernels/background_sh_math.hpp"
@@ -14,6 +16,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <cuda_runtime.h>
 #include <filesystem>
 #include <glm/glm.hpp>
 #include <gtest/gtest.h>
@@ -1232,4 +1235,96 @@ TEST(BackgroundShTest, SfmSkyEvidenceEnforcesOcclusionExposureInvarianceAndSurfa
     EXPECT_LT(op_out[0], -9.0f);
     EXPECT_LT(op_out[1], -9.0f);
     EXPECT_GT(op_out[2], 1.5f);
+}
+
+TEST(BackgroundShTest, SkyVoteAccumulatorsTrackDeviceCameraPositionOnStream) {
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+    struct StreamGuard {
+        cudaStream_t s = nullptr;
+        ~StreamGuard() {
+            if (s) {
+                (void)cudaStreamSynchronize(s);
+                lfs::core::CudaMemoryPool::instance().release_stream(s);
+                (void)cudaStreamDestroy(s);
+            }
+        }
+    } stream_cleanup{stream};
+
+    BackgroundSH sky(3);
+    constexpr float kShC0 = 0.28209479177387814f;
+    constexpr size_t kCoeffs = static_cast<size_t>(sky::num_coeffs(3));
+    std::vector<float> c_init(3u * kCoeffs, 0.0f);
+    c_init[0] = (0.31f - sky::kColorOffset) / kShC0;
+    c_init[1] = (0.49f - sky::kColorOffset) / kShC0;
+    c_init[2] = (0.66f - sky::kColorOffset) / kShC0;
+    sky.set_prior_anchor(c_init, {0.0f, -1.0f, 0.0f});
+    sky.set_coefficient_values(c_init);
+
+    constexpr int W = 32, H = 32;
+    const auto R_up = look_at_w2c(glm::dvec3(0.0, 0.0, 0.0), glm::dvec3(0.0, -0.5, 1.0));
+    std::array<float, 9> r_f{};
+    for (int i = 0; i < 9; ++i)
+        r_f[i] = static_cast<float>(R_up[i]);
+    auto rot_t = Tensor::from_vector(std::vector<float>(r_f.begin(), r_f.end()), {3, 3}, Device::CPU);
+    auto t_t = Tensor::zeros({3}, Device::CPU);
+    const auto cam = std::make_unique<Camera>(rot_t, t_t, 40.0f, 40.0f, W * 0.5f, H * 0.5f, Tensor{}, Tensor{},
+                                              CameraModelType::PINHOLE, "sky_gpu_pose", std::filesystem::path{},
+                                              std::filesystem::path{}, W, H, 0);
+
+    // Translate the camera on-device to (0, 20, 0) without updating host R/T.
+    // A splat at (0, 15, 10) lies along the same camera ray (0, -5, 10) above the moved camera.
+    const glm::vec3 moved_pos(0.0f, 20.0f, 0.0f);
+    const std::vector<float> moved_w2c = {
+        r_f[0], r_f[1], r_f[2], -(r_f[0] * moved_pos.x + r_f[1] * moved_pos.y + r_f[2] * moved_pos.z),
+        r_f[3], r_f[4], r_f[5], -(r_f[3] * moved_pos.x + r_f[4] * moved_pos.y + r_f[5] * moved_pos.z),
+        r_f[6], r_f[7], r_f[8], -(r_f[6] * moved_pos.x + r_f[7] * moved_pos.y + r_f[8] * moved_pos.z),
+        0.0f, 0.0f, 0.0f, 1.0f};
+    const auto w2c_dev = Tensor::from_vector(moved_w2c, {16}, Device::CUDA);
+    const auto pos_dev = Tensor::from_vector(std::vector<float>{moved_pos.x, moved_pos.y, moved_pos.z}, {3}, Device::CUDA);
+
+    w2c_dev.sync_to_stream(stream);
+    pos_dev.sync_to_stream(stream);
+    cam->set_device_pose(w2c_dev.ptr<float>(), pos_dev.ptr<float>(), stream);
+
+    const auto means = Tensor::from_vector(std::vector<float>{0.0f, 15.0f, 10.0f}, {1, 3}, Device::CUDA);
+    const auto op = Tensor::from_vector(std::vector<float>{2.0f}, {1}, Device::CUDA);
+    const auto sd_sky = Tensor::full({H, W}, -2.0f, Device::CUDA, DataType::Float32);
+    const auto fg_bwd = Tensor::zeros({H, W}, Device::CUDA, DataType::UInt8);
+    std::vector<float> sky_vec(static_cast<size_t>(3 * H * W));
+    for (size_t k = 0; k < static_cast<size_t>(H * W); ++k) {
+        sky_vec[0 * H * W + k] = 0.31f;
+        sky_vec[1 * H * W + k] = 0.49f;
+        sky_vec[2 * H * W + k] = 0.66f;
+    }
+    const auto sky_rgb = Tensor::from_vector(sky_vec, {3, static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA);
+    const auto alpha_clear = Tensor::full({H, W}, 0.2f, Device::CUDA, DataType::Float32);
+    const auto depth_far = Tensor::full({H, W}, 50.0f, Device::CUDA, DataType::Float32);
+
+    auto vis_vote = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+    auto sky_vote = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+    auto fg_vote = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+    auto vis_evid = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+    auto sky_evid = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+    auto fg_evid = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+    const Tensor empty_t;
+
+    {
+        const lfs::core::CUDAStreamGuard guard(stream);
+        sky.accumulate_sky_floater_votes(
+            means, op, empty_t, empty_t, *cam, sd_sky, fg_bwd, alpha_clear, depth_far,
+            {moved_pos.x, moved_pos.y, moved_pos.z}, /*min_cap_radius=*/5.0f,
+            vis_vote, sky_vote, fg_vote);
+        sky.accumulate_sfm_sky_evidence(
+            means, op, *cam, sky_rgb, sky_rgb, sky_rgb, sd_sky, empty_t, alpha_clear, depth_far,
+            vis_evid, sky_evid, fg_evid);
+    }
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+    EXPECT_EQ(vis_vote.cpu().ptr<int32_t>()[0], 1);
+    EXPECT_EQ(sky_vote.cpu().ptr<int32_t>()[0], 1);
+    EXPECT_EQ(fg_vote.cpu().ptr<int32_t>()[0], 0);
+    EXPECT_EQ(vis_evid.cpu().ptr<int32_t>()[0], 1);
+    EXPECT_EQ(sky_evid.cpu().ptr<int32_t>()[0], 1);
+    EXPECT_EQ(fg_evid.cpu().ptr<int32_t>()[0], 0);
 }

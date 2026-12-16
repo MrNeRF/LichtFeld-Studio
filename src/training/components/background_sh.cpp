@@ -1696,10 +1696,12 @@ namespace lfs::training {
             raw_opacities.numel() < n || seal_depth.dtype() != DataType::Float32 || seal_depth.numel() != img_pix ||
             fg_bwd.dtype() != DataType::UInt8 || fg_bwd.numel() != img_pix)
             return;
+        const auto& cam_pos = camera.cam_position();
+        if (!cam_pos.is_valid() || cam_pos.device() != Device::CUDA || cam_pos.numel() < 3)
+            return;
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
         camera.world_view_transform().sync_to_stream(stream);
-        const auto cam_pos_cpu = camera.cam_position().cpu().contiguous();
-        const float cam_c[3] = {cam_pos_cpu.ptr<float>()[0], cam_pos_cpu.ptr<float>()[1], cam_pos_cpu.ptr<float>()[2]};
+        cam_pos.sync_to_stream(stream);
         const float up_v[3] = {up_axis_[0], up_axis_[1], up_axis_[2]};
         const float cap_c[3] = {cap_center[0], cap_center[1], cap_center[2]};
         means.sync_to_stream(stream);
@@ -1737,7 +1739,8 @@ namespace lfs::training {
         make_home(fg_cnt, stream);
         kernels::launch_accumulate_sky_floater_votes(
             means.ptr<float>(), raw_opacities.ptr<float>(), zf_ptr, zf_n, cm_ptr, cm_n, n, view,
-            seal_depth.ptr<float>(), fg_bwd.ptr<uint8_t>(), ra_ptr, rd_ptr, cam_c, cap_c, min_cap_radius, up_v,
+            seal_depth.ptr<float>(), fg_bwd.ptr<uint8_t>(), ra_ptr, rd_ptr, camera.cam_position_ptr(), cap_c,
+            min_cap_radius, up_v,
             reinterpret_cast<uint32_t*>(vis_cnt.ptr<int32_t>()),
             reinterpret_cast<uint32_t*>(sky_cnt.ptr<int32_t>()),
             reinterpret_cast<uint32_t*>(fg_cnt.ptr<int32_t>()), stream);
@@ -1853,10 +1856,12 @@ namespace lfs::training {
             sky_cnt.dtype() != DataType::Int32 || fg_cnt.dtype() != DataType::Int32 ||
             raw_opacities.numel() < n || vis_cnt.numel() < n || sky_cnt.numel() < n || fg_cnt.numel() < n)
             return;
+        const auto& cam_pos = camera.cam_position();
+        if (!cam_pos.is_valid() || cam_pos.device() != Device::CUDA || cam_pos.numel() < 3)
+            return;
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
         camera.world_view_transform().sync_to_stream(stream);
-        const auto cam_pos_cpu = camera.cam_position().cpu().contiguous();
-        const float cam_c[3] = {cam_pos_cpu.ptr<float>()[0], cam_pos_cpu.ptr<float>()[1], cam_pos_cpu.ptr<float>()[2]};
+        cam_pos.sync_to_stream(stream);
         const float up_v[3] = {up_axis_[0], up_axis_[1], up_axis_[2]};
         means.sync_to_stream(stream);
         raw_opacities.sync_to_stream(stream);
@@ -1929,7 +1934,7 @@ namespace lfs::training {
             means.ptr<float>(), raw_opacities.ptr<float>(), n, view,
             values_.ptr<float>(), degree_, use_res ? &res : nullptr,
             raw_in.ptr<float>(), corr_in.ptr<float>(), photo_in.ptr<float>(),
-            sd_ptr, vm_ptr, ra_ptr, rd_ptr, cam_c, up_v,
+            sd_ptr, vm_ptr, ra_ptr, rd_ptr, camera.cam_position_ptr(), up_v,
             reinterpret_cast<uint32_t*>(vis_cnt.ptr<int32_t>()),
             reinterpret_cast<uint32_t*>(sky_cnt.ptr<int32_t>()),
             reinterpret_cast<uint32_t*>(fg_cnt.ptr<int32_t>()), stream);
