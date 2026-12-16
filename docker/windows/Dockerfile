@@ -19,6 +19,8 @@ ARG VS_BUILDTOOLS_URL=https://aka.ms/vs/17/release/vs_buildtools.exe
 ARG VS_COMPONENTS="Microsoft.VisualStudio.Workload.VCTools Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.Redist.14.Latest Microsoft.VisualStudio.Component.Windows11SDK.22621 Microsoft.VisualStudio.Component.VC.Llvm.Clang"
 RUN curl.exe -fsSL --retry 5 -o C:\vs_buildtools.exe $env:VS_BUILDTOOLS_URL; `
     if ($LASTEXITCODE -ne 0) { throw 'Visual Studio Build Tools download failed' }; `
+    $sig = Get-AuthenticodeSignature -LiteralPath C:\vs_buildtools.exe; `
+    if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate -or $sig.SignerCertificate.Subject -notlike '*CN=Microsoft Corporation*') { throw ('Visual Studio Build Tools signature check failed: ' + $sig.Status) }; `
     $installArgs = @('--quiet', '--wait', '--norestart', '--nocache', '--installPath', 'C:\BuildTools'); `
     foreach ($component in ($env:VS_COMPONENTS -split '\s+')) { if ($component) { $installArgs += @('--add', $component) } }; `
     $process = Start-Process -FilePath C:\vs_buildtools.exe -ArgumentList $installArgs -Wait -PassThru; `
@@ -34,9 +36,12 @@ COPY install-cuda.ps1 C:/setup/install-cuda.ps1
 RUN C:\setup\install-cuda.ps1 -Version $env:CUDA_VERSION -Destination C:\CUDA -Components $env:CUDA_COMPONENTS
 
 ARG MINGIT_VERSION=2.47.1
+ARG MINGIT_SHA256=50b04b55425b5c465d076cdb184f63a0cd0f86f6ec8bb4d5860114a713d2c29a
 RUN $url = 'https://github.com/git-for-windows/git/releases/download/v{0}.windows.1/MinGit-{0}-64-bit.zip' -f $env:MINGIT_VERSION; `
     curl.exe -fsSL --retry 5 -o C:\mingit.zip $url; `
     if ($LASTEXITCODE -ne 0) { throw ('MinGit download failed: ' + $url) }; `
+    $hash = (Get-FileHash -LiteralPath C:\mingit.zip -Algorithm SHA256).Hash; `
+    if ($hash -ne $env:MINGIT_SHA256.ToUpperInvariant()) { throw ('MinGit SHA-256 mismatch: ' + $hash) }; `
     New-Item -ItemType Directory -Force C:\Git | Out-Null; `
     tar.exe -xf C:\mingit.zip -C C:\Git; `
     if ($LASTEXITCODE -ne 0) { throw 'MinGit extraction failed' }; `
@@ -47,10 +52,13 @@ RUN $url = 'https://github.com/git-for-windows/git/releases/download/v{0}.window
 # Windows tar cannot create a folder in the drive root that the archive does not
 # list on its own, so the zip is unpacked into an existing folder first.
 ARG CMAKE_VERSION=4.0.3
+ARG CMAKE_SHA256=b59a31dfbfa376a4aaea9ff560ff2b29f78ee5f9fb15447fc71ae7bf9fea9379
 RUN $name = 'cmake-{0}-windows-x86_64' -f $env:CMAKE_VERSION; `
     $url = 'https://github.com/Kitware/CMake/releases/download/v{0}/{1}.zip' -f $env:CMAKE_VERSION, $name; `
     curl.exe -fsSL --retry 5 -o C:\cmake.zip $url; `
     if ($LASTEXITCODE -ne 0) { throw ('CMake download failed: ' + $url) }; `
+    $hash = (Get-FileHash -LiteralPath C:\cmake.zip -Algorithm SHA256).Hash; `
+    if ($hash -ne $env:CMAKE_SHA256.ToUpperInvariant()) { throw ('CMake SHA-256 mismatch: ' + $hash) }; `
     New-Item -ItemType Directory -Force C:\cmake-unpack | Out-Null; `
     tar.exe -xf C:\cmake.zip -C C:\cmake-unpack; `
     if ($LASTEXITCODE -ne 0) { throw 'CMake extraction failed' }; `
@@ -60,9 +68,12 @@ RUN $name = 'cmake-{0}-windows-x86_64' -f $env:CMAKE_VERSION; `
     if ($LASTEXITCODE -ne 0) { throw 'cmake --version failed' }
 
 ARG NINJA_VERSION=1.12.1
+ARG NINJA_SHA256=f550fec705b6d6ff58f2db3c374c2277a37691678d6aba463adcbb129108467a
 RUN $url = 'https://github.com/ninja-build/ninja/releases/download/v{0}/ninja-win.zip' -f $env:NINJA_VERSION; `
     curl.exe -fsSL --retry 5 -o C:\ninja.zip $url; `
     if ($LASTEXITCODE -ne 0) { throw ('Ninja download failed: ' + $url) }; `
+    $hash = (Get-FileHash -LiteralPath C:\ninja.zip -Algorithm SHA256).Hash; `
+    if ($hash -ne $env:NINJA_SHA256.ToUpperInvariant()) { throw ('Ninja SHA-256 mismatch: ' + $hash) }; `
     New-Item -ItemType Directory -Force C:\Ninja | Out-Null; `
     tar.exe -xf C:\ninja.zip -C C:\Ninja; `
     if ($LASTEXITCODE -ne 0) { throw 'Ninja extraction failed' }; `

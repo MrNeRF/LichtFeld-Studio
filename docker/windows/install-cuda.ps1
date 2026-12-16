@@ -35,10 +35,18 @@ foreach ($name in ($Components -split '\s+' | Where-Object { $_ })) {
     if (-not $archive) { throw "CUDA component $name has no windows-x86_64 archive" }
 
     Write-Host ('CUDA {0} {1}' -f $name, $component.version)
-    $zip = Join-Path $work ([IO.Path]::GetFileName($archive.relative_path))
-    Get-Download ($baseUrl + $archive.relative_path) $zip
+    $relPath = [string]$archive.relative_path
+    if (-not $relPath -or $relPath -match '://|^\s*[/\\]|(^|[/\\])\.\.($|[/\\])') {
+        throw "Invalid CUDA archive relative_path for ${name}: $relPath"
+    }
+    $expectedHash = [string]$archive.sha256
+    if ($expectedHash -notmatch '^[0-9a-fA-F]{64}$') {
+        throw "Invalid CUDA archive SHA-256 for ${name}: $expectedHash"
+    }
+    $zip = Join-Path $work ([IO.Path]::GetFileName($relPath))
+    Get-Download ($baseUrl + $relPath) $zip
     $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
-    if ($hash -ne $archive.sha256.ToUpperInvariant()) { throw "SHA-256 mismatch for $zip" }
+    if ($hash -ne $expectedHash.ToUpperInvariant()) { throw "SHA-256 mismatch for $zip" }
 
     $extracted = Join-Path $work $name
     New-Item -ItemType Directory -Force -Path $extracted | Out-Null

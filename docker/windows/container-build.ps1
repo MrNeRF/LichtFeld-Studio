@@ -17,6 +17,7 @@ param(
     [ValidateRange(1, 256)]
     [int]$Jobs = 12,
     # Lowest GPU architecture for the PTX build (BUILD_CUDA_MIN_SM); empty keeps the project default.
+    [ValidatePattern('^$|^[0-9]+$')]
     [string]$CudaMinSm = '',
     [switch]$Clean
 )
@@ -39,10 +40,19 @@ function Write-Step([string]$Message) {
     Write-Host ('[{0:HH:mm:ss}] {1}' -f (Get-Date), $Message)
 }
 
-# Runs a native command and stops the build if it fails.
+# Runs a native command and stops the build if it fails. Windows PowerShell
+# turns stderr output into error records when ErrorActionPreference is Stop, so
+# lower the preference while invoking native tools.
 function Invoke-Native([string]$FilePath, [string[]]$Arguments) {
-    & $FilePath @Arguments | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw "$FilePath $($Arguments -join ' ') failed with exit code $LASTEXITCODE" }
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $FilePath @Arguments | Out-Host
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    if ($exitCode -ne 0) { throw "$FilePath $($Arguments -join ' ') failed with exit code $exitCode" }
 }
 
 # Runs a native command quietly and reports whether it succeeded. Windows
@@ -104,7 +114,11 @@ if (-not (Test-Native 'git' @('-C', $VcpkgRoot, 'cat-file', '-e', "$baseline^{co
 
 # Ports fetch these patches from an endpoint that can fail for hours; CI seeds
 # them the same way.
-Copy-Item -Path "$Source\.github\vcpkg-downloads\*.patch" -Destination $env:VCPKG_DOWNLOADS -Force
+$patchDir = Join-Path $Source '.github\vcpkg-downloads'
+if (Test-Path -LiteralPath $patchDir) {
+    Get-ChildItem -LiteralPath $patchDir -Filter '*.patch' -File |
+        Copy-Item -Destination $env:VCPKG_DOWNLOADS -Force
+}
 
 if ($Clean -and (Test-Path -LiteralPath $BuildDir)) {
     Write-Step "Removing $BuildDir"
@@ -120,7 +134,11 @@ $configureArgs = @(
     '-DLFS_VCPKG_CLEAN_AFTER_BUILD=ON',
     "-DLFS_VCPKG_MAX_CONCURRENCY=$Jobs"
 )
-if ($CudaMinSm) { $configureArgs += "-DBUILD_CUDA_MIN_SM=$CudaMinSm" }
+if ($CudaMinSm) {
+    $configureArgs += "-DBUILD_CUDA_MIN_SM=$CudaMinSm"
+} else {
+    $configureArgs += '-UBUILD_CUDA_MIN_SM'
+}
 Push-Location -LiteralPath $Source
 try {
     Invoke-Native 'cmake' $configureArgs

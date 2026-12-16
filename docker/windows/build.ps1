@@ -43,6 +43,7 @@ param(
 
     # Lowest GPU architecture for the PTX build, e.g. 86 for RTX 30xx. Empty
     # keeps the project default, which also runs on older GPUs.
+    [ValidatePattern('^$|^[0-9]+$')]
     [string]$CudaMinSm = '',
 
     # Delete the build tree in the container first.
@@ -135,9 +136,22 @@ if ($RebuildImage -or -not $imageId) {
 }
 
 $containerImageId = Get-DockerOutput @('container', 'inspect', '--format', '{{.Image}}', $Container)
-if ($containerImageId -and ($NewContainer -or $containerImageId -ne $imageId)) {
+$containerSource = if ($containerImageId) {
+    Get-DockerOutput @('container', 'inspect', '--format', '{{range .Mounts}}{{if eq .Destination "C:\\src"}}{{.Source}}{{end}}{{end}}', $Container)
+} else {
+    $null
+}
+$sourceChanged = $containerImageId -and (
+    -not $containerSource -or
+    $containerSource.TrimEnd('\', '/') -ine $RepoRoot.TrimEnd('\', '/')
+)
+if ($containerImageId -and ($NewContainer -or $containerImageId -ne $imageId -or $sourceChanged)) {
     if (-not $NewContainer) {
-        Write-Host 'The toolchain image changed; replacing the build container. The vcpkg package cache is kept.'
+        if ($containerImageId -ne $imageId) {
+            Write-Host 'The toolchain image changed; replacing the build container. The vcpkg package cache is kept.'
+        } elseif ($sourceChanged) {
+            Write-Host "Repository path changed ($containerSource -> $RepoRoot); replacing the build container. The vcpkg package cache is kept."
+        }
     }
     Write-Step "Removing container $Container"
     Invoke-Docker -Quiet @('rm', '--force', $Container) | Out-Null
@@ -169,7 +183,7 @@ try {
     # needs a stopped container.
     if ($running) {
         Write-Step "Stopping $Container"
-        Invoke-Docker -Quiet @('stop', $Container) | Out-Null
+        Invoke-Docker -Quiet @('stop', '--time', '2', $Container) | Out-Null
     }
 }
 

@@ -25,7 +25,8 @@ a container that keeps its build tree, and copies the package out.
 
    `data-root` moves Windows images and containers to a drive with about
    100 GB free (by default they go to `C:\ProgramData\Docker`). `storage-opts`
-   raises the 20 GB disk each image build step gets by default.
+   raises the 20 GB disk each image build step gets by default (`build.ps1`
+   further sizes the persistent build container itself to 200 GB).
 
 ## Build
 
