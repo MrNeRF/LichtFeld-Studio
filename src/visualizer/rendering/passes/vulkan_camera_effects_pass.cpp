@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <format>
 
 namespace lfs::vis {
@@ -102,6 +103,8 @@ namespace lfs::vis {
         VkPhysicalDeviceProperties properties{};
         vkGetPhysicalDeviceProperties(context_->physicalDevice(), &properties);
         const auto max_size = properties.limits.maxImageDimension2D;
+        if (extent.width > max_size || extent.height > max_size)
+            return false;
         slot.extent = {std::min(bucket(extent.width), max_size), std::min(bucket(extent.height), max_size)};
 
         VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -117,7 +120,7 @@ namespace lfs::vis {
         alloc.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
         VmaAllocationInfo allocation_info{};
         if (!vk_try_bool(vmaCreateImage(context_->allocator(), &image, &alloc, &slot.color, &slot.allocation, &allocation_info),
-                         "vmaCreateImage", std::format("Camera scene copy {}×{}", slot.extent.width, slot.extent.height)))
+                         "vmaCreateImage", std::format("Camera scene copy {}x{}", slot.extent.width, slot.extent.height)))
             return false;
 
         VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -149,6 +152,9 @@ namespace lfs::vis {
             frame.swapchain_image == VK_NULL_HANDLE || frame.swapchain_image_view == VK_NULL_HANDLE ||
             frame.depth_stencil_image_view == VK_NULL_HANDLE || frame.extent.width == 0 || frame.extent.height == 0 ||
             rect.extent.width == 0 || rect.extent.height == 0 ||
+            rect.offset.x < 0 || rect.offset.y < 0 ||
+            static_cast<std::uint64_t>(rect.offset.x) + rect.extent.width > frame.extent.width ||
+            static_cast<std::uint64_t>(rect.offset.y) + rect.extent.height > frame.extent.height ||
             dof.focus_distance <= 0.0f ||
             !std::isfinite(dof.focus_distance) || !std::isfinite(dof.pupil_radius) ||
             !std::isfinite(dof.focal_length_mm) || dof.pupil_radius <= 0.0f || dof.focal_length_mm <= 0.0f)
@@ -217,13 +223,17 @@ namespace lfs::vis {
         rendering_info.colorAttachmentCount = 1;
         rendering_info.pColorAttachments = &color;
         vkCmdBeginRendering(cmd, &rendering_info);
+        const float near_plane =
+            std::isfinite(dof.near_plane) && dof.near_plane > 0.0f ? dof.near_plane : rendering::DEFAULT_NEAR_PLANE;
+        const float far_plane =
+            std::isfinite(dof.far_plane) && dof.far_plane > near_plane ? dof.far_plane : rendering::DEFAULT_FAR_PLANE;
         const OpticsPush push{
             {rect.offset.x, rect.offset.y},
             {rect.extent.width, rect.extent.height},
             {depth.uv_scale, depth.uv_clamp_max},
             {1.0f / dof.focus_distance,
              dof.pupil_radius * dof.focal_length_mm * static_cast<float>(rect.extent.height) / rendering::SENSOR_HEIGHT_35MM,
-             rendering::DEFAULT_NEAR_PLANE, rendering::DEFAULT_FAR_PLANE},
+             near_plane, far_plane},
             (has_splat_depth ? 1u : 0u) | (depth.flip_y ? 2u : 0u) | (srgb ? 4u : 0u)};
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &slot.descriptors, 0, nullptr);

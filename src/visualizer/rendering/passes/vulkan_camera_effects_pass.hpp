@@ -6,6 +6,7 @@
 
 #include "window/vulkan_context.hpp"
 
+#include <cstddef>
 #include <functional>
 #include <glm/glm.hpp>
 #include <span>
@@ -18,6 +19,8 @@ namespace lfs::vis {
         float focus_distance = 0.0f;
         float pupil_radius = 0.0f;
         float focal_length_mm = 0.0f;
+        float near_plane = 0.0f;
+        float far_plane = 0.0f;
     };
 
     // Optional post-process over the composed scene. It owns only its copied

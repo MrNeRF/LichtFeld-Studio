@@ -454,7 +454,7 @@ class ScrubFieldController:
         if spec.logarithmic and spec.min_value > 0.0:
             lower, upper = math.log(spec.min_value), math.log(spec.max_value)
             # Spread seven decades over several field widths to keep nearby focus easy to adjust.
-            position = math.log(state.drag_value) + delta_x * (upper - lower) * factor / (3.0 * width)
+            position = math.log(max(spec.min_value, state.drag_value)) + delta_x * (upper - lower) * factor / (3.0 * width)
             state.drag_value = math.exp(max(lower, min(upper, position)))
         else:
             state.drag_value += delta_x * (spec.max_value - spec.min_value) / width * factor

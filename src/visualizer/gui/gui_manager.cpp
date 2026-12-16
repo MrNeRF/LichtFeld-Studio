@@ -6671,10 +6671,15 @@ namespace lfs::vis::gui {
             params.camera_dof_enabled = settings.depth_of_field;
             if (!export_locked && scene &&
                 RenderingManager::viewportDepthOfFieldActive(settings, scene)) {
-                params.camera_dof = {settings.focusDistanceForView(viewer_->getViewport().getViewMatrix()),
-                                     settings.focal_length_mm * settings.lens_scene_units_per_meter /
-                                         (2000.0f * settings.aperture_fstop),
-                                     settings.focal_length_mm};
+                params.camera_dof = {
+                    .focus_distance = settings.focusDistanceForView(viewer_->getViewport().getViewMatrix()),
+                    .pupil_radius = settings.focal_length_mm * settings.lens_scene_units_per_meter /
+                                    (2000.0f * settings.aperture_fstop),
+                    .focal_length_mm = settings.focal_length_mm,
+                    .near_plane = lfs::rendering::DEFAULT_NEAR_PLANE,
+                    .far_plane = settings.depth_clip_enabled ? settings.depth_clip_far
+                                                             : lfs::rendering::DEFAULT_FAR_PLANE,
+                };
             }
             params.background_color = settings.background_color;
             params.grid_enabled =
@@ -6798,7 +6803,7 @@ namespace lfs::vis::gui {
                                        (mesh_frame.dof_color_view != VK_NULL_HANDLE
                                             ? params.external_scene_image_view == mesh_frame.dof_color_view &&
                                                   params.external_scene_image_generation == mesh_frame.dof_color_generation
-                                            : params.scene_image && params.external_scene_image_view != VK_NULL_HANDLE &&
+                                            : params.scene_image &&
                                                   params.scene_source_generation == mesh_frame.dof_color_generation);
             const bool matched_depth = params.depth_blit.external_image_view != VK_NULL_HANDLE &&
                                        !params.depth_blit.depth_is_ndc &&
