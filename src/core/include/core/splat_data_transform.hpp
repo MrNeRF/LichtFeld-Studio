@@ -105,6 +105,11 @@ namespace lfs::core {
 
     LFS_CORE_API void random_choose(SplatData& splat_data, int num_required_splat, int seed = 0);
 
+    enum class BoundsBackend {
+        Auto,
+        Host,
+    };
+
     /**
      * @brief Compute the axis-aligned bounding box of SplatData
      * @param splat_data The splat data to compute bounds for
@@ -120,6 +125,13 @@ namespace lfs::core {
                                      float padding = 0.0f,
                                      bool use_percentile = false);
 
+    LFS_CORE_API bool compute_bounds(const SplatData& splat_data,
+                                     glm::vec3& min_bounds,
+                                     glm::vec3& max_bounds,
+                                     float padding,
+                                     bool use_percentile,
+                                     BoundsBackend backend);
+
     /**
      * @brief Compute the axis-aligned bounding box of PointCloud
      * @param point_cloud The point cloud to compute bounds for
@@ -134,6 +146,13 @@ namespace lfs::core {
                                      glm::vec3& max_bounds,
                                      float padding = 0.0f,
                                      bool use_percentile = false);
+
+    LFS_CORE_API bool compute_bounds(const PointCloud& point_cloud,
+                                     glm::vec3& min_bounds,
+                                     glm::vec3& max_bounds,
+                                     float padding,
+                                     bool use_percentile,
+                                     BoundsBackend backend);
 
     // Extract gaussians where mask is non-zero
     LFS_CORE_API SplatData extract_by_mask(const SplatData& splat_data, const Tensor& mask);
