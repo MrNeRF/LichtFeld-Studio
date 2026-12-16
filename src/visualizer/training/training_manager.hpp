@@ -57,9 +57,11 @@ namespace lfs::vis {
     class VisualizerImplResetTest_SaveWhileStoppingStillBlocksUntilSnapshotPublished_Test;
     class VisualizerImplResetTest_SaveAsWhilePausedTrainingRoutesThroughLiveTrainer_Test;
     class VisualizerImplResetTest_AsyncPausedExplicitPreparationAdoptsItsSnapshot_Test;
+    class VisualizerImplResetTest_FirstTrainingProgressTracksSessionTransitions_Test;
 
     class LFS_VIS_API TrainerManager {
         friend class VisualizerImplResetTest_AsyncPausedExplicitPreparationAdoptsItsSnapshot_Test;
+        friend class VisualizerImplResetTest_FirstTrainingProgressTracksSessionTransitions_Test;
 
     public:
         // Legacy State enum for backwards compatibility
@@ -167,6 +169,7 @@ namespace lfs::vis {
         }
 
         // Progress information - directly query trainer
+        [[nodiscard]] bool isWaitingForFirstTrainingProgress() const;
         int getCurrentIteration() const;
         float getCurrentLoss() const;
         int getTotalIterations() const;

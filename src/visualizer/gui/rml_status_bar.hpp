@@ -33,7 +33,8 @@ namespace Rml {
 
 namespace lfs::vis {
     struct Theme;
-}
+    class VisualizerImpl;
+} // namespace lfs::vis
 namespace lfs::vis::gui {
 
     class RmlStatusBarTestAccess;
@@ -97,7 +98,7 @@ namespace lfs::vis::gui {
         void postStatusMessage(std::string text, ErrorNoticeLevel level);
         void shutdown();
         void reloadResources();
-        void pollGpuMemoryQuery(std::chrono::steady_clock::time_point now);
+        void pollGpuMemoryQuery(std::chrono::steady_clock::time_point now, const VisualizerImpl* viewer);
         void render(const PanelDrawContext& ctx, float x, float y, float w, float h,
                     int screen_w, int screen_h);
         [[nodiscard]] LFS_VIS_API bool animationFrameDue(
@@ -309,6 +310,7 @@ namespace lfs::vis::gui {
             std::string mcp_error_text;
             bool show_status_message = false;
             bool show_gpu_preparation = false;
+            bool show_training_preparation = false;
             std::string status_message_text;
             std::string status_message_color;
         };

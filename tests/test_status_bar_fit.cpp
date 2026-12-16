@@ -235,6 +235,7 @@ namespace {
         std::string mcp_error_text = "0 errors";
         bool show_status_message = false;
         bool show_gpu_preparation = false;
+        bool show_training_preparation = false;
         std::string status_message_text = "A long transient status message that must remain on one line";
         std::string status_message_color = "#ffffff";
     };
@@ -391,6 +392,7 @@ namespace {
             bound &= constructor.Bind("mcp_error_text", &model_.mcp_error_text);
             bound &= constructor.Bind("show_status_message", &model_.show_status_message);
             bound &= constructor.Bind("show_gpu_preparation", &model_.show_gpu_preparation);
+            bound &= constructor.Bind("show_training_preparation", &model_.show_training_preparation);
             bound &= constructor.Bind("status_message_text", &model_.status_message_text);
             bound &= constructor.Bind("status_message_color", &model_.status_message_color);
             ASSERT_TRUE(bound);
@@ -668,6 +670,41 @@ namespace {
         EXPECT_FALSE(model.show_gpu_preparation);
         EXPECT_TRUE(model.show_status_message);
         EXPECT_EQ(model.status_message_text, "startup error");
+    }
+
+    TEST_F(StatusBarFitTest, TrainingPreparationFitsAtNarrowWidths) {
+        model_.mode_text = "Preparing training…";
+        model_.show_training_preparation = true;
+        model_.show_progress = false;
+        model_handle_.DirtyAllVariables();
+
+        auto* const track = document_->QuerySelector(".preparation-track");
+        auto* const label = document_->GetElementById("preparation-status-text");
+        ASSERT_TRUE(track);
+        auto* const body = document_->GetElementById("body");
+        ASSERT_TRUE(label);
+        ASSERT_TRUE(body);
+        for (const int width : {700, 500, 320}) {
+            SCOPED_TRACE(width);
+            context_->SetDimensions({width, 22});
+            context_->Update();
+            lfs::vis::gui::RmlStatusBarTestAccess::fit(status_bar_);
+            EXPECT_LE(body->GetScrollWidth(), body->GetClientWidth() + 0.5f);
+            for (auto* const element : {track, label}) {
+                EXPECT_GE(element->GetAbsoluteOffset().x, 0.0f);
+                EXPECT_LE(element->GetAbsoluteOffset().x + element->GetOffsetWidth(), width + 0.5f);
+            }
+            EXPECT_TRUE(track->IsVisible(true));
+            EXPECT_TRUE(track->IsClassSet("is-active"));
+            EXPECT_TRUE(label->IsVisible(true));
+            EXPECT_GT(label->GetOffsetWidth(), 0.0f);
+            assertNoVerticalOverflow(document_);
+            assertFlexSiblingsDoNotOverlap(document_);
+        }
+        model_.show_training_preparation = false;
+        model_handle_.DirtyAllVariables();
+        context_->Update();
+        EXPECT_FALSE(track->IsClassSet("is-active"));
     }
 
     TEST_F(StatusBarFitTest, KeepsSingleLineNonOverlappingLayoutAcrossWidths) {

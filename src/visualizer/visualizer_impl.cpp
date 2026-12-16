@@ -2391,6 +2391,10 @@ namespace lfs::vis {
         return startup_phase_ == StartupPhase::WaitingForFirstPresent || startup_phase_ == StartupPhase::PreparingGpu;
     }
 
+    bool VisualizerImpl::isPreparingTrainingPreview() const {
+        return trainingPreviewDeferred();
+    }
+
     bool VisualizerImpl::startupLoadPending() const {
         return startup_phase_ != StartupPhase::Ready;
     }
@@ -2768,7 +2772,8 @@ namespace lfs::vis {
                                                                    const bool drained_store_dirty) {
         FrameDemand demand;
         demand.viewport_export_locked = viewport_export_locked;
-        demand.scene_dirty = (rendering_manager_ && rendering_manager_->pollDirtyState()) ||
+        const bool defer_training_preview = isPreparingTrainingPreview();
+        demand.scene_dirty = (!defer_training_preview && rendering_manager_ && rendering_manager_->pollDirtyState()) ||
                              (vr_active_ && vr_->mirror().rendered);
         demand.continuous_input = input_controller_ && input_controller_->needsCameraAnimationFrame();
         const bool plugin_preload_running = python::is_plugin_preload_running();
@@ -2909,12 +2914,15 @@ namespace lfs::vis {
             if (std::isfinite(settle_wait))
                 consider_timeout(std::max(kScheduledRedrawMinWaitSeconds, settle_wait), "camera_settle");
         }
-        if (rendering_manager_ && trainer_manager_ && trainer_manager_->isRunning()) {
+        const bool defer_training_preview = isPreparingTrainingPreview();
+        if (defer_training_preview) {
+            consider_timeout(0.1, "training_preparation");
+        } else if (rendering_manager_ && trainer_manager_ && trainer_manager_->isRunning()) {
             consider_timeout(std::max(kScheduledRedrawMinWaitSeconds,
                                       rendering_manager_->secondsUntilTrainingRefresh()),
                              "training_refresh");
         }
-        if (rendering_manager_ && !isPreparingStartupGpu()) {
+        if (rendering_manager_ && !defer_training_preview && !isPreparingStartupGpu()) {
             const double scratch_wait = rendering_manager_->secondsUntilVksplatScratchRelease();
             if (std::isfinite(scratch_wait))
                 consider_timeout(scratch_wait, "scratch_release");
@@ -3265,6 +3273,11 @@ namespace lfs::vis {
         }
     }
 
+    bool VisualizerImpl::trainingPreviewDeferred() const {
+        return options_.deferred_startup && options_.deferred_startup->defer_first_training_preview &&
+               trainer_manager_ &&
+               trainer_manager_->isWaitingForFirstTrainingProgress();
+    }
     void VisualizerImpl::render() {
         if (startup_phase_ == StartupPhase::Failed || startup_phase_ == StartupPhase::Cancelled)
             return;
@@ -3449,7 +3462,13 @@ namespace lfs::vis {
         }
 
         const bool is_training = trainer_manager_ && trainer_manager_->isTrainingActive();
+        const bool defer_training_preview = isPreparingTrainingPreview();
+        const bool preview_was_deferred = std::exchange(training_preview_deferred_, defer_training_preview);
         if (rendering_manager_) {
+            if (preview_was_deferred && !defer_training_preview)
+                rendering_manager_->markDirty(DirtyFlag::ALL, FrameReason::TrainingProgress);
+        }
+        if (rendering_manager_ && !defer_training_preview) {
             rendering_manager_->pollTrainingRefresh(
                 trainer_manager_ && trainer_manager_->isRunning(),
                 trainer_manager_ ? trainer_manager_->getCurrentIteration() : 0);
@@ -3478,7 +3497,7 @@ namespace lfs::vis {
         // Reactive state updates can change view inputs without publishing a
         // render event. Reconcile those inputs before planning the frame, while
         // preserving existing surgical invalidations and deliberate deferrals.
-        if (has_rendered_view_fingerprint_ &&
+        if (has_rendered_view_fingerprint_ && !defer_training_preview &&
             current_view_fingerprint != last_rendered_view_fingerprint_ &&
             rendering_manager_->pendingDirtyMask() == 0 &&
             !frame_demand.viewport_export_locked && !frame_demand.viewport_resize_deferring) {
@@ -3514,13 +3533,15 @@ namespace lfs::vis {
             ledger_plan.view_flags[0] |= rendering_manager_->pendingDirtyMask();
             ledger_plan.reasons.set(static_cast<std::size_t>(FrameReason::SceneChange));
         }
+        if (defer_training_preview)
+            ledger_plan.render_views = 0;
         // Idle scratch maintenance can release CUDA allocations.
         // Leave it until the warmup worker releases the driver.
         if (!vr_active_ && ledger_plan.render_views == 0 && rendering_manager_ &&
-            !isPreparingStartupGpu()) {
+            !defer_training_preview && !isPreparingStartupGpu()) {
             rendering_manager_->releaseIdleVksplatScratch(is_training);
         }
-        if (has_rendered_view_fingerprint_ && ledger_plan.present &&
+        if (has_rendered_view_fingerprint_ && !defer_training_preview && ledger_plan.present &&
             ledger_plan.render_views == 0 &&
             !frame_demand.viewport_export_locked && !frame_demand.viewport_resize_deferring &&
             current_view_fingerprint != last_rendered_view_fingerprint_) {

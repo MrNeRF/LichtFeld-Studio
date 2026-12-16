@@ -81,6 +81,7 @@ namespace lfs::vis {
     class VisualizerImplResetTest_TemporaryPauseRequestIsObservedAtNextSafePoint_Test;
     class VisualizerImplResetTest_SaveAsWhilePausedTrainingRoutesThroughLiveTrainer_Test;
     class VisualizerImplResetTest_AsyncPausedExplicitPreparationAdoptsItsSnapshot_Test;
+    class VisualizerImplResetTest_FirstTrainingProgressTracksSessionTransitions_Test;
     class VisualizerImplResetTest_SaveAsRoutesThroughFailedTerminalSnapshotAftermath_Test;
     class VisualizerImplResetTest_InfoSurvivesFailedTerminalSnapshotAftermath_Test;
     class VisualizerImplResetTest_AdoptCompletedTrainingSnapshotSkipsOpenWhenCountersEqual_Test;
@@ -336,8 +337,11 @@ namespace lfs::training {
         double activeTemporalSeconds() const { return active_temporal_seconds_.load(std::memory_order_relaxed); }
         TemporalFrameProgress activeTemporalFrame() const { return active_temporal_frame_.load(std::memory_order_relaxed); }
         int get_current_iteration() const { return current_iteration_.load(); }
-        // A paused step has not run yet. Report the model's completed step,
-        // while retaining the executing iteration for hooks and schedules.
+        [[nodiscard]] bool hasCompletedFirstTrainingStep() const noexcept;
+        void resetFirstTrainingStep() noexcept {
+            first_training_step_.store(FirstTrainingStep::NotRecorded, std::memory_order_release);
+        }
+
         int get_progress_iteration() const {
             return is_running() ? project_snapshot_iteration() : get_current_iteration();
         }
@@ -572,6 +576,7 @@ namespace lfs::training {
         friend class lfs::vis::VisualizerImplResetTest_TemporaryPauseRequestIsObservedAtNextSafePoint_Test;
         friend class lfs::vis::VisualizerImplResetTest_SaveAsWhilePausedTrainingRoutesThroughLiveTrainer_Test;
         friend class lfs::vis::VisualizerImplResetTest_AsyncPausedExplicitPreparationAdoptsItsSnapshot_Test;
+        friend class lfs::vis::VisualizerImplResetTest_FirstTrainingProgressTracksSessionTransitions_Test;
         friend class lfs::vis::VisualizerImplResetTest_SaveAsRoutesThroughFailedTerminalSnapshotAftermath_Test;
         friend class lfs::vis::VisualizerImplResetTest_InfoSurvivesFailedTerminalSnapshotAftermath_Test;
         friend class lfs::vis::VisualizerImplResetTest_AdoptCompletedTrainingSnapshotSkipsOpenWhenCountersEqual_Test;
@@ -1430,6 +1435,11 @@ namespace lfs::training {
         };
         std::array<LossReadbackSlot, LOSS_RING> loss_slots_{};
         size_t loss_slot_head_ = 0;
+        cudaEvent_t first_training_step_event_ = nullptr;
+        enum class FirstTrainingStep { NotRecorded,
+                                       Recorded,
+                                       Complete };
+        mutable std::atomic<FirstTrainingStep> first_training_step_{FirstTrainingStep::NotRecorded};
 
         // Always-compiled fault-injection seam used only by the OOM
         // recovery tests. Empty in production, where cudaDeviceSynchronize is
