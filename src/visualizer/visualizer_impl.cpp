@@ -3044,7 +3044,7 @@ namespace lfs::vis {
         const glm::ivec2 render_size = size * supersampling;
         if (!context->fitsOffscreenCaptureAttachments({static_cast<std::uint32_t>(render_size.x),
                                                        static_cast<std::uint32_t>(render_size.y)})) {
-            throw std::invalid_argument(std::format("Offscreen viewport {} × {} exceeds the available Vulkan memory budget",
+            throw std::invalid_argument(std::format("Offscreen viewport {} x {} exceeds the available Vulkan memory budget",
                                                     render_size.x, render_size.y));
         }
         if (!context->waitForSubmittedFrames())
