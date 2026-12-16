@@ -1247,6 +1247,7 @@ namespace lfs::training {
             std::vector<core::UndistortParams> lenses;
             std::vector<int> views;
             std::vector<core::Camera*> cameras;
+            int lens_group_id = -1;
             float domain_area = 0;
             float retained_scale = 1;
             std::vector<uint64_t> mask_revisions;
@@ -1256,6 +1257,8 @@ namespace lfs::training {
             core::param::MaskMode mode = core::param::MaskMode::None;
         };
         std::unordered_map<int, ParentCharts> parent_charts_;
+        std::map<std::tuple<int, uint64_t, uint64_t, uint64_t, int, uint32_t, bool, bool>, float>
+            parent_mask_area_cache_;
         int grid_tv_samples_ = 0;
         void update_mask_area(ParentCharts& group, const core::param::OptimizationParameters& opt);
         bool depth_anchor_fit_attempted_ = false;

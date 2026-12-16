@@ -21,6 +21,7 @@
 #include "core/checkpoint_format.hpp"
 #include "core/cuda/initial_scales.hpp"
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
+#include "core/cuda/mask_normalization.hpp"
 #include "core/cuda/memory_arena.hpp"
 #include "core/cuda_error.hpp"
 #include "core/cuda_error_typed.hpp"
@@ -29,6 +30,7 @@
 #include "core/events.hpp"
 #include "core/exif.hpp"
 #include "core/image_io.hpp"
+#include "core/image_loader.hpp"
 #include "core/lazy_direct_storage.hpp"
 #include "core/logger.hpp"
 #include "core/memory_pressure.hpp"
@@ -1587,34 +1589,144 @@ namespace lfs::training {
         }
         const bool bands = opt.mask_mode == MaskMode::SegmentAndIgnore;
         std::vector<uint64_t> revisions;
+        revisions.reserve(group.cameras.size());
         for (auto* view : group.cameras)
             revisions.push_back(view->mask_revision());
-        if (group.mask_revisions == revisions && group.mode == opt.mask_mode && group.threshold == opt.mask_threshold && group.invert == opt.invert_masks && group.use_alpha == opt.use_alpha_as_mask)
+        if (group.mask_revisions == revisions && group.mode == opt.mask_mode && group.threshold == opt.mask_threshold &&
+            group.invert == opt.invert_masks && group.use_alpha == opt.use_alpha_as_mask)
             return;
 
-        // Integrate the mask once over all siblings, before any random tile,
+        // Hash a shared file-backed source mask so identical static camera masks
+        // across thousands of photographs reuse one parent-domain integral without
+        // decoding per photograph or allocating per-camera CUDA streams.
+        using MaskAreaKey = std::tuple<int, uint64_t, uint64_t, uint64_t, int, uint32_t, bool, bool>;
+        std::optional<MaskAreaKey> cache_key;
+        if (group.lens_group_id >= 0 && !group.cameras.empty()) {
+            const auto& first_path = group.cameras.front()->mask_path();
+            const bool shared_file_mask =
+                !first_path.empty() &&
+                std::ranges::all_of(group.cameras, [&](const Camera* view) {
+                    return !view->has_in_memory_mask() && view->mask_path() == first_path;
+                });
+            if (shared_file_mask) {
+                std::ifstream file;
+                if (open_file_for_read(first_path, std::ios::binary, file)) {
+                    uint64_t h1 = 14695981039346656037ULL;
+                    uint64_t h2 = 0x9e3779b97f4a7c15ULL;
+                    uint64_t total_bytes = 0;
+                    std::array<char, 8192> buf{};
+                    while (file.read(buf.data(), static_cast<std::streamsize>(buf.size())) || file.gcount() > 0) {
+                        const auto n = static_cast<size_t>(file.gcount());
+                        total_bytes += n;
+                        for (size_t k = 0; k < n; ++k) {
+                            const auto byte = static_cast<uint8_t>(buf[k]);
+                            h1 = (h1 ^ byte) * 1099511628211ULL;
+                            h2 = ((h2 << 7) | (h2 >> 57)) ^ (static_cast<uint64_t>(byte) * 0xbf58476d1ce4e5b9ULL);
+                        }
+                    }
+                    if (!file.bad() && total_bytes > 0) {
+                        uint32_t threshold_bits = 0;
+                        std::memcpy(&threshold_bits, &opt.mask_threshold, sizeof(threshold_bits));
+                        cache_key.emplace(group.lens_group_id, h1, h2, total_bytes,
+                                          static_cast<int>(opt.mask_mode), threshold_bits,
+                                          opt.invert_masks, opt.use_alpha_as_mask);
+                        if (const auto found = parent_mask_area_cache_.find(*cache_key);
+                            found != parent_mask_area_cache_.end()) {
+                            group.retained_scale = found->second;
+                            group.mode = opt.mask_mode;
+                            group.threshold = opt.mask_threshold;
+                            group.invert = opt.invert_masks;
+                            group.use_alpha = opt.use_alpha_as_mask;
+                            group.mask_revisions = std::move(revisions);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Integrate the mask once over all siblings on the active CUDA stream
+        // (never touching per-camera lazy streams), before any random tile,
         // structure gain, residual-dependent clipping or crop attenuation.
+        const auto stream = getCurrentCUDAStream();
+        const float final_threshold =
+            opt.mask_threshold > 0.0f && opt.mask_threshold <= 1.0f ? opt.mask_threshold : 0.5f;
         Tensor sum = Tensor::zeros({1}, Device::CUDA);
+        Tensor source_file_mask;
+        std::filesystem::path loaded_mask_path;
         Tensor alpha;
         for (size_t j = 0; j < group.lenses.size(); ++j) {
             const auto& lens = group.lenses[j];
             auto& view = *group.cameras[j];
             Tensor mask;
-            if (view.has_mask()) {
-                const bool cached = view.has_cached_mask();
-                mask = view.load_and_get_mask(params_.dataset.resize_factor, params_.dataset.max_width,
-                                              opt.invert_masks, opt.mask_threshold, !bands && opt.mask_threshold > 0);
-                if (!cached)
-                    view.release_cached_mask();
+            if (view.has_in_memory_mask()) {
+                Tensor src = view.raw_mask_tensor();
+                if (src.is_valid()) {
+                    if (src.device() != Device::CUDA)
+                        src = src.to(Device::CUDA, stream);
+                    else
+                        src.sync_to_stream(stream);
+                    if (src.dtype() == DataType::UInt8)
+                        src = cuda::normalize_mask_bytes(src);
+                    else if (src.dtype() != DataType::Float32)
+                        src = src.to(DataType::Float32);
+                    if (src.ndim() == 3 && src.shape()[0] == 1)
+                        src = src.squeeze(0);
+                    else if (src.ndim() == 3 && src.shape()[2] == 1)
+                        src = src.squeeze(2);
+                    if (opt.invert_masks)
+                        src = Tensor::full(src.shape(), 1.0f, src.device()) - src;
+                    const auto scaled = prepare_undistort_params(
+                        view.undistort_params(), static_cast<int>(src.shape()[1]), static_cast<int>(src.shape()[0]),
+                        params_.dataset.resize_factor, params_.dataset.max_width);
+                    mask = undistort_mask_area(src, scaled, stream);
+                    if (!bands && opt.mask_threshold > 0)
+                        mask = cuda::threshold_mask(mask, final_threshold);
+                }
+            } else if (view.has_mask()) {
+                if (!source_file_mask.is_valid() || loaded_mask_path != view.mask_path()) {
+                    const ImageLoadParams load_params{
+                        .path = view.mask_path(),
+                        .resize_factor = 1,
+                        .max_width = 0,
+                        .stream = stream,
+                        .mask_grayscale = true};
+                    Tensor loaded = load_image_cached(load_params);
+                    if (loaded.device() != Device::CUDA)
+                        loaded = loaded.to(Device::CUDA, stream);
+                    else
+                        loaded.sync_to_stream(stream);
+                    if (loaded.ndim() == 3 && loaded.shape()[0] >= 3) {
+                        const auto r = loaded.slice(0, 0, 1).squeeze(0);
+                        const auto g = loaded.slice(0, 1, 2).squeeze(0);
+                        const auto b = loaded.slice(0, 2, 3).squeeze(0);
+                        loaded = (r + g + b) / 3.0f;
+                    } else if (loaded.ndim() == 3 && loaded.shape()[0] == 1) {
+                        loaded = loaded.squeeze(0);
+                    }
+                    source_file_mask = std::move(loaded);
+                    loaded_mask_path = view.mask_path();
+                }
+                const auto scaled = prepare_undistort_params(
+                    view.undistort_params(), static_cast<int>(source_file_mask.shape()[1]),
+                    static_cast<int>(source_file_mask.shape()[0]),
+                    params_.dataset.resize_factor, params_.dataset.max_width);
+                mask = undistort_mask_area(source_file_mask, scaled, stream);
+                cuda::quantize_mask_to_byte_grid(mask, false);
+                if (opt.invert_masks)
+                    mask = Tensor::full(mask.shape(), 1.0f, mask.device()) - mask;
+                if (!bands && opt.mask_threshold > 0)
+                    mask = cuda::threshold_mask(mask, final_threshold);
             } else if (opt.use_alpha_as_mask && view.has_alpha()) {
                 if (!alpha.is_valid())
-                    alpha = io::load_rgba_image_cpu_decoded(view.image_path(), 1, 0, getCurrentCUDAStream(),
+                    alpha = io::load_rgba_image_cpu_decoded(view.image_path(), 1, 0, stream,
                                                             params_.dataset.loading_params.use_16bit_color, true)
                                 .slice(0, 3, 4)
                                 .squeeze(0)
                                 .contiguous();
-                const auto scaled = prepare_undistort_params(view.undistort_params(), alpha.shape()[1], alpha.shape()[0], params_.dataset.resize_factor, params_.dataset.max_width);
-                mask = undistort_mask_area(alpha, scaled, getCurrentCUDAStream());
+                const auto scaled = prepare_undistort_params(view.undistort_params(), alpha.shape()[1], alpha.shape()[0],
+                                                             params_.dataset.resize_factor, params_.dataset.max_width);
+                mask = undistort_mask_area(alpha, scaled, stream);
                 if (opt.invert_masks)
                     mask = mask * (-1.f) + 1.f;
                 if (!bands && opt.mask_threshold > 0)
@@ -1622,7 +1734,7 @@ namespace lfs::training {
             }
             auto measure = face_weights(group.lenses, j, 0, 0, 0, lens.dst_width, lens.dst_height).measure;
             if (mask.is_valid()) {
-                mask.sync_to_stream(getCurrentCUDAStream());
+                mask.sync_to_stream(stream);
                 if (bands)
                     mask = mask.gt(kernels::kMaskKeepMin);
                 measure.mul_(mask.to(DataType::Float32));
@@ -1630,6 +1742,8 @@ namespace lfs::training {
             sum = sum + measure.sum();
         }
         group.retained_scale = retained_scale(group.domain_area, sum.item<float>());
+        if (cache_key)
+            parent_mask_area_cache_.emplace(*cache_key, group.retained_scale);
         group.mode = opt.mask_mode;
         group.threshold = opt.mask_threshold;
         group.invert = opt.invert_masks;
@@ -4832,6 +4946,7 @@ namespace lfs::training {
 
             train_dataset_size_ = train_dataset_->size();
             parent_charts_.clear();
+            parent_mask_area_cache_.clear();
             // Match the former face-local TV coefficient, independent of
             // sparse UIDs or the number of allocated parent grid slots.
             grid_tv_samples_ = source_cameras.size();
@@ -4852,7 +4967,7 @@ namespace lfs::training {
             }
             // Equal calibrations can have distinct photograph IDs. Key by
             // actual projection fields, excluding padding and pose.
-            std::map<std::vector<float>, float> areas;
+            std::map<std::vector<float>, std::pair<int, float>> areas;
             for (auto& [uid, group] : parent_charts_) {
                 std::vector<float> key;
                 for (const auto& p : group.lenses) {
@@ -4861,10 +4976,11 @@ namespace lfs::training {
                     key.insert(key.end(), std::begin(p.distortion), std::end(p.distortion));
                     key.insert(key.end(), std::begin(p.view_rotation), std::end(p.view_rotation));
                 }
-                auto [it, first] = areas.try_emplace(std::move(key), 0.f);
+                auto [it, first] = areas.try_emplace(std::move(key), static_cast<int>(areas.size()), 0.f);
                 if (first)
-                    it->second = parent_domain_area(group.lenses);
-                group.domain_area = it->second;
+                    it->second.second = parent_domain_area(group.lenses);
+                group.lens_group_id = it->second.first;
+                group.domain_area = it->second.second;
             }
 
             // If using Scene mode and no strategy yet, create one
