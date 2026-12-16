@@ -34,7 +34,7 @@ namespace Rml {
 namespace lfs::vis {
     struct Theme;
     class VisualizerImpl;
-}
+} // namespace lfs::vis
 namespace lfs::vis::gui {
 
     class RmlStatusBarTestAccess;

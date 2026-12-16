@@ -2772,7 +2772,8 @@ namespace lfs::vis {
                                                                    const bool drained_store_dirty) {
         FrameDemand demand;
         demand.viewport_export_locked = viewport_export_locked;
-        demand.scene_dirty = (rendering_manager_ && rendering_manager_->pollDirtyState()) ||
+        const bool defer_training_preview = isPreparingTrainingPreview();
+        demand.scene_dirty = (!defer_training_preview && rendering_manager_ && rendering_manager_->pollDirtyState()) ||
                              (vr_active_ && vr_->mirror().rendered);
         demand.continuous_input = input_controller_ && input_controller_->needsCameraAnimationFrame();
         const bool plugin_preload_running = python::is_plugin_preload_running();
@@ -2914,13 +2915,12 @@ namespace lfs::vis {
                 consider_timeout(std::max(kScheduledRedrawMinWaitSeconds, settle_wait), "camera_settle");
         }
         const bool defer_training_preview = isPreparingTrainingPreview();
-        if (rendering_manager_ && trainer_manager_ && trainer_manager_->isRunning()) {
-            if (defer_training_preview)
-                consider_timeout(0.1, "training_preparation");
-            else
-                consider_timeout(std::max(kScheduledRedrawMinWaitSeconds,
-                                          rendering_manager_->secondsUntilTrainingRefresh()),
-                                 "training_refresh");
+        if (defer_training_preview) {
+            consider_timeout(0.1, "training_preparation");
+        } else if (rendering_manager_ && trainer_manager_ && trainer_manager_->isRunning()) {
+            consider_timeout(std::max(kScheduledRedrawMinWaitSeconds,
+                                      rendering_manager_->secondsUntilTrainingRefresh()),
+                             "training_refresh");
         }
         if (rendering_manager_ && !defer_training_preview && !isPreparingStartupGpu()) {
             const double scratch_wait = rendering_manager_->secondsUntilVksplatScratchRelease();
@@ -3497,7 +3497,7 @@ namespace lfs::vis {
         // Reactive state updates can change view inputs without publishing a
         // render event. Reconcile those inputs before planning the frame, while
         // preserving existing surgical invalidations and deliberate deferrals.
-        if (has_rendered_view_fingerprint_ &&
+        if (has_rendered_view_fingerprint_ && !defer_training_preview &&
             current_view_fingerprint != last_rendered_view_fingerprint_ &&
             rendering_manager_->pendingDirtyMask() == 0 &&
             !frame_demand.viewport_export_locked && !frame_demand.viewport_resize_deferring) {

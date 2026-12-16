@@ -8627,9 +8627,9 @@ namespace lfs::vis::gui {
 
             const auto* rendering = viewer_->getRenderingManager();
             const bool idle = rendering && rendering->isFpsIdleFrame();
-            if (idle)
+            if (idle || viewer_->isPreparingTrainingPreview())
                 perf_sampler_.stop();
-            else if (!viewer_->isPreparingTrainingPreview())
+            else
                 perf_sampler_.start();
             const auto now = std::chrono::steady_clock::now();
             rml_status_bar_.pollGpuMemoryQuery(now, viewer_);

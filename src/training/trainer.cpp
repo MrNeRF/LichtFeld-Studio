@@ -3670,14 +3670,16 @@ namespace lfs::training {
     }
 
     bool Trainer::hasCompletedFirstTrainingStep() const noexcept {
-        const auto state = first_training_step_.load(std::memory_order_acquire);
+        auto state = first_training_step_.load(std::memory_order_acquire);
         if (state == FirstTrainingStep::Complete)
             return true;
-        if (state == FirstTrainingStep::NotRecorded ||
+        if (state != FirstTrainingStep::Recorded || !first_training_step_event_ ||
             cudaEventQuery(first_training_step_event_) != cudaSuccess)
             return false;
-        first_training_step_.store(FirstTrainingStep::Complete, std::memory_order_release);
-        return true;
+        return first_training_step_.compare_exchange_strong(
+                   state, FirstTrainingStep::Complete,
+                   std::memory_order_acq_rel, std::memory_order_acquire) ||
+               state == FirstTrainingStep::Complete;
     }
 
     void Trainer::createSyncPrimitives() {
