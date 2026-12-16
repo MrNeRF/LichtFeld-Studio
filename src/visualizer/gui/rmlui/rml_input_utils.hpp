@@ -244,13 +244,14 @@ namespace lfs::vis::gui::rml_input {
             return consumed(true);
         }
         const bool editable = isTextEditableElement(focused);
+        const bool text_input = wantsTextInput(focused);
         if (event.kind == FrameInputEventKind::TextEditing) {
             return consumed(editable && handler && handler->handleTextEditing(event.text, event.editing_start, event.editing_length));
         }
         if (event.kind == FrameInputEventKind::Text) {
             if (std::getenv("LFS_TRACE_INPUT"))
                 LOG_INFO("INPUT consumer context={} element={} text={}", context.GetName(), focused ? focused->GetTagName() : "none", event.text);
-            if (!wantsTextInput(focused))
+            if (!text_input)
                 return false;
             if (!editable || !handler || !handler->handleTextInput(event.text))
                 context.ProcessTextInput(event.text);
@@ -261,10 +262,10 @@ namespace lfs::vis::gui::rml_input {
         if (handler && handler->isComposing() &&
             (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER || sc == SDL_SCANCODE_ESCAPE))
             return false;
-        if (wantsTextInput(focused) &&
+        if (text_input &&
             ((sc >= SDL_SCANCODE_KP_1 && sc <= SDL_SCANCODE_KP_0) || sc == SDL_SCANCODE_KP_PERIOD))
             return false;
-        const auto key = editable
+        const auto key = text_input
                              ? sdlTextShortcutToRml(sc, event.keycode, event.modifiers)
                              : sdlScancodeToRml(sc);
         if (key == Rml::Input::KI_UNKNOWN)
