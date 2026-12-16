@@ -24,7 +24,7 @@
 namespace lfs::core {
     class Scene;
     class Tensor;
-}
+} // namespace lfs::core
 
 namespace lfs::core::param {
     struct TrainingParameters;

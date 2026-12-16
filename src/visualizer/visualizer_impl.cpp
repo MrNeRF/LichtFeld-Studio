@@ -3040,7 +3040,8 @@ namespace lfs::vis {
             throw std::runtime_error("Unable to retire Vulkan frames before the offscreen export");
         offscreen_interop_.reset();
 
-        settings.focal_length_mm = export_request.focal_length_mm;
+        if (std::isfinite(export_request.focal_length_mm) && export_request.focal_length_mm > 0.0f)
+            settings.focal_length_mm = export_request.focal_length_mm;
         if (export_request.mode == ExportPostProcessMode::Opaque)
             settings.environment_mode = EnvironmentBackgroundMode::SolidColor;
         auto viewport = viewport_;
