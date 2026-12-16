@@ -1500,8 +1500,8 @@ namespace lfs::vis {
         return true;
     }
 
-    bool VulkanContext::validateOffscreenDepthCapture() const {
-        if (!depth_sampling_supported_ || swapchain_ == VK_NULL_HANDLE || !captureByteOrder(swapchain_format_)) {
+    bool VulkanContext::validateOffscreenCapture(const bool require_depth) const {
+        if ((require_depth && !depth_sampling_supported_) || swapchain_ == VK_NULL_HANDLE || !captureByteOrder(swapchain_format_)) {
             LOG_WARN("Camera effects cannot be exported with the current Vulkan configuration (format={}, depth sampling={})",
                      vkFormatToString(swapchain_format_), depth_sampling_supported_);
             return false;

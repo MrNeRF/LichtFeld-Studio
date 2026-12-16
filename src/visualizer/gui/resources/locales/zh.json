@@ -1363,7 +1363,16 @@
     "save_startup_sidebar": "保存启动侧边栏布局",
     "clear_startup_sidebar": "清除启动侧边栏布局"
   },
+  "tooltip.chromatic_aberration": "在景深处理后模拟镜头的横向色差。画面中心的颜色保持对齐。色彩偏移在图像边界逐渐减弱。",
+  "tooltip.chromatic_shift": "红色和蓝色通道各自相对于绿色的偏移量，以画面中心到角点距离的百分比表示。",
+  "tooltip.chromatic_edge_bias": "在线性放大与三次径向畸变之间混合。",
+  "tooltip.chromatic_reverse": "互换红色和蓝色色边的偏移方向。",
   "main_panel": {
+    "chromatic_aberration": "色差",
+    "chromatic_aberration_unavailable": "当前视口模式不支持色差。",
+    "chromatic_shift": "角点偏移 (%)",
+    "chromatic_edge_bias": "边缘集中度 (%)",
+    "chromatic_reverse": "反转色边",
     "console": "控制台",
     "color": "颜色",
     "show_coord_axes": "显示坐标轴",

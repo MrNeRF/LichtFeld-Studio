@@ -1363,7 +1363,16 @@
     "save_startup_sidebar": "Seitenleiste für den Start speichern",
     "clear_startup_sidebar": "Startlayout der Seitenleiste löschen"
   },
+  "tooltip.chromatic_aberration": "Simuliert den Farbquerfehler des Objektivs nach der Schärfentiefe. In der Mitte bleiben die Farben deckungsgleich. Der Versatz nimmt am Bildrand ab.",
+  "tooltip.chromatic_shift": "Versatz von Rot und Blau gegenüber Grün, jeweils in Prozent des Abstands von der Bildmitte zur Ecke.",
+  "tooltip.chromatic_edge_bias": "Mischt lineare Vergrößerung mit kubischer radialer Verzerrung.",
+  "tooltip.chromatic_reverse": "Vertauscht die Richtung der roten und blauen Farbsäume.",
   "main_panel": {
+    "chromatic_aberration": "Chromatische Aberration",
+    "chromatic_aberration_unavailable": "Die chromatische Aberration ist in diesem Ansichtsmodus nicht verfügbar.",
+    "chromatic_shift": "Versatz an den Ecken (%)",
+    "chromatic_edge_bias": "Randbetonung (%)",
+    "chromatic_reverse": "Farbsäume umkehren",
     "console": "Konsole",
     "color": "Farbe",
     "show_coord_axes": "Koordinatenachsen anzeigen",

@@ -76,6 +76,30 @@ namespace {
     using lfs::test::licht::TemporaryDirectory;
     using namespace lfs::vis::project;
 
+    TEST(P5SessionChapterTest, ChromaticAberrationRestoresPerView) {
+        lfs::vis::RenderSettings settings;
+        settings.chromatic_aberration_enabled = true;
+        settings.chromatic_shift = 0.125f;
+        settings.chromatic_edge_bias = 35.0f;
+        settings.chromatic_reverse = true;
+        auto json = renderSettingsToProjectJson(settings);
+        auto restored = renderSettingsFromProjectJson(json);
+        ASSERT_TRUE(restored);
+        EXPECT_TRUE(restored->chromatic_aberration_enabled);
+        EXPECT_FLOAT_EQ(restored->chromatic_shift, settings.chromatic_shift);
+        EXPECT_FLOAT_EQ(restored->chromatic_edge_bias, settings.chromatic_edge_bias);
+        EXPECT_TRUE(restored->chromatic_reverse);
+
+        for (const auto* key : {"chromatic_aberration_enabled", "chromatic_shift", "chromatic_edge_bias", "chromatic_reverse"})
+            json.erase(key);
+        restored = renderSettingsFromProjectJson(json, settings);
+        ASSERT_TRUE(restored);
+        EXPECT_FALSE(restored->chromatic_aberration_enabled);
+        EXPECT_FLOAT_EQ(restored->chromatic_shift, lfs::vis::RenderSettings{}.chromatic_shift);
+        EXPECT_FLOAT_EQ(restored->chromatic_edge_bias, lfs::vis::RenderSettings{}.chromatic_edge_bias);
+        EXPECT_FALSE(restored->chromatic_reverse);
+    }
+
     TEST(P5SessionChapterTest, ShaderAssetCountAndAggregateSourceBoundaries) {
         using Json = lfs::io::JsonChapterDom::Json;
         auto root = json_root(ShaderLibraryChapter{}.dom());

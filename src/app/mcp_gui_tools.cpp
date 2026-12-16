@@ -493,10 +493,12 @@ namespace lfs::app {
             // scene before viewport overlays whenever that pass contributes.
             const auto* gui = viewer_impl->getGuiManager();
             const bool export_locked = gui && gui->isViewportExportLocked();
+            const auto settings = rendering_manager->getSettings();
             const bool composed_scene = rendering_manager->hasVulkanMeshItems() ||
                                         (!export_locked &&
-                                         vis::RenderingManager::viewportDepthOfFieldActive(rendering_manager->getSettings(), viewer_impl->getSceneManager()) &&
-                                         rendering_manager->hasViewportDepthOfFieldSource());
+                                         vis::RenderingManager::viewportCameraEffectsActive(settings, viewer_impl->getSceneManager()) &&
+                                         (vis::hasChromaticAberration(settings) ||
+                                          rendering_manager->hasViewportDepthOfFieldSource()));
             if (!composed_scene) {
                 if (auto image = rendering_manager->captureViewportImage(); image && image->is_valid())
                     return mcp::encode_render_tensor_to_base64(*image, width, height);

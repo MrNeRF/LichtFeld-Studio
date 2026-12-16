@@ -1363,7 +1363,16 @@
     "save_startup_sidebar": "Enregistrer la barre latérale au démarrage",
     "clear_startup_sidebar": "Effacer la barre latérale de démarrage"
   },
+  "tooltip.chromatic_aberration": "Simule l’aberration latérale de l’objectif après la profondeur de champ. Les couleurs restent alignées au centre. Le décalage s’atténue au bord de l’image.",
+  "tooltip.chromatic_shift": "Le décalage du rouge et du bleu par rapport au vert est exprimé pour chaque canal en pourcentage de la distance du centre au coin.",
+  "tooltip.chromatic_edge_bias": "Combine le grossissement linéaire et la distorsion radiale cubique.",
+  "tooltip.chromatic_reverse": "Inverse le sens des franges rouges et bleues.",
   "main_panel": {
+    "chromatic_aberration": "Aberration chromatique",
+    "chromatic_aberration_unavailable": "L’aberration chromatique est indisponible dans ce mode d’affichage.",
+    "chromatic_shift": "Décalage aux coins (%)",
+    "chromatic_edge_bias": "Accentuation des bords (%)",
+    "chromatic_reverse": "Inverser les franges",
     "console": "Console",
     "color": "Couleur",
     "show_coord_axes": "Afficher les Axes de Coordonnées",

@@ -37,6 +37,41 @@
         </label>
       </div>
       <div class="setting-row text-disabled" data-if="!dof_eligible">@tr:main_panel.depth_of_field_unavailable</div>
+      <div class="setting-row setting-row--aligned" data-if="dof_eligible || chromatic_aberration_enabled" data-tooltip="tooltip.chromatic_aberration">
+        <span class="setting-row__label-col" data-reset-prop="chromatic_aberration_enabled">{{label_chromatic_aberration_enabled}}</span>
+        <label class="setting-row__control-col setting-row__control-col--checkbox">
+          <input type="checkbox" data-checked="chromatic_aberration_enabled" />
+        </label>
+      </div>
+      <div class="setting-row text-disabled" data-if="!dof_eligible &amp;&amp; chromatic_aberration_enabled">@tr:main_panel.chromatic_aberration_unavailable</div>
+    </div>
+    <div class="section-header text-accent" id="hdr-chromatic-aberration" data-if="dof_eligible &amp;&amp; chromatic_aberration_enabled" data-event-click="toggle_section('chromatic_aberration')">
+      <span class="section-arrow text-accent is-expanded" id="arrow-chromatic-aberration">▶</span>
+      <span class="text-accent">@tr:main_panel.chromatic_aberration</span>
+    </div>
+    <div class="section-content" id="sec-chromatic-aberration" data-if="dof_eligible &amp;&amp; chromatic_aberration_enabled">
+      <div>
+        <div class="setting-row setting-row--aligned" data-tooltip="tooltip.chromatic_shift">
+          <span class="setting-row__label-col" data-reset-prop="chromatic_shift">{{label_chromatic_shift}}</span>
+          <div class="setting-row__control-col setting-row__control-col--slider">
+            <input type="range" class="setting-slider" data-value="chromatic_shift" min="0" max="0.8" step="0.001" />
+            <span class="slider-value">{{chromatic_shift | format_float(3)}}</span>
+          </div>
+        </div>
+        <div class="setting-row setting-row--aligned" data-tooltip="tooltip.chromatic_edge_bias">
+          <span class="setting-row__label-col" data-reset-prop="chromatic_edge_bias">{{label_chromatic_edge_bias}}</span>
+          <div class="setting-row__control-col setting-row__control-col--slider">
+            <input type="range" class="setting-slider" data-value="chromatic_edge_bias" min="0" max="100" step="1" />
+            <span class="slider-value">{{chromatic_edge_bias | format_float(0)}}</span>
+          </div>
+        </div>
+        <div class="setting-row setting-row--aligned" data-tooltip="tooltip.chromatic_reverse">
+          <span class="setting-row__label-col" data-reset-prop="chromatic_reverse">{{label_chromatic_reverse}}</span>
+          <label class="setting-row__control-col setting-row__control-col--checkbox">
+            <input type="checkbox" data-checked="chromatic_reverse" />
+          </label>
+        </div>
+      </div>
     </div>
     <div class="section-header text-accent" id="hdr-depth-of-field" data-if="depth_of_field &amp;&amp; dof_eligible" data-event-click="toggle_section('depth_of_field')">
       <span class="section-arrow text-accent is-expanded" id="arrow-depth-of-field">▶</span>

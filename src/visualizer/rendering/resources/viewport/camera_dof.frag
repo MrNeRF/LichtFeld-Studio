@@ -13,8 +13,9 @@ layout(push_constant) uniform Optics {
     ivec2 extent;
     vec4 depth_uv;
     vec4 optics; // inverse focus, pupil radius times focal length in pixels, near, far
-    uint flags; // bit 0: linear splat depth available, bit 1: flip depth Y, bit 2: sRGB attachment
+    uint flags; // bit 0: linear splat depth available, bit 1: flip depth Y, bit 2: sRGB attachment, bit 3: chromatic pass
     float render_scale;
+    vec2 chromatic;
 } pc;
 
 ivec2 valid_pixel(ivec2 p) {
@@ -61,9 +62,45 @@ void accumulate_local(ivec2 p, float center_coc, float fraction,
     }
 }
 
+float scene_channel_light(ivec2 p, int channel) {
+    float value = texelFetch(scene_color, valid_pixel(p), 0)[channel];
+    return (pc.flags & 4u) != 0u ? value : pow(max(value, 0.0), 2.2);
+}
+
+float scene_sample_channel(vec2 p, int channel) {
+    ivec2 base = ivec2(floor(p));
+    vec2 fraction = fract(p);
+    float a = mix(scene_channel_light(base, channel),
+                  scene_channel_light(base + ivec2(1, 0), channel), fraction.x);
+    float b = mix(scene_channel_light(base + ivec2(0, 1), channel),
+                  scene_channel_light(base + ivec2(1, 1), channel), fraction.x);
+    float light = mix(a, b, fraction.y);
+    return (pc.flags & 4u) != 0u ? light : pow(max(light, 0.0), 1.0 / 2.2);
+}
+
+vec3 lateral_chromatic_aberration(ivec2 pixel, vec3 color) {
+    vec2 center = 0.5 * vec2(pc.extent);
+    vec2 radial = vec2(pixel) + 0.5 - center;
+    float r2 = dot(radial, radial) / dot(center, center);
+    vec2 offset = radial * pc.chromatic.x * mix(1.0, r2, pc.chromatic.y);
+    // Taper both channels by the same radial factor near the active image edge.
+    vec2 room = center - 0.5 - abs(radial);
+    vec2 width = 3.0 * abs(offset);
+    vec2 fade = mix(vec2(1.0), smoothstep(vec2(0.0), max(width, vec2(1e-5)), room),
+                    greaterThan(width, vec2(1e-5)));
+    offset *= min(fade.x, fade.y);
+    color.r = scene_sample_channel(vec2(pixel) + offset, 0);
+    color.b = scene_sample_channel(vec2(pixel) - offset, 2);
+    return color;
+}
+
 void main() {
     ivec2 p = ivec2(gl_FragCoord.xy) - pc.origin;
     vec4 center = texelFetch(scene_color, p, 0);
+    if ((pc.flags & 8u) != 0u) {
+        FragColor = vec4(lateral_chromatic_aberration(p, center.rgb), center.a);
+        return;
+    }
     // Express the optics and transition thresholds in final output pixels.
     float limit = clamp(float(pc.extent.y) / pc.render_scale * 0.035, 8.0, 64.0);
     float q = reciprocal_depth(p);

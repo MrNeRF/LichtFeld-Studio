@@ -254,6 +254,10 @@ namespace lfs::vis {
         return s.depth_of_field && viewportDepthOfFieldEligible(s, scene);
     }
 
+    bool RenderingManager::viewportCameraEffectsActive(const RenderSettings& s, const SceneManager* scene) {
+        return (s.depth_of_field || hasChromaticAberration(s)) && viewportDepthOfFieldEligible(s, scene);
+    }
+
     void RenderingManager::bindViewportInteropParams(VulkanViewportPassParams& params,
                                                      const std::size_t frame_slot,
                                                      const bool export_locked) {
@@ -464,6 +468,7 @@ namespace lfs::vis {
         // The viewport can use the HiGS macro-tile replay for interactive DOF.
         // Still exports need the same full-resolution depth as explicit depth captures.
         const bool capture_exact_depth = context.offscreen_capture &&
+                                         context.settings.depth_of_field &&
                                          !rendering::isGutBackend(rendering::normalizeViewerRasterBackend(
                                              context.settings.raster_backend, context.settings.gut));
         struct DepthCaptureGuard {
@@ -1048,6 +1053,12 @@ namespace lfs::vis {
                     std::make_shared<const std::filesystem::path>(sanitized_settings.environment_map_path);
             }
             settings_ = sanitized_settings;
+            settings_.chromatic_shift = std::isfinite(settings_.chromatic_shift)
+                                            ? std::clamp(settings_.chromatic_shift, 0.0f, max_chromatic_shift)
+                                            : default_chromatic_shift;
+            settings_.chromatic_edge_bias = std::isfinite(settings_.chromatic_edge_bias)
+                                                ? std::clamp(settings_.chromatic_edge_bias, 0.0f, 100.0f)
+                                                : default_chromatic_edge_bias;
             const bool gut_toggle_only =
                 settings_.raster_backend == previous_backend && settings_.gut != previous_gut;
             settings_.raster_backend = gut_toggle_only

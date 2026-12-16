@@ -298,6 +298,14 @@ namespace lfs::vis {
         }
     };
 
+    inline constexpr float default_chromatic_shift = 0.05f;
+    inline constexpr float max_chromatic_shift = 0.8f;
+    inline constexpr float default_chromatic_edge_bias = 75.0f;
+
+    constexpr bool hasChromaticAberration(const auto& settings) {
+        return settings.chromatic_aberration_enabled && settings.chromatic_shift > 0.0f;
+    }
+
     struct RenderSettings {
         enum class CameraMetricsMode {
             Off = 0,
@@ -307,6 +315,10 @@ namespace lfs::vis {
 
         // Core rendering settings
         float focal_length_mm = lfs::rendering::DEFAULT_FOCAL_LENGTH_MM;
+        bool chromatic_aberration_enabled = false;
+        float chromatic_shift = default_chromatic_shift;
+        float chromatic_edge_bias = default_chromatic_edge_bias;
+        bool chromatic_reverse = false;
         bool depth_of_field = false;
         float focus_distance = 5.0f;
         float aperture_fstop = 4.0f;

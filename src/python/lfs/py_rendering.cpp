@@ -845,6 +845,10 @@ namespace lfs::python {
 
         // View Settings
         add_bool(&Proxy::show_focus_point, "show_focus_point", "Show Focus Point", "Show the marker for the locked point", true);
+        add_bool(&Proxy::chromatic_aberration_enabled, "chromatic_aberration_enabled", "Chromatic Aberration", "Simulate lateral chromatic aberration", false);
+        add_float(&Proxy::chromatic_shift, "chromatic_shift", "Corner Shift", "Red and blue shift per channel as a percentage of the center-to-corner distance", vis::default_chromatic_shift, 0.0, vis::max_chromatic_shift);
+        add_float(&Proxy::chromatic_edge_bias, "chromatic_edge_bias", "Edge Bias", "Blend linear magnification into cubic radial distortion in percent", vis::default_chromatic_edge_bias, 0.0, 100.0);
+        add_bool(&Proxy::chromatic_reverse, "chromatic_reverse", "Reverse Fringes", "Swap the red and blue displacement directions", false);
         add_bool(&Proxy::depth_of_field, "depth_of_field", "Depth of Field", "Apply camera depth of field to the viewport", false);
         add_float(&Proxy::focus_distance, "focus_distance", "Focus Distance", "Axial focus distance in scene units", 5.0, 0.01, 100000.0);
         add_float(&Proxy::aperture_fstop, "aperture_fstop", "Aperture (f/)", "Lens f-number", 4.0, 0.7, 64.0);
@@ -1323,7 +1327,7 @@ namespace lfs::python {
                 if (dof_supersampling != 1)
                     validate_supersampling(*viewer);
                 if (mode != vis::ExportPostProcessMode::Transparent &&
-                    rendering_manager->getSettings().depth_of_field) {
+                    vis::RenderingManager::viewportCameraEffectsActive(rendering_manager->getSettings(), scene_manager)) {
                     try {
                         if (auto composited = viewer->captureOffscreenViewport(request, dof_supersampling))
                             return std::move(*composited);

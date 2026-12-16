@@ -24,9 +24,11 @@ namespace lfs::vis {
             glm::vec4 optics;
             std::uint32_t flags;
             float render_scale;
+            glm::vec2 chromatic;
         };
         static_assert(offsetof(OpticsPush, flags) == 48);
         static_assert(offsetof(OpticsPush, render_scale) == 52);
+        static_assert(offsetof(OpticsPush, chromatic) == 56);
 
         void transitionColor(VkCommandBuffer cmd, VkImage image, VkImageLayout old_layout,
                              VkImageLayout new_layout, VkPipelineStageFlags src_stage,
@@ -157,13 +159,18 @@ namespace lfs::vis {
             rect.offset.x < 0 || rect.offset.y < 0 ||
             static_cast<std::uint64_t>(rect.offset.x) + rect.extent.width > frame.extent.width ||
             static_cast<std::uint64_t>(rect.offset.y) + rect.extent.height > frame.extent.height ||
-            dof.render_scale <= 0.0f || !std::isfinite(dof.render_scale) ||
-            dof.focus_distance <= 0.0f ||
-            !std::isfinite(dof.focus_distance) || !std::isfinite(dof.pupil_radius) ||
-            !std::isfinite(dof.focal_length_mm) || dof.pupil_radius <= 0.0f || dof.focal_length_mm <= 0.0f)
+            (!dof.pupil_radius && !dof.chromatic.x) ||
+            !std::isfinite(dof.chromatic.x) || !std::isfinite(dof.chromatic.y) ||
+            !std::isfinite(dof.pupil_radius) || dof.pupil_radius < 0.0f)
             return false;
-        const VkImageView hardware_depth = context.sceneDepthSampleView(frame);
-        if (hardware_depth == VK_NULL_HANDLE)
+        if (dof.pupil_radius > 0.0f &&
+            (!(dof.focus_distance > 0.0f) || !std::isfinite(dof.focus_distance) ||
+             !(dof.focal_length_mm > 0.0f) || !std::isfinite(dof.focal_length_mm) ||
+             !(dof.render_scale > 0.0f) || !std::isfinite(dof.render_scale)))
+            return false;
+        const bool use_depth = dof.pupil_radius > 0.0f;
+        const VkImageView hardware_depth = use_depth ? context.sceneDepthSampleView(frame) : VK_NULL_HANDLE;
+        if (use_depth && hardware_depth == VK_NULL_HANDLE)
             return false;
         if (!attempted_init_) {
             context_ = &context;
@@ -183,26 +190,29 @@ namespace lfs::vis {
         const VkCommandBuffer cmd = frame.command_buffer;
         if (!context.finishActiveRendering(cmd))
             return false;
-        transitionColor(cmd, slot.color, slot.initialized ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
-                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                        slot.initialized ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT, slot.initialized ? VK_ACCESS_SHADER_READ_BIT : 0,
-                        VK_ACCESS_TRANSFER_WRITE_BIT);
-        context.copyComposedSceneColor(frame, rect, slot.color);
-        transitionColor(cmd, slot.color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-        slot.initialized = true;
-        context.transitionSceneDepthForSampling(frame, true);
+        const auto copy_scene = [&] {
+            transitionColor(cmd, slot.color, slot.initialized ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            slot.initialized ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, slot.initialized ? VK_ACCESS_SHADER_READ_BIT : 0,
+                            VK_ACCESS_TRANSFER_WRITE_BIT);
+            context.copyComposedSceneColor(frame, rect, slot.color);
+            transitionColor(cmd, slot.color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+            slot.initialized = true;
+        };
+        if (use_depth)
+            context.transitionSceneDepthForSampling(frame, true);
 
-        const bool has_splat_depth = splat_depth != VK_NULL_HANDLE && !depth.depth_is_ndc;
+        const bool has_splat_depth = use_depth && splat_depth != VK_NULL_HANDLE && !depth.depth_is_ndc;
         const auto format = context.swapchainFormat();
         const bool srgb = format == VK_FORMAT_B8G8R8A8_SRGB || format == VK_FORMAT_R8G8B8A8_SRGB ||
                           format == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
         const std::array<VkDescriptorImageInfo, 3> images{{
             {sampler_, slot.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-            {sampler_, hardware_depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-            {sampler_, has_splat_depth ? splat_depth : hardware_depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {sampler_, use_depth ? hardware_depth : slot.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {sampler_, has_splat_depth ? splat_depth : (use_depth ? hardware_depth : slot.view), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         }};
         std::array<VkWriteDescriptorSet, images.size()> writes{};
         for (std::uint32_t i = 0; i < writes.size(); ++i) {
@@ -225,7 +235,6 @@ namespace lfs::vis {
         rendering_info.layerCount = 1;
         rendering_info.colorAttachmentCount = 1;
         rendering_info.pColorAttachments = &color;
-        vkCmdBeginRendering(cmd, &rendering_info);
         const float near_plane =
             std::isfinite(dof.near_plane) && dof.near_plane > 0.0f ? dof.near_plane : rendering::DEFAULT_NEAR_PLANE;
         const float far_plane =
@@ -234,28 +243,43 @@ namespace lfs::vis {
             {rect.offset.x, rect.offset.y},
             {rect.extent.width, rect.extent.height},
             {depth.uv_scale, depth.uv_clamp_max},
-            {1.0f / dof.focus_distance,
-             dof.pupil_radius * dof.focal_length_mm * (static_cast<float>(rect.extent.height) / dof.render_scale) /
-                 rendering::SENSOR_HEIGHT_35MM,
+            {dof.pupil_radius > 0.0f ? 1.0f / dof.focus_distance : 0.0f,
+             dof.pupil_radius > 0.0f
+                 ? dof.pupil_radius * dof.focal_length_mm * (static_cast<float>(rect.extent.height) / dof.render_scale) /
+                       rendering::SENSOR_HEIGHT_35MM
+                 : 0.0f,
              near_plane, far_plane},
             (has_splat_depth ? 1u : 0u) | (depth.flip_y ? 2u : 0u) | (srgb ? 4u : 0u),
-            dof.render_scale};
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &slot.descriptors, 0, nullptr);
-        vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
-        vkCmdDraw(cmd, 6, 1, 0, 0);
-        vkCmdEndRendering(cmd);
-        VkMemoryBarrier color_write{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        color_write.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-        color_write.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_DEPENDENCY_BY_REGION_BIT,
-                             1, &color_write, 0, nullptr, 0, nullptr);
-        context.transitionSceneDepthForSampling(frame, false);
+            dof.render_scale,
+            dof.chromatic};
+        const auto draw = [&](const OpticsPush& push_constants) {
+            copy_scene();
+            vkCmdBeginRendering(cmd, &rendering_info);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &slot.descriptors, 0, nullptr);
+            vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push_constants), &push_constants);
+            vkCmdDraw(cmd, 6, 1, 0, 0);
+            vkCmdEndRendering(cmd);
+            VkMemoryBarrier color_write{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            color_write.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            color_write.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_DEPENDENCY_BY_REGION_BIT,
+                                 1, &color_write, 0, nullptr, 0, nullptr);
+        };
+        if (use_depth)
+            draw(push);
+        if (dof.chromatic.x != 0.0f) {
+            auto chromatic = push;
+            chromatic.flags |= 8u;
+            draw(chromatic);
+        }
+        if (use_depth)
+            context.transitionSceneDepthForSampling(frame, false);
         // Entry checks establish the restart preconditions. Only this pass
         // changes the rendering scope while recording these commands.
         if (!context.restartActiveRendering(cmd, frame)) {
-            LOG_ERROR("Unable to resume Vulkan rendering after depth of field: {}", context.lastError());
+            LOG_ERROR("Unable to resume Vulkan rendering after camera effects: {}", context.lastError());
             return false;
         }
         return true;

@@ -22,6 +22,7 @@ namespace lfs::vis {
         float near_plane = 0.0f;
         float far_plane = 0.0f;
         float render_scale = 1.0f;
+        glm::vec2 chromatic{0.0f};
     };
 
     // Optional post-process over the composed scene. It owns only its copied

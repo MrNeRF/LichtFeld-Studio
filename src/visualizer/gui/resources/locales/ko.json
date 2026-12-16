@@ -1363,7 +1363,16 @@
     "save_startup_sidebar": "시작 시 사이드바 저장",
     "clear_startup_sidebar": "시작 사이드바 설정 지우기"
   },
+  "tooltip.chromatic_aberration": "피사계 심도를 적용한 뒤 렌즈의 배율 색수차를 재현합니다. 중심에서는 색이 일치합니다. 이미지 경계에서는 색상 이동이 줄어듭니다.",
+  "tooltip.chromatic_shift": "중심에서 모서리까지 거리의 백분율로 녹색에 대한 빨간색과 파란색 각각의 이동량을 지정합니다.",
+  "tooltip.chromatic_edge_bias": "선형 확대와 세제곱 방사 왜곡을 혼합합니다.",
+  "tooltip.chromatic_reverse": "빨간색과 파란색의 이동 방향을 서로 바꿉니다.",
   "main_panel": {
+    "chromatic_aberration": "색수차",
+    "chromatic_aberration_unavailable": "이 뷰포트 모드에서는 색수차를 사용할 수 없습니다.",
+    "chromatic_shift": "모서리 변위 (%)",
+    "chromatic_edge_bias": "가장자리 집중도 (%)",
+    "chromatic_reverse": "색 번짐 방향 반전",
     "console": "콘솔",
     "color": "색상",
     "show_coord_axes": "좌표축 표시",

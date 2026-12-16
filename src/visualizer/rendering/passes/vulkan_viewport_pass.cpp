@@ -430,25 +430,42 @@ namespace lfs::vis {
                 [this, rect_of](const ViewportRecordContext& c, const VulkanViewportPassParams& p) {
                     recordMeshPass(c.cmd, rect_of(c), p);
                 });
+            const auto matched_camera_depth = [this](const VulkanViewportPassParams& p, const std::size_t frame_slot) {
+                if (!p.camera_dof_depth_ready)
+                    return false;
+                const auto depth_view = p.depth_blit.external_image_view;
+                return depth_view != VK_NULL_HANDLE ? depth_blit_pass.depthView(frame_slot) == depth_view
+                                                    : !p.mesh_items.empty();
+            };
             addGraphPass(
-                "camera_depth_of_field", P::Geometry,
-                [this](const VulkanViewportPassParams& p) {
-                    const bool with_splats = p.depth_blit.external_image_view != VK_NULL_HANDLE;
-                    return p.camera_effects_frame && p.camera_dof.pupil_radius > 0.0f && p.camera_dof_depth_ready &&
-                           (with_splats ? depth_blit_pass.depthView(p.frame_slot) == p.depth_blit.external_image_view
-                                        : !p.mesh_items.empty());
+                "camera_effects", P::Geometry,
+                [matched_camera_depth](const VulkanViewportPassParams& p) {
+                    if (!p.camera_effects_frame)
+                        return false;
+                    const bool has_color = p.external_scene_image_view != VK_NULL_HANDLE ||
+                                           p.scene_image || !p.mesh_items.empty();
+                    return (p.camera_dof.chromatic.x != 0.0f && has_color) ||
+                           (p.camera_dof.pupil_radius > 0.0f && matched_camera_depth(p, p.frame_slot));
                 },
-                [this](const ViewportRecordContext& c, const VulkanViewportPassParams& p) {
+                [this, matched_camera_depth](const ViewportRecordContext& c, const VulkanViewportPassParams& p) {
+                    auto optics = p.camera_dof;
+                    if (optics.pupil_radius > 0.0f && !matched_camera_depth(p, c.frame_slot)) {
+                        // Live aberration can continue while depth catches up. A
+                        // still export must include every requested camera effect.
+                        if (p.camera_effects_recorded)
+                            return;
+                        optics.pupil_radius = 0.0f;
+                    }
                     const bool recorded = camera_effects_pass.record(
                         *context, *p.camera_effects_frame, {{c.rect_x, c.rect_y}, {c.rect_w, c.rect_h}},
-                        p.camera_dof, p.depth_blit, depth_blit_pass.depthView(c.frame_slot),
+                        optics, p.depth_blit, depth_blit_pass.depthView(c.frame_slot),
                         [this](auto shader, auto descriptors, const auto& push, auto& layout, auto& pipeline) {
-                            return createPipeline(viewport_shaders::kScreenQuadVertSpv, shader, "camera_dof", descriptors, &push,
+                            return createPipeline(viewport_shaders::kScreenQuadVertSpv, shader, "camera_effects", descriptors, &push,
                                                   false, PipelineVertexLayout::ScreenQuad, layout, pipeline,
                                                   VK_NULL_HANDLE, false, false);
                         });
-                    if (p.camera_dof_recorded)
-                        *p.camera_dof_recorded = recorded;
+                    if (p.camera_effects_recorded)
+                        *p.camera_effects_recorded = recorded;
                 });
             addGraphPass(
                 "scene_capture", P::Geometry,
@@ -2974,7 +2991,7 @@ namespace lfs::vis {
         void record(VkCommandBuffer command_buffer,
                     const VkExtent2D extent,
                     const VulkanViewportPassParams& params) {
-            if (params.camera_effects_frame && !params.camera_dof_enabled)
+            if (params.camera_effects_frame && !params.camera_effects_enabled)
                 camera_effects_pass.releaseFrameColor(params.frame_slot);
             auto& frame = resourcesForFrame(params.frame_slot);
             const FramebufferRect rect = toFramebufferRect(params, extent);
