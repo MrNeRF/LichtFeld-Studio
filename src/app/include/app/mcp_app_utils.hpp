@@ -28,6 +28,53 @@
 
 namespace lfs::app {
 
+    enum class SelectionMaskComparison { Native,
+                                         Host };
+
+    inline int64_t changed_selection_count(const std::shared_ptr<core::Tensor>& before,
+                                           const std::shared_ptr<core::Tensor>& after,
+                                           const SelectionMaskComparison comparison,
+                                           const std::optional<int64_t> before_count = std::nullopt,
+                                           const std::optional<int64_t> after_count = std::nullopt) {
+        if (before == after)
+            return 0;
+
+        const bool has_before = before && before->is_valid();
+        const bool has_after = after && after->is_valid();
+        const bool comparable = has_before && has_after && before->numel() == after->numel();
+        if (comparison == SelectionMaskComparison::Host) {
+            if (!comparable) {
+                if (!has_before && !has_after)
+                    return 0;
+                const auto count = has_after ? after_count : before_count;
+                if (count)
+                    return *count;
+                const auto& mask = has_after ? *after : *before;
+                return static_cast<int64_t>((mask.device() == core::Device::CPU ? mask : mask.to_pageable_host()).count_nonzero());
+            }
+
+            // Group IDs matter even when the total selected count did not change.
+            const auto prior = before->device() == core::Device::CPU ? before->contiguous() : before->to_pageable_host();
+            const auto current = after->device() == core::Device::CPU ? after->contiguous() : after->to_pageable_host();
+            if (prior.dtype() != core::DataType::UInt8 || current.dtype() != core::DataType::UInt8)
+                return static_cast<int64_t>(current.ne(prior).count_nonzero());
+
+            const auto* old_ids = prior.ptr<uint8_t>();
+            const auto* new_ids = current.ptr<uint8_t>();
+            int64_t changed = 0;
+            for (std::size_t row = 0; row < current.numel(); ++row)
+                changed += old_ids[row] != new_ids[row];
+            return changed;
+        }
+        if (comparable) {
+            const auto prior = before->device() == after->device() ? *before : before->to(after->device());
+            return static_cast<int64_t>(after->ne(prior).count_nonzero());
+        }
+        if (has_after)
+            return static_cast<int64_t>(after->count_nonzero());
+        return has_before ? static_cast<int64_t>(before->count_nonzero()) : 0;
+    }
+
     class SceneNodeCounts {
     public:
         explicit SceneNodeCounts(const core::Scene& scene) : scene_(scene) {}
