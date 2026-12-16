@@ -2015,7 +2015,7 @@ namespace lfs::slam {
                     const uint8_t* rptr = has_rgb ? cpu_rgb.ptr<uint8_t>() : nullptr;
                     {
                         const core::Tensor& sharp_src =
-                            (vf.rgb.is_valid() && vf.rgb.ndim() == 3 && vf.rgb.shape()[2] == 3 &&
+                            (!panorama && vf.rgb.is_valid() && vf.rgb.ndim() == 3 && vf.rgb.shape()[2] == 3 &&
                              vf.rgb.dtype() == core::DataType::UInt8 &&
                              vf.rgb.shape()[1] >= 3 && vf.rgb.shape()[0] >= 3)
                                 ? vf.rgb
@@ -2216,7 +2216,10 @@ namespace lfs::slam {
                         sm.source_frame_index = source_frame_index;
                         if (frames[s].mask.is_valid())
                             sm.valid_mask = frames[s].mask.clone();
-                        if (!options.camera_image_directory.empty() && frames[s].rgb.is_valid()) {
+                        // Panorama exports generate native views at completion. Only save
+                        // provisional JPEGs for callers requesting snapshots during tracking.
+                        if ((!panorama || options.save_camera_images) &&
+                            !options.camera_image_directory.empty() && frames[s].rgb.is_valid()) {
                             const auto img_path =
                                 options.camera_image_directory /
                                 std::format("rig_cam{:02}_frame_{:012}.jpg", s, std::llround(frame_ts * 1e6));
