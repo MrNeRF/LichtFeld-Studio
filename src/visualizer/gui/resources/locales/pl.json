@@ -1363,12 +1363,13 @@
     "save_startup_sidebar": "Zapisz pasek boczny na start",
     "clear_startup_sidebar": "Wyczyść ustawienia startowe paska bocznego"
   },
-  "tooltip.chromatic_aberration": "Symuluje poprzeczną aberrację obiektywu po zastosowaniu głębi ostrości. W centrum kolory pozostają zbieżne.",
+  "tooltip.chromatic_aberration": "Symuluje poprzeczną aberrację obiektywu po zastosowaniu głębi ostrości. W centrum kolory pozostają zbieżne. Przesunięcie zanika przy krawędzi obrazu.",
   "tooltip.chromatic_shift": "Przesunięcie każdego z kanałów czerwonego i niebieskiego względem zielonego jako procent odległości od środka do rogu.",
-  "tooltip.chromatic_edge_bias": "Łączy liniowe powiększenie z sześciennym zniekształceniem radialnym. Przesunięcie zanika przy krawędzi obrazu.",
+  "tooltip.chromatic_edge_bias": "Łączy liniowe powiększenie z sześciennym zniekształceniem radialnym.",
   "tooltip.chromatic_reverse": "Zamienia kierunki czerwonych i niebieskich obwódek.",
   "main_panel": {
     "chromatic_aberration": "Aberracja chromatyczna",
+    "chromatic_aberration_unavailable": "Aberracja chromatyczna jest niedostępna w tym trybie widoku.",
     "chromatic_shift": "Przesunięcie w rogach (%)",
     "chromatic_edge_bias": "Skupienie przy brzegach (%)",
     "chromatic_reverse": "Odwróć obwódki",

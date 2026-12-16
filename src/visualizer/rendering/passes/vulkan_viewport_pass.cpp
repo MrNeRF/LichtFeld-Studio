@@ -438,7 +438,7 @@ namespace lfs::vis {
                                                     : !p.mesh_items.empty();
             };
             addGraphPass(
-                "camera_depth_of_field", P::Geometry,
+                "camera_effects", P::Geometry,
                 [matched_camera_depth](const VulkanViewportPassParams& p) {
                     if (!p.camera_effects_frame)
                         return false;
@@ -460,7 +460,7 @@ namespace lfs::vis {
                         *context, *p.camera_effects_frame, {{c.rect_x, c.rect_y}, {c.rect_w, c.rect_h}},
                         optics, p.depth_blit, depth_blit_pass.depthView(c.frame_slot),
                         [this](auto shader, auto descriptors, const auto& push, auto& layout, auto& pipeline) {
-                            return createPipeline(viewport_shaders::kScreenQuadVertSpv, shader, "camera_dof", descriptors, &push,
+                            return createPipeline(viewport_shaders::kScreenQuadVertSpv, shader, "camera_effects", descriptors, &push,
                                                   false, PipelineVertexLayout::ScreenQuad, layout, pipeline,
                                                   VK_NULL_HANDLE, false, false);
                         });

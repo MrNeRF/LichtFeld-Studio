@@ -43,6 +43,7 @@
           <input type="checkbox" data-checked="chromatic_aberration_enabled" />
         </label>
       </div>
+      <div class="setting-row text-disabled" data-if="!dof_eligible &amp;&amp; chromatic_aberration_enabled">@tr:main_panel.chromatic_aberration_unavailable</div>
     </div>
     <div class="section-header text-accent" id="hdr-chromatic-aberration" data-if="dof_eligible &amp;&amp; chromatic_aberration_enabled" data-event-click="toggle_section('chromatic_aberration')">
       <span class="section-arrow text-accent is-expanded" id="arrow-chromatic-aberration">▶</span>

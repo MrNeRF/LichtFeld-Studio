@@ -1363,12 +1363,13 @@
     "save_startup_sidebar": "Zijbalk opslaan voor opstarten",
     "clear_startup_sidebar": "Opstartinstellingen van zijbalk wissen"
   },
-  "tooltip.chromatic_aberration": "Simuleert laterale lensaberratie na de scherptediepte. In het midden blijven de kleuren uitgelijnd.",
+  "tooltip.chromatic_aberration": "Simuleert laterale lensaberratie na de scherptediepte. In het midden blijven de kleuren uitgelijnd. De verschuiving neemt af aan de beeldrand.",
   "tooltip.chromatic_shift": "Rood en blauw verschuiven elk ten opzichte van groen met dit percentage van de afstand van het midden tot de hoek.",
-  "tooltip.chromatic_edge_bias": "Mengt lineaire vergroting met kubische radiale vervorming. De verschuiving neemt af aan de beeldrand.",
+  "tooltip.chromatic_edge_bias": "Mengt lineaire vergroting met kubische radiale vervorming.",
   "tooltip.chromatic_reverse": "Verwisselt de richting van de rode en blauwe kleurzomen.",
   "main_panel": {
     "chromatic_aberration": "Chromatische aberratie",
+    "chromatic_aberration_unavailable": "Chromatische aberratie is in deze weergavemodus niet beschikbaar.",
     "chromatic_shift": "Verschuiving in hoeken (%)",
     "chromatic_edge_bias": "Randaccent (%)",
     "chromatic_reverse": "Kleurzomen omkeren",

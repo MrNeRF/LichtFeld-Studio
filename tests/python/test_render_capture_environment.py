@@ -198,11 +198,13 @@ s.focus_distance = 1.0
 s.chromatic_shift = 0.8
 s.chromatic_edge_bias = 0
 """)
-    def render(name, enabled, reverse=False):
+    def render(name, enabled, reverse=False, edge_bias=0, supersampling=1):
         path = tmp_path / (name + ".png")
         _editor(capture_endpoint, f"""s.chromatic_aberration_enabled = {enabled}
 s.chromatic_reverse = {reverse}
-lf.export_viewport_image({str(path)!r}, width=641, height=421, include_provenance=False)
+s.chromatic_edge_bias = {edge_bias}
+lf.export_viewport_image({str(path)!r}, width=641, height=421, include_provenance=False,
+                         dof_supersampling={supersampling})
 """)
         with Image.open(path) as image:
             return image.convert("RGB")
@@ -233,6 +235,13 @@ else:
             if dof:
                 assert ImageChops.difference(plain.getchannel("G"), fringed.getchannel("G")).getbbox() is None
                 assert _difference(plain, fringed) > 0.1
+                biased = render("biased", True, edge_bias=100)
+                assert _difference(fringed, biased) > 0.025
+                plain_4x = render("plain-4x", False, supersampling=4)
+                fringed_4x = render("fringed-4x", True, supersampling=4)
+                assert plain_4x.size == fringed_4x.size == (641, 421)
+                assert ImageChops.difference(plain_4x.getchannel("G"), fringed_4x.getchannel("G")).getbbox() is None
+                assert _difference(plain_4x, fringed_4x) > 0.1
     finally:
         _editor(capture_endpoint, "s.chromatic_aberration_enabled = False; s.depth_of_field = False")
 
