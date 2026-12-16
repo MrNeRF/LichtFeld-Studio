@@ -4532,6 +4532,7 @@
     "err_rig_source": "Dieses Rig benötigt separate Einkamera-Videos.",
     "err_panorama_source": "Equirektangulares SLAM verwendet ein einzelnes Panoramavideo ohne externe Kalibrierung.",
     "err_panorama_density": "Diese Bilddichte wird für Panorama-SLAM nicht unterstützt.",
+    "err_panorama_faces_missing": "Projizierte Panoramaansichten fehlen. Schließe SLAM vor dem Export oder Training ab.",
     "rig_cameras": "Rig mit {count} Kameras",
     "calibration_waiting": "Die Kalibrierung wartet auf die Videos. Sie wird geprüft, sobald die Videos bereit sind.",
     "rig_confirm_order": "Die Kameranamen identifizieren die Dateien nicht. Prüfe diese Zuordnung, bevor du SLAM startest:\n\n{mapping}",

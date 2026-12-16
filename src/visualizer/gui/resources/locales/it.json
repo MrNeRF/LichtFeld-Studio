@@ -4532,6 +4532,7 @@
     "err_rig_source": "Questo rig richiede video separati a camera singola.",
     "err_panorama_source": "Lo SLAM equirettangolare usa un solo video panoramico senza calibrazione esterna.",
     "err_panorama_density": "Questa densità di fotogrammi non è supportata per lo SLAM panoramico.",
+    "err_panorama_faces_missing": "Mancano le viste proiettate del panorama. Completa lo SLAM prima di esportare o avviare l’addestramento.",
     "rig_cameras": "Rig a {count} camere",
     "calibration_waiting": "Calibrazione in attesa. Verrà verificata quando i video saranno pronti.",
     "rig_confirm_order": "I nomi delle camere non identificano i file. Verifica questi abbinamenti prima di avviare SLAM:\n\n{mapping}",

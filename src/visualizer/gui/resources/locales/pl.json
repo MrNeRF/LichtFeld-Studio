@@ -4532,6 +4532,7 @@
     "err_rig_source": "Ten zestaw wymaga osobnych filmów z pojedynczych kamer.",
     "err_panorama_source": "SLAM w projekcji equirektangularnej używa jednego filmu panoramicznego bez kalibracji zewnętrznej.",
     "err_panorama_density": "Ta gęstość klatek nie jest obsługiwana w panoramicznym SLAM.",
+    "err_panorama_faces_missing": "Brakuje rzutowanych widoków panoramy. Ukończ SLAM przed eksportem lub treningiem.",
     "rig_cameras": "Zestaw {count} kamer",
     "calibration_waiting": "Kalibracja oczekuje. Zostanie sprawdzona, gdy filmy będą gotowe.",
     "rig_confirm_order": "Nazwy kamer nie identyfikują plików. Sprawdź te powiązania przed uruchomieniem SLAM:\n\n{mapping}",

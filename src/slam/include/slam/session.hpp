@@ -626,6 +626,7 @@ namespace lfs::slam {
         int display_rotation = 0; // Clockwise from sensor pixels to presentation.
         int source_image_width = 0, source_image_height = 0;
         std::filesystem::path source_video_path;
+        bool equirectangular = false;
         std::vector<std::filesystem::path> source_video_paths;
         std::optional<PackedFisheyeSource> packed_fisheye;
         size_t active_video_index = 0;

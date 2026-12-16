@@ -4532,6 +4532,7 @@
     "err_rig_source": "このリグには、単一カメラで撮影した個別の動画が必要です。",
     "err_panorama_source": "正距円筒図法の SLAM では、外部キャリブレーションなしでパノラマ動画を 1 本使用します。",
     "err_panorama_density": "このフレーム密度はパノラマ SLAM では使用できません。",
+    "err_panorama_faces_missing": "パノラマの投影ビューがありません。エクスポートや学習の前に SLAM を完了してください。",
     "rig_cameras": "{count} 台のカメラリグ",
     "calibration_waiting": "キャリブレーションは保留中です。動画の準備ができ次第、確認します。",
     "rig_confirm_order": "カメラ名からファイルを特定できません。SLAM を開始する前に、以下の対応関係を確認してください。\n\n{mapping}",
