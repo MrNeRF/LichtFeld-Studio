@@ -23,8 +23,10 @@ namespace lfs::vis {
             glm::vec4 depth_uv;
             glm::vec4 optics;
             std::uint32_t flags;
+            float render_scale;
         };
         static_assert(offsetof(OpticsPush, flags) == 48);
+        static_assert(offsetof(OpticsPush, render_scale) == 52);
 
         void transitionColor(VkCommandBuffer cmd, VkImage image, VkImageLayout old_layout,
                              VkImageLayout new_layout, VkPipelineStageFlags src_stage,
@@ -155,6 +157,7 @@ namespace lfs::vis {
             rect.offset.x < 0 || rect.offset.y < 0 ||
             static_cast<std::uint64_t>(rect.offset.x) + rect.extent.width > frame.extent.width ||
             static_cast<std::uint64_t>(rect.offset.y) + rect.extent.height > frame.extent.height ||
+            dof.render_scale <= 0.0f || !std::isfinite(dof.render_scale) ||
             dof.focus_distance <= 0.0f ||
             !std::isfinite(dof.focus_distance) || !std::isfinite(dof.pupil_radius) ||
             !std::isfinite(dof.focal_length_mm) || dof.pupil_radius <= 0.0f || dof.focal_length_mm <= 0.0f)
@@ -232,9 +235,11 @@ namespace lfs::vis {
             {rect.extent.width, rect.extent.height},
             {depth.uv_scale, depth.uv_clamp_max},
             {1.0f / dof.focus_distance,
-             dof.pupil_radius * dof.focal_length_mm * static_cast<float>(rect.extent.height) / rendering::SENSOR_HEIGHT_35MM,
+             dof.pupil_radius * dof.focal_length_mm * (static_cast<float>(rect.extent.height) / dof.render_scale) /
+                 rendering::SENSOR_HEIGHT_35MM,
              near_plane, far_plane},
-            (has_splat_depth ? 1u : 0u) | (depth.flip_y ? 2u : 0u) | (srgb ? 4u : 0u)};
+            (has_splat_depth ? 1u : 0u) | (depth.flip_y ? 2u : 0u) | (srgb ? 4u : 0u),
+            dof.render_scale};
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &slot.descriptors, 0, nullptr);
         vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);

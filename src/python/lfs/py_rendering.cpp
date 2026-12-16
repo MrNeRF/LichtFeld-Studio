@@ -45,6 +45,7 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <numbers>
 #include <optional>
 #include <variant>
@@ -1280,7 +1281,8 @@ namespace lfs::python {
         [[nodiscard]] Result<core::Tensor> renderCurrentViewExport(const vis::ViewInfo& view_info,
                                                                    const int width,
                                                                    const int height,
-                                                                   const vis::ExportPostProcessMode mode) {
+                                                                   const vis::ExportPostProcessMode mode,
+                                                                   const int dof_supersampling) {
             const vis::RenderingManager::ExportImageRequest request{
                 .rotation = viewInfoRotationMatrix(view_info),
                 .translation = {view_info.translation[0],
@@ -1294,7 +1296,19 @@ namespace lfs::python {
                 .ortho_scale_override = viewInfoOrthoScale(view_info),
                 .mode = mode,
             };
-            const auto render = [&request, mode]() -> Result<core::Tensor> {
+            const auto validate_supersampling = [](vis::Visualizer& viewer) {
+                const auto* const rendering = viewer.getRenderingManager();
+                const auto* const scene = viewer.getSceneManager();
+                if (rendering && vis::RenderingManager::viewportDepthOfFieldActive(rendering->getSettings(), scene))
+                    return true;
+                if (vis::RenderingManager::viewportDepthOfFieldTrainingBlocked(scene))
+                    throw std::invalid_argument("Depth of field supersampling requires training to finish");
+                throw std::invalid_argument("DoF supersampling requires active depth of field in a supported viewport");
+            };
+            if (dof_supersampling != 1)
+                withFocusViewport(false, validate_supersampling);
+
+            const auto render = [&request, mode, dof_supersampling, &validate_supersampling]() -> Result<core::Tensor> {
                 auto* const viewer = get_visualizer();
                 auto* const rendering_manager = viewer ? viewer->getRenderingManager() : nullptr;
                 auto* const scene_manager = viewer ? viewer->getSceneManager() : nullptr;
@@ -1306,10 +1320,12 @@ namespace lfs::python {
                         .detection = LFS_SOURCE_SITE_CURRENT(),
                     });
                 }
+                if (dof_supersampling != 1)
+                    validate_supersampling(*viewer);
                 if (mode != vis::ExportPostProcessMode::Transparent &&
                     rendering_manager->getSettings().depth_of_field) {
                     try {
-                        if (auto composited = viewer->captureOffscreenViewport(request))
+                        if (auto composited = viewer->captureOffscreenViewport(request, dof_supersampling))
                             return std::move(*composited);
                     } catch (const std::runtime_error& error) {
                         // Return draw failures through the shader lease so it can
@@ -1323,6 +1339,8 @@ namespace lfs::python {
                         });
                     }
                 }
+                if (dof_supersampling != 1)
+                    throw std::invalid_argument("DoF supersampling requires active depth of field in a supported viewport");
                 auto direct = rendering_manager->renderExportImage(scene_manager, request);
                 if (!direct && mode == vis::ExportPostProcessMode::Transparent) {
                     LOG_DEBUG("transparent viewport export direct RGBA render failed, falling back to BW2A: {}", direct.error());
@@ -1620,7 +1638,12 @@ namespace lfs::python {
                                    int height,
                                    const bool transparent,
                                    const int jpeg_quality,
-                                   const bool include_provenance) {
+                                   const bool include_provenance,
+                                   const int dof_supersampling) {
+        if (dof_supersampling < 1 || dof_supersampling > 4)
+            throw std::invalid_argument("dof_supersampling must be between 1 and 4");
+        if (dof_supersampling != 1 && transparent)
+            throw std::invalid_argument("DoF supersampling requires an opaque export");
         auto output_path = core::utf8_to_path(path);
         const auto normalized_format = normalizeExportImageFormat(format, output_path);
         if (transparent && normalized_format != "png") {
@@ -1642,6 +1665,9 @@ namespace lfs::python {
         const bool split_view =
             render_settings && render_settings->split_view_mode != static_cast<int>(vis::SplitViewMode::Disabled);
 
+        if (dof_supersampling != 1 && split_view)
+            throw std::invalid_argument("DoF supersampling requires a single viewport");
+
         core::Tensor image;
         // Only the live viewport composes split-view panels; every other export renders the scene.
         if (!transparent && target_width <= 0 && target_height <= 0 && split_view) {
@@ -1656,16 +1682,15 @@ namespace lfs::python {
             if (target_width <= 0 && target_height <= 0) {
                 target_width = current_width;
                 target_height = current_height;
-            } else if (target_width <= 0) {
-                target_width = static_cast<int>(std::lround(
-                    static_cast<double>(target_height) *
-                    static_cast<double>(current_width) /
-                    static_cast<double>(current_height)));
-            } else if (target_height <= 0) {
-                target_height = static_cast<int>(std::lround(
-                    static_cast<double>(target_width) *
-                    static_cast<double>(current_height) /
-                    static_cast<double>(current_width)));
+            } else if (target_width <= 0 || target_height <= 0) {
+                const bool infer_width = target_width <= 0;
+                const auto known = infer_width ? target_height : target_width;
+                const auto numerator = infer_width ? current_width : current_height;
+                const auto denominator = infer_width ? current_height : current_width;
+                const double inferred = std::round(static_cast<double>(known) * numerator / denominator);
+                if (inferred > std::numeric_limits<int>::max())
+                    throw std::invalid_argument("Inferred viewport export dimension is too large");
+                (infer_width ? target_width : target_height) = static_cast<int>(inferred);
             }
             target_width = std::max(1, target_width);
             target_height = std::max(1, target_height);
@@ -1687,7 +1712,8 @@ namespace lfs::python {
                 *view_info, target_width, target_height,
                 transparent          ? vis::ExportPostProcessMode::Transparent
                 : export_environment ? vis::ExportPostProcessMode::EnvironmentComposite
-                                     : vis::ExportPostProcessMode::Opaque));
+                                     : vis::ExportPostProcessMode::Opaque,
+                dof_supersampling));
         }
 
         const auto comment = core::provenance_to_json(
@@ -1799,6 +1825,7 @@ namespace lfs::python {
               nb::arg("transparent") = false,
               nb::arg("jpeg_quality") = 95,
               nb::arg("include_provenance") = true,
+              nb::arg("dof_supersampling") = 1,
               R"doc(
 Export the active viewport image to PNG or JPEG.
 
@@ -1810,6 +1837,9 @@ Args:
     transparent: For PNG only, export straight RGBA from the preview renderer.
     jpeg_quality: JPEG compression quality in [1, 100].
     include_provenance: When true, writes a full Comment stamp on PNG and JPEG; when false, a minimal build stamp is still embedded.
+    dof_supersampling: Integer render scale from 1 to 4. Values above 1 preserve the
+        requested output size and require an opaque export with active depth of field
+        in a single supported perspective viewport, with no training in progress or paused.
 
 Returns:
     Dict with path, width, height, channels, format, and transparent.

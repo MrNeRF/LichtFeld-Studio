@@ -14,6 +14,7 @@
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/executable_path.hpp"
 #include "core/guarded_task.hpp"
+#include "core/image_io.hpp"
 #include "core/logger.hpp"
 #include "core/memory_pressure.hpp"
 #include "core/path_utils.hpp"
@@ -64,6 +65,7 @@
 #include <SDL3/SDL_messagebox.h>
 #include <SDL3/SDL_video.h>
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cassert>
 #include <chrono>
@@ -3010,7 +3012,9 @@ namespace lfs::vis {
         }
     }
 
-    std::shared_ptr<core::Tensor> VisualizerImpl::captureOffscreenViewport(const ExportImageRequest& export_request) {
+    std::shared_ptr<core::Tensor> VisualizerImpl::captureOffscreenViewport(const ExportImageRequest& export_request, const int supersampling) {
+        if (supersampling < 1 || supersampling > 4)
+            throw std::invalid_argument("dof_supersampling must be between 1 and 4");
         const glm::ivec2 size{export_request.width, export_request.height};
         if (export_request.mode == ExportPostProcessMode::Transparent ||
             export_request.orthographic_override.value_or(false))
@@ -3032,10 +3036,17 @@ namespace lfs::vis {
             throw std::runtime_error("Cannot export depth of field during an active Vulkan frame");
         VkPhysicalDeviceProperties properties{};
         vkGetPhysicalDeviceProperties(context->physicalDevice(), &properties);
-        if (static_cast<std::uint32_t>(std::max(size.x, size.y)) > properties.limits.maxImageDimension2D ||
-            static_cast<std::uint32_t>(size.x) > properties.limits.maxFramebufferWidth ||
-            static_cast<std::uint32_t>(size.y) > properties.limits.maxFramebufferHeight)
+        const auto scale = static_cast<std::uint32_t>(supersampling);
+        if (static_cast<std::uint32_t>(std::max(size.x, size.y)) > properties.limits.maxImageDimension2D / scale ||
+            static_cast<std::uint32_t>(size.x) > properties.limits.maxFramebufferWidth / scale ||
+            static_cast<std::uint32_t>(size.y) > properties.limits.maxFramebufferHeight / scale)
             throw std::invalid_argument("Offscreen viewport dimensions exceed the Vulkan limits");
+        const glm::ivec2 render_size = size * supersampling;
+        if (!context->fitsOffscreenCaptureAttachments({static_cast<std::uint32_t>(render_size.x),
+                                                       static_cast<std::uint32_t>(render_size.y)})) {
+            throw std::invalid_argument(std::format("Offscreen viewport {} x {} exceeds the available Vulkan memory budget",
+                                                    render_size.x, render_size.y));
+        }
         if (!context->waitForSubmittedFrames())
             throw std::runtime_error("Unable to retire Vulkan frames before the offscreen export");
         offscreen_interop_.reset();
@@ -3046,19 +3057,20 @@ namespace lfs::vis {
             settings.environment_mode = EnvironmentBackgroundMode::SolidColor;
         auto viewport = viewport_;
         viewport.setViewMatrix(export_request.rotation, export_request.translation);
-        viewport.windowSize = size;
-        viewport.frameBufferSize = size;
+        viewport.windowSize = render_size;
+        viewport.frameBufferSize = render_size;
         RenderingManager::VulkanMeshFrame mesh;
         const RenderingManager::RenderContext request{
             .viewport = viewport,
             .settings = settings,
-            .screen_size_px = size,
+            .screen_size_px = render_size,
             .scene_manager = scene_manager_.get(),
             .vulkan_context = context,
             .deterministic_export = true,
             .offscreen_capture = true,
             .offscreen_mesh_frame = &mesh,
-            .offscreen_reference_height = export_request.reference_height};
+            .offscreen_reference_height = export_request.reference_height,
+            .offscreen_render_scale = static_cast<float>(scale)};
         VkClearValue clear{};
         clear.color.float32[3] = 1.f;
         VulkanContext::Frame frame{};
@@ -3072,30 +3084,63 @@ namespace lfs::vis {
             const auto output = rendering_manager_->renderVulkanFrame(request);
             if (output.offscreen_unsupported)
                 return {};
-            if (!output.rendered || output.size != size)
+            if (!output.rendered || output.size != render_size)
                 throw std::runtime_error("Unable to render the offscreen viewport at the requested size");
             offscreen_interop_ = std::make_unique<ViewportInteropService>();
             bindViewportFrameOutput(*offscreen_interop_, output, mesh, false);
             offscreen_interop_->prepareFrame(*context, false);
-            if (!context->beginOffscreenFrame({static_cast<std::uint32_t>(size.x),
-                                               static_cast<std::uint32_t>(size.y)},
+            if (!context->beginOffscreenFrame({static_cast<std::uint32_t>(render_size.x),
+                                               static_cast<std::uint32_t>(render_size.y)},
                                               clear, frame)) {
                 throw std::runtime_error(context->lastError());
             }
             if (!gui_manager_->recordOffscreenViewport(*context, frame, *offscreen_interop_, std::move(mesh),
-                                                       settings, viewport.getViewMatrix()))
+                                                       settings, viewport.getViewMatrix(), scale))
                 throw std::runtime_error("Unable to compose the offscreen viewport with depth of field");
             auto capture = context->captureAndEndActiveFrameRgba();
             if (!capture)
                 throw std::runtime_error(capture.error());
             release_retired_resources();
-            if (capture->width != size.x || capture->height != size.y)
+            if (capture->width != render_size.x || capture->height != render_size.y)
                 throw std::runtime_error("Unexpected offscreen viewport dimensions");
             auto rgb = core::Tensor::empty({static_cast<std::size_t>(size.y), static_cast<std::size_t>(size.x), 3},
                                            core::Device::CPU, core::DataType::UInt8);
             auto* dst = rgb.ptr<std::uint8_t>();
-            for (std::size_t i = 0; i < capture->rgba.size(); i += 4, dst += 3)
-                std::memcpy(dst, capture->rgba.data() + i, 3);
+            if (supersampling == 1) {
+                for (std::size_t i = 0; i < capture->rgba.size(); i += 4, dst += 3)
+                    std::memcpy(dst, capture->rgba.data() + i, 3);
+            } else {
+                // Capture bytes are display encoded. Average light, then encode for PNG/JPEG.
+                static const auto linear = [] {
+                    std::array<float, 256> values{};
+                    for (std::size_t i = 0; i < values.size(); ++i)
+                        values[i] = core::srgb_encoding_to_linear(static_cast<float>(i) / 255.0f);
+                    return values;
+                }();
+                const auto stride = static_cast<std::size_t>(capture->width) * 4;
+                const auto factor = static_cast<std::size_t>(supersampling);
+                const auto inverse_samples = 1.0f / static_cast<float>(factor * factor);
+                for (std::size_t y = 0; y < static_cast<std::size_t>(size.y); ++y) {
+                    for (std::size_t x = 0; x < static_cast<std::size_t>(size.x); ++x) {
+                        const auto* source = capture->rgba.data() + (y * stride + x * 4) * factor;
+                        std::array<float, 3> sum{};
+                        for (std::size_t row = 0; row < factor; ++row) {
+                            for (std::size_t column = 0; column < factor; ++column) {
+                                const auto* sample = source + row * stride + column * 4;
+                                for (std::size_t channel = 0; channel < sum.size(); ++channel)
+                                    sum[channel] += linear[sample[channel]];
+                            }
+                        }
+                        for (const float channel : sum) {
+                            const float light = std::clamp(channel * inverse_samples, 0.0f, 1.0f);
+                            const float encoded = light <= 0.0031308f
+                                                      ? light * 12.92f
+                                                      : 1.055f * std::pow(light, 1.0f / 2.4f) - 0.055f;
+                            *dst++ = static_cast<std::uint8_t>(std::lround(255.0f * encoded));
+                        }
+                    }
+                }
+            }
             return std::make_shared<core::Tensor>(std::move(rgb));
         } catch (...) {
             context->discardOffscreenFrame();

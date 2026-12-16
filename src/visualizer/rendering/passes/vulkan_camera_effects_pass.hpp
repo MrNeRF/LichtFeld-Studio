@@ -21,6 +21,7 @@ namespace lfs::vis {
         float focal_length_mm = 0.0f;
         float near_plane = 0.0f;
         float far_plane = 0.0f;
+        float render_scale = 1.0f;
     };
 
     // Optional post-process over the composed scene. It owns only its copied
