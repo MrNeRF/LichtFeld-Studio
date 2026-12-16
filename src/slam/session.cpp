@@ -51,6 +51,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <slam/capture_source.hpp>
 #if defined(__linux__)
 #include <pthread.h>
 #endif
@@ -1351,6 +1352,8 @@ namespace lfs::slam {
                 if (!supports_density(range.density))
                     throw std::invalid_argument(LOC("capture.err_panorama_density"));
                 panorama_selection = range.selectFrameIndices(panorama_clip->frame_times);
+                if (panorama_selection.empty())
+                    throw std::invalid_argument(LOC("capture.err_slam_empty_range"));
             }
 
             VideoOptions vopts;
@@ -1858,13 +1861,9 @@ namespace lfs::slam {
                 size_t source_frame_index = pair_idx;
                 if (panorama) {
                     VideoFrame source;
-                    if (!videos.front()->next(source, next_t))
+                    if (next_panorama_selection == panorama_selection.size() || !videos.front()->next(source, next_t))
                         break;
                     const double timestamp = source.timestamp;
-                    if (options.range.out_time >= 0.0 && timestamp > options.range.out_time + 1e-3)
-                        break;
-                    if (!options.range.isTimeKept(timestamp, 1e-3))
-                        continue;
                     const auto& times = panorama_clip->frame_times;
                     source_frame_index = io::nearestCaptureFrame(times, timestamp);
                     if (std::abs(times[source_frame_index] - timestamp) > 1e-6)
@@ -2226,10 +2225,7 @@ namespace lfs::slam {
                                 std::format("rig_cam{:02}_frame_{:012}.jpg", s, std::llround(frame_ts * 1e6));
                             try {
                                 core::save_image_u8(img_path, frames[s].rgb.cpu().contiguous(), 92);
-                                if (panorama)
-                                    sm.source_image_path = img_path;
-                                else
-                                    sm.image_path = img_path;
+                                sm.image_path = img_path;
                             } catch (const std::exception& e) {
                                 LOG_WARN("Multi-camera rig JPEG save failed for {}: {}", core::path_to_utf8(img_path), e.what());
                             }
@@ -2465,7 +2461,14 @@ namespace lfs::slam {
                         throw std::invalid_argument(metadata.report.at("status").get<std::string>());
                     if (!options.calibration.empty())
                         throw std::invalid_argument(LOC("capture.err_panorama_source"));
-                    auto timeline = resolveClipTimeline(metadata.report, clip_paths, options.target_fps, stop);
+                    std::span<const double> times;
+                    if (options.capture_source) {
+                        const int stream = metadata.report.at("video_tracks").at(0).at("stream_index").get<int>();
+                        times = options.capture_source->panoramaFrameTimes(clip_paths.front(), stream);
+                        if (times.empty())
+                            throw std::invalid_argument(LOC("capture.err_panorama_timeline"));
+                    }
+                    auto timeline = resolveClipTimeline(metadata.report, clip_paths, options.target_fps, stop, times);
                     runMultiCameraRig(options, clip_paths, {}, state, stop, started, std::move(timeline.front()));
                     finish_run();
                     return;
@@ -3515,6 +3518,7 @@ namespace lfs::slam {
             impl_->source_pause_total_ns = 0;
             impl_->on_update = options.on_update;
             impl_->last_options = options;
+            impl_->last_options.capture_source.reset();
         }
         {
             std::lock_guard cache_lock(impl_->sharpness_cache_mutex);

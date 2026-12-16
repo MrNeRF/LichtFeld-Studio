@@ -1836,6 +1836,32 @@ def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_module
     assert kwargs.get("start_time", 0.0) == (2.5 if 0 in excluded else 0.0)
 
 
+def test_panorama_slam_reuses_capture_source_without_provisional_images(capture_modules, tmp_path):
+    ctrl = capture_modules.controller.CaptureController()
+    fake_lf = capture_modules.lf
+    start = Mock()
+    publisher = Mock()
+    publisher.name = ""
+    fake_lf.slam = SimpleNamespace(
+        Session=lambda: SimpleNamespace(start=start),
+        ScenePublisher=lambda: publisher,
+        _validate_work_directory=Mock(),
+    )
+    ctrl.capture_path = ctrl.resolved_slam_path = "/tmp/panorama.mp4"
+    ctrl.source = object()
+    ctrl.metadata = {"equirectangular_tracking": True, "assume_equirectangular": True}
+    ctrl.slam_work_directory_override = str(tmp_path)
+    ctrl.build_mask_spec = lambda: None
+
+    ctrl.start_slam()
+
+    start.assert_called_once()
+    assert start.call_args.args == (ctrl.capture_path,)
+    assert start.call_args.kwargs["capture_source"] is ctrl.source
+    assert start.call_args.kwargs["assume_equirectangular"] is True
+    assert start.call_args.kwargs["save_camera_images"] is False
+
+
 def test_capture_retains_calibration_before_and_during_video_load(capture_modules, tmp_path):
     ctrl = capture_modules.controller.CaptureController()
     first = str(tmp_path / "first.json")

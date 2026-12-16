@@ -16,6 +16,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -175,6 +176,8 @@ namespace lfs::slam {
         [[nodiscard]] size_t frameCount(size_t lens = 0) const noexcept;
         [[nodiscard]] double frameTime(size_t lens, size_t frame_index) const noexcept;
         [[nodiscard]] const std::vector<double>& frameTimes(size_t lens = 0) const noexcept;
+        [[nodiscard]] std::span<const double> panoramaFrameTimes(
+            const std::filesystem::path& path, int stream_index) const;
         [[nodiscard]] size_t nearestFrame(size_t lens, double time_s) const noexcept;
         [[nodiscard]] double captureTime(uint64_t raw_timestamp_ns) const noexcept;
         [[nodiscard]] uint64_t startTimeNs() const noexcept;

@@ -10,6 +10,7 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <slam/recording.hpp>
+#include <span>
 #include <vector>
 
 namespace lfs::slam {
@@ -53,7 +54,8 @@ namespace lfs::slam {
     [[nodiscard]] std::vector<ClipTimelineEntry> resolveClipTimeline(
         const nlohmann::json& report,
         const std::vector<std::filesystem::path>& clip_paths,
-        double fallback_fps = 30.0, std::stop_token stop = {});
+        double fallback_fps = 30.0, std::stop_token stop = {},
+        std::span<const double> panorama_frame_times = {});
 
     [[nodiscard]] RecordingPreviewInfo recordingPreviewInfo(const RecordingMetadata& metadata);
 

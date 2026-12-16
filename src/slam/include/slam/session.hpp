@@ -28,6 +28,8 @@
 
 namespace lfs::slam {
 
+    class CaptureSource;
+
     enum class DepthMethod : uint8_t { Automatic,
                                        Learned,
                                        None };
@@ -125,6 +127,7 @@ namespace lfs::slam {
         size_t maximum_frames = 0;                            // Optional frame limit; zero means the entire source.
         double start_timestamp = 0;                           // Original source time; zero starts at the beginning.
         io::CaptureRange range;                               // Shared time trim, excluded spans, and density rule.
+        std::shared_ptr<const CaptureSource> capture_source;  // Reuse the open panorama timeline while its source is unchanged.
         std::shared_ptr<const CaptureMaskSpec> capture_masks; // Optional unified valid-pixel masks used in tracking, BA, colorization & export.
         bool auto_dynamic_mask = false;                       // Optional pre-tracking & pre-depth dynamic-object and operator/tripod masking (off by default).
         std::filesystem::path trajectory_output_dir;          // Optional directory for TUM trajectory exports (trajectory.txt / trajectory_floorplan.txt).
