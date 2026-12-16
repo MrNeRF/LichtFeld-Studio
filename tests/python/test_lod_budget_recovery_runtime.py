@@ -160,6 +160,9 @@ def test_offscreen_dof_export_uses_rad_leaves_without_changing_viewport_lod(lod_
     _editor(endpoint, """s = lf.get_render_settings()
 s.raster_backend = "3dgut"
 s.depth_of_field = True
+s.aperture_fstop = 1.4
+s.lens_scene_units_per_meter = 5.0
+s.focus_distance = 0.6
 s.lod_enabled = True
 s.lod_max_splats = 100
 assert lf.viewport_depth_of_field_eligible()
@@ -176,6 +179,12 @@ assert lf.viewport_depth_of_field_eligible()
 
     low = export("low-budget")
     assert export("repeated") == low
+    # Refocusing must change the image. An ordinary export also renders full
+    # leaves but ignores the viewport focus distance.
+    _editor(endpoint, "lf.get_render_settings().focus_distance = 4.0")
+    refocused = export("refocused")
+    assert sum(abs(a - b) for a, b in zip(low, refocused, strict=True)) / len(low) > 0.1
+    _editor(endpoint, "lf.get_render_settings().focus_distance = 0.6")
     after = _stats(endpoint, tmp_path / "after.json")
     assert (after["budget"], after["selected"]) == (before["budget"], before["selected"])
     _editor(endpoint, "lf.get_render_settings().lod_max_splats = 100000")

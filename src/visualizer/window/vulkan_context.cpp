@@ -1512,8 +1512,15 @@ namespace lfs::vis {
     void VulkanContext::discardOffscreenFrame() {
         // Submit recorded barriers and commands so the interop bookkeeping and
         // image lifetimes follow the same frame fence even on capture failure.
-        if (offscreen_frame_ && frame_active_)
-            (void)endFrame();
+        if (offscreen_frame_ && frame_active_) {
+            if (rendererTerminalState() == RendererTerminalState::Running) {
+                (void)endFrame();
+            } else {
+                frame_active_ = false;
+                frame_rendering_active_ = false;
+                resetFrameTimelineWaits();
+            }
+        }
         offscreen_frame_ = false;
         if (waitForRetiredFrameSubmitSerial(offscreen_last_submit_))
             destroyOffscreenTargets();

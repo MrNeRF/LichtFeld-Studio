@@ -1312,8 +1312,9 @@ namespace lfs::python {
                         if (auto composited = viewer->captureOffscreenViewport(request))
                             return std::move(*composited);
                     } catch (const std::runtime_error& error) {
-                        // Return through the shader lease so it can resolve any
-                        // render host first discovered by the offscreen draw.
+                        // Return draw failures through the shader lease so it can
+                        // resolve any render host first discovered by the draw.
+                        // Invalid dimensions are rejected before shader discovery.
                         return make_error(ErrorInit{
                             .code = ErrorCode::FailedPrecondition,
                             .domain = ErrorDomain::Rendering,

@@ -3024,6 +3024,8 @@ namespace lfs::vis {
         if (!context || !RenderingManager::viewportDepthOfFieldActive(settings, scene_manager_.get())) {
             return {};
         }
+        if (context->rendererTerminalState() != RendererTerminalState::Running)
+            throw std::runtime_error(context->lastError().empty() ? "Vulkan renderer is unavailable" : context->lastError());
         if (!context->validateOffscreenDepthCapture())
             throw std::runtime_error(LOC("ui.viewport_export_camera_effects_unsupported"));
         if (context->hasActiveFrame())
