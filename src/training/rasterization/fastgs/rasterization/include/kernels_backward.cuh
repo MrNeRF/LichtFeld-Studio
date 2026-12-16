@@ -982,6 +982,7 @@ namespace fast_lfs::rasterization::kernels::backward {
     inline constexpr float kQ8ZeroExactHiRatio = 127.0f / 128.0f;
     inline constexpr float kQ8ZeroExactHiInvRatio = 128.0f / 127.0f;
 
+#if !defined(FASTLFS_BACKWARD_SPLIT_TU) || defined(FASTLFS_DEFINE_SPARSE_GEOM_KERNELS)
     __global__ void prepare_sparse_bounds_cu(
         FusedAdamSettings fused_adam,
         SparseReboundState rebound,
@@ -1118,6 +1119,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         if (threadIdx.x == 0)
             reinterpret_cast<float4*>(p.joint_bounds)[bidx] = new_mm;
     }
+#endif
 
     template <bool IS_POST_OVERFLOW>
     __global__ void rebound_sparse_blocks_cu(
@@ -2440,6 +2442,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         }
     }
 
+#if !defined(FASTLFS_BACKWARD_SPLIT_TU) || defined(FASTLFS_DEFINE_SPARSE_GEOM_KERNELS)
     // Flush pending lazy rotation/sh0 coast steps before full-model consumers
     // (refine, Morton reorder, evaluation, save).
     __global__ void __launch_bounds__(config::block_size_preprocess_backward, 4) flush_lazy_geom_cu(
@@ -2463,6 +2466,7 @@ namespace fast_lfs::rasterization::kernels::backward {
             lazy, dt, geom.step_seed, 1, 0.5f / kSh0, dc_scale);
         geom.geom_last_step[primitive_idx] = encode_lazy_step(geom.step_seed);
     }
+#endif
 
     // Flush pending lazy coast + SH-rest reg steps for 8-bit joint Adam SH-rest rows.
     template <int ACTIVE_SH_BASES, bool VALUE_Q16>
@@ -3150,6 +3154,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         }
     }
 
+#if !defined(FASTLFS_BACKWARD_SPLIT_TU) || defined(FASTLFS_DEFINE_BLEND_RGB_KERNELS)
     __global__ void prepare_tile_lpt_keys_bwd_cu(
         const uint2* __restrict__ tile_instance_ranges,
         uint* __restrict__ tile_counts,
@@ -3162,6 +3167,7 @@ namespace fast_lfs::rasterization::kernels::backward {
             tile_ids[idx] = idx;
         }
     }
+#endif
 
     // ---------------------------------------------------------------------------
     // blend_backward_subtile_cu: 64-thread (2-warp) sub-tile, 1-pixel-per-thread walk.
@@ -3585,6 +3591,7 @@ namespace fast_lfs::rasterization::kernels::backward {
     //   dL_solid/do_i = -(lidar_solid_weight/(H*W)) * psi'(0.99 - A_p) * (T_p/(1-a_i)) * G_i
     //   strictly for unsaturated splats inside [D_s - front_margin, D_s + back_margin], driving
     //   watertight solid opacity with zero mean, scale, rotation, or conic gradient.
+#if !defined(FASTLFS_BACKWARD_SPLIT_TU) || defined(FASTLFS_DEFINE_ZCONC_KERNEL)
     __global__ void __launch_bounds__(64, 20) zconc_backward_cu(
         const uint2* __restrict__ tile_instance_ranges,
         const uint* __restrict__ tile_order,
@@ -4087,5 +4094,6 @@ namespace fast_lfs::rasterization::kernels::backward {
                 break;
         }
     }
+#endif
 
 } // namespace fast_lfs::rasterization::kernels::backward

@@ -11,7 +11,6 @@
 #include "utils.h"
 #include <cstdint>
 #include <cstdlib>
-#include <cub/cub.cuh>
 #include <cuda_fp16.h>
 #include <functional>
 #include <limits>
@@ -492,6 +491,19 @@ namespace fast_lfs::rasterization {
         }
     };
 
+    size_t query_tile_lpt_sort_cub_bytes(int n_tiles);
+    void sort_tile_lpt_pairs_descending(
+        void* cub_workspace,
+        size_t cub_bytes,
+        const uint* tile_counts_in,
+        uint* tile_counts_out,
+        const uint* tile_ids_in,
+        uint* tile_order,
+        int n_tiles,
+        int count_bits,
+        cudaStream_t stream,
+        const char* context);
+
     struct PerTileBuffers {
         uint2* instance_ranges;
         uint* n_contributions;
@@ -515,13 +527,7 @@ namespace fast_lfs::rasterization {
             obtain(blob, buffers.tile_counts_out, n_tiles, 128);
             obtain(blob, buffers.tile_ids_in, n_tiles, 128);
             if (n_tiles > 1) {
-                LFS_CUDA_CHECK_MSG(
-                    cub::DeviceRadixSort::SortPairsDescending(
-                        nullptr, buffers.tile_sort_cub_bytes,
-                        buffers.tile_counts_in, buffers.tile_counts_out,
-                        buffers.tile_ids_in, buffers.tile_order,
-                        n_tiles, 0, 32),
-                    "FastGS tile LPT workspace query (n_tiles={})", n_tiles);
+                buffers.tile_sort_cub_bytes = query_tile_lpt_sort_cub_bytes(n_tiles);
                 obtain(blob, buffers.tile_sort_cub, buffers.tile_sort_cub_bytes, 128);
             }
             return buffers;
