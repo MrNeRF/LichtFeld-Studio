@@ -1223,29 +1223,6 @@ namespace lfs::training {
             return ScopeGuard<Fn>(std::move(fn));
         }
 
-        // A split step updates geometry from just one chart. Compensate
-        // for sparse position observations and temper footprint growth
-        // across chart boundaries. These empirical multipliers apply only to
-        // the current fused step, never to the saved optimizer schedule.
-        auto chart_step_rates(AdamOptimizer& optimizer, bool split, bool panorama, bool at_capacity) {
-            double position = 0, scale = 0;
-            if (split) {
-                position = optimizer.get_param_lr(ParamType::Means);
-                scale = optimizer.get_param_lr(ParamType::Scaling);
-                optimizer.set_param_lr(ParamType::Means, position * (panorama ? 6. : 10.));
-                // Let panoramas fill the sphere during growth. At capacity
-                // further expansion can obscure neighboring chart detail.
-                if (!panorama || at_capacity)
-                    optimizer.set_param_lr(ParamType::Scaling, scale * (2. / 3.));
-            }
-            return makeScopeGuard([&optimizer, split, position, scale] {
-                if (split) {
-                    optimizer.set_param_lr(ParamType::Means, position);
-                    optimizer.set_param_lr(ParamType::Scaling, scale);
-                }
-            });
-        }
-
         struct PipelineMemoryEstimate {
             size_t max_slot_bytes = 0;
         };
@@ -12405,9 +12382,6 @@ namespace lfs::training {
                                         fused_extra_gradients.sky_render_alpha_h = 0;
                                         fused_extra_gradients.sky_render_alpha_w = 0;
                                     }
-                                    const auto restore_rates = chart_step_rates(
-                                        gaussian_optimizer, view_lens && !in_popspa && !temporal_fastgs && core::param::is_mrnf_strategy(step_params.strategy),
-                                        face.periodic, face.periodic && step_params.max_cap > 0 && strategy_->get_model().size() >= static_cast<size_t>(step_params.max_cap));
                                     fast_rasterize_backward(*fast_ctx, raster_grad, strategy_->get_model(),
                                                             gaussian_optimizer, tile_grad_alpha,
                                                             use_pixel_error_densification ? tile_error_map : lfs::core::Tensor{},
