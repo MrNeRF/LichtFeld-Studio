@@ -9,6 +9,13 @@ set(FASTLFS_SOURCES
         ${CMAKE_CURRENT_SOURCE_DIR}/rasterization/src/rasterization_api.cu
         ${CMAKE_CURRENT_SOURCE_DIR}/rasterization/src/forward.cu
         ${CMAKE_CURRENT_SOURCE_DIR}/rasterization/src/backward.cu
+        ${CMAKE_CURRENT_SOURCE_DIR}/rasterization/src/backward_blend.cu
+        ${CMAKE_CURRENT_SOURCE_DIR}/rasterization/src/backward_sparse.cu
+        ${CMAKE_CURRENT_SOURCE_DIR}/rasterization/src/backward_preprocess_fast.cu
+        ${CMAKE_CURRENT_SOURCE_DIR}/rasterization/src/backward_preprocess_generic_nomip.cu
+        ${CMAKE_CURRENT_SOURCE_DIR}/rasterization/src/backward_preprocess_generic_mip.cu
+        ${CMAKE_CURRENT_SOURCE_DIR}/rasterization/src/backward_preprocess_camgrad_nomip.cu
+        ${CMAKE_CURRENT_SOURCE_DIR}/rasterization/src/backward_preprocess_camgrad_mip.cu
         ${CMAKE_CURRENT_SOURCE_DIR}/rasterization/src/pop_scores.cu
         # optimizer
         ${CMAKE_CURRENT_SOURCE_DIR}/optimizer/src/adam_api.cu

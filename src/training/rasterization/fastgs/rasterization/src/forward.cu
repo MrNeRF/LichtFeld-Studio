@@ -146,6 +146,38 @@ std::uint64_t fast_lfs::rasterization::n_instances_fallback_sync_count() noexcep
 void fast_lfs::rasterization::reset_n_instances_fallback_sync_count() noexcept {
 }
 
+size_t fast_lfs::rasterization::query_tile_lpt_sort_cub_bytes(const int n_tiles) {
+    size_t cub_bytes = 0;
+    LFS_CUDA_CHECK_MSG(
+        cub::DeviceRadixSort::SortPairsDescending(
+            nullptr, cub_bytes,
+            static_cast<const uint*>(nullptr), static_cast<uint*>(nullptr),
+            static_cast<const uint*>(nullptr), static_cast<uint*>(nullptr),
+            n_tiles, 0, 32),
+        "FastGS tile LPT workspace query (n_tiles={})", n_tiles);
+    return cub_bytes;
+}
+
+void fast_lfs::rasterization::sort_tile_lpt_pairs_descending(
+    void* cub_workspace,
+    size_t cub_bytes,
+    const uint* tile_counts_in,
+    uint* tile_counts_out,
+    const uint* tile_ids_in,
+    uint* tile_order,
+    const int n_tiles,
+    const int count_bits,
+    cudaStream_t stream,
+    const char* context) {
+    LFS_CUDA_CHECK_MSG(
+        cub::DeviceRadixSort::SortPairsDescending(
+            cub_workspace, cub_bytes,
+            tile_counts_in, tile_counts_out,
+            tile_ids_in, tile_order,
+            n_tiles, 0, count_bits, stream),
+        "{}", context);
+}
+
 void fast_lfs::rasterization::set_warp_cull_mode_for_testing(int mode) noexcept {
     g_warp_cull_mode.store(mode, std::memory_order_relaxed);
 }
