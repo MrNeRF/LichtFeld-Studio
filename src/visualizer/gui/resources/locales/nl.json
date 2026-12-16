@@ -4532,6 +4532,7 @@
     "err_rig_source": "Deze rig vereist afzonderlijke video's van één camera.",
     "err_panorama_source": "Equirectangulaire SLAM gebruikt één panoramavideo zonder externe kalibratie.",
     "err_panorama_density": "Deze framedichtheid wordt niet ondersteund voor panoramische SLAM.",
+    "err_panorama_timeline": "Kon geen betrouwbare tijdstempels voor de frames van dit panorama lezen.",
     "err_panorama_faces_missing": "Geprojecteerde panoramabeelden ontbreken. Voltooi SLAM voordat je exporteert of traint.",
     "rig_cameras": "Rig met {count} camera's",
     "calibration_waiting": "Kalibratie staat klaar. Deze wordt gecontroleerd zodra de video's gereed zijn.",

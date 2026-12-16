@@ -715,10 +715,64 @@ namespace lfs::slam {
         return result;
     }
 
+    namespace {
+        std::vector<double> readPanoramaFrameTimes(const std::filesystem::path& path,
+                                                   const int video_stream,
+                                                   std::stop_token stop) {
+            const auto fail = [] {
+                return std::runtime_error(LOC("capture.err_panorama_timeline"));
+            };
+            auto* raw = avformat_alloc_context();
+            if (!raw)
+                throw std::bad_alloc();
+            raw->interrupt_callback = {[](void* opaque) {
+                                           return int(static_cast<std::stop_token*>(opaque)->stop_requested());
+                                       },
+                                       &stop};
+            if (avformat_open_input(&raw, core::path_to_utf8(path).c_str(), nullptr, nullptr) < 0)
+                throw fail();
+            const auto close = [](AVFormatContext* context) { avformat_close_input(&context); };
+            const std::unique_ptr<AVFormatContext, decltype(close)> context(raw, close);
+            const auto free_packet = [](AVPacket* packet) { av_packet_free(&packet); };
+            const std::unique_ptr<AVPacket, decltype(free_packet)> packet(av_packet_alloc(), free_packet);
+            if (!packet)
+                throw std::bad_alloc();
+            if (video_stream < 0 || static_cast<unsigned>(video_stream) >= raw->nb_streams)
+                throw fail();
+            const auto* stream = raw->streams[video_stream];
+            if (stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO || stream->time_base.num <= 0 ||
+                stream->time_base.den <= 0)
+                throw fail();
+            const double time_base = av_q2d(stream->time_base);
+            const double start_time = stream->start_time == AV_NOPTS_VALUE ? 0.0 : stream->start_time * time_base;
+
+            std::vector<double> times;
+            int result = AVERROR_EOF;
+            while (!stop.stop_requested() && (result = av_read_frame(raw, packet.get())) >= 0) {
+                if (packet->stream_index == video_stream && !(packet->flags & AV_PKT_FLAG_DISCARD)) {
+                    if (packet->pts == AV_NOPTS_VALUE)
+                        throw fail();
+                    const double time = packet->pts * time_base - start_time;
+                    if (time >= -1e-6)
+                        times.push_back(std::max(0.0, time));
+                }
+                av_packet_unref(packet.get());
+            }
+            if (stop.stop_requested() || result != AVERROR_EOF || times.empty())
+                throw fail();
+            // The demuxer emits packets in decode order, including reordered B frames.
+            std::ranges::sort(times);
+            if (std::ranges::adjacent_find(times) != times.end())
+                throw fail();
+            return times;
+        }
+    } // namespace
+
     std::vector<ClipTimelineEntry> resolveClipTimeline(
         const nlohmann::json& report,
         const std::vector<std::filesystem::path>& clip_paths,
-        const double fallback_fps) {
+        const double fallback_fps,
+        const std::stop_token stop) {
         std::vector<ClipTimelineEntry> entries;
         entries.reserve(clip_paths.size());
         const double safe_fallback_fps = (std::isfinite(fallback_fps) && fallback_fps > 0.0) ? fallback_fps : 30.0;
@@ -763,6 +817,13 @@ namespace lfs::slam {
                 clip_frames = tr.value("frame_count", size_t(0));
                 for (const auto& t : report.at("video_tracks"))
                     entry.stream_indices.push_back(t.value("stream_index", -1));
+            }
+            if (report.value("equirectangular_tracking", false)) {
+                if (entry.stream_indices.size() != 1)
+                    throw std::runtime_error(LOC("capture.err_panorama_timeline"));
+                entry.frame_times = readPanoramaFrameTimes(entry.path, entry.stream_indices.front(), stop);
+                clip_frames = entry.frame_times.size();
+                clip_dur = std::max(clip_dur, entry.frame_times.back());
             }
             if (clip_frames == 0 && clip_dur > 0.0 && clip_fps > 0.0)
                 clip_frames = static_cast<size_t>(std::max<double>(1.0, std::round(clip_dur * clip_fps)));

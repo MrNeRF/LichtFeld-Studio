@@ -4532,6 +4532,7 @@
     "err_rig_source": "This rig needs separate single-camera videos.",
     "err_panorama_source": "Equirectangular SLAM uses one panoramic video without external calibration.",
     "err_panorama_density": "This frame density is not supported for panoramic SLAM.",
+    "err_panorama_timeline": "Could not read reliable frame timestamps for this panorama.",
     "err_panorama_faces_missing": "Projected panorama views are missing. Complete SLAM before exporting or training.",
     "rig_cameras": "{count}-camera rig",
     "calibration_waiting": "Calibration queued. It will be checked when the videos are ready.",

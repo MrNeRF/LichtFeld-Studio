@@ -227,6 +227,7 @@ namespace lfs::slam {
 
         std::optional<PackedFisheyeSource> packed_fisheye;
         bool assume_equirectangular = false;
+        bool exact_video_times = false;
 
         void initVideos(const std::vector<std::filesystem::path>& video_paths,
                         const std::filesystem::path& source_path,
@@ -312,10 +313,10 @@ namespace lfs::slam {
 
             uint64_t total_bytes = 0;
             double total_duration = 0.0;
-            const auto timeline = resolveClipTimeline(report, active_video_paths, 30.0);
+            auto timeline = resolveClipTimeline(report, active_video_paths, 30.0);
 
             for (size_t ci = 0; ci < active_video_paths.size(); ++ci) {
-                const auto& tl = timeline[ci];
+                auto& tl = timeline[ci];
                 CaptureClipInfo clip;
                 clip.path = active_video_paths[ci];
                 clip.display_name = core::path_to_utf8(active_video_paths[ci].filename());
@@ -343,8 +344,11 @@ namespace lfs::slam {
                 clip.duration = clip_dur;
                 clip.frame_count = clip_frames;
 
-                if (active_video_paths.size() == 1 && report.contains("video_tracks") &&
-                    report.at("video_tracks").is_array() && report.at("video_tracks").size() == frame_times.size()) {
+                if (!tl.frame_times.empty()) {
+                    exact_video_times = true;
+                    frame_times.front() = std::move(tl.frame_times);
+                } else if (active_video_paths.size() == 1 && report.contains("video_tracks") &&
+                           report.at("video_tracks").is_array() && report.at("video_tracks").size() == frame_times.size()) {
                     double max_dur = clip_dur;
                     for (size_t l = 0; l < frame_times.size(); ++l) {
                         const auto& tr = report.at("video_tracks")[l];
@@ -744,7 +748,8 @@ namespace lfs::slam {
             const size_t clip_idx = clipIndexForFrame(frame_index);
             const auto& clip = impl_->clips[clip_idx];
             const size_t local_frame = frame_index >= clip.start_frame ? (frame_index - clip.start_frame) : 0;
-            const double target_t = double(local_frame) / std::max(1e-3, clip.fps);
+            const double target_t = impl_->exact_video_times ? frameTime(lens, frame_index) - clip.start_time
+                                                             : double(local_frame) / std::max(1e-3, clip.fps);
             std::lock_guard lock(impl_->video_mutex);
             if (!impl_->playback || impl_->video_playback_width != dim || impl_->playback_clip_index != clip_idx) {
                 impl_->playback = std::make_unique<RecordingPlayback>();
@@ -1036,8 +1041,10 @@ namespace lfs::slam {
                     for (const size_t fi : by_clip[ci]) {
                         if (fi < frameCount(l)) {
                             const size_t local_frame = fi >= clip.start_frame ? (fi - clip.start_frame) : 0;
-                            const double local_t = double(local_frame) / std::max(1e-3, clip.fps);
-                            reqs.push_back({uint64_t(fi), local_t, std::numeric_limits<int64_t>::min()});
+                            const double local_t = impl_->exact_video_times ? frameTime(l, fi) - clip.start_time
+                                                                            : double(local_frame) / std::max(1e-3, clip.fps);
+                            reqs.push_back({uint64_t(fi), local_t, std::numeric_limits<int64_t>::min(),
+                                            impl_->exact_video_times});
                         }
                     }
                     const int clip_stream =

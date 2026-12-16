@@ -1333,12 +1333,8 @@ namespace lfs::slam {
             if (!panorama && (raw_rig_opts.sensors.size() < 2 || clip_paths.size() < raw_rig_opts.sensors.size()))
                 throw std::invalid_argument("Multi-camera rigid rig requires one video stream per calibrated sensor");
 
-            std::vector<double> panorama_times;
             std::vector<size_t> panorama_selection;
             if (panorama) {
-                panorama_times.reserve(panorama_clip->frame_count);
-                for (size_t i = 0; i < panorama_clip->frame_count; ++i)
-                    panorama_times.push_back(double(i) / panorama_clip->fps);
                 auto range = options.range;
                 using io::CaptureDensityMode;
                 const auto supports_density = [](const CaptureDensityMode density) {
@@ -1354,7 +1350,7 @@ namespace lfs::slam {
                 }
                 if (!supports_density(range.density))
                     throw std::invalid_argument(LOC("capture.err_panorama_density"));
-                panorama_selection = range.selectFrameIndices(panorama_times);
+                panorama_selection = range.selectFrameIndices(panorama_clip->frame_times);
             }
 
             VideoOptions vopts;
@@ -1374,6 +1370,7 @@ namespace lfs::slam {
             std::vector<std::unique_ptr<Video>> videos;
             double min_duration = std::numeric_limits<double>::infinity();
             if (panorama) {
+                vopts.video_stream_index = panorama_clip->stream_indices.front();
                 const int face_size = options.processing_width / 2;
                 auto v = std::make_unique<Video>(clip_paths.front(), 4 * face_size, stop, vopts);
                 panorama_camera.projection.model = static_cast<int>(core::CameraModelType::EQUIRECTANGULAR);
@@ -1868,7 +1865,10 @@ namespace lfs::slam {
                         break;
                     if (!options.range.isTimeKept(timestamp, 1e-3))
                         continue;
-                    source_frame_index = io::nearestCaptureFrame(panorama_times, timestamp);
+                    const auto& times = panorama_clip->frame_times;
+                    source_frame_index = io::nearestCaptureFrame(times, timestamp);
+                    if (std::abs(times[source_frame_index] - timestamp) > 1e-6)
+                        throw std::runtime_error(LOC("capture.err_panorama_timeline"));
                     while (next_panorama_selection < panorama_selection.size() &&
                            panorama_selection[next_panorama_selection] < source_frame_index)
                         ++next_panorama_selection;
@@ -2306,14 +2306,14 @@ namespace lfs::slam {
                         if (!kf)
                             continue;
                         const auto& source = panorama_frames.at(kf->frame_id);
-                        requests.push_back({kf->frame_id, source.timestamp, source.pts});
+                        requests.push_back({kf->frame_id, source.timestamp, source.pts, /*exact_timestamp=*/true});
                     }
                 }
                 const auto expected = requests.size();
                 size_t emitted = 0;
                 videos.clear();
                 extractNativeVideoFrames(
-                    clip_paths.front(), std::nullopt, vopts.color_matrix, std::move(requests),
+                    clip_paths.front(), vopts.video_stream_index, vopts.color_matrix, std::move(requests),
                     [&](const uint64_t frame_id, const core::Tensor& source_rgb) {
                         if (stop.stop_requested())
                             return;
@@ -2465,8 +2465,8 @@ namespace lfs::slam {
                         throw std::invalid_argument(metadata.report.at("status").get<std::string>());
                     if (!options.calibration.empty())
                         throw std::invalid_argument(LOC("capture.err_panorama_source"));
-                    const auto timeline = resolveClipTimeline(metadata.report, clip_paths);
-                    runMultiCameraRig(options, clip_paths, {}, state, stop, started, timeline.front());
+                    auto timeline = resolveClipTimeline(metadata.report, clip_paths, options.target_fps, stop);
+                    runMultiCameraRig(options, clip_paths, {}, state, stop, started, std::move(timeline.front()));
                     finish_run();
                     return;
                 }

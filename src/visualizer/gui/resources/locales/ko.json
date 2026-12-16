@@ -4532,6 +4532,7 @@
     "err_rig_source": "이 리그에는 카메라별로 분리된 단일 카메라 동영상이 필요합니다.",
     "err_panorama_source": "정거원통형 SLAM은 외부 보정 없이 파노라마 동영상 하나를 사용합니다.",
     "err_panorama_density": "파노라마 SLAM에서는 이 프레임 밀도를 지원하지 않습니다.",
+    "err_panorama_timeline": "이 파노라마의 프레임 타임스탬프를 정확히 읽을 수 없습니다.",
     "err_panorama_faces_missing": "파노라마 투영 뷰가 없습니다. 내보내거나 학습하기 전에 SLAM을 완료하세요.",
     "rig_cameras": "카메라 {count}대 리그",
     "calibration_waiting": "보정 파일이 대기 중입니다. 동영상이 준비되면 확인합니다.",
