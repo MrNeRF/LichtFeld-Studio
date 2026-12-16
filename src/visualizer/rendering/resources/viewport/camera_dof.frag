@@ -62,14 +62,20 @@ void accumulate_local(ivec2 p, float center_coc, float fraction,
     }
 }
 
-vec3 scene_sample(vec2 p) {
+float scene_channel_light(ivec2 p, int channel) {
+    float value = texelFetch(scene_color, valid_pixel(p), 0)[channel];
+    return (pc.flags & 4u) != 0u ? value : pow(max(value, 0.0), 2.2);
+}
+
+float scene_sample_channel(vec2 p, int channel) {
     ivec2 base = ivec2(floor(p));
     vec2 fraction = fract(p);
-    vec3 a = mix(to_light(texelFetch(scene_color, valid_pixel(base), 0).rgb),
-                 to_light(texelFetch(scene_color, valid_pixel(base + ivec2(1, 0)), 0).rgb), fraction.x);
-    vec3 b = mix(to_light(texelFetch(scene_color, valid_pixel(base + ivec2(0, 1)), 0).rgb),
-                 to_light(texelFetch(scene_color, valid_pixel(base + ivec2(1, 1)), 0).rgb), fraction.x);
-    return to_display(mix(a, b, fraction.y));
+    float a = mix(scene_channel_light(base, channel),
+                  scene_channel_light(base + ivec2(1, 0), channel), fraction.x);
+    float b = mix(scene_channel_light(base + ivec2(0, 1), channel),
+                  scene_channel_light(base + ivec2(1, 1), channel), fraction.x);
+    float light = mix(a, b, fraction.y);
+    return (pc.flags & 4u) != 0u ? light : pow(max(light, 0.0), 1.0 / 2.2);
 }
 
 vec3 lateral_chromatic_aberration(ivec2 pixel, vec3 color) {
@@ -83,8 +89,8 @@ vec3 lateral_chromatic_aberration(ivec2 pixel, vec3 color) {
     vec2 fade = mix(vec2(1.0), smoothstep(vec2(0.0), max(width, vec2(1e-5)), room),
                     greaterThan(width, vec2(1e-5)));
     offset *= min(fade.x, fade.y);
-    color.r = scene_sample(vec2(pixel) + offset).r;
-    color.b = scene_sample(vec2(pixel) - offset).b;
+    color.r = scene_sample_channel(vec2(pixel) + offset, 0);
+    color.b = scene_sample_channel(vec2(pixel) - offset, 2);
     return color;
 }
 

@@ -6987,7 +6987,7 @@ namespace lfs::vis::gui {
         if (!vulkan_viewport_pass_->init(context))
             return false;
         bool recorded = false;
-        params.camera_dof_recorded = &recorded;
+        params.camera_effects_recorded = &recorded;
         vulkan_viewport_pass_->prepare(context, params);
         vulkan_viewport_pass_->record(frame.command_buffer, frame.extent, params);
         return recorded;

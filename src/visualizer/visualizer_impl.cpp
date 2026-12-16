@@ -3098,7 +3098,7 @@ namespace lfs::vis {
             }
             if (!gui_manager_->recordOffscreenViewport(*context, frame, *offscreen_interop_, std::move(mesh),
                                                        settings, viewport.getViewMatrix(), scale))
-                throw std::runtime_error("Unable to compose the offscreen viewport with depth of field");
+                throw std::runtime_error("Unable to compose the offscreen viewport with camera effects");
             auto capture = context->captureAndEndActiveFrameRgba();
             if (!capture)
                 throw std::runtime_error(capture.error());

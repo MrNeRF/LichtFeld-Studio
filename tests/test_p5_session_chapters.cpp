@@ -96,7 +96,7 @@ namespace {
         ASSERT_TRUE(restored);
         EXPECT_FALSE(restored->chromatic_aberration_enabled);
         EXPECT_FLOAT_EQ(restored->chromatic_shift, lfs::vis::RenderSettings{}.chromatic_shift);
-
+        EXPECT_FLOAT_EQ(restored->chromatic_edge_bias, lfs::vis::RenderSettings{}.chromatic_edge_bias);
         EXPECT_FALSE(restored->chromatic_reverse);
     }
 
