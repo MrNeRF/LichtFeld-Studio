@@ -17627,7 +17627,7 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
             EXPECT_NE(metrics.last_writer_error.find("writer_lock"), std::string::npos)
                 << metrics.last_writer_error;
             EXPECT_FALSE(lifecycle->hasSourcePath());
-            EXPECT_FALSE(std::filesystem::exists(destination));
+            EXPECT_FALSE(lfs::core::native_fs::exists(destination));
             EXPECT_FALSE(viewer.jobs().anyRunning(JobType::ProjectWrite));
             EXPECT_EQ(viewer.getTrainer(), trainer);
             EXPECT_EQ(scene.getTrainingModelNodeUuid(), model_uuid);
@@ -17635,6 +17635,20 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
             ASSERT_FALSE(edit);
             EXPECT_NE(lfs::format_for_developer(edit.error()).find("writer_lock"), std::string::npos);
             EXPECT_TRUE(manager->isPausedAtCheckpointBaseline());
+        }
+
+        // Verify AlreadyExists propagates through startTrainingWrite for
+        // filename-collision retries when replacement is disallowed.
+        {
+            const auto occupied = temporary_.path / "occupied_standalone.licht";
+            {
+                std::ofstream out(lfs::core::native_fs::native_path(occupied), std::ios::binary);
+                out << "occupied";
+            }
+            const auto collision = lifecycle->bindUntitledSessionToMaster(occupied, false);
+            ASSERT_FALSE(collision);
+            EXPECT_EQ(collision.error().code(), lfs::ErrorCode::AlreadyExists);
+            EXPECT_FALSE(lifecycle->hasSourcePath());
         }
 
         const auto saved = lifecycle->bindUntitledSessionToMaster(destination, false);

@@ -6160,6 +6160,8 @@ namespace lfs::training {
         result.last_path = last_project_snapshot_path_;
         result.last_writer_error =
             last_project_writer_error_;
+        result.last_writer_typed_error =
+            last_project_writer_typed_error_;
         const auto step_metrics =
             project_step_regression_.metrics();
         result.pre_snapshot_step_mean_ms =
@@ -6569,6 +6571,7 @@ namespace lfs::training {
         {
             std::lock_guard lock(project_snapshot_mutex_);
             last_project_writer_error_.clear();
+            last_project_writer_typed_error_.reset();
         }
         prepared_project_snapshot_.emplace(
             std::move(*prepared));
@@ -8020,6 +8023,7 @@ namespace lfs::training {
                         if (writer_result) {
                             last_project_writer_error_
                                 .clear();
+                            last_project_writer_typed_error_.reset();
                             last_completed_project_request_id_ =
                                 std::max(
                                     last_completed_project_request_id_,

@@ -4960,6 +4960,8 @@ namespace lfs::vis::project {
                             viewer_.jobs();
                         jobs.work(handle);
                         std::string error;
+                        std::optional<lfs::ErrorCode> error_code;
+                        std::optional<lfs::Error> typed_error;
                         bool canceled = false;
                         while (true) {
                             if (stop.stop_requested() ||
@@ -4979,8 +4981,10 @@ namespace lfs::vis::project {
                                     ->cancel_project_snapshot_request(
                                         request_id,
                                         cancellation);
+                                error_code = cancellation.code();
                                 error = developerError(
                                     cancellation);
+                                typed_error = std::move(cancellation);
                                 break;
                             }
                             const auto metrics =
@@ -4989,6 +4993,10 @@ namespace lfs::vis::project {
                             if (metrics
                                     .last_failed_request_id >=
                                 request_id) {
+                                typed_error = metrics.last_writer_typed_error;
+                                if (typed_error) {
+                                    error_code = typed_error->code();
+                                }
                                 error =
                                     metrics
                                             .last_writer_error
@@ -5022,7 +5030,9 @@ namespace lfs::vis::project {
                         jobs.finishWork(
                             handle,
                             canceled,
-                            std::move(error));
+                            std::move(error),
+                            error_code,
+                            std::move(typed_error));
                         queueProjectWriteSettlement(
                             handle);
                     });
@@ -7033,8 +7043,9 @@ namespace lfs::vis::project {
             // A failed first write has no published head to adopt. The write
             // job reports the error, and the next Save As can retry the bind.
             if (reason == TrainingSnapshotAdoption::BeforeExplicitSave &&
-                document_ && !document_->source_path() &&
-                metrics.last_failed_request_id > metrics.last_completed_request_id) {
+                document_ && !hasSourcePath() &&
+                metrics.last_completed_request_id == 0 &&
+                metrics.last_failed_request_id > 0) {
                 return {};
             }
             return fail<void>(
@@ -10254,7 +10265,7 @@ namespace lfs::vis::project {
             project_write_thread_.join();
             settleProjectWrite();
         }
-        if (!document_->source_path()) {
+        if (!hasSourcePath()) {
             return fail<void>(
                 last_project_write_error_code_.value_or(
                     lfs::ErrorCode::Unavailable),
