@@ -34,10 +34,18 @@ namespace lfs::core {
             return std::ranges::find(kImageExts, ext) != kImageExts.end();
         }
 
+        inline bool is_plain_video_extension(const std::string_view lower_ext) {
+            constexpr std::array<std::string_view, 9> kPlainVideoExts{
+                ".mp4", ".mov", ".m4v", ".qt", ".avi", ".mkv", ".webm", ".flv", ".wmv"};
+            return std::ranges::find(kPlainVideoExts, lower_ext) != kPlainVideoExts.end();
+        }
+
+        inline bool is_rig_video_extension(const std::string_view lower_ext) {
+            return lower_ext == ".insv" || lower_ext == ".osv";
+        }
+
         inline bool is_slam_video_extension(const std::string_view lower_ext) {
-            constexpr std::array<std::string_view, 11> kVideoExts{
-                ".mp4", ".mov", ".m4v", ".qt", ".avi", ".mkv", ".webm", ".flv", ".wmv", ".insv", ".osv"};
-            return std::ranges::find(kVideoExts, lower_ext) != kVideoExts.end();
+            return is_plain_video_extension(lower_ext) || is_rig_video_extension(lower_ext);
         }
 
         inline bool is_colmap_sparse_dir(const std::filesystem::path& dir) {
@@ -191,9 +199,9 @@ namespace lfs::core {
                     continue;
                 const auto ext = to_lower_ascii(path_to_utf8(it->path().extension()));
                 const auto resolved = lfs::core::native_fs::entry_path(dir, it->path());
-                if (ext == ".insv" || ext == ".osv")
+                if (is_rig_video_extension(ext))
                     rig_videos.push_back(resolved);
-                else if (is_slam_video_extension(ext))
+                else if (is_plain_video_extension(ext))
                     other_videos.push_back(resolved);
             }
         }
@@ -426,6 +434,16 @@ namespace lfs::core {
         }
         [[nodiscard]] bool is_clean_slam_drop() const noexcept {
             return unhandled.empty() && has_capture_sources();
+        }
+        [[nodiscard]] bool is_plain_video_only() const noexcept {
+            if (!is_clean_slam_drop() || videos.empty() || !mcap_paths.empty() ||
+                !image_sequence_dirs.empty() || has_auxiliary_slam_inputs()) {
+                return false;
+            }
+            return std::ranges::all_of(videos, [](const std::filesystem::path& path) {
+                return detail::is_plain_video_extension(
+                    detail::to_lower_ascii(path_to_utf8(path.extension())));
+            });
         }
     };
 

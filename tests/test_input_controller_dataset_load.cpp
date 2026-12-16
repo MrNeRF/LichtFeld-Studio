@@ -559,4 +559,114 @@ namespace lfs::vis {
         std::filesystem::remove_all(base, ec);
     }
 
+    TEST_F(InputControllerDatasetLoadTest, DroppedPlainVideoFoldersOfferChoiceAndRespectSlamPanel) {
+        Viewport viewport(200, 200);
+        InputController controller(nullptr, viewport);
+
+        const auto base = std::filesystem::temp_directory_path() / "lfs_drop_plain_video_folders_test";
+        std::error_code ec;
+        std::filesystem::remove_all(base, ec);
+
+        struct Cleanup {
+            std::filesystem::path dir;
+            ~Cleanup() {
+                std::error_code rm_ec;
+                std::filesystem::remove_all(dir, rm_ec);
+            }
+        } cleanup{base};
+
+        // 1. Folder with 2 plain videos -> ChooseVideoDropAction with naturally sorted paths.
+        const auto multi_dir = base / "multi_clips";
+        std::filesystem::create_directories(multi_dir);
+        std::ofstream(multi_dir / "clip_10.MOV").put('\0');
+        std::ofstream(multi_dir / "clip_2.mp4").put('\0');
+
+        std::vector<core::events::cmd::ChooseVideoDropAction> choices;
+        std::vector<core::events::cmd::OpenSlamCapture> opens;
+        core::events::cmd::ChooseVideoDropAction::when([&](const auto& e) { choices.push_back(e); });
+        core::events::cmd::OpenSlamCapture::when([&](const auto& e) { opens.push_back(e); });
+
+        controller.handleFileDrop({lfs::core::path_to_utf8(multi_dir)});
+        ASSERT_EQ(choices.size(), 1u);
+        EXPECT_TRUE(opens.empty());
+        EXPECT_EQ(choices.front().path, multi_dir / "clip_2.mp4");
+        EXPECT_EQ(choices.front().paths,
+                  (std::vector<std::filesystem::path>{multi_dir / "clip_2.mp4", multi_dir / "clip_10.MOV"}));
+
+        // 2. Folder with a single plain video -> ChooseVideoDropAction with single primary path.
+        const auto single_dir = base / "single_clip";
+        std::filesystem::create_directories(single_dir);
+        std::ofstream(single_dir / "solo.mp4").put('\0');
+
+        choices.clear();
+        controller.handleFileDrop({lfs::core::path_to_utf8(single_dir)});
+        ASSERT_EQ(choices.size(), 1u);
+        EXPECT_TRUE(opens.empty());
+        EXPECT_EQ(choices.front().path, single_dir / "solo.mp4");
+        EXPECT_TRUE(choices.front().paths.empty());
+
+        // 3. Multi-item drop combining two plain-video folders -> ChooseVideoDropAction with merged videos.
+        choices.clear();
+        controller.handleFileDrop({lfs::core::path_to_utf8(multi_dir), lfs::core::path_to_utf8(single_dir)});
+        ASSERT_EQ(choices.size(), 1u);
+        EXPECT_TRUE(opens.empty());
+        EXPECT_EQ(choices.front().paths.size(), 3u);
+
+        // 4. Folder named like a video file (e.g. take1.mp4/) -> routed as folder, not raw file.
+        const auto mp4_named_dir = base / "take1.mp4";
+        std::filesystem::create_directories(mp4_named_dir);
+        std::ofstream(mp4_named_dir / "inner_a.mp4").put('\0');
+        std::ofstream(mp4_named_dir / "inner_b.mp4").put('\0');
+
+        choices.clear();
+        controller.handleFileDrop({lfs::core::path_to_utf8(mp4_named_dir)});
+        ASSERT_EQ(choices.size(), 1u);
+        EXPECT_EQ(choices.front().path, mp4_named_dir / "inner_a.mp4");
+        EXPECT_EQ(choices.front().paths.size(), 2u);
+
+        // 5. Folder with rig .insv files or calibration JSON -> OpenSlamCapture directly.
+        const auto rig_dir = base / "rig_clips";
+        std::filesystem::create_directories(rig_dir);
+        std::ofstream(rig_dir / "VID_01.insv").put('\0');
+        std::ofstream(rig_dir / "proxy.mp4").put('\0');
+
+        choices.clear();
+        opens.clear();
+        controller.handleFileDrop({lfs::core::path_to_utf8(rig_dir)});
+        EXPECT_TRUE(choices.empty());
+        ASSERT_EQ(opens.size(), 1u);
+        EXPECT_EQ(opens.front().path, rig_dir / "VID_01.insv");
+
+        const auto cal_dir = base / "cal_clips";
+        std::filesystem::create_directories(cal_dir);
+        std::ofstream(cal_dir / "clip_1.mp4").put('\0');
+        std::ofstream(cal_dir / "clip_2.mp4").put('\0');
+        std::ofstream(cal_dir / "rig.json") << R"({"projection_model":"OPENCV","width":1920,"height":1080,"fx":1000})";
+
+        choices.clear();
+        opens.clear();
+        controller.handleFileDrop({lfs::core::path_to_utf8(cal_dir)});
+        EXPECT_TRUE(choices.empty());
+        ASSERT_EQ(opens.size(), 1u);
+        EXPECT_EQ(opens.front().calibration_path, cal_dir / "rig.json");
+
+        // 6. Mixed drop (plain-video folder + splat) -> loads splat, reports skipped folder, no choice modal.
+        const auto splat_file = base / "model.ply";
+        std::ofstream(splat_file) << "ply\n";
+        std::vector<core::events::cmd::LoadFile> loads;
+        std::optional<core::events::state::FileDropFailed> failure;
+        core::events::cmd::LoadFile::when([&](const auto& e) { loads.push_back(e); });
+        core::events::state::FileDropFailed::when([&](const auto& e) { failure = e; });
+
+        choices.clear();
+        opens.clear();
+        controller.handleFileDrop({lfs::core::path_to_utf8(multi_dir), lfs::core::path_to_utf8(splat_file)});
+        EXPECT_TRUE(choices.empty());
+        EXPECT_TRUE(opens.empty());
+        ASSERT_EQ(loads.size(), 1u);
+        EXPECT_EQ(loads.front().paths, std::vector<std::filesystem::path>{splat_file});
+        ASSERT_TRUE(failure.has_value());
+        EXPECT_EQ(failure->files, std::vector<std::string>{lfs::core::path_to_utf8(multi_dir)});
+    }
+
 } // namespace lfs::vis
