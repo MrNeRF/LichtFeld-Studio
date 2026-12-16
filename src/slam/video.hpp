@@ -233,6 +233,7 @@ namespace lfs::slam {
         uint64_t user_id = 0;
         double timestamp = 0.0;
         int64_t source_pts = std::numeric_limits<int64_t>::min();
+        bool exact_timestamp = false;
     };
 
     // Decode selected timestamps/PTS from a video at its exact native source resolution

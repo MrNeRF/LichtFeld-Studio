@@ -4551,6 +4551,7 @@
     "err_rig_source": "Este rig necesita vídeos independientes de una sola cámara.",
     "err_panorama_source": "El SLAM equirectangular usa un solo vídeo panorámico sin calibración externa.",
     "err_panorama_density": "SLAM panorámico no admite esta densidad de fotogramas.",
+    "err_panorama_timeline": "No se pudieron leer marcas de tiempo fiables para los fotogramas de este panorama.",
     "err_panorama_faces_missing": "Faltan las vistas proyectadas del panorama. Completa SLAM antes de exportar o entrenar.",
     "rig_cameras": "Rig de {count} cámaras",
     "calibration_waiting": "Calibración en espera. Se verificará cuando estén listos los vídeos.",

@@ -645,6 +645,15 @@ TEST(RigVideo, PackedMp4DecodesAndSeeksBothLensesTogether) {
             const auto report = readRecordingMetadata(path, CameraVendor::Auto).report;
             EXPECT_EQ(report.value("spherical_projection", ""), "equirectangular");
             EXPECT_TRUE(report.value("equirectangular_tracking", false));
+            const auto capture = CaptureSource::open(path);
+            EXPECT_EQ(capture->frameTimes(0), (std::vector<double>{0.0, 0.25, 0.5}));
+            size_t emitted = 0;
+            EXPECT_THROW(
+                extractNativeVideoFrames(path, 0, VideoColorMatrix::SoftwareDefault,
+                                         {{0, 0.125, std::numeric_limits<int64_t>::min(), /*exact_timestamp=*/true}},
+                                         [&](uint64_t, const lfs::core::Tensor&) { ++emitted; }),
+                std::runtime_error);
+            EXPECT_EQ(emitted, 0u);
             EXPECT_THROW(readMultiVideoMetadata({root / "horizontal.mp4", path}, CameraVendor::Auto), std::invalid_argument);
             EXPECT_THROW(CaptureSource::open(path, PackedFisheyeSource{PackedFisheyeLayout::SideBySide}),
                          std::invalid_argument);

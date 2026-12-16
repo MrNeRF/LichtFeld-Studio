@@ -9,6 +9,7 @@
 #include "motion.hpp"
 #include "vi_mcap.hpp"
 
+#include <core/event_bridge/localization_manager.hpp>
 #include <core/image_io.hpp>
 #include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
@@ -1438,7 +1439,8 @@ namespace lfs::slam {
         for (const auto& req : requests) {
             if (stop.stop_requested())
                 break;
-            if (previous && req.timestamp == previous->timestamp && req.source_pts == previous->source_pts) {
+            if (previous && req.timestamp == previous->timestamp && req.source_pts == previous->source_pts &&
+                req.exact_timestamp == previous->exact_timestamp) {
                 on_frame(req.user_id, previous_rgb);
                 continue;
             }
@@ -1448,10 +1450,15 @@ namespace lfs::slam {
             } catch (const std::exception& e) {
                 LOG_DEBUG("Native frame seek fallback to linear decode at t={:.3f}s: {}", req.timestamp, e.what());
             }
-            const double min_ts = std::max(0.0, req.timestamp - 0.002);
-            if (!video.next(frame, min_ts))
+            const double min_ts = req.exact_timestamp ? req.timestamp : std::max(0.0, req.timestamp - 0.002);
+            if (!video.next(frame, min_ts)) {
+                if (req.exact_timestamp && !stop.stop_requested())
+                    throw std::runtime_error(LOC("capture.err_panorama_timeline"));
                 break;
+            }
             current_ts = frame.timestamp;
+            if (req.exact_timestamp && std::abs(frame.timestamp - req.timestamp) > 1e-6)
+                throw std::runtime_error(LOC("capture.err_panorama_timeline"));
             if (frame.rgb.is_valid()) {
                 auto rgb_cpu = frame.rgb.device() == core::Device::CPU
                                    ? frame.rgb.contiguous()

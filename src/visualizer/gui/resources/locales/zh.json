@@ -4551,6 +4551,7 @@
     "err_rig_source": "此机架需要各相机分别录制的单相机视频。",
     "err_panorama_source": "等距柱状投影 SLAM 仅使用一个全景视频，无需外部标定。",
     "err_panorama_density": "全景 SLAM 不支持此帧密度。",
+    "err_panorama_timeline": "无法读取此全景视频的可靠帧时间戳。",
     "err_panorama_faces_missing": "缺少投影后的全景视图。请先完成 SLAM，再导出或训练。",
     "rig_cameras": "{count} 相机机架",
     "calibration_waiting": "标定文件正在等待处理。视频就绪后将进行检查。",
