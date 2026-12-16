@@ -6649,6 +6649,63 @@ namespace lfs::vis::gui {
                   PanelSpace::ViewportOverlay, 950);
     }
 
+    static CameraDepthOfField viewportOptics(const RenderSettings& settings, const glm::mat4& view) {
+        return {
+            .focus_distance = settings.focusDistanceForView(view),
+            .pupil_radius = settings.focal_length_mm * settings.lens_scene_units_per_meter /
+                            (2000.f * settings.aperture_fstop),
+            .focal_length_mm = settings.focal_length_mm,
+            .near_plane = lfs::rendering::DEFAULT_NEAR_PLANE,
+            .far_plane = settings.depth_clip_enabled ? settings.depth_clip_far
+                                                     : lfs::rendering::DEFAULT_FAR_PLANE,
+        };
+    }
+
+    static void bindViewportSceneLayers(VulkanViewportPassParams& params,
+                                        RenderingManager::VulkanMeshFrame& mesh_frame) {
+        params.mesh_view_projection = mesh_frame.view_projection;
+        params.mesh_camera_position = mesh_frame.camera_position;
+        params.mesh_camera_backward = mesh_frame.camera_backward;
+        params.mesh_depth_view = mesh_frame.depth_view;
+        params.mesh_depth_view_min = mesh_frame.depth_view_min;
+        params.mesh_depth_view_max = mesh_frame.depth_view_max;
+        params.mesh_depth_grayscale = mesh_frame.depth_grayscale;
+        params.mesh_items = std::move(mesh_frame.items);
+        params.mesh_panels = std::move(mesh_frame.panels);
+        params.environment = std::move(mesh_frame.environment);
+        params.depth_blit = mesh_frame.depth_blit;
+        params.split_view = std::move(mesh_frame.split_view);
+    }
+
+    static void matchViewportOpticsDepth(VulkanViewportPassParams& params,
+                                         const RenderingManager::VulkanMeshFrame& mesh_frame) {
+        const bool has_scene_image = params.external_scene_image_view != VK_NULL_HANDLE ||
+                                     params.scene_image;
+        const bool matched_color = mesh_frame.dof_color_generation != 0 &&
+                                   (mesh_frame.dof_color_view != VK_NULL_HANDLE
+                                        ? params.external_scene_image_view == mesh_frame.dof_color_view &&
+                                              params.external_scene_image_generation == mesh_frame.dof_color_generation
+                                        : params.scene_image &&
+                                              params.scene_source_generation == mesh_frame.dof_color_generation);
+        const bool matched_depth = params.depth_blit.external_image_view != VK_NULL_HANDLE &&
+                                   !params.depth_blit.depth_is_ndc &&
+                                   params.depth_blit.external_image_view == mesh_frame.depth_blit.external_image_view &&
+                                   params.depth_blit.external_image_generation == mesh_frame.depth_blit.external_image_generation;
+        // The scene capture still reads the composed frame if depth is missing.
+        params.camera_dof_depth_ready = has_scene_image
+                                            ? matched_color && matched_depth
+                                            : params.depth_blit.external_image_view == VK_NULL_HANDLE;
+    }
+
+    void GuiManager::bindViewportScene(VulkanViewportPassParams& params, RenderingManager& rendering,
+                                       std::size_t frame_slot, bool export_locked) const {
+        auto mesh_frame = rendering.getVulkanMeshFrame();
+        bindViewportSceneLayers(params, mesh_frame);
+        // Bind interop after scene layers because split stitching reads split_view.
+        rendering.bindViewportInteropParams(params, frame_slot, export_locked);
+        matchViewportOpticsDepth(params, mesh_frame);
+    }
+
     VulkanViewportPassParams GuiManager::buildVulkanViewportParams(const VkExtent2D extent,
                                                                    const std::size_t frame_slot) const {
         const bool has_viewport_layout =
@@ -6671,15 +6728,7 @@ namespace lfs::vis::gui {
             params.camera_dof_enabled = settings.depth_of_field;
             if (!export_locked && scene &&
                 RenderingManager::viewportDepthOfFieldActive(settings, scene)) {
-                params.camera_dof = {
-                    .focus_distance = settings.focusDistanceForView(viewer_->getViewport().getViewMatrix()),
-                    .pupil_radius = settings.focal_length_mm * settings.lens_scene_units_per_meter /
-                                    (2000.0f * settings.aperture_fstop),
-                    .focal_length_mm = settings.focal_length_mm,
-                    .near_plane = lfs::rendering::DEFAULT_NEAR_PLANE,
-                    .far_plane = settings.depth_clip_enabled ? settings.depth_clip_far
-                                                             : lfs::rendering::DEFAULT_FAR_PLANE,
-                };
+                params.camera_dof = viewportOptics(settings, viewer_->getViewport().getViewMatrix());
             }
             params.background_color = settings.background_color;
             params.grid_enabled =
@@ -6778,41 +6827,7 @@ namespace lfs::vis::gui {
             if (export_locked)
                 params.surface_hover.reset();
 
-            // Pull GPU mesh / environment frame populated by renderVulkanFrame.
-            // vulkan_viewport_pass rasterizes these on the GPU.
-            auto mesh_frame = rendering_manager->getVulkanMeshFrame();
-            params.mesh_view_projection = mesh_frame.view_projection;
-            params.mesh_camera_position = mesh_frame.camera_position;
-            params.mesh_camera_backward = mesh_frame.camera_backward;
-            params.mesh_depth_view = mesh_frame.depth_view;
-            params.mesh_depth_view_min = mesh_frame.depth_view_min;
-            params.mesh_depth_view_max = mesh_frame.depth_view_max;
-            params.mesh_depth_grayscale = mesh_frame.depth_grayscale;
-            params.mesh_items = std::move(mesh_frame.items);
-            params.mesh_panels = std::move(mesh_frame.panels);
-            params.environment = std::move(mesh_frame.environment);
-            params.depth_blit = mesh_frame.depth_blit;
-            params.split_view = std::move(mesh_frame.split_view);
-            // Late bind: interop-owned scene / depth-blit / split-view fields. Must
-            // run after params.split_view is populated (split stitching is gated on
-            // params.split_view.enabled).
-            rendering_manager->bindViewportInteropParams(params, frame_slot, export_locked);
-            const bool has_scene_image = params.external_scene_image_view != VK_NULL_HANDLE ||
-                                         params.scene_image;
-            const bool matched_color = mesh_frame.dof_color_generation != 0 &&
-                                       (mesh_frame.dof_color_view != VK_NULL_HANDLE
-                                            ? params.external_scene_image_view == mesh_frame.dof_color_view &&
-                                                  params.external_scene_image_generation == mesh_frame.dof_color_generation
-                                            : params.scene_image &&
-                                                  params.scene_source_generation == mesh_frame.dof_color_generation);
-            const bool matched_depth = params.depth_blit.external_image_view != VK_NULL_HANDLE &&
-                                       !params.depth_blit.depth_is_ndc &&
-                                       params.depth_blit.external_image_view == mesh_frame.depth_blit.external_image_view &&
-                                       params.depth_blit.external_image_generation == mesh_frame.depth_blit.external_image_generation;
-            // The scene capture still reads the composed frame if depth is missing.
-            params.camera_dof_depth_ready = has_scene_image
-                                                ? matched_color && matched_depth
-                                                : params.depth_blit.external_image_view == VK_NULL_HANDLE;
+            bindViewportScene(params, *rendering_manager, frame_slot, export_locked);
         }
 
         // Use the same window-relative snapshot as cursor selection and hit tests.
@@ -6925,6 +6940,57 @@ namespace lfs::vis::gui {
         }
 
         return params;
+    }
+
+    namespace {
+        bool bindViewportFrameInterop(VulkanContext& context, const VulkanContext::Frame& frame,
+                                      ViewportInteropService& interop) {
+            // Interop image barriers must be recorded outside dynamic rendering (#1575).
+            const bool finished = context.finishActiveRendering(frame.command_buffer);
+            if (finished)
+                interop.recordFrameBarriers(frame.command_buffer, context);
+            const bool restarted = finished && context.restartActiveRendering(frame.command_buffer, frame);
+            const auto completion = interop.frameCompletion();
+            LOG_TIMER_THRESHOLD("gui_render.vksplat_completion_wait_submit", 0.25);
+            const bool synchronized = completion.semaphore == VK_NULL_HANDLE || completion.value == 0 ||
+                                      context.addFrameTimelineWait(completion.semaphore, completion.value,
+                                                                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            return restarted && synchronized;
+        }
+    } // namespace
+
+    bool GuiManager::recordOffscreenViewport(VulkanContext& context, const VulkanContext::Frame& frame,
+                                             ViewportInteropService& interop, RenderingManager::VulkanMeshFrame mesh,
+                                             const RenderSettings& settings, const glm::mat4& view) {
+        if (!bindViewportFrameInterop(context, frame, interop))
+            return false;
+        VulkanViewportPassParams params{};
+        params.frame_slot = frame.frame_slot;
+        params.viewport_size = {frame.extent.width, frame.extent.height};
+        params.framebuffer_scale = {1.f, 1.f};
+        params.background_color = settings.background_color;
+        params.camera_effects_frame = &frame;
+        params.camera_dof_enabled = settings.depth_of_field;
+        params.camera_dof = viewportOptics(settings, view);
+        bindViewportSceneLayers(params, mesh);
+        interop.bindViewportParams(params, frame.frame_slot, false, false);
+        matchViewportOpticsDepth(params, mesh);
+        if (!params.camera_dof_depth_ready || !context.sceneDepthSampleView(frame))
+            return false;
+        if (!vulkan_viewport_pass_)
+            vulkan_viewport_pass_ = std::make_unique<VulkanViewportPass>();
+        if (!vulkan_viewport_pass_->init(context))
+            return false;
+        bool recorded = false;
+        params.camera_dof_recorded = &recorded;
+        vulkan_viewport_pass_->prepare(context, params);
+        vulkan_viewport_pass_->record(frame.command_buffer, frame.extent, params);
+        return recorded;
+    }
+
+    void GuiManager::releaseOffscreenViewportScratch(const std::size_t frame_slot) {
+        if (vulkan_viewport_pass_)
+            vulkan_viewport_pass_->releaseOffscreenResources(frame_slot);
     }
 
     void GuiManager::recordVulkanViewport(VkCommandBuffer command_buffer,
@@ -9021,35 +9087,8 @@ namespace lfs::vis::gui {
                            vulkan_context->beginFrame(clear_value, frame);
             }
             if (begin_ok) {
-                if (rendering) {
-                    // #1575: GENERAL→READ_ONLY barriers + CUDA S2 waits on the frame
-                    // submit, before any sampling of interop images (slot B).
-                    // beginFrame opens dynamic rendering, while image layout
-                    // transitions are forbidden inside that scope. Bracket
-                    // the interop barrier recording with an explicit end/restart.
-                    if (!vulkan_context->finishActiveRendering(frame.command_buffer)) {
-                        LOG_ERROR("Unable to close dynamic rendering before viewport interop barriers: {}",
-                                  vulkan_context->lastError());
-                    }
-                    rendering->viewportInterop().recordFrameBarriers(frame.command_buffer,
-                                                                     *vulkan_context);
-                    if (!vulkan_context->restartActiveRendering(frame.command_buffer, frame)) {
-                        LOG_ERROR("Unable to restart dynamic rendering after viewport interop barriers: {}",
-                                  vulkan_context->lastError());
-                    }
-                    const auto completion = rendering->viewportInterop().frameCompletion();
-                    if (completion.semaphore != VK_NULL_HANDLE && completion.value != 0) {
-                        LOG_TIMER_THRESHOLD("gui_render.vksplat_completion_wait_submit", 0.25);
-                        // VkSplat color/split/depth outputs are first consumed only by
-                        // fragment sampling in the viewport pass graph. Earlier graphics
-                        // work can proceed while the async compute submission finishes.
-                        if (!vulkan_context->addFrameTimelineWait(completion.semaphore,
-                                                                  completion.value,
-                                                                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT)) {
-                            LOG_ERROR("Unable to wait on VkSplat frame completion timeline: {}",
-                                      vulkan_context->lastError());
-                        }
-                    }
+                if (rendering && !bindViewportFrameInterop(*vulkan_context, frame, rendering->viewportInterop())) {
+                    LOG_ERROR("Unable to bind viewport interop to the frame: {}", vulkan_context->lastError());
                 }
                 // Mark the due refresh consumed before buildVulkanViewportParams
                 // can re-arm the timer for a partial upload batch.

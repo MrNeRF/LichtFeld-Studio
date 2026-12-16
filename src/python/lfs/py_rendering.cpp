@@ -1306,6 +1306,23 @@ namespace lfs::python {
                         .detection = LFS_SOURCE_SITE_CURRENT(),
                     });
                 }
+                if (mode != vis::ExportPostProcessMode::Transparent &&
+                    rendering_manager->getSettings().depth_of_field) {
+                    try {
+                        if (auto composited = viewer->captureOffscreenViewport(request))
+                            return std::move(*composited);
+                    } catch (const std::runtime_error& error) {
+                        // Return draw failures through the shader lease so it can
+                        // resolve any render host first discovered by the draw.
+                        // Invalid dimensions are rejected before shader discovery.
+                        return make_error(ErrorInit{
+                            .code = ErrorCode::FailedPrecondition,
+                            .domain = ErrorDomain::Rendering,
+                            .user_message = error.what(),
+                            .detection = LFS_SOURCE_SITE_CURRENT(),
+                        });
+                    }
+                }
                 auto direct = rendering_manager->renderExportImage(scene_manager, request);
                 if (!direct && mode == vis::ExportPostProcessMode::Transparent) {
                     LOG_DEBUG("transparent viewport export direct RGBA render failed, falling back to BW2A: {}", direct.error());

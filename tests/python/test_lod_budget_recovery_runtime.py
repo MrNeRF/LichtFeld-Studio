@@ -147,3 +147,48 @@ def test_lod_budget_recovers_without_camera_input(lod_scene, tmp_path, low_budge
     settled = _quiet(endpoint)
     time.sleep(2)
     assert _ledger(endpoint)["views_rendered"] == settled["views_rendered"]
+
+
+def test_offscreen_dof_export_uses_rad_leaves_without_changing_viewport_lod(lod_scene, tmp_path):
+    endpoint, fixture = lod_scene
+    image = pytest.importorskip("PIL.Image")
+    _initialize(endpoint)
+    _tool(endpoint, "scene_load_ply", {"path": fixture})
+    job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+    assert job["success"], job
+    _tool(endpoint, "camera_reset")
+    _editor(endpoint, """s = lf.get_render_settings()
+s.raster_backend = "3dgut"
+s.depth_of_field = True
+s.aperture_fstop = 1.4
+s.lens_scene_units_per_meter = 5.0
+s.focus_distance = 0.6
+s.lod_enabled = True
+s.lod_max_splats = 100
+assert lf.viewport_depth_of_field_eligible()
+""")
+    _quiet(endpoint)
+    before = _stats(endpoint, tmp_path / "before.json")
+    assert 0 < before["selected"] <= 120, before
+
+    def export(name):
+        path = tmp_path / f"{name}.png"
+        _editor(endpoint, f"lf.export_viewport_image({str(path)!r}, width=320, height=240, include_provenance=False)")
+        with image.open(path) as result:
+            return result.tobytes()
+
+    low = export("low-budget")
+    assert export("repeated") == low
+    # Refocusing must change the image. An ordinary export also renders full
+    # leaves but ignores the viewport focus distance.
+    _editor(endpoint, "lf.get_render_settings().focus_distance = 4.0")
+    refocused = export("refocused")
+    assert sum(abs(a - b) for a, b in zip(low, refocused, strict=True)) / len(low) > 0.1
+    _editor(endpoint, "lf.get_render_settings().focus_distance = 0.6")
+    after = _stats(endpoint, tmp_path / "after.json")
+    assert (after["budget"], after["selected"]) == (before["budget"], before["selected"])
+    _editor(endpoint, "lf.get_render_settings().lod_max_splats = 100000")
+    _quiet(endpoint)
+    high = _stats(endpoint, tmp_path / "high.json")
+    assert high["selected"] > before["selected"], high
+    assert export("high-budget") == low

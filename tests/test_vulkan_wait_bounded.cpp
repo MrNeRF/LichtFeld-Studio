@@ -1127,8 +1127,31 @@ namespace lfs::vis {
         static void quarantine(VulkanContext& context) {
             context.gpu_wait_quarantined_.store(true);
         }
+        static void rejectOffscreenFrameBeforeSubmit(VulkanContext& context) {
+            context.frame_active_ = true;
+            context.frame_rendering_active_ = true;
+            context.offscreen_frame_ = true;
+            context.framebuffer_resized_ = false;
+            context.frame_timeline_waits_valid_ = false;
+
+            auto& cursor = context.frame_timeline_wait_cursors_[VK_NULL_HANDLE];
+            ASSERT_EQ(cursor.note(42), lfs::rendering::FrameTimelineWaitAction::Queue);
+            // No device or command buffers: reject at the active-slot validation.
+            EXPECT_FALSE(context.endFrame());
+            EXPECT_FALSE(context.hasActiveFrame());
+            EXPECT_FALSE(context.frame_rendering_active_);
+            EXPECT_FALSE(context.offscreen_frame_);
+            EXPECT_FALSE(context.framebuffer_resized_);
+            EXPECT_TRUE(context.frame_timeline_waits_valid_);
+            EXPECT_EQ(cursor.note(42), lfs::rendering::FrameTimelineWaitAction::Queue);
+        }
     };
 } // namespace lfs::vis
+
+TEST(VulkanContextOffscreenTest, RejectedFrameClearsPendingWaitWithoutResizingViewport) {
+    lfs::vis::VulkanContext context;
+    lfs::vis::VulkanContextTestAccess::rejectOffscreenFrameBeforeSubmit(context);
+}
 
 TEST(VulkanContextTerminalTest, LostOrQuarantinedDeviceStopsFramesAndFenceRetries) {
     for (const bool lost : {true, false}) {

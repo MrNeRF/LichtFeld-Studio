@@ -3284,6 +3284,7 @@
     "viewport_export_saved_dimensions": "保存済み: {width} x {height}",
     "viewport_export_saved": "保存済み",
     "viewport_export_failed": "エクスポートに失敗しました。",
+    "viewport_export_camera_effects_unsupported": "現在のグラフィックス構成ではカメラエフェクトを書き出せません。画像を保存するにはエフェクトをオフにしてください。",
     "counters_this_iter": "カウンター（今回の反復）",
     "none": "（なし）",
     "live_allocations": "現在の割り当て",

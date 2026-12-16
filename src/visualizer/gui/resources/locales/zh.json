@@ -3284,6 +3284,7 @@
     "viewport_export_saved_dimensions": "已保存：{width} x {height}",
     "viewport_export_saved": "已保存",
     "viewport_export_failed": "导出失败。",
+    "viewport_export_camera_effects_unsupported": "当前图形配置无法导出相机效果。请关闭效果后再保存图像。",
     "counters_this_iter": "计数器（本次迭代）",
     "none": "（无）",
     "live_allocations": "活动分配",

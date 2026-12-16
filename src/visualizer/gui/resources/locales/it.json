@@ -3297,6 +3297,7 @@
     "viewport_export_saved_dimensions": "Salvato {width} x {height}",
     "viewport_export_saved": "Salvato",
     "viewport_export_failed": "Esportazione non riuscita.",
+    "viewport_export_camera_effects_unsupported": "La configurazione grafica corrente non consente di esportare gli effetti camera. Disattiva gli effetti per salvare l’immagine.",
     "counters_this_iter": "Contatori (iterazione corrente)",
     "none": "(nessuno)",
     "live_allocations": "Allocazioni attive",

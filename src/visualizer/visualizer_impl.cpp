@@ -429,6 +429,7 @@ namespace lfs::vis {
         if (gui_manager_) {
             gui_manager_->shutdownVulkanViewportPass();
         }
+        offscreen_interop_.reset();
         if (rendering_manager_) {
             rendering_manager_->releaseSceneModelResources();
         }
@@ -2958,6 +2959,152 @@ namespace lfs::vis {
         return true;
     }
 
+    static void bindViewportFrameOutput(ViewportInteropService& interop,
+                                        const RenderingManager::VulkanFrameResult& vulkan_frame,
+                                        const RenderingManager::VulkanMeshFrame& mesh_frame,
+                                        const bool crop_to_fill) {
+        // The mirrored eye has the headset's aspect ratio, not the viewport's.
+        interop.setSceneImageCropToFill(crop_to_fill);
+        if (vulkan_frame.external_image != VK_NULL_HANDLE) {
+            interop.setExternalSceneImage(vulkan_frame.external_image,
+                                          vulkan_frame.external_image_view,
+                                          vulkan_frame.external_image_layout,
+                                          vulkan_frame.size,
+                                          vulkan_frame.flip_y,
+                                          vulkan_frame.external_image_generation,
+                                          vulkan_frame.completion_semaphore,
+                                          vulkan_frame.completion_value,
+                                          vulkan_frame.alloc_size);
+        } else {
+            interop.setSceneImage(
+                vulkan_frame.image,
+                vulkan_frame.size,
+                vulkan_frame.flip_y,
+                vulkan_frame.split_left_image_generation != 0
+                    ? vulkan_frame.split_left_image_generation
+                    : vulkan_frame.image_generation,
+                vulkan_frame.completion_semaphore,
+                vulkan_frame.completion_value);
+        }
+        if (vulkan_frame.split_right_image) {
+            interop.setSplitRightImage(
+                vulkan_frame.split_right_image,
+                vulkan_frame.split_right_size,
+                vulkan_frame.split_right_flip_y,
+                vulkan_frame.split_right_image_generation);
+        } else {
+            interop.clearSplitRightImage();
+        }
+
+        // Splat depth -> R32_SFLOAT interop slot for the depth-blit pass.
+        if (mesh_frame.depth_blit.depth && mesh_frame.depth_blit.depth->is_valid() &&
+            mesh_frame.depth_blit.depth->ndim() == 3 &&
+            mesh_frame.depth_blit.depth->size(0) == 1) {
+            const auto& d = *mesh_frame.depth_blit.depth;
+            interop.setDepthBlitImage(
+                mesh_frame.depth_blit.depth,
+                glm::ivec2(static_cast<int>(d.size(2)), static_cast<int>(d.size(1))),
+                vulkan_frame.image_generation);
+        } else {
+            interop.clearDepthBlitImage();
+        }
+    }
+
+    std::shared_ptr<core::Tensor> VisualizerImpl::captureOffscreenViewport(const ExportImageRequest& export_request) {
+        const glm::ivec2 size{export_request.width, export_request.height};
+        if (export_request.mode == ExportPostProcessMode::Transparent ||
+            export_request.orthographic_override.value_or(false))
+            return {};
+        if (!isOnViewerThread() || vr_active_ || !rendering_manager_ || !window_manager_ ||
+            !gui_manager_ || !scene_manager_ || size.x <= 0 || size.y <= 0) {
+            return {};
+        }
+        auto* const context = window_manager_->getVulkanContext();
+        auto settings = rendering_manager_->getSettings();
+        if (!context || !RenderingManager::viewportDepthOfFieldActive(settings, scene_manager_.get())) {
+            return {};
+        }
+        if (context->rendererTerminalState() != RendererTerminalState::Running)
+            throw std::runtime_error(context->lastError().empty() ? "Vulkan renderer is unavailable" : context->lastError());
+        if (!context->validateOffscreenDepthCapture())
+            throw std::runtime_error(LOC("ui.viewport_export_camera_effects_unsupported"));
+        if (context->hasActiveFrame())
+            throw std::runtime_error("Cannot export depth of field during an active Vulkan frame");
+        VkPhysicalDeviceProperties properties{};
+        vkGetPhysicalDeviceProperties(context->physicalDevice(), &properties);
+        if (static_cast<std::uint32_t>(std::max(size.x, size.y)) > properties.limits.maxImageDimension2D ||
+            static_cast<std::uint32_t>(size.x) > properties.limits.maxFramebufferWidth ||
+            static_cast<std::uint32_t>(size.y) > properties.limits.maxFramebufferHeight)
+            throw std::invalid_argument("Offscreen viewport dimensions exceed the Vulkan limits");
+        if (!context->waitForSubmittedFrames())
+            throw std::runtime_error("Unable to retire Vulkan frames before the offscreen export");
+        offscreen_interop_.reset();
+
+        if (std::isfinite(export_request.focal_length_mm) && export_request.focal_length_mm > 0.0f)
+            settings.focal_length_mm = export_request.focal_length_mm;
+        if (export_request.mode == ExportPostProcessMode::Opaque)
+            settings.environment_mode = EnvironmentBackgroundMode::SolidColor;
+        auto viewport = viewport_;
+        viewport.setViewMatrix(export_request.rotation, export_request.translation);
+        viewport.windowSize = size;
+        viewport.frameBufferSize = size;
+        RenderingManager::VulkanMeshFrame mesh;
+        const RenderingManager::RenderContext request{
+            .viewport = viewport,
+            .settings = settings,
+            .screen_size_px = size,
+            .scene_manager = scene_manager_.get(),
+            .vulkan_context = context,
+            .deterministic_export = true,
+            .offscreen_capture = true,
+            .offscreen_mesh_frame = &mesh,
+            .offscreen_reference_height = export_request.reference_height};
+        VkClearValue clear{};
+        clear.color.float32[3] = 1.f;
+        VulkanContext::Frame frame{};
+        const auto release_retired_resources = [&] {
+            if (frame.command_buffer != VK_NULL_HANDLE)
+                gui_manager_->releaseOffscreenViewportScratch(frame.frame_slot);
+            offscreen_interop_.reset();
+            rendering_manager_->releasePreviewImageResources();
+        };
+        try {
+            const auto output = rendering_manager_->renderVulkanFrame(request);
+            if (output.offscreen_unsupported)
+                return {};
+            if (!output.rendered || output.size != size)
+                throw std::runtime_error("Unable to render the offscreen viewport at the requested size");
+            offscreen_interop_ = std::make_unique<ViewportInteropService>();
+            bindViewportFrameOutput(*offscreen_interop_, output, mesh, false);
+            offscreen_interop_->prepareFrame(*context, false);
+            if (!context->beginOffscreenFrame({static_cast<std::uint32_t>(size.x),
+                                               static_cast<std::uint32_t>(size.y)},
+                                              clear, frame)) {
+                throw std::runtime_error(context->lastError());
+            }
+            if (!gui_manager_->recordOffscreenViewport(*context, frame, *offscreen_interop_, std::move(mesh),
+                                                       settings, viewport.getViewMatrix()))
+                throw std::runtime_error("Unable to compose the offscreen viewport with depth of field");
+            auto capture = context->captureAndEndActiveFrameRgba();
+            if (!capture)
+                throw std::runtime_error(capture.error());
+            release_retired_resources();
+            if (capture->width != size.x || capture->height != size.y)
+                throw std::runtime_error("Unexpected offscreen viewport dimensions");
+            auto rgb = core::Tensor::empty({static_cast<std::size_t>(size.y), static_cast<std::size_t>(size.x), 3},
+                                           core::Device::CPU, core::DataType::UInt8);
+            auto* dst = rgb.ptr<std::uint8_t>();
+            for (std::size_t i = 0; i < capture->rgba.size(); i += 4, dst += 3)
+                std::memcpy(dst, capture->rgba.data() + i, 3);
+            return std::make_shared<core::Tensor>(std::move(rgb));
+        } catch (...) {
+            context->discardOffscreenFrame();
+            if (context->waitForSubmittedFrames())
+                release_retired_resources();
+            throw;
+        }
+    }
+
     void VisualizerImpl::render() {
 
         if (auto* const ctx = window_manager_ ? window_manager_->getVulkanContext() : nullptr)
@@ -3292,55 +3439,8 @@ namespace lfs::vis {
                 gui_manager_->commitUiVisibilityTransitionIfFrameReady(
                     vulkan_frame.matches_viewport_extent);
             }
-            {
-                auto& interop = rendering_manager_->viewportInterop();
-                // The mirrored eye has the headset's aspect ratio, not the viewport's.
-                interop.setSceneImageCropToFill(vr_active_);
-                if (vulkan_frame.external_image != VK_NULL_HANDLE) {
-                    interop.setExternalSceneImage(vulkan_frame.external_image,
-                                                  vulkan_frame.external_image_view,
-                                                  vulkan_frame.external_image_layout,
-                                                  vulkan_frame.size,
-                                                  vulkan_frame.flip_y,
-                                                  vulkan_frame.external_image_generation,
-                                                  vulkan_frame.completion_semaphore,
-                                                  vulkan_frame.completion_value,
-                                                  vulkan_frame.alloc_size);
-                } else {
-                    interop.setSceneImage(
-                        vulkan_frame.image,
-                        vulkan_frame.size,
-                        vulkan_frame.flip_y,
-                        vulkan_frame.split_left_image_generation != 0
-                            ? vulkan_frame.split_left_image_generation
-                            : vulkan_frame.image_generation,
-                        vulkan_frame.completion_semaphore,
-                        vulkan_frame.completion_value);
-                }
-                if (vulkan_frame.split_right_image) {
-                    interop.setSplitRightImage(
-                        vulkan_frame.split_right_image,
-                        vulkan_frame.split_right_size,
-                        vulkan_frame.split_right_flip_y,
-                        vulkan_frame.split_right_image_generation);
-                } else {
-                    interop.clearSplitRightImage();
-                }
-
-                // Splat depth -> R32_SFLOAT interop slot for the depth-blit pass.
-                const auto mesh_frame = rendering_manager_->getVulkanMeshFrame();
-                if (mesh_frame.depth_blit.depth && mesh_frame.depth_blit.depth->is_valid() &&
-                    mesh_frame.depth_blit.depth->ndim() == 3 &&
-                    mesh_frame.depth_blit.depth->size(0) == 1) {
-                    const auto& d = *mesh_frame.depth_blit.depth;
-                    interop.setDepthBlitImage(
-                        mesh_frame.depth_blit.depth,
-                        glm::ivec2(static_cast<int>(d.size(2)), static_cast<int>(d.size(1))),
-                        vulkan_frame.image_generation);
-                } else {
-                    interop.clearDepthBlitImage();
-                }
-            }
+            bindViewportFrameOutput(rendering_manager_->viewportInterop(), vulkan_frame,
+                                    rendering_manager_->getVulkanMeshFrame(), vr_active_);
         } else if (interactive_transition_settling) {
             LOG_DEBUG("Skipping Vulkan viewport render during interactive transition settle: scene_dirty={}, gui_animation={}, input_event={}, render_work={}, store_dirty={}",
                       frame_demand.scene_dirty,

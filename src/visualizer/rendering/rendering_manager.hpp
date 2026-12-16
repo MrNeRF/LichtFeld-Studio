@@ -94,8 +94,24 @@ namespace lfs::vis {
     struct FrameContext;
     class TrainerManager;
 
+    struct ExportImageRequest {
+        glm::mat3 rotation{1.0f};
+        glm::vec3 translation{0.0f};
+        float focal_length_mm = 0.0f;
+        int width = 0;
+        int height = 0;
+        // Positive for viewport exports: ortho_scale_override is the source
+        // viewport scale. Zero keeps native-resolution rasterization and scale.
+        int reference_height = 0;
+        std::optional<bool> orthographic_override;
+        std::optional<float> ortho_scale_override;
+        ExportPostProcessMode mode = ExportPostProcessMode::Opaque;
+    };
+
     class LFS_VIS_API RenderingManager {
     public:
+        struct VulkanMeshFrame;
+
         struct RenderContext {
             const Viewport& viewport;
             const RenderSettings& settings;
@@ -104,6 +120,9 @@ namespace lfs::vis {
             SceneManager* scene_manager = nullptr;
             VulkanContext* vulkan_context = nullptr;
             bool deterministic_export = false;
+            bool offscreen_capture = false;
+            VulkanMeshFrame* offscreen_mesh_frame = nullptr;
+            int offscreen_reference_height = 0;
             bool preparing_import = false;
             core::Uuid provisional_import_node;
             bool on_screen = false; // the viewer shows the frame, so its custom effects count as displayed
@@ -130,6 +149,7 @@ namespace lfs::vis {
             // may differ from that extent.
             bool matches_viewport_extent = false;
             bool rendered = false; // Fresh output; cached and deferred results stay false.
+            bool offscreen_unsupported = false;
 
             // Split-view right panel. The left panel reuses the `image` slot above
             // (rideshares the existing scene-image interop). When this is set, the
@@ -275,19 +295,7 @@ namespace lfs::vis {
         // post-process (PPISP correction and, for EnvironmentComposite, HDRI
         // background compositing). Returns the final CPU u8 HWC image. Must run
         // on the viewer thread.
-        struct ExportImageRequest {
-            glm::mat3 rotation{1.0f};
-            glm::vec3 translation{0.0f};
-            float focal_length_mm = 0.0f;
-            int width = 0;
-            int height = 0;
-            // Positive for viewport exports: ortho_scale_override is the source
-            // viewport scale. Zero keeps native-resolution rasterization and scale.
-            int reference_height = 0;
-            std::optional<bool> orthographic_override;
-            std::optional<float> ortho_scale_override;
-            ExportPostProcessMode mode = ExportPostProcessMode::Opaque;
-        };
+        using ExportImageRequest = vis::ExportImageRequest;
         [[nodiscard]] std::expected<lfs::core::Tensor, std::string> renderExportImage(
             SceneManager* scene_manager, const ExportImageRequest& request);
 

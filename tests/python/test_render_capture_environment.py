@@ -195,6 +195,84 @@ def _hdr(path, pixel):
     return str(path)
 
 
+@pytest.mark.parametrize("backend", ["3dgs", "3dgut"])
+def test_opaque_export_applies_dof_at_requested_resolution(tmp_path, backend):
+    from PIL import Image, ImageFilter, ImageStat
+
+    model = tmp_path / "translucent-grid.ply"
+    _splat_fixture(model)
+    with isolated_app(tmp_path) as endpoint:
+        _tool(endpoint, "scene_load_ply", {"path": str(model)})
+        job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+        assert job["success"], job
+        _editor(endpoint, f"""import lichtfeld as lf
+lf.set_camera((0.23, -0.17, 2), (0.23, -0.17, 0))
+s = lf.get_render_settings()
+s.raster_backend = {backend!r}
+s.aperture_fstop = 1.4
+s.focus_distance = 0.6
+s.lens_scene_units_per_meter = 5.0
+""")
+        images = []
+        for enabled in (False, True):
+            output = tmp_path / f"dof-{enabled}.png"
+            _editor(endpoint, f"""s.depth_of_field = {enabled!r}
+original_view = lf.get_current_view()
+lf.export_viewport_image({str(output)!r}, width=320, height=240, include_provenance=False)
+view = lf.get_current_view()
+assert (view.width, view.height) == (original_view.width, original_view.height)
+""")
+            with Image.open(output) as image:
+                assert image.size == (320, 240)
+                images.append(image.convert("RGB"))
+        assert _difference(*images) > 0.1
+        refocused = tmp_path / "dof-refocused.png"
+        _editor(endpoint, f"""s.focus_distance = 2.0
+lf.export_viewport_image({str(refocused)!r}, width=320, height=240, include_provenance=False)
+""")
+        with Image.open(refocused) as image:
+            assert _difference(images[1], image.convert("RGB")) > 0.1
+
+        # At the focal plane, composing DoF should preserve the framing and
+        # display response of an ordinary opaque export.
+        with Image.open(refocused) as in_focus:
+            in_focus_rgb = in_focus.convert("RGB")
+            assert _difference(images[0], in_focus_rgb) < 2.0
+
+        def edge_energy(image):
+            edges = image.convert("L").filter(ImageFilter.FIND_EDGES)
+            return ImageStat.Stat(edges.crop((50, 40, 270, 200))).mean[0]
+
+        assert edge_energy(in_focus_rgb) > 1.02 * edge_energy(images[1])
+
+        selected = _tool(endpoint, "scene_select_node", {"name": model.stem})
+        assert selected["success"], selected
+        selected_output = tmp_path / "dof-selected.png"
+        _editor(endpoint, f"""s.selection_outline = True
+lf.export_viewport_image({str(selected_output)!r}, width=320, height=240, include_provenance=False)
+""")
+        with Image.open(selected_output) as selected_image:
+            assert _difference(in_focus_rgb, selected_image.convert("RGB")) < 0.05
+
+        oversized = tmp_path / "oversized.png"
+        _editor(endpoint, f"""try:
+    lf.export_viewport_image({str(oversized)!r}, width=1000000, height=240)
+except ValueError as exc:
+    assert "Vulkan limits" in str(exc), exc
+else:
+    raise AssertionError("Oversized DOF export should fail")
+""")
+        assert not oversized.exists()
+
+        repeated = tmp_path / "dof-refocused-repeat.png"
+        _editor(endpoint, f"""lf.export_viewport_image({str(repeated)!r}, width=320, height=240)
+view = lf.get_current_view()
+assert (view.width, view.height) == (original_view.width, original_view.height)
+""")
+        with Image.open(refocused) as reference, Image.open(repeated) as actual:
+            assert _difference(reference.convert("RGB"), actual.convert("RGB")) < 0.05
+
+
 @pytest.fixture(params=[False, True], ids=["plain", "appearance"])
 def environment_capture(capture_endpoint, request):
     endpoint = capture_endpoint
@@ -265,3 +343,28 @@ def test_independent_split_keeps_environment_in_capture(environment_capture, tmp
     finally:
         _settings(endpoint, split_view_mode=0)
     assert _difference(single, _image(endpoint)) < 0.06
+
+
+def test_paused_training_uses_the_ordinary_still_export(tmp_path):
+    from PIL import Image, ImageChops
+
+    from crop_role_runtime import pause_training, training_app
+
+    without_dof = tmp_path / "ordinary.png"
+    with_dof = tmp_path / "dof-requested.png"
+    with training_app(tmp_path) as endpoint:
+        pause_training(endpoint)
+        _editor(endpoint, f"""import lichtfeld as lf
+s = lf.get_render_settings()
+s.raster_backend = "3dgut"
+lf.set_camera((0., 0., 4.), (0., 0., 0.))
+s.depth_of_field = False
+lf.export_viewport_image({str(without_dof)!r}, width=320, height=240, include_provenance=False)
+s.depth_of_field = True
+lf.export_viewport_image({str(with_dof)!r}, width=320, height=240, include_provenance=False)
+""")
+    with Image.open(without_dof) as ordinary, Image.open(with_dof) as requested:
+        assert ordinary.size == requested.size == (320, 240)
+        rgb = ordinary.convert("RGB")
+        assert any(low != high for low, high in rgb.getextrema()), "The export is uniform"
+        assert ImageChops.difference(rgb, requested.convert("RGB")).getbbox() is None

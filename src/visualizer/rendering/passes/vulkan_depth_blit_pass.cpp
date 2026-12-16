@@ -1077,6 +1077,14 @@ namespace lfs::vis {
             impl_->prepare(params, frame_slot);
     }
 
+    void VulkanDepthBlitPass::clearFrameBinding(const std::size_t frame_slot) {
+        if (impl_ && frame_slot < impl_->frame_descriptors.size()) {
+            auto& descriptor = impl_->descriptorForFrame(frame_slot);
+            descriptor.bound_view = VK_NULL_HANDLE;
+            descriptor.bound_generation = 0;
+        }
+    }
+
     void VulkanDepthBlitPass::record(VkCommandBuffer cb, VkRect2D rect,
                                      const VulkanDepthBlitParams& params,
                                      const std::size_t frame_slot) {

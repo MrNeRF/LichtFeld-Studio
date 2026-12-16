@@ -33,6 +33,7 @@
 #include "gui/ui_context.hpp"
 #include "gui/utils/drag_drop_native.hpp"
 #include "rendering/passes/vulkan_viewport_pass.hpp"
+#include "rendering/rendering_manager.hpp"
 #include "visualizer/app_store.hpp"
 #include "visualizer/gui/video_widget_interface.hpp"
 #include <bitset>
@@ -114,6 +115,10 @@ namespace lfs::vis {
 
         class LFS_VIS_API GuiManager {
         public:
+            bool recordOffscreenViewport(VulkanContext& context, const VulkanContext::Frame& frame,
+                                         ViewportInteropService& interop, RenderingManager::VulkanMeshFrame mesh,
+                                         const RenderSettings& settings, const glm::mat4& view);
+            void releaseOffscreenViewportScratch(std::size_t frame_slot);
             void beginImportRenderCheck();
             void endImportRenderCheck();
             std::optional<std::string> pollImportRenderCheck(const core::Uuid& provisional_node);
@@ -309,6 +314,8 @@ namespace lfs::vis {
             friend class lfs::vis::VisualizerImplResetTest_RecoverLegacyScratchThenSaveAsRemovesLegacyFile_Test;
             [[nodiscard]] bool isPositionOverRightPanelResizeEdge(double x, double y) const;
             friend class lfs::vis::OrthographicZoomTest;
+            void bindViewportScene(VulkanViewportPassParams& params, RenderingManager& rendering,
+                                   std::size_t frame_slot, bool export_locked) const;
             [[nodiscard]] VulkanViewportPassParams buildVulkanViewportParams(VkExtent2D extent,
                                                                              std::size_t frame_slot) const;
             void recordVulkanViewport(VkCommandBuffer command_buffer,

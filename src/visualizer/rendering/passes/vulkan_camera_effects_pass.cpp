@@ -144,7 +144,7 @@ namespace lfs::vis {
         return true;
     }
 
-    void VulkanCameraEffectsPass::record(VulkanContext& context, const VulkanContext::Frame& frame,
+    bool VulkanCameraEffectsPass::record(VulkanContext& context, const VulkanContext::Frame& frame,
                                          VkRect2D rect, CameraDepthOfField dof,
                                          const VulkanDepthBlitParams& depth, VkImageView splat_depth,
                                          const CreatePipeline& create_pipeline) {
@@ -158,28 +158,28 @@ namespace lfs::vis {
             dof.focus_distance <= 0.0f ||
             !std::isfinite(dof.focus_distance) || !std::isfinite(dof.pupil_radius) ||
             !std::isfinite(dof.focal_length_mm) || dof.pupil_radius <= 0.0f || dof.focal_length_mm <= 0.0f)
-            return;
+            return false;
         const VkImageView hardware_depth = context.sceneDepthSampleView(frame);
         if (hardware_depth == VK_NULL_HANDLE)
-            return;
+            return false;
         if (!attempted_init_) {
             context_ = &context;
             attempted_init_ = true;
             if (!init(create_pipeline)) {
                 shutdown();
                 attempted_init_ = true;
-                return;
+                return false;
             }
         }
         if (pipeline_ == VK_NULL_HANDLE)
-            return;
+            return false;
         auto& slot = slots_.at(frame.frame_slot);
         if (!prepareColor(slot, rect.extent))
-            return;
+            return false;
 
         const VkCommandBuffer cmd = frame.command_buffer;
         if (!context.finishActiveRendering(cmd))
-            return;
+            return false;
         transitionColor(cmd, slot.color, slot.initialized ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                         slot.initialized ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -249,8 +249,11 @@ namespace lfs::vis {
         context.transitionSceneDepthForSampling(frame, false);
         // Entry checks establish the restart preconditions. Only this pass
         // changes the rendering scope while recording these commands.
-        if (!context.restartActiveRendering(cmd, frame))
+        if (!context.restartActiveRendering(cmd, frame)) {
             LOG_ERROR("Unable to resume Vulkan rendering after depth of field: {}", context.lastError());
+            return false;
+        }
+        return true;
     }
 
     void VulkanCameraEffectsPass::releaseFrameColor(const std::size_t frame_slot) {

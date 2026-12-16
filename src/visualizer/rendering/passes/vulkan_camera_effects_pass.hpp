@@ -31,9 +31,9 @@ namespace lfs::vis {
                                                   VkDescriptorSetLayout, const VkPushConstantRange&,
                                                   VkPipelineLayout&, VkPipeline&)>;
 
-        void record(VulkanContext&, const VulkanContext::Frame&, VkRect2D, CameraDepthOfField,
-                    const VulkanDepthBlitParams&, VkImageView splat_depth,
-                    const CreatePipeline&);
+        [[nodiscard]] bool record(VulkanContext&, const VulkanContext::Frame&, VkRect2D, CameraDepthOfField,
+                                  const VulkanDepthBlitParams&, VkImageView splat_depth,
+                                  const CreatePipeline&);
         // The acquired frame slot has finished its previous GPU submission.
         void releaseFrameColor(std::size_t frame_slot);
         // The viewport owner retires its outstanding frame submissions first.

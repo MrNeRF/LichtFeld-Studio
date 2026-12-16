@@ -461,6 +461,20 @@ namespace lfs::vis {
             vksplat_viewport_renderer_->usePrograms(live_programs_);
             return {};
         };
+        // The viewport can use the HiGS macro-tile replay for interactive DOF.
+        // Still exports need the same full-resolution depth as explicit depth captures.
+        const bool capture_exact_depth = context.offscreen_capture &&
+                                         !rendering::isGutBackend(rendering::normalizeViewerRasterBackend(
+                                             context.settings.raster_backend, context.settings.gut));
+        struct DepthCaptureGuard {
+            VksplatViewportRenderer* renderer;
+            ~DepthCaptureGuard() {
+                if (renderer)
+                    renderer->setDepthCaptureMode(false);
+            }
+        } depth_capture{capture_exact_depth ? vksplat_viewport_renderer_.get() : nullptr};
+        if (depth_capture.renderer)
+            depth_capture.renderer->setDepthCaptureMode(true);
         auto frame = drawVulkanFrame(context);
         if (frame.rendered && context.on_screen) {
             if (custom_frame_drawing_ && custom_frame_complete_)

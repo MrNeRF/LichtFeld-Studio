@@ -3284,6 +3284,7 @@
     "viewport_export_saved_dimensions": "Enregistré : {width} x {height}",
     "viewport_export_saved": "Enregistré",
     "viewport_export_failed": "Échec de l’exportation.",
+    "viewport_export_camera_effects_unsupported": "La configuration graphique actuelle ne permet pas d’exporter les effets de caméra. Désactivez les effets pour enregistrer l’image.",
     "counters_this_iter": "Compteurs (itération actuelle)",
     "none": "(aucun)",
     "live_allocations": "Allocations actives",
