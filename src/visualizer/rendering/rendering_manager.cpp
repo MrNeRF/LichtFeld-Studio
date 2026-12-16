@@ -468,6 +468,7 @@ namespace lfs::vis {
         // The viewport can use the HiGS macro-tile replay for interactive DOF.
         // Still exports need the same full-resolution depth as explicit depth captures.
         const bool capture_exact_depth = context.offscreen_capture &&
+                                         context.settings.depth_of_field &&
                                          !rendering::isGutBackend(rendering::normalizeViewerRasterBackend(
                                              context.settings.raster_backend, context.settings.gut));
         struct DepthCaptureGuard {
