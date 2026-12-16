@@ -4403,6 +4403,8 @@
     "assumed_sdr": "Métadonnées de couleur absentes. Affichage en SDR.",
     "expanded_preview": "Agrandir l’aperçu",
     "approximate_panorama": "Vue à 360° approximative",
+    "virtual_lenses": "Objectifs virtuels (le cadre SAM utilise le panorama)",
+    "virtual_lens_number": "Objectif virtuel {number}",
     "tab_label": "Capture",
     "timeline_label": "Chronologie de Capture",
     "legacy_windows_label": "Use legacy Camera Tracking & Video Extractor windows",

@@ -4403,6 +4403,8 @@
     "assumed_sdr": "Kleurmetadata ontbreken. Weergave als SDR.",
     "expanded_preview": "Voorbeeld vergroten",
     "approximate_panorama": "Geschatte 360°-weergave",
+    "virtual_lenses": "Virtuele lenzen (SAM-kader gebruikt het panorama)",
+    "virtual_lens_number": "Virtuele lens {number}",
     "tab_label": "Capture",
     "timeline_label": "Capture-tijdlijn",
     "legacy_windows_label": "Use legacy Camera Tracking & Video Extractor windows",

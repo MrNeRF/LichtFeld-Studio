@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "gui/rmlui/elements/panorama_preview_element.hpp"
-#include "rendering/environment_math.hpp"
+#include "rendering/panorama_lens_math.hpp"
 #include "visualizer/core/services.hpp"
 #include "visualizer/input/input_controller.hpp"
 #include "visualizer/window/window_manager.hpp"
@@ -94,6 +94,59 @@ namespace lfs::vis::gui {
                 }
                 emit(clipped.data(), count, right ? 1.0f : 0.0f);
             }
+        }
+
+        Rml::Mesh virtualLensMesh(const Rml::Vector2f size, const int lens) {
+            using namespace rendering::envmath;
+            constexpr int regular_rings = 32;
+            constexpr int sectors = 128;
+            constexpr float pole_radius = 0.5f * (kPi * 0.5f) / kVirtualLensHalfFov;
+            constexpr int pole_ring = static_cast<int>(2.0f * pole_radius * regular_rings) + 1;
+            const float side = std::min(size.x, size.y);
+            const auto corner = (size - Rml::Vector2f(side, side)) * 0.5f;
+            struct LensSample {
+                Sample sample;
+                bool pole;
+            };
+            const auto sample = [&](const int ring, const int sector) {
+                const int azimuth = sector % sectors;
+                const float angle = 2.0f * kPi * static_cast<float>(azimuth) / sectors;
+                const float radius = ring == pole_ring ? pole_radius
+                                                       : 0.5f * static_cast<float>(ring - (ring > pole_ring)) / regular_rings;
+                const bool pole = ring == pole_ring && (azimuth == sectors / 4 || azimuth == 3 * sectors / 4);
+                const Rml::Vector2f uv = pole
+                                             ? Rml::Vector2f{0.5f, 0.5f + (azimuth == sectors / 4 ? radius : -radius)}
+                                             : Rml::Vector2f{0.5f + radius * std::cos(angle), 0.5f + radius * std::sin(angle)};
+                const auto source = equirectUvForDirection(*virtualLensDirection(lens, uv.x, uv.y));
+                return LensSample{{corner + uv * side, {source.u, source.v}}, pole};
+            };
+
+            Rml::Mesh mesh;
+            const auto emit = [&](const std::array<LensSample, 3>& triangle) {
+                std::array<Sample, 3> samples{triangle[0].sample, triangle[1].sample, triangle[2].sample};
+                for (int i = 0; i < 3; ++i) {
+                    if (!triangle[i].pole)
+                        continue;
+                    // Longitude at either pole is undefined. Interpolate within this wedge.
+                    const float u = samples[(i + 1) % 3].uv.x;
+                    const float delta = std::remainder(samples[(i + 2) % 3].uv.x - u, 1.0f);
+                    const float midpoint = u + 0.5f * delta;
+                    samples[i].uv.x = midpoint - std::floor(midpoint);
+                    samples[i].uv.y = samples[i].position.y < size.y * 0.5f ? 0.0f : 1.0f;
+                }
+                addTriangle(mesh, samples, 0);
+            };
+            for (int ring = 0; ring <= regular_rings; ++ring) {
+                for (int sector = 0; sector < sectors; ++sector) {
+                    const auto a = sample(ring, sector);
+                    const auto b = sample(ring + 1, sector);
+                    const auto c = sample(ring + 1, sector + 1);
+                    emit({a, b, c});
+                    if (ring != 0)
+                        emit({a, c, sample(ring, sector + 1)});
+                }
+            }
+            return mesh;
         }
 
         using rendering::envmath::Vec3;
@@ -348,16 +401,32 @@ namespace lfs::vis::gui {
 
     void PanoramaPreviewElement::OnResize() { dirty_ = true; }
 
+    void PanoramaPreviewElement::OnAttributeChange(const Rml::ElementAttributes& changed) {
+        Rml::Element::OnAttributeChange(changed);
+        if (changed.find("virtual-lens") != changed.end()) {
+            virtual_lens_ = GetAttribute<int>("virtual-lens", -1);
+            dirty_ = true;
+        }
+        if (virtual_lens_ >= 0)
+            setSource(GetAttribute<Rml::String>("source", ""), 0);
+    }
+
     void PanoramaPreviewElement::OnRender() {
         auto* const manager = GetRenderManager();
         const auto size = GetBox().GetSize(Rml::BoxArea::Content);
-        if (!manager || size.x <= 0.0f || size.y <= 0.0f ||
-            (dual_ ? lenses_[0].empty() || lenses_[1].empty() : source_.empty()))
+        if (!manager || size.x <= 0.0f || size.y <= 0.0f)
+            return;
+        if (dual_ ? lenses_[0].empty() || lenses_[1].empty() : source_.empty())
             return;
         if (dirty_) {
-            auto meshes = panoramaMeshes(size, yaw_, pitch_, fov_, rotation_, dual_, calibration_.get());
-            for (size_t i = 0; i < meshes.size(); ++i)
-                geometry_[i] = meshes[i].indices.empty() ? Rml::Geometry{} : manager->MakeGeometry(std::move(meshes[i]));
+            if (virtual_lens_ == 0 || virtual_lens_ == 1) {
+                geometry_[0] = manager->MakeGeometry(virtualLensMesh(size, virtual_lens_));
+                geometry_[1] = {};
+            } else {
+                auto meshes = panoramaMeshes(size, yaw_, pitch_, fov_, rotation_, dual_, calibration_.get());
+                for (size_t i = 0; i < meshes.size(); ++i)
+                    geometry_[i] = meshes[i].indices.empty() ? Rml::Geometry{} : manager->MakeGeometry(std::move(meshes[i]));
+            }
             dirty_ = false;
         }
         const auto offset = GetAbsoluteOffset(Rml::BoxArea::Content);

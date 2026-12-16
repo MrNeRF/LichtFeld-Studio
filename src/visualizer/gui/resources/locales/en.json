@@ -4403,6 +4403,8 @@
     "assumed_sdr": "Color metadata unavailable. Displayed as SDR.",
     "expanded_preview": "Enlarge preview",
     "approximate_panorama": "Approximate 360° view",
+    "virtual_lenses": "Virtual lenses (SAM box uses the panorama)",
+    "virtual_lens_number": "Virtual lens {number}",
     "tab_label": "Capture",
     "timeline_label": "Capture Timeline",
     "legacy_windows_label": "Use legacy Camera Tracking & Video Extractor windows",

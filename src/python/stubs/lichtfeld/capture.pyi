@@ -357,6 +357,10 @@ def valid_to_masked_u8(valid_mask: lichtfeld.Tensor, out_h: int, out_w: int) -> 
     Invert a valid-pixel mask (255=valid, 0=masked) into a masked-pixel tensor (255=masked).
     """
 
+def virtual_lens_source_uv(lens: int, u: float, v: float) -> list[float] | None: ...
+
+def stamp_panorama_brush_segment(mask: lichtfeld.Tensor, lens: int, u0: float, v0: float, u1: float, v1: float, radius: float, value: bool) -> None: ...
+
 def stamp_brush_segment(mask: lichtfeld.Tensor, x0: float, y0: float, x1: float, y1: float, radius_px: float, value: bool, clip_valid: lichtfeld.Tensor | None = None) -> None:
     """
     Paint (value=True -> 255) or erase (value=False -> 0) a continuous brush stroke onto a CPU uint8 mask.

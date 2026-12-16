@@ -8,6 +8,7 @@
 #include "io/capture_range.hpp"
 #include "io/tersus_capture_io.hpp"
 #include "py_tensor.hpp"
+#include "rendering/panorama_lens_math.hpp"
 #include "slam/capture_mask.hpp"
 #include "slam/capture_ops.hpp"
 #include "slam/capture_source.hpp"
@@ -647,6 +648,26 @@ namespace lfs::python {
             nb::arg("valid_mask"), nb::arg("out_h"), nb::arg("out_w"),
             "Invert a valid-pixel mask (255=valid, 0=masked) into a masked-pixel tensor (255=masked).");
 
+        m.def(
+            "virtual_lens_source_uv",
+            [](const int lens, const float u, const float v) -> std::optional<std::array<float, 2>> {
+                using namespace rendering::envmath;
+                if (const auto ray = virtualLensDirection(lens, u, v)) {
+                    const auto uv = equirectUvForDirection(*ray);
+                    return std::array{uv.u - std::floor(uv.u), uv.v};
+                }
+                return std::nullopt;
+            },
+            nb::arg("lens"), nb::arg("u"), nb::arg("v"));
+        m.def(
+            "stamp_panorama_brush_segment",
+            [](PyTensor& mask, const int lens, const double u0, const double v0,
+               const double u1, const double v1, const double radius, const bool value) {
+                nb::gil_scoped_release release;
+                slam::stampPanoramaBrushSegment(mask.tensor(), lens, u0, v0, u1, v1, radius, value);
+            },
+            nb::arg("mask"), nb::arg("lens"), nb::arg("u0"), nb::arg("v0"), nb::arg("u1"),
+            nb::arg("v1"), nb::arg("radius"), nb::arg("value"));
         m.def(
             "stamp_brush_segment",
             [](PyTensor& mask, const double x0, const double y0, const double x1, const double y1,

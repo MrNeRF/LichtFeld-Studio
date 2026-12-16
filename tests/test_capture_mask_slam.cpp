@@ -7,6 +7,7 @@
 #include "licht_test_support.hpp"
 #include "recording_calibration.hpp"
 #include "recording_metadata.hpp"
+#include "rendering/panorama_lens_math.hpp"
 #include "slam/capture_mask.hpp"
 #include "slam/capture_ops.hpp"
 #include "slam/capture_source.hpp"
@@ -457,3 +458,34 @@ namespace {
     }
 
 } // namespace
+
+TEST(CaptureVirtualLens, BrushWrapsSeamAndErasesTheSameCanonicalPixels) {
+    auto mask = lfs::core::Tensor::zeros({64, 128}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    const auto* pixels = mask.ptr<uint8_t>();
+    lfs::slam::stampPanoramaBrushSegment(mask, 1, 0.48, 0.5, 0.52, 0.5, 0.04, true);
+    EXPECT_EQ(pixels[32 * 128], 255);
+    EXPECT_EQ(pixels[32 * 128 + 127], 255);
+    EXPECT_EQ(pixels[32 * 128 + 64], 0);
+    lfs::slam::stampPanoramaBrushSegment(mask, 1, 0.48, 0.5, 0.52, 0.5, 0.04, false);
+    EXPECT_EQ(pixels[32 * 128], 0);
+    EXPECT_EQ(pixels[32 * 128 + 127], 0);
+}
+
+TEST(CaptureVirtualLens, OpposedViewsUseOneSphericalCoordinateSystem) {
+    using namespace lfs::rendering::envmath;
+    const auto front = virtualLensDirection(0, 0.5f, 0.5f);
+    const auto back = virtualLensDirection(1, 0.5f, 0.5f);
+    ASSERT_TRUE(front);
+    ASSERT_TRUE(back);
+    EXPECT_NEAR(equirectUvForDirection(*front).u, 0.5, 1e-6);
+    EXPECT_NEAR(equirectUvForDirection(*back).v, 0.5, 1e-6);
+    EXPECT_FALSE(virtualLensDirection(0, 0.0f, 0.0f));
+    const auto boundary = virtualLensDirection(0, 0.975f, 0.5f);
+    ASSERT_TRUE(boundary);
+    const auto other = virtualLensUv(1, *boundary);
+    ASSERT_TRUE(other);
+    const auto roundtrip = virtualLensDirection(1, other->u, other->v);
+    ASSERT_TRUE(roundtrip);
+    EXPECT_NEAR(roundtrip->x, boundary->x, 1e-5);
+    EXPECT_NEAR(roundtrip->z, boundary->z, 1e-5);
+}

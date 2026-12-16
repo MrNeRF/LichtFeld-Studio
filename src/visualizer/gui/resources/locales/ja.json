@@ -4403,6 +4403,8 @@
     "assumed_sdr": "色のメタデータがないため、SDR として表示します。",
     "expanded_preview": "プレビューを拡大",
     "approximate_panorama": "近似 360° ビュー",
+    "virtual_lenses": "仮想レンズ（SAM の矩形指定はパノラマを使用）",
+    "virtual_lens_number": "仮想レンズ {number}",
     "tab_label": "Capture",
     "timeline_label": "Capture タイムライン",
     "legacy_windows_label": "Use legacy Camera Tracking & Video Extractor windows",

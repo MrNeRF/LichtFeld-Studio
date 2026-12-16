@@ -47,6 +47,9 @@ namespace lfs::slam {
     [[nodiscard]] core::Tensor validToMaskedU8(const core::Tensor& valid_mask, int out_h, int out_w);
 
     // Paints (value=true -> 255) or erases (value=false -> 0) a continuous circular brush stroke in-place.
+    void stampPanoramaBrushSegment(core::Tensor& mask, int lens, double u0, double v0,
+                                   double u1, double v1, double radius, bool value);
+
     void stampBrushSegment(core::Tensor& mask,
                            double x0,
                            double y0,

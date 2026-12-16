@@ -18,6 +18,10 @@
                 data-event-click="panorama" data-class-active="panorama_active"
                 data-attr-aria-pressed="panorama_active ? 'true' : 'false'" data-attr-title="panorama_label"
                 data-attr-aria-label="panorama_label"><img src="../icon/world.png"/></button>
+      <button class="btn btn--secondary cs-panorama-toggle" data-if="show_virtual_lenses" data-attrif-disabled="!can_virtual_lenses"
+              data-event-click="virtual_lenses" data-class-active="virtual_lenses"
+              data-attr-aria-pressed="virtual_lenses ? 'true' : 'false'"
+              data-attr-title="virtual_lenses_label" data-attr-aria-label="virtual_lenses_label"><img src="../icon/layout-columns.png"/></button>
         <button class="btn btn--secondary cs-panorama-toggle" data-if="can_expand"
                 data-event-click="expand_preview" data-class-active="preview_expanded"
                 data-attr-title="expanded_label" data-attr-aria-label="expanded_label"
@@ -30,7 +34,7 @@
       <div class="cs-wells" data-if="dock_wells">
         <div id="cs-well-0" class="cs-well" data-class-is-degraded="lens0_degraded" data-class-is-ref="hold_ref">
           <span class="cs-well-label" data-if="!match_mode">{{lens0_label}}</span>
-          <div id="cs-img-0" class="cs-well-img" data-pointer-drag="0"><div id="cs-img-0-cursor" class="capture-brush-cursor"></div></div>
+          <div id="cs-img-0" class="cs-well-img" data-pointer-drag="0"><panorama-preview id="cs-img-0-virtual" class="capture-virtual-lens" data-if="virtual_lenses" virtual-lens="0"/><div id="cs-img-0-cursor" class="capture-brush-cursor"></div></div>
           <div class="cs-match-top" data-if="match_mode">
             <span class="cs-match-badge" data-class-is-ref="hold_ref">{{match_badge0}}</span>
             <span id="cs-hold-ref" class="cs-match-hint" data-class-is-active="hold_ref"><span class="cs-keycap">R</span><span>@tr:capture.hold_ref_short</span></span>
@@ -45,7 +49,7 @@
         </div>
         <div id="cs-well-1" class="cs-well" data-if="show_second_well" data-class-is-degraded="lens1_degraded" data-class-is-ref="hold_ref">
           <span class="cs-well-label" data-if="!match_mode">{{lens1_label}}</span>
-          <div id="cs-img-1" class="cs-well-img" data-pointer-drag="0"><div id="cs-img-1-cursor" class="capture-brush-cursor"></div></div>
+          <div id="cs-img-1" class="cs-well-img" data-pointer-drag="0"><panorama-preview id="cs-img-1-virtual" class="capture-virtual-lens" data-if="virtual_lenses" virtual-lens="1"/><div id="cs-img-1-cursor" class="capture-brush-cursor"></div></div>
           <div class="cs-match-top" data-if="match_mode">
             <span class="cs-match-badge" data-class-is-ref="hold_ref">{{match_badge1}}</span>
           </div>

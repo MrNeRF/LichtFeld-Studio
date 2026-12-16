@@ -2117,32 +2117,40 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.lanes_rev += 1
         self.touch()
 
-    def _stamp(self, lens: int, p0: tuple[float, float], p1: tuple[float, float]) -> None:
+    def _stamp(self, lens: int, p0: tuple[float, float], p1: tuple[float, float],
+               virtual_lens: int | None = None) -> None:
         h, w = self._lens_shape(lens)
         clip = self.circles[lens] if self.mask_presets.get("circle", True) else None
-        radius = self._brush_radius_fraction(max(h, w))
+        radius = self._brush_radius_fraction(mk.PREVIEW_PX if virtual_lens is not None else max(h, w))
         erase = self.mask_tool == "erase"
+
+        def stamp(buffer, value):
+            if virtual_lens is None:
+                mk.stamp_segment(buffer, p0, p1, radius, value, clip)
+            else:
+                lf.capture.stamp_panorama_brush_segment(buffer, virtual_lens, *p0, *p1, radius, value)
+
         if self.paint_scope == "static":
             paint = self._static_paint_for(self.frame, create=True)
             buf = mk.paint_buffer_for_frame(paint[lens], h, w)
             paint[lens] = buf
-            mk.stamp_segment(buf, p0, p1, radius, not erase, clip)
+            stamp(buf, not erase)
         else:
             key = (lens, self.frame)
             if erase:
                 if key in self.frame_add:
                     self.frame_add[key] = mk.paint_buffer_for_frame(self.frame_add[key], h, w)
-                    mk.stamp_segment(self.frame_add[key], p0, p1, radius, False, clip)
+                    stamp(self.frame_add[key], False)
                 ebuf = mk.paint_buffer_for_frame(self.frame_erase.get(key), h, w)
                 self.frame_erase[key] = ebuf
-                mk.stamp_segment(ebuf, p0, p1, radius, True, clip)
+                stamp(ebuf, True)
             else:
                 abuf = mk.paint_buffer_for_frame(self.frame_add.get(key), h, w)
                 self.frame_add[key] = abuf
-                mk.stamp_segment(abuf, p0, p1, radius, True, clip)
+                stamp(abuf, True)
                 if key in self.frame_erase:
                     self.frame_erase[key] = mk.paint_buffer_for_frame(self.frame_erase[key], h, w)
-                    mk.stamp_segment(self.frame_erase[key], p0, p1, radius, False, clip)
+                    stamp(self.frame_erase[key], False)
 
     def _record_mask_edit(self, label, apply, before, after, estimated_bytes=0) -> None:
         owner = weakref.ref(self)
@@ -2185,7 +2193,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             else:
                 masks[key] = buffer
 
-    def brush_start(self, lens: int, u: float, v: float) -> None:
+    def brush_start(self, lens: int, u: float, v: float, *, virtual_lens: int | None = None) -> None:
         if self.loading or self.mask_edit_locked() or not self.mask_frame_is_kept(self.frame):
             return
         self.cancel_people()
@@ -2199,9 +2207,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         # Later strokes edit private copies so the shared undo entries stay immutable.
         self._set_brush_buffers(scope, lens, frame, tuple(t.clone() if t is not None else None for t in before))
         self._stroke_history = (scope, lens, frame, label, before)
-        self._stroke = (lens, p)
-        self._stamp(lens, p, p)
-        self.brush_cursor = (lens, u, v)
+        self._stroke = (lens, p, virtual_lens)
+        self._stamp(lens, p, p, virtual_lens)
+        self.brush_cursor = (lens if virtual_lens is None else virtual_lens, u, v)
         self._after_stamp(lens)
 
     def brush_to(self, lens: int, u: float, v: float) -> None:
@@ -2214,11 +2222,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if frame != self.frame or scope != self.paint_scope or label != tool_label:
             self.brush_end()
             return
-        slens, last = self._stroke
+        slens, last, virtual_lens = self._stroke
         p = (u, v)
-        self._stamp(slens, last, p)
-        self._stroke = (slens, p)
-        self.brush_cursor = (slens, u, v)
+        self._stamp(slens, last, p, virtual_lens)
+        self._stroke = (slens, p, virtual_lens)
+        self.brush_cursor = (slens if virtual_lens is None else virtual_lens, u, v)
         self._after_stamp(slens)
 
     def brush_end(self) -> None:

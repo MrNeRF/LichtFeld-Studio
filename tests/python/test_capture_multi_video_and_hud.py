@@ -59,6 +59,60 @@ def capture_modules():
         )
 
 
+@pytest.mark.parametrize("tool", ["paint", "erase", "sam"])
+def test_virtual_back_lens_edits_canonical_panorama(capture_modules, tool):
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+    s = SimpleNamespace(
+        loading=False, mask_edit_locked=lambda: False, timeline_mode="mask",
+        stage=3, slam_phase="ready", mask_frame_is_kept=lambda _: True,
+        metadata={"equirectangular_tracking": True}, mask_tool=tool,
+        frame=5, source=object(), brush_start=Mock(), mask_click=Mock(),
+        clips=[{"projection": "equirectangular"}], active_clip_index=lambda: 0,
+    )
+    panel._well_norm = lambda *_: (0.25, 0.6)
+    capture_modules.lf.capture.virtual_lens_source_uv = Mock(return_value=(0.9, 0.4))
+    with patch.object(capture_modules.controller, "get", return_value=s):
+        panel._on_well_down(1, SimpleNamespace(get_parameter=lambda _, default: default))
+
+    if tool == "sam":
+        capture_modules.lf.capture.virtual_lens_source_uv.assert_called_once_with(1, 0.25, 0.6)
+        s.mask_click.assert_called_once_with(0, 0.9, 0.4, positive=True)
+    else:
+        s.brush_start.assert_called_once_with(0, 0.25, 0.6, virtual_lens=1)
+
+
+def test_virtual_lens_preference_survives_panorama_and_box_tools(capture_modules):
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+    s = SimpleNamespace(
+        metadata={"equirectangular_tracking": True},
+        clips=[{"projection": "equirectangular"}],
+        active_clip_index=lambda: 0,
+        loading=False, timeline_mode="range", mask_tool="sam",
+        touch=Mock(), set_brush_cursor=Mock(),
+    )
+    panel._sync_review_quality = Mock()
+    assert panel.virtual_lenses_active(s)
+
+    with patch.object(capture_modules.controller, "get", return_value=s):
+        panel._toggle_panorama()
+        assert panel._panorama_active and not panel.virtual_lenses_active(s)
+        panel._toggle_panorama()
+        assert panel.virtual_lenses_active(s)
+
+        panel._toggle_virtual_lenses()
+        assert not panel.virtual_lenses_active(s)
+        panel._toggle_panorama()
+        panel._toggle_virtual_lenses()
+        assert not panel._panorama_active and panel.virtual_lenses_active(s)
+
+        s.timeline_mode, s.mask_tool = "mask", "box"
+        assert panel._has_virtual_lenses(s)
+        assert not panel._can_virtual_lenses(s)
+        panel._toggle_virtual_lenses()
+        s.mask_tool = "paint"
+        assert panel.virtual_lenses_active(s)
+
+
 @pytest.fixture(scope="module")
 def numpy_arrays():
     return pytest.importorskip("numpy")

@@ -4403,6 +4403,8 @@
     "assumed_sdr": "색상 메타데이터가 없어 SDR로 표시합니다.",
     "expanded_preview": "미리 보기 확대",
     "approximate_panorama": "근사 360° 보기",
+    "virtual_lenses": "가상 렌즈(SAM 상자는 파노라마 사용)",
+    "virtual_lens_number": "가상 렌즈 {number}",
     "tab_label": "Capture",
     "timeline_label": "Capture 타임라인",
     "legacy_windows_label": "Use legacy Camera Tracking & Video Extractor windows",

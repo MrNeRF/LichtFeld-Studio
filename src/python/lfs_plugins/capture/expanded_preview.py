@@ -9,6 +9,7 @@ from ..rml_keys import KI_ESCAPE
 from ..types import Panel
 from . import controller as controller_mod
 from . import masks as mk
+from .timeline_panel import CaptureTimelinePanel
 
 MODEL = "capture_preview"
 
@@ -21,7 +22,6 @@ class CaptureExpandedPreview(Panel):
         self._timeline = None
         self._frame_key = None
         self._cursor_key = None
-        self._urls = ("", "")
 
     def on_bind_model(self, ctx):
         model = ctx.create_data_model(MODEL)
@@ -32,7 +32,12 @@ class CaptureExpandedPreview(Panel):
         model.bind_func("close_label", lambda: lf.ui.tr("common.close"))
         model.bind_func("panoramic", lambda: bool(self._timeline and self._timeline._panorama_active))
         model.bind_func("can_panorama", lambda: bool(self._timeline and self._timeline._can_panorama(controller_mod.get())))
-        model.bind_func("second_lens", lambda: controller_mod.get().lens_count > 1)
+        model.bind_func("second_lens", lambda: controller_mod.get().lens_count > 1 or self._virtual_lenses())
+        model.bind_func("show_virtual_lenses", lambda: bool(
+            self._timeline and self._timeline._has_virtual_lenses(controller_mod.get())))
+        model.bind_func("can_virtual_lenses", lambda: bool(
+            self._timeline and self._timeline._can_virtual_lenses(controller_mod.get())))
+        model.bind_func("virtual_lenses", self._virtual_lenses)
         model.bind_func("can_transport", lambda: bool(self._timeline and self._timeline._can_transport(controller_mod.get())))
         timeline = lf.ui.get_panel_object("lfs.capture_timeline")
         if timeline is not None:
@@ -42,6 +47,7 @@ class CaptureExpandedPreview(Panel):
         model.bind_func("play_label", self._play_label)
         model.bind_func("play_icon", self._play_icon)
         model.bind_func("frame_time", lambda: self._timeline._time_text() if self._timeline else "")
+        model.bind_func("virtual_lenses_label", lambda: lf.ui.tr("capture.virtual_lenses"))
         model.bind_func("panorama_label", lambda: self._timeline._panorama_label(controller_mod.get()) if self._timeline else "")
         for name, callback in (
             ("close", self._close),
@@ -49,9 +55,13 @@ class CaptureExpandedPreview(Panel):
             ("forward", lambda: self._timeline._step_frame(1) if self._timeline else None),
             ("play", lambda: self._timeline._toggle_play() if self._timeline else None),
             ("panorama", lambda: self._timeline._toggle_panorama() if self._timeline else None),
+            ("virtual_lenses", lambda: self._timeline._toggle_virtual_lenses() if self._timeline else None),
         ):
             model.bind_event(name, lambda *_event, callback=callback: callback())
         self._handle = model.get_handle()
+
+    def _virtual_lenses(self):
+        return bool(self._timeline and self._timeline.virtual_lenses_active(controller_mod.get()))
 
     def _play_label(self):
         return lf.ui.tr("slam.pause_preview" if self._timeline and self._timeline._playing else "slam.resume_preview")
@@ -99,7 +109,8 @@ class CaptureExpandedPreview(Panel):
         cursor_changed = cursor_key != self._cursor_key
         self._cursor_key = cursor_key
         urls = tuple(timeline._well_src)
-        key = (tuple(timeline._well_key), urls, timeline._panorama_active, timeline._playing,
+        virtual = timeline.virtual_lenses_active(s)
+        key = (tuple(timeline._well_key), urls, timeline._panorama_active, virtual, timeline._playing,
                s.source, s.frame, s.loading, s.lens_count, s.stage, s.mask_tool,
                s.paint_scope, s.brush_px, s.mask_alpha, s.mask_show, s.slam_phase,
                tuple(s.mask_presets.items()), s.sam.phase, s.sam.busy, s.sam.error,
@@ -110,16 +121,9 @@ class CaptureExpandedPreview(Panel):
                 self._handle.request_update()
             return
         self._frame_key = key
-        for lens, (old, new) in enumerate(zip(self._urls, urls)):
-            if new == old:
-                continue
-            image = self._doc.get_element_by_id(f"capture-expanded-lens-{lens}")
-            if image is not None:
-                if new:
-                    image.set_property("decorator", f"image({new} contain center)")
-                else:
-                    image.remove_property("decorator")
-        self._urls = urls
+        for lens, url in enumerate(urls):
+            timeline.apply_well_surface(self._doc, f"capture-expanded-lens-{lens}",
+                                        "" if virtual else url, urls[0] if virtual else "")
         self._handle.dirty_all()
         self._handle.request_update()
 
@@ -147,10 +151,7 @@ class CaptureExpandedPreview(Panel):
         if panorama is not None and hasattr(panorama, "clear_capture_panorama"):
             panorama.clear_capture_panorama()
         for lens in range(2):
-            image = self._doc.get_element_by_id(f"capture-expanded-lens-{lens}")
-            if image is not None:
-                image.remove_property("decorator")
-        self._urls = ("", "")
+            CaptureTimelinePanel.apply_well_surface(self._doc, f"capture-expanded-lens-{lens}", "", "")
         self._frame_key = None
         self._cursor_key = None
 
@@ -160,4 +161,3 @@ class CaptureExpandedPreview(Panel):
             self._timeline.detach_expanded_preview(self)
         doc.remove_data_model(MODEL)
         self._timeline = self._doc = self._handle = self._frame_key = None
-        self._urls = ("", "")

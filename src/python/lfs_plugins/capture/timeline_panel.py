@@ -57,6 +57,7 @@ class CaptureTimelinePanel(Panel):
         self._exact_preview_revision = 0
         self.expanded_preview = None
         self._panorama_active = False
+        self._virtual_lenses = True
         self._panorama_key = None
         self._film_revision = 0
         self._film = None
@@ -92,13 +93,17 @@ class CaptureTimelinePanel(Panel):
         b("dock_panorama", lambda: self.expanded_preview is None and self._panorama_active)
         b("dock_wells", lambda: self.expanded_preview is None and not self._panorama_active)
         self.bind_preview_badges(b)
+        b("virtual_lenses_label", lambda: lf.ui.tr("capture.virtual_lenses"))
         b("panorama_label", lambda: self._panorama_label(st()))
         b("can_panorama", lambda: self._can_panorama(st()))
         b("panorama_active", lambda: self._panorama_active)
         b("has_frames", lambda: st().displayed[1] is not None or st().timeline_mode == "match")
         b("match_mode", lambda: st().timeline_mode == "match")
         b("hold_ref", lambda: bool(getattr(st(), "hold_ref", False)))
-        b("show_second_well", lambda: st().lens_count > 1)
+        b("show_second_well", lambda: st().lens_count > 1 or self.virtual_lenses_active(st()))
+        b("show_virtual_lenses", lambda: self._has_virtual_lenses(st()))
+        b("can_virtual_lenses", lambda: self._can_virtual_lenses(st()))
+        b("virtual_lenses", lambda: self.virtual_lenses_active(st()))
         b("match_badge0", lambda: self._match_badge(0))
         b("match_badge1", lambda: self._match_badge(1))
         b("lens0_inliers", lambda: self._lens_inlier_text(0)[0])
@@ -135,7 +140,7 @@ class CaptureTimelinePanel(Panel):
         b("lens1_label", lambda: self._lens_label(1))
         b("film0_size", lambda: self._film_size(st(), 0))
         b("film1_size", lambda: self._film_size(st(), 1))
-        b("show_foot", lambda: _show_well_footer(st()))
+        b("show_foot", lambda: _show_well_footer(st()) and not self.virtual_lenses_active(st()))
         b("lens0_foot", lambda: self._lens_foot(0))
         b("lens1_foot", lambda: self._lens_foot(1))
         b("legend_left", self._legend_left)
@@ -190,6 +195,7 @@ class CaptureTimelinePanel(Panel):
             "step_fwd": lambda: self._step_frame(1),
             "play": self._toggle_play,
             "panorama": self._toggle_panorama,
+            "virtual_lenses": self._toggle_virtual_lenses,
             "expand_preview": self._toggle_expanded_preview,
             "clip_back": lambda: self._switch_clip(st(), -1),
             "clip_fwd": lambda: self._switch_clip(st(), 1),
@@ -364,7 +370,9 @@ class CaptureTimelinePanel(Panel):
 
     @staticmethod
     def _video_clip(s):
-        if s.timeline_mode != "range" or s.loading or not s.clips:
+        review_video = s.timeline_mode == "range" or (
+            s.timeline_mode == "mask" and s.metadata.get("equirectangular_tracking"))
+        if not review_video or s.loading or not s.clips:
             return {}
         return s.clips[s.active_clip_index()]
 
@@ -399,12 +407,14 @@ class CaptureTimelinePanel(Panel):
         return lf.ui.tr("video_extractor.panorama_preview")
 
     def _can_panorama(self, s):
-        return self._video_clip(s).get("projection") in ("equirectangular", "dual_fisheye")
+        return (s.timeline_mode == "range" and
+                self._video_clip(s).get("projection") in ("equirectangular", "dual_fisheye"))
 
     def _toggle_panorama(self):
         s = controller_mod.get()
         if not self._can_panorama(s):
             return
+        self._finish_drag(s, commit=False)
         self._panorama_active = not self._panorama_active
         if not self._panorama_active:
             if self._doc is not None:
@@ -414,8 +424,33 @@ class CaptureTimelinePanel(Panel):
         self._sync_review_quality(s)
         s.touch(rail=False)
 
+    def _has_virtual_lenses(self, s):
+        return (bool(s.metadata.get("equirectangular_tracking")) and
+                self._video_clip(s).get("projection") == "equirectangular")
+
+    def _can_virtual_lenses(self, s):
+        return self._has_virtual_lenses(s) and not (s.timeline_mode == "mask" and s.mask_tool == "box")
+
+    def virtual_lenses_active(self, s):
+        return self._virtual_lenses and not self._panorama_active and self._can_virtual_lenses(s)
+
+    def _toggle_virtual_lenses(self):
+        s = controller_mod.get()
+        if not self._can_virtual_lenses(s):
+            return
+        self._finish_drag(s, commit=False)
+        if self._panorama_active:
+            self._virtual_lenses = True
+            self._toggle_panorama()
+        else:
+            self._virtual_lenses = not self._virtual_lenses
+        s.set_brush_cursor(None, 0.0, 0.0)
+        self._sync_review_quality(s)
+        s.touch(rail=False)
+
     def _sync_review_quality(self, s, *, refresh=False):
-        projection = self._video_clip(s).get("projection") if self._panorama_active else None
+        high_quality = self._panorama_active or (self.expanded_preview is not None and self.virtual_lenses_active(s))
+        projection = self._video_clip(s).get("projection") if high_quality else None
         if projection in ("dual_fisheye", "equirectangular"):
             width = 1024 if projection == "dual_fisheye" else 2048
             if self.expanded_preview is not None:
@@ -475,8 +510,9 @@ class CaptureTimelinePanel(Panel):
         W, H = dock.absolute_width, dock.absolute_height
         if W < 50 or H < 50:
             return
-        wells_n = 2 if s.lens_count > 1 else 1
-        aspects = tuple(
+        virtual = self.virtual_lenses_active(s)
+        wells_n = 2 if s.lens_count > 1 or virtual else 1
+        aspects = (1.0, 1.0) if virtual else tuple(
             float(frame.shape[1]) / max(1, int(frame.shape[0])) if frame is not None else 1.0
             for frame in s.displayed[1:1 + wells_n]
         )
@@ -649,6 +685,21 @@ class CaptureTimelinePanel(Panel):
         else:
             self._clear_panorama_element(panorama)
 
+    @staticmethod
+    def apply_well_surface(doc, image_id, normal_url, virtual_url):
+        image = doc.get_element_by_id(image_id)
+        if image is None:
+            return
+        if image.get_attribute("data-capture-texture", "") != normal_url:
+            image.set_attribute("data-capture-texture", normal_url)
+            if normal_url:
+                image.set_property("decorator", f"image({normal_url} contain center)")
+            else:
+                image.remove_property("decorator")
+        virtual = doc.get_element_by_id(f"{image_id}-virtual")
+        if virtual is not None and virtual.get_attribute("source", "") != virtual_url:
+            virtual.set_attribute("source", virtual_url)
+
     def _update_wells(self, doc, s):
         for lens in range(2):
             el = doc.get_element_by_id(f"cs-img-{lens}")
@@ -659,19 +710,20 @@ class CaptureTimelinePanel(Panel):
                 continue
             if tensor is None:
                 self._well_key[lens] = key
-                if self._well_src[lens]:
-                    el.remove_property("decorator")
-                    self._well_src[lens] = ""
+                self._well_src[lens] = ""
                 continue
             if self._well_tex[lens] is None:
                 self._well_tex[lens] = lf.ui.DynamicTexture()
             self._well_tex[lens].update(tensor)
             self._well_key[lens] = key
             self._well_aspect[lens] = aspect
-            src = self._well_tex[lens].rml_source
-            if src != self._well_src[lens]:
-                el.set_property("decorator", f"image({src} contain center)")
-                self._well_src[lens] = src
+            self._well_src[lens] = self._well_tex[lens].rml_source
+
+        virtual = self.virtual_lenses_active(s)
+        for lens in range(2):
+            self.apply_well_surface(doc, f"cs-img-{lens}",
+                                    "" if virtual else self._well_src[lens],
+                                    self._well_src[0] if virtual else "")
 
         if s.timeline_mode == "match":
             for lens in range(2):
@@ -1309,7 +1361,8 @@ class CaptureTimelinePanel(Panel):
             if rect is not None:
                 rx, ry, rw, rh = rect
                 _, u, v = cursor
-                radius = s._brush_radius_fraction(max(s._lens_shape(lens))) * max(rw, rh)
+                extent = mk.PREVIEW_PX if self.virtual_lenses_active(s) else max(s._lens_shape(lens))
+                radius = s._brush_radius_fraction(extent) * max(rw, rh)
                 element.set_property("left", f"{rx - image.absolute_left + rw * u - radius:.2f}px")
                 element.set_property("top", f"{ry - image.absolute_top + rh * v - radius:.2f}px")
                 element.set_property("width", f"{2 * radius:.2f}px")
@@ -1333,7 +1386,7 @@ class CaptureTimelinePanel(Panel):
         ew, eh = float(el.absolute_width), float(el.absolute_height)
         if ew < 4.0 or eh < 4.0:
             return None
-        aspect = self._well_aspect[lens]
+        aspect = 1.0 if self.virtual_lenses_active(controller_mod.get()) else self._well_aspect[lens]
         if ew / eh > aspect:
             rw, rh = eh * aspect, eh
             rx, ry = ex + 0.5 * (ew - rw), ey
@@ -1360,7 +1413,9 @@ class CaptureTimelinePanel(Panel):
             if (s.displayed[0] != s.frame or self._playing or self._awaiting_exact
                     or (self._drag is not None and self._drag[0] == "scrub")):
                 return None
-        return max(0.0, min(1.0, u)), max(0.0, min(1.0, v))
+        if self.virtual_lenses_active(s) and lf.capture.virtual_lens_source_uv(lens, u, v) is None:
+            return None
+        return u, v
 
     def _on_well_down(self, lens: int, event, image=None):
         s = controller_mod.get()
@@ -1379,14 +1434,22 @@ class CaptureTimelinePanel(Panel):
         if s.mask_tool in ("paint", "erase"):
             self._drag_image = image
             self._drag = ("brush", lens, (s.source, s.frame))
-            s.brush_start(lens, u, v)
+            if self.virtual_lenses_active(s):
+                s.brush_start(0, u, v, virtual_lens=lens)
+            else:
+                s.brush_start(lens, u, v)
         elif s.mask_tool == "box":
             self._drag_image = image
             self._drag = ("box", lens, u, v, u, v, (s.source, s.frame))
             s.wells_rev += 1
             s.touch(rail=False)
         else:
-            s.mask_click(lens, u, v, positive=(btn == 0))
+            if self.virtual_lenses_active(s):
+                source_uv = lf.capture.virtual_lens_source_uv(lens, u, v)
+                if source_uv is not None:
+                    s.mask_click(0, *source_uv, positive=(btn == 0))
+            else:
+                s.mask_click(lens, u, v, positive=(btn == 0))
 
     def _on_well_hover(self, lens: int, event, image=None):
         s = controller_mod.get()
@@ -1903,9 +1966,11 @@ class CaptureTimelinePanel(Panel):
         width, height = metadata.get("width", 0), metadata.get("height", 0)
         return f"{width} × {height}" if width and height else ""
 
-    @staticmethod
-    def _lens_label(lens: int) -> str:
+
+    def _lens_label(self, lens: int) -> str:
         s = controller_mod.get()
+        if self.virtual_lenses_active(s):
+            return lf.ui.tr("capture.virtual_lens_number").format(number=lens + 1)
         if s.timeline_mode == "match":
             if s.lens_count > 1:
                 return f"Lens {lens + 1} · Reference KF | Live Frame (Feature Matching)"

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "slam/capture_ops.hpp"
+#include "rendering/panorama_lens_math.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -142,6 +143,58 @@ namespace lfs::slam {
             }
         }
         return out;
+    }
+
+    void stampPanoramaBrushSegment(core::Tensor& mask, const int lens, const double u0,
+                                   const double v0, const double u1, const double v1,
+                                   const double radius, const bool value) {
+        using namespace rendering::envmath;
+        if (!mask.is_valid() || mask.device() != core::Device::CPU ||
+            mask.dtype() != core::DataType::UInt8 || mask.ndim() != 2 || !mask.is_contiguous()) {
+            throw std::invalid_argument("stampPanoramaBrushSegment: expected a contiguous CPU uint8 mask");
+        }
+        if (!virtualLensDirection(lens, u0, v0) || !virtualLensDirection(lens, u1, v1) ||
+            !std::isfinite(radius) || radius <= 0.0)
+            return;
+
+        const auto h = mask.shape()[0];
+        const auto w = mask.shape()[1];
+        auto* const dst = mask.ptr<uint8_t>();
+        const double dx = u1 - u0;
+        const double dy = v1 - v0;
+        const double length_sq = dx * dx + dy * dy;
+        const double radius_sq = radius * radius;
+        const auto center = *virtualLensDirection(lens, 0.5 * (u0 + u1), 0.5 * (v0 + v1));
+        // Equidistant projection is at most 2*half-FOV radians per normalized
+        // image unit. Reject pixels outside the enclosing spherical cap.
+        const float limit = std::cos(std::min<double>(kPi, 2.0 * kVirtualLensHalfFov *
+                                                               (0.5 * std::sqrt(length_sq) + radius))) -
+                            1e-6f;
+        const float center_horizontal = std::hypot(center.x, center.z);
+        std::vector<Vec3> columns(w);
+        for (size_t x = 0; x < w; ++x)
+            columns[x] = equirectDirectionForUv((x + 0.5f) / w, 0.5f);
+        for (size_t y = 0; y < h; ++y) {
+            const Vec3 row = equirectDirectionForUv(0.5f, (y + 0.5f) / h);
+            // No longitude on this latitude can reach the spherical cap.
+            if (center.y * row.y + center_horizontal * std::abs(row.z) < limit)
+                continue;
+            for (size_t x = 0; x < w; ++x) {
+                const Vec3 direction{-row.z * columns[x].x, row.y, -row.z * columns[x].z};
+                if (center.x * direction.x + center.y * direction.y + center.z * direction.z < limit)
+                    continue;
+                const auto uv = virtualLensUv(lens, direction);
+                if (!uv)
+                    continue;
+                const double px = uv->u - u0;
+                const double py = uv->v - v0;
+                const double t = length_sq > 0.0 ? std::clamp((px * dx + py * dy) / length_sq, 0.0, 1.0) : 0.0;
+                const double rx = px - t * dx;
+                const double ry = py - t * dy;
+                if (rx * rx + ry * ry <= radius_sq)
+                    dst[y * w + x] = value ? 255 : 0;
+            }
+        }
     }
 
     void stampBrushSegment(core::Tensor& mask,

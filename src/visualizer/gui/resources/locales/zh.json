@@ -4403,6 +4403,8 @@
     "assumed_sdr": "缺少色彩元数据，按 SDR 显示。",
     "expanded_preview": "放大预览",
     "approximate_panorama": "近似 360° 视图",
+    "virtual_lenses": "虚拟镜头（SAM 框选使用全景图）",
+    "virtual_lens_number": "虚拟镜头 {number}",
     "tab_label": "Capture",
     "timeline_label": "Capture 时间轴",
     "legacy_windows_label": "Use legacy Camera Tracking & Video Extractor windows",

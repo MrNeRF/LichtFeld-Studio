@@ -29,6 +29,7 @@ namespace lfs::vis::gui {
     protected:
         void OnRender() override;
         void OnResize() override;
+        void OnAttributeChange(const Rml::ElementAttributes& changed) override;
 
     private:
         void ProcessEvent(Rml::Event& event) override;
@@ -46,6 +47,7 @@ namespace lfs::vis::gui {
         float pitch_ = 0.0f;
         float fov_ = 1.4f;
         int rotation_ = 0;
+        int virtual_lens_ = -1;
         bool dirty_ = true;
     };
 
