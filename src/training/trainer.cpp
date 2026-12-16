@@ -3288,7 +3288,7 @@ namespace lfs::training {
 
         auto projector = std::make_unique<LidarPriorProjector>();
         LidarPriorProjector::Config proj_cfg{};
-        if (!projector->initialize(lidar_cloud->means, lidar_cloud->normals, proj_cfg)) {
+        if (!projector->initialize(lidar_cloud->means, lidar_cloud->normals, proj_cfg, lidar_cloud->reflectivity)) {
             LOG_WARN("Failed to initialize LiDAR prior projector from seed point cloud; falling back to sidecar priors");
             return;
         }

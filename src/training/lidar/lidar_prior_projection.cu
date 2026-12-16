@@ -17,6 +17,7 @@ namespace lfs::training {
 
         __global__ void prepare_surfels_kernel(
             const float* __restrict__ stored_normals, // nullable: viewpoint-oriented SLAM normals
+            const float* __restrict__ reflectivity,   // nullable: optional [N] normalized reflectivity in [0, 1]
             float* __restrict__ pca_normals,          // [N, 3] in/out: refined unit normals
             float* __restrict__ planarity,            // [N] in/out in [0, 1]
             float* __restrict__ normal_weights,       // [N] out in [0, 1]
@@ -26,7 +27,9 @@ namespace lfs::training {
             const float min_radius,
             const float max_radius,
             const float min_planarity,
-            const float full_planarity) {
+            const float full_planarity,
+            const float retroreflector_threshold,
+            const float zero_intensity_planarity_guard) {
             const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (i >= n)
                 return;
@@ -81,8 +84,29 @@ namespace lfs::training {
                 nr[2] = 0.0f;
             }
 
+            bool refl_anomalous = false;
+            if (reflectivity != nullptr) {
+                const float rv = reflectivity[i];
+                if (isfinite(rv)) {
+                    const float p_raw = (planarity != nullptr && isfinite(planarity[i])) ? planarity[i] : 0.0f;
+                    const bool saturated_retro =
+                        (retroreflector_threshold > 0.0f && rv >= retroreflector_threshold);
+                    const bool zero_edge_ghost =
+                        (rv <= 0.0f && zero_intensity_planarity_guard > 0.0f &&
+                         p_raw < zero_intensity_planarity_guard);
+                    if (saturated_retro || zero_edge_ghost) {
+                        refl_anomalous = true;
+                        if (planarity != nullptr && isfinite(planarity[i])) {
+                            planarity[i] = fminf(planarity[i], 0.40f);
+                        }
+                    }
+                }
+            }
+
             float nw = 1.0f;
-            if (min_planarity > 0.0f && planarity != nullptr) {
+            if (refl_anomalous) {
+                nw = 0.0f;
+            } else if (min_planarity > 0.0f && planarity != nullptr) {
                 const float p = planarity[i];
                 if (!isfinite(p) || p <= min_planarity) {
                     nw = 0.0f;
@@ -768,9 +792,11 @@ namespace lfs::training {
 
     bool LidarPriorProjector::initialize(const core::Tensor& means,
                                          const core::Tensor& normals,
-                                         const Config& config) {
+                                         const Config& config,
+                                         const core::Tensor& reflectivity) {
         count_ = 0;
         oriented_normals_ = false;
+        reflectivity_ = core::Tensor{};
         config_ = config;
         if (!means.is_valid() || means.ndim() != 2 || means.shape()[1] != 3 || means.shape()[0] < 3) {
             return false;
@@ -789,6 +815,21 @@ namespace lfs::training {
             oriented_normals_ = true;
         }
 
+        if (reflectivity.is_valid() &&
+            ((reflectivity.ndim() == 1 && reflectivity.shape()[0] == n) ||
+             (reflectivity.ndim() == 2 && reflectivity.shape()[0] == n && reflectivity.shape()[1] == 1))) {
+            core::Tensor refl_dev = (reflectivity.device() == core::Device::CUDA &&
+                                     reflectivity.dtype() == core::DataType::Float32)
+                                        ? reflectivity.clone().contiguous()
+                                        : reflectivity.to(core::DataType::Float32).cuda().contiguous();
+            if (refl_dev.ndim() == 2)
+                refl_dev = refl_dev.squeeze(1).contiguous();
+            // Activate the reflectivity guard only when the stream actually carries non-zero returns.
+            if (refl_dev.gt(0.0f).to(core::DataType::Float32).mean().item() > 0.0f) {
+                reflectivity_ = std::move(refl_dev);
+            }
+        }
+
         normals_ = core::Tensor::empty({n, 3}, core::Device::CUDA, core::DataType::Float32);
         planarity_ = core::Tensor::empty({n}, core::Device::CUDA, core::DataType::Float32);
         core::Tensor linearity = core::Tensor::empty({n}, core::Device::CUDA, core::DataType::Float32);
@@ -803,6 +844,7 @@ namespace lfs::training {
         const int blocks = static_cast<int>((n + kThreads - 1) / kThreads);
         prepare_surfels_kernel<<<blocks, kThreads, 0, stream>>>(
             stored_normals.is_valid() ? stored_normals.ptr<float>() : nullptr,
+            reflectivity_.is_valid() ? reflectivity_.ptr<float>() : nullptr,
             normals_.ptr<float>(),
             planarity_.ptr<float>(),
             normal_weights_.ptr<float>(),
@@ -812,15 +854,17 @@ namespace lfs::training {
             config_.min_radius,
             config_.max_radius,
             config_.min_planarity,
-            config_.full_planarity);
+            config_.full_planarity,
+            config_.retroreflector_threshold,
+            config_.zero_intensity_planarity_guard);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.init");
         LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
 
         count_ = n;
         build_support_shell(stream, linearity, major_axis);
         const float planar_frac = normal_weights_.gt(0.0f).to(core::DataType::Float32).mean().item();
-        LOG_INFO("LiDAR prior projector initialized: %zu surfels (oriented=%d, planar=%.1f%%, radius=[%.3f, %.3f]m, shell_voxels=[%.2f, %.2f]m, fine_cells=%zu, coarse_cells=%zu)",
-                 count_, oriented_normals_ ? 1 : 0, planar_frac * 100.0f,
+        LOG_INFO("LiDAR prior projector initialized: %zu surfels (oriented=%d, refl=%d, planar=%.1f%%, radius=[%.3f, %.3f]m, shell_voxels=[%.2f, %.2f]m, fine_cells=%zu, coarse_cells=%zu)",
+                 count_, oriented_normals_ ? 1 : 0, reflectivity_.is_valid() ? 1 : 0, planar_frac * 100.0f,
                  config_.min_radius, config_.max_radius, fine_voxel_size_, coarse_voxel_size_,
                  num_fine_surfels_, num_coarse_surfels_);
         return true;

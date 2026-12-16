@@ -438,6 +438,7 @@ namespace lfs::python {
             pc->means = pc->means.is_valid() ? pc->means[mask_dev] : pc->means;
             pc->colors = pc->colors.is_valid() ? pc->colors[mask_dev] : pc->colors;
             pc->normals = pc->normals.is_valid() ? pc->normals[mask_dev] : pc->normals;
+            pc->reflectivity = pc->reflectivity.is_valid() ? pc->reflectivity[mask_dev] : pc->reflectivity;
             pc->sh0 = pc->sh0.is_valid() ? pc->sh0[mask_dev] : pc->sh0;
             pc->shN = pc->shN.is_valid() ? pc->shN[mask_dev] : pc->shN;
             pc->opacity = pc->opacity.is_valid() ? pc->opacity[mask_dev] : pc->opacity;
@@ -466,6 +467,7 @@ namespace lfs::python {
             pc->means = pc->means.is_valid() ? pc->means[idx_dev] : pc->means;
             pc->colors = pc->colors.is_valid() ? pc->colors[idx_dev] : pc->colors;
             pc->normals = pc->normals.is_valid() ? pc->normals[idx_dev] : pc->normals;
+            pc->reflectivity = pc->reflectivity.is_valid() ? pc->reflectivity[idx_dev] : pc->reflectivity;
             pc->sh0 = pc->sh0.is_valid() ? pc->sh0[idx_dev] : pc->sh0;
             pc->shN = pc->shN.is_valid() ? pc->shN[idx_dev] : pc->shN;
             pc->opacity = pc->opacity.is_valid() ? pc->opacity[idx_dev] : pc->opacity;

@@ -1,5 +1,6 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "colmap_export.hpp"
 #include "lidar/colorized_cloud.hpp"
 #include "lidar/gnss_rtk.hpp"
 #include "lidar/ieskf.hpp"
@@ -11,6 +12,9 @@
 #include "preview.hpp"
 #include "slam/capture_ops.hpp"
 #include "tersus_mvp_s1.hpp"
+#include <core/image_io.hpp>
+#include <core/point_cloud.hpp>
+#include <io/loader.hpp>
 #include <io/mcap_reader.hpp>
 
 #include <gtest/gtest.h>
@@ -2815,4 +2819,122 @@ TEST(ReflectivityPipelineTest, SurfelReflectivityLoopRejectionCorridorWeightingA
     EXPECT_TRUE(state.rig_telemetry.available);
     EXPECT_TRUE(state.rig_telemetry.lidar_time_sync_all_ok);
     EXPECT_EQ(state.rig_telemetry.lidar_model, "mid360s");
+}
+
+TEST(ReflectivityPipelineTest, ColmapExportAndInMemoryHandoffThreadReflectivityWithoutExtraSparseFiles) {
+    ScopedTempDir tmp("colmap_refl");
+    const auto img0 = tmp.path / "cam0.jpg";
+    const auto img1 = tmp.path / "cam1.jpg";
+    auto dummy_rgb = lfs::core::Tensor::empty({24, 32, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    std::memset(dummy_rgb.ptr<uint8_t>(), 128, 24 * 32 * 3);
+    lfs::core::save_image_u8(img0, dummy_rgb, 90);
+    lfs::core::save_image_u8(img1, dummy_rgb, 90);
+
+    Snapshot snap;
+    snap.lens_count = 1;
+    snap.lidar_rmse_m = 0.02;
+    snap.image_width = 32;
+    snap.image_height = 24;
+    snap.fx = 24.0;
+    snap.fy = 24.0;
+    snap.cx = 16.0;
+    snap.cy = 12.0;
+
+    CameraSample cam0;
+    cam0.id = 1;
+    cam0.timestamp = 0.0;
+    cam0.is_slam_keyframe = true;
+    cam0.source_image_path = img0;
+    cam0.image_path = img0;
+    cam0.image_width = 32;
+    cam0.image_height = 24;
+    cam0.rotation = glm::dmat3(1.0);
+    cam0.center = glm::dvec3(0.0, 0.0, 0.0);
+
+    CameraSample cam1 = cam0;
+    cam1.id = 2;
+    cam1.timestamp = 1.0;
+    cam1.source_image_path = img1;
+    cam1.image_path = img1;
+    cam1.center = glm::dvec3(2.0, 0.0, 0.0);
+    snap.cameras = {cam0, cam1};
+
+    constexpr size_t kN = 1200;
+    std::vector<float> pts(kN * 3);
+    std::vector<float> nrms(kN * 3);
+    std::vector<uint8_t> cols(kN * 3, 110);
+    std::vector<float> refl(kN);
+    for (size_t i = 0; i < kN; ++i) {
+        const size_t ix = i % 40;
+        const size_t iz = i / 40;
+        pts[i * 3 + 0] = static_cast<float>(ix) * 0.05f;
+        pts[i * 3 + 1] = 1.2f;
+        pts[i * 3 + 2] = 0.5f + static_cast<float>(iz) * 0.05f;
+        nrms[i * 3 + 0] = 0.0f;
+        nrms[i * 3 + 1] = -1.0f;
+        nrms[i * 3 + 2] = 0.0f;
+        refl[i] = static_cast<float>(i % 256) / 255.0f;
+    }
+    snap.depth_points = lfs::core::Tensor::from_vector(pts, {kN, 3}, lfs::core::Device::CPU);
+    snap.depth_normals = lfs::core::Tensor::from_vector(nrms, {kN, 3}, lfs::core::Device::CPU);
+    snap.depth_colors = lfs::core::Tensor::empty({kN, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    std::memcpy(snap.depth_colors.ptr<uint8_t>(), cols.data(), cols.size());
+    snap.depth_reflectivity = lfs::core::Tensor::from_vector(refl, {kN}, lfs::core::Device::CPU);
+
+    // 1. COLMAP export writes standard sparse/0/ files ONLY (zero extra sidecars) and embeds PLY intensity.
+    const auto out_with = tmp.path / "colmap_with_refl";
+    exportColmapDataset(snap, out_with, 10'000);
+
+    std::vector<std::string> sparse_entries;
+    for (const auto& entry : std::filesystem::directory_iterator(out_with / "sparse" / "0")) {
+        sparse_entries.push_back(entry.path().filename().string());
+    }
+    std::sort(sparse_entries.begin(), sparse_entries.end());
+    const std::vector<std::string> expected_sparse = {"cameras.bin", "images.bin", "points3D.bin", "points3D.ply"};
+    EXPECT_EQ(sparse_entries, expected_sparse);
+
+    const auto loaded_with = load_ply_point_cloud(out_with / "sparse" / "0" / "points3D.ply");
+    ASSERT_TRUE(loaded_with.has_value()) << loaded_with.error();
+    ASSERT_EQ(loaded_with->size(), static_cast<int64_t>(kN));
+    ASSERT_TRUE(loaded_with->reflectivity.is_valid());
+    ASSERT_EQ(loaded_with->reflectivity.shape()[0], kN);
+    for (size_t i = 0; i < kN; ++i) {
+        EXPECT_NEAR(loaded_with->reflectivity.ptr<float>()[i], refl[i], 1e-6f);
+    }
+
+    // 2. In-memory handoff preserves reflectivity directly on LoadedScene::point_cloud.
+    const auto handoff = buildLoadedSceneFromSnapshot(snap, tmp.path / "handoff_cache");
+    EXPECT_EQ(handoff.point_count, kN);
+    ASSERT_TRUE(std::holds_alternative<LoadedScene>(handoff.load_result.data));
+    const auto& scene = std::get<LoadedScene>(handoff.load_result.data);
+    ASSERT_NE(scene.point_cloud, nullptr);
+    ASSERT_TRUE(scene.point_cloud->reflectivity.is_valid());
+    ASSERT_EQ(scene.point_cloud->reflectivity.shape()[0], kN);
+    for (size_t i = 0; i < kN; ++i) {
+        EXPECT_NEAR(scene.point_cloud->reflectivity.ptr<float>()[i], refl[i], 1e-6f);
+    }
+
+    // 3. When Snapshot::depth_reflectivity is absent, exported points3D.ply omits intensity completely.
+    snap.depth_reflectivity = {};
+    const auto out_plain = tmp.path / "colmap_without_refl";
+    exportColmapDataset(snap, out_plain, 10'000);
+    {
+        std::ifstream ply_in(out_plain / "sparse" / "0" / "points3D.ply", std::ios::binary);
+        std::string hdr, line;
+        while (std::getline(ply_in, line)) {
+            hdr += line + "\n";
+            if (line == "end_header" || line == "end_header\r")
+                break;
+        }
+        EXPECT_EQ(hdr.find("intensity"), std::string::npos);
+    }
+    const auto loaded_plain = load_ply_point_cloud(out_plain / "sparse" / "0" / "points3D.ply");
+    ASSERT_TRUE(loaded_plain.has_value()) << loaded_plain.error();
+    EXPECT_FALSE(loaded_plain->reflectivity.is_valid());
+
+    const auto handoff_plain = buildLoadedSceneFromSnapshot(snap, tmp.path / "handoff_plain_cache");
+    ASSERT_TRUE(std::holds_alternative<LoadedScene>(handoff_plain.load_result.data));
+    const auto& scene_plain = std::get<LoadedScene>(handoff_plain.load_result.data);
+    ASSERT_NE(scene_plain.point_cloud, nullptr);
+    EXPECT_FALSE(scene_plain.point_cloud->reflectivity.is_valid());
 }

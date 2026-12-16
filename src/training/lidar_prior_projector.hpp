@@ -28,6 +28,12 @@ namespace lfs::training {
         // but zero normal supervision. Set min_planarity <= 0 to disable planarity gating.
         float min_planarity = 0.65f;
         float full_planarity = 0.85f;
+        // Optional reflectivity confidence guard when normalized [0, 1] LiDAR reflectivity is present:
+        // saturated retroreflectors (>= retroreflector_threshold) and zero-return edge ghosts
+        // (<= 0 at planarity < zero_intensity_planarity_guard) are excluded from planar solid-field
+        // masonry classification and normal supervision, while matte returns in (0, threshold) stay bit-identical.
+        float retroreflector_threshold = 0.98f;
+        float zero_intensity_planarity_guard = 0.75f;
     };
 
     struct ShellAdamParam {
@@ -56,14 +62,18 @@ namespace lfs::training {
 
         // Initializes GPU surfel buffers from the seed point cloud. Local kNN PCA computes
         // clean geometric normals and local planarity; when `normals` is provided, its sign
-        // orients the PCA normals toward the LiDAR viewpoint.
+        // orients the PCA normals toward the LiDAR viewpoint. Optional `reflectivity` ([N] float32
+        // normalized in [0, 1]) guards planar solid-field classification against saturated
+        // retroreflectors and zero-return edge ghosts.
         bool initialize(const core::Tensor& means,
                         const core::Tensor& normals,
-                        const Config& config = Config{});
+                        const Config& config = Config{},
+                        const core::Tensor& reflectivity = {});
 
         [[nodiscard]] bool valid() const noexcept { return count_ > 0; }
         [[nodiscard]] size_t point_count() const noexcept { return count_; }
         [[nodiscard]] bool has_oriented_normals() const noexcept { return oriented_normals_; }
+        [[nodiscard]] bool has_reflectivity() const noexcept { return reflectivity_.is_valid(); }
         [[nodiscard]] float median_depth_floor() const noexcept { return default_depth_floor_; }
 
         // Projects the LiDAR surfel cloud into `cam` at render size (width, height),
@@ -351,6 +361,7 @@ namespace lfs::training {
 
         core::Tensor positions_;      // [M, 3] CUDA float32
         core::Tensor normals_;        // [M, 3] CUDA float32 (unit length, or 0 if invalid)
+        core::Tensor reflectivity_;   // Optional [M] CUDA float32 normalized in [0, 1]
         core::Tensor planarity_;      // [M]    CUDA float32 (raw [0, 1] kNN PCA planarity)
         core::Tensor normal_weights_; // [M]    CUDA float32 ([0, 1] planarity confidence)
         core::Tensor radii_;          // [M]    CUDA float32 (world-space surfel disk radius)
