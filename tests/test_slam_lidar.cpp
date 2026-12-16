@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "lidar/colorized_cloud.hpp"
+#include "lidar/gnss_rtk.hpp"
 #include "lidar/ieskf.hpp"
 #include "lidar/lio_types.hpp"
 #include "lidar/loop_closure.hpp"
@@ -236,6 +237,28 @@ namespace {
         std::ofstream f(p, std::ios::binary);
         f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         ASSERT_TRUE(static_cast<bool>(f));
+    }
+
+    std::vector<uint8_t> serializeRos1String(const std::string& s) {
+        std::vector<uint8_t> b;
+        appendStr(b, s);
+        return b;
+    }
+
+    std::string makeNmeaSentence(const std::string& body) {
+        uint8_t x = 0;
+        for (const char c : body)
+            x ^= static_cast<uint8_t>(c);
+        static constexpr char kHex[] = "0123456789ABCDEF";
+        std::string out;
+        out.reserve(body.size() + 6);
+        out.push_back('$');
+        out += body;
+        out.push_back('*');
+        out.push_back(kHex[(x >> 4) & 0xF]);
+        out.push_back(kHex[x & 0xF]);
+        out += "\r\n";
+        return out;
     }
 
     std::vector<uint8_t> serializeRos1Imu(const uint64_t t_ns, const std::array<double, 3>& gyro,
@@ -533,6 +556,13 @@ TEST(Ros1DecodersTest, DecodesValidAndRejectsMalformedPayloads) {
     ASSERT_TRUE(decodeRos1CompressedImage(sm, false, img));
     EXPECT_EQ(img.timestamp_ns, 11'000'000'250ULL);
     EXPECT_EQ(img.data.size(), 2u);
+
+    // ROS1 std_msgs/String round-trip and truncated length rejection.
+    const auto str_raw = serializeRos1String("{\"ok\":true}");
+    std::string decoded_str;
+    ASSERT_TRUE(decodeRos1String(str_raw, decoded_str));
+    EXPECT_EQ(decoded_str, "{\"ok\":true}");
+    EXPECT_FALSE(decodeRos1String(std::span<const uint8_t>(str_raw.data(), str_raw.size() - 2), decoded_str));
 }
 
 TEST(TersusCaptureTest, ResolvesLayoutsComposesExtrinsicsAndRejectsRos2) {
@@ -2087,4 +2117,702 @@ TEST(LivePreviewTest, NativeSlamTelemetryLanesRenderCrispHighlightsUnderOneMilli
     EXPECT_GT(emerald, 100);
     EXPECT_GT(blue, 200);
     EXPECT_GT(warn_or_bad, 100);
+}
+
+TEST(GnssRtkTest, NmeaChecksumGgaGstRmcGsaAndTimeSyncMidnightWrap) {
+    // 1. Checksum verification positive and negative cases.
+    const std::string valid_gga =
+        makeNmeaSentence("GNGGA,235959.00,4600.000000,N,00830.000000,E,4,18,0.7,410.50,M,48.50,M,1.0,0000");
+    EXPECT_TRUE(TersusGnssParser::verifyNmeaChecksum(valid_gga));
+    std::string bad_cs = valid_gga;
+    bad_cs[bad_cs.find('*') + 1] = (bad_cs[bad_cs.find('*') + 1] == '0') ? '1' : '0';
+    EXPECT_FALSE(TersusGnssParser::verifyNmeaChecksum(bad_cs));
+    EXPECT_FALSE(TersusGnssParser::verifyNmeaChecksum("$GNGGA,235959.00*ZZ\r\n"));
+    EXPECT_FALSE(TersusGnssParser::verifyNmeaChecksum("GNGGA,235959.00*12"));
+
+    // 2. Parse $GNGGA + $GNGST (both GGA-then-GST and GST-then-GGA), $GNRMC, $GNGSA,
+    //    skip quality=0 invalid fixes, and verify /rtk/time midnight rollover alignment.
+    TersusGnssParser parser;
+    constexpr int64_t kDayNs = 86400LL * 1'000'000'000LL;
+    const uint64_t local_midnight_ns = 1'750'000'000'000'000'000ULL;
+    const uint64_t uart_latency_ns = 45'000'000ULL; // 45 ms MCAP log delay relative to UTC epoch.
+
+    // /rtk/time sync messages straddling UTC midnight (23:59:59 UTC -> 00:00:01 UTC).
+    const int64_t utc_day_base_ns = 1'760'000'000LL * 1'000'000'000LL - ((1'760'000'000LL * 1'000'000'000LL) % kDayNs);
+    const std::array<int64_t, 3> sync_rel_s = {-1, 0, 1};
+    for (const int64_t rel_s : sync_rel_s) {
+        const int64_t utc_ns = utc_day_base_ns + kDayNs + rel_s * 1'000'000'000LL;
+        const int64_t local_ns = static_cast<int64_t>(local_midnight_ns) + rel_s * 1'000'000'000LL;
+        const nlohmann::json tj = {
+            {"gps_time", utc_ns + 18'000'000'000LL},
+            {"gps_valid", false},
+            {"local_time", local_ns},
+            {"rtc_valid", false},
+            {"utc_time", utc_ns},
+        };
+        parser.feedRtkTime(tj.dump(), static_cast<uint64_t>(local_ns) + 10'000'000ULL);
+    }
+
+    // Epoch 0: 23:59:59.00 UTC (GGA then GST + GSA + RMC)
+    const uint64_t log0 = local_midnight_ns - 1'000'000'000ULL + uart_latency_ns;
+    parser.feedNmea(valid_gga, log0);
+    parser.feedNmea(makeNmeaSentence("GNGST,235959.00,0.02,0.03,0.01,10.0,0.015,0.018,0.032"), log0 + 1'000'000ULL);
+    parser.feedNmea(makeNmeaSentence("GNGSA,M,3,01,02,03,04,,,,,,,,,1.3,0.7,1.1,1"), log0 + 2'000'000ULL);
+    parser.feedNmea(makeNmeaSentence("GNRMC,235959.00,A,4600.000000,N,00830.000000,E,2.000,123.4,151026,2.0,E,A"),
+                    log0 + 3'000'000ULL);
+
+    // Invalid fix (quality=0) and bad checksum sentence must both be ignored.
+    parser.feedNmea(makeNmeaSentence("GNGGA,235959.50,4600.000000,N,00830.000000,E,0,00,99.9,0.0,M,0.0,M,,"),
+                    log0 + 500'000'000ULL);
+    parser.feedNmea(bad_cs, log0 + 600'000'000ULL);
+
+    // Epoch 1: 00:00:00.50 UTC (GST arrives BEFORE GGA across midnight wrap!)
+    const uint64_t log1 = local_midnight_ns + 500'000'000ULL + uart_latency_ns;
+    parser.feedNmea(makeNmeaSentence("GNGST,000000.50,0.12,0.14,0.08,5.0,0.022,0.024,0.045"), log1);
+    parser.feedNmea(
+        makeNmeaSentence("GNGGA,000000.50,4600.000500,N,00830.000500,E,5,16,0.9,411.00,M,48.50,M,1.0,0000"),
+        log1 + 1'000'000ULL);
+
+    GnssParserStats stats;
+    const auto epochs = parser.finalize(&stats);
+    ASSERT_EQ(epochs.size(), 2u);
+    EXPECT_TRUE(stats.time_sync_applied);
+    EXPECT_EQ(stats.checksum_failed_sentences, 1u);
+    EXPECT_EQ(stats.gga_parsed, 2u);
+    EXPECT_EQ(stats.gst_paired, 2u);
+    EXPECT_EQ(stats.rmc_parsed, 1u);
+    EXPECT_EQ(stats.gsa_parsed, 1u);
+
+    // Epoch 0 checks (exact midnight-1s local time, ellipsoidal height = 410.5 + 48.5 = 459.0 m)
+    EXPECT_EQ(epochs[0].timestamp_ns, local_midnight_ns - 1'000'000'000ULL);
+    EXPECT_NEAR(epochs[0].latitude_deg, 46.0, 1e-8);
+    EXPECT_NEAR(epochs[0].longitude_deg, 8.5, 1e-8);
+    EXPECT_TRUE(epochs[0].has_altitude);
+    EXPECT_NEAR(epochs[0].altitude_ellipsoid_m, 459.0, 1e-6);
+    EXPECT_EQ(epochs[0].fix_quality, 4);
+    EXPECT_EQ(epochs[0].num_sats, 18);
+    EXPECT_TRUE(epochs[0].has_gst);
+    EXPECT_NEAR(epochs[0].sigma_lat_m, 0.015, 1e-9);
+    EXPECT_NEAR(epochs[0].sigma_lon_m, 0.018, 1e-9);
+    EXPECT_NEAR(epochs[0].sigma_alt_m, 0.032, 1e-9);
+    EXPECT_TRUE(epochs[0].has_rmc);
+    EXPECT_EQ(epochs[0].utc_year, 2026);
+    EXPECT_EQ(epochs[0].utc_month, 10);
+    EXPECT_EQ(epochs[0].utc_day, 15);
+    EXPECT_NEAR(epochs[0].speed_mps, 2.0 * 0.514444, 1e-6);
+    EXPECT_NEAR(epochs[0].course_deg, 123.4, 1e-6);
+    EXPECT_TRUE(epochs[0].has_gsa_dop);
+    EXPECT_NEAR(epochs[0].pdop, 1.3, 1e-6);
+    EXPECT_NEAR(epochs[0].vdop, 1.1, 1e-6);
+
+    // Epoch 1 checks (midnight + 0.5s across UTC day rollover, GST-before-GGA paired cleanly)
+    EXPECT_EQ(epochs[1].timestamp_ns, local_midnight_ns + 500'000'000ULL);
+    EXPECT_EQ(epochs[1].fix_quality, 5);
+    EXPECT_TRUE(epochs[1].has_gst);
+    EXPECT_NEAR(epochs[1].sigma_lat_m, 0.022, 1e-9);
+    EXPECT_NEAR(epochs[1].sigma_lon_m, 0.024, 1e-9);
+    EXPECT_NEAR(epochs[1].sigma_alt_m, 0.045, 1e-9);
+
+    // 3. Fallback to MCAP log_time_ns when /rtk/time is absent.
+    TersusGnssParser fallback_parser;
+    fallback_parser.feedNmea(valid_gga, 9'876'543'210ULL);
+    GnssParserStats fb_stats;
+    const auto fb_epochs = fallback_parser.finalize(&fb_stats);
+    ASSERT_EQ(fb_epochs.size(), 1u);
+    EXPECT_FALSE(fb_stats.time_sync_applied);
+    EXPECT_EQ(fb_epochs[0].timestamp_ns, 9'876'543'210ULL);
+}
+
+TEST(GnssRtkTest, Wgs84EcefEnuExactRoundTripAndMetricScale) {
+    // Equator prime meridian must sit exactly at (a, 0, 0).
+    const Eigen::Vector3d eq = geodeticToEcef(0.0, 0.0, 0.0);
+    EXPECT_NEAR(eq.x(), 6378137.0, 1e-6);
+    EXPECT_NEAR(eq.y(), 0.0, 1e-9);
+    EXPECT_NEAR(eq.z(), 0.0, 1e-9);
+
+    // North pole must sit at (0, 0, b = a * (1 - f)).
+    const Eigen::Vector3d np = geodeticToEcef(90.0, 0.0, 0.0);
+    const double expected_b = 6378137.0 * (1.0 - 1.0 / 298.257223563);
+    EXPECT_NEAR(np.x(), 0.0, 1e-6);
+    EXPECT_NEAR(np.z(), expected_b, 1e-6);
+
+    const std::vector<std::array<double, 3>> cases = {
+        {0.0, 0.0, 12.5},
+        {46.5197, 6.6323, 450.25},
+        {-33.8688, 151.2093, 28.4},
+        {37.7749, -122.4194, 105.0},
+    };
+    for (const auto& c : cases) {
+        const Eigen::Vector3d ecef = geodeticToEcef(c[0], c[1], c[2]);
+        double lat = 0.0, lon = 0.0, alt = 0.0;
+        ecefToGeodetic(ecef, lat, lon, alt);
+        EXPECT_NEAR(lat, c[0], 1e-10);
+        EXPECT_NEAR(lon, c[1], 1e-10);
+        EXPECT_NEAR(alt, c[2], 1e-5);
+    }
+
+    // Local ENU round-trip accuracy at 100 m scale.
+    const auto enu_frame = LocalEnuFrame::fromOrigin(46.5197, 6.6323, 450.0);
+    const Eigen::Vector3d delta_enu(75.5, -42.25, 11.75);
+    double lat2 = 0.0, lon2 = 0.0, alt2 = 0.0;
+    enu_frame.enuToGeodetic(delta_enu, lat2, lon2, alt2);
+    const Eigen::Vector3d back = enu_frame.geodeticToEnu(lat2, lon2, alt2);
+    EXPECT_LT((back - delta_enu).norm(), 1e-5);
+}
+
+TEST(GnssRtkTest, RtkFixedShrinksOpenLoopDriftAndSinglePointGpsStrictlyGatedOff) {
+    // Open-loop 100 m L-shaped trajectory (100 keyframes, 1 m spacing) with 2.0 m cumulative synthetic drift.
+    constexpr size_t N = 100;
+    const uint64_t t0 = 1'760'000'000'000'000'000ULL;
+    const auto enu_origin = LocalEnuFrame::fromOrigin(46.5200, 6.6300, 420.0);
+    const double true_yaw = 0.65; // ~37 deg heading between SLAM world and ENU.
+    const Eigen::Matrix3d R_enu_true = engine::expSO3(Eigen::Vector3d(0.0, 0.0, true_yaw));
+    const Eigen::Vector3d t_enu_true(12.0, -7.5, 1.2);
+
+    std::vector<Eigen::Vector3d> p_true(N);
+    std::vector<Eigen::Vector3d> p_drifted(N);
+    std::vector<LidarKeyframe> kfs(N);
+    std::vector<PoseGraphEdge> odom_edges;
+    std::vector<Eigen::Vector3d> grav_b(N, Eigen::Vector3d(0.0, 0.0, -1.0));
+    std::vector<uint8_t> has_grav(N, 1);
+
+    for (size_t i = 0; i < N; ++i) {
+        // 50 m along +X then 50 m along +Y (total open-loop length = 99 m).
+        if (i < 50)
+            p_true[i] = Eigen::Vector3d(double(i), 0.0, 0.02 * double(i));
+        else
+            p_true[i] = Eigen::Vector3d(50.0, double(i - 50), 1.0 + 0.01 * double(i - 50));
+
+        // Smooth nonlinear drift reaching 2.0 m at the far end (zero at start, uncorrectable by rigid fit).
+        const double u = double(i) / double(N - 1);
+        const Eigen::Vector3d drift(1.6 * u * u, -1.2 * u * u, 0.35 * u * u);
+        p_drifted[i] = p_true[i] + drift;
+
+        kfs[i].id = i;
+        kfs[i].t_ns = t0 + uint64_t(i) * 1'000'000'000ULL;
+        kfs[i].R_WI = Eigen::Matrix3d::Identity();
+        kfs[i].p_WI = p_drifted[i];
+        kfs[i].gravity_body_down = Eigen::Vector3d(0.0, 0.0, -1.0);
+        kfs[i].has_gravity_obs = true;
+    }
+    for (size_t i = 0; i + 1 < N; ++i) {
+        PoseGraphEdge e;
+        e.from = i;
+        e.to = i + 1;
+        e.R_from_to = Eigen::Matrix3d::Identity();
+        e.t_from_to = p_drifted[i + 1] - p_drifted[i];
+        e.info_r = 1.0 / (0.005 * 0.005);
+        e.info_t = 1.0 / (0.015 * 0.015);
+        e.is_loop = false;
+        odom_edges.push_back(e);
+    }
+
+    auto computeAlignedRmse = [&](const std::vector<Eigen::Vector3d>& est,
+                                  const std::vector<Eigen::Vector3d>& gt) {
+        Eigen::Vector2d me = Eigen::Vector2d::Zero(), mg = Eigen::Vector2d::Zero();
+        double mez = 0.0, mgz = 0.0;
+        for (size_t i = 0; i < est.size(); ++i) {
+            me += est[i].head<2>();
+            mg += gt[i].head<2>();
+            mez += est[i].z();
+            mgz += gt[i].z();
+        }
+        me /= double(est.size());
+        mg /= double(est.size());
+        mez /= double(est.size());
+        mgz /= double(est.size());
+        double dot = 0.0, cross = 0.0;
+        for (size_t i = 0; i < est.size(); ++i) {
+            const Eigen::Vector2d de = est[i].head<2>() - me;
+            const Eigen::Vector2d dg = gt[i].head<2>() - mg;
+            dot += de.x() * dg.x() + de.y() * dg.y();
+            cross += de.x() * dg.y() - de.y() * dg.x();
+        }
+        const double yaw = std::atan2(cross, dot);
+        const Eigen::Matrix3d Rz = engine::expSO3(Eigen::Vector3d(0.0, 0.0, yaw));
+        const Eigen::Vector3d t(mg.x() - (Rz.topLeftCorner<2, 2>() * me).x(),
+                                mg.y() - (Rz.topLeftCorner<2, 2>() * me).y(),
+                                mgz - mez);
+        double sq = 0.0;
+        for (size_t i = 0; i < est.size(); ++i)
+            sq += (Rz * est[i] + t - gt[i]).squaredNorm();
+        return std::sqrt(sq / double(est.size()));
+    };
+
+    const double rmse_before = computeAlignedRmse(p_drifted, p_true);
+    ASSERT_GE((p_drifted.back() - p_true.back()).norm(), 2.0);
+    ASSERT_GT(rmse_before, 0.30);
+
+    // 1. Positive arm: cm-level RTK Fixed (quality=4, sigma=0.02 m) -> PGO shrinks RMSE by > 90%.
+    std::vector<GnssEpoch> rtk_epochs(N);
+    for (size_t i = 0; i < N; ++i) {
+        const Eigen::Vector3d enu = R_enu_true * p_true[i] + t_enu_true;
+        double lat = 0.0, lon = 0.0, alt = 0.0;
+        enu_origin.enuToGeodetic(enu, lat, lon, alt);
+        rtk_epochs[i].timestamp_ns = kfs[i].t_ns;
+        rtk_epochs[i].latitude_deg = lat;
+        rtk_epochs[i].longitude_deg = lon;
+        rtk_epochs[i].altitude_ellipsoid_m = alt;
+        rtk_epochs[i].has_altitude = true;
+        rtk_epochs[i].fix_quality = 4;
+        rtk_epochs[i].has_gst = true;
+        rtk_epochs[i].sigma_lat_m = 0.02;
+        rtk_epochs[i].sigma_lon_m = 0.02;
+        rtk_epochs[i].sigma_alt_m = 0.04;
+    }
+
+    const auto rtk_factors = buildRtkPoseGraphFactors(kfs, rtk_epochs);
+    ASSERT_GE(rtk_factors.size(), 90u);
+
+    std::vector<Eigen::Matrix3d> R_opt(N, Eigen::Matrix3d::Identity());
+    std::vector<Eigen::Vector3d> p_opt = p_drifted;
+    optimizePoseGraph(R_opt, p_opt, odom_edges, grav_b, &has_grav, &rtk_factors);
+
+    const double rmse_after = computeAlignedRmse(p_opt, p_true);
+    EXPECT_LT(rmse_after, rmse_before * 0.10);
+    EXPECT_LT(rmse_after, 0.03);
+
+    auto kfs_opt = kfs;
+    for (size_t i = 0; i < N; ++i) {
+        kfs_opt[i].R_WI = R_opt[i];
+        kfs_opt[i].p_WI = p_opt[i];
+    }
+    const auto geo_rtk = buildGeoReferenceInfo(kfs_opt, rtk_epochs, true, rtk_factors.size());
+    EXPECT_TRUE(geo_rtk.valid);
+    EXPECT_TRUE(geo_rtk.rtk_pgo_applied);
+    EXPECT_EQ(geo_rtk.rtk_factors_used, rtk_factors.size());
+    EXPECT_EQ(geo_rtk.max_fix_quality, 4);
+    EXPECT_NEAR(geo_rtk.rtk_fixed_fraction, 1.0, 1e-6);
+    EXPECT_LT(geo_rtk.alignment_residual_m, 0.03);
+
+    // 2. Negative arm: meter-level single-point GPS (quality=1, sigma=2.0 m) -> RTK PGO strictly gated OFF
+    //    (0.0 pose change!), while GeoReferenceInfo anchor IS populated accurately.
+    std::mt19937 rng(42);
+    std::normal_distribution<double> gps_noise(0.0, 1.2);
+    std::vector<GnssEpoch> sps_epochs(N);
+    for (size_t i = 0; i < N; ++i) {
+        const Eigen::Vector3d enu =
+            R_enu_true * p_true[i] + t_enu_true + Eigen::Vector3d(gps_noise(rng), gps_noise(rng), 2.0 * gps_noise(rng));
+        double lat = 0.0, lon = 0.0, alt = 0.0;
+        enu_origin.enuToGeodetic(enu, lat, lon, alt);
+        sps_epochs[i].timestamp_ns = kfs[i].t_ns;
+        sps_epochs[i].latitude_deg = lat;
+        sps_epochs[i].longitude_deg = lon;
+        sps_epochs[i].altitude_ellipsoid_m = alt;
+        sps_epochs[i].has_altitude = true;
+        sps_epochs[i].fix_quality = 1;
+        sps_epochs[i].has_gst = true;
+        sps_epochs[i].sigma_lat_m = 2.0;
+        sps_epochs[i].sigma_lon_m = 2.0;
+        sps_epochs[i].sigma_alt_m = 3.5;
+    }
+
+    const auto sps_factors = buildRtkPoseGraphFactors(kfs, sps_epochs);
+    EXPECT_TRUE(sps_factors.empty());
+
+    // Without RTK priors and with zero loop edges, poses remain completely untouched.
+    std::vector<Eigen::Matrix3d> R_sps(N, Eigen::Matrix3d::Identity());
+    std::vector<Eigen::Vector3d> p_sps = p_drifted;
+    if (!sps_factors.empty())
+        optimizePoseGraph(R_sps, p_sps, odom_edges, grav_b, &has_grav, &sps_factors);
+    for (size_t i = 0; i < N; ++i)
+        EXPECT_DOUBLE_EQ((p_sps[i] - p_drifted[i]).norm(), 0.0);
+
+    const auto geo_sps = buildGeoReferenceInfo(kfs, sps_epochs, false, 0);
+    EXPECT_TRUE(geo_sps.valid);
+    EXPECT_FALSE(geo_sps.rtk_pgo_applied);
+    EXPECT_EQ(geo_sps.rtk_factors_used, 0u);
+    EXPECT_EQ(geo_sps.max_fix_quality, 1);
+    EXPECT_DOUBLE_EQ(geo_sps.rtk_fixed_fraction, 0.0);
+    EXPECT_GT(geo_sps.median_hrms_m, 2.0);
+    EXPECT_NEAR(geo_sps.origin_lat_deg, 46.5200, 0.002);
+    EXPECT_NEAR(geo_sps.origin_lon_deg, 6.6300, 0.002);
+
+    // 3. Forged quality=4 with gross 2.5 m random position jumps must fail the < 0.50 m median gate.
+    auto bad_rtk = rtk_epochs;
+    std::normal_distribution<double> big_jump(0.0, 2.5);
+    for (size_t i = 0; i < N; ++i) {
+        const Eigen::Vector3d enu =
+            R_enu_true * p_true[i] + t_enu_true + Eigen::Vector3d(big_jump(rng), big_jump(rng), 0.0);
+        double lat = 0.0, lon = 0.0, alt = 0.0;
+        enu_origin.enuToGeodetic(enu, lat, lon, alt);
+        bad_rtk[i].latitude_deg = lat;
+        bad_rtk[i].longitude_deg = lon;
+        bad_rtk[i].altitude_ellipsoid_m = alt;
+    }
+    EXPECT_TRUE(buildRtkPoseGraphFactors(kfs, bad_rtk).empty());
+}
+
+TEST(SystemInfoTelemetryTest, ExtractsTimeSyncWarningStateInitWindowAndRtkStats) {
+    TersusSystemInfoParser parser;
+    const uint64_t t0 = 1'760'000'000'000'000'000ULL;
+
+    auto makeSysInfo = [](const char* status_name, const bool time_sync, const double temp_c,
+                          const bool rtcm_rx, const char* sats, const char* hrms) {
+        return nlohmann::json{
+            {"controller",
+             {{"project_name", "TestRun01"},
+              {"timezone_offset", 60},
+              {"status", {{"code", 3}, {"name", status_name}}}}},
+            {"module",
+             {{"status",
+               {{"LiDAR",
+                 {{"data", {{"model", "mid360s"}, {"temperature", temp_c}, {"time_sync", time_sync}}}}},
+                {"RTK",
+                 {{"data",
+                   {{"num_sats", sats},
+                    {"hrms", hrms},
+                    {"rtcm", {{"received", rtcm_rx}, {"source", 1}}}}}}}}}}},
+        }
+            .dump();
+    };
+
+    parser.feedJson(makeSysInfo("StateInit", true, 39.0, false, "22", "2.45"), t0);
+    parser.feedJson(makeSysInfo("StateInit", true, 41.5, false, "25", "1.95"), t0 + 100'000'000ULL);
+    parser.feedJson(makeSysInfo("StateRunning", false, 44.0, true, "28", "0.018"), t0 + 200'000'000ULL);
+    parser.feedJson(makeSysInfo("StateRunning", true, 43.0, true, "27", "0.021"), t0 + 300'000'000ULL);
+
+    const auto tel = parser.summary();
+    EXPECT_TRUE(tel.available);
+    EXPECT_EQ(tel.message_count, 4u);
+    EXPECT_TRUE(tel.lidar_time_sync_seen);
+    EXPECT_FALSE(tel.lidar_time_sync_all_ok);
+    EXPECT_EQ(tel.lidar_time_sync_false_count, 1u);
+    EXPECT_EQ(tel.lidar_model, "mid360s");
+    EXPECT_TRUE(tel.has_lidar_temp);
+    EXPECT_DOUBLE_EQ(tel.lidar_temp_min_c, 39.0);
+    EXPECT_DOUBLE_EQ(tel.lidar_temp_max_c, 44.0);
+    EXPECT_EQ(tel.project_name, "TestRun01");
+    EXPECT_TRUE(tel.has_timezone_offset);
+    EXPECT_EQ(tel.timezone_offset_min, 60);
+    EXPECT_EQ(tel.state_init_start_ns, t0);
+    EXPECT_EQ(tel.state_init_end_ns, t0 + 100'000'000ULL);
+    EXPECT_TRUE(tel.rtk_rtcm_ever_received);
+    EXPECT_EQ(tel.rtk_max_sats, 28);
+    EXPECT_TRUE(tel.has_rtk_hrms);
+    EXPECT_NEAR(tel.rtk_min_hrms_m, 0.018, 1e-6);
+    ASSERT_EQ(tel.warnings.size(), 1u);
+    EXPECT_NE(tel.warnings[0].find("time_sync"), std::string::npos);
+
+    // Clean all-locked stream produces zero warnings.
+    TersusSystemInfoParser clean_parser;
+    clean_parser.feedJson(makeSysInfo("StateRunning", true, 40.0, false, "20", "2.10"), t0);
+    const auto clean_tel = clean_parser.summary();
+    EXPECT_TRUE(clean_tel.lidar_time_sync_seen);
+    EXPECT_TRUE(clean_tel.lidar_time_sync_all_ok);
+    EXPECT_EQ(clean_tel.lidar_time_sync_false_count, 0u);
+    EXPECT_TRUE(clean_tel.warnings.empty());
+
+    // Metadata report integrates /rtk/nmea, /rtk/time, /system_info, and 11-col odom-realtime.csv.
+    ScopedTempDir tmp("sysinfo_report");
+    const auto cap_dir = tmp.path / "capture_tel";
+    const auto mcap_path = cap_dir / "data" / "data_raw.mcap";
+    const auto cal_path = cap_dir / "info" / "calibration.json";
+    const std::string cal_json = makeCalibrationJson(
+        Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(),
+        Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(),
+        Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero());
+    writeBytes(cal_path, std::vector<uint8_t>(cal_json.begin(), cal_json.end()));
+
+    SyntheticMcapBuilder b;
+    b.schemas = {
+        {1, "sensor_msgs/Imu", "ros1msg", ""},
+        {2, "livox_msgs/CustomMsg", "ros1msg", ""},
+        {3, "std_msgs/String", "ros1msg", ""},
+    };
+    b.channels = {
+        {1, 1, "/livox/imu", "ros1"},
+        {2, 2, "/livox/lidar", "ros1"},
+        {3, 3, "/rtk/nmea", "ros1"},
+        {4, 3, "/rtk/time", "ros1"},
+        {5, 3, "/system_info", "ros1"},
+    };
+    b.chunks = {
+        {.messages =
+             {
+                 {1, 0, t0, t0, serializeRos1Imu(t0, {0, 0, 0}, {0, 0, 1})},
+                 {2, 0, t0, t0, serializeLivoxCustomMsg(t0, t0, {})},
+                 {3, 0, t0, t0,
+                  serializeRos1String(makeNmeaSentence(
+                      "GNGGA,120000.00,4600.0000,N,00800.0000,E,4,20,0.8,400.0,M,48.0,M,,"))},
+                 {4, 0, t0, t0,
+                  serializeRos1String(
+                      nlohmann::json{{"local_time", t0}, {"utc_time", t0}, {"gps_valid", true}}.dump())},
+                 {5, 0, t0, t0, serializeRos1String(makeSysInfo("StateInit", false, 42.0, true, "24", "0.02"))},
+             },
+         .compression = ""},
+    };
+    writeBytes(mcap_path, b.build());
+
+    {
+        std::ofstream odom_out(cap_dir / "odom-realtime.csv", std::ios::binary);
+        odom_out << "#timestamp, x, y, z, q_x, q_y, q_z, q_w, pts, rtk_ppk_fix, ctrl_pt_idx\n";
+        odom_out << t0 << ", 0.0, 0.0, 0.0, 0, 0, 0, 1, 500, 1, 1\n";
+        odom_out << (t0 + 100'000'000ULL) << ", 0.02, 0.0, 0.0, 0, 0, 0, 1, 510, 1, 1\n";
+        odom_out << (t0 + 200'000'000ULL) << ", 1.0, 0.0, 0.0, 0, 0, 0, 1, 520, 0, 0\n";
+    }
+
+    const auto meta = readTersusMvpS1Metadata(cap_dir, CameraVendor::Auto);
+    EXPECT_TRUE(meta.report.at("has_gnss").get<bool>());
+    EXPECT_EQ(meta.report.at("rtk_nmea_messages").get<uint64_t>(), 1u);
+    EXPECT_EQ(meta.report.at("rtk_time_messages").get<uint64_t>(), 1u);
+    EXPECT_TRUE(meta.report.at("has_system_info").get<bool>());
+    EXPECT_EQ(meta.report.at("system_info_messages").get<uint64_t>(), 1u);
+    EXPECT_EQ(meta.report.at("rtk_ppk_fixed_samples").get<size_t>(), 2u);
+    EXPECT_EQ(meta.report.at("control_point_count").get<size_t>(), 1u);
+    EXPECT_FALSE(meta.report.at("system_info").at("lidar_time_sync_all_ok").get<bool>());
+    EXPECT_EQ(meta.report.at("warnings").size(), 1u);
+}
+
+TEST(ReflectivityPipelineTest, SurfelReflectivityLoopRejectionCorridorWeightingAndExport) {
+    // 1. VoxelSurfelMap accumulates mean reflectivity and keeps backward compatibility when omitted.
+    VoxelSurfelMap refl_map(0.40, 20, 0.08, 1000);
+    std::vector<Eigen::Vector3d> patch_pts;
+    std::vector<uint8_t> patch_refl;
+    for (int ix = 0; ix < 4; ++ix) {
+        for (int iy = 0; iy < 4; ++iy) {
+            patch_pts.emplace_back(0.05 + 0.08 * double(ix), 0.05 + 0.08 * double(iy), 0.20);
+            patch_refl.push_back((ix + iy) % 2 == 0 ? 100u : 140u);
+        }
+    }
+    refl_map.insert(patch_pts, &patch_refl);
+    refl_map.finalizePlanes();
+    Eigen::Vector3d c, n;
+    float r_mean = 0.0f;
+    bool has_r = false;
+    ASSERT_TRUE(refl_map.findNearestPlane({0.20, 0.20, 0.20}, 0.2 * 0.2, c, n, 1, nullptr, &r_mean, &has_r));
+    EXPECT_TRUE(has_r);
+    EXPECT_NEAR(r_mean, 120.0f, 1.0f);
+
+    VoxelSurfelMap plain_map(0.40, 20, 0.08, 1000);
+    plain_map.insert(patch_pts);
+    plain_map.finalizePlanes();
+    has_r = true;
+    ASSERT_TRUE(plain_map.findNearestPlane({0.20, 0.20, 0.20}, 0.2 * 0.2, c, n, 1, nullptr, &r_mean, &has_r));
+    EXPECT_FALSE(has_r);
+
+    // 2. False-loop discrimination on identical-geometry room twins with contrasting surface materials.
+    const auto room = makeSyntheticRoomCloud();
+    std::vector<uint8_t> refl_room_a(room.size());
+    std::vector<uint8_t> refl_room_a_noisy(room.size());
+    std::vector<uint8_t> refl_room_twin_inverted(room.size());
+    std::vector<uint8_t> refl_uniform(room.size(), 128u);
+    for (size_t i = 0; i < room.size(); ++i) {
+        const bool bright = (room[i].x() + room[i].y() > 0.0) ^ (room[i].z() > 0.0);
+        const uint8_t ra = bright ? 190u : 25u;
+        refl_room_a[i] = ra;
+        // Modest +/- 10 intensity variation simulating different incidence angle on a valid revisit.
+        refl_room_a_noisy[i] = static_cast<uint8_t>(std::clamp<int>(int(ra) + ((i % 3 == 0) ? 10 : -8), 0, 255));
+        refl_room_twin_inverted[i] = bright ? 25u : 190u;
+    }
+
+    VoxelSurfelMap room_map(0.25, 20, 0.08, 100'000);
+    room_map.insert(room, &refl_room_a);
+    room_map.finalizePlanes();
+
+    const Eigen::Matrix3d true_R = engine::expSO3(Eigen::Vector3d(0.01, -0.02, 0.05));
+    const Eigen::Vector3d true_t(0.18, -0.14, 0.09);
+    std::vector<Eigen::Vector3d> src_room;
+    src_room.reserve(room.size());
+    for (const auto& pw : room)
+        src_room.push_back(true_R.transpose() * (pw - true_t));
+
+    // Valid revisit with matching material pattern (+ angle noise) MUST pass!
+    const auto icp_valid = runPointToPlaneIcp(
+        room_map, src_room, Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(), 3.5, 0.28, &refl_room_a_noisy);
+    EXPECT_TRUE(icp_valid.accepted);
+    EXPECT_FALSE(icp_valid.rejected_by_reflectivity);
+    EXPECT_GT(icp_valid.reflectivity_corr, 0.80);
+    EXPECT_LT(icp_valid.reflectivity_mad, 20.0);
+    EXPECT_LT((icp_valid.t_target_from_src - true_t).norm(), 0.02);
+
+    // Identical-geometry twin with inverted material reflectivity MUST be rejected by both ICP and tryLoopClosure!
+    const auto icp_twin = runPointToPlaneIcp(
+        room_map, src_room, Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(), 3.5, 0.28, &refl_room_twin_inverted);
+    EXPECT_FALSE(icp_twin.accepted);
+    EXPECT_TRUE(icp_twin.rejected_by_reflectivity);
+    EXPECT_GT(icp_twin.reflectivity_mad, 100.0);
+
+    {
+        auto ds_a = voxelDownsampleWithReflectivity(room, refl_room_a, 0.20);
+        auto ds_inv = voxelDownsampleWithReflectivity(room, refl_room_twin_inverted, 0.20);
+        std::vector<LidarKeyframe> twin_kfs(32);
+        for (size_t i = 0; i < twin_kfs.size(); ++i) {
+            twin_kfs[i].id = i;
+            twin_kfs[i].t_ns = uint64_t(i) * 1'000'000'000ULL;
+            twin_kfs[i].R_WI = Eigen::Matrix3d::Identity();
+            twin_kfs[i].p_WI = (i <= 6 || i == 31) ? Eigen::Vector3d(0.0, 0.0, 0.0)
+                                                   : Eigen::Vector3d(30.0 + double(i), 0.0, 0.0);
+            twin_kfs[i].scan_imu_icp = ds_a.points;
+            twin_kfs[i].scan_imu_icp_refl = (i == 31) ? ds_inv.reflectivity : ds_a.reflectivity;
+        }
+        IcpResult lc_icp;
+        bool lc_had_cand = false;
+        const auto twin_edge = tryLoopClosure(twin_kfs, 31, 20, 5.0, &lc_icp, &lc_had_cand);
+        EXPECT_TRUE(lc_had_cand);
+        EXPECT_FALSE(twin_edge.has_value());
+        EXPECT_TRUE(lc_icp.rejected_by_reflectivity);
+
+        // Switching query reflectivity back to matching material allows tryLoopClosure to accept!
+        const auto valid_edge = tryLoopClosure(twin_kfs, 31, 20, 5.0, &lc_icp, &lc_had_cand,
+                                               5.0, 3.5, nullptr, &ds_a.reflectivity);
+        EXPECT_TRUE(valid_edge.has_value());
+        EXPECT_FALSE(lc_icp.rejected_by_reflectivity);
+    }
+
+    // Uniform reflectivity (e.g. featureless concrete) MUST NEVER cause false rejection!
+    VoxelSurfelMap uniform_map(0.25, 20, 0.08, 100'000);
+    uniform_map.insert(room, &refl_uniform);
+    uniform_map.finalizePlanes();
+    const auto icp_unif = runPointToPlaneIcp(
+        uniform_map, src_room, Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(), 3.5, 0.28, &refl_uniform);
+    EXPECT_TRUE(icp_unif.accepted);
+    EXPECT_FALSE(icp_unif.rejected_by_reflectivity);
+
+    // 3. Corridor-degeneracy weighting: retroreflective pillar/baffle locks onto matching-reflectivity
+    //    surfel instead of sliding onto a closer mismatched-material distractor baffle along the corridor.
+    std::vector<Eigen::Vector3d> corr_target_pts;
+    std::vector<uint8_t> corr_target_refl;
+    // Corridor floor (z=-1.5) & side walls (y=+/-2.0) across x in [-4, 4] (diffuse r=60).
+    for (int ix = -40; ix <= 40; ++ix) {
+        const double x = 0.10 * double(ix);
+        for (int iy = -18; iy <= 18; ++iy) {
+            corr_target_pts.emplace_back(x, 0.10 * double(iy), -1.5);
+            corr_target_refl.push_back(60u);
+        }
+        for (int iz = -12; iz <= 12; ++iz) {
+            corr_target_pts.emplace_back(x, -2.0, 0.10 * double(iz));
+            corr_target_refl.push_back(60u);
+            corr_target_pts.emplace_back(x, 2.0, 0.10 * double(iz));
+            corr_target_refl.push_back(60u);
+        }
+    }
+    // Three transverse vertical panels along X:
+    // - True retroreflective metal fixture A at x = 0.0 (r = 220)
+    // - Distractor dark rubber baffle at x = 0.58 (r = 10)
+    // - True retroreflective metal fixture B at x = 2.0 (r = 220)
+    std::vector<Eigen::Vector3d> src_corr_pts;
+    std::vector<uint8_t> src_corr_refl;
+    for (int iy = -14; iy <= 14; ++iy) {
+        for (int iz = -10; iz <= 10; ++iz) {
+            const double y = 0.10 * double(iy);
+            const double z = 0.10 * double(iz);
+            corr_target_pts.emplace_back(0.0, y, z);
+            corr_target_refl.push_back(220u);
+            corr_target_pts.emplace_back(0.58, y, z);
+            corr_target_refl.push_back(10u);
+            corr_target_pts.emplace_back(2.0, y, z);
+            corr_target_refl.push_back(220u);
+            // Source observes corridor walls/floor + both true retroreflective fixtures (x = 0.0 and x = 2.0).
+            src_corr_pts.emplace_back(0.0, y, z);
+            src_corr_refl.push_back(220u);
+            src_corr_pts.emplace_back(2.0, y, z);
+            src_corr_refl.push_back(220u);
+        }
+    }
+    for (size_t i = 0; i < corr_target_pts.size(); i += 3) {
+        if (corr_target_refl[i] == 60u) {
+            src_corr_pts.push_back(corr_target_pts[i]);
+            src_corr_refl.push_back(60u);
+        }
+    }
+
+    VoxelSurfelMap corr_map(0.25, 25, 0.08, 100'000);
+    corr_map.insert(corr_target_pts, &corr_target_refl);
+    corr_map.finalizePlanes();
+
+    // Start shifted by +0.34 m along X: fixture A lands at x=0.34 (closer to the x=0.58 dark distractor),
+    // while fixture B lands at x=2.34 (matching the x=2.0 metal panel). Geometry-only ICP fights 50/50
+    // between distractor and true panel, whereas reflectivity weighting downweights (220 vs 10) by >25x
+    // and converges cleanly to x ~ 0.0.
+    const Eigen::Vector3d init_shift(0.34, 0.0, 0.0);
+    const auto icp_geom_only = runPointToPlaneIcp(
+        corr_map, src_corr_pts, Eigen::Matrix3d::Identity(), init_shift, 3.5, 0.28, nullptr);
+    const auto icp_with_refl = runPointToPlaneIcp(
+        corr_map, src_corr_pts, Eigen::Matrix3d::Identity(), init_shift, 3.5, 0.28, &src_corr_refl);
+    EXPECT_TRUE(icp_with_refl.accepted);
+    EXPECT_LT(std::abs(icp_with_refl.t_target_from_src.x()), 0.02);
+    EXPECT_LT(std::abs(icp_with_refl.t_target_from_src.x()), std::abs(icp_geom_only.t_target_from_src.x()));
+
+    // 4. End-to-end session preserves Livox reflectivity into Snapshot::depth_reflectivity.
+    ScopedTempDir tmp("e2e_refl");
+    const auto cap_dir = tmp.path / "refl_capture";
+    const auto mcap_path = cap_dir / "data" / "data_raw.mcap";
+    const auto cal_path = cap_dir / "info" / "calibration.json";
+    const std::string cal_json = makeCalibrationJson(
+        Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(),
+        Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(),
+        Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero());
+    writeBytes(cal_path, std::vector<uint8_t>(cal_json.begin(), cal_json.end()));
+
+    std::vector<LivoxPoint> refl_livox;
+    refl_livox.reserve(room.size());
+    for (size_t i = 0; i < room.size(); ++i) {
+        LivoxPoint lp;
+        lp.offset_time_ns = static_cast<uint32_t>((i * 90'000'000ULL) / room.size());
+        lp.x = static_cast<float>(room[i].x());
+        lp.y = static_cast<float>(room[i].y());
+        lp.z = static_cast<float>(room[i].z());
+        lp.reflectivity = refl_room_a[i];
+        lp.tag = 0;
+        lp.line = 0;
+        refl_livox.push_back(lp);
+    }
+
+    SyntheticMcapBuilder b;
+    b.schemas = {
+        {1, "sensor_msgs/Imu", "ros1msg", ""},
+        {2, "livox_msgs/CustomMsg", "ros1msg", ""},
+        {3, "std_msgs/String", "ros1msg", ""},
+    };
+    b.channels = {
+        {2, 1, "/livox/imu", "ros1"},
+        {3, 2, "/livox/lidar", "ros1"},
+        {4, 3, "/system_info", "ros1"},
+    };
+    SyntheticChunkSpec chunk;
+    const uint64_t t0 = 1'700'000'000'000'000'000ULL;
+    const std::string sys_ok =
+        nlohmann::json{{"controller", {{"project_name", "ReflTest"}, {"status", {{"name", "StateInit"}}}}},
+                       {"module", {{"status", {{"LiDAR", {{"data", {{"model", "mid360s"}, {"time_sync", true}}}}}}}}}}
+            .dump();
+    for (int i = 0; i < 360; ++i) {
+        const uint64_t ti = t0 + uint64_t(i) * 5'000'000ULL;
+        chunk.messages.push_back({2, uint32_t(i), ti, ti, serializeRos1Imu(ti, {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0})});
+        if (i >= 100 && i % 20 == 0)
+            chunk.messages.push_back({3, uint32_t(i / 20), ti, ti, serializeLivoxCustomMsg(ti, ti, refl_livox)});
+        if (i % 40 == 0)
+            chunk.messages.push_back({4, uint32_t(i / 40), ti, ti, serializeRos1String(sys_ok)});
+    }
+    b.chunks = {std::move(chunk)};
+    writeBytes(mcap_path, b.build());
+
+    Options opts;
+    opts.video = cap_dir;
+    const auto meta = readTersusMvpS1Metadata(cap_dir, CameraVendor::Auto);
+    Snapshot state;
+    std::stop_source ss;
+    runLidarInertialSession(
+        opts, meta, state, ss.get_token(), std::chrono::steady_clock::now(),
+        [](Snapshot&) {}, [](std::stop_token) {});
+
+    ASSERT_EQ(state.state, "Finished");
+    ASSERT_TRUE(state.depth_reflectivity.is_valid());
+    ASSERT_EQ(state.depth_reflectivity.shape()[0], state.depth_point_count);
+    const float* rp = state.depth_reflectivity.ptr<float>();
+    size_t low_cnt = 0;
+    size_t high_cnt = 0;
+    for (size_t i = 0; i < state.depth_point_count; ++i) {
+        EXPECT_GE(rp[i], 0.0f);
+        EXPECT_LE(rp[i], 1.0f);
+        if (rp[i] < 0.25f)
+            ++low_cnt;
+        else if (rp[i] > 0.60f)
+            ++high_cnt;
+    }
+    EXPECT_GT(low_cnt, 100u);
+    EXPECT_GT(high_cnt, 100u);
+    EXPECT_TRUE(state.rig_telemetry.available);
+    EXPECT_TRUE(state.rig_telemetry.lidar_time_sync_all_ok);
+    EXPECT_EQ(state.rig_telemetry.lidar_model, "mid360s");
 }

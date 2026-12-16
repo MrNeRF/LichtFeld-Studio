@@ -397,6 +397,7 @@ namespace lfs::slam::lidar {
 
         constexpr uint64_t kDeskewTolNs = 200'000'000ULL;
         res.deskewed_imu.reserve(scan.points.size());
+        res.deskewed_reflectivity.reserve(scan.points.size());
         size_t seg_cursor = 0;
         for (size_t i = 0; i < scan.points.size(); ++i) {
             if (!inlier_mask[i])
@@ -404,6 +405,7 @@ namespace lfs::slam::lidar {
             const auto& pt = scan.points[i];
             const Eigen::Vector3d p_imu = R_imu_lidar * Eigen::Vector3d(pt.x, pt.y, pt.z) + t_imu_lidar;
             const uint64_t pt_t = scan_start_ns + uint64_t(pt.offset_time_ns);
+            res.deskewed_reflectivity.push_back(pt.reflectivity);
             if (n_poses == 0) {
                 res.deskewed_imu.push_back(p_imu);
                 continue;
@@ -450,7 +452,11 @@ namespace lfs::slam::lidar {
             }
             res.deskewed_imu.push_back(seg.R_end_from_0 * p_rot + seg.p_end_from_0 + alpha * seg.dp_end);
         }
-        res.scan_reg = voxelDownsample(res.deskewed_imu, params.reg_voxel_m);
+        {
+            auto reg = voxelDownsampleWithReflectivity(res.deskewed_imu, res.deskewed_reflectivity, params.reg_voxel_m);
+            res.scan_reg = std::move(reg.points);
+            res.scan_reg_reflectivity = std::move(reg.reflectivity);
+        }
 
         // 3. Iterated Extended Kalman Filter (IESKF) measurement update against voxel surfel map.
         if (surfel_map.voxelCount() > 50 && res.scan_reg.size() > 50) {
@@ -481,16 +487,25 @@ namespace lfs::slam::lidar {
                         const Eigen::Vector3d pw = R_cur * pb + p_cur;
                         Eigen::Vector3d c_pln, n_pln;
                         float w_surf = 1.0f;
-                        if (!surfel_map.findNearestPlane(pw, search_r2, c_pln, n_pln, 1, &w_surf))
+                        float surf_refl = 0.0f;
+                        bool has_surf_refl = false;
+                        if (!surfel_map.findNearestPlane(pw, search_r2, c_pln, n_pln, 1, &w_surf,
+                                                         &surf_refl, &has_surf_refl))
                             continue;
                         const double r = n_pln.dot(pw - c_pln);
                         const double ar = std::abs(r);
                         if (ar > max_ar)
                             continue;
                         const double hw = ar <= huber_delta ? 1.0 : (huber_delta / ar);
+                        double w_int = 1.0;
+                        if (has_surf_refl && i < res.scan_reg_reflectivity.size()) {
+                            constexpr double kSigmaRefl = 40.0;
+                            const double dr = (double(res.scan_reg_reflectivity[i]) - double(surf_refl)) / kSigmaRefl;
+                            w_int = 1.0 / (1.0 + dr * dr);
+                        }
                         const double range_m = pb.norm();
                         const double sigma = 0.06 + 0.0015 * range_m;
-                        const double w = hw * double(w_surf) / (sigma * sigma);
+                        const double w = hw * double(w_surf) * w_int / (sigma * sigma);
 
                         // -n_pln^T * R * [pb]_x = (pb x (R^T * n_pln))^T
                         const Eigen::Vector3d j_rot = pb.cross(R_cur_T * n_pln);

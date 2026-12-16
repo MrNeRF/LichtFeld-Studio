@@ -989,4 +989,9 @@ namespace lfs::io {
         return !out.data.empty();
     }
 
+    bool decodeRos1String(const std::span<const uint8_t> payload, std::string& out) {
+        size_t off = 0;
+        return readString(payload.data(), payload.size(), off, out);
+    }
+
 } // namespace lfs::io

@@ -25,6 +25,8 @@ namespace lfs::slam::lidar {
         Eigen::Vector3f col_sum = Eigen::Vector3f::Zero();
         float col_weight = 0.0f;
         float best_footprint_m = 1e9f;
+        float refl_sum = 0.0f;
+        uint32_t refl_count = 0;
         uint32_t count = 0;
     };
 

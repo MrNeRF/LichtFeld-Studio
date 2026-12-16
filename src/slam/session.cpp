@@ -93,6 +93,7 @@ namespace lfs::slam {
             to.depth_points = from.depth_points;
             to.depth_colors = from.depth_colors;
             to.depth_normals = from.depth_normals;
+            to.depth_reflectivity = from.depth_reflectivity;
             to.depth_point_count = from.depth_point_count;
             to.fusion_rebuilt = from.fusion_rebuilt;
             to.fusion_rebuild_seconds = from.fusion_rebuild_seconds;
@@ -533,6 +534,7 @@ namespace lfs::slam {
                 rehome(snapshot.depth_points);
                 rehome(snapshot.depth_colors);
                 rehome(snapshot.depth_normals);
+                rehome(snapshot.depth_reflectivity);
             }
             void rehome_published_tensors() {
                 std::lock_guard lock(owner.mutex);

@@ -25,9 +25,11 @@ namespace lfs::slam::lidar {
         Eigen::Vector3d gravity_body_down = Eigen::Vector3d(0.0, 0.0, -1.0);
         bool has_gravity_obs = false;
         std::vector<Eigen::Vector3d> scan_imu_icp;   // 0.20 m downsampled for ICP
+        std::vector<uint8_t> scan_imu_icp_refl;      // Aligned Livox reflectivity for ICP (optional)
         std::vector<Eigen::Vector3f> scan_imu_dense; // Bounded dense points for final cloud
         std::vector<Eigen::Vector3f> scan_imu_nrm;   // IMU-frame normals for final cloud
         std::vector<uint8_t> scan_imu_is_far;        // 1 if measured only at >= far_preserve_range_m
+        std::vector<uint8_t> scan_imu_dense_refl;    // Aligned Livox reflectivity for dense cloud (optional)
     };
 
     // Single active-keyframe two-tier local voxel accumulator for sub-millisecond streaming
@@ -41,6 +43,8 @@ namespace lfs::slam::lidar {
             Eigen::Vector3f pos_sum = Eigen::Vector3f::Zero();
             Eigen::Vector3f view_sum = Eigen::Vector3f::Zero();
             float min_range = 1e9f;
+            float refl_sum = 0.0f;
+            uint32_t refl_count = 0;
             uint32_t count = 0;
         };
 
@@ -55,7 +59,8 @@ namespace lfs::slam::lidar {
         void accumulate(const std::vector<Eigen::Vector3d>& scan_imu,
                         const Eigen::Matrix3d& scan_R_WI,
                         const Eigen::Vector3d& scan_p_WI,
-                        uint64_t scan_t_ns = 0);
+                        uint64_t scan_t_ns = 0,
+                        const std::vector<uint8_t>* scan_reflectivity = nullptr);
 
         void flushTo(LidarKeyframe& kf, const VoxelSurfelMap* surfel_map = nullptr);
 
@@ -88,6 +93,10 @@ namespace lfs::slam::lidar {
         double median_res = 0.0;
         double inlier_ratio = 0.0;
         size_t inliers = 0;
+        size_t reflectivity_inliers = 0;
+        double reflectivity_mad = 0.0;
+        double reflectivity_corr = 0.0;
+        bool rejected_by_reflectivity = false;
     };
 
     struct PoseGraphEdge {
@@ -100,14 +109,24 @@ namespace lfs::slam::lidar {
         bool is_loop = false;
     };
 
-    // Multi-scale point-to-plane ICP with strict planarity, conditioning, and displacement gates.
+    struct GnssPriorFactor {
+        size_t kf_id = 0;
+        Eigen::Vector3d p_world_target = Eigen::Vector3d::Zero();
+        Eigen::Matrix3d R_enu_from_world = Eigen::Matrix3d::Identity();
+        double sigma_h_m = 0.05;
+        double sigma_v_m = 0.10;
+        bool use_vertical = true;
+    };
+
+    // Multi-scale point-to-plane ICP with strict planarity, conditioning, reflectivity, and displacement gates.
     [[nodiscard]] IcpResult runPointToPlaneIcp(
         const VoxelSurfelMap& target_map,
         const std::vector<Eigen::Vector3d>& src_pts,
         const Eigen::Matrix3d& init_R,
         const Eigen::Vector3d& init_t,
         double max_trans_corr_m = 3.5,
-        double max_rot_corr_rad = 0.28);
+        double max_rot_corr_rad = 0.28,
+        const std::vector<uint8_t>* src_reflectivity = nullptr);
 
     // Unified loop-closure check for keyframe cur_id against revisiting earlier keyframes.
     // Returns a verified PoseGraphEdge if a revisiting submap aligns cleanly.
@@ -120,7 +139,8 @@ namespace lfs::slam::lidar {
         bool* had_candidate_out = nullptr,
         double max_dz_m = 5.0,
         double max_trans_corr_m = 3.5,
-        const std::vector<std::pair<size_t, size_t>>* existing_loops = nullptr);
+        const std::vector<std::pair<size_t, size_t>>* existing_loops = nullptr,
+        const std::vector<uint8_t>* query_reflectivity = nullptr);
 
     // Removes loop edges whose solved pose-graph residual exceeds max_trans_err_m or max_rot_err_rad.
     size_t pruneInconsistentLoopEdges(
@@ -130,13 +150,14 @@ namespace lfs::slam::lidar {
         double max_trans_err_m = 0.35,
         double max_rot_err_rad = 0.08);
 
-    // Global 6-DOF SE(3) pose graph optimization with gravity tilt preservation (Eigen SparseLDLT).
+    // Global 6-DOF SE(3) pose graph optimization with gravity tilt preservation and optional RTK GNSS priors.
     void optimizePoseGraph(
         std::vector<Eigen::Matrix3d>& R_list,
         std::vector<Eigen::Vector3d>& p_list,
         const std::vector<PoseGraphEdge>& edges,
         const std::vector<Eigen::Vector3d>& gravity_body_down,
-        const std::vector<uint8_t>* has_gravity_obs = nullptr);
+        const std::vector<uint8_t>* has_gravity_obs = nullptr,
+        const std::vector<GnssPriorFactor>* gnss_priors = nullptr);
 
     // Smoothly warps any timestamped pose using left-SE(3) corrections interpolated between keyframes.
     void warpPoseWithKeyframeCorrections(

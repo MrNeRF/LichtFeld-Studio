@@ -34,6 +34,43 @@ namespace lfs::io {
             const double dz = a[2] - b[2];
             return std::sqrt(dx * dx + dy * dy + dz * dz);
         }
+
+        bool parseStrictDouble(const std::string& tok, double& out) noexcept {
+            char* end = nullptr;
+            errno = 0;
+            const double v = std::strtod(tok.c_str(), &end);
+            if (end == tok.c_str() || errno == ERANGE || !std::isfinite(v) ||
+                tok.find_first_not_of(kAsciiWhitespace, static_cast<size_t>(end - tok.c_str())) != std::string::npos) {
+                return false;
+            }
+            out = v;
+            return true;
+        }
+
+        bool parseStrictInt(const std::string& tok, int& out) noexcept {
+            char* end = nullptr;
+            errno = 0;
+            const long v = std::strtol(tok.c_str(), &end, 10);
+            if (end == tok.c_str() || errno == ERANGE ||
+                v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max() ||
+                tok.find_first_not_of(kAsciiWhitespace, static_cast<size_t>(end - tok.c_str())) != std::string::npos) {
+                return false;
+            }
+            out = static_cast<int>(v);
+            return true;
+        }
+
+        double exactMedian(std::vector<double>& vals) noexcept {
+            if (vals.empty())
+                return 0.0;
+            const size_t mid = vals.size() / 2;
+            std::nth_element(vals.begin(), vals.begin() + static_cast<std::ptrdiff_t>(mid), vals.end());
+            const double hi = vals[mid];
+            if ((vals.size() & 1u) != 0u)
+                return hi;
+            const double lo = *std::max_element(vals.begin(), vals.begin() + static_cast<std::ptrdiff_t>(mid));
+            return 0.5 * (lo + hi);
+        }
     } // namespace
 
     TersusMetadataYaml loadTersusMetadataYaml(const std::filesystem::path& path) {
@@ -111,23 +148,54 @@ namespace lfs::io {
             std::stringstream ss(line);
             std::string tok;
             std::array<double, 8> vals{};
+            std::array<int, 3> extra{};
+            bool has_u64_ts = false;
+            uint64_t ts_u64 = 0;
             int col = 0;
             bool ok = true;
-            while (col < 8 && std::getline(ss, tok, ',')) {
-                char* end = nullptr;
-                errno = 0;
-                vals[size_t(col)] = std::strtod(tok.c_str(), &end);
-                if (end == tok.c_str() || errno == ERANGE ||
-                    tok.find_first_not_of(kAsciiWhitespace, end - tok.c_str()) != std::string::npos) {
-                    ok = false;
-                    break;
+            while (col < 11 && std::getline(ss, tok, ',')) {
+                if (col == 0) {
+                    const std::string trimmed = trimAscii(tok);
+                    if (!trimmed.empty() && trimmed[0] != '-') {
+                        char* end = nullptr;
+                        errno = 0;
+                        const unsigned long long v = std::strtoull(trimmed.c_str(), &end, 10);
+                        if (end != trimmed.c_str() && errno != ERANGE && *end == '\0') {
+                            ts_u64 = static_cast<uint64_t>(v);
+                            has_u64_ts = true;
+                            vals[0] = static_cast<double>(ts_u64);
+                            ++col;
+                            continue;
+                        }
+                    }
+                    if (!parseStrictDouble(tok, vals[0])) {
+                        ok = false;
+                        break;
+                    }
+                } else if (col < 8) {
+                    if (!parseStrictDouble(tok, vals[static_cast<size_t>(col)])) {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    if (!parseStrictInt(tok, extra[static_cast<size_t>(col - 8)])) {
+                        ok = false;
+                        break;
+                    }
                 }
                 ++col;
             }
             if (!ok || col < 4)
                 continue;
             TersusOdometrySample s;
-            s.time_s = (vals[0] - static_cast<double>(mcap_start_ns)) * 1e-9;
+            if (has_u64_ts) {
+                const double dt_ns = ts_u64 >= mcap_start_ns
+                                         ? static_cast<double>(ts_u64 - mcap_start_ns)
+                                         : -static_cast<double>(mcap_start_ns - ts_u64);
+                s.time_s = dt_ns * 1e-9;
+            } else {
+                s.time_s = (vals[0] - static_cast<double>(mcap_start_ns)) * 1e-9;
+            }
             s.pos_world = {vals[1], vals[2], vals[3]};
             if (!std::isfinite(s.time_s) || !std::isfinite(s.pos_world[0]) || !std::isfinite(s.pos_world[1]) ||
                 !std::isfinite(s.pos_world[2])) {
@@ -135,15 +203,66 @@ namespace lfs::io {
             }
             s.pos_dataset = {-s.pos_world[1], -s.pos_world[2], s.pos_world[0]};
             if (col >= 8) {
-                const double qx = vals[4], qy = vals[5], qz = vals[6], qw = vals[7];
-                const double siny_cosp = 2.0 * (qw * qz + qx * qy);
-                const double cosy_cosp = 1.0 - 2.0 * (qy * qy + qz * qz);
+                double qx = vals[4], qy = vals[5], qz = vals[6], qw = vals[7];
+                const double qn = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+                if (qn > 1e-9 && std::isfinite(qn)) {
+                    qx /= qn;
+                    qy /= qn;
+                    qz /= qn;
+                    qw /= qn;
+                    s.quat_xyzw = {qx, qy, qz, qw};
+                }
+                const double siny_cosp = 2.0 * (s.quat_xyzw[3] * s.quat_xyzw[2] + s.quat_xyzw[0] * s.quat_xyzw[1]);
+                const double cosy_cosp = 1.0 - 2.0 * (s.quat_xyzw[1] * s.quat_xyzw[1] + s.quat_xyzw[2] * s.quat_xyzw[2]);
                 s.yaw_rad = std::atan2(siny_cosp, cosy_cosp);
             }
+            if (col >= 9)
+                s.points = extra[0];
+            if (col >= 10)
+                s.rtk_ppk_fix = extra[1];
+            if (col >= 11)
+                s.ctrl_pt_idx = extra[2];
             out.samples.push_back(s);
         }
 
         const size_t n = out.samples.size();
+        for (const auto& s : out.samples) {
+            if (s.rtk_ppk_fix > 0)
+                ++out.rtk_ppk_fixed_samples;
+        }
+
+        // Coalesce contiguous control-point visits where ctrl_pt_idx > 0.
+        size_t cp_i = 0;
+        while (cp_i < n) {
+            const int cp_id = out.samples[cp_i].ctrl_pt_idx;
+            if (cp_id <= 0) {
+                ++cp_i;
+                continue;
+            }
+            size_t cp_end = cp_i;
+            while (cp_end + 1 < n && out.samples[cp_end + 1].ctrl_pt_idx == cp_id)
+                ++cp_end;
+            const size_t cnt = cp_end - cp_i + 1;
+            std::vector<double> xs, ys, zs;
+            xs.reserve(cnt);
+            ys.reserve(cnt);
+            zs.reserve(cnt);
+            for (size_t k = cp_i; k <= cp_end; ++k) {
+                xs.push_back(out.samples[k].pos_world[0]);
+                ys.push_back(out.samples[k].pos_world[1]);
+                zs.push_back(out.samples[k].pos_world[2]);
+            }
+            TersusControlPointVisit visit;
+            visit.ctrl_pt_idx = cp_id;
+            visit.start_time_s = out.samples[cp_i].time_s;
+            visit.end_time_s = out.samples[cp_end].time_s;
+            visit.pos_world = {exactMedian(xs), exactMedian(ys), exactMedian(zs)};
+            visit.pos_dataset = {-visit.pos_world[1], -visit.pos_world[2], visit.pos_world[0]};
+            visit.sample_count = cnt;
+            out.control_points.push_back(visit);
+            cp_i = cp_end + 1;
+        }
+
         if (n < 2)
             return out;
 

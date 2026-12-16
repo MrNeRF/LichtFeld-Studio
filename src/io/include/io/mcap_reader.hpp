@@ -170,5 +170,6 @@ namespace lfs::io {
     [[nodiscard]] bool decodeRos1LivoxCustomMsg(std::span<const uint8_t> payload, LivoxLidarScan& out);
     [[nodiscard]] bool decodeRos1CompressedImage(std::span<const uint8_t> payload, bool is_foxglove_schema,
                                                  Ros1CompressedImage& out);
+    [[nodiscard]] bool decodeRos1String(std::span<const uint8_t> payload, std::string& out);
 
 } // namespace lfs::io

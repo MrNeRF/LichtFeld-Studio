@@ -130,6 +130,17 @@ namespace lfs::slam::lidar {
         const std::vector<Eigen::Vector3d>& pts,
         double leaf_size);
 
+    struct DownsampledCloud {
+        std::vector<Eigen::Vector3d> points;
+        std::vector<uint8_t> reflectivity;
+    };
+
+    // Centroid voxel downsampling preserving per-voxel mean Livox reflectivity.
+    [[nodiscard]] DownsampledCloud voxelDownsampleWithReflectivity(
+        const std::vector<Eigen::Vector3d>& pts,
+        const std::vector<uint8_t>& reflectivity,
+        double leaf_size);
+
     // Spatial-hash incremental surfel voxel map with flat SoA storage and bounded memory eviction.
     class VoxelSurfelMap {
     public:
@@ -137,20 +148,27 @@ namespace lfs::slam::lidar {
             Eigen::Vector3d mean = Eigen::Vector3d::Zero();
             Eigen::Vector3d normal = Eigen::Vector3d::UnitZ();
             float weight = 1.0f;
+            float mean_reflectivity = 0.0f;
+            float reflectivity_var = 0.0f;
             uint8_t valid_plane = 0;
             uint8_t dirty = 0;
+            uint8_t has_reflectivity = 0;
         };
 
         struct SurfelPoints {
             uint64_t key = 0;
             uint32_t last_touched_epoch = 0;
             std::vector<Eigen::Vector3d> pts;
+            double reflectivity_sum = 0.0;
+            double reflectivity_sq_sum = 0.0;
+            uint32_t reflectivity_count = 0;
         };
 
         VoxelSurfelMap(double voxel_size, size_t max_pts_per_voxel, double planarity_thresh,
                        size_t max_voxels = 400'000);
 
-        void insert(const std::vector<Eigen::Vector3d>& world_pts);
+        void insert(const std::vector<Eigen::Vector3d>& world_pts,
+                    const std::vector<uint8_t>* reflectivity = nullptr);
         void finalizePlanes();
 
         // Evicts farthest voxels when map exceeds max_voxels_.
@@ -162,7 +180,9 @@ namespace lfs::slam::lidar {
             Eigen::Vector3d& center_out,
             Eigen::Vector3d& normal_out,
             int max_voxel_radius = 1,
-            float* weight_out = nullptr) const;
+            float* weight_out = nullptr,
+            float* reflectivity_out = nullptr,
+            bool* has_reflectivity_out = nullptr) const;
 
         [[nodiscard]] size_t voxelCount() const noexcept { return planes_.size(); }
         [[nodiscard]] double voxelSize() const noexcept { return voxel_size_; }

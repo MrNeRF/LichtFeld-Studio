@@ -96,6 +96,94 @@ namespace {
         EXPECT_NEAR(odom.path_length_m, 3.0, 0.05);
         ASSERT_FALSE(odom.at_rest_spans.empty());
         EXPECT_GE(odom.at_rest_spans.back().second - odom.at_rest_spans.back().first, 2.5);
+        EXPECT_EQ(odom.rtk_ppk_fixed_samples, 0u);
+        EXPECT_TRUE(odom.control_points.empty());
+        std::filesystem::remove_all(dir);
+    }
+
+    TEST(CaptureIoTest, LoadTersusOdometryFullElevenColumnsControlPointsAndBackwardCompat) {
+        const auto dir = std::filesystem::temp_directory_path() / "lfs_test_capture_io_odom11";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        const uint64_t t0 = 1'760'000'000'000'000'000ULL;
+
+        // 1. Full 11-column CSV: quaternion, points, rtk_ppk_fix, and coalesced ctrl_pt_idx visits.
+        const auto csv11 = dir / "odom11.csv";
+        {
+            std::ofstream out(csv11, std::ios::binary);
+            out << "#timestamp, x, y, z, q_x, q_y, q_z, q_w, pts, rtk_ppk_fix, ctrl_pt_idx\n";
+            // Sample 0: non-GCP, unnormalized 90 deg yaw quaternion (0, 0, 1, 1) -> (0, 0, sqrt(0.5), sqrt(0.5))
+            out << (t0 + 0ULL) << ", 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1200, 1, 0\n";
+            // Samples 1..5: ctrl_pt_idx = 1 (5 samples, including one noisy outlier at sample 3)
+            out << (t0 + 100'000'000ULL) << ", 1.0, 2.0, 0.5, 0, 0, 0, 1, 1250, 1, 1\n";
+            out << (t0 + 200'000'000ULL) << ", 1.02, 2.01, 0.51, 0, 0, 0, 1, 1260, 1, 1\n";
+            out << (t0 + 300'000'000ULL) << ", 9.9, -9.9, 5.0, 0, 0, 0, 1, 1270, 0, 1\n";
+            out << (t0 + 400'000'000ULL) << ", 1.01, 1.99, 0.49, 0, 0, 0, 1, 1280, 1, 1\n";
+            out << (t0 + 500'000'000ULL) << ", 0.99, 2.02, 0.50, 0, 0, 0, 1, 1290, 1, 1\n";
+            // Sample 6: transition between control points
+            out << (t0 + 600'000'000ULL) << ", 3.0, 4.0, 0.5, 0, 0, 0, 1, 1300, 0, 0\n";
+            // Samples 7..9: ctrl_pt_idx = 2 (3 samples)
+            out << (t0 + 700'000'000ULL) << ", 5.0, -1.0, 1.0, 0, 0, 0, 1, 1310, 1, 2\n";
+            out << (t0 + 800'000'000ULL) << ", 5.2, -1.2, 1.1, 0, 0, 0, 1, 1320, 1, 2\n";
+            out << (t0 + 900'000'000ULL) << ", 5.4, -1.4, 1.2, 0, 0, 0, 1, 1330, 0, 2\n";
+            // Samples 10..11: revisit ctrl_pt_idx = 1 (even count = 2 samples)
+            out << (t0 + 1'000'000'000ULL) << ", 1.0, 2.0, 0.4, 0, 0, 0, 1, 1340, 1, 1\n";
+            out << (t0 + 1'100'000'000ULL) << ", 1.2, 2.2, 0.6, 0, 0, 0, 1, 1350, 0, 1\n";
+        }
+        const auto odom11 = loadTersusOdometry(csv11, t0);
+        ASSERT_EQ(odom11.samples.size(), 12u);
+        EXPECT_NEAR(odom11.samples[0].quat_xyzw[2], std::sqrt(0.5), 1e-9);
+        EXPECT_NEAR(odom11.samples[0].quat_xyzw[3], std::sqrt(0.5), 1e-9);
+        EXPECT_NEAR(odom11.samples[0].yaw_rad, 1.57079632679, 1e-6);
+        EXPECT_EQ(odom11.samples[0].points, 1200);
+        EXPECT_EQ(odom11.samples[0].rtk_ppk_fix, 1);
+        EXPECT_EQ(odom11.samples[0].ctrl_pt_idx, 0);
+        EXPECT_EQ(odom11.rtk_ppk_fixed_samples, 8u);
+
+        ASSERT_EQ(odom11.control_points.size(), 3u);
+        // Visit 0: ctrl_pt_idx=1, 5 samples, median immune to outlier (9.9, -9.9, 5.0)
+        EXPECT_EQ(odom11.control_points[0].ctrl_pt_idx, 1);
+        EXPECT_EQ(odom11.control_points[0].sample_count, 5u);
+        EXPECT_NEAR(odom11.control_points[0].start_time_s, 0.1, 1e-6);
+        EXPECT_NEAR(odom11.control_points[0].end_time_s, 0.5, 1e-6);
+        EXPECT_NEAR(odom11.control_points[0].pos_world[0], 1.01, 1e-6);
+        EXPECT_NEAR(odom11.control_points[0].pos_world[1], 2.00, 1e-6);
+        EXPECT_NEAR(odom11.control_points[0].pos_world[2], 0.50, 1e-6);
+        EXPECT_NEAR(odom11.control_points[0].pos_dataset[0], -2.00, 1e-6);
+        EXPECT_NEAR(odom11.control_points[0].pos_dataset[1], -0.50, 1e-6);
+        EXPECT_NEAR(odom11.control_points[0].pos_dataset[2], 1.01, 1e-6);
+
+        // Visit 1: ctrl_pt_idx=2, 3 samples
+        EXPECT_EQ(odom11.control_points[1].ctrl_pt_idx, 2);
+        EXPECT_EQ(odom11.control_points[1].sample_count, 3u);
+        EXPECT_NEAR(odom11.control_points[1].pos_world[0], 5.2, 1e-6);
+        EXPECT_NEAR(odom11.control_points[1].pos_world[1], -1.2, 1e-6);
+        EXPECT_NEAR(odom11.control_points[1].pos_world[2], 1.1, 1e-6);
+
+        // Visit 2: revisit ctrl_pt_idx=1, 2 samples (exact even median)
+        EXPECT_EQ(odom11.control_points[2].ctrl_pt_idx, 1);
+        EXPECT_EQ(odom11.control_points[2].sample_count, 2u);
+        EXPECT_NEAR(odom11.control_points[2].pos_world[0], 1.1, 1e-6);
+        EXPECT_NEAR(odom11.control_points[2].pos_world[1], 2.1, 1e-6);
+        EXPECT_NEAR(odom11.control_points[2].pos_world[2], 0.5, 1e-6);
+
+        // 2. 4-column CSV backward compatibility (defaults for quat, pts, rtk_ppk_fix, ctrl_pt_idx).
+        const auto csv4 = dir / "odom4.csv";
+        {
+            std::ofstream out(csv4, std::ios::binary);
+            out << (t0 + 0ULL) << ", 0.0, 0.0, 0.0\n";
+            out << (t0 + 1'000'000'000ULL) << ", 2.0, 0.0, 0.0\n";
+        }
+        const auto odom4 = loadTersusOdometry(csv4, t0);
+        ASSERT_EQ(odom4.samples.size(), 2u);
+        EXPECT_NEAR(odom4.path_length_m, 2.0, 1e-6);
+        EXPECT_DOUBLE_EQ(odom4.samples[0].quat_xyzw[3], 1.0);
+        EXPECT_EQ(odom4.samples[0].points, 0);
+        EXPECT_EQ(odom4.samples[0].rtk_ppk_fix, 0);
+        EXPECT_EQ(odom4.samples[0].ctrl_pt_idx, 0);
+        EXPECT_EQ(odom4.rtk_ppk_fixed_samples, 0u);
+        EXPECT_TRUE(odom4.control_points.empty());
+
         std::filesystem::remove_all(dir);
     }
 
