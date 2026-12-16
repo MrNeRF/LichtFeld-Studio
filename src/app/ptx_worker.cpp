@@ -19,10 +19,9 @@
 #include <cstring>
 #include <cuda.h>
 #include <cuda_runtime.h>
-#include <deque>
 #include <fstream>
+#include <functional>
 #include <mutex>
-#include <numeric>
 #include <print>
 #include <thread>
 #include <unordered_set>
@@ -217,7 +216,7 @@ namespace lfs::app::ptx {
             std::string origin;
         };
 
-        // Every unique container, verified against the inventory, ascending by weight.
+        // Every unique container, verified against the inventory, descending by weight (LPT).
         std::optional<std::vector<Job>> read_jobs(const Inventory& inventory, const std::filesystem::path& base,
                                                   std::string& error) {
             std::vector<Job> jobs;
@@ -246,7 +245,7 @@ namespace lfs::app::ptx {
                     jobs.push_back(std::move(job));
                 }
             }
-            std::ranges::stable_sort(jobs, {}, &Job::weight);
+            std::ranges::stable_sort(jobs, std::ranges::greater{}, &Job::weight);
             return jobs;
         }
 
@@ -257,23 +256,16 @@ namespace lfs::app::ptx {
                 total_weight += job.weight;
             channel.write(record("BEGIN {} {}", count, total_weight));
 
-            // With several threads, thread 0 takes the largest job first so the critical path
-            // starts at once; the others drain the small end for early, real progress.
-            std::deque<std::uint32_t> queue(count);
-            std::iota(queue.begin(), queue.end(), 0u);
-            std::mutex queue_mutex;
+            // Largest-Processing-Time-first (LPT) across every worker keeps heavy modules off
+            // the tail of the run and minimizes makespan.
+            std::atomic<std::uint32_t> next_job{0};
             std::atomic<std::uint32_t> failed{0};
             std::atomic<std::uint64_t> completed_weight{0};
-            const auto run = [&](const bool largest_first) {
+            const auto run = [&] {
                 while (true) {
-                    std::uint32_t id = 0;
-                    {
-                        std::lock_guard lock(queue_mutex);
-                        if (queue.empty())
-                            return;
-                        id = largest_first ? queue.back() : queue.front();
-                        largest_first ? queue.pop_back() : queue.pop_front();
-                    }
+                    const std::uint32_t id = next_job.fetch_add(1u, std::memory_order_relaxed);
+                    if (id >= count)
+                        return;
                     auto& job = jobs[id];
                     channel.write(record("START {} {}", id, job.weight));
                     CUlibrary library = nullptr;
@@ -293,8 +285,8 @@ namespace lfs::app::ptx {
             {
                 std::vector<std::jthread> pool;
                 for (unsigned i = 1; i < std::min(requested_threads, count); ++i)
-                    pool.emplace_back(run, false);
-                run(!pool.empty());
+                    pool.emplace_back(run);
+                run();
             }
             channel.write(record("END {} {} {}", count - failed.load(), failed.load(), completed_weight.load()));
             return failed == 0 ? WorkerSuccess : WorkerJobsFailed;

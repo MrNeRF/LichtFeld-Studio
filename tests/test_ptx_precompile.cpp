@@ -452,15 +452,19 @@ TEST(PtxProtocol, RejectsInvalidStreams) {
 
 TEST(PtxPolicy, AdmissionFollowsAvailableMemory) {
     constexpr std::uint64_t GiB = 1ull << 30;
-    EXPECT_EQ(ptx::admit_threads(2 * GiB, 32), 0u);
-    EXPECT_EQ(ptx::admit_threads(3 * GiB, 32), 1u);
-    EXPECT_EQ(ptx::admit_threads(7 * GiB, 32), 1u);
-    EXPECT_EQ(ptx::admit_threads(8 * GiB, 32), 2u);
-    EXPECT_EQ(ptx::admit_threads(12 * GiB, 32), 3u);
-    EXPECT_EQ(ptx::admit_threads(16 * GiB, 32), 4u);
-    EXPECT_EQ(ptx::admit_threads(64 * GiB, 32), 4u);
+    EXPECT_EQ(ptx::admit_threads(1 * GiB, 32), 0u);
+    EXPECT_EQ(ptx::admit_threads(2 * GiB, 32), 1u);
+    EXPECT_EQ(ptx::admit_threads(3 * GiB, 32), 2u);
+    EXPECT_EQ(ptx::admit_threads(4 * GiB, 32), 2u);
+    EXPECT_EQ(ptx::admit_threads(5 * GiB, 32), 4u);
+    EXPECT_EQ(ptx::admit_threads(7 * GiB, 32), 4u);
+    EXPECT_EQ(ptx::admit_threads(8 * GiB, 32), 6u);
+    EXPECT_EQ(ptx::admit_threads(9 * GiB, 32), 6u);
+    EXPECT_EQ(ptx::admit_threads(10 * GiB, 32), 8u);
+    EXPECT_EQ(ptx::admit_threads(64 * GiB, 32), 8u);
+    EXPECT_EQ(ptx::admit_threads(64 * GiB, 4), 4u);
     EXPECT_EQ(ptx::admit_threads(64 * GiB, 2), 2u);
-    EXPECT_EQ(ptx::admit_threads(64 * GiB, 0), 4u); // unknown core count: memory decides
+    EXPECT_EQ(ptx::admit_threads(64 * GiB, 0), 8u); // unknown core count: memory decides
     const auto available = ptx::available_host_memory();
     ASSERT_TRUE(available);
     EXPECT_GT(*available, 0u);
@@ -783,6 +787,28 @@ TEST_F(PtxWorkerGpu, IdentityNamesTheDriverFile) {
     EXPECT_EQ(std::ranges::count(device_->driver, '|'), 3) << device_->driver;
 }
 
+TEST_F(PtxWorkerGpu, SchedulesLargestContainerFirst) {
+    auto parser = parser_for(inventory_digest());
+    auto args = identity_args();
+    args.insert(args.begin() + 1, "threads=1");
+    std::vector<float> done_fractions;
+    std::uint32_t last_done = 0;
+    const auto run = ptx::run_child(ptx::kWorkerFlag, args, {{"CUDA_VISIBLE_DEVICES", device_->visible_devices()}},
+                                    parser, {}, [&] {
+                                        if (parser.done > last_done) {
+                                            done_fractions.push_back(parser.fraction());
+                                            last_done = parser.done;
+                                        }
+                                    });
+    EXPECT_EQ(run.status, ptx::ChildRun::Status::Exited) << run.error;
+    EXPECT_EQ(run.exit_code, ptx::WorkerSuccess);
+    EXPECT_TRUE(parser.finish()) << parser.error;
+    ASSERT_GE(done_fractions.size(), 2u);
+    // Under LPT, heavy_kernels.cu runs first and represents the majority of PTX weight.
+    EXPECT_GT(done_fractions.front(), 0.5f);
+    EXPECT_FLOAT_EQ(done_fractions.back(), 1.0f);
+}
+
 TEST_F(PtxWorkerGpu, CancelsAWorkerInsideTheDriverJit) {
     auto parser = parser_for(inventory_digest());
     std::stop_source stop;
@@ -791,10 +817,10 @@ TEST_F(PtxWorkerGpu, CancelsAWorkerInsideTheDriverJit) {
     args.insert(args.begin() + 1, "threads=1");
     const auto run = ptx::run_child(ptx::kWorkerFlag, args, {{"CUDA_VISIBLE_DEVICES", device_->visible_devices()}},
                                     parser, stop.get_token(), [&] {
-                                        // Jobs run smallest first on one thread: the
-                                        // last START is the heavy module.
+                                        // Jobs run largest first (LPT): job 0 is the heavy module.
+                                        // Revision 3 is the first START after HELLO (1) and BEGIN (2).
                                         if (parser.begun && !stop.stop_requested() &&
-                                            parser.done + 1 == parser.jobs) {
+                                            parser.revision >= 3 && parser.done == 0) {
                                             cancelled_at = std::chrono::steady_clock::now();
                                             stop.request_stop();
                                         }

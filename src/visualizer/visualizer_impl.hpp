@@ -339,6 +339,7 @@ namespace lfs::vis {
         friend class VisualizerImplResetTest_AprilTagJobShutdownSettlesPendingRequestWaiter_Test;
         friend class VisualizerImplResetTest_StartupReadinessDefersSceneAndServices_Test;
         friend class VisualizerImplResetTest_ClosingStartupCancelsPreparationBeforeServices_Test;
+        friend class VisualizerImplResetTest_FileAssociationPromptDefersUntilStartupAndSplashFinish_Test;
         friend class VisualizerImplResetTest_DirectSplatLoadRejectsActiveTrainingWithoutConsent_Test;
         friend class VisualizerImplResetTest_DirectSplatLoadWithoutActiveTrainingStillReplacesScene_Test;
         friend class VisualizerImplResetTest_ActiveProjectPreviewWritePreservesEditsAndQueuesSave_Test;

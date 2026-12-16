@@ -371,13 +371,15 @@ namespace lfs::app::ptx {
 
     unsigned admit_threads(const std::uint64_t available_bytes, const unsigned hardware_threads) {
         constexpr std::uint64_t GiB = 1ull << 30;
-        // Measured ptxas peaks: ~2.3 GB for the largest module alone, ~4.7 GB
-        // for four concurrent jobs in one process.
-        const unsigned threads = available_bytes >= 16 * GiB   ? 4u
-                                 : available_bytes >= 12 * GiB ? 3u
-                                 : available_bytes >= 8 * GiB  ? 2u
-                                 : available_bytes >= 3 * GiB  ? 1u
-                                                               : 0u;
+        // Measured post-prune ptxas VmHWM under LPT scheduling:
+        // ~0.8-1.0 GiB (1t), ~1.2-1.6 GiB (2t), ~1.8-2.7 GiB (4t), ~2.1-3.1 GiB (6t), ~2.5-3.3 GiB (8t).
+        // Keep ~2x+ headroom so typical 16-32 GB Windows desktops scale cleanly without thrashing.
+        const unsigned threads = available_bytes >= 10 * GiB  ? 8u
+                                 : available_bytes >= 8 * GiB ? 6u
+                                 : available_bytes >= 5 * GiB ? 4u
+                                 : available_bytes >= 3 * GiB ? 2u
+                                 : available_bytes >= 2 * GiB ? 1u
+                                                              : 0u;
         return hardware_threads == 0 ? threads : std::min(threads, hardware_threads);
     }
 
@@ -946,7 +948,8 @@ namespace lfs::app::ptx {
         auto worker_args = identity;
         worker_args.insert(worker_args.begin() + 1, std::format("threads={}", threads));
         publish({.stage = Stage::Compiling});
-        LOG_INFO("Preparing GPU kernels with {} worker thread{}", threads, threads == 1 ? "" : "s");
+        LOG_INFO("Preparing GPU kernels with {} worker thread{} ({:.1f} GiB host memory available)", threads,
+                 threads == 1 ? "" : "s", static_cast<double>(available) / (1ull << 30));
         const auto run = run_child(kWorkerFlag, worker_args, {visibility}, parser, stop, [&] {
             publish({.fraction = parser.fraction(), .done = parser.done, .total = parser.jobs, .stage = Stage::Compiling});
         });
