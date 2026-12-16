@@ -374,6 +374,15 @@ for options, error in checks:
         assert error in str(exc), exc
     else:
         raise AssertionError("Invalid supersampling export was accepted")
+s.depth_of_field = True
+lf.set_orthographic(True)
+assert lf.get_current_view().orthographic
+try:
+    lf.export_viewport_image({str(rejected)!r}, dof_supersampling=2)
+except ValueError as exc:
+    assert "active depth of field" in str(exc), exc
+else:
+    raise AssertionError("Orthographic supersampling export was accepted")
 """)
     assert not rejected.exists()
 

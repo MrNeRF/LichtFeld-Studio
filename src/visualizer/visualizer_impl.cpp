@@ -3042,9 +3042,8 @@ namespace lfs::vis {
             static_cast<std::uint32_t>(size.y) > properties.limits.maxFramebufferHeight / scale)
             throw std::invalid_argument("Offscreen viewport dimensions exceed the Vulkan limits");
         const glm::ivec2 render_size = size * supersampling;
-        if (supersampling > 1 &&
-            !context->fitsSupersampledCaptureAttachments({static_cast<std::uint32_t>(render_size.x),
-                                                          static_cast<std::uint32_t>(render_size.y)})) {
+        if (!context->fitsOffscreenCaptureAttachments({static_cast<std::uint32_t>(render_size.x),
+                                                       static_cast<std::uint32_t>(render_size.y)})) {
             throw std::invalid_argument(std::format("Offscreen viewport {} × {} exceeds the available Vulkan memory budget",
                                                     render_size.x, render_size.y));
         }
@@ -3133,7 +3132,7 @@ namespace lfs::vis {
                             }
                         }
                         for (const float channel : sum) {
-                            const float light = channel * inverse_samples;
+                            const float light = std::clamp(channel * inverse_samples, 0.0f, 1.0f);
                             const float encoded = light <= 0.0031308f
                                                       ? light * 12.92f
                                                       : 1.055f * std::pow(light, 1.0f / 2.4f) - 0.055f;

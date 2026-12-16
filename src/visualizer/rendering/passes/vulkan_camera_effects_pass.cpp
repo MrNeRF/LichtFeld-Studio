@@ -157,6 +157,7 @@ namespace lfs::vis {
             rect.offset.x < 0 || rect.offset.y < 0 ||
             static_cast<std::uint64_t>(rect.offset.x) + rect.extent.width > frame.extent.width ||
             static_cast<std::uint64_t>(rect.offset.y) + rect.extent.height > frame.extent.height ||
+            dof.render_scale <= 0.0f || !std::isfinite(dof.render_scale) ||
             dof.focus_distance <= 0.0f ||
             !std::isfinite(dof.focus_distance) || !std::isfinite(dof.pupil_radius) ||
             !std::isfinite(dof.focal_length_mm) || dof.pupil_radius <= 0.0f || dof.focal_length_mm <= 0.0f)

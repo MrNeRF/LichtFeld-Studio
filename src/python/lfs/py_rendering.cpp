@@ -1296,7 +1296,19 @@ namespace lfs::python {
                 .ortho_scale_override = viewInfoOrthoScale(view_info),
                 .mode = mode,
             };
-            const auto render = [&request, mode, dof_supersampling]() -> Result<core::Tensor> {
+            const auto validate_supersampling = [](vis::Visualizer& viewer) {
+                const auto* const rendering = viewer.getRenderingManager();
+                const auto* const scene = viewer.getSceneManager();
+                if (rendering && vis::RenderingManager::viewportDepthOfFieldActive(rendering->getSettings(), scene))
+                    return true;
+                if (vis::RenderingManager::viewportDepthOfFieldTrainingBlocked(scene))
+                    throw std::invalid_argument("Depth of field supersampling requires training to finish");
+                throw std::invalid_argument("DoF supersampling requires active depth of field in a supported viewport");
+            };
+            if (dof_supersampling != 1)
+                withFocusViewport(false, validate_supersampling);
+
+            const auto render = [&request, mode, dof_supersampling, &validate_supersampling]() -> Result<core::Tensor> {
                 auto* const viewer = get_visualizer();
                 auto* const rendering_manager = viewer ? viewer->getRenderingManager() : nullptr;
                 auto* const scene_manager = viewer ? viewer->getSceneManager() : nullptr;
@@ -1308,6 +1320,8 @@ namespace lfs::python {
                         .detection = LFS_SOURCE_SITE_CURRENT(),
                     });
                 }
+                if (dof_supersampling != 1)
+                    validate_supersampling(*viewer);
                 if (mode != vis::ExportPostProcessMode::Transparent &&
                     rendering_manager->getSettings().depth_of_field) {
                     try {
@@ -1324,10 +1338,6 @@ namespace lfs::python {
                             .detection = LFS_SOURCE_SITE_CURRENT(),
                         });
                     }
-                }
-                if (dof_supersampling != 1 &&
-                    vis::RenderingManager::viewportDepthOfFieldTrainingBlocked(scene_manager)) {
-                    throw std::invalid_argument("Depth of field supersampling requires training to finish");
                 }
                 if (dof_supersampling != 1)
                     throw std::invalid_argument("DoF supersampling requires active depth of field in a supported viewport");
@@ -1827,9 +1837,9 @@ Args:
     transparent: For PNG only, export straight RGBA from the preview renderer.
     jpeg_quality: JPEG compression quality in [1, 100].
     include_provenance: When true, writes a full Comment stamp on PNG and JPEG; when false, a minimal build stamp is still embedded.
-    dof_supersampling: Integer render scale from 1 to 4. Values above 1 require
-        opaque export with active depth of field in a single viewport and preserve the
-        requested output size.
+    dof_supersampling: Integer render scale from 1 to 4. Values above 1 preserve the
+        requested output size and require an opaque export with active depth of field
+        in a single supported perspective viewport, with no training in progress or paused.
 
 Returns:
     Dict with path, width, height, channels, format, and transparent.

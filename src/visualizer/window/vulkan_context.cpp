@@ -1509,15 +1509,19 @@ namespace lfs::vis {
         return true;
     }
 
-    bool VulkanContext::fitsSupersampledCaptureAttachments(const VkExtent2D extent) const {
+    bool VulkanContext::fitsOffscreenCaptureAttachments(const VkExtent2D extent) const {
+        if (physical_device_ == VK_NULL_HANDLE || allocator_ == VK_NULL_HANDLE)
+            return false;
         VkPhysicalDeviceMemoryProperties memory{};
         vkGetPhysicalDeviceMemoryProperties(physical_device_, &memory);
         std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> budgets{};
         vmaGetHeapBudgets(allocator_, budgets.data());
 
         // Minimum device-local storage for the composed color and its post-process
-        // copy, depth/stencil, and splat color and depth. The actual renderer
-        // still handles allocation failures for scene-dependent scratch.
+        // copy, depth/stencil, and splat color and depth. This is a lower bound:
+        // VkSplat pixel state adds 16 bytes per raster pixel and readback needs
+        // another 4 bytes per capture pixel in host-visible staging. Scratch
+        // depends on the scene and backend; allocation failures are handled there.
         const std::uint64_t depth_bytes = depth_stencil_format_ == VK_FORMAT_D32_SFLOAT_S8_UINT ? 8 : 4;
         const std::uint64_t required = static_cast<std::uint64_t>(extent.width) * extent.height * (16 + depth_bytes);
         bool has_budget = false;

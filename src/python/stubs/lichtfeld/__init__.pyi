@@ -1592,9 +1592,9 @@ def export_viewport_image(path: str, format: str = '', width: int = 0, height: i
         transparent: For PNG only, export straight RGBA from the preview renderer.
         jpeg_quality: JPEG compression quality in [1, 100].
         include_provenance: When true, writes a full Comment stamp on PNG and JPEG; when false, a minimal build stamp is still embedded.
-        dof_supersampling: Integer render scale from 1 to 4. Values above 1 require
-            opaque export with active depth of field in a single viewport and preserve the
-            requested output size.
+        dof_supersampling: Integer render scale from 1 to 4. Values above 1 preserve the
+            requested output size and require an opaque export with active depth of field
+            in a single supported perspective viewport, with no training in progress or paused.
 
     Returns:
         Dict with path, width, height, channels, format, and transparent.

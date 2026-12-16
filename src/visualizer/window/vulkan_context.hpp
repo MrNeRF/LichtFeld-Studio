@@ -310,7 +310,7 @@ namespace lfs::vis {
         [[nodiscard]] LFS_VIS_API bool beginOffscreenFrame(VkExtent2D extent, const VkClearValue& clear_value, Frame& frame);
         void discardOffscreenFrame();
         [[nodiscard]] bool validateOffscreenDepthCapture() const;
-        [[nodiscard]] bool fitsSupersampledCaptureAttachments(VkExtent2D extent) const;
+        [[nodiscard]] bool fitsOffscreenCaptureAttachments(VkExtent2D extent) const;
         // Dynamic rendering must be closed while external-image layout barriers
         // are recorded. These helpers bracket that interop window.
         [[nodiscard]] LFS_VIS_API bool finishActiveRendering(VkCommandBuffer command_buffer);

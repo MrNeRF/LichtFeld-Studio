@@ -4826,7 +4826,7 @@ namespace lfs::vis {
             request.raster_backend =
                 lfs::rendering::normalizeViewerRasterBackend(request.raster_backend, request.gut);
             request.gut = lfs::rendering::isGutBackend(request.raster_backend);
-            // Keep the Gaussian footprint in output pixels when this frame is supersampled.
+            // Scale the raster footprint from the export's reference pixels to render pixels.
             if (context.offscreen_capture)
                 request.frame_view.rasterization_scale = offscreen_rasterization_scale;
             // HiGS preview may use a representative depth for a macro-tile batch.
