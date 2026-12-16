@@ -5146,6 +5146,7 @@ namespace lfs::core {
         pending_selection_resize_ = false;
         transient_transaction_depth_ = 0;
         ++camera_list_generation_;
+        ++camera_training_generation_;
         return staged;
     }
 

@@ -1536,7 +1536,7 @@ namespace lfs::training {
     }
 
     // MetricsEvaluator Implementation
-    MetricsEvaluator::MetricsEvaluator(const lfs::core::param::TrainingParameters& params)
+    MetricsEvaluator::MetricsEvaluator(const lfs::core::param::TrainingParameters& params, const bool defer_reporter)
         : _params(params) {
         if (!params.optimization.enable_eval) {
             return;
@@ -1546,13 +1546,19 @@ namespace lfs::training {
         _psnr_metric = std::make_unique<PSNR>(1.0f);
         _ssim_metric = std::make_unique<SSIM>(true); // apply_valid_padding = true
 
-        // Report files go to the output folder; without one, results are only returned.
-        if (!params.dataset.output_path.empty())
-            _reporter = std::make_unique<MetricsReporter>(params.dataset.output_path,
-                                                          params.optimization.calibration_correction);
+        if (!defer_reporter)
+            ensure_reporter();
     }
 
-    void MetricsEvaluator::write_training_config(const lfs::core::param::TrainingParameters& params) const {
+    void MetricsEvaluator::ensure_reporter() {
+        // Report files go to the output folder; without one, results are only returned.
+        if (!_reporter && is_enabled() && !_params.dataset.output_path.empty())
+            _reporter = std::make_unique<MetricsReporter>(_params.dataset.output_path,
+                                                          _params.optimization.calibration_correction);
+    }
+
+    void MetricsEvaluator::write_training_config(const lfs::core::param::TrainingParameters& params) {
+        ensure_reporter();
         if (_reporter)
             _reporter->write_training_config(params);
     }
@@ -2439,8 +2445,11 @@ namespace lfs::training {
         }
         if (evaluated_images == 0) {
             LOG_WARN("Eval: no images were successfully evaluated at iteration {}", iteration);
-            if (_reporter && source.report_scores)
-                _reporter->write_view_evaluations(result, evaluated_split());
+            if (source.report_scores) {
+                ensure_reporter();
+                if (_reporter)
+                    _reporter->write_view_evaluations(result, evaluated_split());
+            }
             return result;
         }
 
@@ -2459,6 +2468,7 @@ namespace lfs::training {
             .num_gaussians = result.num_gaussians}
             .emit();
 
+        ensure_reporter();
         if (_reporter) {
             _reporter->add_metrics(result);
             _reporter->write_view_evaluations(result, evaluated_split());

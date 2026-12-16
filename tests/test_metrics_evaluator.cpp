@@ -1802,13 +1802,18 @@ TEST(MetricsEvaluatorJson, WritesTheTrainingConfigAndPerImageMetricsNextToTheCsv
     auto params = make_eval_params(tmp / "out");
     params.optimization.eval_steps = {3};
     std::filesystem::create_directories(params.dataset.output_path);
-    MetricsEvaluator evaluator(params);
+    MetricsEvaluator evaluator(params, /*defer_reporter=*/true);
+    EXPECT_FALSE(std::filesystem::exists(params.dataset.output_path / "metrics.csv"));
     EXPECT_TRUE(evaluator.should_evaluate(3, 5));
     EXPECT_TRUE(evaluator.should_evaluate(5, 5));
     EXPECT_FALSE(evaluator.should_evaluate(4, 5));
 
-    evaluator.write_training_config(params);
+    const auto first = evaluator.evaluate(3, splat, dataset, background);
+    ASSERT_TRUE(first.valid);
     const auto out_dir = params.dataset.output_path;
+    EXPECT_TRUE(std::filesystem::exists(out_dir / "metrics.csv"));
+    EXPECT_FALSE(std::filesystem::exists(out_dir / "training_config.json"));
+    evaluator.write_training_config(params);
     const auto read = [](const std::filesystem::path& path) {
         std::ifstream in(path);
         return nlohmann::json::parse(in);
@@ -1819,9 +1824,7 @@ TEST(MetricsEvaluatorJson, WritesTheTrainingConfigAndPerImageMetricsNextToTheCsv
     EXPECT_EQ(config.at("optimization").at("eval_space"), "distorted");
     EXPECT_TRUE(config.contains("dataset"));
 
-    const auto first = evaluator.evaluate(3, splat, dataset, background);
     const auto final_step = evaluator.evaluate(5, splat, dataset, background);
-    ASSERT_TRUE(first.valid);
     ASSERT_TRUE(final_step.valid);
 
     EXPECT_TRUE(std::filesystem::exists(out_dir / "metrics.csv"));
@@ -1843,6 +1846,13 @@ TEST(MetricsEvaluatorJson, WritesTheTrainingConfigAndPerImageMetricsNextToTheCsv
     EXPECT_FLOAT_EQ(far_metrics.at("evaluations")[1].at("psnr").get<float>(), *final_step.views[1].psnr);
     EXPECT_GT(close.at("evaluations")[1].at("psnr").get<float>(),
               far_metrics.at("evaluations")[1].at("psnr").get<float>() + 10.0f);
+
+    auto report_only_params = make_eval_params(tmp / "report_only");
+    std::filesystem::create_directories(report_only_params.dataset.output_path);
+    MetricsEvaluator report_only_evaluator(report_only_params, /*defer_reporter=*/true);
+    EXPECT_FALSE(std::filesystem::exists(report_only_params.dataset.output_path / "metrics.csv"));
+    report_only_evaluator.save_report();
+    EXPECT_TRUE(std::filesystem::exists(report_only_params.dataset.output_path / "metrics_report.txt"));
 
     std::filesystem::remove_all(tmp);
 }

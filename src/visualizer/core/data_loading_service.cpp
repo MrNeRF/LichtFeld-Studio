@@ -23,6 +23,7 @@
 #include <format>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace lfs::vis {
@@ -63,12 +64,21 @@ namespace lfs::vis {
         }
     } // namespace
 
+    struct DataLoadingService::StartupCheckpoint {
+        std::filesystem::path path;
+        JobHandle handle;
+        std::optional<SceneManager::PreparedTrainingCheckpoint> prepared;
+        std::jthread worker;
+    };
+
     DataLoadingService::DataLoadingService(SceneManager* scene_manager)
         : scene_manager_(scene_manager) {
         setupEventHandlers();
     }
 
-    DataLoadingService::~DataLoadingService() = default;
+    DataLoadingService::~DataLoadingService() {
+        discardStartupCheckpoint();
+    }
 
     void DataLoadingService::setupEventHandlers() {
         using namespace lfs::core::events;
@@ -649,30 +659,131 @@ namespace lfs::vis {
         const std::filesystem::path& dataset_path,
         const std::filesystem::path& output_path) {
         LOG_TIMER("LoadCheckpointForTraining");
+        if (!scene_manager_->canClearScene())
+            return std::unexpected("Cannot replace the scene until training has stopped.");
         try {
-            // Load checkpoint params first to preserve init_path and other settings
-            auto checkpoint_params_result = lfs::core::load_checkpoint_params(checkpoint_path);
-            lfs::core::param::TrainingParameters params;
-            if (checkpoint_params_result) {
-                params = *checkpoint_params_result;
-            }
-            params.no_download = params_.no_download;
-            // Override dataset/output paths if provided by user
-            if (!dataset_path.empty()) {
-                params.dataset.data_path = dataset_path;
-            }
-            if (!output_path.empty()) {
-                params.dataset.output_path = output_path;
-            }
-            // Update our stored params so getParameters() returns checkpoint params
-            params_ = params;
-            scene_manager_->loadCheckpointForTraining(checkpoint_path, params);
+            lfs::core::param::TrainingParameters overrides;
+            overrides.dataset.data_path = dataset_path;
+            overrides.dataset.output_path = output_path;
+            overrides.no_download = params_.no_download;
+            params_ = scene_manager_->loadCheckpointForTraining(checkpoint_path, overrides);
             return {};
         } catch (const std::exception& e) {
-            const std::string error = std::format("Checkpoint load failed: {}", e.what());
-            LOG_ERROR("{}", error);
-            return std::unexpected(error);
+            return std::unexpected(std::format("Checkpoint load failed: {}", e.what()));
         }
+    }
+
+    void DataLoadingService::startStartupCheckpoint(const std::filesystem::path& path) {
+        if (!viewer_ || startup_checkpoint_)
+            throw std::logic_error("Startup checkpoint restore is unavailable");
+
+        lfs::core::param::TrainingParameters overrides;
+        overrides.dataset.data_path = params_.dataset.data_path;
+        overrides.dataset.output_path = params_.dataset.output_path;
+        overrides.no_download = params_.no_download;
+        auto stage = core::Scene::createRestoreStage(scene_manager_->getScene());
+        auto job = std::make_unique<StartupCheckpoint>();
+        job->path = path;
+        auto& jobs = viewer_->jobs();
+        const auto handle = jobs.init(JobType::StartupCheckpointRestore);
+        if (!handle)
+            throw std::logic_error("Startup checkpoint restore is already active");
+        job->handle = *handle;
+
+        try {
+            job->worker = std::jthread(
+                [job = job.get(), viewer = viewer_, overrides = std::move(overrides),
+                 stage = std::move(stage)](const std::stop_token stop) mutable {
+                    auto& jobs = viewer->jobs();
+                    jobs.work(job->handle);
+                    std::string error;
+                    try {
+                        job->prepared.emplace(SceneManager::prepareTrainingCheckpoint(
+                            std::move(stage), job->path, overrides, stop));
+                    } catch (const std::exception& e) {
+                        error = e.what();
+                        LOG_DEBUG("Startup checkpoint restore stopped: {}", error);
+                    } catch (...) {
+                        error = "Unknown startup checkpoint restore failure";
+                        LOG_ERROR("{}", error);
+                    }
+                    // Store the result before the registry publishes CompletionPending.
+                    jobs.finishWork(job->handle, stop.stop_requested(), std::move(error));
+                    WindowManager::wakeEventLoop();
+                });
+        } catch (const std::exception& e) {
+            jobs.failed(job->handle, e.what());
+            jobs.free(job->handle);
+            LOG_ERROR("Could not start checkpoint restore: {}", e.what());
+            throw;
+        }
+        startup_checkpoint_ = std::move(job);
+    }
+
+    std::optional<lfs::Status> DataLoadingService::pollStartupCheckpoint(const bool session_empty) {
+        if (!startup_checkpoint_)
+            return std::nullopt;
+        auto& jobs = viewer_->jobs();
+        const auto state = jobs.update(startup_checkpoint_->handle);
+        if (!state || state->status != JobStatus::CompletionPending)
+            return std::nullopt;
+
+        auto job = std::move(startup_checkpoint_);
+        job->worker.join();
+        const auto fail = [&](const lfs::ErrorCode code, const std::string& detail) {
+            jobs.failed(job->handle, detail);
+            jobs.free(job->handle);
+            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                .code = code,
+                .detail = detail,
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
+        };
+
+        if (state->worker_canceled) {
+            jobs.canceled(job->handle);
+            jobs.free(job->handle);
+            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::Cancelled,
+                .detail = "Startup checkpoint restore canceled",
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
+        }
+        if (!job->prepared)
+            return fail(lfs::ErrorCode::Internal, state->error);
+        if (!session_empty)
+            return fail(lfs::ErrorCode::FailedPrecondition, "Project changed before the startup checkpoint was ready");
+
+        try {
+            auto effective = job->prepared->params;
+            scene_manager_->commitTrainingCheckpoint(job->path, std::move(*job->prepared));
+            params_ = std::move(effective);
+            jobs.completed(job->handle);
+            jobs.free(job->handle);
+            return lfs::Status{};
+        } catch (const std::exception& e) {
+            LOG_ERROR("Could not commit startup checkpoint: {}", e.what());
+            return fail(lfs::ErrorCode::Internal, e.what());
+        }
+    }
+
+    void DataLoadingService::cancelStartupCheckpoint() {
+        if (!startup_checkpoint_)
+            return;
+        viewer_->jobs().requestCancel(startup_checkpoint_->handle);
+        startup_checkpoint_->worker.request_stop();
+    }
+
+    void DataLoadingService::discardStartupCheckpoint() {
+        if (!startup_checkpoint_)
+            return;
+        auto job = std::move(startup_checkpoint_);
+        auto& jobs = viewer_->jobs();
+        jobs.requestCancel(job->handle);
+        job->worker.request_stop();
+        job->worker.join();
+        jobs.canceled(job->handle);
+        jobs.free(job->handle);
     }
 
 } // namespace lfs::vis

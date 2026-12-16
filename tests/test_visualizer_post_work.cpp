@@ -5,6 +5,7 @@
 #include <SDL3/SDL.h>
 
 #include "core/checkpoint_format.hpp"
+#include "core/cuda/memory_arena.hpp"
 #include "core/error_bus.hpp"
 #include "core/event_bridge/control_boundary.hpp"
 #include "core/event_bridge/event_bridge.hpp"
@@ -9283,6 +9284,88 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         }));
         EXPECT_FALSE(tasks.hasPendingMainThreadCompletions());
         EXPECT_TRUE(viewer.getScene().getNodes().empty());
+    }
+
+    TEST_F(VisualizerImplResetTest, StartupCheckpointCanRestartAfterCancellationAndFailure) {
+        VisualizerImpl viewer(projectOptions());
+        auto& loader = *viewer.getDataLoader();
+        const auto missing = temporary_.path / "missing.ckpt";
+
+        loader.startStartupCheckpoint(missing);
+        loader.discardStartupCheckpoint();
+        EXPECT_FALSE(loader.pollStartupCheckpoint(true));
+
+        loader.startStartupCheckpoint(missing);
+        std::optional<lfs::Status> result;
+        ASSERT_TRUE(waitUntil([&] {
+            if (!result)
+                result = loader.pollStartupCheckpoint(true);
+            return result.has_value();
+        }));
+        EXPECT_FALSE(result->has_value());
+        EXPECT_TRUE(viewer.getScene().getNodes().empty());
+        EXPECT_FALSE(loader.pollStartupCheckpoint(true));
+    }
+
+    TEST_F(VisualizerImplResetTest, StartupCheckpointPublishesOnlyIntoTheOriginalEmptySession) {
+        if (!cuda_device_available()) {
+            GTEST_SKIP() << "CUDA device unavailable";
+        }
+        const auto dataset = temporary_.path / "dataset";
+        write_minimal_transforms_dataset(dataset);
+        const auto checkpoint = temporary_.path / "startup.resume";
+        const auto payload = make_training_autosave_checkpoint_payload(core::generate_uuid_v4(), dataset);
+        std::vector<std::byte> bytes(payload.size());
+        ASSERT_TRUE(payload.read_at(0, bytes));
+        lfs::test::licht::write_file_bytes(checkpoint, bytes);
+
+        VisualizerImpl viewer(projectOptions());
+        ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
+        core::param::TrainingParameters params;
+        params.no_download = true;
+        params.dataset.output_path = temporary_.path / "output";
+        viewer.setParameters(params);
+        auto& loader = *viewer.getDataLoader();
+        auto& scene = viewer.getScene();
+        const auto poll = [&](const bool session_empty) {
+            std::optional<lfs::Status> result;
+            EXPECT_TRUE(waitUntil([&] {
+                if (!result)
+                    result = loader.pollStartupCheckpoint(session_empty);
+                return result.has_value();
+            },
+                                  std::chrono::seconds(90)));
+            return result;
+        };
+
+        loader.startStartupCheckpoint(checkpoint);
+        const auto existing = scene.addGroup("Project opened during restore");
+        ASSERT_NE(existing, core::NULL_NODE);
+        const auto previous_headroom = core::measured_frame_headroom_bytes();
+        constexpr size_t reserved_headroom = 64 * 1024 * 1024;
+        core::set_measured_frame_headroom_bytes(reserved_headroom);
+        const auto rejected = poll(false);
+        const auto retained_headroom = core::measured_frame_headroom_bytes();
+        core::set_measured_frame_headroom_bytes(previous_headroom);
+        EXPECT_EQ(retained_headroom, reserved_headroom);
+        ASSERT_TRUE(rejected.has_value());
+        ASSERT_FALSE(*rejected);
+        EXPECT_EQ(rejected->error().code(), lfs::ErrorCode::FailedPrecondition);
+        EXPECT_NE(scene.getNodeById(existing), nullptr);
+        EXPECT_EQ(viewer.getTrainer(), nullptr);
+
+        ASSERT_TRUE(viewer.getSceneManager()->clear());
+        const auto render_before = scene.renderGeneration();
+        const auto cameras_before = scene.cameraTrainingGeneration();
+        loader.startStartupCheckpoint(checkpoint);
+        const auto committed = poll(true);
+        ASSERT_TRUE(committed.has_value());
+        ASSERT_TRUE(*committed) << lfs::format_for_developer(committed->error());
+        ASSERT_NE(viewer.getTrainer(), nullptr);
+        EXPECT_EQ(viewer.getTrainer()->get_current_iteration(), 11);
+        EXPECT_NE(scene.getTrainingModel(), nullptr);
+        EXPECT_GT(scene.renderGeneration(), render_before);
+        EXPECT_GT(scene.cameraTrainingGeneration(), cameras_before);
     }
 
     TEST_F(VisualizerImplResetTest, FailedProjectOpenPreservesQueuedDrop) {

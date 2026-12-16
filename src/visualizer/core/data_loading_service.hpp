@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "core/error.hpp"
 #include "core/events.hpp"
 #include "core/export.hpp"
 #include "core/parameters.hpp"
@@ -54,10 +55,16 @@ namespace lfs::vis {
             const std::filesystem::path& checkpoint_path,
             const std::filesystem::path& dataset_path = {},
             const std::filesystem::path& output_path = {});
+        void startStartupCheckpoint(const std::filesystem::path& checkpoint_path);
+        std::optional<lfs::Status> pollStartupCheckpoint(bool session_empty);
+        void cancelStartupCheckpoint();
+        void discardStartupCheckpoint();
         void addSplatFileToScene(const std::filesystem::path& path);
         [[nodiscard]] bool clearScene();
 
     private:
+        struct StartupCheckpoint;
+        std::unique_ptr<StartupCheckpoint> startup_checkpoint_;
         void setupEventHandlers();
         void handleLoadFileCommand(const lfs::core::events::cmd::LoadFile& cmd);
         void startLoadFileCommand(const lfs::core::events::cmd::LoadFile& cmd);

@@ -1542,7 +1542,7 @@ namespace lfs::training {
         last_morton_size_ = 0;
         last_morton_iter_ = 0;
         setCameraLossHeatmap(nullptr);
-        lfs::core::SizeBucketedPool::instance().set_training_active(false);
+        releaseInitializationGlobals();
 
         LOG_DEBUG("Trainer cleanup complete");
     }
@@ -3648,7 +3648,6 @@ namespace lfs::training {
             nvtxNameCudaStreamA(callback_stream_, "lfs.train.callback");
             nvtxNameCudaStreamA(metrics_stream_, "lfs.metrics");
             createSyncPrimitives();
-            PerfBenchCollector::instance().set_timing_stream(training_stream_);
         } catch (...) {
             // A C++ destructor is not invoked when its constructor throws.
             // Roll back every member handle published by this transaction.
@@ -4563,10 +4562,83 @@ namespace lfs::training {
         }
     } // namespace
 
+    void Trainer::adoptRestoredScene(lfs::core::Scene& scene) {
+        assert(scene_ && scene.getTrainingModel() == &strategy_->get_model());
+        scene_->setLiveModelMutex(nullptr);
+        scene_ = &scene;
+        scene_->setLiveModelMutex(&render_mutex_);
+        staged_initialization_ = false;
+        activateInitializationGlobals();
+        configureTrainingImageCache();
+    }
+
+    void Trainer::activateInitializationGlobals() {
+        lfs::core::SizeBucketedPool::instance().set_training_active(true);
+        owns_training_pool_budget_ = true;
+        PerfBenchCollector::configure(params_.optimization.perf_bench,
+                                      params_.optimization.perf_bench_warmup);
+        PerfBenchCollector::instance().set_timing_stream(training_stream_);
+    }
+
+    void Trainer::configureTrainingImageCache() {
+        auto& cache_loader = lfs::io::CacheLoader::getInstance(
+            params_.dataset.loading_params.use_cpu_memory);
+        cache_loader.update_cache_params(
+            params_.dataset.loading_params.use_cpu_memory,
+            train_dataset_size_,
+            params_.dataset.loading_params.min_cpu_free_GB,
+            params_.dataset.loading_params.min_cpu_free_memory_ratio,
+            params_.dataset.loading_params.print_cache_status,
+            params_.dataset.loading_params.print_status_freq_num);
+    }
+
+    void Trainer::releaseInitializationGlobals() {
+        if (owns_training_pool_budget_) {
+            lfs::core::SizeBucketedPool::instance().set_training_active(false);
+            owns_training_pool_budget_ = false;
+        }
+    }
+
+    void Trainer::publishInitialTrainingState(const bool reporting_best_effort) {
+        if (evaluator_->is_enabled()) {
+            try {
+                evaluator_->write_training_config(params_);
+            } catch (const std::exception& e) {
+                if (!reporting_best_effort)
+                    throw;
+                LOG_WARN("Checkpoint restored, but writing its training config failed: {}", e.what());
+            }
+            std::string unreachable;
+            for (const size_t step : lfs::training::unreachable_eval_steps(
+                     params_.optimization.eval_steps, static_cast<size_t>(get_total_iterations())))
+                unreachable += (unreachable.empty() ? "" : ", ") + lfs::core::format_count(step);
+            if (!unreachable.empty()) {
+                LOG_WARN("Evaluation steps beyond the last iteration {} never run: {}",
+                         lfs::core::format_count(get_total_iterations()), unreachable);
+            }
+        }
+
+        // Expose initial snapshot for Python control (iteration 0)
+        {
+            lfs::training::HookContext ctx{
+                .iteration = current_iteration_.load(),
+                .loss = current_loss_.load(),
+                .num_gaussians = strategy_ ? reported_gaussian_count(strategy_->get_model()) : 0,
+                .is_refining = strategy_ ? strategy_->is_refining(current_iteration_.load()) : false,
+                .trainer = this};
+            lfs::training::CommandCenter::instance().set_phase(lfs::training::TrainingPhase::SafeControl);
+            lfs::training::CommandCenter::instance().update_snapshot(
+                ctx, get_total_iterations(), is_paused_.load(), is_running_.load(), stop_requested_.load(),
+                lfs::training::TrainingPhase::SafeControl);
+        }
+    }
+
     std::expected<void, std::string> Trainer::initialize(
         const lfs::core::param::TrainingParameters& params,
         std::vector<std::shared_ptr<core::Camera>> capture_cameras,
-        std::optional<TemporalInitialization> temporal) {
+        std::optional<TemporalInitialization> temporal,
+        const bool defer_initial_publication) {
+        staged_initialization_ = defer_initial_publication;
         if (temporal && !params.temporal_training)
             return std::unexpected("Temporal initialization requires temporal training mode");
         if (const auto validation_error = params.validate(); !validation_error.empty()) {
@@ -4599,10 +4671,6 @@ namespace lfs::training {
 
         LOG_INFO("Initializing trainer with {} iterations", params.optimization.iterations);
 
-        // Engage the tight training bucket-cache budget in both CLI and GUI
-        // before strategy/optimizer allocations commit long-lived tensors.
-        lfs::core::SizeBucketedPool::instance().set_training_active(true);
-
         try {
             params_ = with_colors_only(params);
             params_.optimization.bg_modulation =
@@ -4612,10 +4680,9 @@ namespace lfs::training {
                          params_.optimization.ppisp_warmup_steps, params_.optimization.exposure_correction_grid_start_iter);
             depth_anchor_seed_.reset();
 
-            // Wire CLI instruments (replaces former env flags).
-            PerfBenchCollector::configure(
-                params_.optimization.perf_bench,
-                params_.optimization.perf_bench_warmup);
+            // A staged startup trainer does not yet own process-wide training state.
+            if (!defer_initial_publication)
+                activateInitializationGlobals();
 
             if (params_.optimization.enable_sparsity) {
                 const size_t stop_refine_limit = static_cast<size_t>(std::max(0, get_regular_iterations()));
@@ -4977,27 +5044,24 @@ namespace lfs::training {
                 background_ = background_.to(lfs::core::Device::CUDA);
             }
 
-            // Initialize image cache loader before any code path that calls getInstance()
-            auto& cache_loader = lfs::io::CacheLoader::getInstance(
-                params_.dataset.loading_params.use_cpu_memory);
-            cache_loader.update_cache_params(
-                params_.dataset.loading_params.use_cpu_memory,
-                train_dataset_size_,
-                params_.dataset.loading_params.min_cpu_free_GB,
-                params_.dataset.loading_params.min_cpu_free_memory_ratio,
-                params_.dataset.loading_params.print_cache_status,
-                params_.dataset.loading_params.print_status_freq_num);
+            if (!defer_initial_publication)
+                configureTrainingImageCache();
+
+            const auto load_background_image = [defer_initial_publication](const auto& path, const lfs::io::LoadParams& load_params) {
+                return defer_initial_publication
+                           ? lfs::io::load_rgb_image_cpu_decoded(path, load_params)
+                           : lfs::io::CacheLoader::getInstance().load_cached_image(path, load_params);
+            };
 
             // Load background image if specified
             if (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Image &&
                 !params_.optimization.bg_image_path.empty()) {
                 try {
-                    auto& loader = lfs::io::CacheLoader::getInstance();
                     lfs::io::LoadParams load_params{
                         .resize_factor = 1,
                         .max_width = 0, // No max width limit
                         .cuda_stream = nullptr};
-                    bg_image_base_ = loader.load_cached_image(params_.optimization.bg_image_path, load_params);
+                    bg_image_base_ = load_background_image(params_.optimization.bg_image_path, load_params);
                     if (bg_image_base_.device() != lfs::core::Device::CUDA) {
                         bg_image_base_ = bg_image_base_.to(lfs::core::Device::CUDA);
                     }
@@ -5030,7 +5094,7 @@ namespace lfs::training {
             // Initialize the evaluator - it handles all metrics internally
             if (params_.optimization.eval_green_infill && !lfs::core::param::eval_green_infill_mesh(params_.optimization))
                 return std::unexpected(std::string(lfs::core::param::kEvalGreenInfillNeedsMesh));
-            evaluator_ = std::make_unique<lfs::training::MetricsEvaluator>(params_);
+            evaluator_ = std::make_unique<lfs::training::MetricsEvaluator>(params_, defer_initial_publication);
             if (lpips_weights_preparer_)
                 evaluator_->set_lpips_weights_preparer(lpips_weights_preparer_);
             const glm::vec3 origin = scene_ ? scene_->getTrainingDataOrigin() : glm::vec3{0.0f};
@@ -5116,9 +5180,8 @@ namespace lfs::training {
                                 params_.optimization.bg_image_path)));
                     }
                     try {
-                        auto& loader = lfs::io::CacheLoader::getInstance();
                         lfs::io::LoadParams load_params{.resize_factor = 1, .max_width = 0, .cuda_stream = nullptr};
-                        bg_image_base_ = loader.load_cached_image(params_.optimization.bg_image_path, load_params);
+                        bg_image_base_ = load_background_image(params_.optimization.bg_image_path, load_params);
                         if (bg_image_base_.device() != lfs::core::Device::CUDA) {
                             bg_image_base_ = bg_image_base_.to(lfs::core::Device::CUDA);
                         }
@@ -5150,31 +5213,8 @@ namespace lfs::training {
             if (current_iteration_ > 0) {
                 LOG_INFO("Starting from iteration: {}", current_iteration_.load());
             }
-            if (evaluator_->is_enabled()) {
-                evaluator_->write_training_config(params_);
-                std::string unreachable;
-                for (const size_t step : lfs::training::unreachable_eval_steps(
-                         params_.optimization.eval_steps, static_cast<size_t>(get_total_iterations())))
-                    unreachable += (unreachable.empty() ? "" : ", ") + lfs::core::format_count(step);
-                if (!unreachable.empty()) {
-                    LOG_WARN("Evaluation steps beyond the last iteration {} never run: {}",
-                             lfs::core::format_count(get_total_iterations()), unreachable);
-                }
-            }
-
-            // Expose initial snapshot for Python control (iteration 0)
-            {
-                lfs::training::HookContext ctx{
-                    .iteration = current_iteration_.load(),
-                    .loss = current_loss_.load(),
-                    .num_gaussians = strategy_ ? reported_gaussian_count(strategy_->get_model()) : 0,
-                    .is_refining = strategy_ ? strategy_->is_refining(current_iteration_.load()) : false,
-                    .trainer = this};
-                lfs::training::CommandCenter::instance().set_phase(lfs::training::TrainingPhase::SafeControl);
-                lfs::training::CommandCenter::instance().update_snapshot(
-                    ctx, get_total_iterations(), is_paused_.load(), is_running_.load(), stop_requested_.load(),
-                    lfs::training::TrainingPhase::SafeControl);
-            }
+            if (!defer_initial_publication)
+                publishInitialTrainingState();
 
             // Execute configured Python scripts to register iteration callbacks
             if (!python_scripts_.empty()) {
@@ -5291,8 +5331,9 @@ namespace lfs::training {
     Trainer::~Trainer() {
         shutdown();
         // The step measurement must not outlive the training that made it.
-        lfs::core::set_measured_frame_headroom_bytes(0);
-        lfs::core::SizeBucketedPool::instance().set_training_active(false);
+        if (!staged_initialization_)
+            lfs::core::set_measured_frame_headroom_bytes(0);
+        releaseInitializationGlobals();
     }
 
     void Trainer::prewarm_image_decoders() {
@@ -5592,7 +5633,8 @@ namespace lfs::training {
         }
         stop_requested_ = true;
 
-        lfs::core::image_io::wait_for_pending_saves();
+        if (!staged_initialization_)
+            lfs::core::image_io::wait_for_pending_saves();
 
         if (callback_stream_) {
             LFS_CUDA_LOG_TEARDOWN(cudaStreamSynchronize(callback_stream_), callback_stream_,
@@ -5715,7 +5757,7 @@ namespace lfs::training {
             training_stream_ = nullptr;
         }
 
-        if (!exiting_headless) {
+        if (!exiting_headless && !staged_initialization_) {
             // Never let a
             // poisoned CUDA context turn arena full_reset into std::terminate.
             try {

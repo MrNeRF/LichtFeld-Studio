@@ -31,6 +31,7 @@ namespace lfs::vis {
         AprilTagScan,
         AssistedMask,
         ModelCache,
+        StartupCheckpointRestore,
     };
 
     enum class JobStatus : std::uint8_t {
