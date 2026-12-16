@@ -660,6 +660,21 @@ namespace lfs::slam {
         return lens < impl_->frame_times.size() ? impl_->frame_times[lens] : kEmpty;
     }
 
+    std::span<const double> CaptureSource::panoramaFrameTimes(const std::filesystem::path& path,
+                                                              const int stream_index) const {
+        if (!impl_->exact_video_times || impl_->clips.size() != 1)
+            return {};
+        const auto& clip = impl_->clips.front();
+        if (clip.stream_indices.size() != 1 || clip.stream_indices.front() != stream_index)
+            return {};
+        const auto cached = impl_->video_probes.find(clip.path);
+        std::error_code ec;
+        if (cached == impl_->video_probes.end() || !core::native_fs::equivalent(path, clip.path, ec) ||
+            Impl::videoStamp(path) != std::optional{cached->second->stamp})
+            return {};
+        return frameTimes();
+    }
+
     size_t CaptureSource::nearestFrame(const size_t lens, const double time_s) const noexcept {
         return io::nearestCaptureFrame(frameTimes(lens), time_s);
     }

@@ -599,6 +599,55 @@ TEST(ImageSequenceAndMasks, DualSequenceDiscoveryAndStaticMaskReuse) {
     EXPECT_EQ(f0.cameras[1].mask.data_ptr(), f1.cameras[1].mask.data_ptr());
 }
 
+TEST(RigVideo, PanoramaVfrPreservesFrameSelectionAtExclusionBoundary) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA is required by SLAM";
+    // Generated from FFmpeg testsrc2 (320x160 at 60 fps), four frames with
+    // setpts=if(eq(N,3),18,N), passthrough timestamps, H.264 with no B frames.
+    const auto path = std::filesystem::path(__FILE__).parent_path() / "fixtures" / "panorama-vfr.mp4";
+    const auto capture = CaptureSource::openEquirectangular(path);
+    const auto& times = capture->frameTimes();
+    ASSERT_EQ(times.size(), 4u);
+    EXPECT_NEAR(times[0], 0.0, 1e-6);
+    EXPECT_NEAR(times[1], 1.0 / 60.0, 1e-6);
+    EXPECT_NEAR(times[2], 2.0 / 60.0, 1e-6);
+    EXPECT_NEAR(times[3], 0.3, 1e-6);
+
+    Options opts;
+    opts.video = path;
+    opts.assume_equirectangular = true;
+    opts.processing_width = 640;
+    opts.target_fps = 60.0;
+    opts.realtime = false;
+    opts.no_dense = true;
+    Session session;
+    const auto run = [&] {
+        session.start(opts);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        auto state = session.snapshot();
+        while (state->running && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            state = session.snapshot();
+        }
+        session.stop();
+        return state;
+    };
+    const auto all = run();
+    ASSERT_EQ(all->phase, SlamPhase::Finished) << all->error;
+    EXPECT_EQ(all->frames, 4u);
+
+    opts.capture_source = capture;
+    opts.range.in_time = times[2];
+    opts.range.out_time = times[2] + 0.004;
+    opts.range.excluded_spans = {{times[2] + 0.0005, times[2] + 0.002}};
+    ASSERT_EQ(capture->selectFrames(opts.range), (std::vector<size_t>{2}));
+    const auto subset = run();
+    ASSERT_EQ(subset->phase, SlamPhase::Finished) << subset->error;
+    EXPECT_EQ(subset->frames, 1u);
+    EXPECT_NEAR(subset->timestamp, times[2], 1e-6);
+}
+
 TEST(RigVideo, PackedMp4DecodesAndSeeksBothLensesTogether) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
@@ -675,6 +724,7 @@ TEST(RigVideo, PackedMp4DecodesAndSeeksBothLensesTogether) {
             panorama.cameras.push_back(face);
             face.id = 2;
             face.lens_index = 1;
+            face.image_path = face.source_image_path; // Provisional image alone cannot complete the export.
             face.source_image_path.clear();
             panorama.cameras.push_back(face);
 

@@ -739,6 +739,10 @@ namespace lfs::slam {
                 throw std::bad_alloc();
             if (video_stream < 0 || static_cast<unsigned>(video_stream) >= raw->nb_streams)
                 throw fail();
+            for (unsigned i = 0; i < raw->nb_streams; ++i) {
+                if (i != static_cast<unsigned>(video_stream))
+                    raw->streams[i]->discard = AVDISCARD_ALL;
+            }
             const auto* stream = raw->streams[video_stream];
             if (stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO || stream->time_base.num <= 0 ||
                 stream->time_base.den <= 0)
@@ -772,7 +776,8 @@ namespace lfs::slam {
         const nlohmann::json& report,
         const std::vector<std::filesystem::path>& clip_paths,
         const double fallback_fps,
-        const std::stop_token stop) {
+        const std::stop_token stop,
+        const std::span<const double> panorama_frame_times) {
         std::vector<ClipTimelineEntry> entries;
         entries.reserve(clip_paths.size());
         const double safe_fallback_fps = (std::isfinite(fallback_fps) && fallback_fps > 0.0) ? fallback_fps : 30.0;
@@ -821,7 +826,10 @@ namespace lfs::slam {
             if (report.value("equirectangular_tracking", false)) {
                 if (entry.stream_indices.size() != 1)
                     throw std::runtime_error(LOC("capture.err_panorama_timeline"));
-                entry.frame_times = readPanoramaFrameTimes(entry.path, entry.stream_indices.front(), stop);
+                if (panorama_frame_times.empty())
+                    entry.frame_times = readPanoramaFrameTimes(entry.path, entry.stream_indices.front(), stop);
+                else
+                    entry.frame_times.assign(panorama_frame_times.begin(), panorama_frame_times.end());
                 clip_frames = entry.frame_times.size();
                 clip_dur = std::max(clip_dur, entry.frame_times.back());
             }

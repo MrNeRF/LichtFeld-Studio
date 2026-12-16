@@ -22,6 +22,7 @@
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 #include <slam/capture_mask.hpp>
+#include <slam/capture_source.hpp>
 #include <slam/session.hpp>
 
 namespace lfs::python {
@@ -321,7 +322,8 @@ namespace lfs::python {
                    const std::string& work_directory,
                    const std::string& packed_fisheye_layout,
                    const bool reverse_packed_lenses,
-                   const bool assume_equirectangular) {
+                   const bool assume_equirectangular,
+                   std::shared_ptr<slam::CaptureSource> capture_source) {
                     if (!std::isfinite(final_sparse_ba_budget_seconds) || final_sparse_ba_budget_seconds < 0)
                         throw std::invalid_argument(
                             "final_sparse_ba_budget_seconds must be finite and nonnegative (0 disables final sparse BA)");
@@ -414,6 +416,7 @@ namespace lfs::python {
                     options.assume_equirectangular = assume_equirectangular;
                     if (!packed_fisheye_layout.empty())
                         options.packed_fisheye = slam::packedFisheyeFromString(packed_fisheye_layout, reverse_packed_lenses);
+                    options.capture_source = std::move(capture_source);
                     options.capture_masks = std::move(capture_masks);
                     options.on_update = [] { request_redraw(); };
 
@@ -482,7 +485,8 @@ namespace lfs::python {
                 nb::arg("work_directory") = "",
                 nb::arg("packed_fisheye_layout") = "",
                 nb::arg("reverse_packed_lenses") = false,
-                nb::arg("assume_equirectangular") = false)
+                nb::arg("assume_equirectangular") = false,
+                nb::arg("capture_source") = nullptr)
             .def("gravity_alignment", [](const slam::Session& session) {
                 const auto snapshot = session.snapshot();
                 const auto& g = snapshot->gravity_alignment;
