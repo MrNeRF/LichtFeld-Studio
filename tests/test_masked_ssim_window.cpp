@@ -510,3 +510,60 @@ TEST_F(MaskedSSIMWindowTest, DISABLED_LossBenchmark) {
         }
     }
 }
+
+TEST_F(MaskedSSIMWindowTest, ConstantBordersAndContextOnlyNeighbours) {
+    const auto a = Tensor::full({3, H, W}, .5f, Device::CUDA);
+    const auto b = Tensor::full({3, H, W}, .6f, Device::CUDA);
+    const auto valid = Tensor::ones({H, W}, Device::CUDA);
+    LossWorkspaceArena border_arena;
+    const auto border = blur_tolerant_loss(a, {}, b, valid, 1.f, 0.f, border_arena, 3.f * P, valid);
+    EXPECT_NEAR(border.loss.item<float>(), 1.f - .6001f / .6101f, 2.e-4f);
+    std::vector<float> weights(P);
+    weights[W * 12 + 12] = 1;
+    const auto centers = Tensor::from_vector(weights, {H, W}, Device::CUDA);
+    auto signal = std::vector<float>(3 * P, .5f);
+    signal[W * 12 + 13] = .8f;
+    const auto image = Tensor::from_vector(signal, {3, H, W}, Device::CUDA);
+    for (float sigma : {0.f, .65f}) {
+        LossWorkspaceArena arena;
+        const auto result = blur_tolerant_loss(image, {}, a, centers, 1.f, sigma, arena, 3.f, valid);
+        const float loss = result.loss.item<float>();
+        const auto grad = result.grad_corrected.to_vector();
+        EXPECT_GT(loss, .01f);
+        const auto doubled = blur_tolerant_loss(image, {}, a, centers, 1.f, sigma, arena, 3.f, valid * 2.f);
+        EXPECT_NEAR(doubled.grad_corrected.to_vector()[W * 12 + 13], grad[W * 12 + 13], 1.e-4f);
+        const auto sparse = blur_tolerant_loss(image, {}, a, centers * 64.f, 1.f, sigma, arena, 3.f, centers);
+        for (float g : sparse.grad_corrected.to_vector())
+            ASSERT_TRUE(std::isfinite(g));
+        EXPECT_GT(std::abs(grad[W * 12 + 13]), 1.e-4f);
+        const auto scaled = blur_tolerant_loss(image, {}, a, centers * 2.f, 1.f, sigma, arena, 3.f, valid);
+        EXPECT_NEAR(scaled.loss.item<float>(), 2 * loss, 1.e-6f);
+        EXPECT_NEAR(scaled.grad_corrected.to_vector()[W * 12 + 13], 2 * grad[W * 12 + 13], 1.e-4f);
+    }
+}
+
+TEST_F(MaskedSSIMWindowTest, FractionalSupportGradientWithIndependentCenters) {
+    std::vector<float> x(3 * P), y(3 * P), v(P), w(P), direction(3 * P);
+    for (int i = 0; i < 3 * P; ++i) {
+        x[i] = .5f + .25f * std::sin(.31f * i);
+        y[i] = .5f + .25f * std::cos(.23f * i);
+        direction[i] = .25f * std::cos(.23f * i);
+        if (i < P) {
+            v[i] = i % 5 ? .4f * (1 + i % 7) : 0.f;
+            w[i] = i % 3 ? v[i] * 1.7f : 0.f;
+        }
+    }
+    const auto input = Tensor::from_vector(x, {3, H, W}, Device::CUDA);
+    const auto target = Tensor::from_vector(y, {3, H, W}, Device::CUDA);
+    const auto delta = Tensor::from_vector(direction, {3, H, W}, Device::CUDA);
+    const auto support = Tensor::from_vector(v, {H, W}, Device::CUDA);
+    const auto centers = Tensor::from_vector(w, {H, W}, Device::CUDA);
+    LossWorkspaceArena arena;
+    for (float sigma : {0.f, 1.f}) {
+        auto evaluate = [&](float t) { return blur_tolerant_loss(input + delta * t, {}, target, centers, 1.f, sigma, arena, 3.f * P, support); };
+        const float slope = (evaluate(0.f).grad_corrected.reshape({3, H, W}) * delta).sum().item<float>();
+        const float hi = evaluate(.002f).loss.item<float>();
+        const float lo = evaluate(-.002f).loss.item<float>();
+        EXPECT_NEAR(slope, (hi - lo) / .004f, 1.e-3f);
+    }
+}

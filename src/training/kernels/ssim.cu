@@ -846,14 +846,14 @@ namespace {
         }
     }
 
-    // Normalize only the masked samples; retain the existing zero-padding
-    // convention outside the image. The scratch storage is reused by the image
+    // Split windows exclude missing taps. Ordinary masks retain unit support
+    // for zero padding. Scratch storage is reused by the image
     // convolution, so no per-pixel allocation or extra kernel is needed.
     template <typename MaskT, int Moments>
     __device__ float load_mask_window(
         const MaskT* mask, int H, int W,
         float (&tile)[SHARED_Y][SHARED_X],
-        float (&scratch)[CONV_Y][CONV_X][Moments], bool& full_support) {
+        float (&scratch)[CONV_Y][CONV_X][Moments], bool& full_support, bool separate = false) {
         const auto block = cg::this_thread_block();
         const int start_y = block.group_index().y * BLOCK_Y;
         const int start_x = block.group_index().x * BLOCK_X;
@@ -861,7 +861,7 @@ namespace {
         // Removing it improves second-moment precision for structure weights.
         const int anchor_y = min(start_y + BLOCK_Y / 2, H - 1);
         const int anchor_x = min(start_x + BLOCK_X / 2, W - 1);
-        const float inv_scale = 1.0f / fmaxf(1.0f, mask_value(mask, anchor_y * W + anchor_x));
+        const float inv_scale = separate ? 1.f : 1.0f / fmaxf(1.0f, mask_value(mask, anchor_y * W + anchor_x));
         bool all_one = true;
         for (int i = block.thread_rank(); i < SHARED_Y * SHARED_X; i += BLOCK_X * BLOCK_Y) {
             const int y = i / SHARED_X;
@@ -870,7 +870,7 @@ namespace {
             const int gx = start_x + x - HALO;
             const float value = (gx >= 0 && gx < W && gy >= 0 && gy < H
                                      ? mask_value(mask, gy * W + gx)
-                                     : 1.0f) *
+                                     : (separate ? 0.f : 1.f)) *
                                 inv_scale;
             tile[y][x] = value;
             all_one = all_one && value == 1.0f;
@@ -1879,7 +1879,6 @@ namespace {
             const int y = i / SHARED_X, x = i % SHARED_X;
             const int gy = start_y + y - HALO, gx = start_x + x - HALO;
             // Byte masks represent binary support, as in the training loss.
-            // Preserve zero-valued image padding outside the image with unit support.
             const float value = gx >= 0 && gx < W && gy >= 0 && gy < H
                                     ? mask_value(mask, gy * W + gx)
                                     : 1.0f;
@@ -3253,6 +3252,8 @@ namespace lfs::training::kernels {
         };
 
         BlurTaps blur_taps(const float sigma) {
+            if (sigma == 0.f)
+                return {.weight = {1.f}, .radius = 1};
             LFS_ASSERT_MSG(std::isfinite(sigma) && sigma > 0.0f && sigma <= BLUR_TOLERANT_SSIM_MAX_SIGMA,
                            "Blur-tolerant SSIM sigma must be within (0, 1.5]");
             BlurTaps taps{.weight = {}, .radius = static_cast<int>(std::ceil(3.0 * sigma))};
@@ -3284,6 +3285,11 @@ namespace lfs::training::kernels {
 
         struct Partials {
             __half* p[4]; // raw mean, raw sigma^2, raw sigma12, corrected mean
+            // Independent centers can exceed the local window mass by an
+            // arbitrary factor. Keep their derivatives in float throughout.
+            float4* wide;
+            float4* wide_blur;
+            float2* wide_vu;
         };
 
         struct alignas(8) Half4 { // the four partials of one pixel
@@ -3427,7 +3433,7 @@ namespace lfs::training::kernels {
         template <bool Masked, int R, typename TargetT, typename MaskT>
         __global__ void __launch_bounds__(BT_THREADS) blurTolerantForwardCUDA(
             const int H, const int W, const int CH, const float ssim_weight, const float* __restrict__ xc,
-            const float* __restrict__ xr, const TargetT* __restrict__ y, const MaskT* __restrict__ mask,
+            const float* __restrict__ xr, const TargetT* __restrict__ y, const MaskT* mask, const float* centers,
             const BlurTaps taps, const Partials sharp, Half4* __restrict__ blurred, float* __restrict__ ssim_map,
             float* __restrict__ cs_map, float* __restrict__ blend_map) {
             constexpr int E = SHARED_X + 2 * R; // the SSIM tile and the blur's reach
@@ -3447,10 +3453,14 @@ namespace lfs::training::kernels {
             float inv_window = 1.f, center = 1.f;
             if constexpr (Masked) {
                 bool full_support;
-                inv_window = load_mask_window(mask, H, W, weights, s.mask_scratch, full_support);
-                center = weights[threadIdx.y + HALO][threadIdx.x + HALO];
+                inv_window = load_mask_window(mask, H, W, weights, s.mask_scratch, full_support, centers != nullptr);
+                center = centers && in_image ? centers[pix] : weights[threadIdx.y + HALO][threadIdx.x + HALO];
                 if (!__syncthreads_or(in_image && center != 0.0f)) { // no loss term in the block
                     for (int c = 0; in_image && c < CH; ++c) {
+                        if (sharp.wide) {
+                            sharp.wide[(b * CH + c) * num_pix + pix] = sharp.wide_blur[(b * CH + c) * num_pix + pix] = make_float4(0, 0, 0, 0);
+                            continue;
+                        }
                         for (int k = 0; k < 4; ++k)
                             sharp.p[k][(b * CH + c) * num_pix + pix] = __float2half(0.f);
                         blurred[(b * CH + c) * num_pix + pix] = {__float2half2_rn(0.f), __float2half2_rn(0.f)};
@@ -3505,9 +3515,14 @@ namespace lfs::training::kernels {
                 float p0[4], p1[4], cs0, cs1;
                 const float s0 = bt_branch(ms[0], ms[1], ms[2], ms[4], mb[0], ms[3], ssim_weight, cs0, p0);
                 const float s1 = bt_branch(mb[1], mb[2], mb[3], ms[4], mb[0], mb[4], ssim_weight, cs1, p1);
+                // Recenter the split derivatives to reduce cancellation.
+                if (centers) {
+                    p0[0] += p0[1] + .5f * p0[2];
+                    p1[0] += p1[1] + .5f * p1[2];
+                }
                 const float d = BLUR_TOLERANT_SSIM_TEMPERATURE * (s0 - s1), e = expf(-fabsf(d));
-                const float high = 1.f / (1.f + e), low = e * high;                         // the soft-max weights of the larger, smaller branch
-                const bool flat = mb[0] - ms[4] * ms[4] < BLUR_TOLERANT_SSIM_FLAT_VARIANCE; // flat photo window: plain SSIM
+                const float high = 1.f / (1.f + e), low = e * high;                                                  // the soft-max weights of the larger, smaller branch
+                const bool flat = taps.weight[0] == 1.f || mb[0] - ms[4] * ms[4] < BLUR_TOLERANT_SSIM_FLAT_VARIANCE; // flat photo window: plain SSIM
                 const float w0 = flat ? 1.f : (d >= 0.f ? high : low), w1 = flat ? 0.f : (d >= 0.f ? low : high);
                 ssim_sum += s0;
                 blend_sum += flat ? s0 : fmaxf(s0, s1) + (log1pf(e) - 0.69314718055994531f) / BLUR_TOLERANT_SSIM_TEMPERATURE;
@@ -3517,10 +3532,16 @@ namespace lfs::training::kernels {
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
                     const float scale = Masked && k == 0 ? dw * (1.f / 16.f) : dw;
-                    sharp.p[k][plane + pix] = __float2half(p0[k] * (w0 * scale));
+                    p0[k] *= w0 * scale;
+                    if (!sharp.wide)
+                        sharp.p[k][plane + pix] = __float2half(p0[k]);
                     p1[k] *= w1 * scale * (k == 3 ? ssim_weight : 1.f);
                 }
-                blurred[plane + pix] = {__floats2half2_rn(p1[0], p1[1]), __floats2half2_rn(p1[2], p1[3])};
+                if (sharp.wide) {
+                    sharp.wide[plane + pix] = make_float4(p0[0], p0[1], p0[2], p0[3]);
+                    sharp.wide_blur[plane + pix] = make_float4(p1[0], p1[1], p1[2], p1[3]);
+                } else
+                    blurred[plane + pix] = {__floats2half2_rn(p1[0], p1[1]), __floats2half2_rn(p1[2], p1[3])};
             }
             if (in_image) {
                 const float inv_c = 1.f / static_cast<float>(CH);
@@ -3539,7 +3560,7 @@ namespace lfs::training::kernels {
         template <bool Gradient, bool Masked, int R, typename TargetT, typename MaskT>
         __global__ void __launch_bounds__(BT_THREADS, 4) blurTolerantBackwardCUDA(
             const int H, const int W, const int CH, const float sw, const float chain, const float* __restrict__ xc,
-            const float* __restrict__ xr, const TargetT* __restrict__ y, const MaskT* __restrict__ mask,
+            const float* __restrict__ xr, const TargetT* __restrict__ y, const MaskT* mask, const float* centers,
             const BlurTaps taps, const Partials sharp, const Half4* __restrict__ blurred, __half2* __restrict__ vu,
             float* __restrict__ out_c, float* __restrict__ out_r) {
             constexpr int F = BLOCK_X + 2 * R;
@@ -3550,7 +3571,9 @@ namespace lfs::training::kernels {
             if (Masked && !__syncthreads_or(center != 0.0f)) { // the masked rule: no gradient crosses into the block
                 for (int c = 0; in_image && c < CH; ++c) {
                     const int q = (b * CH + c) * num_pix + pix;
-                    if (!Gradient)
+                    if (!Gradient && sharp.wide)
+                        sharp.wide_vu[q] = make_float2(0, 0);
+                    else if (!Gradient)
                         vu[q] = __float2half2_rn(0.f);
                     else if (out_r)
                         out_c[q] = out_r[q] = 0.f;
@@ -3559,7 +3582,7 @@ namespace lfs::training::kernels {
                 }
                 return;
             }
-            __shared__ Half4 data[SHARED_Y][SHARED_X + 1]; // the partials
+            __shared__ float4 data[SHARED_Y][SHARED_X + 1]; // the partials
             __shared__ float4 conv[SHARED_Y][BLOCK_X];
             __shared__ float2 source[F][F + 1]; // keep raw, keep; or v, u
             __shared__ float2 rows[F][BLOCK_X];
@@ -3568,19 +3591,23 @@ namespace lfs::training::kernels {
                 __syncthreads();
                 for_region<SHARED_Y, SHARED_X, -HALO, -HALO>([&](const int yy, const int xx) {
                     const int g = plane + at.index(yy, xx);
-                    Half4 p = {__float2half2_rn(0.f), __float2half2_rn(0.f)};
+                    float4 p{};
                     if (at.valid(yy, xx)) {
-                        if constexpr (Gradient)
-                            p = {__halves2half2(sharp.p[0][g], sharp.p[1][g]), __halves2half2(sharp.p[2][g], sharp.p[3][g])};
-                        else
-                            p = blurred[g];
+                        if (sharp.wide)
+                            p = Gradient ? sharp.wide[g] : sharp.wide_blur[g];
+                        else if constexpr (Gradient)
+                            p = make_float4(__half2float(sharp.p[0][g]), __half2float(sharp.p[1][g]), __half2float(sharp.p[2][g]), __half2float(sharp.p[3][g]));
+                        else {
+                            const auto a = blurred[g];
+                            p = make_float4(__low2float(a.lo), __high2float(a.lo), __low2float(a.hi), __high2float(a.hi));
+                        }
                     }
                     data[yy + HALO][xx + HALO] = p;
                 });
                 for_region<F, F, -R, -R>([&](const int yy, const int xx) {
                     const int g = plane + at.index(yy, xx);
                     if constexpr (Gradient)
-                        source[yy + R][xx + R] = at.inside(yy, xx) ? __half22float2(vu[g]) : make_float2(0.f, 0.f);
+                        source[yy + R][xx + R] = at.inside(yy, xx) ? (sharp.wide ? sharp.wide_vu[g] : __half22float2(vu[g])) : make_float2(0.f, 0.f);
                     else
                         source[yy + R][xx + R] = at.weight(yy, xx) > 0.f ? make_float2(xr[g], 1.f) : make_float2(0.f, 0.f);
                 });
@@ -3595,20 +3622,26 @@ namespace lfs::training::kernels {
                 if (!in_image)
                     continue;
                 const int q = plane + pix;
+                const float midpoint = centers ? .5f : 0.f;
                 const float p2 = pixel_value(y, q), s0 = (Masked ? -16.f : -1.f) * m[0]; // the masked mean partial is / 16
                 if constexpr (Gradient) {
                     const float pc = xc[q], pr = xr[q], keep = center > 0.f ? 1.f : 0.f; // the adjoint lands on kept pixels
                     const float sign = pc == p2 ? 0.f : copysignf(1.f, pc - p2);
-                    const float l1 = (1.f - sw) * sign * (Masked ? center : at.valid(threadIdx.y, threadIdx.x));
+                    const float loss_weight = centers ? centers[pix] : (Masked ? center : at.valid(threadIdx.y, threadIdx.x));
+                    const float l1 = (1.f - sw) * sign * loss_weight;
                     const float gc = chain * (center * -sw * m[3] + l1 + keep * t[0]);
-                    const float gr = chain * (center * (s0 - 2.f * pr * m[1] - p2 * m[2]) + keep * t[1]);
+                    const float gr = chain * (center * (s0 - 2.f * (pr - midpoint) * m[1] - (p2 - midpoint) * m[2]) + keep * t[1]);
                     if (out_r)
                         out_c[q] = gc, out_r[q] = gr;
                     else
                         out_c[q] = gc + gr;
                 } else {
                     const float n = t[1] > 1.0e-30f ? 1.f / t[1] : 0.f, kn = center * n;
-                    vu[q] = __floats2half2_rn(-kn * m[3], kn * (s0 - 2.f * (t[0] * n) * m[1] - p2 * m[2]));
+                    const float2 value = make_float2(-kn * m[3], kn * (s0 - 2.f * (t[0] * n - midpoint) * m[1] - (p2 - midpoint) * m[2]));
+                    if (sharp.wide)
+                        sharp.wide_vu[q] = value;
+                    else
+                        vu[q] = __floats2half2_rn(value.x, value.y);
                 }
             }
         }
@@ -3617,7 +3650,7 @@ namespace lfs::training::kernels {
     BlurTolerantResult blur_tolerant_loss(const lfs::core::Tensor& corrected_input, const lfs::core::Tensor& raw_input,
                                           const lfs::core::Tensor& target_input, const lfs::core::Tensor& weight,
                                           const float ssim_weight, const float blur_sigma, LossWorkspaceArena& arena,
-                                          const float denominator) {
+                                          const float denominator, const core::Tensor& validity) {
         using lfs::core::DataType;
         using lfs::core::Tensor;
         validate_loss_weight(ssim_weight);
@@ -3633,6 +3666,12 @@ namespace lfs::training::kernels {
                            corrected.shape().str(), raw.shape().str(), gt.shape().str()));
         const bool masked = weight.is_valid() && weight.numel() > 0;
         const Tensor mask = masked ? prepare_loss_mask(weight, corrected) : Tensor{};
+        const Tensor window = validity.is_valid() ? prepare_loss_mask(validity, corrected) : mask;
+        const float* centers = nullptr;
+        if (validity.is_valid()) {
+            LFS_ASSERT(masked && mask.dtype() == DataType::Float32 && window.dtype() == DataType::Float32);
+            centers = mask.ptr<float>();
+        }
         const auto& dims = corrected.shape().dims();
         const int N = static_cast<int>(dims[0]), C = static_cast<int>(dims[1]);
         const int H = static_cast<int>(dims[2]), W = static_cast<int>(dims[3]);
@@ -3650,26 +3689,36 @@ namespace lfs::training::kernels {
             // gradient are read only until the gradients are formed: step scratch.
             aws.ensure_size(dims);
             const auto aligned = [](const size_t bytes) { return (bytes + 255) & ~size_t{255}; };
-            const size_t image = static_cast<size_t>(N) * C * H * W, quads = aligned(image * 8), pairs = aligned(image * 4);
+            const size_t image = static_cast<size_t>(N) * C * H * W, quads = centers ? 0 : aligned(image * 8), pairs = centers ? 0 : aligned(image * 4);
             const size_t blend = aligned(static_cast<size_t>(N) * H * W * 4);
             char* const base = arena.take_step_scratch(quads + pairs + blend + (decoupled ? image * 4 : 0), "loss.blur_tolerant");
             const auto blurred = reinterpret_cast<Half4*>(base);
             const auto vu = reinterpret_cast<__half2*>(base + quads);
             const auto blend_map = reinterpret_cast<float*>(base + quads + pairs);
+            auto wide = centers ? Tensor::empty({image, 10}, core::Device::CUDA) : Tensor{};
+            auto* partials = centers ? reinterpret_cast<float4*>(wide.ptr<float>()) : nullptr;
             const Partials sharp{{aws.raw_dm_dmu1.template ptr<__half>(), aws.raw_dm_dsigma1_sq.template ptr<__half>(),
-                                  aws.raw_dm_dsigma12.template ptr<__half>(), aws.app_dm_dmu1.template ptr<__half>()}};
+                                  aws.raw_dm_dsigma12.template ptr<__half>(), aws.app_dm_dmu1.template ptr<__half>()},
+                                 partials,
+                                 centers ? partials + image : nullptr,
+                                 centers ? reinterpret_cast<float2*>(partials + 2 * image) : nullptr};
             Tensor raw_grad = decoupled ? Tensor::from_blob(base + quads + pairs + blend, corrected.shape(), lfs::core::Device::CUDA,
                                                             DataType::Float32, stream)
                                         : Tensor{};
             dispatch_blur_radius(taps.radius, [&](auto radius) {
                 constexpr int R = decltype(radius)::value;
                 blurTolerantForwardCUDA<Masked, R, TargetT, MaskT><<<grid, block, 0, stream>>>(
-                    H, W, C, ssim_weight, corrected.ptr<float>(), raw.ptr<float>(), y, m, taps, sharp, blurred,
+                    H, W, C, ssim_weight, corrected.ptr<float>(), raw.ptr<float>(), y, m, centers, taps, sharp, blurred,
                     aws.ssim_map.template ptr<float>(), aws.cs_map.template ptr<float>(), blend_map);
                 LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.blur_tolerant_forward");
                 float chain;
                 if constexpr (Masked) {
-                    launch_masked_fused_l1_ssim_mean_device(corrected.ptr<float>(), y, blend_map, m, ssim_weight,
+                    const auto* loss_centers = m;
+                    if constexpr (std::is_same_v<MaskT, float>) {
+                        if (centers)
+                            loss_centers = centers;
+                    }
+                    launch_masked_fused_l1_ssim_mean_device(corrected.ptr<float>(), y, blend_map, loss_centers, ssim_weight,
                                                             aws.reduction_temp.template ptr<float>(),
                                                             aws.masked_loss.template ptr<float>(),
                                                             aws.mask_sum.template ptr<float>(), N, C, H, W, stream, denominator);
@@ -3687,11 +3736,11 @@ namespace lfs::training::kernels {
                     chain = 1.0f / static_cast<float>(static_cast<size_t>(N) * C * (H > 10 ? H - 10 : H) * (W > 10 ? W - 10 : W));
                 }
                 blurTolerantBackwardCUDA<false, Masked, R, TargetT, MaskT><<<grid, block, 0, stream>>>(
-                    H, W, C, ssim_weight, chain, corrected.ptr<float>(), raw.ptr<float>(), y, m, taps, sharp, blurred, vu,
+                    H, W, C, ssim_weight, chain, corrected.ptr<float>(), raw.ptr<float>(), y, m, centers, taps, sharp, blurred, vu,
                     nullptr, nullptr);
                 LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.blur_tolerant_branch");
                 blurTolerantBackwardCUDA<true, Masked, R, TargetT, MaskT><<<grid, block, 0, stream>>>(
-                    H, W, C, ssim_weight, chain, corrected.ptr<float>(), raw.ptr<float>(), y, m, taps, sharp, blurred, vu,
+                    H, W, C, ssim_weight, chain, corrected.ptr<float>(), raw.ptr<float>(), y, m, centers, taps, sharp, blurred, vu,
                     aws.grad_corrected.template ptr<float>(), decoupled ? raw_grad.ptr<float>() : nullptr);
                 LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.blur_tolerant_gradient");
             });
@@ -3701,7 +3750,7 @@ namespace lfs::training::kernels {
         };
         dispatch_target_ptr(gt, [&](const auto* y) {
             if (masked)
-                dispatch_mask_ptr(mask, [&](const auto* m) { run(arena.masked_decoupled(), y, m); });
+                dispatch_mask_ptr(window, [&](const auto* m) { run(arena.masked_decoupled(), y, m); });
             else
                 run(arena.decoupled(), y, static_cast<const float*>(nullptr));
         });

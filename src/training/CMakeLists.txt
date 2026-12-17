@@ -42,6 +42,7 @@ set(LFS_TRAINING_KERNEL_SOURCES
     kernels/image_kernels.cu
     kernels/mask_preprocess.cu
     kernels/calibration_correction.cu
+    kernels/multiview.cu
     kernels/background_sh.cu
     kernels/camera_pose.cu
 )

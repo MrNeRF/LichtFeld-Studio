@@ -221,8 +221,7 @@ TEST_F(PipelinedImageLoaderTest, OriginalJpegUsesDirectDecodeWithoutColdReencodi
     }
 }
 
-// Undistorted 8-bit images are cached as JPEG like resized ones: a hit matches the cold load to JPEG accuracy.
-TEST_F(PipelinedImageLoaderTest, UndistortedTrainingImageHitMatchesColdToJpegAccuracy) {
+TEST_F(PipelinedImageLoaderTest, UndistortedTrainingImageHitIsByteExact) {
     const auto [width, height, channels] = lfs::core::get_image_info(image_path_);
     ASSERT_GT(width, 0);
     ASSERT_GT(height, 0);
@@ -268,18 +267,27 @@ TEST_F(PipelinedImageLoaderTest, UndistortedTrainingImageHitMatchesColdToJpegAcc
     };
     expect_identical(immediate, cold.tensor);
 
-    ASSERT_EQ(cold.tensor.shape(), hit.tensor.shape());
-    const auto cold_values = cold.tensor.cpu().to_vector_uint8();
-    const auto hit_values = hit.tensor.cpu().to_vector_uint8();
-    double squared = 0.0;
-    for (size_t i = 0; i < cold_values.size(); ++i) {
-        const double difference = double(cold_values[i]) - double(hit_values[i]);
-        squared += difference * difference;
-    }
-    const double mse = squared / double(cold_values.size());
-    EXPECT_GT(mse, 0.0) << "an undistorted 8-bit cache hit should come from the JPEG cache";
-    // JPEG q95 of this 128 px image measures 39 dB.
-    EXPECT_GT(10.0 * std::log10(255.0 * 255.0 / std::max(mse, 1e-12)), 36.0);
+    expect_identical(cold.tensor, hit.tensor);
+    expect_identical(hit.tensor, loader.load_image_immediate(image_path_, params));
+    EXPECT_GT(loader.get_stats().hot_path_hits, 0u);
+
+    auto settings = config();
+    settings.derived_working_set_bytes = std::numeric_limits<size_t>::max();
+    PipelinedImageLoader bounded(settings);
+    bounded.prefetch({request});
+    const auto first = bounded.get();
+    ASSERT_TRUE(first.error.empty()) << first.error;
+    expect_identical(first.tensor, cold.tensor);
+    const auto stats = bounded.get_stats();
+    EXPECT_EQ(stats.jpeg_cache_entries, 1u);
+    EXPECT_EQ(stats.jpeg_cache_bytes, std::filesystem::file_size(image_path_));
+    ++request.sequence_id;
+    bounded.prefetch({request});
+    const auto repeated = bounded.get();
+    ASSERT_TRUE(repeated.error.empty()) << repeated.error;
+    expect_identical(repeated.tensor, cold.tensor);
+    EXPECT_EQ(bounded.get_stats().total_bytes_read, stats.total_bytes_read);
+    EXPECT_EQ(bounded.get_stats().spill_cache_entries, 0u);
 }
 
 // Catches decode-ahead changing what a load returns: with the image decoded ahead on the host, every CPU decode

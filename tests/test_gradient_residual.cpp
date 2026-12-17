@@ -348,3 +348,26 @@ TEST(GradientResidual, LossOnlyMatchesTheTrainingLoss) {
     }
     EXPECT_FALSE(gradient_residual_loss(image, target, region, 0.0f, report).is_valid());
 }
+
+TEST(GradientResidual, OverlapContextReceivesTheOwnedSobelGradient) {
+    constexpr int center = 16 * SIDE + 16;
+    std::vector<float> values(3 * PIXELS, .25f), measure(PIXELS);
+    values[center + 1] = .75f;
+    measure[center] = 1;
+    const auto prediction = Tensor::from_vector(values, {3, SIDE, SIDE}, Device::CUDA);
+    const auto target = Tensor::full(prediction.shape(), .25f, Device::CUDA);
+    const auto valid = Tensor::ones({SIDE, SIDE}, Device::CUDA);
+    const auto weight = Tensor::from_vector(measure, {SIDE, SIDE}, Device::CUDA);
+    GradientResidualWorkspace workspace;
+    auto gradient = Tensor::zeros_like(target);
+    const auto loss = gradient_residual_loss_gradient(prediction, target, valid, gradient, 1.f, workspace, weight).item<float>();
+    const auto g = gradient.to_vector();
+    EXPECT_GT(loss, 0.f);
+    EXPECT_GT(g[center + 1], 0.f);
+    EXPECT_EQ(g[center - 1], -g[center + 1]);
+    EXPECT_EQ(g[center + 2], 0.f);
+    gradient.fill_(0.f);
+    const auto doubled = gradient_residual_loss_gradient(prediction, target, valid, gradient, 1.f, workspace, weight * 2.f);
+    EXPECT_FLOAT_EQ(doubled.item<float>(), 2 * loss);
+    EXPECT_FLOAT_EQ(gradient.to_vector()[center + 1], 2 * g[center + 1]);
+}

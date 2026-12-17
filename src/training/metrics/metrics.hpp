@@ -42,7 +42,7 @@ namespace lfs::training {
         }
 
         float compute(const lfs::core::Tensor& pred, const lfs::core::Tensor& target,
-                      const lfs::core::Tensor& mask = {}) const;
+                      const lfs::core::Tensor& mask = {}, float* mean_squared_error = nullptr) const;
 
     private:
         const float data_range_;
@@ -401,7 +401,7 @@ namespace lfs::training {
     [[nodiscard]] std::optional<float> mean_normal_angle_deg(
         const lfs::core::Tensor& rendered_normal,
         const lfs::core::Tensor& prior_normal,
-        const lfs::core::Tensor& rendered_alpha);
+        const lfs::core::Tensor& rendered_alpha, const float* prior_to_render = nullptr);
 
     struct DepthAbsRelSample {
         float u = 0.0f;

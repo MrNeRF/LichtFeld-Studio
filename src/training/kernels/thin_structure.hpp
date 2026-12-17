@@ -44,7 +44,8 @@ namespace lfs::training::kernels {
     LFS_CUDA_API void structure_photometric_weight(const lfs::core::Tensor& structure,
                                                    const lfs::core::Tensor& base_weight,
                                                    lfs::core::Tensor& output,
-                                                   float gain, bool valid_padding);
+                                                   float gain, bool valid_padding,
+                                                   const lfs::core::Tensor& measure = {});
 
     LFS_CUDA_API void structure_densification_weight(lfs::core::Tensor& error,
                                                      const lfs::core::Tensor& structure,

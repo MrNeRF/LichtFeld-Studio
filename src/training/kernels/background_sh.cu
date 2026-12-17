@@ -1045,9 +1045,12 @@ namespace lfs::training::kernels {
         }
 
         __global__ void route_ray_gradients(const float* labels, const float* alpha, float* rgb_grad,
-                                            float* alpha_grad, float* error, int n, float repeat) {
+                                            float* alpha_grad, float* error, int n, float repeat, const float* support) {
             const int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= n)
+                return;
+            const float weight = support ? support[i] : 1.f;
+            if (!(weight > 0))
                 return;
             // Penalize coverage defects in optical depth. At a silhouette
             // use both the color and occupancy residual for adaptive sampling.
@@ -1057,27 +1060,27 @@ namespace lfs::training::kernels {
                 const float gap = labels[i] == -0.25f ? 1.f : 0.f;
                 const float defect = gap > 0.f ? a : 1.f - a;
                 if (defect > 0.05f)
-                    alpha_grad[i] += (2.f * gap - 1.f) / (n * fmaxf(1.f - defect, 0.05f));
+                    alpha_grad[i] += weight * (2.f * gap - 1.f) / (n * fmaxf(1.f - defect, 0.05f));
                 // Preserve the photometric edge derivative on both sides.
                 // A gap should not attract new finite samples.
                 if (error)
-                    error[i] = (1.f - gap * repeat) * (error[i] + 4.f * defect);
+                    error[i] = (1.f - gap * repeat) * (error[i] + weight * 4.f * defect);
             } else if (labels[i] == -1.f && a < 0.995f) {
                 // Bootstrap with the hit likelihood. After one pass also
                 // minimize the remaining optical depth deficit. Unlike the
                 // hit likelihood, this keeps a gradient on nearly solid rays.
                 const float hit = 0.25f / fmaxf(a, 0.01f);
                 const float density = 0.75f * repeat / fmaxf(1.f - a, 0.01f);
-                alpha_grad[i] -= (hit + density) / n;
+                alpha_grad[i] -= weight * (hit + density) / n;
                 if (error)
-                    error[i] += 4.f * repeat * (1.f - a);
+                    error[i] += weight * 4.f * repeat * (1.f - a);
             }
             if (labels[i] >= -1.5f)
                 return;
             // The atmosphere and camera have already received their photometric
             // derivatives. Only optical thickness -log(1-A) belongs to the scene.
             rgb_grad[i] = rgb_grad[n + i] = rgb_grad[2 * n + i] = 0.f;
-            alpha_grad[i] += 1.f / (n * fmaxf(1.f - alpha[i], 0.01f));
+            alpha_grad[i] += weight / (n * fmaxf(1.f - alpha[i], 0.01f));
             if (error)
                 error[i] = 0.f;
         }
@@ -1826,9 +1829,9 @@ namespace lfs::training::kernels {
     }
 
     void launch_sfm_ray_gradients(const float* labels, const float* alpha, float* rgb_grad,
-                                  float* alpha_grad, float* error, int pixels, float repeat, cudaStream_t stream) {
+                                  float* alpha_grad, float* error, int pixels, float repeat, cudaStream_t stream, const float* support) {
         route_ray_gradients<<<(pixels + 255) / 256, 256, 0, stream>>>(
-            labels, alpha, rgb_grad, alpha_grad, error, pixels, repeat);
+            labels, alpha, rgb_grad, alpha_grad, error, pixels, repeat, support);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_gradients");
     }
 

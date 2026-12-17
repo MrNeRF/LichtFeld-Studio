@@ -514,3 +514,12 @@ TEST(ThinStructure, DetectorTimingOnRealImage) {
     result << results.dump(2);
     ASSERT_TRUE(result);
 }
+
+TEST(ThinStructure, OwnershipOnlyScalesTheLossCenter) {
+    const auto response = Tensor::ones({2, 2}, Device::CUDA);
+    const auto support = Tensor::from_vector({1.f, .5f, 0.f, 1.f}, {2, 2}, Device::CUDA);
+    const auto measure = Tensor::from_vector({2.f, .5f, 1.f, 0.f}, {2, 2}, Device::CUDA);
+    Tensor weight;
+    structure_photometric_weight(response, support, weight, 1.f, false, measure);
+    EXPECT_EQ(weight.to_vector(), (std::vector<float>{4.f, .5f, 0.f, 0.f}));
+}

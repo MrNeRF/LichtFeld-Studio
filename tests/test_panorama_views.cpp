@@ -1,14 +1,19 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/camera_views.hpp"
+#include "core/cuda_error.hpp"
 #include "core/image_io.hpp"
 #include "core/scene.hpp"
 #include "core/splat_data.hpp"
 #include "io/exporter.hpp"
 #include "io/pipelined_image_loader.hpp"
 #include "licht_test_support.hpp"
+#include "training/components/calibration_correction.hpp"
+#include "training/components/holdout_appearance.hpp"
 #include "training/dataset.hpp"
 #include "training/depth_anchor/depth_anchor_cache.hpp"
+#include "training/kernels/background_sh.hpp"
+#include "training/kernels/parent_projection.cuh"
 #include "training/normal_auto_generate.hpp"
 #include "training/popspa_cameras.hpp"
 #include "training/strategies/strategy_factory.hpp"
@@ -19,6 +24,7 @@
 #include <glm/vec3.hpp>
 #include <gtest/gtest.h>
 #include <iostream>
+#include <limits>
 #include <numbers>
 #include <random>
 
@@ -37,6 +43,34 @@ namespace lfs::training {
     };
 
     struct TrainerViewIdTestAccess {
+        static void check_retained_mass(Trainer& trainer, const std::vector<std::shared_ptr<core::Camera>>& cameras) {
+            Trainer::ParentCharts group;
+            trainer.params_.dataset.resize_factor = 1;
+            trainer.params_.dataset.max_width = 0;
+            auto& opt = trainer.params_.optimization;
+            opt.mask_mode = core::param::MaskMode::Ignore;
+            opt.mask_threshold = .5f;
+            opt.invert_masks = false;
+            for (auto& camera : cameras) {
+                group.cameras.push_back(camera.get());
+                group.lenses.push_back(camera->undistort_params());
+            }
+            group.domain_area = parent_domain_area(group.lenses);
+            const auto& source = group.lenses.front();
+            const size_t h = source.src_height, w = source.src_width;
+            std::vector<float> mask(w * h);
+            for (size_t j = 0; j < w * h; ++j)
+                mask[j] = j % w < w / 2;
+            for (auto& camera : cameras)
+                camera->set_mask_tensor(core::Tensor::from_vector(mask, {h, w}, core::Device::CPU));
+            trainer.update_mask_area(group, opt);
+            EXPECT_NEAR(group.retained_scale, 2.f, .05f);
+            for (auto& camera : cameras)
+                camera->set_mask_tensor(core::Tensor::ones({h, w}, core::Device::CPU));
+            trainer.update_mask_area(group, opt);
+            EXPECT_NEAR(group.retained_scale, 1.f, 1.e-5f);
+        }
+
         // Expands `cameras` as training does and makes them the training set.
         static void train_through_views(Trainer& trainer, std::vector<std::shared_ptr<core::Camera>>& cameras) {
             trainer.params_.optimization.use_bilateral_grid = true;
@@ -784,7 +818,7 @@ namespace {
         }
     }
 
-    std::shared_ptr<Camera> photograph(const CameraModelType model, const int uid) {
+    std::shared_ptr<Camera> photograph(const CameraModelType model, const int uid, int camera_id = 0) {
         const bool fisheye = model == CameraModelType::FISHEYE;
         // An equidistant fisheye whose image circle reaches 90 degrees at the border.
         const float focal = fisheye ? 128 / (pi / 2) : 0;
@@ -792,7 +826,355 @@ namespace {
         return std::make_shared<Camera>(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), focal, focal,
                                         fisheye ? 128.f : 0.f, fisheye ? 128.f : 0.f,
                                         fisheye ? Tensor::zeros({4}, Device::CPU) : Tensor{}, Tensor{}, model, name,
-                                        name, std::filesystem::path{}, 256, fisheye ? 256 : 128, uid);
+                                        name, std::filesystem::path{}, 256, fisheye ? 256 : 128, uid, camera_id);
+    }
+
+    TEST(PanoramaViews, LatePoseNeighborReachesEverySibling) {
+        using namespace lfs::training;
+        auto a = photograph(CameraModelType::EQUIRECTANGULAR, 0, 1);
+        auto b = photograph(CameraModelType::EQUIRECTANGULAR, 1, 2);
+        auto train = make_camera_views(*a, plan_camera_views_default(*a), 10);
+        auto query = make_camera_views(*b, plan_camera_views_default(*b), 20);
+        std::vector<HoldoutAppearanceFrame> frames;
+        for (auto& c : train)
+            frames.push_back({c.get(), true});
+        for (auto& c : query)
+            frames.push_back({c.get(), false});
+        std::reverse(frames.begin(), frames.end());
+        HoldoutAppearanceIndex index(frames);
+        EXPECT_FALSE(index.lookup(25));
+        index.add_pose_neighbors(frames, 1);
+        for (auto& c : query) {
+            auto pick = index.lookup(c->uid());
+            ASSERT_TRUE(pick);
+            EXPECT_EQ(pick->left_uid, 10);
+            EXPECT_EQ(pick->right_uid, 10);
+        }
+    }
+
+    TEST(PanoramaViews, MixedEpochBalancesPhotographs) {
+        using namespace lfs::training;
+        auto a = photograph(CameraModelType::EQUIRECTANGULAR, 0);
+        auto views = make_camera_views(*a, plan_camera_views_default(*a), 10);
+        views.push_back(photograph(CameraModelType::FISHEYE, 1));
+        CameraDataset data(views, DatasetConfig{}, CameraDataset::Split::ALL);
+        auto sampler = photograph_sampler(data, 42, 0);
+        auto epoch = sampler.next(12);
+        ASSERT_TRUE(epoch);
+        EXPECT_EQ(std::ranges::count(*epoch, 6u), 6);
+        for (int i = 0; i < 6; ++i)
+            EXPECT_EQ(std::ranges::count(*epoch, i), 1);
+    }
+
+    TEST(PanoramaViews, FoldRejectionAndSensorArea) {
+        using namespace lfs::training;
+        UndistortParams p{};
+        p.view = true;
+        p.model_type = CameraModelType::THIN_PRISM_FISHEYE;
+        p.src_fx = p.src_fy = 100;
+        p.src_cx = p.src_cy = 200;
+        p.src_width = p.src_height = 400;
+        p.dst_fx = p.dst_fy = 10;
+        p.dst_width = p.dst_height = 1;
+        p.dst_cx = .5f - 10.f * std::tan(1.f);
+        p.dst_cy = .5f;
+        p.num_distortion = 10;
+        p.distortion[6] = -.6f;
+        ASSERT_LT(parent::jacobian(p, 1, 0).determinant(), 0.f);
+        const std::array folded{p};
+        const auto invalid = face_weights(folded, 0, 1, 0, 0, 1, 1);
+        EXPECT_EQ(invalid.validity.item<float>(), 0);
+        EXPECT_EQ(invalid.measure.item<float>(), 0);
+        p.distortion[6] = -.1f;
+        const std::array valid{p};
+        const float expected = 100.f * .8f * std::pow(std::cos(1.f), 3) / std::sin(1.f);
+        EXPECT_NEAR(parent_domain_area(valid), expected, 1.e-4f);
+        float3 d;
+        ASSERT_TRUE(parent::unproject(p, 290, 200, 2.f, d));
+        EXPECT_NEAR(d.z, std::cos(1.f), 1.e-5f);
+        EXPECT_FALSE(parent::unproject(p, 450, 200, 2.f, d));
+    }
+
+    TEST(PanoramaViews, RetainedMassAndActiveErrorMean) {
+        using namespace lfs::training;
+        Scene scene;
+        const auto reference = photograph(CameraModelType::EQUIRECTANGULAR, 0);
+        scene.addCamera(reference->image_name(), NULL_NODE, reference);
+        Trainer trainer(scene);
+        for (auto model : {CameraModelType::EQUIRECTANGULAR, CameraModelType::FISHEYE}) {
+            const auto source = photograph(model, 1);
+            auto plan = plan_camera_views_default(*source);
+            TrainerViewIdTestAccess::check_retained_mass(trainer, make_camera_views(*source, plan, 10));
+        }
+        for (int n : {5, 6}) {
+            // Only the last chart carries supervision.
+            const float retained = .75f;
+            EXPECT_NEAR(retained_scale(n, retained) * retained / n, 1.f, 1.e-6f);
+            EXPECT_TRUE(std::isfinite(retained_scale(n, 0)));
+        }
+        const auto weight = Tensor::from_vector(std::vector<float>{0, 0, .25f, 1.f}, {2, 2}, Device::CUDA);
+        const auto weighted = Tensor::from_vector(std::vector<float>{0, 0, .5f, 3.f}, {2, 2}, Device::CUDA);
+        EXPECT_NEAR(owned_error_mean(weighted, weight).item<float>(), 2.8f, 1.e-6f);
+        const auto empty = Tensor::zeros_like(weight);
+        EXPECT_EQ(owned_error_mean(empty, empty).item<float>(), 0);
+    }
+
+    TEST(PanoramaViews, RayCreditRespectsOwnership) {
+        using namespace lfs::training;
+        auto labels = Tensor::full({3}, -1.f, Device::CUDA);
+        auto alpha = Tensor::full({3}, .5f, Device::CUDA);
+        auto grad = Tensor::zeros_like(alpha), error = Tensor::zeros_like(alpha);
+        auto rgb = Tensor::zeros({3, 3}, Device::CUDA);
+        auto support = Tensor::from_vector({0.f, .5f, 1.f}, {3}, Device::CUDA);
+        kernels::launch_sfm_ray_gradients(labels.ptr<float>(), alpha.ptr<float>(), rgb.ptr<float>(), grad.ptr<float>(), error.ptr<float>(), 3, 1.f, getCurrentCUDAStream(), support.ptr<float>());
+        for (auto v : {grad.to_vector(), error.to_vector()}) {
+            EXPECT_EQ(v[0], 0);
+            EXPECT_NE(v[2], 0);
+            EXPECT_FLOAT_EQ(v[1] * 2, v[2]);
+        }
+    }
+
+    TEST(PanoramaViews, UndatedHoldoutInterpolatesOneExposureAndColor) {
+        using namespace lfs::training;
+        std::vector<std::shared_ptr<Camera>> views;
+        std::vector<HoldoutAppearanceFrame> frames;
+        for (int i = 0; i < 3; ++i) {
+            auto photo = photograph(CameraModelType::EQUIRECTANGULAR, i);
+            for (auto& view : make_camera_views(*photo, plan_camera_views_default(*photo), 10 + 6 * i)) {
+                frames.push_back({view.get(), i != 1});
+                views.push_back(view);
+            }
+        }
+        std::reverse(frames.begin(), frames.end());
+        HoldoutAppearanceIndex index(frames);
+        PPISP model(100);
+        const auto id = views[0]->camera_id();
+        model.register_frame(10, id);
+        model.register_frame(22, id);
+        model.finalize();
+        model.exposure_params().copy_from(Tensor::from_vector({-.5f, .5f}, {2}, Device::CUDA));
+        std::vector<float> colors(16);
+        for (int i = 0; i < 16; ++i)
+            colors[i] = .002f * (i - 8);
+        model.color_params().copy_from(Tensor::from_vector(colors, {16}, Device::CUDA));
+        const auto rgb = Tensor::full({3, 8, 8}, .25f, Device::CUDA);
+        const auto expected = model.apply_interpolated_frames(rgb, id, 10, 22, .5f).to_vector();
+        for (int i = 6; i < 12; ++i) {
+            const auto s = index.lookup(views[i]->uid());
+            ASSERT_TRUE(s);
+            EXPECT_FLOAT_EQ(s->fraction, .5f);
+            EXPECT_EQ(model.apply_interpolated_frames(rgb, s->camera_id, s->left_uid, s->right_uid, s->fraction).to_vector(), expected);
+        }
+    }
+
+    TEST(PanoramaViews, CacheKeepsDerivedBytesAndFloatNormals) {
+        lfs::test::licht::TemporaryDirectory temp;
+        const auto path = temp.path / "signal.png";
+        std::vector<uint8_t> signal(3 * 256 * 128);
+        for (size_t i = 0; i < signal.size(); ++i)
+            signal[i] = uint8_t(i * 101 + i / 37);
+        ASSERT_TRUE(save_png(path, signal.data(), 256, 128, 3, 8, 0));
+        const auto lens = panorama_plan(256, 128).front().params;
+        lfs::io::PipelinedImageLoader loader;
+        lfs::io::ImageRequest request{};
+        request.path = path;
+        request.normal_path = path;
+        request.params.undistort = request.undistort = &lens;
+        request.aux_target_width = request.aux_target_height = lens.dst_width;
+        for (bool bytes : {true, false}) {
+            request.params.output_uint8 = bytes;
+            request.params.decode_float = !bytes;
+            std::vector<float> rgb, normals;
+            for (int pass = 0; pass < 2; ++pass) {
+                ++request.sequence_id;
+                loader.prefetch({request});
+                auto ready = loader.get();
+                ASSERT_TRUE(ready.error.empty()) << ready.error;
+                ASSERT_TRUE(ready.normal);
+                if (ready.normal_ready_event) {
+                    LFS_CUDA_CHECK(cudaEventSynchronize(ready.normal_ready_event));
+                    LFS_CUDA_CHECK(cudaEventDestroy(ready.normal_ready_event));
+                }
+                const auto pixels = ready.tensor.to(DataType::Float32).to_vector();
+                if (pass == 0) {
+                    rgb = pixels;
+                    normals = ready.normal->to_vector();
+                } else {
+                    EXPECT_EQ(rgb, pixels);
+                    EXPECT_EQ(normals, ready.normal->to_vector());
+                }
+            }
+        }
+        EXPECT_GE(loader.get_stats().hot_path_hits, 4u);
+    }
+
+    TEST(PanoramaViews, DirectionOwnershipAndSolidAngle) {
+        using namespace lfs::training;
+        std::vector<UndistortParams> lenses;
+        for (const auto& f : panorama_plan(1024, 512))
+            lenses.push_back(f.params);
+        const auto total = parent_domain_area(lenses);
+        EXPECT_NEAR(total, 4 * pi, .06f);
+        double normalized = 0;
+        for (int j = 0; j < 6; ++j) {
+            const auto& p = lenses[j];
+            const int n = p.dst_width;
+            const auto weights = face_weights(lenses, j, total, 0, 0, n, n);
+            const auto mass = weights.measure.to_vector();
+            normalized += weights.measure.mean().item<float>() / 6.;
+            EXPECT_EQ(mass[0], 0);
+            EXPECT_EQ(weights.validity.min().item<float>(), 1);
+            const int center = n / 2;
+            for (int i : {center, n / 4, 3 * n / 4}) {
+                const float u = (i + .5f - p.dst_cx) / p.dst_fx, v = (center + .5f - p.dst_cy) / p.dst_fy;
+                const float expected = 6.f * n * n / (total * p.dst_fx * p.dst_fy * std::pow(1 + u * u + v * v, 1.5f));
+                EXPECT_NEAR(mass[center * n + i], expected, 1.e-5f);
+            }
+        }
+        EXPECT_NEAR(normalized, 1, 1.e-6);
+        // At a direction inside both filter margins the chart with
+        // larger depth gets a larger share, even away from either fade.
+        float dominant = 0, secondary = 0, total_share = 0;
+        for (int j = 0; j < 6; ++j) {
+            const float share = parent::ownership(lenses.data(), 6, j, {.99f, 0, 1});
+            total_share += share;
+            secondary = std::max(secondary, std::min(dominant, share));
+            dominant = std::max(dominant, share);
+        }
+        EXPECT_GT(dominant, .5f);
+        EXPECT_GT(secondary, 0.f);
+        EXPECT_NEAR(total_share, 1.f, 1.e-6f);
+        for (const float3 d : {float3{1, 0, 1}, float3{1, 1, 1}, float3{-1, -1, -1}}) {
+            float sum = 0;
+            for (int j = 0; j < 6; ++j) {
+                float2 q;
+                const auto& p = lenses[j];
+                if (parent::project(p, d, q) <= 0)
+                    continue;
+                const auto ray = parent::ray(p, q.x, q.y);
+                const float share = parent::ownership(lenses.data(), 6, j, ray);
+                EXPECT_NEAR(share, d.y == 0 ? .5f : 1.f / 3, 1.e-6f);
+                // The sum is defined at a single ray. A separate round trip
+                // through each chart perturbs ties differently.
+                sum += parent::ownership(lenses.data(), 6, j, d);
+            }
+            EXPECT_NEAR(sum, 1.f, 1.e-6f);
+        }
+    }
+
+    TEST(PanoramaViews, StitchesRawAndCorrectedInSourceCoordinates) {
+        using namespace lfs::training;
+        std::vector<FaceImage> images;
+        const auto signal = direction_panorama(256, 128);
+        for (const auto& f : panorama_plan(256, 128)) {
+            auto rgb = undistort_image(signal, f.params, nullptr);
+            images.push_back({f.params, rgb, Tensor::full(rgb.shape(), .1f * images.size(), Device::CUDA)});
+        }
+        const auto result = stitch_faces(images);
+        EXPECT_EQ(result.covered, 256 * 128);
+        EXPECT_GT(result.pairs, 0);
+        EXPECT_LT(result.corrected_error / result.pairs, .003);
+        EXPECT_GT(result.raw_error / result.pairs, .2);
+        EXPECT_LT((signal - result.rgb).abs().max().item<float>(), .002f);
+    }
+
+    TEST(PanoramaViews, PeriodicGridWrapsBothValuesAndGradients) {
+        using namespace lfs::training;
+        for (auto mode : {BilateralGridParameterization::Affine, BilateralGridParameterization::ExposureChroma}) {
+            BilateralGrid grid(1, 4, 4, 2, 100, {}, mode);
+            auto& coefficients = grid.grids();
+            for (size_t i = 0; i < coefficients.numel(); ++i)
+                coefficients.ptr<float>()[i] += .02f * (i % 4);
+            const auto rgb = Tensor::full({3, 1, 1}, .25f, Device::CUDA);
+            std::vector<float> value, gradient;
+            for (float u : {0.f, 1.f, .999999f}) {
+                auto uv = Tensor::from_vector({u, .5f}, {1, 1, 2}, Device::CUDA);
+                const kernels::GridCoordinates coords{reinterpret_cast<const float2*>(uv.ptr<float>()), true};
+                const auto color = grid.apply(rgb, 0, coords).to_vector();
+                const auto input_grad = grid.backward(rgb, Tensor::ones_like(rgb), 0, coords);
+                const auto slice = grid.grad_slice().to_vector();
+                if (u == 0.f) {
+                    value = color;
+                    gradient = slice;
+                } else {
+                    for (size_t i = 0; i < value.size(); ++i)
+                        EXPECT_NEAR(value[i], color[i], 1.e-5f);
+                    for (size_t i = 0; i < gradient.size(); ++i)
+                        EXPECT_NEAR(gradient[i], slice[i], 1.e-5f);
+                }
+            }
+        }
+    }
+
+    TEST(PanoramaViews, SharedCorrectionAcrossOverlap) {
+        using namespace lfs::training;
+        for (auto model : {CameraModelType::EQUIRECTANGULAR, CameraModelType::FISHEYE}) {
+            const auto plan = plan_camera_views_default(*photograph(model, 0));
+            std::vector<UndistortParams> lenses;
+            for (const auto& f : plan) {
+                auto p = f.params;
+                p.dst_width = p.dst_height = 145;
+                p.dst_fx = p.dst_fy = 64;
+                p.dst_cx = p.dst_cy = 72.5f;
+                lenses.push_back(p);
+            }
+            CalibrationCorrection fit(1);
+            std::vector<float> field(fit.field().numel());
+            for (size_t i = 0; i < field.size(); ++i)
+                field[i] = 2.f + float(i / 2 % 9) * .25f;
+            fit.field().copy_from(Tensor::from_vector(field, fit.field().shape(), Device::CUDA));
+            BilateralGrid grid(1, 4, 4, 2, 100);
+            auto& coefficients = grid.grids();
+            for (size_t i = 0; i < coefficients.numel(); ++i)
+                coefficients.ptr<float>()[i] += .005f * (i % 16);
+            std::vector<float> prev_color, prev_ray, prev_grad, prev_slice;
+            for (int face : {model == CameraModelType::FISHEYE ? 0 : 4, model == CameraModelType::FISHEYE ? 1 : 0}) {
+                auto& p = lenses[face];
+                float2 q;
+                ASSERT_GT(parent::project(p, {1, 0, 1}, q), 0);
+                // Place the common ray at an exact pixel center on the
+                // tilted chart as well as on the forward chart.
+                p.dst_cx += std::floor(q.x) + .5f - q.x;
+                p.dst_cy += std::floor(q.y) + .5f - q.y;
+                const int x = int(q.x), y = int(q.y), n = p.dst_width;
+                const auto w = face_weights(lenses, face, 1, x, y, 1, 1);
+                const kernels::GridCoordinates coords{reinterpret_cast<const float2*>(w.uv.ptr<float>()), w.periodic};
+                const auto rgb = Tensor::full({3, 1, 1}, .3f, Device::CUDA);
+                const auto color = grid.apply(rgb, 0, coords).to_vector();
+                const auto grad = grid.backward(rgb, Tensor::ones_like(rgb), 0, coords).to_vector();
+                std::vector<float> rays(3 * n * n);
+                for (int i = 0; i < n * n; ++i) {
+                    const auto d = parent::ray(p, i % n + .5f, i / n + .5f);
+                    const float scale = .5f / std::hypot(d.x, d.y, d.z);
+                    rays[i] = .5f + scale * d.x;
+                    rays[i + n * n] = .5f + scale * d.y;
+                    rays[i + 2 * n * n] = .5f + scale * d.z;
+                }
+                auto photo = Tensor::from_vector(rays, {3, size_t(n), size_t(n)}, Device::CUDA);
+                Tensor mask, structure, edge;
+                const auto warped = fit.warp(0, 64, 64, x, y, photo, rgb, mask, structure, edge, true, nullptr, false, &p).to_vector();
+                ASSERT_EQ(warped.size(), 3u);
+                EXPECT_GT(std::abs(warped[1] - .5f), .0005f);
+                if (!prev_color.empty()) {
+                    EXPECT_EQ(prev_color, color);
+                    // The tilted view round-trips through a non-integral
+                    // principal point. Allow float interpolation roundoff.
+                    ASSERT_EQ(prev_grad.size(), grad.size());
+                    for (size_t i = 0; i < grad.size(); ++i)
+                        EXPECT_FLOAT_EQ(prev_grad[i], grad[i]);
+                    const auto slice = grid.grad_slice().to_vector();
+                    ASSERT_EQ(prev_slice.size(), slice.size());
+                    for (size_t i = 0; i < slice.size(); ++i)
+                        EXPECT_NEAR(prev_slice[i], slice[i], std::numeric_limits<float>::epsilon());
+                    for (int c = 0; c < 3; ++c)
+                        EXPECT_NEAR(warped[c], prev_ray[c], 1.e-5f);
+                }
+                prev_color = color;
+                prev_ray = warped;
+                prev_grad = grad;
+                prev_slice = grid.grad_slice().to_vector();
+            }
+        }
     }
 
     // Fails if view ids are spaced by the photograph uid (first + 6 * uid): everything sized by the largest camera id
@@ -841,7 +1223,7 @@ namespace {
         }
         // The views of photograph 3 had ids 5 + 6 * 3 + view; those of photograph 1 keep theirs.
         const std::unordered_map<int, int> earlier{{16, 23}, {17, 24}, {18, 25}, {19, 26}, {20, 27}, {21, 28}};
-        constexpr int earlier_slots = 29, slots = 22;
+        constexpr int earlier_slots = 29, slots = 5;
         const auto rgb = Tensor::full({3, 8, 8}, 0.5f, Device::CUDA);
 
         for (const bool written_before : {true, false}) {
@@ -993,6 +1375,24 @@ namespace {
             ASSERT_TRUE(ppisp);
             EXPECT_EQ(ppisp->num_frames(), 2);
             EXPECT_TRUE(ppisp->train_vignetting());
+        }
+    }
+
+    TEST(PanoramaUndistort, OddWidthPoleUsesBothAntipodalColumns) {
+        constexpr int w = 9, h = 4;
+        std::vector<float> ramp(w * h);
+        for (int i = 0; i < w * h; ++i)
+            ramp[i] = float(i % w) / (w - 1);
+        const auto source = Tensor::from_vector(ramp, {h, w}, Device::CUDA);
+        for (int face : {2, 3}) {
+            auto p = panorama_plan(w, h)[face].params;
+            p.dst_width = p.dst_height = 1;
+            p.dst_fx = p.dst_fy = 1.e6f;
+            p.dst_cx = .5f;
+            p.dst_cy = -99.5f;
+            // Longitude zero sees column four. The reflected half of the
+            // filter spans the last and first columns with equal weights.
+            EXPECT_NEAR(undistort_mask_area(source, p, nullptr).item<float>(), .5f, .003f);
         }
     }
 

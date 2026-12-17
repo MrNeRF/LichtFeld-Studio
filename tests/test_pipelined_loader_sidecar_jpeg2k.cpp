@@ -500,16 +500,14 @@ INSTANTIATE_TEST_SUITE_P(Formats, PipelinedDepthDecode,
                                                               DepthEncoding::TiffFloat),
                                             ::testing::Bool(), ::testing::Bool()));
 
-// Multi-view pinhole face normals (is_view) cache as compact 4:4:4 JPEG instead of 16-bit J2K
-// so large 5x/6x fisheye/panorama datasets stay tiny in RAM and spill while keeping unit normals.
-TEST(PipelinedImageLoaderSidecarJpeg2k, MultiViewNormalCacheUsesCompactJpegAndPreservesUnitNormals) {
+TEST(PipelinedImageLoaderSidecarJpeg2k, MultiViewNormalCachePreservesEverySample) {
     int device_count = 0;
     ASSERT_EQ(cudaGetDeviceCount(&device_count), cudaSuccess);
     ASSERT_GT(device_count, 0);
     ASSERT_TRUE(lfs::io::NvCodecImageLoader::is_available());
 
     const auto temp_dir = fs::temp_directory_path() /
-                          ("lfs_view_normal_jpeg_" +
+                          ("lfs_view_normal_" +
                            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directories(temp_dir);
     struct DirCleanup {
@@ -589,34 +587,17 @@ TEST(PipelinedImageLoaderSidecarJpeg2k, MultiViewNormalCacheUsesCompactJpegAndPr
     };
 
     const auto cold = fetch(1);
-    const auto stats_cold = loader.get_stats();
-    // Smooth 256x256 RGB + normal JPEG cache must stay tiny (< 32 KiB total vs ~200+ KiB 16-bit J2K).
-    EXPECT_LT(stats_cold.jpeg_cache_bytes, size_t{64 * 1024});
-
     ASSERT_TRUE(fs::remove(normal_path));
     const auto hot = fetch(2);
-    ASSERT_EQ(cold.size(), hot.size());
+    ASSERT_EQ(cold, hot);
     const size_t plane = static_cast<size_t>(W) * H;
-    double cos_sum = 0.0;
     size_t valid = 0;
-    double min_cos = 1.0;
     for (size_t i = 0; i < plane; ++i) {
-        const float cx = cold[i], cy = cold[plane + i], cz = cold[2 * plane + i];
-        const float hx = hot[i], hy = hot[plane + i], hz = hot[2 * plane + i];
-        const float cn = std::sqrt(cx * cx + cy * cy + cz * cz);
-        const float hn = std::sqrt(hx * hx + hy * hy + hz * hz);
-        if (cn > 0.5f) {
-            EXPECT_NEAR(hn, 1.0f, 1e-4f);
-            const double c = static_cast<double>(cx * hx + cy * hy + cz * hz) / (cn * hn);
-            min_cos = std::min(min_cos, c);
-            cos_sum += c;
+        const float length = std::hypot(hot[i], hot[plane + i], hot[2 * plane + i]);
+        if (length > .5f) {
+            EXPECT_NEAR(length, 1.0f, 1e-4f);
             ++valid;
         }
     }
-    ASSERT_GT(valid, plane / 2);
-    // 4:4:4 JPEG Q97 keeps mean normal cosine error well under 1.15 deg (cos > 0.9998)
-    // and worst-pixel error under 3.2 deg (min_cos > 0.9985) while shrinking disk cache ~30x.
-    EXPECT_GT(cos_sum / static_cast<double>(valid), 0.9998)
-        << "valid=" << valid << "/" << plane << " min_cos=" << min_cos;
-    EXPECT_GT(min_cos, 0.9985);
+    EXPECT_GT(valid, plane / 2);
 }

@@ -163,7 +163,7 @@ namespace lfs::training::kernels {
                                uint8_t* seal, uint8_t* blocked, float* labels, cudaStream_t stream, bool refine = false);
 
     void launch_sfm_ray_gradients(const float* labels, const float* alpha, float* rgb_grad,
-                                  float* alpha_grad, float* error, int pixels, float repeat, cudaStream_t stream);
+                                  float* alpha_grad, float* error, int pixels, float repeat, cudaStream_t stream, const float* support = nullptr);
 
     // Builds 3-state per-pixel SfM foreground/sky masks directly on GPU using the multi-view
     // parallax sky prior + SH3 (+ optional R_sky) radiance + smoothness + mountain-occlusion column scan.

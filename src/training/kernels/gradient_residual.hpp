@@ -24,7 +24,7 @@ namespace lfs::training::kernels {
         const lfs::core::Tensor& pixel_weight,
         lfs::core::Tensor& gradient,
         float weight,
-        GradientResidualWorkspace& workspace);
+        GradientResidualWorkspace& workspace, const lfs::core::Tensor& measure = {});
 
     // Forward-only: the weighted residual loss without its gradient, for reporting it over
     // part of the image such as the crop box region.

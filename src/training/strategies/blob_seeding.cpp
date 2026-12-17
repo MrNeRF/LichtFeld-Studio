@@ -152,7 +152,15 @@ namespace lfs::training {
         view.geometry.cy = cy * inverse_factor;
         view.geometry.width = width;
         view.geometry.height = height;
-        view.peaks = bs::detect_peaks(rgb, static_cast<int>(_views.size()), _workspace);
+        lfs::core::UndistortParams lens{};
+        if (camera.is_undistort_prepared() && is_view(camera.undistort_params())) {
+            lens = camera.undistort_params();
+            lens.dst_fx = view.geometry.fx;
+            lens.dst_fy = view.geometry.fy;
+            lens.dst_cx = view.geometry.cx;
+            lens.dst_cy = view.geometry.cy;
+        }
+        view.peaks = bs::detect_peaks(rgb, static_cast<int>(_views.size()), _workspace, lens.view ? &lens : nullptr);
         view.geometry.density[0] = view.peaks.density[0];
         view.geometry.density[1] = view.peaks.density[1];
         // Results wait on the host until triangulation, so capturing allocates nothing on the device per view.
