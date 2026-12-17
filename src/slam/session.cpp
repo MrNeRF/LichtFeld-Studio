@@ -1344,11 +1344,17 @@ namespace lfs::slam {
                            density == CaptureDensityMode::Fps;
                 };
                 if (!range.clip_density.empty()) {
-                    const auto [first, mode] = range.clip_density.front();
-                    if (range.clip_density.size() != 1 || first != 0)
+                    if (range.clip_density.size() != 1 || range.clip_density.front().first != 0)
                         throw std::invalid_argument(LOC("capture.err_panorama_density"));
+                    const auto [mode, parameter] = range.resolvedClipDensity(0);
                     range.density = mode;
+                    if (mode == CaptureDensityMode::EveryNth)
+                        range.every_n = static_cast<int>(std::lround(std::clamp(
+                            parameter, 1.0, static_cast<double>(std::numeric_limits<int>::max()))));
+                    else if (mode == CaptureDensityMode::Fps)
+                        range.target_fps = parameter;
                     range.clip_density.clear();
+                    range.clip_density_param.clear();
                 }
                 if (!supports_density(range.density))
                     throw std::invalid_argument(LOC("capture.err_panorama_density"));

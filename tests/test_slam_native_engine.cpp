@@ -806,6 +806,14 @@ TEST(RigVideo, PanoramaVfrPreservesFrameSelectionAtExclusionBoundary) {
     EXPECT_EQ(all->frames, 4u);
 
     opts.capture_source = capture;
+    opts.range.clip_density = {{0, lfs::io::CaptureDensityMode::EveryNth}};
+    opts.range.clip_density_param = {{0, 2.0}};
+    ASSERT_EQ(capture->selectFrames(opts.range), (std::vector<size_t>{0, 2}));
+    const auto sampled = run();
+    ASSERT_EQ(sampled->phase, SlamPhase::Finished) << sampled->error;
+    EXPECT_EQ(sampled->frames, 2u);
+    opts.range.clip_density.clear();
+    opts.range.clip_density_param.clear();
     opts.range.in_time = times[2];
     opts.range.out_time = times[2] + 0.004;
     opts.range.excluded_spans = {{times[2] + 0.0005, times[2] + 0.002}};
