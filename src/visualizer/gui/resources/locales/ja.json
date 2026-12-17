@@ -4549,6 +4549,7 @@
     "drop_hint": "動画フォルダ · マルチカメラリグ · デュアル魚眼 · Tersus MVP-S1",
     "pill_lidar": "LiDAR",
     "pill_cameras": "カメラ",
+    "choose_calibration": "キャリブレーション JSON を読み込む…",
     "pill_calibration": "キャリブレーション",
     "err_rig_open": "SLAM キャリブレーションを開けません: {}",
     "err_rig_range": "同期リグではクリップ全体が必要です。SLAM を開始する前に、範囲設定でトリミングとクリップの除外をリセットしてください。",

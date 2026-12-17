@@ -91,6 +91,7 @@ class CaptureRailPanel(Panel):
         b("loading", lambda: st().loading)
         b("can_edit_videos", lambda: st().can_edit_videos())
         b("clear_source_label", lambda: lf.ui.tr("capture.clear_source"))
+        b("choose_calibration_label", lambda: lf.ui.tr("capture.choose_calibration"))
         b("source_change_blocked", lambda: st().source_change_blocked())
         b("packed_layout_available", lambda: bool(st().can_change_packed_layout()))
         b("packed_options_open", lambda: self._packed_options_open(st()))

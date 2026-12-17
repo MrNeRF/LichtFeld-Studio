@@ -4549,6 +4549,7 @@
     "drop_hint": "Folder wideo · zestaw wielokamerowy · podwójne rybie oko · Tersus MVP-S1",
     "pill_lidar": "LiDAR",
     "pill_cameras": "Kamery",
+    "choose_calibration": "Wczytaj plik JSON kalibracji…",
     "pill_calibration": "Kalibracja",
     "err_rig_open": "Nie można otworzyć kalibracji SLAM: {}",
     "err_rig_range": "Zsynchronizowane zestawy wymagają pełnych klipów. Przed uruchomieniem SLAM wyzeruj przycięcia i wykluczenia w sekcji Zakres.",

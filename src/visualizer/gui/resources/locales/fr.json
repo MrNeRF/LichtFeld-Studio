@@ -4549,6 +4549,7 @@
     "drop_hint": "Dossier de vidéos · rig multi-caméras · double fisheye · Tersus MVP-S1",
     "pill_lidar": "LiDAR",
     "pill_cameras": "Caméras",
+    "choose_calibration": "Charger le fichier JSON de calibration…",
     "pill_calibration": "Étalonnage",
     "err_rig_open": "Impossible d’ouvrir le calibrage SLAM : {}",
     "err_rig_range": "Les rigs synchronisés nécessitent des clips complets. Réinitialisez les coupes et les exclusions dans Plage avant de lancer SLAM.",

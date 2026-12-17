@@ -4549,6 +4549,7 @@
     "drop_hint": "Map met video's · multicamera-rig · dual-fisheye · Tersus MVP-S1",
     "pill_lidar": "LiDAR",
     "pill_cameras": "Camera’s",
+    "choose_calibration": "Kalibratie-JSON laden…",
     "pill_calibration": "Kalibratie",
     "err_rig_open": "SLAM-kalibratie kan niet worden geopend: {}",
     "err_rig_range": "Gesynchroniseerde rigs vereisen volledige clips. Herstel de inkortingen en uitsluitingen onder Bereik voordat je SLAM start.",

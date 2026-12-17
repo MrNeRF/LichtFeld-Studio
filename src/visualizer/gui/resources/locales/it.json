@@ -4549,6 +4549,7 @@
     "drop_hint": "Cartella di video · rig multicamera · doppio fisheye · Tersus MVP-S1",
     "pill_lidar": "LiDAR",
     "pill_cameras": "Camere",
+    "choose_calibration": "Carica JSON di calibrazione…",
     "pill_calibration": "Calibrazione",
     "err_rig_open": "Impossibile aprire la calibrazione SLAM: {}",
     "err_rig_range": "Il rig sincronizzato richiede clip intere. Ripristina tagli ed esclusioni in Range prima di avviare SLAM.",

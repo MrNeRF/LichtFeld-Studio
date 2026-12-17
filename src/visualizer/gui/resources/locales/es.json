@@ -4549,6 +4549,7 @@
     "drop_hint": "Carpeta de vídeos · rig multicámara · doble ojo de pez · Tersus MVP-S1",
     "pill_lidar": "LiDAR",
     "pill_cameras": "Cámaras",
+    "choose_calibration": "Cargar JSON de calibración…",
     "pill_calibration": "Calibración",
     "err_rig_open": "No se puede abrir la calibración de SLAM: {}",
     "err_rig_range": "Los rigs sincronizados requieren clips completos. Restablece los recortes y las exclusiones en Rango antes de iniciar SLAM.",

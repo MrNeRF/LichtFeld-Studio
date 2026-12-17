@@ -4549,6 +4549,7 @@
     "drop_hint": "视频文件夹 · 多机位设备 · 双鱼眼 · Tersus MVP-S1",
     "pill_lidar": "LiDAR",
     "pill_cameras": "相机",
+    "choose_calibration": "加载标定 JSON…",
     "pill_calibration": "标定",
     "err_rig_open": "无法打开 SLAM 标定文件：{}",
     "err_rig_range": "同步机架需要使用完整片段。启动 SLAM 前，请在范围设置中重置裁剪和片段排除。",
