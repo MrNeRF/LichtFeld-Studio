@@ -608,6 +608,14 @@ namespace lfs::slam {
                                         &d};
         if (avformat_open_input(&d.format, core::path_to_utf8(path).c_str(), nullptr, nullptr) < 0)
             throw std::runtime_error("Cannot open video");
+        // Demux-only timeline readers and causal decoders see the header origin.
+        // Stream probing can discover a different start time on the same input.
+        std::vector<int64_t> header_start_pts;
+        if (options.use_demux_timeline) {
+            header_start_pts.reserve(d.format->nb_streams);
+            for (unsigned i = 0; i < d.format->nb_streams; ++i)
+                header_start_pts.push_back(d.format->streams[i]->start_time);
+        }
         if (!options.causal_replay && avformat_find_stream_info(d.format, nullptr) < 0)
             throw std::runtime_error("Cannot read video stream information");
         const AVCodec* software_decoder = nullptr;
@@ -814,13 +822,18 @@ namespace lfs::slam {
         d.height = std::max(1, static_cast<int>(std::lround(
                                    double(d.codec->height) * d.width / d.codec->width)));
         d.time_base = av_q2d(stream->time_base);
-        d.start = stream->start_time == AV_NOPTS_VALUE ? 0 : stream->start_time * d.time_base;
+        const auto start_pts = size_t(d.stream) < header_start_pts.size()
+                                   ? header_start_pts[d.stream]
+                                   : stream->start_time;
+        d.start = start_pts == AV_NOPTS_VALUE ? 0 : start_pts * d.time_base;
         d.diagnostics.video_time_base_num = stream->time_base.num;
         d.diagnostics.video_time_base_den = stream->time_base.den;
-        d.diagnostics.video_start_pts = stream->start_time;
+        d.diagnostics.video_start_pts = start_pts;
         d.diagnostics.video_start_offset = d.start;
         d.duration = stream->duration == AV_NOPTS_VALUE ? double(d.format->duration) / AV_TIME_BASE
                                                         : stream->duration * d.time_base;
+        if (options.use_demux_timeline && stream->duration != AV_NOPTS_VALUE && stream->start_time != AV_NOPTS_VALUE)
+            d.duration += std::max(0.0, stream->start_time * d.time_base - d.start);
         if (!std::isfinite(d.duration) || d.duration < 0)
             d.duration = 0;
         const double stream_fps = av_q2d(stream->avg_frame_rate);
@@ -1030,7 +1043,7 @@ namespace lfs::slam {
                 output.source_dts = d.frame->pkt_dts;
                 output.source_time_base_num = d.format->streams[d.stream]->time_base.num;
                 output.source_time_base_den = d.format->streams[d.stream]->time_base.den;
-                output.source_start_pts = d.format->streams[d.stream]->start_time;
+                output.source_start_pts = d.diagnostics.video_start_pts;
                 output.source_start_offset = d.start;
                 output.orientation = d.motion.orientation(output.timestamp);
                 output.gravity_down_optical = d.motion.downOptical(output.timestamp);
@@ -1410,19 +1423,13 @@ namespace lfs::slam {
         VideoColorMatrix color_matrix,
         std::vector<NativeFrameRequest> requests,
         const std::function<void(uint64_t user_id, const core::Tensor& rgb_cpu)>& on_frame,
-        std::stop_token stop, const bool reuse_identical_requests) {
+        std::stop_token stop, const bool reuse_identical_requests, const bool keep_decoded_device) {
         if (requests.empty() || !on_frame || stop.stop_requested())
             return;
         if (isViMcapCapture(source)) {
             extractNativeViMcapFrames(source, video_stream_index, std::move(requests), on_frame, stop);
             return;
         }
-        std::sort(requests.begin(), requests.end(), [](const NativeFrameRequest& a, const NativeFrameRequest& b) {
-            if (a.timestamp != b.timestamp)
-                return a.timestamp < b.timestamp;
-            return a.source_pts < b.source_pts;
-        });
-
         VideoOptions vopts;
         vopts.decoder = VideoDecoder::Auto;
         vopts.color_matrix = color_matrix;
@@ -1430,8 +1437,23 @@ namespace lfs::slam {
         vopts.retain_cpu_preview = false;
         vopts.read_motion_metadata = false;
         vopts.video_stream_index = video_stream_index;
+        vopts.use_demux_timeline = std::ranges::any_of(requests, &NativeFrameRequest::exact_timestamp);
         Video video(source, /*max_width=*/0, stop, vopts);
 
+        const auto diagnostics = video.diagnostics();
+        const auto exactSourcePts = [](const NativeFrameRequest& request) {
+            return request.exact_timestamp && request.source_pts != AV_NOPTS_VALUE;
+        };
+        const auto targetTime = [&](const NativeFrameRequest& request) {
+            if (!exactSourcePts(request))
+                return request.timestamp;
+            const double seconds_per_tick = double(diagnostics.video_time_base_num) / diagnostics.video_time_base_den;
+            return request.source_pts * seconds_per_tick - diagnostics.video_start_offset;
+        };
+        std::sort(requests.begin(), requests.end(), [&](const NativeFrameRequest& a, const NativeFrameRequest& b) {
+            const double ta = targetTime(a), tb = targetTime(b);
+            return ta != tb ? ta < tb : a.source_pts < b.source_pts;
+        });
         double current_ts = -1.0;
         VideoFrame frame;
         std::optional<NativeFrameRequest> previous;
@@ -1445,29 +1467,33 @@ namespace lfs::slam {
                 continue;
             }
             previous.reset();
+            const bool exact_pts = exactSourcePts(req);
+            const double target_ts = targetTime(req);
             try {
-                video.seekForTarget(current_ts, req.timestamp);
+                video.seekForTarget(current_ts, target_ts);
             } catch (const std::exception& e) {
                 LOG_DEBUG("Native frame seek fallback to linear decode at t={:.3f}s: {}", req.timestamp, e.what());
             }
-            const double min_ts = req.exact_timestamp ? req.timestamp : std::max(0.0, req.timestamp - 0.002);
+            const double min_ts = req.exact_timestamp ? target_ts : std::max(0.0, target_ts - 0.002);
             if (!video.next(frame, min_ts)) {
                 if (req.exact_timestamp && !stop.stop_requested())
                     throw std::runtime_error(LOC("capture.err_panorama_timeline"));
                 break;
             }
             current_ts = frame.timestamp;
-            if (req.exact_timestamp && std::abs(frame.timestamp - req.timestamp) > 1e-6)
-                throw std::runtime_error(LOC("capture.err_panorama_timeline"));
+            if (req.exact_timestamp) {
+                if (exact_pts ? frame.source_pts != req.source_pts : std::abs(frame.timestamp - req.timestamp) > 1e-6)
+                    throw std::runtime_error(LOC("capture.err_panorama_timeline"));
+            }
             if (frame.rgb.is_valid()) {
-                auto rgb_cpu = frame.rgb.device() == core::Device::CPU
-                                   ? frame.rgb.contiguous()
-                                   : frame.rgb.to(core::Device::CPU).contiguous();
+                auto rgb = keep_decoded_device || frame.rgb.device() == core::Device::CPU
+                               ? frame.rgb.contiguous()
+                               : frame.rgb.to(core::Device::CPU).contiguous();
                 if (reuse_identical_requests) {
                     previous = req;
-                    previous_rgb = rgb_cpu;
+                    previous_rgb = rgb;
                 }
-                on_frame(req.user_id, rgb_cpu);
+                on_frame(req.user_id, rgb);
             }
         }
     }

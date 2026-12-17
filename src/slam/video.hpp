@@ -59,6 +59,8 @@ namespace lfs::slam {
         // When enabled, packets are withheld until their source timestamp is
         // due.  A zero epoch means immediate replay (useful for diagnostics).
         bool causal_replay = false;
+        // Match a packet timeline indexed without probing or decoding the stream.
+        bool use_demux_timeline = false;
         std::chrono::steady_clock::time_point source_epoch{};
         // An unset selector preserves FFmpeg's best-stream selection. An
         // explicit index is strict and never falls back to another stream.
@@ -245,7 +247,8 @@ namespace lfs::slam {
         std::vector<NativeFrameRequest> requests,
         const std::function<void(uint64_t user_id, const core::Tensor& rgb_cpu)>& on_frame,
         std::stop_token stop = {},
-        bool reuse_identical_requests = false);
+        bool reuse_identical_requests = false,
+        bool keep_decoded_device = false);
 
     struct AutoCircularFisheyeProbeResult {
         CircularFisheyeDetection detection;

@@ -113,6 +113,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             pass
 
     def reset(self) -> None:
+        self._cancel_source_open()
         pending_handoff = getattr(self, "handoff_future", None)
         if pending_handoff is not None:
             pending_handoff.cancel()
@@ -996,17 +997,20 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 if current_paths[index + 1:] == next_paths[index:]:
                     removed_index = index
 
+        self._cancel_source_open()
+        cancellation = self._source_open_cancel = lf.capture.OpenCancellation()
+
         def _open_job():
             if packed_layout == "equirectangular":
-                src = lf.capture._open_equirectangular(norm)
+                src = lf.capture._open_equirectangular(norm, cancellation=cancellation)
             elif packed_layout:
                 src = lf.capture._open_packed_fisheye(norm, packed_layout, reverse_packed_lenses)
             elif removed_index is not None:
-                src = previous.without_video(removed_index)
+                src = previous.without_video(removed_index, cancellation=cancellation)
             elif previous is not None and multi_paths and callable(getattr(previous, "with_videos", None)):
-                src = previous.with_videos(multi_paths)
+                src = previous.with_videos(multi_paths, cancellation=cancellation)
             else:
-                src = lf.capture.open(multi_paths) if multi_paths else lf.capture.open(norm)
+                src = lf.capture.open(multi_paths or norm, cancellation=cancellation)
             meta = src.metadata() or {}
             lenses = src.lenses() or []
             times = [float(t) for t in src.frame_times(0)]
@@ -1049,6 +1053,15 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if on_commit is not None:
             on_commit()
         self.touch()
+
+    def _cancel_source_open(self) -> None:
+        cancellation = getattr(self, "_source_open_cancel", None)
+        if cancellation is not None:
+            cancellation.cancel()
+            self._source_open_cancel = None
+        pending = getattr(self, "_jobs", {}).pop("open", None)
+        if pending is not None:
+            pending[0].cancel()
 
     def _start_background_analysis(self) -> None:
         src = self.source

@@ -86,8 +86,9 @@ namespace lfs::slam {
         };
     } // namespace
 
-    RecordingMetadata readRecordingMetadata(const std::filesystem::path& requested_video,
-                                            const CameraVendor vendor, const std::stop_token stop) {
+    static RecordingMetadata readRecordingMetadataImpl(const std::filesystem::path& requested_video,
+                                                       const CameraVendor vendor, const std::stop_token stop,
+                                                       const bool assume_equirectangular) {
         using nlohmann::json;
         cameraVendorName(vendor); // Validate before any media reads.
         std::filesystem::path video = requested_video;
@@ -205,6 +206,11 @@ namespace lfs::slam {
                 const bool camera_image = stream->codecpar->width > 0 && stream->codecpar->height > 0 &&
                                           !(stream->disposition & AV_DISPOSITION_ATTACHED_PIC);
                 if (camera_image && spherical_projection.empty()) {
+                    const auto* stereo = av_packet_side_data_get(
+                        stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data,
+                        AV_PKT_DATA_STEREO3D);
+                    spherical_stereo = stereo && stereo->size >= sizeof(AVStereo3D) &&
+                                       reinterpret_cast<const AVStereo3D*>(stereo->data)->type != AV_STEREO3D_2D;
                     const AVPacketSideData* sd = av_packet_side_data_get(
                         stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data,
                         AV_PKT_DATA_SPHERICAL);
@@ -213,11 +219,6 @@ namespace lfs::slam {
                         if (sm->projection == AV_SPHERICAL_EQUIRECTANGULAR) {
                             spherical_projection = "equirectangular";
                             spherical_cropped = sm->bound_left || sm->bound_top || sm->bound_right || sm->bound_bottom;
-                            const auto* stereo = av_packet_side_data_get(
-                                stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data,
-                                AV_PKT_DATA_STEREO3D);
-                            spherical_stereo = stereo && stereo->size >= sizeof(AVStereo3D) &&
-                                               reinterpret_cast<const AVStereo3D*>(stereo->data)->type != AV_STEREO3D_2D;
                         } else if (sm->projection == AV_SPHERICAL_EQUIRECTANGULAR_TILE) {
                             spherical_projection = "equirectangular_tile";
                         } else if (sm->projection == AV_SPHERICAL_CUBEMAP) {
@@ -242,6 +243,35 @@ namespace lfs::slam {
         }
         auto extension = video.extension().string();
         std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        // Stitched exports can retain camera metadata from the original recording.
+        // Confirm (or explicitly select) the output projection before vendor decoding.
+        if (vendor == CameraVendor::Auto && extension != ".insv" && extension != ".osv" &&
+            report["video_tracks"].size() == 1 && (!spherical_projection.empty() || assume_equirectangular)) {
+            const auto& track = report["video_tracks"][0];
+            const int width = track.at("width").get<int>();
+            const int height = track.at("height").get<int>();
+            const bool compatible = width > 0 && height > 0 && width % 2 == 0 && width / 2 == height &&
+                                    track.value("display_rotation", 0) == 0;
+            const bool tagged = !spherical_projection.empty();
+            const bool tracking = compatible && !spherical_stereo && !spherical_cropped &&
+                                  (!tagged || spherical_projection == "equirectangular");
+            if (assume_equirectangular && !tracking)
+                throw std::invalid_argument(LOC("capture.err_panorama_source"));
+            report["spherical_projection"] = tagged ? spherical_projection : "equirectangular";
+            report["equirectangular_tracking"] = tracking;
+            report["tracking_calibration_ready"] = tracking;
+            if (!tagged)
+                report["assume_equirectangular"] = true;
+            if (tracking)
+                report["status"] = LOC("status.ready");
+            else
+                report["status"] = "Stitched spherical video (" + spherical_projection +
+                                   ") is not supported for pinhole tracking. Use raw dual-fisheye recordings (.insv / .osv) or perspective video.";
+            appendRecordingLensReport(result);
+            return result;
+        }
+        if (assume_equirectangular)
+            throw std::invalid_argument(LOC("capture.err_panorama_source"));
         const bool insta = has_insta_trailer(video);
         if (insta && !dji_tracks.empty())
             throw std::runtime_error("Recording contains conflicting DJI and Insta360 metadata");
@@ -279,47 +309,30 @@ namespace lfs::slam {
                 }
             }
             if (report["video_tracks"].size() == 1) {
-                if (!spherical_projection.empty()) {
-                    report["spherical_projection"] = spherical_projection;
-                    const auto& track = report["video_tracks"][0];
-                    const int width = track.at("width").get<int>();
-                    const int height = track.at("height").get<int>();
-                    const bool tracking = spherical_projection == "equirectangular" && !spherical_stereo && !spherical_cropped &&
-                                          width > 0 && height > 0 && width % 2 == 0 && width / 2 == height &&
-                                          track.value("display_rotation", 0) == 0;
-                    report["equirectangular_tracking"] = tracking;
-                    report["tracking_calibration_ready"] = tracking;
-                    if (tracking)
-                        report["status"] = LOC("status.ready");
-                    else
-                        report["status"] = "Stitched spherical video (" + spherical_projection +
-                                           ") is not supported for pinhole tracking. Use raw dual-fisheye recordings (.insv / .osv) or perspective video.";
-                } else {
-                    const auto& track = report["video_tracks"][0];
-                    const int w = track.at("width").get<int>();
-                    const int h = track.at("height").get<int>();
-                    if (w > 0 && h > 0) {
-                        if (track.value("display_rotation", 0) == 0) {
-                            if (w % 2 == 0 && w / 2 == h)
-                                report["packed_fisheye_candidate"] = "side_by_side";
-                            else if (h % 2 == 0 && h / 2 == w)
-                                report["packed_fisheye_candidate"] = "top_bottom";
-                        }
-                        Calibration est;
-                        est.model = Calibration::Model::Pinhole;
-                        est.width = w;
-                        est.height = h;
-                        const double focal = 0.60 * std::hypot(double(w), double(h));
-                        est.fx = focal;
-                        est.fy = focal;
-                        est.cx = 0.5 * double(w);
-                        est.cy = 0.5 * double(h);
-                        est.source = "Automatic pinhole estimate (provide calibration JSON for exact intrinsics)";
-                        est.centered_principal_point = true;
-                        result.tracking_calibration = est;
-                        report["tracking_calibration_ready"] = true;
-                        report["status"] = est.source;
+                const auto& track = report["video_tracks"][0];
+                const int w = track.at("width").get<int>();
+                const int h = track.at("height").get<int>();
+                if (w > 0 && h > 0) {
+                    if (track.value("display_rotation", 0) == 0) {
+                        if (w % 2 == 0 && w / 2 == h)
+                            report["packed_fisheye_candidate"] = "side_by_side";
+                        else if (h % 2 == 0 && h / 2 == w)
+                            report["packed_fisheye_candidate"] = "top_bottom";
                     }
+                    Calibration est;
+                    est.model = Calibration::Model::Pinhole;
+                    est.width = w;
+                    est.height = h;
+                    const double focal = 0.60 * std::hypot(double(w), double(h));
+                    est.fx = focal;
+                    est.fy = focal;
+                    est.cx = 0.5 * double(w);
+                    est.cy = 0.5 * double(h);
+                    est.source = "Automatic pinhole estimate (provide calibration JSON for exact intrinsics)";
+                    est.centered_principal_point = true;
+                    result.tracking_calibration = est;
+                    report["tracking_calibration_ready"] = true;
+                    report["status"] = est.source;
                 }
             }
             appendRecordingLensReport(result);
@@ -466,27 +479,16 @@ namespace lfs::slam {
     }
 
     RecordingMetadata readRecordingMetadata(const std::filesystem::path& video, const CameraVendor vendor,
+                                            const std::stop_token stop) {
+        return readRecordingMetadataImpl(video, vendor, stop, false);
+    }
+
+    RecordingMetadata readRecordingMetadata(const std::filesystem::path& video, const CameraVendor vendor,
                                             const std::stop_token stop, const std::optional<PackedFisheyeSource> packed,
                                             const bool assume_equirectangular) {
         if (assume_equirectangular && (packed || vendor != CameraVendor::Auto || !core::native_fs::is_regular_file(video)))
             throw std::invalid_argument(LOC("capture.err_panorama_source"));
-        auto metadata = readRecordingMetadata(video, vendor, stop);
-        if (assume_equirectangular) {
-            auto& report = metadata.report;
-            if (!report.value("equirectangular_tracking", false)) {
-                // The same native probe supplies the eligible unrotated 2:1, single-track inputs.
-                if (report.value("packed_fisheye_candidate", std::string{}) != "side_by_side")
-                    throw std::invalid_argument(LOC("capture.err_panorama_source"));
-                report.erase("packed_fisheye_candidate");
-                report["spherical_projection"] = "equirectangular";
-                report["equirectangular_tracking"] = true;
-                report["assume_equirectangular"] = true;
-                report["tracking_calibration_ready"] = true;
-                report["status"] = LOC("status.ready");
-                metadata.tracking_calibration.reset();
-            }
-            return metadata;
-        }
+        auto metadata = readRecordingMetadataImpl(video, vendor, stop, assume_equirectangular);
         if (!packed)
             return metadata;
 

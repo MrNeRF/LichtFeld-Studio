@@ -154,7 +154,8 @@ namespace lfs::slam {
         // composes (logical AND) with `existing_valid_mask` (if valid) at native image resolution.
         [[nodiscard]] core::Tensor processFrame(size_t lens,
                                                 const core::Tensor& rgb_u8,
-                                                const core::Tensor& existing_valid_mask = {});
+                                                const core::Tensor& existing_valid_mask = {},
+                                                core::Tensor* automatic_only = nullptr);
 
         void reset();
 

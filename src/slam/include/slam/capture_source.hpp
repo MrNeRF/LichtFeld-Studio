@@ -17,6 +17,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <utility>
 #include <vector>
@@ -149,13 +150,13 @@ namespace lfs::slam {
     class CaptureSource : public std::enable_shared_from_this<CaptureSource> {
     public:
         static std::shared_ptr<CaptureSource> open(const std::filesystem::path& path,
-                                                   CameraVendor vendor = CameraVendor::Auto);
+                                                   CameraVendor vendor = CameraVendor::Auto, std::stop_token stop = {});
         static std::shared_ptr<CaptureSource> open(const std::filesystem::path& path, PackedFisheyeSource packed);
-        static std::shared_ptr<CaptureSource> openEquirectangular(const std::filesystem::path& path);
+        static std::shared_ptr<CaptureSource> openEquirectangular(const std::filesystem::path& path, std::stop_token stop = {});
         static std::shared_ptr<CaptureSource> open(const std::vector<std::filesystem::path>& paths,
-                                                   CameraVendor vendor = CameraVendor::Auto);
-        [[nodiscard]] std::shared_ptr<CaptureSource> withoutVideo(size_t index) const;
-        [[nodiscard]] std::shared_ptr<CaptureSource> withVideos(const std::vector<std::filesystem::path>& paths) const;
+                                                   CameraVendor vendor = CameraVendor::Auto, std::stop_token stop = {});
+        [[nodiscard]] std::shared_ptr<CaptureSource> withoutVideo(size_t index, std::stop_token stop = {}) const;
+        [[nodiscard]] std::shared_ptr<CaptureSource> withVideos(const std::vector<std::filesystem::path>& paths, std::stop_token stop = {}) const;
         ~CaptureSource();
         CaptureSource(const CaptureSource&) = delete;
         CaptureSource& operator=(const CaptureSource&) = delete;

@@ -28,6 +28,7 @@
 #include "sift_matcher.hpp"
 #include "submap_merge.hpp"
 #include "vi_mcap.hpp"
+#include "video.hpp"
 #include <core/nn/models/anycalib.hpp>
 
 #include <core/event_bridge/localization_manager.hpp>
@@ -599,6 +600,105 @@ TEST(ImageSequenceAndMasks, DualSequenceDiscoveryAndStaticMaskReuse) {
     EXPECT_EQ(f0.cameras[1].mask.data_ptr(), f1.cameras[1].mask.data_ptr());
 }
 
+TEST(RigVideo, PanoramaTimelineAndNativeExtractionKeepSourceFrameIdentity) {
+    // FFmpeg nullsrc with geq luminance 16+mod(N*71,220), 128x64 H.264. Fragmented MP4: 30 fps, 12 frames,
+    // -bf 2 -g 6 -movflags +empty_moov+frag_keyframe. MKV: 25 fps, 12 frames,
+    // -output_ts_offset 2. Compare independently decoded frame bytes, not just timestamps.
+    const auto fixtures = std::filesystem::path(__FILE__).parent_path() / "fixtures";
+    for (const auto* name : {"panorama-fragmented.mp4", "panorama-offset.mkv"}) {
+        SCOPED_TRACE(name);
+        const auto path = fixtures / name;
+        const auto source = CaptureSource::openEquirectangular(path);
+        const auto metadata = readRecordingMetadata(path, CameraVendor::Auto, {}, std::nullopt, true);
+        std::stop_source cancelled;
+        cancelled.request_stop();
+        EXPECT_THROW((void)resolveClipTimeline(metadata.report, {path}, 30.0, cancelled.get_token()), std::runtime_error);
+        VideoOptions options;
+        options.decoder = VideoDecoder::Software;
+        options.use_demux_timeline = true;
+        options.causal_replay = true;
+        Video causal(path, 0, {}, options);
+        options.causal_replay = false;
+        Video offline(path, 0, {}, options);
+        const auto& times = source->frameTimes();
+        ASSERT_EQ(times.size(), 12u);
+        EXPECT_GE(source->duration(), times.back());
+        std::vector<NativeFrameRequest> requests;
+        std::vector<lfs::core::Tensor> expected;
+        for (size_t i = 0; i < times.size(); ++i) {
+            VideoFrame a, b;
+            ASSERT_TRUE(causal.next(a, 0.0));
+            ASSERT_TRUE(offline.next(b, 0.0));
+            ASSERT_EQ(a.source_pts, b.source_pts);
+            EXPECT_NEAR(a.timestamp, times[i], 1e-6);
+            EXPECT_NEAR(b.timestamp, times[i], 1e-6);
+            requests.push_back({i, times[i], a.source_pts, true});
+            expected.push_back(b.rgb.cpu().contiguous().clone());
+        }
+        // An intentionally wrong timestamp must not override a known exact PTS.
+        auto exact = requests[6];
+        exact.timestamp = times[0];
+        size_t emitted = 0;
+        extractNativeVideoFrames(path, std::nullopt, VideoColorMatrix::SoftwareDefault, {exact},
+                                 [&](uint64_t id, const lfs::core::Tensor& frame) {
+                                     ASSERT_EQ(id, 6u);
+                                     ASSERT_EQ(frame.shape(), expected[6].shape());
+                                     // The native extractor can select NVDEC, so compare a tolerant
+                                     // image error against the sequential software reference.
+                                     const auto* actual = frame.ptr<uint8_t>();
+                                     const auto* reference = expected[6].ptr<uint8_t>();
+                                     double error = 0.0;
+                                     for (size_t i = 0; i < frame.numel(); ++i)
+                                         error += std::abs(int(actual[i]) - int(reference[i]));
+                                     EXPECT_LT(error / frame.numel(), 5.0);
+                                     ++emitted;
+                                 });
+        EXPECT_EQ(emitted, 1u);
+
+        RecordingPlayback playback;
+        const auto wait_for = [&](const auto& pending) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            auto snapshot = playback.snapshot();
+            while (pending(*snapshot) && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                snapshot = playback.snapshot();
+            }
+            return snapshot;
+        };
+        playback.open(path, CameraVendor::Auto, 128, false, std::nullopt, true);
+        const auto opened = wait_for([](const auto& snapshot) { return snapshot.loading; });
+        ASSERT_FALSE(opened->loading);
+        ASSERT_TRUE(opened->error.empty()) << opened->error;
+        playback.seek(times[6]);
+        const auto preview = wait_for([&](const auto& snapshot) { return snapshot.revision == opened->revision; });
+        ASSERT_TRUE(preview->error.empty()) << preview->error;
+        EXPECT_EQ(preview->source_pts[0], exact.source_pts);
+        EXPECT_NEAR(preview->timestamp, times[6], 1e-6);
+    }
+}
+
+TEST(RigVideo, PanoramaOpenGopSeekMatchesSequentialPresentationOrder) {
+    // FFmpeg testsrc2, 160x80 at 30 fps, 150 HEVC frames; x265 keyint=30,
+    // min-keyint=30, scenecut=0, bframes=4, open-gop=1.
+    const auto path = std::filesystem::path(__FILE__).parent_path() / "fixtures" / "panorama-open-gop.mp4";
+    VideoOptions options;
+    options.decoder = VideoDecoder::Software;
+    options.use_demux_timeline = true;
+    Video sequential(path, 0, {}, options);
+    Video seeking(path, 0, {}, options);
+    VideoFrame reference;
+    size_t visited = 0;
+    while (sequential.next(reference, 0.0)) {
+        SCOPED_TRACE(reference.timestamp);
+        seeking.seekForTarget(std::numeric_limits<double>::infinity(), reference.timestamp);
+        VideoFrame actual;
+        ASSERT_TRUE(seeking.next(actual, reference.timestamp));
+        EXPECT_EQ(actual.source_pts, reference.source_pts);
+        ++visited;
+    }
+    EXPECT_EQ(visited, 150u);
+}
+
 TEST(RigVideo, PanoramaVfrPreservesFrameSelectionAtExclusionBoundary) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
@@ -691,9 +791,18 @@ TEST(RigVideo, PackedMp4DecodesAndSeeksBothLensesTogether) {
         const auto closed = encoder.close();
         ASSERT_TRUE(closed) << closed.error();
         if (spherical) {
+            // Stitched exports can keep the source camera's trailer.
+            {
+                std::ofstream trailer(lfs::core::native_fs::native_path(path), std::ios::binary | std::ios::app);
+                trailer << "8db42d694ccc418790edff439fe026bf";
+                ASSERT_TRUE(trailer);
+            }
             const auto report = readRecordingMetadata(path, CameraVendor::Auto).report;
             EXPECT_EQ(report.value("spherical_projection", ""), "equirectangular");
             EXPECT_TRUE(report.value("equirectangular_tracking", false));
+            const auto manual = readRecordingMetadata(path, CameraVendor::Auto, {}, std::nullopt, true);
+            EXPECT_EQ(manual.detected_vendor, CameraVendor::Auto);
+            EXPECT_TRUE(manual.report.value("equirectangular_tracking", false));
             const auto capture = CaptureSource::open(path);
             EXPECT_EQ(capture->frameTimes(0), (std::vector<double>{0.0, 0.25, 0.5}));
             size_t emitted = 0;

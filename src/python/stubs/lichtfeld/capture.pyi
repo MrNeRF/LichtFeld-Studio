@@ -7,6 +7,13 @@ from typing import overload
 import lichtfeld
 
 
+class OpenCancellation:
+    """Cancellation handle for opening or updating a capture source."""
+
+    def __init__(self) -> None: ...
+
+    def cancel(self) -> bool: ...
+
 class CaptureSpan:
     """Time interval in canonical capture seconds."""
 
@@ -241,12 +248,12 @@ class CaptureSource:
     @property
     def clip_count(self) -> int: ...
 
-    def without_video(self, index: int) -> CaptureSource:
+    def without_video(self, index: int, cancellation: OpenCancellation | None = None) -> CaptureSource:
         """
         Rebuild a video source without the selected clip, reusing unchanged clip metadata.
         """
 
-    def with_videos(self, paths: Sequence[str]) -> CaptureSource:
+    def with_videos(self, paths: Sequence[str], cancellation: OpenCancellation | None = None) -> CaptureSource:
         """
         Rebuild a video source with the given clip paths, reusing cached probes for unchanged clips.
         """
@@ -303,13 +310,13 @@ class CaptureSource:
     def mask_range(self, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '', reviewed_border_offset: int | None = None) -> CaptureMaskRangeJob: ...
 
 @overload
-def open(path: str, camera_vendor: str = 'auto') -> CaptureSource:
+def open(path: str, camera_vendor: str = 'auto', cancellation: OpenCancellation | None = None) -> CaptureSource:
     """
     Open a capture directory, MCAP recording, video, folder of videos, or image folder as a unified CaptureSource.
     """
 
 @overload
-def open(paths: Sequence[str], camera_vendor: str = 'auto') -> CaptureSource:
+def open(paths: Sequence[str], camera_vendor: str = 'auto', cancellation: OpenCancellation | None = None) -> CaptureSource:
     """
     Open multiple videos together as one unified multi-video CaptureSource.
     """

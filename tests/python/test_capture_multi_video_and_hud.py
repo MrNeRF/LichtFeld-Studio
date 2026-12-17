@@ -36,7 +36,7 @@ def capture_modules():
             open_slam_capture_file_dialog=Mock(return_value=""),
             open_video_file_dialog=Mock(return_value=""),
         ),
-        capture=SimpleNamespace(CaptureRange=lambda: SimpleNamespace(clip_density=[], is_time_kept=lambda _: True)),
+        capture=SimpleNamespace(OpenCancellation=lambda: SimpleNamespace(cancel=Mock()), CaptureRange=lambda: SimpleNamespace(clip_density=[], is_time_kept=lambda _: True)),
     )
     modules = {
         package.__name__: package,
@@ -57,6 +57,21 @@ def capture_modules():
             timeline=tl_mod,
             legacy=importlib.import_module(f"{package.__name__}.slam_panel"),
         )
+
+
+def test_close_capture_cancels_native_source_open(capture_modules):
+    from concurrent.futures import Future
+
+    ctrl = capture_modules.controller.CaptureController()
+    running = Future()
+    running.set_running_or_notify_cancel()
+    cancellation = Mock()
+    ctrl._source_open_cancel = cancellation
+    ctrl._jobs["open"] = (running,)
+    ctrl.reset()
+    cancellation.cancel.assert_called_once_with()
+    assert "open" not in ctrl._jobs
+    assert ctrl._source_open_cancel is None
 
 
 @pytest.fixture(scope="module")
@@ -2506,7 +2521,7 @@ def test_capture_reorder_grips_survive_stage_roundtrip_and_cancel_clears_focus(c
     )
     ctrl.source = SimpleNamespace(
         clip_index_for_frame=lambda _f: 0,
-        with_videos=lambda paths: (with_videos_calls.append(list(paths)), fake_reordered)[1],
+        with_videos=lambda paths, cancellation=None: (with_videos_calls.append(list(paths)), fake_reordered)[1],
     )
 
     monkeypatch.setattr(rail_mod.controller_mod, "get", lambda: ctrl)
@@ -2575,7 +2590,7 @@ def test_capture_reorder_grips_survive_stage_roundtrip_and_cancel_clears_focus(c
     confirm.call_args.args[-1]("exit_popup.discard")
     assert panel._clip_focus_path == str(clip_a)
     assert len(submitted) == 1
-    fake_lf.capture = SimpleNamespace(open=Mock(side_effect=AssertionError("expected cached with_videos")))
+    fake_lf.capture.open = Mock(side_effect=AssertionError("expected cached with_videos"))
     submitted[0]()
     assert with_videos_calls == [[str(clip_b), str(clip_a)]]
 
@@ -2625,7 +2640,7 @@ def test_capture_open_single_directory_auto_discovers_rig_calibration(capture_mo
             read_preview=lambda *_a: None,
         )
         monkeypatch.setattr(
-            fake_lf.capture, "open", lambda p: (opened_arg.append(p), fake_src)[1], raising=False
+            fake_lf.capture, "open", lambda p, cancellation=None: (opened_arg.append(p), fake_src)[1], raising=False
         )
         submitted = []
         ctrl.pool = SimpleNamespace(

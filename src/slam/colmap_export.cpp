@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "colmap_export.hpp"
+#include "bounded_image_writer.hpp"
 #include "calibration.hpp"
 #include "io/sharpness_score.hpp"
 #include "rig_video.hpp"
@@ -694,80 +695,6 @@ namespace lfs::slam {
             if (first_error)
                 std::rethrow_exception(first_error);
         }
-
-        struct BoundedJpegWriter {
-            struct Job {
-                std::filesystem::path path;
-                core::Tensor rgb;
-            };
-            std::mutex mutex;
-            std::condition_variable cv;
-            std::deque<Job> queue;
-            std::vector<std::jthread> workers;
-            std::exception_ptr first_error;
-            bool stop = false;
-            size_t capacity = 8;
-            int quality = 95;
-
-            explicit BoundedJpegWriter(size_t num_workers = 4, size_t max_in_flight = 8, int q = 95)
-                : capacity(max_in_flight), quality(q) {
-                workers.reserve(num_workers);
-                for (size_t i = 0; i < num_workers; ++i)
-                    workers.emplace_back([this] { run(); });
-            }
-
-            ~BoundedJpegWriter() { finish(); }
-
-            void push(std::filesystem::path path, core::Tensor rgb) {
-                std::unique_lock lock(mutex);
-                cv.wait(lock, [&] { return stop || queue.size() < capacity; });
-                if (stop)
-                    return;
-                queue.push_back({std::move(path), std::move(rgb)});
-                lock.unlock();
-                cv.notify_one();
-            }
-
-            void finish() {
-                {
-                    std::lock_guard lock(mutex);
-                    if (stop)
-                        return;
-                    stop = true;
-                }
-                cv.notify_all();
-                workers.clear();
-            }
-
-            void rethrowIfError() const {
-                if (first_error)
-                    std::rethrow_exception(first_error);
-            }
-
-            void run() {
-                for (;;) {
-                    Job job;
-                    {
-                        std::unique_lock lock(mutex);
-                        cv.wait(lock, [&] { return stop || !queue.empty(); });
-                        if (queue.empty())
-                            break;
-                        job = std::move(queue.front());
-                        queue.pop_front();
-                    }
-                    cv.notify_all();
-                    try {
-                        core::save_image_u8(job.path, job.rgb, quality);
-                    } catch (const std::exception& e) {
-                        LOG_ERROR("COLMAP export failed to write native image '{}': {}",
-                                  core::path_to_utf8(job.path), e.what());
-                        std::lock_guard lock(mutex);
-                        if (!first_error)
-                            first_error = std::current_exception();
-                    }
-                }
-            }
-        };
 
         VideoColorMatrix parseColorMatrix(const std::string& mode) {
             if (mode == "bt709")
@@ -2399,7 +2326,7 @@ namespace lfs::slam {
 
         if (!video_extract_groups.empty()) {
             const VideoColorMatrix cm = parseColorMatrix(state.source_color_matrix);
-            BoundedJpegWriter writer(4, 10, 95);
+            BoundedImageWriter writer(4, 10, 95);
             std::vector<const VideoExtractGroup*> group_list;
             group_list.reserve(video_extract_groups.size());
             for (const auto& [group_key, group] : video_extract_groups) {
@@ -3782,7 +3709,7 @@ namespace lfs::slam {
             const auto images_dir = ensure_cache_dir() / "images";
             lfs::core::native_fs::create_directories(images_dir);
             const VideoColorMatrix cm = parseColorMatrix(state.source_color_matrix);
-            BoundedJpegWriter writer(4, 10, 95);
+            BoundedImageWriter writer(4, 10, 95);
             std::vector<const VideoExtractGroup*> group_list;
             group_list.reserve(video_extract_groups.size());
             for (const auto& [group_key, group] : video_extract_groups) {

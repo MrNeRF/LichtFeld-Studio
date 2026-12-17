@@ -122,6 +122,9 @@ namespace lfs::python {
     } // namespace
 
     void register_capture(nb::module_& m) {
+        nb::class_<std::stop_source>(m, "OpenCancellation", "Cancellation handle for opening or updating a capture source.")
+            .def(nb::init<>())
+            .def("cancel", &std::stop_source::request_stop);
         nb::class_<io::CaptureSpan>(m, "CaptureSpan", "Time interval in canonical capture seconds.")
             .def(nb::init<>())
             .def(nb::init<double, double>(), nb::arg("start") = 0.0, nb::arg("end") = -1.0)
@@ -369,14 +372,16 @@ namespace lfs::python {
             .def_prop_ro("duration", &slam::CaptureSource::duration)
             .def_prop_ro("lens_count", &slam::CaptureSource::lensCount)
             .def_prop_ro("clip_count", &slam::CaptureSource::clipCount)
-            .def("without_video", &slam::CaptureSource::withoutVideo, nb::arg("index"), nb::call_guard<nb::gil_scoped_release>(), "Rebuild a video source without the selected clip, reusing unchanged clip metadata.")
-            .def("with_videos", [](const slam::CaptureSource& s, const std::vector<std::string>& paths) {
+            .def("without_video", [](const slam::CaptureSource& s, size_t index, const std::stop_source* cancellation) {
+                    nb::gil_scoped_release release;
+                    return s.withoutVideo(index, cancellation ? cancellation->get_token() : std::stop_token{}); }, nb::arg("index"), nb::arg("cancellation").none() = nb::none(), "Rebuild a video source without the selected clip, reusing unchanged clip metadata.")
+            .def("with_videos", [](const slam::CaptureSource& s, const std::vector<std::string>& paths, const std::stop_source* cancellation) {
                     std::vector<std::filesystem::path> fs_paths;
                     fs_paths.reserve(paths.size());
                     for (const auto& p : paths)
                         fs_paths.push_back(core::utf8_to_path(p));
                     nb::gil_scoped_release release;
-                    return s.withVideos(fs_paths); }, nb::arg("paths"), "Rebuild a video source with the given clip paths, reusing cached probes for unchanged clips.")
+                    return s.withVideos(fs_paths, cancellation ? cancellation->get_token() : std::stop_token{}); }, nb::arg("paths"), nb::arg("cancellation").none() = nb::none(), "Rebuild a video source with the given clip paths, reusing cached probes for unchanged clips.")
             .def_prop_ro("video_paths", [](const slam::CaptureSource& s) {
                 std::vector<std::string> out;
                 const auto paths = s.videoPaths();
@@ -489,27 +494,27 @@ namespace lfs::python {
 
         m.def(
             "open",
-            [](const std::string& path, const std::string& camera_vendor) {
+            [](const std::string& path, const std::string& camera_vendor, const std::stop_source* cancellation) {
                 const auto p = core::utf8_to_path(path);
                 const auto vendor = slam::cameraVendorFromString(camera_vendor);
                 nb::gil_scoped_release release;
-                return slam::CaptureSource::open(p, vendor);
+                return slam::CaptureSource::open(p, vendor, cancellation ? cancellation->get_token() : std::stop_token{});
             },
-            nb::arg("path"), nb::arg("camera_vendor") = "auto",
+            nb::arg("path"), nb::arg("camera_vendor") = "auto", nb::arg("cancellation").none() = nb::none(),
             "Open a capture directory, MCAP recording, video, folder of videos, or image folder as a unified CaptureSource.");
 
         m.def(
             "open",
-            [](const std::vector<std::string>& paths, const std::string& camera_vendor) {
+            [](const std::vector<std::string>& paths, const std::string& camera_vendor, const std::stop_source* cancellation) {
                 std::vector<std::filesystem::path> fs_paths;
                 fs_paths.reserve(paths.size());
                 for (const auto& s : paths)
                     fs_paths.push_back(core::utf8_to_path(s));
                 const auto vendor = slam::cameraVendorFromString(camera_vendor);
                 nb::gil_scoped_release release;
-                return slam::CaptureSource::open(fs_paths, vendor);
+                return slam::CaptureSource::open(fs_paths, vendor, cancellation ? cancellation->get_token() : std::stop_token{});
             },
-            nb::arg("paths"), nb::arg("camera_vendor") = "auto",
+            nb::arg("paths"), nb::arg("camera_vendor") = "auto", nb::arg("cancellation").none() = nb::none(),
             "Open multiple videos together as one unified multi-video CaptureSource.");
 
         m.def("_open_packed_fisheye", [](const std::string& path, const std::string& layout, const bool reverse_lenses) {
@@ -518,10 +523,9 @@ namespace lfs::python {
             return slam::CaptureSource::open(core::utf8_to_path(path), packed);
         });
 
-        m.def("_open_equirectangular", [](const std::string& path) {
+        m.def("_open_equirectangular", [](const std::string& path, const std::stop_source* cancellation) {
             nb::gil_scoped_release release;
-            return slam::CaptureSource::openEquirectangular(core::utf8_to_path(path));
-        });
+            return slam::CaptureSource::openEquirectangular(core::utf8_to_path(path), cancellation ? cancellation->get_token() : std::stop_token{}); }, nb::arg("path"), nb::arg("cancellation").none() = nb::none());
 
         m.def("mask_range", &launchMaskRange, nb::arg("source"), nb::arg("range"), nb::arg("lens") = size_t(0),
               nb::arg("seed_frame") = uint64_t(0), nb::arg("points") = std::vector<std::array<float, 3>>{},

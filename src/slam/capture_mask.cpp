@@ -877,7 +877,10 @@ namespace lfs::slam {
 
     core::Tensor AutoDynamicMasker::processFrame(const size_t lens,
                                                  const core::Tensor& rgb_u8,
-                                                 const core::Tensor& existing_valid_mask) {
+                                                 const core::Tensor& existing_valid_mask,
+                                                 core::Tensor* automatic_only) {
+        if (automatic_only)
+            *automatic_only = {};
         if (!rgb_u8.is_valid() || rgb_u8.ndim() < 2)
             return existing_valid_mask;
         if (!options_.enable_static_operator_tripod && !options_.enable_dynamic_motion)
@@ -947,15 +950,23 @@ namespace lfs::slam {
                                     static_cast<int>(existing_valid_mask.shape()[0]));
             }
         }
-        if (has_static) {
-            applyMaskAndNearest(dst, native_w, native_h, st.cached_static_mask.ptr<uint8_t>(),
-                                static_cast<int>(st.cached_static_mask.shape()[1]),
-                                static_cast<int>(st.cached_static_mask.shape()[0]));
-        }
-        if (has_dyn) {
-            applyMaskAndNearest(dst, native_w, native_h, dyn_mask.ptr<uint8_t>(),
-                                static_cast<int>(dyn_mask.shape()[1]),
-                                static_cast<int>(dyn_mask.shape()[0]));
+        const auto apply_automatic = [&](uint8_t* pixels, const int w, const int h) {
+            if (has_static) {
+                applyMaskAndNearest(pixels, w, h, st.cached_static_mask.ptr<uint8_t>(),
+                                    static_cast<int>(st.cached_static_mask.shape()[1]),
+                                    static_cast<int>(st.cached_static_mask.shape()[0]));
+            }
+            if (has_dyn) {
+                applyMaskAndNearest(pixels, w, h, dyn_mask.ptr<uint8_t>(),
+                                    static_cast<int>(dyn_mask.shape()[1]),
+                                    static_cast<int>(dyn_mask.shape()[0]));
+            }
+        };
+        apply_automatic(dst, native_w, native_h);
+        if (automatic_only && (has_static || has_dyn)) {
+            *automatic_only = core::Tensor::full({size_t(work_h), size_t(work_w)}, 255.0f,
+                                                 core::Device::CPU, core::DataType::UInt8);
+            apply_automatic(automatic_only->ptr<uint8_t>(), work_w, work_h);
         }
         return out;
     }

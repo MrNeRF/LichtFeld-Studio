@@ -5072,7 +5072,7 @@ namespace lfs::slam::engine {
         opts.huber_delta_px = 2.447;
         // Relax online rigid outlier rejection on multi-camera rigs so flexed cross-camera tracks
         // survive into end-of-session soft-rig per-sensor BA.
-        opts.outlier_chi2 = camera_.isMultiCameraRig() ? 25.0 : 5.991;
+        opts.outlier_chi2 = camera_.isMultiCameraRig() && config_.enable_soft_rig_refinement ? 25.0 : 5.991;
         const auto stats = optimizeBundleAdjustment(
             camera_, ba_poses, ba_points, ba_edges, rot_priors, opts, stop_, nullptr, pos_priors, abs_rot_priors,
             {}, imu_triplets);
@@ -11715,7 +11715,7 @@ namespace lfs::slam::engine {
         // slightly drifted passes survive into Huber-loss BA instead of being stripped pre-solve;
         // BA's own second-pass chi2=5.991 gate prunes true outliers after poses converge.
         const bool is_multi_cam_rig = camera_.isMultiCameraRig() && camera_.sensorCount() >= 2;
-        const double rigid_ba_outlier_chi2 = is_multi_cam_rig ? 36.0 : 5.991;
+        const double rigid_ba_outlier_chi2 = is_multi_cam_rig && config_.enable_soft_rig_refinement ? 36.0 : 5.991;
         const auto cal_pre_stage3a = opt_mono_intrinsics ? camera_.monoCalibration() : Calibration{};
         const double pass1_budget = total_budget * (opt_mono_intrinsics ? 0.60 : 0.45);
         stats = run_global_ba_pass(
