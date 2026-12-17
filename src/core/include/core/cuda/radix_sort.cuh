@@ -18,8 +18,13 @@
 
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/util_device.cuh>
+#include <cub/version.cuh>
 
 namespace lfs::core::cuda {
+
+// Policy700/800/900 and DeviceRadixSortPolicy live in CUB 2.3..2.x (CUDA 12.4..12.9).
+// Fall back to cub::DeviceRadixSort on CCCL 3.0+ (CUDA 13+) or older toolkits.
+#if defined(CUB_VERSION) && CUB_VERSION >= 200300 && CUB_VERSION < 300000
 
     template <typename KeyT, typename ValueT, typename OffsetT>
     struct RadixSortPolicyHub {
@@ -114,5 +119,9 @@ namespace lfs::core::cuda {
                                       static_cast<OffsetT>(num_items), begin_bit, end_bit, is_overwrite_okay, stream);
         }
     };
+
+#else
+    using DeviceRadixSort = cub::DeviceRadixSort;
+#endif
 
 } // namespace lfs::core::cuda

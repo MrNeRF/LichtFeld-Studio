@@ -62,10 +62,10 @@ namespace lfs::app::ptx {
             decltype(&cuLibraryUnload) library_unload = nullptr;
             // Relocatable prelinking (cuLink needs a current context).
             decltype(&cuDevicePrimaryCtxRetain) primary_retain = nullptr;
-            decltype(&cuDevicePrimaryCtxRelease) primary_release = nullptr;
+            decltype(&cuDevicePrimaryCtxRelease_v2) primary_release = nullptr;
             decltype(&cuCtxSetCurrent) set_current = nullptr;
-            decltype(&cuLinkCreate) link_create = nullptr;
-            decltype(&cuLinkAddData) link_add_data = nullptr;
+            decltype(&cuLinkCreate_v2) link_create = nullptr;
+            decltype(&cuLinkAddData_v2) link_add_data = nullptr;
             decltype(&cuLinkComplete) link_complete = nullptr;
             decltype(&cuLinkDestroy) link_destroy = nullptr;
         };
