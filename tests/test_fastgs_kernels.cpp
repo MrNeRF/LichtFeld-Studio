@@ -565,7 +565,7 @@ TEST_F(FastGSKernelTest, OptimizerStateRunToRunDeterminismControl) {
         }
     }
     const auto grad = Tensor::from_vector(gradient, {3, H, W}, Device::CUDA);
-    auto run = [&](bool generic) {
+    auto run = [&](bool generic, bool mip) {
         Run result;
         result.model = std::make_unique<SplatData>(1, test_means.clone(), test_sh0.clone(), sh_rest.clone(),
                                                    test_scaling.clone(), test_rotation.clone(), test_opacity.clone(),
@@ -574,7 +574,7 @@ TEST_F(FastGSKernelTest, OptimizerStateRunToRunDeterminismControl) {
         result.optimizer = std::make_unique<AdamOptimizer>(*result.model, cfg);
         result.optimizer->allocate_gradients();
         result.optimizer->zero_grad(0);
-        auto forward_result = fast_rasterize_forward(*camera_, *result.model, bg_, 0, 0, 0, 0, false);
+        auto forward_result = fast_rasterize_forward(*camera_, *result.model, bg_, 0, 0, 0, 0, mip);
         if (!forward_result)
             throw std::runtime_error("FastGS forward failed in optimizer-state determinism control");
         fast_lfs::rasterization::set_force_generic_preprocess_for_testing(generic);
@@ -587,39 +587,43 @@ TEST_F(FastGSKernelTest, OptimizerStateRunToRunDeterminismControl) {
         return result;
     };
 
-    auto generic_a = run(true);
-    auto generic_b = run(true);
-    auto specialized_a = run(false);
-    auto specialized_b = run(false);
-    const auto generic_diff = measure_joint_adam_state_difference(*generic_a.optimizer, *generic_b.optimizer);
-    const auto specialized_diff = measure_joint_adam_state_difference(*specialized_a.optimizer,
-                                                                      *specialized_b.optimizer);
-    const auto cross_diff = measure_joint_adam_state_difference(*generic_a.optimizer, *specialized_a.optimizer);
-    std::cout << "Optimizer state variation (bound steps, decoded coordinate steps, packed bytes differing/total): "
-              << "generic=" << generic_diff.max_bound_lsb << "," << generic_diff.max_coordinate_lsb << ","
-              << generic_diff.different_packed_bytes << "/" << generic_diff.packed_bytes
-              << " specialized=" << specialized_diff.max_bound_lsb << ","
-              << specialized_diff.max_coordinate_lsb << "," << specialized_diff.different_packed_bytes << "/"
-              << specialized_diff.packed_bytes << " cross=" << cross_diff.max_bound_lsb << ","
-              << cross_diff.max_coordinate_lsb << "," << cross_diff.different_packed_bytes << "/"
-              << cross_diff.packed_bytes << "\n";
-    EXPECT_LE(generic_diff.max_bound_lsb, 5.0f);
-    EXPECT_LE(generic_diff.max_coordinate_lsb, 5.0f);
-    EXPECT_LE(specialized_diff.max_bound_lsb, 5.0f);
-    EXPECT_LE(specialized_diff.max_coordinate_lsb, 5.0f);
-    for (const auto type : {ParamType::Means, ParamType::Sh0, ParamType::ShN,
-                            ParamType::Scaling, ParamType::Rotation, ParamType::Opacity}) {
-        const auto* ga = generic_a.optimizer->get_state(type);
-        const auto* gb = generic_b.optimizer->get_state(type);
-        const auto* sa = specialized_a.optimizer->get_state(type);
-        const auto* sb = specialized_b.optimizer->get_state(type);
-        ASSERT_NE(ga, nullptr);
-        ASSERT_NE(gb, nullptr);
-        ASSERT_NE(sa, nullptr);
-        ASSERT_NE(sb, nullptr);
-        SCOPED_TRACE(static_cast<int>(type));
-        expect_joint_adam_state_equivalent(*ga, *gb);
-        expect_joint_adam_state_equivalent(*sa, *sb);
+    // Both mip filter modes: the fast preprocess compiles each mode in its own translation unit.
+    for (const bool mip : {false, true}) {
+        SCOPED_TRACE(mip ? "mip" : "no mip");
+        auto generic_a = run(true, mip);
+        auto generic_b = run(true, mip);
+        auto specialized_a = run(false, mip);
+        auto specialized_b = run(false, mip);
+        const auto generic_diff = measure_joint_adam_state_difference(*generic_a.optimizer, *generic_b.optimizer);
+        const auto specialized_diff = measure_joint_adam_state_difference(*specialized_a.optimizer,
+                                                                          *specialized_b.optimizer);
+        const auto cross_diff = measure_joint_adam_state_difference(*generic_a.optimizer, *specialized_a.optimizer);
+        std::cout << "Optimizer state variation (bound steps, decoded coordinate steps, packed bytes differing/total): "
+                  << "generic=" << generic_diff.max_bound_lsb << "," << generic_diff.max_coordinate_lsb << ","
+                  << generic_diff.different_packed_bytes << "/" << generic_diff.packed_bytes
+                  << " specialized=" << specialized_diff.max_bound_lsb << ","
+                  << specialized_diff.max_coordinate_lsb << "," << specialized_diff.different_packed_bytes << "/"
+                  << specialized_diff.packed_bytes << " cross=" << cross_diff.max_bound_lsb << ","
+                  << cross_diff.max_coordinate_lsb << "," << cross_diff.different_packed_bytes << "/"
+                  << cross_diff.packed_bytes << "\n";
+        EXPECT_LE(generic_diff.max_bound_lsb, 5.0f);
+        EXPECT_LE(generic_diff.max_coordinate_lsb, 5.0f);
+        EXPECT_LE(specialized_diff.max_bound_lsb, 5.0f);
+        EXPECT_LE(specialized_diff.max_coordinate_lsb, 5.0f);
+        for (const auto type : {ParamType::Means, ParamType::Sh0, ParamType::ShN,
+                                ParamType::Scaling, ParamType::Rotation, ParamType::Opacity}) {
+            const auto* ga = generic_a.optimizer->get_state(type);
+            const auto* gb = generic_b.optimizer->get_state(type);
+            const auto* sa = specialized_a.optimizer->get_state(type);
+            const auto* sb = specialized_b.optimizer->get_state(type);
+            ASSERT_NE(ga, nullptr);
+            ASSERT_NE(gb, nullptr);
+            ASSERT_NE(sa, nullptr);
+            ASSERT_NE(sb, nullptr);
+            SCOPED_TRACE(static_cast<int>(type));
+            expect_joint_adam_state_equivalent(*ga, *gb);
+            expect_joint_adam_state_equivalent(*sa, *sb);
+        }
     }
 }
 

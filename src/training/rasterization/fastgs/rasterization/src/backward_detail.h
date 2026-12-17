@@ -158,7 +158,8 @@ namespace fast_lfs::rasterization::detail {
                                         uint sh_layout_slots,
                                         cudaStream_t stream);
 
-    void launch_dense_preprocess_fast(const DensePreprocessBackwardArgs& args);
+    void launch_dense_preprocess_fast_nomip(const DensePreprocessBackwardArgs& args);
+    void launch_dense_preprocess_fast_mip(const DensePreprocessBackwardArgs& args);
     void launch_dense_preprocess_generic_nomip(const DensePreprocessBackwardArgs& args);
     void launch_dense_preprocess_generic_mip(const DensePreprocessBackwardArgs& args);
     void launch_dense_preprocess_camgrad_nomip(const DensePreprocessBackwardArgs& args);
