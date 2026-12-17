@@ -45,6 +45,28 @@ using namespace lfs::io;
 
 namespace {
 
+    TEST(ResidualSampler, BoundedDeterministicPartialPass) {
+        using lfs::training::residual_draws;
+        std::vector<float> loss(100, 0.f);
+        EXPECT_TRUE(residual_draws(loss, 60, 42).empty());
+        std::fill_n(loss.begin(), 20, 1.f);
+        loss.back() = std::numeric_limits<float>::quiet_NaN();
+        EXPECT_TRUE(residual_draws(loss, 0, 42).empty());
+        EXPECT_TRUE(residual_draws(loss, 100, 42).empty());
+        const auto draws = residual_draws(loss, 60, 42);
+        ASSERT_EQ(draws.size(), 60u);
+        EXPECT_EQ(draws, residual_draws(loss, 60, 42));
+        std::array<size_t, 100> counts{};
+        for (size_t id : draws) {
+            ASSERT_LT(id, counts.size());
+            ++counts[id];
+        }
+        EXPECT_LE(*std::max_element(counts.begin(), counts.end()), 2u);
+        const size_t hard = std::accumulate(counts.begin(), counts.begin() + 20, size_t{0});
+        EXPECT_GT(hard, 20u);
+        EXPECT_LT(hard, 60u);
+    }
+
     class PipelinedImageLoaderTest : public ::testing::Test {
     protected:
         static std::uint64_t process_id() {

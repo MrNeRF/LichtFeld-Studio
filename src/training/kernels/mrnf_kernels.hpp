@@ -260,6 +260,10 @@ namespace lfs::training::mrnf_strategy {
         size_t temp_bytes,
         void* stream = nullptr);
 
+    void launch_update_opportunities(float* error, float* mass, float* views,
+                                     float* window_error, const float* window_mass,
+                                     const float* window_views, float history, size_t n);
+
     // Need-guided growth: turns the refine window's error into NEED in place,
     //   need = min(error / error_scale, error_max)^power; non-positive and NaN errors give 0.
     void launch_fold_need(

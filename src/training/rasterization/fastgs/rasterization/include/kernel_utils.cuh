@@ -1583,7 +1583,9 @@ namespace fast_lfs::rasterization::kernels {
 
                 float2 prim;
                 if (__builtin_expect(g_reg == 0.0f && !has_hinge && eps_negligible && log_s_val > 16.0f, 1)) {
-                    if (u_val != 0.0f) {
+                    // Retain moment decay even when there is no observation
+                    // to justify extrapolating the position.
+                    if (!param.hold_invisible && u_val != 0.0f) {
                         param.param[base + i] -= u_step_scale * u_val;
                     }
                     prim = make_float2(u_val * u_decay_ratio, log_s_val + log_sqrt_b2);
@@ -1603,7 +1605,7 @@ namespace fast_lfs::rasterization::kernels {
 
                     const float m = beta1 * g1 + (1.0f - beta1) * (g_reg + hinge);
                     const float v = beta2 * g2 + (1.0f - beta2) * (g_reg * g_reg);
-                    if (m != 0.0f) {
+                    if (!param.hold_invisible && m != 0.0f) {
                         const float denom = sqrtf(v) * param.bias_correction2_sqrt_rcp + eps;
                         param.param[base + i] -= row_step_size * m / denom;
                     }

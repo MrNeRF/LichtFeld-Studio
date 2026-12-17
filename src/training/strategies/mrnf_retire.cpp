@@ -26,8 +26,6 @@ namespace lfs::training {
         constexpr float MRNF_RETIRE_SHARE = 0.015f;
         // Renders [steps] since birth before a splat can retire or count as covered.
         constexpr float MRNF_RETIRE_GRACE = 30.0f;
-        // Half-life [steps] of the running peak blend weight.
-        constexpr float MRNF_PEAK_HALF_LIFE_STEPS = 800.0f;
         // Reach [0, 1] below which a splat is covered: its best recent view saw less than this share
         // of its opacity.
         constexpr float MRNF_COVERED_REACH = 0.5f;
@@ -44,14 +42,14 @@ namespace lfs::training {
     }
 
     double MRNF::peak_half_life_steps() const {
-        constexpr double kBaseHalfLife = static_cast<double>(MRNF_PEAK_HALF_LIFE_STEPS);
+        constexpr double kBaseHalfLife = static_cast<double>(base_peak_half_life);
         // In LiDAR surfel mode on large multi-thousand-view captures (e.g. 3,000-5,000+ cubemap faces),
         // scale the peak half-life to ~2.0 epochs so rarely-viewed shaded arcades, recesses, and street ends
         // do not decay below MRNF_RETIRE_DEAD_PEAK between sightings and get falsely retired.
         if (surfel_mode() && _views && _views->size() > 0) {
             return std::max(kBaseHalfLife, 2.0 * static_cast<double>(_views->size()));
         }
-        return kBaseHalfLife;
+        return persistent_growth() ? static_cast<double>(_views->size()) : kBaseHalfLife;
     }
 
     int MRNF::min_retire_iter() const {
@@ -114,7 +112,7 @@ namespace lfs::training {
     }
 
     // After the backward: folds the step's peak into the running peak, which halves every
-    // MRNF_PEAK_HALF_LIFE_STEPS, and counts the step as a render where the splat was seen.
+    // peak_half_life_steps(), and counts the step as a render where the splat was seen.
     void MRNF::fold_blend_peak() {
         flush_blend_peak_scale();
         const size_t n = static_cast<size_t>(_splat_data->size());
@@ -265,7 +263,8 @@ namespace lfs::training {
 
     // Keep covered: a large splat whose reach (peak blend weight over opacity) is below
     // MRNF_COVERED_REACH sits behind others, so it cannot earn its opacity back. Its decays scale by
-    // its reach and it is never retired. Returns that factor per row, 1 for every other row.
+    // its reach unless persistent error exceeds one normalized pixel per
+    // opportunity in the compressed domain. Only the latter can lose protection.
     lfs::core::Tensor MRNF::covered_factor() const {
         using namespace lfs::core;
         const size_t n = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
@@ -286,6 +285,9 @@ namespace lfs::training {
             peak.ptr<float>(), _renders.ptr<float>(), _splat_data->opacity_raw().ptr<float>(),
             _splat_data->scaling_raw().ptr<float>(), MRNF_RETIRE_GRACE, MRNF_COVERED_REACH,
             _covered_log_size_floor, n, factor.ptr<float>());
+        if (_opportunity_error.is_valid() && _opportunity_error.numel() == n) {
+            factor.masked_fill_(_opportunity_error > _exchange_view_count, 1.0f);
+        }
         if (surfel_mode()) {
             factor.masked_fill_(_raw_support_mask.logical_not(), 1.0f);
         }

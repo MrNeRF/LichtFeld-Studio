@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <format>
 #include <limits>
@@ -167,6 +168,37 @@ namespace lfs::training {
         std::optional<std::uint64_t> seed_;
         std::uint64_t epoch_ = 0;
     };
+
+    // Allocate a partial pass by systematic resampling. Keep a uniform
+    // floor and cap extreme residuals at twice the RMS loss. Permute before
+    // rounding so neighboring cameras do not always share a rounding error.
+    inline std::vector<size_t> residual_draws(const std::vector<float>& losses, size_t count, uint64_t seed) {
+        if (!count || count >= losses.size())
+            return {};
+        const auto energy = [](double loss) {
+            return std::isfinite(loss) && loss > 0 ? loss * loss : 0.0;
+        };
+        double mean = 0;
+        for (float loss : losses)
+            mean += energy(loss);
+        if (mean == 0)
+            return {};
+        mean /= losses.size();
+        const auto weight = [&](size_t i) { return 1.0 + std::min(4.0, energy(losses[i]) / mean); };
+        const auto order = RandomSampler(losses.size(), seed).next(losses.size());
+        double total = 0;
+        for (size_t i : *order)
+            total += weight(i);
+        std::vector<size_t> draws;
+        draws.reserve(count);
+        double cumulative = 0;
+        for (size_t i : *order) {
+            cumulative += weight(i);
+            while (draws.size() < count && (draws.size() + 0.5) * total <= cumulative * count)
+                draws.push_back(i);
+        }
+        return draws;
+    }
 
     /// Infinite random sampler - automatically resets when exhausted
     class InfiniteRandomSampler : public RandomSampler {
