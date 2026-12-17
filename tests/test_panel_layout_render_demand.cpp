@@ -866,7 +866,7 @@ TEST_F(PanelLayoutRenderDemandTest, FillViewportFloatingPanelDoesNotBlockBottomD
     input.mouse_y = s.work_pos.y + s.work_size.y - 40.0f;
     layout.renderBottomDock(ctx, true, false, input, s);
     EXPECT_LT(layout.getBottomDockHeight(), start_h);
-    EXPECT_FLOAT_EQ(layout.getBottomDockHeight(), 116.0f);
+    EXPECT_FLOAT_EQ(layout.getBottomDockHeight(), 220.0f);
 }
 
 TEST_F(PanelLayoutRenderDemandTest, BottomDockOwnsResizeAtExtendedLeftCorner) {

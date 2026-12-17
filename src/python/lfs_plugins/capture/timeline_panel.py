@@ -489,7 +489,7 @@ class CaptureTimelinePanel(Panel):
             try:
                 scale = max(0.1, float(getattr(lf.ui, "get_ui_scale", lambda: 1.0)() or 1.0))
                 cur_h = float(get_h() or 0.0)
-                compact_h = 160.0 * scale
+                compact_h = 220.0 * scale
                 if cur_h > compact_h + 12.0 * scale:
                     self._pre_expand_dock_h = cur_h
                     set_h(compact_h, 140)
