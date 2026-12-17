@@ -3,7 +3,17 @@
 
 #include "core/image_io.hpp"
 #include "core/nn.hpp"
+#include "core/nn/models/bert_text.hpp"
+#include "core/nn/models/llmdet.hpp"
+#include "core/nn/models/llmdet_decoder.hpp"
+#include "core/nn/models/llmdet_encoder.hpp"
+#include "core/nn/models/semantic_mask.hpp"
+#include "core/nn/models/swin_tiny.hpp"
 #include "core/nn/nn_nvtx.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
+#include "core/tensor/internal/memory_pool.hpp"
+
+#include <chrono>
 
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -331,4 +341,145 @@ TEST(NnBench, DISABLED_LpipsConv64FullResolution) {
         (void)output;
     }
     cudaDeviceSynchronize();
+}
+
+TEST(NnBench, DISABLED_LlmDetProfile) {
+    if (!benches_enabled() && testing::GTEST_FLAG(also_run_disabled_tests) == false) {
+        GTEST_SKIP();
+    }
+    const char* weights = std::getenv("LFS_LLMDET_WEIGHTS");
+    if (!weights || !*weights) {
+        GTEST_SKIP() << "Set LFS_LLMDET_WEIGHTS to llmdet-tiny-v1.lfw";
+    }
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+    {
+        lfs::core::CUDAStreamGuard guard(stream);
+
+        auto opened = lfs::core::nn::WeightFile::open(weights);
+        ASSERT_TRUE(opened) << opened.error().detail();
+
+        auto [pixels, width, height, channels] = lfs::core::load_image(
+            std::filesystem::path(PROJECT_ROOT_PATH) / "tests/data/nn/semantic_people.png");
+        ASSERT_EQ(channels, 3);
+        std::vector<float> rgb(size_t(width) * height * 3);
+        for (size_t i = 0; i < rgb.size(); ++i)
+            rgb[i] = pixels[i] / 255.f;
+        lfs::core::free_image(pixels);
+        const auto real_img = lfs::core::Tensor::from_vector(rgb, {1, size_t(height), size_t(width), 3}, lfs::core::Device::CPU)
+                                  .to(lfs::core::Device::CUDA)
+                                  .permute({0, 3, 1, 2})
+                                  .contiguous();
+        const auto fisheye_img = lfs::core::Tensor::rand({1, 3, 1500, 1500}, lfs::core::Device::CUDA);
+        const auto hd_img = lfs::core::Tensor::rand({1, 3, 1080, 1920}, lfs::core::Device::CUDA);
+        const std::vector<std::vector<int>> person_phrases{{101, 2711, 1012, 102}};
+
+        auto time_stream = [&](int warmup, int iters, const auto& fn) {
+            for (int i = 0; i < warmup; ++i)
+                fn();
+            cudaStreamSynchronize(stream);
+            auto w0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < iters; ++i)
+                fn();
+            cudaStreamSynchronize(stream);
+            auto w1 = std::chrono::steady_clock::now();
+            return std::chrono::duration<double, std::milli>(w1 - w0).count() / double(iters);
+        };
+
+        const auto mean = lfs::core::Tensor::from_vector({.485f, .456f, .406f}, {1, 3, 1, 1}, lfs::core::Device::CUDA);
+        const auto stdev = lfs::core::Tensor::from_vector({.229f, .224f, .225f}, {1, 3, 1, 1}, lfs::core::Device::CUDA);
+        const bool only_fp16 = std::getenv("LFS_LLMDET_ONLY_FP16") != nullptr;
+
+        for (const auto dtype : {lfs::core::DataType::Float32, lfs::core::DataType::Float16}) {
+            if (only_fp16 && dtype != lfs::core::DataType::Float16)
+                continue;
+            const char* tag = dtype == lfs::core::DataType::Float16 ? "fp16" : "fp32";
+            auto t_load0 = std::chrono::steady_clock::now();
+            auto swin = lfs::core::nn::models::SwinTiny::load(*opened, lfs::core::Device::CUDA, dtype);
+            auto encoder = lfs::core::nn::models::LlmDetEncoder::load(*opened, lfs::core::Device::CUDA, dtype);
+            auto decoder = lfs::core::nn::models::LlmDetDecoder::load(*opened, lfs::core::Device::CUDA, dtype);
+            auto model = lfs::core::nn::models::LlmDet::load(*opened, lfs::core::Device::CUDA, dtype);
+            cudaStreamSynchronize(stream);
+            auto t_load1 = std::chrono::steady_clock::now();
+            ASSERT_TRUE(swin && encoder && decoder && model);
+            std::printf("\nLLMDET[%s] load_all_ms=%.2f weights_MB=%.1f\n",
+                        tag,
+                        std::chrono::duration<double, std::milli>(t_load1 - t_load0).count(),
+                        double(model->weights_bytes()) / (1024.0 * 1024.0));
+
+            auto text_res = model->encode(person_phrases);
+            ASSERT_TRUE(text_res);
+            if (only_fp16) {
+                for (int i = 0; i < 2; ++i) {
+                    auto r = model->forward(hd_img, *text_res);
+                    ASSERT_TRUE(r);
+                }
+                cudaStreamSynchronize(stream);
+                const double ms = time_stream(0, 5, [&] {
+                    lfs::core::nn::NvtxRange range("benchmark/llmdet_hd_fp16");
+                    auto r = model->forward(hd_img, *text_res);
+                    ASSERT_TRUE(r);
+                });
+                std::printf("LLMDET[fp16] hd_1920x1080_only=%.2f ms arena_MB=%.1f\n",
+                            ms, double(model->arena_bytes()) / (1024.0 * 1024.0));
+                continue;
+            }
+            const double bert_ms = time_stream(2, 10, [&] {
+                auto r = model->encode(person_phrases);
+                ASSERT_TRUE(r);
+            });
+            std::printf("LLMDET[%s] bert_encode_ms=%.3f\n", tag, bert_ms);
+
+            auto profile_case = [&](const char* label, const lfs::core::Tensor& img) {
+                const auto sz = lfs::core::nn::models::LlmDet::input_size(img.size(2), img.size(3));
+                ASSERT_TRUE(sz);
+                lfs::core::Tensor norm_img;
+                const double prep_ms = time_stream(2, 5, [&] {
+                    norm_img = (lfs::core::nn::resize2d_pil(img, (*sz)[0], (*sz)[1], lfs::core::nn::ResizeMode::Bilinear) - mean) / stdev;
+                    if (dtype == lfs::core::DataType::Float16)
+                        norm_img = norm_img.to(lfs::core::DataType::Float16);
+                });
+                std::array<lfs::core::Tensor, 3> feats;
+                const double swin_ms = time_stream(2, 5, [&] {
+                    auto r = swin->encode(norm_img);
+                    ASSERT_TRUE(r);
+                    feats = std::move(*r);
+                });
+                lfs::core::nn::models::LlmDetEncoded enc;
+                const double enc_ms = time_stream(2, 5, [&] {
+                    auto r = encoder->encode(feats, text_res->features, text_res->positions, text_res->attention_mask,
+                                             &text_res->text_mask_gpu, &text_res->text_positions_gpu);
+                    ASSERT_TRUE(r);
+                    enc = std::move(*r);
+                });
+                const double dec_ms = time_stream(2, 5, [&] {
+                    auto r = decoder->forward(enc);
+                    ASSERT_TRUE(r);
+                });
+                const double total_ms = time_stream(2, 5, [&] {
+                    auto r = model->forward(img, *text_res);
+                    ASSERT_TRUE(r);
+                });
+                std::printf("LLMDET[%s] %-18s in=%zux%zu resize=%dx%d prep=%.2f swin=%.2f enc=%.2f dec=%.2f sum=%.2f total=%.2f ms arena_MB=%.1f\n",
+                            tag, label, img.size(3), img.size(2), (*sz)[1], (*sz)[0],
+                            prep_ms, swin_ms, enc_ms, dec_ms, prep_ms + swin_ms + enc_ms + dec_ms, total_ms,
+                            double(model->arena_bytes()) / (1024.0 * 1024.0));
+            };
+
+            profile_case("people_640x268", real_img);
+            profile_case("fisheye_1500x1500", fisheye_img);
+            profile_case("hd_1920x1080", hd_img);
+
+            auto det = lfs::core::nn::models::detect_semantic_boxes(*model, real_img, *text_res, width, height, stream);
+            ASSERT_TRUE(det);
+            std::printf("LLMDET[%s] semantic_people boxes=%zu\n", tag, det->boxes.size());
+            for (size_t i = 0; i < det->boxes.size(); ++i) {
+                const auto& b = det->boxes[i];
+                std::printf("  box[%zu]: [%.2f, %.2f, %.2f, %.2f]\n", i, b[0], b[1], b[2], b[3]);
+            }
+        }
+        cudaStreamSynchronize(stream);
+    }
+    lfs::core::CudaMemoryPool::instance().release_stream(stream);
+    cudaStreamDestroy(stream);
 }

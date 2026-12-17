@@ -25,6 +25,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <limits>
+#include <list>
 #include <map>
 #include <mutex>
 #include <set>
@@ -41,7 +42,17 @@ namespace lfs::vis::gui {
     namespace {
         struct FrameDrain {
             cudaStream_t stream;
-            ~FrameDrain() { LFS_CUDA_LOG_TEARDOWN(cudaStreamSynchronize(stream), stream, "assisted mask frame lease drain"); }
+            bool drained = false;
+            void drain() {
+                if (!drained) {
+                    LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
+                    drained = true;
+                }
+            }
+            ~FrameDrain() {
+                if (!drained)
+                    LFS_CUDA_LOG_TEARDOWN(cudaStreamSynchronize(stream), stream, "assisted mask frame lease drain");
+            }
         };
 
         struct FileIdentity {
@@ -189,6 +200,23 @@ namespace lfs::vis::gui {
         void run() {
             std::optional<Sam2> model;
             std::optional<LlmDet> detector;
+            std::unique_ptr<io::PipelinedImageLoader> loader;
+            size_t decode_request = 0;
+            std::optional<core::nn::models::LlmDetText> semantic_text;
+            std::vector<std::vector<int>> semantic_text_descriptions;
+            struct RawDetectionKey {
+                std::filesystem::path path;
+                FileIdentity identity;
+                std::vector<std::vector<int>> descriptions;
+                bool operator==(const RawDetectionKey&) const = default;
+            };
+            struct RawDetectionEntry {
+                RawDetectionKey key;
+                core::nn::models::SemanticRawDetections raw;
+            };
+            constexpr size_t kMaxRawDetectionCacheEntries = 64;
+            std::list<RawDetectionEntry> raw_detection_cache;
+            EmptyMaskPngCache empty_png_cache;
             std::filesystem::path image, model_key;
             std::filesystem::file_time_type stamp{};
             uintmax_t bytes = 0;
@@ -203,6 +231,40 @@ namespace lfs::vis::gui {
             bool previous_limited = false;
             cudaStream_t stream = nullptr;
             JobHandle active;
+            const auto find_raw_detection = [&](const RawDetectionKey& key, int width, int height)
+                -> const core::nn::models::SemanticRawDetections* {
+                for (auto it = raw_detection_cache.begin(); it != raw_detection_cache.end(); ++it) {
+                    if (it->key == key) {
+                        if (it->raw.width != width || it->raw.height != height) {
+                            raw_detection_cache.erase(it);
+                            return nullptr;
+                        }
+                        if (it != raw_detection_cache.begin())
+                            raw_detection_cache.splice(raw_detection_cache.begin(), raw_detection_cache, it);
+                        return &it->raw;
+                    }
+                }
+                return nullptr;
+            };
+            const auto store_raw_detection = [&](RawDetectionKey key,
+                                                 core::nn::models::SemanticRawDetections raw) {
+                for (auto it = raw_detection_cache.begin(); it != raw_detection_cache.end(); ++it) {
+                    if (it->key == key) {
+                        it->raw = std::move(raw);
+                        if (it != raw_detection_cache.begin())
+                            raw_detection_cache.splice(raw_detection_cache.begin(), raw_detection_cache, it);
+                        return;
+                    }
+                }
+                raw_detection_cache.push_front(RawDetectionEntry{std::move(key), std::move(raw)});
+                if (raw_detection_cache.size() > kMaxRawDetectionCacheEntries)
+                    raw_detection_cache.pop_back();
+            };
+            const auto clear_semantic_caches = [&] {
+                semantic_text.reset();
+                semantic_text_descriptions.clear();
+                raw_detection_cache.clear();
+            };
             const auto clear_previous = [&] {
                 previous = {};
                 previous_png.reset();
@@ -217,6 +279,10 @@ namespace lfs::vis::gui {
                 if (stream)
                     LFS_CUDA_LOG_TEARDOWN(cudaStreamSynchronize(stream), stream, "assisted mask drain");
                 clear_previous();
+                clear_semantic_caches();
+                empty_png_cache.clear();
+                loader.reset();
+                decode_request = 0;
                 detector.reset();
                 model.reset();
                 image.clear();
@@ -401,10 +467,6 @@ namespace lfs::vis::gui {
                         LFS_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
                     const core::CUDAStreamGuard guard(stream);
                     core::nn::models::SemanticDetections detected;
-                    std::optional<core::nn::models::LlmDetText> semantic_text;
-                    std::unique_ptr<io::PipelinedImageLoader> loader;
-                    EmptyMaskPngCache empty_png_cache;
-                    size_t decode_request = 0;
                     const auto prepare_frame = [&](const std::filesystem::path& source_path,
                                                    std::filesystem::file_time_type source_time, uint64_t source_bytes,
                                                    const core::ExtractedFrame* expected = nullptr) -> std::optional<core::nn::models::SemanticDetections> {
@@ -435,7 +497,7 @@ namespace lfs::vis::gui {
                             frame.height = height;
                             // Credit only allocations already owned by this model, not a second estimated model reserve.
                             const auto resident = (model ? model->weights_bytes() + model->arena_bytes() : 0) +
-                                                  (w.input.semantic && detector ? detector->weights_bytes() : 0);
+                                                  (w.input.semantic && detector ? detector->weights_bytes() + detector->arena_bytes() : 0);
                             const auto accounted = std::min(total, available + resident);
                             // LLMDet weights and bounded 800/1333 detector activations. The
                             // canonical planner already accounts for source-sized buffers.
@@ -469,86 +531,115 @@ namespace lfs::vis::gui {
                                 model_key = w.input.weights;
                                 model_failure = false;
                             }
-                            if (!loader) {
-                                io::PipelinedLoaderConfig config;
-                                config.jpeg_batch_size = config.prefetch_count = config.output_queue_size = config.decoder_pool_size = 1;
-                                config.decode_frame_ring_capacity = 2;
-                                loader = std::make_unique<io::PipelinedImageLoader>(config);
-                            }
-                            io::LoadParams params{};
-                            params.skip_blob_cache = true;
-                            loader->prefetch(decode_request++, source_path, params);
-                            auto decoded = loader->get();
-                            const FrameDrain frame_drain{stream};
-                            if (!decoded.error.empty())
-                                throw std::runtime_error(decoded.error);
-                            core::waitForCUDAStream(stream, decoded.stream);
-                            decoded.tensor.set_stream(stream);
-                            if (w.input.semantic) {
-                                const auto& semantic = *w.input.semantic;
-                                if (decoded.tensor.ndim() != 3 || decoded.tensor.size(0) != 3 ||
-                                    decoded.tensor.size(1) != size_t(height) || decoded.tensor.size(2) != size_t(width))
-                                    throw std::runtime_error(LOC("image_preview.sam_source_changed"));
-                                if (!detector) {
-                                    stage("loading", 0.35f);
-                                    preparation_failure = true;
-                                    auto prepared = semantic.prepare_weights_with_progress
-                                                        ? semantic.prepare_weights_with_progress(obsolete, make_weight_progress("LLMDet"))
-                                                        : semantic.prepare_weights(obsolete);
-                                    if (!prepared) {
-                                        if (obsolete()) {
-                                            preparation_failure = false;
-                                            return std::nullopt;
-                                        }
-                                        throw lfs::Exception(prepared.error());
-                                    }
-                                    preparation_failure = false;
+                            bool semantic_cache_hit = false;
+                            if (w.input.semantic && detector) {
+                                const RawDetectionKey cache_key{
+                                    source_path, FileIdentity{source_time, source_bytes},
+                                    w.input.semantic->descriptions};
+                                if (const auto* cached_raw = find_raw_detection(cache_key, width, height)) {
                                     if (obsolete())
                                         return std::nullopt;
-                                    stage("loading", 0.42f);
+                                    stage("predicting", 0.5f);
+                                    core::nn::models::SemanticMaskOptions options;
+                                    options.confidence = w.input.semantic->confidence;
+                                    auto found = core::nn::models::filter_semantic_detections(*cached_raw, options);
+                                    if (!found)
+                                        throw lfs::Exception(found.error());
+                                    frame_boxes = std::move(*found);
+                                    semantic_cache_hit = true;
+                                }
+                            }
+                            const bool need_detector = w.input.semantic && !semantic_cache_hit;
+                            const bool need_sam_encode = encode_image && (!w.input.semantic || !semantic_cache_hit || !frame_boxes.boxes.empty());
+                            if (need_detector || need_sam_encode) {
+                                if (!loader) {
+                                    io::PipelinedLoaderConfig config;
+                                    config.jpeg_batch_size = config.prefetch_count = config.output_queue_size = config.decoder_pool_size = 1;
+                                    config.decode_frame_ring_capacity = 2;
+                                    loader = std::make_unique<io::PipelinedImageLoader>(config);
+                                }
+                                io::LoadParams params{};
+                                params.skip_blob_cache = true;
+                                loader->prefetch(decode_request++, source_path, params);
+                                auto decoded = loader->get();
+                                FrameDrain frame_drain{stream};
+                                if (!decoded.error.empty())
+                                    throw std::runtime_error(decoded.error);
+                                core::waitForCUDAStream(stream, decoded.stream);
+                                decoded.tensor.set_stream(stream);
+                                if (need_detector) {
+                                    const auto& semantic = *w.input.semantic;
+                                    if (decoded.tensor.ndim() != 3 || decoded.tensor.size(0) != 3 ||
+                                        decoded.tensor.size(1) != size_t(height) || decoded.tensor.size(2) != size_t(width))
+                                        throw std::runtime_error(LOC("image_preview.sam_source_changed"));
+                                    if (!detector) {
+                                        stage("loading", 0.35f);
+                                        preparation_failure = true;
+                                        auto prepared = semantic.prepare_weights_with_progress
+                                                            ? semantic.prepare_weights_with_progress(obsolete, make_weight_progress("LLMDet"))
+                                                            : semantic.prepare_weights(obsolete);
+                                        if (!prepared) {
+                                            if (obsolete()) {
+                                                preparation_failure = false;
+                                                return std::nullopt;
+                                            }
+                                            throw lfs::Exception(prepared.error());
+                                        }
+                                        preparation_failure = false;
+                                        if (obsolete())
+                                            return std::nullopt;
+                                        stage("loading", 0.42f);
+                                        model_failure = true;
+                                        LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
+                                        const FrameDrain transfer_drain{stream};
+                                        auto loaded = LlmDet::load(*prepared, Device::CUDA, DataType::Float16);
+                                        if (!loaded)
+                                            throw lfs::Exception(loaded.error());
+                                        detector.emplace(std::move(*loaded));
+                                        model_failure = false;
+                                    }
+                                    if (obsolete())
+                                        return std::nullopt;
                                     model_failure = true;
-                                    LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
-                                    const FrameDrain transfer_drain{stream};
-                                    auto loaded = LlmDet::load(*prepared, Device::CUDA);
-                                    if (!loaded)
-                                        throw lfs::Exception(loaded.error());
-                                    detector.emplace(std::move(*loaded));
+                                    if (!semantic_text || semantic_text_descriptions != semantic.descriptions) {
+                                        auto text = detector->encode(semantic.descriptions);
+                                        if (!text)
+                                            throw lfs::Exception(text.error());
+                                        semantic_text = std::move(*text);
+                                        semantic_text_descriptions = semantic.descriptions;
+                                    }
+                                    stage("predicting", 0.5f);
+                                    auto raw = core::nn::models::detect_semantic_raw(
+                                        *detector, decoded.tensor.unsqueeze(0), *semantic_text, width, height, stream);
+                                    if (!raw)
+                                        throw lfs::Exception(raw.error());
+                                    core::nn::models::SemanticMaskOptions options;
+                                    options.confidence = semantic.confidence;
+                                    auto found = core::nn::models::filter_semantic_detections(*raw, options);
+                                    if (!found)
+                                        throw lfs::Exception(found.error());
+                                    store_raw_detection(
+                                        RawDetectionKey{source_path, FileIdentity{source_time, source_bytes}, semantic.descriptions},
+                                        std::move(*raw));
+                                    frame_boxes = std::move(*found);
                                     model_failure = false;
                                 }
-                                if (obsolete())
-                                    return std::nullopt;
-                                model_failure = true;
-                                if (!semantic_text) {
-                                    auto text = detector->encode(semantic.descriptions);
-                                    if (!text)
-                                        throw lfs::Exception(text.error());
-                                    semantic_text = std::move(*text);
+                                if (encode_image && (!w.input.semantic || !frame_boxes.boxes.empty())) {
+                                    if (obsolete())
+                                        return std::nullopt;
+                                    stage("encoding", w.input.semantic ? 0.6f : 0.3f);
+                                    image.clear(); // Encoder overwrites cached embeddings below.
+                                    model_failure = true;
+                                    const auto encoded = model->set_image(decoded.tensor.unsqueeze(0));
+                                    if (!encoded)
+                                        throw std::runtime_error(std::string(encoded.error().user_message()));
+                                    model_failure = false;
+                                    image = source_path;
+                                    stamp = source_time;
+                                    bytes = source_bytes;
                                 }
-                                stage("predicting", 0.5f);
-                                core::nn::models::SemanticMaskOptions options;
-                                options.confidence = semantic.confidence;
-                                auto found = core::nn::models::detect_semantic_boxes(
-                                    *detector, decoded.tensor.unsqueeze(0), *semantic_text, width, height, stream, options);
-                                if (!found)
-                                    throw lfs::Exception(found.error());
-                                frame_boxes = std::move(*found);
-                                model_failure = false;
+                                frame_drain.drain(); // Decoder owns frame leases until this point.
                             }
-                            if (encode_image && (!w.input.semantic || !frame_boxes.boxes.empty())) {
-                                if (obsolete())
-                                    return std::nullopt;
-                                stage("encoding", w.input.semantic ? 0.6f : 0.3f);
-                                image.clear(); // Encoder overwrites cached embeddings below.
-                                model_failure = true;
-                                const auto encoded = model->set_image(decoded.tensor.unsqueeze(0));
-                                if (!encoded)
-                                    throw std::runtime_error(std::string(encoded.error().user_message()));
-                                model_failure = false;
-                                image = source_path;
-                                stamp = source_time;
-                                bytes = source_bytes;
-                            }
-                            LFS_CUDA_CHECK(cudaStreamSynchronize(stream)); // Decoder owns frame leases until this point.
                         }
                         return frame_boxes;
                     };
@@ -610,7 +701,7 @@ namespace lfs::vis::gui {
                             throw std::runtime_error(LOC("image_preview.sam_proposal_expired"));
                         const auto& source = w.sequence->sources[index];
                         auto cpu = decode_mask(*frame.png, source.width, source.height);
-                        const FrameDrain drain{stream};
+                        FrameDrain drain{stream};
                         auto full = cpu.to(Device::CUDA, stream).to(DataType::Float32).div(255).reshape({1, 1, source.height, source.width});
                         previous = core::nn::resize2d(full, 256, 256, core::nn::ResizeMode::Bilinear,
                                                       core::nn::CoordTransform::HalfPixel)
@@ -633,7 +724,7 @@ namespace lfs::vis::gui {
                                            .to(DataType::Float32)
                                            .reshape({oh, ow, 1})
                                            .expand({oh, ow, 4});
-                        LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
+                        drain.drain();
                         std::lock_guard lock(mutex);
                         if (!release && result.request == w.id) {
                             result.overlays = {std::move(overlay)};
@@ -649,8 +740,6 @@ namespace lfs::vis::gui {
                         if (!prepared)
                             continue;
                         detected = std::move(*prepared);
-                        // Decoder reads are drained; single-frame work no longer needs the loader.
-                        loader.reset();
                     }
                     if (obsolete())
                         continue;
@@ -661,6 +750,8 @@ namespace lfs::vis::gui {
                             throw std::runtime_error(LOC("image_preview.sam_source_changed"));
                     }
                     if (w.input.tracking) {
+                        if (loader)
+                            loader->reclaim_idle_decoded_frames();
                         const auto& track = *w.input.tracking;
                         const auto session = w.sequence;
                         if (w.input.refine_request != previous_id || !previous.is_valid() ||
@@ -978,6 +1069,9 @@ namespace lfs::vis::gui {
                     }
                     if (model_failure || cuda_failure) {
                         clear_previous();
+                        clear_semantic_caches();
+                        loader.reset();
+                        decode_request = 0;
                         detector.reset();
                         model.reset();
                         image.clear();

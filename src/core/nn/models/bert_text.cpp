@@ -59,12 +59,68 @@ namespace lfs::core::nn::models {
                 return bert_error("Invalid BERT-base text weight: " + name);
         }
         BertText model;
-        model.weights_.reserve(expected.size());
-        for (const auto& [name, shape] : expected) {
+        auto load_tensor = [&](const std::string& name) -> lfs::Result<Tensor> {
             auto value = archive.load(std::string(prefix) + name, device, DataType::Float32);
-            if (!value)
-                return std::move(value.error());
-            model.weights_.emplace(name, std::move(*value));
+            if (value)
+                model.weights_bytes_ += value->bytes();
+            return value;
+        };
+        auto load_norm = [&](const std::string& p, BertText::NormWeights& out) -> lfs::Result<void> {
+            auto w = load_tensor(p + ".weight");
+            if (!w)
+                return lfs::Result<void>::failure(std::move(w.error()));
+            auto b = load_tensor(p + ".bias");
+            if (!b)
+                return lfs::Result<void>::failure(std::move(b.error()));
+            out = {std::move(*w), std::move(*b)};
+            return {};
+        };
+        auto load_linear = [&](const std::string& p, BertText::LinearWeights& out) -> lfs::Result<void> {
+            auto w = load_tensor(p + ".weight");
+            if (!w)
+                return lfs::Result<void>::failure(std::move(w.error()));
+            auto b = load_tensor(p + ".bias");
+            if (!b)
+                return lfs::Result<void>::failure(std::move(b.error()));
+            out = {std::move(*w), std::move(*b)};
+            return {};
+        };
+        auto we = load_tensor("embeddings.word_embeddings.weight");
+        if (!we)
+            return std::move(we.error());
+        model.word_embeddings_ = std::move(*we);
+        auto pe = load_tensor("embeddings.position_embeddings.weight");
+        if (!pe)
+            return std::move(pe.error());
+        model.position_embeddings_ = std::move(*pe);
+        auto tte = load_tensor("embeddings.token_type_embeddings.weight");
+        if (!tte)
+            return std::move(tte.error());
+        model.token_type_zero_ = tte->slice(0, 0, 1).contiguous();
+        if (auto r = load_norm("embeddings.LayerNorm", model.embed_norm_); !r)
+            return std::move(r.error());
+        for (int i = 0; i < 12; ++i) {
+            const auto p = "encoder.layer." + std::to_string(i);
+            auto& layer = model.layers_[size_t(i)];
+            BertText::LinearWeights q, k, v;
+            if (auto r = load_linear(p + ".attention.self.query", q); !r)
+                return std::move(r.error());
+            if (auto r = load_linear(p + ".attention.self.key", k); !r)
+                return std::move(r.error());
+            if (auto r = load_linear(p + ".attention.self.value", v); !r)
+                return std::move(r.error());
+            layer.qkv.weight = Tensor::cat({q.weight, k.weight, v.weight}, 0);
+            layer.qkv.bias = Tensor::cat({q.bias, k.bias, v.bias}, 0);
+            if (auto r = load_linear(p + ".attention.output.dense", layer.attn_out); !r)
+                return std::move(r.error());
+            if (auto r = load_norm(p + ".attention.output.LayerNorm", layer.attn_norm); !r)
+                return std::move(r.error());
+            if (auto r = load_linear(p + ".intermediate.dense", layer.fc1); !r)
+                return std::move(r.error());
+            if (auto r = load_linear(p + ".output.dense", layer.fc2); !r)
+                return std::move(r.error());
+            if (auto r = load_norm(p + ".output.LayerNorm", layer.out_norm); !r)
+                return std::move(r.error());
         }
         return model;
     }
@@ -88,46 +144,30 @@ namespace lfs::core::nn::models {
             positions.size() != length || !valid_attention(positions, attention_mask) ||
             !std::ranges::all_of(tokens, [](int id) { return id >= 0 && id < 30522; }))
             return bert_error("Invalid or overlong BERT token, position or attention input");
-        if (weights_.empty())
+        if (!word_embeddings_.is_valid())
             return bert_error("BERT text weights are not loaded");
-        const auto w = [this](const std::string& name) -> const Tensor& { return weights_.at(name); };
-        const auto norm = [&](const Tensor& x, const std::string& p) {
-            return layer_norm(x, w(p + ".weight"), w(p + ".bias"), 1e-12f);
-        };
-        const auto linear_at = [&](const Tensor& x, const std::string& p, Activation activation = Activation::None) {
-            return linear(x, w(p + ".weight"), &w(p + ".bias"), activation);
-        };
         const auto upload_ids = [](std::span<const int> ids) {
-            return Tensor::from_vector(std::vector<int>(ids.begin(), ids.end()), {ids.size()}, Device::CPU).to(Device::CUDA);
+            return Tensor::from_vector(std::vector<int>(ids.begin(), ids.end()), {ids.size()}, Device::CUDA);
         };
-        Tensor x = w("embeddings.word_embeddings.weight").index_select(0, upload_ids(tokens));
-        x = x + w("embeddings.position_embeddings.weight").index_select(0, upload_ids(positions));
-        x = x + w("embeddings.token_type_embeddings.weight").slice(0, 0, 1);
-        x = norm(x, "embeddings.LayerNorm").reshape({1, static_cast<int>(length), 768});
+        Tensor x = word_embeddings_.index_select(0, upload_ids(tokens));
+        x = x + position_embeddings_.index_select(0, upload_ids(positions));
+        x = x + token_type_zero_;
+        x = layer_norm(x, embed_norm_.weight, embed_norm_.bias, 1e-12f).reshape({1, static_cast<int>(length), 768});
         const auto mask = Tensor::from_vector(std::vector<float>(attention_mask.begin(), attention_mask.end()),
-                                              {1, 1, length, length}, Device::CPU)
-                              .to(Device::CUDA);
-        for (int i = 0; i < 12; ++i) {
-            const auto p = "encoder.layer." + std::to_string(i);
-            const auto project = [&](const char* name) {
-                return linear_at(x, p + ".attention.self." + name)
-                    .reshape({1, static_cast<int>(length), 12, 64})
-                    .permute({0, 2, 1, 3})
-                    .contiguous();
-            };
-            const auto q = project("query"), k = project("key"), v = project("value");
-            x = norm(x + linear_at(merge_heads(attention(q, k, v, &mask)), p + ".attention.output.dense"),
-                     p + ".attention.output.LayerNorm");
-            x = norm(x + linear_at(linear_at(x, p + ".intermediate.dense", Activation::GeluErf), p + ".output.dense"),
-                     p + ".output.LayerNorm");
+                                              {1, 1, length, length}, Device::CUDA);
+        for (const auto& layer : layers_) {
+            const auto [q, k, v] = split_qkv(linear(x, layer.qkv.weight, &layer.qkv.bias), 12);
+            const auto attn_out = linear(merge_heads(attention(q, k, v, &mask)),
+                                         layer.attn_out.weight, &layer.attn_out.bias, Activation::None, &x);
+            x = layer_norm(attn_out, layer.attn_norm.weight, layer.attn_norm.bias, 1e-12f);
+            const auto ff_mid = linear(x, layer.fc1.weight, &layer.fc1.bias, Activation::GeluErf);
+            const auto ff_out = linear(ff_mid, layer.fc2.weight, &layer.fc2.bias, Activation::None, &x);
+            x = layer_norm(ff_out, layer.out_norm.weight, layer.out_norm.bias, 1e-12f);
         }
         return x;
     }
 
     size_t BertText::weights_bytes() const {
-        size_t bytes = 0;
-        for (const auto& [name, value] : weights_)
-            bytes += value.bytes();
-        return bytes;
+        return weights_bytes_;
     }
 } // namespace lfs::core::nn::models

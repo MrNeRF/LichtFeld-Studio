@@ -405,4 +405,26 @@ namespace {
         EXPECT_TRUE(codec::encode_png(pixels, -3, 2, 1).empty());
         EXPECT_TRUE(codec::encode_png(pixels, 3, 2, 5).empty());
     }
+
+    TEST(ProductionCodecs, MemoryEncodingRoundTripsGrayscaleGrayAlphaRgbAndRgba) {
+        constexpr int width = 17;
+        constexpr int height = 11;
+        for (const int channels : {1, 2, 3, 4}) {
+            std::vector<std::uint8_t> pixels(static_cast<std::size_t>(width) * height * channels);
+            for (std::size_t i = 0; i < pixels.size(); ++i)
+                pixels[i] = static_cast<std::uint8_t>((i * 73u + static_cast<std::size_t>(channels) * 19u) & 0xffu);
+            const auto encoded = codec::encode_png(pixels, width, height, channels);
+            ASSERT_FALSE(encoded.empty()) << "channels=" << channels;
+            codec::Image decoded;
+            std::string error;
+            ASSERT_TRUE(codec::decode_memory(reinterpret_cast<const std::uint8_t*>(encoded.data()),
+                                             encoded.size(), decoded, error))
+                << "channels=" << channels << " error=" << error;
+            EXPECT_EQ(decoded.width, width);
+            EXPECT_EQ(decoded.height, height);
+            EXPECT_EQ(decoded.channels, channels);
+            EXPECT_EQ(decoded.sample_type, codec::SampleType::UInt8);
+            EXPECT_EQ(decoded.data, pixels);
+        }
+    }
 } // namespace

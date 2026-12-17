@@ -54,7 +54,7 @@ namespace lfs::core::nn::kernels {
                                     long long mask_sq, long long mask_sk, bool has_mask,
                                     bool is_half) {
             extern __shared__ __align__(16) char tiled_raw[];
-            constexpr int Dpad = Dmax;
+            constexpr int Dpad = Dmax + 1;
             float* Qs = reinterpret_cast<float*>(tiled_raw);
             float* Ks = Qs + Br * Dpad;
             float* Vs = Ks + Bc * Dpad;
@@ -1090,12 +1090,34 @@ namespace lfs::core::nn::kernels {
         if (is_half && d <= kFlashD && n_k > 0) {
             constexpr int Br = 64;
             constexpr int Bc = 64;
+            if (d <= 32) {
+                constexpr int D = 32;
+                const int smem = wmma_smem_bytes(Br, Bc, D);
+                auto* fn = flash_attn_wmma_kernel<Br, Bc, D>;
+                static bool wmma32_smem_ready = false;
+                if (!wmma32_smem_ready) {
+                    LFS_CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<const void*>(fn),
+                                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                        smem));
+                    wmma32_smem_ready = true;
+                }
+                fn<<<grid, 128, smem, stream>>>(
+                    static_cast<const __half*>(q), static_cast<const __half*>(k),
+                    static_cast<const __half*>(v), mask, static_cast<__half*>(o), batch, heads, n_q,
+                    n_k, d, scale, mask_sb, mask_sh, mask_sq, mask_sk, has_mask, is_half);
+                LFS_CUDA_LAUNCH_CHECK(stream, "nn.attention.wmma32");
+                return;
+            }
             constexpr int D = 64;
             const int smem = wmma_smem_bytes(Br, Bc, D);
             auto* fn = flash_attn_wmma_kernel<Br, Bc, D>;
-            LFS_CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<const void*>(fn),
-                                                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                smem));
+            static bool wmma_smem_ready = false;
+            if (!wmma_smem_ready) {
+                LFS_CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<const void*>(fn),
+                                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                    smem));
+                wmma_smem_ready = true;
+            }
             fn<<<grid, 128, smem, stream>>>(
                 static_cast<const __half*>(q), static_cast<const __half*>(k),
                 static_cast<const __half*>(v), mask, static_cast<__half*>(o), batch, heads, n_q,
@@ -1114,10 +1136,21 @@ namespace lfs::core::nn::kernels {
             return;
         }
 
+        if (d <= 32) {
+            constexpr int Br = 64;
+            constexpr int Bc = 32;
+            const int smem = tiled_smem_bytes(Br, Bc, 32 + 1);
+            flash_attn_tiled_kernel<Br, Bc, 32><<<grid, Br, smem, stream>>>(
+                q, k, v, mask, o, batch, heads, n_q, n_k, d, scale, mask_sb, mask_sh, mask_sq,
+                mask_sk, has_mask, is_half);
+            LFS_CUDA_LAUNCH_CHECK(stream, "nn.attention.tiled32");
+            return;
+        }
+
         if (d <= 64) {
             constexpr int Br = 64;
             constexpr int Bc = 32;
-            const int smem = tiled_smem_bytes(Br, Bc, 64);
+            const int smem = tiled_smem_bytes(Br, Bc, 64 + 1);
             flash_attn_tiled_kernel<Br, Bc, 64><<<grid, Br, smem, stream>>>(
                 q, k, v, mask, o, batch, heads, n_q, n_k, d, scale, mask_sb, mask_sh, mask_sq,
                 mask_sk, has_mask, is_half);
@@ -1126,7 +1159,7 @@ namespace lfs::core::nn::kernels {
         }
 
         dim3 grid128((n_q + 32 - 1) / 32, batch * heads);
-        const int smem = tiled_smem_bytes(32, 32, kMaxD);
+        const int smem = tiled_smem_bytes(32, 32, kMaxD + 1);
         flash_attn_tiled_kernel<32, 32, kMaxD><<<grid128, 32, smem, stream>>>(
             q, k, v, mask, o, batch, heads, n_q, n_k, d, scale, mask_sb, mask_sh, mask_sq,
             mask_sk, has_mask, is_half);

@@ -192,6 +192,47 @@ namespace lfs::core::image_codecs {
             return true;
         }
 
+        struct PngMemoryWriter {
+            std::vector<std::byte>* out = nullptr;
+            bool failed = false;
+        };
+
+        void png_write_to_memory_cb(png_structp png, png_bytep data, png_size_t length) {
+            auto* writer = static_cast<PngMemoryWriter*>(png_get_io_ptr(png));
+            if (!writer || !writer->out) {
+                png_error(png, "PNG memory writer unavailable");
+                return;
+            }
+            try {
+                const auto* bytes = reinterpret_cast<const std::byte*>(data);
+                writer->out->insert(writer->out->end(), bytes, bytes + length);
+            } catch (...) {
+                // LFS-CENSUS-OK(empty-catch): libpng C callback boundary cannot propagate C++ exceptions; report via png_error.
+                writer->failed = true;
+                png_error(png, "PNG memory allocation failed");
+            }
+        }
+
+        void png_flush_memory_cb(png_structp) {}
+
+        bool write_png_to_memory_stream(png_structp png, png_infop info, PngMemoryWriter* writer,
+                                        const int width, const int height, const int color_type,
+                                        png_bytepp rows) {
+            // Keep C++ owners outside the setjmp frame so longjmp on libpng error never skips destructors.
+            if (setjmp(png_jmpbuf(png)))
+                return false;
+            png_set_write_fn(png, writer, png_write_to_memory_cb, png_flush_memory_cb);
+            png_set_IHDR(png, info, static_cast<png_uint_32>(width), static_cast<png_uint_32>(height),
+                         8, color_type, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT,
+                         PNG_FILTER_TYPE_DEFAULT);
+            png_set_filter(png, PNG_FILTER_TYPE_BASE, PNG_FILTER_NONE);
+            png_set_compression_level(png, Z_BEST_SPEED);
+            png_write_info(png, info);
+            png_write_image(png, rows);
+            png_write_end(png, info);
+            return true;
+        }
+
         bool write_png_pixels(png_structp png, png_infop info, png_bytepp rows) {
             // Keep the caller's row buffer alive when libpng reports an I/O error.
             if (setjmp(png_jmpbuf(png)))
@@ -1774,23 +1815,27 @@ namespace lfs::core::image_codecs {
         if (width <= 0 || height <= 0 || channels < 1 || channels > 4 ||
             std::uint64_t(width) * height * channels != pixels.size())
             return {};
-        png_image image{};
-        const std::unique_ptr<png_image, decltype(&png_image_free)> guard(&image, png_image_free);
-        image.version = PNG_IMAGE_VERSION;
-        image.width = width;
-        image.height = height;
-        constexpr png_uint_32 formats[]{PNG_FORMAT_GRAY, PNG_FORMAT_GA, PNG_FORMAT_RGB, PNG_FORMAT_RGBA};
-        image.format = formats[channels - 1];
-        image.flags = PNG_IMAGE_FLAG_FAST;
-        png_alloc_size_t size = 0;
-        if (!png_image_write_to_memory(&image, nullptr, &size, 0, pixels.data(), 0, nullptr)) {
+        png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+        png_infop info = png ? png_create_info_struct(png) : nullptr;
+        if (!png || !info) {
+            png_destroy_write_struct(&png, &info);
             return {};
         }
-        std::vector<std::byte> encoded(size);
-        const bool written = png_image_write_to_memory(&image, encoded.data(), &size, 0, pixels.data(), 0, nullptr) != 0;
-        if (!written)
+        const int color_type = channels == 1 ? PNG_COLOR_TYPE_GRAY : channels == 2 ? PNG_COLOR_TYPE_GRAY_ALPHA
+                                                                 : channels == 3   ? PNG_COLOR_TYPE_RGB
+                                                                                   : PNG_COLOR_TYPE_RGBA;
+        const auto row_bytes = static_cast<std::size_t>(width) * static_cast<std::size_t>(channels);
+        std::vector<png_bytep> rows(static_cast<std::size_t>(height));
+        for (int y = 0; y < height; ++y)
+            rows[static_cast<std::size_t>(y)] = const_cast<png_bytep>(pixels.data() + static_cast<std::size_t>(y) * row_bytes);
+
+        std::vector<std::byte> encoded;
+        encoded.reserve(std::min<std::size_t>(pixels.size() / 4 + 1024, std::size_t{4} << 20));
+        PngMemoryWriter writer{&encoded, false};
+        const bool ok = write_png_to_memory_stream(png, info, &writer, width, height, color_type, rows.data());
+        png_destroy_write_struct(&png, &info);
+        if (!ok || writer.failed)
             return {};
-        encoded.resize(size);
         return encoded;
     }
 

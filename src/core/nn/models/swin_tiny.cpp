@@ -1,7 +1,11 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "core/nn/models/swin_tiny.hpp"
+#include "../nn_kernels.hpp"
+#include "core/nn/activation_arena.hpp"
 #include "core/nn/ops.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
+#include "llmdet_math.hpp"
 #include <map>
 
 namespace lfs::core::nn::models {
@@ -68,28 +72,17 @@ namespace lfs::core::nn::models {
             return padded;
         }
 
-        Tensor roll_bhwc(const Tensor& x, int shift) {
-            const auto roll = [&](const Tensor& value, size_t dim) {
-                const auto n = value.size(dim);
-                const auto offset = size_t((shift % int(n) + int(n)) % int(n));
-                if (!offset)
-                    return value;
-                return Tensor::cat({value.slice(dim, n - offset, n), value.slice(dim, 0, n - offset)}, int(dim));
-            };
-            return roll(roll(x, 1), 2);
-        }
-
         Tensor upload_indices(const std::vector<int>& values) {
-            return Tensor::from_vector(values, {values.size()}, Device::CPU).to(Device::CUDA);
+            return Tensor::from_vector(values, {values.size()}, Device::CUDA);
         }
 
-        struct ShiftedWindows {
-            Tensor order, restore, mask;
-            int interior_count = 0;
-        };
+        uint64_t shifted_cache_key(int hp, int wp) {
+            return (uint64_t(uint32_t(hp)) << 32) | uint64_t(uint32_t(wp));
+        }
 
-        ShiftedWindows shifted_windows(int hp, int wp) {
-            std::vector<int> inside, boundary, restore((hp / 7) * (wp / 7));
+        void build_shifted_windows(int hp, int wp, DataType dtype, cudaStream_t stream,
+                                   Tensor& order, Tensor& restore, Tensor& mask_out, int& interior_count) {
+            std::vector<int> inside, boundary, restore_vec((hp / 7) * (wp / 7));
             std::vector<float> mask;
             const auto region = [](int coordinate, int extent) {
                 return coordinate < extent - 7 ? 0 : coordinate < extent - 3 ? 1
@@ -110,25 +103,33 @@ namespace lfs::core::nn::models {
                         for (int j = 0; j < 49; ++j)
                             mask.push_back(labels[i] == labels[j] ? 0.f : -100.f);
                 }
-            ShiftedWindows result;
-            result.interior_count = int(inside.size());
+            interior_count = int(inside.size());
             for (size_t i = 0; i < inside.size(); ++i)
-                restore[inside[i]] = int(i);
+                restore_vec[inside[i]] = int(i);
             for (size_t i = 0; i < boundary.size(); ++i)
-                restore[boundary[i]] = int(inside.size() + i);
+                restore_vec[boundary[i]] = int(inside.size() + i);
             if (!inside.empty()) {
                 inside.insert(inside.end(), boundary.begin(), boundary.end());
-                result.order = upload_indices(inside);
-                result.restore = upload_indices(restore);
+                order = upload_indices(inside);
+                restore = upload_indices(restore_vec);
+            } else {
+                order = Tensor{};
+                restore = Tensor{};
             }
-            result.mask = Tensor::from_vector(mask, {boundary.size(), 1, 49, 49}, Device::CPU).to(Device::CUDA);
-            return result;
+            Tensor m = Tensor::from_vector(mask, {boundary.size(), 1, 49, 49}, Device::CUDA);
+            if (dtype != DataType::Float32)
+                m = m.to(dtype);
+            m.set_stream(stream);
+            mask_out = std::move(m);
         }
     } // namespace
 
-    lfs::Result<SwinTiny> SwinTiny::load(const WeightFile& archive, const Device device) {
+    lfs::Result<SwinTiny> SwinTiny::load(const WeightFile& archive, const Device device,
+                                         const DataType compute_dtype) {
         if (device != Device::CUDA)
             return swin_error("Swin inference requires CUDA");
+        if (compute_dtype != DataType::Float32 && compute_dtype != DataType::Float16)
+            return swin_error("Swin compute dtype must be float32 or float16");
         const auto expected = expected_weights();
         for (const auto& [name, shape] : expected) {
             const auto* info = archive.info(std::string(kPrefix) + name);
@@ -136,115 +137,230 @@ namespace lfs::core::nn::models {
                 return swin_error("Invalid Swin-T weight: " + name);
         }
         SwinTiny model;
-        model.weights_.reserve(expected.size());
-        for (const auto& [name, shape] : expected) {
-            auto value = archive.load(std::string(kPrefix) + name, device, DataType::Float32);
-            if (!value)
-                return std::move(value.error());
-            model.weights_.emplace(name, std::move(*value));
-        }
+        model.compute_dtype_ = compute_dtype;
+        auto load_t = [&](const std::string& name, DataType dtype) -> lfs::Result<Tensor> {
+            auto value = archive.load(std::string(kPrefix) + name, device, dtype);
+            if (value)
+                model.weights_bytes_ += value->bytes();
+            return value;
+        };
+        auto load_norm = [&](const std::string& p, SwinTiny::NormWeights& out) -> lfs::Result<void> {
+            auto w = load_t(p + ".weight", compute_dtype);
+            if (!w)
+                return lfs::Result<void>::failure(std::move(w.error()));
+            auto b = load_t(p + ".bias", compute_dtype);
+            if (!b)
+                return lfs::Result<void>::failure(std::move(b.error()));
+            out = {std::move(*w), std::move(*b)};
+            return {};
+        };
+        auto load_lin = [&](const std::string& p, SwinTiny::LinearWeights& out) -> lfs::Result<void> {
+            auto w = load_t(p + ".weight", compute_dtype);
+            if (!w)
+                return lfs::Result<void>::failure(std::move(w.error()));
+            auto b = load_t(p + ".bias", compute_dtype);
+            if (!b)
+                return lfs::Result<void>::failure(std::move(b.error()));
+            out = {std::move(*w), std::move(*b)};
+            return {};
+        };
+
+        auto pw = load_t("embeddings.patch_embeddings.projection.weight", compute_dtype);
+        if (!pw)
+            return std::move(pw.error());
+        model.patch_weight_ = std::move(*pw);
+        auto pb = load_t("embeddings.patch_embeddings.projection.bias", compute_dtype);
+        if (!pb)
+            return std::move(pb.error());
+        model.patch_bias_ = std::move(*pb);
+        if (auto r = load_norm("embeddings.norm", model.embed_norm_); !r)
+            return std::move(r.error());
+
         std::vector<int> relative;
+        relative.reserve(49 * 49);
         for (int q = 0; q < 49; ++q)
             for (int k = 0; k < 49; ++k)
                 relative.push_back((q / 7 - k / 7 + 6) * 13 + q % 7 - k % 7 + 6);
-        model.relative_indices_ = upload_indices(relative);
+        const auto relative_indices = upload_indices(relative);
+
+        for (int s = 0; s < 4; ++s) {
+            const int heads = (96 << s) / 32;
+            const auto stage_name = "encoder.layers." + std::to_string(s);
+            auto& st = model.stages_[size_t(s)];
+            st.blocks.resize(size_t(kDepths[s]));
+            for (int b = 0; b < kDepths[s]; ++b) {
+                const auto p = stage_name + ".blocks." + std::to_string(b);
+                auto& blk = st.blocks[size_t(b)];
+                if (auto r = load_norm(p + ".layernorm_before", blk.norm_before); !r)
+                    return std::move(r.error());
+                if (auto r = load_norm(p + ".layernorm_after", blk.norm_after); !r)
+                    return std::move(r.error());
+                LinearWeights q, k, v;
+                if (auto r = load_lin(p + ".attention.self.query", q); !r)
+                    return std::move(r.error());
+                if (auto r = load_lin(p + ".attention.self.key", k); !r)
+                    return std::move(r.error());
+                if (auto r = load_lin(p + ".attention.self.value", v); !r)
+                    return std::move(r.error());
+                blk.qkv.weight = Tensor::cat({q.weight, k.weight, v.weight}, 0);
+                blk.qkv.bias = Tensor::cat({q.bias, k.bias, v.bias}, 0);
+                auto table = load_t(p + ".attention.self.relative_position_bias_table", compute_dtype);
+                if (!table)
+                    return std::move(table.error());
+                blk.rel_pos_bias = table->index_select(0, relative_indices)
+                                       .reshape({49, 49, heads})
+                                       .permute({2, 0, 1})
+                                       .contiguous()
+                                       .reshape({1, heads, 49, 49});
+                model.weights_bytes_ += blk.rel_pos_bias.bytes();
+                if (auto r = load_lin(p + ".attention.output.dense", blk.attn_out); !r)
+                    return std::move(r.error());
+                if (auto r = load_lin(p + ".intermediate.dense", blk.fc1); !r)
+                    return std::move(r.error());
+                if (auto r = load_lin(p + ".output.dense", blk.fc2); !r)
+                    return std::move(r.error());
+            }
+            if (s < 3) {
+                if (auto r = load_norm(stage_name + ".downsample.norm", st.downsample_norm); !r)
+                    return std::move(r.error());
+                auto red = load_t(stage_name + ".downsample.reduction.weight", compute_dtype);
+                if (!red)
+                    return std::move(red.error());
+                st.downsample_reduction = std::move(*red);
+            }
+            if (s > 0) {
+                if (auto r = load_norm("hidden_states_norms.stage" + std::to_string(s + 1), st.out_norm); !r)
+                    return std::move(r.error());
+            }
+        }
         return model;
     }
 
     lfs::Result<std::array<Tensor, 3>> SwinTiny::encode(const Tensor& image) const {
-        if (!image.is_valid() || image.device() != Device::CUDA || image.dtype() != DataType::Float32 ||
+        if (!image.is_valid() || image.device() != Device::CUDA ||
+            (image.dtype() != DataType::Float32 && image.dtype() != DataType::Float16) ||
             image.ndim() != 4 || image.size(0) != 1 || image.size(1) != 3 ||
             image.size(2) < 1 || image.size(3) < 1 || image.size(2) > 1333 || image.size(3) > 1333)
             return swin_error("Invalid Swin RGB image shape or type");
-        if (weights_.empty())
+        if (!patch_weight_.is_valid())
             return swin_error("Swin weights are not loaded");
-        const auto w = [&](const std::string& name) -> const Tensor& { return weights_.at(name); };
-        const auto norm = [&](const Tensor& x, const std::string& p) {
-            return layer_norm(x, w(p + ".weight"), w(p + ".bias"), 1e-5f);
+
+        const cudaStream_t stream = getCurrentCUDAStream();
+        const auto get_shifted = [&](int hp, int wp) -> const ShiftedWindows& {
+            const uint64_t key = shifted_cache_key(hp, wp);
+            auto& entry = shifted_cache_[key];
+            if (!entry.mask.is_valid() || entry.stream != stream) {
+                ActivationArena* prev_arena = ActivationArena::current();
+                ActivationArena::bind(nullptr);
+                build_shifted_windows(hp, wp, compute_dtype_, stream,
+                                      entry.order, entry.restore, entry.mask, entry.interior_count);
+                entry.stream = stream;
+                ActivationArena::bind(prev_arena);
+            }
+            return entry;
         };
-        const auto dense = [&](const Tensor& x, const std::string& p, Activation act = Activation::None) {
-            return linear(x, w(p + ".weight"), &w(p + ".bias"), act);
+
+        ActivationArena* const arena = ActivationArena::current();
+        const size_t base_mark = arena ? arena->mark() : 0;
+        Tensor x_hold;
+        const auto hold_and_rewind = [&](Tensor& t) {
+            if (arena) {
+                t = llmdet_detail::recapture_outside_arena(x_hold, t, arena);
+                arena->rewind(base_mark);
+            }
         };
-        auto x = pad_bhwc(image.permute({0, 2, 3, 1}), 4).permute({0, 3, 1, 2}).contiguous();
-        x = conv2d(x, w("embeddings.patch_embeddings.projection.weight"),
-                   &w("embeddings.patch_embeddings.projection.bias"), {.stride_h = 4, .stride_w = 4});
-        x = norm(x.permute({0, 2, 3, 1}).contiguous(), "embeddings.norm");
+
+        Tensor x;
+        {
+            const Tensor img = image.dtype() == compute_dtype_ ? image : image.to(compute_dtype_);
+            x = pad_bhwc(img.permute({0, 2, 3, 1}), 4).permute({0, 3, 1, 2}).contiguous();
+            x = conv2d(x, patch_weight_, &patch_bias_, {.stride_h = 4, .stride_w = 4});
+            x = layer_norm(x.permute({0, 2, 3, 1}).contiguous(), embed_norm_.weight, embed_norm_.bias, 1e-5f);
+        }
+        hold_and_rewind(x);
+
         std::array<Tensor, 3> output;
         for (int s = 0; s < 4; ++s) {
             const int height = int(x.size(1)), width = int(x.size(2)), c = 96 << s, heads = c / 32;
             const int hp = (height + 6) / 7 * 7, wp = (width + 6) / 7 * 7;
-            const auto shifted = shifted_windows(hp, wp);
-            const auto stage = "encoder.layers." + std::to_string(s);
+            const int n_win = (hp / 7) * (wp / 7);
+            const auto& shifted = get_shifted(hp, wp);
+            const auto& st = stages_[size_t(s)];
             for (int b = 0; b < kDepths[s]; ++b) {
-                const auto p = stage + ".blocks." + std::to_string(b);
-                const auto shortcut = x;
-                auto padded = pad_bhwc(norm(x, p + ".layernorm_before"), 7);
-                if (b % 2)
-                    padded = roll_bhwc(padded, -3);
-                auto windows = window_partition_2d(padded, 7).windows.reshape({-1, 49, c});
-                if (b % 2 && shifted.interior_count)
-                    windows = windows.index_select(0, shifted.order);
-                const int count = int(windows.size(0));
-                const auto project = [&](const char* suffix) {
-                    return dense(windows, p + ".attention.self." + suffix)
-                        .reshape({count, 49, heads, 32})
-                        .permute({0, 2, 1, 3})
-                        .contiguous();
-                };
-                const auto q = project("query"), k = project("key"), v = project("value");
-                const auto bias = w(p + ".attention.self.relative_position_bias_table")
-                                      .index_select(0, relative_indices_)
-                                      .reshape({49, 49, heads})
-                                      .permute({2, 0, 1})
-                                      .contiguous()
-                                      .reshape({1, heads, 49, 49});
-                Tensor attended;
-                if (!(b % 2)) {
-                    attended = attention(q, k, v, &bias);
-                } else {
-                    // Interior windows need only relative bias. Materialize the
-                    // per-window separation mask exclusively for border windows.
-                    const Tensor mask = shifted.mask + bias;
-                    if (!shifted.interior_count)
-                        attended = attention(q, k, v, &mask);
-                    else {
-                        const auto run = [&](int first, int last, const Tensor& m) {
-                            return attention(q.slice(0, first, last), k.slice(0, first, last),
-                                             v.slice(0, first, last), &m);
-                        };
-                        attended = Tensor::cat({run(0, shifted.interior_count, bias), run(shifted.interior_count, count, mask)}, 0)
-                                       .index_select(0, shifted.restore);
+                const auto& blk = st.blocks[size_t(b)];
+                {
+                    const Tensor shortcut = x;
+                    const Tensor normed = layer_norm(x, blk.norm_before.weight, blk.norm_before.bias, 1e-5f).contiguous();
+                    const bool reorder = (b % 2) && shifted.interior_count > 0;
+                    const int* const order_ptr = reorder ? shifted.order.ptr<int>() : nullptr;
+                    const int* const restore_ptr = reorder ? shifted.restore.ptr<int>() : nullptr;
+                    Tensor windows = Tensor::empty({size_t(n_win), 49, size_t(c)}, Device::CUDA, compute_dtype_);
+                    kernels::swin_shift_window_partition(normed.data_ptr(), windows.data_ptr(),
+                                                         height, width, hp, wp, c, (b % 2) ? 3 : 0,
+                                                         order_ptr, compute_dtype_, stream);
+                    const int count = int(windows.size(0));
+                    const auto [q, k, v] = split_qkv(linear(windows, blk.qkv.weight, &blk.qkv.bias), heads);
+                    Tensor attended;
+                    if (!(b % 2)) {
+                        attended = attention(q, k, v, &blk.rel_pos_bias);
+                    } else {
+                        // Interior windows need only relative bias. Materialize the
+                        // per-window separation mask exclusively for border windows.
+                        const Tensor mask = shifted.mask + blk.rel_pos_bias;
+                        if (!shifted.interior_count) {
+                            attended = attention(q, k, v, &mask);
+                        } else {
+                            const auto run = [&](int first, int last, const Tensor& m) {
+                                return attention(q.slice(0, first, last), k.slice(0, first, last),
+                                                 v.slice(0, first, last), &m);
+                            };
+                            attended = Tensor::cat({run(0, shifted.interior_count, blk.rel_pos_bias),
+                                                    run(shifted.interior_count, count, mask)},
+                                                   0);
+                        }
                     }
+                    const Tensor proj = linear(merge_heads(attended), blk.attn_out.weight, &blk.attn_out.bias).contiguous();
+                    const Tensor sc_c = shortcut.contiguous();
+                    Tensor added = Tensor::empty({1, size_t(height), size_t(width), size_t(c)}, Device::CUDA, compute_dtype_);
+                    kernels::swin_unwindow_shift_add(proj.data_ptr(), sc_c.data_ptr(), added.data_ptr(),
+                                                     height, width, hp, wp, c, (b % 2) ? 3 : 0,
+                                                     restore_ptr, compute_dtype_, stream);
+                    x = std::move(added);
                 }
-                auto result = dense(merge_heads(attended), p + ".attention.output.dense")
-                                  .reshape({count, 7, 7, c});
-                result = window_unpartition_2d(result, 7, 0, 0, hp, wp);
-                if (b % 2)
-                    result = roll_bhwc(result, 3);
-                x = shortcut + result.slice(1, 0, height).slice(2, 0, width);
-                x = x + dense(dense(norm(x, p + ".layernorm_after"), p + ".intermediate.dense", Activation::GeluErf), p + ".output.dense");
+                hold_and_rewind(x);
+                {
+                    const Tensor mlp_in = layer_norm(x, blk.norm_after.weight, blk.norm_after.bias, 1e-5f);
+                    const Tensor mlp_mid = linear(mlp_in, blk.fc1.weight, &blk.fc1.bias, Activation::GeluErf);
+                    x = linear(mlp_mid, blk.fc2.weight, &blk.fc2.bias, Activation::None, &x);
+                }
+                hold_and_rewind(x);
             }
-            if (s > 0)
-                output[s - 1] = norm(x, "hidden_states_norms.stage" + std::to_string(s + 1))
-                                    .permute({0, 3, 1, 2})
-                                    .contiguous();
+            if (s > 0) {
+                const Tensor normed_out = layer_norm(x, st.out_norm.weight, st.out_norm.bias, 1e-5f);
+                {
+                    const llmdet_detail::ScopedArenaUnbind unbind(arena);
+                    output[s - 1] = normed_out.permute({0, 3, 1, 2}).contiguous();
+                }
+                if (arena)
+                    arena->rewind(base_mark);
+            }
             if (s < 3) {
-                const auto padded = pad_bhwc(x, 2);
-                const auto h = padded.size(1), width_padded = padded.size(2);
-                const auto sample = [&](size_t y, size_t col) {
-                    return padded.slice(1, y, h, 2).slice(2, col, width_padded, 2);
-                };
-                const auto merged = Tensor::cat({sample(0, 0), sample(1, 0), sample(0, 1), sample(1, 1)}, 3);
-                x = linear(norm(merged, stage + ".downsample.norm"), w(stage + ".downsample.reduction.weight"));
+                {
+                    const Tensor x_c = x.contiguous();
+                    const int h2 = (height + 1) / 2, w2 = (width + 1) / 2;
+                    Tensor merged = Tensor::empty({1, size_t(h2), size_t(w2), size_t(c * 4)}, Device::CUDA, compute_dtype_);
+                    kernels::swin_downsample_2x2(x_c.data_ptr(), merged.data_ptr(),
+                                                 height, width, c, compute_dtype_, stream);
+                    x = linear(layer_norm(merged, st.downsample_norm.weight, st.downsample_norm.bias, 1e-5f),
+                               st.downsample_reduction);
+                }
+                hold_and_rewind(x);
             }
         }
         return output;
     }
 
     size_t SwinTiny::weights_bytes() const {
-        size_t bytes = relative_indices_.bytes();
-        for (const auto& [name, value] : weights_)
-            bytes += value.bytes();
-        return bytes;
+        return weights_bytes_;
     }
 } // namespace lfs::core::nn::models

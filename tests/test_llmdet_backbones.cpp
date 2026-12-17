@@ -350,6 +350,149 @@ TEST_F(LlmDetBackboneParity, SemanticMaskFrameParityMatchesPresentAndSkipsSamOnA
     EXPECT_FLOAT_EQ(fast_mask.ptr<float>()[60 * width + 20], 0.f);
 }
 
+TEST_F(LlmDetBackboneParity, Float16MatchesFloat32BoxesScoresAndAbsentCategories) {
+    CUDAStreamGuard guard(stream);
+    auto fp32 = nn::models::LlmDet::load(*archive, Device::CUDA, DataType::Float32);
+    ASSERT_TRUE(fp32) << fp32.error().detail();
+    auto fp16 = nn::models::LlmDet::load(*archive, Device::CUDA, DataType::Float16);
+    ASSERT_TRUE(fp16) << fp16.error().detail();
+    EXPECT_EQ(fp32->compute_dtype(), DataType::Float32);
+    EXPECT_EQ(fp16->compute_dtype(), DataType::Float16);
+    EXPECT_LT(fp16->weights_bytes(), fp32->weights_bytes());
+
+    auto [pixels, width, height, channels] = load_image(std::filesystem::path(PROJECT_ROOT_PATH) / "tests/data/nn/semantic_people.png");
+    ASSERT_EQ(channels, 3);
+    std::vector<float> rgb(size_t(width) * height * 3);
+    for (size_t i = 0; i < rgb.size(); ++i)
+        rgb[i] = pixels[i] / 255.f;
+    free_image(pixels);
+    const auto image = Tensor::from_vector(rgb, {1, size_t(height), size_t(width), 3}, Device::CPU)
+                           .to(Device::CUDA)
+                           .permute({0, 3, 1, 2})
+                           .contiguous();
+
+    const auto box_iou = [](const std::array<float, 4>& a, const std::array<float, 4>& b) {
+        const float inter = std::max(0.f, std::min(a[2], b[2]) - std::max(a[0], b[0])) *
+                            std::max(0.f, std::min(a[3], b[3]) - std::max(a[1], b[1]));
+        const float area = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]);
+        return inter / std::max(area - inter, 1e-9f);
+    };
+
+    const std::vector<std::vector<int>> person_phrases{{101, 2711, 1012, 102}};
+    auto text32 = fp32->encode(person_phrases);
+    auto text16 = fp16->encode(person_phrases);
+    ASSERT_TRUE(text32 && text16);
+
+    auto raw32 = nn::models::detect_semantic_raw(*fp32, image, *text32, width, height, stream);
+    auto raw16 = nn::models::detect_semantic_raw(*fp16, image, *text16, width, height, stream);
+    ASSERT_TRUE(raw32) << raw32.error().detail();
+    ASSERT_TRUE(raw16) << raw16.error().detail();
+
+    // Arena must stay compact after forward (well below 256 MiB for 1333x558).
+    EXPECT_GT(fp16->arena_bytes(), 0u);
+    EXPECT_LT(fp16->arena_bytes(), size_t(256) << 20);
+
+    auto det32 = nn::models::filter_semantic_detections(*raw32);
+    auto det16 = nn::models::filter_semantic_detections(*raw16);
+    ASSERT_TRUE(det32 && det16);
+    ASSERT_GE(det32->boxes.size(), 2u);
+    ASSERT_EQ(det16->boxes.size(), det32->boxes.size());
+
+    const auto best_score_for_box = [&](const nn::models::SemanticRawDetections& raw, const std::array<float, 4>& target) {
+        float best = -1.f;
+        for (const auto& c : raw.candidates) {
+            if (box_iou(c.box, target) > 0.99f)
+                best = std::max(best, c.score);
+        }
+        return best;
+    };
+
+    for (size_t i = 0; i < det32->boxes.size(); ++i) {
+        const auto& b32 = det32->boxes[i];
+        const auto& b16 = det16->boxes[i];
+        for (int axis = 0; axis < 4; ++axis)
+            EXPECT_LT(std::abs(b16[axis] - b32[axis]), 1.5f) << "box[" << i << "] axis " << axis;
+        EXPECT_GT(box_iou(b16, b32), 0.99f) << "box[" << i << "]";
+        const float s32 = best_score_for_box(*raw32, b32);
+        const float s16 = best_score_for_box(*raw16, b16);
+        EXPECT_GT(s32, 0.4f);
+        EXPECT_GT(s16, 0.4f);
+        EXPECT_LT(std::abs(s16 - s32), 0.02f) << "box[" << i << "]";
+    }
+
+    // Raw cache filtering must reproduce detect_semantic_boxes exactly across thresholds.
+    for (const float threshold : {0.25f, 0.4f, 0.6f}) {
+        nn::models::SemanticMaskOptions opts;
+        opts.confidence = threshold;
+        auto filtered = nn::models::filter_semantic_detections(*raw16, opts);
+        auto direct = nn::models::detect_semantic_boxes(*fp16, image, *text16, width, height, stream, opts);
+        ASSERT_TRUE(filtered && direct);
+        EXPECT_EQ(filtered->boxes, direct->boxes);
+        EXPECT_EQ(filtered->limited, direct->limited);
+    }
+
+    // Absent categories must remain below 0.4 in FP16.
+    for (const int token : {2482, 3899, 3712}) {
+        const std::vector<std::vector<int>> phrases{{101, token, 1012, 102}};
+        auto text = fp16->encode(phrases);
+        ASSERT_TRUE(text);
+        auto raw = nn::models::detect_semantic_raw(*fp16, image, *text, width, height, stream);
+        ASSERT_TRUE(raw) << raw.error().detail();
+        const float top = raw->candidates.empty() ? 0.f : raw->candidates.front().score;
+        SCOPED_TRACE("FP16 absent BERT category token " + std::to_string(token));
+        EXPECT_LT(top, 0.4f);
+    }
+}
+
+TEST_F(LlmDetBackboneParity, SemanticMaskFrameParityInFloat16) {
+    auto sam_weights = lfs::preprocessing::ensure_sam2_weights(false);
+    if (!sam_weights)
+        GTEST_SKIP() << "Cached SAM2 weights absent";
+    CUDAStreamGuard guard(stream);
+    auto detector = nn::models::LlmDet::load(*archive, Device::CUDA, DataType::Float16);
+    ASSERT_TRUE(detector) << detector.error().detail();
+    auto sam = nn::models::Sam2::load(*sam_weights, Device::CUDA, DataType::Float32);
+    ASSERT_TRUE(sam);
+    sam->set_encoder_dtype(DataType::Float16);
+
+    auto [pixels, width, height, channels] = load_image(std::filesystem::path(PROJECT_ROOT_PATH) / "tests/data/nn/semantic_people.png");
+    ASSERT_EQ(channels, 3);
+    std::vector<float> rgb(size_t(width) * height * 3);
+    for (size_t i = 0; i < rgb.size(); ++i)
+        rgb[i] = pixels[i] / 255.f;
+    free_image(pixels);
+    const auto image = Tensor::from_vector(rgb, {1, size_t(height), size_t(width), 3}, Device::CPU)
+                           .to(Device::CUDA)
+                           .permute({0, 3, 1, 2})
+                           .contiguous();
+
+    int sam_encodes = 0;
+    const auto absent_text = detector->encode(std::vector<std::vector<int>>{{101, 2482, 1012, 102}});
+    ASSERT_TRUE(absent_text);
+    const auto absent = nn::models::segment_semantic_frame(
+        *detector, *sam, image, *absent_text, stream, {}, {}, {}, true, [&] { ++sam_encodes; });
+    ASSERT_TRUE(absent && absent->has_value());
+    EXPECT_EQ((*absent)->matched_objects, 0);
+    EXPECT_EQ(sam_encodes, 0);
+
+    const auto person_text = detector->encode(std::vector<std::vector<int>>{{101, 2711, 1012, 102}});
+    ASSERT_TRUE(person_text);
+    const auto present = nn::models::segment_semantic_frame(
+        *detector, *sam, image, *person_text, stream, {}, {}, {}, true, [&] { ++sam_encodes; });
+    ASSERT_TRUE(present && present->has_value());
+    EXPECT_EQ(sam_encodes, 1);
+    EXPECT_GE((*present)->matched_objects, 2);
+    EXPECT_GT((*present)->quality, nn::models::kSam2MinIou);
+
+    const auto mask_values = (*present)->mask.to(Device::CPU, stream).contiguous();
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    const auto mask_span = std::span(mask_values.ptr<float>(), mask_values.numel());
+    EXPECT_FLOAT_EQ(mask_span[100 * width + 275], 1.f);
+    EXPECT_FLOAT_EQ(mask_span[120 * width + 520], 1.f);
+    EXPECT_FLOAT_EQ(mask_span[174 * width + 485], 1.f);
+    EXPECT_FLOAT_EQ(mask_span[60 * width + 20], 0.f);
+}
+
 TEST_F(LlmDetBackboneParity, BertMatchesFloat64ReferenceForIsolatedCategorySpans) {
     CUDAStreamGuard guard(stream);
     std::ifstream input(std::filesystem::path(PROJECT_ROOT_PATH) / "tests/data/nn/bert_text_ref_fixture.json");

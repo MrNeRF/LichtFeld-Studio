@@ -474,6 +474,15 @@ namespace {
             ASSERT_EQ(state.phase, "ready") << state.error;
             EXPECT_GE(state.matched_objects, 2);
         }
+        // Confidence-only adjustments re-filter cached raw detections without reacquiring weights.
+        input.semantic->confidence = 0.99f;
+        state = wait_for_mask(service, service.submit(input), "ready");
+        ASSERT_EQ(state.phase, "ready") << state.error;
+        EXPECT_EQ(state.matched_objects, 0);
+        input.semantic->confidence = 0.4f;
+        state = wait_for_mask(service, service.submit(input), "ready");
+        ASSERT_EQ(state.phase, "ready") << state.error;
+        EXPECT_GE(state.matched_objects, 2);
         EXPECT_EQ(acquisitions->load(), 0); // No reacquisition for the resident model.
         ASSERT_NE(service.submit(input), 0);
         service.close();

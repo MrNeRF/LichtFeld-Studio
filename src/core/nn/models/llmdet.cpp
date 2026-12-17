@@ -1,7 +1,10 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "core/nn/models/llmdet.hpp"
+#include "../nn_kernels.hpp"
 #include "core/nn/ops.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
+#include "llmdet_math.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -18,17 +21,23 @@ namespace lfs::core::nn::models {
         bool delimiter(int id) { return id == 1012 || id == 1029; }
     } // namespace
 
-    lfs::Result<LlmDet> LlmDet::load(const WeightFile& archive, Device device) {
+    lfs::Result<LlmDet> LlmDet::load(const WeightFile& archive, Device device, DataType compute_dtype) {
+        if (compute_dtype != DataType::Float32 && compute_dtype != DataType::Float16)
+            return lfs::make_error({.code = lfs::ErrorCode::InvalidArgument,
+                                    .domain = lfs::ErrorDomain::Core,
+                                    .user_message = "Object detection failed",
+                                    .detail = "LLMDet compute dtype must be float32 or float16",
+                                    .detection = LFS_SOURCE_SITE_CURRENT()});
         auto bert = BertText::load(archive, "model.text_backbone.", device);
         if (!bert)
             return std::move(bert.error());
-        auto swin = SwinTiny::load(archive, device);
+        auto swin = SwinTiny::load(archive, device, compute_dtype);
         if (!swin)
             return std::move(swin.error());
-        auto encoder = LlmDetEncoder::load(archive, device);
+        auto encoder = LlmDetEncoder::load(archive, device, compute_dtype);
         if (!encoder)
             return std::move(encoder.error());
-        auto decoder = LlmDetDecoder::load(archive, device);
+        auto decoder = LlmDetDecoder::load(archive, device, compute_dtype);
         if (!decoder)
             return std::move(decoder.error());
         LlmDet result;
@@ -36,8 +45,9 @@ namespace lfs::core::nn::models {
         result.swin_ = std::move(*swin);
         result.encoder_ = std::move(*encoder);
         result.decoder_ = std::move(*decoder);
-        result.mean_ = Tensor::from_vector({.485f, .456f, .406f}, {1, 3, 1, 1}, Device::CPU).to(device);
-        result.std_ = Tensor::from_vector({.229f, .224f, .225f}, {1, 3, 1, 1}, Device::CPU).to(device);
+        result.mean_ = Tensor::from_vector({.485f, .456f, .406f}, {3}, device);
+        result.std_ = Tensor::from_vector({.229f, .224f, .225f}, {3}, device);
+        result.compute_dtype_ = compute_dtype;
         return result;
     }
 
@@ -93,6 +103,11 @@ namespace lfs::core::nn::models {
         if (!encoded)
             return std::move(encoded.error());
         result.features = std::move(*encoded);
+        Tensor mask_gpu = Tensor::from_vector(result.attention_mask, {1, 1, tokens.size(), tokens.size()}, Device::CUDA);
+        if (compute_dtype_ != DataType::Float32)
+            mask_gpu = mask_gpu.to(compute_dtype_);
+        result.text_mask_gpu = std::move(mask_gpu);
+        result.text_positions_gpu = encoder_.compute_text_positions(result.positions);
         return result;
     }
 
@@ -120,13 +135,37 @@ namespace lfs::core::nn::models {
         const auto size = input_size(image.size(2), image.size(3));
         if (!size)
             return lfs::make_error({.code = lfs::ErrorCode::InvalidArgument, .domain = lfs::ErrorDomain::Core, .user_message = "Object detection failed", .detail = "LLMDet image proportions provide fewer than 900 spatial proposals", .detection = LFS_SOURCE_SITE_CURRENT()});
-        const Tensor normalized = (resize2d_pil(image, (*size)[0], (*size)[1], ResizeMode::Bilinear) - mean_) / std_;
+        const cudaStream_t stream = getCurrentCUDAStream();
+        ActivationArenaGuard arena_guard(arena_);
+        arena_.begin(stream);
+        struct ArenaCloser {
+            ActivationArena& arena;
+            ~ArenaCloser() { arena.end(); }
+        } arena_closer{arena_};
+        Tensor normalized;
+        {
+            const Tensor resized = resize2d_pil(image, (*size)[0], (*size)[1], ResizeMode::Bilinear).contiguous();
+            {
+                const llmdet_detail::ScopedArenaUnbind unbind(&arena_);
+                normalized = Tensor::empty(resized.shape(), Device::CUDA, compute_dtype_);
+            }
+            const int pixels = int(resized.size(2) * resized.size(3));
+            kernels::normalize_rgb(resized.ptr<float>(), mean_.ptr<float>(), std_.ptr<float>(),
+                                   normalized.data_ptr(), pixels, compute_dtype_, stream);
+        }
+        arena_.rewind(0);
         auto features = swin_.encode(normalized);
         if (!features)
             return std::move(features.error());
-        auto encoded = encoder_.encode(*features, text.features, text.positions, text.attention_mask);
+        normalized = Tensor{};
+        arena_.rewind(0);
+        const Tensor* mask_ptr = text.text_mask_gpu.is_valid() ? &text.text_mask_gpu : nullptr;
+        const Tensor* pos_ptr = text.text_positions_gpu.is_valid() ? &text.text_positions_gpu : nullptr;
+        auto encoded = encoder_.encode(*features, text.features, text.positions, text.attention_mask, mask_ptr, pos_ptr);
         if (!encoded)
             return std::move(encoded.error());
+        *features = {};
+        arena_.rewind(0);
         return decoder_.forward(*encoded);
     }
 
