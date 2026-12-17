@@ -27,7 +27,11 @@ DEFAULT_SEMANTIC_CONFIDENCE_PCT = 40
 
 class FrameMaskEditor:
     DEFAULT_SEMANTIC_CONFIDENCE = DEFAULT_SEMANTIC_CONFIDENCE_PCT
-    BUSY_PHASES = frozenset(("queued", "loading", "encoding", "predicting", "rendering", "closing", "tracking", "storing", "saving"))
+    BUSY_PHASES = frozenset((
+        "queued", "waiting", "downloading", "verifying",
+        "loading", "encoding", "predicting", "rendering",
+        "closing", "tracking", "storing", "saving",
+    ))
 
     def __init__(self, on_edit=None):
         self.on_edit = on_edit
@@ -44,6 +48,9 @@ class FrameMaskEditor:
         self.request = 0
         self.phase = "idle"
         self.error = ""
+        self.download_model = ""
+        self.download_done = 0
+        self.download_total = 0
         self.overlays = []
         self.scores = []
         self.candidate = 0
@@ -73,6 +80,9 @@ class FrameMaskEditor:
         self.request = 0
         self.phase = "idle"
         self.error = ""
+        self.download_model = ""
+        self.download_done = 0
+        self.download_total = 0
         self.overlays = []
         self.scores = []
         self.matched_objects = -1
@@ -199,8 +209,19 @@ class FrameMaskEditor:
                 or snapshot.get("revision") != self.key[1]):
             return False
         phase = snapshot.get("phase", "idle")
-        changed = phase != self.phase
+        dl_model = str(snapshot.get("download_model") or "")
+        dl_done = int(snapshot.get("download_done", 0) or 0)
+        dl_total = int(snapshot.get("download_total", 0) or 0)
+        changed = (
+            phase != self.phase
+            or dl_model != self.download_model
+            or dl_done != self.download_done
+            or dl_total != self.download_total
+        )
         self.phase = phase
+        self.download_model = dl_model
+        self.download_done = dl_done
+        self.download_total = dl_total
         # A repeated completed result must not erase feedback from a local
         # validation/approval action performed after accepting that result.
         if changed or phase not in ("ready", "searched") or (phase == "ready" and not self.overlays):

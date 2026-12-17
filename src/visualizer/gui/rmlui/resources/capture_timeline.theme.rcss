@@ -28,6 +28,7 @@
 
 .capture-mask-tools .btn.is-selected { color: @{text}; background-color: @{blend(surface,primary,button.tint_active)}; border-color: @{primary}; }
 .capture-mask-status { color: @{text_dim}; }
+.capture-mask-spinner > progress, .capture-mask-spinner > progress fill { image-color: @{primary}; background-color: transparent; border-width: 0; decorator: none; }
 
 /* Variant B Match Mode theme tokens */
 .cs-match-clock { color: @{text}; }

@@ -8,6 +8,7 @@
 #include "core/nn/weight_file.hpp"
 #include "core/tensor.hpp"
 #include "core/uuid.hpp"
+#include "preprocessing/preprocess.hpp"
 #include "preprocessing/video_masking.hpp"
 #include <array>
 #include <filesystem>
@@ -26,6 +27,9 @@ namespace lfs::vis::gui {
     struct AssistedMaskSemantic {
         // Acquisition adapter runs on the owned worker and retains no Python objects.
         std::function<lfs::Result<core::nn::WeightFile>(const std::function<bool()>&)> prepare_weights;
+        std::function<lfs::Result<core::nn::WeightFile>(
+            const std::function<bool()>&, const preprocessing::ModelPreparationCallback&)>
+            prepare_weights_with_progress;
         std::vector<std::vector<int>> descriptions;
         // Default threshold in the official LLMDet Tiny detection example.
         float confidence = 0.4f;
@@ -59,6 +63,9 @@ namespace lfs::vis::gui {
         std::filesystem::path mask_path{};
         int matched_objects = -1;
         bool semantic_limited = false;
+        std::string download_model;
+        uint64_t download_done = 0;
+        uint64_t download_total = 0;
     };
     struct AssistedMaskApproval {
         size_t index = 0;
@@ -83,6 +90,9 @@ namespace lfs::vis::gui {
         size_t empty_approved = 0;
         int matched_objects = -1;
         bool semantic_limited = false;
+        std::string download_model;
+        uint64_t download_done = 0;
+        uint64_t download_total = 0;
     };
 
     // App-owned worker. Closing an editor requests retirement; only app shutdown joins.

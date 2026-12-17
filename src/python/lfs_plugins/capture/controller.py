@@ -2304,7 +2304,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         return self.people_proposal is not None or self._people_range is not None
 
     def set_mask_tool(self, tool: str) -> None:
-        if self.mask_edit_locked() or tool not in ("sam", "box", "paint", "erase"):
+        if tool not in ("sam", "box", "paint", "erase"):
+            return
+        if self.mask_edit_locked() and not (tool in ("paint", "erase") and self.can_brush_people_proposal()):
             return
         self.brush_end()
         self.mask_tool = tool
@@ -2313,7 +2315,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             self._set_sam_enabled(clip, True)
             self.brush_cursor = None
             self.brush_erase_override = None
-        else:
+        elif self.people_proposal is None:
             tracking = (self._active_range_job is not None and self._active_range_job[0] == clip)
             if not self.has_sam_edit() and not tracking:
                 self._set_sam_enabled(clip, False)
@@ -2425,7 +2427,22 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         clip = self.circles[lens] if self.mask_presets.get("circle", True) else None
         radius = self._brush_radius_fraction(max(h, w))
         erase = (self.mask_tool == "erase") if erase is None else bool(erase)
-        if self.paint_scope == "static":
+        history = getattr(self, "_stroke_history", None)
+        active_scope = "people" if (history is not None and history[0] == "people") else self.paint_scope
+        if active_scope == "people":
+            proposal = self.people_proposal
+            if proposal is None or not proposal.ready:
+                return
+            buf = proposal.masks.get(lens)
+            if erase and buf is None:
+                return
+            buf = mk.paint_buffer_for_frame(buf, h, w)
+            mk.stamp_segment(buf, p0, p1, radius, not erase, clip)
+            proposal.masks[lens] = buf
+            if proposal.border_offset:
+                proposal.adjusted_masks[lens] = lf.capture.offset_masked_boundary_u8(buf, proposal.border_offset)
+            return
+        if active_scope == "static":
             paint = self._static_paint_for(self.frame, create=True)
             erase_list = self._static_erase_for(self.frame, create=True)
             if erase:
@@ -2522,20 +2539,29 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         return False
 
     def brush_start(self, lens: int, u: float, v: float, *, erase: bool | None = None) -> None:
-        if self.loading or self.mask_edit_locked() or not self.mask_frame_is_kept(self.frame):
+        if self.loading or not self.mask_frame_is_kept(self.frame):
             return
-        self.cancel_people()
+        editing_people = self.can_brush_people_proposal()
+        if self.mask_edit_locked() and not editing_people:
+            return
+        if not editing_people:
+            self.cancel_people()
         self.brush_end()
         p = (u, v)
-        scope, frame = self.paint_scope, self.frame
+        scope, frame = ("people" if editing_people else self.paint_scope), self.frame
         effective_erase = (self.mask_tool == "erase") if erase is None else bool(erase)
         label = "capture.mask_erase" if effective_erase else "capture.mask_brush"
-        before = self._brush_buffers(scope, lens, frame)
-        if scope == "static" and effective_erase and not self._has_static_erasable_mask(lens, frame):
-            return
-        # Later strokes edit private copies so the shared undo entries stay immutable.
-        self._set_brush_buffers(scope, lens, frame, tuple(t.clone() if t is not None else None for t in before))
-        self._stroke_history = (scope, lens, frame, label, before)
+        if scope == "people":
+            if effective_erase and self.people_proposal.masks.get(lens) is None:
+                return
+            self._stroke_history = (scope, lens, frame, label, ())
+        else:
+            before = self._brush_buffers(scope, lens, frame)
+            if scope == "static" and effective_erase and not self._has_static_erasable_mask(lens, frame):
+                return
+            # Later strokes edit private copies so the shared undo entries stay immutable.
+            self._set_brush_buffers(scope, lens, frame, tuple(t.clone() if t is not None else None for t in before))
+            self._stroke_history = (scope, lens, frame, label, before)
         self._stroke_erase = effective_erase
         self._stroke = (lens, p)
         self._stamp(lens, p, p, erase=effective_erase)
@@ -2549,7 +2575,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if self._stroke is None:
             return
         scope, _, frame, _, _ = self._stroke_history
-        if frame != self.frame or scope != self.paint_scope:
+        if frame != self.frame or (scope == "people" and not self.can_brush_people_proposal()) or (
+            scope != "people" and scope != self.paint_scope
+        ):
             self.brush_end()
             return
         slens, last = self._stroke
@@ -2567,13 +2595,15 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         history, self._stroke_history = self._stroke_history, None
         if history is not None:
             scope, lens, frame, label, before = history
-            after = self._brush_buffers(scope, lens, frame)
-            self._record_mask_edit(
-                label, lambda owner, value: owner._restore_brush_stroke(scope, lens, frame, value),
-                before, after, sum(t.numel for t in (*before, *after) if t is not None),
-            )
+            if scope != "people":
+                after = self._brush_buffers(scope, lens, frame)
+                self._record_mask_edit(
+                    label, lambda owner, value: owner._restore_brush_stroke(scope, lens, frame, value),
+                    before, after, sum(t.numel for t in (*before, *after) if t is not None),
+                )
         self.lanes_rev += 1
         self._update_coverage()
+        self.wells_rev += 1
         self.touch()
 
     def _restore_brush_stroke(self, scope, lens, frame, buffers) -> None:
@@ -2587,7 +2617,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def set_brush_cursor(self, lens: int | None, u: float, v: float,
                          *, erase_override: bool | None = None) -> None:
-        if self.mask_edit_locked() or mk.effective_mask_tool(self) not in ("paint", "erase"):
+        if (self.mask_edit_locked() and not self.can_brush_people_proposal()) or mk.effective_mask_tool(self) not in ("paint", "erase"):
             return
         cursor = None if lens is None else (lens, u, v)
         override = erase_override if cursor is not None else None
@@ -2797,9 +2827,12 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def _poll_sam(self) -> bool:
         worker_was_busy = self.sam.busy
+        prev_status_rev = getattr(self.sam, "status_rev", 0)
         people_was_active = self.people_proposal is not None
         updated = (self.sam.request or self.sam.busy) and self.sam.poll()
         changed = self._poll_people_proposal(updated)
+        if getattr(self.sam, "status_rev", 0) != prev_status_rev:
+            changed = True
         if updated and not people_was_active:
             if self.sam.mask is not None and self.sam.key is not None:
                 self.sam_single[self.sam.key] = self.sam.mask

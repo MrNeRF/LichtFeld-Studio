@@ -524,3 +524,122 @@ def test_offset_masked_boundary_u8_signed_disk(lf, gpu_available):
         assert result.to("float32").sum().item() == 255 * count
     with pytest.raises(ValueError):
         lf.capture.offset_masked_boundary_u8(mask, 7)
+
+
+def test_sam_bridge_and_people_report_live_weight_download_progress(lf, tmp_path, monkeypatch):
+    from lfs_plugins.capture import controller as capture, masks as mk, people
+
+    snapshots = [
+        {"request": 1, "phase": "downloading", "download_model": "LLMDet",
+         "download_done": 50 * 1024 * 1024, "download_total": 200 * 1024 * 1024},
+        {"request": 1, "phase": "verifying", "download_model": "LLMDet",
+         "download_done": 150 * 1024 * 1024, "download_total": 200 * 1024 * 1024},
+        {"request": 1, "phase": "loading", "download_model": "", "download_done": 0, "download_total": 0},
+        {"request": 1, "phase": "predicting", "download_model": "", "download_done": 0, "download_total": 0},
+    ]
+    monkeypatch.setattr(lf.ui, "sam_preview_poll", lambda: snapshots.pop(0) if snapshots else {"request": 1, "phase": "predicting"}, raising=False)
+    monkeypatch.setattr(lf.ui, "tr", lambda k: {
+        "image_preview.sam_downloading": "Downloading weights",
+        "image_preview.sam_verifying": "Verifying weights",
+        "image_preview.sam_loading": "Loading model",
+        "image_preview.sam_predicting": "Predicting",
+        "image_preview.sam_tracking": "Tracking",
+    }.get(k, k), raising=False)
+
+    studio = capture.CaptureController()
+    studio.source = object()
+    studio.stage, studio.frame, studio.slam_phase = 3, 0, "ready"
+    studio.frame_count, studio.lens_count = 4, 2
+    studio.frame_times = [0.0, 1.0, 2.0, 3.0]
+    studio.touch = lambda **_k: None
+    studio.sam.request = 1
+    studio.sam.phase = "running"
+    studio.people_proposal = people.PeopleProposal(studio.source, 0, {})
+    studio.people_status = "Predicting"
+
+    # Downloading weights reports model name, percent, MB, and determinate progress fraction.
+    assert studio._poll_sam()
+    assert "Downloading weights" in studio.people_status
+    assert "LLMDet" in studio.people_status
+    assert "25%" in studio.people_status
+    assert mk.sam_download_progress(studio) == (True, pytest.approx(0.25))
+
+    # Verifying weights updates live text and determinate fraction.
+    assert studio._poll_sam()
+    assert "Verifying weights" in studio.people_status
+    assert "75%" in studio.people_status
+    assert mk.sam_download_progress(studio) == (True, pytest.approx(0.75))
+
+    # Loading clears download progress fraction and reports loading model.
+    assert studio._poll_sam()
+    assert "Loading model" in studio.people_status
+    assert mk.sam_download_progress(studio) == (False, 0.0)
+
+    # Predicting includes lens progress (1/2) on dual-lens captures.
+    assert studio._poll_sam()
+    assert "Predicting" in studio.people_status
+    assert "(1/2)" in studio.people_status
+
+    # Range tracking status formats percentage and frame count.
+    studio.people_proposal = None
+    studio._active_range_job = (0, 0)
+    studio.mask_range_status = {"progress": 0.4, "completed": 40, "total": 100}
+    status = mk.sam_tool_status(studio)
+    assert "Tracking" in status and "40%" in status and "40 / 100" in status
+
+
+def test_people_proposal_can_be_refined_with_brush_before_range_tracking(lf, monkeypatch):
+    import numpy as np
+    from lfs_plugins.capture import controller as capture
+    from lfs_plugins.capture.people import PeopleProposal
+
+    studio = capture.CaptureController()
+    studio.source = types.SimpleNamespace(
+        frame_count=lambda _lens: 4,
+        frame_time=lambda _lens, frame: float(frame),
+    )
+    studio.stage, studio.frame, studio.slam_phase = 3, 1, "ready"
+    studio.frame_count, studio.lens_count = 4, 2
+    studio.frame_times = [0.0, 1.0, 2.0, 3.0]
+    studio._lens_shape = lambda _lens: (16, 16)
+    studio.mask_presets["circle"] = False
+    studio.touch = lambda **_k: None
+    studio._update_coverage = lambda: None
+    studio.sam = types.SimpleNamespace(busy=False, phase="idle", request=0)
+
+    base = lf.Tensor.zeros([16, 16], dtype="uint8", device="cpu")
+    studio.people_proposal = PeopleProposal(studio.source, 1, {}, masks={0: base}, ready=True)
+    studio.mask_tool = "paint"
+    studio.brush_px = 4.0
+
+    # Brush adds missed object (e.g. phone in hand) directly onto proposal.masks[0]
+    # and can also paint onto Lens 1 before tracking across the clip.
+    assert studio.can_brush_people_proposal()
+    studio.brush_start(0, 0.5, 0.5)
+    studio.brush_end()
+    studio.brush_start(1, 0.5, 0.5)
+    studio.brush_end()
+
+    assert studio.people_proposal is not None and studio.people_proposal.ready
+    assert 0 in studio.people_proposal.masks and 1 in studio.people_proposal.masks
+    assert studio.people_proposal.masks[0].numpy()[8, 8] == 255
+    assert studio.people_proposal.masks[1].numpy()[8, 8] == 255
+
+    # Erase trims false positives on the ready proposal too.
+    studio.set_mask_tool("erase")
+    assert studio.mask_tool == "erase"
+    studio.brush_start(0, 0.5, 0.5)
+    studio.brush_end()
+    assert studio.people_proposal.masks[0].numpy()[8, 8] == 0
+
+    # Applying to range launches tracking with the refined proposal masks.
+    launched = []
+    studio._launch_mask_range = lambda lens, seed_frame, window, *, selection, seed_mask, reviewed_border_offset: (
+        launched.append((lens, seed_frame, seed_mask.numpy().copy())),
+        types.SimpleNamespace(status=lambda: {"done": True}, cancel=lambda: None),
+    )[1]
+    studio.apply_people_range()
+    studio._poll_people_range()
+    studio._poll_people_range()
+    assert [lens for lens, _, _ in launched] == [0, 1]
+    assert launched[1][2][0, 0, 8, 8] == 255

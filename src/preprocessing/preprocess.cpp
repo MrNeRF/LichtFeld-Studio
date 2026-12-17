@@ -1400,12 +1400,18 @@ namespace lfs::preprocessing {
         return prepare_cached_model(CachedModel::Lpips, allow_download);
     }
 
-    lfs::Result<core::nn::WeightFile> ensure_sam2_weights(const bool allow_download, const std::function<bool()>& cancel_requested) {
-        return prepare_cached_model(CachedModel::Sam2, allow_download, cancel_requested);
+    lfs::Result<core::nn::WeightFile> ensure_sam2_weights(
+        const bool allow_download,
+        const std::function<bool()>& cancel_requested,
+        const ModelPreparationCallback& progress) {
+        return prepare_cached_model(CachedModel::Sam2, allow_download, cancel_requested, progress);
     }
 
-    lfs::Result<core::nn::WeightFile> ensure_llmdet_weights(const bool allow_download, const std::function<bool()>& cancel_requested) {
-        return prepare_cached_model(CachedModel::LlmDet, allow_download, cancel_requested);
+    lfs::Result<core::nn::WeightFile> ensure_llmdet_weights(
+        const bool allow_download,
+        const std::function<bool()>& cancel_requested,
+        const ModelPreparationCallback& progress) {
+        return prepare_cached_model(CachedModel::LlmDet, allow_download, cancel_requested, progress);
     }
 
     PreprocessPlan build_preprocess_plan(const lfs::core::param::PreprocessParameters& params) {
