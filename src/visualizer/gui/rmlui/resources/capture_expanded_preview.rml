@@ -11,8 +11,8 @@
     <div class="capture-expanded-media">
       <panorama-preview id="capture-expanded-panorama" class="capture-expanded-panorama" data-if="panoramic"/>
       <div class="capture-expanded-lenses" data-if="!panoramic">
-        <div id="capture-expanded-lens-0" class="capture-expanded-lens" data-pointer-drag="0"><span class="capture-expanded-lens-badge" data-if="second_lens">@tr:capture.mask_lens1_short</span><div id="capture-expanded-lens-0-cursor" class="capture-brush-cursor"></div></div>
-        <div id="capture-expanded-lens-1" class="capture-expanded-lens" data-if="second_lens" data-pointer-drag="0"><span class="capture-expanded-lens-badge">@tr:capture.mask_lens2_short</span><div id="capture-expanded-lens-1-cursor" class="capture-brush-cursor"></div></div>
+        <div id="capture-expanded-lens-0" class="capture-expanded-lens" data-pointer-drag="0"><span class="capture-expanded-lens-badge" data-if="second_lens">@tr:capture.lane_lens1_short</span><div id="capture-expanded-lens-0-cursor" class="capture-brush-cursor"></div></div>
+        <div id="capture-expanded-lens-1" class="capture-expanded-lens" data-if="second_lens" data-pointer-drag="0"><span class="capture-expanded-lens-badge">@tr:capture.lane_lens2_short</span><div id="capture-expanded-lens-1-cursor" class="capture-brush-cursor"></div></div>
       </div>
     </div>
     <div class="capture-mask-tools" data-if="show_mask_tools"><template src="capture-mask-tools"></template></div>
