@@ -5,6 +5,7 @@
 #include "core/tensor_fwd.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <cuda_runtime.h>
 
 namespace lfs::core::nn::kernels {
@@ -115,6 +116,25 @@ namespace lfs::core::nn::kernels {
     void layer_norm(const void* x, const void* weight, const void* bias, void* y,
                     int rows, int cols, float eps, DataType dtype, cudaStream_t stream);
 
+    void layer_norm_2d(const void* x, const void* weight, const void* bias, void* y,
+                       int n, int c, int h, int w, float eps, DataType dtype, cudaStream_t stream);
+
+    void sam2_candidate_areas(const void* low_res, float* areas_out, int num_candidates,
+                              int pixels, DataType dtype, cudaStream_t stream);
+
+    void sam2_select_single_mask(const void* low_res, const void* iou, float* out_mask_f32,
+                                 float* out_iou_f32, int* scratch_idx, int pixels,
+                                 float stability_delta, float min_stability, DataType dtype,
+                                 cudaStream_t stream);
+
+    void select_better_mask_f32(const float* low_a, const float* iou_a,
+                                const float* low_b, const float* iou_b,
+                                float* out_low, float* out_iou, int pixels,
+                                cudaStream_t stream);
+
+    void bool_mask_to_u8(const bool* object, const bool* circle, std::uint8_t* out,
+                         std::size_t count, bool keep_subject, cudaStream_t stream);
+
     void rms_norm(const void* x, const void* weight, void* y, int rows, int cols,
                   float eps, DataType dtype, cudaStream_t stream);
 
@@ -133,10 +153,10 @@ namespace lfs::core::nn::kernels {
                 int dil_h, int dil_w, int c_start, int c_count, int pad_mode, DataType dtype,
                 cudaStream_t stream);
 
-    // fp32 convolution with one input and one output channel per group; weight [C, 1, k_h, k_w], NCHW in and out.
-    void depthwise_conv2d(const float* input, const float* weight, const float* bias, float* output, int n, int c,
+    // Convolution with one input and one output channel per group; weight [C, 1, k_h, k_w], NCHW in and out.
+    void depthwise_conv2d(const void* input, const void* weight, const void* bias, void* output, int n, int c,
                           int h, int w, int k_h, int k_w, int out_h, int out_w, int stride_h, int stride_w, int pad_h,
-                          int pad_w, int dil_h, int dil_w, int pad_mode, cudaStream_t stream);
+                          int pad_w, int dil_h, int dil_w, int pad_mode, DataType dtype, cudaStream_t stream);
 
     void col2im(const void* col, void* output, int n, int c, int h, int w, int k_h, int k_w,
                 int in_h, int in_w, int stride_h, int stride_w, int pad_h, int pad_w,

@@ -193,6 +193,10 @@ namespace lfs::core::nn {
     // Signed disk offset for binary Float32 NCHW tensors.
     [[nodiscard]] LFS_CORE_API Tensor offset_binary_disk(const Tensor& input, int offset);
 
+    // Maps (keep_subject ? object : !object) && circle to UInt8 {0, 255} in one kernel.
+    [[nodiscard]] LFS_CORE_API Tensor bool_mask_to_u8(const Tensor& object, const Tensor& circle,
+                                                      bool keep_subject);
+
     // Sets background (score <= 0) components of at most eight 8-connected pixels to `fill`, per NCHW plane.
     [[nodiscard]] LFS_CORE_API Tensor fill_small_background(const Tensor& scores, float fill);
 

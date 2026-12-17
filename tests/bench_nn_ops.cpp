@@ -7,24 +7,25 @@
 #include "core/nn/models/llmdet.hpp"
 #include "core/nn/models/llmdet_decoder.hpp"
 #include "core/nn/models/llmdet_encoder.hpp"
+#include "core/nn/models/sam2.hpp"
 #include "core/nn/models/semantic_mask.hpp"
 #include "core/nn/models/swin_tiny.hpp"
 #include "core/nn/nn_nvtx.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/memory_pool.hpp"
 
-#include <chrono>
-
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <numeric>
 #include <string>
@@ -482,4 +483,251 @@ TEST(NnBench, DISABLED_LlmDetProfile) {
     }
     lfs::core::CudaMemoryPool::instance().release_stream(stream);
     cudaStreamDestroy(stream);
+}
+
+TEST(NnOpsBench, DISABLED_Sam2Profile) {
+    if (!benches_enabled() && testing::GTEST_FLAG(also_run_disabled_tests) == false) {
+        GTEST_SKIP();
+    }
+    const auto resolve_weights = [](const char* env_name, const char* filename) -> std::filesystem::path {
+        if (const char* env = std::getenv(env_name); env && env[0]) {
+            return std::filesystem::path(env);
+        }
+        if (const char* home = std::getenv("HOME"); home && home[0]) {
+            return std::filesystem::path(home) / ".lichtfeld/onnx" / filename;
+        }
+        return {};
+    };
+    const auto weights = resolve_weights("LFS_SAM2_VIDEO_WEIGHTS", "sam2.1-hiera-base-plus-video-v2.lfw");
+    if (weights.empty() || !std::filesystem::is_regular_file(weights)) {
+        GTEST_SKIP() << "SAM2 video weights absent: " << weights;
+    }
+
+    const auto photo = std::filesystem::path(PROJECT_ROOT_PATH) / "tests/data/nn/lpips_crop_a.png";
+    auto [pixels, src_w, src_h, src_c] = lfs::core::load_image(photo);
+    ASSERT_NE(pixels, nullptr);
+    ASSERT_EQ(src_c, 3);
+
+    // Synthesize a 1920x1080 smoothly-translating frame sequence from the test image so
+    // resize2d_pil, Hiera, video memory attention (full 7 frames + 16 pointers), and decoder
+    // are exercised with realistic shapes and non-trivial motion.
+    constexpr int kW = 1920;
+    constexpr int kH = 1080;
+    constexpr int kTotalFrames = 24;
+    constexpr int kSteadyStart = 16; // >= 16 frames ensures full 7 memory frames + 16 object pointers
+
+    auto make_frame_host = [&](int frame_idx) {
+        std::vector<float> chw(static_cast<std::size_t>(3) * kH * kW);
+        const int shift_x = frame_idx * 12;
+        const int shift_y = frame_idx * 5;
+        for (int y = 0; y < kH; ++y) {
+            const int sy = (y + shift_y) % src_h;
+            for (int x = 0; x < kW; ++x) {
+                const int sx = (x + shift_x) % src_w;
+                const std::size_t src_off = (static_cast<std::size_t>(sy) * src_w + sx) * 3;
+                const std::size_t dst_off = static_cast<std::size_t>(y) * kW + x;
+                chw[0 * kH * kW + dst_off] = static_cast<float>(pixels[src_off + 0]) / 255.0f;
+                chw[1 * kH * kW + dst_off] = static_cast<float>(pixels[src_off + 1]) / 255.0f;
+                chw[2 * kH * kW + dst_off] = static_cast<float>(pixels[src_off + 2]) / 255.0f;
+            }
+        }
+        return lfs::core::Tensor::from_vector(
+            chw, lfs::core::TensorShape({1, 3, static_cast<std::size_t>(kH), static_cast<std::size_t>(kW)}),
+            lfs::core::Device::CPU);
+    };
+
+    std::vector<lfs::core::Tensor> host_frames;
+    host_frames.reserve(kTotalFrames);
+    for (int f = 0; f < kTotalFrames; ++f) {
+        host_frames.push_back(make_frame_host(f));
+    }
+    lfs::core::free_image(pixels);
+
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+    struct StreamCleanup {
+        cudaStream_t s;
+        ~StreamCleanup() {
+            cudaStreamSynchronize(s);
+            lfs::core::CudaMemoryPool::instance().release_stream(s);
+            cudaStreamDestroy(s);
+        }
+    } stream_cleanup{stream};
+    lfs::core::CUDAStreamGuard guard(stream);
+
+    const char* ref_dir_env = std::getenv("LFS_SAM2_REF_DIR");
+    const std::filesystem::path ref_dir = (ref_dir_env && ref_dir_env[0]) ? std::filesystem::path(ref_dir_env)
+                                                                          : std::filesystem::path{};
+
+    auto run_profile = [&](const char* label, lfs::core::DataType compute_dtype,
+                           lfs::core::DataType encoder_dtype) {
+        size_t free_before = 0, total_vram = 0;
+        cudaMemGetInfo(&free_before, &total_vram);
+
+        const auto load_t0 = std::chrono::steady_clock::now();
+        auto loaded = lfs::core::nn::models::Sam2::load(weights, lfs::core::Device::CUDA, compute_dtype);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error().detail();
+        auto model = std::move(*loaded);
+        if (encoder_dtype != compute_dtype) {
+            model.set_encoder_dtype(encoder_dtype);
+        }
+        cudaStreamSynchronize(stream);
+        const double load_ms = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - load_t0)
+                                   .count();
+
+        auto gpu_frame0 = host_frames[0].to(lfs::core::Device::CUDA, stream);
+
+        const std::vector<lfs::core::nn::models::Sam2PointPrompt> pts{{kW * 0.5f, kH * 0.5f, 1}};
+        const std::array<float, 4> box{kW * 0.3f, kH * 0.3f, kW * 0.7f, kH * 0.7f};
+        for (int i = 0; i < 3; ++i) {
+            ASSERT_TRUE(model.set_image(gpu_frame0).has_value());
+            ASSERT_TRUE(model.predict(pts, box, true).has_value());
+        }
+        cudaStreamSynchronize(stream);
+
+        auto measure_wall_ms = [&](int iters, const auto& fn) {
+            std::vector<double> samples;
+            samples.reserve(iters);
+            for (int i = 0; i < iters; ++i) {
+                cudaStreamSynchronize(stream);
+                const auto t0 = std::chrono::steady_clock::now();
+                fn();
+                cudaStreamSynchronize(stream);
+                samples.push_back(std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - t0)
+                                      .count());
+            }
+            std::sort(samples.begin(), samples.end());
+            return samples[samples.size() / 2];
+        };
+
+        const double encode_ms = measure_wall_ms(10, [&] {
+            auto r = model.set_image(gpu_frame0);
+            ASSERT_TRUE(r.has_value());
+        });
+        const double predict_multi_ms = measure_wall_ms(20, [&] {
+            auto r = model.predict(pts, box, true);
+            ASSERT_TRUE(r.has_value());
+        });
+        const auto init_single = model.predict({}, box, false, nullptr,
+                                               lfs::core::nn::models::Sam2MaskOutput::RawLowResolution);
+        ASSERT_TRUE(init_single.has_value());
+        const auto refine_mask = init_single->low_res_logits.clamp(-32.0f, 32.0f).unsqueeze(1).contiguous();
+        const double predict_single_ms = measure_wall_ms(20, [&] {
+            auto r = model.predict({}, box, false, nullptr,
+                                   lfs::core::nn::models::Sam2MaskOutput::RawLowResolution);
+            ASSERT_TRUE(r.has_value());
+        });
+        const double predict_refine_ms = measure_wall_ms(20, [&] {
+            auto r = model.predict({}, box, false, &refine_mask,
+                                   lfs::core::nn::models::Sam2MaskOutput::RawLowResolution);
+            ASSERT_TRUE(r.has_value());
+        });
+
+        std::vector<float> seed_vec(static_cast<std::size_t>(kH) * kW, 0.0f);
+        for (int y = kH / 4; y < (3 * kH) / 4; ++y) {
+            for (int x = kW / 3; x < (2 * kW) / 3; ++x) {
+                seed_vec[static_cast<std::size_t>(y) * kW + x] = 1.0f;
+            }
+        }
+        const auto seed_mask = lfs::core::Tensor::from_vector(
+                                   seed_vec, {1, 1, static_cast<std::size_t>(kH), static_cast<std::size_t>(kW)},
+                                   lfs::core::Device::CPU)
+                                   .to(lfs::core::Device::CUDA, stream);
+
+        model.reset_video();
+        double sum_enc = 0.0, sum_track = 0.0, sum_total = 0.0;
+        int steady_count = 0;
+        std::vector<double> enc_samples, track_samples, total_samples;
+
+        for (int f = 0; f < kTotalFrames; ++f) {
+            auto gpu_frame = host_frames[static_cast<std::size_t>(f)].to(lfs::core::Device::CUDA, stream);
+            cudaStreamSynchronize(stream);
+
+            const auto t0 = std::chrono::steady_clock::now();
+            auto enc_res = model.set_video_image(gpu_frame);
+            ASSERT_TRUE(enc_res.has_value()) << enc_res.error().detail();
+            cudaStreamSynchronize(stream);
+            const auto t1 = std::chrono::steady_clock::now();
+
+            auto pred = (f == 0) ? model.seed_video(seed_mask, 0, kTotalFrames, false)
+                                 : model.track_video(f);
+            ASSERT_TRUE(pred.has_value()) << pred.error().detail();
+            cudaStreamSynchronize(stream);
+            const auto t2 = std::chrono::steady_clock::now();
+
+            const double ms_enc = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            const double ms_trk = std::chrono::duration<double, std::milli>(t2 - t1).count();
+            const double ms_tot = std::chrono::duration<double, std::milli>(t2 - t0).count();
+
+            if (f >= kSteadyStart) {
+                sum_enc += ms_enc;
+                sum_track += ms_trk;
+                sum_total += ms_tot;
+                enc_samples.push_back(ms_enc);
+                track_samples.push_back(ms_trk);
+                total_samples.push_back(ms_tot);
+                ++steady_count;
+            }
+
+            if (!ref_dir.empty() && (f == 1 || f == 8 || f == 16 || f == kTotalFrames - 1)) {
+                std::filesystem::create_directories(ref_dir);
+                const auto low = pred->low_res_logits.to(lfs::core::Device::CPU).contiguous().to_vector();
+                const float iou_v = pred->iou_value.value_or(pred->iou.to(lfs::core::DataType::Float32).item<float>());
+                const float obj_v = pred->object_score_value.value_or(
+                    pred->object_score_logits.to(lfs::core::DataType::Float32).item<float>());
+                const auto ref_path = ref_dir / ("frame_" + std::to_string(f) + ".bin");
+                if (std::getenv("LFS_SAM2_SAVE_REF") != nullptr &&
+                    compute_dtype == lfs::core::DataType::Float32) {
+                    std::ofstream out(ref_path, std::ios::binary);
+                    out.write(reinterpret_cast<const char*>(&iou_v), sizeof(float));
+                    out.write(reinterpret_cast<const char*>(&obj_v), sizeof(float));
+                    out.write(reinterpret_cast<const char*>(low.data()),
+                              static_cast<std::streamsize>(low.size() * sizeof(float)));
+                } else if (std::filesystem::is_regular_file(ref_path)) {
+                    std::ifstream in(ref_path, std::ios::binary);
+                    float ref_iou = 0.0f, ref_obj = 0.0f;
+                    in.read(reinterpret_cast<char*>(&ref_iou), sizeof(float));
+                    in.read(reinterpret_cast<char*>(&ref_obj), sizeof(float));
+                    std::vector<float> ref_low(low.size());
+                    in.read(reinterpret_cast<char*>(ref_low.data()),
+                            static_cast<std::streamsize>(ref_low.size() * sizeof(float)));
+                    std::size_t inter = 0, uni = 0;
+                    for (std::size_t i = 0; i < low.size(); ++i) {
+                        const bool a = low[i] > 0.0f;
+                        const bool b = ref_low[i] > 0.0f;
+                        inter += (a && b) ? 1u : 0u;
+                        uni += (a || b) ? 1u : 0u;
+                    }
+                    const double mask_iou = uni > 0 ? static_cast<double>(inter) / static_cast<double>(uni) : 1.0;
+                    std::printf("SAM2_PARITY[%s] frame=%d mask_iou=%.6f iou=%.4f(ref=%.4f) obj=%.4f(ref=%.4f)\n",
+                                label, f, mask_iou, iou_v, ref_iou, obj_v, ref_obj);
+                }
+            }
+        }
+
+        size_t free_after = 0;
+        cudaMemGetInfo(&free_after, &total_vram);
+        std::sort(enc_samples.begin(), enc_samples.end());
+        std::sort(track_samples.begin(), track_samples.end());
+        std::sort(total_samples.begin(), total_samples.end());
+
+        std::printf("\n=== SAM2 Profile [%s] (1920x1080, steady-state 7 mem frames + 16 ptrs) ===\n", label);
+        std::printf("load_ms=%.2f weights_mb=%.1f arena_mb=%.1f vram_delta_mb=%.1f\n",
+                    load_ms,
+                    static_cast<double>(model.weights_bytes()) / (1024.0 * 1024.0),
+                    static_cast<double>(model.arena_bytes()) / (1024.0 * 1024.0),
+                    static_cast<double>(free_before > free_after ? free_before - free_after : 0) / (1024.0 * 1024.0));
+        std::printf("single_frame: set_image=%.3f ms | predict_multi=%.3f ms | predict_single=%.3f ms | predict_refine=%.3f ms\n",
+                    encode_ms, predict_multi_ms, predict_single_ms, predict_refine_ms);
+        std::printf("video_steady (%d frames): encode_med=%.3f ms (mean=%.3f) | track_med=%.3f ms (mean=%.3f) | total_med=%.3f ms (mean=%.3f)\n",
+                    steady_count,
+                    enc_samples[enc_samples.size() / 2], sum_enc / steady_count,
+                    track_samples[track_samples.size() / 2], sum_track / steady_count,
+                    total_samples[total_samples.size() / 2], sum_total / steady_count);
+    };
+
+    run_profile("fp16_all", lfs::core::DataType::Float16, lfs::core::DataType::Float16);
+    run_profile("fp32_compute_fp16_enc", lfs::core::DataType::Float32, lfs::core::DataType::Float16);
 }

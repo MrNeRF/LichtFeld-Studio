@@ -11,6 +11,7 @@
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
 #include "core/nn/models/sam2.hpp"
+#include "core/nn/ops.hpp"
 #include "core/path_utils.hpp"
 #include "core/source_site.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
@@ -237,18 +238,28 @@ namespace lfs::preprocessing {
                     return cached->second;
                 }
                 notify(VideoMaskStage::Patches, std::min(completed_++, frames_.size()), frames_.size());
-                if (!loader_)
-                    loader_ = std::make_unique<io::PipelinedImageLoader>(single_frame_loader(2));
-                loader_->prefetch(size_t(image), frames_[size_t(image)].image_path, {.skip_blob_cache = true});
-                auto ready = loader_->get();
-                if (!ready.error.empty())
-                    throw std::runtime_error(ready.error);
-                const auto& rgb = ready.tensor;
+                io::ReadyImage ready;
+                Tensor direct_rgb;
+                if (options_.load_frame) {
+                    direct_rgb = options_.load_frame(size_t(image), stream_);
+                    if (!direct_rgb.is_valid() || direct_rgb.device() != Device::CUDA ||
+                        direct_rgb.dtype() != DataType::Float32)
+                        throw std::invalid_argument("Direct video frame supplier must return a CUDA Float32 CHW tensor");
+                    direct_rgb.set_stream(stream_);
+                } else {
+                    if (!loader_)
+                        loader_ = std::make_unique<io::PipelinedImageLoader>(single_frame_loader(2));
+                    loader_->prefetch(size_t(image), frames_[size_t(image)].image_path, {.skip_blob_cache = true});
+                    ready = loader_->get();
+                    if (!ready.error.empty())
+                        throw std::runtime_error(ready.error);
+                    core::waitForCUDAStream(stream_, ready.stream);
+                    ready.tensor.set_stream(stream_);
+                }
+                const auto& rgb = options_.load_frame ? direct_rgb : ready.tensor;
                 if (rgb.ndim() != 3 || rgb.size(0) != 3 || rgb.size(1) != size_t(height(image)) ||
                     rgb.size(2) != size_t(width(image)))
                     throw std::invalid_argument("Decoded video frame dimensions or channels changed");
-                core::waitForCUDAStream(stream_, ready.stream);
-                ready.tensor.set_stream(stream_);
                 const auto gray = rgb.slice(0, 0, 1)
                                       .mul(0.299f)
                                       .add(rgb.slice(0, 1, 2).mul(0.587f))
@@ -910,17 +921,32 @@ namespace lfs::preprocessing {
             const ImageCircle& circle, const VideoMaskOptions& options,
             const std::span<const uint8_t> circle_keep, cudaStream_t stream) {
             Tensor seed_mask;
-            io::PipelinedImageLoader loader(single_frame_loader(4));
-            const io::LoadParams once{.skip_blob_cache = true};
+            std::optional<io::PipelinedImageLoader> loader;
+            io::ReadyImage ready;
+            Tensor direct_rgb;
 
             input.notify(VideoMaskStage::Seed, 0, 1);
-            loader.prefetch(size_t(image), frames[size_t(image)].image_path, once);
-            auto ready = loader.get();
-            if (!ready.error.empty())
-                throw std::runtime_error(ready.error);
-            core::waitForCUDAStream(stream, ready.stream);
-            ready.tensor.set_stream(stream);
+            if (options.load_frame) {
+                direct_rgb = options.load_frame(size_t(image), stream);
+                if (!direct_rgb.is_valid() || direct_rgb.device() != Device::CUDA ||
+                    direct_rgb.dtype() != DataType::Float32)
+                    throw std::invalid_argument("Direct video frame supplier must return a CUDA Float32 CHW tensor");
+                direct_rgb.set_stream(stream);
+            } else {
+                loader.emplace(single_frame_loader(4));
+                const io::LoadParams once{.skip_blob_cache = true};
+                loader->prefetch(size_t(image), frames[size_t(image)].image_path, once);
+                ready = loader->get();
+                if (!ready.error.empty())
+                    throw std::runtime_error(ready.error);
+                core::waitForCUDAStream(stream, ready.stream);
+                ready.tensor.set_stream(stream);
+            }
+            const auto& seed_rgb = options.load_frame ? direct_rgb : ready.tensor;
             const int width = input.width(image), height = input.height(image);
+            if (seed_rgb.ndim() != 3 || seed_rgb.size(0) != 3 ||
+                seed_rgb.size(1) != size_t(height) || seed_rgb.size(2) != size_t(width))
+                throw std::invalid_argument("Decoded video frame dimensions or channels changed");
             const auto& manual = options.prompt;
             auto anchors = !manual
                                ? prompts_for_image(detection, width, height)
@@ -929,7 +955,7 @@ namespace lfs::preprocessing {
                 for (const auto& point : manual->points)
                     anchors.push_back({std::min(point[0] * width, float(width - 1)),
                                        std::min(point[1] * height, float(height - 1)), int(point[2])});
-            const auto encoded = model.set_image(ready.tensor.unsqueeze(0));
+            const auto encoded = model.set_image(seed_rgb.unsqueeze(0));
             if (!encoded)
                 return std::unexpected(encoded.error());
             Mask selected;
@@ -1083,13 +1109,14 @@ namespace lfs::preprocessing {
             return std::unexpected(failure(ErrorCode::InvalidArgument, "Invalid reviewed mask border offset"));
         for (const auto& frame : frames)
             if (frame.width <= 0 || frame.height <= 0 ||
-                (!options.mask_ready && frame.mask_path.empty()) || frame.image_path.empty() || !std::isfinite(frame.time_seconds))
+                (!options.mask_ready && frame.mask_path.empty()) ||
+                (!options.load_frame && frame.image_path.empty()) || !std::isfinite(frame.time_seconds))
                 return std::unexpected(failure(ErrorCode::InvalidArgument, "Invalid video masking frame"));
         std::set<std::filesystem::path> destinations;
         for (const auto& frame : frames) {
             const std::array dimensions{frame.width, frame.height};
             if (dimensions != std::array{frames.front().width, frames.front().height} ||
-                (!options.mask_ready && (frame.image_path.lexically_normal() == frame.mask_path.lexically_normal() ||
+                (!options.mask_ready && ((!frame.image_path.empty() && frame.image_path.lexically_normal() == frame.mask_path.lexically_normal()) ||
                                          !destinations.insert(frame.mask_path.lexically_normal()).second)))
                 return std::unexpected(failure(ErrorCode::InvalidArgument, "Video masks need distinct destinations and consistent dimensions"));
         }
@@ -1201,8 +1228,8 @@ namespace lfs::preprocessing {
                     return std::unexpected(plan.error());
                 decode = decode_settings(plan->budget_bytes);
                 if (!model) {
-                    auto loaded = prepared_weights ? Sam2::load(*prepared_weights, Device::CUDA, DataType::Float32)
-                                                   : Sam2::load(model_path, Device::CUDA, DataType::Float32);
+                    auto loaded = prepared_weights ? Sam2::load(*prepared_weights, Device::CUDA, DataType::Float16)
+                                                   : Sam2::load(model_path, Device::CUDA, DataType::Float16);
                     if (!loaded)
                         return std::unexpected(loaded.error());
                     owned_model.emplace(std::move(*loaded));
@@ -1245,9 +1272,21 @@ namespace lfs::preprocessing {
                         decode_order.push_back(sequence[size_t(index)]);
             }
             std::optional<MaskFrameLoader> frame_loader;
-            if (!decode_order.empty())
+            if (!decode_order.empty() && !options.load_frame)
                 frame_loader.emplace(frames, std::move(decode_order), decode);
             const auto read_frame = [&](int image) -> io::ReadyImage {
+                if (options.load_frame) {
+                    io::ReadyImage ready;
+                    ready.tensor = options.load_frame(size_t(image), stream);
+                    ready.stream = stream;
+                    if (!ready.tensor.is_valid() || ready.tensor.device() != Device::CUDA ||
+                        ready.tensor.dtype() != DataType::Float32 || ready.tensor.ndim() != 3 ||
+                        ready.tensor.size(0) != 3 || ready.tensor.size(1) != size_t(input.height(image)) ||
+                        ready.tensor.size(2) != size_t(input.width(image)))
+                        throw std::invalid_argument("Direct video frame supplier returned invalid dimensions or type");
+                    ready.tensor.set_stream(stream);
+                    return ready;
+                }
                 auto ready = frame_loader->get(image);
                 if (!ready.error.empty())
                     throw std::runtime_error(ready.error);
@@ -1369,23 +1408,31 @@ namespace lfs::preprocessing {
                                 return logits.gt(0).logical_and(circle_tensor).to(DataType::Float32).unsqueeze(0);
                             };
                             auto raw_mask = project_mask(prediction->masks);
+                            detail::RecoveryQuality current_quality;
                             {
                                 const auto quality_of = [&](const core::nn::models::Sam2Prediction& value, const Tensor& raw) {
                                     if (!value.object_score_logits.is_valid())
                                         throw std::runtime_error("SAM2 image predictions must expose object scores for automatic re-seeding");
+                                    const bool have_cached = value.iou_value.has_value() && value.object_score_value.has_value();
                                     const auto host_pixels = raw.sum().to(Device::CPU, stream);
                                     const auto host_area = value.low_res_logits.gt(0).to(DataType::Float32).sum().div(256.0f * 256.0f).to(Device::CPU, stream);
-                                    const auto host_iou = value.iou.to(Device::CPU, stream).contiguous();
-                                    const auto host_score = value.object_score_logits.to(Device::CPU, stream).contiguous();
+                                    Tensor host_iou;
+                                    Tensor host_score;
+                                    if (!have_cached) {
+                                        host_iou = value.iou.to(Device::CPU, stream).contiguous();
+                                        host_score = value.object_score_logits.to(Device::CPU, stream).contiguous();
+                                    }
                                     // Only scalar diagnostics cross to the host. The previous mask stays on CUDA
                                     // and is downloaded at 256 square only when a recovery box is needed.
                                     LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
-                                    return detail::RecoveryQuality{host_iou.ptr<float>()[0], host_score.ptr<float>()[0],
+                                    const float iou = have_cached ? *value.iou_value : host_iou.ptr<float>()[0];
+                                    const float score = have_cached ? *value.object_score_value : host_score.ptr<float>()[0];
+                                    return detail::RecoveryQuality{iou, score,
                                                                    host_area.ptr<float>()[0], host_pixels.ptr<float>()[0] == 0};
                                 };
-                                const auto quality = quality_of(*prediction, raw_mask);
-                                const auto reason = recovery.observe(quality, kSam2MinIou, max_area, 3);
-                                if (quality.rejection(kSam2MinIou, max_area).empty())
+                                current_quality = quality_of(*prediction, raw_mask);
+                                const auto reason = recovery.observe(current_quality, kSam2MinIou, max_area, 3);
+                                if (current_quality.rejection(kSam2MinIou, max_area).empty())
                                     last_good_mask = prediction->low_res_logits.gt(0).to(DataType::Float32).reshape({1, 1, 256, 256});
                                 if (!reason.empty()) {
                                     detail::RecoveryQuality candidate_quality;
@@ -1412,8 +1459,8 @@ namespace lfs::preprocessing {
                                                 if (!prediction)
                                                     return std::unexpected(prediction.error());
                                                 raw_mask = project_mask(prediction->masks);
-                                                const auto restarted = quality_of(*prediction, raw_mask);
-                                                const bool accepted = restarted.rejection(kSam2MinIou, max_area).empty();
+                                                current_quality = quality_of(*prediction, raw_mask);
+                                                const bool accepted = current_quality.rejection(kSam2MinIou, max_area).empty();
                                                 recovery_result = accepted ? "accepted" : "empty_after_seed_filter";
                                                 if (accepted) {
                                                     recovery.accept();
@@ -1422,22 +1469,21 @@ namespace lfs::preprocessing {
                                             }
                                         }
                                     }
+                                    const std::string frame_label =
+                                        frames[size_t(image)].image_path.empty()
+                                            ? std::to_string(image)
+                                            : core::path_to_utf8(frames[size_t(image)].image_path.filename());
                                     LOG_INFO("SAM2 re-seed {} reverse {}: {} -> {} (IoU {}, object {}, area {})",
-                                             core::path_to_utf8(frames[size_t(image)].image_path.filename()), reverse,
+                                             frame_label, reverse,
                                              reason, recovery_result, candidate_quality.iou, candidate_quality.object_score, candidate_quality.area);
                                 }
                             }
+                            // quality_of() already synchronized `stream` after every read of `rgb`;
+                            // releasing the source lease immediately returns the decoder ring slot
+                            // before dilation, D2H download, and PNG encoding.
                             source->completion.emplace(stream);
+                            source.reset();
                             if (reverse && index == seed_index && options.direction != VideoMaskDirection::Reverse) {
-                                auto completion = std::make_shared<MaskCompletion>(stream);
-                                pending_masks.push_back(std::async(std::launch::async,
-                                                                   [source, completion, cuda_device]() mutable {
-                                                                       LFS_CUDA_CHECK(cudaSetDevice(cuda_device));
-                                                                       LFS_CUDA_CHECK(cudaEventSynchronize(completion->ready));
-                                                                       source.reset();
-                                                                   }));
-                                if (pending_masks.size() >= kPendingMaskWrites)
-                                    finish_mask();
                                 continue;
                             }
                             const bool reviewed_seed_frame = options.reviewed_border_offset && index == seed_index;
@@ -1449,21 +1495,20 @@ namespace lfs::preprocessing {
                                                .to(DataType::Float32);
                             }
                             const auto object = core::nn::offset_binary_disk(raw_mask, output_offset).squeeze(0).squeeze(0).gt(0);
-                            const auto keep = (options.keep_subject ? object : !object).logical_and(circle_tensor).to(DataType::Float32).mul(255).to(DataType::UInt8).to(Device::CPU, stream).contiguous();
+                            const auto keep = core::nn::bool_mask_to_u8(object, circle_tensor, options.keep_subject)
+                                                  .to(Device::CPU, stream)
+                                                  .contiguous();
                             const float score = reviewed_seed_frame  ? 1.0f
-                                                : options.mask_ready ? prediction->iou.to(DataType::Float32).item<float>()
+                                                : options.mask_ready ? current_quality.iou
                                                                      : 0.0f;
                             const bool reliable = reviewed_seed_frame ||
-                                                  (options.mask_ready && score >= kSam2MinIou && prediction->object_score_logits.item<float>() > 0);
+                                                  (options.mask_ready && score >= kSam2MinIou && current_quality.object_score > 0);
                             auto completion = std::make_shared<MaskCompletion>(stream);
                             ++sam_frames;
                             pending_masks.push_back(std::async(std::launch::async,
-                                                               [keep, completion, source, cuda_device, deliver_mask, image, score, reliable]() mutable {
+                                                               [keep, completion, cuda_device, deliver_mask, image, score, reliable]() mutable {
                                                                    LFS_CUDA_CHECK(cudaSetDevice(cuda_device));
                                                                    LFS_CUDA_CHECK(cudaEventSynchronize(completion->ready));
-                                                                   // Decoder leases are no longer needed by CUDA. Release
-                                                                   // them before PNG work, even if the future is collected later.
-                                                                   source.reset();
                                                                    deliver_mask(size_t(image), keep, score, reliable);
                                                                }));
                             if (pending_masks.size() >= kPendingMaskWrites)

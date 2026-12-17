@@ -4,6 +4,7 @@
 #include "core/nn/models/sam2.hpp"
 
 #include "core/assert.hpp"
+#include "core/cuda_error.hpp"
 #include "core/source_site.hpp"
 #include "internal/cuda_stream_context.hpp"
 
@@ -30,7 +31,25 @@ namespace lfs::core::nn::models {
                 .contiguous();
         }
 
-        Tensor sine_grid(int channels, Device device) {
+        struct VideoArenaCloser {
+            ActivationArena& arena;
+            ~VideoArenaCloser() { arena.end(); }
+        };
+
+        void recapture_video(Tensor& slot, const Tensor& src) {
+            if (!slot.is_valid() || slot.dtype() != src.dtype() || slot.device() != src.device() ||
+                slot.shape() != src.shape()) {
+                slot = src.clone();
+                return;
+            }
+            slot.set_stream(src.stream());
+            if (slot.data_ptr() != src.data_ptr() && src.bytes() > 0) {
+                LFS_CUDA_CHECK(cudaMemcpyAsync(slot.data_ptr(), src.data_ptr(), src.bytes(),
+                                               cudaMemcpyDeviceToDevice, src.stream()));
+            }
+        }
+
+        Tensor sine_grid(int channels, Device device, float scale = 1.0f) {
             std::vector<float> values(size_t(channels) * kGrid * kGrid);
             const int half = channels / 2;
             for (int c = 0; c < channels; ++c) {
@@ -41,19 +60,11 @@ namespace lfs::core::nn::models {
                         const float position = float((c < half ? y : x) + 1) / (float(kGrid) + 1e-6f);
                         const float angle = position * (2 * std::numbers::pi_v<float>) / divisor;
                         values[size_t(c * kGrid + y) * kGrid + x] =
-                            frequency % 2 == 0 ? std::sin(angle) : std::cos(angle);
+                            (frequency % 2 == 0 ? std::sin(angle) : std::cos(angle)) * scale;
                     }
             }
             return Tensor::from_vector(values, {1, size_t(channels), kGrid, kGrid}, Device::CPU)
                 .to(device, getCurrentCUDAStream());
-        }
-
-        // Positive share of each [count, 256, 256] candidate mask.
-        std::vector<float> candidate_areas(const Tensor& logits) {
-            auto areas = logits.gt(0.0f).to(DataType::Float32).sum({1, 2}).to(Device::CPU).contiguous().to_vector();
-            for (auto& area : areas)
-                area /= float(logits.size(1) * logits.size(2));
-            return areas;
         }
     } // namespace
 
@@ -72,39 +83,39 @@ namespace lfs::core::nn::models {
     lfs::Result<void> Sam2::set_video_image(const Tensor& image) {
         if (!supports_video())
             return lfs::Result<void>::failure(video_error("SAM2.1 video weights are required"));
-        if (compute_ != DataType::Float32)
-            return lfs::Result<void>::failure(video_error("Video propagation requires Float32 compute"));
         auto encoded = run_encoder(image, true);
         if (!encoded)
             return encoded;
         const CUDAStreamGuard guard(image.stream());
-        if (!video_image_position_.is_valid()) {
-            video_image_position_ = sequence(sine_grid(256, device_));
-            video_memory_position_ = sequence(sine_grid(64, device_));
+        if (!video_image_position_.is_valid() || video_image_position_.dtype() != compute_) {
+            auto img_pos = sequence(sine_grid(256, device_, 0.1f));
+            auto mem_pos = sequence(sine_grid(64, device_));
+            video_image_position_ = img_pos.dtype() == compute_ ? std::move(img_pos) : img_pos.to(compute_);
+            video_memory_position_ = mem_pos.dtype() == compute_ ? std::move(mem_pos) : mem_pos.to(compute_);
         }
         return {};
     }
 
     Tensor Sam2::video_attention(const Tensor& query, const Tensor& key, const Tensor& value,
-                                 std::string_view prefix, int pointer_tokens) {
+                                 std::string_view prefix, int pointer_tokens, const Tensor* residual) {
         auto q = lin(query, std::format("{}.q_proj.weight", prefix), std::format("{}.q_proj.bias", prefix));
         auto k = lin(key, std::format("{}.k_proj.weight", prefix), std::format("{}.k_proj.bias", prefix));
         auto v = lin(value, std::format("{}.v_proj.weight", prefix), std::format("{}.v_proj.bias", prefix));
         q = rotary_embedding_2d(q.unsqueeze(1), kGrid, kGrid);
         k = rotary_embedding_2d(k.unsqueeze(1), kGrid, kGrid, pointer_tokens);
         auto attended = attention(q, k, v.unsqueeze(1)).squeeze(1);
-        return lin(attended, std::format("{}.out_proj.weight", prefix), std::format("{}.out_proj.bias", prefix));
+        return lin(attended, std::format("{}.out_proj.weight", prefix), std::format("{}.out_proj.bias", prefix),
+                   Activation::None, residual);
     }
 
-    int Sam2::choose_video_candidate(const Tensor& low_res, const std::vector<float>& iou) {
-        const auto areas = candidate_areas(low_res.squeeze(0).to(DataType::Float32));
+    int Sam2::choose_video_candidate(const float* areas, const float* iou, int num_candidates) {
         int best = -1;
-        for (int candidate = 1; candidate < int(iou.size()); ++candidate)
-            if (areas[size_t(candidate)] <= video_max_area_ && (best < 0 || iou[size_t(candidate)] > iou[size_t(best)]))
+        for (int candidate = 1; candidate < num_candidates; ++candidate)
+            if (areas[candidate] <= video_max_area_ && (best < 0 || iou[candidate] > iou[best]))
                 best = candidate;
         video_oversized_ = best < 0;
         if (video_oversized_)
-            best = int(std::min_element(areas.begin() + 1, areas.end()) - areas.begin());
+            best = int(std::min_element(areas + 1, areas + num_candidates) - areas);
         return best;
     }
 
@@ -125,12 +136,19 @@ namespace lfs::core::nn::models {
     }
 
     Tensor Sam2::video_memory_attention(int frame_index) {
+        const cudaStream_t stream = raw_image_embed_.stream();
+        ActivationArenaGuard arena_guard(arena_);
+        arena_.begin(stream);
+        VideoArenaCloser arena_closer{arena_};
+
         std::vector<Tensor> memories, positions;
+        memories.reserve(kMemoryFrames + 1);
+        positions.reserve(kMemoryFrames + 1);
         const auto append_memory = [&](int index, int temporal_position) {
             const auto found = video_bank_.find(index);
             if (found == video_bank_.end())
                 return;
-            memories.push_back(sequence(found->second.features));
+            memories.push_back(found->second.features);
             positions.push_back(video_memory_position_.add(
                 w("maskmem_tpos_enc").slice(0, temporal_position, temporal_position + 1).reshape(TensorShape{std::vector<size_t>{1, 1, 64}})));
         };
@@ -147,6 +165,7 @@ namespace lfs::core::nn::models {
                 pointer_indices.push_back(index);
         }
         std::vector<Tensor> pointers;
+        pointers.reserve(pointer_indices.size());
         std::vector<float> temporal_values(pointer_indices.size() * 256);
         for (size_t i = 0; i < pointer_indices.size(); ++i) {
             pointers.push_back(video_bank_.at(pointer_indices[i]).pointer.reshape(TensorShape{std::vector<size_t>{1, 4, 64}}));
@@ -158,7 +177,9 @@ namespace lfs::core::nn::models {
             }
         }
         auto temporal = Tensor::from_vector(temporal_values, {pointer_indices.size(), 256}, Device::CPU)
-                            .to(device_, raw_image_embed_.stream());
+                            .to(device_, stream);
+        if (temporal.dtype() != compute_)
+            temporal = temporal.to(compute_);
         temporal = lin(temporal, "obj_ptr_tpos_proj.weight", "obj_ptr_tpos_proj.bias");
         temporal = temporal.reshape(TensorShape{std::vector<size_t>{1, pointer_indices.size(), 1, 64}})
                        .expand(TensorShape{std::vector<size_t>{1, pointer_indices.size(), 4, 64}})
@@ -168,27 +189,43 @@ namespace lfs::core::nn::models {
         positions.push_back(temporal);
         const auto memory = Tensor::cat(memories, 1);
         const auto memory_position = Tensor::cat(positions, 1);
-        auto output = sequence(raw_image_embed_).add(video_image_position_.mul(0.1f));
+        // Materialize deferred Float32 binary ops before capturing layer_mark so
+        // arena_.rewind(layer_mark) cannot overwrite memory_with_pos on later layers.
+        const auto memory_with_pos = memory.add(memory_position).contiguous();
+        auto output = sequence(raw_image_embed_).add(video_image_position_).contiguous();
         const int pointer_tokens = int(pointer_indices.size() * 4);
         for (int layer = 0; layer < 4; ++layer) {
+            const std::size_t layer_mark = arena_.mark();
             const auto prefix = std::format("memory_attention.layers.{}", layer);
             auto normalized = layer_norm(output, w(prefix + ".norm1.weight"), w(prefix + ".norm1.bias"));
-            output = output.add(video_attention(normalized, normalized, normalized, prefix + ".self_attn", 0));
+            output = video_attention(normalized, normalized, normalized, prefix + ".self_attn", 0, &output);
             normalized = layer_norm(output, w(prefix + ".norm2.weight"), w(prefix + ".norm2.bias"));
-            output = output.add(video_attention(normalized, memory.add(memory_position), memory,
-                                                prefix + ".cross_attn_image", pointer_tokens));
+            output = video_attention(normalized, memory_with_pos, memory,
+                                     prefix + ".cross_attn_image", pointer_tokens, &output);
             normalized = layer_norm(output, w(prefix + ".norm3.weight"), w(prefix + ".norm3.bias"));
             auto hidden = lin(normalized, prefix + ".linear1.weight", prefix + ".linear1.bias", Activation::Relu);
-            hidden = lin(hidden, prefix + ".linear2.weight", prefix + ".linear2.bias");
-            output = output.add(hidden);
+            output = lin(hidden, prefix + ".linear2.weight", prefix + ".linear2.bias", Activation::None, &output);
+            ActivationArena::bind(nullptr);
+            recapture_video(video_layer_hold_, output);
+            ActivationArena::bind(&arena_);
+            arena_.rewind(layer_mark);
+            output = video_layer_hold_;
         }
         output = layer_norm(output, w("memory_attention.norm.weight"), w("memory_attention.norm.bias"));
+        ActivationArena::bind(nullptr);
         return output.permute({0, 2, 1}).contiguous().reshape(TensorShape{std::vector<size_t>{1, 256, kGrid, kGrid}});
     }
 
     Tensor Sam2::video_memory_encoder(const Tensor& high_res_mask, bool binary, bool object_present) {
+        const cudaStream_t stream = raw_image_embed_.stream();
+        ActivationArenaGuard arena_guard(arena_);
+        arena_.begin(stream);
+        VideoArenaCloser arena_closer{arena_};
+
         auto mask = binary ? high_res_mask.gt(0).to(DataType::Float32) : sigmoid(high_res_mask);
         mask = mask.mul(20.0f).sub(10.0f);
+        if (mask.dtype() != compute_)
+            mask = mask.to(compute_);
         Conv2dParams downsample;
         downsample.stride_h = downsample.stride_w = 2;
         downsample.pad_h = downsample.pad_w = 1;
@@ -209,29 +246,34 @@ namespace lfs::core::nn::models {
             depthwise.pad_h = depthwise.pad_w = 3;
             depthwise.groups = 256;
             auto hidden = conv_k(output, prefix + ".dwconv.weight", prefix + ".dwconv.bias", depthwise);
-            hidden = layer_norm_2d(hidden, w(prefix + ".norm.weight"), w(prefix + ".norm.bias"));
             hidden = hidden.permute({0, 2, 3, 1}).contiguous();
-            hidden = lin(hidden, prefix + ".pwconv1.weight", prefix + ".pwconv1.bias");
-            hidden = lin(gelu(hidden), prefix + ".pwconv2.weight", prefix + ".pwconv2.bias");
-            hidden = hidden.mul(w(prefix + ".gamma"));
+            hidden = layer_norm(hidden, w(prefix + ".norm.weight"), w(prefix + ".norm.bias"), 1e-6f);
+            hidden = lin(hidden, prefix + ".pwconv1.weight", prefix + ".pwconv1.bias", Activation::GeluErf);
+            hidden = gemm(hidden, w(prefix + ".pwconv2.weight"), false, true, &w(prefix + ".pwconv2.bias"),
+                          Activation::None, nullptr, &w(prefix + ".gamma"));
             output = output.add(hidden.permute({0, 3, 1, 2}).contiguous());
         }
         output = conv1x1(output, "memory_encoder.out_proj.weight", "memory_encoder.out_proj.bias");
         if (!object_present)
             output = output.add(w("no_obj_embed_spatial").reshape(TensorShape{std::vector<size_t>{1, 64, 1, 1}}));
-        output = round_bfloat16(output);
-        return output;
+        if (output.dtype() == DataType::Float32)
+            output = round_bfloat16(output);
+        ActivationArena::bind(nullptr);
+        return sequence(output);
     }
 
     Sam2Prediction Sam2::video_output(Tensor low_res, Tensor pointer, Tensor object_score,
-                                      Tensor iou) {
+                                      Tensor iou, std::optional<float> iou_value,
+                                      std::optional<float> object_score_value) {
         low_res = fill_small_background(low_res.reshape(TensorShape{std::vector<size_t>{1, 1, 256, 256}}), 0.1f);
         low_res = remove_small_foreground(low_res, -0.1f);
         return {.masks = resize2d(low_res, orig_h_, orig_w_, ResizeMode::Bilinear, CoordTransform::HalfPixel).squeeze(0),
                 .iou = std::move(iou),
                 .low_res_logits = low_res.squeeze(0),
                 .object_pointer = std::move(pointer),
-                .object_score_logits = std::move(object_score)};
+                .object_score_logits = std::move(object_score),
+                .iou_value = iou_value,
+                .object_score_value = object_score_value};
     }
 
     lfs::Result<Sam2Prediction> Sam2::seed_video(const Tensor& mask, int frame_index, int frame_count,
@@ -252,15 +294,17 @@ namespace lfs::core::nn::models {
         image_embed_hold_ = raw_image_embed_.clone();
         Conv2dParams downsample;
         downsample.stride_h = downsample.stride_w = 4;
-        const auto prompt = conv_k(seed, "mask_downsample.weight", "mask_downsample.bias", downsample);
+        const auto seed_compute = seed.dtype() == compute_ ? seed : seed.to(compute_);
+        const auto prompt = conv_k(seed_compute, "mask_downsample.weight", "mask_downsample.bias", downsample);
         auto decoded = run_decoder({}, std::nullopt, false, true, &prompt);
         if (!decoded)
             return decoded;
         const bool present = seed.sum().item<float>() > 0;
+        const float score_val = present ? 10.0f : -10.0f;
         auto pointer = present ? decoded->object_pointer : w("no_obj_ptr");
-        auto score = Tensor::full({1, 1}, present ? 10.0f : -10.0f, device_);
+        auto score = Tensor::full({1, 1}, score_val, device_);
         auto low = resize2d_bilinear_antialiased(seed.mul(20).sub(10), 256, 256);
-        auto result = video_output(low, pointer, score, Tensor::ones({1}, device_));
+        auto result = video_output(low, pointer, score, Tensor::ones({1}, device_), 1.0f, score_val);
         const auto high = resize2d(result.low_res_logits.unsqueeze(0), kImage, kImage,
                                    ResizeMode::Bilinear, CoordTransform::HalfPixel);
         auto memory = video_memory_encoder(high, true, present);
@@ -279,14 +323,15 @@ namespace lfs::core::nn::models {
         auto decoded = run_decoder({}, std::nullopt, true, true);
         if (!decoded)
             return decoded;
-        const bool present = decoded->object_score_logits.item<float>() > 0;
-        const bool reliable =
-            present && !video_oversized_ && decoded->iou.to(DataType::Float32).item<float>() >= kSam2MinIou;
+        const float obj_val = decoded->object_score_value.value_or(0.0f);
+        const float iou_val = decoded->iou_value.value_or(0.0f);
+        const bool present = obj_val > 0.0f;
+        const bool reliable = present && !video_oversized_ && iou_val >= kSam2MinIou;
         const auto high = resize2d(decoded->low_res_logits.unsqueeze(0), kImage, kImage,
                                    ResizeMode::Bilinear, CoordTransform::HalfPixel);
         auto memory = video_memory_encoder(high, false, present);
         auto result = video_output(decoded->low_res_logits, decoded->object_pointer, decoded->object_score_logits,
-                                   decoded->iou);
+                                   decoded->iou, iou_val, obj_val);
         video_bank_.emplace(frame_index, VideoMemory{std::move(memory), decoded->object_pointer, reliable});
         video_last_ = frame_index;
         const auto kept = reliable_memories(frame_index + direction);
