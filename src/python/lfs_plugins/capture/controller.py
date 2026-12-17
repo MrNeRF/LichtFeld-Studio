@@ -1388,6 +1388,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         prev = self.stage
         if n != prev:
             self.cancel_people()
+        if self.source is not None and n > prev:
+            for step in range(max(2, prev), min(4, n)):
+                if self.status.get(step) == "ready":
+                    self.status[step] = "done"
         self.stage = n
         if n == 3:
             if prev != n:

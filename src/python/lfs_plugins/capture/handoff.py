@@ -226,6 +226,9 @@ class SlamHandoffMixin:
         self.chase = None
         self.camera.mode = "chase"
         self.stage = 4
+        for step in (2, 3):
+            if self.status.get(step) == "ready":
+                self.status[step] = "done"
         self.status[4] = "running"
         self.status[5] = "locked"
         self.collapse_state = "none"
