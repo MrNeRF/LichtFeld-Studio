@@ -943,6 +943,21 @@ def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_mod
     state.request_frame_decode.assert_called_once_with(state.frame)
 
 
+@pytest.mark.parametrize("manual_override", [False, True])
+def test_capture_timeline_only_forces_manually_selected_panorama(capture_modules, manual_override):
+    playback = Mock()
+    clip = {"path": "sphere.mp4", "projection": "equirectangular"}
+    expected = {"width": 320, "allow_proxy": True}
+    if manual_override:
+        clip["assume_equirectangular"] = True
+        expected["assume_equirectangular"] = True
+
+    capture_modules.timeline.CaptureTimelinePanel._open_clip_playback(playback, clip, 320)
+
+    playback.open.assert_called_once_with(clip["path"], **expected)
+    playback._open_packed_fisheye.assert_not_called()
+
+
 def test_capture_transport_open_failure_requests_exact_preview(capture_modules, monkeypatch):
     transport = Mock()
     transport.open.side_effect = RuntimeError("cannot open clip")

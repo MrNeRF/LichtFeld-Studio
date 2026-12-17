@@ -1020,6 +1020,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 for clip in clips:
                     clip["packed_fisheye_layout"] = meta["packed_fisheye_layout"]
                     clip["reverse_packed_lenses"] = meta["reverse_packed_lenses"]
+            elif meta.get("assume_equirectangular") and len(clips) == 1:
+                clips[0]["assume_equirectangular"] = True
             odo = src.odometry()
             if odo is not None:
                 odo["times_s"] = [float(t) for t in odo.get("times_s", [])]

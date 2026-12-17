@@ -240,12 +240,14 @@ namespace lfs::slam {
 
     // Decode selected timestamps/PTS from a video at its exact native source resolution
     // (zero downscaling) using hardware NVDEC when available.
+    // The callback receives CPU RGB by default, or RGB on the decoder's device
+    // when keep_decoded_device is enabled.
     void extractNativeVideoFrames(
         const std::filesystem::path& source,
         std::optional<int> video_stream_index,
         VideoColorMatrix color_matrix,
         std::vector<NativeFrameRequest> requests,
-        const std::function<void(uint64_t user_id, const core::Tensor& rgb_cpu)>& on_frame,
+        const std::function<void(uint64_t user_id, const core::Tensor& rgb)>& on_frame,
         std::stop_token stop = {},
         bool reuse_identical_requests = false,
         bool keep_decoded_device = false);

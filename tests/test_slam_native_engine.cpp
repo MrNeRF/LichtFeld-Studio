@@ -687,6 +687,7 @@ TEST(RigVideo, PanoramaOpenGopSeekMatchesSequentialPresentationOrder) {
     Video sequential(path, 0, {}, options);
     Video seeking(path, 0, {}, options);
     VideoFrame reference;
+    std::vector<int64_t> presentation_pts;
     size_t visited = 0;
     while (sequential.next(reference, 0.0)) {
         SCOPED_TRACE(reference.timestamp);
@@ -694,9 +695,76 @@ TEST(RigVideo, PanoramaOpenGopSeekMatchesSequentialPresentationOrder) {
         VideoFrame actual;
         ASSERT_TRUE(seeking.next(actual, reference.timestamp));
         EXPECT_EQ(actual.source_pts, reference.source_pts);
+        presentation_pts.push_back(reference.source_pts);
         ++visited;
     }
-    EXPECT_EQ(visited, 150u);
+    ASSERT_EQ(visited, 150u);
+
+    const auto source = CaptureSource::openEquirectangular(path);
+    const auto& times = source->frameTimes();
+    ASSERT_EQ(times.size(), presentation_pts.size());
+    RecordingPlayback playback;
+    playback.open(path, CameraVendor::Auto, 160, false, std::nullopt, true);
+    const auto open_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    auto preview = playback.snapshot();
+    while (preview->loading && std::chrono::steady_clock::now() < open_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        preview = playback.snapshot();
+    }
+    ASSERT_FALSE(preview->loading);
+    ASSERT_TRUE(preview->error.empty()) << preview->error;
+    // Alternate across the one-second GOP boundary to force backward seeks
+    // to the leading pictures rather than decoding forward from the last frame.
+    for (const size_t index : {32u, 26u, 33u, 27u, 34u, 28u, 35u, 29u}) {
+        SCOPED_TRACE(index);
+        const auto revision = preview->revision;
+        playback.seek(times[index]);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while ((preview->revision == revision || playback.hasPendingSeek(preview->revision)) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            preview = playback.snapshot();
+        }
+        ASSERT_NE(preview->revision, revision);
+        ASSERT_TRUE(preview->error.empty()) << preview->error;
+        EXPECT_EQ(preview->source_pts[0], presentation_pts[index]);
+    }
+}
+
+TEST(RigVideo, PanoramaOpenGopSessionStartsAtSelectedLeadingPicture) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA is required by SLAM";
+
+    const auto path = std::filesystem::path(__FILE__).parent_path() / "fixtures" / "panorama-open-gop.mp4";
+    const auto capture = CaptureSource::openEquirectangular(path);
+    const auto& times = capture->frameTimes();
+    ASSERT_GT(times.size(), 30u);
+    Options opts;
+    opts.video = path;
+    opts.capture_source = capture;
+    opts.assume_equirectangular = true;
+    opts.processing_width = 640;
+    opts.target_fps = 30.0;
+    opts.decoder = "software";
+    opts.realtime = false;
+    opts.no_dense = true;
+    opts.range.in_time = times[27];
+    opts.range.out_time = (times[27] + times[28]) / 2.0;
+    ASSERT_EQ(capture->selectFrames(opts.range), (std::vector<size_t>{27}));
+
+    Session session;
+    session.start(opts);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    auto state = session.snapshot();
+    while (state->running && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        state = session.snapshot();
+    }
+    session.stop();
+    ASSERT_EQ(state->phase, SlamPhase::Finished) << state->error;
+    EXPECT_EQ(state->frames, 1u);
+    EXPECT_NEAR(state->timestamp, times[27], 1e-6);
 }
 
 TEST(RigVideo, PanoramaVfrPreservesFrameSelectionAtExclusionBoundary) {

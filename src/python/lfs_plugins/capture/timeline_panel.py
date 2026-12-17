@@ -1736,7 +1736,7 @@ class CaptureTimelinePanel(Panel):
         layout = clip.get("packed_fisheye_layout")
         if layout:
             playback._open_packed_fisheye(clip["path"], width, layout, clip["reverse_packed_lenses"])
-        elif clip.get("projection") == "equirectangular":
+        elif clip.get("assume_equirectangular"):
             playback.open(clip["path"], width=width, allow_proxy=True, assume_equirectangular=True)
         else:
             playback.open(clip["path"], width=width, allow_proxy=True)
