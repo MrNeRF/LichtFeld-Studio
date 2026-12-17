@@ -139,6 +139,10 @@ else()
     # linker so transitive references from lfs_core resolve without a host driver.
     target_link_libraries(lichtfeld_ptx_precompile_tests PRIVATE CUDA::cuda_driver)
 endif()
+if(MSVC)
+    # The post-link PTX inventory rejects large gaps left by incremental linking.
+    target_link_options(lichtfeld_ptx_precompile_tests PRIVATE "$<$<CONFIG:Debug>:/INCREMENTAL:NO>")
+endif()
 # Its own directory: the generated inventory must never replace the application's.
 set_target_properties(lichtfeld_ptx_precompile_tests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/ptx_precompile")
