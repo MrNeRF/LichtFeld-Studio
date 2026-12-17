@@ -743,3 +743,27 @@ def test_slam_live_match_preview_renders_mask_overlay_when_enabled(lf):
     key_off, img_off, _ = panel._well_image(studio, 0)
     assert key_off == ("match", 2, 0, False)
     assert np.array_equal(img_off.numpy()[8, 8], np.array([100, 100, 100], dtype=np.uint8))
+
+
+def test_capture_stages_2_and_3_mark_done_when_advancing(lf):
+    from lfs_plugins.capture import controller as capture
+
+    studio = capture.CaptureController()
+    studio.source = types.SimpleNamespace(select_frames=lambda _r: [0, 1])
+    studio.frame_count = 2
+    studio.frame_times = [0.0, 1.0]
+    studio.status = {1: "done", 2: "ready", 3: "ready", 4: "ready", 5: "locked"}
+    studio.stage = 1
+    studio.touch = lambda **_k: None
+
+    studio.open_stage(2)
+    assert studio.status[2] == "ready"
+    assert studio.status[3] == "ready"
+
+    studio.open_stage(3)
+    assert studio.status[2] == "done"
+    assert studio.status[3] == "ready"
+
+    studio.open_stage(4)
+    assert studio.status[2] == "done"
+    assert studio.status[3] == "done"
