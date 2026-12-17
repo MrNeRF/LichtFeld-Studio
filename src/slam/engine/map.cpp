@@ -881,9 +881,40 @@ namespace lfs::slam::engine {
             return med_kf_baseline;
         };
 
+        auto bracket_pose_for = [&](size_t idx) -> std::optional<SE3> {
+            if (kf_indices.size() < 2)
+                return std::nullopt;
+            const auto it = std::upper_bound(kf_indices.begin(), kf_indices.end(), idx);
+            if (it == kf_indices.begin() || it == kf_indices.end())
+                return std::nullopt;
+            const size_t ia = *(it - 1);
+            const size_t ib = *it;
+            if (segment_id[ia] != segment_id[idx] || segment_id[ib] != segment_id[idx])
+                return std::nullopt;
+            const double dt = trajectory[ib].timestamp - trajectory[ia].timestamp;
+            if (!(dt > 1e-6 && dt <= 2.0))
+                return std::nullopt;
+            const double u = (trajectory[idx].timestamp - trajectory[ia].timestamp) / dt;
+            if (!(u > 0.0 && u < 1.0))
+                return std::nullopt;
+            const SE3& A = init_poses[ia];
+            const SE3& B = init_poses[ib];
+            if (!A.R.allFinite() || !A.t.allFinite() || !B.R.allFinite() || !B.t.allFinite())
+                return std::nullopt;
+            const Eigen::Quaterniond qa(A.R), qb(B.R);
+            SE3 interp;
+            interp.R = qa.slerp(u, qb).toRotationMatrix();
+            interp.t = -interp.R * ((1.0 - u) * A.center() + u * B.center());
+            if (!interp.R.allFinite() || !interp.t.allFinite())
+                return std::nullopt;
+            return interp;
+        };
+
         std::vector<uint8_t> accepted(work_indices.size(), 0);
         std::vector<double> err_before_med(work_indices.size(), -1.0);
         std::vector<double> err_after_med(work_indices.size(), -1.0);
+        std::vector<size_t> valid_obs_cnt(work_indices.size(), 0);
+        std::vector<size_t> init_proj_cnt(work_indices.size(), 0);
 
         constexpr double kRadToDegLocal = 180.0 / std::numbers::pi;
         if (!work_indices.empty()) {
@@ -893,8 +924,6 @@ namespace lfs::slam::engine {
                     for (size_t wi = range.begin(); wi < range.end(); ++wi) {
                         const size_t idx = work_indices[wi];
                         const auto& rec = trajectory[idx];
-                        if (rec.anchors.size() < 24)
-                            continue;
                         const SE3& init_pose = init_poses[idx];
                         if (!init_pose.R.allFinite() || !init_pose.t.allFinite())
                             continue;
@@ -918,65 +947,247 @@ namespace lfs::slam::engine {
                             const double iv = 1.0 / std::max(0.25, double(a.sigma_px) * double(a.sigma_px));
                             obs.push_back({lm->position, px, sensor, iv, false});
                         }
+                        valid_obs_cnt[wi] = obs.size();
+                        init_proj_cnt[wi] = pre_errs.size();
                         if (!pre_errs.empty()) {
                             const size_t mid = pre_errs.size() / 2;
                             std::nth_element(pre_errs.begin(), pre_errs.begin() + mid, pre_errs.end());
                             err_before_med[wi] = pre_errs[mid];
                         }
-                        if (obs.size() < 24)
+                        if (obs.size() < 12)
                             continue;
 
-                        const auto opt = optimizePoseOnly(camera, init_pose, obs, std::nullopt, 10);
-                        const size_t min_inliers = std::max<size_t>(20, obs.size() / 2);
-                        const double max_rmse_px = camera.isMultiCameraRig() ? 4.0 : 2.5;
-                        if (opt.inliers < min_inliers || !std::isfinite(opt.rmse_px) || opt.rmse_px > max_rmse_px ||
-                            !opt.pose_cw.R.allFinite() || !opt.pose_cw.t.allFinite()) {
-                            continue;
+                        const auto bracket_pose = bracket_pose_for(idx);
+                        auto median_err_for = [&](const SE3& pose) -> std::pair<size_t, double> {
+                            std::vector<double> errs;
+                            errs.reserve(obs.size());
+                            for (const auto& o : obs) {
+                                Eigen::Vector2d uv;
+                                if (camera.projectRig(o.sensor, pose * o.world, uv, false)) {
+                                    const double e = (uv - o.pixel).norm();
+                                    if (std::isfinite(e))
+                                        errs.push_back(e);
+                                }
+                            }
+                            if (errs.empty())
+                                return {0, std::numeric_limits<double>::infinity()};
+                            const size_t mid = errs.size() / 2;
+                            std::nth_element(errs.begin(), errs.begin() + mid, errs.end());
+                            return {errs.size(), errs[mid]};
+                        };
+
+                        // Prefer the post-BA neighbor-KF bracket when init_pose has degraded
+                        // reprojection (e.g. stale pre-loop-closure or pruned-KF reference).
+                        std::vector<SE3> seeds;
+                        seeds.reserve(2);
+                        if (bracket_pose) {
+                            const auto [n_br, e_br] = median_err_for(*bracket_pose);
+                            const bool br_better =
+                                (n_br >= obs.size() / 2) &&
+                                (pre_errs.size() < obs.size() / 2 ||
+                                 (std::isfinite(e_br) && err_before_med[wi] >= 0.0 && e_br + 0.5 < err_before_med[wi]));
+                            if (br_better) {
+                                seeds.push_back(*bracket_pose);
+                                seeds.push_back(init_pose);
+                            } else {
+                                seeds.push_back(init_pose);
+                                seeds.push_back(*bracket_pose);
+                            }
+                        } else {
+                            seeds.push_back(init_pose);
                         }
-                        const double rot_deg =
-                            Eigen::AngleAxisd(opt.pose_cw.R * init_pose.R.transpose()).angle() * kRadToDegLocal;
-                        const double shift = (opt.pose_cw.center() - init_pose.center()).norm();
+
+                        const size_t min_inliers =
+                            obs.size() >= 24 ? std::max<size_t>(20, obs.size() / 2)
+                                             : std::max<size_t>(12, (obs.size() * 3 + 3) / 4);
+                        const double max_rmse_px =
+                            obs.size() >= 24 ? (camera.isMultiCameraRig() ? 4.0 : 2.5)
+                                             : (camera.isMultiCameraRig() ? 3.0 : 2.0);
                         const double max_shift = 3.0 * std::max({local_baseline_for(idx), med_kf_baseline, 1e-2});
-                        if (!std::isfinite(rot_deg) || rot_deg > 15.0 || !std::isfinite(shift) || shift > max_shift) {
-                            continue;
-                        }
 
-                        std::vector<double> pre_inlier_errs, post_errs;
-                        pre_inlier_errs.reserve(opt.inliers);
-                        post_errs.reserve(opt.inliers);
-                        for (const auto& o : obs) {
-                            if (o.outlier)
+                        auto within_motion_gate = [&](const SE3& cand, const SE3& ref) -> bool {
+                            const double rot_deg =
+                                Eigen::AngleAxisd(cand.R * ref.R.transpose()).angle() * kRadToDegLocal;
+                            const double shift = (cand.center() - ref.center()).norm();
+                            return std::isfinite(rot_deg) && rot_deg <= 15.0 &&
+                                   std::isfinite(shift) && shift <= max_shift;
+                        };
+
+                        for (const SE3& seed : seeds) {
+                            for (auto& o : obs)
+                                o.outlier = false;
+                            const auto opt = optimizePoseOnly(camera, seed, obs, std::nullopt, 10);
+                            if (opt.inliers < min_inliers || !std::isfinite(opt.rmse_px) || opt.rmse_px > max_rmse_px ||
+                                !opt.pose_cw.R.allFinite() || !opt.pose_cw.t.allFinite()) {
                                 continue;
-                            Eigen::Vector2d uv_pre, uv_post;
-                            if (camera.projectRig(o.sensor, init_pose * o.world, uv_pre, false)) {
-                                const double ep = (uv_pre - o.pixel).norm();
-                                if (std::isfinite(ep))
-                                    pre_inlier_errs.push_back(ep);
                             }
-                            if (camera.projectRig(o.sensor, opt.pose_cw * o.world, uv_post, false)) {
-                                const double e = (uv_post - o.pixel).norm();
-                                if (std::isfinite(e))
-                                    post_errs.push_back(e);
-                            }
-                        }
-                        if (post_errs.empty())
-                            continue;
-                        std::nth_element(post_errs.begin(), post_errs.begin() + post_errs.size() / 2, post_errs.end());
-                        const double med_post = post_errs[post_errs.size() / 2];
-                        if (!pre_inlier_errs.empty()) {
-                            std::nth_element(pre_inlier_errs.begin(),
-                                             pre_inlier_errs.begin() + pre_inlier_errs.size() / 2,
-                                             pre_inlier_errs.end());
-                            const double med_pre_inl = pre_inlier_errs[pre_inlier_errs.size() / 2];
-                            if (med_post > med_pre_inl + 0.05)
+                            const bool motion_ok =
+                                (obs.size() < 24 && bracket_pose)
+                                    ? within_motion_gate(opt.pose_cw, *bracket_pose)
+                                    : (within_motion_gate(opt.pose_cw, init_pose) ||
+                                       (bracket_pose && within_motion_gate(opt.pose_cw, *bracket_pose)));
+                            if (!motion_ok)
                                 continue;
-                            err_before_med[wi] = med_pre_inl;
+
+                            std::vector<double> pre_inlier_errs, post_errs;
+                            pre_inlier_errs.reserve(opt.inliers);
+                            post_errs.reserve(opt.inliers);
+                            for (const auto& o : obs) {
+                                if (o.outlier)
+                                    continue;
+                                Eigen::Vector2d uv_pre, uv_post;
+                                if (camera.projectRig(o.sensor, init_pose * o.world, uv_pre, false)) {
+                                    const double ep = (uv_pre - o.pixel).norm();
+                                    if (std::isfinite(ep))
+                                        pre_inlier_errs.push_back(ep);
+                                }
+                                if (camera.projectRig(o.sensor, opt.pose_cw * o.world, uv_post, false)) {
+                                    const double e = (uv_post - o.pixel).norm();
+                                    if (std::isfinite(e))
+                                        post_errs.push_back(e);
+                                }
+                            }
+                            if (post_errs.empty())
+                                continue;
+                            std::nth_element(post_errs.begin(), post_errs.begin() + post_errs.size() / 2, post_errs.end());
+                            const double med_post = post_errs[post_errs.size() / 2];
+                            if (pre_inlier_errs.size() * 2 >= opt.inliers) {
+                                std::nth_element(pre_inlier_errs.begin(),
+                                                 pre_inlier_errs.begin() + pre_inlier_errs.size() / 2,
+                                                 pre_inlier_errs.end());
+                                const double med_pre_inl = pre_inlier_errs[pre_inlier_errs.size() / 2];
+                                if (med_post > med_pre_inl + 0.05)
+                                    continue;
+                                err_before_med[wi] = med_pre_inl;
+                            }
+                            err_after_med[wi] = med_post;
+                            final_poses[idx] = opt.pose_cw;
+                            accepted[wi] = 1;
+                            break;
                         }
-                        err_after_med[wi] = med_post;
-                        final_poses[idx] = opt.pose_cw;
-                        accepted[wi] = 1;
                     }
                 });
+        }
+
+        // Bridge rejected/unrefined non-KF runs bracketed by trusted poses within the same continuous
+        // segment when the fallback pose disagrees with the post-BA map or spikes off the bracket.
+        std::vector<uint8_t> trusted = is_kf_rec;
+        std::vector<size_t> idx_to_wi(n, work_indices.size());
+        for (size_t wi = 0; wi < work_indices.size(); ++wi) {
+            const size_t idx = work_indices[wi];
+            idx_to_wi[idx] = wi;
+            if (accepted[wi])
+                trusted[idx] = 1;
+        }
+        std::vector<double> trusted_steps;
+        trusted_steps.reserve(n);
+        for (size_t i = 1; i < n; ++i) {
+            if (!trusted[i - 1] || !trusted[i] || segment_id[i - 1] != segment_id[i])
+                continue;
+            const SE3& p0 = final_poses[i - 1];
+            const SE3& p1 = final_poses[i];
+            if (!p0.R.allFinite() || !p0.t.allFinite() || !p1.R.allFinite() || !p1.t.allFinite())
+                continue;
+            const double d = (p1.center() - p0.center()).norm();
+            if (std::isfinite(d) && d > 1e-6)
+                trusted_steps.push_back(d);
+        }
+        const bool has_med_step = trusted_steps.size() >= 10;
+        double med_step = 0.0;
+        if (has_med_step) {
+            const size_t mid = trusted_steps.size() / 2;
+            std::nth_element(trusted_steps.begin(), trusted_steps.begin() + mid, trusted_steps.end());
+            med_step = trusted_steps[mid];
+        }
+        // Demote isolated 1-frame refined non-KF V-spikes (large out-and-back excursion relative to
+        // both immediate trusted neighbors) so the bracketed bridger repairs them cleanly.
+        if (has_med_step) {
+            for (size_t i = 1; i + 1 < n; ++i) {
+                if (is_kf_rec[i] || trajectory[i].pruned || !trusted[i])
+                    continue;
+                if (!trusted[i - 1] || !trusted[i + 1] ||
+                    segment_id[i - 1] != segment_id[i] || segment_id[i] != segment_id[i + 1])
+                    continue;
+                const double dt_adj = trajectory[i + 1].timestamp - trajectory[i - 1].timestamp;
+                if (!(dt_adj > 1e-6 && dt_adj <= 0.5))
+                    continue;
+                const SE3& P0 = final_poses[i - 1];
+                const SE3& P1 = final_poses[i];
+                const SE3& P2 = final_poses[i + 1];
+                if (!P0.R.allFinite() || !P0.t.allFinite() || !P1.R.allFinite() || !P1.t.allFinite() ||
+                    !P2.R.allFinite() || !P2.t.allFinite())
+                    continue;
+                const double d01 = (P1.center() - P0.center()).norm();
+                const double d12 = (P2.center() - P1.center()).norm();
+                const double chord_adj = (P2.center() - P0.center()).norm();
+                const double u = (trajectory[i].timestamp - trajectory[i - 1].timestamp) / dt_adj;
+                const Eigen::Vector3d c_mid = (1.0 - u) * P0.center() + u * P2.center();
+                const double dev_mid = (P1.center() - c_mid).norm();
+                const double spike_thresh = std::max({4.0 * med_step, 2.5 * chord_adj, 0.04});
+                if (d01 > spike_thresh && d12 > spike_thresh && dev_mid > spike_thresh) {
+                    const size_t wi = idx_to_wi[i];
+                    if (wi < accepted.size())
+                        accepted[wi] = 0;
+                    trusted[i] = 0;
+                }
+            }
+        }
+        size_t left = n;
+        for (size_t right = 0; right < n; ++right) {
+            if (!trusted[right])
+                continue;
+            const size_t a = left;
+            left = right;
+            if (a == n || right <= a + 1 || segment_id[a] != segment_id[right])
+                continue;
+            const size_t run_len = right - a - 1;
+            const double dt = trajectory[right].timestamp - trajectory[a].timestamp;
+            if (!(dt > 1e-6 && dt <= 1.5) || run_len > 30)
+                continue;
+            const SE3& A = final_poses[a];
+            const SE3& B = final_poses[right];
+            if (!A.R.allFinite() || !A.t.allFinite() || !B.R.allFinite() || !B.t.allFinite())
+                continue;
+            const double chord = (B.center() - A.center()).norm();
+            const double severe_pos_thresh = std::max({0.65 * chord, 0.55 * med_kf_baseline, 0.04});
+            const double step_pos_thresh = std::max({0.45 * chord, 4.0 * med_step, 0.03});
+            const Eigen::Quaterniond qa(A.R), qb(B.R);
+            for (size_t i = a + 1; i < right; ++i) {
+                if (trajectory[i].pruned)
+                    continue;
+                const size_t wi = idx_to_wi[i];
+                if (wi >= work_indices.size() || accepted[wi])
+                    continue;
+                const double u = (trajectory[i].timestamp - trajectory[a].timestamp) / dt;
+                if (!(u > 0.0 && u < 1.0))
+                    continue;
+                SE3 interp;
+                interp.R = qa.slerp(u, qb).toRotationMatrix();
+                interp.t = -interp.R * ((1.0 - u) * A.center() + u * B.center());
+                if (!interp.R.allFinite() || !interp.t.allFinite())
+                    continue;
+
+                const SE3& cur = final_poses[i];
+                const bool invalid_cur = !cur.R.allFinite() || !cur.t.allFinite();
+                const bool bad_reproj =
+                    valid_obs_cnt[wi] >= 8 &&
+                    ((err_before_med[wi] > 4.0) || (init_proj_cnt[wi] * 2 < valid_obs_cnt[wi]));
+                bool kinematic_outlier = false;
+                if (!invalid_cur) {
+                    const double dev_pos = (cur.center() - interp.center()).norm();
+                    const double dev_rot =
+                        Eigen::AngleAxisd(cur.R * interp.R.transpose()).angle() * kRadToDegLocal;
+                    const bool severe_outlier =
+                        !std::isfinite(dev_pos) || !std::isfinite(dev_rot) ||
+                        dev_pos > severe_pos_thresh || dev_rot > 12.0;
+                    const bool step_spike = has_med_step && dev_pos > step_pos_thresh;
+                    kinematic_outlier = severe_outlier || step_spike;
+                }
+                if (invalid_cur || bad_reproj || kinematic_outlier) {
+                    final_poses[i] = interp;
+                    ++stats.bridged;
+                }
+            }
         }
 
         std::vector<double> all_before, all_after;

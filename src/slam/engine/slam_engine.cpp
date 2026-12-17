@@ -44,6 +44,173 @@ namespace lfs::slam::engine {
             return vals[mid];
         }
 
+        // Detects sustained forward optical-axis translation (e.g. driving / forward-facing corridor
+        // motion) where visual triangulation parallax along +Z is weak and monocular scale drifts
+        // without explicit depth or motion-smoothness regularization.
+        bool isForwardOpticalAxisMotion(const SlamMap& map, const std::vector<BaPose>& poses) {
+            if (poses.size() < 12)
+                return false;
+            size_t moving = 0;
+            size_t forward = 0;
+            for (size_t i = 1; i < poses.size(); ++i) {
+                const auto prev = map.getKeyframe(poses[i - 1].kf_id);
+                const auto cur = map.getKeyframe(poses[i].kf_id);
+                if (!prev || !cur || prev->clip_id != cur->clip_id)
+                    continue;
+                const double dt = cur->timestamp - prev->timestamp;
+                if (!(dt > 1e-4 && dt < 5.0))
+                    continue;
+                const Eigen::Vector3d dp = poses[i].pose_cw.center() - poses[i - 1].pose_cw.center();
+                const double dist = dp.norm();
+                if (!(dist > 1e-3 && std::isfinite(dist)))
+                    continue;
+                ++moving;
+                const Eigen::Vector3d z_world = poses[i - 1].pose_cw.R.row(2).transpose();
+                if (dp.dot(z_world) > 0.70 * dist)
+                    ++forward;
+            }
+            return moving >= 12 && double(forward) >= 0.65 * double(moving);
+        }
+
+        // Camera-balanced robust metric depth priors for free-scale forward-motion monocular Global BA.
+        // Only activates on sustained forward optical-axis motion where multi-view visual scale is
+        // weakly observable, leaving lateral/orbital indoor maps as pure visual MLE.
+        bool addGlobalDepthPriors(const SlamMap& map, const std::vector<BaPose>& poses,
+                                  const std::vector<BaPoint>& points, std::vector<BaEdge>& edges) {
+            if (!isForwardOpticalAxisMotion(map, poses))
+                return false;
+            struct ViewScale {
+                std::vector<double> ratios;
+                double center = 0.0, width = 0.0;
+            };
+            std::vector<ViewScale> views(poses.size());
+            std::vector<double> raw_depths(edges.size(), 0.0);
+            std::vector<double> ratios(edges.size(), 0.0);
+            for (size_t i = 0; i < edges.size(); ++i) {
+                const auto& e = edges[i];
+                if (e.outlier || e.pose_idx < 0 || size_t(e.pose_idx) >= poses.size() ||
+                    e.point_idx < 0 || size_t(e.point_idx) >= points.size())
+                    continue;
+                const auto& pose = poses[size_t(e.pose_idx)];
+                const auto kf = map.getKeyframe(pose.kf_id);
+                if (!kf || !kf->has_mono_depth || e.obs_idx >= kf->obs_mono_depth.size())
+                    continue;
+                const double d = kf->obs_mono_depth[e.obs_idx];
+                const double z = (pose.pose_cw * points[size_t(e.point_idx)].pos).z();
+                if (!(d > 0.2 && z > 0.0 && std::isfinite(d) && std::isfinite(z)))
+                    continue;
+                raw_depths[i] = d;
+                ratios[i] = std::log(z / d);
+                views[size_t(e.pose_idx)].ratios.push_back(ratios[i]);
+            }
+            std::vector<double> centers;
+            centers.reserve(views.size());
+            for (auto& v : views) {
+                if (v.ratios.size() < 16)
+                    continue;
+                v.center = medianOf(v.ratios);
+                for (double& r : v.ratios)
+                    r = std::abs(r - v.center);
+                v.width = std::max(0.045, 1.4826 * medianOf(v.ratios));
+                if (v.width < 0.30)
+                    centers.push_back(v.center);
+            }
+            if (centers.size() < 5 || centers.size() * 3 < poses.size() * 2)
+                return false;
+            const double gauge = medianOf(centers);
+            for (double& c : centers)
+                c = std::abs(c - gauge);
+            const double spread = medianOf(centers);
+            const double precision = std::clamp(12000.0 * spread * spread, 12.0, 250.0);
+            const double exp_gauge = std::exp(gauge);
+            size_t used = 0;
+            for (size_t i = 0; i < edges.size(); ++i) {
+                auto& e = edges[i];
+                if (raw_depths[i] <= 0.0)
+                    continue;
+                const auto& v = views[size_t(e.pose_idx)];
+                if (!(v.width > 0.0 && v.width < 0.30))
+                    continue;
+                const double r = (ratios[i] - v.center) / (1.5 * v.width);
+                const double far = raw_depths[i] / 13.0;
+                const double noise = v.width / 0.12;
+                e.depth_prior = raw_depths[i] * exp_gauge;
+                e.depth_inv_var =
+                    precision / (double(v.ratios.size()) * (1.0 + r * r) * (1.0 + far * far) * (1.0 + noise * noise));
+                ++used;
+            }
+            if (used == 0)
+                return false;
+            LOG_INFO("Global depth priors: {} observations in {}/{} views, scale {:.4f}, log MAD {:.4f}, precision {:.2f}",
+                     used, centers.size(), poses.size(), exp_gauge, spread, precision);
+            return true;
+        }
+
+        // Velocity-eliminated three-center smoothness prior for sustained coherent forward
+        // translation when monocular depth failed cross-view consensus and visual scale is weak
+        // along the optical axis.
+        void addForwardMotionPriors(const SlamMap& map, const std::vector<BaPose>& poses,
+                                    std::vector<BaImuTripletPrior>& factors) {
+            if (poses.size() < 12)
+                return;
+            std::vector<Eigen::Vector3d> velocity(poses.size(), Eigen::Vector3d::Zero());
+            std::vector<double> dt(poses.size(), 0.0), speeds, changes;
+            std::unordered_set<uint64_t> breaks;
+            for (const auto& rec : map.trajectory) {
+                if (rec.starts_segment)
+                    breaks.insert(rec.frame_id);
+            }
+            size_t forward = 0;
+            for (size_t i = 1; i < poses.size(); ++i) {
+                const auto a = map.getKeyframe(poses[i - 1].kf_id);
+                const auto b = map.getKeyframe(poses[i].kf_id);
+                if (!a || !b || a->clip_id != b->clip_id || a->spanning_root != b->spanning_root ||
+                    b->frame_id <= a->frame_id || b->frame_id - a->frame_id > 30)
+                    continue;
+                bool continuous = true;
+                for (uint64_t j = a->frame_id; j < b->frame_id; ++j)
+                    continuous &= !breaks.contains(j + 1);
+                const double delta = b->timestamp - a->timestamp;
+                if (!continuous || !(delta > 1e-4 && delta < 1.0))
+                    continue;
+                velocity[i] = (b->pose_cw.center() - a->pose_cw.center()) / delta;
+                const double speed = velocity[i].norm();
+                if (!(speed > 0.0 && std::isfinite(speed)))
+                    continue;
+                dt[i] = delta;
+                speeds.push_back(speed);
+                forward += (b->pose_cw.R * velocity[i]).z() > 0.90 * speed;
+                if (dt[i - 1] > 0.0)
+                    changes.push_back((velocity[i] - velocity[i - 1]).norm());
+            }
+            if (forward * 4 < poses.size() * 3 || changes.size() < poses.size() / 2)
+                return;
+            const double speed = medianOf(speeds);
+            const double change = medianOf(changes);
+            if (!(speed > 0.0) || change > 0.15 * speed)
+                return;
+            const double sigma = std::max(0.015 * speed, 0.5 * change);
+            const size_t before = factors.size();
+            for (size_t i = 2; i < poses.size(); ++i) {
+                if (!(dt[i - 1] > 0.0 && dt[i] > 0.0))
+                    continue;
+                BaImuTripletPrior prior;
+                prior.pose_a = int(i - 2);
+                prior.pose_b = int(i - 1);
+                prior.pose_c = int(i);
+                prior.alpha_a = 1.0 / dt[i - 1];
+                prior.alpha_c = 1.0 / dt[i];
+                prior.alpha_b = -prior.alpha_a - prior.alpha_c;
+                prior.inv_var = 1.0 / (sigma * sigma);
+                prior.huber_delta = 2.5;
+                factors.push_back(prior);
+            }
+            if (factors.size() > before) {
+                LOG_INFO("Forward motion smoothness: {} triplets, relative velocity noise {:.4f}",
+                         factors.size() - before, sigma / speed);
+            }
+        }
+
         using ClipTimeOffsets = std::vector<std::pair<uint32_t, double>>;
 
         [[nodiscard]] double lookupClipOffset(const ClipTimeOffsets& offsets, const uint32_t clip_id,
@@ -10942,10 +11109,19 @@ namespace lfs::slam::engine {
                 !has_metric_imu && dist_priors.empty();
             const double pre_mono_scale = free_scale_gauge ? median_baseline(ba_poses) : 0.0;
 
-            // Stabilize low-parallax (< 4 deg, <= 10 m) pure-rotation/hover landmarks in
-            // monocular Global BA while leaving distant outdoor landmarks (> 10 m) and
-            // well-triangulated multi-view geometry as 100% pure multi-view MLE.
-            if (!camera_.isRig() && free_scale_gauge &&
+            // Camera-balanced adaptive metric depth priors for free-scale non-fisheye monocular Global BA
+            // (both calibrated and auto-calibrated): stays whisper-quiet on coherent closed maps while
+            // arresting open-loop monocular scale drift. Falls back to near-field low-parallax anchoring
+            // when monocular depth lacks cross-view consensus or on fisheye lenses.
+            bool global_depth_priors_applied = false;
+            if (!camera_.isRig() && free_scale_gauge && !camera_.isFisheye() && !config_.enable_inertial_recovery &&
+                !lock_metric_scale && !vi_state.active && !vi_state.map_rescaled &&
+                pos_priors.empty() && imu_triplets.empty() &&
+                mono_metric_scale_initialized_.load(std::memory_order_acquire)) {
+                std::lock_guard lock(map_.mutex);
+                global_depth_priors_applied = addGlobalDepthPriors(map_, ba_poses, ba_points, ba_edges);
+            }
+            if (!global_depth_priors_applied && !camera_.isRig() && free_scale_gauge &&
                 mono_metric_scale_initialized_.load(std::memory_order_acquire)) {
                 std::vector<double> all_ratios;
                 all_ratios.reserve(std::min<size_t>(ba_edges.size(), 4096));
@@ -11049,6 +11225,15 @@ namespace lfs::slam::engine {
                         }
                     }
                 }
+            }
+
+            // Add forward-motion smoothness priors only after visual gauge anchoring and only
+            // when cross-view metric depth consensus did not apply.
+            if (!global_depth_priors_applied && free_scale_gauge && !camera_.isRig() && !camera_.isFisheye() &&
+                !config_.enable_inertial_recovery && !lock_metric_scale && !vi_state.active &&
+                !vi_state.map_rescaled && pos_priors.empty() && imu_triplets.empty() && rot_priors.empty()) {
+                std::lock_guard lock(map_.mutex);
+                addForwardMotionPriors(map_, ba_poses, imu_triplets);
             }
 
             BaOptions opts;
@@ -12131,8 +12316,8 @@ namespace lfs::slam::engine {
                 std::lock_guard lock(map_.mutex);
                 const auto rstats = map_.refineTrajectoryAgainstMap(camera_);
                 if (rstats.total_non_kf > 0) {
-                    LOG_INFO("Non-KF trajectory refinement: refined {}/{} (fallback {}), median anchor error {:.2f}px -> {:.2f}px",
-                             rstats.refined, rstats.total_non_kf, rstats.fallback,
+                    LOG_INFO("Non-KF trajectory refinement: refined {}/{} (bridged {}, fallback {}), median anchor error {:.2f}px -> {:.2f}px",
+                             rstats.refined, rstats.total_non_kf, rstats.bridged, rstats.fallback,
                              rstats.median_err_before_px, rstats.median_err_after_px);
                 }
             }

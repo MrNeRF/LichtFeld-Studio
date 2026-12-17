@@ -362,6 +362,7 @@ namespace lfs::slam::engine {
         struct TrajectoryRefineStats {
             size_t total_non_kf = 0;
             size_t refined = 0;
+            size_t bridged = 0;
             size_t fallback = 0;
             double median_err_before_px = 0.0;
             double median_err_after_px = 0.0;
