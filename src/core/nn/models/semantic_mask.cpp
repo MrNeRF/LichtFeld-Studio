@@ -70,19 +70,16 @@ namespace lfs::core::nn::models {
         }
     } // namespace
 
-    lfs::Result<SemanticDetections> detect_semantic_boxes(
+    lfs::Result<SemanticRawDetections> detect_semantic_raw(
         const LlmDet& detector,
         const Tensor& rgb_nchw,
         const LlmDetText& text,
         const int width,
         const int height,
-        const cudaStream_t stream,
-        const SemanticMaskOptions& options) {
+        const cudaStream_t stream) {
         if (width <= 0 || height <= 0)
             return semantic_error(lfs::ErrorCode::InvalidArgument,
                                   "Semantic detection requires positive target width and height");
-        if (auto valid = validate_options(options); !valid)
-            return std::move(valid.error());
         if (!valid_rgb_nchw(rgb_nchw))
             return semantic_error(lfs::ErrorCode::InvalidArgument,
                                   "Semantic detection requires a CUDA float NCHW [1, 3, H, W] RGB tensor");
@@ -117,11 +114,10 @@ namespace lfs::core::nn::models {
                     return semantic_error(lfs::ErrorCode::InvalidArgument,
                                           "LlmDetText category token index is out of bounds");
 
-        struct Candidate {
-            std::array<float, 4> box;
-            float score;
-        };
-        std::vector<Candidate> candidates;
+        SemanticRawDetections result;
+        result.width = width;
+        result.height = height;
+        result.candidates.reserve(boxes.size(1));
         const float fw = float(width);
         const float fh = float(height);
         for (size_t query = 0; query < boxes.size(1); ++query) {
@@ -129,20 +125,29 @@ namespace lfs::core::nn::models {
             for (const auto& category : text.category_tokens)
                 for (const int token : category)
                     best = std::max(best, probabilities.ptr<float>()[query * tokens + size_t(token)]);
-            if (best <= options.confidence)
-                continue;
             const auto* b = boxes.ptr<float>() + query * 4;
             std::array<float, 4> box{(b[0] - b[2] * 0.5f) * fw, (b[1] - b[3] * 0.5f) * fh,
                                      (b[0] + b[2] * 0.5f) * fw, (b[1] + b[3] * 0.5f) * fh};
             for (int axis = 0; axis < 4; ++axis)
                 box[axis] = std::clamp(box[axis], 0.f, axis % 2 ? fh : fw);
             if (box[2] > box[0] && box[3] > box[1])
-                candidates.push_back({box, best});
+                result.candidates.push_back({box, best});
         }
 
-        std::ranges::stable_sort(candidates, std::greater{}, &Candidate::score);
+        std::ranges::stable_sort(result.candidates, std::greater{}, &SemanticRawDetection::score);
+        return result;
+    }
+
+    lfs::Result<SemanticDetections> filter_semantic_detections(
+        const SemanticRawDetections& raw,
+        const SemanticMaskOptions& options) {
+        if (auto valid = validate_options(options); !valid)
+            return std::move(valid.error());
+
         SemanticDetections result;
-        for (const auto& candidate : candidates) {
+        for (const auto& candidate : raw.candidates) {
+            if (candidate.score <= options.confidence)
+                continue;
             if (std::ranges::any_of(result.boxes, [&](const auto& box) {
                     return box_iou(box, candidate.box) > options.nms_iou;
                 }))
@@ -154,6 +159,25 @@ namespace lfs::core::nn::models {
             result.boxes.push_back(candidate.box);
         }
         return result;
+    }
+
+    lfs::Result<SemanticDetections> detect_semantic_boxes(
+        const LlmDet& detector,
+        const Tensor& rgb_nchw,
+        const LlmDetText& text,
+        const int width,
+        const int height,
+        const cudaStream_t stream,
+        const SemanticMaskOptions& options) {
+        if (width <= 0 || height <= 0)
+            return semantic_error(lfs::ErrorCode::InvalidArgument,
+                                  "Semantic detection requires positive target width and height");
+        if (auto valid = validate_options(options); !valid)
+            return std::move(valid.error());
+        auto raw = detect_semantic_raw(detector, rgb_nchw, text, width, height, stream);
+        if (!raw)
+            return std::move(raw.error());
+        return filter_semantic_detections(*raw, options);
     }
 
     lfs::Result<std::optional<SemanticMaskPrediction>> segment_semantic_boxes(

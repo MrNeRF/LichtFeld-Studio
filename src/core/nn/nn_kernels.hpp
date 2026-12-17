@@ -26,6 +26,23 @@ namespace lfs::core::nn::kernels {
                               void* output, long long batch, long long spatial, long long queries,
                               long long heads, long long channels, long long points,
                               DeformableLevels levels, DataType dtype, cudaStream_t stream);
+    void llmdet_fusion_bi_attention(const void* qv, const void* vv, const void* kt, const void* vt,
+                                    void* ctx_v, void* ctx_t, float* scores_buf, int* max_buf,
+                                    float* partial_t_buf, int spatial, int text_len, int heads,
+                                    int k_splits, DataType dtype, cudaStream_t stream);
+    void llmdet_deformable_attention_fused(const void* value, const void* offsets,
+                                           const void* attn_logits, const float* reference,
+                                           void* output, long long batch, long long spatial,
+                                           long long queries, DeformableLevels levels,
+                                           bool ref_is_4d, DataType dtype, cudaStream_t stream);
+    void swin_shift_window_partition(const void* input, void* output, int h, int w, int hp, int wp,
+                                     int c, int shift, const int* window_order, DataType dtype,
+                                     cudaStream_t stream);
+    void swin_unwindow_shift_add(const void* windows, const void* residual, void* output, int h,
+                                 int w, int hp, int wp, int c, int shift, const int* window_restore,
+                                 DataType dtype, cudaStream_t stream);
+    void swin_downsample_2x2(const void* input, void* output, int h, int w, int c, DataType dtype,
+                             cudaStream_t stream);
     void resample_pil_axis(const float* input, float* output, const int* bounds, const int* coefficients,
                            int taps, int planes, int in_h, int in_w, int out_h, int out_w,
                            bool horizontal, cudaStream_t stream);

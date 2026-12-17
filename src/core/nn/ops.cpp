@@ -109,14 +109,16 @@ namespace lfs::core::nn {
                            std::isfinite(eps) && eps > 0,
                        "Invalid GroupNorm affine parameters or epsilon");
         const auto channels = input.size(1);
-        const auto grouped = input.to(DataType::Float32).contiguous().reshape(TensorShape(std::vector<size_t>{input.size(0), size_t(groups), input.numel() / input.size(0) / size_t(groups)}));
+        const Tensor input_f32 = input.dtype() == DataType::Float32 ? input.contiguous() : input.to(DataType::Float32).contiguous();
+        const auto grouped = input_f32.reshape(TensorShape(std::vector<size_t>{input.size(0), size_t(groups), input.numel() / input.size(0) / size_t(groups)}));
         const Tensor centered = grouped - grouped.mean(-1, true);
         const Tensor variance = (centered * centered).mean(-1, true);
         const Tensor normalized = centered / (variance + eps).sqrt();
-        const Tensor output = normalized.reshape(input.shape()) *
-                                  weight.to(DataType::Float32).reshape({1, int(channels), 1, 1}) +
-                              bias.to(DataType::Float32).reshape({1, int(channels), 1, 1});
-        return output.to(input.dtype());
+        const Tensor weight_f32 = weight.dtype() == DataType::Float32 ? weight : weight.to(DataType::Float32);
+        const Tensor bias_f32 = bias.dtype() == DataType::Float32 ? bias : bias.to(DataType::Float32);
+        const Tensor output = normalized.reshape(input.shape()) * weight_f32.reshape({1, int(channels), 1, 1}) +
+                              bias_f32.reshape({1, int(channels), 1, 1});
+        return input.dtype() == DataType::Float32 ? output : output.to(input.dtype());
     }
 
     Tensor deformable_attention(const Tensor& value, const Tensor& locations, const Tensor& weights,
@@ -1010,13 +1012,15 @@ namespace lfs::core::nn {
                     return (((x - 5) * x + 8) * x - 4) * -0.5;
                 return 0.0;
             };
+            std::vector<double> weights;
+            weights.reserve(size_t(taps));
             for (int pixel = 0; pixel < out_size; ++pixel) {
                 const double center = (pixel + 0.5) * scale;
                 const int first = std::max(0, int(center - support + 0.5));
                 const int end = std::min(in_size, int(center + support + 0.5));
                 bounds[2 * pixel] = first;
                 bounds[2 * pixel + 1] = end - first;
-                std::vector<double> weights(size_t(end - first));
+                weights.resize(size_t(end - first));
                 double total = 0;
                 for (int i = first; i < end; ++i) {
                     weights[size_t(i - first)] = filter((i - center + 0.5) / filter_scale);
@@ -1028,10 +1032,8 @@ namespace lfs::core::nn {
                         int(weight * double(1 << 22) + (weight < 0 ? -0.5 : 0.5));
                 }
             }
-            const auto b = Tensor::from_vector(bounds, {size_t(out_size), 2}, Device::CPU)
-                               .to(input.device(), current.stream());
-            const auto c = Tensor::from_vector(coefficients, {size_t(out_size), size_t(taps)}, Device::CPU)
-                               .to(input.device(), current.stream());
+            const auto b = Tensor::from_vector(bounds, {size_t(out_size), 2}, input.device());
+            const auto c = Tensor::from_vector(coefficients, {size_t(out_size), size_t(taps)}, input.device());
             const int height = horizontal ? in_h : out_h, width = horizontal ? out_w : in_w;
             auto output = empty_like_shape(current, {current.size(0), current.size(1), size_t(height), size_t(width)});
             pin_operands({&current, &b, &c});

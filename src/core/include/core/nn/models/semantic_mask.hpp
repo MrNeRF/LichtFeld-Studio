@@ -28,6 +28,18 @@ namespace lfs::core::nn::models {
         bool limited = false;
     };
 
+    struct SemanticRawDetection {
+        std::array<float, 4> box;
+        float score = 0.f;
+    };
+
+    struct SemanticRawDetections {
+        int width = 0;
+        int height = 0;
+        // Finite, clamped pixel-space proposals sorted descending by score.
+        std::vector<SemanticRawDetection> candidates;
+    };
+
     struct SemanticMaskPrediction {
         // [1, H, W] fp32 binary 0/1 mask on caller's CUDA stream; empty when matched_objects == 0.
         Tensor mask;
@@ -37,6 +49,23 @@ namespace lfs::core::nn::models {
         int matched_objects = 0;
         bool limited = false;
     };
+
+    // Run LLMDet once on a CUDA RGB [0, 1] NCHW [1, 3, H, W] tensor and collect
+    // all finite, non-degenerate pixel-space proposals sorted descending by score
+    // before confidence thresholding and NMS.
+    [[nodiscard]] LFS_CORE_API lfs::Result<SemanticRawDetections> detect_semantic_raw(
+        const LlmDet& detector,
+        const Tensor& rgb_nchw,
+        const LlmDetText& text,
+        int width,
+        int height,
+        cudaStream_t stream);
+
+    // Filter raw proposals from detect_semantic_raw using confidence thresholding,
+    // greedy IoU NMS, and max_instances cap.
+    [[nodiscard]] LFS_CORE_API lfs::Result<SemanticDetections> filter_semantic_detections(
+        const SemanticRawDetections& raw,
+        const SemanticMaskOptions& options = {});
 
     // Run LLMDet on a CUDA RGB [0, 1] NCHW [1, 3, H, W] tensor and filter proposals
     // with confidence thresholding, stable score ordering, and greedy IoU NMS.
