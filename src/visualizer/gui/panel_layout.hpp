@@ -162,7 +162,12 @@ namespace lfs::vis::gui {
             return python_console_resizing_ || bottom_dock_resizing_ || left_dock_resizing_;
         }
 
-        CursorRequest getCursorRequest() const { return cursor_request_; }
+        CursorRequest getCursorRequest() const {
+            if (bottom_dock_resizing_ ||
+                (bottom_dock_hovering_edge_ && cursor_request_ == CursorRequest::None))
+                return CursorRequest::ResizeNS;
+            return cursor_request_;
+        }
 
         void setRightPanelWidth(float width, const ScreenState& screen);
         void enforceWidthConstraints(bool show_main_panel, bool ui_hidden,

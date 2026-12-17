@@ -757,9 +757,6 @@ namespace lfs::vis::gui {
             bottom_dock_drag_ = {panel_y, input.mouse_y};
         }
 
-        if (bottom_dock_hovering_edge_ || bottom_dock_resizing_)
-            cursor_request_ = CursorRequest::ResizeNS;
-
         panel_h = bottom_dock_height_;
         panel_y = screen.work_pos.y + screen.work_size.y - panel_h;
 
@@ -861,8 +858,6 @@ namespace lfs::vis::gui {
         bottom_dock_hovering_edge_ =
             !float_blocks_bottom_dock && !left_dock_resizing_ &&
             bottomDockResizeHovered(horizontal_layout, input, panel_y, dpi);
-        if (bottom_dock_hovering_edge_ || bottom_dock_resizing_)
-            cursor_request_ = CursorRequest::ResizeNS;
         const float tab_bar_h = TAB_BAR_H * dpi;
         const float tab_separator_h = dpi;
         const float content_y = panel_y + grip_h + tab_bar_h + tab_separator_h;
