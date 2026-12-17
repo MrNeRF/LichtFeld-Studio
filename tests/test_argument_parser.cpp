@@ -3968,6 +3968,46 @@ TEST(ArgumentParserTest, SlamFlagRunsHeadlessColmapOnlyModeAndRejectsInvalidComb
         EXPECT_FALSE(lfs::core::args::parse_args_and_params(static_cast<int>(std::size(temp_argv)), temp_argv));
     }
 
+    // 7. --slam-packed-fisheye, --slam-reverse-packed-lenses, and --slam-equirectangular parsing & validation.
+    {
+        const std::string clip = (capture_dir / "packed_360.mp4").string();
+        std::ofstream(clip) << "stub";
+
+        const char* sbs_argv[]{"LichtFeld-Studio", "--slam", "-d", clip.c_str(), "-o", out_str.c_str(),
+                               "--slam-packed-fisheye", "side-by-side", "--slam-reverse-packed-lenses"};
+        const auto sbs = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(sbs_argv)), sbs_argv);
+        ASSERT_TRUE(sbs.has_value()) << sbs.error();
+        EXPECT_EQ((*sbs)->slam_packed_fisheye, "side_by_side");
+        EXPECT_TRUE((*sbs)->slam_reverse_packed_lenses);
+        EXPECT_FALSE((*sbs)->slam_equirectangular);
+
+        const char* tb_argv[]{"LichtFeld-Studio", "--slam", "-d", clip.c_str(), "-o", out_str.c_str(),
+                              "--slam-packed-fisheye", "top_bottom"};
+        const auto tb = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(tb_argv)), tb_argv);
+        ASSERT_TRUE(tb.has_value()) << tb.error();
+        EXPECT_EQ((*tb)->slam_packed_fisheye, "top_bottom");
+        EXPECT_FALSE((*tb)->slam_reverse_packed_lenses);
+
+        const char* eq_argv[]{"LichtFeld-Studio", "--slam", "-d", clip.c_str(), "-o", out_str.c_str(),
+                              "--slam-equirectangular"};
+        const auto eq = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(eq_argv)), eq_argv);
+        ASSERT_TRUE(eq.has_value()) << eq.error();
+        EXPECT_TRUE((*eq)->slam_equirectangular);
+        EXPECT_TRUE((*eq)->slam_packed_fisheye.empty());
+
+        const char* bad_layout[]{"LichtFeld-Studio", "--slam", "-d", clip.c_str(), "-o", out_str.c_str(),
+                                 "--slam-packed-fisheye", "diagonal"};
+        EXPECT_FALSE(lfs::core::args::parse_args_and_params(static_cast<int>(std::size(bad_layout)), bad_layout));
+
+        const char* both_argv[]{"LichtFeld-Studio", "--slam", "-d", clip.c_str(), "-o", out_str.c_str(),
+                                "--slam-packed-fisheye", "side-by-side", "--slam-equirectangular"};
+        EXPECT_FALSE(lfs::core::args::parse_args_and_params(static_cast<int>(std::size(both_argv)), both_argv));
+
+        const char* rev_only[]{"LichtFeld-Studio", "--slam", "-d", clip.c_str(), "-o", out_str.c_str(),
+                               "--slam-reverse-packed-lenses"};
+        EXPECT_FALSE(lfs::core::args::parse_args_and_params(static_cast<int>(std::size(rev_only)), rev_only));
+    }
+
     fs::remove_all(capture_dir);
     fs::remove_all(out_dir);
     fs::remove_all(colmap_dir);

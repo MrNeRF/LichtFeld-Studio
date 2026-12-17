@@ -795,6 +795,9 @@ namespace {
             ::args::Flag slam_only(mode_group, "slam", "Run headless SLAM pose estimation and export a COLMAP dataset to --output-path without 3DGS training", {"slam"});
             ::args::ValueFlag<double> slam_fps(mode_group, "fps", "SLAM processing frame rate in Hz (1..60, default 30)", {"slam-fps"});
             ::args::Flag slam_no_dense(mode_group, "slam-no-dense", "Skip learned dense depth during headless --slam (sparse tracking and trajectory only)", {"slam-no-dense"});
+            ::args::ValueFlag<std::string> slam_packed_fisheye(mode_group, "layout", "Treat input video as packed dual circular fisheye ('side-by-side' or 'top-bottom') during --slam", {"slam-packed-fisheye"});
+            ::args::Flag slam_reverse_packed_lenses(mode_group, "slam-reverse-packed-lenses", "Swap front/back lens order for --slam-packed-fisheye", {"slam-reverse-packed-lenses"});
+            ::args::Flag slam_equirectangular(mode_group, "slam-equirectangular", "Treat input video as 360 equirectangular panorama during --slam (even without spherical container metadata)", {"slam-equirectangular"});
             ::args::ValueFlag<std::string> slam_calibration(mode_group, "path", "Calibration JSON for the SLAM capture: single camera or multi-camera rig (matched by camera \"name\" or clip order)", {"slam-calibration"});
             ::args::ValueFlag<std::string> slam_floorplan(mode_group, "path", "Optional 2D floorplan PNG for metric localization during --slam", {"slam-floorplan"});
             ::args::ValueFlag<double> slam_floorplan_res(mode_group, "m/px", "Floorplan resolution in meters per pixel (default 0.01)", {"slam-floorplan-resolution"});
@@ -1309,6 +1312,31 @@ namespace {
                 }
                 if (slam_no_dense) {
                     params.slam_no_dense = true;
+                }
+                if (slam_packed_fisheye) {
+                    std::string layout = ::args::get(slam_packed_fisheye);
+                    std::transform(layout.begin(), layout.end(), layout.begin(),
+                                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+                    std::replace(layout.begin(), layout.end(), '-', '_');
+                    if (layout != "side_by_side" && layout != "top_bottom") {
+                        return std::unexpected(
+                            "ERROR: --slam-packed-fisheye must be 'side-by-side' or 'top-bottom'");
+                    }
+                    params.slam_packed_fisheye = std::move(layout);
+                }
+                if (slam_reverse_packed_lenses) {
+                    if (params.slam_packed_fisheye.empty()) {
+                        return std::unexpected(
+                            "ERROR: --slam-reverse-packed-lenses requires --slam-packed-fisheye");
+                    }
+                    params.slam_reverse_packed_lenses = true;
+                }
+                if (slam_equirectangular) {
+                    if (!params.slam_packed_fisheye.empty()) {
+                        return std::unexpected(
+                            "ERROR: --slam-packed-fisheye and --slam-equirectangular cannot be combined");
+                    }
+                    params.slam_equirectangular = true;
                 }
                 if (slam_calibration) {
                     const auto calib_path = resolve_slam_calibration_arg();

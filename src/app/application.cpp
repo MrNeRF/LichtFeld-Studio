@@ -1108,6 +1108,11 @@ namespace lfs::app {
             slam_options.realtime = false;
             slam_options.ordered_offline_reconstruction = true;
             slam_options.no_dense = params.slam_no_dense;
+            if (!params.slam_packed_fisheye.empty()) {
+                slam_options.packed_fisheye = lfs::slam::packedFisheyeFromString(
+                    params.slam_packed_fisheye, params.slam_reverse_packed_lenses);
+            }
+            slam_options.assume_equirectangular = params.slam_equirectangular;
             slam_options.trajectory_output_dir = params.dataset.output_path;
             if (!params.slam_calibration.empty()) {
                 slam_options.calibration = params.slam_calibration;
