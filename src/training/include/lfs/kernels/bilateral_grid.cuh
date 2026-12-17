@@ -7,6 +7,11 @@
 
 namespace lfs::training::kernels {
 
+    struct GridCoordinates {
+        const float2* uv = nullptr;
+        bool periodic = false;
+    };
+
     // Slice forwards may write output over rgb, and slice backwards may write grad_rgb over grad_output: every
     // pixel is read before it is written, and the grid gradient is taken before grad_rgb.
 
@@ -16,7 +21,7 @@ namespace lfs::training::kernels {
         const float* grid, const float* rgb, float* output,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr, GridCoordinates coords = {});
 
     void launch_bilateral_grid_slice_backward(
         const float* grid, const float* rgb, const float* grad_output,
@@ -31,7 +36,7 @@ namespace lfs::training::kernels {
         const float* grid, const float* rgb, float* output,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr, GridCoordinates coords = {});
 
     void launch_bilateral_grid_slice_backward_chw(
         const float* grid, const float* rgb, const float* grad_output,
@@ -44,7 +49,7 @@ namespace lfs::training::kernels {
         const float* grid, const float* rgb, float* output,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr, GridCoordinates coords = {});
 
     void launch_bilateral_grid_slice_backward_exposure_chroma(
         const float* grid, const float* rgb, const float* grad_output,
@@ -57,7 +62,7 @@ namespace lfs::training::kernels {
         const float* grid, const float* rgb, float* output,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr, GridCoordinates coords = {});
 
     void launch_bilateral_grid_slice_backward_exposure_chroma_chw(
         const float* grid, const float* rgb, const float* grad_output,
@@ -66,34 +71,34 @@ namespace lfs::training::kernels {
         const float* shared_offset,
         cudaStream_t stream = nullptr);
 
-    // Pre-privatisation scatter kernels, compiled for equivalence tests only.
+    // Scatter gradients for arbitrary source coordinates and reference comparisons.
     void launch_bilateral_grid_slice_backward_reference(
         const float* grid, const float* rgb, const float* grad_output,
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr, GridCoordinates coords = {});
 
     void launch_bilateral_grid_slice_backward_chw_reference(
         const float* grid, const float* rgb, const float* grad_output,
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr, GridCoordinates coords = {});
 
     void launch_bilateral_grid_slice_backward_exposure_chroma_reference(
         const float* grid, const float* rgb, const float* grad_output,
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr, GridCoordinates coords = {});
 
     void launch_bilateral_grid_slice_backward_exposure_chroma_chw_reference(
         const float* grid, const float* rgb, const float* grad_output,
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr, GridCoordinates coords = {});
 
     // TV loss kernels. norm_n is the divisor for the (C * N) normalisation;
     // pass 0 to use N (the number of images in this launch).
@@ -101,12 +106,12 @@ namespace lfs::training::kernels {
     void launch_bilateral_grid_tv_forward(
         const float* grids, float* tv_loss, float* temp_buffer,
         int N, int C, int L, int H, int W, int norm_n,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr, bool periodic = false);
 
     void launch_bilateral_grid_tv_backward(
         const float* grids, float grad_output, float* grad_grids,
         int N, int C, int L, int H, int W, int norm_n,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr, bool periodic = false);
 
     // Utility kernels
 

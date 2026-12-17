@@ -231,7 +231,7 @@ namespace lfs::training::kernels {
         template <typename T>
         __global__ void weight_kernel(const float* structure, const T* base, float* output,
                                       const int height, const int width, const float gain,
-                                      const bool valid_padding) {
+                                      const bool valid_padding, const float* measure) {
             const int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= height * width)
                 return;
@@ -245,6 +245,10 @@ namespace lfs::training::kernels {
                 else
                     base_value = base[i];
             }
+            // The Hessian was computed from physical samples, including
+            // overlap context. Ownership applies only to its loss center.
+            if (measure)
+                base_value *= measure[i];
             output[i] = inside ? base_value * (1.0f + gain * fminf(structure[i], STRUCTURE_RESPONSE_CAP)) : 0.0f;
         }
     } // namespace
@@ -480,7 +484,7 @@ namespace lfs::training::kernels {
 
     void structure_photometric_weight(const lfs::core::Tensor& structure, const lfs::core::Tensor& base_weight,
                                       lfs::core::Tensor& output, const float gain,
-                                      const bool valid_padding) {
+                                      const bool valid_padding, const lfs::core::Tensor& measure) {
         using namespace lfs::core;
         LFS_ASSERT(structure.device() == Device::CUDA && structure.ndim() == 2 && structure.dtype() == DataType::Float32);
         LFS_ASSERT(std::isfinite(gain) && gain >= 0.0f && gain <= 4.0f);
@@ -491,15 +495,20 @@ namespace lfs::training::kernels {
         const int width = static_cast<int>(structure.shape()[1]);
         const int blocks = (height * width + BLOCK_SIZE - 1) / BLOCK_SIZE;
         const auto stream = structure.stream();
+        if (measure.is_valid()) {
+            LFS_ASSERT(measure.shape() == structure.shape() && measure.dtype() == DataType::Float32 && measure.is_contiguous());
+            measure.sync_to_stream(stream);
+        }
+        const float* center = measure.is_valid() ? measure.ptr<float>() : nullptr;
         output.set_stream(stream);
         if (base_weight.is_valid() && (base_weight.dtype() == DataType::UInt8 || base_weight.dtype() == DataType::Bool)) {
             weight_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(structure.ptr<float>(), base_weight.ptr<uint8_t>(), output.ptr<float>(),
-                                                             height, width, gain, valid_padding);
+                                                             height, width, gain, valid_padding, center);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.structure.weight_u8");
         } else {
             LFS_ASSERT(!base_weight.is_valid() || base_weight.dtype() == DataType::Float32);
             weight_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(structure.ptr<float>(), base_weight.is_valid() ? base_weight.ptr<float>() : nullptr,
-                                                             output.ptr<float>(), height, width, gain, valid_padding);
+                                                             output.ptr<float>(), height, width, gain, valid_padding, center);
         }
         LFS_CUDA_LAUNCH_CHECK(stream, "training.structure.weight");
     }

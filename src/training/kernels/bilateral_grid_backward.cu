@@ -1,9 +1,9 @@
 /* SPDX-FileCopyrightText: 2025 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "bilateral_coordinates.cuh"
 #include "core/cuda_error.hpp"
 #include "lfs/core/memory_ops.cuh"
-#include "lfs/kernels/bilateral_grid.cuh"
 #include "ppisp_math_bwd.cuh"
 #include <algorithm>
 #include <cassert>
@@ -22,15 +22,16 @@ namespace lfs::training::kernels {
         return shared_offset ? shared_offset[ci] : 0.0f;
     }
 
+    template <bool Mapped>
     __global__ void bilateral_grid_slice_backward_reference_kernel(
         const float* __restrict__ grid,
         const float* __restrict__ rgb,
-        const float* __restrict__ grad_output,
+        const float* grad_output,
         float* __restrict__ grad_grid,
-        float* __restrict__ grad_rgb,
+        float* grad_rgb,
         const int L, const int H, const int W,
         const int h, const int w,
-        const float* __restrict__ shared_offset) {
+        const float* __restrict__ shared_offset, GridCoordinates coords) {
 
         const int wi = threadIdx.x * ((w + blockDim.x - 1) / blockDim.x) + blockIdx.x;
         const int hi = threadIdx.y * ((h + blockDim.y - 1) / blockDim.y) + blockIdx.y;
@@ -45,14 +46,14 @@ namespace lfs::training::kernels {
         const float sg = isfinite(rgb_val.g) ? rgb_val.g : 0.5f;
         const float sb = isfinite(rgb_val.b) ? rgb_val.b : 0.5f;
 
-        const float x = w > 1 ? static_cast<float>(wi) / (w - 1) * (W - 1) : 0.0f;
-        const float y = h > 1 ? static_cast<float>(hi) / (h - 1) * (H - 1) : 0.0f;
+        const auto position = grid_position<Mapped>(coords, wi, hi, w, h, W, H);
+        const float x = position.x, y = position.y;
         const float guidance = fminf(1.0f, fmaxf(0.0f, kC2G_r * sr + kC2G_g * sg + kC2G_b * sb));
         const float z = guidance * (L - 1);
 
         const int x0 = floorf(x), y0 = floorf(y);
         int z0 = floorf(z);
-        const int x1 = min(x0 + 1, W - 1);
+        const int x1 = Mapped && coords.periodic ? (x0 + 1) % W : min(x0 + 1, W - 1);
         const int y1 = min(y0 + 1, H - 1);
         int z1 = z0 + 1;
         z0 = min(max(z0, 0), L - 1);
@@ -118,27 +119,34 @@ namespace lfs::training::kernels {
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream) {
+        cudaStream_t stream, GridCoordinates coords) {
         assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
         stream = resolve_stream(stream);
 
         const dim3 block(16, 16);
         const dim3 grid_dim((w + block.x - 1) / block.x, (h + block.y - 1) / block.y);
-        bilateral_grid_slice_backward_reference_kernel<<<grid_dim, block, 0, stream>>>(
-            grid, rgb, grad_output, grad_grid, grad_rgb, L, H, W, h, w, shared_offset);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_reference");
+        const auto launch = [&]<bool Mapped>() {
+            bilateral_grid_slice_backward_reference_kernel<Mapped><<<grid_dim, block, 0, stream>>>(
+                grid, rgb, grad_output, grad_grid, grad_rgb, L, H, W, h, w, shared_offset, coords);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_reference");
+        };
+        if (coords.uv)
+            launch.template operator()<true>();
+        else
+            launch.template operator()<false>();
     }
 
     // CHW layout backward kernel
+    template <bool Mapped>
     __global__ void bilateral_grid_slice_backward_chw_reference_kernel(
         const float* __restrict__ grid,
         const float* __restrict__ rgb,
-        const float* __restrict__ grad_output,
+        const float* grad_output,
         float* __restrict__ grad_grid,
-        float* __restrict__ grad_rgb,
+        float* grad_rgb,
         const int L, const int H, const int W,
         const int h, const int w,
-        const float* __restrict__ shared_offset) {
+        const float* __restrict__ shared_offset, GridCoordinates coords) {
 
         const int idx = blockIdx.x * blockDim.x + threadIdx.x;
         const int hw = h * w;
@@ -155,14 +163,14 @@ namespace lfs::training::kernels {
         sg = isfinite(sg) ? sg : 0.5f;
         sb = isfinite(sb) ? sb : 0.5f;
 
-        const float x = w > 1 ? static_cast<float>(wi) / (w - 1) * (W - 1) : 0.0f;
-        const float y = h > 1 ? static_cast<float>(hi) / (h - 1) * (H - 1) : 0.0f;
+        const auto position = grid_position<Mapped>(coords, wi, hi, w, h, W, H);
+        const float x = position.x, y = position.y;
         const float guidance = fminf(1.0f, fmaxf(0.0f, kC2G_r * sr + kC2G_g * sg + kC2G_b * sb));
         const float z = guidance * (L - 1);
 
         const int x0 = floorf(x), y0 = floorf(y);
         int z0 = floorf(z);
-        const int x1 = min(x0 + 1, W - 1);
+        const int x1 = Mapped && coords.periodic ? (x0 + 1) % W : min(x0 + 1, W - 1);
         const int y1 = min(y0 + 1, H - 1);
         int z1 = z0 + 1;
         z0 = min(max(z0, 0), L - 1);
@@ -236,14 +244,20 @@ namespace lfs::training::kernels {
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream) {
+        cudaStream_t stream, GridCoordinates coords) {
         assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
         stream = resolve_stream(stream);
 
         const int blocks = (h * w + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        bilateral_grid_slice_backward_chw_reference_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
-            grid, rgb, grad_output, grad_grid, grad_rgb, L, H, W, h, w, shared_offset);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_chw_reference");
+        const auto launch = [&]<bool Mapped>() {
+            bilateral_grid_slice_backward_chw_reference_kernel<Mapped><<<blocks, BLOCK_SIZE, 0, stream>>>(
+                grid, rgb, grad_output, grad_grid, grad_rgb, L, H, W, h, w, shared_offset, coords);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_chw_reference");
+        };
+        if (coords.uv)
+            launch.template operator()<true>();
+        else
+            launch.template operator()<false>();
     }
 
     __device__ __forceinline__ void sample_exposure_chroma_grid_bwd(
@@ -316,15 +330,16 @@ namespace lfs::training::kernels {
         dL_dsampled[8] = grad_color.n.y;
     }
 
+    template <bool Mapped>
     __global__ void bilateral_grid_slice_backward_exposure_chroma_reference_kernel(
         const float* __restrict__ grid,
         const float* __restrict__ rgb,
-        const float* __restrict__ grad_output,
+        const float* grad_output,
         float* __restrict__ grad_grid,
-        float* __restrict__ grad_rgb,
+        float* grad_rgb,
         const int L, const int H, const int W,
         const int h, const int w,
-        const float* __restrict__ shared_offset) {
+        const float* __restrict__ shared_offset, GridCoordinates coords) {
 
         const int wi = threadIdx.x * ((w + blockDim.x - 1) / blockDim.x) + blockIdx.x;
         const int hi = threadIdx.y * ((h + blockDim.y - 1) / blockDim.y) + blockIdx.y;
@@ -339,14 +354,14 @@ namespace lfs::training::kernels {
         const float sg = isfinite(rgb_val.g) ? rgb_val.g : 0.5f;
         const float sb = isfinite(rgb_val.b) ? rgb_val.b : 0.5f;
 
-        const float x = w > 1 ? static_cast<float>(wi) / (w - 1) * (W - 1) : 0.0f;
-        const float y = h > 1 ? static_cast<float>(hi) / (h - 1) * (H - 1) : 0.0f;
+        const auto position = grid_position<Mapped>(coords, wi, hi, w, h, W, H);
+        const float x = position.x, y = position.y;
         const float guidance = fminf(1.0f, fmaxf(0.0f, kC2G_r * sr + kC2G_g * sg + kC2G_b * sb));
         const float z = guidance * (L - 1);
 
         const int x0 = floorf(x), y0 = floorf(y);
         int z0 = floorf(z);
-        const int x1 = min(x0 + 1, W - 1);
+        const int x1 = Mapped && coords.periodic ? (x0 + 1) % W : min(x0 + 1, W - 1);
         const int y1 = min(y0 + 1, H - 1);
         int z1 = z0 + 1;
         z0 = min(max(z0, 0), L - 1);
@@ -406,26 +421,33 @@ namespace lfs::training::kernels {
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream) {
+        cudaStream_t stream, GridCoordinates coords) {
         assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
         stream = resolve_stream(stream);
 
         const dim3 block(16, 16);
         const dim3 grid_dim((w + block.x - 1) / block.x, (h + block.y - 1) / block.y);
-        bilateral_grid_slice_backward_exposure_chroma_reference_kernel<<<grid_dim, block, 0, stream>>>(
-            grid, rgb, grad_output, grad_grid, grad_rgb, L, H, W, h, w, shared_offset);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_exposure_chroma_reference");
+        const auto launch = [&]<bool Mapped>() {
+            bilateral_grid_slice_backward_exposure_chroma_reference_kernel<Mapped><<<grid_dim, block, 0, stream>>>(
+                grid, rgb, grad_output, grad_grid, grad_rgb, L, H, W, h, w, shared_offset, coords);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_exposure_chroma_reference");
+        };
+        if (coords.uv)
+            launch.template operator()<true>();
+        else
+            launch.template operator()<false>();
     }
 
+    template <bool Mapped>
     __global__ void bilateral_grid_slice_backward_exposure_chroma_chw_reference_kernel(
         const float* __restrict__ grid,
         const float* __restrict__ rgb,
-        const float* __restrict__ grad_output,
+        const float* grad_output,
         float* __restrict__ grad_grid,
-        float* __restrict__ grad_rgb,
+        float* grad_rgb,
         const int L, const int H, const int W,
         const int h, const int w,
-        const float* __restrict__ shared_offset) {
+        const float* __restrict__ shared_offset, GridCoordinates coords) {
 
         const int idx = blockIdx.x * blockDim.x + threadIdx.x;
         const int hw = h * w;
@@ -442,14 +464,14 @@ namespace lfs::training::kernels {
         sg = isfinite(sg) ? sg : 0.5f;
         sb = isfinite(sb) ? sb : 0.5f;
 
-        const float x = w > 1 ? static_cast<float>(wi) / (w - 1) * (W - 1) : 0.0f;
-        const float y = h > 1 ? static_cast<float>(hi) / (h - 1) * (H - 1) : 0.0f;
+        const auto position = grid_position<Mapped>(coords, wi, hi, w, h, W, H);
+        const float x = position.x, y = position.y;
         const float guidance = fminf(1.0f, fmaxf(0.0f, kC2G_r * sr + kC2G_g * sg + kC2G_b * sb));
         const float z = guidance * (L - 1);
 
         const int x0 = floorf(x), y0 = floorf(y);
         int z0 = floorf(z);
-        const int x1 = min(x0 + 1, W - 1);
+        const int x1 = Mapped && coords.periodic ? (x0 + 1) % W : min(x0 + 1, W - 1);
         const int y1 = min(y0 + 1, H - 1);
         int z1 = z0 + 1;
         z0 = min(max(z0, 0), L - 1);
@@ -510,14 +532,20 @@ namespace lfs::training::kernels {
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream) {
+        cudaStream_t stream, GridCoordinates coords) {
         assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
         stream = resolve_stream(stream);
 
         const int blocks = (h * w + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        bilateral_grid_slice_backward_exposure_chroma_chw_reference_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
-            grid, rgb, grad_output, grad_grid, grad_rgb, L, H, W, h, w, shared_offset);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_exposure_chroma_chw_reference");
+        const auto launch = [&]<bool Mapped>() {
+            bilateral_grid_slice_backward_exposure_chroma_chw_reference_kernel<Mapped><<<blocks, BLOCK_SIZE, 0, stream>>>(
+                grid, rgb, grad_output, grad_grid, grad_rgb, L, H, W, h, w, shared_offset, coords);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_exposure_chroma_chw_reference");
+        };
+        if (coords.uv)
+            launch.template operator()<true>();
+        else
+            launch.template operator()<false>();
     }
 
     // grad_rgb kernels: 16x16 threads, one pixel each.

@@ -556,6 +556,13 @@ namespace lfs::training::kernels {
                           BLUR_TOLERANT_SSIM_MIN_SIGMA, BLUR_TOLERANT_SSIM_MAX_SIGMA);
     }
 
+    // Use the same effective angular resolution on every chart of a photograph.
+    [[nodiscard]] inline float parent_blur_sigma(float pixels_per_radian) {
+        const float side = 2.f * 1.110612515f * pixels_per_radian;
+        const float t = std::clamp((side - 900.f) / 600.f, 0.f, 1.f);
+        return t * t * (3.f - 2.f * t) * std::min(BLUR_TOLERANT_SSIM_MAX_SIGMA, BLUR_TOLERANT_SSIM_MAX_SIGMA * side / BLUR_TOLERANT_SSIM_REFERENCE_SHORT_SIDE);
+    }
+
     struct BlurTolerantResult {
         lfs::core::Tensor loss;           // [1] device scalar
         lfs::core::Tensor grad_corrected; // [N, C, H, W], the arena's decoupled workspace
@@ -565,7 +572,9 @@ namespace lfs::training::kernels {
         float mask_sum_value = 0.0f; // normalization of a weighted loss
     };
 
-    // L1 + blur-tolerant SSIM of one image and its gradients, blur sigma in (0, 1.5]. The decoupled form
+    // Optional window validity controls all moment and blur samples independently
+    // of the center weights. Zero sigma reduces to the sharp branch.
+    // L1 + blur-tolerant SSIM of one image and its gradients. The decoupled form
     // takes luminance from `corrected` and contrast-structure from `raw`; an empty `raw` is the plain
     // loss. Without a weight map the loss keeps the fused loss's valid padding; with one it is the masked
     // loss, normalized by `denominator` when positive. The arena's decoupled (or masked decoupled)
@@ -575,7 +584,7 @@ namespace lfs::training::kernels {
     BlurTolerantResult blur_tolerant_loss(const lfs::core::Tensor& corrected, const lfs::core::Tensor& raw,
                                           const lfs::core::Tensor& target, const lfs::core::Tensor& weight,
                                           float ssim_weight, float blur_sigma, LossWorkspaceArena& arena,
-                                          float denominator = 0.0f);
+                                          float denominator = 0.0f, const lfs::core::Tensor& validity = {});
 
     // Fused SSIM map → error map: error_map[i] = max(0, 1 - mean_c(ssim_map[c, i])), squared on request.
     // Replaces .neg().add(1).mean({1}).squeeze(0).clamp_min(0).contiguous() chain

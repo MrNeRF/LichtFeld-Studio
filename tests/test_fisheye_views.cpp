@@ -6,6 +6,8 @@
 #include "gut_camera_model_cuda.hpp"
 #include "preprocessing/lens_priors.hpp"
 #include "training/depth_anchor/depth_anchor_cache.hpp"
+#include "training/kernels/multiview.hpp"
+#include "training/kernels/parent_projection.cuh"
 #include "training/normal_auto_generate.hpp"
 #include <algorithm>
 #include <cmath>
@@ -47,15 +49,16 @@ namespace {
         return {{f, f}, {128, 128}, {256, 256}, {}};
     }
 
-    // Construct the ray independently of the planner's rotation matrix.
+    // Construct each axis explicitly with the planned side tilt.
     glm::dvec3 pixel_ray(const UndistortParams& p, int face, int x, int y) {
         const double u = (x + .5 - p.dst_cx) / p.dst_fx, v = (y + .5 - p.dst_cy) / p.dst_fy;
-        const double c = .5, s = std::sqrt(.75);
+        const double c = p.view_rotation[8], s = std::sqrt(1 - c * c);
         switch (face) {
         case 1: return glm::normalize(glm::dvec3{c * u + s, v, c - s * u});
         case 2: return glm::normalize(glm::dvec3{c * u - s, v, c + s * u});
         case 3: return glm::normalize(glm::dvec3{u, c * v + s, c - s * v});
         case 4: return glm::normalize(glm::dvec3{u, c * v - s, c + s * v});
+        case 5: return glm::normalize(glm::dvec3{-u, v, -1});
         default: return glm::normalize(glm::dvec3{u, v, 1});
         }
     }
@@ -77,54 +80,47 @@ namespace {
     }
 
     TEST(FisheyeViews, CoverageAndPixelValidity) {
-        for (const double reach : {85., 90., 95.}) {
+        for (const double reach : {85., 90., 100., 110.}) {
             const auto k = equidistant(reach);
-            const auto plan = plan_camera_views(*camera(k), std::sqrt(2.0) * reach * degree);
-            ASSERT_EQ(plan.size(), 5u);
-            double worst = 0;
-            for (int i = 0; i < 5; ++i) {
-                const auto& p = plan[i].params;
-                for (int y = 0; y < p.dst_height; ++y) {
-                    for (int x = 0; x < p.dst_width; ++x) {
-                        const auto ray = pixel_ray(p, i, x, y);
-                        const auto mapped = detail::source_position(x + .5f, y + .5f, p);
-                        ASSERT_GE(mapped.x, -.5f);
-                        ASSERT_LT(mapped.x, p.src_width - .5f);
-                        ASSERT_GE(mapped.y, -.5f);
-                        ASSERT_LT(mapped.y, p.src_height - .5f);
-                        const double theta = std::acos(ray.z);
-                        worst = std::max(worst, theta / degree);
-                        const double r = std::hypot(ray.x, ray.y);
-                        const double scale = r ? theta * k.focal[0] / r : 0;
-                        ASSERT_LE(std::abs(scale * ray.x), 128);
-                        ASSERT_LE(std::abs(scale * ray.y), 128);
-                    }
-                }
-            }
-            EXPECT_LE(worst, reach);
-            int sampled = 0, covered = 0, interior_misses = 0;
-            for (int t = 0; t <= 360 && t / 4. <= reach; ++t) {
+            const auto plan = plan_with_native_limit(*camera(k));
+            ASSERT_GE(plan.size(), 5u);
+            for (int t = 0; t <= int(4 * reach); ++t) {
                 const double theta = t * degree / 4;
                 for (int ph = 0; ph < 720; ++ph) {
                     const double phi = ph * degree / 2;
                     const glm::dvec3 ray{std::sin(theta) * std::cos(phi), std::sin(theta) * std::sin(phi), std::cos(theta)};
-                    const bool seen = std::ranges::any_of(plan, [&](const auto& face) { return contains(face.params, ray); });
-                    ++sampled;
-                    covered += seen;
-                    if (!seen && t / 4. <= (reach >= 90 ? 90 : 82))
-                        ++interior_misses;
+                    ASSERT_TRUE(std::ranges::any_of(plan, [&](const auto& f) { return contains(f.params, ray); }));
                 }
             }
-            std::cout << "Reach " << reach << " deg: " << covered << "/" << sampled
-                      << " directions covered, outermost pixel " << worst << " deg\n";
-            EXPECT_EQ(interior_misses, 0);
+            // Also cover rectangular corners outside the inscribed circle.
+            std::vector<lfs::training::FaceImage> images;
+            std::vector<UndistortParams> lenses;
+            for (const auto& face : plan) {
+                const auto& p = face.params;
+                lenses.push_back(p);
+                images.push_back({p, Tensor::full({3, size_t(p.dst_height), size_t(p.dst_width)}, .4f, Device::CUDA)});
+            }
+            const auto result = lfs::training::stitch_faces(images);
+            EXPECT_EQ(result.covered, 256 * 256);
+            EXPECT_NEAR(result.rgb.mean().item<float>(), .4f, 1.e-6f);
+            for (size_t i = 0; i < plan.size(); ++i) {
+                const auto& p = lenses[i];
+                const auto validity = lfs::training::face_weights(lenses, i, 1, 0, 0, p.dst_width, p.dst_height).validity.to_vector();
+                for (int y = 0; y < p.dst_height; ++y)
+                    for (int x = 0; x < p.dst_width; ++x) {
+                        const auto q = detail::source_position(x + .5f, y + .5f, p);
+                        const auto d = pixel_ray(p, i, x, y);
+                        const bool inside = d.z > -1. && q.x >= -.5f && q.y >= -.5f && q.x <= 255.5f && q.y <= 255.5f;
+                        ASSERT_EQ(validity[y * p.dst_width + x] > 0, inside) << reach << " " << i << " " << x << " " << y << " " << q.x << " " << q.y;
+                    }
+            }
         }
     }
 
     template <typename Calibration>
     void check_content(const Calibration& k) {
         const auto plan = plan_with_native_limit(*camera(k));
-        ASSERT_EQ(plan.size(), 5u);
+        ASSERT_GE(plan.size(), 5u);
         const int w = k.resolution[0], h = k.resolution[1], n = w * h;
         std::vector<float> coordinates;
         for (int y = 0; y < h; ++y)
@@ -136,12 +132,15 @@ namespace {
             for (int c = 0; c < 3; ++c)
                 signal[c * n + i] = rays[4 * i + 3] ? .5f + .45f * rays[4 * i + c] : 0.f;
         const auto image = Tensor::from_vector(signal, {3, size_t(h), size_t(w)}, Device::CUDA);
-        for (int i = 0; i < 5; ++i) {
+        for (size_t i = 0; i < plan.size(); ++i) {
             const auto& p = plan[i].params;
             const auto pixels = undistort_image(image, p, nullptr).cpu().to_vector();
             double worst = 0;
             for (int y = 0; y < p.dst_height; ++y)
                 for (int x = 0; x < p.dst_width; ++x) {
+                    const auto q = detail::source_position(x + .5f, y + .5f, p);
+                    if (q.x < 1 || q.y < 1 || q.x > w - 2 || q.y > h - 2)
+                        continue;
                     const auto ray = pixel_ray(p, i, x, y);
                     for (int c = 0; c < 3; ++c) {
                         const float value = pixels[(c * p.dst_height + y) * p.dst_width + x];
@@ -164,7 +163,7 @@ namespace {
     template <typename Calibration>
     void check_projection(const Calibration& k) {
         const auto plan = plan_with_native_limit(*camera(k));
-        ASSERT_EQ(plan.size(), 5u);
+        ASSERT_GE(plan.size(), 5u);
         std::vector<float> rays;
         std::vector<float2> mapped;
         for (int t = 0; t <= 115; ++t)
@@ -188,6 +187,18 @@ namespace {
         }
         EXPECT_GT(beyond, 0);
         EXPECT_LT(worst, .0002);
+    }
+
+    TEST(FisheyeViews, TiltedViewsCoverTheLimitingDiagonal) {
+        auto k = equidistant(120);
+        k.radial[0] = -1 / (3 * std::pow(110 * degree, 2));
+        const auto plan = plan_with_native_limit(*camera(k));
+        ASSERT_EQ(plan.size(), 5u);
+        for (int ph = 0; ph < 720; ++ph) {
+            const double theta = 109.99 * degree, phi = ph * degree / 2;
+            const glm::dvec3 ray{std::sin(theta) * std::cos(phi), std::sin(theta) * std::sin(phi), std::cos(theta)};
+            ASSERT_TRUE(std::ranges::any_of(plan, [&](const auto& f) { return contains(f.params, ray); }));
+        }
     }
 
     TEST(FisheyeViews, ProjectionAgreesWithRasterizerAcrossHorizon) {
@@ -221,11 +232,9 @@ namespace {
         EXPECT_TRUE(plan_with_native_limit(*camera(k)).empty());
         k.resolution[1] = 246;
         const auto cropped = plan_with_native_limit(*camera(k));
-        ASSERT_EQ(cropped.size(), 5u);
-        const auto& side = cropped[1].params;
-        // The far edge is one degree inside the reach in this part of the layout.
-        const double far_angle = 60 * degree + std::atan((side.dst_width - side.dst_cx) / side.dst_fx);
-        EXPECT_NEAR(far_angle + degree, (k.resolution[1] - k.principal[1]) / k.focal[1], 1e-6);
+        ASSERT_GE(cropped.size(), 5u);
+        const double theta = 100 * degree;
+        EXPECT_TRUE(contains(cropped[1].params, {std::sin(theta), 0, std::cos(theta)}));
         for (int term : {0, 3}) {
             k = equidistant(120);
             const int power = 2 * (term + 1);
@@ -245,17 +254,8 @@ namespace {
         const OpenCvFisheyeCamera k{{128, 128}, {128, 128}, {256, 256}, {-1.f / 6, 1.f / 120, -1.f / 5040, 1.f / 362880}};
         const auto plan = plan_with_native_limit(*camera(k));
         ASSERT_EQ(plan.size(), 5u);
-        for (const auto& face : plan) {
-            const auto& p = face.params;
-            for (int y = 0; y < p.dst_height; ++y)
-                for (int x = 0; x < p.dst_width; ++x) {
-                    const auto mapped = detail::source_position(x + .5f, y + .5f, p);
-                    ASSERT_GE(mapped.x, -.5f);
-                    ASSERT_LT(mapped.x, p.src_width - .5f);
-                    ASSERT_GE(mapped.y, -.5f);
-                    ASSERT_LT(mapped.y, p.src_height - .5f);
-                }
-        }
+        EXPECT_NEAR(plan[1].params.view_rotation[8], std::cos(75 * degree), 1.e-6);
+        EXPECT_TRUE(contains(plan[1].params, {1, 0, 0}));
     }
 
     // Fails if the turning point of the lens is searched for from one Newton seed near 90 degrees: with k4 set, it
@@ -297,7 +297,7 @@ namespace {
         ASSERT_NE(limiting_ray % 512, 0u);
         for (const float ratio : {.999f, 1.001f}) {
             k.focal = {float(prism.focal[0] * scale * ratio), float(prism.focal[1] * scale * ratio)};
-            EXPECT_EQ(plan_with_native_limit(*camera(k)).size(), ratio < 1 ? 5u : 0u);
+            EXPECT_EQ(plan_with_native_limit(*camera(k)).empty(), ratio > 1);
         }
     }
 
@@ -308,9 +308,9 @@ namespace {
         source->set_mask_tensor(Tensor::ones({250, 256}, Device::CPU));
         const auto plan = plan_with_native_limit(*source);
         const auto views = make_camera_views(*source, plan, 51);
-        ASSERT_EQ(views.size(), 5u);
-        const std::array names{"_f", "_px", "_nx", "_py", "_ny"};
-        for (int i = 0; i < 5; ++i) {
+        ASSERT_EQ(views.size(), 6u);
+        const std::array names{"_f", "_px", "_nx", "_py", "_ny", "_nz"};
+        for (size_t i = 0; i < views.size(); ++i) {
             const auto& v = *views[i];
             EXPECT_EQ(v.uid(), 51 + i);
             EXPECT_EQ(v.image_name(), "sub/lens" + std::string(names[i]) + ".png");

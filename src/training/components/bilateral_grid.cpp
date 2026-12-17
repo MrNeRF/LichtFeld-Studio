@@ -362,22 +362,22 @@ namespace lfs::training {
         return *this;
     }
 
-    lfs::core::Tensor BilateralGrid::apply(const lfs::core::Tensor& rgb, int image_idx) {
+    lfs::core::Tensor BilateralGrid::apply(const lfs::core::Tensor& rgb, int image_idx, kernels::GridCoordinates coords) {
         const ImageLayout layout = validate_image_tensor(rgb, "BilateralGrid::apply");
         const auto& shape = rgb.shape();
         auto output = layout.chw
                           ? lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA)
                           : lfs::core::Tensor::empty({shape[0], shape[1], 3}, lfs::core::Device::CUDA);
-        apply_into(rgb.contiguous(), output, image_idx);
+        apply_into(rgb.contiguous(), output, image_idx, coords);
         return output;
     }
 
-    void BilateralGrid::apply_in_place(lfs::core::Tensor& rgb, int image_idx) {
+    void BilateralGrid::apply_in_place(lfs::core::Tensor& rgb, int image_idx, kernels::GridCoordinates coords) {
         LFS_ASSERT(rgb.is_contiguous());
-        apply_into(rgb, rgb, image_idx);
+        apply_into(rgb, rgb, image_idx, coords);
     }
 
-    void BilateralGrid::apply_into(const lfs::core::Tensor& rgb, lfs::core::Tensor& output, int image_idx) {
+    void BilateralGrid::apply_into(const lfs::core::Tensor& rgb, lfs::core::Tensor& output, int image_idx, kernels::GridCoordinates coords) {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::apply: image_idx out of range");
         }
@@ -392,12 +392,12 @@ namespace lfs::training {
                 kernels::launch_bilateral_grid_slice_forward_exposure_chroma_chw(
                     grid_ptr, rgb.ptr<float>(), output.ptr<float>(),
                     grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                    offset_ptr, nullptr);
+                    offset_ptr, nullptr, coords);
             } else {
                 kernels::launch_bilateral_grid_slice_forward_chw(
                     grid_ptr, rgb.ptr<float>(), output.ptr<float>(),
                     grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                    offset_ptr, nullptr);
+                    offset_ptr, nullptr, coords);
             }
             return;
         }
@@ -406,36 +406,36 @@ namespace lfs::training {
             kernels::launch_bilateral_grid_slice_forward_exposure_chroma(
                 grid_ptr, rgb.ptr<float>(), output.ptr<float>(),
                 grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                offset_ptr, nullptr);
+                offset_ptr, nullptr, coords);
         } else {
             kernels::launch_bilateral_grid_slice_forward(
                 grid_ptr, rgb.ptr<float>(), output.ptr<float>(),
                 grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                offset_ptr, nullptr);
+                offset_ptr, nullptr, coords);
         }
     }
 
     lfs::core::Tensor BilateralGrid::backward(const lfs::core::Tensor& rgb,
                                               const lfs::core::Tensor& grad_output,
-                                              int image_idx) {
+                                              int image_idx, kernels::GridCoordinates coords) {
         const ImageLayout layout = validate_image_tensor(rgb, "BilateralGrid::backward");
         const auto& shape = rgb.shape();
         auto grad_rgb = layout.chw
                             ? lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA)
                             : lfs::core::Tensor::empty({shape[0], shape[1], 3}, lfs::core::Device::CUDA);
-        backward_into(rgb, grad_output.contiguous(), grad_rgb, image_idx);
+        backward_into(rgb, grad_output.contiguous(), grad_rgb, image_idx, coords);
         return grad_rgb;
     }
 
-    void BilateralGrid::backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int image_idx) {
+    void BilateralGrid::backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int image_idx, kernels::GridCoordinates coords) {
         LFS_ASSERT(grad.is_contiguous());
-        backward_into(rgb, grad, grad, image_idx);
+        backward_into(rgb, grad, grad, image_idx, coords);
     }
 
     void BilateralGrid::backward_into(const lfs::core::Tensor& rgb,
                                       const lfs::core::Tensor& grad_output,
                                       lfs::core::Tensor& grad_rgb,
-                                      int image_idx) {
+                                      int image_idx, kernels::GridCoordinates coords) {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::backward: image_idx out of range");
         }
@@ -452,38 +452,29 @@ namespace lfs::training {
         assert(static_cast<int>(grids_.shape()[1]) == channels_);
 
         LFS_CUDA_CHECK(cudaMemsetAsync(
-            grad_grid_ptr, 0, slice_elements() * sizeof(float), nullptr));
+            grad_grid_ptr, 0, slice_elements() * sizeof(float), core::getCurrentCUDAStream()));
 
-        if (layout.chw) {
-            if (parameterization_ == BilateralGridParameterization::ExposureChroma) {
-                kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw(
-                    grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(),
-                    grad_grid_ptr, grad_rgb.ptr<float>(),
-                    grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                    offset_ptr, nullptr);
-            } else {
-                kernels::launch_bilateral_grid_slice_backward_chw(
-                    grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(),
-                    grad_grid_ptr, grad_rgb.ptr<float>(),
-                    grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                    offset_ptr, nullptr);
-            }
-            return;
-        }
-
-        if (parameterization_ == BilateralGridParameterization::ExposureChroma) {
-            kernels::launch_bilateral_grid_slice_backward_exposure_chroma(
-                grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(),
-                grad_grid_ptr, grad_rgb.ptr<float>(),
-                grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                offset_ptr, nullptr);
-        } else {
-            kernels::launch_bilateral_grid_slice_backward(
-                grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(),
-                grad_grid_ptr, grad_rgb.ptr<float>(),
-                grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                offset_ptr, nullptr);
-        }
+        // Face UVs preserve the tiled reduction's spatial locality. A parent
+        // projection can cross any number of cells or a longitude seam.
+        const auto launch = [&](auto tiled, auto scatter) {
+            if (coords.uv)
+                scatter(grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(), grad_grid_ptr, grad_rgb.ptr<float>(),
+                        grid_guidance_, grid_height_, grid_width_, layout.height, layout.width, offset_ptr, nullptr, coords);
+            else
+                tiled(grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(), grad_grid_ptr, grad_rgb.ptr<float>(),
+                      grid_guidance_, grid_height_, grid_width_, layout.height, layout.width, offset_ptr, nullptr);
+        };
+        const bool chroma = parameterization_ == BilateralGridParameterization::ExposureChroma;
+        if (layout.chw && chroma)
+            launch(kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw,
+                   kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw_reference);
+        else if (layout.chw)
+            launch(kernels::launch_bilateral_grid_slice_backward_chw, kernels::launch_bilateral_grid_slice_backward_chw_reference);
+        else if (chroma)
+            launch(kernels::launch_bilateral_grid_slice_backward_exposure_chroma,
+                   kernels::launch_bilateral_grid_slice_backward_exposure_chroma_reference);
+        else
+            launch(kernels::launch_bilateral_grid_slice_backward, kernels::launch_bilateral_grid_slice_backward_reference);
     }
 
     lfs::core::Tensor BilateralGrid::tv_loss_gpu() {
@@ -495,36 +486,36 @@ namespace lfs::training {
         return total;
     }
 
-    lfs::core::Tensor BilateralGrid::tv_loss_gpu(int image_idx) {
+    lfs::core::Tensor BilateralGrid::tv_loss_gpu(int image_idx, int normalization, bool periodic) {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::tv_loss_gpu: image_idx out of range");
         }
         LFS_CUDA_CHECK(cudaMemsetAsync(
-            tv_loss_scalar_.ptr<float>(), 0, sizeof(float), nullptr));
+            tv_loss_scalar_.ptr<float>(), 0, sizeof(float), core::getCurrentCUDAStream()));
         kernels::launch_bilateral_grid_tv_forward(
             device_slice(resident_grids_, resident_slot(image_idx)), tv_loss_scalar_.ptr<float>(),
             tv_temp_buffer_.ptr<float>(),
             1, channels_, grid_guidance_, grid_height_, grid_width_,
-            num_images_, nullptr);
+            normalization > 0 ? normalization : num_images_, core::getCurrentCUDAStream(), periodic);
         return tv_loss_scalar_;
     }
 
     void BilateralGrid::tv_backward(float tv_weight) {
         for (int i = 0; i < num_images_; ++i) {
             LFS_CUDA_CHECK(cudaMemsetAsync(
-                slice_grad_.ptr<float>(), 0, slice_elements() * sizeof(float), nullptr));
+                slice_grad_.ptr<float>(), 0, slice_elements() * sizeof(float), core::getCurrentCUDAStream()));
             tv_backward(tv_weight, i);
         }
     }
 
-    void BilateralGrid::tv_backward(float tv_weight, int image_idx) {
+    void BilateralGrid::tv_backward(float tv_weight, int image_idx, int normalization, bool periodic) {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::tv_backward: image_idx out of range");
         }
         kernels::launch_bilateral_grid_tv_backward(
             device_slice(resident_grids_, resident_slot(image_idx)), tv_weight, slice_grad_.ptr<float>(),
             1, channels_, grid_guidance_, grid_height_, grid_width_,
-            num_images_, nullptr);
+            normalization > 0 ? normalization : num_images_, core::getCurrentCUDAStream(), periodic);
     }
 
     void BilateralGrid::optimizer_step() {
@@ -563,9 +554,9 @@ namespace lfs::training {
         last_step_[static_cast<size_t>(image_idx)] = step_;
     }
 
-    void BilateralGrid::step_image(int image_idx, float tv_weight) {
+    void BilateralGrid::step_image(int image_idx, float tv_weight, int normalization, bool periodic) {
         nvtxRangePush("bilateral_grid_tv_backward");
-        tv_backward(tv_weight, image_idx);
+        tv_backward(tv_weight, image_idx, normalization, periodic);
         nvtxRangePop();
 
         const auto mean_old = channel_mean_of_image(image_idx);
@@ -595,7 +586,7 @@ namespace lfs::training {
 
     void BilateralGrid::zero_grad() {
         LFS_CUDA_CHECK(cudaMemsetAsync(slice_grad_.ptr<float>(), 0,
-                                       slice_grad_.numel() * sizeof(float), nullptr));
+                                       slice_grad_.numel() * sizeof(float), core::getCurrentCUDAStream()));
     }
 
     void BilateralGrid::scheduler_step() {

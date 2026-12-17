@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "core/cuda/undistort/undistort.hpp"
 #include "core/export.hpp"
 #include "core/tensor.hpp"
 
@@ -51,7 +52,7 @@ namespace lfs::training::kernels::blob_seeding {
     };
 
     // The returned peaks and bitmap are views into the workspace, valid until its next use.
-    LFS_CUDA_API ViewPeaks detect_peaks(const lfs::core::Tensor& image, int view, DetectionWorkspace& workspace);
+    LFS_CUDA_API ViewPeaks detect_peaks(const lfs::core::Tensor& image, int view, DetectionWorkspace& workspace, const core::UndistortParams* lens = nullptr);
 
     // Averages factor x factor pixel blocks of a CUDA [C, H, W] uint8 or float32 image (C >= 3) into a
     // float32 [3, H / factor, W / factor] image in [0, 1], stored in workspace.rgb.

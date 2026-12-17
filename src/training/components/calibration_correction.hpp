@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-#include "core/camera_types.h"
+#include "core/cuda/undistort/undistort.hpp"
 #include "core/tensor.hpp"
 
 #include <functional>
@@ -40,7 +40,7 @@ namespace lfs::training {
         core::Tensor warp(int slot, float fx, float fy, int x, int y, const core::Tensor& photo,
                           const core::Tensor& render, core::Tensor& mask, core::Tensor& structure,
                           core::Tensor& edge, bool first_tile = true, const Composite* composite = nullptr,
-                          bool wrap = false);
+                          bool wrap = false, const core::UndistortParams* view = nullptr);
         // `gradient` is the loss gradient with respect to the render tile. With the decoupled appearance loss, `raw`
         // holds its contrast and structure part, taken with respect to the raw render. `margin` is the loss's valid
         // padding: pixels that close to the tile's edge have no loss term of their own and add no curvature.
@@ -69,6 +69,8 @@ namespace lfs::training {
             int width, height, x, y, w, h, side;
             float sx, sy;
             bool wrap = false;
+            core::UndistortParams view{};
+            float limit = 0;
         };
 
     private:
@@ -79,7 +81,7 @@ namespace lfs::training {
         core::Tensor sample_image(int slot, float sx, float sy, int x, int y, const core::Tensor& source,
                                   const core::Tensor& fallback, core::Tensor& mask, core::Tensor& structure,
                                   core::Tensor& edge, bool first_tile, const Composite* composite = nullptr,
-                                  bool wrap = false);
+                                  bool wrap = false, const core::UndistortParams* view = nullptr);
         Tile tile_{};
         int slot_ = 0;
         bool first_tile_ = true;

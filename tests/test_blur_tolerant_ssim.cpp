@@ -290,3 +290,12 @@ TEST(BlurTolerantSsim, MatchesReferenceValues) {
         EXPECT_NEAR(l1_norm(grad_raw), c.raw_l1, 1e-4 * c.raw_l1);
     }
 }
+
+TEST(BlurTolerantSsim, SharedAngularScaleChangesContinuously) {
+    const auto sigma = [](float side) { return parent_blur_sigma(side / (2.f * 1.110612515f)); };
+    EXPECT_EQ(sigma(800), 0.f);
+    EXPECT_NEAR(sigma(1199), sigma(1200), .003f);
+    EXPECT_NEAR(sigma(1200), sigma(1201), .003f);
+    EXPECT_NEAR(sigma(1500), .75f, 1.e-6f);
+    EXPECT_FLOAT_EQ(sigma(4000), 1.5f);
+}

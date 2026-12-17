@@ -79,8 +79,7 @@ namespace {
         }
     }
 
-    using ReferenceLauncher = void (*)(const float*, const float*, const float*, float*, float*,
-                                       int, int, int, int, int, const float*, cudaStream_t);
+    using ReferenceLauncher = decltype(&launch_bilateral_grid_slice_backward_reference);
 
     void compare_new_vs_reference(BilateralGrid& grid,
                                   const Tensor& image,
@@ -108,7 +107,7 @@ namespace {
                   grad_grid_ref.ptr<float>(),
                   grad_rgb_ref.ptr<float>(),
                   grid.grid_guidance(), grid.grid_height(), grid.grid_width(),
-                  h, w, grid.shared_offset().ptr<float>(), nullptr);
+                  h, w, grid.shared_offset().ptr<float>(), nullptr, {});
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
         expect_rel_near(new_grid, cpu_copy(grad_grid_ref), 1e-4f, ctx + " grad_grid", grid_abs_floor);
@@ -310,7 +309,7 @@ namespace {
         BilateralGridParameterization param;
         bool chw;
         Launcher launch;
-        Launcher reference;
+        ReferenceLauncher reference;
     };
 
     const BackwardVariant kVariants[] = {
@@ -380,7 +379,7 @@ namespace {
                     variant.reference(grid_cuda.ptr<float>(), image.ptr<float>(), gout.ptr<float>(),
                                       ref_grid.ptr<float>(), ref_rgb.ptr<float>(),
                                       grid.grid_guidance(), grid.grid_height(), grid.grid_width(),
-                                      size.h, size.w, grid.shared_offset().ptr<float>(), nullptr);
+                                      size.h, size.w, grid.shared_offset().ptr<float>(), nullptr, {});
                     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess) << ctx;
 
                     const RelError grid_err = relative_error(got_grid, cpu_copy(ref_grid));

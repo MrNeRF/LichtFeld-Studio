@@ -49,13 +49,19 @@ namespace lfs::core {
 
         using detail::source_position;
 
-        __device__ bool remap_tap(int& x, int& y, const int width, const int height, const bool panorama) {
+        __device__ bool remap_tap(int& x, int& y, bool& half, const int width, const int height, const bool panorama) {
+            half = false;
             if (x >= 0 && x < width && y >= 0 && y < height)
                 return true;
             if (!panorama)
                 return false;
             while (y < 0 || y >= height) {
                 y = y < 0 ? -1 - y : height - 1 - (y - height);
+                if (width % 2) {
+                    if (half)
+                        ++x;
+                    half = !half;
+                }
                 x += width / 2;
             }
             x %= width;
@@ -80,9 +86,10 @@ namespace lfs::core {
                 for (int dx = 0; dx < 2; ++dx) {
                     int x = x0 + dx;
                     int y = y0 + dy;
-                    if (!remap_tap(x, y, width, height, panorama))
+                    bool half;
+                    if (!remap_tap(x, y, half, width, height, panorama))
                         continue;
-                    const float sample = src[y * stride + x];
+                    const float sample = half ? .5f * (src[y * stride + x] + src[y * stride + (x + 1) % width]) : src[y * stride + x];
                     if (!isfinite(sample) || (positive_only && sample <= 0.0f))
                         continue;
                     const float wx = dx == 0 ? 1.0f - fx : fx;
@@ -98,8 +105,9 @@ namespace lfs::core {
             if (panorama) {
                 int x = static_cast<int>(floorf(sx + 0.5f));
                 int y = static_cast<int>(floorf(sy + 0.5f));
-                remap_tap(x, y, width, height, true);
-                return src[y * stride + x];
+                bool half;
+                remap_tap(x, y, half, width, height, true);
+                return half ? .5f * (src[y * stride + x] + src[y * stride + (x + 1) % width]) : src[y * stride + x];
             }
             const int nearest_x = min(max(static_cast<int>(floorf(sx + 0.5f)), 0), width - 1);
             const int nearest_y = min(max(static_cast<int>(floorf(sy + 0.5f)), 0), height - 1);
@@ -350,13 +358,17 @@ namespace lfs::core {
                     int y = base_y + j - 2;
                     const float weight = weights_x[i] * weights_y[j];
                     absolute_full += fabsf(weight);
-                    if (!remap_tap(x, y, width, height, panorama))
+                    bool half;
+                    if (!remap_tap(x, y, half, width, height, panorama))
                         continue;
                     signed_inside += weight;
                     absolute_inside += fabsf(weight);
                     const int index = y * width + x;
-                    for (int channel = 0; channel < channels; ++channel)
-                        weighted[channel] += __ldg(src + channel * plane + index) * weight;
+                    for (int channel = 0; channel < channels; ++channel) {
+                        const auto* data = src + channel * plane;
+                        const float sample = half ? .5f * (data[index] + data[y * width + (x + 1) % width]) : data[index];
+                        weighted[channel] += sample * weight;
+                    }
                 }
             }
 
@@ -397,6 +409,9 @@ namespace lfs::core {
                 float off_y, wy;
                 quadrature_node(qy_count, qy, off_y, wy);
                 const float pixel_y = static_cast<float>(oy) + off_y;
+                // Sum each row separately to bound rounding at polar pixels
+                // with thousands of quadrature nodes.
+                float row[4]{};
                 for (int qx = 0; qx < qx_count; ++qx) {
                     float off_x, wx;
                     quadrature_node(qx_count, qx, off_x, wx);
@@ -408,10 +423,11 @@ namespace lfs::core {
                     (void)lanczos3_sample(
                         src, params.src_width, params.src_height, channels,
                         source.x, source.y, sample, absolute_inside, absolute_full, panorama);
-                    const float qw = wx * wy;
                     for (int channel = 0; channel < channels; ++channel)
-                        result[channel] = fmaf(sample[channel], qw, result[channel]);
+                        row[channel] = fmaf(sample[channel], wx, row[channel]);
                 }
+                for (int channel = 0; channel < channels; ++channel)
+                    result[channel] = fmaf(row[channel], wy, result[channel]);
             }
 
             const int output_index = oy * params.dst_width + ox;

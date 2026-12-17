@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/camera.hpp"
+#include "core/camera_views.hpp"
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
 #include "core/cuda/undistort/undistort.hpp"
 #include "core/events.hpp"
@@ -344,6 +345,17 @@ TEST(MetricsEvaluatorTest, GpuQuantizationMatchesTensorExpressionBitwise) {
     for (std::size_t i = 0; i < values.size(); ++i)
         ASSERT_EQ(std::bit_cast<std::uint32_t>(quantized[i]), std::bit_cast<std::uint32_t>(expression[i]))
             << "value " << values[i];
+}
+
+TEST(GeomMetricHelpers, ParentFrameNormalAndDirectDepthAbsRel) {
+    const float rotation[] = {0, 0, 1, 0, 1, 0, -1, 0, 0};
+    const auto alpha = cpu_hw({.8f}, 1, 1);
+    const auto angle = mean_normal_angle_deg(cpu_chw({1, 0, 0}, 3, 1, 1), cpu_chw({0, 0, 1}, 3, 1, 1), alpha, rotation);
+    ASSERT_TRUE(angle);
+    EXPECT_FLOAT_EQ(*angle, 0);
+    const auto relative = median_depth_absrel(cpu_hw({8.f}, 1, 1), {{.5f, .5f, 10.f}});
+    ASSERT_TRUE(relative);
+    EXPECT_FLOAT_EQ(*relative, 0.2f);
 }
 
 TEST(GeomMetricHelpers, MatchingNormalsYieldZeroAngle) {
@@ -741,6 +753,50 @@ TEST(MetricsEvaluator, MaskReportSetsMatchSeparateEvaluations) {
 
 // The warped render is zero outside the undistorted frame; a bias averaged over the whole
 // image would be pulled toward -GT by those pixels instead of reporting the 2/255 offset.
+TEST(MetricsEvaluatorUndistort, AveragesPerPhotographOnceAcrossSplitViews) {
+    ensure_image_loader();
+    const auto tmp = std::filesystem::temp_directory_path() / "lfs_eval_source_pool";
+    auto params = make_eval_params(tmp / "out");
+    std::filesystem::create_directories(params.dataset.output_path);
+    params.optimization.undistort = true;
+    params.optimization.eval_space = lfs::core::param::EvalSpace::Distorted;
+    std::vector<std::shared_ptr<Camera>> views;
+    for (int i = 0; i < 2; ++i) {
+        const auto path = tmp / (std::to_string(i) + ".png");
+        const int h = 64 * (i + 1), w = 2 * h;
+        write_rgb_png(path, 128, 128, 128, h, w);
+        Camera photo(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 0, 0, 0, 0, Tensor{}, Tensor{},
+                     CameraModelType::EQUIRECTANGULAR, path.filename().string(), path, std::filesystem::path{}, w, h, i);
+        auto faces = lfs::core::make_camera_views(photo, lfs::core::plan_camera_views_default(photo), 10 + i * 6);
+        views.insert(views.end(), faces.begin(), faces.end());
+    }
+    auto dataset = std::make_shared<CameraDataset>(views, DatasetConfig{}, CameraDataset::Split::ALL);
+    lfs::training::EvaluationViewSource source;
+    int calls = 0;
+    source.render = [&](Camera& view, Camera& camera, float) -> lfs::Result<lfs::training::EvaluationRenderResult> {
+        ++calls;
+        lfs::training::EvaluationRenderResult result;
+        const float value = (view.photograph_uid() == 0 ? 138.f : 158.f) / 255.f;
+        result.output.image = Tensor::full({3, size_t(camera.image_height()), size_t(camera.image_width())}, value, Device::CUDA);
+        return result;
+    };
+    MetricsEvaluator evaluator(params);
+    const auto result = evaluator.evaluate_views(1, dataset, source, Tensor::zeros({3}, Device::CUDA));
+    ASSERT_TRUE(result.valid);
+    ASSERT_EQ(result.views.size(), 2u);
+    EXPECT_EQ(calls, 12);
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_EQ(result.views[i].width, 128 * (i + 1));
+        EXPECT_EQ(result.views[i].height, 64 * (i + 1));
+        EXPECT_FLOAT_EQ(result.views[i].evaluated_pixel_fraction, 1.f);
+    }
+    const float expected_psnr = 0.5f * (-10.f * std::log10(100.f / (255.f * 255.f)) +
+                                        -10.f * std::log10(900.f / (255.f * 255.f)));
+    EXPECT_NEAR(result.psnr, expected_psnr, 1.e-4f);
+    EXPECT_NEAR(result.ssim, 0.5f * (result.views[0].ssim.value() + result.views[1].ssim.value()), 1.e-6f);
+    std::filesystem::remove_all(tmp);
+}
+
 TEST(MetricsEvaluatorUndistort, BiasCountsOnlyEvaluatedPixels) {
     if (!torch::cuda::is_available()) {
         GTEST_SKIP() << "CUDA not available";
@@ -2415,6 +2471,8 @@ TEST(MetricsEvaluator, CalibrationCorrectionAddsAlignedScoresBesideThePlainOnes)
         EXPECT_EQ(with_alignment->psnr_aligned.has_value(), set == lfs::core::param::EvalPixelSet::Mask);
         EXPECT_EQ(with_alignment->ssim_aligned.has_value(), set == lfs::core::param::EvalPixelSet::Mask);
     }
+    ASSERT_TRUE(sets[1].sets[lfs::core::param::EvalPixelSet::Mask]);
+    EXPECT_FALSE(sets[1].sets[lfs::core::param::EvalPixelSet::Mask]->psnr_aligned);
     ASSERT_TRUE(sets[1].views[0].psnr_aligned);
     EXPECT_GT(*sets[1].views[0].psnr_aligned, *sets[1].views[0].psnr + 10.f);
     std::filesystem::remove_all(tmp);
