@@ -49,8 +49,15 @@ namespace lfs::io {
 
         // Overrides keyed by the source clip's first frame on the capture clock.
         std::vector<std::pair<size_t, CaptureDensityMode>> clip_density;
+        // Optional per-clip numeric parameter (every_n for EveryNth, target_fps for Fps),
+        // keyed by the same clip start frame; falls back to every_n / target_fps when omitted.
+        std::vector<std::pair<size_t, double>> clip_density_param;
 
         [[nodiscard]] bool operator==(const CaptureRange& other) const noexcept = default;
+
+        // Resolves the effective density mode and numeric parameter for a clip starting at `clip_start_frame`.
+        [[nodiscard]] std::pair<CaptureDensityMode, double> resolvedClipDensity(
+            size_t clip_start_frame) const noexcept;
 
         // Sorts, clamps to [in_time, effective_out], and merges overlapping/touching excluded spans.
         void normalize(double duration = -1.0);

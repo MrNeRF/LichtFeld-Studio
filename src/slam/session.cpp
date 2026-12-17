@@ -2623,6 +2623,8 @@ namespace lfs::slam {
                         size_t selected_frames = 0;
                         size_t density_clip_idx = std::numeric_limits<size_t>::max();
                         size_t density_kept_count = 0;
+                        bool density_has_kept_time = false;
+                        double density_last_kept_time = 0.0;
                         uint64_t applied_pause_ns = 0;
                         bool has_emitted_frame = false;
                         double last_emitted_global_t = 0.0;
@@ -2760,22 +2762,25 @@ namespace lfs::slam {
                                 if (density_clip_idx != clip_idx) {
                                     density_clip_idx = clip_idx;
                                     density_kept_count = 0;
+                                    density_has_kept_time = false;
+                                    density_last_kept_time = 0.0;
                                 }
-                                auto clip_density_mode = options.range.density;
-                                if (!options.range.clip_density.empty()) {
-                                    const auto it = std::ranges::find(
-                                        options.range.clip_density,
-                                        static_cast<size_t>(clip_start_frames[clip_idx]),
-                                        &std::pair<size_t, io::CaptureDensityMode>::first);
-                                    if (it != options.range.clip_density.end())
-                                        clip_density_mode = it->second;
-                                }
+                                const auto [clip_density_mode, clip_density_param] =
+                                    options.range.resolvedClipDensity(static_cast<size_t>(clip_start_frames[clip_idx]));
                                 const size_t kept_ordinal = density_kept_count++;
-                                if (clip_density_mode == io::CaptureDensityMode::EveryNth &&
-                                    options.range.every_n > 1 &&
-                                    (kept_ordinal % static_cast<size_t>(options.range.every_n)) != 0) {
-                                    continue;
+                                if (clip_density_mode == io::CaptureDensityMode::EveryNth) {
+                                    const size_t step = static_cast<size_t>(std::max(1LL, std::llround(clip_density_param)));
+                                    if (step > 1 && (kept_ordinal % step) != 0)
+                                        continue;
+                                } else if (clip_density_mode == io::CaptureDensityMode::Fps) {
+                                    const double min_dt = 1.0 / std::max(1e-3, clip_density_param);
+                                    if (density_has_kept_time &&
+                                        (queued.frame.timestamp - density_last_kept_time) < (min_dt - 1e-3)) {
+                                        continue;
+                                    }
                                 }
+                                density_has_kept_time = true;
+                                density_last_kept_time = queued.frame.timestamp;
                             }
                             if (options.capture_masks && options.capture_masks->hasExternalMasksForLens(0) &&
                                 queued.frame.rgb.is_valid() && queued.frame.rgb.ndim() >= 2) {

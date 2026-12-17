@@ -914,7 +914,8 @@ class SlamHandoffMixin:
         return names
 
     def _apply_range_to_cameras(self, names: list[str]) -> None:
-        kept = self.kept_set()
+        times = getattr(self, "frame_times", ()) or ()
+        rng = getattr(self, "capture_range", None)
         disabled = []
         for name in names:
             base = os.path.splitext(os.path.basename(name))[0]
@@ -929,7 +930,8 @@ class SlamHandoffMixin:
                     pair = int(base.split("_rig_", 1)[1].split("_")[0])
                 except (IndexError, ValueError):
                     pair = None
-            if pair is not None and 0 <= pair < self.frame_count and pair not in kept:
+            if (pair is not None and 0 <= pair < len(times)
+                    and rng is not None and not rng.is_time_kept(float(times[pair]), 0.05)):
                 try:
                     lf.set_camera_training_enabled(name, False)
                     disabled.append(name)

@@ -79,11 +79,26 @@
         <span class="cs-tsep" data-if="show_kept"></span>
         <span class="cs-tv cs-kept" data-if="show_kept" title="@tr:capture.range_kept">{{kept_text}} <span>@tr:video_extractor.frames_unit</span></span>
         <span class="cs-tsep" data-if="show_range"></span>
-        <label class="cs-tdim" for="cs-density" data-if="show_range">@tr:capture.range_density</label>
-        <select id="cs-density" class="control cs-density-select" data-if="show_range" data-value="range_density" data-attrif-disabled="!can_transport" title="@tr:capture.range_density">
+        <label class="cs-tdim" for="cs-density" data-if="show_range" data-attr-title="density_tooltip">@tr:capture.range_density</label>
+        <select id="cs-density" class="control cs-density-select" data-if="show_range" data-value="range_density" data-attrif-disabled="!can_transport" data-attr-title="density_tooltip">
           <option value="all">@tr:capture.density_all</option>
           <option value="every2">@tr:capture.density_every2</option>
+          <option value="every3">@tr:capture.density_every3</option>
+          <option value="every4">@tr:capture.density_every4</option>
+          <option value="every5">@tr:capture.density_every5</option>
+          <option value="every10">@tr:capture.density_every10</option>
+          <option value="dist_0_25" data-if="show_distance_density">@tr:capture.density_0_25m</option>
           <option value="distance" data-if="show_distance_density">@tr:capture.density_half_m</option>
+          <option value="dist_1" data-if="show_distance_density">@tr:capture.density_1m</option>
+          <option value="dist_2" data-if="show_distance_density">@tr:capture.density_2m</option>
+          <option value="dist_5" data-if="show_distance_density">@tr:capture.density_5m</option>
+          <option value="fps_0_25" data-if="show_fps_0_25">@tr:capture.density_fps_0_25</option>
+          <option value="fps_0_5" data-if="show_fps_0_5">@tr:capture.density_fps_0_5</option>
+          <option value="fps_1" data-if="show_fps_1">@tr:capture.density_fps_1</option>
+          <option value="fps_2" data-if="show_fps_2">@tr:capture.density_fps_2</option>
+          <option value="fps_5" data-if="show_fps_5">@tr:capture.density_fps_5</option>
+          <option value="fps_10" data-if="show_fps_10">@tr:capture.density_fps_10</option>
+          <option value="fps_15" data-if="show_fps_15">@tr:capture.density_fps_15</option>
         </select>
         <div class="cs-spacer cs-phase"><span class="cs-tv" data-if="scrub_mode && can_transport">{{capture_phase}}</span><span class="cs-phase-sub" data-if="match_mode">{{match_phase_sub}}</span></div>
         <div class="cs-stage-stepper" data-if="match_mode">
@@ -140,7 +155,21 @@
             <div id="cs-tex-sharp" class="cs-tex"></div>
           </div>
           <div class="cs-lane cs-lane-mask" data-if="show_mask_lane">
-            <span class="cs-gut cs-gut--review"><span class="cs-gut-title">@tr:capture.lane_mask</span><span class="cs-gut-sub" data-if="mask_detail != ''" title="@tr:capture.lane_mask_coverage">{{mask_detail}}</span></span>
+            <div class="cs-gut cs-gut--review cs-gut--mask" data-attr-title="mask_lane_hint">
+              <div class="cs-mask-gut-main">
+                <span class="cs-gut-title">@tr:capture.lane_mask</span>
+                <div class="cs-mask-gap-nav" data-if="mask_gap_count > 0">
+                  <button class="cs-mask-gap-btn" data-event-click="mask_prev_gap" data-attr-title="mask_prev_gap_label" data-attr-aria-label="mask_prev_gap_label"><img class="cs-mask-gap-icon cs-clip-arrow-back" src="../icon/dropdown-arrow.png"/></button>
+                  <span class="cs-mask-gap-count" data-event-click="mask_next_gap" data-attr-title="mask_next_gap_label">{{mask_gap_text}}</span>
+                  <button class="cs-mask-gap-btn" data-event-click="mask_next_gap" data-attr-title="mask_next_gap_label" data-attr-aria-label="mask_next_gap_label"><img class="cs-mask-gap-icon cs-clip-arrow-forward" src="../icon/dropdown-arrow.png"/></button>
+                </div>
+                <span class="cs-gut-sub cs-mask-ok" data-if="mask_gap_count == 0 && mask_detail != ''">{{mask_detail}}</span>
+              </div>
+              <div class="cs-mask-lens-col" data-if="show_film2">
+                <span class="cs-mask-lens-tag">@tr:capture.lane_lens1_short</span>
+                <span class="cs-mask-lens-tag">@tr:capture.lane_lens2_short</span>
+              </div>
+            </div>
             <div id="cs-tex-mask" class="cs-tex"></div>
           </div>
           <div class="cs-lane cs-lane-range" data-if="show_range">

@@ -16,6 +16,28 @@ PREVIEW_PX = 364
 ENGINE_CIRCLE_FRAC = 0.455
 
 
+def _capture_shortcut(action_name: str) -> str:
+    keymap = getattr(lf, "keymap", None)
+    if keymap is None:
+        return ""
+    try:
+        action = getattr(keymap.Action, action_name, None)
+        mode = getattr(keymap.ToolMode, "CAPTURE", None)
+        if action is None or mode is None:
+            return ""
+        return keymap.get_trigger_description(action, mode) or ""
+    except (AttributeError, RuntimeError, TypeError):
+        return ""
+
+
+def _tooltip_with_shortcut(key: str, action_name: str | None = None) -> str:
+    text = lf.ui.tr(key)
+    if not action_name:
+        return text
+    trigger = _capture_shortcut(action_name)
+    return f"{text} ({trigger})" if trigger else text
+
+
 def bind_mask_tools(model, state, *, available=lambda: True) -> None:
     for name, key in (
         ("find_people", "capture.find_people"),
@@ -27,9 +49,7 @@ def bind_mask_tools(model, state, *, available=lambda: True) -> None:
         ("set_tool_box", "capture.tool_box"),
         ("set_tool_box_hint", "capture.tool_box_hint"),
         ("set_tool_paint", "capture.mask_brush"),
-        ("set_tool_paint_hint", "capture.mask_brush_hint"),
         ("set_tool_erase", "capture.mask_erase"),
-        ("set_tool_erase_hint", "capture.mask_erase_hint"),
         ("apply_mask_range", "capture.mask_apply_range"),
         ("cancel_mask_range", "capture.mask_cancel_range"),
         ("remove_mask_box", "capture.remove_box"),
@@ -38,12 +58,20 @@ def bind_mask_tools(model, state, *, available=lambda: True) -> None:
         ("clear_paint", "capture.btn_clear"),
         ("clear_paint_hint", "capture.clear_paint_hint"),
         ("toggle_overlay", "capture.mask_overlay"),
-        ("toggle_overlay_hint", "capture.mask_overlay_hint"),
         ("circle_help", "capture.mask_lens_circle_hint"),
         ("rim_help", "capture.mask_rim_hint"),
         ("sam2_help", "capture.mask_sam2_hint"),
     ):
         model.bind_func(name + "_label", lambda key=key: lf.ui.tr(key))
+    for name, key, action_name in (
+        ("set_tool_paint_hint", "capture.mask_brush_hint", "CAPTURE_MASK_BRUSH"),
+        ("set_tool_erase_hint", "capture.mask_erase_hint", "CAPTURE_MASK_ERASE"),
+        ("toggle_overlay_hint", "capture.mask_overlay_hint", "CAPTURE_TOGGLE_MASK_OVERLAY"),
+    ):
+        model.bind_func(
+            name + "_label",
+            lambda key=key, action_name=action_name: _tooltip_with_shortcut(key, action_name),
+        )
     model.bind_func("show_mask_tools", lambda: available() and state().stage == 3 and state().timeline_mode == "mask")
     model.bind_func("mask_tools_ready", lambda: not state().loading and state().slam_phase == "ready")
     model.bind_func("can_find_people", lambda: state().can_find_people())

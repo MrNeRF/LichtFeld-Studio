@@ -1183,3 +1183,358 @@ def test_unchecking_sam2_preset_cancels_active_range_tracking():
     active_job.cancel.assert_called_once()
     assert studio._active_range_job is None
     assert studio.mask_presets["operator"] is False
+
+
+def test_capture_slam_fps_visibility_and_dynamic_max():
+    package = ModuleType("_capture_slam_fps_test")
+    package.__path__ = [str(Path(__file__).resolve().parents[2] / "src/python/lfs_plugins")]
+    fake_lf = SimpleNamespace(ui=SimpleNamespace(request_redraw=lambda: None, tr=lambda key: key))
+    with patch.dict(sys.modules, {package.__name__: package, "lichtfeld": fake_lf}):
+        ctrl_mod = importlib.import_module(f"{package.__name__}.capture.controller")
+
+    studio = ctrl_mod.CaptureController.__new__(ctrl_mod.CaptureController)
+    studio.clips = []
+    studio.report = {}
+    studio.slam_fps = 30.0
+    studio.touch = Mock()
+
+    # Unknown FPS falls back to engine cap 60 fps.
+    assert studio.slam_fps_max() == 60.0
+
+    # 23.976 fps clip caps slider at 24 fps.
+    studio.clips = [{"fps": 24000 / 1001}]
+    assert studio.slam_fps_max() == 24.0
+    studio.set_slam_fps(50.0)
+    assert studio.slam_fps == 24.0
+
+    # Multi-clip takes highest clip fps, capped at 60 fps for high-speed video.
+    studio.clips = [{"fps": 29.97}, {"fps": 50.0}]
+    assert studio.slam_fps_max() == 50.0
+    studio.set_slam_fps(50.0)
+    assert studio.slam_fps == 50.0
+
+    studio.clips = [{"fps": 120.0}]
+    assert studio.slam_fps_max() == 60.0
+    studio.set_slam_fps(120.0)
+    assert studio.slam_fps == 60.0
+
+    # Fallback to report.video_tracks average_frame_rate when clips has no fps.
+    studio.clips = [{}]
+    studio.report = {"video_tracks": [{"average_frame_rate": [30000, 1001]}]}
+    assert studio.slam_fps_max() == 30.0
+
+
+def test_capture_mask_tooltips_insert_dynamic_keymap_shortcuts():
+    package = ModuleType("_capture_mask_shortcut_test")
+    package.__path__ = [str(Path(__file__).resolve().parents[2] / "src/python/lfs_plugins")]
+    bindings = {"CAPTURE_MASK_BRUSH": "Alt+B", "CAPTURE_MASK_ERASE": "", "CAPTURE_TOGGLE_MASK_OVERLAY": "Ctrl+M"}
+    fake_action = SimpleNamespace(
+        CAPTURE_MASK_BRUSH="CAPTURE_MASK_BRUSH",
+        CAPTURE_MASK_ERASE="CAPTURE_MASK_ERASE",
+        CAPTURE_TOGGLE_MASK_OVERLAY="CAPTURE_TOGGLE_MASK_OVERLAY",
+    )
+    fake_lf = SimpleNamespace(
+        ui=SimpleNamespace(tr=lambda key: key),
+        keymap=SimpleNamespace(
+            Action=fake_action,
+            ToolMode=SimpleNamespace(CAPTURE="CAPTURE"),
+            get_trigger_description=lambda action, mode: bindings.get(action, "") if mode == "CAPTURE" else "",
+        ),
+    )
+    with patch.dict(sys.modules, {package.__name__: package, "lichtfeld": fake_lf}):
+        masks_mod = importlib.import_module(f"{package.__name__}.capture.masks")
+
+    assert masks_mod._tooltip_with_shortcut("capture.mask_brush_hint", "CAPTURE_MASK_BRUSH") == "capture.mask_brush_hint (Alt+B)"
+    assert masks_mod._tooltip_with_shortcut("capture.mask_erase_hint", "CAPTURE_MASK_ERASE") == "capture.mask_erase_hint"
+    assert masks_mod._tooltip_with_shortcut("capture.mask_overlay_hint", "CAPTURE_TOGGLE_MASK_OVERLAY") == "capture.mask_overlay_hint (Ctrl+M)"
+
+
+def test_capture_mask_lane_worst_case_binning_per_lens_and_white_edit_ticks():
+    package = ModuleType("_capture_mask_lane_test")
+    package.__path__ = [str(Path(__file__).resolve().parents[2] / "src/python/lfs_plugins")]
+    fake_lf = SimpleNamespace(
+        ui=SimpleNamespace(request_redraw=lambda: None, tr=lambda key: key),
+        capture=SimpleNamespace(mask_any_nonzero=lambda m: bool(m)),
+    )
+    with patch.dict(sys.modules, {package.__name__: package, "lichtfeld": fake_lf}):
+        lanes_mod = importlib.import_module(f"{package.__name__}.capture.lanes")
+
+    palette = {
+        "primary": (0.2, 0.5, 1.0),
+        "primary_dim": (0.1, 0.3, 0.6),
+        "warning": (0.95, 0.72, 0.15),
+        "success": (0.20, 0.78, 0.45),
+        "error": (0.95, 0.25, 0.22),
+        "text": (0.95, 0.96, 0.98),
+        "text_dim": (0.55, 0.58, 0.62),
+        "border": (0.30, 0.33, 0.38),
+    }
+    renderer = lanes_mod.LaneRenderer(palette)
+
+    # 15-minute (900s) dual-lens capture at 10 Hz (9000 frames) rendered into 300x44 px.
+    # Each pixel column spans 30 frames (3.0s).
+    times = [i * 0.1 for i in range(9000)]
+    cov_l0 = [{"frame": i, "time_s": times[i], "found": True} for i in range(9000)]
+    cov_l1 = [{"frame": i, "time_s": times[i], "found": True} for i in range(9000)]
+    # Drop a single frame on L1 at t = 450.0s (column x = 150) inside a dense green neighborhood.
+    cov_l1[4500]["found"] = False
+
+    studio = SimpleNamespace(
+        stage=3,
+        duration=900.0,
+        range_in=0.0,
+        range_out=900.0,
+        excluded=[],
+        lens_count=2,
+        frame_times=times,
+        has_static_paint=lambda: False,
+        has_static_paint_for_lens=lambda _lens: False,
+        per_frame_masked_keys=lambda: set(),
+        # Manual edit / seed on L0 at t = 150.0s (column x = 50): must render white, NEVER red.
+        per_frame_mask_keys=lambda: {(0, 1500)},
+    )
+    w, h = 300, 44
+    buf = renderer.mask_lane_bytes(studio, w, h, (0.0, 900.0), {0: cov_l0, 1: cov_l1})
+
+    def px(x: int, y: int) -> tuple[int, int, int]:
+        off = (y * w + x) * 4
+        return (buf[off], buf[off + 1], buf[off + 2])
+
+    # Top half (L0) at x=150 is calm green (not red); bottom half (L1) at x=150 is bright error red!
+    top_150 = px(150, 11)
+    bot_150 = px(150, 33)
+    assert top_150[1] > top_150[0] + 40, f"expected green on L0 at x=150, got {top_150}"
+    assert bot_150 == renderer.error, f"expected red missing-mask break on L1 at x=150, got {bot_150}"
+
+    # Manual edit tick on L0 at x=50 is crisp bright white (text), NEVER error red.
+    edit_px = px(50, 11)
+    assert edit_px[0] > 210 and edit_px[1] > 210 and edit_px[2] > 210, f"expected white edit tick, got {edit_px}"
+    assert edit_px != renderer.error
+
+    # Manually fixing frame 4500 on L1 clears the red missing-mask gap!
+    studio.per_frame_masked_keys = lambda: {(1, 4500)}
+    buf_fixed = renderer.mask_lane_bytes(studio, w, h, (0.0, 900.0), {0: cov_l0, 1: cov_l1})
+    off = (33 * w + 150) * 4
+    fixed_px = (buf_fixed[off], buf_fixed[off + 1], buf_fixed[off + 2])
+    assert fixed_px != renderer.error
+    assert fixed_px[1] > fixed_px[0] + 40
+
+
+def test_capture_mask_gap_navigation_and_hover_chip_text():
+    package = ModuleType("_capture_mask_gap_test")
+    package.__path__ = [str(Path(__file__).resolve().parents[2] / "src/python/lfs_plugins")]
+    translations = {
+        "capture.mask_status_masked": "Masked",
+        "capture.mask_status_missing": "Missing mask",
+        "capture.mask_status_none": "Not masked",
+        "capture.mask_status_edited": "Edited",
+        "capture.lane_lens1_short": "L1",
+        "capture.lane_lens2_short": "L2",
+    }
+    fake_lf = SimpleNamespace(
+        ui=SimpleNamespace(
+            request_redraw=lambda: None,
+            tr=lambda key: translations.get(key, key),
+            PanelSpace=SimpleNamespace(
+                SIDE_PANEL="SIDE_PANEL",
+                BOTTOM_DOCK="BOTTOM_DOCK",
+                FLOATING="FLOATING",
+                MAIN_PANEL_TAB="MAIN_PANEL_TAB",
+                SCENE_HEADER="SCENE_HEADER",
+                STATUS_BAR="STATUS_BAR",
+                VIEWPORT_OVERLAY="VIEWPORT_OVERLAY",
+            ),
+            PanelOption=SimpleNamespace(DEFAULT_CLOSED="DEFAULT_CLOSED", HIDE_HEADER="HIDE_HEADER", SELF_MANAGED="SELF_MANAGED"),
+            PanelHeightMode=SimpleNamespace(FILL="FILL", CONTENT="CONTENT"),
+        ),
+        capture=SimpleNamespace(mask_any_nonzero=lambda m: bool(m)),
+    )
+    with patch.dict(sys.modules, {package.__name__: package, "lichtfeld": fake_lf}):
+        ctrl_mod = importlib.import_module(f"{package.__name__}.capture.controller")
+        tp_mod = importlib.import_module(f"{package.__name__}.capture.timeline_panel")
+
+    studio = ctrl_mod.CaptureController.__new__(ctrl_mod.CaptureController)
+    studio.source = object()
+    studio.clips = []
+    studio.frame = 0
+    studio.playhead = 0.0
+    studio.lens_count = 2
+    studio.duration = 20.0
+    studio.frame_times = [float(i) for i in range(21)]
+    studio.mask_presets = {"operator": True}
+    studio.sam_clip_enabled = {}
+    studio.static_paint = [None, None]
+    studio.clip_paint = {}
+    studio.frame_add = {}
+    studio.frame_erase = {(0, 2): True}
+    studio.sam_single = {}
+    studio.sam_points = {(1, 15): [(0.5, 0.5, True)]}
+    studio.sam_boxes = {}
+    studio._active_range_job = None
+    studio.lanes_rev = 1
+    studio.range_rev = 1
+    studio.timeline_mode = "mask"
+    studio.mask_review_span = lambda _index=None: (0, 21)
+
+    cov_l0 = [{"frame": i, "time_s": float(i), "found": i not in (5, 6, 12)} for i in range(21)]
+    cov_l1 = [{"frame": i, "time_s": float(i), "found": i not in (6, 7, 18)} for i in range(21)]
+    studio.mask_range_jobs = {
+        (0, 0): SimpleNamespace(coverage=lambda: cov_l0, mask_count=lambda: 18),
+        (0, 1): SimpleNamespace(coverage=lambda: cov_l1, mask_count=lambda: 18),
+    }
+
+    # Overlapping L0 (5..6) and L1 (6..7) merge into one gap at 5.0; distinct gaps at 12.0 and 18.0.
+    assert studio.mask_gap_times() == [5.0, 12.0, 18.0]
+    assert (0, 2) in studio.per_frame_mask_keys()
+    assert (1, 15) in studio.per_frame_mask_keys()
+
+    studio.playhead = 0.0
+    assert studio.next_mask_gap_time(+1) == 5.0
+    studio.playhead = 5.0
+    assert studio.next_mask_gap_time(+1) == 12.0
+    studio.playhead = 18.0
+    assert studio.next_mask_gap_time(+1) == 5.0  # wraps cleanly
+    assert studio.next_mask_gap_time(-1) == 12.0
+    studio.playhead = 5.0
+    assert studio.next_mask_gap_time(-1) == 18.0  # wraps backward cleanly
+
+    panel = tp_mod.CaptureTimelinePanel()
+    text_gap, alert_gap = panel._mask_hover_text(studio, 5.0, half_window_s=0.1)
+    assert alert_gap is True
+    assert "L1: Missing mask" in text_gap and "L2: Masked" in text_gap
+
+    text_edit, alert_edit = panel._mask_hover_text(studio, 2.0, half_window_s=0.1)
+    assert alert_edit is False
+    assert "L1: Masked (Edited)" in text_edit and "L2: Masked" in text_edit
+
+
+def test_capture_frame_density_presets_per_clip_and_source_filtering(capture_timeline):
+    modes = SimpleNamespace(ALL=0, EVERY_NTH=1, BY_DISTANCE=2, FPS=3, SHARPEST_IN_WINDOW=4)
+
+    class _FakeRange:
+        def __init__(self):
+            self.in_time = 0.0
+            self.out_time = 912.0
+            self.excluded_spans = []
+            self.density = modes.ALL
+            self.clip_density = []
+            self.clip_density_param = []
+            self.every_n = 1
+            self.min_distance_m = 0.5
+            self.min_angle_deg = 15.0
+            self.target_fps = 2.0
+
+        def normalize(self, _dur):
+            pass
+
+    module = capture_timeline.controller_mod
+    module.lf.capture = SimpleNamespace(CaptureDensityMode=modes, CaptureRange=_FakeRange)
+
+    # 1) Single-source LiDAR MCAP at 2.0 Hz with odometry
+    studio = module.CaptureController.__new__(module.CaptureController)
+    studio.loading = False
+    studio.source = object()
+    studio.source_kind = "lidar_rig_mcap"
+    studio.clips = []
+    studio.density = "all"
+    studio.duration = 912.0
+    studio.frame_times = [i * 0.5 for i in range(1825)]
+    studio.odometry = {"times_s": [0.0, 1.0, 2.0]}
+    studio.capture_range = _FakeRange()
+    studio.range_rev = 0
+    studio.lanes_rev = 0
+    studio.touch = Mock()
+
+    assert studio.source_capture_fps() == pytest.approx(2.0, rel=1e-3)
+    assert studio.show_fps_density_option("fps_0_25", 0.25) is True
+    assert studio.show_fps_density_option("fps_0_5", 0.5) is True
+    assert studio.show_fps_density_option("fps_1", 1.0) is True
+    assert studio.show_fps_density_option("fps_2", 2.0) is False
+    assert studio.show_fps_density_option("fps_10", 10.0) is False
+
+    studio.set_density("every5")
+    assert studio.capture_range.density == modes.EVERY_NTH
+    assert studio.capture_range.every_n == 5
+    assert studio.active_density == "every5"
+
+    studio.set_density("dist_2")
+    assert studio.capture_range.density == modes.BY_DISTANCE
+    assert studio.capture_range.min_distance_m == pytest.approx(2.0)
+    assert studio.active_density == "dist_2"
+
+    studio.set_density("fps_0_5")
+    assert studio.capture_range.density == modes.FPS
+    assert studio.capture_range.target_fps == pytest.approx(0.5)
+    assert studio.active_density == "fps_0_5"
+
+    # 2) Image folder hides FPS options
+    studio.source_kind = "image_folder"
+    studio.set_density("all")
+    assert studio.source_capture_fps() == 0.0
+    assert studio.show_fps_density_option("fps_0_25", 0.25) is False
+
+    # 3) Multi-clip video stores per-clip mode AND param independently
+    studio.source_kind = "video"
+    studio.odometry = None
+    studio.clips = [
+        {"start_frame": 0, "fps": 30.0},
+        {"start_frame": 900, "fps": 30.0},
+    ]
+    active_idx = [0]
+    studio.active_clip_index = lambda: active_idx[0]
+    studio.capture_range = _FakeRange()
+
+    assert studio.show_fps_density_option("fps_15", 15.0) is True
+    studio.set_density("every4")
+    assert studio.active_density == "every4"
+    assert studio.capture_range.clip_density == [(0, modes.EVERY_NTH)]
+    assert studio.capture_range.clip_density_param == [(0, 4.0)]
+
+    active_idx[0] = 1
+    assert studio.active_density == "all"
+    studio.set_density("fps_5")
+    assert studio.active_density == "fps_5"
+    assert studio.capture_range.clip_density == [(0, modes.EVERY_NTH), (900, modes.FPS)]
+    assert studio.capture_range.clip_density_param == [(0, 4.0), (900, 5.0)]
+    copied = studio._copy_capture_range()
+    assert copied.clip_density_param == [(0, 4.0), (900, 5.0)]
+
+    # ByDistance is rejected for video clips without odometry
+    studio.set_density("dist_1")
+    assert studio.active_density == "fps_5"
+
+    # Source-aware localized tooltips
+    capture_timeline.controller_mod.get = lambda: studio
+    studio.source_kind = "lidar_rig_mcap"
+    assert "LiDAR" in capture_timeline.CaptureTimelinePanel._density_tooltip()
+    studio.source_kind = "video"
+    assert "visual SLAM" in capture_timeline.CaptureTimelinePanel._density_tooltip()
+    studio.source_kind = "image_folder"
+    assert "images" in capture_timeline.CaptureTimelinePanel._density_tooltip()
+
+
+def test_capture_handoff_range_filter_does_not_double_thin_density(capture_timeline):
+    module = capture_timeline.controller_mod
+    disabled_calls = []
+    module.lf.set_camera_training_enabled = lambda name, enabled: disabled_calls.append((name, enabled))
+
+    studio = module.CaptureController.__new__(module.CaptureController)
+    studio.frame_count = 6
+    studio.frame_times = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+    # Simulate a trimmed range [1.0, 4.0] with ByDistance where preview odometry picked {2, 4}
+    # while live IESKF SLAM kept {1, 3} (both inside [1.0, 4.0]) plus one out-of-range camera {5}.
+    studio.kept_set = lambda: {2, 4}
+    studio.capture_range = SimpleNamespace(
+        is_time_kept=lambda t, tol=0.0: 1.0 - tol <= t <= 4.0 + tol,
+    )
+    studio.handoff_counts = {}
+    studio.touch = Mock()
+
+    studio._apply_range_to_cameras([
+        "rig_000000000001_lens1.jpg",
+        "rig_000000000003_lens1.jpg",
+        "rig_000000000005_lens1.jpg",
+    ])
+    # Only the genuinely out-of-range camera (pair 5, t=5.0s) is disabled; pairs 1 & 3 are NOT double-thinned!
+    assert studio.disabled_cameras == ["rig_000000000005_lens1.jpg"]
+    assert disabled_calls == [("rig_000000000005_lens1.jpg", False)]

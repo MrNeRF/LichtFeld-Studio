@@ -30,7 +30,7 @@ body.docked-panel #content-wrap { padding: 0 16dp; overflow: hidden; height: 100
 .cs-tk { font-size: 10dp; }
 .cs-tv { font-size: 11dp; }
 .cs-kept { font-weight: 600; }
-.cs-density-select { width: 120dp; height: 20dp; flex: 0 1 auto; }
+.cs-density-select { width: 132dp; height: 20dp; flex: 0 1 auto; }
 .cs-tdim { font-size: 10.5dp; flex: 0 0 auto; white-space: nowrap; }
 .cs-time, .cs-tk, .cs-tv, .cs-tbtn, .cs-state, .cs-state-dot, .cs-tsep, .cs-suggest-chip { flex-shrink: 0; }
 .cs-state { font-size: 12dp; font-weight: 600; }
@@ -48,8 +48,10 @@ body.docked-panel #content-wrap { padding: 0 16dp; overflow: hidden; height: 100
 .cs-axis-rule { position: absolute; z-index: 2; left: 0; right: 0; bottom: 0; height: 1dp; pointer-events: none; }
 .cs-track-overlay { position: absolute; left: 118dp; right: 0; top: 0; bottom: 0; }
 .cs-lane-film { flex: 3 1 16dp; min-height: 10dp; max-height: 72dp; }
-.cs-lane-motion, .cs-lane-sharp, .cs-lane-mask, .cs-lane-range { flex: 1 1 28dp; min-height: 13dp; }
-.cs-dock--short .cs-lane-mask, .cs-dock--short .cs-lane-range { flex-basis: 13dp; }
+.cs-lane-motion, .cs-lane-sharp, .cs-lane-range { flex: 1 1 28dp; min-height: 13dp; }
+.cs-lane-mask { flex: 1 1 42dp; min-height: 24dp; max-height: 48dp; }
+.cs-dock--short .cs-lane-mask { flex: 0 0 16dp; min-height: 13dp; max-height: 18dp; }
+.cs-dock--short .cs-lane-range { flex-basis: 13dp; }
 .cs-playhead { position: absolute; z-index: 3; top: -3dp; bottom: 0; width: 2dp; left: 0; margin-left: -1dp; }
 .cs-playhead-cap { position: absolute; left: -4dp; top: 0; width: 10dp; height: 6dp; }
 .cs-hit { position: absolute; z-index: 4; left: 0; right: 0; top: 0; bottom: 0; cursor: pointer; }
@@ -87,6 +89,15 @@ body.docked-panel #content-wrap { padding: 0 16dp; overflow: hidden; height: 100
 .cs-gut { display: block; flex: 0 0 118dp; width: 118dp; box-sizing: border-box; padding: 3dp 8dp 2dp 10dp; overflow: hidden; }
 .cs-gut-title, .cs-gut-val, .cs-gut-sub { display: block; white-space: nowrap; overflow: hidden; }
 .cs-gut--review { display: flex; flex-direction: column; justify-content: center; padding-top: 0; padding-bottom: 0; }
+.cs-gut--mask { flex-direction: row; align-items: stretch; justify-content: space-between; padding: 0 4dp 0 8dp; gap: 3dp; }
+.cs-mask-gut-main { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; justify-content: center; gap: 2dp; }
+.cs-mask-gap-nav { display: flex; flex-direction: row; align-items: center; align-self: flex-start; height: 16dp; max-width: 100%; border-width: 1dp; padding: 0 2dp; gap: 1dp; box-sizing: border-box; }
+.cs-mask-gap-btn { display: flex; align-items: center; justify-content: center; width: 12dp; height: 14dp; padding: 0; border-width: 0; cursor: pointer; flex-shrink: 0; }
+.cs-mask-gap-icon { width: 7dp; height: 7dp; }
+.cs-mask-gap-count { font-size: 9.5dp; font-weight: 600; line-height: 14dp; padding: 0 2dp; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+.cs-mask-lens-col { display: flex; flex-direction: column; justify-content: space-around; align-items: flex-end; flex: 0 0 18dp; width: 18dp; height: 100%; padding: 2dp 2dp 2dp 0; box-sizing: border-box; }
+.cs-mask-lens-tag { display: block; font-size: 9.5dp; font-weight: 600; line-height: 11dp; white-space: nowrap; }
+.cs-dock--short .cs-mask-gap-nav, .cs-dock--short .cs-mask-lens-col { display: none; }
 .cs-dock--compact .cs-gut-sub { display: none; }
 .cs-gut-title { font-size: 11dp; font-weight: 600; line-height: 13dp; }
 .cs-gut-val { font-size: 14.5dp; font-weight: 600; line-height: 17dp; }

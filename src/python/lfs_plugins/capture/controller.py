@@ -1194,6 +1194,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 self.odometry = odo
                 self.resolved_slam_path = resolved
                 self.report = rep
+                self.slam_fps = min(30.0, self.slam_fps_max())
                 self.capture_range = capture_range
                 self.suggestion = suggestion
                 self.mask_presets = self._default_mask_presets(self.is_fisheye)
@@ -1632,44 +1633,185 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self._sync_range_fields()
         self.touch()
 
+    DENSITY_PRESETS: dict[str, tuple[str, float]] = {
+        "all": ("all", 0.0),
+        "every2": ("every_nth", 2.0),
+        "every3": ("every_nth", 3.0),
+        "every4": ("every_nth", 4.0),
+        "every5": ("every_nth", 5.0),
+        "every10": ("every_nth", 10.0),
+        "dist_0_25": ("by_distance", 0.25),
+        "distance": ("by_distance", 0.5),
+        "dist_1": ("by_distance", 1.0),
+        "dist_2": ("by_distance", 2.0),
+        "dist_5": ("by_distance", 5.0),
+        "fps_0_25": ("fps", 0.25),
+        "fps_0_5": ("fps", 0.5),
+        "fps_1": ("fps", 1.0),
+        "fps_2": ("fps", 2.0),
+        "fps_5": ("fps", 5.0),
+        "fps_10": ("fps", 10.0),
+        "fps_15": ("fps", 15.0),
+    }
+    DENSITY_FPS_OPTIONS: tuple[tuple[str, float], ...] = (
+        ("fps_0_25", 0.25),
+        ("fps_0_5", 0.5),
+        ("fps_1", 1.0),
+        ("fps_2", 2.0),
+        ("fps_5", 5.0),
+        ("fps_10", 10.0),
+        ("fps_15", 15.0),
+    )
+
+    @classmethod
+    def _density_key_from_mode(cls, mode, param: float) -> str:
+        modes = lf.capture.CaptureDensityMode
+        if mode == modes.EVERY_NTH:
+            n = max(1, int(round(float(param))))
+            candidates = [(k, v) for k, (kind, v) in cls.DENSITY_PRESETS.items() if kind == "every_nth"]
+            return min(candidates, key=lambda item: abs(item[1] - n))[0]
+        if mode == modes.BY_DISTANCE:
+            d = max(1e-3, float(param))
+            candidates = [(k, v) for k, (kind, v) in cls.DENSITY_PRESETS.items() if kind == "by_distance"]
+            return min(candidates, key=lambda item: abs(item[1] - d))[0]
+        if mode == modes.FPS:
+            fps = max(1e-3, float(param))
+            candidates = [(k, v) for k, (kind, v) in cls.DENSITY_PRESETS.items() if kind == "fps"]
+            return min(candidates, key=lambda item: abs(item[1] - fps))[0]
+        return "all"
+
     @property
     def active_density(self) -> str:
         if not self.clips:
             return self.density
         first = int(self.clips[self.active_clip_index()]["start_frame"])
-        return "every2" if any(start == first for start, _ in self.capture_range.clip_density) else "all"
+        mode_map = dict(getattr(self.capture_range, "clip_density", ()) or ())
+        if first not in mode_map:
+            return "all"
+        mode = mode_map[first]
+        param_map = dict(getattr(self.capture_range, "clip_density_param", ()) or ())
+        modes = lf.capture.CaptureDensityMode
+        if first in param_map:
+            param = float(param_map[first])
+        elif mode == modes.EVERY_NTH:
+            param = float(getattr(self.capture_range, "every_n", 2) or 2)
+        elif mode == modes.FPS:
+            param = float(getattr(self.capture_range, "target_fps", 2.0) or 2.0)
+        else:
+            param = 0.0
+        return self._density_key_from_mode(mode, param)
 
     def set_density(self, mode: str) -> None:
         if self.loading or self.source is None:
             return
-        modes = lf.capture.CaptureDensityMode
-        if mode not in ("all", "every2") and not (
-            mode == "distance" and self.odometry and self.odometry.get("times_s")
-        ):
+        spec = self.DENSITY_PRESETS.get(mode)
+        if spec is None:
             return
+        kind, param = spec
+        modes = lf.capture.CaptureDensityMode
+        if kind == "by_distance" and (self.clips or not (self.odometry and self.odometry.get("times_s"))):
+            return
+        mode_enum = {
+            "all": modes.ALL,
+            "every_nth": modes.EVERY_NTH,
+            "by_distance": modes.BY_DISTANCE,
+            "fps": modes.FPS,
+        }[kind]
         if self.clips:
-            if mode == "distance":
-                return
             first = int(self.clips[self.active_clip_index()]["start_frame"])
             overrides = {start: density for start, density in self.capture_range.clip_density if start != first}
-            if mode == "every2":
-                overrides[first] = modes.EVERY_NTH
+            param_overrides = {
+                start: val
+                for start, val in (getattr(self.capture_range, "clip_density_param", ()) or ())
+                if start != first
+            }
+            if kind != "all":
+                overrides[first] = mode_enum
+                param_overrides[first] = float(param)
             self.density = "all"
             self.capture_range.density = modes.ALL
-            self.capture_range.every_n = 2
+            if kind == "every_nth":
+                self.capture_range.every_n = max(1, int(round(param)))
+            elif kind == "fps":
+                self.capture_range.target_fps = max(1e-3, float(param))
             self.capture_range.clip_density = sorted(overrides.items())
+            if hasattr(self.capture_range, "clip_density_param"):
+                self.capture_range.clip_density_param = sorted(param_overrides.items())
         else:
             self.density = mode
-            self.capture_range.density = {
-                "all": modes.ALL, "every2": modes.EVERY_NTH, "distance": modes.BY_DISTANCE,
-            }[mode]
-            self.capture_range.every_n = 2
-            self.capture_range.min_distance_m = 0.5
+            self.capture_range.density = mode_enum
+            if kind == "every_nth":
+                self.capture_range.every_n = max(1, int(round(param)))
+            elif kind == "by_distance":
+                self.capture_range.min_distance_m = max(1e-3, float(param))
+            elif kind == "fps":
+                self.capture_range.target_fps = max(1e-3, float(param))
+            else:
+                self.capture_range.every_n = 1
         self._sync_range_fields()
         self.touch()
 
+    def source_capture_fps(self) -> float:
+        if getattr(self, "source_kind", "") == "image_folder":
+            return 0.0
+        clips = getattr(self, "clips", ()) or ()
+        if clips:
+            idx = self.active_clip_index()
+            if 0 <= idx < len(clips):
+                try:
+                    val = float(clips[idx].get("fps", 0.0) or 0.0)
+                    if math.isfinite(val) and val > 0.0:
+                        return val
+                except (TypeError, ValueError):
+                    pass
+            fps = self.source_video_fps()
+            if fps > 0.0:
+                return fps
+        times = getattr(self, "frame_times", ()) or ()
+        if len(times) >= 2:
+            span = float(times[-1]) - float(times[0])
+            if math.isfinite(span) and span > 1e-6:
+                return float(len(times) - 1) / span
+        return 0.0
+
+    def show_fps_density_option(self, key: str, rate: float) -> bool:
+        if self.active_density == key:
+            return True
+        return self.source_capture_fps() > float(rate) * 1.05
+
+    SLAM_FPS_CAP: float = 60.0
+
+    def source_video_fps(self) -> float:
+        best = 0.0
+        for clip in getattr(self, "clips", ()) or ():
+            try:
+                val = float(clip.get("fps", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                val = 0.0
+            if math.isfinite(val) and val > best:
+                best = val
+        if best <= 0.0:
+            for track in (getattr(self, "report", None) or {}).get("video_tracks", ()) or ():
+                rate = track.get("average_frame_rate") if isinstance(track, dict) else None
+                if isinstance(rate, (list, tuple)) and len(rate) == 2:
+                    try:
+                        num, den = float(rate[0]), float(rate[1])
+                        if den > 0.0 and num > 0.0:
+                            val = num / den
+                            if math.isfinite(val) and val > best:
+                                best = val
+                    except (TypeError, ValueError):
+                        pass
+        return best
+
+    def slam_fps_max(self) -> float:
+        raw = self.source_video_fps()
+        if raw > 0.0:
+            return float(max(1.0, min(self.SLAM_FPS_CAP, round(raw))))
+        return self.SLAM_FPS_CAP
+
     def set_slam_fps(self, fps: float) -> None:
-        clamped = float(max(1.0, min(60.0, round(float(fps)))))
+        clamped = float(max(1.0, min(self.slam_fps_max(), round(float(fps)))))
         if abs(clamped - self.slam_fps) < 1e-6:
             return
         self.slam_fps = clamped
@@ -1873,6 +2015,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         rng.excluded_spans = list(self.capture_range.excluded_spans)
         rng.density = self.capture_range.density
         rng.clip_density = list(self.capture_range.clip_density)
+        if hasattr(rng, "clip_density_param") and hasattr(self.capture_range, "clip_density_param"):
+            rng.clip_density_param = list(self.capture_range.clip_density_param)
         rng.every_n = self.capture_range.every_n
         rng.min_distance_m = self.capture_range.min_distance_m
         rng.min_angle_deg = self.capture_range.min_angle_deg
@@ -1952,6 +2096,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def has_static_paint(self) -> bool:
         return any(mk.any_nonzero(p) for p in self._static_paint_for(self.frame))
 
+    def has_static_paint_for_lens(self, lens: int) -> bool:
+        paint = self._static_paint_for(self.frame)
+        return 0 <= lens < len(paint) and mk.any_nonzero(paint[lens])
+
     def has_frame_paint(self) -> bool:
         return any(mk.any_nonzero(m) for m in self.frame_add.values()) or any(
             mk.any_nonzero(m) for m in self.frame_erase.values()
@@ -1969,25 +2117,110 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 pass
         return total
 
-    def per_frame_mask_keys(self) -> set[tuple[int, int]]:
+    def per_frame_masked_keys(self) -> set[tuple[int, int]]:
         keys = {k for k, v in self.frame_add.items() if mk.any_nonzero(v)}
         keys |= {k for k, v in self.sam_single.items() if self.sam_enabled_for(k[1]) and mk.any_nonzero(v)}
         return keys
 
-    def mask_range_coverage_entries(self) -> list[dict[str, Any]]:
+    def per_frame_mask_keys(self) -> set[tuple[int, int]]:
+        keys = self.per_frame_masked_keys()
+        keys |= {k for k, v in self.frame_erase.items() if mk.any_nonzero(v)}
+        keys |= {k for k, v in self.sam_points.items() if v and self.sam_enabled_for(k[1])}
+        keys |= {k for k, v in self.sam_boxes.items() if v is not None and self.sam_enabled_for(k[1])}
+        return keys
+
+    def mask_range_coverage_by_lens(self) -> dict[int, list[dict[str, Any]]]:
         clip = self._mask_clip(self.frame)
         if not self.sam_enabled_for(self.frame):
+            return {}
+        result: dict[int, list[dict[str, Any]]] = {}
+        for lens in range(min(2, max(1, int(getattr(self, "lens_count", 1) or 1)))):
+            job = self.mask_range_jobs.get((clip, lens))
+            if job is None:
+                continue
+            try:
+                entries = list(job.coverage())
+            except Exception:
+                entries = []
+            if entries:
+                result[lens] = entries
+        return result
+
+    def mask_range_coverage_entries(self) -> list[dict[str, Any]]:
+        by_lens = self.mask_range_coverage_by_lens()
+        if not by_lens:
             return []
-        key = self._active_range_job
-        if key is None or key[0] != clip:
-            key = next((key for key in self.mask_range_jobs if key[0] == clip), None)
-        job = self.mask_range_jobs.get(key)
-        if job is None:
+        if self._active_range_job is not None and self._active_range_job[1] in by_lens:
+            return by_lens[self._active_range_job[1]]
+        return next(iter(by_lens.values()))
+
+    def mask_gap_times(self, cov_by_lens: dict[int, list[dict[str, Any]]] | None = None) -> list[float]:
+        if cov_by_lens is None:
+            cov_by_lens = self.mask_range_coverage_by_lens()
+        if not cov_by_lens:
             return []
-        try:
-            return list(job.coverage())
-        except Exception:
+        span_bounds = None
+        if hasattr(self, "mask_review_span") and getattr(self, "frame_times", None):
+            try:
+                span = self.mask_review_span()
+            except Exception:
+                span = None
+            if span is not None and 0 <= span[0] < span[1] <= len(self.frame_times):
+                span_bounds = (float(self.frame_times[span[0]]), float(self.frame_times[span[1] - 1]))
+        manual_masked = self.per_frame_masked_keys()
+        spans: list[tuple[float, float]] = []
+        for lens, entries in cov_by_lens.items():
+            gap_start: float | None = None
+            gap_end: float | None = None
+            for item in entries:
+                t = float(item.get("time_s", 0.0))
+                if span_bounds is not None and not (span_bounds[0] <= t <= span_bounds[1]):
+                    if gap_start is not None and gap_end is not None:
+                        spans.append((gap_start, gap_end))
+                        gap_start = gap_end = None
+                    continue
+                found = bool(item.get("found", False))
+                frame_idx = item.get("frame")
+                if not found and frame_idx is not None and (lens, int(frame_idx)) in manual_masked:
+                    found = True
+                if not found:
+                    if gap_start is None:
+                        gap_start = t
+                    gap_end = t
+                elif gap_start is not None and gap_end is not None:
+                    spans.append((gap_start, gap_end))
+                    gap_start = gap_end = None
+            if gap_start is not None and gap_end is not None:
+                spans.append((gap_start, gap_end))
+        if not spans:
             return []
+        spans.sort()
+        merged: list[tuple[float, float]] = []
+        for start, end in spans:
+            if merged and start <= merged[-1][1] + 0.5:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+        return [start for start, _ in merged]
+
+    def next_mask_gap_time(
+        self,
+        direction: int,
+        cov_by_lens: dict[int, list[dict[str, Any]]] | None = None,
+    ) -> float | None:
+        gaps = self.mask_gap_times(cov_by_lens)
+        if not gaps:
+            return None
+        eps = 0.05
+        if direction >= 0:
+            for t in gaps:
+                if t > self.playhead + eps:
+                    return t
+            return gaps[0]
+        for t in reversed(gaps):
+            if t < self.playhead - eps:
+                return t
+        return gaps[-1]
 
     def _update_coverage(self) -> None:
         for lens in range(min(2, self.lens_count)):
@@ -2315,6 +2548,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         pts.append((float(x), float(y), bool(positive)))
         self.sam_seeds[self._mask_clip(self.frame)] = (lens, self.frame)
         self.set_mask_preset("operator", True)
+        self.lanes_rev += 1
         self._submit_sam_preview(lens, self.frame)
 
     def mask_box(self, lens: int, x0: float, y0: float, x1: float, y1: float) -> None:
@@ -2825,7 +3059,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             "kept_count": self.kept_count() if self.frame_count > 0 else 0,
             "suggestion": list(self.suggestion) if self.suggestion else None,
             "suggestion_accepted": self.suggestion_accepted,
-            "density": self.density,
+            "density": self.active_density if self.source is not None else self.density,
             "preview_cloud": self.preview_cloud,
             "preview_point_count": self.preview_point_count,
             "odometry_path_m": float(self.odometry["path_length_m"]) if self.odometry else None,
