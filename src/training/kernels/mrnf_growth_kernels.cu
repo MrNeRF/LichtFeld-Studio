@@ -250,4 +250,40 @@ namespace lfs::training::mrnf_strategy {
             "training.mrnf.sort_int64");
     }
 
+    __global__ void peak_salience_rank_kernel(
+        float* __restrict__ ranked,
+        const float* __restrict__ blend_peak,
+        const float cov_alpha,
+        const float peak_beta,
+        const size_t N) {
+        const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i >= N)
+            return;
+        const float cov = fmaxf(ranked[i], 0.0f);
+        float score = (cov_alpha == 1.0f) ? cov
+                                          : (cov_alpha == 0.5f ? sqrtf(cov) : powf(cov + 1e-12f, cov_alpha));
+        if (blend_peak != nullptr && peak_beta > 0.0f) {
+            const float peak = fmaxf(blend_peak[i], 1e-6f);
+            score *= (peak_beta == 1.0f ? peak : powf(peak, peak_beta));
+        }
+        ranked[i] = score;
+    }
+
+    void launch_peak_salience_rank(
+        float* ranked_inout,
+        const float* blend_peak,
+        const float cov_alpha,
+        const float peak_beta,
+        const size_t N,
+        void* stream) {
+        if (N == 0)
+            return;
+        constexpr int threads = 256;
+        const int blocks = static_cast<int>((N + threads - 1) / threads);
+        cudaStream_t s = resolve_stream(stream);
+        peak_salience_rank_kernel<<<blocks, threads, 0, s>>>(
+            ranked_inout, blend_peak, cov_alpha, peak_beta, N);
+        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.peak_salience_rank");
+    }
+
 } // namespace lfs::training::mrnf_strategy

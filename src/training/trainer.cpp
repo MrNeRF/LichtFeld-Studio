@@ -9434,10 +9434,12 @@ namespace lfs::training {
                                                         step_params.ppisp_use_controller &&
                                                         step_params.ppisp_freeze_gaussians_on_distill &&
                                                         iter >= ppisp_activation_step;
-                const bool use_pixel_error_densification = !in_popspa && ((step_params.strategy == "mcmc") ||
-                                                                          (step_params.strategy == "igs+") ||
-                                                                          (core::param::is_mrnf_strategy(step_params.strategy) &&
-                                                                           step_params.use_error_map));
+                const bool use_pixel_error_densification =
+                    !in_popspa && iter < static_cast<int>(step_params.stop_refine) &&
+                    ((step_params.strategy == "mcmc") ||
+                     (step_params.strategy == "igs+") ||
+                     (core::param::is_mrnf_strategy(step_params.strategy) &&
+                      step_params.use_error_map));
                 const bool use_ssim_error = use_pixel_error_densification;
                 const auto charts = parent_charts_.find(cam->photograph_uid());
                 const core::UndistortParams* view_lens = nullptr;
@@ -9831,8 +9833,8 @@ namespace lfs::training {
                             fused_extra_gradients.edge_score_out = edge_score_scratch.ptr<float>();
                         }
                         const float regularizer_weight = temporal_fastgs ? view_weight : 1.f;
-                        const float scale_weight = step_params.scale_reg_at(iter) * regularizer_weight;
                         const bool log_scale_reg = core::param::is_mrnf_strategy(step_params.strategy);
+                        const float scale_weight = step_params.scale_reg_at(iter) * regularizer_weight;
                         fused_extra_gradients.scale_reg_weight = scale_weight;
                         fused_extra_gradients.scale_reg_log = log_scale_reg;
                         fused_extra_gradients.scale_reg_normalizer =
@@ -12307,6 +12309,19 @@ namespace lfs::training {
                                 boost_valid_mask, boost_roi_weight);
                         }
 
+                        if (tile_error_map.is_valid() && core::param::is_mrnf_strategy(step_params.strategy) &&
+                            !(blur_sigma_ > 0.0f) && corrected_image.is_valid() && gt_tile.is_valid()) {
+                            const lfs::core::Tensor* c_mask =
+                                boost_valid_mask
+                                    ? boost_valid_mask
+                                    : (mask_preprocess_workspace_.censored_weight.is_valid() &&
+                                               mask_preprocess_workspace_.censored_weight.numel() == tile_error_map.numel()
+                                           ? &mask_preprocess_workspace_.censored_weight
+                                           : nullptr);
+                            kernels::add_contrast_deficit_error_map(
+                                corrected_image, gt_tile, c_mask, tile_error_map, 0.5f);
+                        }
+
                         core::Tensor owned_support;
                         if (view_lens) {
                             owned_support = face.measure * roi_weight;
@@ -12433,7 +12448,37 @@ namespace lfs::training {
                             if (reported_image_loss.is_valid())
                                 reported_image_loss = reported_image_loss + residual_loss;
                         }
-                        if (fit && (tile_raw_gradient || tile_raw_residual))
+                        // Pure-math 2-octave Haar detail-energy loss on the raw render (decoupled from exposure
+                        // correction so PPISP/bilateral grid cannot game local contrast; zero DC gradient keeps
+                        // saturated white sky at 255; start step scales with --steps-scaler / autoScaleSteps).
+                        const int haar_start_step = std::max<int>(1, static_cast<int>(step_params.iterations / 15));
+                        bool haar_applied = false;
+                        if (core::param::is_mrnf_strategy(step_params.strategy) && step_params.gradient_loss_weight > 0.0f &&
+                            !(blur_sigma_ > 0.0f) && iter >= haar_start_step &&
+                            output.image.is_valid() && gt_tile.is_valid() && raster_grad.is_valid()) {
+                            const size_t tile_pixels = output.image.shape()[1] * output.image.shape()[2];
+                            const core::Tensor haar_mask =
+                                tile_raw_residual
+                                    ? tile_raw_residual->pixel_weight
+                                    : (boost_valid_mask
+                                           ? *boost_valid_mask
+                                           : (mask_preprocess_workspace_.censored_weight.is_valid() &&
+                                                      mask_preprocess_workspace_.censored_weight.numel() == tile_pixels
+                                                  ? mask_preprocess_workspace_.censored_weight
+                                                  : core::Tensor{}));
+                            const core::Tensor haar_measure =
+                                tile_raw_residual ? tile_raw_residual->measure : (view_lens ? face.measure : core::Tensor{});
+                            const auto haar_loss = kernels::haar_detail_loss_gradient(
+                                output.image, gt_tile, haar_mask, raster_grad, 1.5f,
+                                gradient_residual_workspace_, haar_measure);
+                            if (haar_loss.is_valid()) {
+                                loss_tensor_gpu = loss_tensor_gpu + haar_loss;
+                                if (reported_image_loss.is_valid())
+                                    reported_image_loss = reported_image_loss + haar_loss;
+                                haar_applied = true;
+                            }
+                        }
+                        if (fit && (tile_raw_gradient || tile_raw_residual || haar_applied))
                             fit->clear_outside(raster_grad);
                         release_loss_scratch();
 
@@ -14133,7 +14178,7 @@ namespace lfs::training {
             const size_t views = train_dataset_->size();
             const size_t tail = views ? horizon % views : 0;
             const size_t coverage = horizon - tail;
-            bool prioritize_tail = tail && coverage == views && !camera_groups &&
+            bool prioritize_tail = tail && coverage == views && next_iter == 1 && !camera_groups &&
                                    core::param::is_mrnf_strategy(params_.optimization.strategy) &&
                                    !params_.optimization.ppisp_use_controller &&
                                    !params_.optimization.use_lidar_priors &&

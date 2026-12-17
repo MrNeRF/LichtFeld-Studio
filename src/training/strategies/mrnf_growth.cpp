@@ -34,7 +34,7 @@ namespace lfs::training {
         // Share of the rows a refine already freed (pruned and retired) that it takes off its exchange quota.
         constexpr double MRNF_EXCHANGE_FREED_CREDIT = 0.5;
         // Split at the cap: factor on the longest and the smallest axis of both halves (the middle axis is kept).
-        constexpr float MRNF_CAP_SPLIT_AXIS_SCALE = 0.7f;
+        constexpr float MRNF_CAP_SPLIT_AXIS_SCALE = 0.60f;
 
     } // namespace
 
@@ -258,8 +258,10 @@ namespace lfs::training {
         const Tensor views = has_views ? _exchange_view_count : Tensor::zeros({n}, Device::CUDA);
         if (persistent_growth()) {
             eligible = eligible.logical_and(views >= exchange_view_floor());
-            if (_blend_peak.is_valid() && _blend_peak.numel() == n)
+            if (_blend_peak.is_valid() && _blend_peak.numel() == n) {
+                flush_blend_peak_scale();
                 eligible = eligible.logical_and(_blend_peak < MRNF_GHOST_PEAK_THRESHOLD);
+            }
         }
         const bool use_surfel_guard = surfel_mode();
         if (use_surfel_guard && has_views) {
@@ -284,6 +286,11 @@ namespace lfs::training {
             ranked = (_exchange_importance_sum + prior_m * k).div(views + k).contiguous();
         } else {
             ranked = _exchange_importance_sum.div(views.clamp_min(k)).contiguous();
+            if (peak_rows_on() && _blend_peak.is_valid() && _blend_peak.numel() == n) {
+                flush_blend_peak_scale();
+                mrnf_strategy::launch_peak_salience_rank(
+                    ranked.ptr<float>(), _blend_peak.ptr<float>(), 0.75f, 0.75f, n, ranked.stream());
+            }
         }
 
         const bool has_raw_support =

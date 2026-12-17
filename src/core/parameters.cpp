@@ -1554,7 +1554,7 @@ namespace lfs::core {
             p.means_lr_end = 2e-7f;
             p.opacity_lr = 0.025f;
             p.scaling_lr_end = 5e-3f;
-            p.late_lr_anneal = 0.3f;
+            p.late_lr_anneal = 0.05f;
             p.lambda_dssim = 0.22f;
             p.max_screen_share = 0.586511f;
             p.screen_share_penalty = 0.847085f;
