@@ -1566,8 +1566,8 @@ def test_capture_expanded_preview_compacts_and_restores_bottom_dock_height(captu
 
     # Expanding shrinks a tall bottom dock down to a compact scrubber height so masking frames grow large.
     panel.attach_expanded_preview(preview)
-    assert dock_h[0] == pytest.approx(160.0)
-    assert calls[-1] == (160.0, 140)
+    assert dock_h[0] == pytest.approx(220.0)
+    assert calls[-1] == (220.0, 140)
 
     # Closing expanded preview restores the previous dock height cleanly.
     panel.detach_expanded_preview(preview, restore_view=True)

@@ -887,7 +887,52 @@ TEST_F(PanelLayoutRenderDemandTest, FillViewportFloatingPanelDoesNotBlockBottomD
     input.mouse_y = s.work_pos.y + s.work_size.y - 40.0f;
     layout.renderBottomDock(ctx, true, false, input, s);
     EXPECT_LT(layout.getBottomDockHeight(), start_h);
-    EXPECT_FLOAT_EQ(layout.getBottomDockHeight(), 116.0f);
+    EXPECT_FLOAT_EQ(layout.getBottomDockHeight(), 220.0f);
+}
+
+TEST_F(PanelLayoutRenderDemandTest, BottomDockMinimumAgreesWithViewportAndDragAtEveryUiScale) {
+    using namespace lfs::vis::gui;
+    registerPanel("test.bottom.minimum_height", PanelSpace::BottomDock, 20.0f);
+    UIContext ui;
+    PanelDrawContext ctx{.ui = &ui};
+
+    for (const float dpi : {1.0f, 1.5f, 2.0f}) {
+        SCOPED_TRACE(dpi);
+        lfs::python::set_shared_dpi_scale(dpi);
+        PanelLayoutManager layout;
+        auto s = screen();
+        s.work_size = {1600.0f, 1200.0f};
+        const float minimum = 220.0f * dpi;
+        PanelInputState input;
+        layout.renderBottomDock(ctx, true, false, input, s);
+        auto persisted = layout.captureProjectState();
+        persisted.bottom_dock_height = 116.0f * dpi;
+        layout.applyProjectState(persisted);
+        EXPECT_FLOAT_EQ(layout.computeBottomDockReservedHeight(true, false, s), minimum);
+        layout.renderBottomDock(ctx, true, false, input, s);
+        EXPECT_FLOAT_EQ(layout.getBottomDockHeight(), minimum);
+        const auto dock = layout.computeBottomDockHorizontalLayout(true, false, s);
+        input.mouse_x = dock.x + dock.width * 0.5f;
+        input.mouse_y = layout.bottomDockTopY() - 1.0f;
+        input.mouse_clicked[0] = true;
+        input.mouse_down[0] = true;
+        layout.renderBottomDock(ctx, true, false, input, s);
+        ASSERT_TRUE(layout.isBottomDockResizing());
+
+        input.mouse_clicked[0] = false;
+        input.mouse_y += 30.0f * dpi;
+        layout.renderBottomDock(ctx, true, false, input, s);
+        EXPECT_FLOAT_EQ(layout.getBottomDockHeight(), minimum);
+        input.mouse_y -= 50.0f * dpi;
+        layout.renderBottomDock(ctx, true, false, input, s);
+        EXPECT_FLOAT_EQ(layout.getBottomDockHeight(), minimum + 20.0f * dpi);
+
+        input.mouse_down[0] = false;
+        s.work_size.y = 300.0f * dpi;
+        EXPECT_FLOAT_EQ(layout.computeBottomDockReservedHeight(true, false, s), 160.0f * dpi);
+        layout.renderBottomDock(ctx, true, false, input, s);
+        EXPECT_FLOAT_EQ(layout.getBottomDockHeight(), 160.0f * dpi);
+    }
 }
 
 TEST_F(PanelLayoutRenderDemandTest, BottomDockOwnsResizeAtExtendedLeftCorner) {

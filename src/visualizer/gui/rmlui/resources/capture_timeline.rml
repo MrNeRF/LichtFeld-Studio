@@ -10,9 +10,11 @@
   <div id="cs-dock" class="cs-dock" data-class-preview-expanded="preview_expanded">
 
     <div id="cs-media" class="cs-media">
-      <div class="cs-preview-chrome" data-if="show_video_chrome">
-        <span class="cs-preview-badge" data-if="has_video_color" data-class-is-hdr="video_is_hdr" data-attr-title="video_color_detail">{{video_color}}</span>
-        <span class="cs-preview-badge is-projection" data-if="has_video_projection" data-attr-title="panorama_label">{{video_projection}}</span>
+      <div class="cs-preview-chrome">
+        <div class="cs-preview-badges">
+          <span class="cs-preview-badge" data-if="has_video_color" data-class-is-hdr="video_is_hdr" data-attr-title="video_color_detail">{{video_color}}</span>
+          <span class="cs-preview-badge is-projection" data-if="has_video_projection" data-attr-title="panorama_label">{{video_projection}}</span>
+        </div>
         <span class="cs-spacer"></span>
         <button class="btn btn--secondary cs-panorama-toggle" data-if="can_panorama"
                 data-event-click="panorama" data-class-active="panorama_active"

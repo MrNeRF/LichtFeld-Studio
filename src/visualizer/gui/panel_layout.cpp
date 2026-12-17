@@ -1229,7 +1229,7 @@ namespace lfs::vis::gui {
         if (bottom_dock_collapsed_)
             return 0.0f;
         const float current_h = bottom_dock_height_ > 0.0f ? bottom_dock_height_ : default_panel_h;
-        return std::clamp(current_h, 0.0f, max_panel_h);
+        return std::clamp(current_h, std::min(BOTTOM_DOCK_MIN_HEIGHT * dpi, max_panel_h), max_panel_h);
     }
 
     LeftDockLayout PanelLayoutManager::computeLeftDockLayout(

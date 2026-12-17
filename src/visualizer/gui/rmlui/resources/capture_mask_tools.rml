@@ -46,8 +46,8 @@
     <span class="capture-mask-status" data-if="sam_tool_status != ''">{{sam_tool_status}}</span>
   </div>
   <div class="capture-mask-tools-row" data-if="tool_brushing &amp;&amp; !people_ready">
-    <button class="btn btn--secondary" data-event-click="set_scope_static" title="@tr:capture.mask_scope_static_hint" data-class-is-selected="scope_static" data-attr-aria-pressed="scope_static ? 'true' : 'false'" data-attrif-disabled="!mask_tools_ready">@tr:capture.mask_scope_static</button>
-    <button class="btn btn--secondary" data-event-click="set_scope_frame" title="@tr:capture.mask_scope_frame_hint" data-class-is-selected="scope_frame" data-attr-aria-pressed="scope_frame ? 'true' : 'false'" data-attrif-disabled="!mask_tools_ready">@tr:capture.mask_scope_frame</button>
+    <button class="btn btn--secondary capture-mask-scope" data-event-click="set_scope_static" title="@tr:capture.mask_scope_static_hint" data-class-is-selected="scope_static" data-attr-aria-pressed="scope_static ? 'true' : 'false'" data-attrif-disabled="!mask_tools_ready"><span>@tr:capture.mask_scope_static</span></button>
+    <button class="btn btn--secondary capture-mask-scope" data-event-click="set_scope_frame" title="@tr:capture.mask_scope_frame_hint" data-class-is-selected="scope_frame" data-attr-aria-pressed="scope_frame ? 'true' : 'false'" data-attrif-disabled="!mask_tools_ready"><span>@tr:capture.mask_scope_frame</span></button>
   </div>
   <div class="capture-mask-tools-row" data-if="!people_proposal_active &amp;&amp; !track_running">
     <button type="button" class="btn btn--secondary capture-mask-propagate" data-event-click="clear_frame_masks" data-attrif-disabled="!can_clear_frame_masks" title="@tr:capture.mask_clear_frame_hint"><img src="../icon/scene/trash.png"/><span>@tr:capture.mask_clear_frame</span></button>
