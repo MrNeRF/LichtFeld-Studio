@@ -4419,7 +4419,8 @@
     "vis_sighting_rays_hint": "Show lines from the live camera to active tracked landmarks while tracking.",
     "vis_loop_rings_hint": "Show expanding rings on the ground when a loop closure is detected.",
     "vis_sparse_gap_fill_hint": "Display sparse tracking points where dense surface depth has not yet filled in (visual SLAM).",
-    "vis_cutaway_hint": "Hide points above camera height to inspect interiors from above (display only; does not alter exported data)."
+    "vis_cutaway_hint": "Hide points above camera height to inspect interiors from above (display only; does not alter exported data).",
+    "vis_mask_overlay_hint": "Tint masked regions on the live SLAM camera previews to verify excluded areas."
   },
   "capture": {
     "assumed_sdr": "Color metadata unavailable. Displayed as SDR.",
@@ -4511,6 +4512,10 @@
     "mask_scope_static": "All frames",
     "mask_scope_static_hint": "Apply brush strokes to all frames in this clip on this lens — best for fixed hands, grips, or camera mounts.",
     "mask_scope_frame": "This frame",
+    "mask_clear_frame": "Clear frame",
+    "mask_clear_frame_hint": "Delete all masks in this frame only.",
+    "mask_clear_all": "Clear all",
+    "mask_clear_all_hint": "Delete all masks in all frames and disable Lens circle, Lens rim, and SAM 2.",
     "mask_scope_frame_hint": "Apply brush strokes only to the current frame on this lens — best for moving objects or cleaning SAM 2 masks.",
     "mask_brush_size": "Brush size",
     "mask_size_pixels": "{size} px",
@@ -4610,6 +4615,7 @@
     "vis_loop_rings": "Loop rings",
     "vis_scan_beam": "Scan beam",
     "vis_cutaway": "Cutaway",
+    "vis_mask_overlay": "Mask overlay",
     "open_training_tab": "Open Training tab",
     "lane_lens1": "Lens 1",
     "lane_lens2": "Lens 2",

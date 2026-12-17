@@ -623,30 +623,125 @@ class CaptureTimelinePanel(Panel):
             # Per-lens revision avoids re-uploading lens B when only lens A received a new frame.
             revs = getattr(s, "match_ref_rev" if use_ref else "match_lens_rev", None)
             rev = int(revs[lens]) if (revs and lens < len(revs)) else int(s.match_rev)
-            return ("match", rev, lens, use_ref), img, aspect
+            show_mask = bool(
+                not use_ref
+                and img is not None
+                and getattr(s, "visual_opts", {}).get("show_slam_mask", True)
+                and getattr(s, "source", None) is not None
+                and callable(getattr(s, "has_any_mask", None))
+                and s.has_any_mask()
+            )
+            frame_idx = None
+            if show_mask:
+                ts = float((getattr(s, "snap", None) or {}).get("timestamp", 0.0) or 0.0)
+                nf = getattr(s.source, "nearest_frame", None)
+                if callable(nf):
+                    try:
+                        frame_idx = int(nf(lens, ts))
+                        if s.frame_count > 0:
+                            frame_idx = max(0, min(s.frame_count - 1, frame_idx))
+                    except Exception:
+                        frame_idx = None
+                if frame_idx is None:
+                    show_mask = False
+            key = ("match", rev, lens, use_ref, frame_idx) if show_mask else ("match", rev, lens, use_ref)
+            if show_mask and key == self._well_key[lens]:
+                return key, None, aspect
+            if show_mask and frame_idx is not None:
+                circ = s.circles[lens] if (s.mask_presets.get("circle", True) and lens < len(s.circles)) else None
+                occ = s.effective_occluder(lens, frame_idx) if hasattr(s, "effective_occluder") else None
+                op = s.sam_mask_for(lens, frame_idx) if hasattr(s, "sam_mask_for") else None
+                paint = s.user_paint(lens, frame_idx) if hasattr(s, "user_paint") else None
+                if any(m is not None for m in (circ, occ, op, paint)):
+                    pal = s.palette()
+                    img = mk.compose_mask_well(
+                        img,
+                        circ,
+                        occ,
+                        op,
+                        min(0.45, float(getattr(s, "mask_alpha", 0.45))),
+                        controller_mod._rgb255(pal["error"]),
+                        controller_mod._rgb255(pal["warning"]),
+                        True,
+                        [],
+                        paint_masked=paint,
+                        static_masked=None,
+                    )
+            return key, img, aspect
+
+        def _maybe_compose_scrub_mask(raw_frame, frame_idx: int, base_key):
+            if mode != "mask" or not getattr(s, "mask_show", False):
+                return base_key, raw_frame
+            if not (callable(getattr(s, "has_any_mask", None)) and s.has_any_mask()):
+                return base_key, raw_frame
+            pal = s.palette()
+            error_rgb = controller_mod._rgb255(pal["error"])
+            warning_rgb = controller_mod._rgb255(pal["warning"])
+            key = (*base_key, "mask", frame_idx, s.wells_rev, s.paint_rev[lens], error_rgb, warning_rgb)
+            if key == self._well_key[lens]:
+                return key, None
+            circ = s.circles[lens] if (s.mask_presets.get("circle", True) and lens < len(s.circles)) else None
+            occ = s.effective_occluder(lens, frame_idx) if hasattr(s, "effective_occluder") else (
+                s.occluders[lens] if (s.mask_presets.get("rim", False) and lens < len(s.occluders)) else None
+            )
+            op = s.sam_mask_for(lens, frame_idx) if hasattr(s, "sam_mask_for") else None
+            paint = s.user_paint(lens, frame_idx) if hasattr(s, "user_paint") else None
+            if not any(m is not None for m in (circ, occ, op, paint)):
+                return key, raw_frame
+            static = s._static_paint_for(frame_idx)[lens] if hasattr(s, "_static_paint_for") else None
+            comp = mk.compose_mask_well(
+                raw_frame,
+                circ,
+                occ,
+                op,
+                s.mask_alpha,
+                error_rgb,
+                warning_rgb,
+                True,
+                [],
+                paint_masked=paint,
+                static_masked=static,
+            )
+            return key, comp
+
         scrub_active = self._drag == ("scrub",) and self._scrub_is_dragging and not self._awaiting_exact
         snapshot = self._transport_snapshot if self._playing or scrub_active else None
-        if self._awaiting_exact or (self._drag == ("scrub",) and not scrub_active):
+        if self._awaiting_exact or (self._transport is not None and self._drag == ("scrub",) and not scrub_active):
             snapshot = self._settled_proxy_preview(s)
             if snapshot is None or lens >= snapshot.lens_count or snapshot.preview[lens] is None:
                 # The last visible texture stays in place until the target is decoded.
                 return self._well_key[lens], None, self._well_aspect[lens]
-        if scrub_active:
+        want_scrub_tile = (
+            (scrub_active and (self._transport is not None or s.displayed[0] != s.frame))
+            or (self._transport is None and (self._drag == ("scrub",) or self._playing) and s.displayed[0] != s.frame)
+        )
+        if want_scrub_tile:
             tile = self._scrub_tile(s, lens, snapshot)
             if tile is not None:
-                key = ("film-scrub", s.source, id(tile), lens)
+                aspect = float(tile.shape[1]) / max(1.0, float(tile.shape[0]))
+                base_key = ("film-scrub", s.source, id(tile), lens)
+                key, out = _maybe_compose_scrub_mask(tile, s.frame, base_key)
                 if key == self._well_key[lens]:
                     return key, None, self._well_aspect[lens]
-                aspect = float(tile.shape[1]) / max(1.0, float(tile.shape[0]))
-                return key, tile, aspect
+                return key, out, aspect
         if snapshot is not None and lens < snapshot.lens_count:
-            key = ("transport", self._transport, snapshot.revision, lens)
-            if key == self._well_key[lens]:
-                return key, None, self._well_aspect[lens]
             frame = snapshot.preview[lens]
             if frame is not None:
                 aspect = float(frame.shape[1]) / max(1.0, float(frame.shape[0]))
-                return key, frame, aspect
+                snap_idx = s.frame
+                if mode == "mask" and getattr(s, "source", None) is not None:
+                    nf = getattr(s.source, "nearest_frame", None)
+                    snap_ts = getattr(snapshot, "timestamp", None)
+                    if callable(nf) and snap_ts is not None:
+                        try:
+                            snap_idx = max(0, min(max(0, s.frame_count - 1), int(nf(lens, float(snap_ts)))))
+                        except Exception:
+                            snap_idx = s.frame
+                base_key = ("transport", self._transport, snapshot.revision, lens)
+                key, out = _maybe_compose_scrub_mask(frame, snap_idx, base_key)
+                if key == self._well_key[lens]:
+                    return key, None, self._well_aspect[lens]
+                return key, out, aspect
         idx, left, right = s.displayed
         frame = left if lens == 0 else right
         if frame is None:

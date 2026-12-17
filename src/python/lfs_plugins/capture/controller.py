@@ -273,6 +273,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             "show_sighting_rays": True,
             "show_loop_rings": True,
             "sparse_gap_fill": True,
+            "show_slam_mask": True,
         }
         self.cutaway_mode = "off"
 
@@ -1387,6 +1388,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         prev = self.stage
         if n != prev:
             self.cancel_people()
+        if self.source is not None and n > prev:
+            for step in range(max(2, prev), min(4, n)):
+                if self.status.get(step) == "ready":
+                    self.status[step] = "done"
         self.stage = n
         if n == 3:
             if prev != n:
@@ -2332,6 +2337,181 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def set_brush_px(self, px: float) -> None:
         self.brush_px = float(max(4.0, min(48.0, px)))
         self.wells_rev += 1
+        self.touch()
+
+    def has_any_mask(self) -> bool:
+        if any(self.mask_presets.values()) or any(self.sam_clip_enabled.values()):
+            return True
+        if self.people_proposal is not None or self.mask_range_jobs or self.dropped_mask_paths:
+            return True
+        if self.sam_points or self.sam_boxes or self.sam_single or self.sam_seeds:
+            return True
+        for group in (self.static_paint, self.static_erase, *self.clip_paint.values(), *self.clip_erase.values()):
+            if any(mk.any_nonzero(mask) for mask in group):
+                return True
+        return self.has_frame_paint()
+
+    def has_frame_mask(self, frame: int | None = None) -> bool:
+        idx = self.frame if frame is None else int(frame)
+        for lens in range(min(2, self.lens_count)):
+            if mk.any_nonzero(self.user_paint(lens, idx)):
+                return True
+            if self.effective_occluder(lens, idx) is not None and mk.any_nonzero(self.effective_occluder(lens, idx)):
+                return True
+            sam = self.sam_mask_for(lens, idx)
+            if sam is not None and mk.any_nonzero(sam):
+                return True
+            if (lens, idx) in self.sam_points or (lens, idx) in self.sam_boxes:
+                return True
+        return False
+
+    def clear_all_masks(self) -> None:
+        if (self.loading or self.source is None or self.slam_phase != "ready"
+                or self._people_range is not None or self._active_range_job is not None):
+            return
+        self.brush_end()
+        self.cancel_people()
+        if not self.has_any_mask():
+            return
+        self.sam.close()
+        before = (
+            dict(self.mask_presets),
+            dict(self.sam_clip_enabled),
+            [t.clone() if t is not None else None for t in self.static_paint],
+            [t.clone() if t is not None else None for t in self.static_erase],
+            {k: [t.clone() if t is not None else None for t in v] for k, v in self.clip_paint.items()},
+            {k: [t.clone() if t is not None else None for t in v] for k, v in self.clip_erase.items()},
+            {k: v.clone() for k, v in self.frame_add.items()},
+            {k: v.clone() for k, v in self.frame_erase.items()},
+            {k: list(v) for k, v in self.sam_points.items()},
+            dict(self.sam_boxes),
+            dict(self.sam_single),
+            dict(self.sam_seeds),
+            list(self.dropped_mask_paths),
+        )
+        after = (
+            {"circle": False, "rim": False, "operator": False},
+            {},
+            [None, None],
+            [None, None],
+            {},
+            {},
+            {},
+            {},
+            {},
+            {},
+            {},
+            {},
+            [],
+        )
+        self.mask_range_jobs.clear()
+        self.mask_range_status = {}
+
+        def apply_all(owner, state):
+            (presets, clip_en, st_p, st_e, cp_p, cp_e, f_add, f_erase,
+             pts, boxes, singles, seeds, dropped) = state
+            owner.mask_presets = dict(presets)
+            owner.sam_clip_enabled = dict(clip_en)
+            owner.static_paint = [t.clone() if t is not None else None for t in st_p]
+            owner.static_erase = [t.clone() if t is not None else None for t in st_e]
+            owner.clip_paint = {k: [t.clone() if t is not None else None for t in v] for k, v in cp_p.items()}
+            owner.clip_erase = {k: [t.clone() if t is not None else None for t in v] for k, v in cp_e.items()}
+            owner.frame_add = {k: v.clone() for k, v in f_add.items()}
+            owner.frame_erase = {k: v.clone() for k, v in f_erase.items()}
+            owner.sam_points = {k: list(v) for k, v in pts.items()}
+            owner.sam_boxes = dict(boxes)
+            owner.sam_single = dict(singles)
+            owner.sam_seeds = dict(seeds)
+            owner.dropped_mask_paths = list(dropped)
+            if not any(owner.mask_presets.values()) and getattr(owner, "mask_tool", None) in ("sam", "box"):
+                owner.mask_tool = "paint"
+            owner.paint_rev = [r + 1 for r in owner.paint_rev]
+
+        apply_all(self, after)
+        est = sum(
+            t.numel for t in (
+                *before[2], *before[3],
+                *(m for v in before[4].values() for m in v),
+                *(m for v in before[5].values() for m in v),
+                *before[6].values(), *before[7].values(), *before[10].values(),
+            ) if t is not None
+        )
+        self._record_mask_edit("capture.mask_clear_all", apply_all, before, after, est)
+        self._update_coverage()
+        self.wells_rev += 1
+        self.lanes_rev += 1
+        self.touch()
+
+    def clear_frame_masks(self) -> None:
+        if self.mask_edit_locked() or self.loading or self.source is None or self.slam_phase != "ready":
+            return
+        self.brush_end()
+        frame = self.frame
+        if not self.has_frame_mask(frame):
+            return
+        clip = self._mask_clip(frame)
+        n_lenses = min(2, self.lens_count)
+        before_add = {l: self.frame_add[(l, frame)].clone() for l in range(n_lenses) if (l, frame) in self.frame_add}
+        before_erase = {l: self.frame_erase[(l, frame)].clone() for l in range(n_lenses) if (l, frame) in self.frame_erase}
+        before_pts = {l: list(self.sam_points[(l, frame)]) for l in range(n_lenses) if (l, frame) in self.sam_points}
+        before_box = {l: self.sam_boxes[(l, frame)] for l in range(n_lenses) if (l, frame) in self.sam_boxes}
+        before_single = {l: self.sam_single[(l, frame)] for l in range(n_lenses) if (l, frame) in self.sam_single}
+        before_seed = self.sam_seeds.get(clip)
+
+        after_erase: dict[int, lf.Tensor] = {}
+        st_paint = self._static_paint_for(frame)
+        for l in range(n_lenses):
+            has_static = st_paint[l] is not None and mk.any_nonzero(st_paint[l])
+            has_rim = bool(self.mask_presets.get("rim", False) and l < len(self.occluders) and self.occluders[l] is not None)
+            has_tracked = bool(self.sam_enabled_for(frame) and (clip, l) in self.mask_range_jobs)
+            if has_static or has_rim or has_tracked:
+                h, w = self._lens_shape(l)
+                after_erase[l] = lf.Tensor.full([h, w], 255.0, dtype="uint8", device="cpu")
+
+        after_seed = None if (before_seed is not None and before_seed[1] == frame) else before_seed
+        before = (before_add, before_erase, before_pts, before_box, before_single, before_seed)
+        after = ({}, after_erase, {}, {}, {}, after_seed)
+
+        def apply_frame(owner, state):
+            f_add, f_erase, f_pts, f_box, f_single, seed = state
+            for l in range(n_lenses):
+                key = (l, frame)
+                if l in f_add:
+                    owner.frame_add[key] = f_add[l].clone()
+                else:
+                    owner.frame_add.pop(key, None)
+                if l in f_erase:
+                    owner.frame_erase[key] = f_erase[l].clone()
+                else:
+                    owner.frame_erase.pop(key, None)
+                if l in f_pts:
+                    owner.sam_points[key] = list(f_pts[l])
+                else:
+                    owner.sam_points.pop(key, None)
+                if l in f_box:
+                    owner.sam_boxes[key] = f_box[l]
+                else:
+                    owner.sam_boxes.pop(key, None)
+                if l in f_single:
+                    owner.sam_single[key] = f_single[l]
+                else:
+                    owner.sam_single.pop(key, None)
+                owner.paint_rev[l] += 1
+            if seed is None:
+                owner.sam_seeds.pop(clip, None)
+            else:
+                owner.sam_seeds[clip] = seed
+
+        apply_frame(self, after)
+        est = sum(
+            t.numel for t in (
+                *before_add.values(), *before_erase.values(), *before_single.values(), *after_erase.values(),
+            ) if t is not None
+        )
+        self._record_mask_edit("capture.mask_clear_frame", apply_frame, before, after, est)
+        self._update_coverage()
+        self.wells_rev += 1
+        self.lanes_rev += 1
         self.touch()
 
     def clear_paint(self) -> None:

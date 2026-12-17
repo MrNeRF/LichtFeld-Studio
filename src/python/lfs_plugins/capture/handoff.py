@@ -226,6 +226,9 @@ class SlamHandoffMixin:
         self.chase = None
         self.camera.mode = "chase"
         self.stage = 4
+        for step in (2, 3):
+            if self.status.get(step) == "ready":
+                self.status[step] = "done"
         self.status[4] = "running"
         self.status[5] = "locked"
         self.collapse_state = "none"
@@ -285,6 +288,10 @@ class SlamHandoffMixin:
                     pass
         elif key in self.visual_opts:
             self.visual_opts[key] = not self.visual_opts[key]
+            if key == "show_slam_mask":
+                self.match_rev += 1
+                if hasattr(self, "match_lens_rev"):
+                    self.match_lens_rev = [r + 1 for r in self.match_lens_rev]
             if key in ("show_camera_frustum", "show_overlays"):
                 settings = lf.get_render_settings()
                 if settings is not None:

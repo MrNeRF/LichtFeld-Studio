@@ -4419,7 +4419,8 @@
     "vis_sighting_rays_hint": "Pokaż promienie z kamery na żywo do aktywnie śledzonych punktów.",
     "vis_loop_rings_hint": "Pokaż rozszerzające się pierścienie na podłożu po wykryciu domknięcia pętli.",
     "vis_sparse_gap_fill_hint": "Wyświetlaj rzadkie punkty śledzenia tam, gdzie gęsta powierzchnia nie została jeszcze wypełniona (wizualny SLAM).",
-    "vis_cutaway_hint": "Ukryj punkty powyżej wysokości kamery, aby obejrzeć wnętrze z góry (tylko podgląd; nie zmienia eksportowanych danych)."
+    "vis_cutaway_hint": "Ukryj punkty powyżej wysokości kamery, aby obejrzeć wnętrze z góry (tylko podgląd; nie zmienia eksportowanych danych).",
+    "vis_mask_overlay_hint": "Podświetl zamaskowane obszary w podglądzie kamer SLAM na żywo, aby sprawdzić wykluczone miejsca."
   },
   "capture": {
     "assumed_sdr": "Brak metadanych koloru. Obraz wyświetlany jako SDR.",
@@ -4511,6 +4512,10 @@
     "mask_scope_static": "Wszystkie klatki",
     "mask_scope_static_hint": "Zastosuj pociągnięcia pędzla do wszystkich klatek tego klipu na tym obiektywie — idealne dla dłoni, uchwytów i mocowań.",
     "mask_scope_frame": "Ta klatka",
+    "mask_clear_frame": "Wyczyść klatkę",
+    "mask_clear_frame_hint": "Usuń wszystkie maski tylko w tej klatce.",
+    "mask_clear_all": "Wyczyść wszystko",
+    "mask_clear_all_hint": "Usuń wszystkie maski we wszystkich klatkach oraz wyłącz Okrąg obiektywu, Krawędź obiektywu i SAM 2.",
     "mask_scope_frame_hint": "Zastosuj pociągnięcia pędzla tylko do bieżącej klatki tego obiektywu — idealne dla ruchomych obiektów lub poprawek SAM 2.",
     "mask_brush_size": "Brush size",
     "mask_size_pixels": "{size} px",
@@ -4610,6 +4615,7 @@
     "vis_loop_rings": "Loop rings",
     "vis_scan_beam": "Scan beam",
     "vis_cutaway": "Cutaway",
+    "vis_mask_overlay": "Nakładka maski",
     "open_training_tab": "Open Training tab",
     "lane_lens1": "Obiektyw 1",
     "lane_lens2": "Obiektyw 2",
