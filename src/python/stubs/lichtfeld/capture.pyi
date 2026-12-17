@@ -169,8 +169,6 @@ class CaptureMaskSpec:
         Set static per-lens erase/unmask mask (uint8 2D tensor, nonzero=erased across all frames).
         """
 
-    def set_clip_unmask(self, lens: int, first: int, stop: int, mask: lichtfeld.Tensor) -> None: ...
-
     def set_static_lens_mask_file(self, lens: int, path: str) -> bool:
         """Load a static per-lens valid-pixel mask image from disk."""
 
@@ -182,6 +180,8 @@ class CaptureMaskSpec:
     def clear_static_lens_mask(self, lens: int) -> None: ...
 
     def set_clip_mask(self, lens: int, first: int, stop: int, mask: lichtfeld.Tensor) -> None: ...
+
+    def set_clip_unmask(self, lens: int, first: int, stop: int, mask: lichtfeld.Tensor) -> None: ...
 
     def set_frame_mask(self, lens: int, frame_index: int, mask: lichtfeld.Tensor, replaces_static: bool = False) -> None:
         """
