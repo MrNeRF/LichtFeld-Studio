@@ -252,6 +252,8 @@
               <span>{{gallery_multi_summary}}</span>
               <button class="btn btn--primary" data-if="gallery_can_publish_many" data-event-click="gallery_publish_many">{{gallery_publish_many}}</button>
               <button class="btn btn--secondary" data-if="gallery_can_update_many" data-event-click="gallery_update_many">{{gallery_update_many}}</button>
+              <button class="btn btn--secondary" data-if="can_remove_selected" data-event-click="on_remove_selected_assets"><span>{{multi_remove_label}}</span></button>
+              <button class="btn btn--error" data-if="can_trash_selected" data-event-click="on_trash_selected_assets"><span>{{multi_trash_label}}</span></button>
             </div>
             <div data-if="show_selection_asset">
               <div class="asset-info-asset-layout">

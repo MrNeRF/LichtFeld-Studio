@@ -5802,3 +5802,356 @@ def test_gallery_missing_backup_control_opens_recovery(panel_module):
     assert visible
     click()
     assert calls == ["show_recovery_folder"]
+
+
+class _FakeLibraryService:
+    def __init__(self, assets, folders=None):
+        self.assets = dict(assets)
+        self.folders = dict(
+            folders
+            or {
+                "default": {
+                    "id": "default",
+                    "name": "assets",
+                    "path": "/home/tester/.lichtfeld/assets",
+                }
+            }
+        )
+        self.epoch = 1
+
+    def snapshot(self):
+        return {
+            "folders": {fid: dict(folder) for fid, folder in self.folders.items()},
+            "projects": {aid: dict(asset) for aid, asset in self.assets.items()},
+            "epoch": self.epoch,
+        }
+
+    def _call(self, command, *args, **_kwargs):
+        if command == "set_default_folder_path":
+            return False
+        if command == "delete_asset":
+            removed = self.assets.pop(args[0], None) is not None
+            if removed:
+                self.epoch += 1
+            return removed
+        if command == "delete_assets":
+            removed = 0
+            for aid in args[0]:
+                if self.assets.pop(aid, None) is not None:
+                    removed += 1
+            if removed:
+                self.epoch += 1
+            return removed
+        raise AssertionError(f"Unexpected library command: {command}")
+
+
+def _panel_with_service(panel_module, assets, *, view_mode="list"):
+    service = _FakeLibraryService(assets)
+    index = _index(
+        assets=service.assets,
+        folders=service.folders,
+        catalog_epoch=lambda: service.epoch,
+        last_error="",
+    )
+    panel = panel_module.AssetManagerPanel()
+    panel._asset_index = index
+    panel._library_service = service
+    panel._view_mode = view_mode
+    panel._sort_by = "name"
+    panel._sort_descending = False
+    model = _BindingModel()
+    panel.on_bind_model(_BindingContext(model))
+    panel._catalog_snapshot = service.snapshot()
+    panel._catalog_snapshot_epoch = service.epoch
+    panel._catalog_epoch_seen = service.epoch
+    panel._refresh_records(assets=True, folders=True)
+    return panel, model, service
+
+
+def test_move_to_trash_syncs_library_snapshot_and_updates_records_immediately(panel_module, monkeypatch, tmp_path):
+    first = tmp_path / "alpha.licht"
+    second = tmp_path / "beta.licht"
+    first.write_bytes(b"a")
+    second.write_bytes(b"b")
+    a = _project("a", name="Alpha", path=str(first))
+    b = _project("b", name="Beta", path=str(second))
+    panel, model, _service = _panel_with_service(panel_module, {"a": a, "b": b})
+    panel._select_asset_id("a")
+
+    trashed = []
+    monkeypatch.setattr(panel_module, "_move_to_trash", lambda path: trashed.append(path))
+    monkeypatch.setattr(
+        panel_module.lf.ui,
+        "confirm_dialog",
+        lambda _title, _message, buttons, callback, *_rest: callback(
+            next(btn for btn in buttons if btn != panel_module.tr("common.cancel"))
+        ),
+        raising=False,
+    )
+
+    panel.on_move_asset_to_trash(None, None, ["a"])
+
+    assert trashed == [str(first)]
+    assert [row["id"] for row in model.handle.records["assets"]] == ["b"]
+    assert "a" not in panel._catalog_snapshot["projects"]
+    assert panel._catalog_notice == ""
+
+
+def test_move_to_trash_removes_missing_project_from_catalog_and_refreshes_ui(panel_module, monkeypatch, tmp_path):
+    missing_path = tmp_path / "already_gone.licht"
+    vanished_path = tmp_path / "vanished.licht"
+    kept_path = tmp_path / "kept.licht"
+    kept_path.write_bytes(b"ok")
+    missing = _project("missing", name="Missing", path=str(missing_path), exists=False, available=False, status="MISSING")
+    vanished = _project("vanished", name="Vanished", path=str(vanished_path), exists=True, available=True, status="AVAILABLE")
+    kept = _project("kept", name="Kept", path=str(kept_path))
+    panel, model, _service = _panel_with_service(
+        panel_module, {"missing": missing, "vanished": vanished, "kept": kept}
+    )
+
+    monkeypatch.setattr(
+        panel_module.lf.ui,
+        "confirm_dialog",
+        lambda _title, _message, buttons, callback, *_rest: callback(
+            next(btn for btn in buttons if btn != panel_module.tr("common.cancel"))
+        ),
+        raising=False,
+    )
+
+    panel.on_move_asset_to_trash(None, None, ["missing"])
+    assert panel._catalog_notice == ""
+    assert [row["id"] for row in model.handle.records["assets"]] == ["kept", "vanished"]
+
+    panel.on_move_asset_to_trash(None, None, ["vanished"])
+    assert panel._catalog_notice == ""
+    assert [row["id"] for row in model.handle.records["assets"]] == ["kept"]
+
+
+def test_posix_move_to_trash_falls_back_to_freedesktop_trash(panel_module, monkeypatch, tmp_path):
+    xdg_home = tmp_path / "xdg"
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg_home))
+    monkeypatch.setattr(
+        panel_module.subprocess,
+        "run",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(FileNotFoundError("gio missing")),
+    )
+    monkeypatch.setattr(panel_module.shutil, "which", lambda _cmd: None)
+
+    first = tmp_path / "scene.licht"
+    first.write_bytes(b"first")
+    panel_module._move_to_trash(str(first), platform="posix")
+
+    assert not first.exists()
+    trashed_first = xdg_home / "Trash" / "files" / "scene.licht"
+    info_first = xdg_home / "Trash" / "info" / "scene.licht.trashinfo"
+    assert trashed_first.read_bytes() == b"first"
+    info_text = info_first.read_text(encoding="utf-8")
+    assert "[Trash Info]" in info_text
+    assert f"Path={first.resolve()}" in info_text
+    assert "DeletionDate=" in info_text
+
+    second = tmp_path / "scene.licht"
+    second.write_bytes(b"second")
+    panel_module._move_to_trash(str(second), platform="posix")
+
+    assert not second.exists()
+    assert (xdg_home / "Trash" / "files" / "scene.1.licht").read_bytes() == b"second"
+    assert (xdg_home / "Trash" / "info" / "scene.1.licht.trashinfo").exists()
+
+
+def test_ctrl_shift_click_selection_updates_rendered_asset_records(panel_module):
+    assets = {
+        aid: _project(aid, name=name, path=f"/tmp/{aid}.licht")
+        for aid, name in (("a", "Alpha"), ("b", "Beta"), ("c", "Charlie"), ("d", "Delta"))
+    }
+    panel, model, _service = _panel_with_service(panel_module, assets)
+    container = _Element({"id": "asset-manager"})
+    rows = {
+        aid: _Element({"class": "asset-list-row", "data-asset-action": "select", "data-asset-id": aid}, parent=container)
+        for aid in ("a", "b", "c", "d")
+    }
+
+    def selected_record_ids():
+        return {row["id"] for row in model.handle.records["assets"] if row["is_selected"]}
+
+    panel._on_asset_manager_click(_Event(container, rows["a"]))
+    assert panel._selected_asset_ids == {"a"}
+    assert selected_record_ids() == {"a"}
+
+    panel._on_asset_manager_click(_Event(container, rows["c"], bool_params={"ctrl_key": True}))
+    assert panel._selected_asset_ids == {"a", "c"}
+    assert selected_record_ids() == {"a", "c"}
+
+    panel._on_asset_manager_click(
+        _Event(container, rows["d"], params={"ctrl_key": "1", "shift_key": "1"})
+    )
+    assert panel._selected_asset_ids == {"a", "c", "d"}
+    assert selected_record_ids() == {"a", "c", "d"}
+
+    panel._on_asset_manager_click(
+        _Event(container, rows["b"], params={"key_modifier_state": "2"})
+    )
+    assert panel._selected_asset_ids == {"b", "c"}
+    assert selected_record_ids() == {"b", "c"}
+
+    panel._on_asset_manager_click(
+        _Event(container, rows["b"], params={"key_modifier_state": "1"})
+    )
+    assert panel._selected_asset_ids == {"c"}
+    assert selected_record_ids() == {"c"}
+
+
+def test_shift_arrow_and_ctrl_a_keyboard_multiselect(panel_module):
+    assets = {
+        aid: _project(aid, name=name, path=f"/tmp/{aid}.licht")
+        for aid, name in (("a", "Alpha"), ("b", "Beta"), ("c", "Charlie"), ("d", "Delta"))
+    }
+    panel, model, _service = _panel_with_service(panel_module, assets)
+    container = _Element({"id": "asset-gallery-scroll"})
+    panel._select_asset_id("a")
+
+    panel._on_asset_results_keydown(
+        _Event(container, container, params={"key_identifier": str(panel_module.KI_DOWN)}, bool_params={"shift_key": True})
+    )
+    panel._on_asset_results_keydown(
+        _Event(container, container, params={"key_identifier": str(panel_module.KI_DOWN)}, bool_params={"shift_key": True})
+    )
+    assert panel._selected_asset_ids == {"a", "b", "c"}
+    assert {row["id"] for row in model.handle.records["assets"] if row["is_selected"]} == {"a", "b", "c"}
+
+    panel._on_asset_results_keydown(
+        _Event(container, container, params={"key_identifier": str(panel_module.KI_UP)}, bool_params={"shift_key": True})
+    )
+    assert panel._selected_asset_ids == {"a", "b"}
+
+    panel._on_asset_results_keydown(
+        _Event(container, container, params={"key_identifier": str(panel_module.KI_A)}, bool_params={"ctrl_key": True})
+    )
+    assert panel._selected_asset_ids == {"a", "b", "c", "d"}
+    assert {row["id"] for row in model.handle.records["assets"] if row["is_selected"]} == {"a", "b", "c", "d"}
+
+
+def test_right_click_and_row_menu_preserve_multiselection_and_offer_batch_actions(panel_module, monkeypatch):
+    assets = {
+        aid: _project(aid, name=name, path=f"/tmp/{aid}.licht")
+        for aid, name in (("a", "Alpha"), ("b", "Beta"), ("c", "Gamma"))
+    }
+    panel, _model, _service = _panel_with_service(panel_module, assets)
+    container = _Element({"id": "asset-manager"})
+    rows = {
+        aid: _Element({"class": "asset-list-row", "data-asset-action": "select", "data-asset-id": aid}, parent=container)
+        for aid in ("a", "b", "c")
+    }
+    menu_btn_a = _Element(
+        {"class": "asset-list-menu", "data-asset-action": "menu", "data-asset-id": "a"},
+        parent=rows["a"],
+    )
+
+    menus = []
+    monkeypatch.setattr(
+        panel,
+        "_show_shared_context_menu",
+        lambda items, callback, anchor=None: menus.append((items, callback, anchor)) or True,
+    )
+
+    panel._on_asset_manager_click(_Event(container, rows["a"]))
+    panel._on_asset_manager_click(_Event(container, rows["b"], bool_params={"ctrl_key": True}))
+    assert panel._selected_asset_ids == {"a", "b"}
+
+    # Right-click on selected row preserves multi-selection and opens batch menu.
+    panel._on_asset_manager_mousedown(_Event(container, rows["b"], params={"button": "1"}))
+    assert panel._selected_asset_ids == {"a", "b"}
+    assert [item["action"] for item in menus[-1][0]] == [
+        "gallery:publish_many",
+        "remove_selected",
+        "trash_selected",
+    ]
+
+    # Clicking row overflow button on selected row also preserves multi-selection.
+    panel._on_asset_manager_click(_Event(container, menu_btn_a))
+    assert panel._selected_asset_ids == {"a", "b"}
+    assert [item["action"] for item in menus[-1][0]] == [
+        "gallery:publish_many",
+        "remove_selected",
+        "trash_selected",
+    ]
+
+    # Right-clicking an unselected row collapses selection and opens single-item menu.
+    panel._on_asset_manager_mousedown(_Event(container, rows["c"], params={"button": "1"}))
+    assert panel._selected_asset_ids == {"c"}
+    actions = [item["action"] for item in menus[-1][0]]
+    assert "remove" in actions and "trash" in actions and "trash_selected" not in actions
+
+
+def test_multiselection_batch_trash_and_remove_update_ui_and_preserve_failed(panel_module, monkeypatch, tmp_path):
+    p_a = tmp_path / "a.licht"
+    p_c = tmp_path / "c.licht"
+    p_d = tmp_path / "d.licht"
+    p_a.write_bytes(b"a")
+    p_c.write_bytes(b"c")
+    p_d.write_bytes(b"d")
+    assets = {
+        "a": _project("a", name="Alpha", path=str(p_a)),
+        "b": _project("b", name="Beta", path=str(tmp_path / "missing.licht"), exists=False, available=False, status="MISSING"),
+        "c": _project("c", name="Charlie", path=str(p_c)),
+        "d": _project("d", name="Delta", path=str(p_d)),
+    }
+    panel, model, _service = _panel_with_service(panel_module, assets)
+    panel._set_asset_selection({"a", "b"}, cursor="b", anchor="a")
+
+    # Inspector RML multi-selection controls are bound and enabled.
+    remove_visible, _remove_click = _gallery_control(panel, "can_remove_selected")
+    trash_visible, _trash_click = _gallery_control(panel, "can_trash_selected")
+    assert remove_visible and trash_visible
+    panel._handle = model.handle
+
+    trashed = []
+    monkeypatch.setattr(panel_module, "_move_to_trash", lambda path: trashed.append(path))
+    monkeypatch.setattr(
+        panel_module.lf.ui,
+        "confirm_dialog",
+        lambda _title, _message, buttons, callback, *_rest: callback(
+            next(btn for btn in buttons if btn != panel_module.tr("common.cancel"))
+        ),
+        raising=False,
+    )
+
+    # Batch trash across one existing + one missing item deletes both cleanly.
+    panel.on_trash_selected_assets()
+    assert trashed == [str(p_a)]
+    assert [row["id"] for row in model.handle.records["assets"]] == ["c", "d"]
+    assert panel._catalog_notice == ""
+
+    # Partial failure keeps failed project selected and shows error notice while removing succeeded item.
+    panel._set_asset_selection({"c", "d"}, cursor="c", anchor="c")
+
+    def fail_on_d(path):
+        if path == str(p_d):
+            raise OSError("permission denied")
+        trashed.append(path)
+
+    monkeypatch.setattr(panel_module, "_move_to_trash", fail_on_d)
+    panel.on_trash_selected_assets()
+    assert [row["id"] for row in model.handle.records["assets"]] == ["d"]
+    assert panel._selected_asset_ids == {"d"}
+    assert panel._catalog_notice == panel_module.tr("projects.status.trash_failed")
+
+    # Batch remove from library updates records immediately.
+    panel._library_service.assets["e"] = _project("e", name="Echo", path=str(tmp_path / "e.licht"))
+    panel._library_service.epoch += 1
+    panel._sync_library_snapshot(force=True)
+    panel._set_asset_selection({"d", "e"}, cursor="d", anchor="d")
+    panel.on_remove_selected_assets()
+    assert model.handle.records["assets"] == []
+    assert panel._selected_asset_ids == set()
+
+
+def test_selected_missing_row_theme_css_overrides_missing_border():
+    theme_rcss = (
+        Path(__file__).resolve().parents[2]
+        / "src/visualizer/gui/rmlui/resources/asset_manager.theme.rcss"
+    ).read_text(encoding="utf-8")
+    missing_pos = theme_rcss.index(".asset-list-row.is-missing")
+    selected_pos = theme_rcss.index(".asset-list-row.is-selected")
+    assert selected_pos > missing_pos
+    assert ".asset-list-row.is-missing.is-selected" in theme_rcss
