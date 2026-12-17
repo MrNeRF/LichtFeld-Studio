@@ -4,11 +4,13 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
 import math
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -62,7 +64,7 @@ from .asset_watch import (
     verify_catalog_projects,
 )
 from .localization import localized_count
-from .rml_keys import KI_DELETE, KI_DOWN, KI_ESCAPE, KI_LEFT, KI_RETURN, KI_RIGHT, KI_SPACE, KI_UP
+from .rml_keys import KI_A, KI_DELETE, KI_DOWN, KI_ESCAPE, KI_LEFT, KI_RETURN, KI_RIGHT, KI_SPACE, KI_UP
 from .types import Panel
 from .panels import panel_class
 from .ui import RuntimeState
@@ -92,11 +94,82 @@ PROJECT_DRAG_PAYLOAD_TYPE = "application/x-lichtfeld-project"
 _folder_scan_completed_in_process = False
 
 
+def _freedesktop_move_to_trash(path: str) -> None:
+    """Fallback POSIX FreeDesktop.org Trash move when gio/trash-put are unavailable."""
+    src = Path(path)
+    if not os.path.lexists(str(src)):
+        raise FileNotFoundError(path)
+    xdg_data_home = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    trash_root = Path(xdg_data_home) / "Trash"
+    files_dir = trash_root / "files"
+    info_dir = trash_root / "info"
+    files_dir.mkdir(parents=True, exist_ok=True)
+    info_dir.mkdir(parents=True, exist_ok=True)
+    src_abs = os.path.abspath(str(src))
+    base = src.name or "project"
+    stem, suffix = os.path.splitext(base)
+    deletion_date = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    encoded_path = quote(src_abs, safe="/")
+    info_payload = f"[Trash Info]\nPath={encoded_path}\nDeletionDate={deletion_date}\n".encode("utf-8")
+    for counter in range(10_000):
+        candidate_name = base if counter == 0 else f"{stem}.{counter}{suffix}"
+        info_path = info_dir / f"{candidate_name}.trashinfo"
+        dest_path = files_dir / candidate_name
+        try:
+            fd = os.open(str(info_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            continue
+        try:
+            os.write(fd, info_payload)
+        finally:
+            os.close(fd)
+        if os.path.lexists(str(dest_path)):
+            try:
+                os.unlink(str(info_path))
+            except OSError:
+                pass
+            continue
+        try:
+            try:
+                os.replace(src_abs, str(dest_path))
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                shutil.move(src_abs, str(dest_path))
+            return
+        except Exception:
+            try:
+                os.unlink(str(info_path))
+            except OSError:
+                pass
+            raise
+    raise OSError(17, "Could not allocate a unique Trash entry", path)
+
+
 def _move_to_trash(path: str, *, platform: str = os.name, shell32=None) -> None:
     """Move one project to the platform recycle bin without deleting it."""
     if platform != "nt":
-        subprocess.run(["gio", "trash", path], check=True, capture_output=True)
-        return
+        if not os.path.lexists(path):
+            raise FileNotFoundError(path)
+        last_error: Optional[Exception] = None
+        for cmd in (["gio", "trash", path], ["trash-put", path]):
+            if cmd[0] != "gio" and not shutil.which(cmd[0]):
+                continue
+            try:
+                subprocess.run(cmd, check=True, capture_output=True)
+                return
+            except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+                if not os.path.lexists(path):
+                    raise FileNotFoundError(path) from exc
+                last_error = exc
+        try:
+            _freedesktop_move_to_trash(path)
+            return
+        except OSError as exc:
+            if isinstance(last_error, subprocess.CalledProcessError):
+                stderr = (last_error.stderr or b"").decode("utf-8", errors="replace").strip() if isinstance(last_error.stderr, (bytes, bytearray)) else str(last_error.stderr or "").strip()
+                raise OSError(last_error.returncode or 1, stderr or str(exc), path) from last_error
+            raise
 
     import ctypes
     from ctypes import wintypes
@@ -704,6 +777,22 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
         model.bind_func("selected_asset_id", self.get_selected_asset_id)
         model.bind_func("selected_count", self.get_selected_count)
         model.bind_func("selected_count_text", self.get_selected_count_text)
+        model.bind_func("can_remove_selected", lambda: bool(self._selected_library_asset_ids()))
+        model.bind_func("can_trash_selected", lambda: bool(self._selected_library_asset_ids()))
+        model.bind_func(
+            "multi_remove_label",
+            lambda: self._with_count(
+                tr("projects.action.remove_from_library"),
+                len(self._selected_library_asset_ids()),
+            ),
+        )
+        model.bind_func(
+            "multi_trash_label",
+            lambda: self._with_count(
+                tr("projects.dialog.trash_confirm"),
+                len(self._selected_library_asset_ids()),
+            ),
+        )
         model.bind_func("show_selection_none", lambda: self._selection_type == "none")
         model.bind_func("show_selection_asset", lambda: self._selection_type == "asset")
         model.bind_func("show_selection_folder", lambda: self._selection_type == "folder")
@@ -1010,6 +1099,8 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
             ("close_panel", self._on_close_panel),
             ("clear_search", lambda *_args: self.set_search_query("")),
             ("clean_missing", self.on_clean_missing),
+            ("on_remove_selected_assets", self.on_remove_selected_assets),
+            ("on_trash_selected_assets", self.on_trash_selected_assets),
         ):
             model.bind_event(event, handler)
         self._handle = model.get_handle()
@@ -1434,9 +1525,28 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
 
         threading.Thread(target=worker, daemon=True, name="AssetManagerSnapshot").start()
 
+    def _sync_library_snapshot(self, *, force: bool = False) -> None:
+        """Synchronously refresh the detached catalog snapshot after user mutations."""
+        if self._library_service is None:
+            return
+        snapshot_fn = getattr(self._library_service, "snapshot", None)
+        if not callable(snapshot_fn):
+            return
+        epoch = self._catalog_epoch()
+        if not force and self._catalog_snapshot is not None and self._catalog_snapshot_epoch == epoch:
+            return
+        snapshot = snapshot_fn()
+        if not isinstance(snapshot, dict):
+            snapshot = {}
+        self._catalog_snapshot = snapshot
+        self._catalog_snapshot_epoch = snapshot.get("epoch", epoch)
+        self._catalog_epoch_seen = self._catalog_snapshot_epoch
+        self._row_catalog_generation += 1
+
     def _library_command(self, command: str, *args: Any, **kwargs: Any) -> Any:
         if self._library_service is not None:
             result = self._library_service._call(command, *args, **kwargs)
+            self._sync_library_snapshot(force=True)
         else:
             result = getattr(self._asset_index, command)(*args, **kwargs)
         self._row_catalog_generation += 1
@@ -2678,22 +2788,36 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
             str(asset.get("id") or asset.get("project_uuid") or "")
             for asset in self._filtered_assets()
         ]
-        if range_select and self._selection_anchor_id in visible_ids:
-            start = visible_ids.index(self._selection_anchor_id)
+        if range_select and asset_id in visible_ids:
+            anchor_id = self._selection_anchor_id
+            if anchor_id not in visible_ids:
+                if self._selection_cursor_id in visible_ids:
+                    anchor_id = self._selection_cursor_id
+                else:
+                    anchor_id = next((vid for vid in visible_ids if vid in self._selected_asset_ids), asset_id)
+            start = visible_ids.index(anchor_id)
             end = visible_ids.index(asset_id)
             lo, hi = sorted((start, end))
-            selected = set(visible_ids[lo : hi + 1])
+            range_ids = set(visible_ids[lo : hi + 1])
+            selected = (set(self._selected_asset_ids) | range_ids) if multi_select else range_ids
+            anchor: Any = anchor_id
         elif multi_select:
             selected = set(self._selected_asset_ids)
             if asset_id in self._selected_asset_ids:
                 selected.remove(asset_id)
+                anchor = _SELECTION_UNCHANGED
             else:
                 selected.add(asset_id)
+                anchor = asset_id
         else:
             selected = {asset_id}
-        cursor = asset_id if asset_id in selected else next(iter(selected), None)
-        anchor = asset_id if not multi_select and not range_select else _SELECTION_UNCHANGED
+            anchor = asset_id
+        cursor = asset_id if asset_id in selected else next(
+            (vid for vid in visible_ids if vid in selected),
+            next(iter(selected), None),
+        )
         self._set_asset_selection(selected, cursor=cursor, anchor=anchor)
+        self._refresh_records(assets=True)
         self._sync_asset_selection_dom(container, row_element)
         self._dirty_selection()
         self._start_inspection_refresh()
@@ -2706,6 +2830,10 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
             "selected_asset_id",
             "selected_count",
             "selected_count_text",
+            "can_remove_selected",
+            "can_trash_selected",
+            "multi_remove_label",
+            "multi_trash_label",
             "show_selection_none",
             "show_selection_asset",
             "show_selection_folder",
@@ -3500,30 +3628,82 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
             keep_asset_manager_open=True,
         )
 
-    def on_remove_asset(self, _handle, _ev, args):
-        asset_id = self._resolve_event_value(args, _ev, "data-asset-id")
-        if not asset_id or not self._asset_index:
-            return
-        asset = self._asset_dict(asset_id) or {}
-        target = str(asset.get("path") or asset.get("name") or asset_id)
-        # Catalog-only removal (the file stays on disk), worded like the menu
-        # item and styled like folder removal rather than the trash dialog.
-        remove_label = tr("projects.action.remove_from_library")
+    def _selected_library_asset_ids(self) -> List[str]:
+        """Return selected local library asset IDs ordered by current visible list."""
+        indexed = self._asset_index_assets()
+        if not indexed or not self._selected_asset_ids:
+            return []
+        visible_ids = [
+            str(asset.get("id") or asset.get("project_uuid") or "")
+            for asset in self._filtered_assets()
+        ]
+        ordered = [aid for aid in visible_ids if aid in self._selected_asset_ids and aid in indexed]
+        seen = set(ordered)
+        ordered.extend(sorted(aid for aid in self._selected_asset_ids if aid in indexed and aid not in seen))
+        return ordered
 
-        def confirmed(button: str) -> None:
-            if button != remove_label or not self._library_command("delete_asset", asset_id):
+    def _remove_assets(self, asset_ids: List[str]) -> None:
+        if not self._asset_index:
+            return
+        targets = [aid for aid in dict.fromkeys(asset_ids) if aid in self._asset_index_assets()]
+        if not targets:
+            return
+        if len(targets) == 1:
+            asset_id = targets[0]
+            asset = self._asset_dict(asset_id) or {}
+            target = str(asset.get("path") or asset.get("name") or asset_id)
+            remove_label = tr("projects.action.remove_from_library")
+
+            def confirmed(button: str) -> None:
+                if button != remove_label or not self._library_command("delete_asset", asset_id):
+                    return
+                selected = self._selected_asset_ids - {asset_id}
+                cursor = None if self._selection_cursor_id == asset_id else self._selection_cursor_id
+                self._set_asset_selection(selected, cursor=cursor)
+                self.refresh_catalog(scan_folders=False)
+
+            lf.ui.confirm_dialog(
+                remove_label,
+                target,
+                [tr("common.cancel"), remove_label],
+                confirmed,
+            )
+            return
+
+        remove_label = tr("projects.action.remove_from_library")
+        names = [
+            str((self._asset_dict(aid) or {}).get("name") or (self._asset_dict(aid) or {}).get("path") or aid)
+            for aid in targets[:5]
+        ]
+        preview = "\n".join(names)
+        if len(targets) > 5:
+            preview += f"\n... (+{len(targets) - 5})"
+        message = f'{tr("projects.dialog.delete_projects")} ({len(targets)})\n\n{preview}'
+
+        def confirmed_many(button: str) -> None:
+            if button != remove_label or self._library_command("delete_assets", targets) <= 0:
                 return
-            selected = self._selected_asset_ids - {asset_id}
-            cursor = None if self._selection_cursor_id == asset_id else self._selection_cursor_id
+            removed = set(targets)
+            selected = self._selected_asset_ids - removed
+            cursor = None if self._selection_cursor_id in removed else self._selection_cursor_id
             self._set_asset_selection(selected, cursor=cursor)
             self.refresh_catalog(scan_folders=False)
 
         lf.ui.confirm_dialog(
             remove_label,
-            target,
+            message,
             [tr("common.cancel"), remove_label],
-            confirmed,
+            confirmed_many,
         )
+
+    def on_remove_asset(self, _handle, _ev, args):
+        asset_id = self._resolve_event_value(args, _ev, "data-asset-id")
+        if not asset_id or not self._asset_index:
+            return
+        self._remove_assets([asset_id])
+
+    def on_remove_selected_assets(self, _handle=None, _ev=None, _args=None):
+        self._remove_assets(self._selected_library_asset_ids())
 
     def _show_shared_context_menu(
         self,
@@ -3690,7 +3870,55 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
                 return
             self.open_project_operation(None, None, [action.partition(":")[2]])
 
-    def _show_asset_context_menu(self, asset_id: str, anchor=None) -> bool:
+    @staticmethod
+    def _with_count(label: str, count: int) -> str:
+        return f"{label} ({count})"
+
+    def _multi_asset_context_menu_items(self) -> List[Dict[str, Any]]:
+        items: List[Dict[str, Any]] = []
+        counts = self._gallery_counts()
+        if not self._gallery_state.get("unsupported"):
+            if counts.get("ready", 0) > 0:
+                items.append({
+                    "label": tr("projects.gallery.multi.publish", count=counts["ready"]),
+                    "action": "gallery:publish_many",
+                })
+            if counts.get("linked", 0) > 0:
+                items.append({
+                    "label": tr("projects.gallery.multi.update", count=counts["linked"]),
+                    "action": "gallery:update_many",
+                })
+        library_ids = self._selected_library_asset_ids()
+        if library_ids:
+            items.append({
+                "label": self._with_count(tr("projects.action.remove_from_library"), len(library_ids)),
+                "action": "remove_selected",
+                "separator_before": bool(items),
+            })
+            items.append({
+                "label": self._with_count(tr("projects.action.move_to_trash"), len(library_ids)),
+                "action": "trash_selected",
+            })
+        return items
+
+    def _handle_multi_asset_context_action(self, action: str) -> None:
+        if action == "gallery:publish_many":
+            self._gallery_command("publish_many")
+        elif action == "gallery:update_many":
+            self._gallery_command("update_many")
+        elif action == "remove_selected":
+            self.on_remove_selected_assets()
+        elif action == "trash_selected":
+            self.on_trash_selected_assets()
+
+    def _show_asset_context_menu(self, asset_id: str, anchor=None, *, allow_multi: bool = False) -> bool:
+        if allow_multi and asset_id in self._selected_asset_ids and len(self._selected_asset_ids) > 1:
+            items = self._multi_asset_context_menu_items()
+            return bool(items) and self._show_shared_context_menu(
+                items,
+                self._handle_multi_asset_context_action,
+                anchor,
+            )
         asset = self._asset_dict(asset_id)
         return bool(asset) and self._show_shared_context_menu(
             self._asset_context_menu_items(asset),
@@ -3706,36 +3934,99 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
             if callable(reveal):
                 reveal(str(asset.get("path") or ""))
 
-    def on_move_asset_to_trash(self, _handle, _ev, args):
-        asset_id = self._resolve_event_value(args, _ev, "data-asset-id")
-        asset = self._asset_dict(asset_id)
-        path = str(asset.get("path") or "") if asset else ""
-        if not asset_id or not path or not self._asset_index:
+    def _trash_assets(self, asset_ids: List[str]) -> None:
+        if not self._asset_index:
+            return
+        targets: List[tuple[str, Dict[str, Any], str]] = []
+        for aid in dict.fromkeys(asset_ids):
+            asset = self._asset_dict(aid)
+            path = str(asset.get("path") or "") if asset else ""
+            if aid and path and asset is not None:
+                targets.append((aid, asset, path))
+        if not targets:
             return
         label = tr("projects.dialog.trash_confirm")
 
-        def confirmed(button: str) -> None:
-            if button != label:
+        def trash_one(asset: Dict[str, Any], path: str) -> None:
+            catalog_missing = (not asset.get("exists", True)) or str(asset.get("status") or "") == "MISSING"
+            if catalog_missing and not os.path.lexists(path):
                 return
             try:
                 _move_to_trash(path)
-                self._library_command("delete_asset", asset_id)
-                selected = self._selected_asset_ids - {asset_id}
-                cursor = None if self._selection_cursor_id == asset_id else self._selection_cursor_id
+            except FileNotFoundError:
+                return
+
+        if len(targets) == 1:
+            asset_id, asset, path = targets[0]
+
+            def confirmed(button: str) -> None:
+                if button != label:
+                    return
+                try:
+                    trash_one(asset, path)
+                    self._library_command("delete_asset", asset_id)
+                    selected = self._selected_asset_ids - {asset_id}
+                    cursor = None if self._selection_cursor_id == asset_id else self._selection_cursor_id
+                    self._set_asset_selection(selected, cursor=cursor)
+                    self.refresh_catalog(scan_folders=False)
+                except (OSError, subprocess.CalledProcessError) as exc:
+                    self._set_catalog_notice(tr("projects.status.trash_failed"))
+                    self._log_error("Failed to move project to trash %s: %s", path, exc)
+                    self._request_model_update()
+
+            lf.ui.confirm_dialog(
+                tr("projects.dialog.trash_title"),
+                f'{tr("projects.dialog.trash_message")}\n\n{path}',
+                [label, tr("common.cancel")],
+                confirmed,
+                "error",
+            )
+            return
+
+        preview_lines = [path for _, _, path in targets[:5]]
+        if len(targets) > 5:
+            preview_lines.append(f"... (+{len(targets) - 5})")
+        preview = "\n".join(preview_lines)
+
+        def confirmed_many(button: str) -> None:
+            if button != label:
+                return
+            succeeded: List[str] = []
+            failed: List[tuple[str, Exception]] = []
+            for aid, asset, path in targets:
+                try:
+                    trash_one(asset, path)
+                    succeeded.append(aid)
+                except (OSError, subprocess.CalledProcessError) as exc:
+                    failed.append((path, exc))
+                    self._log_error("Failed to move project to trash %s: %s", path, exc)
+            if succeeded:
+                self._library_command("delete_assets", succeeded)
+                removed = set(succeeded)
+                selected = self._selected_asset_ids - removed
+                cursor = None if self._selection_cursor_id in removed else self._selection_cursor_id
                 self._set_asset_selection(selected, cursor=cursor)
                 self.refresh_catalog(scan_folders=False)
-            except (OSError, subprocess.CalledProcessError) as exc:
+            if failed:
                 self._set_catalog_notice(tr("projects.status.trash_failed"))
-                self._log_error("Failed to move project to trash %s: %s", path, exc)
                 self._request_model_update()
 
         lf.ui.confirm_dialog(
             tr("projects.dialog.trash_title"),
-            f'{tr("projects.dialog.trash_message")}\n\n{path}',
+            f'{tr("projects.dialog.trash_message")} ({len(targets)})\n\n{preview}',
             [label, tr("common.cancel")],
-            confirmed,
+            confirmed_many,
             "error",
         )
+
+    def on_move_asset_to_trash(self, _handle, _ev, args):
+        asset_id = self._resolve_event_value(args, _ev, "data-asset-id")
+        if not asset_id:
+            return
+        self._trash_assets([asset_id])
+
+    def on_trash_selected_assets(self, _handle=None, _ev=None, _args=None):
+        self._trash_assets(self._selected_library_asset_ids())
 
     def _folder_context_menu_items(self, folder_id: str) -> List[Dict[str, Any]]:
         items = [
@@ -3864,6 +4155,8 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
                 return
         self._invalidate_recent_scope_cache()
         self._sync_default_folder_path()
+        if not scan_folders:
+            self._sync_library_snapshot()
         if self._catalog_notice:
             self._set_catalog_notice("")
         self._repair_selection()
@@ -4483,7 +4776,7 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
             elif action == "load":
                 self._load_asset(asset_id)
             elif action == "menu":
-                self._show_asset_context_menu(asset_id, action_element)
+                self._show_asset_context_menu(asset_id, action_element, allow_multi=True)
             elif action == "select":
                 self._select_asset_id(
                     asset_id,
@@ -4527,7 +4820,10 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
         if element is None or element.get_attribute("data-asset-action", "") != "select":
             return
         asset_id = element.get_attribute("data-asset-id", "")
-        if self._select_asset_id(asset_id, row_element=element, container=container):
+        if asset_id in self._selected_asset_ids and len(self._selected_asset_ids) > 1:
+            self._show_asset_context_menu(asset_id, allow_multi=True)
+            self._stop_event(event)
+        elif self._select_asset_id(asset_id, row_element=element, container=container):
             self._show_asset_context_menu(asset_id)
             self._stop_event(event)
 
@@ -4598,6 +4894,7 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
         self._drag_payload_token = int(token)
         self._gallery_drag = (asset_id, self._gallery_state.get("identity"))
         self._set_asset_selection({asset_id}, cursor=asset_id, anchor=asset_id)
+        self._refresh_records(assets=True)
         self._sync_asset_selection_dom(container, element)
         self._dirty_selection()
         self._stop_event(event)
@@ -4708,7 +5005,7 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
         if scroll is not None:
             scroll.scroll_top = top * self._ui_scale()
 
-    def _navigate_selection(self, key: int) -> bool:
+    def _navigate_selection(self, key: int, *, extend: bool = False) -> bool:
         rows = self._filtered_assets()
         if not rows:
             return False
@@ -4727,7 +5024,14 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
         else:
             index = len(ids) - 1 if offset < 0 else 0
         asset_id = ids[index]
-        self._set_asset_selection({asset_id}, cursor=asset_id, anchor=asset_id)
+        if extend:
+            anchor_id = self._selection_anchor_id if self._selection_anchor_id in ids else (
+                self._selection_cursor_id if self._selection_cursor_id in ids else asset_id
+            )
+            lo, hi = sorted((ids.index(anchor_id), index))
+            self._set_asset_selection(set(ids[lo : hi + 1]), cursor=asset_id, anchor=anchor_id)
+        else:
+            self._set_asset_selection({asset_id}, cursor=asset_id, anchor=asset_id)
         self._scroll_cursor_into_view(index)
         self._refresh_records(assets=True)
         self._dirty_selection()
@@ -4861,11 +5165,23 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
             key = int(event.get_parameter("key_identifier", "0"))
         except (TypeError, ValueError):
             return
+        if key == KI_A and self._event_multi_select(event):
+            rows = self._filtered_assets()
+            ids = [str(asset.get("id") or asset.get("project_uuid") or "") for asset in rows if (asset.get("id") or asset.get("project_uuid"))]
+            if ids:
+                cursor = self._selection_cursor_id if self._selection_cursor_id in ids else ids[0]
+                anchor = self._selection_anchor_id if self._selection_anchor_id in ids else ids[0]
+                self._set_asset_selection(set(ids), cursor=cursor, anchor=anchor)
+                self._refresh_records(assets=True)
+                self._sync_asset_selection_dom(container)
+                self._dirty_selection()
+                self._stop_event(event)
+            return
         if key == KI_SPACE:
             self.toggle_quick_look()
             self._stop_event(event)
             return
-        if self._navigate_selection(key):
+        if self._navigate_selection(key, extend=self._event_range_select(event)):
             self._stop_event(event)
             return
         if key == KI_RETURN:
@@ -4914,17 +5230,60 @@ class AssetManagerPanel(GalleryAssetMixin, Panel):
             )
 
     @staticmethod
-    def _event_multi_select(event) -> bool:
+    def _is_rml_event(event) -> bool:
+        try:
+            rml_module = getattr(lf.ui, "rml", None)
+            rml_event_type = getattr(rml_module, "RmlEvent", None)
+            return rml_event_type is not None and isinstance(event, rml_event_type)
+        except Exception:
+            return False
+
+    @classmethod
+    def _event_has_modifier(cls, event, *names: str, mask: int = 0) -> bool:
         if event is None:
             return False
-        return any(
-            event.get_bool_parameter(key, False)
-            for key in ("ctrl_key", "meta_key", "command_key")
-        )
+        for key in names:
+            try:
+                if event.get_bool_parameter(key, False):
+                    return True
+            except Exception:
+                pass
+            try:
+                raw = event.get_parameter(key, "")
+                if str(raw).strip().lower() in ("1", "true"):
+                    return True
+            except Exception:
+                pass
+        if mask:
+            try:
+                state = int(event.get_parameter("key_modifier_state", "0") or 0)
+                if (state & mask) != 0:
+                    return True
+            except (TypeError, ValueError, Exception):
+                pass
+        return False
 
-    @staticmethod
-    def _event_range_select(event) -> bool:
-        return bool(event and event.get_bool_parameter("shift_key", False))
+    @classmethod
+    def _event_multi_select(cls, event) -> bool:
+        if cls._event_has_modifier(event, "ctrl_key", "ctrl", "meta_key", "meta", "command_key", mask=0x01 | 0x08):
+            return True
+        if cls._is_rml_event(event):
+            try:
+                return bool(lf.ui.is_ctrl_down())
+            except Exception:
+                return False
+        return False
+
+    @classmethod
+    def _event_range_select(cls, event) -> bool:
+        if cls._event_has_modifier(event, "shift_key", "shift", mask=0x02):
+            return True
+        if cls._is_rml_event(event):
+            try:
+                return bool(lf.ui.is_shift_down())
+            except Exception:
+                return False
+        return False
 
     @staticmethod
     def _stop_event(event) -> None:

@@ -275,9 +275,11 @@
 
 /* ── Asset Cards ─────────────────────────────────────────── */
 
-.asset-card {
+.asset-card,
+.asset-list-row {
     background-color: @{surface_bright};
     border-color: @{border};
+    color: @{text};
 }
 
 .asset-card:hover,
@@ -285,15 +287,21 @@
     border-color: @{primary};
 }
 
-.asset-card.is-selected,
-.asset-list-row.is-selected {
-    border-color: @{primary};
-    background-color: @{alpha(primary,0.12)};
-}
-
 .asset-card.is-missing,
 .asset-list-row.is-missing {
     border-color: @{error};
+}
+
+.asset-card.is-selected,
+.asset-list-row.is-selected {
+    border-color: @{primary};
+    background-color: @{alpha(primary,0.18)};
+}
+
+.asset-card.is-missing.is-selected,
+.asset-list-row.is-missing.is-selected {
+    border-color: @{primary};
+    background-color: @{alpha(primary,0.18)};
 }
 
 .asset-card-thumb {
@@ -356,12 +364,6 @@
 
 .asset-list-header .asset-list-sort:hover {
     background-color: @{surface_bright};
-    color: @{text};
-}
-
-.asset-list-row {
-    background-color: @{surface_bright};
-    border-color: @{border};
     color: @{text};
 }
 
