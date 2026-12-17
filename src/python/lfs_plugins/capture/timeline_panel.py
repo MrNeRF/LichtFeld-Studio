@@ -1298,8 +1298,19 @@ class CaptureTimelinePanel(Panel):
         self._scrub_is_dragging = False
         self._scrub_to(s, t)
 
+    @staticmethod
+    def _brush_erase_override(event) -> bool | None:
+        if event is None:
+            return None
+        if event.get_bool_parameter("ctrl_key", False) is True:
+            return True
+        if event.get_bool_parameter("shift_key", False) is True:
+            return False
+        return None
+
     def update_brush_cursors(self, doc, prefix, s):
         cursor = s.brush_cursor if s.timeline_mode == "mask" and s.displayed[0] == s.frame else None
+        erasing = s.effective_brush_erase() if hasattr(s, "effective_brush_erase") else (getattr(s, "mask_tool", None) == "erase")
         for lens in range(2):
             element = doc.get_element_by_id(f"{prefix}{lens}-cursor")
             if element is None:
@@ -1317,6 +1328,7 @@ class CaptureTimelinePanel(Panel):
                 for corner in ("top-left", "top-right", "bottom-left", "bottom-right"):
                     element.set_property(f"border-{corner}-radius", f"{radius:.2f}px")
             element.set_class("is-visible", rect is not None)
+            element.set_class("is-erasing", rect is not None and erasing)
 
     def bind_mask_images(self, doc, prefix):
         for lens in range(2):
@@ -1379,7 +1391,11 @@ class CaptureTimelinePanel(Panel):
         if s.mask_tool in ("paint", "erase"):
             self._drag_image = image
             self._drag = ("brush", lens, (s.source, s.frame))
-            s.brush_start(lens, u, v)
+            override = self._brush_erase_override(event)
+            if override is None:
+                s.brush_start(lens, u, v)
+            else:
+                s.brush_start(lens, u, v, erase=override)
         elif s.mask_tool == "box":
             self._drag_image = image
             self._drag = ("box", lens, u, v, u, v, (s.source, s.frame))
@@ -1396,7 +1412,11 @@ class CaptureTimelinePanel(Panel):
         if uv is None:
             s.set_brush_cursor(None, 0.0, 0.0)
             return
-        s.set_brush_cursor(lens, uv[0], uv[1])
+        override = self._brush_erase_override(event)
+        if override is None:
+            s.set_brush_cursor(lens, uv[0], uv[1])
+        else:
+            s.set_brush_cursor(lens, uv[0], uv[1], erase_override=override)
 
     def _on_move(self, event):
         if self._drag is None:
@@ -1438,6 +1458,8 @@ class CaptureTimelinePanel(Panel):
                     self._scrub_is_dragging = False
                     self._scrub_to(s, t)
             self._finish_drag(s, commit=True)
+            if _event is not None and hasattr(s, "_sync_brush_modifier"):
+                s._sync_brush_modifier(_event)
 
     def _cancel_stale_mask_drag(self, s):
         if self._drag is None or self._drag[0] not in ("brush", "box"):

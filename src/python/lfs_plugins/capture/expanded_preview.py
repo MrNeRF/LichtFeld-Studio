@@ -66,6 +66,7 @@ class CaptureExpandedPreview(Panel):
             lf.ui.set_panel_enabled("lfs.capture_preview", False)
             return
         doc.add_event_listener("keydown", self._key_down)
+        doc.add_event_listener("keyup", lambda e: controller_mod.get().on_rml_keyup(e))
         self._timeline.bind_mask_images(doc, "capture-expanded-lens-")
         doc.add_event_listener("mousemove", self._timeline._on_move)
         doc.add_event_listener("mouseup", self._timeline._on_up)
@@ -95,7 +96,11 @@ class CaptureExpandedPreview(Panel):
             return
         s = controller_mod.get()
         timeline.update_brush_cursors(self._doc, "capture-expanded-lens-", s)
-        cursor_key = s.brush_cursor if s.timeline_mode == "mask" and s.displayed[0] == s.frame else None
+        cursor_key = (
+            (s.brush_cursor, s.effective_brush_erase())
+            if s.timeline_mode == "mask" and s.displayed[0] == s.frame and s.brush_cursor is not None
+            else None
+        )
         cursor_changed = cursor_key != self._cursor_key
         self._cursor_key = cursor_key
         urls = tuple(timeline._well_src)

@@ -216,7 +216,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.frame_add: dict[tuple[int, int], lf.Tensor] = {}
         self.frame_erase: dict[tuple[int, int], lf.Tensor] = {}
         self.brush_cursor: tuple[int, float, float] | None = None
+        self.brush_erase_override: bool | None = None
         self._stroke = None
+        self._stroke_erase = False
         self._stroke_history = None
         self._mask_edit_identity = object()
 
@@ -2006,6 +2008,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.mask_tool = tool
         if tool not in ("paint", "erase"):
             self.brush_cursor = None
+            self.brush_erase_override = None
         self.wells_rev += 1
         self.touch()
 
@@ -2098,11 +2101,19 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.lanes_rev += 1
         self.touch()
 
-    def _stamp(self, lens: int, p0: tuple[float, float], p1: tuple[float, float]) -> None:
+    def effective_brush_erase(self, override: bool | None = None) -> bool:
+        if override is not None:
+            return bool(override)
+        if self.brush_erase_override is not None:
+            return self.brush_erase_override
+        return self.mask_tool == "erase"
+
+    def _stamp(self, lens: int, p0: tuple[float, float], p1: tuple[float, float],
+               *, erase: bool | None = None) -> None:
         h, w = self._lens_shape(lens)
         clip = self.circles[lens] if self.mask_presets.get("circle", True) else None
         radius = self._brush_radius_fraction(max(h, w))
-        erase = self.mask_tool == "erase"
+        erase = (self.mask_tool == "erase") if erase is None else bool(erase)
         if self.paint_scope == "static":
             paint = self._static_paint_for(self.frame, create=True)
             buf = mk.paint_buffer_for_frame(paint[lens], h, w)
@@ -2166,23 +2177,26 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             else:
                 masks[key] = buffer
 
-    def brush_start(self, lens: int, u: float, v: float) -> None:
+    def brush_start(self, lens: int, u: float, v: float, *, erase: bool | None = None) -> None:
         if self.loading or self.mask_edit_locked() or not self.mask_frame_is_kept(self.frame):
             return
         self.cancel_people()
         self.brush_end()
         p = (u, v)
         scope, frame = self.paint_scope, self.frame
-        label = "capture.mask_erase" if self.mask_tool == "erase" else "capture.mask_brush"
+        effective_erase = (self.mask_tool == "erase") if erase is None else bool(erase)
+        label = "capture.mask_erase" if effective_erase else "capture.mask_brush"
         before = self._brush_buffers(scope, lens, frame)
-        if scope == "static" and self.mask_tool == "erase" and before[0] is None:
+        if scope == "static" and effective_erase and before[0] is None:
             return
         # Later strokes edit private copies so the shared undo entries stay immutable.
         self._set_brush_buffers(scope, lens, frame, tuple(t.clone() if t is not None else None for t in before))
         self._stroke_history = (scope, lens, frame, label, before)
+        self._stroke_erase = effective_erase
         self._stroke = (lens, p)
-        self._stamp(lens, p, p)
+        self._stamp(lens, p, p, erase=effective_erase)
         self.brush_cursor = (lens, u, v)
+        self.brush_erase_override = erase
         self._after_stamp(lens)
 
     def brush_to(self, lens: int, u: float, v: float) -> None:
@@ -2190,14 +2204,13 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             return
         if self._stroke is None:
             return
-        scope, _, frame, label, _ = self._stroke_history
-        tool_label = "capture.mask_erase" if self.mask_tool == "erase" else "capture.mask_brush"
-        if frame != self.frame or scope != self.paint_scope or label != tool_label:
+        scope, _, frame, _, _ = self._stroke_history
+        if frame != self.frame or scope != self.paint_scope:
             self.brush_end()
             return
         slens, last = self._stroke
         p = (u, v)
-        self._stamp(slens, last, p)
+        self._stamp(slens, last, p, erase=self._stroke_erase)
         self._stroke = (slens, p)
         self.brush_cursor = (slens, u, v)
         self._after_stamp(slens)
@@ -2206,6 +2219,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if self._stroke is None:
             return
         self._stroke = None
+        self._stroke_erase = False
         history, self._stroke_history = self._stroke_history, None
         if history is not None:
             scope, lens, frame, label, before = history
@@ -2227,21 +2241,43 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if self.timeline_handle is not None:
             self.timeline_handle.request_update()
 
-    def set_brush_cursor(self, lens: int | None, u: float, v: float) -> None:
+    def set_brush_cursor(self, lens: int | None, u: float, v: float,
+                         *, erase_override: bool | None = None) -> None:
         if self.mask_edit_locked() or self.mask_tool not in ("paint", "erase"):
             return
         cursor = None if lens is None else (lens, u, v)
-        if cursor == self.brush_cursor:
+        override = erase_override if cursor is not None else None
+        if cursor == self.brush_cursor and override == self.brush_erase_override:
             return
         self.brush_cursor = cursor
+        self.brush_erase_override = override
         if self.timeline_handle is not None:
             self.timeline_handle.request_update()
+
+    def _sync_brush_modifier(self, event) -> None:
+        if (getattr(self, "brush_cursor", None) is None
+                or getattr(self, "mask_tool", None) not in ("paint", "erase")
+                or getattr(self, "_stroke", None) is not None):
+            return
+        ctrl = event.get_bool_parameter("ctrl_key", False) is True
+        shift = event.get_bool_parameter("shift_key", False) is True
+        override = True if ctrl else (False if shift else None)
+        if override != getattr(self, "brush_erase_override", None):
+            self.brush_erase_override = override
+            handle = getattr(self, "timeline_handle", None)
+            if handle is not None:
+                handle.request_update()
 
     def set_mask_preset(self, name: str, enabled: bool) -> None:
         if self.loading:
             return
         if name not in self.mask_presets:
             return
+        if name == "operator" and not enabled:
+            clip = self._mask_clip(self.frame)
+            if ((self._people_range is not None and self._people_range.clip == clip)
+                    or (self._active_range_job is not None and self._active_range_job[0] == clip)):
+                self.cancel_mask_range()
         if name == "operator" and len(self.clips) > 1:
             clip = self._mask_clip(self.frame)
             if self.sam_clip_enabled.get(clip, False) == enabled:
@@ -2651,6 +2687,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 return
             target = target.parent()
         try:
+            self._sync_brush_modifier(event)
             ki = int(event.get_parameter("key_identifier", "0"))
             code = native_key(ki)
             if code is None:
@@ -2686,9 +2723,14 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             pass
 
     def on_rml_keyup(self, event) -> None:
-        if not self.hold_ref:
+        try:
+            self._sync_brush_modifier(event)
+        except Exception:
+            pass
+        if not getattr(self, "hold_ref", False):
             return
         try:
+            self._sync_brush_modifier(event)
             ki = int(event.get_parameter("key_identifier", "0"))
             code = native_key(ki)
             if code == ord("R"):
