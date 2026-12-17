@@ -4657,13 +4657,13 @@
     "find_people_hint": "检测当前帧中的人物，便于确认或跨整个片段跟踪。",
     "tool_sam_click_hint": "SAM 2 点击 — 左键遮罩目标，右键排除区域，然后点击“应用到范围”进行跟踪。",
     "tool_box_hint": "SAM 2 框选 — 拖拽矩形框住目标以生成遮罩，然后点击“应用到范围”进行跟踪。",
-    "mask_brush_hint": "绘制遮罩 (B) — 拖拽添加遮罩。按住 Ctrl 擦除，按住 Shift 添加。",
-    "mask_erase_hint": "擦除遮罩 (E) — 拖拽清理遮罩。按住 Shift 添加，按住 Ctrl 擦除。",
+    "mask_brush_hint": "绘制遮罩 — 拖拽添加遮罩。按住 Ctrl 擦除，按住 Shift 添加",
+    "mask_erase_hint": "擦除遮罩 — 拖拽清理遮罩。按住 Shift 添加，按住 Ctrl 擦除",
     "mask_brush_size_hint": "以像素为单位调整画笔直径。",
     "mask_apply_range_hint": "在此片段保留的帧中向前和向后跟踪 SAM 2 遮罩。",
     "clear_sam_hint": "清除此片段的 SAM 2 提示和跟踪遮罩。",
     "clear_paint_hint": "清除当前范围（所有帧或当前帧）的绘制笔触。",
-    "mask_overlay_hint": "显示或隐藏遮罩叠加层 (M)。",
+    "mask_overlay_hint": "显示或隐藏遮罩叠加层",
     "mask_overlay_opacity_hint": "调整遮罩叠加层不透明度。",
     "slam_fps_hint": "输入 Visual SLAM 跟踪的目标视频帧率（最高为片段最大 FPS）。较低的值跟踪更快，较高的值更适合快速运动。"
   }

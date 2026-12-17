@@ -4657,13 +4657,13 @@
     "find_people_hint": "Personen im aktuellen Bild erkennen, um sie zu bestätigen oder über den Clip zu verfolgen.",
     "tool_sam_click_hint": "SAM-2-Klick — Linksklick maskiert ein Objekt, Rechtsklick schließt Bereiche aus; danach Auf Bereich anwenden.",
     "tool_box_hint": "SAM-2-Box — Rechteck um ein Objekt ziehen, um es zu maskieren; danach Auf Bereich anwenden.",
-    "mask_brush_hint": "Maske malen (B) — Ziehen zum Hinzufügen. Strg halten zum Radieren, Umschalt zum Hinzufügen.",
-    "mask_erase_hint": "Maske radieren (E) — Ziehen zum Bereinigen. Umschalt halten zum Hinzufügen, Strg zum Radieren.",
+    "mask_brush_hint": "Maske malen — Ziehen zum Hinzufügen. Strg halten zum Radieren, Umschalt zum Hinzufügen",
+    "mask_erase_hint": "Maske radieren — Ziehen zum Bereinigen. Umschalt halten zum Hinzufügen, Strg zum Radieren",
     "mask_brush_size_hint": "Pinseldurchmesser in Pixeln anpassen.",
     "mask_apply_range_hint": "SAM-2-Maske vorwärts und rückwärts über alle behaltenen Bilder dieses Clips verfolgen.",
     "clear_sam_hint": "SAM-2-Eingaben und getrackte Masken für diesen Clip löschen.",
     "clear_paint_hint": "Gemalte Pinselstriche für den aktiven Bereich (Alle Bilder oder Dieses Bild) löschen.",
-    "mask_overlay_hint": "Masken-Overlay ein- oder ausblenden (M).",
+    "mask_overlay_hint": "Masken-Overlay ein- oder ausblenden",
     "mask_overlay_opacity_hint": "Deckkraft des Masken-Overlays anpassen.",
     "slam_fps_hint": "Ziel-Bildrate für das Visual-SLAM-Tracking (bis zur maximalen FPS des Clips). Niedrigere Werte tracken schneller; höhere helfen bei schnellen Bewegungen."
   }
