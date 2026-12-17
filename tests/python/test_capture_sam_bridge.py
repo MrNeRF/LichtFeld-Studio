@@ -767,3 +767,63 @@ def test_capture_stages_2_and_3_mark_done_when_advancing(lf):
     studio.open_stage(4)
     assert studio.status[2] == "done"
     assert studio.status[3] == "done"
+
+
+def test_capture_mask_scrub_composites_masks_instantly_on_tiles_and_playback(lf):
+    import numpy as np
+    from lfs_plugins.capture import controller as capture, timeline_panel as tl
+
+    studio = capture.CaptureController()
+    studio.source = types.SimpleNamespace(nearest_frame=lambda _lens, ts: int(round(ts)))
+    studio.timeline_mode = "mask"
+    studio.stage = 3
+    studio.frame_count, studio.lens_count = 4, 1
+    studio.frame_times = [0.0, 1.0, 2.0, 3.0]
+    studio.duration = 3.0
+    studio.range_in, studio.range_out = 0.0, 3.0
+    studio.frame = 2
+    studio.playhead = 2.0
+    studio.displayed = (0, lf.Tensor.full([16, 16, 3], 90, dtype="uint8", device="cpu"), None)
+    studio._lens_shape = lambda _lens: (16, 16)
+    studio.is_fisheye = False
+    studio.mask_presets = {"circle": False, "rim": False, "operator": True}
+    studio.mask_show = True
+    studio.mask_alpha = 0.55
+    studio.touch = lambda **_k: None
+    studio.palette = lambda: {"error": (0.9, 0.2, 0.2), "warning": (0.9, 0.6, 0.1)}
+
+    # Frame 2 has a SAM mask, frame 1 has no mask.
+    studio.sam_single[(0, 2)] = lf.Tensor.full([16, 16], 255, dtype="uint8", device="cpu")
+
+    tile = lf.Tensor.full([16, 16, 3], 100, dtype="uint8", device="cpu")
+    panel = tl.CaptureTimelinePanel()
+    panel._drag = ("scrub",)
+    panel._scrub_is_dragging = True
+    panel._scrub_tile = lambda _s, _lens, _snap: tile
+
+    # Scrubbing onto frame 2 immediately composites the mask onto the filmstrip tile.
+    key_f2, img_f2, _ = panel._well_image(studio, 0)
+    assert key_f2[0] == "film-scrub" and "mask" in key_f2
+    px_f2 = img_f2.numpy()[8, 8]
+    assert int(px_f2[0]) > 140 and int(px_f2[1]) < 90
+    panel._well_key[0] = key_f2
+
+    # Same frame hits the cache key immediately without re-uploading.
+    assert panel._well_image(studio, 0)[1] is None
+
+    # Scrubbing onto frame 1 (no mask) shows the untinted tile immediately.
+    studio.frame = 1
+    studio.playhead = 1.0
+    key_f1, img_f1, _ = panel._well_image(studio, 0)
+    assert np.array_equal(img_f1.numpy()[8, 8], np.array([100, 100, 100], dtype=np.uint8))
+
+    # Video transport playback also composites masks onto snapshot frames.
+    panel._drag = None
+    panel._scrub_is_dragging = False
+    panel._playing = True
+    panel._transport = object()
+    panel._transport_snapshot = types.SimpleNamespace(revision=7, lens_count=1, preview=[tile], timestamp=2.0)
+    key_play, img_play, _ = panel._well_image(studio, 0)
+    assert key_play[0] == "transport" and "mask" in key_play
+    px_play = img_play.numpy()[8, 8]
+    assert int(px_play[0]) > 140 and int(px_play[1]) < 90
