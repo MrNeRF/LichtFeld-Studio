@@ -1262,9 +1262,8 @@ namespace lfs::slam::lidar {
                                 }
                                 const double dt_near =
                                     (double(raw[i].t_ns) - double(raw[nearest_inl].t_ns)) * 1e-9;
-                                const double dz_rel = (enus[i].z() - raw[i].p_world.z()) -
-                                                      (enus[nearest_inl].z() - raw[nearest_inl].p_world.z());
-                                const double err_z_i = std::abs(dz_rel - b_z * dt_near);
+                                const double dz_i = enus[i].z() - raw[i].p_world.z();
+                                const double err_z_i = std::abs(dz_i - (a_z + b_z * dt_near));
                                 const double tol_z = std::max(0.18, 3.0 * raw[i].sigma_v + 0.015 * best_d_near);
                                 if (err_z_i > tol_z)
                                     keep[i] = 0;
@@ -1340,26 +1339,35 @@ namespace lfs::slam::lidar {
                 const double tol = std::max(0.45, 0.20 * std::max(dw, de));
                 return std::abs(dw - de) > tol;
             };
+            std::vector<size_t> kept_idx;
+            kept_idx.reserve(raw.size());
+            for (size_t i = 0; i < raw.size(); ++i) {
+                if (keep[i])
+                    kept_idx.push_back(i);
+            }
             std::vector<RawMatch> filtered_raw;
             std::vector<Eigen::Vector3d> filtered_enu;
-            filtered_raw.reserve(raw.size());
-            filtered_enu.reserve(enus.size());
-            for (size_t i = 0; i < raw.size(); ++i) {
-                if (!keep[i])
-                    continue;
-                const bool has_prev = (i > 0) && (raw[i].t_ns - raw[i - 1].t_ns <= kMaxLocalGapNs);
-                const bool has_next = (i + 1 < raw.size()) && (raw[i + 1].t_ns - raw[i].t_ns <= kMaxLocalGapNs);
-                const bool bad_prev = has_prev && stepBad(i - 1, i);
-                const bool bad_next = has_next && stepBad(i, i + 1);
-                if (bad_prev && bad_next && !stepBad(i - 1, i + 1))
+            filtered_raw.reserve(kept_idx.size());
+            filtered_enu.reserve(kept_idx.size());
+            for (size_t k = 0; k < kept_idx.size(); ++k) {
+                const size_t i = kept_idx[k];
+                const bool has_prev =
+                    (k > 0) && (raw[i].t_ns >= raw[kept_idx[k - 1]].t_ns) &&
+                    (raw[i].t_ns - raw[kept_idx[k - 1]].t_ns <= kMaxLocalGapNs);
+                const bool has_next =
+                    (k + 1 < kept_idx.size()) && (raw[kept_idx[k + 1]].t_ns >= raw[i].t_ns) &&
+                    (raw[kept_idx[k + 1]].t_ns - raw[i].t_ns <= kMaxLocalGapNs);
+                const bool bad_prev = has_prev && stepBad(kept_idx[k - 1], i);
+                const bool bad_next = has_next && stepBad(i, kept_idx[k + 1]);
+                if (bad_prev && bad_next && !stepBad(kept_idx[k - 1], kept_idx[k + 1]))
                     continue;
                 filtered_raw.push_back(raw[i]);
                 filtered_enu.push_back(enus[i]);
             }
-            if (filtered_raw.size() >= config.min_matches) {
-                raw.swap(filtered_raw);
-                enus.swap(filtered_enu);
-            }
+            // Always commit the filtered set: if fewer than min_matches survive multipath pruning,
+            // reject alignment below rather than falling back to flagged outlier epochs.
+            raw.swap(filtered_raw);
+            enus.swap(filtered_enu);
         }
 
         res.matched_keyframes = raw.size();
@@ -1521,15 +1529,19 @@ namespace lfs::slam::lidar {
 
         std::vector<double> horiz_errs;
         std::vector<double> inlier_horiz_errs;
+        std::vector<size_t> inlier_indices;
         horiz_errs.reserve(raw.size());
         inlier_horiz_errs.reserve(raw.size());
+        inlier_indices.reserve(raw.size());
         res.matches.reserve(raw.size());
         for (size_t i = 0; i < raw.size(); ++i) {
             const Eigen::Vector3d pred = R_enu * raw[i].p_world + t_enu;
             const double err = (pred.head<2>() - enus[i].head<2>()).norm();
             horiz_errs.push_back(err);
-            if (err <= 0.50)
+            if (err <= 0.50) {
                 inlier_horiz_errs.push_back(err);
+                inlier_indices.push_back(i);
+            }
             res.matches.push_back({
                 .kf_id = raw[i].kf_id,
                 .t_ns = raw[i].t_ns,
@@ -1580,9 +1592,20 @@ namespace lfs::slam::lidar {
         res.yaw_rad = yaw;
         res.R_enu_from_world = R_enu;
         res.t_enu_from_world = t_enu;
+        double inlier_baseline = 0.0;
+        for (size_t a = 0; a < inlier_indices.size(); ++a) {
+            for (size_t b = 0; b < a; ++b) {
+                inlier_baseline = std::max(
+                    inlier_baseline,
+                    (raw[inlier_indices[a]].p_world.head<2>() - raw[inlier_indices[b]].p_world.head<2>()).norm());
+            }
+        }
+        const size_t min_segment_inliers = std::max<size_t>(config.min_matches, (raw.size() + 3u) / 4u);
         const bool local_rtk_segment_ok =
-            config.rtk_only && res.step_consistent && res.inlier_count >= config.min_matches &&
-            res.inlier_median_residual_m < 0.35;
+            config.rtk_only && res.step_consistent &&
+            res.inlier_count >= min_segment_inliers &&
+            inlier_baseline >= config.min_baseline_m &&
+            res.inlier_median_residual_m < 0.20;
         res.valid = std::isfinite(res.median_residual_m) &&
                     R_enu.allFinite() && t_enu.allFinite() &&
                     (res.median_residual_m <= config.max_median_residual_m || local_rtk_segment_ok);
@@ -1609,12 +1632,9 @@ namespace lfs::slam::lidar {
             *alignment_out = align;
 
         // Strict safety gate: require >= 6 genuine cm/dm RTK matches, local kinematic step
-        // consistency, and either global rigid residual < 0.50 m OR a verified drift-free RTK
-        // inlier segment (>= 6 keyframes with < 0.35 m median residual) so long open-loop drift
-        // across GNSS-denied spans never discards valid RTK re-entry anchors.
-        const bool fit_ok = (align.median_residual_m < 0.50) ||
-                            (align.inlier_count >= 6 && align.inlier_median_residual_m < 0.35);
-        if (!align.valid || align.matched_keyframes < 6 || !align.step_consistent || !fit_ok)
+        // consistency, and a valid ENU alignment (global median <= 0.50 m or verified drift-free
+        // inlier segment spanning >= 5 m with >= 25% of matches and < 0.20 m median residual).
+        if (!align.valid || align.matched_keyframes < 6 || !align.step_consistent)
             return {};
 
         const Eigen::Matrix3d R_world_from_enu = align.R_enu_from_world.transpose();
@@ -1688,6 +1708,7 @@ namespace lfs::slam::lidar {
                 post_errs.push_back((p_enu_est.head<2>() - m.p_enu.head<2>()).norm());
             }
             if (post_errs.size() >= 6) {
+                const size_t n_post = post_errs.size();
                 const double med_err = medianOf(std::move(post_errs));
                 if (std::isfinite(med_err) && med_err <= 1.0) {
                     info.valid = true;
@@ -1696,7 +1717,7 @@ namespace lfs::slam::lidar {
                     info.origin_alt_m = rtk_alignment->enu_frame.origin_alt_m;
                     info.R_enu_from_world = toGlmMat3(rtk_alignment->R_enu_from_world);
                     info.t_enu_from_world = toGlmVec3(rtk_alignment->t_enu_from_world);
-                    info.gnss_matched_keyframes = post_errs.size();
+                    info.gnss_matched_keyframes = n_post;
                     info.alignment_residual_m = med_err;
                     return info;
                 }

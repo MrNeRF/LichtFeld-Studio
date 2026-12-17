@@ -606,8 +606,12 @@ namespace lfs::slam {
                                             return static_cast<Impl*>(opaque)->stop.stop_requested() ? 1 : 0;
                                         },
                                         &d};
-        if (avformat_open_input(&d.format, core::path_to_utf8(path).c_str(), nullptr, nullptr) < 0)
-            throw std::runtime_error("Cannot open video");
+        const int open_err = avformat_open_input(&d.format, core::path_to_utf8(path).c_str(), nullptr, nullptr);
+        if (open_err < 0) {
+            char err_buf[AV_ERROR_MAX_STRING_SIZE] = {};
+            av_strerror(open_err, err_buf, sizeof(err_buf));
+            throw std::runtime_error(std::string("Cannot open video (") + err_buf + ")");
+        }
         // Demux-only timeline readers and causal decoders see the header origin.
         // Stream probing can discover a different start time on the same input.
         std::vector<int64_t> header_start_pts;

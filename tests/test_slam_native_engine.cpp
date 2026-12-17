@@ -12644,6 +12644,8 @@ TEST(SlamMapRefinement, BracketSeededPnpAndFallbackBridgingEliminateNonKfSpikes)
     EXPECT_EQ(stats.total_non_kf, 3u);
     EXPECT_EQ(stats.refined, 2u);
     EXPECT_EQ(stats.bridged, 1u);
+    EXPECT_EQ(stats.fallback, 0u);
+    EXPECT_EQ(stats.refined + stats.bridged + stats.fallback, stats.total_non_kf);
     EXPECT_LT((map.trajectory[1].cached_pose_cw.center() - pose_at(0.10).center()).norm(), 0.01);
     EXPECT_LT((map.trajectory[2].cached_pose_cw.center() - pose_at(0.20).center()).norm(), 0.01);
     EXPECT_LT((map.trajectory[3].cached_pose_cw.center() - pose_at(0.30).center()).norm(), 0.01);

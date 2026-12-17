@@ -2309,6 +2309,11 @@ namespace lfs::slam::engine {
                             reject_indefinite = false;
                         }
 
+                        if (!solved && over_budget()) {
+                            t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
+                            break;
+                        }
+
                         if (!solved && pcg_only_live) {
                             t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
                             reject_trial();

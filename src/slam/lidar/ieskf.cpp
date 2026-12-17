@@ -425,9 +425,11 @@ namespace lfs::slam::lidar {
             scan_gyro_raw_sum += w_raw;
             scan_gyro_max = std::max(scan_gyro_max, wm_norm);
             ++scan_imu_count;
-            const double lin_acc_err =
-                nav.gravity_locked ? (nav.R * am + nav.g).norm() : std::abs(am_norm - params.gravity_mag);
-            if (wm_norm < 0.28 && std::abs(am_norm - params.gravity_mag) < 0.9 && lin_acc_err < 0.9 && am_norm > 1.0) {
+            // Do NOT gate per-sample calm gravity accumulation on (R*am + g): during handheld
+            // walking, footstep oscillations and small unconverged bias/tilt exceed 0.9 m/s^2 per
+            // sample even though they cancel in the scan mean, and gating here creates a Catch-22
+            // that shuts off the gravity/bias observation needed to re-converge R and ba.
+            if (wm_norm < 0.28 && std::abs(am_norm - params.gravity_mag) < 0.9 && am_norm > 1.0) {
                 calm_accel_raw_sum += a_raw;
                 res.calm_accel_body_sum += am / am_norm;
                 ++res.calm_accel_count;
@@ -446,14 +448,14 @@ namespace lfs::slam::lidar {
             const double a_std = std::sqrt(a_var.sum());
             const double a_mag_err = std::abs(a_mean.norm() - params.gravity_mag);
             // Vector world-frame proper-acceleration residual rejects horizontal linear acceleration
-            // (which barely changes scalar |a|), and velocity gate preserves Galilean invariance so
-            // smooth constant-velocity motion is never frozen by ZUPT.
+            // (which barely changes scalar |a|), and a tight low-velocity gate prevents normal
+            // smooth constant-velocity motion from triggering ZUPT.
             const double a_world_err = nav.gravity_locked ? (nav.R * a_mean + nav.g).norm() : a_mag_err;
             if (scan_gyro_max < 0.06 && a_std < 0.08 && a_mag_err < 0.40 && a_world_err < 0.45) {
                 imu_calm_gravity = true;
             }
             if (scan_imu_count >= 12 && scan_gyro_max < 0.035 && a_std < 0.045 && a_mag_err < 0.35 &&
-                a_world_err < 0.35 && (!nav.gravity_locked || nav.v.norm() < 0.25)) {
+                a_world_err < 0.35 && (!nav.gravity_locked || nav.v.norm() < 0.10)) {
                 imu_physically_static = true;
             }
         }
@@ -789,21 +791,17 @@ namespace lfs::slam::lidar {
                     HTr.segment<3>(12).noalias() += kBaSoftReg * nav.ba;
                 }
 
-                // True IMU-physics stationary constraints (ZUPT + zero-angular-rate + zero-displacement)
-                // after >= 3 consecutive physically static scans (~0.3 s).
+                // True IMU-physics stationary constraints (ZUPT + bounded zero-angular-rate)
+                // after >= 3 consecutive physically static scans (~0.3 s). Do not inject a
+                // pseudo-absolute position fix on nav.p, which would collapse absolute position
+                // covariance P(3:6,3:6) during dwells and double-count v = 0.
                 if (zupt_active) {
                     constexpr double kZuptSigmaV = 0.025;
                     constexpr double kWZuptV = 1.0 / (kZuptSigmaV * kZuptSigmaV);
                     HTH.block<3, 3>(6, 6).diagonal().array() += kWZuptV;
                     HTr.segment<3>(6).noalias() += kWZuptV * nav.v;
 
-                    constexpr double kZuptSigmaP = 0.015;
-                    constexpr double kWZuptP = 1.0 / (kZuptSigmaP * kZuptSigmaP);
-                    const Eigen::Vector3d dp_still = nav.p - res.scan_imu_poses.front().p;
-                    HTH.block<3, 3>(3, 3).diagonal().array() += kWZuptP;
-                    HTr.segment<3>(3).noalias() += kWZuptP * dp_still;
-
-                    if (scan_imu_count >= 12) {
+                    if (scan_imu_count >= 12 && nav.static_imu_streak <= 15u) {
                         constexpr double kZuptSigmaW = 0.015;
                         constexpr double kWZuptW = 1.0 / (kZuptSigmaW * kZuptSigmaW);
                         const Eigen::Vector3d w_raw_mean = scan_gyro_raw_sum / double(scan_imu_count);

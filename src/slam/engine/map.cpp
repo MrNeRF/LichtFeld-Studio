@@ -1100,8 +1100,10 @@ namespace lfs::slam::engine {
             med_step = trusted_steps[mid];
         }
         // Demote isolated 1-frame refined non-KF V-spikes (large out-and-back excursion relative to
-        // both immediate trusted neighbors) so the bracketed bridger repairs them cleanly.
+        // both immediate trusted neighbors) in a two-pass read-only sweep so adjacent spikes or
+        // loop-closure seams are never order-dependent.
         if (has_med_step) {
+            std::vector<uint8_t> spike_cand(n, 0);
             for (size_t i = 1; i + 1 < n; ++i) {
                 if (is_kf_rec[i] || trajectory[i].pruned || !trusted[i])
                     continue;
@@ -1124,14 +1126,34 @@ namespace lfs::slam::engine {
                 const Eigen::Vector3d c_mid = (1.0 - u) * P0.center() + u * P2.center();
                 const double dev_mid = (P1.center() - c_mid).norm();
                 const double spike_thresh = std::max({4.0 * med_step, 2.5 * chord_adj, 0.04});
-                if (d01 > spike_thresh && d12 > spike_thresh && dev_mid > spike_thresh) {
-                    const size_t wi = idx_to_wi[i];
-                    if (wi < accepted.size())
-                        accepted[wi] = 0;
-                    trusted[i] = 0;
+                if (d01 > spike_thresh && d12 > spike_thresh && dev_mid > spike_thresh)
+                    spike_cand[i] = 1;
+            }
+            const std::vector<uint8_t> orig_trusted = trusted;
+            for (size_t i = 1; i + 1 < n; ++i) {
+                if (!spike_cand[i])
+                    continue;
+                // If two adjacent frames both look like V-spikes (A-B-A-B transition), only demote
+                // the one whose neighbors disagree with its outer neighbor (true isolated outlier).
+                if (spike_cand[i - 1] || spike_cand[i + 1]) {
+                    const bool left_matches_prev =
+                        (i >= 2 && orig_trusted[i - 2] && segment_id[i - 2] == segment_id[i] &&
+                         (final_poses[i - 1].center() - final_poses[i - 2].center()).norm() <
+                             0.5 * (final_poses[i].center() - final_poses[i - 1].center()).norm());
+                    const bool right_matches_next =
+                        (i + 2 < n && orig_trusted[i + 2] && segment_id[i + 2] == segment_id[i] &&
+                         (final_poses[i + 1].center() - final_poses[i + 2].center()).norm() <
+                             0.5 * (final_poses[i].center() - final_poses[i + 1].center()).norm());
+                    if (!(left_matches_prev && right_matches_next))
+                        continue;
                 }
+                const size_t wi = idx_to_wi[i];
+                if (wi < accepted.size())
+                    accepted[wi] = 0;
+                trusted[i] = 0;
             }
         }
+        std::vector<uint8_t> bridged_flag(work_indices.size(), 0);
         size_t left = n;
         for (size_t right = 0; right < n; ++right) {
             if (!trusted[right])
@@ -1185,6 +1207,7 @@ namespace lfs::slam::engine {
                 }
                 if (invalid_cur || bad_reproj || kinematic_outlier) {
                     final_poses[i] = interp;
+                    bridged_flag[wi] = 1;
                     ++stats.bridged;
                 }
             }
@@ -1200,7 +1223,7 @@ namespace lfs::slam::engine {
                     all_before.push_back(err_before_med[wi]);
                 if (err_after_med[wi] >= 0.0)
                     all_after.push_back(err_after_med[wi]);
-            } else {
+            } else if (!bridged_flag[wi]) {
                 ++stats.fallback;
             }
         }

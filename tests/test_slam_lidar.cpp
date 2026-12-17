@@ -3203,3 +3203,171 @@ TEST(LoopClosureAndGravityTest, FullInfo6x6PoseGraphAndStationarySubmapRegistrat
     optimizePoseGraph(R_opt, p_opt, edges, grav_b, &has_grav, nullptr, true);
     EXPECT_LT(((p_opt.back() - p_opt.front()) - (p_true_1 - p_true_0)).norm(), 0.15);
 }
+
+TEST(IeskfAndColorTest, GalileanZuptAndCalmGravityUnderHorizontalAccelConstantVelAndWalkingOscillation) {
+    // Build a corridor surfel map (floor, ceiling, side walls, front wall) so translation along +X
+    // is observable while testing horizontal acceleration, constant velocity, and footstep vibration.
+    std::vector<Eigen::Vector3d> world_pts;
+    for (double x = -4.0; x <= 12.0; x += 0.25) {
+        for (double y = -3.0; y <= 3.0; y += 0.25) {
+            world_pts.emplace_back(x, y, -1.5);
+            world_pts.emplace_back(x, y, 2.5);
+        }
+        for (double z = -1.5; z <= 2.5; z += 0.25) {
+            world_pts.emplace_back(x, -3.0, z);
+            world_pts.emplace_back(x, 3.0, z);
+        }
+    }
+    for (double y = -3.0; y <= 3.0; y += 0.25)
+        for (double z = -1.5; z <= 2.5; z += 0.25)
+            world_pts.emplace_back(12.0, y, z);
+
+    VoxelSurfelMap map(0.30, 20, 0.08, 100'000);
+    map.insert(world_pts);
+    map.finalizePlanes();
+
+    LioParams params;
+    const uint64_t t0 = 10'000'000'000ULL;
+    std::vector<Ros1ImuSample> init_samples;
+    for (int i = 0; i < 80; ++i) {
+        Ros1ImuSample s;
+        s.timestamp_ns = t0 + uint64_t(i) * 5'000'000ULL;
+        s.accel = {0.0, 0.0, params.gravity_mag};
+        s.gyro = {0.0, 0.0, 0.0};
+        init_samples.push_back(s);
+    }
+    NavState nav;
+    const auto init = initImuFromStatic(init_samples, params, nav, false);
+    ASSERT_TRUE(init.initialized);
+    ASSERT_TRUE(init.static_verified);
+
+    // 1. Accelerate at +1.0 m/s^2 for 1.0 s, then cruise smoothly at constant velocity 1.0 m/s for 1.5 s.
+    // Neither phase may trigger ZUPT or freeze the trajectory.
+    auto true_pos = [](double dt) {
+        if (dt <= 1.0)
+            return Eigen::Vector3d(0.5 * dt * dt, 0.0, 0.0);
+        return Eigen::Vector3d(0.5 + (dt - 1.0), 0.0, 0.0);
+    };
+    std::deque<Ros1ImuSample> imu_q;
+    uint64_t last_end = t0 + 400'000'000ULL;
+    for (int s_idx = 0; s_idx < 25; ++s_idx) {
+        const uint64_t scan_start = last_end;
+        for (int k = 1; k <= 20; ++k) {
+            const uint64_t ts = scan_start + uint64_t(k) * 5'000'000ULL;
+            const double dt = double(ts - (t0 + 400'000'000ULL)) * 1e-9;
+            Ros1ImuSample im;
+            im.timestamp_ns = ts;
+            im.accel = {dt <= 1.0 ? 1.0 : 0.0, 0.0, params.gravity_mag};
+            im.gyro = {0.0, 0.0, 0.0};
+            imu_q.push_back(im);
+        }
+        const double t_end = double((scan_start + 100'000'000ULL) - (t0 + 400'000'000ULL)) * 1e-9;
+        const Eigen::Vector3d p_true = true_pos(t_end);
+        LivoxLidarScan scan;
+        scan.timebase_ns = scan_start;
+        scan.points.reserve(world_pts.size());
+        for (size_t i = 0; i < world_pts.size(); ++i) {
+            const Eigen::Vector3d lp = world_pts[i] - p_true;
+            scan.points.push_back({static_cast<uint32_t>((i * 95'000'000ULL) / world_pts.size()),
+                                   float(lp.x()), float(lp.y()), float(lp.z()), 80u, 0u, 0u});
+        }
+        const auto upd = propagateDeskewAndUpdateIeskf(
+            scan, imu_q, last_end, init.accel_scale,
+            Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(), params, map, nav);
+        ASSERT_TRUE(upd.accepted);
+        EXPECT_EQ(nav.static_imu_streak, 0u) << "ZUPT must never trigger during motion (scan " << s_idx << ")";
+    }
+    EXPECT_NEAR(nav.p.x(), 2.0, 0.25);
+    EXPECT_GT(nav.v.x(), 0.70);
+
+    // 2. Handheld walking footstep vibration (+/- 1.2 m/s^2 alternating lateral oscillation) with a
+    // real accelerometer bias (+0.20, 0, -0.25) must still accumulate calm gravity observations.
+    nav.ba = Eigen::Vector3d::Zero();
+    nav.v = Eigen::Vector3d(0.8, 0.0, 0.0);
+    nav.static_imu_streak = 0;
+    const uint64_t walk_start = last_end;
+    for (int k = 1; k <= 20; ++k) {
+        Ros1ImuSample im;
+        im.timestamp_ns = walk_start + uint64_t(k) * 5'000'000ULL;
+        const double vib = (k % 2 == 0) ? 1.2 : -1.2;
+        im.accel = {0.20 + vib, 0.0, params.gravity_mag - 0.25};
+        im.gyro = {0.0, 0.0, 0.0};
+        imu_q.push_back(im);
+    }
+    LivoxLidarScan walk_scan;
+    walk_scan.timebase_ns = walk_start;
+    for (size_t i = 0; i < world_pts.size(); ++i) {
+        const Eigen::Vector3d lp = world_pts[i] - nav.p;
+        walk_scan.points.push_back({static_cast<uint32_t>((i * 95'000'000ULL) / world_pts.size()),
+                                    float(lp.x()), float(lp.y()), float(lp.z()), 80u, 0u, 0u});
+    }
+    const auto walk_upd = propagateDeskewAndUpdateIeskf(
+        walk_scan, imu_q, last_end, init.accel_scale,
+        Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(), params, map, nav);
+    EXPECT_GE(walk_upd.calm_accel_count, 10u);
+    EXPECT_EQ(nav.static_imu_streak, 0u);
+}
+
+TEST(GnssRtkTest, VerticalSpikeDoesNotDropNeighborsAndGeoRefCountsMatchedKeyframes) {
+    const LocalEnuFrame enu = LocalEnuFrame::fromOrigin(47.0, 8.0, 450.0);
+    const Eigen::Matrix3d R_ew = Eigen::AngleAxisd(0.3, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    const uint64_t t0 = 200'000'000'000ULL;
+
+    std::vector<LidarKeyframe> kfs;
+    std::vector<GnssEpoch> epochs;
+    for (size_t i = 0; i < 20; ++i) {
+        LidarKeyframe kf;
+        kf.id = i;
+        kf.t_ns = t0 + i * 1'000'000'000ULL;
+        kf.end_t_ns = kf.t_ns;
+        kf.R_WI = Eigen::Matrix3d::Identity();
+        kf.p_WI = Eigen::Vector3d(double(i), 0.1 * double(i), 0.0);
+        kfs.push_back(kf);
+
+        Eigen::Vector3d p_enu = R_ew * kf.p_WI;
+        // Inject a pure +2.5 m altitude spike on kf 10 (clean horizontal) and a 2-point multipath
+        // burst on kf 5 and kf 7 flanking clean kf 6.
+        if (i == 10)
+            p_enu.z() += 2.5;
+        if (i == 5 || i == 7)
+            p_enu += Eigen::Vector3d(3.0, 0.0, 0.0);
+
+        double lat = 0.0, lon = 0.0, alt = 0.0;
+        enu.enuToGeodetic(p_enu, lat, lon, alt);
+        GnssEpoch ge;
+        ge.timestamp_ns = kf.t_ns;
+        ge.log_time_ns = kf.t_ns;
+        ge.latitude_deg = lat;
+        ge.longitude_deg = lon;
+        ge.altitude_ellipsoid_m = alt;
+        ge.has_altitude = true;
+        ge.fix_quality = 4;
+        ge.has_gst = true;
+        ge.sigma_lon_m = 0.02;
+        ge.sigma_lat_m = 0.02;
+        ge.sigma_alt_m = 0.04;
+        epochs.push_back(ge);
+    }
+
+    EnuAlignmentResult align;
+    const auto priors = buildRtkPoseGraphFactors(kfs, epochs, &align);
+    ASSERT_TRUE(align.valid);
+    bool has_6 = false, has_9 = false, has_11 = false, has_10 = false, has_5 = false, has_7 = false;
+    for (const auto& f : priors) {
+        if (f.kf_id == 5u) has_5 = true;
+        if (f.kf_id == 6u) has_6 = true;
+        if (f.kf_id == 7u) has_7 = true;
+        if (f.kf_id == 9u) has_9 = true;
+        if (f.kf_id == 10u) has_10 = true;
+        if (f.kf_id == 11u) has_11 = true;
+    }
+    EXPECT_FALSE(has_10) << "Pure vertical spike must be rejected";
+    EXPECT_TRUE(has_9 && has_11) << "Clean neighbors of vertical spike must survive";
+    EXPECT_FALSE(has_5 || has_7) << "Multipath burst epochs must be rejected";
+    EXPECT_TRUE(has_6) << "Clean epoch flanked by rejected multipath burst epochs must survive";
+
+    const auto geo = buildGeoReferenceInfo(kfs, epochs, true, priors.size(), Eigen::Vector3d::Zero(), &align);
+    EXPECT_TRUE(geo.valid);
+    EXPECT_EQ(geo.gnss_matched_keyframes, align.matches.size());
+    EXPECT_GE(geo.gnss_matched_keyframes, 15u);
+}

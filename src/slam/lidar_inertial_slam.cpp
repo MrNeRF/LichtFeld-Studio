@@ -1700,6 +1700,7 @@ namespace lfs::slam {
             return;
         }
 
+        bool post_loop_leveled = false;
         if (!loop_pairs_found.empty() || !rtk_priors.empty()) {
             state.phase = SlamPhase::LoopClosure;
             state.state = "Loop optimization";
@@ -1819,6 +1820,7 @@ namespace lfs::slam {
                 if (const auto grav = applyGlobalGravityLeveling(
                         calm_gravity_samples, continuous_poses, lidar_kfs, rig_pairs, params.pose_interp_tolerance_ns);
                     grav.applied) {
+                    post_loop_leveled = true;
                     LOG_INFO("Global gravity leveling (post-loop): {:.2f} deg ({} calm IMU windows)",
                              grav.tilt_deg, grav.samples_used);
                 }
@@ -1852,7 +1854,8 @@ namespace lfs::slam {
         if (!gnss_epochs.empty()) {
             state.geo_reference = buildGeoReferenceInfo(
                 lidar_kfs, gnss_epochs, !rtk_priors.empty(), rtk_priors.size(),
-                cap.t_imu_gnss, !rtk_priors.empty() ? &rtk_alignment : nullptr, &continuous_poses);
+                cap.t_imu_gnss, (!rtk_priors.empty() && !post_loop_leveled) ? &rtk_alignment : nullptr,
+                &continuous_poses);
             if (state.geo_reference.valid) {
                 LOG_INFO("Georeferencing anchor ready: origin=({:.6f}, {:.6f}, {:.2f} m), max_fix_q={}, "
                          "rtk_fixed={:.1f}%, med_hrms={:.3f} m, align_res={:.3f} m, rtk_pgo={} ({} factors)",
