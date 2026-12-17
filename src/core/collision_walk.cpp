@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <optional>
 
 namespace lfs::core {
     namespace {
@@ -155,14 +156,135 @@ namespace lfs::core {
         if (!finite(state.eye) || !finite(up) || glm::length(up) < 1e-6f)
             throw collisionError("preferences.viewport_defaults_invalid", "Invalid Walk spawn", ErrorCode::InvalidArgument);
         up = glm::normalize(up);
-        const auto feet = state.eye - up * settings.height;
+        const float spacing = settings.radius / 3;
+        const float drop_spacing =
+            std::min(std::max(spacing, (settings.height - 2 * settings.radius) * .5f), settings.radius * 32.f);
+        const float lift_spacing =
+            std::max(std::min(spacing, settings.height / 32), settings.height / 256);
+        const float max_drop = 8 * settings.height;
         auto hit = [&](glm::vec3 p) { return blocked(p, up, settings.height, settings.radius); };
-        if (hit(feet))
-            throw collisionError("collision.walk_blocked", "Walk capsule does not fit at the camera");
-        const auto support = sweep(feet, -up * (2 * settings.height), settings.radius / 3, hit);
-        if (!support.hit)
+
+        const float probe_radius = settings.radius * .16f;
+        const float probe_drop = max_drop + settings.height;
+        const float probe_height =
+            std::max(2 * probe_radius, std::min(settings.height * .25f, std::max(settings.radius, probe_drop / 128.f)));
+        const float probe_spacing = std::min(
+            std::max(probe_radius * .5f, (probe_height - 2 * probe_radius) * .5f),
+            probe_radius * 32.f);
+        auto probe_hit = [&](glm::vec3 p) { return blocked(p, up, probe_height, probe_radius); };
+
+        enum class SettleOutcome { Grounded,
+                                   Blocked,
+                                   NoSupport };
+        auto settle_vertical = [&](glm::vec3 eye, glm::vec3& out_feet) -> SettleOutcome {
+            const auto feet = eye - up * settings.height;
+            if (!hit(feet)) {
+                const auto support = sweep(feet, -up * max_drop, drop_spacing, hit);
+                if (!support.hit)
+                    return SettleOutcome::NoSupport;
+                out_feet = support.position;
+                return SettleOutcome::Grounded;
+            }
+
+            // Camera feet start overlapping geometry (e.g. eye is closer to the ground than
+            // `height`, or the head grazes an overhead obstacle/floater). Drop a narrow vertical
+            // probe from the camera lens to find the walkable floor underneath, then fit the body.
+            std::optional<glm::vec3> probe_start;
+            for (const float offset : {-probe_radius, 0.f, -probe_height}) {
+                const auto candidate = eye + up * offset;
+                if (!probe_hit(candidate)) {
+                    probe_start = candidate;
+                    break;
+                }
+            }
+            if (!probe_start)
+                return SettleOutcome::Blocked;
+
+            const auto probe = sweep(*probe_start, -up * probe_drop, probe_spacing, probe_hit);
+            if (!probe.hit)
+                return SettleOutcome::NoSupport;
+
+            const auto floor_feet = probe.position;
+            if (!hit(floor_feet)) {
+                const auto support = sweep(floor_feet, -up * std::max(probe_spacing, settings.radius * .001f), spacing, hit);
+                if (!support.hit)
+                    return SettleOutcome::NoSupport;
+                out_feet = support.position;
+                return SettleOutcome::Grounded;
+            }
+
+            // Uneven ground or curb inside the capsule footprint: lift onto the local surface
+            // without teleporting over full obstacles.
+            const float max_lift = std::max(settings.step, settings.radius);
+            glm::vec3 lifted{};
+            if (max_lift > 0 &&
+                scanSweep(
+                    max_lift, max_lift, lift_spacing,
+                    [&](float lift) { return !hit(floor_feet + up * lift); },
+                    [&](float lift) {
+                        lifted = floor_feet + up * lift;
+                        return true;
+                    })) {
+                const auto support = sweep(lifted, -up * std::max(lift_spacing, settings.radius * .001f), spacing, hit);
+                if (support.hit) {
+                    out_feet = support.position;
+                    return SettleOutcome::Grounded;
+                }
+            }
+            return SettleOutcome::Blocked;
+        };
+
+        glm::vec3 grounded_feet{};
+        auto outcome = settle_vertical(state.eye, grounded_feet);
+        if (outcome == SettleOutcome::Blocked) {
+            // If hugging a wall or standing next to a stray floating voxel, try a short horizontal
+            // step along unobstructed eye-level sightlines before rejecting Walk entry.
+            const auto ref = std::abs(up.y) < .9f ? glm::vec3(0, 1, 0) : glm::vec3(1, 0, 0);
+            const auto basis_x = glm::normalize(glm::cross(ref, up));
+            const auto basis_z = glm::cross(up, basis_x);
+            constexpr float kDiag = .70710678f;
+            const std::array<glm::vec2, 8> dirs{
+                glm::vec2{1, 0},
+                {-1, 0},
+                {0, 1},
+                {0, -1},
+                {kDiag, kDiag},
+                {-kDiag, kDiag},
+                {kDiag, -kDiag},
+                {-kDiag, -kDiag}};
+            auto eye_probe_hit = [&](glm::vec3 p) {
+                return blocked(p - up * probe_radius, up, 2 * probe_radius, probe_radius);
+            };
+            const float eye_probe_step = probe_radius / 3;
+            if (!eye_probe_hit(state.eye)) {
+                for (const float dist : {settings.radius * .75f, settings.radius * 1.25f}) {
+                    for (const auto d : dirs) {
+                        const auto delta = (basis_x * d.x + basis_z * d.y) * dist;
+                        if (sweep(state.eye, delta, eye_probe_step, eye_probe_hit).hit)
+                            continue;
+                        if (settle_vertical(state.eye + delta, grounded_feet) == SettleOutcome::Grounded) {
+                            outcome = SettleOutcome::Grounded;
+                            break;
+                        }
+                    }
+                    if (outcome == SettleOutcome::Grounded)
+                        break;
+                }
+            }
+        }
+
+        if (outcome == SettleOutcome::NoSupport)
             throw collisionError("collision.walk_no_support", "No Walk support below the camera");
-        state.feet = support.position;
+        if (outcome != SettleOutcome::Grounded)
+            throw collisionError("collision.walk_blocked", "Walk capsule does not fit at the camera");
+
+        // Refine to the exact grounding fixed point used by advanceWalk so idle frames stay bitwise stable.
+        const auto refine_delta = -up * std::max(settings.step, settings.radius * .001f);
+        const auto refined = sweep(grounded_feet, refine_delta, spacing, hit);
+        if (!refined.hit)
+            throw collisionError("collision.walk_no_support", "No Walk support below the camera");
+
+        state.feet = refined.position;
         state.eye = state.feet + up * settings.height;
         state.presentation = state.eye;
         state.grounded = true;

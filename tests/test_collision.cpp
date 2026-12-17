@@ -405,6 +405,82 @@ namespace {
                 for (float radius : {.025f, .25f})
                     exercise(queryVolumes({box({-20, altitude - 1, -20}, {40, 1, 40})}), {height, radius, .3f, 2}, {0, 1, 0}, {0, altitude + height + radius, 0}, {});
     }
+    TEST(CollisionWalk, SettleSnapsFromLowEyeHighDropHeadObstructionAndWallEdge) {
+        const WalkSettings settings{};
+        const auto floor = box({-4, -1, -4}, {8, 1, 8});
+        const auto floor_only = queryVolumes({floor});
+
+        // Camera below standing height lifts cleanly onto the floor instead of rejecting.
+        for (const float eye_y : {.08f, .4f, 1.0f, 1.65f, 1.695f}) {
+            SCOPED_TRACE(eye_y);
+            WalkState state{.eye = {0, eye_y, 0}};
+            ASSERT_NO_THROW(settleWalk(state, settings, {0, 1, 0}, floor_only));
+            EXPECT_NEAR(state.feet.y, 0.f, .002f);
+            EXPECT_NEAR(state.eye.y, settings.height, .002f);
+            EXPECT_NEAR(state.eye.x, 0.f, 1e-4f);
+            EXPECT_NEAR(state.eye.z, 0.f, 1e-4f);
+            advanceFrames(state, settings, floor_only, {0, 1, 0}, {}, 10, .016f, true);
+        }
+
+        // Camera close to an upper floor lifts onto that floor rather than dropping through it.
+        const auto two_story = queryVolumes({box({-4, -.2f, -4}, {40, 2, 40}, .1f), box({-4, -4, -4}, {8, 1, 8})});
+        {
+            WalkState state{.eye = {0, .15f, 0}};
+            ASSERT_NO_THROW(settleWalk(state, settings, {0, 1, 0}, two_story));
+            EXPECT_NEAR(state.feet.y, 0.f, .002f);
+            EXPECT_NEAR(state.eye.y, settings.height, .002f);
+        }
+
+        // Camera hovering several stories up drops cleanly to the floor; far above still rejects.
+        {
+            WalkState state{.eye = {0, 10.f, 0}};
+            ASSERT_NO_THROW(settleWalk(state, settings, {0, 1, 0}, floor_only));
+            EXPECT_NEAR(state.eye.y, settings.height, .002f);
+            WalkState too_high{.eye = {0, 20.f, 0}};
+            collision_test::expectError([&] { settleWalk(too_high, settings, {0, 1, 0}, floor_only); }, "collision.walk_no_support");
+        }
+
+        // Overhead ceiling or mid-air floater near head height drops onto the clear floor below.
+        const auto floater_overhead = queryVolumes({floor, box({.18f, 1.80f, 0}, {1, 1, 1}, .05f)});
+        {
+            WalkState state{.eye = {0, 1.95f, 0}};
+            ASSERT_NO_THROW(settleWalk(state, settings, {0, 1, 0}, floater_overhead));
+            EXPECT_NEAR(state.feet.y, 0.f, .002f);
+            EXPECT_NEAR(state.eye.y, settings.height, .002f);
+            advanceFrames(state, settings, floater_overhead, {0, 1, 0}, {}, 10, .016f, true);
+        }
+
+        // Uneven bump inside the capsule radius lifts onto the local surface (exact hemisphere contact).
+        const auto uneven_floor = queryVolumes({floor, box({.12f, 0, -1}, {20, 2, 40}, .05f)});
+        {
+            WalkState state{.eye = {0, 1.2f, 0}};
+            ASSERT_NO_THROW(settleWalk(state, settings, {0, 1, 0}, uneven_floor));
+            const float expected_feet_y =
+                .1f - (settings.radius - std::sqrt(settings.radius * settings.radius - .12f * .12f));
+            EXPECT_NEAR(state.feet.y, expected_feet_y, .002f);
+            EXPECT_NEAR(state.eye.y, settings.height + expected_feet_y, .002f);
+            advanceFrames(state, settings, uneven_floor, {0, 1, 0}, {}, 10, .016f, true);
+        }
+
+        // Hugging a wall nudges back onto the same side of the wall and never crosses through it.
+        const auto walled = queryVolumes({floor, box({.5f, 0, -4}, {1, 400, 800}, .01f)});
+        {
+            WalkState state{.eye = {.4f, 1.7f, 0}};
+            ASSERT_NO_THROW(settleWalk(state, settings, {0, 1, 0}, walled));
+            EXPECT_LE(state.eye.x, .251f);
+            EXPECT_NEAR(state.feet.y, 0.f, .002f);
+            advanceFrames(state, settings, walled, {0, 1, 0}, {}, 10, .016f, true);
+        }
+
+        // Genuinely cramped spaces and embedded cameras still reject cleanly.
+        const auto crawlspace = queryVolumes({floor, box({-4, 1.4f, -4}, {8, 1, 8})});
+        {
+            WalkState cramped{.eye = {0, .8f, 0}};
+            collision_test::expectError([&] { settleWalk(cramped, settings, {0, 1, 0}, crawlspace); }, "collision.walk_blocked");
+            WalkState underground{.eye = {0, -.5f, 0}};
+            collision_test::expectError([&] { settleWalk(underground, settings, {0, 1, 0}, floor_only); }, "collision.walk_blocked");
+        }
+    }
     auto parse(std::initializer_list<const char*> args) {
         return lfs::core::args::parse_args(int(args.size()), args.begin());
     }
