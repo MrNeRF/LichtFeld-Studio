@@ -784,19 +784,19 @@ namespace lfs::vis {
                 if (!report_failure)
                     return false;
                 const auto message = core::localizedCollisionError(error);
+                lfs::ErrorBus::instance().publish(lfs::ErrorNotification{
+                    .error = lfs::make_error({.code = lfs::ErrorCode::InvalidArgument,
+                                              .domain = lfs::ErrorDomain::App,
+                                              .severity = lfs::Severity::Warning,
+                                              .user_message = message,
+                                              .detail = error.what(),
+                                              .detection = LFS_SOURCE_SITE_CURRENT()})
+                                 .with_context("enter_walk", LFS_SOURCE_SITE_CURRENT()),
+                    .surface = lfs::ErrorSurface::Toast,
+                    .actions = {},
+                    .operation_id = lfs::OperationId::generate(),
+                });
                 if (walk_error != message) {
-                    lfs::ErrorBus::instance().publish(lfs::ErrorNotification{
-                        .error = lfs::make_error({.code = lfs::ErrorCode::InvalidArgument,
-                                                  .domain = lfs::ErrorDomain::App,
-                                                  .severity = lfs::Severity::Warning,
-                                                  .user_message = message,
-                                                  .detail = error.what(),
-                                                  .detection = LFS_SOURCE_SITE_CURRENT()})
-                                     .with_context("enter_walk", LFS_SOURCE_SITE_CURRENT()),
-                        .surface = lfs::ErrorSurface::Toast,
-                        .actions = {},
-                        .operation_id = lfs::OperationId::generate(),
-                    });
                     walk_error = message;
                     publish_viewport_toolbar_generation();
                 }
@@ -805,9 +805,13 @@ namespace lfs::vis {
             }
             walk_state_ = candidate;
             walk_viewport_ = &navigation_viewport;
+            const auto delta = walk_state_.eye - camera.t;
             camera.t = walk_state_.eye;
+            camera.pivot += delta;
             camera.clearTransientMotion();
             walk_error.clear();
+            if (glm::dot(delta, delta) > 0.0f)
+                publishCameraMove(&navigation_viewport);
         }
         clearViewportDragState();
         pauseGamepadNavigation();

@@ -3,6 +3,7 @@
 
 #include "core/camera.hpp"
 #include "core/editor_context.hpp"
+#include "core/error_bus.hpp"
 #include "core/event_bridge/event_bridge.hpp"
 #include "core/event_bridge/scoped_handler.hpp"
 #include "core/events.hpp"
@@ -268,10 +269,34 @@ namespace lfs::vis {
         bar.rebuildToolbarButtons();
         EXPECT_TRUE(bar.camera_buttons_.back().enabled);
         viewport.camera.t = {0, 20, 0};
+        class ToastCounter final : public lfs::NativeErrorConsumer {
+        public:
+            void on_error(const lfs::ErrorNotification& notification,
+                          const lfs::ErrorDeliveryInfo&) noexcept override {
+                if (notification.surface == lfs::ErrorSurface::Toast)
+                    ++count;
+            }
+            int count = 0;
+        } toasts;
+        auto subscription = lfs::ErrorBus::instance().subscribe(toasts);
         EXPECT_NO_THROW(bar.dispatchToolbarAction("set_camera_navigation_mode", "walk"));
         EXPECT_EQ(controller.walk_error, LOC("collision.walk_no_support"));
         EXPECT_EQ(controller.cameraNavigationMode(), InputController::CameraNavigationMode::Orbit);
         EXPECT_EQ(viewport.camera.t, glm::vec3(0, 20, 0));
+        EXPECT_EQ(toasts.count, 1);
+
+        // Repeat explicit Walk activation clicks with the same error still publish feedback.
+        EXPECT_NO_THROW(bar.dispatchToolbarAction("set_camera_navigation_mode", "walk"));
+        EXPECT_EQ(toasts.count, 2);
+
+        // Entering Walk below standing height snaps camera and pivot cleanly onto the floor.
+        viewport.camera.t = {0, 1.0f, 0};
+        viewport.camera.pivot = {0, 1.0f, -3.0f};
+        EXPECT_NO_THROW(bar.dispatchToolbarAction("set_camera_navigation_mode", "walk"));
+        EXPECT_EQ(controller.cameraNavigationMode(), InputController::CameraNavigationMode::Walk);
+        EXPECT_TRUE(controller.walk_error.empty());
+        EXPECT_NEAR(viewport.camera.t.y, controller.walk_settings.height, .002f);
+        EXPECT_NEAR(viewport.camera.pivot.y, controller.walk_settings.height, .002f);
     }
 
     TEST_F(InputControllerFocusTest, WalkIdleAndSettingsKeepThePhysicsOwnerAcrossSplitFocusChanges) {
