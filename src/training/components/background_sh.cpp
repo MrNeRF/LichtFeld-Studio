@@ -1610,12 +1610,28 @@ namespace lfs::training {
                 sfm_patch_scratch_ = Tensor::empty({patches * 9}, Device::CUDA, DataType::Float32);
             make_home(sfm_patch_scratch_, stream);
             sfm_points_.sync_to_stream(stream);
+            kernels::SfmSkyPriorGrid prior{};
+            const kernels::SfmSkyPriorGrid* prior_ptr = nullptr;
+            if (has_sky_prior()) {
+                sky_prior_p_.sync_to_stream(stream);
+                sky_prior_rgb_.sync_to_stream(stream);
+                prior = kernels::SfmSkyPriorGrid{
+                    .p_sky = sky_prior_p_.ptr<float>(),
+                    .rgb_sky = sky_prior_rgb_.ptr<float>(),
+                    .e1 = {sky_frame_e1_[0], sky_frame_e1_[1], sky_frame_e1_[2]},
+                    .e2 = {sky_frame_e2_[0], sky_frame_e2_[1], sky_frame_e2_[2]},
+                    .u = {sky_frame_u_[0], sky_frame_u_[1], sky_frame_u_[2]},
+                    .az_bins = kParallaxAzBins,
+                    .el_bins = kParallaxElBins};
+                prior_ptr = &prior;
+            }
+            const float* sh_ptr = (values_.is_valid() && !is_closed_black()) ? values_.ptr<float>() : nullptr;
             kernels::launch_sfm_ray_labels(
                 view, make_float3(up_axis_[0], up_axis_[1], up_axis_[2]),
                 sfm_points_.ptr<float>(), static_cast<int>(sfm_points_.shape()[0]), sfm_enclosed_,
                 sfm_patch_scratch_.ptr<float>(), photo_in.ptr<float>(), sfm_raw_scratch_.ptr<uint8_t>(),
                 sfm_clear_scratch_.ptr<uint8_t>(), fg_seal_out.ptr<uint8_t>(), fg_bwd_out.ptr<uint8_t>(),
-                seal_depth_out.ptr<float>(), stream, refinement_weight() > 0.f);
+                seal_depth_out.ptr<float>(), stream, refinement_weight() > 0.f, sh_ptr, degree_, prior_ptr);
             if (sfm_enclosed_) {
                 // The enclosure label conveys no depth. Fit geometry for
                 // one pass before asking it to cover the whole image. An
@@ -1813,7 +1829,7 @@ namespace lfs::training {
         return static_cast<size_t>(static_cast<uint32_t>(killed_cpu.ptr<int32_t>()[0]));
     }
 
-    void BackgroundSH::accumulate_sfm_sky_evidence(
+    bool BackgroundSH::accumulate_sfm_sky_evidence(
         const Tensor& means,
         const Tensor& raw_opacities,
         const lfs::core::Camera& camera,
@@ -1826,11 +1842,13 @@ namespace lfs::training {
         const Tensor& rendered_depth,
         Tensor& vis_cnt,
         Tensor& sky_cnt,
-        Tensor& fg_cnt) const {
+        Tensor& fg_cnt,
+        const Tensor& fg_bwd_mask) const {
         if (!means.is_valid() || !raw_opacities.is_valid() || !values_.is_valid() ||
             !raw_render_chw.is_valid() || !corr_render_chw.is_valid() || !photo_chw.is_valid() ||
+            !seal_depth.is_valid() || !rendered_alpha.is_valid() || !rendered_depth.is_valid() ||
             !vis_cnt.is_valid() || !sky_cnt.is_valid() || !fg_cnt.is_valid())
-            return;
+            return false;
         if (raw_render_chw.device() != Device::CUDA || corr_render_chw.device() != Device::CUDA ||
             photo_chw.device() != Device::CUDA || raw_render_chw.dtype() != DataType::Float32 ||
             corr_render_chw.dtype() != DataType::Float32 ||
@@ -1838,10 +1856,10 @@ namespace lfs::training {
             raw_render_chw.ndim() != 3 || raw_render_chw.shape()[0] != 3 ||
             corr_render_chw.ndim() != 3 || corr_render_chw.shape()[0] != 3 ||
             photo_chw.ndim() != 3 || photo_chw.shape()[0] != 3)
-            return;
+            return false;
         const auto view = sky_camera(camera);
         if (view.model != sky::kModelPinhole)
-            return;
+            return false;
         const size_t n = static_cast<size_t>(means.shape()[0]);
         const size_t img_h = static_cast<size_t>(view.height);
         const size_t img_w = static_cast<size_t>(view.width);
@@ -1850,21 +1868,34 @@ namespace lfs::training {
             raw_render_chw.shape()[1] != img_h || raw_render_chw.shape()[2] != img_w ||
             corr_render_chw.shape()[1] != img_h || corr_render_chw.shape()[2] != img_w ||
             photo_chw.shape()[1] != img_h || photo_chw.shape()[2] != img_w ||
-            means.device() != Device::CUDA || raw_opacities.device() != Device::CUDA ||
+            seal_depth.device() != Device::CUDA || seal_depth.dtype() != DataType::Float32 ||
+            seal_depth.numel() != img_pix ||
+            rendered_alpha.device() != Device::CUDA || rendered_depth.device() != Device::CUDA ||
+            rendered_alpha.dtype() != DataType::Float32 || rendered_depth.dtype() != DataType::Float32 ||
+            rendered_alpha.numel() != img_pix || rendered_depth.numel() != img_pix ||
+            means.device() != Device::CUDA || means.dtype() != DataType::Float32 ||
+            raw_opacities.device() != Device::CUDA || raw_opacities.dtype() != DataType::Float32 ||
             vis_cnt.device() != Device::CUDA || sky_cnt.device() != Device::CUDA ||
             fg_cnt.device() != Device::CUDA || vis_cnt.dtype() != DataType::Int32 ||
             sky_cnt.dtype() != DataType::Int32 || fg_cnt.dtype() != DataType::Int32 ||
             raw_opacities.numel() < n || vis_cnt.numel() < n || sky_cnt.numel() < n || fg_cnt.numel() < n)
-            return;
+            return false;
         const auto& cam_pos = camera.cam_position();
         if (!cam_pos.is_valid() || cam_pos.device() != Device::CUDA || cam_pos.numel() < 3)
-            return;
+            return false;
+        if (fg_bwd_mask.is_valid() &&
+            (fg_bwd_mask.device() != Device::CUDA || fg_bwd_mask.dtype() != DataType::UInt8 ||
+             fg_bwd_mask.numel() != img_pix))
+            return false;
+        if (valid_mask.is_valid() &&
+            (valid_mask.device() != Device::CUDA || valid_mask.numel() != img_pix))
+            return false;
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
         camera.world_view_transform().sync_to_stream(stream);
         cam_pos.sync_to_stream(stream);
         const float up_v[3] = {up_axis_[0], up_axis_[1], up_axis_[2]};
-        means.sync_to_stream(stream);
-        raw_opacities.sync_to_stream(stream);
+        const Tensor means_in = contiguous_on(means, stream);
+        const Tensor raw_opacities_in = contiguous_on(raw_opacities, stream);
         values_.sync_to_stream(stream);
         const Tensor raw_in = contiguous_on(raw_render_chw, stream);
         const Tensor corr_in = contiguous_on(corr_render_chw, stream);
@@ -1876,15 +1907,17 @@ namespace lfs::training {
         } else {
             photo_in = contiguous_on(photo_chw, stream);
         }
-        const float* sd_ptr = nullptr;
-        if (seal_depth.is_valid() && seal_depth.device() == Device::CUDA &&
-            seal_depth.dtype() == DataType::Float32 && seal_depth.numel() == img_pix) {
-            seal_depth.sync_to_stream(stream);
-            sd_ptr = seal_depth.ptr<float>();
+        const Tensor sd_c = contiguous_on(seal_depth, stream);
+        const float* const sd_ptr = sd_c.ptr<float>();
+        Tensor fg_bwd_c;
+        const uint8_t* fg_bwd_ptr = nullptr;
+        if (fg_bwd_mask.is_valid()) {
+            fg_bwd_c = contiguous_on(fg_bwd_mask, stream);
+            fg_bwd_ptr = fg_bwd_c.ptr<uint8_t>();
         }
         Tensor vm_c;
         const float* vm_ptr = nullptr;
-        if (valid_mask.is_valid() && valid_mask.device() == Device::CUDA && valid_mask.numel() == img_pix) {
+        if (valid_mask.is_valid()) {
             valid_mask.sync_to_stream(stream);
             if (valid_mask.dtype() == DataType::Float32 && valid_mask.is_contiguous()) {
                 vm_ptr = valid_mask.ptr<float>();
@@ -1894,18 +1927,10 @@ namespace lfs::training {
                 vm_ptr = vm_c.ptr<float>();
             }
         }
-        Tensor alpha_c, depth_c;
-        const float* ra_ptr = nullptr;
-        const float* rd_ptr = nullptr;
-        if (rendered_alpha.is_valid() && rendered_depth.is_valid() &&
-            rendered_alpha.device() == Device::CUDA && rendered_depth.device() == Device::CUDA &&
-            rendered_alpha.dtype() == DataType::Float32 && rendered_depth.dtype() == DataType::Float32 &&
-            rendered_alpha.numel() == img_pix && rendered_depth.numel() == img_pix) {
-            alpha_c = contiguous_on(rendered_alpha, stream);
-            depth_c = contiguous_on(rendered_depth, stream);
-            ra_ptr = alpha_c.ptr<float>();
-            rd_ptr = depth_c.ptr<float>();
-        }
+        const Tensor alpha_c = contiguous_on(rendered_alpha, stream);
+        const Tensor depth_c = contiguous_on(rendered_depth, stream);
+        const float* const ra_ptr = alpha_c.ptr<float>();
+        const float* const rd_ptr = depth_c.ptr<float>();
         kernels::SkyResidualGrid res{};
         const float strength = residual_strength();
         const bool use_res = strength > 0.0f && has_residual_map();
@@ -1931,13 +1956,14 @@ namespace lfs::training {
         make_home(sky_cnt, stream);
         make_home(fg_cnt, stream);
         kernels::launch_accumulate_sfm_sky_evidence(
-            means.ptr<float>(), raw_opacities.ptr<float>(), n, view,
+            means_in.ptr<float>(), raw_opacities_in.ptr<float>(), n, view,
             values_.ptr<float>(), degree_, use_res ? &res : nullptr,
             raw_in.ptr<float>(), corr_in.ptr<float>(), photo_in.ptr<float>(),
-            sd_ptr, vm_ptr, ra_ptr, rd_ptr, camera.cam_position_ptr(), up_v,
+            sd_ptr, fg_bwd_ptr, vm_ptr, ra_ptr, rd_ptr, camera.cam_position_ptr(), up_v,
             reinterpret_cast<uint32_t*>(vis_cnt.ptr<int32_t>()),
             reinterpret_cast<uint32_t*>(sky_cnt.ptr<int32_t>()),
             reinterpret_cast<uint32_t*>(fg_cnt.ptr<int32_t>()), stream);
+        return true;
     }
 
     size_t BackgroundSH::suppress_sfm_sky_redundant(
@@ -1947,7 +1973,8 @@ namespace lfs::training {
         const Tensor& fg_cnt,
         const int min_vis,
         const int min_sky_hits,
-        const int min_sky_to_fg_ratio) const {
+        const int min_sky_to_fg_ratio,
+        const Tensor& frozen_mask) const {
         if (!raw_opacities.is_valid() || !vis_cnt.is_valid() || !sky_cnt.is_valid() || !fg_cnt.is_valid())
             return 0;
         const size_t n = static_cast<size_t>(raw_opacities.numel());
@@ -1962,6 +1989,15 @@ namespace lfs::training {
         vis_cnt.sync_to_stream(stream);
         sky_cnt.sync_to_stream(stream);
         fg_cnt.sync_to_stream(stream);
+        Tensor frozen_c;
+        const bool* frozen_ptr = nullptr;
+        size_t frozen_n = 0;
+        if (frozen_mask.is_valid() && frozen_mask.device() == Device::CUDA &&
+            frozen_mask.dtype() == DataType::Bool && frozen_mask.numel() > 0) {
+            frozen_c = contiguous_on(frozen_mask, stream);
+            frozen_ptr = frozen_c.ptr<bool>();
+            frozen_n = static_cast<size_t>(frozen_c.numel());
+        }
         Tensor killed_gpu = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
         make_home(killed_gpu, stream);
         kernels::launch_suppress_sfm_sky_redundant(
@@ -1970,7 +2006,7 @@ namespace lfs::training {
             reinterpret_cast<const uint32_t*>(sky_cnt.ptr<int32_t>()),
             reinterpret_cast<const uint32_t*>(fg_cnt.ptr<int32_t>()),
             n, min_vis, min_sky_hits, min_sky_to_fg_ratio,
-            reinterpret_cast<uint32_t*>(killed_gpu.ptr<int32_t>()), stream);
+            reinterpret_cast<uint32_t*>(killed_gpu.ptr<int32_t>()), stream, frozen_ptr, frozen_n);
         const auto killed_cpu = killed_gpu.cpu().contiguous();
         return static_cast<size_t>(static_cast<uint32_t>(killed_cpu.ptr<int32_t>()[0]));
     }

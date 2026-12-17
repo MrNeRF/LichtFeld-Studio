@@ -178,10 +178,10 @@ namespace lfs::training::kernels {
             const float o_child = fminf(SURFEL_SPLIT_MAX_OPACITY, fmaxf(1e-5f, one_minus_s / kCenterGauss));
             new_opacity = logf(o_child / (1.0f - o_child));
         } else if (conserve_axis_scale > 0.0f) {
-            // Longest and smallest axis x f, the middle one kept. Each child 1 - sqrt(1 - o), so the two composite
-            // back to the parent's opacity o. In logits, with s = sqrt(1 - o): child = o / (1 + s) and
-            // 1 - child = s, so logit(child) = log o - log1p(s) - log s, where log o = -softplus(-x) and
-            // log s = -softplus(x) / 2 (stable at both ends).
+            // Longest and smallest axis x f, the middle one kept. Compensate for the +/-0.5 sigma
+            // split separation at the parent center where each child evaluates to
+            // g = exp(-0.5 * (0.5 / f)^2), setting 1 - (1 - g * o_child)^2 = o so solid surfaces
+            // do not lose center opacity on cap splits.
             const unsigned int smallest_idx = scale[scale_idxs.y] <= scale[scale_idxs.z] ? scale_idxs.y : scale_idxs.z;
             const unsigned int middle_idx = smallest_idx == scale_idxs.y ? scale_idxs.z : scale_idxs.y;
             const float log_f = logf(conserve_axis_scale);

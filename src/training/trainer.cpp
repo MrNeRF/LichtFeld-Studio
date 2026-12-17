@@ -3262,19 +3262,12 @@ namespace lfs::training {
                     sky_planarity_gated),
                 sky_planarity_gated ? &lidar_prior_projector_->planar_surfel_mask() : nullptr,
                 sky_planarity_gated);
-            if (skybox_ && !skybox_->is_closed_black() && sky_vote_views_ >= 16 &&
+            if (lidar_priors_active_ && skybox_ && !skybox_->is_closed_black() && sky_vote_views_ >= 16 &&
                 sky_vote_vis_.is_valid() && sky_vote_vis_.numel() == static_cast<size_t>(model.size())) {
-                size_t sky_killed = 0;
-                if (lidar_priors_active_) {
-                    sky_killed = skybox_->suppress_sky_floaters(
-                        model.means(), model.sh0(), model.opacity_raw(),
-                        sky_vote_vis_, sky_vote_sky_, sky_vote_fg_,
-                        sky_capture_center_, /*min_vis=*/3, /*min_sky_ratio=*/0.85f, /*far_uncond_radius=*/0.0f);
-                } else {
-                    sky_killed = skybox_->suppress_sfm_sky_redundant(
-                        model.opacity_raw(), sky_vote_vis_, sky_vote_sky_, sky_vote_fg_,
-                        /*min_vis=*/5, /*min_sky_hits=*/3, /*min_sky_to_fg_ratio=*/3);
-                }
+                const size_t sky_killed = skybox_->suppress_sky_floaters(
+                    model.means(), model.sh0(), model.opacity_raw(),
+                    sky_vote_vis_, sky_vote_sky_, sky_vote_fg_,
+                    sky_capture_center_, /*min_vis=*/3, /*min_sky_ratio=*/0.85f, /*far_uncond_radius=*/0.0f);
                 if (sky_killed > 0) {
                     LOG_INFO("Final sky floater multi-view prune: suppressed {} splats ({} views)",
                              sky_killed, sky_vote_views_);
@@ -6079,6 +6072,10 @@ namespace lfs::training {
                 skybox_notice_.store(SkyboxNotice::None, std::memory_order_release);
                 skybox_bg_buffer_ = {};
                 eval_skybox_bg_buffer_ = {};
+                sky_vote_views_ = 0;
+                sky_vote_vis_ = {};
+                sky_vote_sky_ = {};
+                sky_vote_fg_ = {};
                 clear_skybox_snapshot();
             } else {
                 auto& sky = ensure_skybox();
@@ -9503,6 +9500,7 @@ namespace lfs::training {
                         std::clamp(static_cast<int>(sky_n_train_views / 16), 24, 600);
                     const bool sky_post_refine_prune_due =
                         !lidar_priors_active_ && !refining && iter >= 3500 &&
+                        iter < static_cast<int>(step_params.stop_refine) &&
                         skybox_ && !skybox_->is_closed_black() &&
                         sky_vote_views_ >= sky_base_vote_target &&
                         sky_vote_vis_.is_valid() &&
@@ -9634,9 +9632,12 @@ namespace lfs::training {
                         const bool sky_prune_due =
                             lidar_priors_active_
                                 ? (refining && iter >= 3500 && sky_vote_views_ >= target_sky_vote_views)
-                                : (((refining && iter >= 1600) || (!refining && iter >= 3500)) &&
+                                : (((refining && iter >= 1600 && iter <= static_cast<int>(step_params.stop_refine)) ||
+                                    (!refining && iter >= 3500 && iter < static_cast<int>(step_params.stop_refine))) &&
                                    sky_vote_views_ >= target_sky_vote_views);
-                        if (sky_prune_due && skybox_ && !skybox_->is_closed_black() &&
+                        if (sky_prune_due &&
+                            step_params.bg_mode == lfs::core::param::BackgroundMode::Skysphere &&
+                            skybox_ && !skybox_->is_closed_black() &&
                             sky_vote_vis_.is_valid() &&
                             sky_vote_vis_.numel() == static_cast<size_t>(model.size())) {
                             size_t sky_killed = 0;
@@ -9648,9 +9649,14 @@ namespace lfs::training {
                                     /*far_uncond_radius=*/0.0f);
                             } else {
                                 const int sfm_min_vis = refining ? 4 : 5;
+                                lfs::core::Tensor frozen_mask;
+                                if (model.has_frozen_ranges()) {
+                                    frozen_mask = make_frozen_mask(model, static_cast<size_t>(model.size()),
+                                                                   model.opacity_raw().device());
+                                }
                                 sky_killed = skybox_->suppress_sfm_sky_redundant(
                                     model.opacity_raw(), sky_vote_vis_, sky_vote_sky_, sky_vote_fg_,
-                                    sfm_min_vis, /*min_sky_hits=*/3, /*min_sky_to_fg_ratio=*/3);
+                                    sfm_min_vis, /*min_sky_hits=*/3, /*min_sky_to_fg_ratio=*/3, frozen_mask);
                             }
                             if (sky_killed > 0) {
                                 LOG_INFO("Sky floater multi-view prune at iter {}: suppressed {} splats ({} views)",
@@ -9847,8 +9853,7 @@ namespace lfs::training {
                             core::param::is_mrnf_strategy(step_params.strategy) &&
                             (iter < static_cast<int>(step_params.stop_refine) || step_params.use_lidar_priors)) {
                             const float vis_scale =
-                                (step_params.use_lidar_priors && std::isfinite(step_params.steps_scaler) &&
-                                 step_params.steps_scaler > 0.0f)
+                                (std::isfinite(step_params.steps_scaler) && step_params.steps_scaler > 0.0f)
                                     ? step_params.steps_scaler
                                     : 1.0f;
                             const int vis_reg_start = std::max(1, static_cast<int>(std::lround(3000.0f * vis_scale)));
@@ -9911,7 +9916,12 @@ namespace lfs::training {
                                 }
                             }
                         }
-                        const int depth_coherence_start_iter = lidar_priors_active_ ? 1000 : 3000;
+                        const float dc_step_scale =
+                            (std::isfinite(step_params.steps_scaler) && step_params.steps_scaler > 0.0f)
+                                ? step_params.steps_scaler
+                                : 1.0f;
+                        const int depth_coherence_start_iter = std::max(
+                            1, static_cast<int>(std::lround((lidar_priors_active_ ? 1000.0f : 3000.0f) * dc_step_scale)));
                         constexpr int kDepthCoherenceStride = 4;
                         const bool depth_coherence_stride_due =
                             (lidar_priors_active_ && lidar_depth_prior_active(iter))
@@ -10055,6 +10065,17 @@ namespace lfs::training {
                     const bool roi_surface_weights = cropbox_ &&
                                                      params_.optimization.cropbox_loss_weight < 1.0f &&
                                                      cropbox_contains_camera(*cam);
+                    const bool eligible_sfm_sky_vote =
+                        !lidar_priors_active_ &&
+                        (run_fastgs_gaussian_backward || run_gut_gaussian_backward) &&
+                        !refining_this_step &&
+                        iter >= 1500 &&
+                        iter < static_cast<int>(step_params.stop_refine) &&
+                        sfm_seal_labels_valid &&
+                        !in_popspa && !in_sparsification &&
+                        skybox_ && !skybox_->is_closed_black() && !skybox_->is_sfm_enclosed() &&
+                        (cam->is_undistort_prepared() ||
+                         cam->camera_model_type() == lfs::core::CameraModelType::PINHOLE);
                     {
                         LFS_VRAM_SCOPE("train.rasterize_forward");
                         LOG_VRAM_DIFF("train.rasterize_forward");
@@ -10075,7 +10096,7 @@ namespace lfs::training {
                                                                         step_params.normal_consistency_weight > 0.f))
                                             ? GsplatRenderMode::RGB_D_N
                                         : ((step_params.use_depth_loss && step_params.depth_loss_weight > 0.f) ||
-                                           roi_surface_weights)
+                                           roi_surface_weights || eligible_sfm_sky_vote)
                                             ? GsplatRenderMode::RGB_D
                                             : GsplatRenderMode::RGB,
                                         true, bg_tile, temporal_sample ? &*temporal_sample : nullptr);
@@ -10130,7 +10151,7 @@ namespace lfs::training {
                                   (cam->has_normal() || lidar_priors_active_)) ||
                                  step_params.normal_consistency_weight > 0.0f);
                             const bool render_depth =
-                                render_normal || roi_surface_weights ||
+                                render_normal || roi_surface_weights || eligible_sfm_sky_vote ||
                                 (fused_extra_gradients.depth_coherence_reg_weight > 0.0f) ||
                                 (step_params.use_depth_loss &&
                                  step_params.depth_loss_weight > 0.0f &&
@@ -10912,15 +10933,12 @@ namespace lfs::training {
                         // Occlusion-culled multi-view free-space sky vs verified-surface evidence (SfM path).
                         // Runs after appearance correction so pre-PPISP output.image checks skysphere dominance
                         // exposure-invariantly while post-PPISP corrected_image verifies physical surface fit.
-                        if (!lidar_priors_active_ &&
-                            (run_fastgs_gaussian_backward || run_gut_gaussian_backward) &&
-                            !refining_this_step && iter >= 1500 && sfm_seal_labels_valid &&
-                            !in_popspa && !in_sparsification && skybox_ && !skybox_->is_closed_black() &&
+                        if (eligible_sfm_sky_vote &&
                             (!fast_ctx.has_value() || (fast_ctx->tile_x_offset == 0 && fast_ctx->tile_y_offset == 0))) {
                             auto& vote_model = strategy_->get_model();
                             const size_t n_splats = static_cast<size_t>(vote_model.size());
-                            if (n_splats > 0 && sfm_seal_depth_buffer_.is_valid() && stable_gt.is_valid() &&
-                                output.image.is_valid() && corrected_image.is_valid()) {
+                            if (n_splats > 0 && sfm_seal_depth_buffer_.is_valid() && sfm_fg_bwd_mask_.is_valid() &&
+                                stable_gt.is_valid() && output.image.is_valid() && corrected_image.is_valid()) {
                                 const bool realloc_votes =
                                     !sky_vote_vis_.is_valid() || sky_vote_vis_.numel() != n_splats ||
                                     !sky_vote_sky_.is_valid() || sky_vote_sky_.numel() != n_splats ||
@@ -10968,11 +10986,13 @@ namespace lfs::training {
                                         }
                                     }
                                 }
-                                skybox_->accumulate_sfm_sky_evidence(
-                                    vote_model.means(), vote_model.opacity_raw(), *cam, output.image, corrected_image,
-                                    stable_gt, sfm_seal_depth_buffer_, vote_valid_mask, output.alpha, output.depth,
-                                    sky_vote_vis_, sky_vote_sky_, sky_vote_fg_);
-                                ++sky_vote_views_;
+                                if (skybox_->accumulate_sfm_sky_evidence(
+                                        vote_model.means(), vote_model.opacity_raw(), *cam, output.image,
+                                        corrected_image, stable_gt, sfm_seal_depth_buffer_, vote_valid_mask,
+                                        output.alpha, output.depth, sky_vote_vis_, sky_vote_sky_, sky_vote_fg_,
+                                        sfm_fg_bwd_mask_)) {
+                                    ++sky_vote_views_;
+                                }
                             }
                         }
 
@@ -11286,7 +11306,8 @@ namespace lfs::training {
                                             fused_extra_gradients.sky_carve_cap_center_z = sky_capture_center_[2];
                                             fused_extra_gradients.sky_carve_cap_radius = sky_capture_radius_;
                                             const size_t cur_n = static_cast<size_t>(strategy_->get_model().size());
-                                            if (sky_vote_views_ >= 48 && sky_vote_fg_.is_valid() &&
+                                            if (step_params.bg_mode == lfs::core::param::BackgroundMode::Skysphere &&
+                                                sky_vote_views_ >= 48 && sky_vote_fg_.is_valid() &&
                                                 sky_vote_sky_.is_valid() && sky_vote_fg_.numel() == cur_n &&
                                                 sky_vote_sky_.numel() == cur_n) {
                                                 sky_vote_fg_.sync_to_stream(output.alpha.stream());
@@ -12429,6 +12450,7 @@ namespace lfs::training {
                         }
 
                         if (sfm_seal_labels_valid && skybox_ && skybox_->has_sfm_support() &&
+                            iter < static_cast<int>(step_params.stop_refine) &&
                             output.alpha.is_valid() && sfm_seal_depth_buffer_.numel() == output.alpha.numel() &&
                             raster_grad.numel() == 3 * output.alpha.numel() && !in_popspa && !in_sparsification &&
                             (!tile_grad_alpha.is_valid() || tile_grad_alpha.numel() == output.alpha.numel())) {
