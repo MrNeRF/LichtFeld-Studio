@@ -4664,6 +4664,7 @@
     "clear_sam_hint": "Effacer les points et masques suivis SAM 2 de ce clip.",
     "clear_paint_hint": "Effacer les traits peints pour la portée active (Toutes les images ou Cette image).",
     "mask_overlay_hint": "Afficher ou masquer la superposition du masque (M).",
-    "mask_overlay_opacity_hint": "Ajuster l'opacité de la superposition du masque."
+    "mask_overlay_opacity_hint": "Ajuster l'opacité de la superposition du masque.",
+    "slam_fps_hint": "Fréquence d'images cible envoyée au suivi Visual SLAM (jusqu'aux FPS max du clip). Des valeurs plus basses accélèrent le suivi ; des valeurs plus élevées aident lors de mouvements rapides."
   }
 }

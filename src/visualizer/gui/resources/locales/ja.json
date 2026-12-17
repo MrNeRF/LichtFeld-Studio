@@ -4664,6 +4664,7 @@
     "clear_sam_hint": "このクリップの SAM 2 プロンプトとトラッキングマスクをクリアします。",
     "clear_paint_hint": "現在の適用範囲（全フレームまたはこのフレーム）の描画マスクをクリアします。",
     "mask_overlay_hint": "マスクオーバーレイの表示を切り替えます (M)。",
-    "mask_overlay_opacity_hint": "マスクオーバーレイの不透明度を調整します。"
+    "mask_overlay_opacity_hint": "マスクオーバーレイの不透明度を調整します。",
+    "slam_fps_hint": "Visual SLAM トラッキングに入力する目標フレームレート（クリップの最大 FPS まで）。低いほど高速、高いほど速い動きに強くなります。"
   }
 }

@@ -4664,6 +4664,7 @@
     "clear_sam_hint": "Wyczyść wskazówki i śledzone maski SAM 2 dla tego klipu.",
     "clear_paint_hint": "Wyczyść namalowane pociągnięcia dla aktywnego zakresu (Wszystkie klatki lub Ta klatka).",
     "mask_overlay_hint": "Pokaż lub ukryj nakładkę maski (M).",
-    "mask_overlay_opacity_hint": "Dostosuj krycie nakładki maski."
+    "mask_overlay_opacity_hint": "Dostosuj krycie nakładki maski.",
+    "slam_fps_hint": "Docelowa liczba klatek na sekundę podawana do śledzenia Visual SLAM (do maks. FPS klipu). Niższe wartości przyspieszają śledzenie; wyższe pomagają przy szybkim ruchu."
   }
 }

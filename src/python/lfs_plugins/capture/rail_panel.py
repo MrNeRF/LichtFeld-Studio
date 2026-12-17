@@ -163,8 +163,11 @@ class CaptureRailPanel(Panel):
 
         # Stage 4: SLAM
         b("engine_text", self._engine_text)
+        b("show_slam_fps", lambda: st().source_kind == "video" and st().slam_phase in ("ready", "stopped"))
         model.bind("slam_fps", lambda: st().slam_fps, lambda v: st().set_slam_fps(float(v)))
-        b("slam_fps_text", lambda: f"{int(round(st().slam_fps))} fps")
+        b("slam_fps_max", lambda: str(int(round(st().slam_fps_max()))))
+        b("slam_fps_text", lambda: f"{int(round(st().slam_fps))} / {int(round(st().slam_fps_max()))} fps")
+        b("slam_fps_hint", lambda: lf.ui.tr("capture.slam_fps_hint"))
         b("slam_started", lambda: st().slam_phase not in ("ready", "stopped"))
         b("slam_running", lambda: st().slam_in_progress())
         b("can_pause_slam", lambda: st().can_pause_slam())
