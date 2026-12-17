@@ -28,6 +28,8 @@ set(GSPLAT_SOURCES
         GeometryFeatures.cu
         IntersectTile.cu
         ProjectionUT3DGSFused.cu
+        ProjectionUT3DGSFusedEquirect.cu
+        ProjectionUT3DGSFusedFisheye.cu
         QuatToRotmatCUDA.cu
         RasterizeToPixelsFromWorld3DGSBwd.cu
         RasterizeToPixelsFromWorld3DGSFwd.cu
