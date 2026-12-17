@@ -83,6 +83,7 @@ body { width: 100%; height: 100%; }
 .cs-chips { display: flex; flex-direction: row; flex-wrap: wrap; gap: 4dp; }
 .cs-chip { display: inline-block; font-size: 10.5dp; padding: 2dp 8dp; border-width: 1dp; cursor: pointer; white-space: nowrap; transition: background-color 0.12s quadratic-out, border-color 0.12s quadratic-out; }
 .cs-chip.is-disabled { cursor: default; }
+.cs-chip.is-inactive { opacity: 0.42; }
 .cs-mask-row { display: flex; flex-direction: row; align-items: center; gap: 6dp; }
 .cs-alpha { flex: 1 1 0; height: 14dp; }
 .cs-alpha-v { width: 34dp; text-align: right; font-size: 11dp; }

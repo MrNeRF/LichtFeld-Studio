@@ -49,6 +49,7 @@
         </select>
         <select id="slam-cutaway-mode" class="slam-compact-select" data-value="cutaway_mode">
           <option value="auto">@tr:slam.cutaway_auto</option>
+          <option value="on">@tr:slam.cutaway_on</option>
           <option value="off">@tr:slam.cutaway_off</option>
         </select>
         <button class="btn" data-event-click="focus">@tr:slam.focus_map</button>

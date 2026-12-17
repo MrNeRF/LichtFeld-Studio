@@ -1441,7 +1441,7 @@ def test_stage4_color_modes_visual_toggles_and_rml_bindings(capture_modules):
     assert ctrl.color_mode == "live_rgb"
     st = ctrl.state()
     assert st["slam_color_mode"] == "live_rgb"
-    assert st["slam_cutaway_mode"] == "auto"
+    assert st["slam_cutaway_mode"] == "off"
     assert isinstance(st["slam_visual_opts"], dict)
     assert st["slam_visual_opts"]["show_trajectory_ribbon"] is True
 
@@ -1486,9 +1486,13 @@ def test_stage4_color_modes_visual_toggles_and_rml_bindings(capture_modules):
     assert ctrl.visual_opts["show_camera_frustum"] is init_frustum
     assert settings.show_camera_frustums is init_frustum
 
-    # Toggling cutaway cycles auto/off and forwards to publisher
+    # Toggling cutaway switches off -> on -> off and forwards to publisher
     ctrl.toggle_visual_option("cutaway")
-    assert ("cutaway", ctrl.cutaway_mode) in calls
+    assert ctrl.cutaway_mode == "on"
+    assert ("cutaway", "on") in calls
+    ctrl.toggle_visual_option("cutaway")
+    assert ctrl.cutaway_mode == "off"
+    assert ("cutaway", "off") in calls
 
     # Toggling show_overlays must also hide/restore scene camera frustums cleanly
     assert settings.show_camera_frustums is True

@@ -269,7 +269,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             "show_loop_rings": True,
             "sparse_gap_fill": True,
         }
-        self.cutaway_mode = "auto"
+        self.cutaway_mode = "off"
 
         # Stage 5 Handoff (switches straight into regular Training tab)
         self.handoff_phase = "locked"

@@ -429,15 +429,13 @@ namespace lfs::vis {
             const size_t n = means.shape()[0];
             const bool has_normals = normals.is_valid() && normals.ndim() == 2 && normals.shape()[1] == 3 &&
                                      normals.shape()[0] == n;
-            if (!has_normals)
-                return res;
 
             const size_t step = std::max<size_t>(1, n / 4096);
             const auto pts_cpu = means.slice(0, 0, n, step).cpu().contiguous();
-            const auto nrm_cpu = normals.slice(0, 0, n, step).cpu().contiguous();
-            const size_t sn = std::min(pts_cpu.shape()[0], nrm_cpu.shape()[0]);
+            const core::Tensor nrm_cpu = has_normals ? normals.slice(0, 0, n, step).cpu().contiguous() : core::Tensor{};
+            const size_t sn = has_normals ? std::min(pts_cpu.shape()[0], nrm_cpu.shape()[0]) : pts_cpu.shape()[0];
             const float* p = pts_cpu.ptr<float>();
-            const float* nm = nrm_cpu.ptr<float>();
+            const float* nm = has_normals ? nrm_cpu.ptr<float>() : nullptr;
 
             std::vector<float> below_dh;
             below_dh.reserve(sn);
@@ -453,15 +451,8 @@ namespace lfs::vis {
                 const float x = p[3 * i + 0];
                 const float y = p[3 * i + 1];
                 const float z = p[3 * i + 2];
-                const float nx = nm[3 * i + 0];
-                const float ny = nm[3 * i + 1];
-                const float nz = nm[3 * i + 2];
                 if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
                     continue;
-                const float nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
-                if (!std::isfinite(nlen) || nlen < 1e-4f)
-                    continue;
-                const float n_up = (nx * up.x + ny * up.y + nz * up.z) / nlen;
                 float best_d2 = std::numeric_limits<float>::max();
                 float local_h = anchors[0][3];
                 for (uint32_t a = 0; a < anchor_count; ++a) {
@@ -476,19 +467,28 @@ namespace lfs::vis {
                     }
                 }
                 const float dh = (x * up.x + y * up.y + z * up.z) - local_h;
-                samples.push_back({dh, n_up, best_d2});
                 if (dh < -1e-3f)
                     below_dh.push_back(dh);
+                if (!has_normals)
+                    continue;
+                const float nx = nm[3 * i + 0];
+                const float ny = nm[3 * i + 1];
+                const float nz = nm[3 * i + 2];
+                const float nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
+                if (!std::isfinite(nlen) || nlen < 1e-4f)
+                    continue;
+                const float n_up = (nx * up.x + ny * up.y + nz * up.z) / nlen;
+                samples.push_back({dh, n_up, best_d2});
             }
-
-            if (samples.size() < 64)
-                return res;
 
             if (below_dh.size() >= 16) {
                 const size_t i06 = static_cast<size_t>(0.06 * static_cast<double>(below_dh.size() - 1));
                 std::nth_element(below_dh.begin(), below_dh.begin() + static_cast<std::ptrdiff_t>(i06), below_dh.end());
                 res.h_cam = std::clamp(-below_dh[i06], 0.12f, 30.0f);
             }
+
+            if (!has_normals || samples.size() < 64)
+                return res;
 
             // Require an actual flat/cohesive indoor ceiling slab directly overhead rather than
             // scattered outdoor tree canopy or distant roof overhangs.
@@ -997,21 +997,35 @@ namespace lfs::vis {
                                           depth_normals_gpu_key_, depth_normals_gpu_count_)
                         : core::Tensor{};
 
-                if (cutaway_mode_ == SlamCutawayMode::Off || finalized_) {
+                const bool prev_ceiling_cut = ceiling_cut_active_;
+                if (cutaway_mode_ == SlamCutawayMode::Off ||
+                    (cutaway_mode_ == SlamCutawayMode::Auto && finalized_)) {
                     ceiling_cut_active_ = false;
                 } else if (reevaluate_cutaway) {
                     const glm::vec3 up = gravityUpInMap(published_alignment_);
                     ceiling_anchor_count_ = sampleCeilingAnchors(trajectory_poses_, up, ceiling_anchors_);
                     const auto analysis = analyzeIndoorCeiling(
                         src_pts_gpu, src_nrms_gpu, up, ceiling_anchors_, ceiling_anchor_count_, ceiling_cut_active_);
-                    ceiling_cut_active_ = analysis.detected;
                     if (analysis.h_cam > 0.0f)
                         scene_h_cam_ = analysis.h_cam;
-                    if (analysis.detected) {
-                        ceiling_cut_dh_ = analysis.cut_dh;
-                        ceiling_soft_dh_ = analysis.soft_dh;
+                    if (cutaway_mode_ == SlamCutawayMode::On) {
+                        ceiling_cut_active_ = ceiling_anchor_count_ > 0;
+                        if (analysis.detected) {
+                            ceiling_cut_dh_ = analysis.cut_dh;
+                            ceiling_soft_dh_ = analysis.soft_dh;
+                        } else {
+                            ceiling_cut_dh_ = 0.55f * scene_h_cam_;
+                            ceiling_soft_dh_ = 0.38f * scene_h_cam_;
+                        }
+                    } else {
+                        ceiling_cut_active_ = analysis.detected;
+                        if (analysis.detected) {
+                            ceiling_cut_dh_ = analysis.cut_dh;
+                            ceiling_soft_dh_ = analysis.soft_dh;
+                        }
                     }
                 }
+                const bool cutaway_toggled = prev_ceiling_cut != ceiling_cut_active_;
 
                 if (color_mode_ == SlamColorMode::LidarHeight) {
                     computeLidarBounds(src_pts_gpu, published_alignment_, trajectory_poses_, lidar_h_lo_, lidar_h_hi_);
@@ -1047,6 +1061,10 @@ namespace lfs::vis {
                     depth_node->point_cloud->render_cache_revision + 1, 0);
                 depth_node->payload_diverged = true;
                 mutated = true;
+                if (cutaway_toggled) {
+                    sparse_dense_cells_revision_ = UINT64_MAX;
+                    point_source_ = core::Tensor{};
+                }
             }
 
             if (pts_node && pts_node->point_cloud && pts_node->point_cloud->means.is_valid() &&
@@ -1084,6 +1102,10 @@ namespace lfs::vis {
             if (mutated) {
                 scene->setPointCloudModified(true);
                 scene->notifyMutation(core::Scene::MutationType::MODEL_CHANGED, true);
+                if (reevaluate_cutaway && sparse_dense_cells_revision_ == UINT64_MAX && displayed_bulk_) {
+                    revision_ = UINT64_MAX;
+                    publishSnapshot(displayed_bulk_, scene, false);
+                }
                 if (app_scene)
                     python::request_redraw();
             }
@@ -1907,13 +1929,16 @@ namespace lfs::vis {
                 // projects and downstream training never receive NaN-punched geometry.
                 const double now_s = steadyClockSec();
                 bool ceiling_params_changed = false;
-                if (cutaway_mode_ == SlamCutawayMode::Off || !s->running) {
+                if (cutaway_mode_ == SlamCutawayMode::Off ||
+                    (cutaway_mode_ == SlamCutawayMode::Auto && !s->running)) {
                     if (ceiling_cut_active_) {
                         ceiling_cut_active_ = false;
                         ceiling_params_changed = true;
                     }
-                } else if (src_nrms_gpu.is_valid() && !trajectory_poses_.empty() &&
-                           (!have_displayed_surface || alignment_changed || (now_s - last_ceiling_analysis_sec_) >= 1.5)) {
+                } else if (!trajectory_poses_.empty() &&
+                           (!have_displayed_surface || alignment_changed ||
+                            (cutaway_mode_ == SlamCutawayMode::On && !ceiling_cut_active_) ||
+                            (now_s - last_ceiling_analysis_sec_) >= 1.5)) {
                     const glm::vec3 up = gravityUpInMap(published_alignment_);
                     ceiling_anchor_count_ = sampleCeilingAnchors(trajectory_poses_, up, ceiling_anchors_);
                     const auto analysis = analyzeIndoorCeiling(
@@ -1921,12 +1946,16 @@ namespace lfs::vis {
                     last_ceiling_analysis_sec_ = now_s;
                     if (analysis.h_cam > 0.0f)
                         scene_h_cam_ = analysis.h_cam;
-                    if (analysis.detected != ceiling_cut_active_ ||
-                        (analysis.detected && std::abs(analysis.cut_dh - ceiling_cut_dh_) > 0.06f * scene_h_cam_)) {
-                        ceiling_cut_active_ = analysis.detected;
-                        if (analysis.detected) {
-                            ceiling_cut_dh_ = analysis.cut_dh;
-                            ceiling_soft_dh_ = analysis.soft_dh;
+                    const bool want_active =
+                        cutaway_mode_ == SlamCutawayMode::On ? (ceiling_anchor_count_ > 0) : analysis.detected;
+                    const float target_cut = analysis.detected ? analysis.cut_dh : (0.55f * scene_h_cam_);
+                    const float target_soft = analysis.detected ? analysis.soft_dh : (0.38f * scene_h_cam_);
+                    if (want_active != ceiling_cut_active_ ||
+                        (want_active && std::abs(target_cut - ceiling_cut_dh_) > 0.06f * scene_h_cam_)) {
+                        ceiling_cut_active_ = want_active;
+                        if (want_active) {
+                            ceiling_cut_dh_ = target_cut;
+                            ceiling_soft_dh_ = target_soft;
                         }
                         ceiling_params_changed = true;
                     }
@@ -2268,9 +2297,11 @@ namespace lfs::vis {
                 publications_.push_back(publication_);
             if (!latest->running && !finalized_) {
                 finalized_ = true;
-                const bool had_live_effects = ceiling_cut_active_ || wave_needs_settle_pass_ ||
+                const bool settle_cutaway = ceiling_cut_active_ && cutaway_mode_ != SlamCutawayMode::On;
+                const bool had_live_effects = settle_cutaway || wave_needs_settle_pass_ ||
                                               steadyClockSec() <= wave_active_until_sec_;
-                ceiling_cut_active_ = false;
+                if (settle_cutaway)
+                    ceiling_cut_active_ = false;
                 wave_cohorts_.clear();
                 wave_needs_settle_pass_ = false;
                 wave_active_until_sec_ = 0.0;

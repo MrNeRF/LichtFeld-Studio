@@ -1168,3 +1168,78 @@ TEST(SlamScenePublisherTest, SyncProposedCamerasLiveUpdatesStandardColmapFrustum
     EXPECT_EQ(publisher.syncProposedCameras(s, scene, std::nullopt), 4u);
     EXPECT_EQ(scene.getVisibleCamerasCached()->size(), 4u);
 }
+
+TEST(SlamScenePublisherTest, ExplicitCutawayOnSlicesOutdoorAndFinalizedCloudsAndRestoresCleanly) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setColorMode(lfs::vis::SlamColorMode::LidarHeight);
+    publisher.setCutawayMode(lfs::vis::SlamCutawayMode::Off);
+
+    // Outdoor scene with NO normals and NO indoor ceiling: ground below camera (y = +1.0)
+    // and tall structures / canopy well above camera (y = -2.0).
+    constexpr size_t kGround = 200;
+    constexpr size_t kAbove = 200;
+    constexpr size_t kTotal = kGround + kAbove;
+    std::vector<float> pts(kTotal * 3);
+    std::vector<float> cols(kTotal * 3, 0.5f);
+    for (size_t i = 0; i < kGround; ++i) {
+        pts[3 * i + 0] = float(i % 20) * 0.2f - 2.0f;
+        pts[3 * i + 1] = 1.0f; // 1.0m below camera (+Y is down in dataset frame)
+        pts[3 * i + 2] = float(i / 20) * 0.2f - 1.0f;
+    }
+    for (size_t i = 0; i < kAbove; ++i) {
+        const size_t idx = kGround + i;
+        pts[3 * idx + 0] = float(i % 20) * 0.2f - 2.0f;
+        pts[3 * idx + 1] = -2.0f; // 2.0m above camera (-Y is up)
+        pts[3 * idx + 2] = float(i / 20) * 0.2f - 1.0f;
+    }
+    const auto pts_gpu = lfs::core::Tensor::from_vector(pts, {kTotal, 3}, lfs::core::Device::CUDA);
+    const auto cols_gpu = lfs::core::Tensor::from_vector(cols, {kTotal, 3}, lfs::core::Device::CUDA);
+
+    // Publish finalized (!running) snapshot with cutaway Off -> all points finite.
+    auto s = makeSnapshot(1, 1, pts_gpu, kTotal);
+    s->depth_colors = cols_gpu;
+    s->running = false;
+    lfs::slam::CameraSample cam;
+    cam.id = 0;
+    cam.center = {0.0, 0.0, 0.0};
+    s->trajectory = {cam};
+
+    ASSERT_NO_THROW(publisher.publishSnapshot(s, scene, true));
+    EXPECT_FALSE(publisher.ceilingCutawayActive());
+
+    const auto* depth_node = scene.getNode("Camera Tracking Depth");
+    ASSERT_NE(depth_node, nullptr);
+    ASSERT_NE(depth_node->point_cloud, nullptr);
+
+    // Explicitly turning Cutaway On after finalization MUST slice overhead points cleanly
+    // even on outdoor / normal-less clouds.
+    publisher.setCutawayMode(lfs::vis::SlamCutawayMode::On);
+    EXPECT_TRUE(publisher.ceilingCutawayActive());
+    {
+        const auto disp = depth_node->point_cloud->means.cpu().contiguous();
+        const float* p = disp.ptr<float>();
+        size_t finite_ground = 0, culled_above = 0;
+        for (size_t i = 0; i < kGround; ++i) {
+            if (std::isfinite(p[3 * i]) && std::isfinite(p[3 * i + 1]) && std::isfinite(p[3 * i + 2]))
+                ++finite_ground;
+        }
+        for (size_t i = kGround; i < kTotal; ++i) {
+            if (!std::isfinite(p[3 * i]))
+                ++culled_above;
+        }
+        EXPECT_EQ(finite_ground, kGround);
+        EXPECT_EQ(culled_above, kAbove);
+    }
+
+    // Turning Cutaway Off restores every point cleanly with zero NaNs.
+    publisher.setCutawayMode(lfs::vis::SlamCutawayMode::Off);
+    EXPECT_FALSE(publisher.ceilingCutawayActive());
+    {
+        const auto disp = depth_node->point_cloud->means.cpu().contiguous();
+        const float* p = disp.ptr<float>();
+        for (size_t i = 0; i < kTotal * 3; ++i) {
+            EXPECT_TRUE(std::isfinite(p[i])) << "unexpected NaN after cutaway Off at " << i;
+        }
+    }
+}

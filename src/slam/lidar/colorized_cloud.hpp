@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -26,8 +27,12 @@ namespace lfs::slam::lidar {
         float col_weight = 0.0f;
         float best_footprint_m = 1e9f;
         float refl_sum = 0.0f;
+        float best_range_sq = std::numeric_limits<float>::max();
+        float fallback_range_sq = std::numeric_limits<float>::max();
         uint32_t refl_count = 0;
         uint32_t count = 0;
+        uint32_t best_kf = UINT32_MAX;
+        uint32_t fallback_kf = UINT32_MAX;
     };
 
     // Best-resolution color fusion: replaces blurry far sky-blended color when a view with < 0.55x

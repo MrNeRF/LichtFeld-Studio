@@ -4402,7 +4402,21 @@
     "vis_scan_beam": "Fascio di scansione",
     "vis_landmarks": "Punti chiave",
     "vis_sighting_rays": "Raggi visivi",
-    "vis_loop_rings": "Anelli di chiusura"
+    "vis_loop_rings": "Anelli di chiusura",
+    "cutaway_on": "Sezione (Sempre)",
+    "color_live_rgb_hint": "RGB ombreggiato con illuminazione direzionale leggera e fronte d'onda ciano sui nuovi punti.",
+    "color_rgb_hint": "Colori RGB non modificati direttamente dalla fotocamera senza illuminazione o fronte d'onda.",
+    "color_lidar_hint": "Colora i punti in base all'elevazione usando una mappa colori di altezza.",
+    "vis_overlays_hint": "Mostra o nasconde tutti gli overlay 3D live (traiettoria, frustum, landmark e anelli di chiusura loop).",
+    "vis_trajectory_hint": "Mostra il nastro della traiettoria della fotocamera nella vista 3D.",
+    "vis_frustum_hint": "Mostra il rig fotocamera live e i frustum proposti per il dataset.",
+    "vis_scan_beam_hint": "Mostra il cono traslucido del campo visivo davanti alla fotocamera live.",
+    "vis_scan_wavefront_hint": "Anima un'onda ciano sui nuovi punti aggiunti (attivo durante lo SLAM in modalità Live RGB).",
+    "vis_landmarks_hint": "Mostra i landmark 3D SLAM attivi nel campo visivo corrente durante il tracciamento.",
+    "vis_sighting_rays_hint": "Mostra i raggi dalla fotocamera live ai landmark tracciati durante il tracciamento.",
+    "vis_loop_rings_hint": "Mostra anelli in espansione sul terreno quando viene rilevata una chiusura di loop.",
+    "vis_sparse_gap_fill_hint": "Mostra i punti sparsi dove la superficie densa non è ancora stata ricostruita (SLAM visivo).",
+    "vis_cutaway_hint": "Nasconde i punti sopra l'altezza della fotocamera per ispezionare gli interni dall'alto (solo visualizzazione; non modifica i dati esportati)."
   },
   "capture": {
     "assumed_sdr": "Metadati colore assenti. Visualizzato come SDR.",
