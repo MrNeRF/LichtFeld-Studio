@@ -2178,25 +2178,25 @@ namespace lfs::slam {
                 try {
                     auto [rgb_ptr, pw_img, ph_img, pc_img] =
                         core::load_image_dct_preview(cf.staged_jpg_path, kFinalColorMaxDim);
-                    if (rgb_ptr && pw_img > 0 && ph_img > 0 && pc_img >= 3) {
-                        hi.width = pw_img;
-                        hi.height = ph_img;
+                    const std::unique_ptr<uint8_t, decltype(&core::free_image)> pixels(rgb_ptr, core::free_image);
+                    if (pixels && pw_img > 0 && ph_img > 0 && pc_img >= 3) {
                         const size_t npix = size_t(pw_img) * size_t(ph_img);
                         hi.rgb.resize(npix * 3);
                         if (pc_img == 3) {
-                            std::memcpy(hi.rgb.data(), rgb_ptr, npix * 3);
+                            std::memcpy(hi.rgb.data(), pixels.get(), npix * 3);
                         } else {
                             for (size_t p = 0; p < npix; ++p) {
-                                hi.rgb[3 * p + 0] = rgb_ptr[size_t(pc_img) * p + 0];
-                                hi.rgb[3 * p + 1] = rgb_ptr[size_t(pc_img) * p + 1];
-                                hi.rgb[3 * p + 2] = rgb_ptr[size_t(pc_img) * p + 2];
+                                hi.rgb[3 * p + 0] = pixels.get()[size_t(pc_img) * p + 0];
+                                hi.rgb[3 * p + 1] = pixels.get()[size_t(pc_img) * p + 1];
+                                hi.rgb[3 * p + 2] = pixels.get()[size_t(pc_img) * p + 2];
                             }
                         }
+                        hi.width = pw_img;
+                        hi.height = ph_img;
                     }
-                    if (rgb_ptr)
-                        core::free_image(rgb_ptr);
-                } catch (...) {
-                    // Fall back to already-decoded low-res preview if the staged JPEG is unavailable.
+                } catch (const std::exception& error) {
+                    LOG_DEBUG("Staged LiDAR colorization preview for camera frame {} failed ({}); using the cached preview",
+                              cf_idx, error.what());
                 }
                 return hi;
             };
