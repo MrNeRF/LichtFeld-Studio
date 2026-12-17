@@ -15,6 +15,7 @@
 
 namespace lfs::slam {
     struct ViMcapMetadata;
+    struct RigVideoOptions;
 
     struct DjiRecordingIdentity {
         std::string serial;
@@ -31,6 +32,7 @@ namespace lfs::slam {
         std::vector<osmo::OsmoMetadata> dji_osmo;
         std::optional<DjiRecordingIdentity> dji_identity;
         std::optional<PackedFisheyeSource> packed_fisheye;
+        std::filesystem::path split_insv_companion;
         nlohmann::json report;
         std::vector<RecordingPreviewInfo> clip_previews;
     };
@@ -64,6 +66,9 @@ namespace lfs::slam {
 
     [[nodiscard]] std::filesystem::path recordingTrackPath(const nlohmann::json& track,
                                                            const std::filesystem::path& default_path);
+
+    void configureRecordingRigInputs(RigVideoOptions& options, const RecordingMetadata& metadata,
+                                     const std::filesystem::path& default_path);
 
     [[nodiscard]] RecordingPreviewInfo recordingPreviewInfo(const RecordingMetadata& metadata);
 

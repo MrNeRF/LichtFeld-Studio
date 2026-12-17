@@ -6,6 +6,7 @@
 #include "io/video/stream_display_rotation.hpp"
 #include "io/video/video_metadata.hpp"
 #include "recording_calibration.hpp"
+#include "rig_video.hpp"
 #include "tersus_mvp_s1.hpp"
 #include "vi_mcap.hpp"
 #include <core/event_bridge/localization_manager.hpp>
@@ -95,7 +96,7 @@ namespace lfs::slam {
             if (metadata.trailer_version != 3 || !metadata.maker)
                 return false;
             const auto& model = metadata.maker->camera_type;
-            return model == "Insta360 One2" || model == "Insta360 ONE X2" || model == "Insta360 X3";
+            return model == "Insta360 ONE X2" || model == "Insta360 X3";
         }
 
         struct ReadBudget {
@@ -310,14 +311,14 @@ namespace lfs::slam {
                 report["product"] = result.insta360->maker->camera_type;
                 report["calibration_profiles"] = result.insta360->maker->calibration_profiles.size();
                 if (isSupportedSplitInsv(*result.insta360) && report["video_tracks"].size() == 1) {
-                    const auto companion_path = potentialSplitInsvCompanionPath(video);
+                    const auto& companion_path = result.split_insv_companion = potentialSplitInsvCompanionPath(video);
                     std::error_code companion_ec;
                     if (!companion_path.empty() && core::native_fs::is_regular_file(companion_path, companion_ec) &&
                         !has_insta_trailer(companion_path)) {
                         auto companion = readRecordingMetadataImpl(companion_path, CameraVendor::Auto, stop, false, true);
                         const auto& tracks = companion.report.at("video_tracks");
                         if (tracks.size() != 1)
-                            throw std::invalid_argument(LOC("capture.err_rig_source"));
+                            throw std::invalid_argument(LOC("capture.err_split_insv_mismatch"));
                         auto& primary = report["video_tracks"].front();
                         auto secondary = tracks.front();
                         const auto rate = primary.at("average_frame_rate").get<std::array<int, 2>>();
@@ -333,7 +334,7 @@ namespace lfs::slam {
                             primary.value("display_rotation", 0) != secondary.value("display_rotation", 0) ||
                             primary_duration <= 0 || secondary_duration <= 0 ||
                             std::abs(primary_duration - secondary_duration) > 2.0 * rate[1] / rate[0])
-                            throw std::invalid_argument(LOC("capture.err_rig_source"));
+                            throw std::invalid_argument(LOC("capture.err_split_insv_mismatch"));
                         const auto shared_duration = std::min(primary_duration, secondary_duration);
                         primary["duration_seconds"] = shared_duration;
                         secondary["duration_seconds"] = shared_duration;
@@ -550,12 +551,19 @@ namespace lfs::slam {
         bool changed = false;
         for (auto& path : resolved) {
             const auto primary = splitInsvPairedPath(path, "_10_", "_00_");
-            if (primary.empty() || !core::native_fs::is_regular_file(path) || has_insta_trailer(path) ||
+            std::error_code ec;
+            if (primary.empty() || !core::native_fs::is_regular_file(path, ec) || has_insta_trailer(path) ||
                 !has_insta_trailer(primary))
                 continue;
-            if (isSupportedSplitInsv(readInsvMetadata(primary, {.stop = stop, .maker_only = true}))) {
-                path = primary;
-                changed = true;
+            try {
+                if (isSupportedSplitInsv(readInsvMetadata(primary, {.stop = stop, .maker_only = true}))) {
+                    path = primary;
+                    changed = true;
+                }
+            } catch (const std::runtime_error& error) {
+                if (stop.stop_requested())
+                    throw;
+                LOG_DEBUG("Cannot identify split INSV primary '{}': {}", core::path_to_utf8(primary), error.what());
             }
         }
         if (changed) {
@@ -572,6 +580,24 @@ namespace lfs::slam {
     std::filesystem::path recordingTrackPath(const nlohmann::json& track, const std::filesystem::path& default_path) {
         const auto path = track.find("source_path");
         return path == track.end() ? default_path : core::utf8_to_path(path->get<std::string>());
+    }
+
+    void configureRecordingRigInputs(RigVideoOptions& options, const RecordingMetadata& metadata,
+                                     const std::filesystem::path& default_path) {
+        const auto& tracks = metadata.report.at("video_tracks");
+        for (size_t lens = 0; lens < options.cameras.size(); ++lens) {
+            const auto& track = tracks.at(lens);
+            auto& camera = options.cameras[lens];
+            camera.path = recordingTrackPath(track, default_path);
+            camera.video_stream_index = track.at("stream_index").get<int>();
+            camera.metadata_format = RigMetadataFormat::None;
+            if (const auto offset = track.find("source_to_rig_offset_ns"); offset != track.end())
+                camera.source_to_rig_offset_ns = offset->get<int64_t>();
+        }
+        // Split INSV probing establishes a zero-based shared clock and a common
+        // duration. The reader must not decode trailing frames of either lens.
+        if (!metadata.split_insv_companion.empty() && tracks[1].contains("source_path"))
+            options.common_end_time = tracks[0].at("duration_seconds").get<double>();
     }
 
     RecordingMetadata readRecordingMetadata(const std::filesystem::path& video, const CameraVendor vendor,

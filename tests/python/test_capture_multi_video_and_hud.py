@@ -1990,6 +1990,7 @@ def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_module
     assert kwargs["work_directory"] == str(tmp_path)
     assert kwargs["bulk_publish_interval"] == pytest.approx(2.0)
     assert kwargs["videos"] == ctrl.video_paths
+    assert kwargs["capture_source"] is ctrl.source
     assert kwargs["capture_range"] is ctrl.capture_range
     assert kwargs.get("auto_order_clips", True) is (not excluded)
     assert kwargs.get("start_time", 0.0) == (2.5 if 0 in excluded else 0.0)

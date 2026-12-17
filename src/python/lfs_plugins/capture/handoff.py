@@ -132,6 +132,7 @@ class SlamHandoffMixin:
             "fps": float(getattr(self, "slam_fps", 30.0) or 30.0),
             "save_camera_images": not self.metadata.get("equirectangular_tracking", False),
             "capture_masks": mask_spec,
+            "capture_source": self.source,
             "bulk_publish_interval": SLAM_BULK_PUBLISH_INTERVAL_S,
         }
         if not self.calibration_info.get("cameras"):
@@ -140,8 +141,6 @@ class SlamHandoffMixin:
             start_kwargs["work_directory"] = work_directory
         if calib_path:
             start_kwargs["calibration"] = calib_path
-        if self.metadata.get("equirectangular_tracking"):
-            start_kwargs["capture_source"] = self.source
         if self.metadata.get("assume_equirectangular"):
             start_kwargs["assume_equirectangular"] = True
         layout = self.metadata.get("packed_fisheye_layout")

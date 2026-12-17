@@ -219,8 +219,17 @@ namespace lfs::slam {
         struct SplitVideoTracks {
             std::array<std::filesystem::path, 2> paths;
             std::array<std::optional<VideoStamp>, 2> stamps;
+            std::shared_ptr<const VideoProbe> paired_probe;
         };
         std::map<std::filesystem::path, SplitVideoTracks> split_video_tracks;
+
+        static void validateSplitVideoSource(const SplitVideoTracks& split) {
+            for (size_t lens = 0; lens < split.paths.size(); ++lens) {
+                const auto stamp = videoStamp(split.paths[lens]);
+                if (stamp != split.stamps[lens])
+                    throw std::runtime_error(LOC("capture.err_rig_source_changed"));
+            }
+        }
 
         static std::optional<VideoStamp> videoStamp(const std::filesystem::path& input) {
             std::error_code error;
@@ -265,6 +274,7 @@ namespace lfs::slam {
                     clip.source = std::move(raw.source);
                     clip.detected_vendor = raw.detected_vendor;
                     clip.tracking_calibration = std::move(raw.tracking_calibration);
+                    clip.split_insv_companion = std::move(raw.split_insv_companion);
                     clip.dji_identity = std::move(raw.dji_identity);
                     clip.clip_previews.push_back(recordingPreviewInfo(raw));
                     clip.report = std::move(raw.report);
@@ -347,13 +357,16 @@ namespace lfs::slam {
                 if (!sz_ec)
                     clip.size_bytes = static_cast<uint64_t>(fsz);
                 if (const auto probe = probed_by_path.find(clip.path); probe != probed_by_path.end()) {
-                    const auto& tracks = probe->second->metadata.report.at("video_tracks");
-                    if (tracks.size() == 2 && tracks[1].contains("source_path")) {
+                    const auto& companion = probe->second->metadata.split_insv_companion;
+                    if (!companion.empty()) {
+                        const auto& tracks = probe->second->metadata.report.at("video_tracks");
+                        const bool paired = tracks.size() == 2 && tracks[1].contains("source_path");
                         const auto companion_stamp = probe->second->companion_stamp;
                         split_video_tracks.emplace(clip.path, SplitVideoTracks{
-                                                                  {recordingTrackPath(tracks[0], clip.path), recordingTrackPath(tracks[1], clip.path)},
-                                                                  {probe->second->stamp, companion_stamp}});
-                        if (companion_stamp)
+                                                                  {clip.path, companion},
+                                                                  {probe->second->stamp, companion_stamp},
+                                                                  paired ? probe->second : nullptr});
+                        if (paired && companion_stamp)
                             clip.size_bytes += companion_stamp->bytes;
                     }
                 }
@@ -640,6 +653,11 @@ namespace lfs::slam {
         const int lens_width = metadata.report.at("video_tracks").front().at("width").get<int>();
         (void)loadRecordingRigConfiguration(metadata, path, lens_width);
     }
+    void CaptureSource::validateSplitVideoSources() const {
+        for (const auto& [path, split] : impl_->split_video_tracks)
+            Impl::validateSplitVideoSource(split);
+    }
+
     double CaptureSource::duration() const noexcept { return impl_->duration_s; }
     size_t CaptureSource::lensCount() const noexcept { return impl_->lenses.size(); }
     const std::vector<CaptureLensInfo>& CaptureSource::lenses() const noexcept { return impl_->lenses; }
@@ -1090,13 +1108,8 @@ namespace lfs::slam {
                 if (by_clip[ci].empty())
                     continue;
                 const auto split = impl_->split_video_tracks.find(impl_->clips[ci].path);
-                if (split == impl_->split_video_tracks.end())
-                    continue;
-                for (size_t lens = 0; lens < split->second.paths.size(); ++lens) {
-                    const auto stamp = Impl::videoStamp(split->second.paths[lens]);
-                    if (!stamp || stamp != split->second.stamps[lens])
-                        throw std::runtime_error(LOC("capture.err_rig_source_changed"));
-                }
+                if (split != impl_->split_video_tracks.end())
+                    Impl::validateSplitVideoSource(split->second);
             }
             core::native_fs::create_directories(output_dir);
 
@@ -1104,6 +1117,49 @@ namespace lfs::slam {
                 if (by_clip[ci].empty() || (cancel && cancel()))
                     continue;
                 const auto& clip = impl_->clips[ci];
+                const auto write_frame = [&](const uint64_t fid, const size_t lens, const core::Tensor& rgb) {
+                    std::string fname;
+                    if (multi_clip) {
+                        fname = nlenses > 1
+                                    ? std::format("clip{:02}_frame_{:06}_lens{}{}", ci, fid, lens + 1, ext)
+                                    : std::format("clip{:02}_frame_{:06}{}", ci, fid, ext);
+                    } else {
+                        fname = nlenses > 1
+                                    ? std::format("frame_{:06}_lens{}{}", fid, lens + 1, ext)
+                                    : std::format("frame_{:06}{}", fid, ext);
+                    }
+                    core::save_image_u8(output_dir / fname, rgb, jpeg_quality);
+                    ++res.written_frames;
+                    ++done;
+                    if (progress)
+                        progress(done, total);
+                };
+                const auto split = impl_->split_video_tracks.find(clip.path);
+                if (split != impl_->split_video_tracks.end() && split->second.paired_probe) {
+                    RigVideoOptions options;
+                    options.processing_width_per_camera = 0;
+                    options.decoding.retain_cpu_preview = false;
+                    options.decoding.read_motion_metadata = false;
+                    configureRecordingRigInputs(options, split->second.paired_probe->metadata, clip.path);
+                    RigVideo reader(std::move(options));
+                    RigVideoFrame pair;
+                    double previous_time = 0.0;
+                    const double half_period = 0.5 / std::max(1e-3, clip.fps);
+                    for (const size_t frame : by_clip[ci]) {
+                        if (cancel && cancel())
+                            break;
+                        const double target = frameTime(0, frame) - clip.start_time;
+                        const double minimum = std::max(0.0, target - std::min(0.002, half_period));
+                        if (minimum - previous_time > 1.5)
+                            reader.seek(minimum);
+                        if (!reader.next(pair, minimum) || std::abs(pair.timestamp - target) >= half_period)
+                            throw std::runtime_error(LOC("capture.err_insv_frame_pair"));
+                        previous_time = pair.timestamp;
+                        for (size_t lens = 0; lens < pair.cameras.size(); ++lens)
+                            write_frame(frame, lens, pair.cameras[lens].rgb);
+                    }
+                    continue;
+                }
                 const size_t stream_count = impl_->packed_fisheye ? 1 : nlenses;
                 for (size_t l = 0; l < stream_count; ++l) {
                     if (cancel && cancel())
@@ -1124,27 +1180,8 @@ namespace lfs::slam {
                                                        : (l < impl_->video_stream_indices.size() ? impl_->video_stream_indices[l] : -1);
                     const std::optional<int> stream_opt =
                         clip_stream >= 0 ? std::optional<int>(clip_stream) : std::nullopt;
-                    const auto write_frame = [&](const uint64_t fid, const size_t lens, const core::Tensor& rgb) {
-                        std::string fname;
-                        if (multi_clip) {
-                            fname = nlenses > 1
-                                        ? std::format("clip{:02}_frame_{:06}_lens{}{}", ci, fid, lens + 1, ext)
-                                        : std::format("clip{:02}_frame_{:06}{}", ci, fid, ext);
-                        } else {
-                            fname = nlenses > 1
-                                        ? std::format("frame_{:06}_lens{}{}", fid, lens + 1, ext)
-                                        : std::format("frame_{:06}{}", fid, ext);
-                        }
-                        core::save_image_u8(output_dir / fname, rgb, jpeg_quality);
-                        ++res.written_frames;
-                        ++done;
-                        if (progress)
-                            progress(done, total);
-                    };
-                    const auto split = impl_->split_video_tracks.find(clip.path);
-                    const auto& video_path = split == impl_->split_video_tracks.end() ? clip.path : split->second.paths.at(l);
                     extractNativeVideoFrames(
-                        video_path, stream_opt, VideoColorMatrix::SoftwareDefault, std::move(reqs),
+                        clip.path, stream_opt, VideoColorMatrix::SoftwareDefault, std::move(reqs),
                         [&](uint64_t fid, const core::Tensor& rgb) {
                             if ((cancel && cancel()) || !rgb.is_valid())
                                 return;
@@ -1504,7 +1541,14 @@ namespace lfs::slam {
                         if (clip_stream >= 0)
                             vopts.video_stream_index = clip_stream;
 
-                        Video video(clip.path, decode_width, stop_token, vopts);
+                        auto video_path = clip.path;
+                        const auto split = impl.split_video_tracks.find(clip.path);
+                        if (split != impl.split_video_tracks.end() && split->second.paired_probe) {
+                            CaptureSource::Impl::validateSplitVideoSource(split->second);
+                            const auto& tracks = split->second.paired_probe->metadata.report.at("video_tracks");
+                            video_path = recordingTrackPath(tracks.at(stream_slot), clip.path);
+                        }
+                        Video video(video_path, decode_width, stop_token, vopts);
                         double current_ts = -1.0;
                         double last_frame_ts = -1.0;
                         core::Tensor last_frame_rgb;

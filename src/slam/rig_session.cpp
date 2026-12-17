@@ -747,14 +747,7 @@ namespace lfs::slam {
                 reader.packed_layout = entry.metadata->packed_fisheye->layout;
                 reader.reverse_packed_lenses = entry.metadata->packed_fisheye->reverse_lenses;
             }
-            for (unsigned lens = 0; lens < 2; ++lens) {
-                const auto& track = entry.metadata->report.at("video_tracks").at(lens);
-                reader.cameras[lens].path = entry.track_paths[lens];
-                if (const auto offset = track.find("source_to_rig_offset_ns"); offset != track.end())
-                    reader.cameras[lens].source_to_rig_offset_ns = offset->get<int64_t>();
-                reader.cameras[lens].video_stream_index = entry.stream_indices[lens];
-                reader.cameras[lens].metadata_format = RigMetadataFormat::None;
-            }
+            configureRecordingRigInputs(reader, *entry.metadata, entry.path);
             video = std::make_unique<RigVideo>(reader, stop);
             active_clip_offset = time_offset;
             if (has_source_epoch) {

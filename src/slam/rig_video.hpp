@@ -53,6 +53,7 @@ namespace lfs::slam {
         // earliest declared, offset-corrected stream start supplies the origin.
         std::optional<int64_t> rig_time_origin_ns;
         size_t metadata_history_limit = 256;
+        std::optional<double> common_end_time; // Exclusive end of a verified common source interval.
     };
 
     struct RigOsmoPacket {
