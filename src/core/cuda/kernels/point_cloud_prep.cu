@@ -4,6 +4,7 @@
 
 #include "core/assert.hpp"
 #include "core/cuda/point_cloud_prep.hpp"
+#include "core/cuda/radix_sort.cuh"
 #include "core/cuda/splat_transform.hpp"
 #include "core/cuda_error.hpp"
 #include "core/tensor/internal/cub_workspace.hpp"
@@ -11,7 +12,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cub/device/device_radix_sort.cuh>
 #include <cuda_runtime.h>
 #include <limits>
 
@@ -466,7 +466,7 @@ namespace lfs::core::cuda {
             const int end_bit = has_indices ? 31 : 30;
             tensor_ops::run_cub_operation("cub::DeviceRadixSort::SortPairs(point_cloud)", stream,
                                           [&](void* workspace, std::size_t& bytes) {
-                                              return cub::DeviceRadixSort::SortPairs(
+                                              return lfs::core::cuda::DeviceRadixSort::SortPairs(
                                                   workspace, bytes, k_in, k_out, v_in, v_out,
                                                   static_cast<int>(n32), 0, end_bit, stream);
                                           });

@@ -2,6 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "core/cuda/radix_sort.cuh"
 #include "core/cuda/sh_layout.cuh"
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
@@ -11,7 +12,6 @@
 #include <cmath>
 #include <cstring>
 #include <cub/block/block_scan.cuh>
-#include <cub/device/device_radix_sort.cuh>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <limits>
@@ -1597,7 +1597,7 @@ namespace lfs::io {
             auto identity = Tensor::empty({static_cast<size_t>(n)}, Device::CUDA, DataType::Int32);
             auto order = Tensor::empty({static_cast<size_t>(n)}, Device::CUDA, DataType::Int32);
             size_t sort_temp_bytes = 0;
-            LFS_CUDA_CHECK(cub::DeviceRadixSort::SortPairs(
+            LFS_CUDA_CHECK(lfs::core::cuda::DeviceRadixSort::SortPairs(
                 nullptr, sort_temp_bytes, shuffle_keys.ptr<std::uint32_t>(), sorted_keys.ptr<std::uint32_t>(),
                 identity.ptr<int>(), order.ptr<int>(), n));
             auto sort_temp = Tensor::empty({std::max<size_t>(sort_temp_bytes, 1)}, Device::CUDA, DataType::UInt8);
@@ -1630,7 +1630,7 @@ namespace lfs::io {
                     shuffle_keys.ptr<std::uint32_t>(), identity.ptr<int>(), n,
                     shuffle_seed + static_cast<std::uint32_t>(epoch) * 0x85ebca6bu);
                 LFS_CUDA_LAUNCH_CHECK(nullptr, "io.emeans.shuffle_keys");
-                LFS_CUDA_CHECK(cub::DeviceRadixSort::SortPairs(
+                LFS_CUDA_CHECK(lfs::core::cuda::DeviceRadixSort::SortPairs(
                     sort_temp.ptr<std::uint8_t>(), sort_temp_bytes, shuffle_keys.ptr<std::uint32_t>(),
                     sorted_keys.ptr<std::uint32_t>(), identity.ptr<int>(), order.ptr<int>(), n));
             };
