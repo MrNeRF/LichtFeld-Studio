@@ -927,9 +927,15 @@ namespace lfs::slam {
             }
         }
         // Fallback when container lacks a keyframe index.
+        if (preserve_hevc_leading_pictures) {
+            if (!need_backward)
+                return false;
+            seek(0.0);
+            return true;
+        }
         if (need_backward || (current_timestamp < 0.0 && target_timestamp > 2.0) ||
             (current_timestamp >= 0.0 && target_timestamp - current_timestamp > 3.5)) {
-            seek(preserve_hevc_leading_pictures ? 0.0 : std::max(0.0, target_timestamp - 0.5));
+            seek(std::max(0.0, target_timestamp - 0.5));
             return true;
         }
         return false;

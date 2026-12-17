@@ -764,6 +764,39 @@ TEST(RigVideo, PanoramaLowRateOpenGopSeekKeepsLeadingPictures) {
     EXPECT_EQ(visited, 60u);
 }
 
+TEST(RigVideo, PanoramaUnindexedHevcKeepsDecodingOnForwardJump) {
+    // The 12 FPS open-GOP fixture remuxed into MPEG-TS without an MP4 index.
+    const auto path = std::filesystem::path(__FILE__).parent_path() / "fixtures" / "panorama-open-gop-unindexed.ts";
+    VideoOptions options;
+    options.decoder = VideoDecoder::Software;
+    options.use_demux_timeline = true;
+    Video sequential(path, 0, {}, options);
+    Video seeking(path, 0, {}, options);
+    VideoFrame first, reference, actual;
+    ASSERT_TRUE(sequential.next(first, 0.0));
+    const double target = first.timestamp + 4.0;
+    ASSERT_TRUE(sequential.next(reference, target - 1e-6));
+
+    EXPECT_FALSE(seeking.seekForTarget(-1.0, target));
+    ASSERT_TRUE(seeking.next(actual, 0.0));
+    ASSERT_EQ(actual.source_pts, first.source_pts);
+    EXPECT_FALSE(seeking.seekForTarget(actual.timestamp, target));
+    ASSERT_TRUE(seeking.next(actual, target - 1e-6));
+    EXPECT_EQ(actual.source_pts, reference.source_pts);
+
+    EXPECT_TRUE(seeking.seekForTarget(actual.timestamp, first.timestamp));
+    ASSERT_TRUE(seeking.next(actual, first.timestamp - 1e-6));
+    EXPECT_EQ(actual.source_pts, first.source_pts);
+
+    seeking.seekForTarget(actual.timestamp, target);
+    ASSERT_TRUE(seeking.next(actual, target - 1e-6));
+    EXPECT_EQ(actual.source_pts, reference.source_pts);
+    const auto expected_rgb = reference.rgb.cpu().contiguous();
+    const auto actual_rgb = actual.rgb.cpu().contiguous();
+    ASSERT_EQ(actual_rgb.shape(), expected_rgb.shape());
+    EXPECT_EQ(std::memcmp(actual_rgb.ptr<uint8_t>(), expected_rgb.ptr<uint8_t>(), expected_rgb.numel()), 0);
+}
+
 TEST(RigVideo, PanoramaOpenGopSessionStartsAtSelectedLeadingPicture) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
