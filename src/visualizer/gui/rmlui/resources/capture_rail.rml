@@ -223,6 +223,7 @@
             <span id="cs-vis-loops" class="cs-chip" data-class-is-on="vis_loops" data-class-is-inactive="vis_live_only_inactive" data-event-click="toggle_vis_loops" title="@tr:slam.vis_loop_rings_hint">@tr:capture.vis_loop_rings</span>
             <span id="cs-vis-gap-fill" class="cs-chip" data-class-is-on="vis_gap_fill" data-class-is-inactive="vis_gap_fill_inactive" data-event-click="toggle_vis_gap_fill" title="@tr:slam.vis_sparse_gap_fill_hint">@tr:slam.vis_sparse_gap_fill</span>
             <span id="cs-vis-cutaway" class="cs-chip" data-class-is-on="vis_cutaway" data-event-click="toggle_vis_cutaway" title="@tr:slam.vis_cutaway_hint">@tr:capture.vis_cutaway</span>
+            <span id="cs-vis-slam-mask" class="cs-chip" data-class-is-on="vis_slam_mask" data-class-is-inactive="vis_slam_mask_inactive" data-event-click="toggle_vis_slam_mask" title="@tr:slam.vis_mask_overlay_hint">@tr:capture.vis_mask_overlay</span>
           </div>
         </div>
       </div>

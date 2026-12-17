@@ -4419,7 +4419,8 @@
     "vis_sighting_rays_hint": "Mostra i raggi dalla fotocamera live ai landmark tracciati durante il tracciamento.",
     "vis_loop_rings_hint": "Mostra anelli in espansione sul terreno quando viene rilevata una chiusura di loop.",
     "vis_sparse_gap_fill_hint": "Mostra i punti sparsi dove la superficie densa non è ancora stata ricostruita (SLAM visivo).",
-    "vis_cutaway_hint": "Nasconde i punti sopra l'altezza della fotocamera per ispezionare gli interni dall'alto (solo visualizzazione; non modifica i dati esportati)."
+    "vis_cutaway_hint": "Nasconde i punti sopra l'altezza della fotocamera per ispezionare gli interni dall'alto (solo visualizzazione; non modifica i dati esportati).",
+    "vis_mask_overlay_hint": "Colora le aree mascherate nelle anteprime fotocamera SLAM in tempo reale per verificare le zone escluse."
   },
   "capture": {
     "assumed_sdr": "Metadati colore assenti. Visualizzato come SDR.",
@@ -4511,6 +4512,10 @@
     "mask_scope_static": "Tutti i fotogrammi",
     "mask_scope_static_hint": "Applica i tratti a tutti i fotogrammi di questa clip e lente — ideale per mani, impugnature o supporti fissi.",
     "mask_scope_frame": "Questo fotogramma",
+    "mask_clear_frame": "Pulisci fotogramma",
+    "mask_clear_frame_hint": "Elimina tutte le maschere solo in questo fotogramma.",
+    "mask_clear_all": "Pulisci tutto",
+    "mask_clear_all_hint": "Elimina tutte le maschere in tutti i fotogrammi e disattiva Cerchio obiettivo, Bordo obiettivo e SAM 2.",
     "mask_scope_frame_hint": "Applica i tratti solo al fotogramma corrente di questa lente — ideale per soggetti in movimento o ritocchi SAM 2.",
     "mask_brush_size": "Brush size",
     "mask_size_pixels": "{size} px",
@@ -4610,6 +4615,7 @@
     "vis_loop_rings": "Loop rings",
     "vis_scan_beam": "Scan beam",
     "vis_cutaway": "Cutaway",
+    "vis_mask_overlay": "Sovrapposizione maschera",
     "open_training_tab": "Open Training tab",
     "lane_lens1": "Lente 1",
     "lane_lens2": "Lente 2",

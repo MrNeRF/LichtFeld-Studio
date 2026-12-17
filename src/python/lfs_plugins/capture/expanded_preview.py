@@ -117,6 +117,7 @@ class CaptureExpandedPreview(Panel):
                seed, s._active_range_job, s.sam_enabled_for(s.frame),
                s.has_sam_edit(), s.can_track_mask_range(), s.has_mask_box(),
                s.can_find_people(), s.can_track_people_range(),
+               s.has_any_mask(), s.has_frame_mask(),
                s.mask_frame_is_kept(s.frame),
                len(s.sam_points.get(seed, ())) if seed is not None else 0,
                s.sam_boxes.get(seed) if seed is not None else None,

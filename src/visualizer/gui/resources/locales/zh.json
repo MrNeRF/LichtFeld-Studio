@@ -4419,7 +4419,8 @@
     "vis_sighting_rays_hint": "跟踪期间显示从实时相机指向活跃路标点的视线。",
     "vis_loop_rings_hint": "检测到回环闭合时在地面显示扩散光环。",
     "vis_sparse_gap_fill_hint": "在稠密深度尚未覆盖的区域显示稀疏跟踪点（视觉 SLAM）。",
-    "vis_cutaway_hint": "隐藏相机高度以上的点以便俯视内部结构（仅影响显示，不会修改导出数据）。"
+    "vis_cutaway_hint": "隐藏相机高度以上的点以便俯视内部结构（仅影响显示，不会修改导出数据）。",
+    "vis_mask_overlay_hint": "在实时 SLAM 相机预览上着色显示蒙版区域，便于确认排除范围。"
   },
   "capture": {
     "assumed_sdr": "缺少色彩元数据，按 SDR 显示。",
@@ -4511,6 +4512,10 @@
     "mask_scope_static": "所有帧",
     "mask_scope_static_hint": "将笔触应用于此片段中该镜头的所有帧 — 适合手部、握把或固定支架等静态遮挡。",
     "mask_scope_frame": "当前帧",
+    "mask_clear_frame": "清除当前帧",
+    "mask_clear_frame_hint": "仅删除当前帧中的所有蒙版。",
+    "mask_clear_all": "全部清除",
+    "mask_clear_all_hint": "删除所有帧中的所有蒙版，并关闭镜头圆、镜头边缘和 SAM 2。",
     "mask_scope_frame_hint": "仅将笔触应用于该镜头的当前帧 — 适合移动物体或清理 SAM 2 遮罩。",
     "mask_brush_size": "Brush size",
     "mask_size_pixels": "{size} px",
@@ -4610,6 +4615,7 @@
     "vis_loop_rings": "Loop rings",
     "vis_scan_beam": "Scan beam",
     "vis_cutaway": "Cutaway",
+    "vis_mask_overlay": "蒙版叠加",
     "open_training_tab": "Open Training tab",
     "lane_lens1": "镜头 1",
     "lane_lens2": "镜头 2",

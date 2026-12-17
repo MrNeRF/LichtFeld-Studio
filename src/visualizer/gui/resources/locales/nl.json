@@ -4419,7 +4419,8 @@
     "vis_sighting_rays_hint": "Toon zichtlijnen van de live camera naar actief gevolgde herkenningspunten.",
     "vis_loop_rings_hint": "Toon uitbreidende ringen op de grond wanneer een lussluiting wordt gedetecteerd.",
     "vis_sparse_gap_fill_hint": "Toon ijle volgpunten waar de dichte oppervlaktediepte nog niet is ingevuld (visuele SLAM).",
-    "vis_cutaway_hint": "Verberg punten boven camerahoogte om interieurs van bovenaf te inspecteren (alleen weergave; wijzigt geëxporteerde data niet)."
+    "vis_cutaway_hint": "Verberg punten boven camerahoogte om interieurs van bovenaf te inspecteren (alleen weergave; wijzigt geëxporteerde data niet).",
+    "vis_mask_overlay_hint": "Kleur gemaskeerde gebieden in de live SLAM-cameravoorbeelden om uitgesloten zones te controleren."
   },
   "capture": {
     "assumed_sdr": "Kleurmetadata ontbreken. Weergave als SDR.",
@@ -4511,6 +4512,10 @@
     "mask_scope_static": "Alle frames",
     "mask_scope_static_hint": "Pas penseelstreken toe op alle frames van deze clip en lens — ideaal voor vaste handen, grepen of houders.",
     "mask_scope_frame": "Dit frame",
+    "mask_clear_frame": "Frame wissen",
+    "mask_clear_frame_hint": "Verwijder alle maskers alleen in dit frame.",
+    "mask_clear_all": "Alles wissen",
+    "mask_clear_all_hint": "Verwijder alle maskers in alle frames en schakel Lenscirkel, Lensrand en SAM 2 uit.",
     "mask_scope_frame_hint": "Pas penseelstreken alleen toe op het huidige frame van deze lens — ideaal voor bewegende objecten of SAM 2-correcties.",
     "mask_brush_size": "Brush size",
     "mask_size_pixels": "{size} px",
@@ -4610,6 +4615,7 @@
     "vis_loop_rings": "Loop rings",
     "vis_scan_beam": "Scan beam",
     "vis_cutaway": "Cutaway",
+    "vis_mask_overlay": "Maskeroverlay",
     "open_training_tab": "Open Training tab",
     "lane_lens1": "Lens 1",
     "lane_lens2": "Lens 2",

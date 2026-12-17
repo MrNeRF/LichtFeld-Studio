@@ -623,7 +623,51 @@ class CaptureTimelinePanel(Panel):
             # Per-lens revision avoids re-uploading lens B when only lens A received a new frame.
             revs = getattr(s, "match_ref_rev" if use_ref else "match_lens_rev", None)
             rev = int(revs[lens]) if (revs and lens < len(revs)) else int(s.match_rev)
-            return ("match", rev, lens, use_ref), img, aspect
+            show_mask = bool(
+                not use_ref
+                and img is not None
+                and getattr(s, "visual_opts", {}).get("show_slam_mask", True)
+                and getattr(s, "source", None) is not None
+                and callable(getattr(s, "has_any_mask", None))
+                and s.has_any_mask()
+            )
+            frame_idx = None
+            if show_mask:
+                ts = float((getattr(s, "snap", None) or {}).get("timestamp", 0.0) or 0.0)
+                nf = getattr(s.source, "nearest_frame", None)
+                if callable(nf):
+                    try:
+                        frame_idx = int(nf(lens, ts))
+                        if s.frame_count > 0:
+                            frame_idx = max(0, min(s.frame_count - 1, frame_idx))
+                    except Exception:
+                        frame_idx = None
+                if frame_idx is None:
+                    show_mask = False
+            key = ("match", rev, lens, use_ref, frame_idx) if show_mask else ("match", rev, lens, use_ref)
+            if show_mask and key == self._well_key[lens]:
+                return key, None, aspect
+            if show_mask and frame_idx is not None:
+                circ = s.circles[lens] if (s.mask_presets.get("circle", True) and lens < len(s.circles)) else None
+                occ = s.effective_occluder(lens, frame_idx) if hasattr(s, "effective_occluder") else None
+                op = s.sam_mask_for(lens, frame_idx) if hasattr(s, "sam_mask_for") else None
+                paint = s.user_paint(lens, frame_idx) if hasattr(s, "user_paint") else None
+                if any(m is not None for m in (circ, occ, op, paint)):
+                    pal = s.palette()
+                    img = mk.compose_mask_well(
+                        img,
+                        circ,
+                        occ,
+                        op,
+                        min(0.45, float(getattr(s, "mask_alpha", 0.45))),
+                        controller_mod._rgb255(pal["error"]),
+                        controller_mod._rgb255(pal["warning"]),
+                        True,
+                        [],
+                        paint_masked=paint,
+                        static_masked=None,
+                    )
+            return key, img, aspect
         scrub_active = self._drag == ("scrub",) and self._scrub_is_dragging and not self._awaiting_exact
         snapshot = self._transport_snapshot if self._playing or scrub_active else None
         if self._awaiting_exact or (self._drag == ("scrub",) and not scrub_active):

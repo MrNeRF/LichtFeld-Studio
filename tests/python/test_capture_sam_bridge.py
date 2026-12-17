@@ -643,3 +643,103 @@ def test_people_proposal_can_be_refined_with_brush_before_range_tracking(lf, mon
     studio._poll_people_range()
     assert [lens for lens, _, _ in launched] == [0, 1]
     assert launched[1][2][0, 0, 8, 8] == 255
+
+
+def test_clear_all_masks_and_clear_frame_masks_with_undo(lf, monkeypatch):
+    from lfs_plugins.capture import controller as capture, masks as mk
+
+    undo_stack = []
+    monkeypatch.setattr(lf.undo, "push", lambda _lbl, u, r, **_k: undo_stack.append((u, r)), raising=False)
+    monkeypatch.setattr(lf.ui, "tr", lambda k: k, raising=False)
+
+    studio = capture.CaptureController()
+    studio.source = object()
+    studio.stage, studio.frame, studio.slam_phase = 3, 1, "ready"
+    studio.frame_count, studio.lens_count = 4, 2
+    studio.frame_times = [0.0, 1.0, 2.0, 3.0]
+    studio._lens_shape = lambda _lens: (8, 8)
+    studio.is_fisheye = True
+    studio.mask_presets = {"circle": True, "rim": True, "operator": True}
+    studio.touch = lambda **_k: None
+    studio._update_coverage = lambda: None
+    studio.sam.close = lambda: None
+
+    rim = lf.Tensor.full([8, 8], 255, dtype="uint8", device="cpu")
+    st_paint = lf.Tensor.full([8, 8], 255, dtype="uint8", device="cpu")
+    sam_f1 = lf.Tensor.full([8, 8], 255, dtype="uint8", device="cpu")
+    studio.occluders = [rim, rim]
+    studio.static_paint = [st_paint, None]
+    studio.frame_add[(0, 1)] = st_paint.clone()
+    studio.sam_single[(0, 1)] = sam_f1
+    studio.sam_points[(0, 1)] = [(0.5, 0.5, True)]
+    studio.sam_seeds[0] = (0, 1)
+
+    # Clear frame only: frame 1 becomes unmasked across static paint, rim, and SAM,
+    # while frame 2 keeps its static paint & rim, and presets stay enabled.
+    assert studio.has_frame_mask(1)
+    studio.clear_frame_masks()
+    assert not studio.has_frame_mask(1)
+    assert not mk.any_nonzero(studio.user_paint(0, 1))
+    assert not mk.any_nonzero(studio.effective_occluder(0, 1))
+    assert not mk.any_nonzero(studio.sam_mask_for(0, 1))
+    assert mk.any_nonzero(studio.user_paint(0, 2))
+    assert mk.any_nonzero(studio.effective_occluder(0, 2))
+    assert studio.mask_presets["circle"] is True
+    assert studio.mask_presets["rim"] is True
+
+    # Undo restores frame 1 masks cleanly.
+    undo_stack[-1][0]()
+    assert studio.has_frame_mask(1)
+    assert (0, 1) in studio.sam_single
+
+    # Clear all masks: wipes every mask layer AND disables Lens circle, Lens rim, and SAM 2.
+    studio.mask_tool = "sam"
+    studio.dropped_mask_paths = ["/tmp/ext.png"]
+    studio.clear_all_masks()
+    assert studio.mask_presets == {"circle": False, "rim": False, "operator": False}
+    assert studio.mask_tool == "paint"
+    assert not studio.has_any_mask()
+    assert not studio.frame_add and not studio.frame_erase and not studio.sam_single and not studio.dropped_mask_paths
+
+    # Undo restores presets and masks cleanly.
+    undo_stack[-1][0]()
+    assert studio.mask_presets == {"circle": True, "rim": True, "operator": True}
+    assert studio.has_any_mask()
+
+
+def test_slam_live_match_preview_renders_mask_overlay_when_enabled(lf):
+    import numpy as np
+    from lfs_plugins.capture import controller as capture, timeline_panel as tl
+
+    studio = capture.CaptureController()
+    studio.source = types.SimpleNamespace(nearest_frame=lambda _lens, _ts: 1)
+    studio.timeline_mode = "match"
+    studio.frame_count, studio.lens_count = 4, 2
+    studio.frame_times = [0.0, 1.0, 2.0, 3.0]
+    studio._lens_shape = lambda _lens: (16, 16)
+    studio.is_fisheye = True
+    studio.mask_presets = {"circle": False, "rim": False, "operator": False}
+    studio.snap = {"timestamp": 1.0}
+    studio.touch = lambda **_k: None
+    studio.palette = lambda: {"error": (0.9, 0.2, 0.2), "warning": (0.9, 0.6, 0.1)}
+
+    paint = lf.Tensor.full([16, 16], 255, dtype="uint8", device="cpu")
+    studio.static_paint = [paint, None]
+    raw = lf.Tensor.full([16, 16, 3], 100, dtype="uint8", device="cpu")
+    studio.match_images = [raw, None]
+    studio.match_lens_rev = [1, 0]
+
+    panel = tl.CaptureTimelinePanel()
+    # Enabled by default: match preview is tinted with the error/mask color.
+    assert studio.visual_opts["show_slam_mask"] is True
+    key_on, img_on, _ = panel._well_image(studio, 0)
+    assert len(key_on) == 5 and key_on[4] == 1
+    px_on = img_on.numpy()[8, 8]
+    assert int(px_on[0]) > 140 and int(px_on[1]) < 90
+
+    # Toggling show_slam_mask off bumps match_lens_rev and returns the untinted frame.
+    studio.toggle_visual_option("show_slam_mask")
+    assert studio.visual_opts["show_slam_mask"] is False
+    key_off, img_off, _ = panel._well_image(studio, 0)
+    assert key_off == ("match", 2, 0, False)
+    assert np.array_equal(img_off.numpy()[8, 8], np.array([100, 100, 100], dtype=np.uint8))

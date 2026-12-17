@@ -4419,7 +4419,8 @@
     "vis_sighting_rays_hint": "Afficher les rayons entre la caméra en direct et les repères suivis pendant le suivi.",
     "vis_loop_rings_hint": "Afficher des anneaux expansifs au sol lorsqu'une fermeture de boucle est détectée.",
     "vis_sparse_gap_fill_hint": "Afficher les points épars là où la surface dense n'est pas encore reconstruite (SLAM visuel).",
-    "vis_cutaway_hint": "Masquer les points au-dessus de la hauteur de la caméra pour inspecter les intérieurs par le dessus (affichage uniquement ; ne modifie pas les données exportées)."
+    "vis_cutaway_hint": "Masquer les points au-dessus de la hauteur de la caméra pour inspecter les intérieurs par le dessus (affichage uniquement ; ne modifie pas les données exportées).",
+    "vis_mask_overlay_hint": "Teinter les zones masquées sur les aperçus caméra SLAM en direct pour vérifier les zones exclues."
   },
   "capture": {
     "assumed_sdr": "Métadonnées de couleur absentes. Affichage en SDR.",
@@ -4511,6 +4512,10 @@
     "mask_scope_static": "Toutes les images",
     "mask_scope_static_hint": "Appliquer les traits à toutes les images de ce clip sur cet objectif — idéal pour les mains, poignées ou supports fixes.",
     "mask_scope_frame": "Cette image",
+    "mask_clear_frame": "Effacer l'image",
+    "mask_clear_frame_hint": "Supprimer tous les masques dans cette image uniquement.",
+    "mask_clear_all": "Tout effacer",
+    "mask_clear_all_hint": "Supprimer tous les masques de toutes les images et désactiver Cercle d'objectif, Bord d'objectif et SAM 2.",
     "mask_scope_frame_hint": "Appliquer les traits uniquement à l'image actuelle sur cet objectif — idéal pour les sujets mobiles ou retoucher SAM 2.",
     "mask_brush_size": "Brush size",
     "mask_size_pixels": "{size} px",
@@ -4610,6 +4615,7 @@
     "vis_loop_rings": "Loop rings",
     "vis_scan_beam": "Scan beam",
     "vis_cutaway": "Cutaway",
+    "vis_mask_overlay": "Superposition de masque",
     "open_training_tab": "Open Training tab",
     "lane_lens1": "Objectif 1",
     "lane_lens2": "Objectif 2",

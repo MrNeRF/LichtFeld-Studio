@@ -123,6 +123,18 @@ def bind_mask_tools(model, state, *, available=lambda: True) -> None:
         model.bind_func("scope_" + scope, lambda scope=scope: state().paint_scope == scope)
         model.bind_event(f"set_scope_{scope}", lambda *_args, scope=scope: state().set_paint_scope(scope))
     model.bind_event("clear_paint", lambda *_args: state().clear_paint())
+    model.bind_func("can_clear_all_masks", lambda: (
+        not state().loading and state().slam_phase == "ready"
+        and state()._people_range is None and state()._active_range_job is None
+        and state().has_any_mask()
+    ))
+    model.bind_func("can_clear_frame_masks", lambda: (
+        not state().loading and state().slam_phase == "ready"
+        and not state().mask_edit_locked()
+        and state().has_frame_mask()
+    ))
+    model.bind_event("clear_all_masks", lambda *_args: state().clear_all_masks())
+    model.bind_event("clear_frame_masks", lambda *_args: state().clear_frame_masks())
     model.bind_event("toggle_overlay", lambda *_args: state().toggle_mask_overlay())
 
     model.bind_func("fisheye_masks", lambda: state().is_fisheye)
