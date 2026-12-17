@@ -66,6 +66,55 @@ namespace {
         EXPECT_TRUE(std::filesystem::is_empty(cache));
     }
 
+    TEST(CaptureMaskSlamTest, SplitInsvPreviewUsesV3CropAndRejectsUnsupportedMappings) {
+        for (const bool x2 : {true, false}) {
+            const uint32_t sensor = x2 ? 3040u : 5952u;
+            const uint32_t window = x2 ? 2880u : 5760u;
+            auto insv = std::make_shared<InsvMetadata>();
+            auto& maker = insv->maker.emplace();
+            maker.camera_type = x2 ? "Insta360 ONE X2" : "Insta360 X3";
+            maker.window_crop_info = {{1, {sensor}}, {2, {sensor}}, {3, {window}}, {4, {window}}};
+            auto& profile = maker.calibration_profiles.emplace_back();
+            profile.protobuf_field = 54;
+
+            RecordingMetadata metadata;
+            metadata.insta360 = insv;
+            auto& tracks = metadata.report["video_tracks"] = nlohmann::json::array();
+            for (int i = 0; i < 2; ++i) {
+                auto& lens = profile.lenses.emplace_back();
+                lens.width = 2 * sensor;
+                lens.height = sensor;
+                lens.lens_type = x2 ? 41 : 71;
+                lens.roll = x2 ? (i == 0 ? 180.0 : 0.0) : 90.0;
+                lens.xi = 2.0;
+                lens.fx = lens.fy = 0.8 * window;
+                lens.cx = i * sensor + sensor * 0.5 + 0.01 * window;
+                lens.cy = sensor * 0.5 - 0.02 * window;
+                lens.p1 = 0.01;
+                lens.p2 = -0.02;
+                tracks.push_back({{"stream_index", 0}, {"width", 2880}, {"height", 2880}, {"source_path", i == 0 ? "primary.insv" : "secondary.insv"}});
+            }
+            const auto optical = recordingPreviewCalibration(metadata);
+            ASSERT_TRUE(optical);
+            const auto first = (*optical)[0].project({0.0f, 0.0f, -1.0f});
+            const auto second = (*optical)[1].project({0.0f, 0.0f, 1.0f});
+            EXPECT_NEAR(first[0], 0.51, 1e-6);
+            EXPECT_NEAR(first[1], 0.48, 1e-6);
+            EXPECT_EQ(first, second);
+            EXPECT_DOUBLE_EQ((*optical)[0].distortion[5], -0.02);
+            EXPECT_DOUBLE_EQ((*optical)[0].distortion[6], 0.01);
+
+            tracks[1]["display_rotation"] = 90;
+            EXPECT_FALSE(recordingPreviewCalibration(metadata));
+            tracks[1].erase("display_rotation");
+            tracks[1]["source_path"] = "primary.insv";
+            EXPECT_FALSE(recordingPreviewCalibration(metadata));
+            tracks[1]["source_path"] = "secondary.insv";
+            profile.lenses[0].fx = 2.0 * window;
+            EXPECT_FALSE(recordingPreviewCalibration(metadata));
+        }
+    }
+
     TEST(CaptureMaskSlamTest, PanoramaIntrinsicsUseTheCenteredRecordingWindow) {
         auto insv = std::make_shared<InsvMetadata>();
         auto& maker = insv->maker.emplace();
