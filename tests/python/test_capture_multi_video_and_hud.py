@@ -674,6 +674,30 @@ def test_dataset_export_shows_current_phase_and_completed_count(capture_modules,
     assert panel._handoff_text() == "Loading dataset & enabling Mask Mode…"
 
 
+def test_capture_calibration_picker_uses_source_actions(capture_modules, monkeypatch):
+    import xml.etree.ElementTree as ET
+
+    rml = ROOT / "src/visualizer/gui/rmlui/resources/capture_rail.rml"
+    root = ET.fromstring(rml.read_text(encoding="utf-8"))
+    actions = next(div for div in root.iter("div") if "cs-source-actions" in div.get("class", "").split())
+    events = [button.get("data-event-click") for button in actions]
+    assert events.index("pick_file") < events.index("choose_calibration") < events.index("toggle_recent")
+
+    details = next(div for div in root.iter("div") if div.get("class") == "cs-source-calibration")
+    assert details.get("data-if").startswith("calibration_file != ''")
+    assert [button.get("data-event-click") for button in details.iter("button")] == ["clear_calibration"]
+
+    controller = capture_modules.controller.get()
+    set_calibration = Mock()
+    monkeypatch.setattr(controller, "set_calibration", set_calibration)
+    picker = Mock(side_effect=["/tmp/rig.json", ""])
+    monkeypatch.setattr(capture_modules.lf.ui, "open_json_file_dialog", picker, raising=False)
+
+    capture_modules.rail.CaptureRailPanel._choose_calibration()
+    capture_modules.rail.CaptureRailPanel._choose_calibration()
+    set_calibration.assert_called_once_with("/tmp/rig.json")
+
+
 def test_capture_rail_rml_shows_progress_bar_during_dataset_export(capture_modules):
     import xml.etree.ElementTree as ET
 

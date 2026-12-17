@@ -34,7 +34,7 @@ body { width: 100%; height: 100%; }
 .cs-drop { display: flex; flex-direction: column; align-items: center; padding: 7dp 6dp; border-width: 1dp; gap: 5dp; }
 .cs-drop-title { font-size: 11.5dp; text-align: center; }
 .cs-drop-hint { font-size: 10dp; text-align: center; }
-.cs-source-actions { justify-content: center; margin: 2dp 0; }
+.cs-source-actions { flex-wrap: wrap; justify-content: center; margin: 2dp 0; }
 .cs-section-label { display: block; font-size: 10dp; margin-top: 4dp; letter-spacing: 0.2dp; }
 .cs-shelf { display: flex; flex-direction: column; gap: 2dp; max-height: 150dp; overflow: hidden auto; }
 .cs-shelf-row { display: flex; flex-direction: row; align-items: center; gap: 6dp; padding: 2dp 4dp; border-width: 1dp; cursor: pointer; transition: background-color 0.12s quadratic-out, border-color 0.12s quadratic-out; }

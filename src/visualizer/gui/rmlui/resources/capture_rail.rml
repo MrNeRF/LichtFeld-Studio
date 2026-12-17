@@ -76,15 +76,14 @@
                     data-attrif-disabled="source_change_blocked" data-attr-aria-pressed="manual_equirectangular ? 'true' : 'false'">@tr:main_panel.equirectangular</button>
           </div>
         </div>
-        <div class="cs-source-calibration" data-if="!equirectangular_tracking || calibration_file != ''">
+        <div class="cs-source-calibration" data-if="calibration_file != '' || (!equirectangular_tracking &amp;&amp; (packed_layout != '' || calibration_mapping != '' || calibration_error != ''))">
           <span class="cs-section-label">@tr:capture.pill_calibration</span>
           <span class="cs-note" data-if="packed_layout != '' &amp;&amp; calibration_file == ''">@tr:capture.packed_calibrate_automatically</span>
           <span class="cs-note" data-if="calibration_file != ''" data-attr-title="calibration_file">{{calibration_name}}</span>
           <span class="cs-note" data-if="calibration_file != '' &amp;&amp; (!has_capture || loading)">@tr:capture.calibration_waiting</span>
           <span class="cs-note cs-calibration-mapping" data-if="calibration_mapping != '' &amp;&amp; !loading">{{calibration_mapping}}</span>
           <span class="cs-note" data-if="calibration_error != '' &amp;&amp; !loading">{{calibration_error}}</span>
-          <div class="cs-btn-row">
-            <button type="button" class="btn btn--secondary" data-if="!equirectangular_tracking" data-event-click="choose_calibration" data-attrif-disabled="locked1">@tr:common.browse</button>
+          <div class="cs-btn-row" data-if="calibration_file != ''">
             <button type="button" class="btn btn--secondary" data-if="calibration_file != ''" data-event-click="clear_calibration" data-attrif-disabled="locked1">@tr:common.remove</button>
           </div>
         </div>
@@ -93,6 +92,9 @@
           <button type="button" class="btn btn--secondary cs-source-action" data-if="!can_edit_videos" data-event-click="pick_file" data-attrif-disabled="source_change_blocked" data-tooltip="capture.pick_files" title="@tr:capture.pick_files"><img src="../icon/video.png"/></button>
           <button type="button" class="btn btn--secondary cs-source-action" data-if="can_edit_videos" data-event-click="add_video_folder" data-tooltip="capture.add_video_folder" title="@tr:capture.add_video_folder"><img src="../icon/scene/dataset.png"/></button>
           <button type="button" class="btn btn--secondary cs-source-action" data-if="can_edit_videos" data-event-click="add_videos" data-tooltip="capture.add_videos" title="@tr:capture.add_videos"><img src="../icon/video.png"/></button>
+          <button type="button" class="btn btn--secondary cs-source-action" data-if="!equirectangular_tracking"
+                  data-event-click="choose_calibration" data-attrif-disabled="locked1" data-tooltip="capture.choose_calibration"
+                  title="@tr:capture.choose_calibration" data-attr-aria-label="choose_calibration_label"><img src="../icon/adjustments.png"/></button>
           <button type="button" class="btn btn--secondary cs-source-action" data-if="has_capture"
                   data-event-click="clear_source" data-attrif-disabled="source_change_blocked"
                   data-attr-title="clear_source_label" data-attr-aria-label="clear_source_label"><img src="../icon/scene/x.png"/></button>

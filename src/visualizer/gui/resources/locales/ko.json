@@ -4549,6 +4549,7 @@
     "drop_hint": "비디오 폴더 · 멀티 카메라 리그 · 듀얼 어안 · Tersus MVP-S1",
     "pill_lidar": "LiDAR",
     "pill_cameras": "카메라",
+    "choose_calibration": "보정 JSON 불러오기…",
     "pill_calibration": "보정",
     "err_rig_open": "SLAM 보정 파일을 열 수 없습니다: {}",
     "err_rig_range": "동기화된 리그에는 전체 클립이 필요합니다. SLAM을 시작하기 전에 범위에서 트리밍과 클립 제외를 초기화하세요.",

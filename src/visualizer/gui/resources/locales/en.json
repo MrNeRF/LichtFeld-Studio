@@ -4549,6 +4549,7 @@
     "drop_hint": "Folder of videos · multi-camera rig · dual-fisheye · Tersus MVP-S1",
     "pill_lidar": "LiDAR",
     "pill_cameras": "Cameras",
+    "choose_calibration": "Load calibration JSON…",
     "pill_calibration": "Calibration",
     "err_rig_open": "Cannot open SLAM calibration: {}",
     "err_rig_range": "Synchronized rigs require full clips. Reset trims and clip exclusions in Range before starting SLAM.",

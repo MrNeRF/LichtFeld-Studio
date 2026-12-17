@@ -4549,6 +4549,7 @@
     "drop_hint": "Video-Ordner · Mehrkamera-Rig · Dual-Fisheye · Tersus MVP-S1",
     "pill_lidar": "LiDAR",
     "pill_cameras": "Kameras",
+    "choose_calibration": "Kalibrierungs-JSON laden…",
     "pill_calibration": "Kalibrierung",
     "err_rig_open": "SLAM-Kalibrierung kann nicht geöffnet werden: {}",
     "err_rig_range": "Synchronisierte Rigs benötigen vollständige Clips. Setze Zuschnitte und Ausschlüsse unter „Bereich“ zurück, bevor du SLAM startest.",
