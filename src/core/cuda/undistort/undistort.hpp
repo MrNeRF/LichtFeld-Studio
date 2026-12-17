@@ -30,6 +30,14 @@ namespace lfs::core {
         return params.view;
     }
 
+    // True when undistorted depth priors for this camera remain in ray-distance units
+    // (split views or single-view undistorted non-pinhole lenses such as fisheye).
+    __host__ __device__ inline bool keeps_ray_distance(const UndistortParams& params) {
+        return params.view ||
+               (params.model_type != CameraModelType::PINHOLE &&
+                params.model_type != CameraModelType::ORTHO);
+    }
+
     struct UndistortGrid {
         int width;
         int height;

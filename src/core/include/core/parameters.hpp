@@ -224,6 +224,10 @@ namespace lfs::core {
             return !canonical_training_profile_name(profile).empty();
         }
 
+        [[nodiscard]] inline constexpr bool is_metric_depth_mode(const std::string_view mode) noexcept {
+            return mode == "metric";
+        }
+
         [[nodiscard]] inline std::filesystem::path default_dataset_output_path(
             const std::filesystem::path& dataset_path) {
             auto base_path = dataset_path;

@@ -110,13 +110,13 @@ namespace lfs::training {
 
     kernels::DepthCameraProjection depth_camera_projection(const lfs::core::Camera& cam) {
         if (cam.is_undistort_prepared())
-            return {.pinhole_ray_distance = is_view(cam.undistort_params())};
+            return {.pinhole_ray_distance = lfs::core::keeps_ray_distance(cam.undistort_params())};
         return photograph_projection(cam);
     }
 
     std::optional<kernels::DepthRayGrid> depth_prior_ray_grid(
         const lfs::core::Camera& cam, const int tile_x, const int tile_y) {
-        if (!cam.is_undistort_prepared() || !is_view(cam.undistort_params()))
+        if (!cam.is_undistort_prepared() || !lfs::core::keeps_ray_distance(cam.undistort_params()))
             return std::nullopt;
         const auto [fx, fy, cx, cy] = cam.get_intrinsics();
         return kernels::DepthRayGrid{fx, fy, cx - tile_x, cy - tile_y};

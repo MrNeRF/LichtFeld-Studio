@@ -964,7 +964,9 @@ namespace lfs::training {
                                       core::Tensor& normal_out,
                                       cudaStream_t stream,
                                       const int tile_x_offset,
-                                      const int tile_y_offset) {
+                                      const int tile_y_offset,
+                                      const int full_width,
+                                      const int full_height) {
         if (count_ == 0 || width <= 0 || height <= 0)
             return false;
         const float* w2c = cam.world_view_transform_ptr();
@@ -995,7 +997,8 @@ namespace lfs::training {
         normal_out.set_stream(stream);
 
         ProjectorCameraParams cp = build_camera_params(
-            cam, width, height, tile_x_offset, tile_y_offset, config_, oriented_normals_);
+            cam, width, height, tile_x_offset, tile_y_offset, config_, oriented_normals_,
+            full_width, full_height);
         cp.porous_max_radius = 0.018f;
 
         const int pixel_blocks = static_cast<int>((num_pixels + kThreads - 1) / kThreads);
@@ -1047,7 +1050,9 @@ namespace lfs::training {
                                                  const float near_max_dist,
                                                  core::Tensor* max_depth_out,
                                                  const float radius_mult,
-                                                 core::Tensor* solid_depth_out) {
+                                                 core::Tensor* solid_depth_out,
+                                                 const int full_width,
+                                                 const int full_height) {
         if (count_ == 0 || width <= 0 || height <= 0)
             return false;
         const float* w2c = cam.world_view_transform_ptr();
@@ -1100,7 +1105,8 @@ namespace lfs::training {
         // free-space Z-buffering (porous_max_radius = 0 so sparse bicycles/bushes/doorways never
         // x-ray); optional near_max_radius is used ONLY by build_solid_field Pass 2 pass-through.
         ProjectorCameraParams cp = build_camera_params(
-            cam, width, height, tile_x_offset, tile_y_offset, config_, /*oriented_normals=*/false);
+            cam, width, height, tile_x_offset, tile_y_offset, config_, /*oriented_normals=*/false,
+            full_width, full_height);
         cp.min_view_cos = 0.05f;
         cp.radius_mult = radius_mult;
         cp.porous_max_radius = 0.0f;
@@ -1141,7 +1147,9 @@ namespace lfs::training {
                                                         cudaStream_t stream,
                                                         const int tile_x_offset,
                                                         const int tile_y_offset,
-                                                        const core::Tensor& photo_chw) {
+                                                        const core::Tensor& photo_chw,
+                                                        const int full_width,
+                                                        const int full_height) {
         if (count_ == 0 || width <= 0 || height <= 0)
             return false;
         const float* w2c = cam.world_view_transform_ptr();
@@ -1167,7 +1175,8 @@ namespace lfs::training {
         LFS_CUDA_CHECK(cudaMemsetAsync(fg_cov_raw_.ptr<uint8_t>(), 0, num_pixels, stream));
 
         const ProjectorCameraParams cp = build_camera_params(
-            cam, width, height, tile_x_offset, tile_y_offset, config_, /*oriented_normals=*/false);
+            cam, width, height, tile_x_offset, tile_y_offset, config_, /*oriented_normals=*/false,
+            full_width, full_height);
         const int point_blocks = static_cast<int>((count_ + kThreads - 1) / kThreads);
         const int pixel_blocks = static_cast<int>((num_pixels + kThreads - 1) / kThreads);
 

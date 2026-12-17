@@ -1043,7 +1043,7 @@ namespace lfs::training {
                            params.optimization.depth_loss_weight > 0.0f,
             .load_normals = training_normal_priors_enabled(params.optimization) || params.optimization.enable_eval,
             .normal_auto_generate = params.optimization.normal_auto_generate,
-            .depth_auto_generate = params.optimization.depth_auto_generate,
+            .depth_auto_generate = training_depth_auto_generate_enabled(params.optimization),
             .centralize = parse_centralize(params.dataset.centralize_dataset),
             .progress = [&data_path](float percentage, const std::string& message) {
                 LOG_DEBUG("[{:5.1f}%] {}", percentage, message);
@@ -2147,7 +2147,7 @@ namespace lfs::training {
                            params.optimization.depth_loss_weight > 0.0f,
             .load_normals = training_normal_priors_enabled(params.optimization),
             .normal_auto_generate = params.optimization.normal_auto_generate,
-            .depth_auto_generate = params.optimization.depth_auto_generate};
+            .depth_auto_generate = training_depth_auto_generate_enabled(params.optimization)};
 
         auto result = data_loader->load(params.dataset.data_path, load_options);
         if (!result) {

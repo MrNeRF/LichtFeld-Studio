@@ -534,6 +534,40 @@ namespace {
         }
     }
 
+    TEST(DepthPriors, UnsplitPreparedFisheyeUsesRayDistanceAndRayGrid) {
+        using namespace lfs::training;
+        Camera fisheye(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+                       32.f, 32.f, 32.f, 32.f, Tensor::from_vector({0.02f, -0.01f, 0.f, 0.f}, {4}, Device::CPU),
+                       {}, CameraModelType::FISHEYE, "fisheye.png", {}, {}, 64, 64, 0);
+        fisheye.prepare_undistortion();
+        ASSERT_TRUE(fisheye.is_undistort_prepared());
+        ASSERT_FALSE(fisheye.undistort_params().view);
+        EXPECT_TRUE(keeps_ray_distance(fisheye.undistort_params()));
+        const auto proj = depth_camera_projection(fisheye);
+        EXPECT_TRUE(proj.pinhole_ray_distance);
+        EXPECT_EQ(proj.model, static_cast<int>(CameraModelType::PINHOLE));
+        const auto grid = depth_prior_ray_grid(fisheye, 4, 3);
+        ASSERT_TRUE(grid.has_value());
+        EXPECT_GT(grid->fx, 0.f);
+        EXPECT_GT(grid->fy, 0.f);
+    }
+
+    TEST(DepthPriors, DepthTargetAlignmentTruthTable) {
+        using namespace lfs::training;
+        // LiDAR targets are always calibrated metric regardless of mode or quantization.
+        EXPECT_EQ(depth_target_alignment(true, true, 0.f), DepthTargetAlignment::Identity);
+        EXPECT_EQ(depth_target_alignment(true, false, 0.f), DepthTargetAlignment::Identity);
+        EXPECT_EQ(depth_target_alignment(true, true, 1.f / 255.f), DepthTargetAlignment::Identity);
+        // Non-LiDAR SSI mode always uses the per-camera fitted affine anchor.
+        EXPECT_EQ(depth_target_alignment(false, false, 0.f), DepthTargetAlignment::FittedAnchor);
+        EXPECT_EQ(depth_target_alignment(false, false, 1.f / 65535.f), DepthTargetAlignment::FittedAnchor);
+        // Non-LiDAR metric mode accepts continuous float maps (quantization_step == 0),
+        // but skips integer-encoded [0, 1] PNGs (quantization_step > 0).
+        EXPECT_EQ(depth_target_alignment(false, true, 0.f), DepthTargetAlignment::Identity);
+        EXPECT_EQ(depth_target_alignment(false, true, 1.f / 255.f), DepthTargetAlignment::Skip);
+        EXPECT_EQ(depth_target_alignment(false, true, 1.f / 65535.f), DepthTargetAlignment::Skip);
+    }
+
     TEST(UndistortResampling, PreservesRadialAndFisheyeSamples) {
         std::vector<float> pixels(41 * 23);
         for (size_t i = 0; i < pixels.size(); ++i)

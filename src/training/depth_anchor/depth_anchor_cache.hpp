@@ -40,6 +40,30 @@ namespace lfs::training {
     // disparity and depth candidates), so the caller resolves the dataset prior.
     // The optional progress callback fires once per depth camera as it is
     // projected, with (done, total_depth_cameras).
+    enum class DepthTargetAlignment {
+        Skip,
+        Identity,
+        FittedAnchor,
+    };
+
+    // Determines how a depth target should be aligned against rendered depth:
+    // - Projected LiDAR depth is already metric (Identity).
+    // - Metric mode with an integer-encoded sidecar (quantization_step > 0, e.g.
+    //   normalized 8/16-bit PNGs from DA3) cannot be interpreted as meters (Skip).
+    // - Metric mode with float-encoded sidecars (quantization_step == 0, e.g.
+    //   32-bit float TIFF in meters) uses Identity.
+    // - SSI modes use the per-camera fitted affine anchor.
+    [[nodiscard]] inline constexpr DepthTargetAlignment depth_target_alignment(
+        const bool from_lidar,
+        const bool metric_mode,
+        const float quantization_step) noexcept {
+        if (from_lidar)
+            return DepthTargetAlignment::Identity;
+        if (metric_mode)
+            return quantization_step == 0.0f ? DepthTargetAlignment::Identity : DepthTargetAlignment::Skip;
+        return DepthTargetAlignment::FittedAnchor;
+    }
+
     // The camera's lens as the GPU projection models it; pinhole once undistortion is prepared.
     [[nodiscard]] kernels::DepthCameraProjection depth_camera_projection(const lfs::core::Camera& cam);
     [[nodiscard]] kernels::DepthCameraProjection photograph_projection(const lfs::core::Camera& cam);

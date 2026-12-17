@@ -203,7 +203,7 @@ namespace lfs::preprocessing {
 
         for (std::size_t k = 0; k < face_count; ++k) {
             sample_lens_face(lens.ptr<float>(), source, faces[k], face_rgb.ptr<float>(), stream);
-            const auto outputs = infer(face_rgb.to_vector(), face_size);
+            const auto outputs = infer(face_rgb.to_vector(), faces[k]);
             if (outputs.points.size() != face_pixels * 3 || outputs.normals.size() != face_pixels * 3 ||
                 outputs.mask.size() != face_pixels)
                 throw std::runtime_error("Face estimate has " + std::to_string(outputs.mask.size()) +

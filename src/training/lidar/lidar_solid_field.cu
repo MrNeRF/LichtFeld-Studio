@@ -1509,7 +1509,9 @@ namespace lfs::training {
                                                                 const core::Tensor& lidar_depth,
                                                                 cudaStream_t stream,
                                                                 const int tile_x_offset,
-                                                                const int tile_y_offset) {
+                                                                const int tile_y_offset,
+                                                                const int full_width,
+                                                                const int full_height) {
         if (!has_solid_field() || !fine_has_behind_.is_valid() ||
             !fine_sky_vis_cnt_.is_valid() || !fine_sky_see_through_cnt_.is_valid() ||
             width <= 6 || height <= 6) {
@@ -1582,7 +1584,8 @@ namespace lfs::training {
         }
 
         const ProjectorCameraParams cp = build_camera_params(
-            cam, width, height, tile_x_offset, tile_y_offset, config_, oriented_normals_);
+            cam, width, height, tile_x_offset, tile_y_offset, config_, oriented_normals_,
+            full_width, full_height);
         const int vox_blocks = static_cast<int>((num_fine_surfels_ + kThreads - 1) / kThreads);
         const float4* fine_line_ptr =
             (fine_surfel_line_.is_valid() && fine_surfel_line_.numel() == num_fine_surfels_ * 4)
@@ -1747,7 +1750,9 @@ namespace lfs::training {
                                                    cudaStream_t stream,
                                                    const int tile_x_offset,
                                                    const int tile_y_offset,
-                                                   const core::Tensor& photo_chw) {
+                                                   const core::Tensor& photo_chw,
+                                                   const int full_width,
+                                                   const int full_height) {
         if (!has_solid_field() || !point_solid_.is_valid() || count_ == 0 || width <= 0 || height <= 0)
             return false;
         const float* w2c = cam.world_view_transform_ptr();
@@ -1778,7 +1783,8 @@ namespace lfs::training {
         solid_depth_out.set_stream(stream);
 
         const ProjectorCameraParams cp = build_camera_params(
-            cam, width, height, tile_x_offset, tile_y_offset, config_, /*oriented_normals=*/false);
+            cam, width, height, tile_x_offset, tile_y_offset, config_, /*oriented_normals=*/false,
+            full_width, full_height);
         const int pixel_blocks = static_cast<int>((num_pixels + kThreads - 1) / kThreads);
         const int point_blocks = static_cast<int>((count_ + kThreads - 1) / kThreads);
         auto* zbuf_solid = reinterpret_cast<uint32_t*>(zbuf_u32_.ptr<int32_t>());
@@ -1860,7 +1866,9 @@ namespace lfs::training {
                                                        core::Tensor& solid_depth_out,
                                                        cudaStream_t stream,
                                                        const int tile_x_offset,
-                                                       const int tile_y_offset) {
+                                                       const int tile_y_offset,
+                                                       const int full_width,
+                                                       const int full_height) {
         if (!has_solid_field() || !point_solid_.is_valid() || count_ == 0 || width <= 0 || height <= 0)
             return false;
         const float* w2c = cam.world_view_transform_ptr();
@@ -1881,7 +1889,8 @@ namespace lfs::training {
         solid_depth_out.set_stream(stream);
 
         const ProjectorCameraParams cp = build_camera_params(
-            cam, width, height, tile_x_offset, tile_y_offset, config_, /*oriented_normals=*/false);
+            cam, width, height, tile_x_offset, tile_y_offset, config_, /*oriented_normals=*/false,
+            full_width, full_height);
         const int pixel_blocks = static_cast<int>((num_pixels + kThreads - 1) / kThreads);
         const int point_blocks = static_cast<int>((count_ + kThreads - 1) / kThreads);
         auto* zbuf_solid = reinterpret_cast<uint32_t*>(zbuf_u32_.ptr<int32_t>());

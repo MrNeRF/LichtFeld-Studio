@@ -688,7 +688,9 @@ namespace lfs::training::lidar_detail {
                                                      const int tile_x_offset,
                                                      const int tile_y_offset,
                                                      const LidarPriorProjectorConfig& config,
-                                                     const bool oriented_normals) {
+                                                     const bool oriented_normals,
+                                                     const int full_width = 0,
+                                                     const int full_height = 0) {
         ProjectorCameraParams cp{};
         const bool undistorted = cam.is_undistort_prepared();
         const auto cam_model = undistorted
@@ -697,12 +699,19 @@ namespace lfs::training::lidar_detail {
         cp.model = static_cast<int>(cam_model);
         cp.width = width;
         cp.height = height;
+        const int eff_full_w = full_width > 0 ? full_width : width;
+        const int eff_full_h = full_height > 0 ? full_height : height;
+        assert((tile_x_offset == 0 && tile_y_offset == 0) || (full_width > 0 && full_height > 0));
+        assert(tile_x_offset >= 0 && tile_y_offset >= 0 &&
+               tile_x_offset + width <= eff_full_w && tile_y_offset + height <= eff_full_h);
+        assert(cam_model != ::CameraModelType::EQUIRECTANGULAR ||
+               (tile_x_offset == 0 && tile_y_offset == 0 && width == eff_full_w && height == eff_full_h));
         const auto [fx, fy, cx, cy] = cam.get_intrinsics();
-        const float sx = (tile_x_offset == 0 && cam.image_width() > 0)
-                             ? static_cast<float>(width) / static_cast<float>(cam.image_width())
+        const float sx = cam.image_width() > 0
+                             ? static_cast<float>(eff_full_w) / static_cast<float>(cam.image_width())
                              : 1.0f;
-        const float sy = (tile_y_offset == 0 && cam.image_height() > 0)
-                             ? static_cast<float>(height) / static_cast<float>(cam.image_height())
+        const float sy = cam.image_height() > 0
+                             ? static_cast<float>(eff_full_h) / static_cast<float>(cam.image_height())
                              : 1.0f;
         cp.fx = fx * sx;
         cp.fy = fy * sy;
@@ -731,10 +740,11 @@ namespace lfs::training::lidar_detail {
         }
         // Match depth_loss.cu + depth_prior_ray_grid convention:
         // - Non-pinhole native cameras render radial distance ||p_cam||.
-        // - Multi-view undistorted pinhole faces (is_view) have depth_prior_ray_grid convert z -> radial distance.
+        // - Undistorted split views and single-view undistorted non-pinhole lenses (keeps_ray_distance)
+        //   have depth_prior_ray_grid convert z -> radial distance.
         // - Plain pinhole cameras render planar z_cam.
-        const bool is_subview = undistorted && core::is_view(cam.undistort_params());
-        cp.use_radial_depth = (cam_model != ::CameraModelType::PINHOLE) || is_subview;
+        const bool radial_undistorted = undistorted && core::keeps_ray_distance(cam.undistort_params());
+        cp.use_radial_depth = (cam_model != ::CameraModelType::PINHOLE) || radial_undistorted;
         cp.oriented_normals = oriented_normals;
         cp.min_depth = config.min_depth;
         cp.max_depth = config.max_depth;

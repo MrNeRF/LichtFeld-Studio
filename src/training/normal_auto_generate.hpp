@@ -36,6 +36,12 @@ namespace lfs::training {
     [[nodiscard]] bool training_depth_priors_enabled(
         const lfs::core::param::OptimizationParameters& opt);
 
+    // DA3 writes normalized [0.02, 1.0] integer depth PNGs, which are relative rather
+    // than metric meters; only auto-generate depth in metric mode when LiDAR priors
+    // will fit a per-view metric anchor to those monocular maps.
+    [[nodiscard]] bool training_depth_auto_generate_enabled(
+        const lfs::core::param::OptimizationParameters& opt);
+
     // Prior loading and generation require a backend with a normal channel.
     [[nodiscard]] bool training_normal_priors_enabled(
         const lfs::core::param::OptimizationParameters& opt);
