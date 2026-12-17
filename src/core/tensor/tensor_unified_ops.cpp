@@ -2531,13 +2531,20 @@ namespace lfs::core {
 
         size_t element_size = dtype_size(first_dtype);
 
-        // ============= OPTIMIZED PATH: First dimension =============
-        if (resolved_dim == 0) {
-            // Concatenating along first dimension - completely contiguous
+        size_t outer_size = 1;
+        for (int i = 0; i < resolved_dim; ++i) {
+            outer_size *= first_shape[i];
+        }
+
+        // ============= OPTIMIZED PATH: Unit outer size (contiguous per-tensor copy) =============
+        if (outer_size == 1) {
+            // Concatenating along dim 0 or any dim whose leading dims are all 1 is completely contiguous.
             if (first_device == Device::CUDA) {
                 size_t offset = 0;
                 for (const auto& t : tensors) {
                     size_t bytes = t.bytes();
+                    if (bytes == 0)
+                        continue;
                     prepare_inputs_for_stream({&t}, result.stream());
                     LFS_CUDA_CHECK_MSG(
                         memcpy_ordered(static_cast<char*>(result.data_ptr()) + offset,
@@ -2549,6 +2556,8 @@ namespace lfs::core {
                 size_t offset = 0;
                 for (const auto& t : tensors) {
                     size_t bytes = t.bytes();
+                    if (bytes == 0)
+                        continue;
                     std::memcpy(
                         static_cast<char*>(result.data_ptr()) + offset,
                         t.data_ptr(),
@@ -2607,11 +2616,6 @@ namespace lfs::core {
         }
 
         // ============= GENERAL PATH: Middle dimensions =============
-        size_t outer_size = 1;
-        for (int i = 0; i < resolved_dim; ++i) {
-            outer_size *= first_shape[i];
-        }
-
         size_t inner_size = 1;
         for (size_t i = resolved_dim + 1; i < first_shape.rank(); ++i) {
             inner_size *= first_shape[i];

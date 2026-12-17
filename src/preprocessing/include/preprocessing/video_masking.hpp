@@ -110,6 +110,10 @@ namespace lfs::preprocessing {
         // thread after its CUDA event completes. With a consumer, no files are written.
         // Consumers must be thread-safe; exceptions propagate through the writer drain.
         std::function<void(size_t, const core::Tensor&, float, bool)> mask_ready;
+        // Optional direct frame supplier returning a CUDA Float32 CHW [3, H, W]
+        // RGB tensor in [0, 1] on the provided stream for the given index in `frames`.
+        // When set, frame image_path entries may be empty and disk image decoding is bypassed.
+        std::function<core::Tensor(size_t, cudaStream_t)> load_frame;
     };
 
     struct VideoMaskResourcePlan {

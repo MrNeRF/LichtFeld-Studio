@@ -86,11 +86,12 @@ namespace lfs::preprocessing {
             auto output = Tensor::empty({1, input.size(1), size_t(inverse ? view.height : view.size),
                                          size_t(inverse ? view.width : view.size)},
                                         Device::CUDA, DataType::Float32);
+            output.set_stream(stream);
+            // Retain the input storage across asynchronous remap completion on `stream`.
+            contiguous.record_stream(stream);
             remap<<<(output.numel() + 255) / 256, 256, 0, stream>>>(contiguous.ptr<float>(), output.ptr<float>(),
                                                                     view, int(input.size(1)), inverse);
             LFS_CUDA_LAUNCH_CHECK(stream, "preprocessing.operator_view");
-            // The input can be a temporary encoder image; retain it through completion.
-            LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
             return output;
         }
     } // namespace

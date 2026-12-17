@@ -5,6 +5,7 @@
 #include "slam/capture_source.hpp"
 
 #include "image_sequence.hpp"
+#include "preview.hpp"
 #include "recording_calibration.hpp"
 #include "recording_metadata.hpp"
 #include "rig_video.hpp"
@@ -41,6 +42,7 @@
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <stop_token>
 #include <thread>
 #include <unordered_set>
 
@@ -1169,6 +1171,7 @@ namespace lfs::slam {
     struct CaptureMaskRangeJob::Impl {
         mutable std::mutex mutex;
         std::atomic<bool> cancel_flag{false};
+        std::stop_source video_stop;
         std::thread worker;
 
         size_t lens = 0;
@@ -1184,6 +1187,7 @@ namespace lfs::slam {
     CaptureMaskRangeJob::CaptureMaskRangeJob() : impl_(std::make_unique<Impl>()) {}
     CaptureMaskRangeJob::~CaptureMaskRangeJob() {
         const bool discarded = impl_->cancel_flag.exchange(true, std::memory_order_acq_rel);
+        impl_->video_stop.request_stop();
         wait();
         // Keep the worker's owner alive through join, then use its final status.
         if (impl_->discard_cancelled_masks &&
@@ -1195,6 +1199,7 @@ namespace lfs::slam {
 
     void CaptureMaskRangeJob::cancel() {
         impl_->cancel_flag.store(true, std::memory_order_release);
+        impl_->video_stop.request_stop();
     }
 
     void CaptureMaskRangeJob::wait() {
@@ -1262,6 +1267,7 @@ namespace lfs::slam {
         impl_->lens = request.lens;
         impl_->discard_cancelled_masks = request.reviewed_border_offset.has_value();
         impl_->cancel_flag.store(false, std::memory_order_release);
+        impl_->video_stop = std::stop_source{};
         {
             std::lock_guard lock(impl_->mutex);
             impl_->status = {};
@@ -1354,71 +1360,222 @@ namespace lfs::slam {
                 const auto& lens_info = source->lenses()[req.lens];
                 const int frame_w = lens_info.width;
                 const int frame_h = lens_info.height;
-                std::vector<preprocessing::VideoMaskFrame> vm_frames;
-                vm_frames.reserve(selected.size());
+                std::vector<preprocessing::VideoMaskFrame> vm_frames(selected.size());
+                std::vector<core::Tensor> staged_rgb_cpu;
+                bool use_in_memory_frames = false;
 
                 int seed_seq_idx = 0;
                 for (size_t seq_i = 0; seq_i < selected.size(); ++seq_i) {
-                    if (impl_->cancel_flag.load(std::memory_order_acquire)) {
-                        removeDirQuietly(frames_dir);
-                        fail("Mask tracking cancelled");
-                        return;
-                    }
-                    const size_t src_idx = selected[seq_i];
-                    if (src_idx == size_t(req.seed_source_frame))
+                    if (selected[seq_i] == size_t(req.seed_source_frame))
                         seed_seq_idx = static_cast<int>(seq_i);
+                }
 
-                    std::filesystem::path img_path;
-                    int fw = frame_w;
-                    int fh = frame_h;
-                    if (source->kind() == CaptureSourceKind::TersusMcap) {
-                        const auto bytes = source->readEncoded(req.lens, src_idx);
-                        if (bytes.empty())
-                            throw std::runtime_error("Failed reading MCAP frame " + std::to_string(src_idx));
-                        img_path = frames_dir / std::format("f_{:06}.jpg", src_idx);
-                        std::ofstream out(lfs::core::native_fs::native_path(img_path), std::ios::binary);
-                        if (!out)
-                            throw std::runtime_error("Cannot stage frame for SAM 2 tracking: " +
-                                                     core::path_to_utf8(img_path));
-                        out.write(reinterpret_cast<const char*>(bytes.data()),
-                                  static_cast<std::streamsize>(bytes.size()));
-                        if (fw <= 0 || fh <= 0) {
-                            const auto [pw, ph, pc] = core::probe_image_info(img_path);
-                            (void)pc;
-                            fw = pw;
-                            fh = ph;
-                        }
-                    } else if (source->kind() == CaptureSourceKind::ImageFolder) {
-                        img_path = source->imageFramePath(req.lens, src_idx);
-                        if (img_path.empty())
-                            throw std::runtime_error("Missing image path for frame " + std::to_string(src_idx));
-                        if (fw <= 0 || fh <= 0) {
-                            const auto [pw, ph, pc] = core::probe_image_info(img_path);
-                            (void)pc;
-                            fw = pw;
-                            fh = ph;
-                        }
-                    } else {
-                        const auto prev = source->readPreview(req.lens, src_idx, 1024);
+                if (source->kind() == CaptureSourceKind::Video && !source->impl_->clips.empty() &&
+                    req.lens < 2) {
+                    constexpr size_t kInMemoryFrameBudgetBytes = size_t(384) << 20;
+                    constexpr int kCaptureMaskStageMaxDim = 1024;
+                    staged_rgb_cpu.resize(selected.size());
+                    use_in_memory_frames = true;
+                    size_t in_memory_bytes = 0;
+                    size_t staged_done = 0;
+
+                    auto store_video_frame = [&](const size_t seq_i, const size_t src_idx, core::Tensor prev) {
                         if (!prev.is_valid())
                             throw std::runtime_error("Failed decoding video frame " + std::to_string(src_idx));
-                        fw = static_cast<int>(prev.shape()[1]);
-                        fh = static_cast<int>(prev.shape()[0]);
-                        img_path = frames_dir / std::format("f_{:06}.jpg", src_idx);
-                        core::save_image_u8(img_path, prev, 95);
+                        prev = prev.device() == core::Device::CPU ? prev.contiguous()
+                                                                  : prev.to(core::Device::CPU).contiguous();
+                        const int fw = static_cast<int>(prev.shape()[1]);
+                        const int fh = static_cast<int>(prev.shape()[0]);
+                        std::filesystem::path img_path;
+                        if (use_in_memory_frames && in_memory_bytes + prev.bytes() > kInMemoryFrameBudgetBytes) {
+                            // Spill cached frames to disk once the sequence exceeds the RAM budget.
+                            for (size_t k = 0; k < staged_rgb_cpu.size(); ++k) {
+                                if (!staged_rgb_cpu[k].is_valid())
+                                    continue;
+                                const auto path = frames_dir / std::format("f_{:06}.jpg", selected[k]);
+                                core::save_image_u8(path, staged_rgb_cpu[k], 95);
+                                vm_frames[k].image_path = path;
+                                staged_rgb_cpu[k] = {};
+                            }
+                            staged_rgb_cpu.clear();
+                            use_in_memory_frames = false;
+                            in_memory_bytes = 0;
+                        }
+                        if (use_in_memory_frames) {
+                            in_memory_bytes += prev.bytes();
+                            staged_rgb_cpu[seq_i] = std::move(prev);
+                        } else {
+                            img_path = frames_dir / std::format("f_{:06}.jpg", src_idx);
+                            core::save_image_u8(img_path, prev, 95);
+                        }
+                        preprocessing::VideoMaskFrame vf;
+                        vf.image_path = std::move(img_path);
+                        vf.width = fw;
+                        vf.height = fh;
+                        vf.time_seconds = source->frameTime(req.lens, src_idx);
+                        vm_frames[seq_i] = std::move(vf);
+                        ++staged_done;
+                        if ((staged_done % 16 == 0) || (staged_done == selected.size())) {
+                            std::lock_guard lock(impl_->mutex);
+                            impl_->status.completed = staged_done;
+                            impl_->status.progress = 0.15 * double(staged_done) / double(selected.size());
+                        }
+                    };
+
+                    const auto& impl = *source->impl_;
+                    const bool apply_rotation = (source->lensCount() == 1 || impl.packed_fisheye.has_value());
+                    std::vector<std::vector<std::pair<size_t, size_t>>> by_clip(impl.clips.size());
+                    for (size_t seq_i = 0; seq_i < selected.size(); ++seq_i)
+                        by_clip[source->clipIndexForFrame(selected[seq_i])].emplace_back(seq_i, selected[seq_i]);
+
+                    const auto stop_token = impl_->video_stop.get_token();
+                    for (size_t ci = 0; ci < impl.clips.size(); ++ci) {
+                        if (by_clip[ci].empty())
+                            continue;
+                        if (impl_->cancel_flag.load(std::memory_order_acquire)) {
+                            removeDirQuietly(frames_dir);
+                            fail("Mask tracking cancelled");
+                            return;
+                        }
+                        const auto& clip = impl.clips[ci];
+                        int decode_width = kCaptureMaskStageMaxDim;
+                        if (impl.packed_fisheye && impl.packed_fisheye->layout == PackedFisheyeLayout::SideBySide)
+                            decode_width *= 2;
+
+                        VideoOptions vopts;
+                        vopts.decoder = VideoDecoder::Auto;
+                        vopts.allow_cpu_fallback = true;
+                        vopts.retain_cpu_preview = true;
+                        vopts.tonemap_preview = true;
+                        vopts.preview_max_width = decode_width;
+                        vopts.read_motion_metadata = false;
+                        vopts.use_demux_timeline = impl.exact_video_times;
+                        const size_t stream_slot = impl.packed_fisheye ? 0 : req.lens;
+                        const int clip_stream =
+                            stream_slot < clip.stream_indices.size()
+                                ? clip.stream_indices[stream_slot]
+                                : (stream_slot < impl.video_stream_indices.size() ? impl.video_stream_indices[stream_slot] : -1);
+                        if (clip_stream >= 0)
+                            vopts.video_stream_index = clip_stream;
+
+                        Video video(clip.path, decode_width, stop_token, vopts);
+                        double current_ts = -1.0;
+                        double last_frame_ts = -1.0;
+                        core::Tensor last_frame_rgb;
+                        VideoFrame vframe;
+
+                        for (const auto& [seq_i, src_idx] : by_clip[ci]) {
+                            if (impl_->cancel_flag.load(std::memory_order_acquire)) {
+                                removeDirQuietly(frames_dir);
+                                fail("Mask tracking cancelled");
+                                return;
+                            }
+                            const size_t local_frame = src_idx >= clip.start_frame ? (src_idx - clip.start_frame) : 0;
+                            const double target_t = impl.exact_video_times
+                                                        ? source->frameTime(req.lens, src_idx) - clip.start_time
+                                                        : double(local_frame) / std::max(1e-3, clip.fps);
+
+                            core::Tensor prev;
+                            if (last_frame_rgb.is_valid() && std::abs(target_t - last_frame_ts) <= 1e-6) {
+                                prev = last_frame_rgb;
+                            } else {
+                                try {
+                                    video.seekForTarget(current_ts, target_t);
+                                } catch (const std::exception& e) {
+                                    LOG_DEBUG("Capture mask staging seek fallback to linear decode at t={:.3f}s: {}",
+                                              target_t, e.what());
+                                }
+                                const double min_ts =
+                                    impl.exact_video_times ? target_t : std::max(0.0, target_t - 0.002);
+                                if (video.next(vframe, min_ts)) {
+                                    current_ts = vframe.timestamp;
+                                    auto rgb = vframe.preview_rgb.is_valid() ? vframe.preview_rgb : vframe.rgb;
+                                    if (rgb.is_valid()) {
+                                        if (rgb.device() != core::Device::CPU)
+                                            rgb = rgb.to(core::Device::CPU).contiguous();
+                                        if (impl.packed_fisheye) {
+                                            const auto& packed = *impl.packed_fisheye;
+                                            auto views = splitPackedFisheye(rgb, packed.layout, packed.reverse_lenses);
+                                            rgb = views.at(req.lens).contiguous();
+                                        }
+                                        if (apply_rotation && vframe.display_rotation != 0)
+                                            rgb = orientPlaybackPreview(rgb, vframe.display_rotation);
+                                        last_frame_ts = vframe.timestamp;
+                                        last_frame_rgb = rgb;
+                                        prev = std::move(rgb);
+                                    }
+                                } else if (impl_->cancel_flag.load(std::memory_order_acquire)) {
+                                    removeDirQuietly(frames_dir);
+                                    fail("Mask tracking cancelled");
+                                    return;
+                                } else {
+                                    prev = source->readPreview(req.lens, src_idx, kCaptureMaskStageMaxDim);
+                                }
+                            }
+                            store_video_frame(seq_i, src_idx, std::move(prev));
+                        }
                     }
+                } else {
+                    for (size_t seq_i = 0; seq_i < selected.size(); ++seq_i) {
+                        if (impl_->cancel_flag.load(std::memory_order_acquire)) {
+                            removeDirQuietly(frames_dir);
+                            fail("Mask tracking cancelled");
+                            return;
+                        }
+                        const size_t src_idx = selected[seq_i];
 
-                    preprocessing::VideoMaskFrame vf;
-                    vf.image_path = std::move(img_path);
-                    vf.width = fw;
-                    vf.height = fh;
-                    vf.time_seconds = source->frameTime(req.lens, src_idx);
-                    vm_frames.push_back(std::move(vf));
+                        std::filesystem::path img_path;
+                        int fw = frame_w;
+                        int fh = frame_h;
+                        if (source->kind() == CaptureSourceKind::TersusMcap) {
+                            const auto bytes = source->readEncoded(req.lens, src_idx);
+                            if (bytes.empty())
+                                throw std::runtime_error("Failed reading MCAP frame " + std::to_string(src_idx));
+                            img_path = frames_dir / std::format("f_{:06}.jpg", src_idx);
+                            std::ofstream out(lfs::core::native_fs::native_path(img_path), std::ios::binary);
+                            if (!out)
+                                throw std::runtime_error("Cannot stage frame for SAM 2 tracking: " +
+                                                         core::path_to_utf8(img_path));
+                            out.write(reinterpret_cast<const char*>(bytes.data()),
+                                      static_cast<std::streamsize>(bytes.size()));
+                            if (fw <= 0 || fh <= 0) {
+                                const auto [pw, ph, pc] = core::probe_image_info(img_path);
+                                (void)pc;
+                                fw = pw;
+                                fh = ph;
+                            }
+                        } else if (source->kind() == CaptureSourceKind::ImageFolder) {
+                            img_path = source->imageFramePath(req.lens, src_idx);
+                            if (img_path.empty())
+                                throw std::runtime_error("Missing image path for frame " + std::to_string(src_idx));
+                            if (fw <= 0 || fh <= 0) {
+                                const auto [pw, ph, pc] = core::probe_image_info(img_path);
+                                (void)pc;
+                                fw = pw;
+                                fh = ph;
+                            }
+                        } else {
+                            const auto prev = source->readPreview(req.lens, src_idx, 1024);
+                            if (!prev.is_valid())
+                                throw std::runtime_error("Failed decoding video frame " + std::to_string(src_idx));
+                            fw = static_cast<int>(prev.shape()[1]);
+                            fh = static_cast<int>(prev.shape()[0]);
+                            img_path = frames_dir / std::format("f_{:06}.jpg", src_idx);
+                            core::save_image_u8(img_path, prev, 95);
+                        }
 
-                    if ((seq_i % 16 == 0) || (seq_i + 1 == selected.size())) {
-                        std::lock_guard lock(impl_->mutex);
-                        impl_->status.completed = seq_i + 1;
-                        impl_->status.progress = 0.15 * double(seq_i + 1) / double(selected.size());
+                        preprocessing::VideoMaskFrame vf;
+                        vf.image_path = std::move(img_path);
+                        vf.width = fw;
+                        vf.height = fh;
+                        vf.time_seconds = source->frameTime(req.lens, src_idx);
+                        vm_frames[seq_i] = std::move(vf);
+
+                        if ((seq_i % 16 == 0) || (seq_i + 1 == selected.size())) {
+                            std::lock_guard lock(impl_->mutex);
+                            impl_->status.completed = seq_i + 1;
+                            impl_->status.progress = 0.15 * double(seq_i + 1) / double(selected.size());
+                        }
                     }
                 }
 
@@ -1461,6 +1618,22 @@ namespace lfs::slam {
                     prompt.box = req.box;
                     prompt.mask = req.seed_mask;
                     vm_opts.prompt = std::move(prompt);
+                }
+
+                if (use_in_memory_frames) {
+                    vm_opts.load_frame = [&staged_rgb_cpu](const size_t seq_idx,
+                                                           const cudaStream_t stream) -> core::Tensor {
+                        if (seq_idx >= staged_rgb_cpu.size() || !staged_rgb_cpu[seq_idx].is_valid())
+                            throw std::runtime_error("Missing staged video frame " + std::to_string(seq_idx));
+                        const auto& cpu_hwc = staged_rgb_cpu[seq_idx];
+                        auto gpu_chw = cpu_hwc.to(core::Device::CUDA, stream)
+                                           .to(core::DataType::Float32)
+                                           .div(255.0f)
+                                           .permute({2, 0, 1})
+                                           .contiguous();
+                        gpu_chw.set_stream(stream);
+                        return gpu_chw;
+                    };
                 }
 
                 vm_opts.mask_ready = [this, &selected, &masks_dir, req_lens = req.lens,

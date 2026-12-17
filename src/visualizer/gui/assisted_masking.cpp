@@ -522,12 +522,11 @@ namespace lfs::vis::gui {
                                     return std::nullopt;
                                 stage("loading", 0.2f);
                                 model_failure = true;
-                                auto loaded = prepared_weights ? Sam2::load(*prepared_weights, Device::CUDA, DataType::Float32)
-                                                               : Sam2::load(weights, Device::CUDA, DataType::Float32);
+                                auto loaded = prepared_weights ? Sam2::load(*prepared_weights, Device::CUDA, DataType::Float16)
+                                                               : Sam2::load(weights, Device::CUDA, DataType::Float16);
                                 if (!loaded)
                                     throw std::runtime_error(std::string(loaded.error().user_message()));
                                 model.emplace(std::move(*loaded));
-                                model->set_encoder_dtype(DataType::Float16);
                                 model_key = w.input.weights;
                                 model_failure = false;
                             }

@@ -226,6 +226,7 @@ namespace lfs::slam {
             CaptureMaskRangeRequest request) const;
 
     private:
+        friend class CaptureMaskRangeJob;
         struct Impl;
         explicit CaptureSource(std::unique_ptr<Impl> impl);
         std::unique_ptr<Impl> impl_;

@@ -1578,3 +1578,135 @@ TEST_F(NnOpsTest, PhotoBfloat16Rounding) {
     }
     EXPECT_EQ(host_f32(nn::round_bfloat16(upload(values, {values.size()}, DataType::Float32))), expected);
 }
+
+TEST_F(NnOpsTest, FlashAttentionD256Parity) {
+    using namespace lfs::core;
+    struct Shape {
+        int b, h, nq, nk;
+    };
+    const std::array<Shape, 3> shapes{{
+        {1, 1, 37, 131},
+        {2, 2, 65, 259},
+        {1, 1, 128, 193},
+    }};
+    for (const auto& s : shapes) {
+        SCOPED_TRACE(std::to_string(s.nq) + "x" + std::to_string(s.nk));
+        constexpr int d = 256;
+        auto q = upload(photo_values(size_t(s.b) * s.h * s.nq * d, 0, 2, -1),
+                        {size_t(s.b), size_t(s.h), size_t(s.nq), d}, DataType::Float16);
+        auto k = upload(photo_values(size_t(s.b) * s.h * s.nk * d, 191, 2, -1),
+                        {size_t(s.b), size_t(s.h), size_t(s.nk), d}, DataType::Float16);
+        auto v = upload(photo_values(size_t(s.b) * s.h * s.nk * d, 613, 2, -1),
+                        {size_t(s.b), size_t(s.h), size_t(s.nk), d}, DataType::Float16);
+        const auto expected = cpu_attention(host_f32(q), host_f32(k), host_f32(v), s.b, s.h, s.nq, s.nk, d);
+        EXPECT_TRUE(all_close(host_f32(nn::attention(q, k, v)), expected, 2e-3f, 2e-3f));
+    }
+}
+
+TEST_F(NnOpsTest, FlashAttentionShortWindowAndQ16Parity) {
+    using namespace lfs::core;
+    struct Shape {
+        int b, h, nq, nk, d;
+    };
+    const std::array<Shape, 6> shapes{{
+        {32, 2, 4, 17, 64},
+        {32, 2, 16, 64, 64},
+        {32, 2, 16, 49, 56},
+        {4, 2, 49, 49, 32},
+        {2, 3, 64, 131, 64},
+        {2, 2, 33, 65, 56},
+    }};
+    for (const auto& s : shapes) {
+        SCOPED_TRACE(std::to_string(s.nq) + "x" + std::to_string(s.nk) + "xd" + std::to_string(s.d));
+        auto q = upload(photo_values(size_t(s.b) * s.h * s.nq * s.d, 11, 2, -1),
+                        {size_t(s.b), size_t(s.h), size_t(s.nq), size_t(s.d)}, DataType::Float16);
+        auto k = upload(photo_values(size_t(s.b) * s.h * s.nk * s.d, 211, 2, -1),
+                        {size_t(s.b), size_t(s.h), size_t(s.nk), size_t(s.d)}, DataType::Float16);
+        auto v = upload(photo_values(size_t(s.b) * s.h * s.nk * s.d, 503, 2, -1),
+                        {size_t(s.b), size_t(s.h), size_t(s.nk), size_t(s.d)}, DataType::Float16);
+        const auto expected = cpu_attention(host_f32(q), host_f32(k), host_f32(v), s.b, s.h, s.nq, s.nk, s.d);
+        EXPECT_TRUE(all_close(host_f32(nn::attention(q, k, v)), expected, 2e-3f, 2e-3f));
+    }
+}
+
+TEST_F(NnOpsTest, FusedLayerNorm2dMultiChannelAndHalf) {
+    using namespace lfs::core;
+    constexpr int n = 2, h = 7, w = 9;
+    for (const int c : {4, 16, 32, 64, 256}) {
+        for (const auto dtype : {DataType::Float32, DataType::Float16}) {
+            SCOPED_TRACE(std::to_string(c) + ":" + std::to_string(int(dtype)));
+            auto X = upload(photo_values(size_t(n) * c * h * w, 7, 2, -1),
+                            {size_t(n), size_t(c), size_t(h), size_t(w)}, dtype);
+            auto W = upload(photo_values(size_t(c), 101, 1.5f, 0.25f), {size_t(c)}, dtype);
+            auto B = upload(photo_values(size_t(c), 307, 1.0f, -0.5f), {size_t(c)}, dtype);
+            const auto x = host_f32(X);
+            const auto wt = host_f32(W);
+            const auto bs = host_f32(B);
+            std::vector<float> yref(x.size());
+            const int spatial = h * w;
+            for (int bi = 0; bi < n; ++bi) {
+                for (int s = 0; s < spatial; ++s) {
+                    float mean = 0.0f;
+                    for (int ch = 0; ch < c; ++ch)
+                        mean += x[(size_t(bi) * c + ch) * spatial + s];
+                    mean /= float(c);
+                    float var = 0.0f;
+                    for (int ch = 0; ch < c; ++ch) {
+                        const float diff = x[(size_t(bi) * c + ch) * spatial + s] - mean;
+                        var += diff * diff;
+                    }
+                    var /= float(c);
+                    const float inv = 1.0f / std::sqrt(var + 1e-6f);
+                    for (int ch = 0; ch < c; ++ch) {
+                        const size_t idx = (size_t(bi) * c + ch) * spatial + s;
+                        yref[idx] = (x[idx] - mean) * inv * wt[size_t(ch)] + bs[size_t(ch)];
+                    }
+                }
+            }
+            const float tol = dtype == DataType::Float16 ? 4e-3f : 1e-5f;
+            EXPECT_TRUE(all_close(host_f32(nn::layer_norm_2d(X, W, B, 1e-6f)), yref, tol, tol));
+        }
+    }
+}
+
+TEST_F(NnOpsTest, DepthwiseConv2dFloat16Parity) {
+    using namespace lfs::core;
+    constexpr int n = 1, c = 16, h = 11, w = 13, kh = 7, kw = 7;
+    auto input = upload(photo_values(n * c * h * w, 13, 2, -1), {n, c, h, w}, DataType::Float16);
+    auto weight = upload(photo_values(c * kh * kw, 197, 0.5f, -0.25f), {c, 1, kh, kw}, DataType::Float16);
+    auto bias = upload(photo_values(c, 409, 0.5f, -0.25f), {c}, DataType::Float16);
+    nn::Conv2dParams params;
+    params.groups = c;
+    params.pad_h = params.pad_w = 3;
+    const auto xv = host_f32(input);
+    const auto wv = host_f32(weight);
+    const auto bv = host_f32(bias);
+    const auto expected = cpu_conv2d(xv, wv, &bv, n, c, h, w, c, kh, kw, 1, 1, 3, 3, 1, 1, c, 0);
+    EXPECT_TRUE(all_close(host_f32(nn::conv2d(input, weight, &bias, params)), expected, 5e-3f, 5e-3f));
+}
+
+TEST_F(NnOpsTest, BoolMaskToU8Parity) {
+    using namespace lfs::core;
+    constexpr size_t n = 1031;
+    std::vector<uint8_t> obj_b(n), cir_b(n);
+    for (size_t i = 0; i < n; ++i) {
+        obj_b[i] = (i * 7 + 3) % 5 < 2 ? 1 : 0;
+        cir_b[i] = (i * 11 + 1) % 3 != 0 ? 1 : 0;
+    }
+    auto obj = Tensor::empty({n}, Device::CPU, DataType::Bool);
+    auto cir = Tensor::empty({n}, Device::CPU, DataType::Bool);
+    std::memcpy(obj.data_ptr(), obj_b.data(), n);
+    std::memcpy(cir.data_ptr(), cir_b.data(), n);
+    auto obj_gpu = obj.to(Device::CUDA);
+    auto cir_gpu = cir.to(Device::CUDA);
+    for (const bool keep_subject : {false, true}) {
+        const auto got = nn::bool_mask_to_u8(obj_gpu, cir_gpu, keep_subject).to(Device::CPU).contiguous();
+        ASSERT_EQ(got.dtype(), DataType::UInt8);
+        ASSERT_EQ(got.numel(), n);
+        const auto* p = got.ptr<uint8_t>();
+        for (size_t i = 0; i < n; ++i) {
+            const bool want = (keep_subject ? (obj_b[i] != 0) : (obj_b[i] == 0)) && (cir_b[i] != 0);
+            ASSERT_EQ(p[i], want ? 255u : 0u) << "i=" << i << " keep=" << keep_subject;
+        }
+    }
+}

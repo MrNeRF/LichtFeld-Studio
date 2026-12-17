@@ -165,3 +165,111 @@ TEST(Sam2Predict, MasksDoNotDependOnEarlierPrompts) {
         EXPECT_LE(maximum_error, 1e-3f);
     }
 }
+
+TEST(Sam2VideoParity, Float16MatchesFloat32AcrossMultiFrameTrackingAndKeepsArenaCompact) {
+    ::testing::Test::RecordProperty(
+        "catches",
+        "Float16 video memory attention/encoder/decoder or d=256 FlashAttention drifting from Float32 masks or inflating activation arena VRAM");
+    const auto weights = [] {
+        if (const char* env = std::getenv("LFS_SAM2_VIDEO_WEIGHTS"); env && env[0])
+            return std::filesystem::path(env);
+        const char* home = std::getenv("HOME");
+        return home ? std::filesystem::path(home) / ".lichtfeld/onnx/sam2.1-hiera-base-plus-video-v2.lfw"
+                    : std::filesystem::path{};
+    }();
+    if (weights.empty() || !std::filesystem::is_regular_file(weights))
+        GTEST_SKIP() << "SAM2 video weights absent: " << weights;
+
+    TestStream stream;
+    CUDAStreamGuard guard(stream.value);
+
+    auto [pixels, width, height, channels] = load_image(photo);
+    ASSERT_EQ(channels, 3);
+    auto base_cpu = Tensor::empty({size_t(height), size_t(width), 3}, Device::CPU, DataType::UInt8);
+    std::memcpy(base_cpu.data_ptr(), pixels, base_cpu.bytes());
+    free_image(pixels);
+    const auto* base_ptr = base_cpu.ptr<uint8_t>();
+
+    // Build a 10-frame translating sequence so the 7-slot temporal memory bank saturates.
+    constexpr int kFrames = 10;
+    std::vector<Tensor> frames;
+    frames.reserve(kFrames);
+    for (int f = 0; f < kFrames; ++f) {
+        auto frame_cpu = Tensor::empty({size_t(height), size_t(width), 3}, Device::CPU, DataType::UInt8);
+        auto* dst = frame_cpu.ptr<uint8_t>();
+        const int shift = f * 3;
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                const int sx = (x + shift) % width;
+                const size_t di = (size_t(y) * width + x) * 3;
+                const size_t si = (size_t(y) * width + sx) * 3;
+                dst[di + 0] = base_ptr[si + 0];
+                dst[di + 1] = base_ptr[si + 1];
+                dst[di + 2] = base_ptr[si + 2];
+            }
+        }
+        frames.push_back(frame_cpu.to(Device::CUDA, stream.value)
+                             .to(DataType::Float32)
+                             .div(255.0f)
+                             .permute({2, 0, 1})
+                             .contiguous()
+                             .unsqueeze(0));
+    }
+
+    auto ref_model = nn::models::Sam2::load(weights, Device::CUDA, DataType::Float32);
+    ASSERT_TRUE(ref_model.has_value());
+    ref_model->set_encoder_dtype(DataType::Float16);
+
+    auto fp16_model = nn::models::Sam2::load(weights, Device::CUDA, DataType::Float16);
+    ASSERT_TRUE(fp16_model.has_value());
+    EXPECT_LT(fp16_model->weights_bytes(), ref_model->weights_bytes());
+
+    // Obtain a realistic binary seed on frame 0 from the reference model.
+    ASSERT_TRUE(ref_model->set_image(frames[0]).has_value());
+    const auto seed_pred = ref_model->predict({{0.5f * float(width), 0.55f * float(height), 1}}, std::nullopt, false);
+    ASSERT_TRUE(seed_pred.has_value());
+    const auto seed_mask = seed_pred->masks.gt(0).to(DataType::Float32).unsqueeze(0).contiguous();
+
+    ASSERT_TRUE(ref_model->set_video_image(frames[0]).has_value());
+    ASSERT_TRUE(ref_model->seed_video(seed_mask, 0, kFrames, false).has_value());
+    ASSERT_TRUE(fp16_model->set_video_image(frames[0]).has_value());
+    ASSERT_TRUE(fp16_model->seed_video(seed_mask, 0, kFrames, false).has_value());
+
+    for (int f = 1; f < kFrames; ++f) {
+        SCOPED_TRACE("frame=" + std::to_string(f));
+        ASSERT_TRUE(ref_model->set_video_image(frames[size_t(f)]).has_value());
+        auto ref_res = ref_model->track_video(f);
+        ASSERT_TRUE(ref_res.has_value());
+
+        ASSERT_TRUE(fp16_model->set_video_image(frames[size_t(f)]).has_value());
+        auto fp16_res = fp16_model->track_video(f);
+        ASSERT_TRUE(fp16_res.has_value());
+
+        ASSERT_TRUE(fp16_res->iou_value.has_value());
+        ASSERT_TRUE(fp16_res->object_score_value.has_value());
+        EXPECT_NEAR(*fp16_res->iou_value, fp16_res->iou.to(DataType::Float32).item<float>(), 1e-5f);
+        EXPECT_NEAR(*fp16_res->object_score_value, fp16_res->object_score_logits.to(DataType::Float32).item<float>(), 1e-5f);
+
+        const float ref_iou = ref_res->iou.to(DataType::Float32).item<float>();
+        const float ref_obj = ref_res->object_score_logits.to(DataType::Float32).item<float>();
+        EXPECT_NEAR(*fp16_res->iou_value, ref_iou, 0.01f);
+        EXPECT_NEAR(*fp16_res->object_score_value, ref_obj, 0.15f);
+
+        const auto ref_m = ref_res->masks.to(Device::CPU).contiguous().to_vector();
+        const auto fp16_m = fp16_res->masks.to(Device::CPU).contiguous().to_vector();
+        ASSERT_EQ(ref_m.size(), fp16_m.size());
+        size_t inter = 0, uni = 0;
+        for (size_t i = 0; i < ref_m.size(); ++i) {
+            const bool a = ref_m[i] > 0.0f;
+            const bool b = fp16_m[i] > 0.0f;
+            inter += (a && b);
+            uni += (a || b);
+        }
+        const double mask_iou = uni > 0 ? double(inter) / double(uni) : 1.0;
+        EXPECT_GE(mask_iou, 0.995);
+    }
+
+    constexpr size_t kMaxCompactArenaBytes = size_t(300) << 20;
+    EXPECT_LE(fp16_model->arena_bytes(), kMaxCompactArenaBytes);
+    EXPECT_LE(ref_model->arena_bytes(), kMaxCompactArenaBytes);
+}

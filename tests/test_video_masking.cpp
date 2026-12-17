@@ -414,3 +414,83 @@ TEST(VideoMaskingGeometry, FisheyeCenterRoundTripAndRealImageSampling) {
     EXPECT_LT(restored[0], 0);
     EXPECT_GE(restored[size_t(height * 0.55f) * width + size_t(width * 0.7f)], 0);
 }
+
+TEST(VideoMaskingPipeline, DirectFrameLoaderMatchesFileBackedMasking) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA device unavailable";
+    const auto weights = ensure_sam2_weights(false);
+    if (!weights)
+        GTEST_SKIP() << "SAM2.1 weights are not cached";
+
+    Stream stream;
+    const core::CUDAStreamGuard guard(stream.value);
+    auto model = core::nn::models::Sam2::load(*weights, core::Device::CUDA, core::DataType::Float16);
+    ASSERT_TRUE(model);
+
+    auto [pixels, width, height, channels] = core::load_image(photo);
+    ASSERT_EQ(channels, 3);
+    auto cpu_hwc = core::Tensor::empty({size_t(height), size_t(width), 3}, core::Device::CPU, core::DataType::UInt8);
+    std::memcpy(cpu_hwc.data_ptr(), pixels, cpu_hwc.bytes());
+    core::free_image(pixels);
+
+    OutputDirectory output;
+    const std::vector<VideoMaskFrame> disk_frames{frame(output.path, 0), frame(output.path, 1), frame(output.path, 2)};
+    std::vector<VideoMaskFrame> mem_frames = disk_frames;
+    for (auto& f : mem_frames)
+        f.image_path.clear();
+
+    auto run = [&](std::span<const VideoMaskFrame> seq, bool use_loader) {
+        VideoMaskOptions opts;
+        opts.profile = VideoMaskProfile::Subject;
+        opts.direction = VideoMaskDirection::Forward;
+        opts.keep_subject = true;
+        opts.dilation_radius = 0;
+        opts.prompt.emplace();
+        opts.prompt->frame = 0;
+        std::vector<float> seed(64 * 64, 0.0f);
+        for (size_t y = 16; y < 48; ++y)
+            for (size_t x = 16; x < 48; ++x)
+                seed[y * 64 + x] = 1.0f;
+        opts.prompt->mask = core::Tensor::from_vector(seed, {1, 1, 64, 64}, core::Device::CPU);
+        if (use_loader) {
+            opts.load_frame = [&](size_t, cudaStream_t s) {
+                auto gpu = cpu_hwc.to(core::Device::CUDA, s)
+                               .to(core::DataType::Float32)
+                               .div(255.0f)
+                               .permute({2, 0, 1})
+                               .contiguous();
+                gpu.set_stream(s);
+                return gpu;
+            };
+        }
+        std::mutex mu;
+        std::map<size_t, std::vector<uint8_t>> masks;
+        opts.mask_ready = [&](size_t idx, const core::Tensor& mask, float, bool) {
+            std::lock_guard lock(mu);
+            const auto* p = mask.ptr<uint8_t>();
+            masks[idx].assign(p, p + mask.numel());
+        };
+        const auto res = mask_video_sequence(seq, {}, opts, stream.value, &*model);
+        EXPECT_TRUE(res.has_value()) << (res ? std::string{} : std::string(res.error().user_message()));
+        model->reset_video();
+        return masks;
+    };
+
+    const auto disk_masks = run(disk_frames, false);
+    const auto mem_masks = run(mem_frames, true);
+    ASSERT_EQ(disk_masks.size(), 3u);
+    ASSERT_EQ(mem_masks.size(), 3u);
+    for (size_t i = 0; i < 3; ++i) {
+        ASSERT_EQ(disk_masks.at(i).size(), mem_masks.at(i).size());
+        size_t inter = 0, uni = 0;
+        for (size_t k = 0; k < disk_masks.at(i).size(); ++k) {
+            const bool a = disk_masks.at(i)[k] > 0;
+            const bool b = mem_masks.at(i)[k] > 0;
+            inter += (a && b);
+            uni += (a || b);
+        }
+        const double iou = uni > 0 ? double(inter) / double(uni) : 1.0;
+        EXPECT_GE(iou, 0.999) << "frame=" << i;
+    }
+}

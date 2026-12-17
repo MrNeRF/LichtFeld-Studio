@@ -14,8 +14,12 @@
 
 #include <core/image_io.hpp>
 #include <core/native_fs.hpp>
+#include <cuda_runtime.h>
+#include <io/video/video_encoder.hpp>
+#include <preprocessing/preprocess.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -549,6 +553,192 @@ namespace {
         EXPECT_EQ(rim_px, paint_px);
         EXPECT_GT(circle_px[0], 140u);
         EXPECT_LT(circle_px[1], 90u);
+    }
+
+    TEST(CaptureMaskSlamTest, CaptureMaskRangeJobStreamsVideoSequentiallyInMemory) {
+        int devices = 0;
+        if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+            GTEST_SKIP() << "CUDA device unavailable";
+        const auto weights = lfs::preprocessing::ensure_sam2_weights(false);
+        if (!weights)
+            GTEST_SKIP() << "SAM2.1 weights are not cached";
+
+        const lfs::test::licht::TemporaryDirectory dir("lfs-capture-mask-video");
+        const auto mp4_path = dir.path / "synthetic.mp4";
+        const auto cache_dir = dir.path / "cache";
+
+        const auto photo = std::filesystem::path(__FILE__).parent_path() / "data/nn/lpips_crop_a.png";
+        auto [pixels, w, h, c] = lfs::core::load_image(photo);
+        ASSERT_EQ(c, 3);
+        const int vw = (w / 2) * 2;
+        const int vh = (h / 2) * 2;
+        std::vector<float> base_rgb(size_t(vw) * vh * 3);
+        for (int y = 0; y < vh; ++y)
+            for (int x = 0; x < vw; ++x)
+                for (int ch = 0; ch < 3; ++ch)
+                    base_rgb[(size_t(y) * vw + x) * 3 + ch] = pixels[(size_t(y) * w + x) * c + ch] / 255.0f;
+        lfs::core::free_image(pixels);
+
+        constexpr int kNumFrames = 24;
+        lfs::io::video::VideoExportOptions enc_opts;
+        enc_opts.preset = lfs::io::video::VideoPreset::CUSTOM;
+        enc_opts.width = vw;
+        enc_opts.height = vh;
+        enc_opts.framerate = 30;
+        lfs::io::video::VideoEncoder encoder;
+        ASSERT_TRUE(encoder.open(mp4_path, enc_opts).has_value());
+        std::vector<float> shifted(base_rgb.size());
+        for (int f = 0; f < kNumFrames; ++f) {
+            const int dx = f * 2;
+            for (int y = 0; y < vh; ++y) {
+                for (int x = 0; x < vw; ++x) {
+                    const int sx = (x + dx) % vw;
+                    for (int ch = 0; ch < 3; ++ch)
+                        shifted[(size_t(y) * vw + x) * 3 + ch] = base_rgb[(size_t(y) * vw + sx) * 3 + ch];
+                }
+            }
+            const auto gpu_frame = lfs::core::Tensor::from_vector(
+                                       shifted, {size_t(vh), size_t(vw), 3}, lfs::core::Device::CPU)
+                                       .to(lfs::core::Device::CUDA);
+            const auto ok = encoder.writeFrameGpu(gpu_frame.ptr<float>(), vw, vh, gpu_frame.stream());
+            ASSERT_TRUE(ok.has_value()) << ok.error();
+        }
+        ASSERT_TRUE(encoder.close().has_value());
+
+        const auto source = CaptureSource::open(mp4_path);
+        ASSERT_EQ(source->kind(), CaptureSourceKind::Video);
+        ASSERT_GE(source->frameCount(0), size_t(kNumFrames));
+
+        lfs::io::CaptureRange range;
+        range.in_time = 0.0;
+        range.out_time = source->duration();
+        range.density = lfs::io::CaptureDensityMode::All;
+
+        CaptureMaskRangeRequest req;
+        req.lens = 0;
+        req.seed_source_frame = 0;
+        req.cache_dir = cache_dir;
+        req.keep_subject = true;
+        req.dilation_radius = 0;
+        req.reviewed_border_offset = 0;
+        req.direction = lfs::preprocessing::VideoMaskDirection::Forward;
+        req.apply_lens_circle = false;
+        std::vector<float> seed_vec(64 * 64, 0.0f);
+        for (size_t y = 16; y < 48; ++y)
+            for (size_t x = 16; x < 48; ++x)
+                seed_vec[y * 64 + x] = 1.0f;
+        req.seed_mask = lfs::core::Tensor::from_vector(seed_vec, {1, 1, 64, 64}, lfs::core::Device::CPU);
+
+        const auto job = source->maskRange(range, req);
+        job->wait();
+        const auto st = job->status();
+        ASSERT_TRUE(st.done);
+        EXPECT_TRUE(st.error.empty()) << st.error;
+        EXPECT_FALSE(st.cancelled);
+        const auto paths = job->allMaskPaths();
+        const auto previews = job->allPreviewMasks();
+        EXPECT_GE(paths.size(), 16u);
+        EXPECT_EQ(paths.size(), previews.size());
+        for (const auto& [idx, mask_path] : paths) {
+            EXPECT_TRUE(lfs::core::native_fs::is_regular_file(mask_path)) << "frame=" << idx;
+        }
+    }
+
+    TEST(CaptureMaskSlamTest, DISABLED_CaptureVideoStagingAndMaskProfile) {
+        int devices = 0;
+        if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+            GTEST_SKIP() << "CUDA device unavailable";
+        const auto weights = lfs::preprocessing::ensure_sam2_weights(false);
+        if (!weights)
+            GTEST_SKIP() << "SAM2.1 weights are not cached";
+
+        const lfs::test::licht::TemporaryDirectory dir("lfs-capture-mask-bench");
+        const auto mp4_path = dir.path / "hd60.mp4";
+        const auto old_stage_dir = dir.path / "old_stage";
+        const auto cache_dir = dir.path / "cache";
+        lfs::core::native_fs::create_directories(old_stage_dir);
+
+        constexpr int vw = 1920;
+        constexpr int vh = 1080;
+        constexpr int kNumFrames = 60;
+        std::vector<float> frame_rgb(size_t(vw) * vh * 3);
+        lfs::io::video::VideoExportOptions enc_opts;
+        enc_opts.preset = lfs::io::video::VideoPreset::CUSTOM;
+        enc_opts.width = vw;
+        enc_opts.height = vh;
+        enc_opts.framerate = 30;
+        lfs::io::video::VideoEncoder encoder;
+        ASSERT_TRUE(encoder.open(mp4_path, enc_opts).has_value());
+        for (int f = 0; f < kNumFrames; ++f) {
+            const int cx = 640 + f * 10;
+            const int cy = 540;
+            for (int y = 0; y < vh; ++y) {
+                for (int x = 0; x < vw; ++x) {
+                    const bool fg = (x - cx) * (x - cx) + (y - cy) * (y - cy) < 160 * 160;
+                    const size_t idx = (size_t(y) * vw + x) * 3;
+                    frame_rgb[idx + 0] = fg ? 0.85f : 0.15f + 0.3f * float(x) / float(vw);
+                    frame_rgb[idx + 1] = fg ? 0.25f : 0.20f + 0.3f * float(y) / float(vh);
+                    frame_rgb[idx + 2] = fg ? 0.20f : 0.35f;
+                }
+            }
+            const auto gpu_frame =
+                lfs::core::Tensor::from_vector(frame_rgb, {size_t(vh), size_t(vw), 3}, lfs::core::Device::CPU)
+                    .to(lfs::core::Device::CUDA);
+            ASSERT_TRUE(encoder.writeFrameGpu(gpu_frame.ptr<float>(), vw, vh, gpu_frame.stream()).has_value());
+        }
+        ASSERT_TRUE(encoder.close().has_value());
+
+        const auto source = CaptureSource::open(mp4_path);
+        ASSERT_EQ(source->kind(), CaptureSourceKind::Video);
+        const size_t n = std::min<size_t>(kNumFrames, source->frameCount(0));
+        ASSERT_GE(n, 30u);
+
+        // Baseline staging: per-frame random seek readPreview + JPEG disk write.
+        const auto t_old0 = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < n; ++i) {
+            const auto prev = source->readPreview(0, i, 1024);
+            ASSERT_TRUE(prev.is_valid()) << "frame=" << i;
+            lfs::core::save_image_u8(old_stage_dir / ("f_" + std::to_string(i) + ".jpg"), prev, 95);
+        }
+        const double old_stage_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_old0).count();
+
+        // Accelerated end-to-end CaptureMaskRangeJob (sequential in-memory decode + FP16 SAM2 + PNG output).
+        lfs::io::CaptureRange range;
+        range.in_time = 0.0;
+        range.out_time = source->duration();
+        range.density = lfs::io::CaptureDensityMode::All;
+
+        CaptureMaskRangeRequest req;
+        req.lens = 0;
+        req.seed_source_frame = 0;
+        req.cache_dir = cache_dir;
+        req.keep_subject = true;
+        req.dilation_radius = 0;
+        req.reviewed_border_offset = 0;
+        req.direction = lfs::preprocessing::VideoMaskDirection::Forward;
+        req.apply_lens_circle = false;
+        std::vector<float> seed_vec(64 * 64, 0.0f);
+        for (int y = 0; y < 64; ++y)
+            for (int x = 0; x < 64; ++x)
+                if ((x - 21) * (x - 21) + (y - 32) * (y - 32) <= 9 * 9)
+                    seed_vec[size_t(y) * 64 + size_t(x)] = 1.0f;
+        req.seed_mask = lfs::core::Tensor::from_vector(seed_vec, {1, 1, 64, 64}, lfs::core::Device::CPU);
+
+        const auto t_new0 = std::chrono::steady_clock::now();
+        const auto job = source->maskRange(range, req);
+        job->wait();
+        const double new_e2e_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_new0).count();
+        const auto st = job->status();
+        ASSERT_TRUE(st.done);
+        ASSERT_TRUE(st.error.empty()) << st.error;
+
+        std::printf("\n=== Capture 1080p MP4 Mask Profile (%zu frames) ===\n", n);
+        std::printf("legacy_staging_only (readPreview+JPEG): %.1f ms (%.2f ms/frame)\n",
+                    old_stage_ms, old_stage_ms / double(n));
+        std::printf("new_end_to_end (seq_decode+inmem+FP16_SAM2+PNG): %.1f ms (%.2f ms/frame, masks=%zu)\n",
+                    new_e2e_ms, new_e2e_ms / double(n), job->allMaskPaths().size());
     }
 
 } // namespace

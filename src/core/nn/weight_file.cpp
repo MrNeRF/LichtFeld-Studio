@@ -4,6 +4,7 @@
 #include "core/nn/weight_file.hpp"
 
 #include "core/cuda_error.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
 
 #include <cstring>
 #include <format>
@@ -91,7 +92,7 @@ namespace lfs::core::nn {
             out.emplace(name, std::move(*tensor));
         }
         if (device == Device::CUDA) {
-            LFS_CUDA_CHECK(cudaDeviceSynchronize());
+            LFS_CUDA_CHECK(cudaStreamSynchronize(getCurrentCUDAStream()));
         }
         return out;
     }
