@@ -19,19 +19,29 @@ ENGINE_CIRCLE_FRAC = 0.455
 def bind_mask_tools(model, state, *, available=lambda: True) -> None:
     for name, key in (
         ("find_people", "capture.find_people"),
+        ("find_people_hint", "capture.find_people_hint"),
         ("apply_people", "image_preview.sam_approve"),
         ("cancel_people", "common.cancel"),
         ("set_tool_sam", "capture.tool_sam_click"),
+        ("set_tool_sam_hint", "capture.tool_sam_click_hint"),
         ("set_tool_box", "capture.tool_box"),
+        ("set_tool_box_hint", "capture.tool_box_hint"),
         ("set_tool_paint", "capture.mask_brush"),
+        ("set_tool_paint_hint", "capture.mask_brush_hint"),
         ("set_tool_erase", "capture.mask_erase"),
+        ("set_tool_erase_hint", "capture.mask_erase_hint"),
         ("apply_mask_range", "capture.mask_apply_range"),
         ("cancel_mask_range", "capture.mask_cancel_range"),
         ("remove_mask_box", "capture.remove_box"),
         ("clear_sam", "capture.btn_clear_sam"),
+        ("clear_sam_hint", "capture.clear_sam_hint"),
         ("clear_paint", "capture.btn_clear"),
+        ("clear_paint_hint", "capture.clear_paint_hint"),
         ("toggle_overlay", "capture.mask_overlay"),
+        ("toggle_overlay_hint", "capture.mask_overlay_hint"),
+        ("circle_help", "capture.mask_lens_circle_hint"),
         ("rim_help", "capture.mask_rim_hint"),
+        ("sam2_help", "capture.mask_sam2_hint"),
     ):
         model.bind_func(name + "_label", lambda key=key: lf.ui.tr(key))
     model.bind_func("show_mask_tools", lambda: available() and state().stage == 3 and state().timeline_mode == "mask")
@@ -59,7 +69,7 @@ def bind_mask_tools(model, state, *, available=lambda: True) -> None:
     model.bind_func("brush_tool_label", lambda: lf.ui.tr(
         "capture.mask_erase" if state().mask_tool == "erase" else "capture.mask_brush"))
     model.bind_func("apply_mask_range_hint", lambda: lf.ui.tr(
-        "capture.mask_apply_range" if state().has_sam_edit() else "capture.err_need_sam_seed"))
+        "capture.mask_apply_range_hint" if state().has_sam_edit() else "capture.err_need_sam_seed"))
     for tool in ("sam", "box", "paint", "erase"):
         model.bind_func("tool_" + tool, lambda tool=tool: not state().mask_edit_locked() and state().mask_tool == tool)
         model.bind_event(f"set_tool_{tool}", lambda *_args, tool=tool: state().set_mask_tool(tool))

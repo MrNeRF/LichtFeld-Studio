@@ -24,6 +24,7 @@
 .cs-panorama { background-color: @{background}; }
 
 .capture-brush-cursor { border-color: @{primary}; }
+.capture-brush-cursor.is-erasing { border-color: @{error}; }
 
 .capture-mask-tools .btn.is-selected { color: @{text}; background-color: @{blend(surface,primary,button.tint_active)}; border-color: @{primary}; }
 .capture-mask-status { color: @{text_dim}; }

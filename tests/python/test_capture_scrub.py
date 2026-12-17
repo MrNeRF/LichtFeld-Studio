@@ -1062,3 +1062,124 @@ def test_capture_timeline_readability_per_lens_rev_and_step5_live_frustums(captu
     ctrl._apply_proposed_cameras_to_viewport(None)
     assert synced[-1] == (ctrl.session, None)
     assert abs(settings.camera_frustum_scale - 0.40) < 1e-6
+
+
+def test_capture_brush_modifier_keys_and_cursor_state(capture_timeline):
+    package = ModuleType("_capture_brush_mod_test")
+    package.__path__ = [str(Path(__file__).resolve().parents[2] / "src/python/lfs_plugins")]
+    stamped = []
+    undo_labels = []
+    fake_lf = SimpleNamespace(
+        ui=SimpleNamespace(request_redraw=lambda: None, tr=lambda key: key),
+        undo=SimpleNamespace(push=lambda label, *_a, **_kw: undo_labels.append(label)),
+    )
+    with patch.dict(sys.modules, {package.__name__: package, "lichtfeld": fake_lf}):
+        ctrl_mod = importlib.import_module(f"{package.__name__}.capture.controller")
+
+    studio = ctrl_mod.CaptureController.__new__(ctrl_mod.CaptureController)
+    studio._reset_people_masking()
+    studio.loading = False
+    studio.source = object()
+    studio.slam_phase = "ready"
+    studio.stage = 3
+    studio.timeline_mode = "mask"
+    studio.frame = 0
+    studio.displayed = (0, object(), None)
+    studio.clips = []
+    studio.mask_tool = "paint"
+    studio.paint_scope = "frame"
+    studio.static_paint = [None, None]
+    studio.clip_paint = {}
+    studio.frame_add = {}
+    studio.frame_erase = {}
+    studio.paint_rev = [0, 0]
+    studio.brush_cursor = None
+    studio.brush_erase_override = None
+    studio.hold_ref = False
+    studio._stroke = None
+    studio._stroke_erase = False
+    studio._stroke_history = None
+    studio._mask_edit_identity = object()
+    studio._active_range_job = None
+    studio.timeline_handle = SimpleNamespace(request_update=Mock())
+    studio.mask_frame_is_kept = lambda _f: True
+    studio._stamp = lambda lens, p0, p1, *, erase=None: stamped.append((lens, p0, p1, erase))
+    studio._update_coverage = Mock()
+    studio.touch = Mock()
+    studio.lanes_rev = 0
+    studio.wells_rev = 0
+
+    def make_event(*, button="0", ctrl=False, shift=False):
+        return SimpleNamespace(
+            get_parameter=lambda key, default="0": button if key == "button" else default,
+            get_bool_parameter=lambda key, default=False: (
+                ctrl if key == "ctrl_key" else shift if key == "shift_key" else default
+            ),
+        )
+
+    capture_timeline.controller_mod.get = lambda: studio
+    panel = capture_timeline.CaptureTimelinePanel()
+    panel._well_norm = Mock(return_value=(0.25, 0.5))
+
+    # Ctrl+drag while in Brush tool erases and records an erase undo label.
+    panel._on_well_down(0, make_event(ctrl=True))
+    panel._well_norm.return_value = (0.5, 0.5)
+    panel._on_move(make_event(ctrl=True))
+    panel._on_up(make_event(ctrl=False))
+    assert stamped == [(0, (0.25, 0.5), (0.25, 0.5), True), (0, (0.25, 0.5), (0.5, 0.5), True)]
+    assert undo_labels[-1] == "capture.mask_erase"
+
+    # Shift+drag while in Erase tool adds and records a brush undo label.
+    stamped.clear()
+    studio.mask_tool = "erase"
+    panel._well_norm.return_value = (0.2, 0.2)
+    panel._on_well_down(0, make_event(shift=True))
+    panel._on_up(make_event(shift=False))
+    assert stamped == [(0, (0.2, 0.2), (0.2, 0.2), False)]
+    assert undo_labels[-1] == "capture.mask_brush"
+
+    # Ctrl takes precedence over Shift (matching viewport selection convention).
+    stamped.clear()
+    studio.mask_tool = "paint"
+    panel._on_well_down(0, make_event(ctrl=True, shift=True))
+    panel._on_up(make_event())
+    assert stamped == [(0, (0.2, 0.2), (0.2, 0.2), True)]
+
+    # Hover + key modifiers drive effective_brush_erase() and cursor .is-erasing class.
+    studio.mask_tool = "paint"
+    panel._on_well_hover(0, make_event(ctrl=True))
+    assert studio.effective_brush_erase() is True
+    studio.on_rml_keyup(make_event(ctrl=False, shift=False))
+    assert studio.effective_brush_erase() is False
+    studio.mask_tool = "erase"
+    assert studio.effective_brush_erase() is True
+    panel._on_well_hover(0, make_event(shift=True))
+    assert studio.effective_brush_erase() is False
+
+
+def test_unchecking_sam2_preset_cancels_active_range_tracking():
+    package = ModuleType("_capture_sam2_toggle_test")
+    package.__path__ = [str(Path(__file__).resolve().parents[2] / "src/python/lfs_plugins")]
+    fake_lf = SimpleNamespace(ui=SimpleNamespace(request_redraw=lambda: None, tr=lambda key: key))
+    with patch.dict(sys.modules, {package.__name__: package, "lichtfeld": fake_lf}):
+        ctrl_mod = importlib.import_module(f"{package.__name__}.capture.controller")
+
+    studio = ctrl_mod.CaptureController.__new__(ctrl_mod.CaptureController)
+    studio._reset_people_masking()
+    studio.loading = False
+    studio.frame = 0
+    studio.clips = []
+    studio.mask_presets = {"circle": True, "rim": True, "operator": True}
+    active_job = Mock()
+    studio.mask_range_jobs = {(0, 0): active_job}
+    studio._active_range_job = (0, 0)
+    studio._update_coverage = Mock()
+    studio.wells_rev = 0
+    studio.lanes_rev = 0
+    studio.touch = Mock()
+
+    studio.set_mask_preset("operator", False)
+
+    active_job.cancel.assert_called_once()
+    assert studio._active_range_job is None
+    assert studio.mask_presets["operator"] is False
