@@ -3083,19 +3083,20 @@ TEST(MRNFStrategyTest, DecayScalesByReach) {
     EXPECT_GT(reach_o[2], plain_o[2]);
 }
 
-// At the cap both children shrink the longest and the smallest axis by 0.7, keep the middle one, and take
-// 1 - sqrt(1 - o), so that the two composite back to the parent's opacity; below the cap the split is the
-// ordinary one (long axis halved, 0.85 width, 0.6x opacity).
+// At the cap both children shrink the longest and the smallest axis by 0.7, keep the middle one, and
+// take opacity 1 - sqrt(1 - o) so the two composite back to o; below the cap the split is the ordinary
+// one (0.5 long, 0.85 width, 0.6x opacity).
 TEST(MRNFStrategyTest, SplitAtTheCapConservesTheOpacity) {
     constexpr size_t n = 200;
     const auto raw_of = [](const float alpha) { return std::log(alpha / (1.0f - alpha)); };
+    const float expected_cap_opacity = 1.0f - std::sqrt(0.5f);
     struct Case {
         int cap;
         std::array<float, 3> axes; // the unit parents' log scales after the split (longest first, ties by index)
         float opacity;
     };
     for (const auto& [cap, axes, opacity] :
-         {Case{200, {std::log(0.7f), std::log(0.7f), 0.0f}, 1.0f - std::sqrt(0.5f)},
+         {Case{200, {std::log(0.7f), std::log(0.7f), 0.0f}, expected_cap_opacity},
           Case{1000, {std::log(0.5f), std::log(0.85f), std::log(0.85f)}, 0.3f}}) {
         SCOPED_TRACE(cap);
         auto data = create_mrnf_test_splat_data(static_cast<int>(n), 0);
@@ -3555,7 +3556,7 @@ TEST(MRNFStrategyTest, StopRefineAndFinalIterationPruneSweeps) {
     auto splat_data = create_mrnf_test_splat_data(8, 0);
     std::vector<float> o_host(8, raw_of(0.50f));
     o_host[0] = raw_of(0.002f); // < 1/255: pruned at stop_refine
-    o_host[1] = raw_of(0.03f);  // in [1/255, 0.04): kept at stop_refine (renders=0), pruned at final polish iter
+    o_host[1] = raw_of(0.03f);  // in [1/255, 0.04): kept at stop_refine (renders=0) AND preserved at final polish
     splat_data.opacity_raw().copy_(Tensor::from_vector(o_host, {8, 1}, Device::CUDA));
 
     MRNF strategy(splat_data);
@@ -3575,12 +3576,18 @@ TEST(MRNFStrategyTest, StopRefineAndFinalIterationPruneSweeps) {
     for (size_t i = 1; i < 8; ++i)
         EXPECT_FALSE(del[i]);
 
+    // A row that decays below hard sub-raster opacity (< 1/255) during polish is still pruned at final step,
+    // while valid low-opacity backing splats [1/255, 0.04) are preserved because refill is no longer available.
+    o_host[2] = raw_of(0.001f);
+    splat_data.opacity_raw().copy_(Tensor::from_vector(o_host, {8, 1}, Device::CUDA));
+
     EXPECT_TRUE(strategy.is_refining(4000));
     strategy.post_backward(4000, unused);
     del = splat_data.deleted().cpu().to_vector_bool();
     EXPECT_TRUE(del[0]);
-    EXPECT_TRUE(del[1]);
-    for (size_t i = 2; i < 8; ++i)
+    EXPECT_FALSE(del[1]);
+    EXPECT_TRUE(del[2]);
+    for (size_t i = 3; i < 8; ++i)
         EXPECT_FALSE(del[i]);
 }
 
@@ -4003,4 +4010,162 @@ TEST(MRNFStrategyTest, PlanarSurfelMaskAlignedAcrossSlotReuseRemoveCompactMorton
     ASSERT_TRUE(strategy._planar_surfel_mask.is_valid());
     strategy.deserialize(ss);
     EXPECT_FALSE(strategy._planar_surfel_mask.is_valid());
+}
+
+TEST(MRNFStrategyTest, PersistentRefillDebtAndStopRefineRefillReachCapWithoutPostFreezeWipe) {
+    constexpr size_t n = 32;
+    const auto raw_of = [](const float a) { return std::log(a / (1.0f - a)); };
+    auto splat_data = create_mrnf_test_splat_data(static_cast<int>(n), /*sh_degree=*/3);
+    std::vector<float> o_host(n, raw_of(0.60f));
+    splat_data.opacity_raw().copy_(Tensor::from_vector(o_host, {n, 1}, Device::CUDA));
+
+    MRNF strategy(splat_data);
+    auto opt = vanilla_mrnf_params();
+    opt.iterations = 4000;
+    opt.start_refine = 100;
+    opt.grow_until_iter = 3200;
+    opt.stop_refine = 3500;
+    opt.refine_every = 100;
+    opt.max_cap = static_cast<int>(n);
+    strategy.initialize(opt);
+
+    auto& optimizer = strategy.get_optimizer();
+    const ParamType contiguous_types[] = {
+        ParamType::Means, ParamType::Sh0, ParamType::Scaling, ParamType::Rotation, ParamType::Opacity};
+    for (const auto type : contiguous_types) {
+        optimizer.get_grad(type).fill_(5.0f);
+    }
+    auto* shN_state = optimizer.get_state_mutable(ParamType::ShN);
+    ASSERT_NE(shN_state, nullptr);
+    const auto layout_rest = static_cast<uint32_t>(splat_data.max_sh_coeffs_rest());
+    ASSERT_GT(layout_rest, 0u);
+    optimizer.step(1);
+    seed_shN_joint_nonzero(*shN_state, layout_rest);
+    ASSERT_TRUE(contiguous_joint_row_has_nonzero(*optimizer.get_state(ParamType::Means), 10));
+
+    // 1) Preexisting free holes are carried as persistent refill debt even when pruned_count == 0
+    //    and iter >= grow_until_iter (replacement-only window).
+    strategy.soft_delete_rows(row_range(0, 4));
+    ASSERT_EQ(strategy.active_count(), n - 4);
+    strategy._refine_weight_max = Tensor::zeros({n}, Device::CUDA);
+    strategy.visibility_accumulator().zero_();
+    // Only rows [20, 32) are eligible split parents so rows [4, 20) stay untouched in the same 256-row block.
+    const auto parent_range = row_range(20, 32);
+    strategy._refine_weight_max.index_put_(parent_range, Tensor::ones({12}, Device::CUDA));
+    strategy.visibility_accumulator().index_put_(parent_range, Tensor::ones({12}, Device::CUDA));
+    const auto mid_res = strategy.grow_and_split(3300, /*pruned_count=*/0, strategy.compute_refine_candidates(), 0);
+    EXPECT_EQ(mid_res.replacement_count, 4);
+    EXPECT_EQ(mid_res.growth_count, 0);
+    EXPECT_EQ(strategy.active_count(), n);
+    EXPECT_EQ(strategy.free_count(), 0u);
+    EXPECT_EQ(static_cast<size_t>(splat_data.size()), n);
+    for (size_t slot = 0; slot < 4; ++slot) {
+        expect_contiguous_joint_row_zero(*optimizer.get_state(ParamType::Means), slot, "Means");
+        expect_contiguous_joint_row_zero(*optimizer.get_state(ParamType::Sh0), slot, "Sh0");
+        expect_contiguous_joint_row_zero(*optimizer.get_state(ParamType::Scaling), slot, "Scaling");
+        expect_contiguous_joint_row_zero(*optimizer.get_state(ParamType::Rotation), slot, "Rotation");
+        expect_contiguous_joint_row_zero(*optimizer.get_state(ParamType::Opacity), slot, "Opacity");
+        expect_shN_joint_row_zero(*optimizer.get_state(ParamType::ShN), slot, layout_rest, "ShN");
+    }
+    // Untouched neighbor row in the same 256-row codec block retains its non-zero moments.
+    EXPECT_TRUE(contiguous_joint_row_has_nonzero(*optimizer.get_state(ParamType::Means), 10));
+
+    // 2) At stop_refine, dead rows (< 1/255) are pruned AND immediately refilled back to max_cap
+    //    before evidence is discarded, with zeroed joint Adam state on all 6 recycled groups.
+    for (const auto type : contiguous_types) {
+        optimizer.get_grad(type).fill_(3.0f);
+    }
+    optimizer.step(2);
+    seed_shN_joint_nonzero(*shN_state, layout_rest);
+
+    o_host.assign(n, raw_of(0.60f));
+    o_host[0] = raw_of(0.001f);
+    o_host[1] = raw_of(0.001f);
+    o_host[2] = raw_of(0.03f); // valid low-opacity backing splat (renders == 0)
+    splat_data.opacity_raw().copy_(Tensor::from_vector(o_host, {n, 1}, Device::CUDA));
+    strategy._refine_weight_max = Tensor::zeros({n}, Device::CUDA);
+    strategy.visibility_accumulator().zero_();
+    strategy._refine_weight_max.index_put_(parent_range, Tensor::ones({12}, Device::CUDA));
+    strategy.visibility_accumulator().index_put_(parent_range, Tensor::ones({12}, Device::CUDA));
+    strategy._splat_data->_densification_info.slice(0, 3, 4).zero_();
+    strategy._splat_data->_densification_info.slice(0, 3, 4).squeeze(0).index_put_(
+        parent_range, Tensor::ones({12}, Device::CUDA));
+
+    RenderOutput unused;
+    strategy.post_backward(3500, unused);
+    EXPECT_EQ(strategy.active_count(), n);
+    EXPECT_EQ(strategy.free_count(), 0u);
+    EXPECT_EQ(static_cast<size_t>(splat_data.size()), n);
+    for (size_t slot : {0u, 1u}) {
+        expect_contiguous_joint_row_zero(*optimizer.get_state(ParamType::Means), slot, "Means");
+        expect_contiguous_joint_row_zero(*optimizer.get_state(ParamType::Sh0), slot, "Sh0");
+        expect_contiguous_joint_row_zero(*optimizer.get_state(ParamType::Scaling), slot, "Scaling");
+        expect_contiguous_joint_row_zero(*optimizer.get_state(ParamType::Rotation), slot, "Rotation");
+        expect_contiguous_joint_row_zero(*optimizer.get_state(ParamType::Opacity), slot, "Opacity");
+        expect_shN_joint_row_zero(*optimizer.get_state(ParamType::ShN), slot, layout_rest, "ShN");
+    }
+    EXPECT_TRUE(contiguous_joint_row_has_nonzero(*optimizer.get_state(ParamType::Means), 10));
+
+    // 3) At final polish iteration, valid low-opacity backing splats [1/255, 0.04) stay live,
+    //    while every hard-invalid class (non-finite opacity/means/scales/quats) is pruned.
+    o_host = splat_data.opacity_raw().cpu().to_vector();
+    o_host[2] = raw_of(0.03f);
+    o_host[3] = std::numeric_limits<float>::infinity();
+    splat_data.opacity_raw().copy_(Tensor::from_vector(o_host, {n, 1}, Device::CUDA));
+
+    auto means_h = splat_data.means().cpu().to_vector();
+    means_h[4 * 3] = std::numeric_limits<float>::quiet_NaN();
+    splat_data.means().copy_(Tensor::from_vector(means_h, {n, 3}, Device::CUDA));
+
+    auto scales_h = splat_data.scaling_raw().cpu().to_vector();
+    scales_h[5 * 3] = std::numeric_limits<float>::infinity();
+    splat_data.scaling_raw().copy_(Tensor::from_vector(scales_h, {n, 3}, Device::CUDA));
+
+    auto rot_h = splat_data.rotation_raw().cpu().to_vector();
+    rot_h[6 * 4] = std::numeric_limits<float>::quiet_NaN();
+    splat_data.rotation_raw().copy_(Tensor::from_vector(rot_h, {n, 4}, Device::CUDA));
+
+    strategy.post_backward(4000, unused);
+    const auto del = splat_data.deleted().cpu().to_vector_bool();
+    EXPECT_FALSE(del[2]); // valid low-opacity backing splat preserved
+    EXPECT_TRUE(del[3]);  // +Inf opacity pruned
+    EXPECT_TRUE(del[4]);  // NaN mean pruned
+    EXPECT_TRUE(del[5]);  // +Inf scale pruned
+    EXPECT_TRUE(del[6]);  // NaN quaternion pruned
+    EXPECT_EQ(strategy.active_count(), n - 4);
+}
+
+TEST(MRNFStrategyTest, ReplaceOnlyRefillNeverAppendsPastFrozenFreeSlots) {
+    constexpr size_t n = 16;
+    const auto raw_of = [](const float a) { return std::log(a / (1.0f - a)); };
+    auto splat_data = create_mrnf_test_splat_data(static_cast<int>(n), 0);
+    std::vector<float> o_host(n, raw_of(0.60f));
+    splat_data.opacity_raw().copy_(Tensor::from_vector(o_host, {n, 1}, Device::CUDA));
+
+    MRNF strategy(splat_data);
+    auto opt = vanilla_mrnf_params();
+    opt.iterations = 4000;
+    opt.start_refine = 100;
+    opt.grow_until_iter = 3200;
+    opt.stop_refine = 3500;
+    opt.refine_every = 100;
+    opt.max_cap = static_cast<int>(n);
+    strategy.initialize(opt);
+
+    // Free rows [0, 4), then freeze [0, 2) so only [2, 4) are trainable free slots.
+    strategy.soft_delete_rows(row_range(0, 4));
+    splat_data.set_frozen_ranges({{0, 2}});
+    ASSERT_EQ(strategy.free_count(), 4u);
+    ASSERT_EQ(strategy.trainable_free_count(), 2u);
+
+    strategy._refine_weight_max = Tensor::ones({n}, Device::CUDA);
+    strategy.visibility_accumulator().fill_(1.0f);
+    const auto res = strategy.grow_and_split(
+        3500, /*pruned_count=*/6, strategy.compute_refine_candidates(), /*exchange_quota=*/0, /*replace_only=*/true);
+    // Strictly fills the 2 trainable free slots without appending past n or triggering compaction.
+    EXPECT_EQ(res.replacement_count, 2);
+    EXPECT_EQ(res.growth_count, 0);
+    EXPECT_EQ(static_cast<size_t>(splat_data.size()), n);
+    EXPECT_EQ(strategy.trainable_free_count(), 0u);
+    EXPECT_EQ(strategy.free_count(), 2u);
 }

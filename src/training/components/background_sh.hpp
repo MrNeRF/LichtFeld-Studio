@@ -191,6 +191,7 @@ namespace lfs::training {
             return passes > 1.f ? 1.f - 1.f / passes : 0.f;
         }
         [[nodiscard]] bool has_sfm_support() const noexcept { return sfm_points_.is_valid(); }
+        [[nodiscard]] bool is_sfm_enclosed() const noexcept { return sfm_enclosed_; }
 
         // Label finite, ambiguous and clear rays from fixed landmarks, falling
         // back to the directional prior when no pinhole projection is available.
@@ -231,7 +232,8 @@ namespace lfs::training {
             float far_uncond_radius = 0.0f) const;
 
         // Accumulates occlusion-culled multi-view free-space sky vs verified physical surface evidence.
-        void accumulate_sfm_sky_evidence(
+        // Returns false and abstains without mutating counters if rendered alpha/depth or inputs are invalid.
+        [[nodiscard]] bool accumulate_sfm_sky_evidence(
             const lfs::core::Tensor& means,
             const lfs::core::Tensor& raw_opacities,
             const lfs::core::Camera& camera,
@@ -244,7 +246,8 @@ namespace lfs::training {
             const lfs::core::Tensor& rendered_depth,
             lfs::core::Tensor& vis_cnt,
             lfs::core::Tensor& sky_cnt,
-            lfs::core::Tensor& fg_cnt) const;
+            lfs::core::Tensor& fg_cnt,
+            const lfs::core::Tensor& fg_bwd_mask = {}) const;
 
         // Suppresses SfM splats whose multi-view free-space evidence decisively outweighs verified surface support.
         [[nodiscard]] size_t suppress_sfm_sky_redundant(
@@ -254,7 +257,8 @@ namespace lfs::training {
             const lfs::core::Tensor& fg_cnt,
             int min_vis = 4,
             int min_sky_hits = 3,
-            int min_sky_to_fg_ratio = 3) const;
+            int min_sky_to_fg_ratio = 3,
+            const lfs::core::Tensor& frozen_mask = {}) const;
 
         [[nodiscard]] std::vector<float> coefficient_values() const;
         void set_coefficient_values(const std::vector<float>& coefficients);

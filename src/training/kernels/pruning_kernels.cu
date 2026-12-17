@@ -67,7 +67,7 @@ namespace lfs::training::pruning {
 
         const float* q = &rotations[idx * 4];
         const float mag_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
-        mask[idx] = mag_sq < 1e-8f ? 1 : 0;
+        mask[idx] = (!(mag_sq >= 1e-8f) || !isfinite(mag_sq)) ? 1 : 0;
     }
 
     void launch_compute_near_zero_rotation_mask(
@@ -89,6 +89,58 @@ namespace lfs::training::pruning {
             mask,
             N);
         LFS_CUDA_LAUNCH_CHECK(cuda_stream, "training.pruning.near_zero_rotation_mask");
+    }
+
+    __global__ void compute_mrnf_hard_invalid_mask_kernel(
+        const float* __restrict__ means,
+        const float* __restrict__ log_scales,
+        const float* __restrict__ rotations,
+        const float* __restrict__ raw_opacities,
+        uint8_t* __restrict__ mask,
+        size_t N,
+        float min_raw_opacity,
+        float min_log_scale) {
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (idx >= N)
+            return;
+
+        const float raw_op = raw_opacities[idx];
+        bool invalid = !isfinite(raw_op) || raw_op < min_raw_opacity;
+        if (!invalid) {
+            const float* m = &means[idx * 3];
+            invalid = !isfinite(m[0]) || !isfinite(m[1]) || !isfinite(m[2]);
+        }
+        if (!invalid) {
+            const float* s = &log_scales[idx * 3];
+            invalid = !isfinite(s[0]) || !isfinite(s[1]) || !isfinite(s[2]) ||
+                      fmaxf(fmaxf(s[0], s[1]), s[2]) < min_log_scale;
+        }
+        if (!invalid) {
+            const float* q = &rotations[idx * 4];
+            const float mag_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+            invalid = !(mag_sq >= 1e-8f) || !isfinite(mag_sq);
+        }
+        mask[idx] = invalid ? 1 : 0;
+    }
+
+    void launch_compute_mrnf_hard_invalid_mask(
+        const float* means,
+        const float* log_scales,
+        const float* rotations,
+        const float* raw_opacities,
+        uint8_t* mask,
+        size_t N,
+        float min_raw_opacity,
+        float min_log_scale,
+        void* stream) {
+        if (N == 0)
+            return;
+        dim3 threads(256);
+        dim3 grid((N + threads.x - 1) / threads.x);
+        cudaStream_t cuda_stream = resolve_stream(stream);
+        compute_mrnf_hard_invalid_mask_kernel<<<grid, threads, 0, cuda_stream>>>(
+            means, log_scales, rotations, raw_opacities, mask, N, min_raw_opacity, min_log_scale);
+        LFS_CUDA_LAUNCH_CHECK(cuda_stream, "training.pruning.mrnf_hard_invalid_mask");
     }
 
 } // namespace lfs::training::pruning

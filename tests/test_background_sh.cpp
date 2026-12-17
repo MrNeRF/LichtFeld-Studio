@@ -1192,37 +1192,60 @@ TEST(BackgroundShTest, SfmSkyEvidenceEnforcesOcclusionExposureInvarianceAndSurfa
 
     // 1) Masked-out pixel (valid_mask = 0) -> abstains completely.
     const auto valid_zero = Tensor::zeros({H, W}, Device::CUDA, DataType::Float32);
-    sky.accumulate_sfm_sky_evidence(means, op, *cam, sky_rgb, sky_rgb, sky_rgb, sd_sky, valid_zero,
-                                    alpha_opaque, depth_front, vis, sky_c, fg_c);
+    EXPECT_TRUE(sky.accumulate_sfm_sky_evidence(means, op, *cam, sky_rgb, sky_rgb, sky_rgb, sd_sky, valid_zero,
+                                                alpha_opaque, depth_front, vis, sky_c, fg_c));
     EXPECT_EQ(vis.cpu().to_vector()[0], 0);
     EXPECT_EQ(vis.cpu().to_vector()[1], 0);
 
     // 2) Universal occlusion culling on OPEN_SKY + exposure invariance:
     //    Front splat matches sky under +exposure shift (sky_cnt += 1), while rear splat at 22m
     //    behind opaque front surface at 11m is occlusion-culled (zero votes, preventing cannonball holes).
-    sky.accumulate_sfm_sky_evidence(means, op, *cam, sky_rgb, sky_bright, sky_bright, sd_sky, empty_t,
-                                    alpha_opaque, depth_front, vis, sky_c, fg_c);
+    EXPECT_TRUE(sky.accumulate_sfm_sky_evidence(means, op, *cam, sky_rgb, sky_bright, sky_bright, sd_sky, empty_t,
+                                                alpha_opaque, depth_front, vis, sky_c, fg_c));
     EXPECT_EQ(sky_c.cpu().to_vector()[0], 1);
     EXPECT_EQ(fg_c.cpu().to_vector()[0], 0);
     EXPECT_EQ(vis.cpu().to_vector()[1], 0);
 
     // 3) Misclassified OPEN_SKY on a real shaded wall where 3DGS beats S(w) significantly:
     //    Must reject sky_cnt and instead credit fg_cnt on the front wall (rear splat still occluded).
-    sky.accumulate_sfm_sky_evidence(means, op, *cam, wall_rgb, wall_rgb, wall_rgb, sd_sky, empty_t,
-                                    alpha_opaque, depth_front, vis, sky_c, fg_c);
+    EXPECT_TRUE(sky.accumulate_sfm_sky_evidence(means, op, *cam, wall_rgb, wall_rgb, wall_rgb, sd_sky, empty_t,
+                                                alpha_opaque, depth_front, vis, sky_c, fg_c));
     EXPECT_EQ(sky_c.cpu().to_vector()[0], 1);
     EXPECT_EQ(fg_c.cpu().to_vector()[0], 1);
     EXPECT_EQ(vis.cpu().to_vector()[1], 0);
 
     // 4) Floating blue wave hovering at 11m in front of distant dark forest at 50m (or opaque blue over forest):
     //    Fails depth match (11m vs 50m) AND fails photometric match (blue vs dark forest) -> zero false fg_cnt.
-    sky.accumulate_sfm_sky_evidence(means, op, *cam, forest_rgb, forest_rgb, forest_rgb, sd_fg, empty_t,
-                                    alpha_opaque, depth_far, vis, sky_c, fg_c);
-    sky.accumulate_sfm_sky_evidence(means, op, *cam, sky_rgb, sky_rgb, forest_rgb, sd_fg, empty_t,
-                                    alpha_opaque, depth_front, vis, sky_c, fg_c);
+    EXPECT_TRUE(sky.accumulate_sfm_sky_evidence(means, op, *cam, forest_rgb, forest_rgb, forest_rgb, sd_fg, empty_t,
+                                                alpha_opaque, depth_far, vis, sky_c, fg_c));
+    EXPECT_TRUE(sky.accumulate_sfm_sky_evidence(means, op, *cam, sky_rgb, sky_rgb, forest_rgb, sd_fg, empty_t,
+                                                alpha_opaque, depth_front, vis, sky_c, fg_c));
     EXPECT_EQ(fg_c.cpu().to_vector()[0], 1); // unchanged!
 
-    // 5) suppress_sfm_sky_redundant: Bayesian 3:1 log-odds decision kills sky-dominant floaters
+    // 5) Missing rendered depth, alpha, seal_depth, or mismatched valid_mask MUST abstain completely.
+    EXPECT_FALSE(sky.accumulate_sfm_sky_evidence(means, op, *cam, sky_rgb, sky_rgb, sky_rgb, sd_sky, empty_t,
+                                                 alpha_opaque, empty_t, vis, sky_c, fg_c));
+    EXPECT_FALSE(sky.accumulate_sfm_sky_evidence(means, op, *cam, sky_rgb, sky_rgb, sky_rgb, sd_sky, empty_t,
+                                                 empty_t, depth_front, vis, sky_c, fg_c));
+    EXPECT_FALSE(sky.accumulate_sfm_sky_evidence(means, op, *cam, sky_rgb, sky_rgb, sky_rgb, empty_t, empty_t,
+                                                 alpha_opaque, depth_front, vis, sky_c, fg_c));
+    const auto bad_mask = Tensor::ones({H / 2, W / 2}, Device::CUDA, DataType::Float32);
+    EXPECT_FALSE(sky.accumulate_sfm_sky_evidence(means, op, *cam, sky_rgb, sky_rgb, sky_rgb, sd_sky, bad_mask,
+                                                 alpha_opaque, depth_front, vis, sky_c, fg_c));
+    // Opaque pixel with invalid/zero depth MUST abstain rather than bypassing occlusion culling.
+    const auto depth_zero = Tensor::zeros({H, W}, Device::CUDA, DataType::Float32);
+    EXPECT_TRUE(sky.accumulate_sfm_sky_evidence(means, op, *cam, sky_rgb, sky_rgb, sky_rgb, sd_sky, empty_t,
+                                                alpha_opaque, depth_zero, vis, sky_c, fg_c));
+    EXPECT_EQ(sky_c.cpu().to_vector()[0], 1);
+    EXPECT_EQ(vis.cpu().to_vector()[1], 0);
+
+    // 6) Non-direct (fg_bwd_mask = 255) pixels never accumulate sky_cnt even if seal_depth == -2.
+    const auto fg_bwd_blocked = Tensor::full({H, W}, static_cast<uint8_t>(255), Device::CUDA, DataType::UInt8);
+    EXPECT_TRUE(sky.accumulate_sfm_sky_evidence(means, op, *cam, sky_rgb, sky_rgb, sky_rgb, sd_sky, empty_t,
+                                                alpha_opaque, depth_front, vis, sky_c, fg_c, fg_bwd_blocked));
+    EXPECT_EQ(sky_c.cpu().to_vector()[0], 1); // still 1, not incremented on propagated/blocked mask
+
+    // 7) suppress_sfm_sky_redundant: Bayesian 3:1 log-odds decision kills sky-dominant floaters
     //    and protects real surfaces with verified FG support.
     auto op_sup = Tensor::from_vector(std::vector<float>{2.0f, 2.0f, 2.0f}, {3}, Device::CUDA);
     auto v_sup = Tensor::from_vector(std::vector<int32_t>{4, 5, 10}, {3}, Device::CUDA);
@@ -1236,7 +1259,6 @@ TEST(BackgroundShTest, SfmSkyEvidenceEnforcesOcclusionExposureInvarianceAndSurfa
     EXPECT_LT(op_out[1], -9.0f);
     EXPECT_GT(op_out[2], 1.5f);
 }
-
 TEST(BackgroundShTest, SkyVoteAccumulatorsTrackDeviceCameraPositionOnStream) {
     cudaStream_t stream = nullptr;
     ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
@@ -1316,7 +1338,7 @@ TEST(BackgroundShTest, SkyVoteAccumulatorsTrackDeviceCameraPositionOnStream) {
             {moved_pos.x, moved_pos.y, moved_pos.z}, /*min_cap_radius=*/5.0f,
             vis_vote, sky_vote, fg_vote);
         sky.accumulate_sfm_sky_evidence(
-            means, op, *cam, sky_rgb, sky_rgb, sky_rgb, sd_sky, empty_t, alpha_clear, depth_far,
+            means, op, *cam, sky_rgb, sky_rgb, sky_rgb, sd_sky, fg_bwd, empty_t, alpha_clear, depth_far,
             vis_evid, sky_evid, fg_evid);
     }
     ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
@@ -1327,4 +1349,145 @@ TEST(BackgroundShTest, SkyVoteAccumulatorsTrackDeviceCameraPositionOnStream) {
     EXPECT_EQ(vis_evid.cpu().ptr<int32_t>()[0], 1);
     EXPECT_EQ(sky_evid.cpu().ptr<int32_t>()[0], 1);
     EXPECT_EQ(fg_evid.cpu().ptr<int32_t>()[0], 0);
+}
+
+TEST(BackgroundShTest, SfmRayLabelsVetoSupportedPaleWallAndDownwardStripes) {
+    namespace bsh_kernels = lfs::training::kernels;
+    constexpr int W = 128;
+    constexpr int H = 128;
+    constexpr int cols = (W + bsh_kernels::kSupportPatch - 1) / bsh_kernels::kSupportPatch;
+    constexpr int rows = (H + bsh_kernels::kSupportPatch - 1) / bsh_kernels::kSupportPatch;
+
+    // Level camera looking along +Z with world up = (0, -1, 0):
+    // top half (y < 64) looks above horizon, bottom half (y > 64) looks below horizon.
+    auto w2c_t = Tensor::from_vector(
+        std::vector<float>{1.0f, 0.0f, 0.0f, 0.0f,
+                           0.0f, 1.0f, 0.0f, 0.0f,
+                           0.0f, 0.0f, 1.0f, 0.0f,
+                           0.0f, 0.0f, 0.0f, 1.0f},
+        {4, 4}, Device::CUDA);
+    bsh_kernels::BackgroundShCamera cam{};
+    cam.world_to_camera = w2c_t.ptr<float>();
+    cam.width = W;
+    cam.height = H;
+    cam.fx = 80.0f;
+    cam.fy = 80.0f;
+    cam.cx = W * 0.5f;
+    cam.cy = H * 0.5f;
+    cam.model = static_cast<int>(CameraModelType::PINHOLE);
+
+    // Uniform sky-colored photo on top half (open sky left, pale wall with SfM support right),
+    // and alternating dark/sky stripes on bottom half (downward railing below horizon).
+    std::vector<float> photo(static_cast<size_t>(3 * H * W));
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const size_t idx = static_cast<size_t>(y * W + x);
+            float r = 0.62f, g = 0.72f, b = 0.85f;
+            if (y >= 72 && y < 112 && ((x / 3) % 2 == 0)) {
+                r = 0.12f;
+                g = 0.14f;
+                b = 0.16f;
+            }
+            photo[0 * H * W + idx] = r;
+            photo[1 * H * W + idx] = g;
+            photo[2 * H * W + idx] = b;
+        }
+    }
+
+    // Place SfM landmarks across the upper-right pale wall (x in [80, 128), y in [0, 64))
+    // so every 16x16 patch there has hits > 0 even though its RGB matches the adjacent sky identically.
+    std::vector<float> points;
+    for (int y = 8; y < 64; y += 16) {
+        for (int x = 88; x < 128; x += 16) {
+            const float z = 10.0f;
+            const float px = (static_cast<float>(x) - cam.cx) * z / cam.fx;
+            const float py = (static_cast<float>(y) - cam.cy) * z / cam.fy;
+            points.push_back(px);
+            points.push_back(py);
+            points.push_back(z);
+        }
+    }
+
+    auto photo_t = Tensor::from_vector(photo, {3, H, W}, Device::CUDA);
+    auto pts_t = Tensor::from_vector(points, {points.size() / 3, 3}, Device::CUDA);
+    auto scratch = Tensor::zeros({static_cast<size_t>(9 * cols * rows)}, Device::CUDA, DataType::Float32);
+    auto raw = Tensor::zeros({H, W}, Device::CUDA, DataType::UInt8);
+    auto clear = Tensor::zeros({H, W}, Device::CUDA, DataType::UInt8);
+    auto seal = Tensor::zeros({H, W}, Device::CUDA, DataType::UInt8);
+    auto blocked = Tensor::zeros({H, W}, Device::CUDA, DataType::UInt8);
+    auto labels = Tensor::zeros({H, W}, Device::CUDA, DataType::Float32);
+
+    bsh_kernels::launch_sfm_ray_labels(
+        cam, make_float3(0.0f, -1.0f, 0.0f), pts_t.ptr<float>(), static_cast<int>(points.size() / 3),
+        /*enclosed=*/false, scratch.ptr<float>(), photo_t.ptr<float>(), raw.ptr<uint8_t>(), clear.ptr<uint8_t>(),
+        seal.ptr<uint8_t>(), blocked.ptr<uint8_t>(), labels.ptr<float>(), nullptr, /*refine=*/true);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto labels_cpu = labels.cpu().to_vector();
+    const auto blocked_cpu = blocked.cpu().to_vector_uint8();
+
+    // 1) Upper-left open sky (zero SfM support, above horizon): MUST still get -2.0f and fg_bwd == 0.
+    const size_t sky_idx = static_cast<size_t>(24 * W + 24);
+    EXPECT_FLOAT_EQ(labels_cpu[sky_idx], -2.0f);
+    EXPECT_EQ(blocked_cpu[sky_idx], 0u);
+
+    // 2) Upper-right pale wall matching sky color identically, WITH SfM support:
+    //    MUST NEVER receive -2.0f open-sky carving or -0.25f gap carving, and fg_bwd stays 255.
+    for (int y = 0; y < 64; ++y) {
+        for (int x = 80; x < W; ++x) {
+            const size_t idx = static_cast<size_t>(y * W + x);
+            EXPECT_GE(labels_cpu[idx], -1.5f) << "supported pale wall carved at (" << x << "," << y << ")";
+            EXPECT_NE(labels_cpu[idx], -0.25f) << "supported pale wall gap-carved at (" << x << "," << y << ")";
+            EXPECT_EQ(blocked_cpu[idx], 255u) << "supported pale wall unblocked at (" << x << "," << y << ")";
+        }
+    }
+
+    // 3) Below-horizon alternating dark/sky stripes (downward railing/terrace):
+    //    MUST NEVER emit -0.25f gap carving or -2.0f open-sky carving.
+    for (int y = 76; y < 108; ++y) {
+        for (int x = 16; x < W - 16; ++x) {
+            const size_t idx = static_cast<size_t>(y * W + x);
+            EXPECT_NE(labels_cpu[idx], -0.25f) << "below-horizon stripe gap-carved at (" << x << "," << y << ")";
+            EXPECT_NE(labels_cpu[idx], -2.0f) << "below-horizon stripe open-carved at (" << x << "," << y << ")";
+        }
+    }
+
+    // 4) Direct-seed patch whose interior corner matches a distant +/-4 neighbor seed rather than
+    //    its own patch mean (direct_cost >= 0.01f, propagated cost < 0.01f):
+    //    MUST stay neutral (never emit -2.0f open-sky carving or fg_bwd == 0).
+    std::vector<float> photo_two_tone(static_cast<size_t>(3 * H * W));
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const size_t idx = static_cast<size_t>(y * W + x);
+            float r = 0.50f, g = 0.62f, b = 0.80f; // blue sky on left half (x < 64)
+            if (x >= 64) {
+                r = 0.72f;
+                g = 0.78f;
+                b = 0.86f; // bright haze on right half (x >= 64)
+            }
+            // Small pale protrusion in the bottom-right corner of cell (3, 1) -> x in [56, 64), y in [24, 32):
+            // matches the right-half neighbor seed (x >= 64), NOT cell (3, 1)'s own blue sky seed.
+            if (x >= 56 && x < 64 && y >= 24 && y < 32) {
+                r = 0.72f;
+                g = 0.78f;
+                b = 0.86f;
+            }
+            photo_two_tone[0 * H * W + idx] = r;
+            photo_two_tone[1 * H * W + idx] = g;
+            photo_two_tone[2 * H * W + idx] = b;
+        }
+    }
+    auto photo2_t = Tensor::from_vector(photo_two_tone, {3, H, W}, Device::CUDA);
+    // Keep one dummy point behind camera so project_support runs cleanly with zero hits.
+    auto dummy_pt = Tensor::from_vector(std::vector<float>{0.0f, 0.0f, -10.0f}, {1, 3}, Device::CUDA);
+    bsh_kernels::launch_sfm_ray_labels(
+        cam, make_float3(0.0f, -1.0f, 0.0f), dummy_pt.ptr<float>(), 1,
+        /*enclosed=*/false, scratch.ptr<float>(), photo2_t.ptr<float>(), raw.ptr<uint8_t>(), clear.ptr<uint8_t>(),
+        seal.ptr<uint8_t>(), blocked.ptr<uint8_t>(), labels.ptr<float>(), nullptr, /*refine=*/true);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto labels2_cpu = labels.cpu().to_vector();
+    const auto blocked2_cpu = blocked.cpu().to_vector_uint8();
+    const size_t corner_idx = static_cast<size_t>(28 * W + 60);
+    EXPECT_GE(labels2_cpu[corner_idx], -1.5f);
+    EXPECT_EQ(blocked2_cpu[corner_idx], 255u);
 }

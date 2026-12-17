@@ -160,7 +160,9 @@ namespace lfs::training::kernels {
     void launch_sfm_ray_labels(const BackgroundShCamera& camera, float3 up,
                                const float* points, int count, bool enclosed, float* scratch,
                                const float* photo, uint8_t* raw, uint8_t* clear,
-                               uint8_t* seal, uint8_t* blocked, float* labels, cudaStream_t stream, bool refine = false);
+                               uint8_t* seal, uint8_t* blocked, float* labels, cudaStream_t stream,
+                               bool refine = false, const float* sh_coeffs = nullptr, int sh_degree = 0,
+                               const SfmSkyPriorGrid* prior = nullptr);
 
     void launch_sfm_ray_gradients(const float* labels, const float* alpha, float* rgb_grad,
                                   float* alpha_grad, float* error, int pixels, float repeat, cudaStream_t stream, const float* support = nullptr);
@@ -242,6 +244,7 @@ namespace lfs::training::kernels {
         const float* corr_render_chw,
         const float* photo_chw,
         const float* seal_depth,
+        const uint8_t* fg_bwd_mask,
         const float* valid_mask,
         const float* rendered_alpha,
         const float* rendered_depth,
@@ -264,6 +267,8 @@ namespace lfs::training::kernels {
         int min_sky_hits,
         int min_sky_to_fg_ratio,
         uint32_t* out_killed_count,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        const bool* frozen_mask = nullptr,
+        size_t frozen_n = 0);
 
 } // namespace lfs::training::kernels

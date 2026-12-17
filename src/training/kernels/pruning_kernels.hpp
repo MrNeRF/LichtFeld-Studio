@@ -32,9 +32,9 @@ namespace lfs::training::pruning {
         void* stream = nullptr);
 
     /**
-     * Compute boolean mask for near-zero quaternion magnitude.
+     * Compute boolean mask for near-zero or non-finite quaternion magnitude.
      *
-     * Marks entries where ||rotation||^2 < 1e-8.
+     * Marks entries where ||rotation||^2 < 1e-8 or non-finite.
      *
      * @param rotations [N, 4] - Quaternion rotations
      * @param mask [N] - Output: boolean mask (uint8_t)
@@ -45,6 +45,24 @@ namespace lfs::training::pruning {
         const float* rotations,
         uint8_t* mask,
         size_t N,
+        void* stream = nullptr);
+
+    /**
+     * Single-pass hard-invalid mask for MRNF pruning.
+     *
+     * Marks rows with non-finite means/scales/rotations/opacities, sub-raster raw
+     * opacity (< min_raw_opacity), degenerate quaternion (||q||^2 < 1e-8), or
+     * collapsed maximum log-scale (< min_log_scale).
+     */
+    void launch_compute_mrnf_hard_invalid_mask(
+        const float* means,
+        const float* log_scales,
+        const float* rotations,
+        const float* raw_opacities,
+        uint8_t* mask,
+        size_t N,
+        float min_raw_opacity,
+        float min_log_scale,
         void* stream = nullptr);
 
 } // namespace lfs::training::pruning

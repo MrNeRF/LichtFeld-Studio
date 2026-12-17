@@ -74,8 +74,15 @@ namespace lfs::training {
     }
 
     bool MRNF::persistent_growth() const {
-        return _params && _params->max_cap > 0 && !surfel_mode() && _views &&
-               _views->size() > base_peak_half_life;
+        if (!_params || _params->max_cap <= 0 || surfel_mode() || !_views)
+            return false;
+        // Account for --steps-scaler N and UI autoScaleSteps (BASE_IMAGE_COUNT=300):
+        // at default refine_every=163, base_peak_half_life=800 corresponds to ~5 refine windows per pass.
+        // Only activate persistent-growth mode when views genuinely exceed both base_peak_half_life and 5 * refine_every.
+        const size_t threshold = std::max<size_t>(
+            base_peak_half_life,
+            static_cast<size_t>(5) * std::max<size_t>(1, _params->refine_every));
+        return _views->size() > threshold;
     }
 
     lfs::core::Tensor MRNF::growth_visibility() const {

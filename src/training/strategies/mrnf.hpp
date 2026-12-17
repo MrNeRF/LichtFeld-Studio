@@ -25,6 +25,8 @@ namespace lfs::training::sh_value {
 
 class MRNFStrategyTest_TemporalMotionFollowsReusedAppendedAndCompactedRows_Test;
 class MRNFStrategyTest_PlanarSurfelMaskAlignedAcrossSlotReuseRemoveCompactMortonAndDeserialize_Test;
+class MRNFStrategyTest_PersistentRefillDebtAndStopRefineRefillReachCapWithoutPostFreezeWipe_Test;
+class MRNFStrategyTest_ReplaceOnlyRefillNeverAppendsPastFrozenFreeSlots_Test;
 class MRNFStrategyTest_MortonReorderKeepsFarMaskPublished_Test;
 class MRNFStrategyTest_RefineOutOfVramIsUndoneToTheRowsItStartedFrom_Test;
 class MRNFStrategyTest_GrowthExchangeSkipsNewbornsUntilScored_Test;
@@ -216,6 +218,8 @@ namespace lfs::training {
         friend class ::MRNFStrategyTest_DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbornsAndWalls_Test;
         friend class ::MRNFStrategyTest_ReplaceLowestOpacityWithSeedsResetsPerRowStrategyState_Test;
         friend class ::MRNFStrategyTest_PlanarSurfelMaskAlignedAcrossSlotReuseRemoveCompactMortonAndDeserialize_Test;
+        friend class ::MRNFStrategyTest_PersistentRefillDebtAndStopRefineRefillReachCapWithoutPostFreezeWipe_Test;
+        friend class ::MRNFStrategyTest_ReplaceOnlyRefillNeverAppendsPastFrozenFreeSlots_Test;
 
         void clear_rendered_support(const lfs::core::Tensor& indices);
         void clear_planar_surfel_mask(const lfs::core::Tensor& indices);
@@ -272,7 +276,7 @@ namespace lfs::training {
         void update_covered_size_floor(const lfs::core::Tensor& prune_mask);
         [[nodiscard]] lfs::core::Tensor covered_factor() const;
         [[nodiscard]] lfs::core::Tensor build_prune_mask(int iter);
-        void prune_at_step(int iter, bool flush_peaks);
+        size_t prune_at_step(int iter, bool flush_peaks);
 
         void refine(int iter);
         struct GrowthResult {
@@ -287,7 +291,8 @@ namespace lfs::training {
             int iter,
             int pruned_count,
             lfs::core::Tensor refine_candidates = {},
-            size_t exchange_quota = 0);
+            size_t exchange_quota = 0,
+            bool replace_only = false);
         // Splits the given parents and places their children (free slots first,
         // then appended rows) in chunks of at most chunk_rows children.
         // Returns {children placed in free slots, children appended}. split_at_cap selects the split at
@@ -341,6 +346,7 @@ namespace lfs::training {
         void publish_vram_attribution() noexcept;
         size_t active_count() const;
         size_t free_count() const;
+        size_t trainable_free_count() const;
         [[nodiscard]] lfs::core::Tensor get_active_indices() const;
         void mark_as_free(const lfs::core::Tensor& indices);
         // Writes child shN linear rows directly into resident swizzled splat_data.shN().
