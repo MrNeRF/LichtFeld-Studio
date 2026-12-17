@@ -4650,6 +4650,7 @@
     "clear_sam_hint": "Cancella i prompt e le maschere tracciate SAM 2 per questa clip.",
     "clear_paint_hint": "Cancella i tratti dipinti nell'ambito attivo (Tutti i fotogrammi o Questo fotogramma).",
     "mask_overlay_hint": "Mostra o nasconde la sovrapposizione della maschera (M).",
-    "mask_overlay_opacity_hint": "Regola l'opacità della sovrapposizione della maschera."
+    "mask_overlay_opacity_hint": "Regola l'opacità della sovrapposizione della maschera.",
+    "slam_fps_hint": "Frequenza fotogrammi target inviata al tracciamento Visual SLAM (fino agli FPS massimi della clip). Valori più bassi tracciano più velocemente; valori più alti aiutano con movimenti rapidi."
   }
 }

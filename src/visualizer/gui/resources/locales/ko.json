@@ -4650,6 +4650,7 @@
     "clear_sam_hint": "이 클립의 SAM 2 프롬프트와 추적 마스크를 지웁니다.",
     "clear_paint_hint": "현재 범위(모든 프레임 또는 현재 프레임)의 브러시 마스크를 지웁니다.",
     "mask_overlay_hint": "마스크 오버레이 표시를 전환합니다 (M).",
-    "mask_overlay_opacity_hint": "마스크 오버레이 불투명도를 조절합니다."
+    "mask_overlay_opacity_hint": "마스크 오버레이 불투명도를 조절합니다.",
+    "slam_fps_hint": "Visual SLAM 추적에 입력할 목표 프레임 레이트(클립 최대 FPS까지). 낮을수록 빠르고 높을수록 빠른 움직임에 유리합니다."
   }
 }

@@ -4650,6 +4650,7 @@
     "clear_sam_hint": "Borra las selecciones y máscaras rastreadas de SAM 2 en este clip.",
     "clear_paint_hint": "Borra los trazos pintados del ámbito activo (Todos los fotogramas o Este fotograma).",
     "mask_overlay_hint": "Muestra u oculta la superposición de máscara (M).",
-    "mask_overlay_opacity_hint": "Ajusta la opacidad de la superposición de máscara."
+    "mask_overlay_opacity_hint": "Ajusta la opacidad de la superposición de máscara.",
+    "slam_fps_hint": "Velocidad de fotogramas objetivo para el seguimiento Visual SLAM (hasta los FPS máximos del clip). Valores más bajos rastrean más rápido; los más altos ayudan con movimiento rápido."
   }
 }

@@ -172,9 +172,9 @@
         </div>
         <span class="cs-slam-msg" data-if="slam_started &amp;&amp; slam_msg != ''">{{slam_msg}}</span>
         <span class="cs-readout" data-if="show_mask_audit">{{mask_audit_text}}</span>
-        <div class="cs-stage-slider" data-if="!slam_started">
+        <div class="cs-stage-slider" data-if="show_slam_fps" data-attr-title="slam_fps_hint">
           <div class="cs-stage-slider-head"><label class="cs-k" for="cs-slam-fps">@tr:capture.slam_fps</label><span class="cs-v cs-alpha-v">{{slam_fps_text}}</span></div>
-          <input type="range" id="cs-slam-fps" class="cs-alpha" min="1" max="60" step="1" data-value="slam_fps"/>
+          <input type="range" id="cs-slam-fps" class="cs-alpha" min="1" max="60" data-attr-max="slam_fps_max" step="1" data-value="slam_fps"/>
         </div>
         <div class="cs-visuals" data-if="!slam_started">
           <span class="cs-section-label">@tr:capture.slam_work_directory</span>

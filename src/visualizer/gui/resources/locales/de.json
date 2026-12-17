@@ -4650,6 +4650,7 @@
     "clear_sam_hint": "SAM-2-Eingaben und getrackte Masken für diesen Clip löschen.",
     "clear_paint_hint": "Gemalte Pinselstriche für den aktiven Bereich (Alle Bilder oder Dieses Bild) löschen.",
     "mask_overlay_hint": "Masken-Overlay ein- oder ausblenden (M).",
-    "mask_overlay_opacity_hint": "Deckkraft des Masken-Overlays anpassen."
+    "mask_overlay_opacity_hint": "Deckkraft des Masken-Overlays anpassen.",
+    "slam_fps_hint": "Ziel-Bildrate für das Visual-SLAM-Tracking (bis zur maximalen FPS des Clips). Niedrigere Werte tracken schneller; höhere helfen bei schnellen Bewegungen."
   }
 }

@@ -1194,6 +1194,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 self.odometry = odo
                 self.resolved_slam_path = resolved
                 self.report = rep
+                self.slam_fps = min(30.0, self.slam_fps_max())
                 self.capture_range = capture_range
                 self.suggestion = suggestion
                 self.mask_presets = self._default_mask_presets(self.is_fisheye)
@@ -1668,8 +1669,39 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self._sync_range_fields()
         self.touch()
 
+    SLAM_FPS_CAP: float = 60.0
+
+    def source_video_fps(self) -> float:
+        best = 0.0
+        for clip in getattr(self, "clips", ()) or ():
+            try:
+                val = float(clip.get("fps", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                val = 0.0
+            if math.isfinite(val) and val > best:
+                best = val
+        if best <= 0.0:
+            for track in (getattr(self, "report", None) or {}).get("video_tracks", ()) or ():
+                rate = track.get("average_frame_rate") if isinstance(track, dict) else None
+                if isinstance(rate, (list, tuple)) and len(rate) == 2:
+                    try:
+                        num, den = float(rate[0]), float(rate[1])
+                        if den > 0.0 and num > 0.0:
+                            val = num / den
+                            if math.isfinite(val) and val > best:
+                                best = val
+                    except (TypeError, ValueError):
+                        pass
+        return best
+
+    def slam_fps_max(self) -> float:
+        raw = self.source_video_fps()
+        if raw > 0.0:
+            return float(max(1.0, min(self.SLAM_FPS_CAP, round(raw))))
+        return self.SLAM_FPS_CAP
+
     def set_slam_fps(self, fps: float) -> None:
-        clamped = float(max(1.0, min(60.0, round(float(fps)))))
+        clamped = float(max(1.0, min(self.slam_fps_max(), round(float(fps)))))
         if abs(clamped - self.slam_fps) < 1e-6:
             return
         self.slam_fps = clamped

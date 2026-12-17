@@ -4650,6 +4650,7 @@
     "clear_sam_hint": "Clear SAM 2 prompts and tracked masks for this clip.",
     "clear_paint_hint": "Clear painted brush strokes for the active scope (All frames or This frame).",
     "mask_overlay_hint": "Show or hide the mask overlay (M).",
-    "mask_overlay_opacity_hint": "Adjust mask overlay opacity."
+    "mask_overlay_opacity_hint": "Adjust mask overlay opacity.",
+    "slam_fps_hint": "Target video frame rate fed into Visual SLAM tracking (up to the clip's max FPS). Lower values track faster; higher values help during fast motion."
   }
 }

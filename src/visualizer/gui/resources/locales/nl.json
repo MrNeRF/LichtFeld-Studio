@@ -4650,6 +4650,7 @@
     "clear_sam_hint": "Wis SAM 2-prompts en gevolgde maskers voor deze clip.",
     "clear_paint_hint": "Wis geschilderde streken voor het actieve bereik (Alle frames of Dit frame).",
     "mask_overlay_hint": "Toon of verberg de maskeroverlay (M).",
-    "mask_overlay_opacity_hint": "Pas de dekking van de maskeroverlay aan."
+    "mask_overlay_opacity_hint": "Pas de dekking van de maskeroverlay aan.",
+    "slam_fps_hint": "Doelframesnelheid voor Visual SLAM-tracking (tot de maximale FPS van de clip). Lagere waarden tracken sneller; hogere waarden helpen bij snelle beweging."
   }
 }

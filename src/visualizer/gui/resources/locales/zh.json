@@ -4650,6 +4650,7 @@
     "clear_sam_hint": "清除此片段的 SAM 2 提示和跟踪遮罩。",
     "clear_paint_hint": "清除当前范围（所有帧或当前帧）的绘制笔触。",
     "mask_overlay_hint": "显示或隐藏遮罩叠加层 (M)。",
-    "mask_overlay_opacity_hint": "调整遮罩叠加层不透明度。"
+    "mask_overlay_opacity_hint": "调整遮罩叠加层不透明度。",
+    "slam_fps_hint": "输入 Visual SLAM 跟踪的目标视频帧率（最高为片段最大 FPS）。较低的值跟踪更快，较高的值更适合快速运动。"
   }
 }

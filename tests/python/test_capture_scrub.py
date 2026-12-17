@@ -1183,3 +1183,42 @@ def test_unchecking_sam2_preset_cancels_active_range_tracking():
     active_job.cancel.assert_called_once()
     assert studio._active_range_job is None
     assert studio.mask_presets["operator"] is False
+
+
+def test_capture_slam_fps_visibility_and_dynamic_max():
+    package = ModuleType("_capture_slam_fps_test")
+    package.__path__ = [str(Path(__file__).resolve().parents[2] / "src/python/lfs_plugins")]
+    fake_lf = SimpleNamespace(ui=SimpleNamespace(request_redraw=lambda: None, tr=lambda key: key))
+    with patch.dict(sys.modules, {package.__name__: package, "lichtfeld": fake_lf}):
+        ctrl_mod = importlib.import_module(f"{package.__name__}.capture.controller")
+
+    studio = ctrl_mod.CaptureController.__new__(ctrl_mod.CaptureController)
+    studio.clips = []
+    studio.report = {}
+    studio.slam_fps = 30.0
+    studio.touch = Mock()
+
+    # Unknown FPS falls back to engine cap 60 fps.
+    assert studio.slam_fps_max() == 60.0
+
+    # 23.976 fps clip caps slider at 24 fps.
+    studio.clips = [{"fps": 24000 / 1001}]
+    assert studio.slam_fps_max() == 24.0
+    studio.set_slam_fps(50.0)
+    assert studio.slam_fps == 24.0
+
+    # Multi-clip takes highest clip fps, capped at 60 fps for high-speed video.
+    studio.clips = [{"fps": 29.97}, {"fps": 50.0}]
+    assert studio.slam_fps_max() == 50.0
+    studio.set_slam_fps(50.0)
+    assert studio.slam_fps == 50.0
+
+    studio.clips = [{"fps": 120.0}]
+    assert studio.slam_fps_max() == 60.0
+    studio.set_slam_fps(120.0)
+    assert studio.slam_fps == 60.0
+
+    # Fallback to report.video_tracks average_frame_rate when clips has no fps.
+    studio.clips = [{}]
+    studio.report = {"video_tracks": [{"average_frame_rate": [30000, 1001]}]}
+    assert studio.slam_fps_max() == 30.0
