@@ -8125,7 +8125,8 @@ namespace lfs::vis::gui {
         rml_bottom_dock_.setVisible(panel_layout_.isBottomDockExpanded());
         if (panel_layout_.isBottomDockExpanded()) {
             const auto bottom_dock_rml_layout = make_bottom_dock_chrome(bottom_dock_h);
-            if (reg.isPositionOverFloatingPanel(bottom_input.mouse_x, bottom_input.mouse_y))
+            if (reg.isPositionOverFloatingPanel(bottom_input.mouse_x, bottom_input.mouse_y,
+                                                {}, /*include_fill_viewport=*/false))
                 rml_bottom_dock_.processInput(bottom_dock_rml_layout, maskInputForBlockedUi(bottom_input));
             else
                 rml_bottom_dock_.processInput(bottom_dock_rml_layout, bottom_input);
@@ -8222,7 +8223,8 @@ namespace lfs::vis::gui {
                 side_input.mouse_y >= rp_layout.pos.y &&
                 side_input.mouse_y < rp_layout.pos.y + rp_layout.size.y;
             const bool float_blocks_rp = has_floating_panels &&
-                                         reg.isPositionOverFloatingPanel(side_input.mouse_x, side_input.mouse_y);
+                                         reg.isPositionOverFloatingPanel(side_input.mouse_x, side_input.mouse_y,
+                                                                         {}, /*include_fill_viewport=*/false);
             // Keep a viewport drag captured by the viewport when it crosses
             // the resize edge, rather than starting panel hover or resize UI.
             const bool viewport_pointer_captured =
@@ -8882,7 +8884,12 @@ namespace lfs::vis::gui {
             rml_viewport_overlay_.renderCached();
         }
 
-        PanelInputState floating_input = panel_input;
+        const bool dock_resize_owns_pointer =
+            panel_layout_.isResizingPanel() ||
+            rml_right_panel_.isResizeInteractionActive() ||
+            right_panel_resize_edge_was_hovered_;
+        PanelInputState floating_input =
+            dock_resize_owns_pointer ? maskPointerInputForUnderlay(panel_input) : panel_input;
         panel_setup_timer.reset();
         if (has_floating_panels) {
             LOG_TIMER_THRESHOLD("gui_render.render_panels.Floating", 0.25);

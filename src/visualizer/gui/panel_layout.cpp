@@ -40,7 +40,8 @@ namespace lfs::vis::gui {
     bool PanelLayoutManager::leftDockResizeHovered(const LeftDockLayout& layout, const PanelInputState& input,
                                                    const float top, const float height) {
         return layout.containsResizePointer(input.mouse_x, input.mouse_y, top, height) &&
-               !PanelRegistry::instance().isPositionOverFloatingPanel(input.mouse_x, input.mouse_y);
+               !PanelRegistry::instance().isPositionOverFloatingPanel(
+                   input.mouse_x, input.mouse_y, {}, /*include_fill_viewport=*/false);
     }
 
     void PanelLayoutManager::setShowSequencer(const bool visible) {
@@ -255,7 +256,7 @@ namespace lfs::vis::gui {
 
         auto& reg = PanelRegistry::instance();
         const bool float_blocks_right_panel =
-            reg.isPositionOverFloatingPanel(input.mouse_x, input.mouse_y);
+            reg.isPositionOverFloatingPanel(input.mouse_x, input.mouse_y, {}, /*include_fill_viewport=*/false);
         const auto mask_mouse_input = [&](const PanelInputState& src) {
             PanelInputState masked = src;
             masked.mouse_x = -1.0e9f;
@@ -732,7 +733,7 @@ namespace lfs::vis::gui {
         };
 
         const bool float_blocks_bottom_dock =
-            reg.isPositionOverFloatingPanel(input.mouse_x, input.mouse_y);
+            reg.isPositionOverFloatingPanel(input.mouse_x, input.mouse_y, {}, /*include_fill_viewport=*/false);
         const PanelInputState dock_input =
             float_blocks_bottom_dock && !bottom_dock_resizing_ ? mask_mouse_input(input) : input;
 
@@ -855,7 +856,8 @@ namespace lfs::vis::gui {
         const float panel_h = bottom_dock_height_;
         const float panel_y = screen.work_pos.y + screen.work_size.y - panel_h;
         const float grip_h = DOCK_GRIP_H * dpi;
-        const bool float_blocks_bottom_dock = reg.isPositionOverFloatingPanel(input.mouse_x, input.mouse_y);
+        const bool float_blocks_bottom_dock =
+            reg.isPositionOverFloatingPanel(input.mouse_x, input.mouse_y, {}, /*include_fill_viewport=*/false);
         bottom_dock_hovering_edge_ =
             !float_blocks_bottom_dock && !left_dock_resizing_ &&
             bottomDockResizeHovered(horizontal_layout, input, panel_y, dpi);
@@ -928,7 +930,7 @@ namespace lfs::vis::gui {
         };
 
         const bool float_blocks_left_dock =
-            reg.isPositionOverFloatingPanel(input.mouse_x, input.mouse_y);
+            reg.isPositionOverFloatingPanel(input.mouse_x, input.mouse_y, {}, /*include_fill_viewport=*/false);
         const PanelInputState dock_input =
             float_blocks_left_dock && !left_dock_resizing_ ? mask_mouse_input(input) : input;
 

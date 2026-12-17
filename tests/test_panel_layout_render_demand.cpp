@@ -815,6 +815,60 @@ TEST_F(PanelLayoutRenderDemandTest, BottomDockResizeBandPreservesDragsAndRelease
     EXPECT_TRUE(layout.isBottomDockHoveringEdge());
 }
 
+TEST_F(PanelLayoutRenderDemandTest, FillViewportFloatingPanelDoesNotBlockBottomDockResize) {
+    using namespace lfs::vis::gui;
+    registerPanel("test.bottom.fill_resize", PanelSpace::BottomDock, 20.0f);
+    registerPanel("test.fill.preview", PanelSpace::Floating, 400.0f,
+                  static_cast<uint32_t>(PanelOption::FILL_VIEWPORT));
+
+    PanelLayoutManager layout;
+    UIContext ui;
+    const auto s = screen();
+    PanelInputState input;
+    PanelDrawContext ctx{.ui = &ui};
+    layout.renderBottomDock(ctx, true, false, input, s);
+
+    const auto viewport = layout.computeViewportLayout(true, false, false, s);
+    ctx.viewport = &viewport;
+    ctx.screen_bounds = PanelDrawBounds{.width = s.work_size.x, .height = s.work_size.y};
+    PanelRegistry::instance().render_panels({
+                                                .target = PanelRenderTarget::for_space(PanelSpace::Floating),
+                                                .mode = PanelRenderMode::Standard,
+                                                .input = &input,
+                                            },
+                                            ctx);
+
+    const auto dock = layout.computeBottomDockHorizontalLayout(true, false, s);
+    const float mid_x = dock.x + dock.width * 0.5f;
+    const float top_y = layout.bottomDockTopY();
+    ASSERT_GT(top_y, 0.0f);
+
+    // Inside the viewport, FILL_VIEWPORT blocks 3D viewport interaction...
+    EXPECT_TRUE(PanelRegistry::instance().isPositionOverFloatingPanel(mid_x, top_y - 20.0f));
+    // ...but it must NOT inflate past its bottom border into the bottom dock resize grip.
+    EXPECT_FALSE(PanelRegistry::instance().isPositionOverFloatingPanel(mid_x, top_y + 2.0f));
+    EXPECT_FALSE(PanelRegistry::instance().isPositionOverFloatingPanel(
+        mid_x, top_y - 1.0f, {}, /*include_fill_viewport=*/false));
+
+    // Hover and drag the bottom dock edge downward to shrink the dock and enlarge the preview.
+    const float start_h = layout.getBottomDockHeight();
+    input.mouse_x = mid_x;
+    input.mouse_y = top_y - 1.0f;
+    layout.renderBottomDock(ctx, true, false, input, s);
+    EXPECT_TRUE(layout.isBottomDockHoveringEdge());
+
+    input.mouse_clicked[0] = true;
+    input.mouse_down[0] = true;
+    layout.renderBottomDock(ctx, true, false, input, s);
+    EXPECT_TRUE(layout.isBottomDockResizing());
+
+    input.mouse_clicked[0] = false;
+    input.mouse_y = s.work_pos.y + s.work_size.y - 40.0f;
+    layout.renderBottomDock(ctx, true, false, input, s);
+    EXPECT_LT(layout.getBottomDockHeight(), start_h);
+    EXPECT_FLOAT_EQ(layout.getBottomDockHeight(), 116.0f);
+}
+
 TEST_F(PanelLayoutRenderDemandTest, BottomDockOwnsResizeAtExtendedLeftCorner) {
     using namespace lfs::vis::gui;
     registerPanel("test.bottom.corner_resize", PanelSpace::BottomDock, 20.0f);

@@ -49,8 +49,10 @@ body.docked-panel #content-wrap { padding: 0 16dp; overflow: hidden; height: 100
 .cs-track-overlay { position: absolute; left: 118dp; right: 0; top: 0; bottom: 0; }
 .cs-lane-film { flex: 3 1 16dp; min-height: 10dp; max-height: 72dp; }
 .cs-lane-motion, .cs-lane-sharp, .cs-lane-range { flex: 1 1 28dp; min-height: 13dp; }
+.cs-lane-motion.review-motion { max-height: 96dp; }
 .cs-lane-mask { flex: 1 1 42dp; min-height: 24dp; max-height: 48dp; }
 .cs-dock--short .cs-lane-mask { flex: 0 0 16dp; min-height: 13dp; max-height: 18dp; }
+.cs-dock--minimal .cs-lane-mask { flex: 1 1 36dp; min-height: 24dp; max-height: 44dp; }
 .cs-dock--short .cs-lane-range { flex-basis: 13dp; }
 .cs-playhead { position: absolute; z-index: 3; top: -3dp; bottom: 0; width: 2dp; left: 0; margin-left: -1dp; }
 .cs-playhead-cap { position: absolute; left: -4dp; top: 0; width: 10dp; height: 6dp; }
@@ -98,6 +100,7 @@ body.docked-panel #content-wrap { padding: 0 16dp; overflow: hidden; height: 100
 .cs-mask-lens-col { display: flex; flex-direction: column; justify-content: space-around; align-items: flex-end; flex: 0 0 18dp; width: 18dp; height: 100%; padding: 2dp 2dp 2dp 0; box-sizing: border-box; }
 .cs-mask-lens-tag { display: block; font-size: 9.5dp; font-weight: 600; line-height: 11dp; white-space: nowrap; }
 .cs-dock--short .cs-mask-gap-nav, .cs-dock--short .cs-mask-lens-col { display: none; }
+.cs-dock--minimal .cs-mask-gap-nav, .cs-dock--minimal .cs-mask-lens-col { display: flex; }
 .cs-dock--compact .cs-gut-sub { display: none; }
 .cs-gut-title { font-size: 11dp; font-weight: 600; line-height: 13dp; }
 .cs-gut-val { font-size: 14.5dp; font-weight: 600; line-height: 17dp; }

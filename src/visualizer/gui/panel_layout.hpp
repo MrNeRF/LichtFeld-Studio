@@ -299,7 +299,7 @@ namespace lfs::vis::gui {
         static constexpr float RIGHT_PANEL_MIN_VISIBLE_WIDTH = 260.0f;
         static constexpr float PYTHON_CONSOLE_MIN_WIDTH = 200.0f;
         static constexpr float PYTHON_CONSOLE_MAX_RATIO = 0.5f;
-        static constexpr float BOTTOM_DOCK_MIN_HEIGHT = 180.0f;
+        static constexpr float BOTTOM_DOCK_MIN_HEIGHT = 116.0f;
         static constexpr float BOTTOM_DOCK_DEFAULT_HEIGHT = 440.0f;
         static constexpr float BOTTOM_DOCK_MAX_RATIO = 0.65f;
         static constexpr float MIN_VIEWPORT_HEIGHT = 140.0f;
