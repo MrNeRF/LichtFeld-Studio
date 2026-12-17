@@ -4643,13 +4643,13 @@
     "find_people_hint": "Detecteer mensen in het huidige frame om ze goed te keuren of door de hele clip te volgen.",
     "tool_sam_click_hint": "SAM 2-klik — Linksklik om een onderwerp te maskeren, rechtsklik om delen uit te sluiten, klik daarna op Toepassen op bereik.",
     "tool_box_hint": "SAM 2-kader — Sleep een rechthoek om een onderwerp te maskeren en klik op Toepassen op bereik.",
-    "mask_brush_hint": "Masker schilderen (B) — Sleep om toe te voegen. Houd Ctrl in om te wissen, Shift om toe te voegen.",
-    "mask_erase_hint": "Masker wissen (E) — Sleep om op te schonen. Houd Shift in om toe te voegen, Ctrl om te wissen.",
+    "mask_brush_hint": "Masker schilderen — Sleep om toe te voegen. Houd Ctrl in om te wissen, Shift om toe te voegen",
+    "mask_erase_hint": "Masker wissen — Sleep om op te schonen. Houd Shift in om toe te voegen, Ctrl om te wissen",
     "mask_brush_size_hint": "Pas de penseeldiameter in pixels aan.",
     "mask_apply_range_hint": "Volg het SAM 2-masker vooruit en achteruit over de behouden frames in deze clip.",
     "clear_sam_hint": "Wis SAM 2-prompts en gevolgde maskers voor deze clip.",
     "clear_paint_hint": "Wis geschilderde streken voor het actieve bereik (Alle frames of Dit frame).",
-    "mask_overlay_hint": "Toon of verberg de maskeroverlay (M).",
+    "mask_overlay_hint": "Toon of verberg de maskeroverlay",
     "mask_overlay_opacity_hint": "Pas de dekking van de maskeroverlay aan.",
     "slam_fps_hint": "Doelframesnelheid voor Visual SLAM-tracking (tot de maximale FPS van de clip). Lagere waarden tracken sneller; hogere waarden helpen bij snelle beweging."
   }

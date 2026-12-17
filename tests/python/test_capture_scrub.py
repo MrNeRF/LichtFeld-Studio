@@ -1222,3 +1222,28 @@ def test_capture_slam_fps_visibility_and_dynamic_max():
     studio.clips = [{}]
     studio.report = {"video_tracks": [{"average_frame_rate": [30000, 1001]}]}
     assert studio.slam_fps_max() == 30.0
+
+
+def test_capture_mask_tooltips_insert_dynamic_keymap_shortcuts():
+    package = ModuleType("_capture_mask_shortcut_test")
+    package.__path__ = [str(Path(__file__).resolve().parents[2] / "src/python/lfs_plugins")]
+    bindings = {"CAPTURE_MASK_BRUSH": "Alt+B", "CAPTURE_MASK_ERASE": "", "CAPTURE_TOGGLE_MASK_OVERLAY": "Ctrl+M"}
+    fake_action = SimpleNamespace(
+        CAPTURE_MASK_BRUSH="CAPTURE_MASK_BRUSH",
+        CAPTURE_MASK_ERASE="CAPTURE_MASK_ERASE",
+        CAPTURE_TOGGLE_MASK_OVERLAY="CAPTURE_TOGGLE_MASK_OVERLAY",
+    )
+    fake_lf = SimpleNamespace(
+        ui=SimpleNamespace(tr=lambda key: key),
+        keymap=SimpleNamespace(
+            Action=fake_action,
+            ToolMode=SimpleNamespace(CAPTURE="CAPTURE"),
+            get_trigger_description=lambda action, mode: bindings.get(action, "") if mode == "CAPTURE" else "",
+        ),
+    )
+    with patch.dict(sys.modules, {package.__name__: package, "lichtfeld": fake_lf}):
+        masks_mod = importlib.import_module(f"{package.__name__}.capture.masks")
+
+    assert masks_mod._tooltip_with_shortcut("capture.mask_brush_hint", "CAPTURE_MASK_BRUSH") == "capture.mask_brush_hint (Alt+B)"
+    assert masks_mod._tooltip_with_shortcut("capture.mask_erase_hint", "CAPTURE_MASK_ERASE") == "capture.mask_erase_hint"
+    assert masks_mod._tooltip_with_shortcut("capture.mask_overlay_hint", "CAPTURE_TOGGLE_MASK_OVERLAY") == "capture.mask_overlay_hint (Ctrl+M)"

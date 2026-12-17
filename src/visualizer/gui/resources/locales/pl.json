@@ -4643,13 +4643,13 @@
     "find_people_hint": "Wykrywa osoby w bieżącej klatce, aby je zatwierdzić lub śledzić w całym klipie.",
     "tool_sam_click_hint": "Kliknięcie SAM 2 — LPM maskuje obiekt, PPM wyklucza obszary, następnie kliknij Zastosuj do zakresu.",
     "tool_box_hint": "Ramka SAM 2 — Zaznacz prostokątem obiekt do zamaskowania, następnie kliknij Zastosuj do zakresu.",
-    "mask_brush_hint": "Maluj maskę (B) — Przeciągnij, aby dodać. Przytrzymaj Ctrl, aby wymazać, Shift, aby dodać.",
-    "mask_erase_hint": "Wymaż maskę (E) — Przeciągnij, aby wyczyścić. Przytrzymaj Shift, aby dodać, Ctrl, aby wymazać.",
+    "mask_brush_hint": "Maluj maskę — Przeciągnij, aby dodać. Przytrzymaj Ctrl, aby wymazać, Shift, aby dodać",
+    "mask_erase_hint": "Wymaż maskę — Przeciągnij, aby wyczyścić. Przytrzymaj Shift, aby dodać, Ctrl, aby wymazać",
     "mask_brush_size_hint": "Dostosuj średnicę pędzla w pikselach.",
     "mask_apply_range_hint": "Śledź maskę SAM 2 w przód i w tył po zachowanych klatkach tego klipu.",
     "clear_sam_hint": "Wyczyść wskazówki i śledzone maski SAM 2 dla tego klipu.",
     "clear_paint_hint": "Wyczyść namalowane pociągnięcia dla aktywnego zakresu (Wszystkie klatki lub Ta klatka).",
-    "mask_overlay_hint": "Pokaż lub ukryj nakładkę maski (M).",
+    "mask_overlay_hint": "Pokaż lub ukryj nakładkę maski",
     "mask_overlay_opacity_hint": "Dostosuj krycie nakładki maski.",
     "slam_fps_hint": "Docelowa liczba klatek na sekundę podawana do śledzenia Visual SLAM (do maks. FPS klipu). Niższe wartości przyspieszają śledzenie; wyższe pomagają przy szybkim ruchu."
   }

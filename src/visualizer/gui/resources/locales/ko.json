@@ -4643,13 +4643,13 @@
     "find_people_hint": "현재 프레임에서 사람을 감지하여 승인하거나 클립 전체로 추적합니다.",
     "tool_sam_click_hint": "SAM 2 클릭 — 왼쪽 클릭으로 대상 포함, 오른쪽 클릭으로 제외 후 범위에 적용을 누르세요.",
     "tool_box_hint": "SAM 2 박스 — 대상 주위에 사각형을 드래그해 마스킹한 뒤 범위에 적용을 누르세요.",
-    "mask_brush_hint": "마스크 칠하기 (B) — 드래그하여 추가. Ctrl로 지우기, Shift로 추가.",
-    "mask_erase_hint": "마스크 지우기 (E) — 드래그하여 정리. Shift로 추가, Ctrl로 지우기.",
+    "mask_brush_hint": "마스크 칠하기 — 드래그하여 추가. Ctrl로 지우기, Shift로 추가",
+    "mask_erase_hint": "마스크 지우기 — 드래그하여 정리. Shift로 추가, Ctrl로 지우기",
     "mask_brush_size_hint": "브러시 지름(픽셀)을 조절합니다.",
     "mask_apply_range_hint": "이 클립의 유지된 프레임 앞뒤로 SAM 2 마스크를 추적합니다.",
     "clear_sam_hint": "이 클립의 SAM 2 프롬프트와 추적 마스크를 지웁니다.",
     "clear_paint_hint": "현재 범위(모든 프레임 또는 현재 프레임)의 브러시 마스크를 지웁니다.",
-    "mask_overlay_hint": "마스크 오버레이 표시를 전환합니다 (M).",
+    "mask_overlay_hint": "마스크 오버레이 표시 전환",
     "mask_overlay_opacity_hint": "마스크 오버레이 불투명도를 조절합니다.",
     "slam_fps_hint": "Visual SLAM 추적에 입력할 목표 프레임 레이트(클립 최대 FPS까지). 낮을수록 빠르고 높을수록 빠른 움직임에 유리합니다."
   }

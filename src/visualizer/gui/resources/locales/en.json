@@ -4643,13 +4643,13 @@
     "find_people_hint": "Detect people in the current frame so you can approve or track them across the clip.",
     "tool_sam_click_hint": "SAM 2 Click — Left-click to mask a subject, right-click to exclude areas, then click Apply to range.",
     "tool_box_hint": "SAM 2 Box — Drag a rectangle around a subject to mask it, then click Apply to range.",
-    "mask_brush_hint": "Paint Mask (B) — Drag to add mask. Hold Ctrl to erase, Shift to add.",
-    "mask_erase_hint": "Erase Mask (E) — Drag to clean mask. Hold Shift to add, Ctrl to erase.",
+    "mask_brush_hint": "Paint mask — Drag to add mask. Hold Ctrl to erase, Shift to add",
+    "mask_erase_hint": "Erase mask — Drag to clean mask. Hold Shift to add, Ctrl to erase",
     "mask_brush_size_hint": "Adjust brush diameter in pixels.",
     "mask_apply_range_hint": "Track the SAM 2 mask forward and backward across kept frames in this clip.",
     "clear_sam_hint": "Clear SAM 2 prompts and tracked masks for this clip.",
     "clear_paint_hint": "Clear painted brush strokes for the active scope (All frames or This frame).",
-    "mask_overlay_hint": "Show or hide the mask overlay (M).",
+    "mask_overlay_hint": "Show or hide the mask overlay",
     "mask_overlay_opacity_hint": "Adjust mask overlay opacity.",
     "slam_fps_hint": "Target video frame rate fed into Visual SLAM tracking (up to the clip's max FPS). Lower values track faster; higher values help during fast motion."
   }

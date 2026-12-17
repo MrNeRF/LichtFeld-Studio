@@ -4643,13 +4643,13 @@
     "find_people_hint": "Détecter les personnes dans l'image actuelle pour les valider ou les suivre dans tout le clip.",
     "tool_sam_click_hint": "Clic SAM 2 — Clic gauche pour masquer un sujet, clic droit pour exclure des zones, puis Appliquer à la plage.",
     "tool_box_hint": "Boîte SAM 2 — Tracer un rectangle autour d'un sujet pour le masquer, puis cliquer sur Appliquer à la plage.",
-    "mask_brush_hint": "Peindre le masque (B) — Glisser pour ajouter. Maintenir Ctrl pour effacer, Maj pour ajouter.",
-    "mask_erase_hint": "Effacer le masque (E) — Glisser pour nettoyer. Maintenir Maj pour ajouter, Ctrl pour effacer.",
+    "mask_brush_hint": "Peindre le masque — Glisser pour ajouter. Maintenir Ctrl pour effacer, Maj pour ajouter",
+    "mask_erase_hint": "Effacer le masque — Glisser pour nettoyer. Maintenir Maj pour ajouter, Ctrl pour effacer",
     "mask_brush_size_hint": "Ajuster le diamètre du pinceau en pixels.",
     "mask_apply_range_hint": "Suivre le masque SAM 2 vers l'avant et l'arrière sur les images conservées de ce clip.",
     "clear_sam_hint": "Effacer les points et masques suivis SAM 2 de ce clip.",
     "clear_paint_hint": "Effacer les traits peints pour la portée active (Toutes les images ou Cette image).",
-    "mask_overlay_hint": "Afficher ou masquer la superposition du masque (M).",
+    "mask_overlay_hint": "Afficher ou masquer la superposition du masque",
     "mask_overlay_opacity_hint": "Ajuster l'opacité de la superposition du masque.",
     "slam_fps_hint": "Fréquence d'images cible envoyée au suivi Visual SLAM (jusqu'aux FPS max du clip). Des valeurs plus basses accélèrent le suivi ; des valeurs plus élevées aident lors de mouvements rapides."
   }

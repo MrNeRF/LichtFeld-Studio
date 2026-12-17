@@ -4643,13 +4643,13 @@
     "find_people_hint": "現在のフレーム内の人物を検出し、承認またはクリップ全体へのトラッキングを行えます。",
     "tool_sam_click_hint": "SAM 2 クリック — 左クリックで対象をマスク、右クリックで除外し、「範囲に適用」でトラッキングします。",
     "tool_box_hint": "SAM 2 ボックス — 対象を矩形で囲んでマスクし、「範囲に適用」でトラッキングします。",
-    "mask_brush_hint": "マスクを描画 (B) — ドラッグで追加。Ctrl で消去、Shift で追加。",
-    "mask_erase_hint": "マスクを消去 (E) — ドラッグで消去。Shift で追加、Ctrl で消去。",
+    "mask_brush_hint": "マスクを描画 — ドラッグで追加。Ctrl で消去、Shift で追加",
+    "mask_erase_hint": "マスクを消去 — ドラッグで消去。Shift で追加、Ctrl で消去",
     "mask_brush_size_hint": "ブラシ径をピクセル単位で調整します。",
     "mask_apply_range_hint": "このクリップの保持フレーム全体へ SAM 2 マスクを前後トラッキングします。",
     "clear_sam_hint": "このクリップの SAM 2 プロンプトとトラッキングマスクをクリアします。",
     "clear_paint_hint": "現在の適用範囲（全フレームまたはこのフレーム）の描画マスクをクリアします。",
-    "mask_overlay_hint": "マスクオーバーレイの表示を切り替えます (M)。",
+    "mask_overlay_hint": "マスクオーバーレイの表示を切り替え",
     "mask_overlay_opacity_hint": "マスクオーバーレイの不透明度を調整します。",
     "slam_fps_hint": "Visual SLAM トラッキングに入力する目標フレームレート（クリップの最大 FPS まで）。低いほど高速、高いほど速い動きに強くなります。"
   }

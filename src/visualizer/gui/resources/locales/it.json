@@ -4643,13 +4643,13 @@
     "find_people_hint": "Rileva le persone nel fotogramma corrente per approvarle o tracciarle nella clip.",
     "tool_sam_click_hint": "Clic SAM 2 — Clic sinistro per mascherare un soggetto, clic destro per escludere aree, poi Applica all'intervallo.",
     "tool_box_hint": "Riquadro SAM 2 — Trascina un rettangolo attorno a un soggetto per mascherarlo, poi clicca Applica all'intervallo.",
-    "mask_brush_hint": "Dipingi maschera (B) — Trascina per aggiungere. Tieni Ctrl per cancellare, Shift per aggiungere.",
-    "mask_erase_hint": "Cancella maschera (E) — Trascina per pulire. Tieni Shift per aggiungere, Ctrl per cancellare.",
+    "mask_brush_hint": "Dipingi maschera — Trascina per aggiungere. Tieni Ctrl per cancellare, Shift per aggiungere",
+    "mask_erase_hint": "Cancella maschera — Trascina per pulire. Tieni Shift per aggiungere, Ctrl per cancellare",
     "mask_brush_size_hint": "Regola il diametro del pennello in pixel.",
     "mask_apply_range_hint": "Traccia la maschera SAM 2 avanti e indietro nei fotogrammi mantenuti di questa clip.",
     "clear_sam_hint": "Cancella i prompt e le maschere tracciate SAM 2 per questa clip.",
     "clear_paint_hint": "Cancella i tratti dipinti nell'ambito attivo (Tutti i fotogrammi o Questo fotogramma).",
-    "mask_overlay_hint": "Mostra o nasconde la sovrapposizione della maschera (M).",
+    "mask_overlay_hint": "Mostra o nasconde la sovrapposizione della maschera",
     "mask_overlay_opacity_hint": "Regola l'opacità della sovrapposizione della maschera.",
     "slam_fps_hint": "Frequenza fotogrammi target inviata al tracciamento Visual SLAM (fino agli FPS massimi della clip). Valori più bassi tracciano più velocemente; valori più alti aiutano con movimenti rapidi."
   }

@@ -4643,13 +4643,13 @@
     "find_people_hint": "Detecta personas en el fotograma actual para aprobarlas o rastrearlas en todo el clip.",
     "tool_sam_click_hint": "Clic SAM 2 — Clic izquierdo para enmascarar un sujeto, clic derecho para excluir zonas y luego Aplicar al rango.",
     "tool_box_hint": "Caja SAM 2 — Arrastra un rectángulo alrededor de un sujeto para enmascararlo y luego pulsa Aplicar al rango.",
-    "mask_brush_hint": "Pintar máscara (B) — Arrastra para añadir máscara. Mantén Ctrl para borrar, Shift para añadir.",
-    "mask_erase_hint": "Borrar máscara (E) — Arrastra para limpiar máscara. Mantén Shift para añadir, Ctrl para borrar.",
+    "mask_brush_hint": "Pintar máscara — Arrastra para añadir máscara. Mantén Ctrl para borrar, Shift para añadir",
+    "mask_erase_hint": "Borrar máscara — Arrastra para limpiar máscara. Mantén Shift para añadir, Ctrl para borrar",
     "mask_brush_size_hint": "Ajusta el diámetro del pincel en píxeles.",
     "mask_apply_range_hint": "Rastrea la máscara SAM 2 hacia adelante y atrás en los fotogramas conservados de este clip.",
     "clear_sam_hint": "Borra las selecciones y máscaras rastreadas de SAM 2 en este clip.",
     "clear_paint_hint": "Borra los trazos pintados del ámbito activo (Todos los fotogramas o Este fotograma).",
-    "mask_overlay_hint": "Muestra u oculta la superposición de máscara (M).",
+    "mask_overlay_hint": "Muestra u oculta la superposición de máscara",
     "mask_overlay_opacity_hint": "Ajusta la opacidad de la superposición de máscara.",
     "slam_fps_hint": "Velocidad de fotogramas objetivo para el seguimiento Visual SLAM (hasta los FPS máximos del clip). Valores más bajos rastrean más rápido; los más altos ayudan con movimiento rápido."
   }
