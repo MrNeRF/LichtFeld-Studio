@@ -32,6 +32,8 @@ namespace lfs::io {
         SharpestInWindow = 4,
     };
 
+    [[nodiscard]] size_t nearestCaptureFrame(std::span<const double> times, double time_s) noexcept;
+
     const char* captureDensityModeName(CaptureDensityMode mode) noexcept;
     CaptureDensityMode captureDensityModeFromString(std::string_view value);
 

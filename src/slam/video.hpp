@@ -59,6 +59,8 @@ namespace lfs::slam {
         // When enabled, packets are withheld until their source timestamp is
         // due.  A zero epoch means immediate replay (useful for diagnostics).
         bool causal_replay = false;
+        // Match a packet timeline indexed without probing or decoding the stream.
+        bool use_demux_timeline = false;
         std::chrono::steady_clock::time_point source_epoch{};
         // An unset selector preserves FFmpeg's best-stream selection. An
         // explicit index is strict and never falls back to another stream.
@@ -233,18 +235,22 @@ namespace lfs::slam {
         uint64_t user_id = 0;
         double timestamp = 0.0;
         int64_t source_pts = std::numeric_limits<int64_t>::min();
+        bool exact_timestamp = false;
     };
 
     // Decode selected timestamps/PTS from a video at its exact native source resolution
     // (zero downscaling) using hardware NVDEC when available.
+    // The callback receives CPU RGB by default, or RGB on the decoder's device
+    // when keep_decoded_device is enabled.
     void extractNativeVideoFrames(
         const std::filesystem::path& source,
         std::optional<int> video_stream_index,
         VideoColorMatrix color_matrix,
         std::vector<NativeFrameRequest> requests,
-        const std::function<void(uint64_t user_id, const core::Tensor& rgb_cpu)>& on_frame,
+        const std::function<void(uint64_t user_id, const core::Tensor& rgb)>& on_frame,
         std::stop_token stop = {},
-        bool reuse_identical_requests = false);
+        bool reuse_identical_requests = false,
+        bool keep_decoded_device = false);
 
     struct AutoCircularFisheyeProbeResult {
         CircularFisheyeDetection detection;

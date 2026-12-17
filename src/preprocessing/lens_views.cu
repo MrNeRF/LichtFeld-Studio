@@ -8,6 +8,7 @@
 #include "training/rasterization/gsplat/Cameras.cuh"
 
 #include <cmath>
+#include <type_traits>
 
 namespace lfs::preprocessing {
     namespace {
@@ -108,10 +109,11 @@ namespace lfs::preprocessing {
                 rays[3 * i + c] = valid ? ray[c] : nanf("");
         }
 
-        template <class Model>
-        __global__ void sample_face_kernel(const Model model, const float* __restrict__ lens_rgb,
+        template <class Model, class Pixel>
+        __global__ void sample_face_kernel(const Model model, const Pixel* __restrict__ lens_rgb,
+                                           const uint8_t* __restrict__ valid_mask,
                                            const int width, const int height, const LensFace face,
-                                           float* __restrict__ face_rgb) {
+                                           Pixel* __restrict__ face_rgb, uint8_t* __restrict__ face_mask) {
             const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             const int size = face.size;
             if (i >= static_cast<size_t>(size) * size)
@@ -120,16 +122,27 @@ namespace lfs::preprocessing {
             const glm::fvec3 face_ray{(static_cast<float>(i % size) + 0.5f - half) / face.focal,
                                       (static_cast<float>(i / size) + 0.5f - half) / face.focal, 1.0f};
             const auto projected = model.camera_ray_to_image_point(to_camera(face, face_ray), 0.0f);
+            constexpr bool panorama = std::is_same_v<Model, EquirectangularCameraModel>;
             const float sx = projected.imagePoint.x - 0.5f;
-            const float sy = projected.imagePoint.y - 0.5f;
-            float rgb[3] = {0.5f, 0.5f, 0.5f};
-            if (projected.valid_flag && sx >= 0.0f && sy >= 0.0f && sx <= width - 1.0f && sy <= height - 1.0f) {
-                const int x0 = min(static_cast<int>(sx), width - 2 > 0 ? width - 2 : 0);
+            const float sy = panorama
+                                 ? glm::clamp(projected.imagePoint.y - 0.5f, 0.0f, height - 1.0f)
+                                 : projected.imagePoint.y - 0.5f;
+            constexpr float grey = std::is_same_v<Pixel, float> ? 0.5f : 127.5f;
+            float rgb[3] = {grey, grey, grey};
+            uint8_t valid = 0;
+            if (projected.valid_flag && isfinite(sx) && isfinite(sy) &&
+                (panorama || (sx >= 0.0f && sx <= width - 1.0f)) && sy >= 0.0f && sy <= height - 1.0f) {
+                // Longitude is periodic. Interpolate across the two outer columns.
+                const int x_floor = static_cast<int>(floorf(sx));
+                const int x0 = panorama ? (x_floor + width) % width : min(static_cast<int>(sx), width - 2 > 0 ? width - 2 : 0);
                 const int y0 = min(static_cast<int>(sy), height - 2 > 0 ? height - 2 : 0);
-                const int x1 = min(x0 + 1, width - 1);
+                const int x1 = panorama ? (x0 + 1) % width : min(x0 + 1, width - 1);
                 const int y1 = min(y0 + 1, height - 1);
-                const float fx = sx - x0;
+                const float fx = sx - (panorama ? x_floor : x0);
                 const float fy = sy - y0;
+                const int near_x = fx < 0.5f ? x0 : x1;
+                const int near_y = fy < 0.5f ? y0 : y1;
+                valid = valid_mask ? valid_mask[static_cast<size_t>(near_y) * width + near_x] : 255;
                 for (int c = 0; c < 3; ++c) {
                     const float top = lens_rgb[(static_cast<size_t>(y0) * width + x0) * 3 + c] * (1.0f - fx) +
                                       lens_rgb[(static_cast<size_t>(y0) * width + x1) * 3 + c] * fx;
@@ -139,7 +152,9 @@ namespace lfs::preprocessing {
                 }
             }
             for (int c = 0; c < 3; ++c)
-                face_rgb[3 * i + c] = rgb[c];
+                face_rgb[3 * i + c] = static_cast<Pixel>(std::is_same_v<Pixel, float> ? rgb[c] : roundf(rgb[c]));
+            if (face_mask)
+                face_mask[i] = valid;
         }
 
         template <class Model>
@@ -263,9 +278,22 @@ namespace lfs::preprocessing {
             return;
         with_lens_model(camera, [&](const auto& model) {
             sample_face_kernel<<<blocks_for(pixels), kThreads, 0, stream>>>(
-                model, lens_rgb, camera.width, camera.height, face, face_rgb);
+                model, lens_rgb, nullptr, camera.width, camera.height, face, face_rgb, nullptr);
         });
         LFS_CUDA_LAUNCH_CHECK(stream, "lens.sample_face");
+    }
+
+    void sample_lens_face_u8(const uint8_t* lens_rgb, const uint8_t* valid_mask,
+                             const LensCamera& camera, const LensFace& face,
+                             uint8_t* face_rgb, uint8_t* face_mask, cudaStream_t stream) {
+        const size_t pixels = static_cast<size_t>(face.size) * face.size;
+        if (!pixels)
+            return;
+        with_lens_model(camera, [&](const auto& model) {
+            sample_face_kernel<<<blocks_for(pixels), kThreads, 0, stream>>>(
+                model, lens_rgb, valid_mask, camera.width, camera.height, face, face_rgb, face_mask);
+        });
+        LFS_CUDA_LAUNCH_CHECK(stream, "lens.sample_face_u8");
     }
 
     void project_face_to_lens(const LensCamera& camera, const LensFace& face,

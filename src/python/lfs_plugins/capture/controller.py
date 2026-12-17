@@ -114,6 +114,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             pass
 
     def reset(self) -> None:
+        self._cancel_source_open()
         pending_handoff = getattr(self, "handoff_future", None)
         if pending_handoff is not None:
             pending_handoff.cancel()
@@ -390,8 +391,15 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def can_edit_videos(self) -> bool:
         return (self.source_kind == "video" and self.slam_phase in ("ready", "stopped", "error")
-                and not self.metadata.get("packed_fisheye_layout")
+                and not self._append_video_error()
                 and not self.source_change_blocked())
+
+    def _append_video_error(self) -> str:
+        if self.metadata.get("packed_fisheye_layout"):
+            return "capture.packed_append_blocked"
+        if self.metadata.get("equirectangular_tracking"):
+            return "capture.err_panorama_source"
+        return ""
 
     def add_videos(self) -> None:
         if self.can_edit_videos():
@@ -423,7 +431,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def append_videos(self, picked: Sequence[str]) -> None:
         if not self.can_edit_videos():
-            self.error = lf.ui.tr("capture.err_source_busy")
+            self.error = lf.ui.tr(self._append_video_error() or "capture.err_source_busy")
             self.touch()
             return
         existing = self._ordered_clip_paths()
@@ -497,14 +505,20 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def packed_layout_choice(self) -> str:
         if self.source_kind != "video" or len(self.clips) != 1:
             return ""
+        if self.metadata.get("assume_equirectangular"):
+            return "side_by_side"
         return (self.metadata.get("packed_fisheye_layout")
                 or self.metadata.get("packed_fisheye_candidate", ""))
 
     def change_packed_layout(self, layout: str, reverse: bool = False) -> None:
-        if not self.can_change_packed_layout() or layout not in ("", self.packed_layout_choice()):
+        packed_choice = self.packed_layout_choice()
+        allowed = ("", packed_choice, "equirectangular") if packed_choice == "side_by_side" else ("", packed_choice)
+        if not packed_choice or layout not in allowed:
             return
-        reverse = bool(reverse and layout)
-        if (layout == self.metadata.get("packed_fisheye_layout", "")
+        reverse = bool(reverse and layout and layout != "equirectangular")
+        current_layout = ("equirectangular" if self.metadata.get("assume_equirectangular")
+                          else self.metadata.get("packed_fisheye_layout", ""))
+        if (layout == current_layout
                 and reverse == bool(self.metadata.get("reverse_packed_lenses", False))):
             return
         self._confirm_source_change(lambda: self._open_source(
@@ -747,6 +761,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.calibration_info = {}
         self.calibration_error = ""
         if self.calibration_path and self.source is not None and not self.loading:
+            if self.metadata.get("equirectangular_tracking"):
+                self.calibration_error = lf.ui.tr("capture.err_panorama_source")
+                return
             if self.metadata.get("packed_fisheye_layout"):
                 try:
                     self.source._validate_packed_calibration(self.calibration_path)
@@ -818,8 +835,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         def accept(bundle=None):
             if (bundle and bundle["videos"] and bundle["is_clean_slam_drop"] and
                     not (bundle["mcap"] or bundle["image_sequences"] or bundle["calibration"] or bundle["masks"])):
-                if self.metadata.get("packed_fisheye_layout"):
-                    self.error = lf.ui.tr("capture.packed_append_blocked")
+                if append_error := self._append_video_error():
+                    self.error = lf.ui.tr(append_error)
                     self.touch()
                     return
                 self.append_videos(bundle["videos"])
@@ -841,19 +858,20 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 )
 
         if append_videos and has_primary and not (auto_start or calibration_path or mask_paths):
-            can_probe_packed = (
+            append_error = self._append_video_error()
+            can_probe_single_source = (
                 self.source_kind == "video" and self.slam_phase in ("ready", "stopped", "error")
-                and bool(self.metadata.get("packed_fisheye_layout"))
+                and bool(append_error)
                 and not self.source_change_blocked()
             )
-            if self.can_edit_videos() or can_probe_packed:
+            if self.can_edit_videos() or can_probe_single_source:
                 classify_fn = getattr(getattr(lf, "slam", None), "classify_capture_drop", None)
                 if callable(classify_fn):
                     candidates = [paths] if isinstance(paths, str) else list(paths)
                     self._probe_source_folder(classify_fn, candidates, accept)
                     return
-                if can_probe_packed:
-                    self.error = lf.ui.tr("capture.packed_append_blocked")
+                if can_probe_single_source:
+                    self.error = lf.ui.tr(append_error)
                     self.touch()
                     return
         accept()
@@ -986,15 +1004,20 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 if current_paths[index + 1:] == next_paths[index:]:
                     removed_index = index
 
+        self._cancel_source_open()
+        cancellation = self._source_open_cancel = lf.capture.OpenCancellation()
+
         def _open_job():
-            if packed_layout:
+            if packed_layout == "equirectangular":
+                src = lf.capture._open_equirectangular(norm, cancellation=cancellation)
+            elif packed_layout:
                 src = lf.capture._open_packed_fisheye(norm, packed_layout, reverse_packed_lenses)
             elif removed_index is not None:
-                src = previous.without_video(removed_index)
+                src = previous.without_video(removed_index, cancellation=cancellation)
             elif previous is not None and multi_paths and callable(getattr(previous, "with_videos", None)):
-                src = previous.with_videos(multi_paths)
+                src = previous.with_videos(multi_paths, cancellation=cancellation)
             else:
-                src = lf.capture.open(multi_paths) if multi_paths else lf.capture.open(norm)
+                src = lf.capture.open(multi_paths or norm, cancellation=cancellation)
             meta = src.metadata() or {}
             lenses = src.lenses() or []
             times = [float(t) for t in src.frame_times(0)]
@@ -1004,6 +1027,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 for clip in clips:
                     clip["packed_fisheye_layout"] = meta["packed_fisheye_layout"]
                     clip["reverse_packed_lenses"] = meta["reverse_packed_lenses"]
+            elif meta.get("assume_equirectangular") and len(clips) == 1:
+                clips[0]["assume_equirectangular"] = True
             odo = src.odometry()
             if odo is not None:
                 odo["times_s"] = [float(t) for t in odo.get("times_s", [])]
@@ -1037,6 +1062,15 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if on_commit is not None:
             on_commit()
         self.touch()
+
+    def _cancel_source_open(self) -> None:
+        cancellation = getattr(self, "_source_open_cancel", None)
+        if cancellation is not None:
+            cancellation.cancel()
+            self._source_open_cancel = None
+        pending = getattr(self, "_jobs", {}).pop("open", None)
+        if pending is not None:
+            pending[0].cancel()
 
     def _start_background_analysis(self) -> None:
         src = self.source

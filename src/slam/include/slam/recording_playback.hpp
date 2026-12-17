@@ -42,7 +42,7 @@ namespace lfs::slam {
 
         void open(const std::filesystem::path& video, CameraVendor vendor = CameraVendor::Auto, int width = 640, bool allow_proxy = false);
         void open(const std::filesystem::path& video, CameraVendor vendor, int width, bool allow_proxy,
-                  std::optional<PackedFisheyeSource> packed);
+                  std::optional<PackedFisheyeSource> packed, bool assume_equirectangular = false);
         void play();
         void pause();
         void seek(double timestamp, bool approximate = false);

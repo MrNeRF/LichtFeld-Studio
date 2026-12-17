@@ -876,6 +876,7 @@ class CaptureTimelinePanel(Panel):
                     path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns,
                     tuple(clip.get("stream_indices", ())), s.lens_count,
                     clip.get("packed_fisheye_layout"), clip.get("reverse_packed_lenses"),
+                    bool(clip.get("assume_equirectangular")),
                 )
         retained = set(self._film_clips.values())
         for key in tuple(self._film_cache):
@@ -1884,6 +1885,8 @@ class CaptureTimelinePanel(Panel):
         layout = clip.get("packed_fisheye_layout")
         if layout:
             playback._open_packed_fisheye(clip["path"], width, layout, clip["reverse_packed_lenses"])
+        elif clip.get("assume_equirectangular"):
+            playback.open(clip["path"], width=width, allow_proxy=True, assume_equirectangular=True)
         else:
             playback.open(clip["path"], width=width, allow_proxy=True)
 

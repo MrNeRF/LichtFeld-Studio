@@ -36,7 +36,7 @@ def capture_modules():
             open_slam_capture_file_dialog=Mock(return_value=""),
             open_video_file_dialog=Mock(return_value=""),
         ),
-        capture=SimpleNamespace(CaptureRange=lambda: SimpleNamespace(clip_density=[], is_time_kept=lambda _: True)),
+        capture=SimpleNamespace(OpenCancellation=lambda: SimpleNamespace(cancel=Mock()), CaptureRange=lambda: SimpleNamespace(clip_density=[], is_time_kept=lambda _: True)),
     )
     modules = {
         package.__name__: package,
@@ -57,6 +57,21 @@ def capture_modules():
             timeline=tl_mod,
             legacy=importlib.import_module(f"{package.__name__}.slam_panel"),
         )
+
+
+def test_close_capture_cancels_native_source_open(capture_modules):
+    from concurrent.futures import Future
+
+    ctrl = capture_modules.controller.CaptureController()
+    running = Future()
+    running.set_running_or_notify_cancel()
+    cancellation = Mock()
+    ctrl._source_open_cancel = cancellation
+    ctrl._jobs["open"] = (running,)
+    ctrl.reset()
+    cancellation.cancel.assert_called_once_with()
+    assert "open" not in ctrl._jobs
+    assert ctrl._source_open_cancel is None
 
 
 @pytest.fixture(scope="module")
@@ -158,27 +173,31 @@ def test_packed_reverse_and_return_require_confirmation_with_calibration(capture
     assert ctrl._open_source.call_args.kwargs == {"packed_layout": "", "reverse_packed_lenses": False}
 
 
-def test_packed_drop_does_not_replace_the_source(capture_modules):
+@pytest.mark.parametrize(("metadata", "error_key"), [
+    ({"packed_fisheye_layout": "top_bottom"}, "capture.packed_append_blocked"),
+    ({"equirectangular_tracking": True}, "capture.err_panorama_source"),
+])
+def test_single_video_layout_drop_does_not_replace_source(capture_modules, metadata, error_key, monkeypatch):
     ctrl = capture_modules.controller.CaptureController()
     ctrl.source = source = object()
     ctrl.source_kind = "video"
-    ctrl.metadata = {"packed_fisheye_layout": "top_bottom"}
+    ctrl.metadata = metadata
     ctrl._open_source = Mock()
 
     ctrl.open("another.mp4", append_videos=True)
 
     ctrl._open_source.assert_not_called()
     assert ctrl.source is source
-    assert ctrl.error == "capture.packed_append_blocked"
+    assert ctrl.error == error_key
 
-    # Non-video drops (e.g., MCAP) must fall through to normal source replacement instead of packed_append_blocked.
+    # Non-video drops (e.g., MCAP) must fall through to normal source replacement with the usual confirmation.
     ctrl.error = ""
     ctrl._confirm_source_change = lambda action, **_: action()
     ctrl._probe_source_folder = lambda fn, paths, cb: cb(fn(paths))
-    capture_modules.lf.slam.classify_capture_drop = Mock(return_value={
+    monkeypatch.setattr(capture_modules.lf.slam, "classify_capture_drop", Mock(return_value={
         "videos": [], "mcap": ["scan.mcap"], "image_sequences": [],
         "calibration": "", "masks": [], "is_clean_slam_drop": True,
-    })
+    }), raising=False)
     ctrl.open("scan.mcap", append_videos=True)
     ctrl._open_source.assert_called_once()
     assert ctrl.error == ""
@@ -198,6 +217,27 @@ def test_packed_layout_no_op_preserves_swap_and_normalizes_flat_reverse(capture_
     ctrl.metadata = {"packed_fisheye_layout": "", "packed_fisheye_candidate": "top_bottom", "reverse_packed_lenses": False}
     ctrl.change_packed_layout("", reverse=True)
     ctrl._confirm_source_change.assert_not_called()
+
+
+def test_untagged_panorama_layout_is_explicit_and_reversible(capture_modules):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source_kind = "video"
+    ctrl.clips = [{"path": "panorama.mp4"}]
+    ctrl.metadata = {"packed_fisheye_candidate": "side_by_side"}
+    ctrl._open_source = Mock()
+    ctrl._confirm_source_change = lambda action, **_: action()
+
+    ctrl.change_packed_layout("equirectangular")
+    assert ctrl._open_source.call_args.kwargs["packed_layout"] == "equirectangular"
+
+    ctrl.metadata = {"assume_equirectangular": True}
+    ctrl.change_packed_layout("")
+    assert ctrl._open_source.call_args.kwargs["packed_layout"] == ""
+
+    ctrl.metadata = {"packed_fisheye_candidate": "top_bottom"}
+    ctrl._open_source.reset_mock()
+    ctrl.change_packed_layout("equirectangular")
+    ctrl._open_source.assert_not_called()
 
 
 def test_packed_fisheye_calibration_is_not_resolved_as_multiple_video_files(capture_modules):
@@ -903,6 +943,21 @@ def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_mod
     state.request_frame_decode.assert_called_once_with(state.frame)
 
 
+@pytest.mark.parametrize("manual_override", [False, True])
+def test_capture_timeline_only_forces_manually_selected_panorama(capture_modules, manual_override):
+    playback = Mock()
+    clip = {"path": "sphere.mp4", "projection": "equirectangular"}
+    expected = {"width": 320, "allow_proxy": True}
+    if manual_override:
+        clip["assume_equirectangular"] = True
+        expected["assume_equirectangular"] = True
+
+    capture_modules.timeline.CaptureTimelinePanel._open_clip_playback(playback, clip, 320)
+
+    playback.open.assert_called_once_with(clip["path"], **expected)
+    playback._open_packed_fisheye.assert_not_called()
+
+
 def test_capture_transport_open_failure_requests_exact_preview(capture_modules, monkeypatch):
     transport = Mock()
     transport.open.side_effect = RuntimeError("cannot open clip")
@@ -1188,6 +1243,24 @@ def test_filmstrip_retries_the_fast_seek_after_one_failure(capture_modules):
     source.read_preview.assert_called_once_with(0, 0.1, 160)
     first.close.assert_called_once()
     second.close.assert_called_once()
+
+
+def test_timeline_filmstrip_cache_invalidates_when_projection_is_forced(capture_modules, tmp_path):
+    path = tmp_path / "clip.mp4"
+    path.touch()
+    clip = {"path": str(path)}
+    state = SimpleNamespace(source=object(), source_kind="video", clips=[clip], lens_count=1)
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+    panel._sync_film_source(state)
+    flat = panel._film_clips[clip["path"]]
+    panel._film_cache[(flat, 0)] = "flat thumbnail"
+
+    state.source = object()
+    clip["assume_equirectangular"] = True
+    panel._sync_film_source(state)
+
+    assert panel._film_clips[clip["path"]] != flat
+    assert not panel._film_cache
 
 
 def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_modules):
@@ -1813,6 +1886,32 @@ def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_module
     assert kwargs["capture_range"] is ctrl.capture_range
     assert kwargs.get("auto_order_clips", True) is (not excluded)
     assert kwargs.get("start_time", 0.0) == (2.5 if 0 in excluded else 0.0)
+
+
+def test_panorama_slam_reuses_capture_source_without_provisional_images(capture_modules, tmp_path):
+    ctrl = capture_modules.controller.CaptureController()
+    fake_lf = capture_modules.lf
+    start = Mock()
+    publisher = Mock()
+    publisher.name = ""
+    fake_lf.slam = SimpleNamespace(
+        Session=lambda: SimpleNamespace(start=start),
+        ScenePublisher=lambda: publisher,
+        _validate_work_directory=Mock(),
+    )
+    ctrl.capture_path = ctrl.resolved_slam_path = "/tmp/panorama.mp4"
+    ctrl.source = object()
+    ctrl.metadata = {"equirectangular_tracking": True, "assume_equirectangular": True}
+    ctrl.slam_work_directory_override = str(tmp_path)
+    ctrl.build_mask_spec = lambda: None
+
+    ctrl.start_slam()
+
+    start.assert_called_once()
+    assert start.call_args.args == (ctrl.capture_path,)
+    assert start.call_args.kwargs["capture_source"] is ctrl.source
+    assert start.call_args.kwargs["assume_equirectangular"] is True
+    assert start.call_args.kwargs["save_camera_images"] is False
 
 
 def test_capture_retains_calibration_before_and_during_video_load(capture_modules, tmp_path):
@@ -2455,7 +2554,7 @@ def test_capture_reorder_grips_survive_stage_roundtrip_and_cancel_clears_focus(c
     )
     ctrl.source = SimpleNamespace(
         clip_index_for_frame=lambda _f: 0,
-        with_videos=lambda paths: (with_videos_calls.append(list(paths)), fake_reordered)[1],
+        with_videos=lambda paths, cancellation=None: (with_videos_calls.append(list(paths)), fake_reordered)[1],
     )
 
     monkeypatch.setattr(rail_mod.controller_mod, "get", lambda: ctrl)
@@ -2524,7 +2623,7 @@ def test_capture_reorder_grips_survive_stage_roundtrip_and_cancel_clears_focus(c
     confirm.call_args.args[-1]("exit_popup.discard")
     assert panel._clip_focus_path == str(clip_a)
     assert len(submitted) == 1
-    fake_lf.capture = SimpleNamespace(open=Mock(side_effect=AssertionError("expected cached with_videos")))
+    fake_lf.capture.open = Mock(side_effect=AssertionError("expected cached with_videos"))
     submitted[0]()
     assert with_videos_calls == [[str(clip_b), str(clip_a)]]
 
@@ -2574,7 +2673,7 @@ def test_capture_open_single_directory_auto_discovers_rig_calibration(capture_mo
             read_preview=lambda *_a: None,
         )
         monkeypatch.setattr(
-            fake_lf.capture, "open", lambda p: (opened_arg.append(p), fake_src)[1], raising=False
+            fake_lf.capture, "open", lambda p, cancellation=None: (opened_arg.append(p), fake_src)[1], raising=False
         )
         submitted = []
         ctrl.pool = SimpleNamespace(

@@ -97,6 +97,8 @@ class CaptureRailPanel(Panel):
         b("packed_options_expanded", lambda: "true" if self._packed_options_open(st()) else "false")
         b("packed_layout_choice", lambda: st().packed_layout_choice())
         b("packed_layout", lambda: st().metadata.get("packed_fisheye_layout", ""))
+        b("equirectangular_tracking", lambda: bool(st().metadata.get("equirectangular_tracking")))
+        b("manual_equirectangular", lambda: bool(st().metadata.get("assume_equirectangular")))
         b("packed_reversed", lambda: st().metadata.get("reverse_packed_lenses", False))
         b("packed_horizontal_tooltip", lambda: lf.ui.tr("capture.packed_horizontal_tooltip"))
         b("packed_vertical_tooltip", lambda: lf.ui.tr("capture.packed_vertical_tooltip"))
@@ -278,6 +280,7 @@ class CaptureRailPanel(Panel):
                 "side_by_side", st().metadata.get("reverse_packed_lenses", False)),
             "packed_top_bottom": lambda: st().change_packed_layout(
                 "top_bottom", st().metadata.get("reverse_packed_lenses", False)),
+            "layout_equirectangular": lambda: st().change_packed_layout("equirectangular"),
             "packed_swap": lambda: st().change_packed_layout(
                 st().metadata.get("packed_fisheye_layout", ""),
                 not st().metadata.get("reverse_packed_lenses", False)),
@@ -573,7 +576,7 @@ class CaptureRailPanel(Panel):
         s.touch(timeline=False)
 
     def _packed_options_open(self, controller):
-        if controller.metadata.get("packed_fisheye_layout"):
+        if controller.metadata.get("packed_fisheye_layout") or controller.metadata.get("assume_equirectangular"):
             return True
         if self._layout_options_source == controller.capture_path and self._layout_options_override is not None:
             return self._layout_options_override

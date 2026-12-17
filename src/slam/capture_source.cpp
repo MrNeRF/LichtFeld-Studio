@@ -226,10 +226,13 @@ namespace lfs::slam {
         }
 
         std::optional<PackedFisheyeSource> packed_fisheye;
+        bool assume_equirectangular = false;
+        bool exact_video_times = false;
 
         void initVideos(const std::vector<std::filesystem::path>& video_paths,
                         const std::filesystem::path& source_path,
-                        const CameraVendor vendor, const Impl* previous = nullptr) {
+                        const CameraVendor vendor, const Impl* previous = nullptr,
+                        const std::stop_token stop = {}) {
             kind = CaptureSourceKind::Video;
             path = source_path;
             video_vendor = vendor;
@@ -244,7 +247,7 @@ namespace lfs::slam {
                         probe = cached->second;
                 }
                 if (!probe) {
-                    auto raw = readRecordingMetadata(input, vendor, {}, packed_fisheye);
+                    auto raw = readRecordingMetadata(input, vendor, stop, packed_fisheye, assume_equirectangular);
                     RecordingMetadata clip;
                     clip.source = std::move(raw.source);
                     clip.detected_vendor = raw.detected_vendor;
@@ -311,10 +314,10 @@ namespace lfs::slam {
 
             uint64_t total_bytes = 0;
             double total_duration = 0.0;
-            const auto timeline = resolveClipTimeline(report, active_video_paths, 30.0);
+            auto timeline = resolveClipTimeline(report, active_video_paths, 30.0, stop);
 
             for (size_t ci = 0; ci < active_video_paths.size(); ++ci) {
-                const auto& tl = timeline[ci];
+                auto& tl = timeline[ci];
                 CaptureClipInfo clip;
                 clip.path = active_video_paths[ci];
                 clip.display_name = core::path_to_utf8(active_video_paths[ci].filename());
@@ -342,8 +345,11 @@ namespace lfs::slam {
                 clip.duration = clip_dur;
                 clip.frame_count = clip_frames;
 
-                if (active_video_paths.size() == 1 && report.contains("video_tracks") &&
-                    report.at("video_tracks").is_array() && report.at("video_tracks").size() == frame_times.size()) {
+                if (!tl.frame_times.empty()) {
+                    exact_video_times = true;
+                    frame_times.front() = std::move(tl.frame_times);
+                } else if (active_video_paths.size() == 1 && report.contains("video_tracks") &&
+                           report.at("video_tracks").is_array() && report.at("video_tracks").size() == frame_times.size()) {
                     double max_dur = clip_dur;
                     for (size_t l = 0; l < frame_times.size(); ++l) {
                         const auto& tr = report.at("video_tracks")[l];
@@ -425,25 +431,27 @@ namespace lfs::slam {
 
     CaptureSource::CaptureSource(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
-    std::shared_ptr<CaptureSource> CaptureSource::withoutVideo(const size_t index) const {
+    std::shared_ptr<CaptureSource> CaptureSource::withoutVideo(const size_t index, const std::stop_token stop) const {
         auto paths = videoPaths();
         if (paths.size() < 2 || index >= paths.size())
             throw std::invalid_argument("Removing a video requires a valid clip in a multi-video source");
         paths.erase(paths.begin() + index);
         auto next = std::make_unique<Impl>();
-        next->initVideos(paths, paths.front(), impl_->video_vendor, impl_.get());
+        next->initVideos(paths, paths.front(), impl_->video_vendor, impl_.get(), stop);
         return std::shared_ptr<CaptureSource>(new CaptureSource(std::move(next)));
     }
 
     std::shared_ptr<CaptureSource> CaptureSource::withVideos(
-        const std::vector<std::filesystem::path>& paths) const {
+        const std::vector<std::filesystem::path>& paths, const std::stop_token stop) const {
         if (impl_->packed_fisheye)
             throw std::invalid_argument(LOC("capture.packed_bad_source"));
+        if (impl_->assume_equirectangular)
+            throw std::invalid_argument(LOC("capture.err_panorama_source"));
         if (impl_->kind != CaptureSourceKind::Video)
             throw std::invalid_argument("Rebuilding a video source requires a video CaptureSource");
         auto expanded = expandVideoPaths(paths);
         auto next = std::make_unique<Impl>();
-        next->initVideos(expanded, expanded.front(), impl_->video_vendor, impl_.get());
+        next->initVideos(expanded, expanded.front(), impl_->video_vendor, impl_.get(), stop);
         return std::shared_ptr<CaptureSource>(new CaptureSource(std::move(next)));
     }
 
@@ -461,8 +469,15 @@ namespace lfs::slam {
         return std::shared_ptr<CaptureSource>(new CaptureSource(std::move(impl)));
     }
 
+    std::shared_ptr<CaptureSource> CaptureSource::openEquirectangular(const std::filesystem::path& path, const std::stop_token stop) {
+        auto impl = std::make_unique<Impl>();
+        impl->assume_equirectangular = true;
+        impl->initVideos({path}, path, CameraVendor::Auto, nullptr, stop);
+        return std::shared_ptr<CaptureSource>(new CaptureSource(std::move(impl)));
+    }
+
     std::shared_ptr<CaptureSource> CaptureSource::open(const std::filesystem::path& path,
-                                                       const CameraVendor vendor) {
+                                                       const CameraVendor vendor, const std::stop_token stop) {
         auto impl = std::make_unique<Impl>();
         impl->path = path;
 
@@ -535,7 +550,7 @@ namespace lfs::slam {
         if (lfs::core::native_fs::is_directory(path, dir_ec)) {
             const auto discovered = lfs::core::discover_slam_video_files(path);
             if (!discovered.empty()) {
-                impl->initVideos(discovered, discovered.size() == 1 ? discovered.front() : path, vendor);
+                impl->initVideos(discovered, discovered.size() == 1 ? discovered.front() : path, vendor, nullptr, stop);
                 return std::shared_ptr<CaptureSource>(new CaptureSource(std::move(impl)));
             }
         }
@@ -565,23 +580,23 @@ namespace lfs::slam {
         }
 
         // Video (monocular or dual-fisheye recording such as .mp4/.mov/.insv/.osv).
-        impl->initVideos({path}, path, vendor);
+        impl->initVideos({path}, path, vendor, nullptr, stop);
         return std::shared_ptr<CaptureSource>(new CaptureSource(std::move(impl)));
     }
 
     std::shared_ptr<CaptureSource> CaptureSource::open(const std::vector<std::filesystem::path>& paths,
-                                                       const CameraVendor vendor) {
+                                                       const CameraVendor vendor, const std::stop_token stop) {
         if (paths.empty())
             throw std::invalid_argument("CaptureSource::open requires at least one path");
         if (paths.size() == 1)
-            return CaptureSource::open(paths.front(), vendor);
+            return CaptureSource::open(paths.front(), vendor, stop);
 
         const auto expanded = expandVideoPaths(paths);
         if (expanded.size() == 1)
-            return CaptureSource::open(expanded.front(), vendor);
+            return CaptureSource::open(expanded.front(), vendor, stop);
 
         auto impl = std::make_unique<Impl>();
-        impl->initVideos(expanded, expanded.front(), vendor);
+        impl->initVideos(expanded, expanded.front(), vendor, nullptr, stop);
         return std::shared_ptr<CaptureSource>(new CaptureSource(std::move(impl)));
     }
 
@@ -646,18 +661,23 @@ namespace lfs::slam {
         return lens < impl_->frame_times.size() ? impl_->frame_times[lens] : kEmpty;
     }
 
+    std::span<const double> CaptureSource::panoramaFrameTimes(const std::filesystem::path& path,
+                                                              const int stream_index) const {
+        if (!impl_->exact_video_times || impl_->clips.size() != 1)
+            return {};
+        const auto& clip = impl_->clips.front();
+        if (clip.stream_indices.size() != 1 || clip.stream_indices.front() != stream_index)
+            return {};
+        const auto cached = impl_->video_probes.find(clip.path);
+        std::error_code ec;
+        if (cached == impl_->video_probes.end() || !core::native_fs::equivalent(path, clip.path, ec) ||
+            Impl::videoStamp(path) != std::optional{cached->second->stamp})
+            return {};
+        return frameTimes();
+    }
+
     size_t CaptureSource::nearestFrame(const size_t lens, const double time_s) const noexcept {
-        const auto& times = frameTimes(lens);
-        if (times.empty())
-            return 0;
-        const auto it = std::lower_bound(times.begin(), times.end(), time_s);
-        if (it == times.begin())
-            return 0;
-        if (it == times.end())
-            return times.size() - 1;
-        const size_t hi = static_cast<size_t>(it - times.begin());
-        const size_t lo = hi - 1;
-        return std::abs(times[hi] - time_s) < std::abs(times[lo] - time_s) ? hi : lo;
+        return io::nearestCaptureFrame(frameTimes(lens), time_s);
     }
 
     double CaptureSource::captureTime(const uint64_t raw_timestamp_ns) const noexcept {
@@ -744,11 +764,13 @@ namespace lfs::slam {
             const size_t clip_idx = clipIndexForFrame(frame_index);
             const auto& clip = impl_->clips[clip_idx];
             const size_t local_frame = frame_index >= clip.start_frame ? (frame_index - clip.start_frame) : 0;
-            const double target_t = double(local_frame) / std::max(1e-3, clip.fps);
+            const double target_t = impl_->exact_video_times ? frameTime(lens, frame_index) - clip.start_time
+                                                             : double(local_frame) / std::max(1e-3, clip.fps);
             std::lock_guard lock(impl_->video_mutex);
             if (!impl_->playback || impl_->video_playback_width != dim || impl_->playback_clip_index != clip_idx) {
                 impl_->playback = std::make_unique<RecordingPlayback>();
-                impl_->playback->open(clip.path, impl_->video_vendor, dim, false, impl_->packed_fisheye);
+                impl_->playback->open(clip.path, impl_->video_vendor, dim, false, impl_->packed_fisheye,
+                                      impl_->assume_equirectangular);
                 impl_->video_playback_width = dim;
                 impl_->playback_clip_index = clip_idx;
                 impl_->playback_preview_frame.reset();
@@ -1046,8 +1068,10 @@ namespace lfs::slam {
                     for (const size_t fi : by_clip[ci]) {
                         if (fi < frameCount(l)) {
                             const size_t local_frame = fi >= clip.start_frame ? (fi - clip.start_frame) : 0;
-                            const double local_t = double(local_frame) / std::max(1e-3, clip.fps);
-                            reqs.push_back({uint64_t(fi), local_t, std::numeric_limits<int64_t>::min()});
+                            const double local_t = impl_->exact_video_times ? frameTime(l, fi) - clip.start_time
+                                                                            : double(local_frame) / std::max(1e-3, clip.fps);
+                            reqs.push_back({uint64_t(fi), local_t, std::numeric_limits<int64_t>::min(),
+                                            impl_->exact_video_times});
                         }
                     }
                     const int clip_stream =

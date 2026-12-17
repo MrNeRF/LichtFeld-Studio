@@ -10,6 +10,7 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <slam/recording.hpp>
+#include <span>
 #include <vector>
 
 namespace lfs::slam {
@@ -44,6 +45,7 @@ namespace lfs::slam {
         int height = 0;
         double fps = 30.0;
         std::vector<int> stream_indices;
+        std::vector<double> frame_times; // Presentation times for stitched panoramas.
     };
 
     // Single authoritative clip timeline & frame-index layout shared by CaptureSource,
@@ -52,7 +54,8 @@ namespace lfs::slam {
     [[nodiscard]] std::vector<ClipTimelineEntry> resolveClipTimeline(
         const nlohmann::json& report,
         const std::vector<std::filesystem::path>& clip_paths,
-        double fallback_fps = 30.0);
+        double fallback_fps = 30.0, std::stop_token stop = {},
+        std::span<const double> panorama_frame_times = {});
 
     [[nodiscard]] RecordingPreviewInfo recordingPreviewInfo(const RecordingMetadata& metadata);
 
@@ -60,7 +63,7 @@ namespace lfs::slam {
                                             CameraVendor vendor, std::stop_token stop = {});
     RecordingMetadata readRecordingMetadata(const std::filesystem::path& video,
                                             CameraVendor vendor, std::stop_token stop,
-                                            std::optional<PackedFisheyeSource> packed);
+                                            std::optional<PackedFisheyeSource> packed, bool assume_equirectangular = false);
     RecordingMetadata readMultiVideoMetadata(
         const std::vector<std::filesystem::path>& videos, CameraVendor vendor, std::stop_token stop = {},
         const std::function<RecordingMetadata(const std::filesystem::path&)>& read_clip = {});
