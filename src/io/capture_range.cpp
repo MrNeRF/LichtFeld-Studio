@@ -128,6 +128,7 @@ namespace lfs::io {
         excluded_spans.clear();
         density = CaptureDensityMode::All;
         clip_density.clear();
+        clip_density_param.clear();
         every_n = 1;
         min_distance_m = 0.5;
         min_angle_deg = 15.0;
@@ -279,6 +280,33 @@ namespace lfs::io {
         if (out_time >= 0.0 && duration > 0.0 && out_time < duration - kMergeEpsilon)
             return false;
         return true;
+    }
+
+    std::pair<CaptureDensityMode, double> CaptureRange::resolvedClipDensity(
+        const size_t clip_start_frame) const noexcept {
+        CaptureDensityMode mode = density;
+        for (const auto& [first, override_mode] : clip_density) {
+            if (first == clip_start_frame) {
+                mode = override_mode;
+                break;
+            }
+        }
+        for (const auto& [first, override_param] : clip_density_param) {
+            if (first == clip_start_frame && std::isfinite(override_param) && override_param > 0.0)
+                return {mode, override_param};
+        }
+        switch (mode) {
+        case CaptureDensityMode::EveryNth:
+            return {mode, static_cast<double>(std::max(1, every_n))};
+        case CaptureDensityMode::ByDistance:
+            return {mode, (std::isfinite(min_distance_m) && min_distance_m > 0.0) ? min_distance_m : 0.5};
+        case CaptureDensityMode::Fps:
+        case CaptureDensityMode::SharpestInWindow:
+            return {mode, (std::isfinite(target_fps) && target_fps > 0.0) ? target_fps : 2.0};
+        case CaptureDensityMode::All:
+        default:
+            return {mode, 0.0};
+        }
     }
 
     std::vector<size_t> CaptureRange::selectFrameIndices(

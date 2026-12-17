@@ -79,11 +79,26 @@
         <span class="cs-tsep" data-if="show_kept"></span>
         <span class="cs-tv cs-kept" data-if="show_kept" title="@tr:capture.range_kept">{{kept_text}} <span>@tr:video_extractor.frames_unit</span></span>
         <span class="cs-tsep" data-if="show_range"></span>
-        <label class="cs-tdim" for="cs-density" data-if="show_range">@tr:capture.range_density</label>
-        <select id="cs-density" class="control cs-density-select" data-if="show_range" data-value="range_density" data-attrif-disabled="!can_transport" title="@tr:capture.range_density">
+        <label class="cs-tdim" for="cs-density" data-if="show_range" data-attr-title="density_tooltip">@tr:capture.range_density</label>
+        <select id="cs-density" class="control cs-density-select" data-if="show_range" data-value="range_density" data-attrif-disabled="!can_transport" data-attr-title="density_tooltip">
           <option value="all">@tr:capture.density_all</option>
           <option value="every2">@tr:capture.density_every2</option>
+          <option value="every3">@tr:capture.density_every3</option>
+          <option value="every4">@tr:capture.density_every4</option>
+          <option value="every5">@tr:capture.density_every5</option>
+          <option value="every10">@tr:capture.density_every10</option>
+          <option value="dist_0_25" data-if="show_distance_density">@tr:capture.density_0_25m</option>
           <option value="distance" data-if="show_distance_density">@tr:capture.density_half_m</option>
+          <option value="dist_1" data-if="show_distance_density">@tr:capture.density_1m</option>
+          <option value="dist_2" data-if="show_distance_density">@tr:capture.density_2m</option>
+          <option value="dist_5" data-if="show_distance_density">@tr:capture.density_5m</option>
+          <option value="fps_0_25" data-if="show_fps_0_25">@tr:capture.density_fps_0_25</option>
+          <option value="fps_0_5" data-if="show_fps_0_5">@tr:capture.density_fps_0_5</option>
+          <option value="fps_1" data-if="show_fps_1">@tr:capture.density_fps_1</option>
+          <option value="fps_2" data-if="show_fps_2">@tr:capture.density_fps_2</option>
+          <option value="fps_5" data-if="show_fps_5">@tr:capture.density_fps_5</option>
+          <option value="fps_10" data-if="show_fps_10">@tr:capture.density_fps_10</option>
+          <option value="fps_15" data-if="show_fps_15">@tr:capture.density_fps_15</option>
         </select>
         <div class="cs-spacer cs-phase"><span class="cs-tv" data-if="scrub_mode && can_transport">{{capture_phase}}</span><span class="cs-phase-sub" data-if="match_mode">{{match_phase_sub}}</span></div>
         <div class="cs-stage-stepper" data-if="match_mode">

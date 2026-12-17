@@ -967,16 +967,21 @@ namespace lfs::slam {
         if (range.clip_density.empty())
             return range.selectFrameIndices(times, interp_pos, interp_yaw);
 
+        const auto isSupportedClipDensityMode = [](const io::CaptureDensityMode mode) noexcept {
+            return mode == io::CaptureDensityMode::All ||
+                   mode == io::CaptureDensityMode::EveryNth ||
+                   mode == io::CaptureDensityMode::Fps;
+        };
         if (impl_->kind != CaptureSourceKind::Video || clips().empty() ||
-            (range.density != io::CaptureDensityMode::All && range.density != io::CaptureDensityMode::EveryNth)) {
-            throw std::invalid_argument("Clip density requires a video capture with interval sampling");
+            !isSupportedClipDensityMode(range.density)) {
+            throw std::invalid_argument("Clip density requires a video capture with interval or FPS sampling");
         }
         size_t previous = SIZE_MAX;
         for (const auto& [first, mode] : range.clip_density) {
             if (first >= frameCount(0) ||
                 clips()[clipIndexForFrame(first)].start_frame != first ||
                 (previous != SIZE_MAX && first <= previous) ||
-                (mode != io::CaptureDensityMode::All && mode != io::CaptureDensityMode::EveryNth)) {
+                !isSupportedClipDensityMode(mode)) {
                 throw std::invalid_argument("Invalid clip density override");
             }
             previous = first;
@@ -984,12 +989,17 @@ namespace lfs::slam {
 
         auto clip_range = range;
         clip_range.clip_density.clear();
+        clip_range.clip_density_param.clear();
         std::vector<size_t> selected;
         for (const auto& clip : clips()) {
             const size_t first = std::min(clip.start_frame, times.size());
             const size_t count = std::min(clip.frame_count, times.size() - first);
-            const auto override = std::ranges::find(range.clip_density, first, &std::pair<size_t, io::CaptureDensityMode>::first);
-            clip_range.density = override == range.clip_density.end() ? range.density : override->second;
+            const auto [clip_mode, clip_param] = range.resolvedClipDensity(first);
+            clip_range.density = clip_mode;
+            if (clip_mode == io::CaptureDensityMode::EveryNth)
+                clip_range.every_n = std::max(1, static_cast<int>(std::llround(clip_param)));
+            else if (clip_mode == io::CaptureDensityMode::Fps)
+                clip_range.target_fps = std::max(1e-3, clip_param);
             for (const size_t index : clip_range.selectFrameIndices(std::span(times).subspan(first, count)))
                 selected.push_back(first + index);
         }

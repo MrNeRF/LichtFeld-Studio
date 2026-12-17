@@ -1406,3 +1406,135 @@ def test_capture_mask_gap_navigation_and_hover_chip_text():
     text_edit, alert_edit = panel._mask_hover_text(studio, 2.0, half_window_s=0.1)
     assert alert_edit is False
     assert "L1: Masked (Edited)" in text_edit and "L2: Masked" in text_edit
+
+
+def test_capture_frame_density_presets_per_clip_and_source_filtering(capture_timeline):
+    modes = SimpleNamespace(ALL=0, EVERY_NTH=1, BY_DISTANCE=2, FPS=3, SHARPEST_IN_WINDOW=4)
+
+    class _FakeRange:
+        def __init__(self):
+            self.in_time = 0.0
+            self.out_time = 912.0
+            self.excluded_spans = []
+            self.density = modes.ALL
+            self.clip_density = []
+            self.clip_density_param = []
+            self.every_n = 1
+            self.min_distance_m = 0.5
+            self.min_angle_deg = 15.0
+            self.target_fps = 2.0
+
+        def normalize(self, _dur):
+            pass
+
+    module = capture_timeline.controller_mod
+    module.lf.capture = SimpleNamespace(CaptureDensityMode=modes, CaptureRange=_FakeRange)
+
+    # 1) Single-source LiDAR MCAP at 2.0 Hz with odometry
+    studio = module.CaptureController.__new__(module.CaptureController)
+    studio.loading = False
+    studio.source = object()
+    studio.source_kind = "lidar_rig_mcap"
+    studio.clips = []
+    studio.density = "all"
+    studio.duration = 912.0
+    studio.frame_times = [i * 0.5 for i in range(1825)]
+    studio.odometry = {"times_s": [0.0, 1.0, 2.0]}
+    studio.capture_range = _FakeRange()
+    studio.range_rev = 0
+    studio.lanes_rev = 0
+    studio.touch = Mock()
+
+    assert studio.source_capture_fps() == pytest.approx(2.0, rel=1e-3)
+    assert studio.show_fps_density_option("fps_0_25", 0.25) is True
+    assert studio.show_fps_density_option("fps_0_5", 0.5) is True
+    assert studio.show_fps_density_option("fps_1", 1.0) is True
+    assert studio.show_fps_density_option("fps_2", 2.0) is False
+    assert studio.show_fps_density_option("fps_10", 10.0) is False
+
+    studio.set_density("every5")
+    assert studio.capture_range.density == modes.EVERY_NTH
+    assert studio.capture_range.every_n == 5
+    assert studio.active_density == "every5"
+
+    studio.set_density("dist_2")
+    assert studio.capture_range.density == modes.BY_DISTANCE
+    assert studio.capture_range.min_distance_m == pytest.approx(2.0)
+    assert studio.active_density == "dist_2"
+
+    studio.set_density("fps_0_5")
+    assert studio.capture_range.density == modes.FPS
+    assert studio.capture_range.target_fps == pytest.approx(0.5)
+    assert studio.active_density == "fps_0_5"
+
+    # 2) Image folder hides FPS options
+    studio.source_kind = "image_folder"
+    studio.set_density("all")
+    assert studio.source_capture_fps() == 0.0
+    assert studio.show_fps_density_option("fps_0_25", 0.25) is False
+
+    # 3) Multi-clip video stores per-clip mode AND param independently
+    studio.source_kind = "video"
+    studio.odometry = None
+    studio.clips = [
+        {"start_frame": 0, "fps": 30.0},
+        {"start_frame": 900, "fps": 30.0},
+    ]
+    active_idx = [0]
+    studio.active_clip_index = lambda: active_idx[0]
+    studio.capture_range = _FakeRange()
+
+    assert studio.show_fps_density_option("fps_15", 15.0) is True
+    studio.set_density("every4")
+    assert studio.active_density == "every4"
+    assert studio.capture_range.clip_density == [(0, modes.EVERY_NTH)]
+    assert studio.capture_range.clip_density_param == [(0, 4.0)]
+
+    active_idx[0] = 1
+    assert studio.active_density == "all"
+    studio.set_density("fps_5")
+    assert studio.active_density == "fps_5"
+    assert studio.capture_range.clip_density == [(0, modes.EVERY_NTH), (900, modes.FPS)]
+    assert studio.capture_range.clip_density_param == [(0, 4.0), (900, 5.0)]
+    copied = studio._copy_capture_range()
+    assert copied.clip_density_param == [(0, 4.0), (900, 5.0)]
+
+    # ByDistance is rejected for video clips without odometry
+    studio.set_density("dist_1")
+    assert studio.active_density == "fps_5"
+
+    # Source-aware localized tooltips
+    capture_timeline.controller_mod.get = lambda: studio
+    studio.source_kind = "lidar_rig_mcap"
+    assert "LiDAR" in capture_timeline.CaptureTimelinePanel._density_tooltip()
+    studio.source_kind = "video"
+    assert "visual SLAM" in capture_timeline.CaptureTimelinePanel._density_tooltip()
+    studio.source_kind = "image_folder"
+    assert "images" in capture_timeline.CaptureTimelinePanel._density_tooltip()
+
+
+def test_capture_handoff_range_filter_does_not_double_thin_density(capture_timeline):
+    module = capture_timeline.controller_mod
+    disabled_calls = []
+    module.lf.set_camera_training_enabled = lambda name, enabled: disabled_calls.append((name, enabled))
+
+    studio = module.CaptureController.__new__(module.CaptureController)
+    studio.frame_count = 6
+    studio.frame_times = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+    # Simulate a trimmed range [1.0, 4.0] with ByDistance where preview odometry picked {2, 4}
+    # while live IESKF SLAM kept {1, 3} (both inside [1.0, 4.0]) plus one out-of-range camera {5}.
+    studio.kept_set = lambda: {2, 4}
+    studio.capture_range = SimpleNamespace(
+        is_time_kept=lambda t, tol=0.0: 1.0 - tol <= t <= 4.0 + tol,
+    )
+    studio.handoff_counts = {}
+    studio.touch = Mock()
+
+    studio._apply_range_to_cameras([
+        "rig_000000000001_lens1.jpg",
+        "rig_000000000003_lens1.jpg",
+        "rig_000000000005_lens1.jpg",
+    ])
+    # Only the genuinely out-of-range camera (pair 5, t=5.0s) is disabled; pairs 1 & 3 are NOT double-thinned!
+    assert studio.disabled_cameras == ["rig_000000000005_lens1.jpg"]
+    assert disabled_calls == [("rig_000000000005_lens1.jpg", False)]

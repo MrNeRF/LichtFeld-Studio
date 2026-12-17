@@ -1633,41 +1633,151 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self._sync_range_fields()
         self.touch()
 
+    DENSITY_PRESETS: dict[str, tuple[str, float]] = {
+        "all": ("all", 0.0),
+        "every2": ("every_nth", 2.0),
+        "every3": ("every_nth", 3.0),
+        "every4": ("every_nth", 4.0),
+        "every5": ("every_nth", 5.0),
+        "every10": ("every_nth", 10.0),
+        "dist_0_25": ("by_distance", 0.25),
+        "distance": ("by_distance", 0.5),
+        "dist_1": ("by_distance", 1.0),
+        "dist_2": ("by_distance", 2.0),
+        "dist_5": ("by_distance", 5.0),
+        "fps_0_25": ("fps", 0.25),
+        "fps_0_5": ("fps", 0.5),
+        "fps_1": ("fps", 1.0),
+        "fps_2": ("fps", 2.0),
+        "fps_5": ("fps", 5.0),
+        "fps_10": ("fps", 10.0),
+        "fps_15": ("fps", 15.0),
+    }
+    DENSITY_FPS_OPTIONS: tuple[tuple[str, float], ...] = (
+        ("fps_0_25", 0.25),
+        ("fps_0_5", 0.5),
+        ("fps_1", 1.0),
+        ("fps_2", 2.0),
+        ("fps_5", 5.0),
+        ("fps_10", 10.0),
+        ("fps_15", 15.0),
+    )
+
+    @classmethod
+    def _density_key_from_mode(cls, mode, param: float) -> str:
+        modes = lf.capture.CaptureDensityMode
+        if mode == modes.EVERY_NTH:
+            n = max(1, int(round(float(param))))
+            candidates = [(k, v) for k, (kind, v) in cls.DENSITY_PRESETS.items() if kind == "every_nth"]
+            return min(candidates, key=lambda item: abs(item[1] - n))[0]
+        if mode == modes.BY_DISTANCE:
+            d = max(1e-3, float(param))
+            candidates = [(k, v) for k, (kind, v) in cls.DENSITY_PRESETS.items() if kind == "by_distance"]
+            return min(candidates, key=lambda item: abs(item[1] - d))[0]
+        if mode == modes.FPS:
+            fps = max(1e-3, float(param))
+            candidates = [(k, v) for k, (kind, v) in cls.DENSITY_PRESETS.items() if kind == "fps"]
+            return min(candidates, key=lambda item: abs(item[1] - fps))[0]
+        return "all"
+
     @property
     def active_density(self) -> str:
         if not self.clips:
             return self.density
         first = int(self.clips[self.active_clip_index()]["start_frame"])
-        return "every2" if any(start == first for start, _ in self.capture_range.clip_density) else "all"
+        mode_map = dict(getattr(self.capture_range, "clip_density", ()) or ())
+        if first not in mode_map:
+            return "all"
+        mode = mode_map[first]
+        param_map = dict(getattr(self.capture_range, "clip_density_param", ()) or ())
+        modes = lf.capture.CaptureDensityMode
+        if first in param_map:
+            param = float(param_map[first])
+        elif mode == modes.EVERY_NTH:
+            param = float(getattr(self.capture_range, "every_n", 2) or 2)
+        elif mode == modes.FPS:
+            param = float(getattr(self.capture_range, "target_fps", 2.0) or 2.0)
+        else:
+            param = 0.0
+        return self._density_key_from_mode(mode, param)
 
     def set_density(self, mode: str) -> None:
         if self.loading or self.source is None:
             return
-        modes = lf.capture.CaptureDensityMode
-        if mode not in ("all", "every2") and not (
-            mode == "distance" and self.odometry and self.odometry.get("times_s")
-        ):
+        spec = self.DENSITY_PRESETS.get(mode)
+        if spec is None:
             return
+        kind, param = spec
+        modes = lf.capture.CaptureDensityMode
+        if kind == "by_distance" and (self.clips or not (self.odometry and self.odometry.get("times_s"))):
+            return
+        mode_enum = {
+            "all": modes.ALL,
+            "every_nth": modes.EVERY_NTH,
+            "by_distance": modes.BY_DISTANCE,
+            "fps": modes.FPS,
+        }[kind]
         if self.clips:
-            if mode == "distance":
-                return
             first = int(self.clips[self.active_clip_index()]["start_frame"])
             overrides = {start: density for start, density in self.capture_range.clip_density if start != first}
-            if mode == "every2":
-                overrides[first] = modes.EVERY_NTH
+            param_overrides = {
+                start: val
+                for start, val in (getattr(self.capture_range, "clip_density_param", ()) or ())
+                if start != first
+            }
+            if kind != "all":
+                overrides[first] = mode_enum
+                param_overrides[first] = float(param)
             self.density = "all"
             self.capture_range.density = modes.ALL
-            self.capture_range.every_n = 2
+            if kind == "every_nth":
+                self.capture_range.every_n = max(1, int(round(param)))
+            elif kind == "fps":
+                self.capture_range.target_fps = max(1e-3, float(param))
             self.capture_range.clip_density = sorted(overrides.items())
+            if hasattr(self.capture_range, "clip_density_param"):
+                self.capture_range.clip_density_param = sorted(param_overrides.items())
         else:
             self.density = mode
-            self.capture_range.density = {
-                "all": modes.ALL, "every2": modes.EVERY_NTH, "distance": modes.BY_DISTANCE,
-            }[mode]
-            self.capture_range.every_n = 2
-            self.capture_range.min_distance_m = 0.5
+            self.capture_range.density = mode_enum
+            if kind == "every_nth":
+                self.capture_range.every_n = max(1, int(round(param)))
+            elif kind == "by_distance":
+                self.capture_range.min_distance_m = max(1e-3, float(param))
+            elif kind == "fps":
+                self.capture_range.target_fps = max(1e-3, float(param))
+            else:
+                self.capture_range.every_n = 1
         self._sync_range_fields()
         self.touch()
+
+    def source_capture_fps(self) -> float:
+        if getattr(self, "source_kind", "") == "image_folder":
+            return 0.0
+        clips = getattr(self, "clips", ()) or ()
+        if clips:
+            idx = self.active_clip_index()
+            if 0 <= idx < len(clips):
+                try:
+                    val = float(clips[idx].get("fps", 0.0) or 0.0)
+                    if math.isfinite(val) and val > 0.0:
+                        return val
+                except (TypeError, ValueError):
+                    pass
+            fps = self.source_video_fps()
+            if fps > 0.0:
+                return fps
+        times = getattr(self, "frame_times", ()) or ()
+        if len(times) >= 2:
+            span = float(times[-1]) - float(times[0])
+            if math.isfinite(span) and span > 1e-6:
+                return float(len(times) - 1) / span
+        return 0.0
+
+    def show_fps_density_option(self, key: str, rate: float) -> bool:
+        if self.active_density == key:
+            return True
+        return self.source_capture_fps() > float(rate) * 1.05
 
     SLAM_FPS_CAP: float = 60.0
 
@@ -1905,6 +2015,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         rng.excluded_spans = list(self.capture_range.excluded_spans)
         rng.density = self.capture_range.density
         rng.clip_density = list(self.capture_range.clip_density)
+        if hasattr(rng, "clip_density_param") and hasattr(self.capture_range, "clip_density_param"):
+            rng.clip_density_param = list(self.capture_range.clip_density_param)
         rng.every_n = self.capture_range.every_n
         rng.min_distance_m = self.capture_range.min_distance_m
         rng.min_angle_deg = self.capture_range.min_angle_deg
@@ -2947,7 +3059,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             "kept_count": self.kept_count() if self.frame_count > 0 else 0,
             "suggestion": list(self.suggestion) if self.suggestion else None,
             "suggestion_accepted": self.suggestion_accepted,
-            "density": self.density,
+            "density": self.active_density if self.source is not None else self.density,
             "preview_cloud": self.preview_cloud,
             "preview_point_count": self.preview_point_count,
             "odometry_path_m": float(self.odometry["path_length_m"]) if self.odometry else None,

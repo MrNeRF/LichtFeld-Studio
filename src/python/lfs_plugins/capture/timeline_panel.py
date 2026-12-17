@@ -149,6 +149,9 @@ class CaptureTimelinePanel(Panel):
         b("show_range", lambda: st().timeline_mode == "range" and st().stage == 2)
         model.bind("range_density", lambda: st().active_density, lambda value: st().set_density(str(value)))
         b("show_distance_density", lambda: not st().clips and bool(st().odometry and st().odometry.get("times_s")))
+        b("density_tooltip", self._density_tooltip)
+        for key, rate in controller_mod.CaptureController.DENSITY_FPS_OPTIONS:
+            b(f"show_{key}", lambda k=key, r=rate: st().show_fps_density_option(k, r))
         b("slam_live", lambda: st().slam_phase in ("starting", "running", "finishing"))
         b("slam_state", self._slam_state)
         b("step_back_label", lambda: lf.ui.tr("video_extractor.step_backward"))
@@ -2207,6 +2210,26 @@ class CaptureTimelinePanel(Panel):
         s = controller_mod.get()
         kept, total = s.review_frame_counts()
         return f"{kept}/{total}"
+
+    @classmethod
+    def _density_tooltip(cls) -> str:
+        s = controller_mod.get()
+        if s.source_kind in ("lidar_rig_mcap", "tersus_mcap"):
+            return cls._tr(
+                "capture.range_density_hint_lidar",
+                "Subsamples camera frames for masking, visual-LiDAR BA, cloud colorizing, and training. "
+                "LiDAR and IMU still track continuously at full rate.",
+            )
+        if s.source_kind == "image_folder":
+            return cls._tr(
+                "capture.range_density_hint_images",
+                "Subsamples images used for masking, SLAM, and training.",
+            )
+        return cls._tr(
+            "capture.range_density_hint_video",
+            "Subsamples frames for masking, visual SLAM tracking, and training. "
+            "Too few frames can weaken visual tracking.",
+        )
 
     @staticmethod
     def _chip_text() -> str:

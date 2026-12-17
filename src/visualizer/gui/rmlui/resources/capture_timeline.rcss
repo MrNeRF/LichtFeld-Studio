@@ -30,7 +30,7 @@ body.docked-panel #content-wrap { padding: 0 16dp; overflow: hidden; height: 100
 .cs-tk { font-size: 10dp; }
 .cs-tv { font-size: 11dp; }
 .cs-kept { font-weight: 600; }
-.cs-density-select { width: 120dp; height: 20dp; flex: 0 1 auto; }
+.cs-density-select { width: 132dp; height: 20dp; flex: 0 1 auto; }
 .cs-tdim { font-size: 10.5dp; flex: 0 0 auto; white-space: nowrap; }
 .cs-time, .cs-tk, .cs-tv, .cs-tbtn, .cs-state, .cs-state-dot, .cs-tsep, .cs-suggest-chip { flex-shrink: 0; }
 .cs-state { font-size: 12dp; font-weight: 600; }

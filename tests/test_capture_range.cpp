@@ -118,4 +118,44 @@ namespace {
         }
     }
 
+    TEST(CaptureRangeTest, ResolvedClipDensityHandlesPerClipModesAndParams) {
+        CaptureRange range;
+        range.reset(30.0);
+        range.density = CaptureDensityMode::All;
+        range.every_n = 2;
+        range.target_fps = 5.0;
+        range.clip_density = {
+            {0, CaptureDensityMode::EveryNth},
+            {100, CaptureDensityMode::Fps},
+            {200, CaptureDensityMode::EveryNth},
+        };
+        range.clip_density_param = {
+            {0, 4.0},
+            {100, 1.5},
+        };
+
+        const auto [m0, p0] = range.resolvedClipDensity(0);
+        EXPECT_EQ(m0, CaptureDensityMode::EveryNth);
+        EXPECT_DOUBLE_EQ(p0, 4.0);
+
+        const auto [m100, p100] = range.resolvedClipDensity(100);
+        EXPECT_EQ(m100, CaptureDensityMode::Fps);
+        EXPECT_DOUBLE_EQ(p100, 1.5);
+
+        // Omitted clip_density_param falls back to global every_n / target_fps.
+        const auto [m200, p200] = range.resolvedClipDensity(200);
+        EXPECT_EQ(m200, CaptureDensityMode::EveryNth);
+        EXPECT_DOUBLE_EQ(p200, 2.0);
+
+        // Clip without override uses base density.
+        const auto [m300, p300] = range.resolvedClipDensity(300);
+        EXPECT_EQ(m300, CaptureDensityMode::All);
+        EXPECT_DOUBLE_EQ(p300, 0.0);
+
+        range.reset(30.0);
+        EXPECT_TRUE(range.clip_density.empty());
+        EXPECT_TRUE(range.clip_density_param.empty());
+        EXPECT_TRUE(range.isDefault(30.0));
+    }
+
 } // namespace

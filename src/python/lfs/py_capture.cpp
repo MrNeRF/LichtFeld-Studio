@@ -147,6 +147,7 @@ namespace lfs::python {
             .def_rw("excluded_spans", &io::CaptureRange::excluded_spans)
             .def_rw("density", &io::CaptureRange::density)
             .def_rw("clip_density", &io::CaptureRange::clip_density)
+            .def_rw("clip_density_param", &io::CaptureRange::clip_density_param)
             .def_rw("every_n", &io::CaptureRange::every_n)
             .def_rw("min_distance_m", &io::CaptureRange::min_distance_m)
             .def_rw("min_angle_deg", &io::CaptureRange::min_angle_deg)
