@@ -25,7 +25,9 @@
 .capture-mask-tools-row input { width: 68dp; }
 .capture-mask-tools-row button { min-height: 23dp; height: 23dp; padding: 0 7dp; box-sizing: border-box; white-space: nowrap; }
 .cs-dock .capture-mask-tools { flex-direction: column; overflow-y: auto; width: 142dp; }
+.cs-dock .capture-mask-tools > div { flex-shrink: 0; }
 .cs-dock .capture-mask-tools-row { flex-wrap: wrap; }
+.capture-mask-tools .capture-mask-scope { display: flex; align-items: center; justify-content: center; font-size: 11dp; }
 .capture-expanded-body .capture-mask-tools { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 4dp 8dp; }
 .capture-expanded-body .capture-mask-tool-picker { flex-direction: row; align-items: center; gap: 6dp; min-height: 23dp; }
 .capture-expanded-body .capture-mask-size { flex-direction: row; align-items: center; gap: 6dp; min-height: 23dp; }

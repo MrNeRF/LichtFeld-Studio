@@ -91,7 +91,6 @@ class CaptureTimelinePanel(Panel):
         b = model.bind_func
         mk.bind_mask_tools(model, st, available=lambda: self.expanded_preview is None)
 
-        b("show_video_chrome", lambda: self._show_video_chrome(st()) or self._can_expand(st()))
         b("can_expand", lambda: self._can_expand(st()))
         b("preview_expanded", lambda: self.expanded_preview is not None)
         b("expanded_label", lambda: lf.ui.tr("capture.expanded_preview"))
@@ -428,9 +427,6 @@ class CaptureTimelinePanel(Panel):
         bind("video_color_detail", lambda: self._video_color_detail(st()))
         bind("video_projection", lambda: self._projection_badge(st()))
 
-    def _show_video_chrome(self, s):
-        return bool(self._video_clip(s).get("color") or self._projection_badge(s))
-
     def _panorama_label(self, s):
         clip = self._video_clip(s)
         if clip.get("projection") == "dual_fisheye" and not clip.get("projection_calibrated"):
@@ -545,24 +541,25 @@ class CaptureTimelinePanel(Panel):
         scale = max(0.1, float(lf.ui.get_ui_scale() or 1.0))
         compact = H < 260 * scale
         has_footer = not compact and _show_well_footer(s)
-        has_video_chrome = self._show_video_chrome(s) or self._can_expand(s)
-        key = (int(W), int(H), s.timeline_mode == "match", wells_n, aspects, scale, has_footer, has_video_chrome, self.expanded_preview is not None)
+        short = H < 145 * scale
+        match = s.timeline_mode == "match"
+        image = doc.get_element_by_id("cs-img-0") if not match else None
+        image_h = image.absolute_height if image is not None else 0.0
+        key = (int(W), int(H), match, wells_n, aspects, scale, has_footer, int(image_h), self.expanded_preview is not None)
         if key == self._layout_key:
             return
         first = self._layout_key is None
         self._layout_key = key
         dock.set_class("cs-dock--compact", compact)
         dock.set_class("cs-dock--match", s.timeline_mode == "match")
-        dock.set_class("cs-dock--short", H < 145 * scale)
+        dock.set_class("cs-dock--short", short)
         dock.set_class("cs-dock--minimal", H < 108 * scale)
-        well_h = max(40.0, H - (0.0 if compact else 19.0 * scale))
-        if has_video_chrome:
-            well_h = max(20.0 * scale, well_h - 25.0 * scale)
-        chrome_h = (18.0 + (16.0 if has_footer else 0.0)) * scale
         gap = 6.0 * scale if wells_n == 2 else 0.0
-        if s.timeline_mode != "match":
-            width = min(W * 0.56, wells_n * max(aspects) * max(1.0, well_h - chrome_h) + gap)
-            wells_h = well_h
+        if not match:
+            # At the first layout pass the preview well may not have a box yet.
+            image_budget = image_h or H - (22.0 if short else 30.0) * scale - (21.0 + (35.0 if has_footer else 0.0)) * scale
+            # Keep both preview actions reachable when a short dock narrows the image.
+            width = min(W * 0.56, max(62.0 * scale, wells_n * max(aspects) * max(1.0, image_budget) + gap))
         else:
             # Variant B: compact vertically stacked flow column (~21% width) giving ~79% to hero timeline.
             available = max(0.0, W - 10 * scale)
@@ -572,7 +569,6 @@ class CaptureTimelinePanel(Panel):
             else:
                 preferred = min(available * 0.26, max(150.0 * scale, H * 0.92))
                 width = min(available * 0.36, max(120.0 * scale, preferred))
-            wells_h = None
         width_px = f"{width:.0f}px"
         if first:
             media.set_property("width", width_px)
