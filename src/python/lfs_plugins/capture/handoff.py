@@ -128,6 +128,8 @@ class SlamHandoffMixin:
         vpaths = list(getattr(self, "video_paths", []) or [])
         calib_path = str(getattr(self, "calibration_path", "") or "")
         slam_target = self.resolved_slam_path or self.capture_path
+        if vpaths and (self.source_kind == "video" or len(vpaths) > 1):
+            slam_target = vpaths[0]
         start_kwargs: dict[str, Any] = {
             "fps": float(getattr(self, "slam_fps", 30.0) or 30.0),
             "save_camera_images": not self.metadata.get("equirectangular_tracking", False),
@@ -149,7 +151,6 @@ class SlamHandoffMixin:
             start_kwargs["reverse_packed_lenses"] = bool(self.metadata.get("reverse_packed_lenses", False))
         if len(vpaths) > 1:
             start_kwargs["videos"] = vpaths
-            slam_target = vpaths[0]
             if self._excluded_clips:
                 # The range and masks use Capture's original clip order.
                 start_kwargs["auto_order_clips"] = False

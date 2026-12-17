@@ -3525,14 +3525,16 @@ namespace lfs::slam {
                 }
             }
         }
-        if (!options.videos.empty()) {
-            const bool had_multiple_inputs = options.videos.size() > 1;
-            options.videos = resolveRecordingVideoPaths(options.videos, options.camera_vendor);
-            options.video = options.videos.front();
-            if (had_multiple_inputs && options.videos.size() == 1)
-                options.videos.clear();
-        } else {
-            options.video = resolveRecordingVideoPaths({options.video}, options.camera_vendor).front();
+        if (!options.packed_fisheye && !options.assume_equirectangular) {
+            if (!options.videos.empty()) {
+                const bool had_multiple_inputs = options.videos.size() > 1;
+                options.videos = resolveRecordingVideoPaths(options.videos, options.camera_vendor);
+                options.video = options.videos.front();
+                if (had_multiple_inputs && options.videos.size() == 1)
+                    options.videos.clear();
+            } else {
+                options.video = resolveRecordingVideoPaths({options.video}, options.camera_vendor).front();
+            }
         }
         if (options.processing_width < 640 || options.processing_width > 2560 || !std::isfinite(options.target_fps) || options.target_fps < 1 || options.target_fps > 60)
             throw std::invalid_argument("Tracking width must be 640-2560 and frame rate 1-60");

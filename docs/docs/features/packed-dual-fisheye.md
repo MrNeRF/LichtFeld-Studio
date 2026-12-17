@@ -14,6 +14,8 @@ For compatible ONE X2 and X3 recordings with an original version 3 trailer, keep
 
 The 360 preview uses the embedded lens profile on compatible split ONE X2 and X3 recordings. It uses the nominal preview when the profile, decoded crop, or lens orientation falls outside the supported layouts.
 
+Start SLAM with automatic calibration for split INSV recordings. Explicit rig calibration JSON and automatic rig sidecars are unsupported for split INSV because the two streams belong to separate files. If Capture reports an incompatible pair, check that both files came from the same recording and reopen the source.
+
 ## Stitched equirectangular video
 
 Open a single unrotated 2:1 video tagged as a monoscopic equirectangular panorama. Capture keeps the panoramic image for timeline review, range selection, and mask editing. Start SLAM uses the projection declared by the video. A separate lens calibration is unnecessary.
