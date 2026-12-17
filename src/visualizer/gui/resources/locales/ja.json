@@ -4419,7 +4419,8 @@
     "vis_sighting_rays_hint": "トラッキング中にライブカメラからアクティブなランドマークへの視線を表示します。",
     "vis_loop_rings_hint": "ループクロージャー検出時に地面へ広がるリングを表示します。",
     "vis_sparse_gap_fill_hint": "密な深度表面がまだ埋まっていない箇所に疎なトラッキング点を表示します（ビジュアルSLAM）。",
-    "vis_cutaway_hint": "カメラ高さより上のポイントを非表示にして内部を上から確認します（表示のみ、出力データは変更されません）。"
+    "vis_cutaway_hint": "カメラ高さより上のポイントを非表示にして内部を上から確認します（表示のみ、出力データは変更されません）。",
+    "vis_mask_overlay_hint": "ライブSLAMカメラプレビュー上のマスク領域を着色して除外範囲を確認します。"
   },
   "capture": {
     "assumed_sdr": "色のメタデータがないため、SDR として表示します。",
@@ -4511,6 +4512,10 @@
     "mask_scope_static": "全フレーム",
     "mask_scope_static_hint": "このクリップとレンズの全フレームにブラシを適用します（手・グリップ・マウントなど固定の映り込み向け）。",
     "mask_scope_frame": "このフレーム",
+    "mask_clear_frame": "フレームをクリア",
+    "mask_clear_frame_hint": "このフレームのすべてのマスクのみを削除します。",
+    "mask_clear_all": "すべて削除",
+    "mask_clear_all_hint": "全フレームのすべてのマスクを削除し、レンズ円・レンズ縁・SAM 2 を無効にします。",
     "mask_scope_frame_hint": "このレンズの現在のフレームのみにブラシを適用します（動く被写体や SAM 2 マスクの修正向け）。",
     "mask_brush_size": "Brush size",
     "mask_size_pixels": "{size} px",
@@ -4610,6 +4615,7 @@
     "vis_loop_rings": "Loop rings",
     "vis_scan_beam": "Scan beam",
     "vis_cutaway": "Cutaway",
+    "vis_mask_overlay": "マスクオーバーレイ",
     "open_training_tab": "Open Training tab",
     "lane_lens1": "レンズ 1",
     "lane_lens2": "レンズ 2",

@@ -212,10 +212,12 @@ class CaptureRailPanel(Panel):
         b("vis_rays", lambda: bool(st().visual_opts.get("show_sighting_rays", True)))
         b("vis_gap_fill", lambda: bool(st().visual_opts.get("sparse_gap_fill", True)))
         b("vis_cutaway", lambda: st().cutaway_mode == "on")
+        b("vis_slam_mask", lambda: bool(st().visual_opts.get("show_slam_mask", True)))
         b("vis_overlay_child_inactive", lambda: not bool(st().visual_opts.get("show_overlays", True)))
         b("vis_wavefront_inactive", lambda: st().color_mode != "live_rgb" or not st().slam_in_progress())
         b("vis_live_only_inactive", lambda: not bool(st().visual_opts.get("show_overlays", True)) or not st().slam_in_progress())
         b("vis_gap_fill_inactive", lambda: getattr(st(), "source_kind", "") in ("lidar_rig_mcap", "tersus_mcap"))
+        b("vis_slam_mask_inactive", lambda: not st().slam_in_progress() or not st().has_any_mask())
 
         # Stage 5: Train handoff (no duplicate training controls!)
         b("result_line", self._result_line)
@@ -306,6 +308,7 @@ class CaptureRailPanel(Panel):
             "toggle_vis_rays": lambda: st().toggle_visual_option("show_sighting_rays"),
             "toggle_vis_gap_fill": lambda: st().toggle_visual_option("sparse_gap_fill"),
             "toggle_vis_cutaway": lambda: st().toggle_visual_option("cutaway"),
+            "toggle_vis_slam_mask": lambda: st().toggle_visual_option("show_slam_mask"),
             "toggle_fs_sharp": lambda: st().toggle_frame_sel_sharp_only(),
             "toggle_fs_spatial": lambda: st().toggle_frame_sel_spatial(),
             "train": lambda: st().train(),

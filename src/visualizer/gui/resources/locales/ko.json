@@ -4419,7 +4419,8 @@
     "vis_sighting_rays_hint": "트래킹 중 실시간 카메라에서 활성 랜드마크까지의 시선을 표시합니다.",
     "vis_loop_rings_hint": "루프 클로저가 감지되면 바닥에 퍼지는 링을 표시합니다.",
     "vis_sparse_gap_fill_hint": "밀집 표면 깊이가 아직 채워지지 않은 영역에 희소 트래킹 포인트를 표시합니다 (비주얼 SLAM).",
-    "vis_cutaway_hint": "위에서 내부를 볼 수 있도록 카메라 높이 위의 포인트를 숨깁니다 (표시 전용, 내보내기 데이터는 변경되지 않음)."
+    "vis_cutaway_hint": "위에서 내부를 볼 수 있도록 카메라 높이 위의 포인트를 숨깁니다 (표시 전용, 내보내기 데이터는 변경되지 않음).",
+    "vis_mask_overlay_hint": "실시간 SLAM 카메라 미리보기에 마스크 영역을 표시하여 제외된 부분을 확인합니다."
   },
   "capture": {
     "assumed_sdr": "색상 메타데이터가 없어 SDR로 표시합니다.",
@@ -4511,6 +4512,10 @@
     "mask_scope_static": "모든 프레임",
     "mask_scope_static_hint": "이 클립과 렌즈의 모든 프레임에 브러시를 적용합니다(손, 그립, 마운트 등 고정 물체에 적합).",
     "mask_scope_frame": "이 프레임",
+    "mask_clear_frame": "프레임 지우기",
+    "mask_clear_frame_hint": "이 프레임의 모든 마스크만 삭제합니다.",
+    "mask_clear_all": "모두 지우기",
+    "mask_clear_all_hint": "모든 프레임의 마스크를 삭제하고 렌즈 원, 렌즈 테두리, SAM 2를 비활성화합니다.",
     "mask_scope_frame_hint": "이 렌즈의 현재 프레임에만 브러시를 적용합니다(움직이는 대상이나 SAM 2 마스크 정리에 적합).",
     "mask_brush_size": "Brush size",
     "mask_size_pixels": "{size} px",
@@ -4610,6 +4615,7 @@
     "vis_loop_rings": "Loop rings",
     "vis_scan_beam": "Scan beam",
     "vis_cutaway": "Cutaway",
+    "vis_mask_overlay": "마스크 오버레이",
     "open_training_tab": "Open Training tab",
     "lane_lens1": "렌즈 1",
     "lane_lens2": "렌즈 2",
