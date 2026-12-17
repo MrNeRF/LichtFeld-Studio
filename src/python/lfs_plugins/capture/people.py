@@ -75,6 +75,14 @@ class PeopleMaskingMixin:
                     and 1 <= self.lens_count <= 2 and self.displayed[0] == self.frame
                     and self.mask_frame_is_kept(self.frame))
 
+    def can_brush_people_proposal(self) -> bool:
+        proposal = self.people_proposal
+        return bool(proposal is not None and proposal.ready and self._people_context_matches(proposal))
+
+    def _people_live_status(self, proposal: PeopleProposal) -> str:
+        step = (proposal.next_lens + 1, self.lens_count) if self.lens_count > 1 else None
+        return mk.sam_live_phase_text(self, lens_step=step)
+
     def find_people(self) -> None:
         if not self.can_find_people():
             return
@@ -90,8 +98,8 @@ class PeopleMaskingMixin:
         self._set_sam_enabled(self._mask_clip(self.frame), True)
         self.brush_cursor = None
         self.mask_show = True
-        self.people_status = lf.ui.tr("image_preview.sam_predicting")
         self.sam.phase = "queued"
+        self.people_status = self._people_live_status(proposal)
         self.post(lambda: self._submit_people_lens(proposal))
         self.touch()
 
@@ -194,7 +202,7 @@ class PeopleMaskingMixin:
         kept = self.clip_kept_frames(span)
         if (kept is None or not kept[0] <= proposal.frame < kept[1]
                 or any(proposal.frame >= self.source.frame_count(lens)
-                       or not self.capture_range.is_time_kept(self.source.frame_time(lens, proposal.frame))
+                       or not self.capture_range.is_time_kept(self.source.frame_time(lens, proposal.frame), 1e-3)
                        for lens in proposal.masks)):
             return None
         return kept[0], kept[1] - 1
@@ -317,18 +325,26 @@ class PeopleMaskingMixin:
                 proposal.next_lens += 1
                 if proposal.next_lens < self.lens_count:
                     self._submit_people_lens(proposal)
+                    self.people_status = self._people_live_status(proposal)
                 elif proposal.masks:
                     self.sam.close()
                     self.sam.mask = None
                     self.sam.key = None
                     proposal.ready = True
+                    if getattr(self, "mask_tool", None) not in ("paint", "erase"):
+                        self.mask_tool = "paint"
                     self.people_status = lf.ui.tr("capture.people_limited" if proposal.limited else "image_preview.sam_ready")
                     self.wells_rev += 1
                 else:
                     self.cancel_people()
                     self.people_status = lf.ui.tr("image_preview.sam_semantic_no_matches")
             return True
-        if proposal is not None and not proposal.ready and not self.sam.request and not self.sam.busy:
-            self.cancel_people()
-            return True
+        if proposal is not None and not proposal.ready:
+            if not self.sam.request and not self.sam.busy:
+                self.cancel_people()
+                return True
+            live = self._people_live_status(proposal)
+            if live != self.people_status:
+                self.people_status = live
+                changed = True
         return changed

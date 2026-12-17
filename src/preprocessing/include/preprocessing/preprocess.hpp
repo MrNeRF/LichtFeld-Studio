@@ -71,10 +71,14 @@ namespace lfs::preprocessing {
     [[nodiscard]] lfs::Result<core::nn::WeightFile> ensure_lpips_weights(bool allow_download);
 
     [[nodiscard]] lfs::Result<core::nn::WeightFile> ensure_sam2_weights(
-        bool allow_download, const std::function<bool()>& cancel_requested = {});
+        bool allow_download,
+        const std::function<bool()>& cancel_requested = {},
+        const ModelPreparationCallback& progress = {});
 
     [[nodiscard]] lfs::Result<core::nn::WeightFile> ensure_llmdet_weights(
-        bool allow_download, const std::function<bool()>& cancel_requested = {});
+        bool allow_download,
+        const std::function<bool()>& cancel_requested = {},
+        const ModelPreparationCallback& progress = {});
 
     using PreprocessProgressCallback = std::function<void(
         std::size_t done, std::size_t total, std::string_view filename)>;

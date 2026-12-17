@@ -80,6 +80,12 @@ def bind_mask_tools(model, state, *, available=lambda: True) -> None:
             name + "_label",
             lambda key=key, action_name=action_name: _tooltip_with_shortcut(key, action_name),
         )
+    def _can_brush_tools() -> bool:
+        s = state()
+        if not s.mask_edit_locked():
+            return True
+        return bool(getattr(s, "people_proposal", None) is not None and s.people_proposal.ready)
+
     model.bind_func("show_mask_tools", lambda: available() and state().stage == 3 and state().timeline_mode == "mask")
     model.bind_func("mask_tools_ready", lambda: not state().loading and state().slam_phase == "ready")
     model.bind_func("can_find_people", lambda: state().can_find_people())
@@ -89,6 +95,7 @@ def bind_mask_tools(model, state, *, available=lambda: True) -> None:
     model.bind_func("people_range_label", lambda: lf.ui.tr("capture.people_propagate"))
     model.bind_event("apply_people_range", lambda *_args: state().apply_people_range())
     model.bind_func("people_ready", lambda: state().people_proposal is not None and state().people_proposal.ready)
+    model.bind_func("people_busy", lambda: state().people_proposal is not None and not state().people_proposal.ready)
     model.bind_func("people_status", lambda: state().people_status)
     model.bind("people_border", lambda: people_border(state()),
                lambda value: state().set_people_border_offset(round(float(value))))
@@ -97,7 +104,7 @@ def bind_mask_tools(model, state, *, available=lambda: True) -> None:
     model.bind_event("find_people", lambda *_args: state().find_people())
     model.bind_event("apply_people", lambda *_args: state().apply_people())
     model.bind_event("cancel_people", lambda *_args: state().cancel_people())
-    model.bind_func("tool_brushing", lambda: not state().mask_edit_locked() and effective_mask_tool(state()) in ("paint", "erase"))
+    model.bind_func("tool_brushing", lambda: _can_brush_tools() and effective_mask_tool(state()) in ("paint", "erase"))
     model.bind_func("mask_overlay_on", lambda: state().mask_show)
     model.bind("brush_px", lambda: state().brush_px, lambda value: state().set_brush_px(float(value)))
     model.bind("mask_alpha", lambda: state().mask_alpha, lambda value: state().set_mask_alpha(float(value)))
@@ -108,8 +115,8 @@ def bind_mask_tools(model, state, *, available=lambda: True) -> None:
         "capture.mask_apply_range_hint" if state().has_sam_edit() else "capture.err_need_sam_seed"))
     model.bind_func("tool_sam", lambda: not state().mask_edit_locked() and effective_mask_tool(state()) == "sam")
     model.bind_func("tool_box", lambda: not state().mask_edit_locked() and effective_mask_tool(state()) == "box")
-    model.bind_func("tool_paint", lambda: not state().mask_edit_locked() and effective_mask_tool(state()) == "paint")
-    model.bind_func("tool_erase", lambda: not state().mask_edit_locked() and effective_mask_tool(state()) == "erase")
+    model.bind_func("tool_paint", lambda: _can_brush_tools() and effective_mask_tool(state()) == "paint")
+    model.bind_func("tool_erase", lambda: _can_brush_tools() and effective_mask_tool(state()) == "erase")
     for tool in ("sam", "box", "paint", "erase"):
         model.bind_event(f"set_tool_{tool}", lambda *_args, tool=tool: state().set_mask_tool(tool))
     for scope in ("static", "frame"):
@@ -125,6 +132,15 @@ def bind_mask_tools(model, state, *, available=lambda: True) -> None:
                                       else bool(state().mask_presets.get(name))),
                    lambda enabled, name=name: state().set_mask_preset(name, bool(enabled)))
     model.bind_func("track_running", lambda: state()._people_range is not None or track_runs_on_current_clip(state()))
+    model.bind_func("sam_busy", lambda: (
+        state()._people_range is None
+        and not track_runs_on_current_clip(state())
+        and state().people_proposal is None
+        and state().sam.busy
+        and (state().sam.key is None or state()._mask_clip(state().sam.key[1]) == state()._mask_clip(state().frame))
+    ))
+    model.bind_func("sam_has_download_progress", lambda: sam_download_progress(state())[0])
+    model.bind_func("sam_download_progress", lambda: str(sam_download_progress(state())[1]))
     model.bind_func("has_sam_edit", lambda: state().has_sam_edit())
     model.bind_func("can_track_range", lambda: state().can_track_mask_range())
     model.bind_func("track_mask_progress", lambda: str(float(state().mask_range_status.get("progress", 0.0))))
@@ -144,15 +160,70 @@ def track_runs_on_current_clip(s) -> bool:
     return s._active_range_job is not None and s._active_range_job[0] == s._mask_clip(s.frame)
 
 
+def sam_download_progress(s) -> tuple[bool, float]:
+    sam = getattr(s, "sam", None)
+    if sam is None:
+        return (False, 0.0)
+    phase = getattr(sam, "phase", "")
+    total = int(getattr(sam, "download_total", 0) or 0)
+    done = int(getattr(sam, "download_done", 0) or 0)
+    if phase in ("downloading", "verifying") and total > 0:
+        return (True, max(0.0, min(1.0, float(done) / float(total))))
+    return (False, 0.0)
+
+
+def sam_live_phase_text(s, *, lens_step: tuple[int, int] | None = None) -> str:
+    sam = getattr(s, "sam", None)
+    phase = str(getattr(sam, "phase", "") or "")
+    dl_model = str(getattr(sam, "download_model", "") or "")
+    dl_done = int(getattr(sam, "download_done", 0) or 0)
+    dl_total = int(getattr(sam, "download_total", 0) or 0)
+    if phase in ("waiting", "downloading", "verifying"):
+        base = lf.ui.tr(f"image_preview.sam_{phase}")
+        if dl_model:
+            base = f"{base} ({dl_model})"
+        if dl_total > 0:
+            pct = min(100, int(round(100.0 * dl_done / dl_total)))
+            if phase == "downloading":
+                done_mb = dl_done / (1024.0 * 1024.0)
+                total_mb = dl_total / (1024.0 * 1024.0)
+                return f"{base} · {pct}% ({done_mb:.0f} / {total_mb:.0f} MB)"
+            return f"{base} · {pct}%"
+        return base
+    phase_key = {
+        "loading": "image_preview.sam_loading",
+        "encoding": "image_preview.sam_encoding",
+        "predicting": "image_preview.sam_predicting",
+        "rendering": "image_preview.sam_rendering",
+        "closing": "image_preview.sam_closing",
+        "queued": "image_preview.sam_loading" if lens_step is None else "image_preview.sam_predicting",
+        "running": "image_preview.sam_loading" if lens_step is None else "image_preview.sam_predicting",
+    }.get(phase, "image_preview.sam_loading")
+    label = lf.ui.tr(phase_key)
+    if lens_step is not None and lens_step[1] > 1 and phase not in ("loading", "closing"):
+        return f"{label} ({lens_step[0]}/{lens_step[1]})"
+    return label
+
+
 def sam_tool_status(s) -> str:
-    if track_runs_on_current_clip(s):
-        return lf.ui.tr("image_preview.sam_tracking")
+    if getattr(s, "_people_range", None) is not None or track_runs_on_current_clip(s):
+        base = lf.ui.tr("image_preview.sam_tracking")
+        st = getattr(s, "mask_range_status", None) or {}
+        prog = float(st.get("progress", 0.0) or 0.0)
+        completed = int(st.get("completed", 0) or 0)
+        total = int(st.get("total", 0) or 0)
+        pct = max(0, min(100, int(round(100.0 * prog))))
+        if total > 0:
+            return f"{base} · {pct}% ({completed:,} / {total:,})"
+        if pct > 0:
+            return f"{base} · {pct}%"
+        return base
     if s.sam.key is not None and s._mask_clip(s.sam.key[1]) != s._mask_clip(s.frame):
         return ""
     if s.sam.phase == "error":
         return lf.ui.tr("capture.err_mask_tracking").format(error=s.sam.error)
     if s.sam.busy:
-        return lf.ui.tr("image_preview.sam_loading")
+        return sam_live_phase_text(s)
     if s.tracked_mask_count():
         return lf.ui.tr("image_preview.sam_tracked")
     if s.sam.phase == "ready" and s.has_sam_edit():
@@ -372,7 +443,8 @@ def build_capture_mask_spec(
 
 
 _SAM_BUSY_PHASES = frozenset((
-    "queued", "loading", "encoding", "predicting", "rendering",
+    "queued", "waiting", "downloading", "verifying",
+    "loading", "encoding", "predicting", "rendering",
     "closing", "tracking", "storing", "saving",
 ))
 
@@ -387,6 +459,10 @@ class SamBridge:
         self.key: tuple[int, int] | None = None
         self.phase = "idle"
         self.error = ""
+        self.download_model = ""
+        self.download_done = 0
+        self.download_total = 0
+        self.status_rev = 0
         self.mask: lf.Tensor | None = None
         self.scores: list[float] = []
         self.semantic_limited = False
@@ -442,6 +518,10 @@ class SamBridge:
         self.submitted_at = time.monotonic()
         self.phase = "queued"
         self.error = ""
+        self.download_model = ""
+        self.download_done = 0
+        self.download_total = 0
+        self.status_rev += 1
         self.mask = None
         self.scores = []
         self.semantic_limited = False
@@ -491,7 +571,23 @@ class SamBridge:
             return False
         phase = str(res.get("phase", ""))
         if phase in _SAM_BUSY_PHASES or phase == "idle":
+            if phase in _SAM_BUSY_PHASES:
+                dl_model = str(res.get("download_model") or "")
+                dl_done = int(res.get("download_done", 0) or 0)
+                dl_total = int(res.get("download_total", 0) or 0)
+                if (phase, dl_model, dl_done, dl_total) != (
+                    self.phase, self.download_model, self.download_done, self.download_total
+                ):
+                    self.phase = phase
+                    self.download_model = dl_model
+                    self.download_done = dl_done
+                    self.download_total = dl_total
+                    self.status_rev += 1
             return False
+        self.download_model = ""
+        self.download_done = 0
+        self.download_total = 0
+        self.status_rev += 1
         if phase == "ready":
             overlays = res.get("overlays") or []
             scores = [float(s) for s in (res.get("scores") or [])]
@@ -512,6 +608,10 @@ class SamBridge:
 
     def close(self) -> None:
         self.request = 0
+        self.download_model = ""
+        self.download_done = 0
+        self.download_total = 0
+        self.status_rev += 1
         try:
             lf.ui.sam_preview_close()
             self._close_pending = False

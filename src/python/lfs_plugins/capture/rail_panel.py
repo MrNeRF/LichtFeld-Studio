@@ -15,7 +15,7 @@ import lichtfeld as lf
 from ..panels import panel_class
 from ..rml_keys import KI_DOWN, KI_UP
 from ..types import Panel
-from . import controller as controller_mod, open_capture
+from . import controller as controller_mod, masks as mk, open_capture
 
 MODEL = "capture_rail"
 _SAFE = "/:._-~"
@@ -156,7 +156,10 @@ class CaptureRailPanel(Panel):
         b("suggestion_hint", self._suggestion_hint)
 
         # Stage 3: Unified Mask
-        b("mask_busy", lambda: st().sam.busy or st()._active_range_job is not None)
+        b("mask_busy", lambda: st().sam.busy or st()._active_range_job is not None or st()._people_range is not None)
+        b("mask_busy_text", self._mask_busy_text)
+        b("mask_busy_has_progress", self._mask_busy_has_progress)
+        b("mask_busy_progress", self._mask_busy_progress)
         b("has_second_lens", lambda: st().lens_count > 1)
         b("cov0", lambda: self._cov(0))
         b("cov1", lambda: self._cov(1))
@@ -998,6 +1001,32 @@ class CaptureRailPanel(Panel):
             masks = int(s.handoff_counts.get("masks", 0))
             return f"Loaded {cams:,} cameras · {masks:,} masks · Mask Mode enabled"
         return ""
+
+    @staticmethod
+    def _mask_busy_text() -> str:
+        s = controller_mod.get()
+        if s._people_range is not None or s._active_range_job is not None:
+            return mk.sam_tool_status(s)
+        if s.people_proposal is not None and not s.people_proposal.ready:
+            return s.people_status
+        if s.sam.busy:
+            return mk.sam_live_phase_text(s)
+        return ""
+
+    @staticmethod
+    def _mask_busy_has_progress() -> bool:
+        s = controller_mod.get()
+        if s._people_range is not None or s._active_range_job is not None:
+            return True
+        return mk.sam_download_progress(s)[0]
+
+    @staticmethod
+    def _mask_busy_progress() -> str:
+        s = controller_mod.get()
+        if s._people_range is not None or s._active_range_job is not None:
+            return str(float((s.mask_range_status or {}).get("progress", 0.0)))
+        has_dl, frac = mk.sam_download_progress(s)
+        return str(frac if has_dl else 0.0)
 
     @staticmethod
     def _timeline_tooltip() -> str:

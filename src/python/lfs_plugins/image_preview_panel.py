@@ -2690,6 +2690,14 @@ class ImagePreviewPanel(Panel):
         has_controls = bool(editor.draft and (editor.draft.points or editor.draft.box))
         status = ("" if phase == "idle" and not has_controls else
                   lf.ui.tr(_sam_key("generate_hint" if phase == "idle" else phase)))
+        if phase in ("waiting", "downloading", "verifying"):
+            if editor.download_model:
+                status += f" ({editor.download_model})"
+            if editor.download_total > 0:
+                pct = min(100, int(round(100.0 * editor.download_done / editor.download_total)))
+                done_mb = editor.download_done / (1024.0 * 1024.0)
+                total_mb = editor.download_total / (1024.0 * 1024.0)
+                status += f" · {pct}% ({done_mb:.0f} / {total_mb:.0f} MB)"
         if phase == "searched" and not self._sam_progress[1]:
             status = lf.ui.tr("image_preview.sam_range_protected")
         if phase in ("tracking", "saving", "saved") or (phase == "searched" and self._sam_progress[1]) or (self._sam_sequence_request and self._sam_progress[1]) or (phase == "error" and self._sam_progress[1]):

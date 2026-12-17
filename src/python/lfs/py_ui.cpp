@@ -5457,6 +5457,10 @@ namespace lfs::python {
                 selection.prepare_weights = [](const std::function<bool()>& cancelled) {
                     return preprocessing::ensure_llmdet_weights(true, cancelled);
                 };
+                selection.prepare_weights_with_progress = [](const std::function<bool()>& cancelled,
+                                                             const preprocessing::ModelPreparationCallback& progress) {
+                    return preprocessing::ensure_llmdet_weights(true, cancelled, progress);
+                };
                 const auto rows = nb::cast<nb::list>(context["descriptions"]);
                 if (rows.empty() || rows.size() > 16)
                     throw std::invalid_argument(LOC("image_preview.sam_semantic_invalid"));
@@ -5536,6 +5540,9 @@ namespace lfs::python {
             result["empty_approved"] = state.empty_approved;
             result["matched_objects"] = state.matched_objects;
             result["semantic_limited"] = state.semantic_limited;
+            result["download_model"] = state.download_model;
+            result["download_done"] = state.download_done;
+            result["download_total"] = state.download_total;
             nb::list overlays;
             for (const auto& mask : state.overlays)
                 overlays.append(nb::cast(PyTensor(mask)));

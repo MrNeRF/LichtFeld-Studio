@@ -1621,7 +1621,8 @@ class CaptureTimelinePanel(Panel):
         s = controller_mod.get()
         if s.loading:
             return
-        if (s.mask_edit_locked() or s.timeline_mode != "mask" or s.stage != 3
+        can_brush_people = callable(getattr(s, "can_brush_people_proposal", None)) and s.can_brush_people_proposal()
+        if ((s.mask_edit_locked() and not can_brush_people) or s.timeline_mode != "mask" or s.stage != 3
                 or s.slam_phase != "ready" or not s.mask_frame_is_kept(s.frame)):
             return
         uv = self._well_norm(lens, event, image)
@@ -1629,6 +1630,8 @@ class CaptureTimelinePanel(Panel):
             return
         u, v = uv
         tool = mk.effective_mask_tool(s)
+        if can_brush_people and tool not in ("paint", "erase"):
+            return
         btn = int(event.get_parameter("button", "0"))
         if btn not in (0, 1) or (btn != 0 and tool != "sam"):
             return

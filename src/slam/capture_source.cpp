@@ -1273,7 +1273,7 @@ namespace lfs::slam {
                 }
 
                 if (req.reviewed_border_offset &&
-                    (req.seed_source_frame >= times.size() || !range.isTimeKept(times[req.seed_source_frame]) ||
+                    (req.seed_source_frame >= times.size() || !range.isTimeKept(times[req.seed_source_frame], 1e-3) ||
                      (req.frame_window && (req.seed_source_frame < req.frame_window->first ||
                                            req.seed_source_frame > req.frame_window->second)))) {
                     fail("Reviewed mask seed is outside the selected capture range");

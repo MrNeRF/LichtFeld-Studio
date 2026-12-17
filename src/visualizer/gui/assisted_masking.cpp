@@ -19,6 +19,7 @@
 #include "preprocessing/preprocess.hpp"
 #include "preprocessing/video_mask_extraction.hpp"
 #include "preprocessing/video_masking.hpp"
+#include "python/python_runtime.hpp"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -271,9 +272,41 @@ namespace lfs::vis::gui {
                             progress = std::min(1.f, (float(result.completed) + progress) / float(result.total));
                     }
                     jobs.report(active, progress, value);
-                    std::lock_guard lock(mutex);
-                    if (result.request == w.id)
-                        result.phase = value;
+                    {
+                        std::lock_guard lock(mutex);
+                        if (result.request == w.id) {
+                            result.phase = value;
+                            result.download_model.clear();
+                            result.download_done = 0;
+                            result.download_total = 0;
+                        }
+                    }
+                    lfs::python::request_redraw();
+                };
+                const auto make_weight_progress = [&](const char* model_name) -> preprocessing::ModelPreparationCallback {
+                    return [&, model_name](const preprocessing::ModelPreparationPhase phase,
+                                           const std::uintmax_t done,
+                                           const std::uintmax_t total) {
+                        using Phase = preprocessing::ModelPreparationPhase;
+                        const char* phase_name =
+                            phase == Phase::Downloading ? "downloading"
+                            : phase == Phase::Verifying ? "verifying"
+                                                        : "waiting";
+                        const float frac = total > 0
+                                               ? std::clamp(static_cast<float>(static_cast<double>(done) / static_cast<double>(total)), 0.0f, 1.0f)
+                                               : 0.0f;
+                        jobs.report(active, frac, phase_name);
+                        {
+                            std::lock_guard lock(mutex);
+                            if (result.request == w.id) {
+                                result.phase = phase_name;
+                                result.download_model = model_name;
+                                result.download_done = static_cast<uint64_t>(done);
+                                result.download_total = static_cast<uint64_t>(total);
+                            }
+                        }
+                        lfs::python::request_redraw();
+                    };
                 };
                 bool model_failure = false;
                 bool preparation_failure = false;
@@ -415,7 +448,7 @@ namespace lfs::vis::gui {
                                 std::optional<core::nn::WeightFile> prepared_weights;
                                 auto weights = w.input.weights;
                                 if (weights.empty()) {
-                                    auto cached = preprocessing::ensure_sam2_weights(true, obsolete);
+                                    auto cached = preprocessing::ensure_sam2_weights(true, obsolete, make_weight_progress("SAM 2"));
                                     if (!cached) {
                                         if (obsolete())
                                             return std::nullopt;
@@ -425,6 +458,7 @@ namespace lfs::vis::gui {
                                 }
                                 if (obsolete())
                                     return std::nullopt;
+                                stage("loading", 0.2f);
                                 model_failure = true;
                                 auto loaded = prepared_weights ? Sam2::load(*prepared_weights, Device::CUDA, DataType::Float32)
                                                                : Sam2::load(weights, Device::CUDA, DataType::Float32);
@@ -458,7 +492,9 @@ namespace lfs::vis::gui {
                                 if (!detector) {
                                     stage("loading", 0.35f);
                                     preparation_failure = true;
-                                    auto prepared = semantic.prepare_weights(obsolete);
+                                    auto prepared = semantic.prepare_weights_with_progress
+                                                        ? semantic.prepare_weights_with_progress(obsolete, make_weight_progress("LLMDet"))
+                                                        : semantic.prepare_weights(obsolete);
                                     if (!prepared) {
                                         if (obsolete()) {
                                             preparation_failure = false;
@@ -469,6 +505,7 @@ namespace lfs::vis::gui {
                                     preparation_failure = false;
                                     if (obsolete())
                                         return std::nullopt;
+                                    stage("loading", 0.42f);
                                     model_failure = true;
                                     LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
                                     const FrameDrain transfer_drain{stream};
@@ -916,14 +953,20 @@ namespace lfs::vis::gui {
                     for (int c = 0; c < int(previous.size(0)); ++c)
                         overlays.push_back(masks.slice(1, c, c + 1).reshape({oh, ow, 1}).expand({oh, ow, 4}));
                     stage("rendering", 0.95f);
-                    std::lock_guard lock(mutex);
-                    if (!release && result.request == w.id) {
-                        result.overlays = std::move(overlays);
-                        result.scores = previous_scores;
-                        result.matched_objects = previous_matches;
-                        result.semantic_limited = previous_limited;
-                        result.phase = "ready";
+                    {
+                        std::lock_guard lock(mutex);
+                        if (!release && result.request == w.id) {
+                            result.overlays = std::move(overlays);
+                            result.scores = previous_scores;
+                            result.matched_objects = previous_matches;
+                            result.semantic_limited = previous_limited;
+                            result.download_model.clear();
+                            result.download_done = 0;
+                            result.download_total = 0;
+                            result.phase = "ready";
+                        }
                     }
+                    lfs::python::request_redraw();
                 } catch (const std::exception& error) {
                     if (stream)
                         LFS_CUDA_LOG_TEARDOWN(cudaStreamSynchronize(stream), stream, "assisted mask error drain");
@@ -945,13 +988,19 @@ namespace lfs::vis::gui {
                     const bool semantic_failure = w.input.semantic && (model_failure || cuda_failure);
                     if (semantic_failure || preparation_failure)
                         LOG_ERROR("Semantic mask generation failed: {}", error.what());
-                    std::lock_guard lock(mutex);
-                    if (result.request == w.id) {
-                        result.phase = "error";
-                        result.error = preparation_failure ? LOC("image_preview.sam_semantic_prepare_failed") : semantic_failure ? LOC("image_preview.sam_semantic_failed")
-                                                                                                            : typed              ? std::string(typed->error().user_message())
-                                                                                                                                 : error.what();
+                    {
+                        std::lock_guard lock(mutex);
+                        if (result.request == w.id) {
+                            result.phase = "error";
+                            result.download_model.clear();
+                            result.download_done = 0;
+                            result.download_total = 0;
+                            result.error = preparation_failure ? LOC("image_preview.sam_semantic_prepare_failed") : semantic_failure ? LOC("image_preview.sam_semantic_failed")
+                                                                                                                : typed              ? std::string(typed->error().user_message())
+                                                                                                                                     : error.what();
+                        }
                     }
+                    lfs::python::request_redraw();
                 }
             }
         }
