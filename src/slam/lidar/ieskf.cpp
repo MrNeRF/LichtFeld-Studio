@@ -425,7 +425,9 @@ namespace lfs::slam::lidar {
             scan_gyro_raw_sum += w_raw;
             scan_gyro_max = std::max(scan_gyro_max, wm_norm);
             ++scan_imu_count;
-            if (wm_norm < 0.28 && std::abs(am_norm - params.gravity_mag) < 0.9 && am_norm > 1.0) {
+            const double lin_acc_err =
+                nav.gravity_locked ? (nav.R * am + nav.g).norm() : std::abs(am_norm - params.gravity_mag);
+            if (wm_norm < 0.28 && std::abs(am_norm - params.gravity_mag) < 0.9 && lin_acc_err < 0.9 && am_norm > 1.0) {
                 calm_accel_raw_sum += a_raw;
                 res.calm_accel_body_sum += am / am_norm;
                 ++res.calm_accel_count;
@@ -443,10 +445,15 @@ namespace lfs::slam::lidar {
                 (scan_acc_sq_sum / double(scan_imu_count) - a_mean.cwiseProduct(a_mean)).cwiseMax(0.0);
             const double a_std = std::sqrt(a_var.sum());
             const double a_mag_err = std::abs(a_mean.norm() - params.gravity_mag);
-            if (scan_gyro_max < 0.06 && a_std < 0.08 && a_mag_err < 0.40) {
+            // Vector world-frame proper-acceleration residual rejects horizontal linear acceleration
+            // (which barely changes scalar |a|), and velocity gate preserves Galilean invariance so
+            // smooth constant-velocity motion is never frozen by ZUPT.
+            const double a_world_err = nav.gravity_locked ? (nav.R * a_mean + nav.g).norm() : a_mag_err;
+            if (scan_gyro_max < 0.06 && a_std < 0.08 && a_mag_err < 0.40 && a_world_err < 0.45) {
                 imu_calm_gravity = true;
             }
-            if (scan_imu_count >= 12 && scan_gyro_max < 0.035 && a_std < 0.045 && a_mag_err < 0.35) {
+            if (scan_imu_count >= 12 && scan_gyro_max < 0.035 && a_std < 0.045 && a_mag_err < 0.35 &&
+                a_world_err < 0.35 && (!nav.gravity_locked || nav.v.norm() < 0.25)) {
                 imu_physically_static = true;
             }
         }
