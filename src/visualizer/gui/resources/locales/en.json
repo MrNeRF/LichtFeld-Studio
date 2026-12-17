@@ -4402,7 +4402,21 @@
     "vis_scan_beam": "Scan beam",
     "vis_landmarks": "Landmarks",
     "vis_sighting_rays": "Sighting rays",
-    "vis_loop_rings": "Loop rings"
+    "vis_loop_rings": "Loop rings",
+    "cutaway_on": "Cutaway (Always)",
+    "color_live_rgb_hint": "Shaded RGB with subtle directional lighting and live cyan scan wavefront on new points.",
+    "color_rgb_hint": "Unmodified RGB colors directly from the camera without lighting or scan wavefront effects.",
+    "color_lidar_hint": "Color points by elevation using a height colormap.",
+    "vis_overlays_hint": "Show or hide all live 3D viewport overlays (trajectory, frustums, landmarks, and loop rings).",
+    "vis_trajectory_hint": "Show the camera path ribbon in the 3D viewport.",
+    "vis_frustum_hint": "Show the live camera rig and proposed dataset camera frustums.",
+    "vis_scan_beam_hint": "Show the translucent field-of-view cone ahead of the live camera.",
+    "vis_scan_wavefront_hint": "Animate a cyan ripple across newly added points (active while running in Live RGB mode).",
+    "vis_landmarks_hint": "Show active 3D SLAM landmarks inside the current camera view while tracking.",
+    "vis_sighting_rays_hint": "Show lines from the live camera to active tracked landmarks while tracking.",
+    "vis_loop_rings_hint": "Show expanding rings on the ground when a loop closure is detected.",
+    "vis_sparse_gap_fill_hint": "Display sparse tracking points where dense surface depth has not yet filled in (visual SLAM).",
+    "vis_cutaway_hint": "Hide points above camera height to inspect interiors from above (display only; does not alter exported data)."
   },
   "capture": {
     "assumed_sdr": "Color metadata unavailable. Displayed as SDR.",

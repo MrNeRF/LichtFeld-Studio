@@ -4402,7 +4402,21 @@
     "vis_scan_beam": "Haz de escaneo",
     "vis_landmarks": "Puntos clave",
     "vis_sighting_rays": "Rayos de visión",
-    "vis_loop_rings": "Anillos de bucle"
+    "vis_loop_rings": "Anillos de bucle",
+    "cutaway_on": "Corte (Siempre)",
+    "color_live_rgb_hint": "RGB sombreado con iluminación direccional sutil y frente de onda cian en los puntos nuevos.",
+    "color_rgb_hint": "Colores RGB sin modificar directamente desde la cámara, sin iluminación ni frente de onda.",
+    "color_lidar_hint": "Colorea los puntos según su elevación con un mapa de color de altura.",
+    "vis_overlays_hint": "Muestra u oculta todas las superposiciones 3D en vivo (trayectoria, frustums, puntos de referencia y anillos de bucle).",
+    "vis_trajectory_hint": "Muestra la cinta de trayectoria de la cámara en la vista 3D.",
+    "vis_frustum_hint": "Muestra el equipo de cámara en vivo y los frustums propuestos del conjunto de datos.",
+    "vis_scan_beam_hint": "Muestra el cono translúcido del campo de visión delante de la cámara en vivo.",
+    "vis_scan_wavefront_hint": "Anima una onda cian sobre los puntos nuevos (activo durante SLAM en modo Live RGB).",
+    "vis_landmarks_hint": "Muestra los puntos 3D activos de SLAM dentro de la vista actual mientras rastrea.",
+    "vis_sighting_rays_hint": "Muestra líneas desde la cámara en vivo hasta los puntos rastreados activos.",
+    "vis_loop_rings_hint": "Muestra anillos expansivos en el suelo al detectar un cierre de bucle.",
+    "vis_sparse_gap_fill_hint": "Muestra puntos dispersos donde la profundidad densa aún no ha cubierto la superficie (SLAM visual).",
+    "vis_cutaway_hint": "Oculta los puntos por encima de la altura de la cámara para inspeccionar interiores desde arriba (solo visualización; no altera los datos exportados)."
   },
   "capture": {
     "assumed_sdr": "Sin metadatos de color. Se muestra como SDR.",

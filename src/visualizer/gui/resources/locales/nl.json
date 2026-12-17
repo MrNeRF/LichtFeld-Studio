@@ -4402,7 +4402,21 @@
     "vis_scan_beam": "Scanbundel",
     "vis_landmarks": "Herkenningspunten",
     "vis_sighting_rays": "Zichtlijnen",
-    "vis_loop_rings": "Lusringen"
+    "vis_loop_rings": "Lusringen",
+    "cutaway_on": "Doorsnede (Altijd)",
+    "color_live_rgb_hint": "Geschaduwde RGB met subtiele directionele belichting en een cyaankleurig scangolffront op nieuwe punten.",
+    "color_rgb_hint": "Ongewijzigde RGB-kleuren rechtstreeks van de camera zonder belichting of golffronteffecten.",
+    "color_lidar_hint": "Kleur punten op hoogte met een hoogtekleurenschaal.",
+    "vis_overlays_hint": "Toon of verberg alle live 3D-overlays (traject, frustums, herkenningspunten en lusringen).",
+    "vis_trajectory_hint": "Toon het camerapadlint in de 3D-viewport.",
+    "vis_frustum_hint": "Toon de live camera-rig en voorgestelde dataset-camerafrustums.",
+    "vis_scan_beam_hint": "Toon de doorschijnende gezichtsveldkegel voor de live camera.",
+    "vis_scan_wavefront_hint": "Animeer een cyaankleurige golf over nieuw toegevoegde punten (actief tijdens SLAM in Live RGB-modus).",
+    "vis_landmarks_hint": "Toon actieve 3D SLAM-herkenningspunten binnen het huidige camerabeeld tijdens het volgen.",
+    "vis_sighting_rays_hint": "Toon zichtlijnen van de live camera naar actief gevolgde herkenningspunten.",
+    "vis_loop_rings_hint": "Toon uitbreidende ringen op de grond wanneer een lussluiting wordt gedetecteerd.",
+    "vis_sparse_gap_fill_hint": "Toon ijle volgpunten waar de dichte oppervlaktediepte nog niet is ingevuld (visuele SLAM).",
+    "vis_cutaway_hint": "Verberg punten boven camerahoogte om interieurs van bovenaf te inspecteren (alleen weergave; wijzigt geëxporteerde data niet)."
   },
   "capture": {
     "assumed_sdr": "Kleurmetadata ontbreken. Weergave als SDR.",

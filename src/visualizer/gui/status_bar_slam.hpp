@@ -146,9 +146,16 @@ namespace lfs::vis::gui {
             raw = refine;
             break;
         }
-        case Phase::Colorizing:
-            raw = 0.97f;
+        case Phase::Colorizing: {
+            float colorize = 0.97f;
+            if (depth_total > 0) {
+                const float ratio = std::clamp(
+                    static_cast<float>(depth_views) / static_cast<float>(depth_total), 0.0f, 1.0f);
+                colorize = 0.97f + 0.025f * ratio;
+            }
+            raw = colorize;
             break;
+        }
         case Phase::Finished:
         case Phase::Stopped:
         case Phase::Error:

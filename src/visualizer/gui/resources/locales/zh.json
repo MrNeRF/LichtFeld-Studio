@@ -4402,7 +4402,21 @@
     "vis_scan_beam": "扫描光束",
     "vis_landmarks": "跟踪特征点",
     "vis_sighting_rays": "视线射线",
-    "vis_loop_rings": "闭环波纹"
+    "vis_loop_rings": "闭环波纹",
+    "cutaway_on": "剖切（始终开启）",
+    "color_live_rgb_hint": "带柔和方向光着色并在新增点上显示青色扫描波前的 RGB 视图。",
+    "color_rgb_hint": "来自相机的原始未处理 RGB 颜色，不含光照或扫描波前效果。",
+    "color_lidar_hint": "按海拔高度使用色带为点云着色。",
+    "vis_overlays_hint": "显示或隐藏所有实时 3D 视口叠加层（轨迹、视锥、路标和回环波纹）。",
+    "vis_trajectory_hint": "在 3D 视口中显示相机运动轨迹带。",
+    "vis_frustum_hint": "显示实时相机模型以及建议导出的数据集相机视锥。",
+    "vis_scan_beam_hint": "显示实时相机前方的半透明视场光锥。",
+    "vis_scan_wavefront_hint": "在新增点上播放青色波前动画（仅在 Live RGB 模式运行期间生效）。",
+    "vis_landmarks_hint": "跟踪期间显示当前相机视野内的活跃 3D SLAM 路标点。",
+    "vis_sighting_rays_hint": "跟踪期间显示从实时相机指向活跃路标点的视线。",
+    "vis_loop_rings_hint": "检测到回环闭合时在地面显示扩散光环。",
+    "vis_sparse_gap_fill_hint": "在稠密深度尚未覆盖的区域显示稀疏跟踪点（视觉 SLAM）。",
+    "vis_cutaway_hint": "隐藏相机高度以上的点以便俯视内部结构（仅影响显示，不会修改导出数据）。"
   },
   "capture": {
     "assumed_sdr": "缺少色彩元数据，按 SDR 显示。",

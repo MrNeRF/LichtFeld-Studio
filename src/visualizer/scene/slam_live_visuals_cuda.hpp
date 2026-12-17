@@ -20,6 +20,7 @@ namespace lfs::vis {
     enum class SlamCutawayMode : uint8_t {
         Auto = 0,
         Off = 1,
+        On = 2,
     };
 
     inline constexpr size_t kSlamMaxCeilingAnchors = 64;

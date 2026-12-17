@@ -4402,7 +4402,21 @@
     "vis_scan_beam": "スキャンビーム",
     "vis_landmarks": "特徴点",
     "vis_sighting_rays": "視線レイ",
-    "vis_loop_rings": "ループリング"
+    "vis_loop_rings": "ループリング",
+    "cutaway_on": "カットアウェイ (常時)",
+    "color_live_rgb_hint": "控えめな指向性シェーディングと新規ポイントへのシアン色のスキャン波面を適用したRGB表示。",
+    "color_rgb_hint": "ライティングや波面エフェクトなしのカメラ由来RGBカラー。",
+    "color_lidar_hint": "標高に応じてカラーマップでポイントを色分けします。",
+    "vis_overlays_hint": "ライブ3Dオーバーレイ（軌跡、視錐台、ランドマーク、ループリング）の表示を一括切り替えします。",
+    "vis_trajectory_hint": "3Dビューポートにカメラ軌跡リボンを表示します。",
+    "vis_frustum_hint": "ライブカメラリグと提案されたデータセットカメラの視錐台を表示します。",
+    "vis_scan_beam_hint": "ライブカメラ前方の半透明な視野コーンを表示します。",
+    "vis_scan_wavefront_hint": "新しく追加されたポイントにシアン色の波面を表示します（Live RGBモード実行中のみ有効）。",
+    "vis_landmarks_hint": "トラッキング中に現在のカメラ視野内にあるアクティブな3D SLAMランドマークを表示します。",
+    "vis_sighting_rays_hint": "トラッキング中にライブカメラからアクティブなランドマークへの視線を表示します。",
+    "vis_loop_rings_hint": "ループクロージャー検出時に地面へ広がるリングを表示します。",
+    "vis_sparse_gap_fill_hint": "密な深度表面がまだ埋まっていない箇所に疎なトラッキング点を表示します（ビジュアルSLAM）。",
+    "vis_cutaway_hint": "カメラ高さより上のポイントを非表示にして内部を上から確認します（表示のみ、出力データは変更されません）。"
   },
   "capture": {
     "assumed_sdr": "色のメタデータがないため、SDR として表示します。",

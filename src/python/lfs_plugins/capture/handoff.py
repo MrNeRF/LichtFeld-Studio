@@ -277,7 +277,7 @@ class SlamHandoffMixin:
 
     def toggle_visual_option(self, key: str) -> None:
         if key == "cutaway":
-            self.cutaway_mode = "off" if self.cutaway_mode == "auto" else "auto"
+            self.cutaway_mode = "off" if self.cutaway_mode == "on" else "on"
             if self.publisher is not None:
                 try:
                     self.publisher.set_cutaway_mode(self.cutaway_mode)

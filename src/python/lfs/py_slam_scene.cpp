@@ -119,8 +119,19 @@ namespace lfs::python {
                      case vis::SlamColorMode::RawRgb: return std::string("rgb");
                      default: return std::string("live_rgb");
                      } })
-            .def("set_cutaway_mode", [](vis::SlamScenePublisher& self, const std::string& mode) { self.setCutawayMode(mode == "off" ? vis::SlamCutawayMode::Off : vis::SlamCutawayMode::Auto); }, nanobind::arg("mode"))
-            .def("cutaway_mode", [](const vis::SlamScenePublisher& self) { return self.cutawayMode() == vis::SlamCutawayMode::Off ? std::string("off") : std::string("auto"); })
+            .def("set_cutaway_mode", [](vis::SlamScenePublisher& self, const std::string& mode) {
+                     if (mode == "off")
+                         self.setCutawayMode(vis::SlamCutawayMode::Off);
+                     else if (mode == "on")
+                         self.setCutawayMode(vis::SlamCutawayMode::On);
+                     else
+                         self.setCutawayMode(vis::SlamCutawayMode::Auto); }, nanobind::arg("mode"))
+            .def("cutaway_mode", [](const vis::SlamScenePublisher& self) {
+                     switch (self.cutawayMode()) {
+                     case vis::SlamCutawayMode::Off: return std::string("off");
+                     case vis::SlamCutawayMode::On: return std::string("on");
+                     default: return std::string("auto");
+                     } })
             .def("ceiling_cutaway_active", &vis::SlamScenePublisher::ceilingCutawayActive)
             .def("visual_options", [](const vis::SlamScenePublisher& self) {
                      const auto o = self.visualOptions();

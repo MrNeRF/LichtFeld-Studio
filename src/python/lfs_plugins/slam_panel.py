@@ -782,7 +782,7 @@ class SlamPanel(Panel):
 
     def _set_cutaway_mode(self, value):
         mode = str(value)
-        if mode not in ("auto", "off") or mode == self._cutaway_mode:
+        if mode not in ("auto", "on", "off") or mode == self._cutaway_mode:
             return
         self._cutaway_mode = mode
         if hasattr(self._publisher, "set_cutaway_mode"):

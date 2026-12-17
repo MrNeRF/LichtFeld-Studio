@@ -4402,7 +4402,21 @@
     "vis_scan_beam": "Faisceau",
     "vis_landmarks": "Repères 3D",
     "vis_sighting_rays": "Rayons de visée",
-    "vis_loop_rings": "Anneaux de boucle"
+    "vis_loop_rings": "Anneaux de boucle",
+    "cutaway_on": "Coupe (Toujours)",
+    "color_live_rgb_hint": "RVB ombré avec un éclairage directionnel subtil et un front d'onde cyan sur les nouveaux points.",
+    "color_rgb_hint": "Couleurs RVB brutes issues de la caméra sans éclairage ni effet de front d'onde.",
+    "color_lidar_hint": "Colore les points selon leur altitude avec une palette de hauteur.",
+    "vis_overlays_hint": "Afficher ou masquer toutes les incrustations 3D en direct (trajectoire, frustums, repères et anneaux de boucle).",
+    "vis_trajectory_hint": "Afficher le ruban de trajectoire de la caméra dans la vue 3D.",
+    "vis_frustum_hint": "Afficher la caméra en direct et les frustums proposés pour le jeu de données.",
+    "vis_scan_beam_hint": "Afficher le cône de champ de vision translucide devant la caméra en direct.",
+    "vis_scan_wavefront_hint": "Animer une onde cyan sur les nouveaux points (actif en cours d'exécution en mode RVB en direct).",
+    "vis_landmarks_hint": "Afficher les repères 3D SLAM actifs dans le champ de vision pendant le suivi.",
+    "vis_sighting_rays_hint": "Afficher les rayons entre la caméra en direct et les repères suivis pendant le suivi.",
+    "vis_loop_rings_hint": "Afficher des anneaux expansifs au sol lorsqu'une fermeture de boucle est détectée.",
+    "vis_sparse_gap_fill_hint": "Afficher les points épars là où la surface dense n'est pas encore reconstruite (SLAM visuel).",
+    "vis_cutaway_hint": "Masquer les points au-dessus de la hauteur de la caméra pour inspecter les intérieurs par le dessus (affichage uniquement ; ne modifie pas les données exportées)."
   },
   "capture": {
     "assumed_sdr": "Métadonnées de couleur absentes. Affichage en SDR.",

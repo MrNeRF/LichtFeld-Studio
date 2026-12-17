@@ -199,22 +199,22 @@
                   data-attr-title="timeline_tooltip" data-attr-aria-label="timeline_label"><img src="../icon/sequencer/film-strip.png"/></button>
         </div>
         <div class="cs-seg" data-if="slam_started">
-          <button type="button" id="cs-color-live-rgb" class="cs-seg-item" data-class-is-on="color_live_rgb" data-event-click="set_color_live_rgb" data-attr-aria-pressed="color_live_rgb ? 'true' : 'false'"><span>@tr:slam.color_live_rgb</span></button>
-          <button type="button" id="cs-color-rgb" class="cs-seg-item" data-class-is-on="color_rgb" data-event-click="set_color_rgb" data-attr-aria-pressed="color_rgb ? 'true' : 'false'"><span>@tr:slam.color_rgb</span></button>
-          <button type="button" id="cs-color-lidar" class="cs-seg-item" data-class-is-on="color_lidar" data-event-click="set_color_lidar" data-attr-aria-pressed="color_lidar ? 'true' : 'false'"><span>@tr:slam.color_lidar</span></button>
+          <button type="button" id="cs-color-live-rgb" class="cs-seg-item" data-class-is-on="color_live_rgb" data-event-click="set_color_live_rgb" data-attr-aria-pressed="color_live_rgb ? 'true' : 'false'" title="@tr:slam.color_live_rgb_hint"><span>@tr:slam.color_live_rgb</span></button>
+          <button type="button" id="cs-color-rgb" class="cs-seg-item" data-class-is-on="color_rgb" data-event-click="set_color_rgb" data-attr-aria-pressed="color_rgb ? 'true' : 'false'" title="@tr:slam.color_rgb_hint"><span>@tr:slam.color_rgb</span></button>
+          <button type="button" id="cs-color-lidar" class="cs-seg-item" data-class-is-on="color_lidar" data-event-click="set_color_lidar" data-attr-aria-pressed="color_lidar ? 'true' : 'false'" title="@tr:slam.color_lidar_hint"><span>@tr:slam.color_lidar</span></button>
         </div>
         <div id="cs-slam-visuals" class="cs-visuals" data-if="show_visuals &amp;&amp; slam_started">
           <div class="cs-chips">
-            <span id="cs-vis-overlays" class="cs-chip" data-class-is-on="vis_overlays" data-event-click="toggle_vis_overlays">@tr:slam.vis_overlays</span>
-            <span id="cs-vis-traj" class="cs-chip" data-class-is-on="vis_traj" data-event-click="toggle_vis_traj">@tr:capture.vis_trajectory</span>
-            <span id="cs-vis-frustum" class="cs-chip" data-class-is-on="vis_frustum" data-event-click="toggle_vis_frustum">@tr:capture.vis_frustums</span>
-            <span id="cs-vis-beam" class="cs-chip" data-class-is-on="vis_beam" data-event-click="toggle_vis_beam">@tr:capture.vis_scan_beam</span>
-            <span id="cs-vis-wavefront" class="cs-chip" data-class-is-on="vis_wavefront" data-event-click="toggle_vis_wavefront">@tr:slam.vis_scan_wavefront</span>
-            <span id="cs-vis-landmarks" class="cs-chip" data-class-is-on="vis_landmarks" data-event-click="toggle_vis_landmarks">@tr:slam.vis_landmarks</span>
-            <span id="cs-vis-rays" class="cs-chip" data-class-is-on="vis_rays" data-event-click="toggle_vis_rays">@tr:slam.vis_sighting_rays</span>
-            <span id="cs-vis-loops" class="cs-chip" data-class-is-on="vis_loops" data-event-click="toggle_vis_loops">@tr:capture.vis_loop_rings</span>
-            <span id="cs-vis-gap-fill" class="cs-chip" data-class-is-on="vis_gap_fill" data-event-click="toggle_vis_gap_fill">@tr:slam.vis_sparse_gap_fill</span>
-            <span id="cs-vis-cutaway" class="cs-chip" data-class-is-on="vis_cutaway" data-event-click="toggle_vis_cutaway">@tr:capture.vis_cutaway</span>
+            <span id="cs-vis-overlays" class="cs-chip" data-class-is-on="vis_overlays" data-event-click="toggle_vis_overlays" title="@tr:slam.vis_overlays_hint">@tr:slam.vis_overlays</span>
+            <span id="cs-vis-traj" class="cs-chip" data-class-is-on="vis_traj" data-class-is-inactive="vis_overlay_child_inactive" data-event-click="toggle_vis_traj" title="@tr:slam.vis_trajectory_hint">@tr:capture.vis_trajectory</span>
+            <span id="cs-vis-frustum" class="cs-chip" data-class-is-on="vis_frustum" data-class-is-inactive="vis_overlay_child_inactive" data-event-click="toggle_vis_frustum" title="@tr:slam.vis_frustum_hint">@tr:capture.vis_frustums</span>
+            <span id="cs-vis-beam" class="cs-chip" data-class-is-on="vis_beam" data-class-is-inactive="vis_overlay_child_inactive" data-event-click="toggle_vis_beam" title="@tr:slam.vis_scan_beam_hint">@tr:capture.vis_scan_beam</span>
+            <span id="cs-vis-wavefront" class="cs-chip" data-class-is-on="vis_wavefront" data-class-is-inactive="vis_wavefront_inactive" data-event-click="toggle_vis_wavefront" title="@tr:slam.vis_scan_wavefront_hint">@tr:slam.vis_scan_wavefront</span>
+            <span id="cs-vis-landmarks" class="cs-chip" data-class-is-on="vis_landmarks" data-class-is-inactive="vis_live_only_inactive" data-event-click="toggle_vis_landmarks" title="@tr:slam.vis_landmarks_hint">@tr:slam.vis_landmarks</span>
+            <span id="cs-vis-rays" class="cs-chip" data-class-is-on="vis_rays" data-class-is-inactive="vis_live_only_inactive" data-event-click="toggle_vis_rays" title="@tr:slam.vis_sighting_rays_hint">@tr:slam.vis_sighting_rays</span>
+            <span id="cs-vis-loops" class="cs-chip" data-class-is-on="vis_loops" data-class-is-inactive="vis_live_only_inactive" data-event-click="toggle_vis_loops" title="@tr:slam.vis_loop_rings_hint">@tr:capture.vis_loop_rings</span>
+            <span id="cs-vis-gap-fill" class="cs-chip" data-class-is-on="vis_gap_fill" data-class-is-inactive="vis_gap_fill_inactive" data-event-click="toggle_vis_gap_fill" title="@tr:slam.vis_sparse_gap_fill_hint">@tr:slam.vis_sparse_gap_fill</span>
+            <span id="cs-vis-cutaway" class="cs-chip" data-class-is-on="vis_cutaway" data-event-click="toggle_vis_cutaway" title="@tr:slam.vis_cutaway_hint">@tr:capture.vis_cutaway</span>
           </div>
         </div>
       </div>

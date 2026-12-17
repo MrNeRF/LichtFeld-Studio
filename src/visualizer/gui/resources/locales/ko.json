@@ -4402,7 +4402,21 @@
     "vis_scan_beam": "스캔 빔",
     "vis_landmarks": "특징점",
     "vis_sighting_rays": "시선 광선",
-    "vis_loop_rings": "루프 링"
+    "vis_loop_rings": "루프 링",
+    "cutaway_on": "단면 보기 (항상)",
+    "color_live_rgb_hint": "은은한 방향성 음영과 새 포인트의 시안 스캔 파면 효과를 적용한 RGB 표시입니다.",
+    "color_rgb_hint": "조명이나 파면 효과 없이 카메라의 원본 RGB 색상을 그대로 표시합니다.",
+    "color_lidar_hint": "높이 컬러맵을 사용하여 고도에 따라 포인트를 색칠합니다.",
+    "vis_overlays_hint": "모든 실시간 3D 뷰포트 오버레이(궤적, 절두체, 랜드마크, 루프 링)를 표시하거나 숨깁니다.",
+    "vis_trajectory_hint": "3D 뷰포트에 카메라 이동 경로 리본을 표시합니다.",
+    "vis_frustum_hint": "실시간 카메라 리그와 제안된 데이터셋 카메라 절두체를 표시합니다.",
+    "vis_scan_beam_hint": "실시간 카메라 앞쪽의 반투명 시야 원뿔을 표시합니다.",
+    "vis_scan_wavefront_hint": "새로 추가된 포인트에 시안 파면을 애니메이션합니다 (Live RGB 모드 실행 중 활성).",
+    "vis_landmarks_hint": "트래킹 중 현재 카메라 시야 안의 활성 3D SLAM 랜드마크를 표시합니다.",
+    "vis_sighting_rays_hint": "트래킹 중 실시간 카메라에서 활성 랜드마크까지의 시선을 표시합니다.",
+    "vis_loop_rings_hint": "루프 클로저가 감지되면 바닥에 퍼지는 링을 표시합니다.",
+    "vis_sparse_gap_fill_hint": "밀집 표면 깊이가 아직 채워지지 않은 영역에 희소 트래킹 포인트를 표시합니다 (비주얼 SLAM).",
+    "vis_cutaway_hint": "위에서 내부를 볼 수 있도록 카메라 높이 위의 포인트를 숨깁니다 (표시 전용, 내보내기 데이터는 변경되지 않음)."
   },
   "capture": {
     "assumed_sdr": "색상 메타데이터가 없어 SDR로 표시합니다.",

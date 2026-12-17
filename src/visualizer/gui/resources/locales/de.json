@@ -4402,7 +4402,21 @@
     "vis_scan_beam": "Scan-Strahl",
     "vis_landmarks": "Merkmale",
     "vis_sighting_rays": "Sichtstrahlen",
-    "vis_loop_rings": "Schleifenringe"
+    "vis_loop_rings": "Schleifenringe",
+    "cutaway_on": "Schnitt (Immer)",
+    "color_live_rgb_hint": "Schattiertes RGB mit subtiler gerichteter Beleuchtung und cyanfarbener Scan-Wellenfront auf neuen Punkten.",
+    "color_rgb_hint": "Unveränderte RGB-Farben direkt aus der Kamera ohne Beleuchtung oder Wellenfront-Effekte.",
+    "color_lidar_hint": "Punkte nach Höhe mit einer Höhen-Farbskala einfärben.",
+    "vis_overlays_hint": "Alle Live-3D-Overlays im Viewport ein- oder ausblenden (Trajektorie, Frustums, Landmarken und Loop-Ringe).",
+    "vis_trajectory_hint": "Kamerapfad im 3D-Viewport anzeigen.",
+    "vis_frustum_hint": "Live-Kamera-Rig und vorgeschlagene Datensatz-Kamerafrustums anzeigen.",
+    "vis_scan_beam_hint": "Halbtransparenten Sichtfeldkegel vor der Live-Kamera anzeigen.",
+    "vis_scan_wavefront_hint": "Cyanfarbene Welle über neu hinzugefügte Punkte animieren (aktiv während SLAM im Live-RGB-Modus).",
+    "vis_landmarks_hint": "Aktive 3D-SLAM-Landmarken im aktuellen Kamerablickfeld während des Trackings anzeigen.",
+    "vis_sighting_rays_hint": "Sichtlinien von der Live-Kamera zu aktiv getrackten Landmarken anzeigen.",
+    "vis_loop_rings_hint": "Sich ausbreitende Ringe am Boden anzeigen, wenn ein Schleifenschluss erkannt wird.",
+    "vis_sparse_gap_fill_hint": "Spärliche Tracking-Punkte dort anzeigen, wo die dichte Oberfläche noch Lücken hat (visuelles SLAM).",
+    "vis_cutaway_hint": "Punkte oberhalb der Kamerahöhe ausblenden, um Innenräume von oben zu prüfen (nur Anzeige; exportierte Daten bleiben unverändert)."
   },
   "capture": {
     "assumed_sdr": "Farbmetadaten fehlen. Anzeige als SDR.",

@@ -205,7 +205,11 @@ class CaptureRailPanel(Panel):
         b("vis_landmarks", lambda: bool(st().visual_opts.get("show_active_landmarks", True)))
         b("vis_rays", lambda: bool(st().visual_opts.get("show_sighting_rays", True)))
         b("vis_gap_fill", lambda: bool(st().visual_opts.get("sparse_gap_fill", True)))
-        b("vis_cutaway", lambda: st().cutaway_mode == "auto")
+        b("vis_cutaway", lambda: st().cutaway_mode == "on")
+        b("vis_overlay_child_inactive", lambda: not bool(st().visual_opts.get("show_overlays", True)))
+        b("vis_wavefront_inactive", lambda: st().color_mode != "live_rgb" or not st().slam_in_progress())
+        b("vis_live_only_inactive", lambda: not bool(st().visual_opts.get("show_overlays", True)) or not st().slam_in_progress())
+        b("vis_gap_fill_inactive", lambda: getattr(st(), "source_kind", "") in ("lidar_rig_mcap", "tersus_mcap"))
 
         # Stage 5: Train handoff (no duplicate training controls!)
         b("result_line", self._result_line)

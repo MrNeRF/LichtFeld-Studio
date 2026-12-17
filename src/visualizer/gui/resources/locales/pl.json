@@ -4402,7 +4402,21 @@
     "vis_scan_beam": "Wiązka skanu",
     "vis_landmarks": "Punkty 3D",
     "vis_sighting_rays": "Promienie widzenia",
-    "vis_loop_rings": "Pierścienie pętli"
+    "vis_loop_rings": "Pierścienie pętli",
+    "cutaway_on": "Przekrój (Zawsze)",
+    "color_live_rgb_hint": "Cieniowane RGB z subtelnym oświetleniem kierunkowym i cyjanową falą skanowania na nowych punktach.",
+    "color_rgb_hint": "Niezmodyfikowane kolory RGB bezpośrednio z kamery bez oświetlenia ani fali skanowania.",
+    "color_lidar_hint": "Koloruje punkty według wysokości za pomocą mapy kolorów.",
+    "vis_overlays_hint": "Pokaż lub ukryj wszystkie nakładki 3D na żywo (trajektorię, ostrosłupy kamer, punkty orientacyjne i pierścienie pętli).",
+    "vis_trajectory_hint": "Pokaż wstęgę trajektorii kamery w widoku 3D.",
+    "vis_frustum_hint": "Pokaż zestaw kamer na żywo i proponowane kamery zestawu danych.",
+    "vis_scan_beam_hint": "Pokaż półprzezroczysty stożek pola widzenia przed kamerą na żywo.",
+    "vis_scan_wavefront_hint": "Animuj cyjanową falę na nowo dodanych punktach (aktywne podczas działania SLAM w trybie Live RGB).",
+    "vis_landmarks_hint": "Pokaż aktywne punkty 3D SLAM w bieżącym polu widzenia kamery podczas śledzenia.",
+    "vis_sighting_rays_hint": "Pokaż promienie z kamery na żywo do aktywnie śledzonych punktów.",
+    "vis_loop_rings_hint": "Pokaż rozszerzające się pierścienie na podłożu po wykryciu domknięcia pętli.",
+    "vis_sparse_gap_fill_hint": "Wyświetlaj rzadkie punkty śledzenia tam, gdzie gęsta powierzchnia nie została jeszcze wypełniona (wizualny SLAM).",
+    "vis_cutaway_hint": "Ukryj punkty powyżej wysokości kamery, aby obejrzeć wnętrze z góry (tylko podgląd; nie zmienia eksportowanych danych)."
   },
   "capture": {
     "assumed_sdr": "Brak metadanych koloru. Obraz wyświetlany jako SDR.",
