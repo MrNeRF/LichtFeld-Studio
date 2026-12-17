@@ -22,7 +22,7 @@ namespace lfs::slam {
             std::filesystem::path path;
             core::Tensor rgb;
         };
-        std::mutex mutex;
+        mutable std::mutex mutex;
         std::condition_variable cv;
         std::deque<Job> queue;
         std::vector<std::jthread> workers;
@@ -54,7 +54,7 @@ namespace lfs::slam {
                 return;
             queue.push_back({std::move(path), std::move(rgb)});
             lock.unlock();
-            cv.notify_one();
+            cv.notify_all();
         }
 
         void finish() {
@@ -69,6 +69,7 @@ namespace lfs::slam {
         }
 
         void rethrowIfError() const {
+            std::lock_guard lock(mutex);
             if (first_error)
                 std::rethrow_exception(first_error);
         }
@@ -78,8 +79,8 @@ namespace lfs::slam {
                 Job job;
                 {
                     std::unique_lock lock(mutex);
-                    cv.wait(lock, [&] { return stop || !queue.empty(); });
-                    if (queue.empty())
+                    cv.wait(lock, [&] { return stop || first_error || !queue.empty(); });
+                    if (first_error || queue.empty())
                         break;
                     job = std::move(queue.front());
                     queue.pop_front();
@@ -92,8 +93,10 @@ namespace lfs::slam {
                               core::path_to_utf8(job.path), e.what());
                     {
                         std::lock_guard lock(mutex);
-                        if (!first_error)
+                        if (!first_error) {
                             first_error = std::current_exception();
+                            queue.clear();
+                        }
                     }
                     cv.notify_all();
                 }

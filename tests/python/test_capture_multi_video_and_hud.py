@@ -1245,6 +1245,24 @@ def test_filmstrip_retries_the_fast_seek_after_one_failure(capture_modules):
     second.close.assert_called_once()
 
 
+def test_timeline_filmstrip_cache_invalidates_when_projection_is_forced(capture_modules, tmp_path):
+    path = tmp_path / "clip.mp4"
+    path.touch()
+    clip = {"path": str(path)}
+    state = SimpleNamespace(source=object(), source_kind="video", clips=[clip], lens_count=1)
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+    panel._sync_film_source(state)
+    flat = panel._film_clips[clip["path"]]
+    panel._film_cache[(flat, 0)] = "flat thumbnail"
+
+    state.source = object()
+    clip["assume_equirectangular"] = True
+    panel._sync_film_source(state)
+
+    assert panel._film_clips[clip["path"]] != flat
+    assert not panel._film_cache
+
+
 def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_modules):
     tl_mod = capture_modules.timeline
     panel = tl_mod.CaptureTimelinePanel()

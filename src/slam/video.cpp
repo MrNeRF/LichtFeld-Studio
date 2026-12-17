@@ -888,11 +888,21 @@ namespace lfs::slam {
             return false;
         const bool need_backward = current_timestamp >= 0.0 && current_timestamp > target_timestamp + 0.015;
         auto* stream = d.format->streams[d.stream];
-        const double search_ts = std::max(0.0, target_timestamp - 0.05);
+        const bool preserve_hevc_leading_pictures =
+            d.options.use_demux_timeline && stream->codecpar->codec_id == AV_CODEC_ID_HEVC;
+        const double search_ts = std::max(0.0, target_timestamp - (preserve_hevc_leading_pictures ? 0.0 : 0.05));
         const int64_t search_pts = static_cast<int64_t>(std::llround((search_ts + d.start) / d.time_base));
         const int idx = av_index_search_timestamp(stream, search_pts, AVSEEK_FLAG_BACKWARD);
         if (idx >= 0) {
             const AVIndexEntry* entry = avformat_index_get_entry(stream, idx);
+            // The index may contain the CRA's DTS, which comes before the PTS
+            // of its leading pictures. Decode from the previous keyframe so
+            // these pictures survive regardless of frame rate or reorder depth.
+            if (preserve_hevc_leading_pictures && entry && idx > 0) {
+                const int previous = av_index_search_timestamp(stream, entry->timestamp - 1, AVSEEK_FLAG_BACKWARD);
+                if (previous >= 0)
+                    entry = avformat_index_get_entry(stream, previous);
+            }
             if (entry && (entry->flags & AVINDEX_KEYFRAME) != 0) {
                 const double kf_ts = entry->timestamp * d.time_base - d.start;
                 if (std::isfinite(kf_ts)) {
@@ -919,7 +929,7 @@ namespace lfs::slam {
         // Fallback when container lacks a keyframe index.
         if (need_backward || (current_timestamp < 0.0 && target_timestamp > 2.0) ||
             (current_timestamp >= 0.0 && target_timestamp - current_timestamp > 3.5)) {
-            seek(std::max(0.0, target_timestamp - 0.5));
+            seek(preserve_hevc_leading_pictures ? 0.0 : std::max(0.0, target_timestamp - 0.5));
             return true;
         }
         return false;

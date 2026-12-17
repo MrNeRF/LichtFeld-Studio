@@ -1,5 +1,6 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "bounded_image_writer.hpp"
 #include "calibration.hpp"
 #include "capture_motion.hpp"
 #include "colmap_export.hpp"
@@ -600,6 +601,16 @@ TEST(ImageSequenceAndMasks, DualSequenceDiscoveryAndStaticMaskReuse) {
     EXPECT_EQ(f0.cameras[1].mask.data_ptr(), f1.cameras[1].mask.data_ptr());
 }
 
+TEST(SlamImageWriter, PropagatesEncoderFailureAfterJoiningWorkers) {
+    lfs::slam::BoundedImageWriter writer(2, 1);
+    auto rgb = lfs::core::Tensor::zeros({8, 8, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    writer.push("unsupported-image.invalid", rgb);
+    writer.finish();
+
+    EXPECT_THROW(writer.rethrowIfError(), std::runtime_error);
+    EXPECT_THROW(writer.push("subsequent-image.invalid", rgb), std::runtime_error);
+}
+
 TEST(RigVideo, PanoramaTimelineAndNativeExtractionKeepSourceFrameIdentity) {
     // FFmpeg nullsrc with geq luminance 16+mod(N*71,220), 128x64 H.264. Fragmented MP4: 30 fps, 12 frames,
     // -bf 2 -g 6 -movflags +empty_moov+frag_keyframe. MKV: 25 fps, 12 frames,
@@ -731,27 +742,49 @@ TEST(RigVideo, PanoramaOpenGopSeekMatchesSequentialPresentationOrder) {
     }
 }
 
+TEST(RigVideo, PanoramaLowRateOpenGopSeekKeepsLeadingPictures) {
+    // testsrc2 at 12 FPS, x265 open GOP with keyint=12, bframes=4, b-adapt=0.
+    // The first CRA's DTS precedes its leading picture's PTS by two frames.
+    const auto path = std::filesystem::path(__FILE__).parent_path() / "fixtures" / "panorama-open-gop-12fps.mp4";
+    VideoOptions options;
+    options.decoder = VideoDecoder::Software;
+    options.use_demux_timeline = true;
+    Video sequential(path, 0, {}, options);
+    Video seeking(path, 0, {}, options);
+    VideoFrame reference;
+    size_t visited = 0;
+    while (sequential.next(reference, 0.0)) {
+        SCOPED_TRACE(reference.timestamp);
+        seeking.seekForTarget(std::numeric_limits<double>::infinity(), reference.timestamp);
+        VideoFrame actual;
+        ASSERT_TRUE(seeking.next(actual, reference.timestamp - 1e-6));
+        EXPECT_EQ(actual.source_pts, reference.source_pts);
+        ++visited;
+    }
+    EXPECT_EQ(visited, 60u);
+}
+
 TEST(RigVideo, PanoramaOpenGopSessionStartsAtSelectedLeadingPicture) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
         GTEST_SKIP() << "CUDA is required by SLAM";
 
-    const auto path = std::filesystem::path(__FILE__).parent_path() / "fixtures" / "panorama-open-gop.mp4";
+    const auto path = std::filesystem::path(__FILE__).parent_path() / "fixtures" / "panorama-open-gop-12fps.mp4";
     const auto capture = CaptureSource::openEquirectangular(path);
     const auto& times = capture->frameTimes();
-    ASSERT_GT(times.size(), 30u);
+    ASSERT_GT(times.size(), 12u);
     Options opts;
     opts.video = path;
     opts.capture_source = capture;
     opts.assume_equirectangular = true;
     opts.processing_width = 640;
-    opts.target_fps = 30.0;
+    opts.target_fps = 12.0;
     opts.decoder = "software";
     opts.realtime = false;
     opts.no_dense = true;
-    opts.range.in_time = times[27];
-    opts.range.out_time = (times[27] + times[28]) / 2.0;
-    ASSERT_EQ(capture->selectFrames(opts.range), (std::vector<size_t>{27}));
+    opts.range.excluded_spans = {{0.0, (times[10] + times[11]) / 2.0}};
+    opts.range.out_time = (times[11] + times[12]) / 2.0;
+    ASSERT_EQ(capture->selectFrames(opts.range), (std::vector<size_t>{11}));
 
     Session session;
     session.start(opts);
@@ -764,7 +797,8 @@ TEST(RigVideo, PanoramaOpenGopSessionStartsAtSelectedLeadingPicture) {
     session.stop();
     ASSERT_EQ(state->phase, SlamPhase::Finished) << state->error;
     EXPECT_EQ(state->frames, 1u);
-    EXPECT_NEAR(state->timestamp, times[27], 1e-6);
+    EXPECT_NEAR(state->timestamp, times[11], 1e-6);
+    EXPECT_NEAR(state->progress_start_time, times[11], 1e-6);
 }
 
 TEST(RigVideo, PanoramaVfrPreservesFrameSelectionAtExclusionBoundary) {

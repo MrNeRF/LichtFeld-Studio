@@ -1509,7 +1509,7 @@ namespace lfs::slam {
             const double step_s = 1.0 / std::max(1.0, options.target_fps);
             double next_t = std::max(0.0, options.start_timestamp);
             if (panorama) {
-                next_t = std::max(next_t, options.range.in_time);
+                next_t = std::max(next_t, panorama_clip->frame_times[panorama_selection.front()]);
                 state.progress_start_time = next_t;
                 state.progress_end_time = options.range.out_time;
             }
@@ -1882,31 +1882,22 @@ namespace lfs::slam {
                 size_t source_frame_index = pair_idx;
                 if (panorama) {
                     VideoFrame source;
+                    const auto& times = panorama_clip->frame_times;
+                    while (next_panorama_selection < panorama_selection.size() &&
+                           times[panorama_selection[next_panorama_selection]] + 1e-6 < next_t)
+                        ++next_panorama_selection;
                     if (next_panorama_selection == panorama_selection.size())
                         break;
-                    const auto& times = panorama_clip->frame_times;
-                    const double target = std::max(next_t, times[panorama_selection[next_panorama_selection]]);
-                    if (target > times[panorama_selection.back()] + 1e-6)
-                        break;
+                    source_frame_index = panorama_selection[next_panorama_selection];
+                    const double target = times[source_frame_index];
                     if (!videos.front()->next(source, target - 1e-6)) {
                         if (!stop.stop_requested())
                             throw std::runtime_error(LOC("capture.err_panorama_timeline"));
                         break;
                     }
                     const double timestamp = source.timestamp;
-                    source_frame_index = io::nearestCaptureFrame(times, timestamp);
-                    if (std::abs(times[source_frame_index] - timestamp) > 1e-6)
+                    if (std::abs(target - timestamp) > 1e-6)
                         throw std::runtime_error(LOC("capture.err_panorama_timeline"));
-                    while (next_panorama_selection < panorama_selection.size() &&
-                           panorama_selection[next_panorama_selection] < source_frame_index) {
-                        if (times[panorama_selection[next_panorama_selection]] + 1e-6 >= target)
-                            throw std::runtime_error(LOC("capture.err_panorama_timeline"));
-                        ++next_panorama_selection;
-                    }
-                    if (next_panorama_selection == panorama_selection.size())
-                        break;
-                    if (panorama_selection[next_panorama_selection] != source_frame_index)
-                        continue;
                     ++next_panorama_selection;
                     panorama_frames.push_back({timestamp, source.source_pts, source_frame_index});
                     if (options.capture_masks && options.capture_masks->hasExternalMasksForLens(0)) {
@@ -2345,7 +2336,7 @@ namespace lfs::slam {
                     std::lock_guard lock(map.mutex);
                     for (const uint32_t kid : map.keyframe_order) {
                         const auto kf = map.getKeyframe(kid);
-                        if (!kf)
+                        if (!kf || kf->erased)
                             continue;
                         const auto& source = panorama_frames.at(kf->frame_id);
                         requests.push_back({kf->frame_id, source.timestamp, source.pts, /*exact_timestamp=*/true});
