@@ -66,6 +66,7 @@ class MRNFStrategyTest_PlanarSurfelMaskAlignedAcrossSlotReuseRemoveCompactMorton
 #include "training/kernels/densification_kernels.hpp"
 #include "training/kernels/mrnf_kernels.hpp"
 #include "training/optimizer/render_output.hpp"
+#include "training/rasterization/fast_rasterizer.hpp"
 #include "training/strategies/improved_gs_plus.hpp"
 #include "training/strategies/mrnf.hpp"
 #include "training/strategies/strategy_utils.hpp"
@@ -2951,6 +2952,70 @@ TEST(MRNFStrategyTest, RefineErrorIsTheCompressedViewMean) {
     EXPECT_NEAR(got[0], 0.5f * (std::pow(0.1f, 0.2f) + std::pow(0.4f, 0.2f)), 1e-5f);
     EXPECT_NEAR(got[1], std::pow(0.8f, 0.2f), 1e-5f);
     EXPECT_EQ(got[2], 0.0f);
+}
+
+TEST(MRNFStrategyTest, OpportunityGrowthLifecycle) {
+    auto data = create_mrnf_test_splat_data();
+    MRNF strategy(data);
+    auto params = recipe_test_params(1010);
+    strategy.initialize(params);
+    strategy.set_training_dataset(make_hull_dataset());
+    EXPECT_EQ(strategy.growth_capacity(100), 1010);
+    EXPECT_FALSE(strategy.persistent_growth());
+    strategy.ensure_peak_rows();
+    FastGSFusedMrnfHooks hooks;
+    ASSERT_TRUE(strategy.prepare_fastgs_fused_mrnf_hooks(1, false, nullptr, hooks));
+    EXPECT_FALSE(hooks.fold.hold_invisible_means);
+
+    std::vector<std::shared_ptr<Camera>> views(1000, make_hull_camera(0, 0, 0, 0));
+    strategy.set_training_dataset(std::make_shared<CameraDataset>(std::move(views), DatasetConfig{}));
+    ASSERT_TRUE(strategy.persistent_growth());
+    ASSERT_TRUE(strategy.prepare_fastgs_fused_mrnf_hooks(1, false, nullptr, hooks));
+    EXPECT_TRUE(hooks.fold.hold_invisible_means);
+    EXPECT_EQ(strategy.growth_capacity(100), 109);
+    EXPECT_EQ(strategy.growth_capacity(1100), 1010);
+    EXPECT_DOUBLE_EQ(strategy.peak_half_life_steps(), 1000.0);
+    EXPECT_EQ(strategy.exchange_warmup_windows(), 2);
+
+    const size_t n = data.size();
+    const auto observe = [&](float error, float mass, float count) {
+        strategy._refine_weight_max.fill_(error);
+        strategy.visibility_accumulator().fill_(mass);
+        strategy._exchange_window_views = Tensor::full({n}, count, Device::CUDA);
+        strategy.update_exchange_importance();
+    };
+    observe(6, 8, 2);
+    observe(0, 0, 0);
+    EXPECT_FLOAT_EQ(strategy._refine_weight_max.cpu().to_vector()[0], 3);
+    EXPECT_EQ(strategy.compute_refine_candidates().count_nonzero(), n);
+    observe(0, 8, 2);
+    EXPECT_FLOAT_EQ(strategy._refine_weight_max.cpu().to_vector()[0], 1.5f);
+    EXPECT_FALSE(strategy.select_exchange_victims(1).is_valid());
+    observe(0, 8, 8);
+    EXPECT_EQ(strategy.select_exchange_victims(1).numel(), 1u);
+    strategy._blend_peak.fill_(0.5f);
+    EXPECT_FALSE(strategy.select_exchange_victims(1).is_valid());
+
+    strategy._exchange_free_before_growth = Tensor::zeros_bool({n}, Device::CUDA);
+    strategy.record_exchange_births(row_range(1, 2));
+    EXPECT_FLOAT_EQ(strategy._opportunity_error.cpu().to_vector()[1], 0);
+    EXPECT_FLOAT_EQ(strategy._exchange_view_count.cpu().to_vector()[1], 0);
+    EXPECT_FLOAT_EQ(strategy._opportunity_error.cpu().to_vector()[0], 6);
+
+    std::stringstream state(std::ios::in | std::ios::out | std::ios::binary);
+    strategy.serialize_trailing_state(state);
+    strategy.reset_exchange_state();
+    strategy._initial_active = 0;
+    strategy.deserialize_trailing_state(state);
+    EXPECT_EQ(strategy.growth_capacity(100), 109);
+    EXPECT_EQ(strategy._exchange_windows, 4);
+    EXPECT_FLOAT_EQ(strategy._opportunity_error.cpu().to_vector()[0], 6);
+    EXPECT_FLOAT_EQ(strategy._exchange_view_count.cpu().to_vector()[1], 0);
+    auto keep = Tensor::ones_bool({n}, Device::CUDA);
+    keep.index_put_(row_range(0, 1), Tensor::zeros_bool({1}, Device::CUDA));
+    strategy.compact_splats(keep);
+    ASSERT_EQ(strategy._opportunity_error.numel(), n - 1);
+    EXPECT_FLOAT_EQ(strategy._opportunity_error.cpu().to_vector()[0], 0);
 }
 
 // Exchange victims rank by contribution per covering view, floored at 5 % of the training views: 10 over 40
