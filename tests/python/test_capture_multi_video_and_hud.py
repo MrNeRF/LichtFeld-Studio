@@ -607,14 +607,121 @@ def test_dataset_export_keeps_existing_folder_and_stays_in_capture(capture_modul
 
 
 def test_dataset_export_shows_current_phase_and_completed_count(capture_modules, monkeypatch):
-    state = SimpleNamespace(handoff_phase="exporting", _shown_export_progress=(2, 15, 20))
+    state = SimpleNamespace(
+        handoff_phase="exporting",
+        dataset_export_only=True,
+        _export_has_undistort=False,
+        _shown_export_progress=(0, 0, 0),
+    )
     monkeypatch.setattr(capture_modules.controller, "get", lambda: state)
     panel = capture_modules.rail.CaptureRailPanel
-    assert panel._handoff_progress() == "0"
+
+    # Monotonic progress across Preparing -> Images -> Masks -> Writing (no undistort).
+    samples = [
+        (0, 0, 0),
+        (1, 0, 20),
+        (1, 10, 20),
+        (1, 20, 20),
+        (2, 15, 20),
+        (2, 20, 20),
+        (4, 0, 0),
+    ]
+    values = []
+    for sample in samples:
+        state._shown_export_progress = sample
+        val = float(panel._handoff_progress())
+        values.append(val)
+        assert 0.0 < val < 1.0
+        assert panel._handoff_progress_pct().endswith("%")
+    assert values == sorted(values)
+    assert values[0] < values[2] < values[4] < values[-1]
+
+    state._shown_export_progress = (2, 15, 20)
     assert panel._handoff_text().startswith("capture.stage_mask")
     assert panel._handoff_text().endswith("15 / 20")
+    assert panel._sum5().endswith(panel._handoff_progress_pct())
     state._shown_export_progress = (4, 0, 0)
     assert panel._handoff_text() == "runtime.export_writing_colmap"
+
+    # With undistort enabled, phase 3 advances monotonically between Masks and Writing.
+    state._export_has_undistort = True
+    state._shown_export_progress = (2, 20, 20)
+    masks_end = float(panel._handoff_progress())
+    state._shown_export_progress = (3, 10, 20)
+    undistort_mid = float(panel._handoff_progress())
+    state._shown_export_progress = (4, 0, 0)
+    writing_val = float(panel._handoff_progress())
+    assert masks_end < undistort_mid < writing_val
+
+    # Training COLMAP fallback stays monotonic across exporting -> loading -> settling.
+    state.dataset_export_only = False
+    state._export_has_undistort = False
+    state._shown_export_progress = (4, 0, 0)
+    export_end = float(panel._handoff_progress())
+    state.handoff_phase = "loading"
+    state._shown_export_progress = None
+    load_val = float(panel._handoff_progress())
+    state.handoff_phase = "settling"
+    settle_val = float(panel._handoff_progress())
+    assert export_end < load_val < settle_val
+
+    # In-memory handoff progress advances during loading and reports live item counts.
+    state.handoff_phase = "loading"
+    state._shown_export_progress = (1, 10, 20)
+    assert 0.0 < float(panel._handoff_progress()) < load_val
+    assert panel._handoff_text().endswith("10 / 20")
+    state._shown_export_progress = (4, 0, 0)
+    assert panel._handoff_text() == "Loading dataset & enabling Mask Mode…"
+
+
+def test_capture_rail_rml_shows_progress_bar_during_dataset_export(capture_modules):
+    import xml.etree.ElementTree as ET
+
+    rml = Path(__file__).resolve().parents[2] / "src/visualizer/gui/rmlui/resources/capture_rail.rml"
+    root = ET.fromstring(rml.read_text(encoding="utf-8"))
+    containers = [
+        el for el in root.iter("div")
+        if "cs-dataset-export-progress" in el.get("class", "").split()
+    ]
+    assert len(containers) == 1
+    assert containers[0].get("data-if") == "handoff_busy"
+    bars = [
+        el for el in containers[0].iter("progress")
+        if el.get("data-attr-value") == "handoff_progress"
+    ]
+    assert len(bars) == 1
+
+
+def test_in_memory_handoff_forwards_progress_callback_and_requests_redraw(capture_modules, monkeypatch):
+    import threading
+
+    module = capture_modules.controller
+    ctrl = module.CaptureController()
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    redraws = []
+    monkeypatch.setattr(module.lf.ui, "request_redraw", lambda: redraws.append(True), raising=False)
+    gate = threading.Event()
+    reported = threading.Event()
+
+    def prepare(_frame_sel, _gen, progress=None):
+        assert callable(progress)
+        progress(1, 5, 10)
+        reported.set()
+        gate.wait(timeout=5)
+        return lambda: {"staging_root": "/tmp/handoff", "masks": 0}
+
+    ctrl.session = SimpleNamespace(_prepare_handoff=prepare)
+    try:
+        ctrl.train()
+        assert reported.wait(timeout=5)
+        ctrl._poll_handoff()
+        assert ctrl.handoff_phase == "loading"
+        assert ctrl._shown_export_progress == (1, 5, 10)
+        assert redraws
+    finally:
+        gate.set()
+        ctrl.pool.shutdown(wait=True)
 
 
 def test_colmap_export_failure_does_not_publish_a_partial_dataset(capture_modules, tmp_path):

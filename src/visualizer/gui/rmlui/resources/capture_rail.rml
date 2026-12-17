@@ -267,12 +267,15 @@
           </div>
           <span class="cs-readout" data-if="proposal_text != ''">{{proposal_text}}</span>
         </div>
-        <progress class="cs-step-progress" max="1" data-attr-value="handoff_progress" data-if="handoff_busy &amp;&amp; !export_in_progress"></progress>
-        <div class="cs-dataset-export-activity" data-if="export_in_progress" role="status">
-          <span class="cs-dataset-export-ring" data-class-is-exporting="export_in_progress" aria-hidden="true"><progress direction="clockwise" start-edge="top" value="0.72"/></span>
-          <span class="cs-slam-msg">{{handoff_text}}</span>
+        <div class="cs-dataset-export-progress" data-if="handoff_busy" role="status">
+          <div class="cs-dataset-export-activity">
+            <span class="cs-dataset-export-ring" data-class-is-exporting="handoff_busy" aria-hidden="true"><progress direction="clockwise" start-edge="top" value="0.72"/></span>
+            <span class="cs-slam-msg cs-dataset-export-label" data-attr-title="handoff_text">{{handoff_text}}</span>
+            <span class="cs-step-v cs-dataset-export-pct">{{handoff_progress_pct}}</span>
+          </div>
+          <progress class="cs-step-progress cs-export-progress" max="1" data-attr-value="handoff_progress"></progress>
         </div>
-        <span class="cs-slam-msg" data-if="!export_in_progress">{{handoff_text}}</span>
+        <span class="cs-slam-msg" data-if="!handoff_busy &amp;&amp; handoff_text != ''">{{handoff_text}}</span>
         <div class="cs-visuals" data-if="can_train">
           <label for="cs-dataset-format" class="cs-section-label">@tr:capture.dataset_export_format</label>
           <select id="cs-dataset-format" class="control cs-full" data-value="dataset_export_format">

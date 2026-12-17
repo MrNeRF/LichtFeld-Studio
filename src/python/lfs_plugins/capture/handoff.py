@@ -782,6 +782,10 @@ class SlamHandoffMixin:
 
         def report(phase, completed, total):
             progress_state[0] = (phase, completed, total)
+            try:
+                lf.ui.request_redraw()
+            except Exception:
+                pass
 
         future = self.pool.submit(
             self._export_colmap_dataset, self.session, target, frame_sel,
@@ -791,6 +795,7 @@ class SlamHandoffMixin:
         self.dataset_export_cancel = cancel
         self.dataset_export_progress = progress_state
         self._shown_export_progress = None
+        self._export_has_undistort = bool(undistort)
         self.dataset_export_only = export_only
         self.handoff_phase = "exporting"
         self.status[5] = "running"
@@ -798,6 +803,15 @@ class SlamHandoffMixin:
         self.export_future = future
         self.export_future.add_done_callback(lambda _f: lf.ui.request_redraw())
         self.touch()
+
+    @staticmethod
+    def _run_prepare_handoff(prepare, frame_sel, scene_generation, progress=None):
+        if progress is not None:
+            try:
+                return prepare(frame_sel, scene_generation, progress=progress)
+            except TypeError:
+                pass
+        return prepare(frame_sel, scene_generation)
 
     def train(self, output_dir: str | None = None) -> None:
         if self.loading or self.slam_phase != "done" or self.handoff_phase not in ("ready", "error"):
@@ -811,8 +825,23 @@ class SlamHandoffMixin:
         frame_sel = self.frame_selection_dict() if hasattr(self, "frame_selection_dict") else None
         prepare = getattr(self.session, "_prepare_handoff", None)
         if not explicit_export and callable(prepare):
+            progress_state = [None]
+
+            def report(phase, completed, total):
+                progress_state[0] = (phase, completed, total)
+                try:
+                    lf.ui.request_redraw()
+                except Exception:
+                    pass
+
             self._handoff_frame_selection = frame_sel
-            self.handoff_future = self.pool.submit(prepare, frame_sel, self._handoff_scene_generation)
+            self.dataset_export_progress = progress_state
+            self._shown_export_progress = None
+            self._export_has_undistort = False
+            self.dataset_export_only = False
+            self.handoff_future = self.pool.submit(
+                self._run_prepare_handoff, prepare, frame_sel, self._handoff_scene_generation, report,
+            )
             self.handoff_future.add_done_callback(lambda _f: lf.ui.request_redraw())
             self.handoff_phase = "loading"
             self.status[5] = "running"
@@ -852,6 +881,7 @@ class SlamHandoffMixin:
             self.dataset_export_cancel = None
         self.export_future = None
         self.dataset_export_progress = self._shown_export_progress = None
+        self._export_has_undistort = False
         self._handoff_frame_selection = None
         self._handoff_scene_generation = None
         self.handoff_phase = self.status[5] = "ready"
@@ -861,11 +891,17 @@ class SlamHandoffMixin:
         if self._handoff_scene_stale():
             self._discard_stale_handoff()
             return
+        if self.dataset_export_progress is not None:
+            current_progress = self.dataset_export_progress[0]
+            if current_progress != self._shown_export_progress:
+                self._shown_export_progress = current_progress
+                self.touch()
         if self.handoff_future is not None:
             if not self.handoff_future.done():
                 return
             future, self.handoff_future = self.handoff_future, None
             frame_sel, self._handoff_frame_selection = self._handoff_frame_selection, None
+            self.dataset_export_progress = self._shown_export_progress = None
             try:
                 apply_dataset = future.result()
                 self._configure_training_params_for_handoff(has_masks=False)
@@ -890,11 +926,6 @@ class SlamHandoffMixin:
             self.handoff_t = time.monotonic()
             self.touch()
             return
-        if self.dataset_export_progress is not None:
-            current_progress = self.dataset_export_progress[0]
-            if current_progress != self._shown_export_progress:
-                self._shown_export_progress = current_progress
-                self.touch()
         if self.handoff_phase == "exporting" and self.export_future is not None and self.export_future.done():
             fut, self.export_future = self.export_future, None
             self.dataset_export_cancel = None

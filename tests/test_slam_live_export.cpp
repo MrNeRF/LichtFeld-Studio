@@ -4269,3 +4269,90 @@ TEST(SlamLiveExportTest, ExplicitExportFpsUncappedAndRespectsOverlap) {
     EXPECT_NEAR(static_cast<double>(p_tight.auto_target_frames), 3597.0, 5.0);
     EXPECT_LT(p_tight.proposed_keyframes, p_tight.auto_target_frames);
 }
+
+TEST(SlamColmapExport, ProgressReportsAreMonotonicForColmapAndInMemoryHandoff) {
+    using namespace lfs;
+    const test::licht::TemporaryDirectory temporary("lfs-slam-export-progress");
+    const auto& root = temporary.path;
+    constexpr int width = 32;
+    constexpr int height = 24;
+    const std::vector<uint8_t> rgb(width * height * 3, 110);
+    std::vector<uint8_t> alpha(width * height, 255);
+    std::fill_n(alpha.begin(), width * 4, 0);
+
+    const auto img1 = root / "f1.png";
+    const auto img2 = root / "f2.png";
+    const auto msk1 = root / "m1.png";
+    const auto msk2 = root / "m2.png";
+    ASSERT_TRUE(core::save_png(img1, rgb.data(), width, height, 3, 8, 1));
+    ASSERT_TRUE(core::save_png(img2, rgb.data(), width, height, 3, 8, 1));
+    ASSERT_TRUE(core::save_png(msk1, alpha.data(), width, height, 1, 8, 1));
+    ASSERT_TRUE(core::save_png(msk2, alpha.data(), width, height, 1, 8, 1));
+
+    slam::Snapshot state;
+    state.image_width = width;
+    state.image_height = height;
+    state.fx = 28.0;
+    state.fy = 28.0;
+    state.cx = 16.0;
+    state.cy = 12.0;
+
+    slam::CameraSample cam1;
+    cam1.id = 1;
+    cam1.source_image_path = img1;
+    cam1.source_mask_path = msk1;
+    cam1.image_width = width;
+    cam1.image_height = height;
+    cam1.rotation = glm::dmat3(1.0);
+    auto cam2 = cam1;
+    cam2.id = 2;
+    cam2.source_image_path = img2;
+    cam2.source_mask_path = msk2;
+    cam2.center = glm::dvec3(0.2, 0.0, 0.0);
+    state.cameras = {cam1, cam2};
+
+    auto verify_monotonic = [](const std::vector<std::tuple<int, size_t, size_t>>& events) {
+        ASSERT_FALSE(events.empty());
+        int max_phase = -1;
+        size_t last_done = 0;
+        bool saw_images_end = false;
+        bool saw_masks_end = false;
+        bool saw_writing = false;
+        for (const auto& [phase, done, total] : events) {
+            EXPECT_GE(phase, max_phase) << "Export phase regressed from " << max_phase << " to " << phase;
+            if (phase == max_phase) {
+                EXPECT_GE(done, last_done);
+            }
+            if (phase == static_cast<int>(slam::DatasetExportPhase::Images) && total == 2 && done == 2)
+                saw_images_end = true;
+            if (phase == static_cast<int>(slam::DatasetExportPhase::Masks) && total == 2 && done == 2)
+                saw_masks_end = true;
+            if (phase == static_cast<int>(slam::DatasetExportPhase::Writing))
+                saw_writing = true;
+            max_phase = phase;
+            last_done = done;
+        }
+        EXPECT_TRUE(saw_images_end);
+        EXPECT_TRUE(saw_masks_end);
+        EXPECT_TRUE(saw_writing);
+    };
+
+    std::vector<std::tuple<int, size_t, size_t>> colmap_events;
+    slam::DatasetExportOptions opts;
+    opts.binary = true;
+    opts.undistort = false;
+    opts.progress = [&](slam::DatasetExportPhase phase, size_t done, size_t total) {
+        colmap_events.emplace_back(static_cast<int>(phase), done, total);
+    };
+    ASSERT_NO_THROW(slam::exportColmapDataset(state, root / "colmap_out", 100, {}, nullptr, opts));
+    verify_monotonic(colmap_events);
+
+    std::vector<std::tuple<int, size_t, size_t>> handoff_events;
+    auto handoff = slam::buildLoadedSceneFromSnapshot(
+        state, root / "handoff_cache", {}, {}, nullptr,
+        [&](slam::DatasetExportPhase phase, size_t done, size_t total) {
+            handoff_events.emplace_back(static_cast<int>(phase), done, total);
+        });
+    EXPECT_EQ(handoff.camera_count, 2u);
+    verify_monotonic(handoff_events);
+}
