@@ -133,6 +133,10 @@ target_link_libraries(lichtfeld_ptx_precompile_tests PRIVATE
     lfs_ptx_precompile_test_kernels lfs_core OpenSSL::Crypto CUDA::cudart GTest::gtest)
 if(WIN32)
     target_link_libraries(lichtfeld_ptx_precompile_tests PRIVATE wer)
+else()
+    # Headless Linux containers carry only the CUDA driver stub; pass it to the
+    # linker so transitive references from lfs_core resolve without a host driver.
+    target_link_libraries(lichtfeld_ptx_precompile_tests PRIVATE CUDA::cuda_driver)
 endif()
 # Its own directory: the generated inventory must never replace the application's.
 set_target_properties(lichtfeld_ptx_precompile_tests PROPERTIES
