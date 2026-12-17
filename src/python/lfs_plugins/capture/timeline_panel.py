@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import bisect
 import time
 from collections import OrderedDict
 from threading import Event
@@ -33,6 +34,10 @@ class CaptureTimelinePanel(Panel):
     def __init__(self):
         self._handle = None
         self._mask_lane_detail = ""
+        self._mask_gap_times: list[float] = []
+        self._mask_cov_cache_key = None
+        self._mask_cov_by_lens: dict[int, list[dict]] = {}
+        self._mask_cov_times: dict[int, list[float]] = {}
         self._doc = None
         self._tex = {}
         self._tex_src = {}
@@ -171,6 +176,11 @@ class CaptureTimelinePanel(Panel):
         b("sharp_detail", lambda: self._sharp_detail(st()))
         b("range_detail", lambda: self._range_detail(st()))
         b("mask_detail", lambda: self._mask_lane_detail)
+        b("mask_lane_hint", lambda: self._tr("capture.mask_lane_hint", "Green: masked · Red: missing mask · White: manual edit or seed"))
+        b("mask_gap_count", lambda: len(self._mask_gap_times))
+        b("mask_gap_text", self._mask_gap_text)
+        b("mask_prev_gap_label", lambda: self._tr("capture.mask_prev_gap", "Previous missing mask"))
+        b("mask_next_gap_label", lambda: self._tr("capture.mask_next_gap", "Next missing mask"))
         b("motion_detail", lambda: self._motion_detail(st()))
         b("preview_pending", lambda: (
             st().timeline_mode != "match" and (
@@ -194,6 +204,8 @@ class CaptureTimelinePanel(Panel):
             "clip_back": lambda: self._switch_clip(st(), -1),
             "clip_fwd": lambda: self._switch_clip(st(), 1),
             "accept_suggestion": lambda: st().accept_suggestion(),
+            "mask_prev_gap": lambda: self._jump_mask_gap(-1),
+            "mask_next_gap": lambda: self._jump_mask_gap(1),
         }
         for name, fn in events.items():
             model.bind_event(name, lambda *_a, fn=fn: fn())
@@ -918,6 +930,10 @@ class CaptureTimelinePanel(Panel):
                 el.remove_property("decorator")
         self._tex_src.clear()
         self._lane_keys.clear()
+        self._mask_cov_cache_key = None
+        self._mask_cov_by_lens = {}
+        self._mask_cov_times = {}
+        self._set_mask_gaps([])
         self._set_mask_lane_detail("")
         self._lane_last_ts_paint.clear()
         self._fit_thresh_top = None
@@ -982,10 +998,16 @@ class CaptureTimelinePanel(Panel):
             elif lane == "sharp":
                 key = (w, h, s.range_rev, s.lanes_rev)
             elif lane == "mask":
-                coverage = s.mask_range_coverage_entries()
-                found = sum(bool(entry.get("found")) for entry in coverage)
-                self._set_mask_lane_detail(f"{found}/{len(coverage)}" if coverage else "")
-                key = (w, h, s.range_rev, s.lanes_rev, s.tracked_mask_count(), len(coverage))
+                coverage = self._mask_coverage(s)
+                lens_n = min(2, max(1, int(getattr(s, "lens_count", 1) or 1)))
+                static_sig = tuple(
+                    s.has_static_paint_for_lens(l) if hasattr(s, "has_static_paint_for_lens") else s.has_static_paint()
+                    for l in range(lens_n)
+                )
+                key = (
+                    w, h, s.range_rev, s.lanes_rev, s.tracked_mask_count(),
+                    len(self._mask_gap_times), static_sig, lens_n,
+                )
             elif lane == "range":
                 key = (w, h, s.range_rev, s.timeline_mode)
             elif lane == "slam_loops":
@@ -1221,6 +1243,15 @@ class CaptureTimelinePanel(Panel):
                 self._hit_cursor = "crosshair"
             self._update_match_hover(s, event)
             return
+        if s.timeline_mode == "mask":
+            if self._hit_cursor != "pointer":
+                hit.set_property("cursor", "pointer")
+                self._hit_cursor = "pointer"
+            if self._drag is None:
+                self._update_mask_hover(s, event)
+            else:
+                self._hide_match_hover()
+            return
         self._hide_match_hover()
         dragging_range = self._drag is not None and self._drag[0] in ("in", "out")
         handle = not s.loading and self._range_handle_at(s, *self._lane_time(event))
@@ -1280,9 +1311,168 @@ class CaptureTimelinePanel(Panel):
             line.set_property("left", f"{px:.1f}px")
         if chip is not None:
             chip.set_property("display", "block")
+            chip.set_class("is-alert", False)
             chip_left = px + 8.0 if px < width - 190.0 else max(4.0, px - 184.0)
             chip.set_property("left", f"{chip_left:.1f}px")
         self._hover_active = True
+
+    def _mask_coverage(self, s) -> dict[int, list[dict]]:
+        clip = s._mask_clip(s.frame) if hasattr(s, "_mask_clip") else 0
+        lens_n = min(2, max(1, int(getattr(s, "lens_count", 1) or 1)))
+        sam_on = s.sam_enabled_for(s.frame) if hasattr(s, "sam_enabled_for") else True
+        tracked = s.tracked_mask_count() if hasattr(s, "tracked_mask_count") else 0
+        key = (id(s.source), clip, s.lanes_rev, s.range_rev, tracked, sam_on, lens_n)
+        if key != self._mask_cov_cache_key:
+            self._mask_cov_cache_key = key
+            if hasattr(s, "mask_range_coverage_by_lens"):
+                cov_by_lens = s.mask_range_coverage_by_lens()
+            else:
+                raw = s.mask_range_coverage_entries() if hasattr(s, "mask_range_coverage_entries") else []
+                cov_by_lens = {0: raw} if raw else {}
+            self._mask_cov_by_lens = cov_by_lens
+            self._mask_cov_times = {
+                lens: [float(entry.get("time_s", 0.0)) for entry in entries]
+                for lens, entries in cov_by_lens.items()
+            }
+            gaps = s.mask_gap_times(cov_by_lens) if hasattr(s, "mask_gap_times") else []
+            self._set_mask_gaps(gaps)
+            total = sum(len(entries) for entries in cov_by_lens.values())
+            if total > 0 and not gaps:
+                self._set_mask_lane_detail("100%")
+            elif total > 0:
+                self._set_mask_lane_detail("")
+            else:
+                all_static = all(
+                    s.has_static_paint_for_lens(l) if hasattr(s, "has_static_paint_for_lens") else s.has_static_paint()
+                    for l in range(lens_n)
+                )
+                self._set_mask_lane_detail("100%" if all_static else "")
+        return self._mask_cov_by_lens
+
+    def _mask_hover_text(self, s, t: float, half_window_s: float = 0.05) -> tuple[str, bool]:
+        start, _end = self._view(s)
+        parts = [controller_mod.fmt_clock(max(0.0, t - start), True)]
+        lens_n = min(2, max(1, int(getattr(s, "lens_count", 1) or 1)))
+        cov_by_lens = self._mask_coverage(s)
+        manual_masked = s.per_frame_masked_keys() if hasattr(s, "per_frame_masked_keys") else set()
+        manual_edits = s.per_frame_mask_keys() if hasattr(s, "per_frame_mask_keys") else set()
+        times = getattr(s, "frame_times", ()) or ()
+        lo_t, hi_t = t - half_window_s, t + half_window_s
+
+        frame_lo = bisect.bisect_left(times, lo_t) if times else 0
+        frame_hi = bisect.bisect_right(times, hi_t) if times else 0
+        nearest_frame = None
+        if times:
+            idx = bisect.bisect_left(times, t)
+            cands = [i for i in (idx - 1, idx) if 0 <= i < len(times)]
+            if cands:
+                nearest_frame = min(cands, key=lambda i: abs(times[i] - t))
+
+        any_missing = False
+        lbl_masked = self._tr("capture.mask_status_masked", "Masked")
+        lbl_missing = self._tr("capture.mask_status_missing", "Missing mask")
+        lbl_none = self._tr("capture.mask_status_none", "Not masked")
+        lbl_edited = self._tr("capture.mask_status_edited", "Edited")
+
+        for lens in range(lens_n):
+            has_static = (
+                s.has_static_paint_for_lens(lens)
+                if hasattr(s, "has_static_paint_for_lens")
+                else s.has_static_paint()
+            )
+            state = 1 if has_static else 0
+            edited = False
+            if times:
+                for fi in range(frame_lo, frame_hi):
+                    if (lens, fi) in manual_edits:
+                        edited = True
+                    if (lens, fi) in manual_masked and state == 0:
+                        state = 1
+                if nearest_frame is not None and abs(times[nearest_frame] - t) <= max(half_window_s, 0.15):
+                    if (lens, nearest_frame) in manual_edits:
+                        edited = True
+                    if (lens, nearest_frame) in manual_masked and state == 0:
+                        state = 1
+
+            entries = cov_by_lens.get(lens, ())
+            et = self._mask_cov_times.get(lens, ())
+            if entries and et:
+                i0 = bisect.bisect_left(et, lo_t)
+                i1 = bisect.bisect_right(et, hi_t)
+                matched = entries[i0:i1]
+                if not matched:
+                    cands = [i for i in (i0 - 1, i0) if 0 <= i < len(et)]
+                    if cands:
+                        best = min(cands, key=lambda i: abs(et[i] - t))
+                        if abs(et[best] - t) <= max(half_window_s * 2.0, 0.25):
+                            matched = [entries[best]]
+                for entry in matched:
+                    found = bool(entry.get("found", False))
+                    frame_idx = entry.get("frame")
+                    if not found and frame_idx is not None and (lens, int(frame_idx)) in manual_masked:
+                        found = True
+                    st = 1 if found else 2
+                    if st > state:
+                        state = st
+
+            if state == 2:
+                any_missing = True
+                status = lbl_missing
+            elif state == 1:
+                status = lbl_masked
+            else:
+                status = lbl_none
+
+            if lens_n == 1:
+                parts.append(status)
+                if edited:
+                    parts.append(lbl_edited)
+            else:
+                tag = self._tr(f"capture.lane_lens{lens + 1}_short", f"L{lens + 1}")
+                desc = f"{status} ({lbl_edited})" if edited else status
+                parts.append(f"{tag}: {desc}")
+
+        return " · ".join(parts), any_missing
+
+    def _update_mask_hover(self, s, event):
+        if self._doc is None or s.duration <= 0.0:
+            return
+        start, end = self._view(s)
+        span = end - start
+        if span <= 1e-6:
+            self._hide_match_hover()
+            return
+        t, _y, width = self._lane_time(event)
+        frac = max(0.0, min(1.0, (t - start) / span))
+        px = frac * width
+        half_win = max(0.05, 1.5 * span / max(1.0, width))
+        text, any_missing = self._mask_hover_text(s, t, half_win)
+        if text != self._hover_text:
+            self._hover_text = text
+            if self._handle is not None:
+                self._handle.dirty("hover_text")
+        line = self._doc.get_element_by_id("cs-hover-line")
+        chip = self._doc.get_element_by_id("cs-hover-chip")
+        if line is not None:
+            line.set_property("display", "block")
+            line.set_property("left", f"{px:.1f}px")
+        if chip is not None:
+            chip.set_property("display", "block")
+            chip.set_class("is-alert", any_missing)
+            est_w = max(float(chip.absolute_width or 0.0), len(text) * 6.6 + 20.0)
+            chip_left = px + 8.0 if px + 8.0 + est_w <= width - 4.0 else max(4.0, px - est_w - 8.0)
+            chip.set_property("left", f"{chip_left:.1f}px")
+        self._hover_active = True
+
+    def _jump_mask_gap(self, direction: int) -> None:
+        s = controller_mod.get()
+        if not self._can_transport(s) or s.timeline_mode != "mask":
+            return
+        cov_by_lens = self._mask_coverage(s)
+        target = s.next_mask_gap_time(direction, cov_by_lens) if hasattr(s, "next_mask_gap_time") else None
+        if target is None:
+            return
+        self._scrub_to(s, target)
 
     def _on_lane_down(self, event):
         s = controller_mod.get()
@@ -1296,6 +1486,7 @@ class CaptureTimelinePanel(Panel):
             return
         self._drag = ("scrub",)
         self._scrub_is_dragging = False
+        self._hide_match_hover()
         self._scrub_to(s, t)
 
     @staticmethod
@@ -1892,6 +2083,21 @@ class CaptureTimelinePanel(Panel):
             if self._handle is not None:
                 self._handle.dirty("mask_detail")
 
+    def _set_mask_gaps(self, gaps: list[float]) -> None:
+        prev_n = len(self._mask_gap_times)
+        self._mask_gap_times = list(gaps)
+        if len(self._mask_gap_times) != prev_n and self._handle is not None:
+            self._handle.dirty("mask_gap_count")
+            self._handle.dirty("mask_gap_text")
+
+    def _mask_gap_text(self) -> str:
+        count = len(self._mask_gap_times)
+        if count <= 0:
+            return ""
+        if count == 1:
+            return self._tr("capture.mask_gap_one", "1 gap")
+        return self._tr("capture.mask_gap_many", "{count} gaps").format(count=count)
+
     @staticmethod
     def _sharp_detail(s) -> str:
         completed, total = s.sharpness_progress
@@ -1947,22 +2153,39 @@ class CaptureTimelinePanel(Panel):
             return f"Video {ci + 1}/{len(clips)} · Frame {s.frame + 1} / {s.frame_count}"
         return f"Frame {s.frame + 1} / {s.frame_count}"
 
-    @staticmethod
-    def _legend_left() -> str:
+    @classmethod
+    def _legend_left(cls) -> str:
         s = controller_mod.get()
         if s.timeline_mode == "match":
             return "Green: mapped points · Yellow: candidate features"
         if s.timeline_mode == "mask":
-            return "Click/Box = SAM 2 · B = Brush · E = Erase · M = Overlay"
-        return "Drag timeline to scrub · I / O = In / Out · X = Exclude"
+            parts = [cls._tr("capture.mask_legend_sam", "Click/Box = SAM 2")]
+            for action, key, fallback in (
+                ("CAPTURE_MASK_BRUSH", "capture.mask_brush", "Brush"),
+                ("CAPTURE_MASK_ERASE", "capture.mask_erase", "Erase"),
+                ("CAPTURE_TOGGLE_MASK_OVERLAY", "capture.mask_overlay_short", "Overlay"),
+            ):
+                trigger = mk._capture_shortcut(action)
+                if trigger:
+                    parts.append(f"{trigger} = {cls._tr(key, fallback)}")
+            return " · ".join(parts)
+        parts = ["Drag timeline to scrub", "I / O = In / Out"]
+        x_key = mk._capture_shortcut("CAPTURE_EXCLUDE_SPAN")
+        if x_key:
+            parts.append(f"{x_key} = {cls._tr('keymap.action.capture_exclude_span', 'Exclude')}")
+        return " · ".join(parts)
 
-    @staticmethod
-    def _legend_right() -> str:
+    @classmethod
+    def _legend_right(cls) -> str:
         s = controller_mod.get()
         if s.timeline_mode == "match":
             rej = int(s.snap.get("masked_keypoints_rejected", 0) or 0)
-            return f"Masked rejected: {rej:,}" if rej > 0 else "T = Toggle timeline"
-        return "T = Toggle timeline"
+            if rej > 0:
+                return f"Masked rejected: {rej:,}"
+        t_key = mk._capture_shortcut("CAPTURE_TOGGLE_TIMELINE")
+        if t_key:
+            return f"{t_key} = {cls._tr('capture.timeline_label', 'Capture Timeline')}"
+        return ""
 
     @staticmethod
     def _slam_state() -> str:

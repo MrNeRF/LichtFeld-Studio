@@ -4651,6 +4651,18 @@
     "clear_paint_hint": "Wyczyść namalowane pociągnięcia dla aktywnego zakresu (Wszystkie klatki lub Ta klatka).",
     "mask_overlay_hint": "Pokaż lub ukryj nakładkę maski",
     "mask_overlay_opacity_hint": "Dostosuj krycie nakładki maski.",
-    "slam_fps_hint": "Docelowa liczba klatek na sekundę podawana do śledzenia Visual SLAM (do maks. FPS klipu). Niższe wartości przyspieszają śledzenie; wyższe pomagają przy szybkim ruchu."
+    "slam_fps_hint": "Docelowa liczba klatek na sekundę podawana do śledzenia Visual SLAM (do maks. FPS klipu). Niższe wartości przyspieszają śledzenie; wyższe pomagają przy szybkim ruchu.",
+    "lane_lens1_short": "L1",
+    "lane_lens2_short": "L2",
+    "mask_lane_hint": "Zielony: zamaskowane · Czerwony: brak maski · Biały: ręczna edycja lub punkt startowy",
+    "mask_gap_one": "1 luka",
+    "mask_gap_many": "Luki: {count}",
+    "mask_prev_gap": "Przejdź do poprzedniego braku maski",
+    "mask_next_gap": "Przejdź do następnego braku maski",
+    "mask_status_masked": "Zamaskowane",
+    "mask_status_missing": "Brak maski",
+    "mask_status_none": "Bez maski",
+    "mask_status_edited": "Edytowane",
+    "mask_legend_sam": "Klik/Ramka = SAM 2"
   }
 }

@@ -4651,6 +4651,18 @@
     "clear_paint_hint": "Wis geschilderde streken voor het actieve bereik (Alle frames of Dit frame).",
     "mask_overlay_hint": "Toon of verberg de maskeroverlay",
     "mask_overlay_opacity_hint": "Pas de dekking van de maskeroverlay aan.",
-    "slam_fps_hint": "Doelframesnelheid voor Visual SLAM-tracking (tot de maximale FPS van de clip). Lagere waarden tracken sneller; hogere waarden helpen bij snelle beweging."
+    "slam_fps_hint": "Doelframesnelheid voor Visual SLAM-tracking (tot de maximale FPS van de clip). Lagere waarden tracken sneller; hogere waarden helpen bij snelle beweging.",
+    "lane_lens1_short": "L1",
+    "lane_lens2_short": "L2",
+    "mask_lane_hint": "Groen: gemaskeerd · Rood: ontbrekend masker · Wit: handmatige bewerking of seed",
+    "mask_gap_one": "1 gat",
+    "mask_gap_many": "{count} gaten",
+    "mask_prev_gap": "Naar vorig ontbrekend masker springen",
+    "mask_next_gap": "Naar volgend ontbrekend masker springen",
+    "mask_status_masked": "Gemaskeerd",
+    "mask_status_missing": "Masker ontbreekt",
+    "mask_status_none": "Niet gemaskeerd",
+    "mask_status_edited": "Bewerkt",
+    "mask_legend_sam": "Klik/Kader = SAM 2"
   }
 }

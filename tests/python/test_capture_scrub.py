@@ -1247,3 +1247,162 @@ def test_capture_mask_tooltips_insert_dynamic_keymap_shortcuts():
     assert masks_mod._tooltip_with_shortcut("capture.mask_brush_hint", "CAPTURE_MASK_BRUSH") == "capture.mask_brush_hint (Alt+B)"
     assert masks_mod._tooltip_with_shortcut("capture.mask_erase_hint", "CAPTURE_MASK_ERASE") == "capture.mask_erase_hint"
     assert masks_mod._tooltip_with_shortcut("capture.mask_overlay_hint", "CAPTURE_TOGGLE_MASK_OVERLAY") == "capture.mask_overlay_hint (Ctrl+M)"
+
+
+def test_capture_mask_lane_worst_case_binning_per_lens_and_white_edit_ticks():
+    package = ModuleType("_capture_mask_lane_test")
+    package.__path__ = [str(Path(__file__).resolve().parents[2] / "src/python/lfs_plugins")]
+    fake_lf = SimpleNamespace(
+        ui=SimpleNamespace(request_redraw=lambda: None, tr=lambda key: key),
+        capture=SimpleNamespace(mask_any_nonzero=lambda m: bool(m)),
+    )
+    with patch.dict(sys.modules, {package.__name__: package, "lichtfeld": fake_lf}):
+        lanes_mod = importlib.import_module(f"{package.__name__}.capture.lanes")
+
+    palette = {
+        "primary": (0.2, 0.5, 1.0),
+        "primary_dim": (0.1, 0.3, 0.6),
+        "warning": (0.95, 0.72, 0.15),
+        "success": (0.20, 0.78, 0.45),
+        "error": (0.95, 0.25, 0.22),
+        "text": (0.95, 0.96, 0.98),
+        "text_dim": (0.55, 0.58, 0.62),
+        "border": (0.30, 0.33, 0.38),
+    }
+    renderer = lanes_mod.LaneRenderer(palette)
+
+    # 15-minute (900s) dual-lens capture at 10 Hz (9000 frames) rendered into 300x44 px.
+    # Each pixel column spans 30 frames (3.0s).
+    times = [i * 0.1 for i in range(9000)]
+    cov_l0 = [{"frame": i, "time_s": times[i], "found": True} for i in range(9000)]
+    cov_l1 = [{"frame": i, "time_s": times[i], "found": True} for i in range(9000)]
+    # Drop a single frame on L1 at t = 450.0s (column x = 150) inside a dense green neighborhood.
+    cov_l1[4500]["found"] = False
+
+    studio = SimpleNamespace(
+        stage=3,
+        duration=900.0,
+        range_in=0.0,
+        range_out=900.0,
+        excluded=[],
+        lens_count=2,
+        frame_times=times,
+        has_static_paint=lambda: False,
+        has_static_paint_for_lens=lambda _lens: False,
+        per_frame_masked_keys=lambda: set(),
+        # Manual edit / seed on L0 at t = 150.0s (column x = 50): must render white, NEVER red.
+        per_frame_mask_keys=lambda: {(0, 1500)},
+    )
+    w, h = 300, 44
+    buf = renderer.mask_lane_bytes(studio, w, h, (0.0, 900.0), {0: cov_l0, 1: cov_l1})
+
+    def px(x: int, y: int) -> tuple[int, int, int]:
+        off = (y * w + x) * 4
+        return (buf[off], buf[off + 1], buf[off + 2])
+
+    # Top half (L0) at x=150 is calm green (not red); bottom half (L1) at x=150 is bright error red!
+    top_150 = px(150, 11)
+    bot_150 = px(150, 33)
+    assert top_150[1] > top_150[0] + 40, f"expected green on L0 at x=150, got {top_150}"
+    assert bot_150 == renderer.error, f"expected red missing-mask break on L1 at x=150, got {bot_150}"
+
+    # Manual edit tick on L0 at x=50 is crisp bright white (text), NEVER error red.
+    edit_px = px(50, 11)
+    assert edit_px[0] > 210 and edit_px[1] > 210 and edit_px[2] > 210, f"expected white edit tick, got {edit_px}"
+    assert edit_px != renderer.error
+
+    # Manually fixing frame 4500 on L1 clears the red missing-mask gap!
+    studio.per_frame_masked_keys = lambda: {(1, 4500)}
+    buf_fixed = renderer.mask_lane_bytes(studio, w, h, (0.0, 900.0), {0: cov_l0, 1: cov_l1})
+    off = (33 * w + 150) * 4
+    fixed_px = (buf_fixed[off], buf_fixed[off + 1], buf_fixed[off + 2])
+    assert fixed_px != renderer.error
+    assert fixed_px[1] > fixed_px[0] + 40
+
+
+def test_capture_mask_gap_navigation_and_hover_chip_text():
+    package = ModuleType("_capture_mask_gap_test")
+    package.__path__ = [str(Path(__file__).resolve().parents[2] / "src/python/lfs_plugins")]
+    translations = {
+        "capture.mask_status_masked": "Masked",
+        "capture.mask_status_missing": "Missing mask",
+        "capture.mask_status_none": "Not masked",
+        "capture.mask_status_edited": "Edited",
+        "capture.lane_lens1_short": "L1",
+        "capture.lane_lens2_short": "L2",
+    }
+    fake_lf = SimpleNamespace(
+        ui=SimpleNamespace(
+            request_redraw=lambda: None,
+            tr=lambda key: translations.get(key, key),
+            PanelSpace=SimpleNamespace(
+                SIDE_PANEL="SIDE_PANEL",
+                BOTTOM_DOCK="BOTTOM_DOCK",
+                FLOATING="FLOATING",
+                MAIN_PANEL_TAB="MAIN_PANEL_TAB",
+                SCENE_HEADER="SCENE_HEADER",
+                STATUS_BAR="STATUS_BAR",
+                VIEWPORT_OVERLAY="VIEWPORT_OVERLAY",
+            ),
+            PanelOption=SimpleNamespace(DEFAULT_CLOSED="DEFAULT_CLOSED", HIDE_HEADER="HIDE_HEADER", SELF_MANAGED="SELF_MANAGED"),
+            PanelHeightMode=SimpleNamespace(FILL="FILL", CONTENT="CONTENT"),
+        ),
+        capture=SimpleNamespace(mask_any_nonzero=lambda m: bool(m)),
+    )
+    with patch.dict(sys.modules, {package.__name__: package, "lichtfeld": fake_lf}):
+        ctrl_mod = importlib.import_module(f"{package.__name__}.capture.controller")
+        tp_mod = importlib.import_module(f"{package.__name__}.capture.timeline_panel")
+
+    studio = ctrl_mod.CaptureController.__new__(ctrl_mod.CaptureController)
+    studio.source = object()
+    studio.clips = []
+    studio.frame = 0
+    studio.playhead = 0.0
+    studio.lens_count = 2
+    studio.duration = 20.0
+    studio.frame_times = [float(i) for i in range(21)]
+    studio.mask_presets = {"operator": True}
+    studio.sam_clip_enabled = {}
+    studio.static_paint = [None, None]
+    studio.clip_paint = {}
+    studio.frame_add = {}
+    studio.frame_erase = {(0, 2): True}
+    studio.sam_single = {}
+    studio.sam_points = {(1, 15): [(0.5, 0.5, True)]}
+    studio.sam_boxes = {}
+    studio._active_range_job = None
+    studio.lanes_rev = 1
+    studio.range_rev = 1
+    studio.timeline_mode = "mask"
+    studio.mask_review_span = lambda _index=None: (0, 21)
+
+    cov_l0 = [{"frame": i, "time_s": float(i), "found": i not in (5, 6, 12)} for i in range(21)]
+    cov_l1 = [{"frame": i, "time_s": float(i), "found": i not in (6, 7, 18)} for i in range(21)]
+    studio.mask_range_jobs = {
+        (0, 0): SimpleNamespace(coverage=lambda: cov_l0, mask_count=lambda: 18),
+        (0, 1): SimpleNamespace(coverage=lambda: cov_l1, mask_count=lambda: 18),
+    }
+
+    # Overlapping L0 (5..6) and L1 (6..7) merge into one gap at 5.0; distinct gaps at 12.0 and 18.0.
+    assert studio.mask_gap_times() == [5.0, 12.0, 18.0]
+    assert (0, 2) in studio.per_frame_mask_keys()
+    assert (1, 15) in studio.per_frame_mask_keys()
+
+    studio.playhead = 0.0
+    assert studio.next_mask_gap_time(+1) == 5.0
+    studio.playhead = 5.0
+    assert studio.next_mask_gap_time(+1) == 12.0
+    studio.playhead = 18.0
+    assert studio.next_mask_gap_time(+1) == 5.0  # wraps cleanly
+    assert studio.next_mask_gap_time(-1) == 12.0
+    studio.playhead = 5.0
+    assert studio.next_mask_gap_time(-1) == 18.0  # wraps backward cleanly
+
+    panel = tp_mod.CaptureTimelinePanel()
+    text_gap, alert_gap = panel._mask_hover_text(studio, 5.0, half_window_s=0.1)
+    assert alert_gap is True
+    assert "L1: Missing mask" in text_gap and "L2: Masked" in text_gap
+
+    text_edit, alert_edit = panel._mask_hover_text(studio, 2.0, half_window_s=0.1)
+    assert alert_edit is False
+    assert "L1: Masked (Edited)" in text_edit and "L2: Masked" in text_edit

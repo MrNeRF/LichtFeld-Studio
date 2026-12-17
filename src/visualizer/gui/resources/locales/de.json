@@ -4651,6 +4651,18 @@
     "clear_paint_hint": "Gemalte Pinselstriche für den aktiven Bereich (Alle Bilder oder Dieses Bild) löschen.",
     "mask_overlay_hint": "Masken-Overlay ein- oder ausblenden",
     "mask_overlay_opacity_hint": "Deckkraft des Masken-Overlays anpassen.",
-    "slam_fps_hint": "Ziel-Bildrate für das Visual-SLAM-Tracking (bis zur maximalen FPS des Clips). Niedrigere Werte tracken schneller; höhere helfen bei schnellen Bewegungen."
+    "slam_fps_hint": "Ziel-Bildrate für das Visual-SLAM-Tracking (bis zur maximalen FPS des Clips). Niedrigere Werte tracken schneller; höhere helfen bei schnellen Bewegungen.",
+    "lane_lens1_short": "L1",
+    "lane_lens2_short": "L2",
+    "mask_lane_hint": "Grün: maskiert · Rot: fehlende Maske · Weiß: manuelle Bearbeitung oder Seed",
+    "mask_gap_one": "1 Lücke",
+    "mask_gap_many": "{count} Lücken",
+    "mask_prev_gap": "Zur vorherigen fehlenden Maske springen",
+    "mask_next_gap": "Zur nächsten fehlenden Maske springen",
+    "mask_status_masked": "Maskiert",
+    "mask_status_missing": "Maske fehlt",
+    "mask_status_none": "Nicht maskiert",
+    "mask_status_edited": "Bearbeitet",
+    "mask_legend_sam": "Klick/Rahmen = SAM 2"
   }
 }

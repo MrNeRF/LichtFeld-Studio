@@ -4651,6 +4651,18 @@
     "clear_paint_hint": "Borra los trazos pintados del ámbito activo (Todos los fotogramas o Este fotograma).",
     "mask_overlay_hint": "Muestra u oculta la superposición de máscara",
     "mask_overlay_opacity_hint": "Ajusta la opacidad de la superposición de máscara.",
-    "slam_fps_hint": "Velocidad de fotogramas objetivo para el seguimiento Visual SLAM (hasta los FPS máximos del clip). Valores más bajos rastrean más rápido; los más altos ayudan con movimiento rápido."
+    "slam_fps_hint": "Velocidad de fotogramas objetivo para el seguimiento Visual SLAM (hasta los FPS máximos del clip). Valores más bajos rastrean más rápido; los más altos ayudan con movimiento rápido.",
+    "lane_lens1_short": "L1",
+    "lane_lens2_short": "L2",
+    "mask_lane_hint": "Verde: enmascarado · Rojo: máscara faltante · Blanco: edición manual o semilla",
+    "mask_gap_one": "1 hueco",
+    "mask_gap_many": "{count} huecos",
+    "mask_prev_gap": "Ir a la máscara faltante anterior",
+    "mask_next_gap": "Ir a la siguiente máscara faltante",
+    "mask_status_masked": "Enmascarado",
+    "mask_status_missing": "Falta máscara",
+    "mask_status_none": "Sin máscara",
+    "mask_status_edited": "Editado",
+    "mask_legend_sam": "Clic/Caja = SAM 2"
   }
 }

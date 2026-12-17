@@ -1984,6 +1984,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def has_static_paint(self) -> bool:
         return any(mk.any_nonzero(p) for p in self._static_paint_for(self.frame))
 
+    def has_static_paint_for_lens(self, lens: int) -> bool:
+        paint = self._static_paint_for(self.frame)
+        return 0 <= lens < len(paint) and mk.any_nonzero(paint[lens])
+
     def has_frame_paint(self) -> bool:
         return any(mk.any_nonzero(m) for m in self.frame_add.values()) or any(
             mk.any_nonzero(m) for m in self.frame_erase.values()
@@ -2001,25 +2005,110 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 pass
         return total
 
-    def per_frame_mask_keys(self) -> set[tuple[int, int]]:
+    def per_frame_masked_keys(self) -> set[tuple[int, int]]:
         keys = {k for k, v in self.frame_add.items() if mk.any_nonzero(v)}
         keys |= {k for k, v in self.sam_single.items() if self.sam_enabled_for(k[1]) and mk.any_nonzero(v)}
         return keys
 
-    def mask_range_coverage_entries(self) -> list[dict[str, Any]]:
+    def per_frame_mask_keys(self) -> set[tuple[int, int]]:
+        keys = self.per_frame_masked_keys()
+        keys |= {k for k, v in self.frame_erase.items() if mk.any_nonzero(v)}
+        keys |= {k for k, v in self.sam_points.items() if v and self.sam_enabled_for(k[1])}
+        keys |= {k for k, v in self.sam_boxes.items() if v is not None and self.sam_enabled_for(k[1])}
+        return keys
+
+    def mask_range_coverage_by_lens(self) -> dict[int, list[dict[str, Any]]]:
         clip = self._mask_clip(self.frame)
         if not self.sam_enabled_for(self.frame):
+            return {}
+        result: dict[int, list[dict[str, Any]]] = {}
+        for lens in range(min(2, max(1, int(getattr(self, "lens_count", 1) or 1)))):
+            job = self.mask_range_jobs.get((clip, lens))
+            if job is None:
+                continue
+            try:
+                entries = list(job.coverage())
+            except Exception:
+                entries = []
+            if entries:
+                result[lens] = entries
+        return result
+
+    def mask_range_coverage_entries(self) -> list[dict[str, Any]]:
+        by_lens = self.mask_range_coverage_by_lens()
+        if not by_lens:
             return []
-        key = self._active_range_job
-        if key is None or key[0] != clip:
-            key = next((key for key in self.mask_range_jobs if key[0] == clip), None)
-        job = self.mask_range_jobs.get(key)
-        if job is None:
+        if self._active_range_job is not None and self._active_range_job[1] in by_lens:
+            return by_lens[self._active_range_job[1]]
+        return next(iter(by_lens.values()))
+
+    def mask_gap_times(self, cov_by_lens: dict[int, list[dict[str, Any]]] | None = None) -> list[float]:
+        if cov_by_lens is None:
+            cov_by_lens = self.mask_range_coverage_by_lens()
+        if not cov_by_lens:
             return []
-        try:
-            return list(job.coverage())
-        except Exception:
+        span_bounds = None
+        if hasattr(self, "mask_review_span") and getattr(self, "frame_times", None):
+            try:
+                span = self.mask_review_span()
+            except Exception:
+                span = None
+            if span is not None and 0 <= span[0] < span[1] <= len(self.frame_times):
+                span_bounds = (float(self.frame_times[span[0]]), float(self.frame_times[span[1] - 1]))
+        manual_masked = self.per_frame_masked_keys()
+        spans: list[tuple[float, float]] = []
+        for lens, entries in cov_by_lens.items():
+            gap_start: float | None = None
+            gap_end: float | None = None
+            for item in entries:
+                t = float(item.get("time_s", 0.0))
+                if span_bounds is not None and not (span_bounds[0] <= t <= span_bounds[1]):
+                    if gap_start is not None and gap_end is not None:
+                        spans.append((gap_start, gap_end))
+                        gap_start = gap_end = None
+                    continue
+                found = bool(item.get("found", False))
+                frame_idx = item.get("frame")
+                if not found and frame_idx is not None and (lens, int(frame_idx)) in manual_masked:
+                    found = True
+                if not found:
+                    if gap_start is None:
+                        gap_start = t
+                    gap_end = t
+                elif gap_start is not None and gap_end is not None:
+                    spans.append((gap_start, gap_end))
+                    gap_start = gap_end = None
+            if gap_start is not None and gap_end is not None:
+                spans.append((gap_start, gap_end))
+        if not spans:
             return []
+        spans.sort()
+        merged: list[tuple[float, float]] = []
+        for start, end in spans:
+            if merged and start <= merged[-1][1] + 0.5:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+        return [start for start, _ in merged]
+
+    def next_mask_gap_time(
+        self,
+        direction: int,
+        cov_by_lens: dict[int, list[dict[str, Any]]] | None = None,
+    ) -> float | None:
+        gaps = self.mask_gap_times(cov_by_lens)
+        if not gaps:
+            return None
+        eps = 0.05
+        if direction >= 0:
+            for t in gaps:
+                if t > self.playhead + eps:
+                    return t
+            return gaps[0]
+        for t in reversed(gaps):
+            if t < self.playhead - eps:
+                return t
+        return gaps[-1]
 
     def _update_coverage(self) -> None:
         for lens in range(min(2, self.lens_count)):
@@ -2347,6 +2436,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         pts.append((float(x), float(y), bool(positive)))
         self.sam_seeds[self._mask_clip(self.frame)] = (lens, self.frame)
         self.set_mask_preset("operator", True)
+        self.lanes_rev += 1
         self._submit_sam_preview(lens, self.frame)
 
     def mask_box(self, lens: int, x0: float, y0: float, x1: float, y1: float) -> None:
