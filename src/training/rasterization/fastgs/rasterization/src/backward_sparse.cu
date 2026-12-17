@@ -214,6 +214,7 @@ namespace fast_lfs::rasterization::detail {
         {
             kernels::backward::SparseInvisGeomArgs invis_adam{};
             invis_adam.means = args.fused_adam.means;
+            invis_adam.means.hold_invisible = args.fused_adam.mrnf_fold.hold_invisible_means;
             invis_adam.sh0 = args.fused_adam.sh0;
             invis_adam.scaling = args.fused_adam.scaling;
             invis_adam.rotation = args.fused_adam.rotation;
