@@ -813,6 +813,27 @@ TEST_F(PanelLayoutRenderDemandTest, BottomDockResizeBandPreservesDragsAndRelease
     }
     layout.renderBottomDockCached(ctx, true, false, input, s);
     EXPECT_TRUE(layout.isBottomDockHoveringEdge());
+
+    std::unordered_map<std::string, bool> windows;
+    std::string focus;
+    layout.renderRightPanelCached(ui, ctx, true, false, windows, focus, input, s);
+    EXPECT_EQ(layout.getCursorRequest(), CursorRequest::ResizeNS);
+
+    input.mouse_clicked[0] = true;
+    input.mouse_down[0] = true;
+    layout.renderBottomDock(ctx, true, false, input, s);
+    input.mouse_clicked[0] = false;
+    input.mouse_y -= 40.0f;
+    layout.renderBottomDock(ctx, true, false, input, s);
+    layout.renderRightPanel(ui, ctx, true, false, windows, focus, input, s);
+    EXPECT_TRUE(layout.isBottomDockResizing());
+    EXPECT_EQ(layout.getCursorRequest(), CursorRequest::ResizeNS);
+
+    input.mouse_down[0] = false;
+    input.mouse_released[0] = true;
+    layout.renderBottomDock(ctx, true, false, input, s);
+    layout.renderRightPanelCached(ui, ctx, true, false, windows, focus, input, s);
+    EXPECT_EQ(layout.getCursorRequest(), CursorRequest::None);
 }
 
 TEST_F(PanelLayoutRenderDemandTest, FillViewportFloatingPanelDoesNotBlockBottomDockResize) {
