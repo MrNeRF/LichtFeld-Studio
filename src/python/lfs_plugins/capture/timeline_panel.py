@@ -61,6 +61,7 @@ class CaptureTimelinePanel(Panel):
         self._awaiting_exact = False
         self._exact_preview_revision = 0
         self.expanded_preview = None
+        self._pre_expand_dock_h = None
         self._panorama_active = False
         self._panorama_key = None
         self._film_revision = 0
@@ -173,7 +174,7 @@ class CaptureTimelinePanel(Panel):
         b("show_film", lambda: st().timeline_mode in ("range", "mask"))
         b("show_film2", lambda: st().timeline_mode in ("range", "mask") and st().lens_count > 1)
         b("show_slam_lane", lambda: st().timeline_mode == "match")
-        b("show_motion", lambda: bool(st().odometry and st().odometry.get("times_s")))
+        b("show_motion", lambda: st().timeline_mode != "mask" and bool(st().odometry and st().odometry.get("times_s")))
         b("film_pending", lambda: self._film_job is not None)
         b("sharp_pending", lambda: st().sharpness_pending)
         b("sharp_detail", lambda: self._sharp_detail(st()))
@@ -463,6 +464,18 @@ class CaptureTimelinePanel(Panel):
             panorama.copy_capture_panorama_view(dock)
         self._clear_panorama_element(dock)
         self.expanded_preview = panel
+        get_h = getattr(lf.ui, "get_bottom_dock_height", None)
+        set_h = getattr(lf.ui, "set_bottom_dock_height", None)
+        if callable(get_h) and callable(set_h):
+            try:
+                scale = max(0.1, float(getattr(lf.ui, "get_ui_scale", lambda: 1.0)() or 1.0))
+                cur_h = float(get_h() or 0.0)
+                compact_h = 160.0 * scale
+                if cur_h > compact_h + 12.0 * scale:
+                    self._pre_expand_dock_h = cur_h
+                    set_h(compact_h, 140)
+            except Exception:
+                pass
         s = controller_mod.get()
         self._sync_panorama_surface(s, panorama)
         self._sync_review_quality(s, refresh=True)
@@ -477,6 +490,17 @@ class CaptureTimelinePanel(Panel):
             dock.copy_capture_panorama_view(panorama)
         self._clear_panorama_element(panorama)
         self.expanded_preview = None
+        saved_h, self._pre_expand_dock_h = self._pre_expand_dock_h, None
+        if restore_view and saved_h is not None:
+            get_h = getattr(lf.ui, "get_bottom_dock_height", None)
+            set_h = getattr(lf.ui, "set_bottom_dock_height", None)
+            if callable(set_h):
+                try:
+                    cur_h = float(get_h() or 0.0) if callable(get_h) else 0.0
+                    if cur_h <= 0.0 or cur_h < saved_h - 4.0:
+                        set_h(saved_h, 140)
+                except Exception:
+                    pass
         s = controller_mod.get()
         self._sync_panorama_surface(s, dock)
         self._sync_review_quality(s)

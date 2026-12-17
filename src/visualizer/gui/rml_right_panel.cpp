@@ -536,7 +536,8 @@ namespace lfs::vis::gui {
     }
 
     bool RmlRightPanel::inputOccluded(float x, float y) const {
-        return PanelRegistry::instance().isPositionOverFloatingPanel(x, y) ||
+        return PanelRegistry::instance().isPositionOverFloatingPanel(
+                   x, y, {}, /*include_fill_viewport=*/false) ||
                (rml_manager_ && rml_manager_->activeOverlayOccludesContext(rml_context_, x, y));
     }
 

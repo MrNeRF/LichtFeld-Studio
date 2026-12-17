@@ -1538,3 +1538,55 @@ def test_capture_handoff_range_filter_does_not_double_thin_density(capture_timel
     # Only the genuinely out-of-range camera (pair 5, t=5.0s) is disabled; pairs 1 & 3 are NOT double-thinned!
     assert studio.disabled_cameras == ["rig_000000000005_lens1.jpg"]
     assert disabled_calls == [("rig_000000000005_lens1.jpg", False)]
+
+
+def test_capture_expanded_preview_compacts_and_restores_bottom_dock_height(capture_timeline):
+    dock_h = [480.0]
+    calls = []
+    capture_timeline.lf.ui.get_bottom_dock_height = lambda: dock_h[0]
+    capture_timeline.lf.ui.set_bottom_dock_height = lambda h, ms=0: (dock_h.__setitem__(0, float(h)), calls.append((float(h), int(ms))))
+    capture_timeline.lf.ui.get_ui_scale = lambda: 1.0
+
+    studio = SimpleNamespace(
+        timeline_mode="mask",
+        loading=False,
+        source=object(),
+        clips=[],
+        lens_count=2,
+        frame=0,
+        displayed=(0, None, None),
+        odometry={"times_s": [0.0, 1.0]},
+        request_frame_decode=Mock(),
+        touch=Mock(),
+    )
+    capture_timeline.controller_mod.get = lambda: studio
+
+    panel = capture_timeline.CaptureTimelinePanel()
+    preview = SimpleNamespace(panorama=lambda: None)
+
+    # Expanding shrinks a tall bottom dock down to a compact scrubber height so masking frames grow large.
+    panel.attach_expanded_preview(preview)
+    assert dock_h[0] == pytest.approx(160.0)
+    assert calls[-1] == (160.0, 140)
+
+    # Closing expanded preview restores the previous dock height cleanly.
+    panel.detach_expanded_preview(preview, restore_view=True)
+    assert dock_h[0] == pytest.approx(480.0)
+    assert calls[-1] == (480.0, 140)
+
+    # Motion lane is hidden in Mask mode (shown in Range/Match) so Mask coverage isn't pushed down.
+    bindings = {}
+    fake_model = SimpleNamespace(
+        bind_func=lambda k, fn: bindings.__setitem__(k, fn),
+        bind=lambda k, g, s=None: bindings.__setitem__(k, g),
+        bind_event=lambda k, fn: None,
+        get_handle=lambda: SimpleNamespace(dirty_all=lambda: None, request_update=lambda: None),
+    )
+    fake_ctx = SimpleNamespace(create_data_model=lambda _name: fake_model)
+    panel.on_bind_model(fake_ctx)
+    studio.timeline_mode = "mask"
+    assert bindings["show_motion"]() is False
+    studio.timeline_mode = "range"
+    assert bindings["show_motion"]() is True
+    studio.timeline_mode = "match"
+    assert bindings["show_motion"]() is True

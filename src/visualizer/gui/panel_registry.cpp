@@ -1557,7 +1557,9 @@ apply_registered_chrome:
         return y_offset;
     }
 
-    bool PanelRegistry::isPositionOverFloatingPanel(const double x, const double y, const std::string_view above_panel) const {
+    bool PanelRegistry::isPositionOverFloatingPanel(const double x, const double y,
+                                                    const std::string_view above_panel,
+                                                    const bool include_fill_viewport) const {
         const double kResizeEdge = static_cast<double>(floatingResizeEdge());
         const double rounding = std::max(0.0f, theme().sizes.window_rounding);
 
@@ -1580,12 +1582,15 @@ apply_registered_chrome:
                 !interaction_it->second.last_bounds_valid) {
                 continue;
             }
+            const bool is_fill_viewport = panel.has_option(PanelOption::FILL_VIEWPORT);
+            if (is_fill_viewport && !include_fill_viewport)
+                continue;
 
             const auto& interaction = interaction_it->second;
             if (above && floatingStackKey(interaction.window_state == FloatingWindowState::Minimized,
                                           interaction.stack_order, panel.order, panel.label) <= *above)
                 continue;
-            if (interaction.window_state != FloatingWindowState::Normal &&
+            if ((interaction.window_state != FloatingWindowState::Normal || is_fill_viewport) &&
                 (x < interaction.last_x || x >= interaction.last_x + interaction.last_width ||
                  y < interaction.last_y || y >= interaction.last_y + interaction.last_height))
                 continue;
