@@ -249,35 +249,170 @@ class LaneRenderer:
         self._dim_excluded(buf, studio, w, h, 0.55, view)
         return lf.capture.tensor_from_bytes(bytes(buf), [h, w, 4])
 
-    def mask_lane(self, studio, w: int, h: int, view, cov_entries) -> lf.Tensor:
-        buf = self._canvas(w, h)
-        t0, t1 = view if view is not None else (0.0, studio.duration)
+    def _mask_lens_columns(
+        self,
+        studio,
+        lens: int,
+        w: int,
+        t0: float,
+        t1: float,
+        entries: list[dict],
+        manual_masked: set[tuple[int, int]],
+        n_view: int,
+    ) -> list[int]:
+        """Per-column worst-state binning: 0 = unmasked, 1 = masked, 2 = missing mask."""
         d = max(1e-6, t1 - t0)
-        if studio.has_static_paint():
-            self._fill_rect(buf, w, h, 0, max(0, h - 4), w, max(0, h - 1), self.warning, 0.55)
-        if cov_entries:
-            bar_w = max(2, int(round(w / max(1, len(studio.frame_times)))) + 1)
-            for item in cov_entries:
+        has_static = (
+            studio.has_static_paint_for_lens(lens)
+            if hasattr(studio, "has_static_paint_for_lens")
+            else studio.has_static_paint()
+        )
+        cols = [1] * w if has_static else [0] * w
+
+        if entries:
+            step_s = d / max(1, n_view)
+            if len(entries) >= 2:
+                dts = []
+                stride = max(1, len(entries) // 64)
+                for i in range(0, len(entries) - 1, stride):
+                    dt = float(entries[i + 1].get("time_s", 0.0)) - float(entries[i].get("time_s", 0.0))
+                    if dt > 1e-6:
+                        dts.append(dt)
+                if dts:
+                    dts.sort()
+                    step_s = max(step_s, dts[len(dts) // 2])
+            cell_w = max(1, min(w, int(math.ceil((step_s / d) * w))))
+            for item in entries:
                 t = float(item.get("time_s", 0.0))
                 if not t0 <= t <= t1:
                     continue
                 found = bool(item.get("found", False))
-                score = float(item.get("score", 0.0))
-                frac = float(item.get("masked_fraction", 0.0))
+                frame_idx = item.get("frame")
+                if not found and frame_idx is not None and (lens, int(frame_idx)) in manual_masked:
+                    found = True
+                state = 1 if found else 2
                 x0 = self._x(t, d, w, t0)
-                x1 = min(w, x0 + bar_w)
-                if found:
-                    bh = max(3, int(round(min(1.0, max(0.25, frac * 4.0)) * (h - 4))))
-                    col = self.success if score >= 0.5 else self.warning
-                    self._fill_rect(buf, w, h, x0, max(1, h - 2 - bh), x1, max(2, h - 2), col, 1.0)
-                else:
-                    self._fill_rect(buf, w, h, x0, 2, x1, min(h, 5), self.error, 1.0)
-        for (_lens, frame_idx) in studio.per_frame_mask_keys():
-            if 0 <= frame_idx < len(studio.frame_times) and t0 <= studio.frame_times[frame_idx] <= t1:
-                x = self._x(studio.frame_times[frame_idx], d, w, t0)
-                self._fill_rect(buf, w, h, x, 2, min(w, x + 2), max(3, h - 2), self.error, 1.0)
+                x1 = min(w, x0 + cell_w)
+                for x in range(x0, x1):
+                    if state > cols[x]:
+                        cols[x] = state
+
+        times = getattr(studio, "frame_times", ()) or ()
+        if manual_masked and times:
+            frame_w = max(2, min(w, int(math.ceil(w / max(1, n_view)))))
+            for l, frame_idx in manual_masked:
+                if l != lens or not (0 <= frame_idx < len(times)):
+                    continue
+                t = float(times[frame_idx])
+                if not t0 <= t <= t1:
+                    continue
+                x0 = self._x(t, d, w, t0)
+                x1 = min(w, x0 + frame_w)
+                for x in range(x0, x1):
+                    if cols[x] == 0:
+                        cols[x] = 1
+        return cols
+
+    def _draw_mask_row(
+        self,
+        buf: bytearray,
+        w: int,
+        h: int,
+        ry0: int,
+        ry1: int,
+        cols: list[int],
+        edit_xs: set[int],
+    ) -> None:
+        rh = ry1 - ry0
+        if rh <= 0:
+            return
+        pad = max(2, rh // 4) if rh >= 8 else max(0, (rh - 2) // 2)
+        gy0 = ry0 + pad
+        gy1 = max(gy0 + 2, ry1 - pad)
+        rpad = max(1, pad - 2) if rh >= 8 else 0
+        my0 = ry0 + rpad
+        my1 = max(my0 + 3, ry1 - rpad) if rh >= 4 else ry1
+
+        # 1. Calm green bar where frames have a mask.
+        x = 0
+        while x < w:
+            if cols[x] != 1:
+                x += 1
+                continue
+            x0 = x
+            while x < w and cols[x] == 1:
+                x += 1
+            self._fill_rect(buf, w, h, x0, gy0, x, gy1, self.success, 0.58)
+
+        # 2. Taller high-contrast red breaks for missing masks (min 2px wide so single-frame gaps stay visible).
+        x = 0
+        while x < w:
+            if cols[x] != 2:
+                x += 1
+                continue
+            x0 = x
+            while x < w and cols[x] == 2:
+                x += 1
+            rx0, rx1 = x0, x
+            if rx1 - rx0 < 2:
+                rx1 = min(w, rx0 + 2)
+                if rx1 - rx0 < 2:
+                    rx0 = max(0, rx1 - 2)
+            self._fill_rect(buf, w, h, rx0, my0, rx1, my1, self.error, 1.0)
+
+        # 3. Crisp white ticks with 1px dark halo for manual edits and SAM seeds.
+        tick_w = 2 if w >= 240 else 1
+        for ex in sorted(edit_xs):
+            self._fill_rect(buf, w, h, max(0, ex - 1), my0, min(w, ex + tick_w + 1), my1, self.bg, 0.92)
+            self._fill_rect(buf, w, h, ex, my0, min(w, ex + tick_w), my1, self.text, 0.96)
+
+    def mask_lane_bytes(self, studio, w: int, h: int, view, cov_entries) -> bytearray:
+        buf = self._canvas(w, h)
+        t0, t1 = view if view is not None else (0.0, studio.duration)
+        d = max(1e-6, t1 - t0)
+        if isinstance(cov_entries, dict):
+            cov_by_lens = cov_entries
+        elif cov_entries:
+            cov_by_lens = {0: cov_entries}
+        else:
+            cov_by_lens = {}
+
+        lens_count = min(2, max(1, int(getattr(studio, "lens_count", 1) or 1)))
+        times = getattr(studio, "frame_times", ()) or ()
+        if times:
+            n_view = max(1, bisect.bisect_right(times, t1) - bisect.bisect_left(times, t0))
+        else:
+            n_view = max(1, max((len(v) for v in cov_by_lens.values()), default=1))
+
+        manual_masked = studio.per_frame_masked_keys() if hasattr(studio, "per_frame_masked_keys") else set()
+        manual_edits = studio.per_frame_mask_keys() if hasattr(studio, "per_frame_mask_keys") else set()
+
+        lens_cols = [
+            self._mask_lens_columns(studio, lens, w, t0, t1, cov_by_lens.get(lens, ()), manual_masked, n_view)
+            for lens in range(lens_count)
+        ]
+        edit_xs_by_lens: list[set[int]] = [set() for _ in range(lens_count)]
+        for lens, frame_idx in manual_edits:
+            if 0 <= lens < lens_count and 0 <= frame_idx < len(times):
+                t = float(times[frame_idx])
+                if t0 <= t <= t1:
+                    edit_xs_by_lens[lens].add(self._x(t, d, w, t0))
+
+        if lens_count == 2 and h >= 24:
+            mid = h // 2
+            self._fill_rect(buf, w, h, 0, mid, w, mid + 1, self.border, 0.35)
+            self._draw_mask_row(buf, w, h, 0, mid, lens_cols[0], edit_xs_by_lens[0])
+            self._draw_mask_row(buf, w, h, mid + 1, h, lens_cols[1], edit_xs_by_lens[1])
+        else:
+            merged_cols = [max(c[x] for c in lens_cols) for x in range(w)]
+            merged_edits = set().union(*edit_xs_by_lens) if edit_xs_by_lens else set()
+            self._draw_mask_row(buf, w, h, 0, h, merged_cols, merged_edits)
+
         self._dim_excluded(buf, studio, w, h, 0.55, view)
-        return lf.capture.tensor_from_bytes(bytes(buf), [h, w, 4])
+        return buf
+
+    def mask_lane(self, studio, w: int, h: int, view, cov_entries) -> lf.Tensor:
+        return lf.capture.tensor_from_bytes(bytes(self.mask_lane_bytes(studio, w, h, view, cov_entries)), [h, w, 4])
 
     def range_bytes(self, studio, w: int, h: int, show_handles: bool = True, view=None) -> bytearray:
         buf = self._canvas(w, h)

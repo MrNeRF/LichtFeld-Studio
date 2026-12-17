@@ -4665,6 +4665,18 @@
     "clear_paint_hint": "Clear painted brush strokes for the active scope (All frames or This frame).",
     "mask_overlay_hint": "Show or hide the mask overlay",
     "mask_overlay_opacity_hint": "Adjust mask overlay opacity.",
-    "slam_fps_hint": "Target video frame rate fed into Visual SLAM tracking (up to the clip's max FPS). Lower values track faster; higher values help during fast motion."
+    "slam_fps_hint": "Target video frame rate fed into Visual SLAM tracking (up to the clip's max FPS). Lower values track faster; higher values help during fast motion.",
+    "lane_lens1_short": "L1",
+    "lane_lens2_short": "L2",
+    "mask_lane_hint": "Green: masked · Red: missing mask · White: manual edit or seed",
+    "mask_gap_one": "1 gap",
+    "mask_gap_many": "{count} gaps",
+    "mask_prev_gap": "Jump to previous missing mask",
+    "mask_next_gap": "Jump to next missing mask",
+    "mask_status_masked": "Masked",
+    "mask_status_missing": "Missing mask",
+    "mask_status_none": "Not masked",
+    "mask_status_edited": "Edited",
+    "mask_legend_sam": "Click/Box = SAM 2"
   }
 }

@@ -140,7 +140,21 @@
             <div id="cs-tex-sharp" class="cs-tex"></div>
           </div>
           <div class="cs-lane cs-lane-mask" data-if="show_mask_lane">
-            <span class="cs-gut cs-gut--review"><span class="cs-gut-title">@tr:capture.lane_mask</span><span class="cs-gut-sub" data-if="mask_detail != ''" title="@tr:capture.lane_mask_coverage">{{mask_detail}}</span></span>
+            <div class="cs-gut cs-gut--review cs-gut--mask" data-attr-title="mask_lane_hint">
+              <div class="cs-mask-gut-main">
+                <span class="cs-gut-title">@tr:capture.lane_mask</span>
+                <div class="cs-mask-gap-nav" data-if="mask_gap_count > 0">
+                  <button class="cs-mask-gap-btn" data-event-click="mask_prev_gap" data-attr-title="mask_prev_gap_label" data-attr-aria-label="mask_prev_gap_label"><img class="cs-mask-gap-icon cs-clip-arrow-back" src="../icon/dropdown-arrow.png"/></button>
+                  <span class="cs-mask-gap-count" data-event-click="mask_next_gap" data-attr-title="mask_next_gap_label">{{mask_gap_text}}</span>
+                  <button class="cs-mask-gap-btn" data-event-click="mask_next_gap" data-attr-title="mask_next_gap_label" data-attr-aria-label="mask_next_gap_label"><img class="cs-mask-gap-icon cs-clip-arrow-forward" src="../icon/dropdown-arrow.png"/></button>
+                </div>
+                <span class="cs-gut-sub cs-mask-ok" data-if="mask_gap_count == 0 && mask_detail != ''">{{mask_detail}}</span>
+              </div>
+              <div class="cs-mask-lens-col" data-if="show_film2">
+                <span class="cs-mask-lens-tag">@tr:capture.lane_lens1_short</span>
+                <span class="cs-mask-lens-tag">@tr:capture.lane_lens2_short</span>
+              </div>
+            </div>
             <div id="cs-tex-mask" class="cs-tex"></div>
           </div>
           <div class="cs-lane cs-lane-range" data-if="show_range">

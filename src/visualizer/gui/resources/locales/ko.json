@@ -4665,6 +4665,18 @@
     "clear_paint_hint": "현재 범위(모든 프레임 또는 현재 프레임)의 브러시 마스크를 지웁니다.",
     "mask_overlay_hint": "마스크 오버레이 표시 전환",
     "mask_overlay_opacity_hint": "마스크 오버레이 불투명도를 조절합니다.",
-    "slam_fps_hint": "Visual SLAM 추적에 입력할 목표 프레임 레이트(클립 최대 FPS까지). 낮을수록 빠르고 높을수록 빠른 움직임에 유리합니다."
+    "slam_fps_hint": "Visual SLAM 추적에 입력할 목표 프레임 레이트(클립 최대 FPS까지). 낮을수록 빠르고 높을수록 빠른 움직임에 유리합니다.",
+    "lane_lens1_short": "L1",
+    "lane_lens2_short": "L2",
+    "mask_lane_hint": "초록: 마스크 있음 · 빨강: 마스크 누락 · 흰색: 수동 편집 또는 시드",
+    "mask_gap_one": "누락 1",
+    "mask_gap_many": "누락 {count}",
+    "mask_prev_gap": "이전 누락 마스크로 이동",
+    "mask_next_gap": "다음 누락 마스크로 이동",
+    "mask_status_masked": "마스크됨",
+    "mask_status_missing": "마스크 누락",
+    "mask_status_none": "마스크 없음",
+    "mask_status_edited": "편집됨",
+    "mask_legend_sam": "클릭/박스 = SAM 2"
   }
 }

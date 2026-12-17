@@ -4665,6 +4665,18 @@
     "clear_paint_hint": "現在の適用範囲（全フレームまたはこのフレーム）の描画マスクをクリアします。",
     "mask_overlay_hint": "マスクオーバーレイの表示を切り替え",
     "mask_overlay_opacity_hint": "マスクオーバーレイの不透明度を調整します。",
-    "slam_fps_hint": "Visual SLAM トラッキングに入力する目標フレームレート（クリップの最大 FPS まで）。低いほど高速、高いほど速い動きに強くなります。"
+    "slam_fps_hint": "Visual SLAM トラッキングに入力する目標フレームレート（クリップの最大 FPS まで）。低いほど高速、高いほど速い動きに強くなります。",
+    "lane_lens1_short": "L1",
+    "lane_lens2_short": "L2",
+    "mask_lane_hint": "緑: マスクあり · 赤: マスク欠損 · 白: 手動編集またはシード",
+    "mask_gap_one": "欠損 1",
+    "mask_gap_many": "欠損 {count}",
+    "mask_prev_gap": "前のマスク欠損へ移動",
+    "mask_next_gap": "次のマスク欠損へ移動",
+    "mask_status_masked": "マスクあり",
+    "mask_status_missing": "マスク欠損",
+    "mask_status_none": "未マスク",
+    "mask_status_edited": "編集済み",
+    "mask_legend_sam": "クリック/枠 = SAM 2"
   }
 }
