@@ -76,9 +76,14 @@ class CaptureHudOverlay(lf.ui.Panel):
                 for i, (content, color) in enumerate(rows):
                     ui.draw_text(X + pad, Y + pad + i * stride, content, color)
 
-        # Quiet bottom-center pill when the timeline dock is collapsed
-        if lf.ui.is_bottom_dock_collapsed() or not s.timeline_visible:
-            text = "Timeline   T"
+        # Quiet bottom-center pill when the timeline dock is collapsed or closed
+        timeline_shown = (
+            s.timeline_is_visible()
+            if hasattr(s, "timeline_is_visible")
+            else (bool(s.timeline_visible) and not lf.ui.is_bottom_dock_collapsed())
+        )
+        if not timeline_shown:
+            text = self._timeline_pill_text()
             tw, th = ui.calc_text_size(text)
             cx = x0 + vw * 0.5
             py = y0 + vh - th - 26.0
@@ -87,6 +92,20 @@ class CaptureHudOverlay(lf.ui.Panel):
             ui.draw_rect_rounded(cx - tw * 0.5 - 14.0, py - 6.0, cx + tw * 0.5 + 14.0, py + th + 6.0,
                                  _rgba(pal["primary"], 0.72), 12.0, 1.0)
             ui.draw_text(cx - tw * 0.5, py, text, _rgba(pal["text"], 0.95))
+
+    @staticmethod
+    def _timeline_pill_text() -> str:
+        label = lf.ui.tr("capture.timeline_label")
+        trigger = ""
+        keymap = getattr(lf, "keymap", None)
+        if keymap is not None:
+            try:
+                trigger = keymap.get_trigger_description(
+                    keymap.Action.CAPTURE_TOGGLE_TIMELINE, keymap.ToolMode.CAPTURE,
+                )
+            except Exception:
+                trigger = ""
+        return f"{label}   {trigger}" if trigger else label
 
     @staticmethod
     def _badge(s) -> str:

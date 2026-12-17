@@ -192,7 +192,7 @@ class CaptureRailPanel(Panel):
         b("stop_slam_label", lambda: lf.ui.tr("capture.stop_slam"))
         b("timeline_label", lambda: lf.ui.tr("capture.timeline_label"))
         b("timeline_tooltip", self._timeline_tooltip)
-        b("timeline_visible", lambda: st().timeline_visible)
+        b("timeline_visible", lambda: st().timeline_is_visible())
         b("visuals_btn", lambda: _tr("capture.slam_hide_options", "Hide options")
           if st().show_visuals else _tr("capture.slam_visuals", "3D Overlays"))
         b("show_visuals", lambda: st().show_visuals)
@@ -288,6 +288,7 @@ class CaptureRailPanel(Panel):
             "pause_slam": lambda: st().pause_slam(),
             "stop_slam": lambda: st().stop_slam(),
             "show_timeline": lambda: st().toggle_timeline(),
+            "open_timeline": lambda: st().show_timeline(),
             "toggle_visuals": self._toggle_visuals_drawer,
             "set_color_live_rgb": lambda: st().set_color_mode("live_rgb"),
             "set_color_rgb": lambda: st().set_color_mode("rgb"),

@@ -87,6 +87,7 @@ class PeopleMaskingMixin:
             return
         proposal = PeopleProposal(self.source, self.frame, semantic)
         self.people_proposal = proposal
+        self._set_sam_enabled(self._mask_clip(self.frame), True)
         self.brush_cursor = None
         self.mask_show = True
         self.people_status = lf.ui.tr("image_preview.sam_predicting")
@@ -128,6 +129,11 @@ class PeopleMaskingMixin:
             self.sam.mask = None
             self.sam.key = None
         self.people_status = ""
+        clip = self._mask_clip(self.frame)
+        if (self._people_range is None
+                and not self.has_sam_edit()
+                and getattr(self, "mask_tool", None) not in ("sam", "box")):
+            self._set_sam_enabled(clip, False)
         self.wells_rev += 1
         self.touch()
 

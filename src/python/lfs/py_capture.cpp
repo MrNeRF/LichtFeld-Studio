@@ -199,6 +199,16 @@ namespace lfs::python {
                 nb::arg("lens"), nb::arg("mask"),
                 "Set static per-lens valid-pixel mask (uint8 2D tensor, nonzero=valid, 0=masked).")
             .def(
+                "set_static_lens_unmask",
+                [](slam::CaptureMaskSpec& spec, const size_t lens, const PyTensor& mask) {
+                    if (lens >= slam::CaptureMaskSpec::kMaxMaskLenses)
+                        throw std::out_of_range("lens index exceeds maximum supported lenses (32)");
+                    spec.ensureLensCount(lens + 1);
+                    spec.static_lens_unmask_mask[lens] = slam::normalizeBinaryMaskU8(mask.tensor());
+                },
+                nb::arg("lens"), nb::arg("mask"),
+                "Set static per-lens erase/unmask mask (uint8 2D tensor, nonzero=erased across all frames).")
+            .def(
                 "set_static_lens_mask_file",
                 [](slam::CaptureMaskSpec& spec, const size_t lens, const std::string& path) {
                     if (lens >= slam::CaptureMaskSpec::kMaxMaskLenses)
@@ -223,6 +233,8 @@ namespace lfs::python {
                         throw std::out_of_range("lens index exceeds maximum supported lenses (32)");
                     if (lens < spec.static_lens_valid_mask.size())
                         spec.static_lens_valid_mask[lens] = {};
+                    if (lens < spec.static_lens_unmask_mask.size())
+                        spec.static_lens_unmask_mask[lens] = {};
                     if (lens < spec.external_static_lens_valid_mask.size())
                         spec.external_static_lens_valid_mask[lens] = {};
                 },
@@ -246,6 +258,27 @@ namespace lfs::python {
                     }
                     spec.ensureLensCount(lens + 1);
                     spec.clip_masks.push_back({lens, first, stop, std::move(valid)});
+                },
+                nb::arg("lens"), nb::arg("first"), nb::arg("stop"), nb::arg("mask"))
+            .def(
+                "set_clip_unmask",
+                [](slam::CaptureMaskSpec& spec, const size_t lens, const uint64_t first, const uint64_t stop,
+                   const PyTensor& mask) {
+                    if (lens >= slam::CaptureMaskSpec::kMaxMaskLenses || first >= stop)
+                        throw std::invalid_argument("Invalid Capture clip unmask range");
+                    auto unmask = slam::normalizeBinaryMaskU8(mask.tensor());
+                    if (!unmask.is_valid())
+                        throw std::invalid_argument("Capture clip unmask must be a uint8 image");
+                    for (auto& clip : spec.clip_unmask_masks) {
+                        if (clip.lens != lens || clip.stop <= first || stop <= clip.first)
+                            continue;
+                        if (clip.first != first || clip.stop != stop)
+                            throw std::invalid_argument("Overlapping Capture clip unmask ranges");
+                        clip.valid = std::move(unmask);
+                        return;
+                    }
+                    spec.ensureLensCount(lens + 1);
+                    spec.clip_unmask_masks.push_back({lens, first, stop, std::move(unmask)});
                 },
                 nb::arg("lens"), nb::arg("first"), nb::arg("stop"), nb::arg("mask"))
             .def(

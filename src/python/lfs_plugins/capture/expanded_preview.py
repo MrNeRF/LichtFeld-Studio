@@ -52,6 +52,7 @@ class CaptureExpandedPreview(Panel):
         ):
             model.bind_event(name, lambda *_event, callback=callback: callback())
         self._handle = model.get_handle()
+        controller_mod.get().preview_handle = self._handle
 
     def _play_label(self):
         return lf.ui.tr("slam.pause_preview" if self._timeline and self._timeline._playing else "slam.resume_preview")
@@ -73,6 +74,8 @@ class CaptureExpandedPreview(Panel):
         panorama = self.panorama()
         if panorama is not None and self._handle is not None:
             panorama.add_event_listener("change", lambda _e: self._handle.request_update())
+        s = controller_mod.get()
+        s.preview_handle = self._handle
         if lf.ui.is_panel_enabled("lfs.capture_preview"):
             self.on_visibility_changed(True)
 
@@ -104,12 +107,19 @@ class CaptureExpandedPreview(Panel):
         cursor_changed = cursor_key != self._cursor_key
         self._cursor_key = cursor_key
         urls = tuple(timeline._well_src)
+        clip = s._mask_clip(s.frame)
+        seed = s.sam_seeds.get(clip)
         key = (tuple(timeline._well_key), urls, timeline._panorama_active, timeline._playing,
                s.source, s.frame, s.loading, s.lens_count, s.stage, s.mask_tool,
                s.paint_scope, s.brush_px, s.mask_alpha, s.mask_show, s.slam_phase,
                tuple(s.mask_presets.items()), s.sam.phase, s.sam.busy, s.sam.error,
-               s.sam_seeds.get(s._mask_clip(s.frame)), s._active_range_job, s.sam_enabled_for(s.frame),
-               s.mask_range_status.get("progress"), s.tracked_mask_count(), s._people_ui_key())
+               seed, s._active_range_job, s.sam_enabled_for(s.frame),
+               s.has_sam_edit(), s.can_track_mask_range(), s.has_mask_box(),
+               s.mask_frame_is_kept(s.frame),
+               len(s.sam_points.get(seed, ())) if seed is not None else 0,
+               s.sam_boxes.get(seed) if seed is not None else None,
+               tuple(sorted(s.mask_range_status.items())),
+               s.tracked_mask_count(), s._people_ui_key())
         if key == self._frame_key:
             if cursor_changed:
                 self._handle.request_update()
@@ -161,6 +171,9 @@ class CaptureExpandedPreview(Panel):
 
     def on_unmount(self, doc):
         self.release_surfaces()
+        s = controller_mod.get()
+        if getattr(s, "preview_handle", None) is self._handle:
+            s.preview_handle = None
         if self._timeline is not None:
             self._timeline.detach_expanded_preview(self)
         doc.remove_data_model(MODEL)

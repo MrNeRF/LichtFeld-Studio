@@ -383,6 +383,52 @@ namespace {
         EXPECT_EQ(native_added.ptr<uint8_t>()[3], 0);
     }
 
+    TEST(CaptureMaskSlamTest, StaticUnmaskErasesRimAndDiskFrameMaskWhilePreservingLensCircleAndFrameAdd) {
+        const lfs::test::licht::TemporaryDirectory temporary("lfs-capture-static-unmask");
+        const auto tmp = temporary.path / "sam_frame0.png";
+
+        // 2x2 disk SAM mask: pixel [0] masked (0), pixel [1] masked (0), pixel [2] valid (255), pixel [3] valid (255).
+        auto sam_img = lfs::core::Tensor::full({2, 2, 3}, 255.0f, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        std::fill_n(sam_img.ptr<uint8_t>(), 6, 0); // pixels [0] and [1] masked (0)
+        lfs::core::save_image_u8(tmp, sam_img);
+
+        CaptureMaskSpec spec;
+        // Optical base lens circle: pixel [1] is outside the circle (0), others valid (255).
+        auto base_circle = lfs::core::Tensor::full({2, 2}, 255.0f, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        base_circle.ptr<uint8_t>()[1] = 0;
+
+        // Static rim/paint masks pixel [2] too.
+        auto static_valid = lfs::core::Tensor::full({2, 2}, 255.0f, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        static_valid.ptr<uint8_t>()[2] = 0;
+        spec.static_lens_valid_mask[0] = static_valid;
+        spec.frame_mask_paths[0][0] = tmp;
+
+        // User erases across all frames on pixels [0], [1], [2].
+        auto unmask = lfs::core::Tensor::zeros({2, 2}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        unmask.ptr<uint8_t>()[0] = 255;
+        unmask.ptr<uint8_t>()[1] = 255;
+        unmask.ptr<uint8_t>()[2] = 255;
+        spec.static_lens_unmask_mask[0] = unmask;
+
+        // Per-frame paint explicitly masks pixel [3].
+        auto frame_add = lfs::core::Tensor::full({2, 2}, 255.0f, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        frame_add.ptr<uint8_t>()[3] = 0;
+        spec.frame_valid_masks[0][0] = {frame_add, false, false, true};
+
+        const auto composed = spec.composeNativeValidMask(0, 0, 2, 2, base_circle);
+        ASSERT_TRUE(composed.is_valid());
+        const uint8_t* px = composed.ptr<uint8_t>();
+        EXPECT_EQ(px[0], 255); // Disk SAM mask erased by All-frames unmask!
+        EXPECT_EQ(px[1], 0);   // Optical lens circle preserved!
+        EXPECT_EQ(px[2], 255); // Static rim/paint erased by All-frames unmask!
+        EXPECT_EQ(px[3], 0);   // Explicit per-frame paint preserved!
+
+        EXPECT_TRUE(spec.isPixelValid(0, 0, 0.25, 0.25, base_circle.ptr<uint8_t>(), 2, 2));
+        EXPECT_FALSE(spec.isPixelValid(0, 0, 0.75, 0.25, base_circle.ptr<uint8_t>(), 2, 2));
+        EXPECT_TRUE(spec.isPixelValid(0, 0, 0.25, 0.75, base_circle.ptr<uint8_t>(), 2, 2));
+        EXPECT_FALSE(spec.isPixelValid(0, 0, 0.75, 0.75, base_circle.ptr<uint8_t>(), 2, 2));
+    }
+
     TEST(CaptureMaskSlamTest, SnapshotHygieneAndPhaseNames) {
         EXPECT_EQ(slamPhaseName(SlamPhase::Idle), "idle");
         EXPECT_EQ(slamPhaseName(SlamPhase::Initializing), "initializing");
@@ -454,6 +500,55 @@ namespace {
         EXPECT_EQ(ribbon->second.ptr<uint8_t>()[0], 40u);
         EXPECT_EQ(ribbon->second.ptr<uint8_t>()[1], 180u);
         EXPECT_EQ(ribbon->second.ptr<uint8_t>()[2], 255u);
+    }
+
+    TEST(CaptureMaskSlamTest, ComposeMaskWellUsesUnifiedMaskColorForCircleAndRim) {
+        constexpr size_t width = 16;
+        constexpr size_t height = 16;
+        const auto frame = lfs::core::Tensor::full(
+            {height, width, 3}, 100.0f, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        auto circle = lfs::core::Tensor::full(
+            {height, width}, 255.0f, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        auto rim = lfs::core::Tensor::zeros(
+            {height, width}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        auto paint = lfs::core::Tensor::zeros(
+            {height, width}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+
+        // Distinct interior blocks away from edges so we test pure tint color.
+        for (size_t y = 2; y <= 5; ++y)
+            for (size_t x = 2; x <= 5; ++x)
+                circle.ptr<uint8_t>()[y * width + x] = 0;
+        for (size_t y = 2; y <= 5; ++y)
+            for (size_t x = 10; x <= 13; ++x)
+                rim.ptr<uint8_t>()[y * width + x] = 255;
+        for (size_t y = 10; y <= 13; ++y)
+            for (size_t x = 10; x <= 13; ++x)
+                paint.ptr<uint8_t>()[y * width + x] = 255;
+
+        CaptureMaskWellStyle style;
+        style.show_training_view = false;
+        style.show_overlay = true;
+        style.alpha = 0.5f;
+        style.error_rgb = {220.0f, 60.0f, 50.0f};
+
+        const auto out = composeMaskWell(frame, circle, rim, {}, paint, {}, style, {}, {}, std::nullopt);
+        ASSERT_EQ(out.shape()[0], height);
+        ASSERT_EQ(out.shape()[1], width);
+
+        const auto pixel = [&](size_t x, size_t y) {
+            const uint8_t* p = out.ptr<uint8_t>() + (y * width + x) * 3;
+            return std::array<uint8_t, 3>{p[0], p[1], p[2]};
+        };
+        const auto valid_px = pixel(8, 8);
+        const auto circle_px = pixel(4, 4);
+        const auto rim_px = pixel(12, 4);
+        const auto paint_px = pixel(12, 12);
+
+        EXPECT_EQ(valid_px, (std::array<uint8_t, 3>{100, 100, 100}));
+        EXPECT_EQ(circle_px, paint_px);
+        EXPECT_EQ(rim_px, paint_px);
+        EXPECT_GT(circle_px[0], 140u);
+        EXPECT_LT(circle_px[1], 90u);
     }
 
 } // namespace

@@ -268,13 +268,35 @@ class CaptureTimelinePanel(Panel):
         if should_restore:
             s.request_frame_decode(s.frame)
 
+    def _sync_controller_timeline_closed(self, s) -> None:
+        is_enabled = getattr(lf.ui, "is_panel_enabled", None)
+        if not callable(is_enabled):
+            return
+        try:
+            if not is_enabled("lfs.capture_timeline"):
+                if getattr(s, "timeline_visible", False) or getattr(s, "_applied_timeline", None) is not False:
+                    s.timeline_visible = False
+                    s._applied_timeline = False
+                    if hasattr(s, "touch"):
+                        s.touch(timeline=False)
+        except Exception:
+            pass
+
     def on_visibility_changed(self, visible):
+        s = controller_mod.get()
         if not visible:
             if self.expanded_preview is not None:
                 self.expanded_preview.release_surfaces()
                 lf.ui.set_panel_enabled("lfs.capture_preview", False)
             self.stop_transport(restore_frame=True)
-            self._finish_drag(controller_mod.get(), commit=False)
+            self._finish_drag(s, commit=False)
+            self._sync_controller_timeline_closed(s)
+        else:
+            if not getattr(s, "timeline_visible", True) or getattr(s, "_applied_timeline", None) is not True:
+                s.timeline_visible = True
+                s._applied_timeline = True
+                if hasattr(s, "touch"):
+                    s.touch(timeline=False)
 
     @staticmethod
     def _clear_panorama_element(panorama):
@@ -292,6 +314,7 @@ class CaptureTimelinePanel(Panel):
         self._panorama_active = False
         self._panorama_key = None
         self._finish_drag(s, commit=False)
+        self._sync_controller_timeline_closed(s)
         self._reset_film()
         if s.timeline_doc is doc:
             s.timeline_doc = None
@@ -643,7 +666,9 @@ class CaptureTimelinePanel(Panel):
             if key == self._well_key[lens]:
                 return key, None, aspect
             circ = s.circles[lens] if s.mask_presets.get("circle", True) else None
-            occ = s.occluders[lens] if s.mask_presets.get("rim", False) else None
+            occ = s.effective_occluder(lens, idx) if hasattr(s, "effective_occluder") else (
+                s.occluders[lens] if s.mask_presets.get("rim", False) else None
+            )
             op = s.sam_mask_for(lens, idx)
             pts = s.sam_points.get((lens, idx), []) if s.mask_show else []
             paint = s.user_paint(lens, idx, include_people=s.mask_show)
@@ -1603,10 +1628,11 @@ class CaptureTimelinePanel(Panel):
         if uv is None:
             return
         u, v = uv
+        tool = mk.effective_mask_tool(s)
         btn = int(event.get_parameter("button", "0"))
-        if btn not in (0, 1) or (btn != 0 and s.mask_tool != "sam"):
+        if btn not in (0, 1) or (btn != 0 and tool != "sam"):
             return
-        if s.mask_tool in ("paint", "erase"):
+        if tool in ("paint", "erase"):
             self._drag_image = image
             self._drag = ("brush", lens, (s.source, s.frame))
             override = self._brush_erase_override(event)
@@ -1614,7 +1640,7 @@ class CaptureTimelinePanel(Panel):
                 s.brush_start(lens, u, v)
             else:
                 s.brush_start(lens, u, v, erase=override)
-        elif s.mask_tool == "box":
+        elif tool == "box":
             self._drag_image = image
             self._drag = ("box", lens, u, v, u, v, (s.source, s.frame))
             s.wells_rev += 1
