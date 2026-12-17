@@ -10,3 +10,11 @@ add_library(lfs_ptx_precompile_test_kernels OBJECT light_kernels.cu heavy_kernel
 set_target_properties(lfs_ptx_precompile_test_kernels PROPERTIES
     CUDA_ARCHITECTURES "75-virtual"
     CUDA_SEPARABLE_COMPILATION OFF)
+
+# Relocatable device code, device-linked into the library like the vendored
+# PopSift: the executable gets a relocatable section for the worker to prelink.
+add_library(lfs_ptx_precompile_test_rdc STATIC rdc_kernels.cu rdc_callee.cu)
+set_target_properties(lfs_ptx_precompile_test_rdc PROPERTIES
+    CUDA_ARCHITECTURES "75-virtual"
+    CUDA_SEPARABLE_COMPILATION ON
+    CUDA_RESOLVE_DEVICE_SYMBOLS ON)

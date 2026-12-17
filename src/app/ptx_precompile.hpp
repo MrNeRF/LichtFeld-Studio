@@ -49,7 +49,7 @@ namespace lfs::app::ptx {
 
     [[nodiscard]] std::string sha256_hex(std::string_view bytes);
 
-    // Written by tools/generate_ptx_inventory.py (schema 1) beside the executable.
+    // Written by tools/generate_ptx_inventory.py (schema 2) beside the executable.
     struct Inventory {
         struct Container {
             std::uint64_t offset = 0, length = 0, ptx_weight = 0;
@@ -60,6 +60,8 @@ namespace lfs::app::ptx {
             std::uint64_t file_size = 0;
             std::string file_sha256;
             std::vector<Container> containers;
+            // Span of the relocatable device code section, linked as one job like cudart links it.
+            std::optional<Container> relocatable;
         };
         int ptx_arch = 0;
         bool has_rdc = false;

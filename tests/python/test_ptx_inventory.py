@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Contracts for tools/generate_ptx_inventory.py on synthetic ELF and PE images."""
 
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import re
 import struct
@@ -226,11 +228,33 @@ class ElfTest(unittest.TestCase):
             scan(bytes(image_bytes))
 
     def test_relocatable_fatbin_and_empty_container_mark_rdc(self):
-        image, result, _, _ = scan(fatbin_elf(ptx_container(), relfatbin=b"r" * 32))
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            image, result, _, _ = scan(fatbin_elf(ptx_container(), relfatbin=b"r" * 32))
         self.assertGreater(image.relfatbin_size, 0)
+        # An unreadable relocatable section is reported and left to the RDC finalizer.
+        self.assertIsNone(result.relocatable)
+        self.assertIn("not prelinked", stderr.getvalue())
         _, result, _, _ = scan(fatbin_elf(container(), ptx_container()))
         self.assertEqual(result.empty_containers, 1)
         self.assertEqual(len(result.containers), 1)
+
+    def test_relocatable_span_covers_every_container_of_the_section(self):
+        # cudart links the whole section, including the device runtime's native-only container.
+        ptx = ptx_container(payload=b"r" * 48)
+        runtime = container(entry(CUBIN, 80), entry(CUBIN, 89))
+        data = fatbin_elf(ptx_container(), relfatbin=b"\0" * 8 + ptx + runtime + b"\0" * 16)
+        image, result, _, _ = scan(data)
+        span = result.relocatable
+        self.assertIsNotNone(span)
+        self.assertEqual(span.offset, image.relfatbin.offset + 8)
+        self.assertEqual(data[span.offset:span.offset + span.length], ptx + runtime)
+        self.assertEqual(span.ptx_weight, 48)
+        self.assertEqual(span.sha256, hashlib.sha256(ptx + runtime).hexdigest())
+
+    def test_relocatable_code_without_build_ptx_is_not_linked(self):
+        _, result, _, _ = scan(fatbin_elf(ptx_container(), relfatbin=container(entry(CUBIN, 80), entry(PTX, 120))))
+        self.assertIsNone(result.relocatable)
 
 
 class PeTest(unittest.TestCase):
@@ -269,6 +293,14 @@ class PeTest(unittest.TestCase):
         with self.assertRaisesRegex(inv.InventoryError, "characteristics"):
             scan(pe(inv.PE_FATBIN, ptx_container(), characteristics=0x42000040), suffix=".dll")
 
+    def test_relocatable_section_is_found_in_pe_images(self):
+        ptx = ptx_container(payload=b"q" * 40)
+        image, result, _, digest = scan(pe(inv.PE_RELFATBIN, ptx), suffix=".dll")
+        self.assertIsNone(image.fatbin)
+        self.assertEqual(result.containers, [])
+        self.assertEqual(result.relocatable.length, len(ptx))
+        self.assertTrue(digest)
+
     def test_dll_and_exe_are_distinguished(self):
         self.assertFalse(scan(pe(inv.PE_FATBIN, ptx_container()), suffix=".dll")[0].executable)
         self.assertTrue(scan(pe(inv.PE_FATBIN, ptx_container(), dll=False), suffix=".exe")[0].executable)
@@ -306,6 +338,18 @@ class GenerateTest(unittest.TestCase):
                 chunk = data[record["offset"]:record["offset"] + record["length"]]
                 self.assertEqual(hashlib.sha256(chunk).hexdigest(), record["sha256"])
 
+    def test_relocatable_span_is_recorded_and_hashed(self):
+        span = ptx_container(payload=b"s" * 40)
+        (self.root / "lib/liblfs_core.so").write_bytes(fatbin_elf(ptx_container(payload=b"c" * 48), relfatbin=span))
+        inventory = inv.generate(self.exe, self.roots, 75)
+        core = next(a for a in inventory["artifacts"] if a["rel_path"] == "../lib/liblfs_core.so")
+        data = (self.root / "lib/liblfs_core.so").read_bytes()
+        record = core["relocatable"]
+        self.assertEqual(data[record["offset"]:record["offset"] + record["length"]], span)
+        self.assertIn(f"relocatable\t{record['offset']}".encode(), inv.canonical_records(inventory))
+        self.assertTrue(all("relocatable" not in a for a in inventory["artifacts"] if a is not core))
+        self.assertIn("1 relocatable link,", inv.summary(inventory))
+
     def test_digest_is_canonical_and_tracks_bytes(self):
         first = inv.generate(self.exe, self.roots, 75)
         self.assertEqual(first, inv.generate(self.exe, self.roots, 75))
@@ -318,7 +362,7 @@ class GenerateTest(unittest.TestCase):
         arguments = ["--exe", str(self.exe), "--ptx-arch", "75"] + [f"--root={root}" for root in self.roots]
         self.assertEqual(inv.main(arguments), 0)
         written = json.loads(output.read_text())
-        self.assertEqual(written["schema_version"], 1)
+        self.assertEqual(written["schema_version"], 2)
         self.assertEqual(list(written)[:2], ["schema_version", "inventory_digest"])
         self.assertEqual(written, inv.generate(self.exe, self.roots, 75))
         (self.root / "lib/liblfs_core.so").write_bytes(fatbin_elf(ptx_container(payload=b"d" * 48)))
@@ -332,12 +376,13 @@ class GenerateTest(unittest.TestCase):
     def test_canonical_reference_vector(self):
         # tests/test_ptx_precompile.cpp hashes the same records; keep both in sync.
         inventory = {
-            "schema_version": 1, "ptx_arch": 75, "has_rdc": True,
+            "schema_version": 2, "ptx_arch": 75, "has_rdc": True,
             "artifacts": [{"rel_path": "LichtFeld-Studio", "file_size": 4096, "file_sha256": "ab" * 32,
-                           "containers": [{"offset": 64, "length": 128, "ptx_weight": 1000, "sha256": "cd" * 32}]}],
+                           "containers": [{"offset": 64, "length": 128, "ptx_weight": 1000, "sha256": "cd" * 32}],
+                           "relocatable": {"offset": 256, "length": 512, "ptx_weight": 2000, "sha256": "ef" * 32}}],
         }
         self.assertEqual(hashlib.sha256(inv.canonical_records(inventory)).hexdigest(),
-                         "91c26c6bca98fd74b874047b3460ec0d6ded1ca49babf268ef812579b332e2ab")
+                         "8410d585150c958dc91c491ce27fb3c77fa959acdb010066c64e469d86dfd692")
 
 
 class WindowsDelayLoadContractTest(unittest.TestCase):

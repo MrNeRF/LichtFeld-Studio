@@ -4,7 +4,9 @@
 // Child side of the PTX precompiler: compiles every inventory container with
 // context-free cuLibraryLoadData/cuLibraryUnload on a bounded thread pool, or
 // (finalizer) initializes cudart under CUDA_MODULE_LOADING=EAGER so the driver
-// links and caches the relocatable modules once.
+// links and caches the relocatable modules once. The pool also links each
+// relocatable span with cuLink the way cudart does, so its PTX compiles in
+// parallel with the rest and the finalizer finds it cached.
 
 #include "app/ptx_precompile.hpp"
 
@@ -58,6 +60,14 @@ namespace lfs::app::ptx {
             decltype(&cuDeviceGetUuid) physical_uuid = nullptr; // optional
             decltype(&cuLibraryLoadData) library_load = nullptr;
             decltype(&cuLibraryUnload) library_unload = nullptr;
+            // Relocatable prelinking (cuLink needs a current context).
+            decltype(&cuDevicePrimaryCtxRetain) primary_retain = nullptr;
+            decltype(&cuDevicePrimaryCtxRelease) primary_release = nullptr;
+            decltype(&cuCtxSetCurrent) set_current = nullptr;
+            decltype(&cuLinkCreate) link_create = nullptr;
+            decltype(&cuLinkAddData) link_add_data = nullptr;
+            decltype(&cuLinkComplete) link_complete = nullptr;
+            decltype(&cuLinkDestroy) link_destroy = nullptr;
         };
 
         template <typename Fn>
@@ -89,7 +99,14 @@ namespace lfs::app::ptx {
                        !resolve(api.module, api.attribute, "cuDeviceGetAttribute") ||
                        !resolve(api.module, api.uuid, "cuDeviceGetUuid_v2") ||
                        (need_library && (!resolve(api.module, api.library_load, "cuLibraryLoadData") ||
-                                         !resolve(api.module, api.library_unload, "cuLibraryUnload")))) {
+                                         !resolve(api.module, api.library_unload, "cuLibraryUnload") ||
+                                         !resolve(api.module, api.primary_retain, "cuDevicePrimaryCtxRetain") ||
+                                         !resolve(api.module, api.primary_release, "cuDevicePrimaryCtxRelease_v2") ||
+                                         !resolve(api.module, api.set_current, "cuCtxSetCurrent") ||
+                                         !resolve(api.module, api.link_create, "cuLinkCreate_v2") ||
+                                         !resolve(api.module, api.link_add_data, "cuLinkAddData_v2") ||
+                                         !resolve(api.module, api.link_complete, "cuLinkComplete") ||
+                                         !resolve(api.module, api.link_destroy, "cuLinkDestroy")))) {
                 error = "the CUDA driver lacks a required entry point";
             } else if (api.init(0) != CUDA_SUCCESS) {
                 error = "cuInit failed";
@@ -215,6 +232,7 @@ namespace lfs::app::ptx {
             std::string bytes;
             std::uint64_t weight = 0;
             std::string origin;
+            bool relocatable = false; // a relocatable span, linked rather than loaded
         };
 
         // Every unique container, verified against the inventory, descending by weight (LPT).
@@ -232,22 +250,82 @@ namespace lfs::app::ptx {
                     error = std::format("{} is missing or differs from the inventory", artifact.rel_path);
                     return std::nullopt;
                 }
-                for (const auto& container : artifact.containers) {
+                const auto add = [&](const Inventory::Container& container, const bool relocatable) {
                     if (!seen.insert(container.sha256).second)
-                        continue;
+                        return true;
                     Job job{std::string(container.length, '\0'), container.ptx_weight,
-                            std::format("{}@{}", artifact.rel_path, container.offset)};
+                            std::format("{}@{}", artifact.rel_path, container.offset), relocatable};
                     if (!file.seekg(static_cast<std::streamoff>(container.offset)) ||
                         !file.read(job.bytes.data(), static_cast<std::streamsize>(job.bytes.size())) ||
                         sha256_hex(job.bytes) != container.sha256) {
                         error = std::format("{} does not match its inventory digest", job.origin);
-                        return std::nullopt;
+                        return false;
                     }
                     jobs.push_back(std::move(job));
-                }
+                    return true;
+                };
+                for (const auto& container : artifact.containers)
+                    if (!add(container, false))
+                        return std::nullopt;
+                if (artifact.relocatable && !add(*artifact.relocatable, true))
+                    return std::nullopt;
             }
             std::ranges::stable_sort(jobs, std::ranges::greater{}, &Job::weight);
             return jobs;
+        }
+
+        // The fatbin containers of a relocatable span, in order, past linker zero padding.
+        std::optional<std::vector<std::string_view>> split_containers(const std::string_view span) {
+            constexpr std::uint32_t kMagic = 0xBA55ED50u;
+            constexpr std::size_t kHeader = 16;
+            std::vector<std::string_view> containers;
+            for (std::size_t cursor = 0; cursor < span.size();) {
+                if (span[cursor] == '\0') {
+                    ++cursor;
+                    continue;
+                }
+                std::uint32_t magic = 0;
+                std::uint16_t header = 0;
+                std::uint64_t fat = 0;
+                if (span.size() - cursor < kHeader)
+                    return std::nullopt;
+                std::memcpy(&magic, span.data() + cursor, sizeof(magic));
+                std::memcpy(&header, span.data() + cursor + 6, sizeof(header));
+                std::memcpy(&fat, span.data() + cursor + 8, sizeof(fat));
+                if (magic != kMagic || header < kHeader || header > span.size() - cursor ||
+                    fat > span.size() - cursor - header)
+                    return std::nullopt;
+                if (fat != 0) // empty containers carry nothing to link
+                    containers.push_back(span.substr(cursor, header + fat));
+                cursor += header + fat;
+            }
+            return containers;
+        }
+
+        // Links every container of the span as cudart does (no JIT options, the device
+        // runtime included), which caches each object's PTX under the key the finalizer uses.
+        CUresult link_relocatable(const DriverApi& api, const std::string_view span) {
+            const auto containers = split_containers(span);
+            if (!containers || containers->empty())
+                return CUDA_ERROR_INVALID_IMAGE;
+            CUlinkState state = nullptr;
+            CUresult status = api.link_create(0, nullptr, nullptr, &state);
+            std::vector<std::uint64_t> aligned; // fatbin data must be 8-byte aligned
+            for (const auto container : *containers) {
+                if (status != CUDA_SUCCESS)
+                    break;
+                aligned.assign((container.size() + 7) / 8, 0);
+                std::memcpy(aligned.data(), container.data(), container.size());
+                status = api.link_add_data(state, CU_JIT_INPUT_FATBINARY, aligned.data(), container.size(),
+                                           "lfs-relocatable", 0, nullptr, nullptr);
+            }
+            void* image = nullptr;
+            std::size_t image_size = 0;
+            if (status == CUDA_SUCCESS)
+                status = api.link_complete(state, &image, &image_size);
+            if (state)
+                api.link_destroy(state);
+            return status;
         }
 
         int compile_jobs(const DriverApi& api, std::vector<Job>& jobs, const unsigned requested_threads, Channel& channel) {
@@ -262,6 +340,28 @@ namespace lfs::app::ptx {
             std::atomic<std::uint32_t> next_job{0};
             std::atomic<std::uint32_t> failed{0};
             std::atomic<std::uint64_t> completed_weight{0};
+            // Only relocatable jobs need a context: the primary one, retained on first use.
+            CUdevice device = 0;
+            CUcontext context = nullptr;
+            CUresult context_status = CUDA_ERROR_NOT_INITIALIZED;
+            std::once_flag context_once;
+            // Prelinking only warms the cache; the RDC finalizer links authoritatively,
+            // so a failure here is reported but never fails the run.
+            const auto prelink = [&](const Job& job) {
+                std::call_once(context_once, [&] {
+                    context_status = api.device_get(&device, 0);
+                    if (context_status == CUDA_SUCCESS)
+                        context_status = api.primary_retain(&context, device);
+                });
+                CUresult status = context_status;
+                if (status == CUDA_SUCCESS)
+                    status = api.set_current(context);
+                if (status == CUDA_SUCCESS)
+                    status = link_relocatable(api, job.bytes);
+                if (status != CUDA_SUCCESS)
+                    std::println(stderr, "PTX worker: prelinking {} failed with CUresult {}; the finalizer links it",
+                                 job.origin, static_cast<int>(status));
+            };
             const auto run = [&] {
                 while (true) {
                     const std::uint32_t id = next_job.fetch_add(1u, std::memory_order_relaxed);
@@ -269,11 +369,16 @@ namespace lfs::app::ptx {
                         return;
                     auto& job = jobs[id];
                     channel.write(record("START {} {}", id, job.weight));
-                    CUlibrary library = nullptr;
-                    // No options: they would change the driver's cache key.
-                    CUresult status = api.library_load(&library, job.bytes.data(), nullptr, nullptr, 0, nullptr, nullptr, 0);
-                    if (status == CUDA_SUCCESS)
-                        status = api.library_unload(library);
+                    CUresult status = CUDA_SUCCESS;
+                    if (job.relocatable) {
+                        prelink(job);
+                    } else {
+                        CUlibrary library = nullptr;
+                        // No options: they would change the driver's cache key.
+                        status = api.library_load(&library, job.bytes.data(), nullptr, nullptr, 0, nullptr, nullptr, 0);
+                        if (status == CUDA_SUCCESS)
+                            status = api.library_unload(library);
+                    }
                     if (status != CUDA_SUCCESS) {
                         ++failed;
                         std::println(stderr, "PTX worker: {} failed with CUresult {}", job.origin, static_cast<int>(status));
@@ -289,6 +394,8 @@ namespace lfs::app::ptx {
                     pool.emplace_back(run);
                 run();
             }
+            if (context)
+                api.primary_release(device);
             channel.write(record("END {} {} {}", count - failed.load(), failed.load(), completed_weight.load()));
             return failed == 0 ? WorkerSuccess : WorkerJobsFailed;
         }

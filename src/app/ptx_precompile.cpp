@@ -86,7 +86,7 @@ namespace lfs::app::ptx {
         using Json = nlohmann::json;
         using EnvOverrides = std::vector<std::pair<std::string, std::string>>;
 
-        constexpr int kSchemaVersion = 1;
+        constexpr int kSchemaVersion = 2;
         constexpr std::uint64_t kMaxWeight = 1ull << 40;
         constexpr std::uintmax_t kMaxInventoryBytes = 16u << 20;
         constexpr std::size_t kMaxRecord = 256;
@@ -157,6 +157,9 @@ namespace lfs::app::ptx {
             for (const auto& c : artifact.containers)
                 std::format_to(std::back_inserter(out), "container\t{}\t{}\t{}\t{}\n", c.offset, c.length,
                                c.ptx_weight, c.sha256);
+            if (const auto& r = artifact.relocatable)
+                std::format_to(std::back_inserter(out), "relocatable\t{}\t{}\t{}\t{}\n", r->offset, r->length,
+                               r->ptx_weight, r->sha256);
         }
         return out;
     }
@@ -180,11 +183,13 @@ namespace lfs::app::ptx {
                                              .file_size = unsigned_field(item, "file_size"),
                                              .file_sha256 = item.at("file_sha256").get<std::string>()};
                 const auto& containers = item.at("containers");
+                const auto relocatable = item.find("relocatable");
                 if (artifact.rel_path.empty() ||
                     artifact.rel_path.find_first_of(std::string_view("\t\n\r\0", 4)) != std::string::npos ||
-                    !is_sha256_hex(artifact.file_sha256) || !containers.is_array() || containers.empty())
+                    !is_sha256_hex(artifact.file_sha256) || !containers.is_array() ||
+                    (containers.empty() && relocatable == item.end()))
                     return inventory_error(lfs::ErrorCode::DataLoss, std::format("malformed artifact '{}'", artifact.rel_path));
-                for (const auto& entry : containers) {
+                const auto read_container = [&](const Json& entry) -> std::optional<Inventory::Container> {
                     Inventory::Container c{.offset = unsigned_field(entry, "offset"),
                                            .length = unsigned_field(entry, "length"),
                                            .ptx_weight = unsigned_field(entry, "ptx_weight"),
@@ -192,9 +197,21 @@ namespace lfs::app::ptx {
                     if (c.length < 16 || c.offset > artifact.file_size || c.length > artifact.file_size - c.offset ||
                         c.ptx_weight == 0 || c.ptx_weight > kMaxWeight || !is_sha256_hex(c.sha256) ||
                         !checked_add(total_weight, c.ptx_weight))
+                        return std::nullopt;
+                    return c;
+                };
+                for (const auto& entry : containers) {
+                    auto c = read_container(entry);
+                    if (!c)
                         return inventory_error(lfs::ErrorCode::DataLoss,
                                                std::format("malformed container in '{}'", artifact.rel_path));
-                    artifact.containers.push_back(std::move(c));
+                    artifact.containers.push_back(std::move(*c));
+                }
+                if (relocatable != item.end()) {
+                    artifact.relocatable = read_container(*relocatable);
+                    if (!artifact.relocatable)
+                        return inventory_error(lfs::ErrorCode::DataLoss,
+                                               std::format("malformed relocatable code in '{}'", artifact.rel_path));
                 }
                 inventory.artifacts.push_back(std::move(artifact));
             }
