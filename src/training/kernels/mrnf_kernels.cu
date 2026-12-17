@@ -25,6 +25,7 @@
 #include <thrust/sequence.h>
 #include <thrust/sort.h>
 
+#include "core/cuda/radix_sort.cuh"
 #include "kernel_stream.hpp"
 
 namespace lfs::training::mrnf_strategy {
@@ -494,7 +495,7 @@ namespace lfs::training::mrnf_strategy {
         cuda_scratch::CubWorkspace cub_workspace(
             "cub::DeviceRadixSort::SortKeys", s,
             [&](void* workspace, size_t& workspace_bytes) {
-                return cub::DeviceRadixSort::SortKeys(
+                return lfs::core::cuda::DeviceRadixSort::SortKeys(
                     workspace, workspace_bytes, d_input, d_sorted, n_int, 0, 32, s);
             });
 
@@ -508,7 +509,7 @@ namespace lfs::training::mrnf_strategy {
             extract_axis_kernel<<<blocks, threads, 0, s>>>(means, d_input, axis, N);
             LFS_CUDA_CHECK_MSG(cudaGetLastError(), "MRNF percentile axis extraction");
             cub_workspace.run([&](void* workspace, size_t& workspace_bytes) {
-                return cub::DeviceRadixSort::SortKeys(
+                return lfs::core::cuda::DeviceRadixSort::SortKeys(
                     workspace, workspace_bytes, d_input, d_sorted, n_int, 0, 32, s);
             });
             LFS_CUDA_CHECK_MSG(
@@ -630,7 +631,7 @@ namespace lfs::training::mrnf_strategy {
         }
 
         auto sort_op = [&](void* workspace, size_t& workspace_bytes) {
-            return cub::DeviceRadixSort::SortKeys(
+            return lfs::core::cuda::DeviceRadixSort::SortKeys(
                 workspace, workspace_bytes, d_sel, d_sorted, n_int, 0, 32, s);
         };
         size_t sort_bytes = 0;
@@ -876,7 +877,7 @@ namespace lfs::training::mrnf_strategy {
                                                     pick_keys_sorted_buffer.as<uint32_t>());
             cub::DoubleBuffer<uint32_t> row_buffers(rows, rows_sorted_buffer.as<uint32_t>());
             auto sort_pairs = [&](void* workspace, size_t& workspace_bytes) {
-                return cub::DeviceRadixSort::SortPairsDescending(
+                return lfs::core::cuda::DeviceRadixSort::SortPairsDescending(
                     workspace, workspace_bytes, key_buffers, row_buffers, static_cast<int>(K), 0, 32, s);
             };
             cuda_scratch::CubWorkspace sort_workspace("cub::DeviceRadixSort::SortPairsDescending", s, sort_pairs);

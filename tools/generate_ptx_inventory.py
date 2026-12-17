@@ -13,6 +13,12 @@ Jobs are containers that carry PTX for the build's own virtual architecture
 (``compute_<ptx-arch>``). Vendor libraries ship native code plus PTX for a
 newer architecture, so they never qualify.
 
+Relocatable device code (ELF ``__nv_relfatbin``, PE ``__nv_rel``) is linked by
+cudart at run time from every container of that section. When the section
+holds ``compute_<ptx-arch>`` PTX, its container span is recorded per artifact
+as ``relocatable`` so the worker can link it in parallel with the other jobs;
+the RDC finalizer still performs the authoritative link.
+
 The worker resolves ``rel_path`` against the executable's directory, which is
 also where the inventory is written; the same rule holds in the build tree,
 the Linux ``bin``/``lib`` install and the Windows portable layout.
@@ -30,7 +36,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 INVENTORY_NAME = "ptx_fatbin_inventory.json"
 
 CONTAINER_MAGIC = 0xBA55ED50
@@ -91,12 +97,15 @@ class ParsedImage:
     executable: bool
     fatbin: Section | None
     relfatbin_size: int = 0
+    relfatbin: Section | None = None  # the single relocatable section, when there is exactly one
 
 
 @dataclass
 class Scan:
     containers: list[Container] = field(default_factory=list)
     empty_containers: int = 0
+    span: tuple[int, int] | None = None  # first container start, last container end
+    relocatable: Container | None = None
 
 
 def _u16(data, offset: int) -> int:
@@ -178,6 +187,7 @@ def parse_elf(data) -> ParsedImage | None:
 
     fatbin = None
     relfatbin_size = 0
+    relfatbins = []
     for index in range(e_shnum):
         name_offset, sh_type, sh_flags, sh_offset, sh_size = header(index)
         name = section_name(name_offset)
@@ -191,7 +201,8 @@ def parse_elf(data) -> ParsedImage | None:
         elif name == ELF_RELFATBIN and sh_type != SHT_NOBITS:
             _need(size, sh_offset, sh_size, "__nv_relfatbin")
             relfatbin_size += sh_size
-    return ParsedImage(executable, fatbin, relfatbin_size)
+            relfatbins.append(Section(sh_offset, sh_size))
+    return ParsedImage(executable, fatbin, relfatbin_size, relfatbins[0] if len(relfatbins) == 1 else None)
 
 
 def parse_pe(data) -> ParsedImage:
@@ -220,13 +231,17 @@ def parse_pe(data) -> ParsedImage:
 
     fatbin = None
     relfatbin_size = 0
+    relfatbins = []
     for index in range(section_count):
         base = table + index * 40
         name = bytes(data[base:base + 8])
         virtual_size, virtual_address, raw_size, raw_offset = struct.unpack_from("<IIII", data, base + 8)
         flags = _u32(data, base + 36)
         if name == PE_RELFATBIN:
-            relfatbin_size += min(virtual_size or raw_size, raw_size)
+            extent = min(virtual_size or raw_size, raw_size)
+            _need(size, raw_offset, extent, "__nv_rel raw data")
+            relfatbin_size += extent
+            relfatbins.append(Section(raw_offset, extent))
             continue
         if name != PE_FATBIN:
             continue
@@ -244,7 +259,8 @@ def parse_pe(data) -> ParsedImage:
         if any(data[raw_offset + extent:raw_offset + raw_size]):
             raise InventoryError(".nv_fatb file alignment padding is not zero")
         fatbin = Section(raw_offset, extent)
-    return ParsedImage(not characteristics & IMAGE_FILE_DLL, fatbin, relfatbin_size)
+    return ParsedImage(not characteristics & IMAGE_FILE_DLL, fatbin, relfatbin_size,
+                       relfatbins[0] if len(relfatbins) == 1 else None)
 
 
 def _skip_zero_gap(data, section: Section, position: int) -> int:
@@ -318,6 +334,7 @@ def walk_section(data, section: Section, ptx_arch: int) -> Scan:
         if fat_size > end - cursor - header_size:
             raise InventoryError(f"fatbin container at file offset {cursor} overruns its section")
         length = header_size + fat_size
+        scan.span = (scan.span[0] if scan.span else cursor, cursor + length)
         if fat_size == 0:
             scan.empty_containers += 1
         else:
@@ -348,8 +365,30 @@ def scan_file(path: Path, ptx_arch: int) -> tuple[ParsedImage, Scan, int, str] |
             scan = walk_section(data, image.fatbin, ptx_arch) if image.fatbin else Scan()
         except (InventoryError, struct.error) as error:
             raise InventoryError(f"{path}: {error}") from None
-        file_digest = hashlib.sha256(data).hexdigest() if scan.containers else ""
+        scan.relocatable = _relocatable(data, image, ptx_arch, path)
+        file_digest = hashlib.sha256(data).hexdigest() if scan.containers or scan.relocatable else ""
     return image, scan, size, file_digest
+
+
+def _relocatable(data, image: ParsedImage, ptx_arch: int, path: Path) -> Container | None:
+    """The relocatable container span the worker links, when it carries compute_<ptx_arch> PTX.
+
+    Prelinking is an optimization the RDC finalizer backs up, so a section this
+    parser cannot walk is reported and skipped instead of failing generation.
+    """
+    if image.relfatbin is None:
+        return None
+    try:
+        scan = walk_section(data, image.relfatbin, ptx_arch)
+    except (InventoryError, struct.error) as error:
+        print(f"generate_ptx_inventory: {path}: relocatable device code is not prelinked: {error}",
+              file=sys.stderr)
+        return None
+    if not scan.containers or scan.span is None:
+        return None
+    start, end = scan.span
+    weight = sum(container.ptx_weight for container in scan.containers)
+    return Container(start, end - start, weight, hashlib.sha256(data[start:end]).hexdigest())
 
 
 def canonical_records(inventory: dict) -> bytes:
@@ -365,6 +404,10 @@ def canonical_records(inventory: dict) -> bytes:
         for container in artifact["containers"]:
             lines.append(f"container\t{container['offset']}\t{container['length']}\t"
                          f"{container['ptx_weight']}\t{container['sha256']}")
+        if "relocatable" in artifact:
+            relocatable = artifact["relocatable"]
+            lines.append(f"relocatable\t{relocatable['offset']}\t{relocatable['length']}\t"
+                         f"{relocatable['ptx_weight']}\t{relocatable['sha256']}")
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
@@ -394,6 +437,11 @@ def candidate_files(exe: Path, roots: list[Path]) -> list[Path]:
     return ordered
 
 
+def _record(container: Container) -> dict:
+    return {"offset": container.offset, "length": container.length, "ptx_weight": container.ptx_weight,
+            "sha256": container.sha256}
+
+
 def generate(exe: Path, roots: list[Path], ptx_arch: int) -> dict:
     exe = exe.absolute()
     if not exe.is_file():
@@ -413,18 +461,18 @@ def generate(exe: Path, roots: list[Path], ptx_arch: int) -> dict:
         # load into the application process.
         if image.executable and not is_main:
             continue
-        if not scan.containers:
+        if not scan.containers and not scan.relocatable:
             continue
         has_rdc |= image.relfatbin_size > 0 or scan.empty_containers > 0
-        artifacts.append({
+        artifact = {
             "rel_path": _relative(path, base),
             "file_size": size,
             "file_sha256": file_digest,
-            "containers": [
-                {"offset": c.offset, "length": c.length, "ptx_weight": c.ptx_weight, "sha256": c.sha256}
-                for c in scan.containers
-            ],
-        })
+            "containers": [_record(c) for c in scan.containers],
+        }
+        if scan.relocatable:
+            artifact["relocatable"] = _record(scan.relocatable)
+        artifacts.append(artifact)
     if not found_exe:
         raise InventoryError(f"{exe} is not an ELF or PE executable")
     if not artifacts:
@@ -438,8 +486,10 @@ def generate(exe: Path, roots: list[Path], ptx_arch: int) -> dict:
 def summary(inventory: dict) -> str:
     containers = [c for artifact in inventory["artifacts"] for c in artifact["containers"]]
     unique = {c["sha256"]: c["ptx_weight"] for c in containers}
+    relocatable = {a["relocatable"]["sha256"] for a in inventory["artifacts"] if "relocatable" in a}
     return (f"{len(inventory['artifacts'])} artifacts, {len(containers)} containers "
             f"({len(unique)} unique, {sum(unique.values()) / 1e6:.1f} MB PTX), "
+            f"{len(relocatable)} relocatable link{'' if len(relocatable) == 1 else 's'}, "
             f"has_rdc={inventory['has_rdc']}")
 
 

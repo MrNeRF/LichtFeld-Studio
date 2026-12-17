@@ -2,11 +2,11 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "collision_voxelization_kernels.hpp"
 #include "core/cuda/morton.cuh"
+#include "core/cuda/radix_sort.cuh"
 #include "core/tensor/internal/cub_workspace.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include <cfloat>
 #include <cub/device/device_merge_sort.cuh>
-#include <cub/device/device_radix_sort.cuh>
 #include <glm/gtc/quaternion.hpp>
 namespace lfs::core::cuda {
     namespace {
@@ -356,7 +356,7 @@ namespace lfs::core::cuda {
         return bytes;
     }
     void sortCollisionSources(const uint64_t* keys, uint64_t* sorted_keys, const uint32_t* indices, uint32_t* sorted_indices, size_t count, cudaStream_t stream) {
-        tensor_ops::run_cub_operation("collision.sort_sources", stream, [&](void* p, size_t& bytes) { return cub::DeviceRadixSort::SortPairs(p, bytes, keys, sorted_keys, indices, sorted_indices, count, 0, 63, stream); });
+        tensor_ops::run_cub_operation("collision.sort_sources", stream, [&](void* p, size_t& bytes) { return lfs::core::cuda::DeviceRadixSort::SortPairs(p, bytes, keys, sorted_keys, indices, sorted_indices, count, 0, 63, stream); });
     }
     void sortCollisionBricks(CollisionBrick* records, size_t count, cudaStream_t stream) {
         tensor_ops::run_cub_operation("collision.sort_bricks", stream, [&](void* p, size_t& bytes) { return cub::DeviceMergeSort::SortKeys(p, bytes, records, count, BrickLess{}, stream); });

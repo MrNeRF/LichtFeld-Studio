@@ -360,7 +360,10 @@ bool fast_lfs::rasterization::backward(
             else
                 detail::launch_dense_preprocess_camgrad_nomip(dense_args);
         } else if (disabled_features && !force_generic_preprocess_for_testing()) {
-            detail::launch_dense_preprocess_fast(dense_args);
+            if (mip_filter)
+                detail::launch_dense_preprocess_fast_mip(dense_args);
+            else
+                detail::launch_dense_preprocess_fast_nomip(dense_args);
         } else if (mip_filter) {
             detail::launch_dense_preprocess_generic_mip(dense_args);
         } else {

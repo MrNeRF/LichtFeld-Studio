@@ -24,6 +24,8 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -37,6 +39,7 @@
 
 extern "C" void* lfs_ptx_test_light_kernels();
 extern "C" void* lfs_ptx_test_heavy_kernels();
+extern "C" void* lfs_ptx_test_rdc_kernels();
 
 namespace ptx = lfs::app::ptx;
 namespace env = lfs::core::environment;
@@ -230,15 +233,22 @@ namespace {
         inventory.has_rdc = true;
         std::string file_sha;
         std::string container_sha;
+        std::string relocatable_sha;
         for (int i = 0; i < 32; ++i) {
             file_sha += "ab";
             container_sha += "cd";
+            relocatable_sha += "ef";
         }
         inventory.artifacts.push_back(
             {.rel_path = "LichtFeld-Studio",
              .file_size = 4096,
              .file_sha256 = file_sha,
-             .containers = {{.offset = 64, .length = 128, .ptx_weight = 1000, .sha256 = container_sha}}});
+             .containers = {{.offset = 64, .length = 128, .ptx_weight = 1000, .sha256 = container_sha}},
+             .relocatable = ptx::Inventory::Container{
+                 .offset = 256,
+                 .length = 512,
+                 .ptx_weight = 2000,
+                 .sha256 = relocatable_sha}});
         return inventory;
     }
 
@@ -255,8 +265,13 @@ namespace {
                                  {"file_size", artifact.file_size},
                                  {"file_sha256", artifact.file_sha256},
                                  {"containers", containers}});
+            if (const auto& r = artifact.relocatable)
+                artifacts.back()["relocatable"] = {{"offset", r->offset},
+                                                   {"length", r->length},
+                                                   {"ptx_weight", r->ptx_weight},
+                                                   {"sha256", r->sha256}};
         }
-        return {{"schema_version", 1},
+        return {{"schema_version", 2},
                 {"ptx_arch", inventory.ptx_arch},
                 {"has_rdc", inventory.has_rdc},
                 {"inventory_digest", digest},
@@ -297,7 +312,7 @@ TEST(PtxInventory, CanonicalDigestMatchesTheGenerator) {
     // Same vector as tests/python/test_ptx_inventory.py.
     const auto inventory = reference_inventory();
     EXPECT_EQ(ptx::sha256_hex(ptx::canonical_inventory_records(inventory)),
-              "91c26c6bca98fd74b874047b3460ec0d6ded1ca49babf268ef812579b332e2ab");
+              "8410d585150c958dc91c491ce27fb3c77fa959acdb010066c64e469d86dfd692");
 }
 
 TEST(PtxInventory, ParsesAValidManifest) {
@@ -309,6 +324,17 @@ TEST(PtxInventory, ParsesAValidManifest) {
     EXPECT_TRUE(parsed->has_rdc);
     ASSERT_EQ(parsed->artifacts.size(), 1u);
     EXPECT_EQ(parsed->artifacts[0].containers[0].ptx_weight, 1000u);
+    ASSERT_TRUE(parsed->artifacts[0].relocatable);
+    EXPECT_EQ(parsed->artifacts[0].relocatable->ptx_weight, 2000u);
+
+    // The relocatable span is optional; an artifact may carry only one.
+    auto plain = inventory;
+    plain.artifacts[0].relocatable.reset();
+    EXPECT_TRUE(ptx::parse_inventory(to_json(plain, ptx::sha256_hex(ptx::canonical_inventory_records(plain))).dump()));
+    auto linked_only = inventory;
+    linked_only.artifacts[0].containers.clear();
+    EXPECT_TRUE(ptx::parse_inventory(
+        to_json(linked_only, ptx::sha256_hex(ptx::canonical_inventory_records(linked_only))).dump()));
 }
 
 TEST(PtxInventory, RejectsDigestMismatchAndMalformedFields) {
@@ -326,7 +352,15 @@ TEST(PtxInventory, RejectsDigestMismatchAndMalformedFields) {
         change(json);
         return ptx::parse_inventory(json.dump());
     };
-    EXPECT_FALSE(mutate([](auto& json) { json["schema_version"] = 2; }));
+    EXPECT_FALSE(mutate([](auto& json) { json["schema_version"] = 1; }));
+    EXPECT_FALSE(mutate([](auto& json) { json["artifacts"][0]["relocatable"]["ptx_weight"] = 2001; }));
+    EXPECT_FALSE(mutate([](auto& json) { json["artifacts"][0]["relocatable"]["length"] = 8; }));
+    EXPECT_FALSE(mutate([](auto& json) { json["artifacts"][0]["relocatable"]["offset"] = 4000; }));
+    EXPECT_FALSE(mutate([](auto& json) { json["artifacts"][0]["relocatable"] = "span"; }));
+    EXPECT_FALSE(mutate([](auto& json) {
+        json["artifacts"][0]["containers"] = nlohmann::json::array();
+        json["artifacts"][0].erase("relocatable");
+    }));
     EXPECT_FALSE(mutate([](auto& json) { json["inventory_digest"] = "ABC"; }));
     EXPECT_FALSE(mutate([](auto& json) { json["artifacts"][0]["containers"][0]["length"] = -1; }));
     EXPECT_FALSE(mutate([](auto& json) { json["artifacts"][0]["containers"][0]["length"] = "128"; }));
@@ -355,7 +389,7 @@ TEST(PtxInventory, BuildInventoryDescribesThisExecutable) {
     const auto inventory = ptx::load_inventory(lfs::core::getExecutableDir() / ptx::kInventoryFileName);
     ASSERT_TRUE(inventory) << inventory.error().detail();
     EXPECT_EQ(inventory->ptx_arch, 75);
-    EXPECT_FALSE(inventory->has_rdc);
+    EXPECT_TRUE(inventory->has_rdc);
     const auto self = lfs::core::path_to_utf8(lfs::core::getExecutablePath().filename());
     const auto artifact = std::ranges::find(inventory->artifacts, self, &ptx::Inventory::Artifact::rel_path);
     ASSERT_NE(artifact, inventory->artifacts.end());
@@ -363,6 +397,9 @@ TEST(PtxInventory, BuildInventoryDescribesThisExecutable) {
     EXPECT_GE(artifact->containers.size(), 2u);
     EXPECT_NE(lfs_ptx_test_light_kernels(), nullptr);
     EXPECT_NE(lfs_ptx_test_heavy_kernels(), nullptr);
+    // The relocatable fixture is recorded as one span to link.
+    EXPECT_TRUE(artifact->relocatable);
+    EXPECT_NE(lfs_ptx_test_rdc_kernels(), nullptr);
 }
 
 // ---- Protocol ----
@@ -850,6 +887,46 @@ TEST_F(PtxWorkerGpu, WorkerRejectsMalformedInvocations) {
     const auto run = ptx::run_child(ptx::kWorkerFlag, {"v=1", "threads=0", "uuid=x", "sm=1"}, {}, parser, {}, {});
     EXPECT_EQ(run.status, ptx::ChildRun::Status::Exited);
     EXPECT_EQ(run.exit_code, ptx::WorkerUsage);
+}
+
+TEST_F(PtxWorkerGpu, WorkerPrelinksRelocatableCodeForTheFinalizer) {
+    const auto inventory = ptx::load_inventory(lfs::core::getExecutableDir() / ptx::kInventoryFileName);
+    ASSERT_TRUE(inventory) << inventory.error().detail();
+    std::unordered_set<std::string> unique;
+    bool relocatable = false;
+    for (const auto& artifact : inventory->artifacts) {
+        for (const auto& container : artifact.containers)
+            unique.insert(container.sha256);
+        relocatable |= artifact.relocatable.has_value();
+    }
+    ASSERT_TRUE(relocatable);
+    const std::vector<std::pair<std::string, std::string>> visible{{"CUDA_VISIBLE_DEVICES", device_->visible_devices()}};
+    auto eager = visible;
+    eager.emplace_back("CUDA_MODULE_LOADING", "EAGER");
+
+    // Reference: the finalizer alone on an empty cache compiles everything it loads.
+    const auto alone_cache = fresh_dir("finalizer_alone");
+    auto alone_env = eager;
+    alone_env.emplace_back("CUDA_CACHE_PATH", lfs::core::path_to_utf8(alone_cache));
+    auto alone = parser_for(inventory->digest);
+    ASSERT_EQ(ptx::run_child(ptx::kFinalizeFlag, identity_args(), alone_env, alone, {}, {}).exit_code, 0);
+
+    auto worker = parser_for(inventory->digest);
+    auto args = identity_args();
+    args.insert(args.begin() + 1, "threads=2");
+    const auto compiled = ptx::run_child(ptx::kWorkerFlag, args, visible, worker, {}, {});
+    EXPECT_EQ(compiled.exit_code, ptx::WorkerSuccess) << compiled.error;
+    EXPECT_TRUE(worker.finish()) << worker.error;
+    EXPECT_EQ(worker.jobs, unique.size() + 1); // the span is one more job
+    const auto prelinked = cache_entries(cache_);
+    if (cache_entries(alone_cache) > prelinked)
+        GTEST_SKIP() << "modules outside this inventory (PTX-only libraries) load eagerly too";
+
+    // Every relocatable object the finalizer links is already cached under the same key.
+    auto finalizer = parser_for(inventory->digest);
+    ASSERT_EQ(ptx::run_child(ptx::kFinalizeFlag, identity_args(), eager, finalizer, {}, {}).exit_code, 0);
+    EXPECT_TRUE(finalizer.finish()) << finalizer.error;
+    EXPECT_EQ(cache_entries(cache_), prelinked);
 }
 
 TEST_F(PtxWorkerGpu, FinalizerInitializesTheRuntimeUnderEagerLoading) {

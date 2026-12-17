@@ -63,7 +63,14 @@ namespace lfs::core::nn::kernels::detail {
         if (bias) {
             v += __half2float(bias[scatter_h > 0 ? gc / 4 : gc]);
         }
-        v = device::apply_activation(v, activation);
+        // The WMMA kernels unroll this epilogue once per accumulator. Inlining GELU/SiLU
+        // into every copy made one 128x64 kernel 1.49 MB of PTX (3.6 s of driver JIT)
+        // instead of 0.17 MB (0.2 s), and ran slower. ReLU stays inline. Bitwise identical.
+        if (activation == 1) {
+            v = fmaxf(v, 0.0f);
+        } else if (activation >= 2 && activation <= 4) {
+            v = device::apply_activation_out_of_line(v, activation);
+        }
         if (scale) {
             v *= __half2float(scale[gc]);
         }

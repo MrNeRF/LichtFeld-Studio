@@ -12,6 +12,7 @@
 #include "Common.h"
 #include "Intersect.h"
 #include "Utils.cuh"
+#include "core/cuda/radix_sort.cuh"
 
 namespace gsplat_lfs {
 
@@ -318,7 +319,7 @@ namespace gsplat_lfs {
             cub::DoubleBuffer<int32_t> query_vals(flatten_ids, flatten_ids_sorted);
             size_t ws = 0;
             LFS_CUDA_CHECK_MSG(
-                cub::DeviceRadixSort::SortPairs(
+                lfs::core::cuda::DeviceRadixSort::SortPairs(
                     nullptr, ws, query_keys, query_vals, n_isects,
                     0, end_bit, stream),
                 "cub::DeviceRadixSort::SortPairs workspace query");
@@ -334,7 +335,7 @@ namespace gsplat_lfs {
         void* const workspace = ensure_gsplat_cub_workspace(cub_ws_bytes, stream);
         size_t storage_bytes = cub_ws_bytes;
         LFS_CUDA_CHECK_MSG(
-            cub::DeviceRadixSort::SortPairs(
+            lfs::core::cuda::DeviceRadixSort::SortPairs(
                 workspace, storage_bytes, d_keys, d_values, n_isects,
                 0, end_bit, stream),
             "cub::DeviceRadixSort::SortPairs");

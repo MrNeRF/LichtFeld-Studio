@@ -120,7 +120,8 @@ add_test(NAME lichtfeld.batch_process COMMAND lichtfeld_batch_process_tests)
 set_tests_properties(lichtfeld.batch_process PROPERTIES LABELS "cpu;batch" TIMEOUT 60)
 
 # PTX startup precompiler. The executable is its own worker and carries two
-# compute_75 PTX-only modules, so the real precompiler runs in every build type.
+# compute_75 PTX-only modules plus relocatable device code, so the real
+# precompiler runs in every build type.
 add_subdirectory(ptx_precompile_kernels)
 add_executable(lichtfeld_ptx_precompile_tests
     test_ptx_precompile.cpp
@@ -130,7 +131,7 @@ target_compile_features(lichtfeld_ptx_precompile_tests PRIVATE cxx_std_23)
 target_compile_definitions(lichtfeld_ptx_precompile_tests PRIVATE LFS_BUILD_CUDA_PTX_ONLY=1)
 target_include_directories(lichtfeld_ptx_precompile_tests PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/visualizer/include)
 target_link_libraries(lichtfeld_ptx_precompile_tests PRIVATE
-    lfs_ptx_precompile_test_kernels lfs_core OpenSSL::Crypto CUDA::cudart GTest::gtest)
+    lfs_ptx_precompile_test_kernels lfs_ptx_precompile_test_rdc lfs_core OpenSSL::Crypto CUDA::cudart GTest::gtest)
 if(WIN32)
     target_link_libraries(lichtfeld_ptx_precompile_tests PRIVATE wer)
 else()

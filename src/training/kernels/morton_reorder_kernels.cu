@@ -3,6 +3,7 @@
 
 #include "morton_reorder_kernels.hpp"
 
+#include "core/cuda/radix_sort.cuh"
 #include "core/cuda/sh_layout.cuh"
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
@@ -13,7 +14,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cub/device/device_radix_sort.cuh>
 #include <cuda_runtime.h>
 #include <stdexcept>
 #include <thrust/execution_policy.h>
@@ -100,7 +100,7 @@ namespace lfs::training::kernels {
             cub::DoubleBuffer<std::uint32_t> keys(nullptr, nullptr);
             cub::DoubleBuffer<std::int32_t> values(nullptr, nullptr);
             LFS_CUDA_CHECK_MSG(
-                cub::DeviceRadixSort::SortPairs(nullptr, bytes, keys, values, n, 0, kMortonBits),
+                lfs::core::cuda::DeviceRadixSort::SortPairs(nullptr, bytes, keys, values, n, 0, kMortonBits),
                 "morton argsort workspace query (n={})", n);
             return bytes;
         }
@@ -416,8 +416,8 @@ namespace lfs::training::kernels {
 
         thrust::sequence(thrust::cuda::par_nosync.on(stream), order.Current(), order.Current() + n, 0);
         LFS_CUDA_CHECK_MSG(
-            cub::DeviceRadixSort::SortPairs(base + 4 * row_bytes, temp_bytes, codes, order, n, 0,
-                                            kMortonBits, stream),
+            lfs::core::cuda::DeviceRadixSort::SortPairs(base + 4 * row_bytes, temp_bytes, codes, order, n, 0,
+                                                        kMortonBits, stream),
             "morton argsort (n={})", n);
 
         auto indices = Tensor::empty_exact({static_cast<std::size_t>(n)}, DataType::Int64);

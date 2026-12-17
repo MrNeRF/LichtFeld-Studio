@@ -7,12 +7,8 @@
 
 namespace fast_lfs::rasterization::detail {
 
-    void launch_dense_preprocess_fast(const DensePreprocessBackwardArgs& args) {
-        if (args.mip_filter) {
-            launch_dense_preprocess_for_sh<true, true, false>(args);
-        } else {
-            launch_dense_preprocess_for_sh<false, true, false>(args);
-        }
+    void launch_dense_preprocess_fast_nomip(const DensePreprocessBackwardArgs& args) {
+        launch_dense_preprocess_for_sh<false, true, false>(args);
     }
 
 } // namespace fast_lfs::rasterization::detail

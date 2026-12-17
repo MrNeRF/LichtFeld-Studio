@@ -4,11 +4,11 @@
 #include "core/assert.hpp"
 #include "core/cuda/initial_scales.hpp"
 #include "core/cuda/morton.cuh"
+#include "core/cuda/radix_sort.cuh"
 #include "core/cuda_error.hpp"
 #include "core/tensor/internal/cub_workspace.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include <algorithm>
-#include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_select.cuh>
 #include <cuda_runtime.h>
 #include <limits>
@@ -314,8 +314,8 @@ namespace lfs::core::cuda {
                     return axes;
                 }
                 tensor_ops::run_cub_operation("cub::DeviceRadixSort::SortKeys", stream, [&](void* workspace, size_t& bytes) {
-                    return cub::DeviceRadixSort::SortKeys(workspace, bytes, finite.ptr<float>(), sorted.ptr<float>(),
-                                                          len, 0, 32, stream);
+                    return lfs::core::cuda::DeviceRadixSort::SortKeys(workspace, bytes, finite.ptr<float>(), sorted.ptr<float>(),
+                                                                      len, 0, 32, stream);
                 });
                 const auto size = static_cast<size_t>(len);
                 const auto quantile = [size](const float fraction) {
@@ -355,8 +355,8 @@ namespace lfs::core::cuda {
             morton_kernel<<<blocks_for(count), kThreads, 0, stream>>>(means, key_in, row_in, n, low, multiplier);
             LFS_CUDA_CHECK_MSG(cudaGetLastError(), "initial scale Morton keys");
             tensor_ops::run_cub_operation("cub::DeviceRadixSort::SortPairs", stream, [&](void* workspace, size_t& bytes) {
-                return cub::DeviceRadixSort::SortPairs(workspace, bytes, key_in, key_out, row_in, row_out,
-                                                       static_cast<int>(n), 0, 63, stream);
+                return lfs::core::cuda::DeviceRadixSort::SortPairs(workspace, bytes, key_in, key_out, row_in, row_out,
+                                                                   static_cast<int>(n), 0, 63, stream);
             });
             return order;
         }

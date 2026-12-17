@@ -3,10 +3,10 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/assert.hpp"
+#include "core/cuda/radix_sort.cuh"
 #include "core/cuda_error.hpp"
 #include "kernel_stream.hpp"
 #include "mrnf_kernels.hpp"
-#include <cub/device/device_radix_sort.cuh>
 #include <cuda_runtime.h>
 
 namespace lfs::training::mrnf_strategy {
@@ -192,7 +192,7 @@ namespace lfs::training::mrnf_strategy {
             return 0;
         size_t temp_bytes = 0;
         LFS_CUDA_CHECK_MSG(
-            cub::DeviceRadixSort::SortKeys(
+            lfs::core::cuda::DeviceRadixSort::SortKeys(
                 nullptr, temp_bytes, static_cast<const int64_t*>(nullptr),
                 static_cast<int64_t*>(nullptr), count),
             "training.mrnf.sort_int64 temp query");
@@ -218,7 +218,7 @@ namespace lfs::training::mrnf_strategy {
             return;
         }
         LFS_CUDA_CHECK_MSG(
-            cub::DeviceRadixSort::SortKeys(temp_storage, temp_bytes, in, out, count, 0, 64, s),
+            lfs::core::cuda::DeviceRadixSort::SortKeys(temp_storage, temp_bytes, in, out, count, 0, 64, s),
             "training.mrnf.sort_int64");
     }
 
