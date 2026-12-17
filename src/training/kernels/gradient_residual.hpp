@@ -15,6 +15,11 @@ namespace lfs::training::kernels {
         lfs::core::Tensor partial;
         lfs::core::Tensor totals;
         lfs::core::Tensor loss;
+        lfs::core::Tensor haar_loss;
+        lfs::core::Tensor haar_p[2];
+        lfs::core::Tensor haar_t[2];
+        lfs::core::Tensor haar_m[2];
+        lfs::core::Tensor haar_gll;
         void ensure_allocated();
     };
 
@@ -34,5 +39,24 @@ namespace lfs::training::kernels {
         const lfs::core::Tensor& pixel_weight,
         float weight,
         GradientResidualWorkspace& workspace);
+
+    // Pure-math 2-octave orthogonal 2D Haar (LH/HL/HH) 3x3 RMS detail-energy loss on luminance.
+    // Exact zero gradient on constant regions (e.g. saturated white sky); preserves thin edges/wires.
+    LFS_CUDA_API lfs::core::Tensor haar_detail_loss_gradient(
+        const lfs::core::Tensor& image,
+        const lfs::core::Tensor& target,
+        const lfs::core::Tensor& pixel_weight,
+        lfs::core::Tensor& gradient,
+        float weight,
+        GradientResidualWorkspace& workspace,
+        const lfs::core::Tensor& measure = {});
+
+    // Pure-math 5x5 local luminance contrast-deficit boost for MRNF densification error map.
+    LFS_CUDA_API void add_contrast_deficit_error_map(
+        const lfs::core::Tensor& image,
+        const lfs::core::Tensor& target,
+        const lfs::core::Tensor* valid_mask,
+        lfs::core::Tensor& error_map,
+        float boost_weight);
 
 } // namespace lfs::training::kernels

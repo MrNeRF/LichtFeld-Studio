@@ -1817,26 +1817,35 @@ TEST(MRNFStrategyTest, LateLrAnnealDecaysOpacityAndColorAfterGrowth) {
     strategy.initialize(opt_params);
 
     auto& optimizer = *strategy._optimizer;
+    const double scaling = optimizer.get_param_lr(ParamType::Scaling);
+    const double rotation = optimizer.get_param_lr(ParamType::Rotation);
     const double opacity = optimizer.get_param_lr(ParamType::Opacity);
     const double sh0 = optimizer.get_param_lr(ParamType::Sh0);
     const double shn = optimizer.get_param_lr(ParamType::ShN);
-    const double rotation = optimizer.get_param_lr(ParamType::Rotation);
 
     strategy.apply_late_lr_anneal(99);
+    EXPECT_EQ(optimizer.get_param_lr(ParamType::Scaling), scaling);
+    EXPECT_EQ(optimizer.get_param_lr(ParamType::Rotation), rotation);
     EXPECT_EQ(optimizer.get_param_lr(ParamType::Opacity), opacity);
 
+    // Cosine midpoint: 0.25 + (1 - 0.25) * 0.5 * (1 + cos(pi * 0.5)) = 0.625.
     strategy.apply_late_lr_anneal(150);
-    EXPECT_NEAR(optimizer.get_param_lr(ParamType::Opacity), opacity * 0.5, opacity * 1e-12);
-    EXPECT_NEAR(optimizer.get_param_lr(ParamType::Sh0), sh0 * 0.5, sh0 * 1e-12);
-    EXPECT_NEAR(optimizer.get_param_lr(ParamType::ShN), shn * 0.5, shn * 1e-12);
-    EXPECT_EQ(optimizer.get_param_lr(ParamType::Rotation), rotation);
+    EXPECT_NEAR(optimizer.get_param_lr(ParamType::Scaling), scaling * 0.625, scaling * 1e-12);
+    EXPECT_NEAR(optimizer.get_param_lr(ParamType::Rotation), rotation * 0.625, rotation * 1e-12);
+    EXPECT_NEAR(optimizer.get_param_lr(ParamType::Opacity), opacity * 0.625, opacity * 1e-12);
+    EXPECT_NEAR(optimizer.get_param_lr(ParamType::Sh0), sh0 * 0.625, sh0 * 1e-12);
+    EXPECT_NEAR(optimizer.get_param_lr(ParamType::ShN), shn * 0.625, shn * 1e-12);
 
     strategy.apply_late_lr_anneal(200);
+    EXPECT_NEAR(optimizer.get_param_lr(ParamType::Scaling), scaling * 0.25, scaling * 1e-12);
+    EXPECT_NEAR(optimizer.get_param_lr(ParamType::Rotation), rotation * 0.25, rotation * 1e-12);
     EXPECT_NEAR(optimizer.get_param_lr(ParamType::Opacity), opacity * 0.25, opacity * 1e-12);
 
     opt_params.late_lr_anneal = 1.0f;
     strategy.set_optimization_params(opt_params);
     strategy.apply_late_lr_anneal(150);
+    EXPECT_EQ(optimizer.get_param_lr(ParamType::Scaling), scaling);
+    EXPECT_EQ(optimizer.get_param_lr(ParamType::Rotation), rotation);
     EXPECT_EQ(optimizer.get_param_lr(ParamType::Opacity), opacity);
     EXPECT_EQ(optimizer.get_param_lr(ParamType::Sh0), sh0);
     EXPECT_EQ(optimizer.get_param_lr(ParamType::ShN), shn);
@@ -2970,6 +2979,20 @@ TEST(MRNFStrategyTest, OpportunityGrowthLifecycle) {
     std::vector<std::shared_ptr<Camera>> views(1000, make_hull_camera(0, 0, 0, 0));
     strategy.set_training_dataset(std::make_shared<CameraDataset>(std::move(views), DatasetConfig{}));
     ASSERT_TRUE(strategy.persistent_growth());
+    // Scaling refine_every via --steps-scaler raises the persistent_growth threshold proportionally.
+    {
+        auto scaled_params = param::OptimizationParameters::mrnf_defaults();
+        scaled_params.scale_steps(2.0f); // refine_every=400 -> threshold max(800, 5*400)=2000
+        strategy.set_optimization_params(scaled_params);
+        EXPECT_FALSE(strategy.persistent_growth());
+        std::vector<std::shared_ptr<Camera>> many_views(2100, make_hull_camera(0, 0, 0, 0));
+        strategy.set_training_dataset(std::make_shared<CameraDataset>(std::move(many_views), DatasetConfig{}));
+        EXPECT_TRUE(strategy.persistent_growth());
+        // Restore original 1000-view dataset and recipe params for the rest of the lifecycle checks.
+        strategy.set_optimization_params(params);
+        std::vector<std::shared_ptr<Camera>> restored_views(1000, make_hull_camera(0, 0, 0, 0));
+        strategy.set_training_dataset(std::make_shared<CameraDataset>(std::move(restored_views), DatasetConfig{}));
+    }
     ASSERT_TRUE(strategy.prepare_fastgs_fused_mrnf_hooks(1, false, nullptr, hooks));
     EXPECT_TRUE(hooks.fold.hold_invisible_means);
     EXPECT_EQ(strategy.growth_capacity(100), 109);
@@ -3083,7 +3106,7 @@ TEST(MRNFStrategyTest, DecayScalesByReach) {
     EXPECT_GT(reach_o[2], plain_o[2]);
 }
 
-// At the cap both children shrink the longest and the smallest axis by 0.7, keep the middle one, and
+// At the cap both children shrink the longest and the smallest axis by 0.60, keep the middle one, and
 // take opacity 1 - sqrt(1 - o) so the two composite back to o; below the cap the split is the ordinary
 // one (0.5 long, 0.85 width, 0.6x opacity).
 TEST(MRNFStrategyTest, SplitAtTheCapConservesTheOpacity) {
@@ -3096,7 +3119,7 @@ TEST(MRNFStrategyTest, SplitAtTheCapConservesTheOpacity) {
         float opacity;
     };
     for (const auto& [cap, axes, opacity] :
-         {Case{200, {std::log(0.7f), std::log(0.7f), 0.0f}, expected_cap_opacity},
+         {Case{200, {std::log(0.60f), std::log(0.60f), 0.0f}, expected_cap_opacity},
           Case{1000, {std::log(0.5f), std::log(0.85f), std::log(0.85f)}, 0.3f}}) {
         SCOPED_TRACE(cap);
         auto data = create_mrnf_test_splat_data(static_cast<int>(n), 0);
@@ -4168,4 +4191,17 @@ TEST(MRNFStrategyTest, ReplaceOnlyRefillNeverAppendsPastFrozenFreeSlots) {
     EXPECT_EQ(static_cast<size_t>(splat_data.size()), n);
     EXPECT_EQ(strategy.trainable_free_count(), 0u);
     EXPECT_EQ(strategy.free_count(), 2u);
+}
+
+TEST(MRNFStrategyTest, PeakSalienceProtectsHighPeakSmallSplats) {
+    // Row 0: large faint blob (cov=4.0, peak=0.05) -> 4^0.75 * 0.05^0.75 = 0.299
+    // Row 1: tiny crisp wire/detail splat (cov=0.5, peak=0.90) -> 0.5^0.75 * 0.9^0.75 = 0.549
+    auto ranked = Tensor::from_vector(std::vector<float>{4.0f, 0.5f}, {2}, Device::CUDA);
+    const auto peak = Tensor::from_vector(std::vector<float>{0.05f, 0.90f}, {2}, Device::CUDA);
+    lfs::training::mrnf_strategy::launch_peak_salience_rank(
+        ranked.ptr<float>(), peak.ptr<float>(), 0.75f, 0.75f, 2, ranked.stream());
+    const auto scores = ranked.cpu().to_vector();
+    EXPECT_NEAR(scores[0], std::pow(4.0f, 0.75f) * std::pow(0.05f, 0.75f), 1e-5f);
+    EXPECT_NEAR(scores[1], std::pow(0.5f, 0.75f) * std::pow(0.90f, 0.75f), 1e-5f);
+    EXPECT_GT(scores[1], scores[0]);
 }

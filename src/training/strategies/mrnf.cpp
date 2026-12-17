@@ -3465,8 +3465,8 @@ namespace lfs::training {
         }
     }
 
-    // Opacity and color keep fitting per-view detail after growth ends; decaying
-    // their rates from there to the last iteration stops that memorization.
+    // After growth ends, smoothly cosine-anneal scaling, rotation, opacity, and color
+    // rates to late_lr_anneal so splats settle cleanly without per-view memorization.
     void MRNF::apply_late_lr_anneal(const int iter) {
         const int start = static_cast<int>(_params->grow_until_iter);
         const int end = static_cast<int>(_params->iterations);
@@ -3474,7 +3474,11 @@ namespace lfs::training {
             return;
         assert(_params->shs_lr > 0.0f && _params->late_lr_anneal > 0.0f && _params->late_lr_anneal <= 1.0f);
         const double progress = std::min(1.0, static_cast<double>(iter - start) / static_cast<double>(end - start));
-        const double factor = std::pow(static_cast<double>(_params->late_lr_anneal), progress);
+        constexpr double pi = 3.14159265358979323846;
+        const double min_factor = static_cast<double>(_params->late_lr_anneal);
+        const double factor = min_factor + (1.0 - min_factor) * 0.5 * (1.0 + std::cos(pi * progress));
+        _optimizer->set_param_lr(ParamType::Scaling, _scale_lr_current * factor);
+        _optimizer->set_param_lr(ParamType::Rotation, static_cast<double>(_params->rotation_lr) * factor);
         _optimizer->set_param_lr(ParamType::Opacity, static_cast<double>(_params->opacity_lr) * factor);
         _optimizer->set_param_lr(ParamType::Sh0, static_cast<double>(_params->shs_lr) * factor);
         _optimizer->set_param_lr(ParamType::ShN, static_cast<double>(_params->shs_lr / 20.0f) * factor);

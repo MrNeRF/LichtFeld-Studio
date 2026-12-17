@@ -1338,8 +1338,8 @@ TEST(BackgroundShTest, SkyVoteAccumulatorsTrackDeviceCameraPositionOnStream) {
             {moved_pos.x, moved_pos.y, moved_pos.z}, /*min_cap_radius=*/5.0f,
             vis_vote, sky_vote, fg_vote);
         sky.accumulate_sfm_sky_evidence(
-            means, op, *cam, sky_rgb, sky_rgb, sky_rgb, sd_sky, fg_bwd, empty_t, alpha_clear, depth_far,
-            vis_evid, sky_evid, fg_evid);
+            means, op, *cam, sky_rgb, sky_rgb, sky_rgb, sd_sky, empty_t, alpha_clear, depth_far,
+            vis_evid, sky_evid, fg_evid, fg_bwd);
     }
     ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
 

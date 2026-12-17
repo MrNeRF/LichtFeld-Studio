@@ -274,6 +274,16 @@ namespace lfs::training::mrnf_strategy {
         size_t N,
         void* stream = nullptr);
 
+    // Peak-salience victim ranking: ranked[i] = cov[i]^cov_alpha * max(blend_peak[i], 1e-6)^peak_beta.
+    // Protects small high-opacity detail splats (wires, foliage, text) while recycling large faint blobs.
+    void launch_peak_salience_rank(
+        float* ranked_inout,
+        const float* blend_peak,
+        float cov_alpha,
+        float peak_beta,
+        size_t N,
+        void* stream = nullptr);
+
     // Retire quota and keep covered (mrnf_retire_kernels.cu).
     // Peak blend weight, one launch per training step after the backward: renders += 1 where step_peak > 0,
     // peak = max(peak x peak_decay, step_peak), and step_peak is cleared for the next step.

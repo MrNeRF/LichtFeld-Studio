@@ -61,7 +61,7 @@
   "iterations": 30000,
   "keep_all_checkpoints": false,
   "lambda_dssim": 0.2199999988079071,
-  "late_lr_anneal": 0.30000001192092896,
+  "late_lr_anneal": 0.05000000074505806,
   "lidar_solid_field": false,
   "lidar_solid_opacity": 0.0,
   "mask_mode": "none",

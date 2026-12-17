@@ -645,7 +645,10 @@ namespace {
                     int global_idx = bIdx * CH * num_pix + c * num_pix + pix_id;
 
                     ssim_sum += ssim_val;
-                    cs_sum += D_ / B;
+                    if (cs_map) {
+                        const float c2_cs = C2 * 0.25f;
+                        cs_sum += (2.f * sigma12 + c2_cs) / (sigma1_sq + sigma2_sq + c2_cs);
+                    }
 
                     if (dm_dmu1) {
                         float d_m_dmu1 = ((mu2 * 2.f * D_) / (A * B) - (mu2 * 2.f * C_) / (A * B) - (mu1 * 2.f * C_ * D_) / (A * A * B) + (mu1 * 2.f * C_ * D_) / (A * B * B));
@@ -1141,7 +1144,10 @@ namespace {
                     int global_idx = bIdx * CH * num_pix + c * num_pix + pix_id;
 
                     ssim_sum += ssim_val;
-                    cs_sum += D_ / B;
+                    if (cs_map) {
+                        const float c2_cs = C2 * 0.25f;
+                        cs_sum += (2.f * sigma12 + c2_cs) / (sigma1_sq + sigma2_sq + c2_cs);
+                    }
 
                     if (dm_dmu1) {
                         float d_m_dmu1 = ((mu2 * 2.f * D_) / (A * B) - (mu2 * 2.f * C_) / (A * B) - (mu1 * 2.f * C_ * D_) / (A * A * B) + (mu1 * 2.f * C_ * D_) / (A * B * B));
@@ -1417,7 +1423,10 @@ namespace {
                     const int global_idx = bIdx * CH * num_pix + c * num_pix + pix_id;
                     const float ssim_val = luminance * contrast_structure;
                     ssim_sum += ssim_val;
-                    cs_sum += contrast_structure;
+                    if (cs_map) {
+                        const float c2_cs = C2 * 0.25f;
+                        cs_sum += (2.f * sigma12 + c2_cs) / (sigma_raw_sq + sigma_gt_sq + c2_cs);
+                    }
 
                     if (app_dm_dmu1) {
                         const float dl_dmu1 =
@@ -1830,7 +1839,10 @@ namespace {
                     const int global_idx = bIdx * CH * num_pix + c * num_pix + pix_id;
                     const float ssim_val = luminance * contrast_structure;
                     ssim_sum += ssim_val;
-                    cs_sum += contrast_structure;
+                    if (cs_map) {
+                        const float c2_cs = C2 * 0.25f;
+                        cs_sum += (2.f * sigma12 + c2_cs) / (sigma_raw_sq + sigma_gt_sq + c2_cs);
+                    }
 
                     if (app_dm_dmu1) {
                         const float dl_dmu1 =

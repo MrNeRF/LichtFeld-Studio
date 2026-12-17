@@ -371,3 +371,103 @@ TEST(GradientResidual, OverlapContextReceivesTheOwnedSobelGradient) {
     EXPECT_FLOAT_EQ(doubled.item<float>(), 2 * loss);
     EXPECT_FLOAT_EQ(gradient.to_vector()[center + 1], 2 * g[center + 1]);
 }
+
+TEST(GradientResidual, HaarDetailLossFiniteDifferencesZeroDcOddDimsAndMeasure) {
+    // 1. Constant white (1.0) prediction vs constant white target -> exact zero loss and zero gradient.
+    {
+        constexpr int h = 36, w = 36;
+        const auto white = Tensor::ones({3, h, w}, Device::CUDA);
+        auto grad = Tensor::zeros_like(white);
+        GradientResidualWorkspace ws;
+        const auto loss = haar_detail_loss_gradient(white, white, {}, grad, 1.5f, ws);
+        ASSERT_TRUE(loss.is_valid());
+        EXPECT_FLOAT_EQ(loss.item<float>(), 0.0f);
+        EXPECT_FLOAT_EQ(grad.abs().max().item<float>(), 0.0f);
+
+        // Even against a textured target, a flat constant white region (gradient of DC = 0) has exact 0 gradient.
+        Tensor::manual_seed(11);
+        const auto textured = Tensor::rand({3, h, w}, Device::CUDA);
+        grad.zero_();
+        const auto flat_loss = haar_detail_loss_gradient(white, textured, {}, grad, 1.5f, ws);
+        ASSERT_TRUE(flat_loss.is_valid());
+        EXPECT_GT(flat_loss.item<float>(), 0.0f);
+        EXPECT_FLOAT_EQ(grad.abs().max().item<float>(), 0.0f);
+    }
+
+    // 2. Finite-difference gradient check on odd dimensions (35x37) with UInt8 mask + Float32 measure (2 octaves).
+    {
+        constexpr int h = 35, w = 37;
+        constexpr int pix = h * w;
+        Tensor::manual_seed(42);
+        const auto pred = Tensor::rand({3, h, w}, Device::CUDA);
+        const auto tgt = Tensor::rand({3, h, w}, Device::CUDA);
+        std::vector<int> mask_host(pix, 255);
+        for (int y = 4; y < 8; ++y)
+            for (int x = 6; x < 10; ++x)
+                mask_host[y * w + x] = 0;
+        const auto mask_u8 = Tensor::from_vector(mask_host, {h, w}, Device::CUDA).to(DataType::UInt8);
+        const auto measure = Tensor::full({h, w}, 0.65f, Device::CUDA);
+
+        GradientResidualWorkspace ws;
+        auto grad = Tensor::zeros_like(pred);
+        const auto base_loss = haar_detail_loss_gradient(pred, tgt, mask_u8, grad, 1.5f, ws, measure);
+        ASSERT_TRUE(base_loss.is_valid());
+        EXPECT_TRUE(std::isfinite(base_loss.item<float>()));
+        const auto analytical = grad.cpu().to_vector();
+        const auto pixels = pred.cpu().to_vector();
+
+        constexpr float eps = 1e-3f;
+        const std::array<size_t, 5> probes = {
+            static_cast<size_t>(16 * w + 18),
+            static_cast<size_t>(pix + 17 * w + 19),
+            static_cast<size_t>(2 * pix + 14 * w + 21),
+            static_cast<size_t>(5 * w + 7),      // inside masked-out hole -> must be 0
+            static_cast<size_t>((h - 1) * w + 5) // odd trailing row -> must be 0
+        };
+        for (const size_t idx : probes) {
+            auto plus = pixels, minus = pixels;
+            plus[idx] += eps;
+            minus[idx] -= eps;
+            auto gp = Tensor::zeros_like(pred);
+            auto gm = Tensor::zeros_like(pred);
+            const float lp = haar_detail_loss_gradient(
+                                 Tensor::from_vector(plus, pred.shape(), Device::CUDA), tgt, mask_u8, gp, 1.5f, ws, measure)
+                                 .item<float>();
+            const float lm = haar_detail_loss_gradient(
+                                 Tensor::from_vector(minus, pred.shape(), Device::CUDA), tgt, mask_u8, gm, 1.5f, ws, measure)
+                                 .item<float>();
+            const float numerical = (lp - lm) / (2.0f * eps);
+            EXPECT_NEAR(analytical[idx], numerical, 5e-5f + 0.02f * std::abs(numerical)) << "idx=" << idx;
+        }
+        EXPECT_FLOAT_EQ(analytical[5 * w + 7], 0.0f);
+        EXPECT_FLOAT_EQ(analytical[(h - 1) * w + 5], 0.0f);
+    }
+}
+
+TEST(GradientResidual, ContrastDeficitErrorMapBoostsBlurAndRespectsMask) {
+    constexpr int h = 24, w = 24;
+    constexpr int pix = h * w;
+    // Target has crisp checkerboard texture; pred is flat gray (maximum contrast deficit).
+    std::vector<float> tgt_host(3 * pix, 0.2f);
+    for (int c = 0; c < 3; ++c)
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                tgt_host[c * pix + y * w + x] = ((x + y) % 2 == 0) ? 0.9f : 0.1f;
+    const auto tgt = Tensor::from_vector(tgt_host, {3, h, w}, Device::CUDA);
+    const auto flat = Tensor::full({3, h, w}, 0.5f, Device::CUDA);
+    std::vector<int> mask_host(pix, 1);
+    mask_host[12 * w + 12] = 0;
+    const auto mask = Tensor::from_vector(mask_host, {h, w}, Device::CUDA).to(DataType::UInt8);
+
+    auto err = Tensor::zeros({h, w}, Device::CUDA);
+    add_contrast_deficit_error_map(flat, tgt, &mask, err, 0.5f);
+    const auto e_flat = err.cpu().to_vector();
+    EXPECT_GT(e_flat[6 * w + 6], 0.1f);
+    EXPECT_FLOAT_EQ(e_flat[12 * w + 12], 0.0f); // masked out
+    EXPECT_FLOAT_EQ(e_flat[0], 0.0f);           // border outside 5x5 interior
+
+    // Identical target & pred -> zero contrast deficit.
+    auto err_same = Tensor::zeros({h, w}, Device::CUDA);
+    add_contrast_deficit_error_map(tgt, tgt, &mask, err_same, 0.5f);
+    EXPECT_FLOAT_EQ(err_same.abs().max().item<float>(), 0.0f);
+}
