@@ -28,6 +28,11 @@ namespace lfs::slam {
         // Default-sized to 2 for backward compatibility; grows up to kMaxMaskLenses for N-camera rigs.
         std::vector<core::Tensor> static_lens_valid_mask{2};
 
+        // Static per-lens unmask mask (CPU uint8 [H, W], nonzero=explicitly erased across all frames).
+        // Restores pixels masked by static/rim/tracked-SAM layers while preserving the optical base
+        // lens circle, external file-backed static masks, and explicit per-frame painted masks.
+        std::vector<core::Tensor> static_lens_unmask_mask{2};
+
         // External file-backed static lens mask (CPU uint8 [H, W], 255=keep, 0=masked).
         // Stored separately from static_lens_valid_mask so attaching a lens mask PNG does not
         // overwrite static brush paint or rim occluders, and per-frame brush erasers do not
@@ -41,6 +46,7 @@ namespace lfs::slam {
             core::Tensor valid;
         };
         std::vector<ClipMask> clip_masks;
+        std::vector<ClipMask> clip_unmask_masks;
 
         // Per-lens, per-source-frame-index valid-pixel mask (CPU uint8 [H, W], 255=keep, 0=masked).
         // Combines tracked SAM 2 masks and per-frame brush touch-ups.
@@ -57,6 +63,7 @@ namespace lfs::slam {
         std::vector<std::unordered_map<uint64_t, FrameMask>> frame_valid_masks{2};
 
         [[nodiscard]] const core::Tensor* clipMask(size_t lens, uint64_t frame) const noexcept;
+        [[nodiscard]] const core::Tensor* clipUnmaskMask(size_t lens, uint64_t frame) const noexcept;
 
         [[nodiscard]] const FrameMask* frameMask(size_t lens, uint64_t frame) const noexcept;
 

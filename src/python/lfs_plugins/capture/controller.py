@@ -76,6 +76,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.camera = CameraDirector()
         self.rail_handle = None
         self.timeline_handle = None
+        self.preview_handle = None
         self.timeline_doc = None
         self.rail_doc = None
         self._registered_hooks = False
@@ -208,11 +209,13 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             {"rim": 0.0, "paint": 0.0, "sam": 0.0, "masked": 0.0},
             {"rim": 0.0, "paint": 0.0, "sam": 0.0, "masked": 0.0},
         ]
-        self.mask_tool = "sam"
+        self.mask_tool = "paint"
         self.brush_px = 16.0
         self.paint_scope = "static"
         self.static_paint: list[lf.Tensor | None] = [None, None]
+        self.static_erase: list[lf.Tensor | None] = [None, None]
         self.clip_paint: dict[int, list[lf.Tensor | None]] = {}
+        self.clip_erase: dict[int, list[lf.Tensor | None]] = {}
         self.frame_add: dict[tuple[int, int], lf.Tensor] = {}
         self.frame_erase: dict[tuple[int, int], lf.Tensor] = {}
         self.brush_cursor: tuple[int, float, float] | None = None
@@ -311,6 +314,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             self.rail_handle.dirty_all()
         if timeline and self.timeline_handle is not None:
             self.timeline_handle.dirty_all()
+        if timeline and getattr(self, "preview_handle", None) is not None:
+            self.preview_handle.dirty_all()
         lf.ui.request_redraw()
 
     @staticmethod
@@ -524,6 +529,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             or self.mask_presets != self._default_mask_presets(self.is_fisheye)
             or self.sam_clip_enabled or self.sam_single or self.sam_points or self.sam_boxes or self.mask_range_jobs
             or self._active_range_job is not None or self.clip_paint or any(x is not None for x in self.static_paint)
+            or self.clip_erase or any(x is not None for x in self.static_erase)
             or self.frame_add or self.frame_erase
         )
         if not has_edits:
@@ -1351,11 +1357,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             for name in names:
                 if name and scene.get_node(name) is not None:
                     scene.remove_node(name)
-        handles = (self.rail_handle, self.timeline_handle, self.timeline_doc, self.rail_doc)
+        handles = (self.rail_handle, self.timeline_handle, self.preview_handle, self.timeline_doc, self.rail_doc)
         self.reset()
         if sam.busy:
             self.sam = sam
-        self.rail_handle, self.timeline_handle, self.timeline_doc, self.rail_doc = handles
+        self.rail_handle, self.timeline_handle, self.preview_handle, self.timeline_doc, self.rail_doc = handles
         self.touch()
 
     # ------------------------------------------------------------------ Stage Navigation
@@ -1401,6 +1407,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             self.set_timeline_mode("match")
         if prev == 3 and n != 3:
             self.sam.close()
+        if n in (2, 3) and self.capture_path and not self.timeline_is_visible():
+            self.show_timeline()
+            return
         self.touch()
 
     def set_timeline_mode(self, mode: str) -> None:
@@ -2054,6 +2063,45 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         clip = self._mask_clip(self.frame)
         return clip in self.sam_seeds or any(index == clip for index, _ in self.mask_range_jobs)
 
+    def _set_sam_enabled(self, clip: int, enabled: bool) -> bool:
+        enabled = bool(enabled)
+        if len(self.clips) > 1:
+            prev = self.sam_clip_enabled.get(clip, False)
+            if prev == enabled:
+                return False
+            if enabled:
+                self.sam_clip_enabled[clip] = True
+            else:
+                self.sam_clip_enabled.pop(clip, None)
+            return True
+        prev = bool(self.mask_presets.get("operator", False))
+        if prev == enabled:
+            return False
+        self.mask_presets["operator"] = enabled
+        return True
+
+    def _combined_erase_for(self, lens: int, frame_idx: int) -> lf.Tensor | None:
+        st_erase = self._static_erase_for(frame_idx)[lens]
+        fr_erase = self.frame_erase.get((lens, frame_idx))
+        if st_erase is None:
+            return fr_erase
+        if fr_erase is None:
+            return st_erase
+        h, w = self._lens_shape(lens)
+        return lf.capture.combine_paint_masked_u8(h, w, st_erase, fr_erase, None)
+
+    def effective_occluder(self, lens: int, frame_idx: int) -> lf.Tensor | None:
+        if not self.mask_presets.get("rim", False) or lens >= len(self.occluders):
+            return None
+        occ = self.occluders[lens]
+        if occ is None:
+            return None
+        erase = self._combined_erase_for(lens, frame_idx)
+        if erase is None:
+            return occ
+        h, w = self._lens_shape(lens)
+        return lf.capture.combine_paint_masked_u8(h, w, occ, None, erase)
+
     def sam_mask_for(self, lens: int, frame_idx: int) -> lf.Tensor | None:
         if not self.sam_enabled_for(frame_idx):
             return None
@@ -2062,12 +2110,13 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         single = self.sam_single.get(key)
         job = self.mask_range_jobs.get((self._mask_clip(frame_idx), lens))
         tracked = mk.valid_to_masked(job.preview_mask(int(frame_idx)), h, w) if job is not None else None
-        erase = self.frame_erase.get(key)
-        if tracked is None and erase is None:
-            return single
-        if single is None and erase is None:
-            return tracked
-        return lf.capture.combine_paint_masked_u8(h, w, tracked, single, erase)
+        erase = self._combined_erase_for(lens, frame_idx)
+        base = single if tracked is None else (
+            tracked if single is None else lf.capture.combine_paint_masked_u8(h, w, tracked, single, None)
+        )
+        if base is None or erase is None:
+            return base
+        return lf.capture.combine_paint_masked_u8(h, w, base, None, erase)
 
     def _static_paint_for(self, frame: int, *, create=False):
         if len(self.clips) <= 1:
@@ -2076,6 +2125,26 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if create:
             return self.clip_paint.setdefault(index, [None, None])
         return self.clip_paint.get(index, (None, None))
+
+    def _static_erase_for(self, frame: int, *, create=False):
+        if len(self.clips) <= 1:
+            erase = getattr(self, "static_erase", None)
+            if erase is None:
+                if not create:
+                    return (None, None)
+                erase = [None, None]
+                self.static_erase = erase
+            return erase
+        index = self._mask_clip(frame)
+        clip_erase = getattr(self, "clip_erase", None)
+        if clip_erase is None:
+            if not create:
+                return (None, None)
+            clip_erase = {}
+            self.clip_erase = clip_erase
+        if create:
+            return clip_erase.setdefault(index, [None, None])
+        return clip_erase.get(index, (None, None))
 
     def user_paint(self, lens: int, frame_idx: int, *, include_people: bool = False) -> lf.Tensor | None:
         st = self._static_paint_for(frame_idx)[lens]
@@ -2226,7 +2295,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         for lens in range(min(2, self.lens_count)):
             h, w = self._lens_shape(lens)
             circ = self.circles[lens] if self.mask_presets.get("circle", True) else None
-            occ = self.occluders[lens] if self.mask_presets.get("rim", False) else None
+            occ = self.effective_occluder(lens, self.frame)
             op = self.sam_mask_for(lens, self.frame)
             pnt = self.user_paint(lens, self.frame)
             self.coverage[lens] = mk.coverage(h, w, circ, occ, op, pnt)
@@ -2239,10 +2308,17 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             return
         self.brush_end()
         self.mask_tool = tool
-        if tool not in ("paint", "erase"):
+        clip = self._mask_clip(self.frame)
+        if tool in ("sam", "box"):
+            self._set_sam_enabled(clip, True)
             self.brush_cursor = None
             self.brush_erase_override = None
+        else:
+            tracking = (self._active_range_job is not None and self._active_range_job[0] == clip)
+            if not self.has_sam_edit() and not tracking:
+                self._set_sam_enabled(clip, False)
         self.wells_rev += 1
+        self.lanes_rev += 1
         self.touch()
 
     def set_paint_scope(self, scope: str) -> None:
@@ -2324,6 +2400,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         before = (points, boxes, singles, seed, enabled)
         after = ({}, {}, {}, None, None if len(self.clips) > 1 else False)
         apply_sam_state(self, after)
+        if getattr(self, "mask_tool", None) in ("sam", "box"):
+            self.mask_tool = "paint"
         if had_prompt_state and self.source is not None and self.slam_phase == "ready":
             self._record_mask_edit(
                 "capture.btn_clear", apply_sam_state, before, after,
@@ -2349,9 +2427,21 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         erase = (self.mask_tool == "erase") if erase is None else bool(erase)
         if self.paint_scope == "static":
             paint = self._static_paint_for(self.frame, create=True)
-            buf = mk.paint_buffer_for_frame(paint[lens], h, w)
-            paint[lens] = buf
-            mk.stamp_segment(buf, p0, p1, radius, not erase, clip)
+            erase_list = self._static_erase_for(self.frame, create=True)
+            if erase:
+                if paint[lens] is not None:
+                    paint[lens] = mk.paint_buffer_for_frame(paint[lens], h, w)
+                    mk.stamp_segment(paint[lens], p0, p1, radius, False, clip)
+                ebuf = mk.paint_buffer_for_frame(erase_list[lens], h, w)
+                erase_list[lens] = ebuf
+                mk.stamp_segment(ebuf, p0, p1, radius, True, clip)
+            else:
+                buf = mk.paint_buffer_for_frame(paint[lens], h, w)
+                paint[lens] = buf
+                mk.stamp_segment(buf, p0, p1, radius, True, clip)
+                if erase_list[lens] is not None:
+                    erase_list[lens] = mk.paint_buffer_for_frame(erase_list[lens], h, w)
+                    mk.stamp_segment(erase_list[lens], p0, p1, radius, False, clip)
         else:
             key = (lens, self.frame)
             if erase:
@@ -2392,16 +2482,24 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def _brush_buffers(self, scope, lens, frame):
         if scope == "static":
-            return (self._static_paint_for(frame)[lens],)
+            return self._static_paint_for(frame)[lens], self._static_erase_for(frame)[lens]
         key = (lens, frame)
         return self.frame_add.get(key), self.frame_erase.get(key)
 
     def _set_brush_buffers(self, scope, lens, frame, buffers):
         if scope == "static":
-            paint = self._static_paint_for(frame, create=True)
-            paint[lens] = buffers[0]
-            if len(self.clips) > 1 and not any(mask is not None for mask in paint):
-                self.clip_paint.pop(self._mask_clip(frame), None)
+            paint_buf = buffers[0]
+            erase_buf = buffers[1] if len(buffers) > 1 else None
+            if paint_buf is not None or len(self.clips) <= 1 or self._mask_clip(frame) in self.clip_paint:
+                paint = self._static_paint_for(frame, create=True)
+                paint[lens] = paint_buf
+                if len(self.clips) > 1 and not any(mask is not None for mask in paint):
+                    self.clip_paint.pop(self._mask_clip(frame), None)
+            if erase_buf is not None or len(self.clips) <= 1 or self._mask_clip(frame) in getattr(self, "clip_erase", {}):
+                erase_list = self._static_erase_for(frame, create=True)
+                erase_list[lens] = erase_buf
+                if len(self.clips) > 1 and not any(mask is not None for mask in erase_list):
+                    self.clip_erase.pop(self._mask_clip(frame), None)
             return
         key = (lens, frame)
         for masks, buffer in zip((self.frame_add, self.frame_erase), buffers):
@@ -2409,6 +2507,19 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 masks.pop(key, None)
             else:
                 masks[key] = buffer
+
+    def _has_static_erasable_mask(self, lens: int, frame: int) -> bool:
+        if self._static_paint_for(frame)[lens] is not None:
+            return True
+        if self.mask_presets.get("rim", False) and lens < len(self.occluders) and self.occluders[lens] is not None:
+            return True
+        if self.sam_enabled_for(frame):
+            clip = self._mask_clip(frame)
+            if (clip, lens) in self.mask_range_jobs:
+                return True
+            if any(l == lens and self._mask_clip(f) == clip for l, f in self.sam_single):
+                return True
+        return False
 
     def brush_start(self, lens: int, u: float, v: float, *, erase: bool | None = None) -> None:
         if self.loading or self.mask_edit_locked() or not self.mask_frame_is_kept(self.frame):
@@ -2420,7 +2531,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         effective_erase = (self.mask_tool == "erase") if erase is None else bool(erase)
         label = "capture.mask_erase" if effective_erase else "capture.mask_brush"
         before = self._brush_buffers(scope, lens, frame)
-        if scope == "static" and effective_erase and before[0] is None:
+        if scope == "static" and effective_erase and not self._has_static_erasable_mask(lens, frame):
             return
         # Later strokes edit private copies so the shared undo entries stay immutable.
         self._set_brush_buffers(scope, lens, frame, tuple(t.clone() if t is not None else None for t in before))
@@ -2476,7 +2587,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def set_brush_cursor(self, lens: int | None, u: float, v: float,
                          *, erase_override: bool | None = None) -> None:
-        if self.mask_edit_locked() or self.mask_tool not in ("paint", "erase"):
+        if self.mask_edit_locked() or mk.effective_mask_tool(self) not in ("paint", "erase"):
             return
         cursor = None if lens is None else (lens, u, v)
         override = erase_override if cursor is not None else None
@@ -2489,7 +2600,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def _sync_brush_modifier(self, event) -> None:
         if (getattr(self, "brush_cursor", None) is None
-                or getattr(self, "mask_tool", None) not in ("paint", "erase")
+                or mk.effective_mask_tool(self) not in ("paint", "erase")
                 or getattr(self, "_stroke", None) is not None):
             return
         ctrl = event.get_bool_parameter("ctrl_key", False) is True
@@ -2506,19 +2617,32 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             return
         if name not in self.mask_presets:
             return
-        if name == "operator" and not enabled:
+        enabled = bool(enabled)
+        if name == "operator":
             clip = self._mask_clip(self.frame)
-            if ((self._people_range is not None and self._people_range.clip == clip)
-                    or (self._active_range_job is not None and self._active_range_job[0] == clip)):
-                self.cancel_mask_range()
-        if name == "operator" and len(self.clips) > 1:
-            clip = self._mask_clip(self.frame)
-            if self.sam_clip_enabled.get(clip, False) == enabled:
-                return
-            if enabled:
-                self.sam_clip_enabled[clip] = True
+            changed = self._set_sam_enabled(clip, enabled)
+            if not enabled:
+                if ((self._people_range is not None and self._people_range.clip == clip)
+                        or (self._active_range_job is not None and self._active_range_job[0] == clip)):
+                    self.cancel_mask_range()
+                if self.people_proposal is not None:
+                    self.cancel_people()
+                sam = getattr(self, "sam", None)
+                if sam is not None and (sam.key is None or self._mask_clip(sam.key[1]) == clip):
+                    if getattr(sam, "busy", False) or getattr(sam, "request", 0):
+                        sam.close()
+                if getattr(self, "mask_tool", None) in ("sam", "box"):
+                    self.mask_tool = "paint"
+                    changed = True
             else:
-                self.sam_clip_enabled.pop(clip, None)
+                if getattr(self, "mask_tool", None) not in ("sam", "box") and not self.has_sam_edit():
+                    self.brush_end()
+                    self.mask_tool = "sam"
+                    self.brush_cursor = None
+                    self.brush_erase_override = None
+                    changed = True
+            if not changed:
+                return
         elif self.mask_presets[name] == enabled:
             return
         else:
@@ -2710,7 +2834,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         key = self.sam_seeds.get(self._mask_clip(self.frame))
         return bool(not self.loading and self.slam_phase == "ready" and self.source is not None
                     and self.people_proposal is None and self._active_range_job is None and not self.sam.busy
-                    and key is not None and self.mask_frame_is_kept(key[1])
+                    and key is not None and self.sam_enabled_for(key[1]) and self.mask_frame_is_kept(key[1])
                     and (self.sam_points.get(key) or self.sam_boxes.get(key)))
 
     def apply_mask_range(
@@ -2801,7 +2925,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             lens_count=self.lens_count,
             lens_shapes=[self._lens_shape(l) for l in range(min(2, self.lens_count))],
             static_paint=self.static_paint,
+            static_erase=self.static_erase,
             clip_paint=[(self._clip_span(i), paint) for i, paint in self.clip_paint.items()],
+            clip_erase=[(self._clip_span(i), erase) for i, erase in self.clip_erase.items()],
             frame_add=self.frame_add,
             frame_erase=self.frame_erase,
             sam_single_masks={key: mask for key, mask in self.sam_single.items() if self.sam_enabled_for(key[1])},

@@ -310,6 +310,7 @@ namespace lfs::slam {
         uint8_t* optr = out.ptr<uint8_t>();
         const float a = std::clamp(style.alpha, 0.0f, 1.0f);
 
+        std::vector<uint8_t> circ_grid(size_t(h) * w, 0);
         std::vector<uint8_t> occ_grid(size_t(h) * w, 0);
         std::vector<uint8_t> usr_grid(size_t(h) * w, 0);
         std::vector<uint8_t> st_grid(size_t(h) * w, 0);
@@ -321,6 +322,7 @@ namespace lfs::slam {
                 const bool is_sam = sam.is_valid() && sam.sample(x, y, w, h);
                 const bool is_pnt = pnt.is_valid() && pnt.sample(x, y, w, h);
                 const bool is_st = st.is_valid() && st.sample(x, y, w, h);
+                circ_grid[idx] = in_c ? 0 : 1;
                 occ_grid[idx] = (is_occ && in_c) ? 1 : 0;
                 usr_grid[idx] = ((is_sam || is_pnt) && in_c) ? 1 : 0;
                 st_grid[idx] = (is_st && in_c) ? 1 : 0;
@@ -331,26 +333,10 @@ namespace lfs::slam {
                 float lr = r, lg = g, lb = b;
                 const bool hatch = ((x + y) % 7) < 2;
                 if (style.show_overlay) {
-                    if (!in_c) {
-                        lr = r * 0.18f + 10.0f * 0.82f;
-                        lg = g * 0.18f + 12.0f * 0.82f;
-                        lb = b * 0.18f + 18.0f * 0.82f;
-                    } else {
-                        if (is_occ) {
-                            lr = lr * (1.0f - a) + style.warning_rgb[0] * a;
-                            lg = lg * (1.0f - a) + style.warning_rgb[1] * a;
-                            lb = lb * (1.0f - a) + style.warning_rgb[2] * a;
-                            if (hatch) {
-                                lr = 0.5f * (lr + style.warning_rgb[0]);
-                                lg = 0.5f * (lg + style.warning_rgb[1]);
-                                lb = 0.5f * (lb + style.warning_rgb[2]);
-                            }
-                        }
-                        if (is_sam || is_pnt) {
-                            lr = lr * (1.0f - a) + style.error_rgb[0] * a;
-                            lg = lg * (1.0f - a) + style.error_rgb[1] * a;
-                            lb = lb * (1.0f - a) + style.error_rgb[2] * a;
-                        }
+                    if (!in_c || is_occ || is_sam || is_pnt) {
+                        lr = lr * (1.0f - a) + style.error_rgb[0] * a;
+                        lg = lg * (1.0f - a) + style.error_rgb[1] * a;
+                        lb = lb * (1.0f - a) + style.error_rgb[2] * a;
                     }
                 }
                 const size_t l_off = (static_cast<size_t>(y) * out_w + x) * 3;
@@ -379,19 +365,20 @@ namespace lfs::slam {
         }
 
         if (style.show_overlay) {
+            const uint8_t outline_r = static_cast<uint8_t>(std::clamp(std::lround(style.error_rgb[0] * 1.25f), 0L, 255L));
+            const uint8_t outline_g = static_cast<uint8_t>(std::clamp(std::lround(style.error_rgb[1] * 1.25f), 0L, 255L));
+            const uint8_t outline_b = static_cast<uint8_t>(std::clamp(std::lround(style.error_rgb[2] * 1.25f), 0L, 255L));
             for (int y = 1; y < h; ++y) {
                 for (int x = 1; x < w; ++x) {
                     const size_t idx = static_cast<size_t>(y) * w + x;
                     const size_t l_off = (static_cast<size_t>(y) * out_w + x) * 3;
-                    if (occ_grid[idx] && (occ_grid[idx] != occ_grid[idx - 1] || occ_grid[idx] != occ_grid[idx - w])) {
-                        optr[l_off + 0] = static_cast<uint8_t>(std::clamp(std::lround(style.warning_rgb[0]), 0L, 255L));
-                        optr[l_off + 1] = static_cast<uint8_t>(std::clamp(std::lround(style.warning_rgb[1]), 0L, 255L));
-                        optr[l_off + 2] = static_cast<uint8_t>(std::clamp(std::lround(style.warning_rgb[2]), 0L, 255L));
-                    }
-                    if (usr_grid[idx] && (usr_grid[idx] != usr_grid[idx - 1] || usr_grid[idx] != usr_grid[idx - w])) {
-                        optr[l_off + 0] = static_cast<uint8_t>(std::clamp(std::lround(style.error_rgb[0] * 1.25f), 0L, 255L));
-                        optr[l_off + 1] = static_cast<uint8_t>(std::clamp(std::lround(style.error_rgb[1] * 1.25f), 0L, 255L));
-                        optr[l_off + 2] = static_cast<uint8_t>(std::clamp(std::lround(style.error_rgb[2] * 1.25f), 0L, 255L));
+                    const bool circ_edge = circ_grid[idx] != circ_grid[idx - 1] || circ_grid[idx] != circ_grid[idx - w];
+                    const bool occ_edge = occ_grid[idx] != occ_grid[idx - 1] || occ_grid[idx] != occ_grid[idx - w];
+                    const bool usr_edge = usr_grid[idx] != usr_grid[idx - 1] || usr_grid[idx] != usr_grid[idx - w];
+                    if (circ_edge || occ_edge || usr_edge) {
+                        optr[l_off + 0] = outline_r;
+                        optr[l_off + 1] = outline_g;
+                        optr[l_off + 2] = outline_b;
                     }
                     if (st_grid[idx] && (st_grid[idx] != st_grid[idx - 1] || st_grid[idx] != st_grid[idx - w]) &&
                         (((x + y) / 3) % 2 == 0)) {

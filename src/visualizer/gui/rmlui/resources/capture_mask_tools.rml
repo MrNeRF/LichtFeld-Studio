@@ -33,7 +33,7 @@
     <button type="button" class="btn capture-mask-icon btn--secondary" data-event-click="cancel_people" data-attr-title="cancel_people_label" data-attr-aria-label="cancel_people_label"><img src="../icon/scene/x.png"/></button>
     <span class="capture-mask-status">{{people_status}}</span>
   </div>
-  <div class="capture-mask-sam" data-if="track_running || (!mask_edit_locked &amp;&amp; (tool_sam || tool_box || has_sam_edit || sam_tool_status != ''))">
+  <div class="capture-mask-sam" data-if="track_running || (preset_operator &amp;&amp; !mask_edit_locked &amp;&amp; (tool_sam || tool_box || has_sam_edit || sam_tool_status != ''))">
     <button class="btn btn--primary capture-mask-propagate" data-if="!track_running" data-event-click="apply_mask_range" data-attrif-disabled="!can_track_range" data-attr-title="apply_mask_range_hint"><img src="../icon/sequencer/film-strip.png"/><span>{{apply_mask_range_label}}</span></button>
     <button class="btn capture-mask-icon btn--secondary" data-if="track_running" data-event-click="cancel_mask_range" data-attr-title="cancel_mask_range_label" data-attr-aria-label="cancel_mask_range_label"><img src="../icon/sequencer/stop.png"/></button>
     <button class="btn capture-mask-icon btn--secondary" data-if="!track_running &amp;&amp; has_mask_box" data-event-click="remove_mask_box" data-attrif-disabled="!mask_tools_ready" data-attr-title="remove_mask_box_label" data-attr-aria-label="remove_mask_box_label"><img src="../icon/deselect.png"/></button>

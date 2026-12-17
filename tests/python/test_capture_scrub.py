@@ -1590,3 +1590,321 @@ def test_capture_expanded_preview_compacts_and_restores_bottom_dock_height(captu
     assert bindings["show_motion"]() is True
     studio.timeline_mode = "match"
     assert bindings["show_motion"]() is True
+
+
+def test_capture_sam2_toggle_syncs_with_tools_and_expanded_preview(capture_timeline):
+    ctrl_mod = capture_timeline.controller_mod
+    mk_mod = capture_timeline.mk
+    capture_timeline.lf.ui.tr = lambda k: k
+    capture_timeline.lf.capture = SimpleNamespace(
+        CaptureRange=lambda: SimpleNamespace(
+            in_time=0.0,
+            out_time=-1.0,
+            excluded_spans=[],
+            clip_density=[],
+            clip_density_param=[],
+            is_time_kept=lambda *_a, **_k: True,
+        )
+    )
+    capture_timeline.lf.undo = SimpleNamespace(push=lambda *a, **k: None)
+
+    ctrl = ctrl_mod.CaptureController()
+    ctrl.source = object()
+    ctrl.frame_count = 10
+    ctrl.frame_times = [float(i) for i in range(10)]
+    ctrl.lens_count = 2
+    ctrl.stage = 3
+    ctrl.timeline_mode = "mask"
+    ctrl.slam_phase = "ready"
+    ctrl._update_coverage = Mock()
+    preview_handle = Mock()
+    ctrl.preview_handle = preview_handle
+
+    # Default state: SAM 2 unchecked and tool starts in paint (not stale "sam").
+    assert ctrl.mask_presets["operator"] is False
+    assert ctrl.mask_tool == "paint"
+    assert ctrl.sam_enabled_for(0) is False
+    assert mk_mod.effective_mask_tool(ctrl) == "paint"
+
+    # Picking Point or Box enables SAM 2 and dirties expanded preview handle.
+    ctrl.set_mask_tool("sam")
+    assert ctrl.mask_presets["operator"] is True
+    assert ctrl.sam_enabled_for(0) is True
+    assert mk_mod.effective_mask_tool(ctrl) == "sam"
+    assert preview_handle.dirty_all.called
+
+    # Switching back to Brush with no SAM edits disables SAM 2 cleanly.
+    ctrl.set_mask_tool("paint")
+    assert ctrl.mask_presets["operator"] is False
+    assert ctrl.sam_enabled_for(0) is False
+
+    # Checking SAM 2 selects Point when no SAM edit exists yet.
+    ctrl.set_mask_preset("operator", True)
+    assert ctrl.mask_presets["operator"] is True
+    assert ctrl.mask_tool == "sam"
+
+    # With a SAM seed present, switching to Brush keeps SAM 2 enabled so tracked masks stay active.
+    ctrl.sam_points[(0, 0)] = [(0.5, 0.5, True)]
+    ctrl.sam_seeds[0] = (0, 0)
+    ctrl.sam_single[(0, 0)] = SimpleNamespace(numel=16)
+    ctrl.set_mask_tool("paint")
+    assert ctrl.mask_presets["operator"] is True
+    assert ctrl.can_track_mask_range() is True
+
+    # Unchecking SAM 2 turns off Apply to range and switches SAM/Box tools back to Brush.
+    ctrl.set_mask_tool("box")
+    ctrl.set_mask_preset("operator", False)
+    assert ctrl.mask_presets["operator"] is False
+    assert ctrl.mask_tool == "paint"
+    assert ctrl.can_track_mask_range() is False
+
+    # Re-enabling SAM 2 and clearing SAM resets tool away from SAM/Box.
+    ctrl.set_mask_preset("operator", True)
+    ctrl.set_mask_tool("sam")
+    ctrl.clear_sam()
+    assert ctrl.mask_presets["operator"] is False
+    assert ctrl.mask_tool == "paint"
+
+
+def test_capture_static_and_frame_erase_clears_rim_and_sam_with_undo(capture_timeline):
+    np = pytest.importorskip("numpy")
+    ctrl_mod = capture_timeline.controller_mod
+    mk_mod = capture_timeline.mk
+
+    class FakeTensor:
+        def __init__(self, arr):
+            self.arr = np.asarray(arr, dtype=np.uint8)
+            self.shape = self.arr.shape
+            self.numel = int(self.arr.size)
+
+        def clone(self):
+            return FakeTensor(self.arr.copy())
+
+    def stamp_brush(buf, x0, y0, x1, y1, radius, draw, _clip=None):
+        h, w = buf.shape
+        yy, xx = np.ogrid[:h, :w]
+        mask = (xx - x1) ** 2 + (yy - y1) ** 2 <= radius * radius
+        buf.arr[mask] = 255 if draw else 0
+
+    def combine_valid(h, w, st, add, erase, op):
+        valid = np.full((h, w), 255, dtype=np.uint8)
+        if st is not None:
+            valid[st.arr > 0] = 0
+        if op is not None:
+            valid[op.arr > 0] = 0
+        if erase is not None:
+            valid[erase.arr > 0] = 255
+        if add is not None:
+            valid[add.arr > 0] = 0
+        return FakeTensor(valid)
+
+    def combine_paint(h, w, st, add, erase):
+        out = np.zeros((h, w), dtype=np.uint8)
+        if st is not None:
+            out[st.arr > 0] = 255
+        if erase is not None:
+            out[erase.arr > 0] = 0
+        if add is not None:
+            out[add.arr > 0] = 255
+        return FakeTensor(out)
+
+    def valid_to_masked(valid, h, w):
+        return FakeTensor(np.where(valid.arr == 0, 255, 0))
+
+    undo_stack = []
+    capture_timeline.lf.ui.tr = lambda k: k
+    capture_timeline.lf.Tensor = SimpleNamespace(
+        zeros=lambda shape, dtype="uint8", device="cpu": FakeTensor(np.zeros(shape, dtype=np.uint8)),
+        full=lambda shape, val, dtype="uint8", device="cpu": FakeTensor(np.full(shape, int(val), dtype=np.uint8)),
+    )
+    capture_timeline.lf.undo = SimpleNamespace(
+        push=lambda _label, undo_fn, redo_fn, **_kw: undo_stack.append((undo_fn, redo_fn)),
+    )
+    spec_calls = {"static_mask": [], "static_unmask": [], "frame_mask": []}
+
+    class FakeSpec:
+        def set_lens_circle(self, *_a):
+            pass
+
+        def set_static_lens_mask(self, lens, mask):
+            spec_calls["static_mask"].append((lens, mask.arr.copy()))
+
+        def set_static_lens_unmask(self, lens, mask):
+            spec_calls["static_unmask"].append((lens, mask.arr.copy()))
+
+        def set_frame_mask(self, lens, frame, mask, replaces_static=False):
+            spec_calls["frame_mask"].append((lens, frame, mask.arr.copy()))
+
+        def set_frame_mask_path(self, *_a):
+            pass
+
+    capture_timeline.lf.capture = SimpleNamespace(
+        CaptureRange=lambda: SimpleNamespace(clip_density=[], is_time_kept=lambda *_a, **_k: True),
+        CaptureMaskSpec=FakeSpec,
+        stamp_brush_segment=stamp_brush,
+        combine_masks_to_valid_u8=combine_valid,
+        combine_paint_masked_u8=combine_paint,
+        valid_to_masked_u8=valid_to_masked,
+        mask_any_nonzero=lambda t: bool(np.any(t.arr > 0)),
+        mask_any_nonzero_u8=lambda t: bool(np.any(t.arr > 0)),
+    )
+
+    ctrl = ctrl_mod.CaptureController()
+    ctrl.source = object()
+    ctrl.frame_count = 4
+    ctrl.frame_times = [0.0, 1.0, 2.0, 3.0]
+    ctrl.lens_count = 1
+    ctrl.stage = 3
+    ctrl.timeline_mode = "mask"
+    ctrl.slam_phase = "ready"
+    ctrl.is_fisheye = True
+    ctrl.mask_presets["rim"] = True
+    ctrl.mask_presets["operator"] = True
+    ctrl._lens_shape = lambda _lens: (16, 16)
+    ctrl._update_coverage = Mock()
+
+    rim = FakeTensor(np.zeros((16, 16), dtype=np.uint8))
+    rim.arr[2:8, 2:8] = 255
+    ctrl.occluders = [rim]
+
+    sam = FakeTensor(np.zeros((16, 16), dtype=np.uint8))
+    sam.arr[10:15, 10:15] = 255
+    ctrl.sam_single[(0, 0)] = sam
+
+    # All frames ("static") erase punches through BOTH Lens rim and SAM 2 on all frames.
+    ctrl.paint_scope = "static"
+    ctrl.mask_tool = "erase"
+    ctrl.brush_px = 4.0
+    ctrl.brush_start(0, 5.0 / 16.0, 5.0 / 16.0)
+    ctrl.brush_end()
+    ctrl.brush_start(0, 12.0 / 16.0, 12.0 / 16.0)
+    ctrl.brush_end()
+
+    eff_rim = ctrl.effective_occluder(0, 0)
+    eff_sam = ctrl.sam_mask_for(0, 0)
+    assert eff_rim.arr[5, 5] == 0
+    assert eff_rim.arr[2, 2] == 255
+    assert eff_sam.arr[12, 12] == 0
+    assert ctrl.has_static_paint() is False  # erasing must NOT pretend the lens is fully painted!
+
+    # Spec carries static_unmask so SLAM & export honor All-frames erase on rim & tracked SAM.
+    ctrl.build_mask_spec()
+    assert len(spec_calls["static_unmask"]) == 1
+    assert spec_calls["static_unmask"][0][1][5, 5] == 255
+    assert spec_calls["static_unmask"][0][1][12, 12] == 255
+    # Static rim mask already subtracts static_erase.
+    assert spec_calls["static_mask"][0][1][5, 5] == 255  # 255 = valid (unmasked)
+
+    # Undo restores static_erase cleanly; clear_paint removes it too.
+    undo_stack[-1][0]()
+    assert ctrl.sam_mask_for(0, 0).arr[12, 12] == 255
+    ctrl.clear_paint()
+    assert ctrl.effective_occluder(0, 0).arr[5, 5] == 255
+
+    # This frame ("frame") erase ALSO erases Lens rim (rim is applied before frame_erase).
+    ctrl.paint_scope = "frame"
+    ctrl.frame = 1
+    ctrl.brush_start(0, 5.0 / 16.0, 5.0 / 16.0)
+    ctrl.brush_end()
+    assert ctrl.effective_occluder(0, 1).arr[5, 5] == 0
+    assert ctrl.effective_occluder(0, 2).arr[5, 5] == 255
+    spec_calls["frame_mask"].clear()
+    ctrl.build_mask_spec()
+    frame1_masks = [m for lens, frame, m in spec_calls["frame_mask"] if lens == 0 and frame == 1]
+    assert len(frame1_masks) == 1
+    assert frame1_masks[0][5, 5] == 255  # valid (erased)
+    assert frame1_masks[0][2, 2] == 0    # masked (untouched rim)
+
+
+def test_capture_timeline_close_tab_syncs_and_recovers(capture_timeline):
+    ctrl_mod = capture_timeline.controller_mod
+    dock_state = {"enabled": True, "collapsed": False, "active": "lfs.capture_timeline"}
+    ui = capture_timeline.lf.ui
+    ui.Panel = object
+    ui.PanelSpace = SimpleNamespace(VIEWPORT_OVERLAY=0)
+    ui.tr = lambda k: "Capture Timeline" if k == "capture.timeline_label" else k
+    ui.is_panel_enabled = lambda pid: dock_state["enabled"] if pid == "lfs.capture_timeline" else False
+    ui.set_panel_enabled = lambda pid, val: dock_state.__setitem__("enabled", bool(val)) if pid == "lfs.capture_timeline" else None
+    ui.is_bottom_dock_collapsed = lambda: dock_state["collapsed"]
+    ui.set_bottom_dock_collapsed = lambda val: dock_state.__setitem__("collapsed", bool(val))
+    ui.activate_bottom_dock_tab = lambda pid: dock_state.__setitem__("active", pid)
+    capture_timeline.lf.capture = SimpleNamespace(
+        CaptureRange=lambda: SimpleNamespace(
+            in_time=0.0,
+            out_time=-1.0,
+            excluded_spans=[],
+            clip_density=[],
+            clip_density_param=[],
+            is_time_kept=lambda *_a, **_k: True,
+        )
+    )
+    capture_timeline.lf.keymap = SimpleNamespace(
+        Action=SimpleNamespace(CAPTURE_TOGGLE_TIMELINE=1),
+        ToolMode=SimpleNamespace(CAPTURE=2),
+        get_trigger_description=lambda _a, _m: "T",
+    )
+
+    package = ModuleType("_capture_close_recover_test")
+    package.__path__ = [str(Path(__file__).resolve().parents[2] / "src/python/lfs_plugins")]
+    with patch.dict(sys.modules, {
+        package.__name__: package,
+        "lichtfeld": capture_timeline.lf,
+    }):
+        hud_mod = importlib.import_module(f"{package.__name__}.capture.hud_overlay")
+    hud_mod.controller_mod = ctrl_mod
+    hud_mod.lf = capture_timeline.lf
+
+    ctrl = ctrl_mod.CaptureController()
+    ctrl.capture_path = "demo_capture"
+    ctrl.source = SimpleNamespace(select_frames=lambda _r: [0, 1, 2])
+    ctrl.frame_count = 3
+    ctrl.frame_times = [0.0, 1.0, 2.0]
+    ctrl.stage = 3
+    ctrl.timeline_mode = "mask"
+    ctrl.status = {1: "done", 2: "ready", 3: "ready", 4: "ready", 5: "locked"}
+    ctrl.touch = Mock()
+    ctrl_mod.get = lambda: ctrl
+
+    panel = capture_timeline.CaptureTimelinePanel()
+
+    # Simulate clicking the close 'x' button on the Capture Timeline bottom-dock tab.
+    # C++ disables lfs.capture_timeline WITHOUT setting bottom_dock_collapsed=True.
+    dock_state["enabled"] = False
+    panel.on_visibility_changed(False)
+
+    assert ctrl.timeline_visible is False
+    assert ctrl.timeline_is_visible() is False
+    assert ctrl.touch.called
+
+    # Viewport HUD immediately shows the bottom-center recovery pill even though collapsed==False.
+    hud = hud_mod.CaptureHudOverlay()
+    colors = dict.fromkeys(("border", "primary", "text", "text_dim"), (1, 1, 1))
+    ctrl.palette = lambda: colors
+    drawn = []
+    fake_ui = SimpleNamespace(
+        get_viewport_pos=lambda: (0, 0),
+        get_viewport_size=lambda: (800, 600),
+        calc_text_size=lambda text: (len(text) * 8.0, 16.0),
+        draw_rect_rounded_filled=lambda *_a: None,
+        draw_rect_rounded=lambda *_a: None,
+        draw_text=lambda _x, _y, text, _c: drawn.append(text),
+    )
+    hud.draw(fake_ui)
+    assert any("Capture Timeline" in t and "T" in t for t in drawn)
+
+    # First press of T / toggle_timeline immediately restores the closed tab (not a no-op!).
+    ctrl._last_toggle = 0.0
+    ctrl.toggle_timeline()
+    assert dock_state["enabled"] is True
+    assert dock_state["collapsed"] is False
+    assert dock_state["active"] == "lfs.capture_timeline"
+    assert ctrl.timeline_is_visible() is True
+
+    # Closing again and clicking Stage 3 ("Mask") in Capture Rail also brings Capture Timeline back.
+    dock_state["enabled"] = False
+    panel.on_visibility_changed(False)
+    assert ctrl.timeline_is_visible() is False
+    ctrl.open_stage(3)
+    assert dock_state["enabled"] is True
+    assert dock_state["collapsed"] is False
+    assert ctrl.timeline_is_visible() is True

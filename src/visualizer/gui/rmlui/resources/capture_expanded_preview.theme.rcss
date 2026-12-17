@@ -1,4 +1,5 @@
 .capture-expanded-media { background-color: @{background}; }
+.capture-expanded-lens-badge { color: @{text}; background-color: @{alpha(surface,0.78)}; border-color: @{border}; }
 .capture-expanded-toolbar button.active { background-color: @{alpha(primary,0.35)}; border-color: @{primary}; }
 
 .capture-brush-cursor { border-color: @{primary}; }

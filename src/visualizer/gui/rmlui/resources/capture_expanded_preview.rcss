@@ -6,7 +6,8 @@
 .capture-expanded-panorama, .capture-expanded-lenses { width: 100%; height: 100%; }
 .capture-expanded-panorama { display: block; }
 .capture-expanded-lenses { display: flex; flex-direction: row; gap: 6dp; }
-.capture-expanded-lens { flex: 1 1 0; min-width: 0; overflow: hidden; }
+.capture-expanded-lens { position: relative; flex: 1 1 0; min-width: 0; overflow: hidden; }
+.capture-expanded-lens-badge { position: absolute; left: 8dp; top: 8dp; z-index: 2; pointer-events: none; padding: 1dp 6dp; border-width: 1dp; font-size: 11dp; font-weight: 600; line-height: 14dp; }
 .capture-expanded-toolbar { display: flex; flex-direction: row; align-items: center; gap: 6dp; flex-shrink: 0; }
 .capture-expanded-button {
     display: flex;

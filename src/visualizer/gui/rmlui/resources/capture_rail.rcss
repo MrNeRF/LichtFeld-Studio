@@ -5,9 +5,11 @@ body { width: 100%; height: 100%; }
 .cs-rail { display: flex; flex-direction: column; gap: 4dp; }
 .cs-spacer { flex: 1 1 0; min-width: 4dp; }
 
-.cs-rail-head { display: flex; flex-direction: row; align-items: center; height: 20dp; margin-bottom: 1dp; }
+.cs-rail-head { display: flex; flex-direction: row; align-items: center; gap: 4dp; height: 22dp; margin-bottom: 1dp; }
 .cs-rail-title { font-size: 13dp; font-weight: 600; letter-spacing: 0.3dp; }
 .cs-rail-flow { font-size: 10dp; white-space: nowrap; }
+.cs-rail-timeline-btn { display: flex; align-items: center; justify-content: center; flex: 0 0 22dp; width: 22dp; height: 20dp; padding: 0; }
+.cs-rail-timeline-btn img { width: 13dp; height: 13dp; pointer-events: none; }
 
 .cs-card { display: flex; flex-direction: column; border-width: 1dp; padding: 0; transition: border-color 0.16s quadratic-out, background-color 0.16s quadratic-out; }
 .cs-card.is-locked .cs-card-head { cursor: default; }

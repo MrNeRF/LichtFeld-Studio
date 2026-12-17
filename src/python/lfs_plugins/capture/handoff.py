@@ -607,26 +607,56 @@ class SlamHandoffMixin:
         e, t = cam.eye, cam.target
         return math.degrees(math.atan2(e[0] - t[0], e[2] - t[2]))
 
+    def timeline_is_visible(self) -> bool:
+        if not self.timeline_visible:
+            return False
+        is_enabled = getattr(lf.ui, "is_panel_enabled", None)
+        if callable(is_enabled):
+            try:
+                if not is_enabled("lfs.capture_timeline"):
+                    return False
+            except Exception:
+                pass
+        is_collapsed = getattr(lf.ui, "is_bottom_dock_collapsed", None)
+        if callable(is_collapsed):
+            try:
+                if is_collapsed():
+                    return False
+            except Exception:
+                pass
+        return True
+
     def _sync_timeline_dock(self, force: bool = False) -> None:
         if not force and self._applied_timeline == self.timeline_visible:
             return
         self._applied_timeline = self.timeline_visible
         try:
             if self.timeline_visible:
-                lf.ui.set_panel_enabled("lfs.capture_timeline", True)
-                lf.ui.set_bottom_dock_collapsed(False)
-                lf.ui.activate_bottom_dock_tab("lfs.capture_timeline")
+                if hasattr(lf.ui, "set_panel_enabled"):
+                    lf.ui.set_panel_enabled("lfs.capture_timeline", True)
+                if hasattr(lf.ui, "set_bottom_dock_collapsed"):
+                    lf.ui.set_bottom_dock_collapsed(False)
+                if hasattr(lf.ui, "activate_bottom_dock_tab"):
+                    lf.ui.activate_bottom_dock_tab("lfs.capture_timeline")
             else:
-                lf.ui.set_bottom_dock_collapsed(True)
+                if hasattr(lf.ui, "set_bottom_dock_collapsed"):
+                    lf.ui.set_bottom_dock_collapsed(True)
         except Exception as error:
             self.error = lf.ui.tr("capture.err_timeline_dock").format(error=error)
+
+    def show_timeline(self) -> None:
+        self.timeline_visible = True
+        if self.timeline_mode == "match" and self.slam_phase == "done":
+            self.set_timeline_mode("range")
+        self._sync_timeline_dock(force=True)
+        self.touch()
 
     def toggle_timeline(self) -> None:
         now = time.monotonic()
         if now - self._last_toggle < 0.2:
             return
         self._last_toggle = now
-        self.timeline_visible = not self.timeline_visible
+        self.timeline_visible = not self.timeline_is_visible()
         if self.timeline_visible and self.timeline_mode == "match" and self.slam_phase == "done":
             self.set_timeline_mode("range")
         self._sync_timeline_dock(force=True)

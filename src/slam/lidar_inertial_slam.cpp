@@ -2195,8 +2195,9 @@ namespace lfs::slam {
                     }
                     if (rgb_ptr)
                         core::free_image(rgb_ptr);
-                } catch (...) {
-                    // Fall back to already-decoded low-res preview if the staged JPEG is unavailable.
+                } catch (const std::exception& e) {
+                    LOG_DEBUG("LiDAR colorize: staged preview '{}' unavailable ({}); falling back to low-res preview",
+                              cf.staged_jpg_path.string(), e.what());
                 }
                 return hi;
             };
