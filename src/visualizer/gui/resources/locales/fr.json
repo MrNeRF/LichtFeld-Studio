@@ -4557,6 +4557,7 @@
     "err_rig_duplicate": "La caméra « {} » correspond à plusieurs vidéos.",
     "err_rig_match": "La caméra « {} » ne désigne pas une vidéo unique. Utilisez le nom du fichier, avec ou sans extension, comme nom de caméra.",
     "err_rig_source": "Ce rig nécessite des vidéos distinctes à caméra unique.",
+    "err_rig_source_changed": "Un des fichiers d’objectif Insta360 a changé ou est manquant. Rouvrez l’enregistrement avant de l’exporter.",
     "err_panorama_source": "Le SLAM équirectangulaire utilise une seule vidéo panoramique sans calibration externe.",
     "err_panorama_density": "Le SLAM panoramique ne prend pas en charge cette densité d’images.",
     "err_panorama_timeline": "Impossible de lire des horodatages fiables pour les images de ce panorama.",

@@ -553,7 +553,7 @@ namespace lfs::slam {
             if (primary.empty() || !core::native_fs::is_regular_file(path) || has_insta_trailer(path) ||
                 !has_insta_trailer(primary))
                 continue;
-            if (isSupportedSplitInsv(readInsvMetadata(primary, {.stop = stop}))) {
+            if (isSupportedSplitInsv(readInsvMetadata(primary, {.stop = stop, .maker_only = true}))) {
                 path = primary;
                 changed = true;
             }
@@ -661,7 +661,7 @@ namespace lfs::slam {
         const std::function<RecordingMetadata(const std::filesystem::path&)>& read_clip) {
         using nlohmann::json;
         cameraVendorName(vendor);
-        const auto videos = resolveRecordingVideoPaths(requested_videos, vendor, stop);
+        const auto videos = read_clip ? requested_videos : resolveRecordingVideoPaths(requested_videos, vendor, stop);
         if (videos.empty())
             throw std::invalid_argument("Choose at least one video file");
         const auto read = [&](const std::filesystem::path& path) {

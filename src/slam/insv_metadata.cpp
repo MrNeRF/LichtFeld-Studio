@@ -660,6 +660,8 @@ namespace lfs::slam {
                                          options.max_record_bytes);
             result.maker = parse_maker(payload);
         }
+        if (options.maker_only)
+            return result;
         for (const auto entry : entries) {
             check_stop(options.stop);
             InsvRecordDescriptor descriptor;

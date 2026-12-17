@@ -704,6 +704,7 @@ namespace lfs::slam {
             size_t start_frame = 0;
             size_t frame_count = 0;
             double fps = 30.0;
+            std::array<std::filesystem::path, 2> track_paths;
             std::array<int, 2> stream_indices{0, 1};
             std::array<int, 2> track_width{0, 0};
             std::array<int, 2> track_height{0, 0};
@@ -748,7 +749,7 @@ namespace lfs::slam {
             }
             for (unsigned lens = 0; lens < 2; ++lens) {
                 const auto& track = entry.metadata->report.at("video_tracks").at(lens);
-                reader.cameras[lens].path = recordingTrackPath(track, entry.path);
+                reader.cameras[lens].path = entry.track_paths[lens];
                 if (const auto offset = track.find("source_to_rig_offset_ns"); offset != track.end())
                     reader.cameras[lens].source_to_rig_offset_ns = offset->get<int64_t>();
                 reader.cameras[lens].video_stream_index = entry.stream_indices[lens];
@@ -852,6 +853,7 @@ namespace lfs::slam {
                 entry.start_frame = total_frames;
                 entry.metadata = std::move(clip_meta);
                 for (unsigned lens = 0; lens < 2; ++lens) {
+                    entry.track_paths[lens] = recordingTrackPath(tracks[lens], entry.path);
                     entry.stream_indices[lens] = tracks[lens].at("stream_index").get<int>();
                     entry.track_width[lens] = tracks[lens].value("width", 0);
                     entry.track_height[lens] = tracks[lens].value("height", 0);
@@ -2138,8 +2140,7 @@ namespace lfs::slam {
                         pair[lens].source_video_index = frame.source_video_index;
                         pair[lens].source_frame_index = frame.source_frame_index;
                         pair[lens].source_video_path = frame.source_video_index < clip_entries.size()
-                                                           ? recordingTrackPath(clip_entries[frame.source_video_index].metadata->report.at("video_tracks").at(lens),
-                                                                                frame.source_video_path)
+                                                           ? clip_entries[frame.source_video_index].track_paths[lens]
                                                            : frame.source_video_path;
                         pair[lens].source_local_timestamp = frame.source_local_timestamp;
                         pair[lens].source_image_width = body.source_width[lens];

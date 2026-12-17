@@ -216,6 +216,11 @@ namespace lfs::slam {
             std::string telemetry_json;
         };
         std::map<std::filesystem::path, std::shared_ptr<const VideoProbe>> video_probes;
+        struct SplitVideoTracks {
+            std::array<std::filesystem::path, 2> paths;
+            std::array<std::optional<VideoStamp>, 2> stamps;
+        };
+        std::map<std::filesystem::path, SplitVideoTracks> split_video_tracks;
 
         static std::optional<VideoStamp> videoStamp(const std::filesystem::path& input) {
             std::error_code error;
@@ -341,6 +346,17 @@ namespace lfs::slam {
                 const auto fsz = lfs::core::native_fs::file_size(active_video_paths[ci], sz_ec);
                 if (!sz_ec)
                     clip.size_bytes = static_cast<uint64_t>(fsz);
+                if (const auto probe = probed_by_path.find(clip.path); probe != probed_by_path.end()) {
+                    const auto& tracks = probe->second->metadata.report.at("video_tracks");
+                    if (tracks.size() == 2 && tracks[1].contains("source_path")) {
+                        const auto companion_stamp = probe->second->companion_stamp;
+                        split_video_tracks.emplace(clip.path, SplitVideoTracks{
+                                                                  {recordingTrackPath(tracks[0], clip.path), recordingTrackPath(tracks[1], clip.path)},
+                                                                  {probe->second->stamp, companion_stamp}});
+                        if (companion_stamp)
+                            clip.size_bytes += companion_stamp->bytes;
+                    }
+                }
                 total_bytes += clip.size_bytes;
 
                 double clip_dur = tl.duration;
@@ -1047,14 +1063,15 @@ namespace lfs::slam {
         const std::function<void(size_t, size_t)>& progress,
         const std::function<bool()>& cancel) const {
         const auto selected = selectFrames(range);
-        core::native_fs::create_directories(output_dir);
         CaptureExportResult res;
         res.output_dir = output_dir;
 
         const size_t nlenses = std::max<size_t>(1, lensCount());
         const auto& times = frameTimes(0);
-        if (times.empty())
+        if (times.empty()) {
+            core::native_fs::create_directories(output_dir);
             return res;
+        }
 
         const size_t total = selected.size() * nlenses;
         size_t done = 0;
@@ -1065,6 +1082,23 @@ namespace lfs::slam {
             std::vector<std::vector<size_t>> by_clip(impl_->clips.size());
             for (const size_t fi : selected)
                 by_clip[clipIndexForFrame(fi)].push_back(fi);
+
+            // Validate every selected split recording before creating any output.
+            for (size_t ci = 0; ci < impl_->clips.size(); ++ci) {
+                if (cancel && cancel())
+                    return res;
+                if (by_clip[ci].empty())
+                    continue;
+                const auto split = impl_->split_video_tracks.find(impl_->clips[ci].path);
+                if (split == impl_->split_video_tracks.end())
+                    continue;
+                for (size_t lens = 0; lens < split->second.paths.size(); ++lens) {
+                    const auto stamp = Impl::videoStamp(split->second.paths[lens]);
+                    if (!stamp || stamp != split->second.stamps[lens])
+                        throw std::runtime_error(LOC("capture.err_rig_source_changed"));
+                }
+            }
+            core::native_fs::create_directories(output_dir);
 
             for (size_t ci = 0; ci < impl_->clips.size(); ++ci) {
                 if (by_clip[ci].empty() || (cancel && cancel()))
@@ -1107,10 +1141,8 @@ namespace lfs::slam {
                         if (progress)
                             progress(done, total);
                     };
-                    const auto probe = impl_->video_probes.find(clip.path);
-                    const auto video_path = probe == impl_->video_probes.end()
-                                                ? clip.path
-                                                : recordingTrackPath(probe->second->metadata.report.at("video_tracks").at(l), clip.path);
+                    const auto split = impl_->split_video_tracks.find(clip.path);
+                    const auto& video_path = split == impl_->split_video_tracks.end() ? clip.path : split->second.paths.at(l);
                     extractNativeVideoFrames(
                         video_path, stream_opt, VideoColorMatrix::SoftwareDefault, std::move(reqs),
                         [&](uint64_t fid, const core::Tensor& rgb) {
@@ -1130,6 +1162,7 @@ namespace lfs::slam {
             return res;
         }
 
+        core::native_fs::create_directories(output_dir);
         const bool want_png = (format == "png" || format == "PNG");
         for (const size_t fi : selected) {
             if (cancel && cancel())

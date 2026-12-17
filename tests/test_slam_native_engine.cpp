@@ -11087,8 +11087,11 @@ namespace {
         appendProtoVarint(out, value);
     }
 
-    void writeMinimalInsvTrailer(const std::filesystem::path& path, const std::vector<uint8_t>& maker_pb) {
-        std::vector<uint8_t> buf = maker_pb;
+    void writeMinimalInsvTrailer(const std::filesystem::path& path, const std::vector<uint8_t>& maker_pb,
+                                 const bool legacy = false, const size_t extra_prefix = 0,
+                                 const uint32_t extra_record_size = 0) {
+        std::vector<uint8_t> buf(extra_prefix, 0);
+        buf.insert(buf.end(), maker_pb.begin(), maker_pb.end());
         auto push_u16 = [&](uint16_t v) {
             buf.push_back(uint8_t(v & 0xffu));
             buf.push_back(uint8_t((v >> 8) & 0xffu));
@@ -11098,17 +11101,23 @@ namespace {
                 buf.push_back(uint8_t((v >> s) & 0xffu));
         };
         // Directory: single 0x101 (MakerMetadataProtobuf) entry at offset 0.
-        push_u16(0x0101u);
-        push_u32(static_cast<uint32_t>(maker_pb.size()));
-        push_u32(0u);
+        if (!legacy) {
+            push_u16(0x0101u);
+            push_u32(static_cast<uint32_t>(maker_pb.size()));
+            push_u32(0u);
+        }
         // 78-byte terminal footer.
-        const uint32_t dir_len = 10u;
-        const uint32_t trailer_len = static_cast<uint32_t>(maker_pb.size()) + dir_len + 78u;
+        const uint32_t dir_len = legacy ? static_cast<uint32_t>(maker_pb.size()) + extra_record_size : 10u;
+        const uint32_t trailer_len = static_cast<uint32_t>(buf.size()) + 78u;
         std::array<uint8_t, 78> footer{};
         auto put_u32 = [&](size_t off, uint32_t v) {
             for (unsigned i = 0; i < 4; ++i)
                 footer[off + i] = uint8_t((v >> (8 * i)) & 0xffu);
         };
+        if (legacy) {
+            footer[0] = 1u;
+            footer[1] = 1u;
+        }
         put_u32(2, dir_len);
         put_u32(38, trailer_len);
         put_u32(42, 3u);
@@ -11163,6 +11172,39 @@ namespace {
         return opts;
     }
 } // namespace
+
+TEST(MultiBodyDualFisheye, LegacyInsvTrailerValidatesDescriptorBounds) {
+    const auto dir = lfs::core::native_fs::temp_directory_path() /
+                     ("lfs_insv_legacy_test_" + lfs::core::generate_uuid_v4().to_string());
+    lfs::core::native_fs::create_directories(dir);
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() {
+            std::error_code ec;
+            lfs::core::native_fs::remove_all(dir, ec);
+        }
+    } cleanup{dir};
+
+    std::vector<uint8_t> maker;
+    appendProtoString(maker, 2, "Insta360 ONE X2");
+    const auto valid = dir / "legacy.insv";
+    const auto truncated = dir / "truncated.insv";
+    const auto oversized = dir / "oversized.insv";
+    writeMinimalInsvTrailer(valid, maker, true);
+    writeMinimalInsvTrailer(truncated, maker, true, 1);
+    writeMinimalInsvTrailer(oversized, maker, true, 0, 1);
+
+    const auto parsed = readInsvMetadata(valid);
+    ASSERT_TRUE(parsed.maker);
+    EXPECT_EQ(parsed.maker->camera_type, "Insta360 ONE X2");
+    EXPECT_EQ(parsed.records.size(), 1u);
+    const auto identity = readInsvMetadata(valid, {.maker_only = true});
+    ASSERT_TRUE(identity.maker);
+    EXPECT_EQ(identity.maker->camera_type, parsed.maker->camera_type);
+    EXPECT_TRUE(identity.records.empty());
+    EXPECT_THROW(readInsvMetadata(truncated), std::runtime_error);
+    EXPECT_THROW(readInsvMetadata(oversized), std::runtime_error);
+}
 
 TEST(MultiBodyDualFisheye, InsvBodyFingerprintSeparatesBodiesAndHidesSerial) {
     const auto tmp_dir =

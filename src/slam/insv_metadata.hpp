@@ -23,6 +23,7 @@ namespace lfs::slam {
         uint64_t max_directory_bytes = 4ull * 1024ull * 1024ull;
         uint64_t max_record_bytes = 256ull * 1024ull * 1024ull;
         std::stop_token stop{};
+        bool maker_only = false;
     };
 
     struct InsvRawProtobufField {

@@ -8,7 +8,7 @@ Choose a `lichtfeld-rig-v1` JSON with two `cameras` entries in the order shown i
 
 This workflow accepts one unprojected video with unrotated frames. Videos already stitched into a panorama and files with rectangular lens views require a different source layout.
 
-## Insta360 360� recordings split across two files
+## Insta360 360 recordings split across two files
 
 For compatible ONE X, ONE X2 and X3 recordings with an original version 3 trailer, keep the matching `VID_…_00_….insv` and `VID_…_10_….insv` files in the same folder and open either file in Capture. Selecting both opens one clip. Capture checks both streams and opens compatible pairs as one recording. The native source images for each lens come from its own file.
 
