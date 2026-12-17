@@ -3929,7 +3929,8 @@ namespace lfs::slam {
     Session::InMemoryDatasetResult Session::buildInMemoryDataset(
         const std::filesystem::path& image_cache_dir,
         const size_t max_points,
-        const DatasetFrameSelectionOptions& frame_selection) const {
+        const DatasetFrameSelectionOptions& frame_selection,
+        const DatasetExportProgress& progress) const {
         const auto state = snapshot();
         if (!state)
             throw std::runtime_error("No SLAM snapshot available for in-memory handoff");
@@ -3941,7 +3942,7 @@ namespace lfs::slam {
             cache_copy = impl_->sharpness_cache;
         }
         auto built = buildLoadedSceneFromSnapshot(*state, image_cache_dir, prune_opts, frame_selection,
-                                                  frame_selection.enabled ? &cache_copy : nullptr);
+                                                  frame_selection.enabled ? &cache_copy : nullptr, progress);
         if (frame_selection.enabled && !cache_copy.empty()) {
             std::lock_guard lock(impl_->sharpness_cache_mutex);
             for (const auto& [k, v] : cache_copy)

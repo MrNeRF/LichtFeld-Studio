@@ -100,7 +100,11 @@ body { width: 100%; height: 100%; }
 .cs-step-name { font-size: 11.5dp; white-space: nowrap; }
 .cs-step-v { font-size: 10.5dp; white-space: nowrap; }
 .cs-step-progress { display: block; width: 100%; height: 3dp; margin: 0 0 2dp 0; }
-.cs-dataset-export-activity { display: flex; align-items: center; gap: 6dp; }
+.cs-dataset-export-progress { display: flex; flex-direction: column; gap: 4dp; }
+.cs-dataset-export-activity { display: flex; align-items: center; gap: 6dp; min-width: 0; }
+.cs-dataset-export-label { flex: 1 1 auto; min-width: 0; }
+.cs-dataset-export-pct { flex-shrink: 0; }
+.cs-export-progress { height: 5dp; margin: 0; }
 .cs-dataset-export-ring { display: block; width: 12dp; height: 12dp; flex-shrink: 0; }
 .cs-dataset-export-ring.is-exporting { animation: cs-dataset-export-turn 0.9s linear infinite; }
 .cs-dataset-export-ring > progress { width: 100%; height: 100%; fill-image: ../icon/gallery-progress-ring.png; }

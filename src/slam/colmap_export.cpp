@@ -2365,6 +2365,7 @@ namespace lfs::slam {
             });
             writer.finish();
             writer.rethrowIfError();
+            report(DatasetExportPhase::Images, materialized, images.size());
         }
 
         // Filter out any unmaterialized frames (e.g., corrupted EOF video packet) and renumber ids cleanly.
@@ -2538,8 +2539,13 @@ namespace lfs::slam {
                 }
             }
         }
+        if (report_masks)
+            report(DatasetExportPhase::Masks, images.size(), images.size());
 
-        report(DatasetExportPhase::Preparing);
+        if (!undistortion.empty())
+            undistortExportedDataset(images_dir, masks_dir, images, undistortion, cameras, options.progress);
+
+        report(DatasetExportPhase::Writing);
         std::vector<ColmapPoint3D> exported_points;
         const bool use_depth = state.depth_points.is_valid() && state.depth_points.ndim() == 2 &&
                                state.depth_points.shape()[1] == 3 && state.depth_points.shape()[0] >= 1000;
@@ -2969,10 +2975,6 @@ namespace lfs::slam {
             }
         }
 
-        if (!undistortion.empty())
-            undistortExportedDataset(images_dir, masks_dir, images, undistortion, cameras, options.progress);
-
-        report(DatasetExportPhase::Writing);
         std::vector<io::ColmapBinaryImageRecord> image_records;
         image_records.reserve(images.size());
         for (const auto& img : images) {
@@ -3340,8 +3342,14 @@ namespace lfs::slam {
         const std::filesystem::path& image_cache_dir,
         const PointCloudPruneOptions& prune_options,
         const DatasetFrameSelectionOptions& frame_selection,
-        std::unordered_map<uint32_t, float>* sharpness_cache) {
+        std::unordered_map<uint32_t, float>* sharpness_cache,
+        const DatasetExportProgress& progress) {
         const auto began = std::chrono::steady_clock::now();
+        const auto report = [&](DatasetExportPhase phase, size_t done = 0, size_t total = 0) {
+            if (progress)
+                progress(phase, done, total);
+        };
+        report(DatasetExportPhase::Preparing);
         const auto file_exists = [](const std::filesystem::path& p) {
             if (p.empty())
                 return false;
@@ -3638,6 +3646,8 @@ namespace lfs::slam {
         std::vector<int> resolved_widths(images.size(), 0);
         std::vector<int> resolved_heights(images.size(), 0);
         std::map<std::pair<std::string, int>, VideoExtractGroup> video_extract_groups;
+        size_t materialized = 0;
+        report(DatasetExportPhase::Images, 0, images.size());
 
         for (size_t i = 0; i < images.size(); ++i) {
             const auto& img = images[i];
@@ -3656,6 +3666,7 @@ namespace lfs::slam {
                     rotateImageFileClockwise(img.source_image_path, dest, img.rotate_cw_turns);
                     resolved_image_paths[i] = dest;
                 }
+                report(DatasetExportPhase::Images, ++materialized, images.size());
                 continue;
             }
 
@@ -3693,6 +3704,7 @@ namespace lfs::slam {
                     resolved_widths[i] = (img.rotate_cw_turns % 2 != 0) ? staged_h : staged_w;
                     resolved_heights[i] = (img.rotate_cw_turns % 2 != 0) ? staged_w : staged_h;
                 }
+                report(DatasetExportPhase::Images, ++materialized, images.size());
             } else if (sample_have_video) {
                 const auto group_key = std::make_pair(core::path_to_utf8(img.source_video_path), img.video_stream_index);
                 auto& group = video_extract_groups[group_key];
@@ -3716,6 +3728,7 @@ namespace lfs::slam {
                 (void)group_key;
                 group_list.push_back(&group);
             }
+            std::mutex progress_mutex;
             runParallelExtractJobs(group_list.size(), 3, [&](const size_t gi, const std::stop_token stop) {
                 const auto& group = *group_list[gi];
                 std::vector<NativeFrameRequest> reqs;
@@ -3741,11 +3754,15 @@ namespace lfs::slam {
                         resolved_heights[idx] = static_cast<int>(oriented.shape()[0]);
                         resolved_widths[idx] = static_cast<int>(oriented.shape()[1]);
                         writer.push(dest, oriented);
+                        std::lock_guard lock(progress_mutex);
+                        ++materialized;
+                        report(DatasetExportPhase::Images, materialized, images.size());
                     },
                     stop, state.packed_fisheye.has_value());
             });
             writer.finish();
             writer.rethrowIfError();
+            report(DatasetExportPhase::Images, materialized, images.size());
         }
 
         std::vector<std::shared_ptr<core::Camera>> out_cameras;
@@ -3754,6 +3771,12 @@ namespace lfs::slam {
         glm::dvec3 cam_min(std::numeric_limits<double>::infinity());
         glm::dvec3 cam_max(-std::numeric_limits<double>::infinity());
         std::unordered_map<MaskCacheKey, std::filesystem::path, MaskCacheKeyHash> mask_cache;
+        const bool report_masks = progress && std::any_of(images.begin(), images.end(), [](const ColmapImage& img) {
+                                      return !img.source_mask_path.empty() || img.valid_mask.is_valid() ||
+                                             img.secondary_valid_mask.is_valid();
+                                  });
+        if (report_masks)
+            report(DatasetExportPhase::Masks, 0, images.size());
 
         for (size_t i = 0; i < images.size(); ++i) {
             const auto& img = images[i];
@@ -3919,12 +3942,17 @@ namespace lfs::slam {
                 static_cast<int>(out_cameras.size()),
                 static_cast<int>(img.camera_id));
             out_cameras.push_back(std::move(cam_obj));
+            if (report_masks)
+                report(DatasetExportPhase::Masks, i + 1, images.size());
         }
+        if (report_masks)
+            report(DatasetExportPhase::Masks, images.size(), images.size());
 
         if (out_cameras.size() < 2) {
             throw std::runtime_error(
                 "In-memory SLAM handoff requires at least 2 persisted keyframe images; use disk COLMAP export instead");
         }
+        report(DatasetExportPhase::Writing);
         cam_centroid /= double(out_cameras.size());
         const double cam_span = (out_cameras.size() >= 2 && vectorFinite(cam_min) && vectorFinite(cam_max))
                                     ? glm::length(cam_max - cam_min)

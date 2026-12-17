@@ -241,6 +241,7 @@ class CaptureRailPanel(Panel):
         b("proposal_text", self._proposal_text)
         b("handoff_busy", lambda: st().handoff_phase in ("exporting", "loading", "settling"))
         b("handoff_progress", self._handoff_progress)
+        b("handoff_progress_pct", self._handoff_progress_pct)
         b("export_in_progress", lambda: st().handoff_phase == "exporting")
         b("dataset_exporting", lambda: st().dataset_export_only and st().handoff_phase == "exporting")
         model.bind("dataset_export_format", lambda: st().dataset_export_format,
@@ -906,11 +907,13 @@ class CaptureRailPanel(Panel):
             return str(s.snap.get("state") or "Running")
         return ""
 
-    @staticmethod
-    def _sum5() -> str:
+    @classmethod
+    def _sum5(cls) -> str:
         s = controller_mod.get()
         if s.dataset_export_only and s.handoff_phase == "exporting":
-            return lf.ui.tr("capture.dataset_exporting")
+            label = lf.ui.tr("capture.dataset_exporting")
+            pct = cls._handoff_progress_pct()
+            return f"{label} · {pct}" if pct else label
         if s.handoff_phase == "handed_off":
             return "Training tab active"
         if s.handoff_phase in ("exporting", "loading", "settling"):
@@ -980,15 +983,72 @@ class CaptureRailPanel(Panel):
         return f"Proposed: {prop:,} / {tot:,} {unit}{suffix}"
 
     @staticmethod
-    def _handoff_progress() -> str:
+    def _export_phase_fraction(phase: int, completed: int, total: int, *, undistort: bool = False) -> float:
+        sub = min(1.0, max(0.0, float(completed) / float(total))) if total > 0 else 0.0
+        if undistort:
+            ranges = (
+                (0.02, 0.04),  # 0: preparing
+                (0.04, 0.56),  # 1: images
+                (0.56, 0.66),  # 2: masks
+                (0.66, 0.90),  # 3: undistort
+                (0.94, 0.98),  # 4: writing sparse model
+            )
+        else:
+            ranges = (
+                (0.02, 0.04),  # 0: preparing
+                (0.04, 0.78),  # 1: images
+                (0.78, 0.90),  # 2: masks
+                (0.90, 0.94),  # 3: undistort (unused when off)
+                (0.94, 0.98),  # 4: writing sparse model
+            )
+        if 0 <= phase < len(ranges):
+            lo, hi = ranges[phase]
+            return lo + (hi - lo) * sub
+        return 0.02
+
+    @classmethod
+    def _handoff_progress_value(cls) -> float:
         s = controller_mod.get()
-        return {"loading": "0.70", "settling": "0.90"}.get(s.handoff_phase, "0")
+        phase_name = getattr(s, "handoff_phase", "")
+        shown = getattr(s, "_shown_export_progress", None)
+        if phase_name == "exporting":
+            p, done, total = shown or (0, 0, 0)
+            undistort = bool(getattr(s, "_export_has_undistort", getattr(s, "dataset_export_undistort", False)))
+            frac = cls._export_phase_fraction(int(p), int(done), int(total), undistort=undistort)
+            if not getattr(s, "dataset_export_only", True):
+                return frac * 0.70
+            return frac
+        if phase_name == "loading":
+            if shown is not None:
+                p, done, total = shown
+                frac = cls._export_phase_fraction(int(p), int(done), int(total), undistort=False)
+                return frac * 0.88
+            return 0.75
+        if phase_name == "settling":
+            return 0.92
+        return 0.0
+
+    @classmethod
+    def _handoff_progress(cls) -> str:
+        val = cls._handoff_progress_value()
+        return "0" if val <= 0.0 else f"{min(1.0, max(0.0, val)):.3f}"
+
+    @classmethod
+    def _handoff_progress_pct(cls) -> str:
+        s = controller_mod.get()
+        if getattr(s, "handoff_phase", "") not in ("exporting", "loading", "settling"):
+            return ""
+        val = cls._handoff_progress_value()
+        return f"{int(round(min(1.0, max(0.0, val)) * 100))}%"
 
     @staticmethod
     def _handoff_text() -> str:
         s = controller_mod.get()
-        if s.handoff_phase == "exporting":
-            phase, completed, total = getattr(s, "_shown_export_progress", None) or (0, 0, 0)
+        shown = getattr(s, "_shown_export_progress", None)
+        if s.handoff_phase == "exporting" or (s.handoff_phase == "loading" and shown is not None):
+            phase, completed, total = shown or (0, 0, 0)
+            if s.handoff_phase == "loading" and phase == 4:
+                return "Loading dataset & enabling Mask Mode…"
             phases = (
                 "runtime.export_preparing_data",
                 "capture.dataset_exporting",
