@@ -221,7 +221,8 @@ namespace lfs::training {
     } // namespace
 
     bool training_depth_priors_enabled(const lfs::core::param::OptimizationParameters& opt) {
-        return opt.use_depth_loss && opt.depth_loss_weight > 0.0f;
+        return opt.use_depth_loss &&
+               (opt.depth_loss_weight > 0.0f || (opt.use_lidar_priors && opt.lidar_depth_weight > 0.0f));
     }
 
     bool training_depth_auto_generate_enabled(const lfs::core::param::OptimizationParameters& opt) {

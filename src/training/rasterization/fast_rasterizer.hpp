@@ -274,7 +274,8 @@ namespace lfs::training {
         bool render_depth = true,
         float dilation_scale = 1.0f,
         bool update_screen_share = true,
-        const GsplatTemporalSample* temporal = nullptr);
+        const GsplatTemporalSample* temporal = nullptr,
+        bool surface_depth = false);
 
     // Backward pass with optional extra alpha gradient for masked training
     void fast_rasterize_backward(
@@ -327,10 +328,12 @@ namespace lfs::training {
         bool mip_filter = false,
         const lfs::core::Tensor& bg_image = {},
         bool render_normal = false,
-        float dilation_scale = 1.0f) {
+        float dilation_scale = 1.0f,
+        bool surface_depth = false) {
         auto result = fast_rasterize_forward(
             viewpoint_camera, gaussian_model, bg_color, 0, 0, 0, 0, mip_filter,
-            bg_image, render_normal, /*render_depth=*/true, dilation_scale, /*update_screen_share=*/false);
+            bg_image, render_normal, /*render_depth=*/true, dilation_scale, /*update_screen_share=*/false,
+            nullptr, surface_depth);
         if (!result) {
             throw lfs::Exception(std::move(result.error()));
         }
@@ -358,7 +361,8 @@ namespace lfs::training {
         bool mip_filter = false,
         const lfs::core::Tensor& bg_image = {},
         bool render_normal = false,
-        float dilation_scale = 1.0f) {
+        float dilation_scale = 1.0f,
+        bool surface_depth = false) {
         return fast_rasterize(
             const_cast<lfs::core::Camera&>(viewpoint_camera),
             gaussian_model,
@@ -366,7 +370,8 @@ namespace lfs::training {
             mip_filter,
             bg_image,
             render_normal,
-            dilation_scale);
+            dilation_scale,
+            surface_depth);
     }
 
     inline RenderOutput fast_rasterize(

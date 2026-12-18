@@ -696,3 +696,114 @@ TEST_F(RoiWeightedLossTest, NormalLossAndPriorDepthRespectContinuousConfidence) 
     EXPECT_NEAR(g_hi / g_lo, 4.0f, 1.0e-4f);
     EXPECT_GT(g_hi, 1.25f * g_full);
 }
+
+TEST_F(RoiWeightedLossTest, MetricHuberDepthLossFlatWallDeadbandOutlierMonoAndPairwise) {
+    using namespace lfs::training::kernels;
+    constexpr int height = 16;
+    constexpr int width = 16;
+    const size_t pixels = static_cast<size_t>(height) * width;
+    const auto alpha = Tensor::full({size_t{height}, size_t{width}}, 0.8f, Device::CUDA);
+    const auto target = Tensor::full({size_t{height}, size_t{width}}, 3.0f, Device::CUDA);
+
+    auto run_metric = [&](const Tensor& depth_accum, const float weight, const MetricDepthLossOptions& opts,
+                          const Tensor& conf = Tensor{}, const DepthRayGrid* ray = nullptr) {
+        DepthResult out{
+            .loss = Tensor::empty({size_t{1}}, Device::CUDA),
+            .grad_depth = Tensor::empty(depth_accum.shape(), Device::CUDA),
+            .grad_alpha = Tensor::empty(alpha.shape(), Device::CUDA)};
+        auto p = Tensor::empty({depth_loss_partial_count(pixels)}, Device::CUDA);
+        launch_metric_depth_loss(
+            depth_accum.ptr<float>(), alpha.ptr<float>(), target.ptr<float>(),
+            out.grad_depth.ptr<float>(), out.grad_alpha.ptr<float>(), out.loss.ptr<float>(),
+            p.ptr<float>(), width, height, weight, opts, depth_accum.stream(), nullptr, ray,
+            conf.is_valid() ? conf.ptr<float>() : nullptr);
+        return out;
+    };
+
+    MetricDepthLossOptions opts{};
+    // 1. Flat wall at Z = 3.0m rendered at 3.10m (+10cm):
+    // sigma(3.0) = 0.02 + 0.015*3.0 = 0.065m; r_db = 0.08m; x = 0.08/0.065 = 1.23077 <= 1.345.
+    const auto depth_10cm = Tensor::full({size_t{height}, size_t{width}}, 3.10f * 0.8f, Device::CUDA);
+    const auto res_10cm = run_metric(depth_10cm, 1.0f, opts);
+    const float sigma_lidar = 0.02f + 0.015f * 3.0f;
+    const float x_10cm = 0.08f / sigma_lidar;
+    const float expected_loss_10cm = 0.5f * x_10cm * x_10cm;
+    const float expected_gd_10cm = (x_10cm / sigma_lidar) / (static_cast<float>(pixels) * 0.8f);
+    EXPECT_NEAR(res_10cm.loss.item<float>(), expected_loss_10cm, 1e-5f);
+    EXPECT_NEAR(res_10cm.grad_depth.mean().item<float>(), expected_gd_10cm, 1e-6f);
+    EXPECT_NEAR(res_10cm.grad_alpha.mean().item<float>(), -expected_gd_10cm * 3.10f, 1e-5f);
+
+    // 2. Inside +/-2cm deadband (3.015m): exact zero loss and zero gradients.
+    const auto depth_dead = Tensor::full({size_t{height}, size_t{width}}, 3.015f * 0.8f, Device::CUDA);
+    const auto res_dead = run_metric(depth_dead, 1.0f, opts);
+    EXPECT_EQ(res_dead.loss.item<float>(), 0.0f);
+    EXPECT_EQ(res_dead.grad_depth.abs().max().item<float>(), 0.0f);
+    EXPECT_EQ(res_dead.grad_alpha.abs().max().item<float>(), 0.0f);
+
+    // 3. Outlier at 3.50m (x > huber_k = 1.345): Huber clamps gradient to k / (sigma * N * alpha).
+    const auto depth_out = Tensor::full({size_t{height}, size_t{width}}, 3.50f * 0.8f, Device::CUDA);
+    const auto res_out = run_metric(depth_out, 1.0f, opts);
+    const float x_out = 0.48f / sigma_lidar;
+    const float expected_loss_out = opts.huber_k * (x_out - 0.5f * opts.huber_k);
+    const float expected_gd_out = (opts.huber_k / sigma_lidar) / (static_cast<float>(pixels) * 0.8f);
+    EXPECT_NEAR(res_out.loss.item<float>(), expected_loss_out, 1e-4f);
+    EXPECT_NEAR(res_out.grad_depth.mean().item<float>(), expected_gd_out, 1e-6f);
+
+    // 4. Mono-only confidence c = 0.25 (< 0.99): uses sigma_mono(3.0) = 0.20m AND preserves 0.25 weight!
+    const auto conf_mono = Tensor::full({size_t{height}, size_t{width}}, 0.25f, Device::CUDA);
+    const auto res_mono = run_metric(depth_10cm, 1.0f, opts, conf_mono);
+    const float sigma_mono = 0.05f + 0.05f * 3.0f;
+    const float x_mono = 0.08f / sigma_mono;
+    const float expected_loss_mono = 0.25f * 0.5f * x_mono * x_mono;
+    const float expected_gd_mono = 0.25f * (x_mono / sigma_mono) / (static_cast<float>(pixels) * 0.8f);
+    EXPECT_NEAR(res_mono.loss.item<float>(), expected_loss_mono, 1e-5f);
+    EXPECT_NEAR(res_mono.grad_depth.mean().item<float>(), expected_gd_mono, 1e-6f);
+
+    // 5. Pairwise gradient term + equirectangular horizontal wrap finite-difference check.
+    std::vector<float> step_vals(pixels);
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+            step_vals[static_cast<size_t>(y) * width + x] = (3.0f + 0.03f * (x >= width / 2 ? 1.0f : -1.0f)) * 0.8f;
+    auto depth_step = Tensor::from_vector(step_vals, {size_t{height}, size_t{width}}, Device::CUDA);
+    MetricDepthLossOptions pair_opts = opts;
+    pair_opts.gradient_term_weight = 0.5f;
+    pair_opts.wrap_horizontal = false;
+    const auto pair_nowrap = run_metric(depth_step, 1.0f, pair_opts);
+    pair_opts.wrap_horizontal = true;
+    const auto pair_wrap = run_metric(depth_step, 1.0f, pair_opts);
+    EXPECT_GT(pair_wrap.loss.item<float>(), pair_nowrap.loss.item<float>());
+    EXPECT_GT((pair_wrap.grad_depth.slice(1, 0, 1) - pair_nowrap.grad_depth.slice(1, 0, 1)).abs().max().item<float>(), 1e-5f);
+
+    // 6. Optional C1 redescending outlier taper: midpoint (x = 12 sigma -> u = 0.5) matches 0.5*k and finite differences,
+    // and large porous/occlusion mismatch (x >= 16 sigma, e.g. 0.6m bush vs 2.0m wall) gets exact zero gradient.
+    MetricDepthLossOptions taper_opts = opts;
+    taper_opts.outlier_taper_start = 8.0f;
+    taper_opts.outlier_taper_end = 16.0f;
+    const float z_mid = 3.0f + taper_opts.deadband_m + 12.0f * sigma_lidar;
+    const auto res_mid = run_metric(Tensor::full({size_t{height}, size_t{width}}, z_mid * 0.8f, Device::CUDA), 1.0f, taper_opts);
+    const float expected_gd_mid = (0.5f * taper_opts.huber_k / sigma_lidar) / (static_cast<float>(pixels) * 0.8f);
+    EXPECT_NEAR(res_mid.grad_depth.mean().item<float>(), expected_gd_mid, 1e-6f);
+    const float eps = 1e-3f;
+    const auto res_mid_p = run_metric(Tensor::full({size_t{height}, size_t{width}}, (z_mid + eps) * 0.8f, Device::CUDA), 1.0f, taper_opts);
+    const auto res_mid_m = run_metric(Tensor::full({size_t{height}, size_t{width}}, (z_mid - eps) * 0.8f, Device::CUDA), 1.0f, taper_opts);
+    const float fd_mid = (res_mid_p.loss.item<float>() - res_mid_m.loss.item<float>()) / (2.0f * eps * 0.8f * static_cast<float>(pixels));
+    EXPECT_NEAR(res_mid.grad_depth.mean().item<float>(), fd_mid, 2e-5f);
+
+    const auto res_porous = run_metric(Tensor::full({size_t{height}, size_t{width}}, 0.6f * 0.8f, Device::CUDA), 1.0f, taper_opts);
+    EXPECT_FLOAT_EQ(res_porous.grad_depth.abs().max().item<float>(), 0.0f);
+    EXPECT_FLOAT_EQ(res_porous.grad_alpha.abs().max().item<float>(), 0.0f);
+    EXPECT_GT(res_porous.loss.item<float>(), 0.0f);
+
+    // 7. Mixed confidence (half LiDAR c=1.0, half mono fill c=0.25): normalizing by
+    // total active pixel support prevents sparse LiDAR coverage from over-boosting
+    // per-pixel metric depth gradients while keeping LiDAR pixels >10x stronger than mono.
+    std::vector<float> mixed_conf_vals(pixels, 0.25f);
+    for (size_t i = 0; i < pixels / 2; ++i)
+        mixed_conf_vals[i] = 1.0f;
+    const auto conf_mixed = Tensor::from_vector(mixed_conf_vals, {size_t{height}, size_t{width}}, Device::CUDA);
+    const auto res_mixed = run_metric(depth_10cm, 1.0f, opts, conf_mixed);
+    const float g_lidar_mixed = res_mixed.grad_depth.slice(0, 0, height / 2).mean().item<float>();
+    const float g_mono_mixed = res_mixed.grad_depth.slice(0, height / 2, height).mean().item<float>();
+    EXPECT_NEAR(g_lidar_mixed, expected_gd_10cm, 1e-6f);
+    EXPECT_GT(g_lidar_mixed, 10.0f * g_mono_mixed);
+}

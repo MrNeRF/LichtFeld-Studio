@@ -58,7 +58,8 @@ namespace gsplat_lfs {
         scalar_t* __restrict__ render_colors,     // [C, CDIM, image_height, image_width]
         scalar_t* __restrict__ render_alphas,     // [C, image_height, image_width, 1]
         int32_t* __restrict__ last_ids,           // [C, image_height, image_width]
-        const TileRange tiles) {
+        const TileRange tiles,
+        const bool surface_depth) {
         // each thread draws one pixel, but also timeshares caching gaussians in a
         // shared tile
 
@@ -97,6 +98,14 @@ namespace gsplat_lfs {
             radial_coeffs, tangential_coeffs, thin_prism_coeffs);
         const vec3 ray_d = ray.ray_dir;
         const vec3 ray_o = ray.ray_org;
+        constexpr uint32_t kDepthCh = (CDIM == 1u) ? 0u : 3u;
+        float sigma_px = 1.0f;
+        if constexpr (CDIM != 3u) {
+            if (camera_model_type == CameraModelType::PINHOLE) {
+                const scalar_t* v = viewmats0 + cid * 16;
+                sigma_px = v[8] * ray_d.x + v[9] * ray_d.y + v[10] * ray_d.z;
+            }
+        }
 
         // return if out of bounds
         // keep not rasterizing threads around for reading data
@@ -218,7 +227,8 @@ namespace gsplat_lfs {
                 const mat3 iscl_rot = iscl_rot_batch[t];
 
                 const vec3 gro = iscl_rot * (ray_o - xyz);
-                const vec3 grd = safe_normalize(iscl_rot * ray_d);
+                const vec3 grd_raw = iscl_rot * ray_d;
+                const vec3 grd = safe_normalize(grd_raw);
                 const vec3 gcrod = glm::cross(grd, gro);
                 const float grayDist = glm::dot(gcrod, gcrod);
                 const float power = -0.5f * grayDist;
@@ -240,16 +250,35 @@ namespace gsplat_lfs {
                     pix_out[0] += c.x * vis;
                     pix_out[1] += c.y * vis;
                     pix_out[2] += c.z * vis;
-                } else if constexpr (CDIM == 4) {
-                    const float4 c = load_float4(&rgbs_batch[t * 4u]);
-                    pix_out[0] += c.x * vis;
-                    pix_out[1] += c.y * vis;
-                    pix_out[2] += c.z * vis;
-                    pix_out[3] += c.w * vis;
                 } else {
+                    float depth_val = rgbs_batch[t * CDIM + kDepthCh];
+                    if (surface_depth) {
+                        const float b_sq = glm::dot(grd_raw, grd_raw);
+                        if (b_sq > 1e-20f) {
+                            const float raw_t = -glm::dot(grd_raw, gro) / b_sq;
+                            const float rd_sq = glm::dot(ray_d, ray_d);
+                            const float t_c =
+                                (rd_sq > 1e-20f) ? (glm::dot(xyz - ray_o, ray_d) / rd_sq) : 0.0f;
+                            if (isfinite(raw_t) && t_c > 1e-4f) {
+                                const float t_lo = 0.67f * t_c;
+                                const float t_hi = 2.0f * t_c;
+                                const float t_clamped = fminf(fmaxf(raw_t, t_lo), t_hi);
+                                depth_val = sigma_px * t_clamped;
+                            }
+                        }
+                    }
+                    if constexpr (CDIM == 4) {
+                        const float4 c = load_float4(&rgbs_batch[t * 4u]);
+                        pix_out[0] += c.x * vis;
+                        pix_out[1] += c.y * vis;
+                        pix_out[2] += c.z * vis;
+                        pix_out[3] += depth_val * vis;
+                    } else {
 #pragma unroll
-                    for (uint32_t k = 0; k < CDIM; ++k) {
-                        pix_out[k] += rgbs_batch[t * CDIM + k] * vis;
+                        for (uint32_t k = 0; k < CDIM; ++k) {
+                            const float ck = (k == kDepthCh) ? depth_val : rgbs_batch[t * CDIM + k];
+                            pix_out[k] += ck * vis;
+                        }
                     }
                 }
                 cur_idx = batch_start + t;
@@ -317,7 +346,7 @@ namespace gsplat_lfs {
         float* renders,
         float* alphas,
         int32_t* last_ids,
-        cudaStream_t stream, TileRange tiles) {
+        cudaStream_t stream, TileRange tiles, bool surface_depth) {
         const bool packed = false; // Only support non-packed for now
         const uint32_t tile_width = (image_width + tile_size - 1) / tile_size;
         const uint32_t tile_height = (image_height + tile_size - 1) / tile_size;
@@ -391,7 +420,7 @@ namespace gsplat_lfs {
                 flatten_ids,
                 renders,
                 alphas,
-                last_ids, tiles);
+                last_ids, tiles, surface_depth);
             LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_to_pixels_fwd");
         };
 
@@ -452,7 +481,7 @@ namespace gsplat_lfs {
         float* renders,                                                        \
         float* alphas,                                                         \
         int32_t* last_ids,                                                     \
-        cudaStream_t stream, TileRange tiles);
+        cudaStream_t stream, TileRange tiles, bool surface_depth);
 
     __INS__(1)
     __INS__(3)

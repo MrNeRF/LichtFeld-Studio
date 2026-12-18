@@ -241,6 +241,114 @@ TEST(CameraPoseGradientTest, TrainingBackwardNormalGradientMatchesFiniteDifferen
     expect_matches_finite_differences(analytic, {}, normal_w, kWideSplats);
 }
 
+TEST(CameraPoseGradientTest, TrainingBackwardSurfaceDepthGradientMatchesFiniteDifferences) {
+    if (!cuda_available())
+        GTEST_SKIP() << "CUDA not available";
+
+    // Moderate flat tilted splats well inside rho < 0.5 (no limiter clamp).
+    auto make_flat_scene = []() {
+        constexpr size_t n = 3;
+        auto means = Tensor::from_vector({0.0f, 0.0f, 0.2f, 0.25f, -0.15f, 0.4f, -0.22f, 0.16f, -0.1f},
+                                         {n, 3}, Device::CUDA);
+        auto sh0 = Tensor::full({n, 1, 3}, 0.5f, Device::CUDA);
+        auto shN = Tensor::zeros({n, 0, 3}, Device::CUDA);
+        auto scales = Tensor::from_vector({-1.15f, -1.25f, -3.0f, -1.2f, -1.35f, -3.2f, -1.1f, -1.3f, -2.9f},
+                                          {n, 3}, Device::CUDA);
+        auto rotations = Tensor::from_vector({0.90f, 0.14f, 0.38f, -0.12f,
+                                              0.88f, -0.22f, 0.34f, 0.18f,
+                                              0.92f, 0.18f, -0.32f, 0.08f},
+                                             {n, 4}, Device::CUDA);
+        auto opacities = Tensor::full({n, 1}, 1.5f, Device::CUDA);
+        return SplatData(0, means, sh0, shN, scales, rotations, opacities, 1.0f);
+    };
+
+    auto model = make_flat_scene();
+    auto camera = make_camera(start_pose());
+    auto bg = Tensor::full({3}, 0.3f, Device::CUDA);
+    auto forward0 = fast_rasterize_forward(camera, model, bg, 0, 0, 0, 0, false, {}, false, true, 1.0f, false, nullptr, true);
+    ASSERT_TRUE(forward0.has_value()) << lfs::format_for_developer(forward0.error());
+    const auto alpha_cpu = forward0->first.alpha.cpu().to_vector();
+    forward0->second.release_forward_context();
+
+    std::vector<float> depth_w(kWidth * kHeight, 0.0f);
+    for (int y = 0; y < kHeight; ++y) {
+        for (int x = 0; x < kWidth; ++x) {
+            const size_t i = static_cast<size_t>(y) * kWidth + x;
+            if (alpha_cpu[i] > 0.25f) {
+                depth_w[i] = static_cast<float>(std::sin(2.0 * std::numbers::pi * (x + 0.5) / kWidth) *
+                                                    std::cos(2.0 * std::numbers::pi * (y + 0.5) / kHeight) +
+                                                0.3);
+            }
+        }
+    }
+    auto grad_depth = Tensor::from_vector(depth_w, {size_t{kHeight}, size_t{kWidth}}, Device::CUDA);
+
+    // 1. value_only_geometry_grad=false: full surface-depth camera pose gradient matches FD.
+    {
+        auto forward = fast_rasterize_forward(camera, model, bg, 0, 0, 0, 0, false, {}, false, true, 1.0f, false, nullptr, true);
+        ASSERT_TRUE(forward.has_value()) << lfs::format_for_developer(forward.error());
+        AdamConfig cfg{.lr = 0.001f, .beta1 = 0.9, .beta2 = 0.999, .eps = 1e-15};
+        AdamOptimizer optimizer(model, cfg);
+        optimizer.allocate_gradients();
+        optimizer.zero_grad(0);
+        auto grad_w2c = Tensor::zeros({16}, Device::CUDA);
+        auto grad_cam_position = Tensor::zeros({3}, Device::CUDA);
+        FastGSFusedExtraGradients extra;
+        extra.grad_w2c = grad_w2c.ptr<float>();
+        extra.grad_cam_position = grad_cam_position.ptr<float>();
+        extra.value_only_geometry_grad = false;
+        fast_rasterize_backward(forward->second, Tensor::zeros_like(forward->first.image), model, optimizer, {}, {},
+                                DensificationType::None, 1, extra, grad_depth);
+        const auto analytic = offset_gradient(grad_w2c, grad_cam_position);
+
+        auto depth_loss_at = [&](const std::array<float, 6>& off) {
+            auto m = make_flat_scene();
+            auto c = make_camera(offset_pose(off));
+            auto f = fast_rasterize_forward(c, m, bg, 0, 0, 0, 0, false, {}, false, true, 1.0f, false, nullptr, true);
+            EXPECT_TRUE(f.has_value());
+            if (!f)
+                return 0.0;
+            const double val = dot(f->first.depth, depth_w);
+            f->second.release_forward_context();
+            return val;
+        };
+        constexpr float h = 1e-3f;
+        std::array<double, 6> numeric{};
+        double scale = 0.0;
+        for (int k = 0; k < 6; ++k) {
+            std::array<float, 6> plus{}, minus{};
+            plus[k] = h;
+            minus[k] = -h;
+            numeric[k] = (depth_loss_at(plus) - depth_loss_at(minus)) / (2.0 * h);
+            scale = std::max(scale, std::abs(numeric[k]));
+        }
+        ASSERT_GT(scale, 1e-3);
+        for (int k = 0; k < 6; ++k)
+            EXPECT_NEAR(analytic[k], numeric[k], 0.03 * scale + 0.03 * std::abs(numeric[k])) << "component " << k;
+    }
+
+    // 2. value_only_geometry_grad=true: depth-plane gradients must NOT leak into camera pose!
+    {
+        auto forward = fast_rasterize_forward(camera, model, bg, 0, 0, 0, 0, false, {}, false, true, 1.0f, false, nullptr, true);
+        ASSERT_TRUE(forward.has_value()) << lfs::format_for_developer(forward.error());
+        AdamConfig cfg{.lr = 0.001f, .beta1 = 0.9, .beta2 = 0.999, .eps = 1e-15};
+        AdamOptimizer optimizer(model, cfg);
+        optimizer.allocate_gradients();
+        optimizer.zero_grad(0);
+        auto grad_w2c = Tensor::zeros({16}, Device::CUDA);
+        auto grad_cam_position = Tensor::zeros({3}, Device::CUDA);
+        FastGSFusedExtraGradients extra;
+        extra.grad_w2c = grad_w2c.ptr<float>();
+        extra.grad_cam_position = grad_cam_position.ptr<float>();
+        extra.value_only_geometry_grad = true;
+        fast_rasterize_backward(forward->second, Tensor::zeros_like(forward->first.image), model, optimizer, {}, {},
+                                DensificationType::None, 1, extra, grad_depth);
+        const auto analytic = offset_gradient(grad_w2c, grad_cam_position);
+        for (int k = 0; k < 6; ++k)
+            EXPECT_NEAR(analytic[k], 0.0f, 1e-6f) << "value_only_geometry_grad leaked depth plane into pose[" << k << "]";
+    }
+}
+
 namespace {
     void upload_pose_gradient(CameraPoseOffsets& poses, const Pose& gradient, const std::array<float, 3>& centre_gradient) {
         ASSERT_EQ(cudaMemcpy(poses.grad_w2c(), gradient.data(), sizeof(gradient), cudaMemcpyHostToDevice), cudaSuccess);

@@ -118,7 +118,8 @@ namespace lfs::training {
         GsplatRenderMode render_mode,
         bool use_gut,
         const core::Tensor& bg_image,
-        const GsplatTemporalSample* temporal) {
+        const GsplatTemporalSample* temporal,
+        bool surface_depth) {
 
         // Begin arena frame for memory allocation
         auto& arena = core::GlobalArenaManager::instance().get_arena();
@@ -561,7 +562,7 @@ namespace lfs::training {
                 tangential_ptr,
                 thin_prism_ptr,
                 result,
-                fwd_stream, sh_value_bounds);
+                fwd_stream, sh_value_bounds, surface_depth);
             // isect_ids / flatten_ids are borrowed from the TLS VMM cache —
             // never transfer ownership or free on error paths.
 
@@ -689,6 +690,7 @@ namespace lfs::training {
             ctx.radius_clip = radius_clip;
             ctx.scaling_modifier = scaling_modifier;
             ctx.calc_compensations = calc_compensations;
+            ctx.surface_depth = surface_depth;
             ctx.render_mode = render_mode;
             ctx.camera_model = camera_model;
             ctx.frame_id = frame_id;
@@ -986,7 +988,7 @@ namespace lfs::training {
                 edge_weight_map_ptr,
                 edge_score_out_ptr,
                 stream, ctx.batches, ctx.tiles_per_gauss_ptr, ctx.shN_bounds_ptr, sh_grads,
-                value_only_geometry_grad);
+                ctx.surface_depth, value_only_geometry_grad);
 
             gsplat_lfs::flatten_scale_grad(ctx.scales.ptr<float>(), v_scales_ptr, N, flatten_weight, stream);
             if (!stage_temporal)

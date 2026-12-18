@@ -23,7 +23,7 @@ namespace fast_lfs::rasterization::detail {
                         args.contributor_positions,
                         args.primitive_work_indices,
                         args.per_primitive_buffers.projected,
-                        args.per_primitive_buffers.depths,
+                        args.per_primitive_buffers.depth_planes,
                         args.primitive_normals,
                         args.grad_image,
                         args.background_grad,
@@ -34,7 +34,7 @@ namespace fast_lfs::rasterization::detail {
                         args.per_tile_buffers.final_transmittance,
                         args.grad_mean2d_helper,
                         args.grad_conic_helper,
-                        args.grad_depth_helper,
+                        args.grad_depth_plane_helper,
                         args.grad_normal_helper,
                         args.grad_opacity_helper,
                         args.grad_color_helper,
@@ -128,7 +128,7 @@ namespace fast_lfs::rasterization::detail {
                 LFS_CUDA_LAUNCH_CHECK(args.stream, "fastgs.backward.blend_backward_subtile");
             };
 
-        const bool depth_active = args.grad_depth != nullptr && args.grad_depth_helper != nullptr;
+        const bool depth_active = args.grad_depth != nullptr && args.grad_depth_plane_helper != nullptr;
         const bool edge_active = args.edge_weight_map != nullptr && args.edge_score_out != nullptr;
         auto launch_blend = [&]<DensificationType DENS_TYPE, bool NORMAL_CHANNEL, int WARP_CULL_MODE>() {
             const bool blend_peak = args.blend_peak != nullptr;

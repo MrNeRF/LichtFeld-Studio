@@ -1714,12 +1714,12 @@ namespace lfs::training {
                         render_camera, *rendered, background,
                         1.0f, _params.optimization.mip_filter,
                         render_normal ? GsplatRenderMode::RGB_D_N : GsplatRenderMode::RGB_D,
-                        true, bg_image);
+                        true, bg_image, _params.optimization.surface_consistent_depth);
                 } else {
                     output = fast_rasterize(
                         render_camera, *rendered, background,
                         _params.optimization.mip_filter, bg_image, render_normal,
-                        dilation_scale);
+                        dilation_scale, _params.optimization.surface_consistent_depth);
                 }
                 auto raw_image = output.image;
                 if (appearance_ && output.image.is_valid())

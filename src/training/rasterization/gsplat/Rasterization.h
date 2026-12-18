@@ -53,7 +53,7 @@ namespace gsplat_lfs {
         float* renders,    // [C, CDIM, image_height, image_width]
         float* alphas,     // [C, image_height, image_width, 1]
         int32_t* last_ids, // [C, image_height, image_width]
-        cudaStream_t stream = nullptr, TileRange tiles = {});
+        cudaStream_t stream = nullptr, TileRange tiles = {}, bool surface_depth = false);
 
     /////////////////////////////////////////////////
     // rasterize_to_pixels_from_world_3dgs - Backward
@@ -110,7 +110,7 @@ namespace gsplat_lfs {
         const float* densification_error_map, // [H, W] or nullptr
         const float* edge_weight_map,         // [H, W] or nullptr
         float* edge_score_out,                // [N] or nullptr
-        cudaStream_t stream = nullptr, TileRange tiles = {},
+        cudaStream_t stream = nullptr, TileRange tiles = {}, bool surface_depth = false,
         bool value_only_geometry_grad = false);
 
     /////////////////////////////////////////////////

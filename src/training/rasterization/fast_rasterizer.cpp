@@ -468,7 +468,8 @@ namespace lfs::training {
         bool render_depth,
         float dilation_scale,
         bool update_screen_share,
-        const GsplatTemporalSample* temporal) {
+        const GsplatTemporalSample* temporal,
+        bool surface_depth) {
         // Get camera parameters
         const int full_width = viewpoint_camera.image_width();
         const int full_height = viewpoint_camera.image_height();
@@ -650,7 +651,8 @@ namespace lfs::training {
                  gaussian_model._max_screen_share.numel() >= static_cast<size_t>(n_primitives))
                     ? gaussian_model._max_screen_share.ptr<float>()
                     : nullptr,
-                dilation_scale);
+                dilation_scale,
+                surface_depth);
         } catch (const std::exception& e) {
             // Dump all input data for debugging
             dump_crash_data(

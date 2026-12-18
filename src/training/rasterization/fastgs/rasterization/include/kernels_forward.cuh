@@ -107,6 +107,7 @@ namespace fast_lfs::rasterization::kernels::forward {
         uint* __restrict__ visible_indices,
         uint* __restrict__ primitive_depth_keys,
         float* __restrict__ primitive_depths,
+        float3* __restrict__ primitive_depth_planes,
         uint* __restrict__ primitive_n_touched_tiles,
         ushort4* __restrict__ primitive_screen_bounds,
         ProjectedRecord* __restrict__ projected,
@@ -129,6 +130,7 @@ namespace fast_lfs::rasterization::kernels::forward {
         const float far_,
         const bool mip_filter,
         const float dilation_scale,
+        const bool surface_depth,
         float* __restrict__ max_screen_share) {
         static_assert(config::block_size_preprocess == 256, "single-pass preprocess assumes 256-thread blocks");
         const uint tid = threadIdx.x;
@@ -164,6 +166,7 @@ namespace fast_lfs::rasterization::kernels::forward {
         float extent_x_full = 0.0f;
         float extent_y_full = 0.0f;
         float3 cam_normal = make_float3(0.0f, 0.0f, 0.0f);
+        float3 depth_plane = make_float3(0.0f, 0.0f, 0.0f);
         float screen_share_val = 0.0f;
 
         if (__ballot_sync(0xffffffffu, active) != 0u) {
@@ -307,6 +310,47 @@ namespace fast_lfs::rasterization::kernels::forward {
                             if (active) {
                                 extent_x_full = power_threshold_factor * sqrtf(cov2d.x);
                                 extent_y_full = power_threshold_factor * sqrtf(cov2d.z);
+                                if (primitive_depth_planes != nullptr) {
+                                    depth_plane = make_float3(inv_depth, 0.0f, 0.0f);
+                                    if (surface_depth) {
+                                        const float3 d_world = mean3d - cam_position[0];
+                                        const float3 d_local = make_float3(
+                                            rotation.m11 * d_world.x + rotation.m21 * d_world.y + rotation.m31 * d_world.z,
+                                            rotation.m12 * d_world.x + rotation.m22 * d_world.y + rotation.m32 * d_world.z,
+                                            rotation.m13 * d_world.x + rotation.m23 * d_world.y + rotation.m33 * d_world.z);
+                                        const float3 inv_var = make_float3(
+                                            1.0f / fmaxf(variance.x, 1e-12f),
+                                            1.0f / fmaxf(variance.y, 1e-12f),
+                                            1.0f / fmaxf(variance.z, 1e-12f));
+                                        const float3 m_local = make_float3(
+                                            inv_var.x * d_local.x,
+                                            inv_var.y * d_local.y,
+                                            inv_var.z * d_local.z);
+                                        const float kappa = dot(d_local, m_local);
+                                        if (isfinite(kappa) && kappa > 1e-20f) {
+                                            const float inv_kappa = 1.0f / kappa;
+                                            const float3 q = make_float3(
+                                                (rotation.m11 * m_local.x + rotation.m12 * m_local.y + rotation.m13 * m_local.z) * inv_kappa,
+                                                (rotation.m21 * m_local.x + rotation.m22 * m_local.y + rotation.m23 * m_local.z) * inv_kappa,
+                                                (rotation.m31 * m_local.x + rotation.m32 * m_local.y + rotation.m33 * m_local.z) * inv_kappa);
+                                            const float2 a_raw = make_float2(
+                                                (w2c_r1.x * q.x + w2c_r1.y * q.y + w2c_r1.z * q.z) / fx,
+                                                (w2c_r2.x * q.x + w2c_r2.y * q.y + w2c_r2.z * q.z) / fy);
+                                            const float2 a_sh = make_float2(
+                                                a_raw.x - kernel_size * (conic.x * a_raw.x + conic.y * a_raw.y),
+                                                a_raw.y - kernel_size * (conic.y * a_raw.x + conic.z * a_raw.y));
+                                            const float quad = cov2d.x * a_sh.x * a_sh.x +
+                                                               2.0f * cov2d.y * a_sh.x * a_sh.y +
+                                                               cov2d.z * a_sh.y * a_sh.y;
+                                            const float rho = power_threshold_factor * depth * sqrtf(fmaxf(quad, 0.0f));
+                                            const float lim = (isfinite(rho) && rho > 0.5f) ? (0.5f / rho) : 1.0f;
+                                            const float2 a_lim = make_float2(lim * a_sh.x, lim * a_sh.y);
+                                            if (isfinite(a_lim.x) && isfinite(a_lim.y)) {
+                                                depth_plane = make_float3(inv_depth, a_lim.x, a_lim.y);
+                                            }
+                                        }
+                                    }
+                                }
                                 if (max_screen_share != nullptr) {
                                     const float3 campos = cam_position[0];
                                     screen_share_val = lfs::training::gaussian_screen_share(
@@ -462,6 +506,9 @@ namespace fast_lfs::rasterization::kernels::forward {
         projected[work_idx].color = make_float4(sh_color, 0.0f);
         primitive_depth_keys[work_idx] = depth_sort_key(depth);
         primitive_depths[work_idx] = depth;
+        if (primitive_depth_planes != nullptr) {
+            primitive_depth_planes[work_idx] = depth_plane;
+        }
         if (primitive_normals != nullptr) {
             primitive_normals[work_idx] = cam_normal;
         }
@@ -759,7 +806,7 @@ namespace fast_lfs::rasterization::kernels::forward {
         uint* __restrict__ contributor_positions,
         const uint* __restrict__ primitive_work_indices,
         const ProjectedRecord* __restrict__ projected,
-        const float* __restrict__ primitive_depths,
+        const float3* __restrict__ primitive_depth_planes,
         const float3* __restrict__ primitive_normals,
         float* __restrict__ image,
         float* __restrict__ alpha_map,
@@ -815,7 +862,7 @@ namespace fast_lfs::rasterization::kernels::forward {
         __shared__ float2 collected_mean2d[config::block_size_blend_forward];
         __shared__ float4 collected_conic_opacity[config::block_size_blend_forward];
         __shared__ float3 collected_color[config::block_size_blend_forward];
-        __shared__ float collected_depth[kRenderDepth ? config::block_size_blend_forward : 1];
+        __shared__ float3 collected_depth_plane[kRenderDepth ? config::block_size_blend_forward : 1];
         __shared__ float3 collected_normal[kRenderNormal ? config::block_size_blend_forward : 1];
         __shared__ uint s_chunk_blended[8][8];
         uint kept_count = 0u;
@@ -848,7 +895,7 @@ namespace fast_lfs::rasterization::kernels::forward {
                     collected_color[thread_rank] =
                         fminf(fmaxf(make_float3(record.color), 0.0f), config::max_blend_color);
                     if constexpr (kRenderDepth)
-                        collected_depth[thread_rank] = primitive_depths[work_idx];
+                        collected_depth_plane[thread_rank] = primitive_depth_planes[work_idx];
                     if constexpr (kRenderNormal)
                         collected_normal[thread_rank] = primitive_normals[work_idx];
                 }
@@ -878,9 +925,9 @@ namespace fast_lfs::rasterization::kernels::forward {
                     const float3 conic = make_float3(conic_opacity);
                     const float2 mean2d = collected_mean2d[j];
                     const float3 splat_color = collected_color[j];
-                    float splat_depth = 0.0f;
+                    float3 splat_plane = make_float3(0.0f, 0.0f, 0.0f);
                     if constexpr (kRenderDepth)
-                        splat_depth = collected_depth[j];
+                        splat_plane = collected_depth_plane[j];
                     float3 splat_normal = make_float3(0.0f);
                     if constexpr (kRenderNormal)
                         splat_normal = collected_normal[j];
@@ -894,8 +941,13 @@ namespace fast_lfs::rasterization::kernels::forward {
                     const float magnitude = transmittance_magnitude(transmittance);
                     const float weight = magnitude * alpha;
                     color += weight * splat_color;
-                    if constexpr (kRenderDepth)
+                    if constexpr (kRenderDepth) {
+                        const float inv_z = splat_plane.x +
+                                            splat_plane.y * (center_x - mean2d.x) +
+                                            splat_plane.z * (-dy);
+                        const float splat_depth = accepted ? (1.0f / fmaxf(inv_z, 0.25f * splat_plane.x)) : 0.0f;
                         depth += weight * splat_depth;
+                    }
                     if constexpr (kRenderNormal)
                         normal += weight * splat_normal;
                     const float after = magnitude * (1.0f - alpha);

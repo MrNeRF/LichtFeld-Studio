@@ -2052,4 +2052,121 @@ namespace {
                 EXPECT_EQ(g.rotation.ptr<float>()[k], 0.0f) << "sentinel=" << sentinel << " q=" << k;
         }
     }
+
+    TEST(FastGSForwardMask, SurfaceDepthSparseAndDensePreprocessBackwardMatch) {
+        int dev_count = 0;
+        if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0)
+            GTEST_SKIP() << "CUDA not available";
+
+        constexpr int W = 64, H = 48;
+        auto R = Tensor::from_vector({1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f}, {3, 3}, Device::CPU);
+        auto T = Tensor::zeros({3}, Device::CPU);
+        Camera cam(R, T, 70.0f, 70.0f, W * 0.5f, H * 0.5f, Tensor(), Tensor(),
+                   CameraModelType::PINHOLE, "sparse_surface_depth", "", {}, W, H, 0);
+        auto make_tilted = [&]() {
+            constexpr size_t n = 4;
+            auto means = Tensor::from_vector({
+                                                 0.0f,
+                                                 0.0f,
+                                                 3.0f,
+                                                 0.25f,
+                                                 -0.15f,
+                                                 3.4f,
+                                                 -0.20f,
+                                                 0.18f,
+                                                 2.8f,
+                                                 0.10f,
+                                                 0.05f,
+                                                 4.0f,
+                                             },
+                                             {n, 3}, Device::CUDA);
+            auto scales = Tensor::from_vector({
+                                                  -1.2f,
+                                                  -1.3f,
+                                                  -3.2f,
+                                                  -1.1f,
+                                                  -1.4f,
+                                                  -3.0f,
+                                                  -1.3f,
+                                                  -1.2f,
+                                                  -3.4f,
+                                                  -1.0f,
+                                                  -1.2f,
+                                                  -2.9f,
+                                              },
+                                              {n, 3}, Device::CUDA);
+            auto rots = Tensor::from_vector({
+                                                0.90f,
+                                                0.15f,
+                                                0.38f,
+                                                -0.12f,
+                                                0.88f,
+                                                -0.25f,
+                                                0.30f,
+                                                0.25f,
+                                                0.92f,
+                                                0.20f,
+                                                -0.32f,
+                                                0.10f,
+                                                0.95f,
+                                                -0.10f,
+                                                0.28f,
+                                                -0.10f,
+                                            },
+                                            {n, 4}, Device::CUDA);
+            auto sh0 = Tensor::full({n, 1, 3}, 0.5f, Device::CUDA);
+            auto shN = Tensor::zeros({n, 0, 3}, Device::CUDA);
+            auto op = Tensor::full({n}, 1.5f, Device::CUDA);
+            return SplatData(0, means, sh0, shN, scales, rots, op, 1.0f);
+        };
+
+        std::vector<float> gd_vals(W * H);
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x)
+                gd_vals[static_cast<size_t>(y) * W + x] =
+                    0.02f * static_cast<float>(x - W / 2) - 0.015f * static_cast<float>(y - H / 2) + 0.1f;
+        const Tensor grad_depth = Tensor::from_vector(gd_vals, {size_t{H}, size_t{W}}, Device::CUDA);
+        const Tensor grad_img = Tensor::zeros({size_t{3}, size_t{H}, size_t{W}}, Device::CUDA);
+        Tensor bg = Tensor::zeros({3}, Device::CUDA);
+
+        auto run_step = [&](const bool force_generic) {
+            const GenericPreprocessGuard guard(force_generic);
+            SplatData model = make_tilted();
+            const size_t n = model.size();
+            model._densification_info = Tensor::zeros({4, n}, Device::CUDA);
+            AdamOptimizer opt(model, {.lr = 5e-3f, .beta1 = 0.9, .beta2 = 0.999, .eps = 1e-15, .sh_warmup = false});
+            opt.allocate_gradients();
+            auto fwd = fast_rasterize_forward(cam, model, bg, 0, 0, 0, 0, false, {}, false, true, 1.0f, false, nullptr, true);
+            if (!fwd)
+                throw std::runtime_error(lfs::format_for_developer(fwd.error()));
+            FastGSFusedExtraGradients extra;
+            extra.reg_rendered_only = true;
+            extra.value_only_geometry_grad = false;
+            fast_rasterize_backward(fwd->second, grad_img, model, opt, {}, Tensor::ones({size_t{H}, size_t{W}}, Device::CUDA),
+                                    DensificationType::MRNF, 1, extra, grad_depth, {}, false);
+            if (!force_generic)
+                fast_rasterize_flush_lazy_adam(model, opt, 1, 0.0f, 0.0f);
+            EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            return model;
+        };
+
+        const SplatData init_model = make_tilted();
+        const SplatData dense_model = run_step(/*force_generic=*/true);
+        const SplatData sparse_model = run_step(/*force_generic=*/false);
+
+        const auto expect_close = [](const Tensor& a, const Tensor& b, const Tensor& orig, const char* name) {
+            const auto av = a.cpu().to_vector();
+            const auto bv = b.cpu().to_vector();
+            const auto ov = orig.cpu().to_vector();
+            double moved = 0.0;
+            for (size_t i = 0; i < av.size(); ++i) {
+                moved += std::abs(av[i] - ov[i]);
+                EXPECT_NEAR(av[i], bv[i], 2e-5f) << name << "[" << i << "]";
+            }
+            EXPECT_GT(moved, 1e-3) << name << " did not move under surface depth loss";
+        };
+        expect_close(dense_model.means(), sparse_model.means(), init_model.means(), "means");
+        expect_close(dense_model.scaling_raw(), sparse_model.scaling_raw(), init_model.scaling_raw(), "scaling");
+        expect_close(dense_model.rotation_raw(), sparse_model.rotation_raw(), init_model.rotation_raw(), "rotation");
+    }
 } // namespace

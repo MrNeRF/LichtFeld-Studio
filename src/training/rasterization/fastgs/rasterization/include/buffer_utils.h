@@ -436,6 +436,7 @@ namespace fast_lfs::rasterization {
         std::uint64_t* scan_tiles;
         uint* depth_keys;
         float* depths;
+        float3* depth_planes;
         // Per-visible tile counts and their inclusive scan. The instance total is
         // checked against INT_MAX before the scan, so 32 bits cannot overflow.
         uint* n_touched_tiles;

@@ -54,10 +54,12 @@ namespace fast_lfs::rasterization {
         int sh_layout_bases = 1;
         // The forward's dilation factor; the backward differentiates the same kernel.
         float dilation_scale = 1.0f;
+        bool surface_depth = false;
         uint64_t frame_id = 0;
         // The stream all of this context's kernels/allocations are ordered on;
         // releases (sorted indices, arena frame, helper buffers) must use it.
         cudaStream_t stream = nullptr;
+        void* depth_planes = nullptr;
         void* primitive_normals = nullptr;
         const uint* primitive_work_indices = nullptr;
         const uint* visible_indices = nullptr;
@@ -109,7 +111,8 @@ namespace fast_lfs::rasterization {
         unsigned int sh_value_n_cells = 0,
         unsigned int sh_value_bits = 0, // 0=fp32, 16=q16(+bounds) or IEEE f16
         float* max_screen_share_ptr = nullptr,
-        float dilation_scale = 1.0f);
+        float dilation_scale = 1.0f,
+        bool surface_depth = false);
 
     void release_forward_context(const ForwardContext& forward_ctx);
 

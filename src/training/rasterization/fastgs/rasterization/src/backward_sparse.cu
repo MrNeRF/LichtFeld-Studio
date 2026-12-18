@@ -171,13 +171,14 @@ namespace fast_lfs::rasterization::detail {
                             args.raw_opacities, args.active_block_flag, args.active_block_ids,
                             args.primitive_work_indices, args.primitive_touched, args.projected,
                             args.grad_mean2d_helper, args.grad_conic_helper, args.grad_depth_helper,
+                            args.grad_depth_plane_helper,
                             (args.grad_normal != nullptr) ? args.grad_normal_helper : nullptr,
                             args.grad_opacity_helper, args.grad_color_helper, args.grad_color_mean_helper,
                             (args.densification_error_map == nullptr && args.densification_type == DensificationType::None) ? args.densification_weight : nullptr,
                             (args.densification_error_map == nullptr && args.densification_type == DensificationType::None) ? args.densification_error : nullptr,
                             static_cast<uint>(args.n_primitives),
                             args.w_f, args.h_f, args.fx, args.fy, args.clip_left, args.clip_right,
-                            args.clip_top, args.clip_bottom, args.dilation_scale, geom_adam, args.rebound);
+                            args.clip_top, args.clip_bottom, args.dilation_scale, args.surface_depth, geom_adam, args.rebound);
                     LFS_CUDA_LAUNCH_CHECK(args.stream, "fastgs.backward.preprocess_backward_sparse_geom");
                 } else {
                     kernels::backward::preprocess_backward_sparse_geom_cu<MIP_FILTER, HAS_COLOR_MEAN_GRAD, false>
@@ -186,13 +187,14 @@ namespace fast_lfs::rasterization::detail {
                             args.raw_opacities, args.active_block_flag, args.active_block_ids,
                             args.primitive_work_indices, args.primitive_touched, args.projected,
                             args.grad_mean2d_helper, args.grad_conic_helper, args.grad_depth_helper,
+                            args.grad_depth_plane_helper,
                             (args.grad_normal != nullptr) ? args.grad_normal_helper : nullptr,
                             args.grad_opacity_helper, args.grad_color_helper, args.grad_color_mean_helper,
                             (args.densification_error_map == nullptr && args.densification_type == DensificationType::None) ? args.densification_weight : nullptr,
                             (args.densification_error_map == nullptr && args.densification_type == DensificationType::None) ? args.densification_error : nullptr,
                             static_cast<uint>(args.n_primitives),
                             args.w_f, args.h_f, args.fx, args.fy, args.clip_left, args.clip_right,
-                            args.clip_top, args.clip_bottom, args.dilation_scale, geom_adam, args.rebound);
+                            args.clip_top, args.clip_bottom, args.dilation_scale, args.surface_depth, geom_adam, args.rebound);
                     LFS_CUDA_LAUNCH_CHECK(args.stream, "fastgs.backward.preprocess_backward_sparse_geom");
                 }
             };
