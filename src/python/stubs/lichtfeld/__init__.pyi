@@ -1603,7 +1603,7 @@ def export_viewport_image(path: str, format: str = '', width: int = 0, height: i
         Dict with path, width, height, channels, format, and transparent.
     """
 
-def render_view(rotation: Tensor, translation: Tensor, width: int, height: int, fov: float = 60.0, bg_color: Tensor | None = None, with_depth: bool = False, depth_mode: str = 'median') -> object:
+def render_view(rotation: Tensor, translation: Tensor, width: int, height: int, fov: float = 60.0, bg_color: Tensor | None = None, with_depth: bool = False, depth_mode: str = 'median', orthographic: bool | None = None, ortho_scale: float | None = None, reference_height: int = 0) -> object:
     """
     Render scene from arbitrary camera parameters.
 
@@ -1617,6 +1617,9 @@ def render_view(rotation: Tensor, translation: Tensor, width: int, height: int, 
         with_depth: If True, also return the per-pixel linear depth from the same render
         depth_mode: "median" (default) = depth at 50% transmittance (sharp, undefined where
             coverage < 50%); "expected" = alpha-weighted depth (dense/hole-free, softer at edges)
+        orthographic: Optional projection override. None uses current render settings.
+        ortho_scale: Optional orthographic pixels-per-world-unit override.
+        reference_height: Optional viewport height in pixels that ortho_scale refers to.
 
     Returns:
         with_depth=False: CPU Tensor [H, W, 3] RGB image
@@ -1624,7 +1627,7 @@ def render_view(rotation: Tensor, translation: Tensor, width: int, height: int, 
         or None if no active visualizer scene is available
     """
 
-def render_view_u8(rotation: Tensor, translation: Tensor, width: int, height: int, fov: float = 60.0, bg_color: Tensor | None = None, orthographic: bool | None = None, ortho_scale: float | None = None) -> Tensor | None:
+def render_view_u8(rotation: Tensor, translation: Tensor, width: int, height: int, fov: float = 60.0, bg_color: Tensor | None = None, orthographic: bool | None = None, ortho_scale: float | None = None, reference_height: int = 0) -> Tensor | None:
     """
     Render scene from arbitrary camera parameters as an 8-bit RGB image.
 
