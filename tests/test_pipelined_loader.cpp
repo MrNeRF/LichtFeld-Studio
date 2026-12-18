@@ -287,14 +287,31 @@ TEST_F(PipelinedImageLoaderTest, UndistortedTrainingImageHitIsByteExact) {
         ASSERT_EQ(lhs_cpu.bytes(), rhs_cpu.bytes());
         EXPECT_EQ(std::memcmp(lhs_cpu.data_ptr(), rhs_cpu.data_ptr(), lhs_cpu.bytes()), 0);
     };
+    const auto expect_jpeg_close = [](const Tensor& lhs, const Tensor& rhs) {
+        ASSERT_EQ(lhs.shape(), rhs.shape());
+        ASSERT_EQ(lhs.dtype(), rhs.dtype());
+        const auto lhs_cpu = lhs.cpu().contiguous();
+        const auto rhs_cpu = rhs.cpu().contiguous();
+        ASSERT_EQ(lhs_cpu.bytes(), rhs_cpu.bytes());
+        const auto* a = lhs_cpu.ptr<uint8_t>();
+        const auto* b = rhs_cpu.ptr<uint8_t>();
+        double sum_abs = 0.0;
+        for (size_t i = 0; i < lhs_cpu.bytes(); ++i)
+            sum_abs += std::abs(int(a[i]) - int(b[i]));
+        const double mae = sum_abs / static_cast<double>(lhs_cpu.bytes());
+        EXPECT_LT(mae, 2.5);
+    };
     expect_identical(immediate, cold.tensor);
 
-    expect_identical(cold.tensor, hit.tensor);
+    expect_jpeg_close(cold.tensor, hit.tensor);
     expect_identical(hit.tensor, loader.load_image_immediate(image_path_, params));
     EXPECT_GT(loader.get_stats().hot_path_hits, 0u);
+    EXPECT_LT(loader.get_stats().jpeg_cache_bytes, cold.tensor.bytes() / 2);
 
     auto settings = config();
-    settings.derived_working_set_bytes = std::numeric_limits<size_t>::max();
+    settings.max_cache_bytes = 64ULL << 20;
+    settings.max_spill_bytes = 512ULL << 20;
+    settings.derived_working_set_bytes = settings.max_cache_bytes;
     PipelinedImageLoader bounded(settings);
     bounded.prefetch({request});
     const auto first = bounded.get();
@@ -310,6 +327,63 @@ TEST_F(PipelinedImageLoaderTest, UndistortedTrainingImageHitIsByteExact) {
     expect_identical(repeated.tensor, cold.tensor);
     EXPECT_EQ(bounded.get_stats().total_bytes_read, stats.total_bytes_read);
     EXPECT_EQ(bounded.get_stats().spill_cache_entries, 0u);
+}
+
+TEST_F(PipelinedImageLoaderTest, SpillEntriesRePromoteToRamAfterHostCacheRelease) {
+    const auto [width, height, channels] = lfs::core::get_image_info(image_path_);
+    ASSERT_GT(width, 0);
+    ASSERT_GT(height, 0);
+    ASSERT_GE(channels, 3);
+    const float focal = 0.9765625f * static_cast<float>(width);
+    const auto undistort = lfs::core::compute_undistort_params(
+        focal, focal, 0.5f * width, 0.5f * height, width, height,
+        Tensor::from_vector({0.10f, -0.33f, 0.85f}, {3}, Device::CPU),
+        Tensor::from_vector({0.001f, -0.001f}, {2}, Device::CPU),
+        CameraModelType::PINHOLE, 0.0f);
+
+    auto settings = config();
+    settings.min_spill_free_bytes = 0;
+    PipelinedImageLoader loader(settings);
+
+    ImageRequest request;
+    request.sequence_id = 1;
+    request.path = image_path_;
+    request.params.resize_factor = 1;
+    request.params.max_width = 256;
+    request.params.output_uint8 = true;
+    request.params.undistort = &undistort;
+    request.undistort = &undistort;
+
+    loader.prefetch({request});
+    const auto cold = loader.get();
+    ASSERT_TRUE(cold.error.empty()) << cold.error;
+    const auto cached_stats = loader.get_stats();
+    ASSERT_EQ(cached_stats.jpeg_cache_entries, 1u);
+    ASSERT_EQ(cached_stats.spill_cache_entries, 0u);
+    EXPECT_LT(cached_stats.jpeg_cache_bytes, cold.tensor.bytes() / 2);
+
+    // Simulate checkpoint staging evicting cached images from RAM to run spill.
+    const size_t released = loader.release_host_cache(cached_stats.jpeg_cache_bytes);
+    ASSERT_GT(released, 0u);
+    const auto spilled_stats = loader.get_stats();
+    EXPECT_EQ(spilled_stats.jpeg_cache_entries, 0u);
+    EXPECT_EQ(spilled_stats.spill_cache_entries, 1u);
+
+    // Next visit reads from spill and re-promotes back to RAM when host RAM headroom allows.
+    request.sequence_id = 2;
+    loader.prefetch({request});
+    const auto promoted = loader.get();
+    ASSERT_TRUE(promoted.error.empty()) << promoted.error;
+    const auto after_promote = loader.get_stats();
+    EXPECT_GT(after_promote.total_bytes_read, spilled_stats.total_bytes_read);
+    if (after_promote.jpeg_cache_entries == 1u) {
+        EXPECT_EQ(after_promote.spill_cache_entries, 0u);
+        request.sequence_id = 3;
+        loader.prefetch({request});
+        const auto ram_hit = loader.get();
+        ASSERT_TRUE(ram_hit.error.empty()) << ram_hit.error;
+        EXPECT_EQ(loader.get_stats().total_bytes_read, after_promote.total_bytes_read);
+    }
 }
 
 // Catches decode-ahead changing what a load returns: with the image decoded ahead on the host, every CPU decode

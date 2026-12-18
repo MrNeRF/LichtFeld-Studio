@@ -570,13 +570,16 @@ namespace lfs::training {
               aux_config_(aux_config),
               shutdown_(false) {
 
-            // Estimate from the calibrated grids without opening any images.
+            // Estimate compressed derived working set from calibrated grids without opening any images:
+            // ~0.5 B/px for 8-bit JPEG RGB, ~2 B/px for 16-bit lossless J2K RGB and normals.
             for (const auto& cam : dataset_->get_cameras()) {
                 if (!cam || !cam->is_undistort_prepared())
                     continue;
                 const auto grid = lfs::core::compute_undistort_grid(cam->undistort_params(), dataset_->get_resize_factor(), dataset_->get_max_width());
-                const size_t channels = 3 * (config_.use_16bit_color ? sizeof(float) : 1) + (aux_config_.load_normals ? 3 * sizeof(float) : 0);
-                config_.derived_working_set_bytes += size_t(grid.width) * grid.height * channels + 64;
+                const size_t pixels = size_t(grid.width) * grid.height;
+                const size_t rgb_bytes = config_.use_16bit_color ? pixels * 2 : (pixels + 1) / 2;
+                const size_t normal_bytes = aux_config_.load_normals ? pixels * 2 : 0;
+                config_.derived_working_set_bytes += rgb_bytes + normal_bytes + 64;
             }
             loader_ = std::make_shared<lfs::io::PipelinedImageLoader>(config_);
             // Start with the bounded prefetch window. The loader prepares and
