@@ -1153,27 +1153,50 @@ namespace lfs::slam::engine {
                     spike_cand[i] = 1;
             }
             const std::vector<uint8_t> orig_trusted = trusted;
-            for (size_t i = 1; i + 1 < n; ++i) {
-                if (!spike_cand[i])
+            for (size_t i = 1; i + 1 < n;) {
+                if (!spike_cand[i]) {
+                    ++i;
                     continue;
-                // If two adjacent frames both look like V-spikes (A-B-A-B transition), only demote
-                // the one whose neighbors disagree with its outer neighbor (true isolated outlier).
-                if (spike_cand[i - 1] || spike_cand[i + 1]) {
-                    const bool left_matches_prev =
-                        (i >= 2 && orig_trusted[i - 2] && segment_id[i - 2] == segment_id[i] &&
-                         (final_poses[i - 1].center() - final_poses[i - 2].center()).norm() <
-                             0.5 * (final_poses[i].center() - final_poses[i - 1].center()).norm());
-                    const bool right_matches_next =
-                        (i + 2 < n && orig_trusted[i + 2] && segment_id[i + 2] == segment_id[i] &&
-                         (final_poses[i + 1].center() - final_poses[i + 2].center()).norm() <
-                             0.5 * (final_poses[i].center() - final_poses[i + 1].center()).norm());
-                    if (!(left_matches_prev && right_matches_next))
-                        continue;
                 }
-                const size_t wi = idx_to_wi[i];
-                if (wi < accepted.size())
-                    accepted[wi] = 0;
-                trusted[i] = 0;
+                size_t run_end = i;
+                while (run_end + 1 < n - 1 && spike_cand[run_end + 1] &&
+                       segment_id[run_end + 1] == segment_id[i]) {
+                    ++run_end;
+                }
+                if (run_end == i) {
+                    const size_t wi = idx_to_wi[i];
+                    if (wi < accepted.size())
+                        accepted[wi] = 0;
+                    trusted[i] = 0;
+                } else {
+                    // Contiguous candidate run (e.g., alternating A->B->A->B->A excursion): evaluate each
+                    // member against linear interpolation between the outer trusted poses [L, R] and demote
+                    // inconsistent members before bridging.
+                    const size_t L = i - 1;
+                    const size_t R = run_end + 1;
+                    const double dt_out = trajectory[R].timestamp - trajectory[L].timestamp;
+                    if (orig_trusted[L] && orig_trusted[R] &&
+                        segment_id[L] == segment_id[i] && segment_id[R] == segment_id[i] &&
+                        dt_out > 1e-6 && dt_out <= 1.5 &&
+                        final_poses[L].R.allFinite() && final_poses[L].t.allFinite() &&
+                        final_poses[R].R.allFinite() && final_poses[R].t.allFinite()) {
+                        const Eigen::Vector3d cL = final_poses[L].center();
+                        const Eigen::Vector3d cR = final_poses[R].center();
+                        const double chord_out = (cR - cL).norm();
+                        const double run_thresh = std::max({4.0 * med_step, 1.5 * chord_out, 0.04});
+                        for (size_t k = i; k <= run_end; ++k) {
+                            const double uk = (trajectory[k].timestamp - trajectory[L].timestamp) / dt_out;
+                            const Eigen::Vector3d c_exp = (1.0 - uk) * cL + uk * cR;
+                            if ((final_poses[k].center() - c_exp).norm() > run_thresh) {
+                                const size_t wi = idx_to_wi[k];
+                                if (wi < accepted.size())
+                                    accepted[wi] = 0;
+                                trusted[k] = 0;
+                            }
+                        }
+                    }
+                }
+                i = run_end + 1;
             }
         }
         std::vector<uint8_t> bridged_flag(work_indices.size(), 0);
@@ -1229,9 +1252,54 @@ namespace lfs::slam::engine {
                     kinematic_outlier = severe_outlier || step_spike;
                 }
                 if (invalid_cur || bad_reproj || kinematic_outlier) {
-                    final_poses[i] = interp;
-                    bridged_flag[wi] = 1;
-                    ++stats.bridged;
+                    // When sufficient visual anchors project under a finite pose, require bracket
+                    // interpolation to actually improve median reprojection error before replacing it
+                    // (preserves genuine sharp turns with <12 anchors while keeping kinematic fallback
+                    // when visual evidence is insufficient).
+                    bool allow_bridge = true;
+                    if (!invalid_cur && valid_obs_cnt[wi] >= 6) {
+                        std::vector<double> cur_errs;
+                        std::vector<double> interp_errs;
+                        cur_errs.reserve(trajectory[i].anchors.size());
+                        interp_errs.reserve(trajectory[i].anchors.size());
+                        for (const auto& a : trajectory[i].anchors) {
+                            const auto lm = resolve_landmark(a.lm_id);
+                            if (!lm)
+                                continue;
+                            const unsigned sensor =
+                                camera.isRig() ? unsigned(a.sensor) : unsigned(trajectory[i].mono_camera_index);
+                            const Eigen::Vector2d px(double(a.u), double(a.v));
+                            Eigen::Vector2d uv_cur;
+                            if (camera.projectRig(sensor, cur * lm->position, uv_cur, false)) {
+                                const double e = (uv_cur - px).norm();
+                                if (std::isfinite(e))
+                                    cur_errs.push_back(e);
+                            }
+                            Eigen::Vector2d uv_interp;
+                            if (camera.projectRig(sensor, interp * lm->position, uv_interp, false)) {
+                                const double e = (uv_interp - px).norm();
+                                if (std::isfinite(e))
+                                    interp_errs.push_back(e);
+                            }
+                        }
+                        if (cur_errs.size() * 2 >= valid_obs_cnt[wi]) {
+                            if (interp_errs.size() * 2 < valid_obs_cnt[wi]) {
+                                allow_bridge = false;
+                            } else {
+                                std::nth_element(cur_errs.begin(), cur_errs.begin() + cur_errs.size() / 2, cur_errs.end());
+                                std::nth_element(interp_errs.begin(),
+                                                 interp_errs.begin() + interp_errs.size() / 2,
+                                                 interp_errs.end());
+                                if (!(interp_errs[interp_errs.size() / 2] < cur_errs[cur_errs.size() / 2]))
+                                    allow_bridge = false;
+                            }
+                        }
+                    }
+                    if (allow_bridge) {
+                        final_poses[i] = interp;
+                        bridged_flag[wi] = 1;
+                        ++stats.bridged;
+                    }
                 }
             }
         }

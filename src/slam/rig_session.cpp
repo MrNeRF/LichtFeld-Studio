@@ -2212,23 +2212,17 @@ namespace lfs::slam {
                             pair[lens].native_valid_mask = std::move(composed_mask);
                         }
                         {
-                            const auto& sharp_src =
-                                (frame.cameras[lens].rgb.is_valid() && frame.cameras[lens].rgb.device() == core::Device::CPU &&
-                                 frame.cameras[lens].rgb.ndim() == 3 &&
-                                 frame.cameras[lens].rgb.shape()[2] == 3 &&
-                                 frame.cameras[lens].rgb.dtype() == core::DataType::UInt8 &&
-                                 frame.cameras[lens].rgb.shape()[1] >= 3 && frame.cameras[lens].rgb.shape()[0] >= 3)
-                                    ? frame.cameras[lens].rgb
-                                    : (frame.cameras[lens].preview_rgb.is_valid()
-                                           ? frame.cameras[lens].preview_rgb
-                                           : frame.cameras[lens].rgb);
-                            if (sharp_src.is_valid() && sharp_src.ndim() == 3 && sharp_src.shape()[2] == 3 &&
+                            // Compute working-resolution sharpness inline only when rgb is already CPU-resident.
+                            // For GPU-decoded frames, leave sharpness unset (-1) to avoid both a 22 MB D2H stall
+                            // during tracking and 640px preview aliasing mismatch; colmap_export computes exact
+                            // full-resolution sharpness on demand when --slam-frame-select is requested.
+                            const auto& sharp_src = frame.cameras[lens].rgb;
+                            if (sharp_src.is_valid() && sharp_src.device() == core::Device::CPU &&
+                                sharp_src.ndim() == 3 && sharp_src.shape()[2] == 3 &&
                                 sharp_src.dtype() == core::DataType::UInt8 &&
                                 sharp_src.shape()[1] >= 3 && sharp_src.shape()[0] >= 3) {
                                 const core::Tensor sharp_cpu =
-                                    (sharp_src.device() == core::Device::CPU && sharp_src.is_contiguous())
-                                        ? sharp_src
-                                        : sharp_src.cpu().contiguous();
+                                    sharp_src.is_contiguous() ? sharp_src : sharp_src.contiguous();
                                 const uint8_t* sptr = sharp_cpu.is_valid() ? sharp_cpu.ptr<uint8_t>() : nullptr;
                                 if (sptr) {
                                     const float score = computeOpticalSharpness(

@@ -2270,7 +2270,8 @@ namespace lfs::slam {
                     }
                 }
 
-                if (last_rig_preview == Clock::time_point{} || seconds(last_rig_preview) >= preview_publish_interval) {
+                if (options.render_live_preview &&
+                    (last_rig_preview == Clock::time_point{} || seconds(last_rig_preview) >= preview_publish_interval)) {
                     last_rig_preview = Clock::now();
                     const auto pick_preview = [](const VideoFrame& f) -> core::Tensor {
                         if (f.preview_rgb.is_valid())
@@ -3239,7 +3240,8 @@ namespace lfs::slam {
                     state.phase = state.state == "Tracking" ? SlamPhase::Tracking : SlamPhase::Initializing;
                     state.reprojection_median_px = state.rmse;
                     const bool encode_preview =
-                        last_preview == Clock::time_point{} || seconds(last_preview) >= preview_publish_interval;
+                        options.render_live_preview &&
+                        (last_preview == Clock::time_point{} || seconds(last_preview) >= preview_publish_interval);
                     const auto preview_begin = Clock::now();
                     double preview_ms = 0;
                     if (encode_preview) {
@@ -3261,6 +3263,12 @@ namespace lfs::slam {
                             state.lens_inliers[0] = state.inliers;
                         preview_ms = seconds(preview_begin) * 1000;
                         last_preview = Clock::now();
+                    } else if (!options.render_live_preview) {
+                        state.lens_features = {tracker.imagePoints().size(), 0};
+                        if (state.lens_inliers.empty())
+                            state.lens_inliers = {state.inliers, 0};
+                        else
+                            state.lens_inliers[0] = state.inliers;
                     }
                     const double foreground_ms = seconds(began) * 1000;
                     state.processing_ms = foreground_ms + (queued.features ? state.feature_ms : 0.0);
