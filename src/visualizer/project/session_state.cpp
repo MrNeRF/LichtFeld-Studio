@@ -2277,7 +2277,7 @@ namespace lfs::vis::project {
             }
             if (const auto* fixed = find_space_payload(gui, "fixed_arrangement")) {
                 const auto bottom_tab = scalar<std::string>(*fixed, "bottom_dock_active_tab");
-                if (bottom_tab && !bottom_tab->empty()) {
+                if (bottom_tab && !bottom_tab->empty() && *bottom_tab != "lfs.slam") {
                     const auto available = gui::PanelRegistry::instance()
                                                .get_panels_for_space(
                                                    gui::PanelSpace::BottomDock);
