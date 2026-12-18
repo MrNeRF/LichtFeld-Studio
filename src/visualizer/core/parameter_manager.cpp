@@ -546,6 +546,37 @@ namespace lfs::vis {
                lfs::core::param::canonical_strategy_name(strategy) == *cli_step_locked_strategy_;
     }
 
+    namespace {
+        size_t estimateJsonDynamicBytes(const nlohmann::json& value) {
+            if (value.is_string())
+                return value.get_ref<const std::string&>().capacity();
+            if (value.is_array()) {
+                size_t bytes = value.size() * sizeof(nlohmann::json);
+                for (const auto& element : value)
+                    bytes += estimateJsonDynamicBytes(element);
+                return bytes;
+            }
+            if (value.is_object()) {
+                size_t bytes = value.size() * (sizeof(std::string) + sizeof(nlohmann::json));
+                for (const auto& [key, child] : value.items())
+                    bytes += key.capacity() + estimateJsonDynamicBytes(child);
+                return bytes;
+            }
+            return 0;
+        }
+    } // namespace
+
+    size_t ParameterManager::StepScheduleState::estimatedDynamicBytes() const {
+        size_t bytes = 0;
+        for (const auto& schedule : schedules)
+            bytes += estimateJsonDynamicBytes(schedule);
+        for (const auto& entry : temporal_auto) {
+            if (entry.source)
+                bytes += estimateJsonDynamicBytes(*entry.source);
+        }
+        return bytes;
+    }
+
     ParameterManager::StepScheduleState ParameterManager::captureStepScheduleStateLocked() const {
         return StepScheduleState{
             .schedules = {

@@ -684,15 +684,12 @@ namespace lfs::python {
     void PyOptimizationParams::set_scaled_iterations(
         const size_t target, const bool manual_override) {
         on_viewer_thread([this, target, manual_override] {
+            nb::gil_scoped_acquire gil;
             set_scaled_iterations_cpp(target, manual_override);
         });
     }
 
     void PyOptimizationParams::set(const std::string& prop_id, nb::object value) {
-        set_impl(prop_id, std::move(value), false);
-    }
-
-    void PyOptimizationParams::set_impl(const std::string& prop_id, nb::object value, const bool scale_schedule) {
         auto meta = PropertyRegistry::instance().get_property("optimization", prop_id);
         if (!meta) {
             throw std::runtime_error("Unknown property: " + prop_id);
@@ -767,7 +764,7 @@ namespace lfs::python {
                 manual_temporal_strategy = manager->getActiveStrategy();
         }
         modify_params([&](auto& p) {
-            auto candidate = scale_schedule ? p.scaled_to_iterations(std::any_cast<size_t>(new_value)) : p;
+            auto candidate = p;
             auto candidate_ref = PropertyObjectRef::cpp(&candidate);
             meta->setter(candidate_ref, new_value);
             if (prop_id == "bg_mode") {

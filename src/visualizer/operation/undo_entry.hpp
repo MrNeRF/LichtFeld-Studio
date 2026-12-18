@@ -641,6 +641,8 @@ namespace lfs::vis::op {
     struct CameraTrainingScheduleDiff {
         ParameterManager::StepScheduleState before;
         ParameterManager::StepScheduleState after;
+        ParameterManager::StepScheduleEligibility before_eligibility;
+        ParameterManager::StepScheduleEligibility after_eligibility;
     };
 
     class LFS_VIS_API CameraTrainingMaskEntry : public UndoEntry {

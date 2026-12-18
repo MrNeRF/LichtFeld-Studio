@@ -2511,6 +2511,32 @@ namespace lfs::vis {
             }
             return diffs;
         }
+
+        ParameterManager::StepScheduleEligibility captureCameraTrainingScheduleEligibility(
+            const core::Scene& scene,
+            const ParameterManager& parameters,
+            const bool temporal,
+            const std::span<const core::Scene::CameraTrainingFlag> overrides = {}) {
+            const bool effective_undistort = !temporal && parameters.copyActiveParams().undistort;
+            if (temporal) {
+                const size_t view_count = scene.getProspectiveTrainingViewCount(false, overrides);
+                auto times = scene.getProspectiveTrainingCaptureTimes(overrides);
+                std::optional<size_t> count;
+                if (times && view_count > 0 && !times->empty())
+                    count = times->size();
+                return {
+                    .temporal = true,
+                    .undistort = false,
+                    .effective_count = count,
+                };
+            }
+            const size_t view_count = scene.getProspectiveTrainingViewCount(effective_undistort, overrides);
+            return {
+                .temporal = false,
+                .undistort = effective_undistort,
+                .effective_count = view_count > 0 ? std::optional<size_t>(view_count) : std::nullopt,
+            };
+        }
     } // namespace
 
     SceneManager::CameraTrainingCommitResult SceneManager::setCameraTrainingFlagsWithHistory(
@@ -2533,12 +2559,17 @@ namespace lfs::vis {
             return CameraTrainingCommitOutcome::NoChange;
 
         auto* const parameters = services().paramsOrNull();
+        auto* const trainer = getTrainerManager();
+        const bool temporal = trainer && trainer->getTrainer() &&
+                              trainer->getTrainer()->isTemporalTraining();
         std::optional<ParameterManager::StepScheduleState> before_schedule;
-        if (record_history && parameters && parameters->isLoaded())
+        std::optional<ParameterManager::StepScheduleEligibility> before_eligibility;
+        if (record_history && parameters && parameters->isLoaded()) {
             before_schedule = parameters->captureStepScheduleState();
+            before_eligibility = captureCameraTrainingScheduleEligibility(scene_, *parameters, temporal);
+        }
 
         if (prepare_schedule) {
-            auto* const trainer = getTrainerManager();
             if (trainer) {
                 bool prepared = false;
                 for (int attempt = 0; attempt < 3; ++attempt) {
@@ -2583,12 +2614,15 @@ namespace lfs::vis {
 
         if (record_history) {
             std::optional<op::CameraTrainingScheduleDiff> schedule_diff;
-            if (before_schedule && parameters && parameters->isLoaded()) {
+            if (before_schedule && before_eligibility && parameters && parameters->isLoaded()) {
                 auto after_schedule = parameters->captureStepScheduleState();
                 if (after_schedule != *before_schedule) {
                     schedule_diff.emplace(op::CameraTrainingScheduleDiff{
                         .before = std::move(*before_schedule),
                         .after = std::move(after_schedule),
+                        .before_eligibility = *before_eligibility,
+                        .after_eligibility =
+                            captureCameraTrainingScheduleEligibility(scene_, *parameters, temporal),
                     });
                 }
             }
@@ -2657,7 +2691,8 @@ namespace lfs::vis {
     SceneManager::CameraTrainingCommitResult SceneManager::restoreCameraTrainingFlagsFromHistory(
         const std::span<const core::Scene::CameraTrainingFlag> flags,
         const ParameterManager::StepScheduleState* const expected_schedule,
-        const ParameterManager::StepScheduleState* const target_schedule) {
+        const ParameterManager::StepScheduleState* const target_schedule,
+        const ParameterManager::StepScheduleEligibility* const target_eligibility) {
         if (auto error = cameraTrainingMaskThreadError(*this))
             return std::move(*error);
         if (auto error = cameraTrainingStartingError(*this))
@@ -2674,13 +2709,16 @@ namespace lfs::vis {
         const bool temporal = trainer && trainer->getTrainer() &&
                               trainer->getTrainer()->isTemporalTraining();
         const bool exact_schedule_restore =
-            expected_schedule && target_schedule &&
+            expected_schedule && target_schedule && target_eligibility &&
+            target_eligibility->effective_count.has_value() &&
             *expected_schedule != *target_schedule &&
             trainer && trainer->isDatasetEditable() &&
             trainer->autoScheduleLocked() &&
             parameters && parameters->isLoaded() &&
             (temporal ? !parameters->temporalAutoManual()
                       : !trainer->autoScheduleStaticManualOverride()) &&
+            captureCameraTrainingScheduleEligibility(scene_, *parameters, temporal, flags) ==
+                *target_eligibility &&
             parameters->canRestoreStepScheduleState(*expected_schedule, *target_schedule);
 
         if (exact_schedule_restore) {

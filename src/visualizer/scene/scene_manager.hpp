@@ -193,7 +193,8 @@ namespace lfs::vis {
         [[nodiscard]] CameraTrainingCommitResult restoreCameraTrainingFlagsFromHistory(
             std::span<const core::Scene::CameraTrainingFlag> flags,
             const ParameterManager::StepScheduleState* expected_schedule = nullptr,
-            const ParameterManager::StepScheduleState* target_schedule = nullptr);
+            const ParameterManager::StepScheduleState* target_schedule = nullptr,
+            const ParameterManager::StepScheduleEligibility* target_eligibility = nullptr);
         size_t publishLiveCameraCount();
         void removePLY(std::string name, bool keep_children = false);
         void setPLYVisibility(std::string name, bool visible);

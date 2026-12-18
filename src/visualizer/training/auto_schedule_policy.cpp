@@ -62,7 +62,6 @@ namespace lfs::vis {
             if (!times) {
                 prepared.outcome_ = Outcome::Failed;
                 prepared.error_ = std::string(times.error().user_message());
-                prepared.param_serial_ = parameters.dirtySerial();
                 return prepared;
             }
             image_count = scene.getProspectiveTrainingViewCount(false, options.mask_overrides);
@@ -130,7 +129,6 @@ namespace lfs::vis {
             }
         }
 
-        prepared.param_serial_ = parameters.dirtySerial();
         prepared.clear_static_manual_override_ = !options.temporal && options.resume_manual;
         try {
             prepared.parameters_.emplace(
@@ -198,7 +196,6 @@ namespace lfs::vis {
             }
         }
 
-        prepared.param_serial_ = parameters.dirtySerial();
         prepared.clear_static_manual_override_ = options.resume_manual;
         try {
             prepared.parameters_.emplace(
@@ -256,12 +253,8 @@ namespace lfs::vis {
         std::lock_guard lock(mutex_);
         if (revision_ != prepared.policy_revision_)
             return Result{.outcome = Outcome::Stale, .error = {}};
-        const bool changed = !unresolved_error_ || unresolved_error_->message != prepared.error_;
-        unresolved_error_ = UnresolvedError{
-            .message = prepared.error_,
-            .param_serial = prepared.param_serial_,
-            .automatic = true,
-        };
+        const bool changed = !unresolved_error_ || *unresolved_error_ != prepared.error_;
+        unresolved_error_ = prepared.error_;
         if (changed)
             ++revision_;
         return Result{
@@ -292,14 +285,6 @@ namespace lfs::vis {
         marker_dataset_.clear();
         static_manual_override_ = false;
         unresolved_error_.reset();
-        ++revision_;
-    }
-
-    void AutoSchedulePolicy::invalidateMarker() {
-        std::lock_guard lock(mutex_);
-        if (!marker_)
-            return;
-        marker_.reset();
         ++revision_;
     }
 
@@ -362,16 +347,7 @@ namespace lfs::vis {
 
     std::string AutoSchedulePolicy::unresolvedError() const {
         std::lock_guard lock(mutex_);
-        return unresolved_error_ ? unresolved_error_->message : std::string{};
-    }
-
-    bool AutoSchedulePolicy::clearUnresolvedError() {
-        std::lock_guard lock(mutex_);
-        if (!unresolved_error_)
-            return false;
-        unresolved_error_.reset();
-        ++revision_;
-        return true;
+        return unresolved_error_.value_or(std::string{});
     }
 
     bool AutoSchedulePolicy::clearUnresolvedErrorIfObsolete(

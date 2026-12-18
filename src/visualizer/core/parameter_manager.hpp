@@ -37,9 +37,20 @@ namespace lfs::vis {
             bool changed_ = false;
         };
 
+        struct StepScheduleEligibility {
+            bool temporal = false;
+            bool undistort = false;
+            std::optional<size_t> effective_count;
+
+            friend bool operator==(const StepScheduleEligibility&,
+                                   const StepScheduleEligibility&) = default;
+        };
+
         struct StepScheduleState {
             std::array<nlohmann::json, 3> schedules;
             lfs::io::project::TemporalAutoStates temporal_auto;
+
+            [[nodiscard]] size_t estimatedDynamicBytes() const;
 
             friend bool operator==(const StepScheduleState&, const StepScheduleState&) = default;
         };

@@ -69,7 +69,6 @@ namespace lfs::vis {
             std::optional<ParameterManager::PreparedAutoScale> parameters_;
             Marker marker_;
             std::uint64_t policy_revision_ = 0;
-            std::uint64_t param_serial_ = 0;
             bool marker_only_ = false;
             bool clear_static_manual_override_ = false;
         };
@@ -83,7 +82,6 @@ namespace lfs::vis {
 
         void bindDataset(const std::filesystem::path& path);
         void clearSession();
-        void invalidateMarker();
         void syncMarkerToRestoredSchedule(const ParameterManager& parameters,
                                           const core::Scene& scene, bool temporal);
 
@@ -93,7 +91,6 @@ namespace lfs::vis {
         void setStaticManualOverride(bool manual);
         void clearStaticManualOverrideAndMarker();
         [[nodiscard]] std::string unresolvedError() const;
-        [[nodiscard]] bool clearUnresolvedError();
         [[nodiscard]] bool clearUnresolvedErrorIfObsolete(bool manual_mode, bool manual_valid);
         [[nodiscard]] std::uint64_t generation() const;
         [[nodiscard]] bool shouldRelock(bool locked, bool temporal_manual) const;
@@ -103,12 +100,6 @@ namespace lfs::vis {
         [[nodiscard]] bool resume();
 
     private:
-        struct UnresolvedError {
-            std::string message;
-            std::uint64_t param_serial = 0;
-            bool automatic = true;
-        };
-
         void bindDatasetLocked(const std::filesystem::path& path);
 
         mutable std::mutex mutex_;
@@ -116,7 +107,7 @@ namespace lfs::vis {
         bool static_manual_override_ = false;
         std::optional<Prepared::Marker> marker_;
         std::filesystem::path marker_dataset_;
-        std::optional<UnresolvedError> unresolved_error_;
+        std::optional<std::string> unresolved_error_;
         std::uint32_t suspension_depth_ = 0;
         bool reconciliation_pending_ = false;
         std::uint64_t revision_ = 0;

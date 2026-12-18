@@ -1986,6 +1986,32 @@ namespace lfs::vis {
         EXPECT_FALSE(blocked_undo.success);
         EXPECT_TRUE(op::undoHistory().canUndo());
 
+        // Capture initialized parameters at the TrainingStarted boundary while the
+        // training worker is still blocked behind the initialization gate so the
+        // assertion cannot race the first iteration's dirty-parameter check.
+        std::atomic<bool> started_captured{false};
+        int started_event_total = 0;
+        bool initialized_at_start = false;
+        size_t initialized_iterations = 0;
+        int initialized_total = 0;
+        size_t initialized_dataset_size = 0;
+        const auto started_handler = core::events::state::TrainingStarted::when(
+            [&](const auto& event) {
+                started_event_total = event.total_iterations;
+                initialized_at_start = trainer->isInitialized();
+                initialized_iterations = trainer->getParams().optimization.iterations;
+                initialized_total = trainer->get_total_iterations();
+                initialized_dataset_size = trainer->get_train_dataset_size();
+                started_captured.store(true, std::memory_order_release);
+            });
+        struct StartedUnsubscribe {
+            event::HandlerId id;
+            ~StartedUnsubscribe() {
+                event::EventBridge::instance().unsubscribe(
+                    typeid(core::events::state::TrainingStarted), id);
+            }
+        } started_guard{started_handler};
+
         // Mutating editable parameters while Starting must not leak into the frozen start snapshot.
         viewer.getParameterManager()->modifyActiveParams([](auto& opt) {
             opt.iterations = 12'345;
@@ -2005,10 +2031,12 @@ namespace lfs::vis {
         const auto init_result = wait_future.get();
         ASSERT_TRUE(init_result) << lfs::format_for_developer(init_result.error());
 
-        EXPECT_TRUE(trainer->isInitialized());
-        EXPECT_EQ(trainer->getParams().optimization.iterations, 30'000u);
-        EXPECT_EQ(trainer->get_total_iterations(), 30'000);
-        EXPECT_EQ(trainer->get_train_dataset_size(), 151u);
+        EXPECT_TRUE(started_captured.load(std::memory_order_acquire));
+        EXPECT_EQ(started_event_total, 30'000);
+        EXPECT_TRUE(initialized_at_start);
+        EXPECT_EQ(initialized_iterations, 30'000u);
+        EXPECT_EQ(initialized_total, 30'000);
+        EXPECT_EQ(initialized_dataset_size, 151u);
 
         trainer_manager->stopTraining();
         auto stop_future = std::async(std::launch::async, [&] {

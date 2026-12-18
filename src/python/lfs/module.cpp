@@ -1224,22 +1224,64 @@ NB_MODULE(lichtfeld, m) {
         "start_training", []() {
             nb::gil_scoped_release release;
             auto* const viewer = lfs::python::get_visualizer();
+            auto* const trainer_manager = lfs::python::get_trainer_manager();
             // Capture the caller's thread before marshalling the command. UI
             // callbacks must return so initialization can post work back to
             // the viewer; off-thread scripts retain the synchronous contract.
-            const bool called_on_viewer = viewer && viewer->isOnViewerThread();
-            auto* const trainer_manager = lfs::python::get_trainer_manager();
-            emit_project_cmd_marshaled(
-                "python.start_training", [] {
-                    lfs::core::events::cmd::StartTraining{}
-                        .emit();
-                });
-            if (trainer_manager && !called_on_viewer) {
+            if (viewer) {
+                if (viewer->isOnViewerThread()) {
+                    lfs::core::events::cmd::StartTraining{}.emit();
+                    return;
+                }
+                const lfs::core::TaskContext context{
+                    .name = "python.start_training",
+                    .domain = lfs::ErrorDomain::Python,
+                    .operation_id = lfs::OperationId::generate(),
+                    .site = LFS_SOURCE_SITE_CURRENT(),
+                };
+                if (auto started = lfs::vis::post_guarded_and_wait<void>(
+                        *viewer, context,
+                        [viewer]() -> lfs::Result<void> {
+                            if (auto result = viewer->startTraining(); !result) {
+                                return lfs::Result<void>::failure(lfs::make_error({
+                                    .code = lfs::ErrorCode::FailedPrecondition,
+                                    .domain = lfs::ErrorDomain::Training,
+                                    .user_message = result.error(),
+                                    .detail = result.error(),
+                                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                                }));
+                            }
+                            return {};
+                        },
+                        python_viewer_shutdown_error());
+                    !started) {
+                    throw std::runtime_error(lfs::format_for_developer(started.error()));
+                }
+                if (trainer_manager) {
+                    if (auto initialized = trainer_manager->waitForInitialization();
+                        !initialized) {
+                        throw std::runtime_error(lfs::format_for_developer(initialized.error()));
+                    }
+                }
+                return;
+            }
+            if (trainer_manager) {
+                if (!trainer_manager->startTraining()) {
+                    auto message = trainer_manager->getLastError();
+                    if (message.empty()) {
+                        message = trainer_manager->getActionBlockedReason(
+                            lfs::vis::TrainingAction::Start);
+                    }
+                    throw std::runtime_error(
+                        message.empty() ? "Cannot start training" : message);
+                }
                 if (auto initialized = trainer_manager->waitForInitialization();
                     !initialized) {
                     throw std::runtime_error(lfs::format_for_developer(initialized.error()));
                 }
+                return;
             }
+            lfs::core::events::cmd::StartTraining{}.emit();
         },
         "Start training with current parameters. Returns after dispatch on the viewer thread; "
         "other callers wait for initialization. Asynchronous failures are reported through training state.");

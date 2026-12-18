@@ -1791,12 +1791,6 @@ namespace lfs::vis {
             return lfs::Result<void>::failure(
                 training_start_error(std::move(error), lfs::ErrorCode::InvalidArgument));
         }
-        if (snapshot.params.temporal_training) {
-            if (auto error = snapshot.params.validate_temporal_options(); !error.empty()) {
-                return lfs::Result<void>::failure(
-                    training_start_error(std::move(error), lfs::ErrorCode::InvalidArgument));
-            }
-        }
         if (scene_) {
             return validateFreshStartCameras(
                 scene_, snapshot.params, snapshot.eligible_cameras, false);
@@ -1829,11 +1823,6 @@ namespace lfs::vis {
         auto start_params = pendingTrainingParams(previous_params);
         if (auto error = start_params.validate(); !error.empty()) {
             return training_start_error(std::move(error), lfs::ErrorCode::InvalidArgument);
-        }
-        if (start_params.temporal_training) {
-            if (auto error = start_params.validate_temporal_options(); !error.empty()) {
-                return training_start_error(std::move(error), lfs::ErrorCode::InvalidArgument);
-            }
         }
 
         if (scene_ && !scene_->hasTrainingData(start_params.temporal_training)) {
@@ -2014,8 +2003,22 @@ namespace lfs::vis {
         std::optional<PendingFreshStartSnapshot> frozen_start;
         {
             std::lock_guard lock(pending_fresh_start_mutex_);
-            frozen_start = std::exchange(pending_fresh_start_, std::nullopt);
+            if (pending_fresh_start_) {
+                frozen_start.emplace(PendingFreshStartSnapshot{
+                    .params = pending_fresh_start_->params,
+                    .eligible_cameras = std::move(pending_fresh_start_->eligible_cameras),
+                    .refresh_evaluation_split = pending_fresh_start_->refresh_evaluation_split,
+                });
+            }
         }
+        const auto clear_pending_fresh_start = [this] {
+            std::lock_guard lock(pending_fresh_start_mutex_);
+            pending_fresh_start_.reset();
+        };
+        struct PendingFreshStartReset {
+            decltype(clear_pending_fresh_start)& clear;
+            ~PendingFreshStartReset() { clear(); }
+        } pending_fresh_start_reset{clear_pending_fresh_start};
 
         // Applying parameters can call Trainer::apply_param_side_effects(),
         // which takes render_mutex_ exclusively. Keep it off the caller thread
@@ -2029,6 +2032,7 @@ namespace lfs::vis {
             if (auto error = applyPendingParams(); !error.empty())
                 return lfs::Result<void>::failure(training_initialization_error(std::move(error)));
         }
+        clear_pending_fresh_start();
         const auto& params = trainer_->getParams();
 
         if (evaluation_weights_preparer_ && trainer_->getParams().optimization.enable_eval)

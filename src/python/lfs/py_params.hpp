@@ -43,7 +43,6 @@ namespace lfs::python {
 
     private:
         void set_scaled_iterations_cpp(size_t target, bool manual_override);
-        void set_impl(const std::string& prop_id, nb::object value, bool scale_schedule);
     };
 
     class PyDatasetConfig {

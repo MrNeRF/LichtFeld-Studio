@@ -3836,12 +3836,15 @@ namespace lfs::vis::op {
 
         const ParameterManager::StepScheduleState* expected_schedule = nullptr;
         const ParameterManager::StepScheduleState* target_schedule = nullptr;
+        const ParameterManager::StepScheduleEligibility* target_eligibility = nullptr;
         if (schedule_diff_) {
             expected_schedule = use_after_state ? &schedule_diff_->before : &schedule_diff_->after;
             target_schedule = use_after_state ? &schedule_diff_->after : &schedule_diff_->before;
+            target_eligibility = use_after_state ? &schedule_diff_->after_eligibility
+                                                 : &schedule_diff_->before_eligibility;
         }
         auto result = scene_.restoreCameraTrainingFlagsFromHistory(
-            flags, expected_schedule, target_schedule);
+            flags, expected_schedule, target_schedule, target_eligibility);
         if (!result) {
             if (result.error().code() == lfs::ErrorCode::NotFound) {
                 throw HistoryStaleEntryError(std::string(result.error().user_message()));
@@ -3868,9 +3871,13 @@ namespace lfs::vis::op {
     }
 
     size_t CameraTrainingMaskEntry::estimatedBytes() const {
-        return sizeof(*this) + name_.capacity() +
-               diffs_.capacity() * sizeof(CameraTrainingFlagDiff) +
-               (schedule_diff_ ? sizeof(CameraTrainingScheduleDiff) : 0);
+        size_t bytes = sizeof(*this) + name_.capacity() +
+                       diffs_.capacity() * sizeof(CameraTrainingFlagDiff);
+        if (schedule_diff_) {
+            bytes += schedule_diff_->before.estimatedDynamicBytes() +
+                     schedule_diff_->after.estimatedDynamicBytes();
+        }
+        return bytes;
     }
 
     DirtyMask CameraTrainingMaskEntry::dirtyFlags() const {

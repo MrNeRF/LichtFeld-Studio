@@ -5021,6 +5021,71 @@ namespace lfs::vis {
         EXPECT_EQ(parameters->copyActiveParams().iterations, 60'000u);
     }
 
+    TEST_F(ScenePanelRefreshTest, TemporalUndoDoesNotRestoreObsoleteScheduleWhenObservationBecomesUnavailable) {
+        auto& scene_manager = *viewer_->getSceneManager();
+        auto& scene = scene_manager.getScene();
+        auto* const parameters = viewer_->getParameterManager();
+        ASSERT_NE(parameters, nullptr);
+        ASSERT_TRUE(parameters->ensureLoaded());
+
+        lfs::core::param::TrainingParameters defaults;
+        defaults.temporal_training = true;
+        defaults.optimization =
+            lfs::core::param::OptimizationParameters::mrnf_defaults();
+        defaults.apply_temporal_defaults();
+        ASSERT_TRUE(defaults.validate().empty()) << defaults.validate();
+        parameters->setSessionDefaults(defaults);
+
+        const auto group = scene.addCameraGroup("Training", core::NULL_NODE, 61);
+        ASSERT_NE(group, core::NULL_NODE);
+        std::vector<core::NodeId> cameras;
+        cameras.reserve(61);
+        for (int index = 0; index < 61; ++index) {
+            const auto camera_id =
+                addCamera(scene, std::format("Frame {:03d}", index), group, {}, 9'000 + index);
+            ASSERT_NE(camera_id, core::NULL_NODE);
+            auto* const node = scene.getNodeById(camera_id);
+            ASSERT_NE(node, nullptr);
+            ASSERT_NE(node->camera, nullptr);
+            node->camera->set_capture_seconds(static_cast<double>(index + 1));
+            cameras.push_back(camera_id);
+        }
+
+        auto trainer = std::make_unique<lfs::training::Trainer>(scene);
+        trainer->setParams(defaults);
+        auto* const trainer_manager = viewer_->getTrainerManager();
+        trainer_manager->setTrainer(std::move(trainer));
+        ASSERT_EQ(parameters->copyActiveParams().iterations, 6'100u);
+        ASSERT_EQ(trainer_manager->getTotalIterations(), 6'100);
+
+        // Disable one observation: 61 -> 60 distinct eligible capture times -> 6,000 iterations.
+        const auto disabled = scene_manager.setCameraTrainingEnabledWithHistory(cameras.back(), false);
+        ASSERT_TRUE(disabled);
+        ASSERT_EQ(*disabled, SceneManager::CameraTrainingCommitOutcome::Changed);
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 6'000u);
+        EXPECT_EQ(trainer_manager->getTotalIterations(), 6'000);
+        EXPECT_GT(op::undoHistory().totalBytes(), sizeof(op::CameraTrainingMaskEntry));
+
+        // The disabled observation loses its image before Undo.
+        ASSERT_TRUE(scene.setCameraImageAvailable(cameras.back(), false));
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 6'000u);
+
+        // Undoing re-enables the observation flag, but since it has no image, only 60 capture
+        // times remain eligible; exact history restoration must be rejected so the budget stays 6,000.
+        const auto undo_result = op::undoHistory().undo();
+        ASSERT_TRUE(undo_result.success) << undo_result.error;
+        EXPECT_TRUE(scene.getNodeById(cameras.back())->training_enabled);
+        EXPECT_FALSE(scene.getNodeById(cameras.back())->camera->has_image());
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 6'000u);
+        EXPECT_EQ(trainer_manager->getTotalIterations(), 6'000);
+
+        // Subsequent reconciliation and fresh-start preflight must stay at 6,000 (not 6,100).
+        EXPECT_FALSE(trainer_manager->reconcileTrainingSchedule(false).failed());
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 6'000u);
+        EXPECT_TRUE(trainer_manager->preflightFreshStart());
+        EXPECT_EQ(trainer_manager->getTotalIterations(), 6'000);
+    }
+
     TEST_F(ScenePanelRefreshTest, CameraMenuRemovesDisabledCameras) {
         auto& scene_manager = *viewer_->getSceneManager();
         auto& scene = scene_manager.getScene();
