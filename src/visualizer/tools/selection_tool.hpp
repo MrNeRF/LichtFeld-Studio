@@ -27,7 +27,7 @@ namespace lfs::vis::tools {
         [[nodiscard]] float getBrushRadius() const { return brush_radius_; }
         void setBrushRadius(float radius) { brush_radius_ = std::clamp(radius, 1.0f, 500.0f); }
 
-        void onSelectionModeChanged();
+        void cancelSelectionGesture();
 
         // Depth filter
         [[nodiscard]] bool isDepthFilterEnabled() const { return depth_filter_enabled_; }

@@ -1732,7 +1732,7 @@ namespace lfs::vis::gui {
             UnifiedToolRegistry::instance().setActiveSubmode(selectionSubModeId(selection_mode_));
 
             if (auto* const tool = viewer_->getSelectionTool()) {
-                tool->onSelectionModeChanged();
+                tool->cancelSelectionGesture();
             }
         });
 
@@ -1893,7 +1893,8 @@ namespace lfs::vis::gui {
         auto* const scale_distance_tool = ctx.viewer->getScaleDistanceTool();
         auto* const selection_tool = ctx.viewer->getSelectionTool();
         auto* const rendering_manager = ctx.viewer->getRenderingManager();
-        ui_hidden = ui_hidden || op::operators().isModal(op::BuiltinOp::ModelAlignment);
+        const bool model_alignment = op::operators().isModal(op::BuiltinOp::ModelAlignment);
+        const bool hide_gizmos = ui_hidden || model_alignment;
         const bool has_selected_node = scene_manager && scene_manager->hasSelectedNode();
         const std::string active_tool_id = UnifiedToolRegistry::instance().getActiveTool();
         const std::string gizmo_type = ctx.editor ? ctx.editor->getGizmoType() : std::string{};
@@ -1906,6 +1907,7 @@ namespace lfs::vis::gui {
         ToolStateStamp stamp;
         stamp.valid = true;
         stamp.ui_hidden = ui_hidden;
+        stamp.model_alignment = model_alignment;
         stamp.gt_compare = rendering_manager && rendering_manager->isGTComparisonActive();
         stamp.has_scene_manager = scene_manager != nullptr;
         stamp.has_selected_node = has_selected_node;
@@ -1918,7 +1920,7 @@ namespace lfs::vis::gui {
         stamp.selected_node_name = scene_manager ? scene_manager->getSelectedNodeName() : std::string{};
         stamp.selection_mode = selection_mode_;
         if (stamp == last_tool_state_stamp_) {
-            if (stamp.gt_compare && is_crop_tool && !ui_hidden)
+            if (stamp.gt_compare && is_crop_tool && !hide_gizmos)
                 (void)ensureCropToolState();
             return;
         }
@@ -1931,7 +1933,7 @@ namespace lfs::vis::gui {
         if (rendering_manager)
             rendering_manager->setGaussianSelectionVisible(is_selection_mode);
 
-        if (scene_manager && !ui_hidden) {
+        if (scene_manager && !hide_gizmos) {
             bool is_transform_tool = false;
             if (has_selected_node && !gizmo_type.empty()) {
                 is_transform_tool = !is_crop_tool;
@@ -1979,21 +1981,6 @@ namespace lfs::vis::gui {
             const bool enable_scale_distance = is_scale_distance_mode && has_selected_node && !selected_crop_volume;
 
             setPointPickToolsEnabled(align_tool, scale_distance_tool, enable_align, enable_scale_distance);
-            if (selection_tool)
-                selection_tool->setEnabled(is_selection_mode && !selected_crop_volume);
-
-            if (is_selection_mode) {
-                if (rendering_manager) {
-                    rendering_manager->setSelectionPreviewMode(toSelectionPreviewMode(selection_mode_));
-
-                    if (selection_mode_ != previous_selection_mode_) {
-                        if (selection_tool)
-                            selection_tool->onSelectionModeChanged();
-                        previous_selection_mode_ = selection_mode_;
-                    }
-                }
-            }
-
         } else {
             show_node_gizmo_ = false;
             if (selection_volume_source_generation_ != 0)
@@ -2002,8 +1989,21 @@ namespace lfs::vis::gui {
             crop_tool_target_node_id_ = core::NULL_NODE;
             clearCropToolOverlayState();
             setPointPickToolsEnabled(ctx.viewer->getAlignTool(), ctx.viewer->getScaleDistanceTool());
-            if (auto* const tool = ctx.viewer->getSelectionTool())
-                tool->setEnabled(false);
+        }
+
+        // Hide UI keeps viewport selection available. Box and sphere modes need their gizmos.
+        const bool selection_available = scene_manager && is_selection_mode && !model_alignment &&
+                                         (!ui_hidden || !is_selection_volume_tool);
+        if (selection_tool)
+            selection_tool->setEnabled(selection_available && !selected_crop_volume);
+        if (selection_available && rendering_manager) {
+            rendering_manager->setSelectionPreviewMode(toSelectionPreviewMode(selection_mode_));
+
+            if (selection_mode_ != previous_selection_mode_) {
+                if (selection_tool)
+                    selection_tool->cancelSelectionGesture();
+                previous_selection_mode_ = selection_mode_;
+            }
         }
     }
 
