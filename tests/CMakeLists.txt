@@ -382,6 +382,7 @@ if(BUILD_VISUALIZER_TESTS)
         COMMENT "Syncing HTML viewer resources for visualizer tests"
     )
     target_include_directories(lichtfeld_visualizer_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/app/include
         $<TARGET_PROPERTY:lfs_visualizer,INCLUDE_DIRECTORIES>
     )
     target_compile_definitions(lichtfeld_visualizer_tests PRIVATE
@@ -390,6 +391,7 @@ if(BUILD_VISUALIZER_TESTS)
     )
     target_link_libraries(lichtfeld_visualizer_tests PRIVATE
         lfs_training
+        lfs_mcp
         lfs_io
         lfs_rendering
         lfs_sequencer
