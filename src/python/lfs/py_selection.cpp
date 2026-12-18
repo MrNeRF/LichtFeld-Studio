@@ -20,6 +20,7 @@
 #include "visualizer_impl.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <nanobind/nanobind.h>
@@ -100,16 +101,23 @@ namespace lfs::python {
             vis::op::pushSceneSnapshotIfChanged(std::move(snapshot));
         }
 
+        // Depth filter of a session without a selection tool. It is the box the tool
+        // builds: the filter frame looks down -Z like the camera, so a depth range runs
+        // from -far to -near, across the whole viewport. A positive frustum_half_width asks
+        // for a finite box of that half width instead.
         void configure_depth_filter(vis::RenderSettings& settings, const bool enabled,
                                     const float depth_near, const float depth_far,
                                     const float frustum_half_width) {
-            const float clamped_near = std::max(depth_near, 0.0f);
-            const float clamped_far = std::max(depth_far, clamped_near);
-            const float clamped_width = std::max(frustum_half_width, 0.05f);
+            const auto range = vis::clampDepthFilterRange(depth_near, depth_far, settings.orthographic);
+            const bool finite_box = std::isfinite(frustum_half_width) && frustum_half_width > 0.0f &&
+                                    frustum_half_width < 0.5f * vis::kDepthFilterUnboundedExtent;
+            const glm::vec2 half_extents =
+                finite_box ? glm::vec2(std::max(frustum_half_width, 0.05f), DEPTH_FILTER_HALF_HEIGHT)
+                           : glm::vec2(vis::kDepthFilterUnboundedExtent);
 
             settings.depth_filter_enabled = enabled;
-            settings.depth_filter_min = glm::vec3(-clamped_width, -DEPTH_FILTER_HALF_HEIGHT, clamped_near);
-            settings.depth_filter_max = glm::vec3(clamped_width, DEPTH_FILTER_HALF_HEIGHT, clamped_far);
+            settings.depth_filter_min = glm::vec3(-half_extents, -range.depth_far);
+            settings.depth_filter_max = glm::vec3(half_extents, -range.depth_near);
 
             if (!enabled) {
                 return;
@@ -129,6 +137,13 @@ namespace lfs::python {
                               view_info->translation[1],
                               view_info->translation[2]));
             }
+        }
+
+        // Half width of a finite depth box, 0 for a range across the whole viewport.
+        float depth_filter_half_width(const vis::RenderSettings& settings) {
+            return vis::depthFilterSpansViewport(settings.depth_filter_min, settings.depth_filter_max)
+                       ? 0.0f
+                       : settings.depth_filter_max.x;
         }
     } // namespace
 
@@ -344,7 +359,8 @@ namespace lfs::python {
                 rm->updateSettings(settings);
                 lfs::python::markProjectSessionChapterCommitted("VIEW");
             },
-            nb::arg("enabled"), nb::arg("depth_far") = 100.0f, nb::arg("frustum_half_width") = 50.0f, nb::arg("depth_near") = 0.0f, "Set selection depth filter in camera space.");
+            nb::arg("enabled"), nb::arg("depth_far") = 100.0f, nb::arg("frustum_half_width") = 0.0f, nb::arg("depth_near") = 0.0f, "Set the selection depth filter: a depth range along the view axis, across the whole viewport. "
+                                                                                                                                   "A positive frustum_half_width limits it to a box of that half width instead.");
 
         sel.def(
             "set_depth_filter_range", [](bool enabled, float depth_near, float depth_far, float frustum_half_width) {
@@ -361,7 +377,9 @@ namespace lfs::python {
                 rm->updateSettings(settings);
                 lfs::python::markProjectSessionChapterCommitted("VIEW");
             },
-            nb::arg("enabled"), nb::arg("depth_near") = 0.0f, nb::arg("depth_far") = 100.0f, nb::arg("frustum_half_width") = 50.0f, "Set selection depth filter range in camera space as (near, far, width).");
+            nb::arg("enabled"), nb::arg("depth_near") = 0.0f, nb::arg("depth_far") = 100.0f, nb::arg("frustum_half_width") = 0.0f, "Set the selection depth filter range (near, far) along the view axis, across the whole viewport. "
+                                                                                                                                   "An orthographic view accepts a negative near. A positive frustum_half_width limits the filter "
+                                                                                                                                   "to a box of that half width instead.");
 
         sel.def(
             "get_depth_filter", []() -> std::tuple<bool, float, float> {
@@ -372,12 +390,14 @@ namespace lfs::python {
                 }
                 auto* rm = get_rm();
                 if (!rm)
-                    return {false, 100.0f, 50.0f};
-                const auto& settings = rm->getSettings();
-                return {settings.depth_filter_enabled, settings.depth_filter_max.z,
-                        settings.depth_filter_max.x};
+                    return {false, vis::kDefaultDepthFilterFar, 0.0f};
+                const auto settings = rm->getSettings();
+                return {settings.depth_filter_enabled,
+                        vis::depthFilterRangeOfBox(settings.depth_filter_min, settings.depth_filter_max).depth_far,
+                        depth_filter_half_width(settings)};
             },
-            "Get depth filter state: (enabled, depth_far, frustum_half_width).");
+            "Get depth filter state: (enabled, depth_far, frustum_half_width). "
+            "frustum_half_width is 0 for a range across the whole viewport.");
 
         sel.def(
             "get_depth_filter_range", []() -> std::tuple<bool, float, float, float> {
@@ -389,14 +409,16 @@ namespace lfs::python {
                 }
                 auto* rm = get_rm();
                 if (!rm)
-                    return {false, 0.0f, 100.0f, 50.0f};
-                const auto& settings = rm->getSettings();
+                    return {false, 0.0f, vis::kDefaultDepthFilterFar, 0.0f};
+                const auto settings = rm->getSettings();
+                const auto range = vis::depthFilterRangeOfBox(settings.depth_filter_min, settings.depth_filter_max);
                 return {settings.depth_filter_enabled,
-                        std::max(settings.depth_filter_min.z, 0.0f),
-                        settings.depth_filter_max.z,
-                        settings.depth_filter_max.x};
+                        range.depth_near,
+                        range.depth_far,
+                        depth_filter_half_width(settings)};
             },
-            "Get selection depth filter state: (enabled, depth_near, depth_far, frustum_half_width).");
+            "Get selection depth filter state: (enabled, depth_near, depth_far, frustum_half_width). "
+            "frustum_half_width is 0 for a range across the whole viewport.");
 
         // ─────────────────────────────────────────────────────────────────────
         // CROP FILTER
@@ -476,52 +498,56 @@ namespace lfs::python {
         sel.def(
             "pick_at_screen", [](float screen_x, float screen_y) -> std::optional<PyPickResult> {
                 auto* rm = get_rm();
-                if (!rm)
+                auto* const gm = get_gui_manager();
+                auto* const viewer = gm ? gm->getViewer() : nullptr;
+                if (!rm || !viewer)
                     return std::nullopt;
 
-                float vx, vy, vw, vh;
-                get_viewport_bounds(vx, vy, vw, vh);
-                const float local_x = screen_x - vx;
-                const float local_y = screen_y - vy;
-
-                const float depth = rm->getDepthAtPixel(
-                    static_cast<int>(local_x), static_cast<int>(local_y));
-                if (depth <= 0.0f)
+                // The split panel under the point has its own camera and, in an
+                // orthographic view, its own zoom.
+                const auto viewport_pos = gm->getViewportPos();
+                const auto viewport_size = gm->getViewportSize();
+                const auto panel = rm->resolveViewerPanel(
+                    viewer->getViewport(),
+                    {viewport_pos.x, viewport_pos.y},
+                    {viewport_size.x, viewport_size.y},
+                    glm::vec2(screen_x, screen_y));
+                if (!panel || !panel->valid())
                     return std::nullopt;
 
-                auto view_info = vis::get_current_view_info();
-                if (!view_info)
+                // Depth is published per panel at the render size.
+                const float render_x = (screen_x - panel->x) * static_cast<float>(panel->render_width) / panel->width;
+                const float render_y = (screen_y - panel->y) * static_cast<float>(panel->render_height) / panel->height;
+                // The sample carries its own validity: an orthographic hit at or behind
+                // the eye plane has a zero or negative depth and is still a surface.
+                const auto depth = rm->sampleDepthAt(
+                    static_cast<int>(render_x), static_cast<int>(render_y), panel->panel);
+                if (!depth.hit())
                     return std::nullopt;
 
-                Viewport vp(static_cast<size_t>(vw), static_cast<size_t>(vh));
-                for (int i = 0; i < 3; ++i)
-                    for (int j = 0; j < 3; ++j)
-                        vp.camera.R[i][j] = view_info->rotation[j * 3 + i];
-                vp.camera.t = glm::vec3(
-                    view_info->translation[0],
-                    view_info->translation[1],
-                    view_info->translation[2]);
-
-                const glm::vec3 world_pos = vp.unprojectPixel(
-                    local_x,
-                    local_y,
+                const auto settings = rm->getSettings();
+                Viewport projection_viewport = *panel->viewport;
+                projection_viewport.windowSize = {panel->render_width, panel->render_height};
+                const float ortho_scale = panel->renderOrthoScale(settings.ortho_scale);
+                const glm::vec3 world_pos = projection_viewport.unprojectPixel(
+                    render_x,
+                    render_y,
                     depth,
-                    rm->getFocalLengthMm(),
-                    view_info->orthographic,
-                    view_info->ortho_scale);
-
-                constexpr float INVALID = -1e10f;
-                if (world_pos.x <= INVALID)
+                    settings.focal_length_mm,
+                    settings.orthographic,
+                    ortho_scale);
+                if (!Viewport::isValidWorldPosition(world_pos))
                     return std::nullopt;
 
                 const int gaussian_id = rm->getHoveredGaussianId();
 
                 return PyPickResult{
                     gaussian_id,
-                    depth,
+                    depth.view_depth,
                     {world_pos.x, world_pos.y, world_pos.z}};
             },
             nb::arg("screen_x"), nb::arg("screen_y"), "Pick at screen coordinates. Returns PickResult with depth and world_position at the given coords. "
+                                                      "Depth is measured along the view axis; in an orthographic view it can be zero or negative. "
                                                       "The index field reflects the gaussian under the current cursor, not the queried coordinates.");
 
         // ─────────────────────────────────────────────────────────────────────

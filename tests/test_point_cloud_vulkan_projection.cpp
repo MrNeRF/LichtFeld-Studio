@@ -40,7 +40,8 @@ namespace {
             request.size = {256, 128};
             request.focal_y = 64.0f;
             request.voxel_size = 0.05f;
-            request.ortho_scale = 8.0f;
+            // Pixels per world unit of the orthographic projection below: 128 px over 8 units.
+            request.ortho_scale = 16.0f;
             projection(false);
         }
 
@@ -187,6 +188,36 @@ namespace {
             }
             expectDepth({224, 64}, -1.0f);
         }
+    }
+
+    // ortho_scale is pixels per world unit: a point is voxel_size * ortho_scale pixels
+    // across, at any depth.
+    TEST_F(PointCloudVulkanProjectionTest, OrthographicPointSizeFollowsPixelsPerWorldUnit) {
+        request.voxel_size = 0.5f;
+        const auto row_coverage = [&](const float half_height_world, const float depth) -> int {
+            points({0, 0, -depth}, {1, 1, 1});
+            request.orthographic = true;
+            request.ortho_scale = static_cast<float>(request.size.y) / (2.0f * half_height_world);
+            glm::mat4 flip(1.0f);
+            flip[1][1] = -1.0f;
+            request.view_projection =
+                flip * glm::ortho(-2.0f * half_height_world, 2.0f * half_height_world, -half_height_world, half_height_world, 0.1f, 100.0f) *
+                request.view;
+            if (!renderer->render(*context, request))
+                return -1;
+            const auto image = renderer->readOutputImage(*context);
+            if (!image)
+                return -1;
+            const auto* rgb = (*image)->ptr<float>() + 3 * (request.size.y / 2) * request.size.x;
+            int covered = 0;
+            for (int x = 0; x < request.size.x; ++x)
+                covered += rgb[3 * x] > 0.5f;
+            return covered;
+        };
+        // 16 px per world unit: 8 px across. 32 px per world unit: 16 px across.
+        EXPECT_NEAR(row_coverage(4.0f, 4.0f), 8, 1);
+        EXPECT_NEAR(row_coverage(4.0f, 40.0f), 8, 1);
+        EXPECT_NEAR(row_coverage(2.0f, 4.0f), 16, 1);
     }
 
     TEST_F(PointCloudVulkanProjectionTest, PanoramaUsesViewAndModelTransforms) {

@@ -87,11 +87,6 @@ namespace lfs::vis::op {
                                                         bool include_crop_polygon);
     [[nodiscard]] std::vector<core::NodeId> resolvePointPickTargets(const OperatorContext& ctx, bool include_crop_polygon);
 
-    // Orthographic pixels per world unit for one viewer panel: a split-view panel can carry its own zoom.
-    [[nodiscard]] inline float pointPickPanelOrthoScale(const Viewport& panel_viewport, const RenderSettings& settings) {
-        return panel_viewport.ortho_scale_override.value_or(settings.ortho_scale);
-    }
-
     inline constexpr float kPointPickMarkerWorldRadius = 0.05f;
     [[nodiscard]] float pointPickMarkerScreenRadius(const glm::vec3& world_pos,
                                                     const glm::mat4& view,

@@ -36,6 +36,16 @@ namespace lfs::rendering::pcraster {
         bool desaturate;
     };
 
+    // Camera-relative depth filter: an oriented box independent of the crop
+    // volumes, so both compose. Points outside are dimmed, or dropped when
+    // cull_outside is set.
+    struct ViewVolume {
+        float to_local[16]; // column-major world -> box
+        float min[3];
+        float max[3];
+        bool cull_outside;
+    };
+
     struct LaunchParams {
         const float* positions;
         const float* colors;
@@ -57,6 +67,8 @@ namespace lfs::rendering::pcraster {
         CropEllipsoid crop_ellipsoid;
         bool has_crop_polygon;
         CropPolygon crop_polygon;
+        bool has_view_volume; // disabled when false (the zero-initialized default)
+        ViewVolume view_volume;
         float view[16];
         float view_proj[16];
         int width;
@@ -71,7 +83,7 @@ namespace lfs::rendering::pcraster {
         int channels;
         bool equirectangular;
         bool orthographic;
-        float ortho_scale;
+        float ortho_scale; // pixels per world unit
         float focal_y;
         float voxel_size;
         float scaling_modifier;

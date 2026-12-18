@@ -48,13 +48,19 @@ layout(set = 0, binding = 5) buffer DrawCounts {
     uint draw_counts[]; // [0] = fast count, [1] = disk count
 };
 
+// Camera-relative depth filter box: world -> box columns in [0..3], min in [4],
+// max in [5]; read only with FLAG_VIEW_VOLUME.
+layout(set = 0, binding = 6) readonly buffer ViewVolume {
+    vec4 view_volume[];
+};
+
 layout(push_constant) uniform CullPushConstants {
     mat4 view_proj;
     mat4 view;
     mat4 crop_to_local;
     vec4 crop_min;          // xyz = min (polygon: x = half_depth)
     vec4 crop_max;          // xyz = max
-    vec4 voxel_focal_ortho; // x = voxel_size * scaling_modifier, y = focal_y, z = ortho pixels_per_world, w = unused
+    vec4 voxel_focal_ortho; // x = voxel_size * scaling_modifier, y = focal_y, z = ortho pixels per world unit (ortho_scale), w = unused
     ivec4 counts;           // x = n_transforms, y = n_visibility, z = flags, w = chunk_count
 } pc;
 
@@ -69,6 +75,8 @@ const int FLAG_EQUIRECTANGULAR = 1 << 11;
 const int FLAG_CROP_POLYGON    = 1 << 12;
 const int FLAG_DISABLE_LOD     = 1 << 14;
 const int FLAG_COMPACT_INDIRECT = 1 << 15;
+const int FLAG_VIEW_VOLUME     = 1 << 16;
+const int FLAG_VIEW_VOLUME_CULL = 1 << 17;
 
 const uint CHUNK_SIZE = 4096u;
 
@@ -179,6 +187,20 @@ void main() {
                 emitEmpty(chunk_idx);
                 return;
             }
+        }
+    }
+
+    // Conservative depth-filter culling: only when points outside are dropped, not dimmed.
+    if ((flags & FLAG_VIEW_VOLUME) != 0 && (flags & FLAG_VIEW_VOLUME_CULL) != 0) {
+        mat4 V = mat4(view_volume[0], view_volume[1], view_volume[2], view_volume[3]);
+        vec3 v_center = (V * vec4(w_center, 1.0)).xyz;
+        vec3 v_half = abs(V[0].xyz) * w_half.x +
+                      abs(V[1].xyz) * w_half.y +
+                      abs(V[2].xyz) * w_half.z;
+        if (any(lessThan(v_center + v_half, view_volume[4].xyz)) ||
+            any(greaterThan(v_center - v_half, view_volume[5].xyz))) {
+            emitEmpty(chunk_idx);
+            return;
         }
     }
 

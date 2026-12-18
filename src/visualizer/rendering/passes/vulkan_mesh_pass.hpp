@@ -64,12 +64,16 @@ namespace lfs::vis {
         bool equirectangular = false;
         // The projection spans the whole viewport; the panel range only clips.
         bool full_viewport_projection = false;
+        // Parallel projection: every surface sees the viewer along camera_backward.
+        bool orthographic = false;
     };
 
     struct VulkanMeshPassParams {
         glm::mat4 view_projection{1.0f};
         glm::vec3 camera_position{0.0f};
         glm::vec3 camera_backward{0.0f, 0.0f, 1.0f};
+        // Parallel projection: every surface sees the viewer along camera_backward.
+        bool orthographic = false;
         bool depth_view = false;
         float depth_view_min = 0.0f;
         float depth_view_max = 1.0f;

@@ -139,16 +139,18 @@ def restore_view(lf, view, *, environment_path=None):
             # Portal's default FOV spans the longer viewport dimension.
             aspect = max(1.0, viewport.width / viewport.height)
             vertical_fov = math.degrees(2 * math.atan(math.tan(math.radians(vertical_fov) / 2) / aspect))
-        # Validate and apply the native extent before changing the camera pose.
-        if projection == "orthographic":
-            lf.set_orthographic(True, extent_world=extent)
+    # Apply the projection before the camera pose: leaving an orthographic view dollies
+    # the camera to keep its framing, which must not move the restored pose. The settings
+    # snapshot is fetched afterwards so later property writes cannot restore the previous
+    # orthographic flag.
+    if projection == "orthographic":
+        lf.set_orthographic(True, extent_world=extent)
+    else:
+        lf.set_orthographic(False)
+    if camera:
         lf.set_camera(tuple(viewer_vector(camera["position"])), tuple(viewer_vector(camera["target"])),
             tuple(viewer_vector(camera.get("up", [0, 1, 0]))))
         lf.set_camera_fov(vertical_fov)
-    # Fetch the settings snapshot after changing projection so subsequent
-    # property writes cannot restore the previous orthographic flag.
-    if projection != "orthographic":
-        lf.set_orthographic(False)
     settings = lf.get_render_settings()
     settings.apply_appearance_correction = False
     settings.equirectangular = False

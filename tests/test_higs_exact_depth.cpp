@@ -91,12 +91,13 @@ TEST(HiGSExactDepth, MedianSurvivesHalfPrecisionBatchBoundary) {
                                                 lfs::vis::VksplatViewportRenderer::OutputSlot::Main, false);
                 ASSERT_TRUE(rendered) << rendered.error();
             }
-            auto approximate = renderer.sampleDepthAtPixel(context, {.pixel = size / 2, .source_size = size});
+            auto approximate = renderer.sampleDepth(context, {.pixel = size / 2, .source_size = size});
             ASSERT_TRUE(approximate) << approximate.error();
-            EXPECT_NEAR(*approximate, 4.0f, 1e-4f); // Confirms the HiGS approximate path is active.
-            auto uncovered = renderer.sampleDepthAtPixel(context, {.pixel = size / 2, .source_size = size, .require_exact_depth = true});
+            ASSERT_TRUE(approximate->hit());
+            EXPECT_NEAR(approximate->view_depth, 4.0f, 1e-4f); // Confirms the HiGS approximate path is active.
+            auto uncovered = renderer.sampleDepth(context, {.pixel = size / 2, .source_size = size, .require_exact_depth = true});
             ASSERT_TRUE(uncovered) << uncovered.error();
-            EXPECT_EQ(*uncovered, lfs::vis::PointCloudVulkanRenderer::kDepthSamplePending);
+            EXPECT_TRUE(uncovered->pending());
             auto color = renderer.readOutputImageRgb8(context, lfs::vis::VksplatViewportRenderer::OutputSlot::Main);
             ASSERT_TRUE(color) << color.error();
             const auto* data = (*color)->ptr<uint8_t>();
@@ -117,19 +118,28 @@ TEST(HiGSExactDepth, MedianSurvivesHalfPrecisionBatchBoundary) {
                     auto rendered = renderer.render(context, model, request, false,
                                                     lfs::vis::VksplatViewportRenderer::OutputSlot::Main, false);
                     ASSERT_TRUE(rendered) << rendered.error();
-                    auto depth = renderer.sampleDepthAtPixel(context, {.pixel = size / 2, .source_size = size});
+                    auto depth = renderer.sampleDepth(context, {.pixel = size / 2, .source_size = size});
                     ASSERT_TRUE(depth) << depth.error();
-                    EXPECT_NEAR(*depth, 6.0f, 1e-4f);
-                    auto exact_pick = renderer.sampleDepthAtPixel(context, {.pixel = size / 2, .source_size = size, .require_exact_depth = true});
+                    ASSERT_TRUE(depth->hit());
+                    EXPECT_NEAR(depth->view_depth, 6.0f, 1e-4f);
+                    auto exact_pick = renderer.sampleDepth(context, {.pixel = size / 2, .source_size = size, .require_exact_depth = true});
                     ASSERT_TRUE(exact_pick) << exact_pick.error();
-                    EXPECT_NEAR(*exact_pick, masked ? lfs::vis::PointCloudVulkanRenderer::kDepthSamplePending : 6.0f, 1e-4f);
-                    auto scaled_pick = renderer.sampleDepthAtPixel(context, {.pixel = (size / 2) * 2, .source_size = size * 2, .require_exact_depth = true});
+                    EXPECT_EQ(exact_pick->pending(), masked);
+                    if (!masked) {
+                        ASSERT_TRUE(exact_pick->hit());
+                        EXPECT_NEAR(exact_pick->view_depth, 6.0f, 1e-4f);
+                    }
+                    auto scaled_pick = renderer.sampleDepth(context, {.pixel = (size / 2) * 2, .source_size = size * 2, .require_exact_depth = true});
                     ASSERT_TRUE(scaled_pick) << scaled_pick.error();
-                    EXPECT_NEAR(*scaled_pick, masked ? lfs::vis::PointCloudVulkanRenderer::kDepthSamplePending : 6.0f, 1e-4f);
+                    EXPECT_EQ(scaled_pick->pending(), masked);
+                    if (!masked) {
+                        ASSERT_TRUE(scaled_pick->hit());
+                        EXPECT_NEAR(scaled_pick->view_depth, 6.0f, 1e-4f);
+                    }
                     if (masked) {
-                        auto outside = renderer.sampleDepthAtPixel(context, {.pixel = {0, 0}, .source_size = size, .require_exact_depth = true});
+                        auto outside = renderer.sampleDepth(context, {.pixel = {0, 0}, .source_size = size, .require_exact_depth = true});
                         ASSERT_TRUE(outside) << outside.error();
-                        EXPECT_EQ(*outside, lfs::vis::PointCloudVulkanRenderer::kDepthSamplePending);
+                        EXPECT_TRUE(outside->pending());
                     }
                     auto exact_color = renderer.readOutputImageRgb8(context, lfs::vis::VksplatViewportRenderer::OutputSlot::Main);
                     ASSERT_TRUE(exact_color) << exact_color.error();

@@ -1074,6 +1074,7 @@ namespace lfs::vis::project {
             .ortho_scale =
                 viewport.ortho_scale_override,
             .ortho_extent_world = extent,
+            .home_ortho_extent_world = camera.home_ortho_extent_world,
         };
     }
 
@@ -1092,6 +1093,7 @@ namespace lfs::vis::project {
         camera.home_pivot =
             array_vector(state.home_pivot);
         camera.home_saved = state.home_saved;
+        camera.home_ortho_extent_world = state.home_ortho_extent_world;
         camera.zoomSpeed = state.zoom_speed;
         camera.maxZoomSpeed = state.max_zoom_speed;
         camera.rotateSpeed = state.rotate_speed;
@@ -1117,6 +1119,8 @@ namespace lfs::vis::project {
         append_fields(result, state, panel_camera_fields());
         if (state.ortho_extent_world)
             result["ortho_extent_world"] = *state.ortho_extent_world;
+        if (state.home_ortho_extent_world)
+            result["home_ortho_extent_world"] = *state.home_ortho_extent_world;
         return result;
     }
 
@@ -1140,11 +1144,21 @@ namespace lfs::vis::project {
             return std::move(status).error();
         }
 
-        if (const auto extent = json.find("ortho_extent_world"); extent != json.end() && !extent->is_null()) {
+        // Optional world extents: of the view, and of a home view saved in orthographic
+        // projection. Projects from before either was saved have none.
+        const std::pair<const char*, std::optional<float> PanelCameraProjectState::*> extents[] = {
+            {"ortho_extent_world", &PanelCameraProjectState::ortho_extent_world},
+            {"home_ortho_extent_world", &PanelCameraProjectState::home_ortho_extent_world},
+        };
+        for (const auto& [key, member] : extents) {
+            const auto extent = json.find(key);
+            if (extent == json.end() || extent->is_null())
+                continue;
             if (!extent->is_number() || !std::isfinite(extent->get<float>()) || extent->get<float>() <= 0.0f)
                 return fail<PanelCameraProjectState>(lfs::ErrorCode::DataLoss,
-                                                     "Orthographic view extent must be positive and finite", "VIEW.panel_cameras.ortho_extent_world");
-            state.ortho_extent_world = extent->get<float>();
+                                                     "Orthographic view extent must be positive and finite",
+                                                     std::string("VIEW.panel_cameras.") + key);
+            state.*member = extent->get<float>();
         }
 
         constexpr std::array positive_speeds = {
@@ -2761,6 +2775,9 @@ namespace lfs::vis::project {
             settings.split_view_offset = alignment->previous_offset;
             settings.split_view_left_node_id = alignment->previous_left_node_id;
             settings.split_view_right_node_id = alignment->previous_right_node_id;
+            // Alignment drives the shared orthographic zoom while it runs. The project
+            // keeps the zoom the view returns to.
+            settings.ortho_scale = alignment->previous_ortho_scale;
         }
         const auto split_node_uuid_json = [&](const std::optional<int32_t> id) -> Json {
             if (!id || *id == core::NULL_NODE) {
@@ -2949,6 +2966,14 @@ namespace lfs::vis::project {
                        selection_tool &&
                            selection_tool
                                ->isDepthFilterEnabled()},
+                      // The configured range, kept while the filter is off. A half width
+                      // of 0 is a range across the whole viewport.
+                      {"depth_near",
+                       selection_tool ? selection_tool->getDepthNear() : 0.0f},
+                      {"depth_far",
+                       selection_tool ? selection_tool->getDepthFar() : kDefaultDepthFilterFar},
+                      {"depth_box_half_width",
+                       selection_tool ? selection_tool->getDepthFrustumHalfWidth() : 0.0f},
                       {"restrict_to_selected_nodes",
                        !selection_tool ||
                            selection_tool
@@ -4238,20 +4263,27 @@ namespace lfs::vis::project {
                     const auto render_json =
                         find_required_object(
                             root, "render_settings");
+                    // The range is saved on its own and outlives a disabled filter.
+                    const auto depth_near = scalar<float>(*selection, "depth_near");
+                    const auto depth_far = scalar<float>(*selection, "depth_far");
+                    const bool has_depth_range = depth_near && depth_far;
+                    if (has_depth_range) {
+                        selection_tool->restoreDepthFilterRange(
+                            *depth_near, *depth_far,
+                            scalar<float>(*selection, "depth_box_half_width").value_or(0.0f));
+                    }
                     if (render_json != root.end()) {
                         if (auto settings =
                                 renderSettingsFromProjectJson(
                                     *render_json,
                                     rendering->getSettings())) {
-                            // Disabled constructor-default boxes are not in near/far encoding.
-                            if (settings
-                                    ->depth_filter_enabled) {
+                            // Projects from before the range was saved hold it only in an
+                            // enabled box. Their disabled boxes are constructor defaults.
+                            if (!has_depth_range && settings->depth_filter_enabled) {
                                 selection_tool
                                     ->restoreDepthFilterBox(
                                         settings->depth_filter_min,
-                                        settings->depth_filter_max,
-                                        settings->split_view_mode ==
-                                            SplitViewMode::IndependentDual);
+                                        settings->depth_filter_max);
                             }
                             auto restored =
                                 rendering->getSettings();
@@ -4259,10 +4291,27 @@ namespace lfs::vis::project {
                                 settings->crop_filter_for_selection;
                             restored.depth_filter_enabled =
                                 settings->depth_filter_enabled;
-                            restored.depth_filter_min =
-                                settings->depth_filter_min;
-                            restored.depth_filter_max =
-                                settings->depth_filter_max;
+                            // The tool's range is the state and the box is derived from
+                            // it, across the whole viewport. A box is restored as saved
+                            // only where the tool does not produce it: a finite box an API
+                            // caller set up, or a volume enabled without the tool.
+                            const bool box_from_range =
+                                selection_tool->getDepthFrustumHalfWidth() <= 0.0f &&
+                                (selection_tool->isDepthFilterEnabled() || !settings->depth_filter_enabled);
+                            if (box_from_range) {
+                                const float near_floor = settings->orthographic ? -kDepthFilterMaxDistance : 0.0f;
+                                restored.depth_filter_min = glm::vec3(
+                                    -kDepthFilterUnboundedExtent, -kDepthFilterUnboundedExtent,
+                                    -selection_tool->getDepthFar());
+                                restored.depth_filter_max = glm::vec3(
+                                    kDepthFilterUnboundedExtent, kDepthFilterUnboundedExtent,
+                                    -std::max(selection_tool->getDepthNear(), near_floor));
+                            } else {
+                                restored.depth_filter_min =
+                                    settings->depth_filter_min;
+                                restored.depth_filter_max =
+                                    settings->depth_filter_max;
+                            }
                             restored.depth_filter_transform =
                                 settings->depth_filter_transform;
                             rendering->updateSettings(restored);

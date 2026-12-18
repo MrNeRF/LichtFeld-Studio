@@ -214,11 +214,13 @@ namespace lfs::rendering {
                 const float view_x = view_row0.x * dx + view_row0.y * dy + view_row0.z * dz;
                 const float view_y = view_row1.x * dx + view_row1.y * dy + view_row1.z * dz;
                 const float view_z = view_row2.x * dx + view_row2.y * dy + view_row2.z * dz;
-                if (!isfinite(view_x) || !isfinite(view_y) || !isfinite(view_z) || view_z >= -1.0e-6f) {
+                if (!isfinite(view_x) || !isfinite(view_y) || !isfinite(view_z)) {
                     writeInvalidScreenPosition(output, idx);
                     continue;
                 }
 
+                // A parallel projection draws splats at and behind the eye plane, so
+                // their depth is signed and none of them is rejected here.
                 if (orthographic) {
                     if (!isfinite(ortho_scale) || ortho_scale <= 0.0f) {
                         writeInvalidScreenPosition(output, idx);
@@ -228,6 +230,10 @@ namespace lfs::rendering {
                     continue;
                 }
 
+                if (view_z >= -1.0e-6f) {
+                    writeInvalidScreenPosition(output, idx);
+                    continue;
+                }
                 const float depth = -view_z;
                 output[idx] = make_float2(
                     cx + view_x * pixel_focal_x / depth,
@@ -1321,7 +1327,7 @@ namespace lfs::rendering {
         LFS_CUDA_LAUNCH_CHECK(currentSelectionStream(&selection), "render.selection.filter_node_mask");
     }
 
-    void filter_selection_by_crop(
+    bool filter_selection_by_crop(
         Tensor& selection,
         const Tensor& means,
         const Tensor* const crop_box_transform,
@@ -1336,13 +1342,16 @@ namespace lfs::rendering {
         const int parent_node_index,
         const SelectionCropPolygon* const crop_polygon) {
         if (!selection.is_valid() || !means.is_valid()) {
-            return;
+            return false;
         }
 
         const int n = checkedToInt(selection.size(0), "selection size exceeds int range");
         if (means.size(0) != static_cast<std::size_t>(n)) {
-            return;
+            return false;
         }
+
+        const bool crop_box_requested = crop_box_transform || crop_box_min || crop_box_max;
+        const bool ellipsoid_requested = ellipsoid_transform || ellipsoid_radii;
 
         const float* crop_t_ptr = nullptr;
         const float3* crop_min_ptr = nullptr;
@@ -1377,8 +1386,12 @@ namespace lfs::rendering {
             polygon_vertex_count = checkedToInt(crop_polygon->vertices->size(0), "polygon size exceeds int range");
         }
 
+        // A volume the caller passed but that cannot be read must not pass for "no volume".
+        const bool all_volumes_evaluated = !(crop_box_requested && !crop_t_ptr) &&
+                                           !(ellipsoid_requested && !ellip_t_ptr) &&
+                                           !(crop_polygon && !polygon_t_ptr);
         if (!crop_t_ptr && !ellip_t_ptr && !polygon_t_ptr) {
-            return;
+            return all_volumes_evaluated;
         }
 
         const auto prepared_transforms = PreparedModelTransforms::from(model_transforms);
@@ -1423,6 +1436,7 @@ namespace lfs::rendering {
         } else {
             launch.template operator()<false>();
         }
+        return all_volumes_evaluated;
     }
 
     namespace config {

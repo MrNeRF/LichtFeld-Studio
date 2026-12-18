@@ -23,7 +23,7 @@ struct SelectionUniforms
     uint image_width;
     uint camera_model;
     uint deleted_mask_enabled;
-    uint pad1;
+    uint view_volume_enabled;
     float fx;
     float fy;
     float cx;
@@ -38,6 +38,12 @@ struct SelectionUniforms
     uint mip_filter;
     uint ring_pick_phase;
     uint pad2;
+    // Rows of the world-to-box transform and the box bounds (xyz) of the view volume.
+    float4 view_volume_row0;
+    float4 view_volume_row1;
+    float4 view_volume_row2;
+    float4 view_volume_min;
+    float4 view_volume_max;
 }
 
 layout(binding=0) StructuredBuffer<float> xyz_ws;
@@ -70,6 +76,20 @@ bool node_visible(uint splat_idx, SelectionUniforms uniforms)
     return read_byte(node_mask, uint(node_idx)) != 0;
 }
 
+// The selection view volume (the depth filter) decides eligibility before any reduction:
+// a center outside the box is never selected, so the nearest-ring pick reaches an
+// eligible ring behind an excluded one. Bounds are inclusive, like the host filter.
+[ForceInline]
+bool inside_view_volume(float3 mean_ws, SelectionUniforms uniforms)
+{
+    if (uniforms.view_volume_enabled == 0u)
+        return true;
+    float3 local = float3(dot(uniforms.view_volume_row0.xyz, mean_ws) + uniforms.view_volume_row0.w,
+                          dot(uniforms.view_volume_row1.xyz, mean_ws) + uniforms.view_volume_row1.w,
+                          dot(uniforms.view_volume_row2.xyz, mean_ws) + uniforms.view_volume_row2.w);
+    return all(local >= uniforms.view_volume_min.xyz) && all(local <= uniforms.view_volume_max.xyz);
+}
+
 [ForceInline]
 uint model_transform_base(uint splat_idx, SelectionUniforms uniforms)
 {
@@ -93,9 +113,22 @@ float3 selection_rotation_column(float3x3 rotation, uint column)
     return float3(rotation[0][2], rotation[1][2], rotation[2][2]);
 }
 
+// Mirrors center_margin_cull_enabled in vertex_shader.slang, so selection accepts the
+// splats the viewport draws. A parallel projection shows a splat at its true size however
+// far its center lies off screen.
+[ForceInline]
+bool selection_center_margin_cull_enabled(Camera cam)
+{
+    return cam.model != int(CameraModel::ORTHO);
+}
+
 [ForceInline]
 bool valid_gut_selection_point(float3 projected, Camera cam)
 {
+    // An affine orthographic projection has no singularity at the eye plane or off
+    // screen: every finite sigma point yields the exact mean and covariance.
+    if (!selection_center_margin_cull_enabled(cam))
+        return isfinite(dot(projected, projected));
     return projected.z > 0.0f &&
            isfinite(dot(projected, projected)) &&
            image_point_in_image_bounds_margin(projected.xy, cam, 0.1f);
@@ -289,6 +322,8 @@ bool project_splat(uint splat_idx, SelectionUniforms uniforms, out float2 positi
     if (transform_enabled) {
         mean = transform_point_rows(model_transforms, transform_base, mean);
     }
+    if (!inside_view_volume(mean, uniforms))
+        return false;
     if (is_gut_projection_mode(uniforms.camera_model)) {
         return project_gut_splat(splat_idx, uniforms, cam, mean, transform_base, transform_enabled, position);
     }
@@ -330,6 +365,8 @@ bool project_ring_splat(
     if (transform_enabled) {
         mean = transform_point_rows(model_transforms, transform_base, mean);
     }
+    if (!inside_view_volume(mean, uniforms))
+        return false;
 
     if (is_gut_projection_mode(uniforms.camera_model)) {
         return project_gut_ring_splat(
@@ -339,7 +376,8 @@ bool project_ring_splat(
     float3 projected = project_point(mean, cam);
     if (projected.z <= NEAR_CLIP ||
         !isfinite(dot(projected, projected)) ||
-        !image_point_in_image_bounds_margin(projected.xy, cam, 0.2f)) {
+        (selection_center_margin_cull_enabled(cam) &&
+         !image_point_in_image_bounds_margin(projected.xy, cam, 0.2f))) {
         return false;
     }
     if (is_equirectangular_camera(cam)) {

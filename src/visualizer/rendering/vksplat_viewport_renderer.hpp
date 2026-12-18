@@ -146,6 +146,10 @@ namespace lfs::vis {
             bool mip_filter = false;
             float ring_width = 0.01f;
             std::uint32_t* picked_ring_id_out = nullptr;
+            // World -> box volume a center must lie in to be selectable (the depth filter).
+            // Applied before the nearest-ring reduction, so a ring pick passes through
+            // excluded rings to an eligible one behind them.
+            std::optional<lfs::rendering::BoundingBox> view_volume;
         };
 
         struct DepthSampleRequest {
@@ -155,6 +159,9 @@ namespace lfs::vis {
             glm::ivec2 source_size{0, 0};
             OutputSlot output_slot = OutputSlot::Main;
             bool require_exact_depth = false;
+            // The slot was rendered with an orthographic camera. Its view depth is
+            // signed: the eye setback draws geometry at and behind the eye plane.
+            bool orthographic = false;
         };
 
         LFS_VIS_API VksplatViewportRenderer();
@@ -268,7 +275,9 @@ namespace lfs::vis {
             lfs::core::Tensor& destination,
             int destination_x,
             int destination_y) const;
-        [[nodiscard]] LFS_VIS_API std::expected<float, std::string> sampleDepthAtPixel(
+        // Status-carrying depth query: a signed orthographic depth (including -2, -1 and 0)
+        // stays distinct from an empty pixel, a pending exact-depth image or no depth at all.
+        [[nodiscard]] LFS_VIS_API std::expected<lfs::rendering::DepthSample, std::string> sampleDepth(
             VulkanContext& context,
             const DepthSampleRequest& request) const;
 

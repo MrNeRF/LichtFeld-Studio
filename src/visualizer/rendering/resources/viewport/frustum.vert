@@ -318,7 +318,9 @@ void main() {
     bool equirectangular = pc.params.w > 1.5;
     bool ortho = pc.params.w > 0.5 && pc.params.w < 1.5;
 
-    if (!equirectangular) {
+    // Orthographic projection has no singularity at the eye plane: geometry
+    // behind the eye still projects, so only perspective clips against it.
+    if (!equirectangular && !ortho) {
         const float kMinViewZ = -1e-4;
         bool a_behind = view_a.z >= kMinViewZ;
         bool b_behind = view_b.z >= kMinViewZ;
@@ -357,8 +359,9 @@ void main() {
         float ortho_scale = max(pc.projection.z, 1.0e-6);
         screen_a = panel_pos + vec2(cx + view_a.x * ortho_scale, cy - view_a.y * ortho_scale) * scale;
         screen_b = panel_pos + vec2(cx + view_b.x * ortho_scale, cy - view_b.y * ortho_scale) * scale;
-        depth_a = max(-view_a.z, 0.0);
-        depth_b = max(-view_b.z, 0.0);
+        // Signed view depth; shape_overlay.frag reads the same projection mode.
+        depth_a = -view_a.z;
+        depth_b = -view_b.z;
     } else {
         float perspective_depth_a = max(-view_a.z, 1.0e-6);
         float perspective_depth_b = max(-view_b.z, 1.0e-6);

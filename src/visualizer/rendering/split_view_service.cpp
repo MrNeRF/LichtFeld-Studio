@@ -211,7 +211,11 @@ namespace lfs::vis {
             if (primary_viewport) {
                 secondary_viewport_ = *primary_viewport;
             }
-            secondary_viewport_.ortho_scale_override = settings.ortho_scale;
+            // The new panel starts at the zoom the primary panel shows, which is its own
+            // override when it has one.
+            secondary_viewport_.ortho_scale_override =
+                primary_viewport ? primary_viewport->effectiveOrthoScale(settings.ortho_scale)
+                                 : lfs::rendering::sanitizeOrthoScale(settings.ortho_scale);
             focused_panel_ = SplitViewPanelId::Left;
         } else if (previous_mode == SplitViewMode::IndependentDual) {
             secondary_viewport_.ortho_scale_override.reset();

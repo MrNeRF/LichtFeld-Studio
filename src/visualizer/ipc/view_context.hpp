@@ -184,8 +184,10 @@ namespace lfs::vis {
         int mesh_shadow_resolution = 2048;
 
         bool depth_filter_enabled = false;
-        std::array<float, 3> depth_filter_min{-50.0f, -10000.0f, 0.0f};
-        std::array<float, 3> depth_filter_max{50.0f, 10000.0f, 100.0f};
+        // Same defaults as RenderSettings: a depth range from 0 to 6 across the whole viewport.
+        std::array<float, 3> depth_filter_min{-kDepthFilterUnboundedExtent, -kDepthFilterUnboundedExtent,
+                                              -kDefaultDepthFilterFar};
+        std::array<float, 3> depth_filter_max{kDepthFilterUnboundedExtent, kDepthFilterUnboundedExtent, 0.0f};
         std::array<float, 4> depth_filter_rotation{1.0f, 0.0f, 0.0f, 0.0f};
         std::array<float, 3> depth_filter_translation{0.0f, 0.0f, 0.0f};
 

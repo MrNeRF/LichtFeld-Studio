@@ -275,6 +275,39 @@ namespace lfs::rendering {
         return glm::normalize(rotation * camera_dir);
     }
 
+    // Signed distance of a world point along the camera's forward axis. Orthographic
+    // views compare and order surfaces by this depth, not by distance from the eye.
+    [[nodiscard]] inline float axialViewDepth(const glm::mat3& rotation,
+                                              const glm::vec3& translation,
+                                              const glm::vec3& world_point) {
+        return glm::dot(cameraForward(rotation), world_point - translation);
+    }
+
+    // Ray through a viewport pixel as {origin, direction}. Perspective rays leave the eye.
+    // Orthographic rays are parallel: the origin moves across the camera plane with the
+    // pixel and the direction is the camera's forward axis. An orthographic view also
+    // shows splats at and behind that plane, so a forward-only intersection test against
+    // them has to start the ray further back (see orthographicEyeSetback).
+    [[nodiscard]] inline std::pair<glm::vec3, glm::vec3> computePickRay(const glm::mat3& rotation,
+                                                                        const glm::vec3& translation,
+                                                                        const glm::ivec2& viewport_size,
+                                                                        const float screen_x,
+                                                                        const float screen_y,
+                                                                        const float focal_length_mm,
+                                                                        const bool orthographic,
+                                                                        const float ortho_scale) {
+        if (!orthographic) {
+            return {translation,
+                    computePickRayDirection(rotation, viewport_size, screen_x, screen_y, focal_length_mm)};
+        }
+        const float scale = sanitizeOrthoScale(ortho_scale);
+        const float cx = static_cast<float>(viewport_size.x) * 0.5f;
+        const float cy = static_cast<float>(viewport_size.y) * 0.5f;
+        const glm::vec3 forward = cameraForward(rotation);
+        const glm::vec3 plane_offset = rotation * glm::vec3((screen_x - cx) / scale, (cy - screen_y) / scale, 0.0f);
+        return {translation + plane_offset, forward};
+    }
+
     inline glm::vec3 unprojectScreenPoint(const glm::mat3& rotation,
                                           const glm::vec3& translation,
                                           const glm::ivec2& viewport_size,
@@ -317,7 +350,7 @@ namespace lfs::rendering {
                                                       const bool orthographic = false,
                                                       const float ortho_scale = DEFAULT_ORTHO_SCALE) {
         const glm::vec3 view = glm::transpose(rotation) * (world_point - translation);
-        if (!isFiniteVec3(view) || view.z >= -1e-6f) {
+        if (!isFiniteVec3(view)) {
             return std::nullopt;
         }
 
@@ -331,9 +364,16 @@ namespace lfs::rendering {
                 return std::nullopt;
             }
 
+            // Parallel projection has no singularity at the eye plane: a point at or
+            // behind it projects like any other.
             return glm::vec2(
                 cx + view.x * ortho_scale,
                 cy - view.y * ortho_scale);
+        }
+
+        // A perspective camera cannot project a point at or behind the eye.
+        if (view.z >= -1e-6f) {
+            return std::nullopt;
         }
 
         const auto [fx, fy] = computePixelFocalLengths(viewport_size, focal_length_mm);

@@ -92,6 +92,13 @@ namespace lfs::vis {
         RenderSettings settings;
         glm::ivec2 render_size;
         glm::ivec2 viewport_pos;
+        // On-screen viewport height the stored orthographic zoom refers to. The raster
+        // target may be smaller or larger (render scale, upscaling, interactive resize,
+        // memory pressure, HiDPI); makeFrameView rescales the zoom so the displayed world
+        // extent, and with it gizmos and picking, does not change with the raster
+        // resolution. Zero when the settings already hold the scale of the raster target
+        // (previews and exports resolve it themselves).
+        int ortho_reference_height = 0;
         DirtyMask frame_dirty = 0;
         bool training_active = false;
         bool has_learned_skybox = false;
@@ -117,6 +124,12 @@ namespace lfs::vis {
             return nullptr;
         }
 
+        // Orthographic pixels per world unit of a raster target of the given height.
+        [[nodiscard]] float rasterOrthoScale(const Viewport& source, const int raster_height) const {
+            return source.rasterOrthoScale(
+                settings.ortho_scale, raster_height, static_cast<float>(ortho_reference_height));
+        }
+
         [[nodiscard]] lfs::rendering::FrameView makeFrameView(const Viewport& source,
                                                               const glm::ivec2 size) const {
             return {.rotation = source.getRotationMatrix(),
@@ -128,7 +141,7 @@ namespace lfs::vis {
                     .far_plane = settings.depth_clip_enabled ? settings.depth_clip_far
                                                              : lfs::rendering::DEFAULT_FAR_PLANE,
                     .orthographic = settings.orthographic,
-                    .ortho_scale = source.ortho_scale_override.value_or(settings.ortho_scale),
+                    .ortho_scale = rasterOrthoScale(source, size.y),
                     .background_color = settings.background_color};
         }
 

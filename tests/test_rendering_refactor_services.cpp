@@ -5077,9 +5077,9 @@ namespace lfs::vis {
         resources.cached_result_size = {1024, 1};
         artifacts.updateFromFrameResources(resources, false);
 
-        EXPECT_FLOAT_EQ(
-            artifacts.sampleLinearDepthAt(256, 0, {1024, 1}, SplitViewPanelId::Right),
-            42.0f);
+        const auto depth = artifacts.sampleLinearDepth(256, 0, {1024, 1}, SplitViewPanelId::Right);
+        ASSERT_TRUE(depth.hit());
+        EXPECT_FLOAT_EQ(depth.view_depth, 42.0f);
     }
 
     TEST(ViewportFrameLifecycleServiceTest, MissingViewportOutputForcesFreshRedraw) {

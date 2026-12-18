@@ -6,6 +6,7 @@
 #include "core/export.hpp"
 #include "core/scene.hpp"
 #include "core/tensor.hpp"
+#include "geometry/euclidean_transform.hpp"
 #include "operation/undo_entry.hpp"
 #include "rendering/rendering_types.hpp"
 #include <array>
@@ -66,6 +67,11 @@ namespace lfs::vis {
         bool restrict_to_selected_nodes = true;
         bool displayed_rows_only = true;
         bool match_isolation = true;
+        // Camera frame for a depth range that follows the camera. The selection service
+        // sets it for a command that selects through a dataset camera, so the range is
+        // measured from that camera and not from the viewer. Empty: the frame stored in
+        // the render settings. A finite depth box always keeps its stored frame.
+        std::optional<lfs::geometry::EuclideanTransform> depth_filter_camera = std::nullopt;
     };
 
     struct SelectionCommitOptions {
@@ -229,7 +235,16 @@ namespace lfs::vis {
             std::optional<std::size_t> preview_view_key;
             core::Tensor working_selection;
             core::Tensor live_delta_selection;
+            // Every ring the stroke picked, before filtering. The filtered stroke is
+            // rebuilt from these when the filters change while it is drawn.
+            std::vector<int> ring_candidates;
+            bool ring_filters_stale = false;
+            // The stroke holds at least one ring the filters accept.
             bool ring_has_hit = false;
+            // The resolved filters the accumulated stroke was built with, and the live
+            // state of the depth filter they were resolved from.
+            std::optional<std::size_t> filter_key;
+            bool live_depth_filter_enabled = false;
             std::vector<bool> live_preview_node_mask;
             size_t preview_brush_point_count = 0;
             uint64_t generation = 0;
@@ -296,8 +311,11 @@ namespace lfs::vis {
                                                  core::Tensor& selection_out, const ViewerViewportContext* context = nullptr) const;
         [[nodiscard]] bool buildWorldPolygonSelection(const std::vector<glm::vec3>& world_points,
                                                       core::Tensor& selection_out) const;
+        // Exact nearest-ring pick. The depth filter of the given filters decides
+        // eligibility before the reduction; the other filters run on the result.
         [[nodiscard]] std::optional<bool> buildRingSelectionForContext(const ViewerViewportContext& context,
                                                                        glm::vec2 cursor_pos,
+                                                                       const SelectionFilterState& filters,
                                                                        core::Tensor& selection_out,
                                                                        int* picked_ring_id_out = nullptr) const;
         [[nodiscard]] bool buildRingSelection(glm::vec2 cursor_pos, core::Tensor& selection_out,
@@ -315,8 +333,10 @@ namespace lfs::vis {
         [[nodiscard]] std::optional<glm::vec3> resolveInteractivePolygonWorldPoint(glm::vec2 screen_point) const;
         [[nodiscard]] std::optional<glm::vec2> projectInteractivePolygonWorldPoint(glm::vec3 world_point) const;
         [[nodiscard]] bool shouldClosePolygonPreview() const;
-        void applyFilters(core::Tensor& selection, const SelectionFilterState& filters,
-                          const std::vector<bool>& node_mask) const;
+        // False when an active filter could not be evaluated. The selection may then
+        // still hold rows the filter would have removed and must not be committed.
+        [[nodiscard]] bool applyFilters(core::Tensor& selection, const SelectionFilterState& filters,
+                                        const std::vector<bool>& node_mask) const;
         void applyCropFilter(core::Tensor& selection,
                              const core::Tensor* crop_box_transform = nullptr,
                              const core::Tensor* crop_box_min = nullptr,
@@ -324,11 +344,17 @@ namespace lfs::vis {
                              const core::Tensor* ellipsoid_transform = nullptr,
                              const core::Tensor* ellipsoid_radii = nullptr,
                              bool use_scene_filters = true) const;
-        void applyDepthFilter(core::Tensor& selection) const;
+        [[nodiscard]] bool applyDepthFilter(core::Tensor& selection, const SelectionFilterState& filters) const;
+        // Follows depth-filter changes made while a stroke is drawn. True when the
+        // resolved filters differ from the ones the accumulated stroke was built with.
+        void syncInteractiveFilterState();
         void clearInteractivePreviewState();
         bool allowPassiveHoverPreview(glm::vec2 cursor_pos);
         [[nodiscard]] const std::vector<bool>& effectiveNodeMask(bool restrict_to_selected_nodes) const;
         [[nodiscard]] SelectionFilterState defaultFilterState() const;
+        // Filters of a selection command. A command that selects through a dataset camera
+        // measures a camera-following depth range from that camera.
+        [[nodiscard]] SelectionFilterState commandFilterState(int camera_index) const;
 
         SceneManager* scene_manager_;
         RenderingManager* rendering_manager_;

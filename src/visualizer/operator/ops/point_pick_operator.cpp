@@ -8,7 +8,6 @@
 #include "gui/gui_manager.hpp"
 #include "input/key_codes.hpp"
 #include "rendering/coordinate_conventions.hpp"
-#include "rendering/point_cloud_vulkan_renderer.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "scene/scene_manager.hpp"
 #include "visualizer/gui_capabilities.hpp"
@@ -510,7 +509,8 @@ namespace lfs::vis::op {
         const float screen_scale_x = panel_info->width / static_cast<float>(std::max(panel_info->render_width, 1));
         const float screen_scale_y = panel_info->height / static_cast<float>(std::max(panel_info->render_height, 1));
         const glm::vec2 click_screen(static_cast<float>(x), static_cast<float>(y));
-        const float ortho_scale = pointPickPanelOrthoScale(projection_viewport, render_settings);
+        // The markers are projected in the panel's render pixels.
+        const float ortho_scale = panel_info->renderOrthoScale(render_settings.ortho_scale);
 
         std::optional<int> best;
         float best_dist = std::numeric_limits<float>::max();
@@ -600,21 +600,37 @@ namespace lfs::vis::op {
         const auto panel = panel_info->panel;
         if (!acceptsPointSample({.panel = panel}, pick.point_index))
             return {.panel = panel};
-        const float depth = rm->getSurfaceDepthAtPixel(depth_x, depth_y, {panel_info->render_width, panel_info->render_height}, panel);
-        if (depth == PointCloudVulkanRenderer::kDepthSamplePending)
+        // The sample carries its own validity: an orthographic surface at or behind the eye
+        // plane has a zero or negative depth and is still a hit.
+        const auto depth = rm->sampleSurfaceDepthAt(
+            depth_x, depth_y, {panel_info->render_width, panel_info->render_height}, panel);
+        if (depth.pending())
             return {.panel = panel, .pending = true};
-        if (!std::isfinite(depth) || depth <= 0.0f || depth >= 1e9f) {
-            return {.panel = panel};
+
+        const bool orthographic = render_settings.orthographic;
+        const float ortho_scale = panel_info->renderOrthoScale(render_settings.ortho_scale);
+        glm::vec3 world(Viewport::INVALID_WORLD_POS);
+        if (depth.hit()) {
+            world = projection_viewport.unprojectPixel(
+                render_x, render_y, depth, render_settings.focal_length_mm, orthographic, ortho_scale);
         }
 
-        return {.world = projection_viewport.unprojectPixel(
-                    render_x,
-                    render_y,
-                    depth,
-                    render_settings.focal_length_mm,
-                    render_settings.orthographic,
-                    pointPickPanelOrthoScale(projection_viewport, render_settings)),
-                .panel = panel};
+        // Meshes are surfaces as well. The nearer candidate along the view axis is the one
+        // on screen, whichever projection draws it.
+        if (auto* const scene = services().sceneOrNull(); scene && rm->hasVulkanMeshItems()) {
+            const auto& camera = projection_viewport.camera;
+            const auto [origin, direction] = lfs::rendering::computePickRay(
+                camera.R, camera.t, projection_viewport.windowSize, render_x, render_y,
+                render_settings.focal_length_mm, orthographic, ortho_scale);
+            if (const auto mesh = scene->pickMeshPointByRay(origin, direction)) {
+                const auto view_depth = [&](const glm::vec3& point) {
+                    return lfs::rendering::axialViewDepth(camera.R, camera.t, point);
+                };
+                if (!Viewport::isValidWorldPosition(world) || view_depth(*mesh) < view_depth(world))
+                    world = *mesh;
+            }
+        }
+        return {.world = world, .panel = panel};
     }
 
     float pointPickMarkerScreenRadius(const glm::vec3& world_pos,
@@ -625,19 +641,20 @@ namespace lfs::vis::op {
                                       const float ortho_scale,
                                       const float screen_scale_x,
                                       const float screen_scale_y) {
-        const glm::vec4 view_pos = view * glm::vec4(world_pos, 1.0f);
-        const float depth = -view_pos.z;
-        if (depth <= 0.0f) {
-            return 0.0f;
-        }
-
         float radius_render = 0.0f;
         if (orthographic) {
+            // A parallel projection draws the marker at one size at any depth, also at and
+            // behind the eye plane.
             if (!std::isfinite(ortho_scale) || ortho_scale <= 0.0f) {
                 return 0.0f;
             }
             radius_render = kPointPickMarkerWorldRadius * ortho_scale;
         } else {
+            const glm::vec4 view_pos = view * glm::vec4(world_pos, 1.0f);
+            const float depth = -view_pos.z;
+            if (depth <= 0.0f) {
+                return 0.0f;
+            }
             radius_render = (kPointPickMarkerWorldRadius * projection[1][1] * window_height) / (2.0f * depth);
         }
         return glm::clamp(radius_render * glm::min(screen_scale_x, screen_scale_y), 5.0f, 50.0f);

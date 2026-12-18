@@ -41,6 +41,8 @@ namespace lfs::rendering {
         float near_plane = DEFAULT_NEAR_PLANE;
         float far_plane = DEFAULT_FAR_PLANE;
         bool orthographic = false;
+        // Pixels per world unit of this frame's raster target (cameraSize), not of the
+        // on-screen viewport: see orthoScaleForRasterHeight.
         float ortho_scale = DEFAULT_ORTHO_SCALE;
         glm::vec3 background_color{0.0f, 0.0f, 0.0f};
 
@@ -63,9 +65,7 @@ namespace lfs::rendering {
                 return *intrinsics_override;
             }
             if (orthographic) {
-                const float scale = std::isfinite(ortho_scale) && ortho_scale > 1.0e-5f
-                                        ? ortho_scale
-                                        : DEFAULT_ORTHO_SCALE;
+                const float scale = sanitizeOrthoScale(ortho_scale);
                 return {.focal_x = scale,
                         .focal_y = scale,
                         .center_x = static_cast<float>(camera_size.x) * 0.5f,
@@ -81,11 +81,12 @@ namespace lfs::rendering {
         [[nodiscard]] glm::mat4 getProjectionMatrix(
             const float near_plane_override = DEFAULT_NEAR_PLANE,
             const float far_plane_override = DEFAULT_FAR_PLANE) const {
+            // Intrinsics and projection resolve an unusable scale identically.
             glm::mat4 projection = createProjectionMatrix(
                 cameraSize(),
                 focalLengthToVFov(focal_length_mm),
                 orthographic,
-                ortho_scale,
+                sanitizeOrthoScale(ortho_scale),
                 near_plane_override,
                 far_plane_override);
             if (!orthographic && intrinsics_override) {

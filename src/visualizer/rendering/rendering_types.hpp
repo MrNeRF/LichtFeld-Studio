@@ -35,6 +35,46 @@ namespace lfs::vis {
     inline constexpr float DEFAULT_LOD_POOL_VRAM_FRACTION = 0.15f; // out-of-core page pool share of free VRAM
     inline constexpr int DEFAULT_LOD_FADE_FRAMES = 12;             // fade-in of newly streamed pages (0 = off)
 
+    // The selection depth filter is a box in its own frame, which looks down -Z like a
+    // camera. Ordinary depth selection keeps a depth range across the whole viewport: X and
+    // Y carry this extent and only Z, from -far to -near, restricts.
+    inline constexpr float kDepthFilterUnboundedExtent = 1.0e9f;
+    inline constexpr float kDefaultDepthFilterFar = 6.0f;
+    // Smallest depth range and largest distance the filter accepts.
+    inline constexpr float kDepthFilterMinRange = 0.01f;
+    inline constexpr float kDepthFilterMaxDistance = 1000.0f;
+
+    struct DepthFilterRange {
+        float depth_near = 0.0f;
+        float depth_far = kDefaultDepthFilterFar;
+    };
+
+    // Valid depth range closest to the requested one. Perspective depth starts at the eye.
+    // An orthographic view also shows what lies behind the camera position, so there
+    // (signed_near) the near distance may be negative.
+    [[nodiscard]] inline DepthFilterRange clampDepthFilterRange(const float depth_near, const float depth_far,
+                                                                const bool signed_near) {
+        const float near_floor = signed_near ? -kDepthFilterMaxDistance : 0.0f;
+        DepthFilterRange range;
+        range.depth_near = std::clamp(std::isfinite(depth_near) ? depth_near : 0.0f,
+                                      near_floor, kDepthFilterMaxDistance - kDepthFilterMinRange);
+        range.depth_far = std::clamp(std::isfinite(depth_far) ? depth_far : kDefaultDepthFilterFar,
+                                     range.depth_near + kDepthFilterMinRange, kDepthFilterMaxDistance);
+        return range;
+    }
+
+    // Depth range a filter box covers along its view axis.
+    [[nodiscard]] inline DepthFilterRange depthFilterRangeOfBox(const glm::vec3& box_min, const glm::vec3& box_max) {
+        return {.depth_near = -box_max.z, .depth_far = -box_min.z};
+    }
+
+    // True for a depth range across the whole viewport, false for a finite box.
+    [[nodiscard]] inline bool depthFilterSpansViewport(const glm::vec3& box_min, const glm::vec3& box_max) {
+        constexpr float kThreshold = 0.5f * kDepthFilterUnboundedExtent;
+        return box_min.x <= -kThreshold && box_min.y <= -kThreshold &&
+               box_max.x >= kThreshold && box_max.y >= kThreshold;
+    }
+
     enum class SplitViewMode {
         Disabled,
         NodeComparison,
@@ -481,8 +521,9 @@ namespace lfs::vis {
 
         // Depth filter (Selection tool only - separate from crop box)
         bool depth_filter_enabled = false;
-        glm::vec3 depth_filter_min = glm::vec3(-50.0f, -10000.0f, 0.0f);
-        glm::vec3 depth_filter_max = glm::vec3(50.0f, 10000.0f, 100.0f);
+        glm::vec3 depth_filter_min =
+            glm::vec3(-kDepthFilterUnboundedExtent, -kDepthFilterUnboundedExtent, -kDefaultDepthFilterFar);
+        glm::vec3 depth_filter_max = glm::vec3(kDepthFilterUnboundedExtent, kDepthFilterUnboundedExtent, 0.0f);
         lfs::geometry::EuclideanTransform depth_filter_transform;
 
         // ---- LOD (Spark-style) ----

@@ -1048,6 +1048,157 @@ TEST_F(SelectionServiceInteractionsTest, RingsCommitAppliesDepthFilter) {
     EXPECT_FALSE(service_->isInteractiveSelectionActive());
 }
 
+// Ordinary depth selection keeps a depth range across the whole viewport: with the default
+// box only the distance along the filter's -Z view axis restricts, in either projection.
+TEST_F(SelectionServiceInteractionsTest, DefaultDepthFilterSpansTheWholeViewport) {
+    service_->setTestingScreenPositions(make_screen_positions({
+        10.0f,
+        10.0f,
+        20.0f,
+        20.0f,
+    }));
+    lfs::vis::SelectionFilterState filters;
+    filters.depth_filter = true;
+    const auto select_all_in_rect = [&](const bool orthographic, const glm::vec3& filter_eye) {
+        set_initial_selection({0, 0});
+        auto settings = rendering_manager_->getSettings();
+        settings.point_cloud_mode = true;
+        settings.orthographic = orthographic;
+        settings.depth_filter_enabled = true;
+        settings.depth_filter_min = lfs::vis::RenderSettings{}.depth_filter_min;
+        settings.depth_filter_max = lfs::vis::RenderSettings{}.depth_filter_max;
+        settings.depth_filter_transform =
+            lfs::geometry::EuclideanTransform(glm::quat(1.0f, 0.0f, 0.0f, 0.0f), filter_eye);
+        rendering_manager_->updateSettings(settings);
+
+        EXPECT_TRUE(service_->beginInteractiveSelection(
+            lfs::vis::SelectionShape::Rectangle,
+            lfs::vis::SelectionMode::Replace,
+            {0.0f, 0.0f},
+            0.0f,
+            filters));
+        service_->updateInteractiveSelection({50.0f, 50.0f});
+        EXPECT_TRUE(service_->finishInteractiveSelection().success);
+        const auto values = selection_values(*scene_manager_);
+        return std::count(values.begin(), values.end(), uint8_t{1});
+    };
+
+    for (const bool orthographic : {false, true}) {
+        SCOPED_TRACE(orthographic);
+        // Both gaussians are 3 units deep and hundreds of units off the filter axis.
+        EXPECT_EQ(select_all_in_rect(orthographic, {500.0f, -300.0f, 3.0f}), 2);
+        // Past the default far distance.
+        EXPECT_EQ(select_all_in_rect(orthographic, {500.0f, -300.0f, 9.0f}), 0);
+        // Behind the filter eye: depth runs along -Z, so +Z is never in range.
+        EXPECT_EQ(select_all_in_rect(orthographic, {500.0f, -300.0f, -3.0f}), 0);
+    }
+}
+
+// A positive frustum half width asks for a finite box around the filter axis.
+TEST_F(SelectionServiceInteractionsTest, FiniteDepthFilterBoxRestrictsAcrossTheView) {
+    auto settings = rendering_manager_->getSettings();
+    settings.point_cloud_mode = true;
+    settings.depth_filter_enabled = true;
+    settings.depth_filter_min = {-0.25f, -0.25f, -6.0f};
+    settings.depth_filter_max = {0.25f, 0.25f, 0.0f};
+    settings.depth_filter_transform =
+        lfs::geometry::EuclideanTransform(glm::quat(1.0f, 0.0f, 0.0f, 0.0f), glm::vec3(0.0f, 0.0f, 3.0f));
+    rendering_manager_->updateSettings(settings);
+    ASSERT_FALSE(lfs::vis::depthFilterSpansViewport(settings.depth_filter_min, settings.depth_filter_max));
+
+    service_->setTestingScreenPositions(make_screen_positions({
+        10.0f,
+        10.0f,
+        20.0f,
+        20.0f,
+    }));
+    lfs::vis::SelectionFilterState filters;
+    filters.depth_filter = true;
+    ASSERT_TRUE(service_->beginInteractiveSelection(
+        lfs::vis::SelectionShape::Rectangle,
+        lfs::vis::SelectionMode::Replace,
+        {0.0f, 0.0f},
+        0.0f,
+        filters));
+    service_->updateInteractiveSelection({50.0f, 50.0f});
+
+    const auto result = service_->finishInteractiveSelection();
+    ASSERT_TRUE(result.success);
+    EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{1, 0}));
+}
+
+// A stroke follows the depth filter when it is switched while the stroke is drawn.
+TEST_F(SelectionServiceInteractionsTest, DepthFilterSwitchedMidStrokeAppliesToTheStroke) {
+    auto settings = rendering_manager_->getSettings();
+    settings.point_cloud_mode = true;
+    settings.depth_filter_enabled = false;
+    settings.depth_filter_min = {-0.25f, -0.25f, -6.0f};
+    settings.depth_filter_max = {0.25f, 0.25f, 0.0f};
+    settings.depth_filter_transform =
+        lfs::geometry::EuclideanTransform(glm::quat(1.0f, 0.0f, 0.0f, 0.0f), glm::vec3(0.0f, 0.0f, 3.0f));
+    rendering_manager_->updateSettings(settings);
+
+    service_->setTestingScreenPositions(make_screen_positions({
+        10.0f,
+        10.0f,
+        20.0f,
+        20.0f,
+    }));
+    ASSERT_TRUE(service_->beginInteractiveSelection(
+        lfs::vis::SelectionShape::Rectangle,
+        lfs::vis::SelectionMode::Replace,
+        {0.0f, 0.0f},
+        0.0f));
+    service_->updateInteractiveSelection({50.0f, 50.0f});
+
+    settings.depth_filter_enabled = true;
+    rendering_manager_->updateSettings(settings);
+    service_->updateInteractiveSelection({50.0f, 50.0f});
+
+    const auto result = service_->finishInteractiveSelection();
+    ASSERT_TRUE(result.success);
+    EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{1, 0}));
+}
+
+// An accumulated brush stroke holds filtered rows only. When the depth range changes
+// while it is drawn, the stroke is built again so rows the old range rejected can pass.
+TEST_F(SelectionServiceInteractionsTest, DepthRangeChangedMidStrokeRebuildsTheBrushStroke) {
+    auto settings = rendering_manager_->getSettings();
+    settings.point_cloud_mode = true;
+    settings.depth_filter_enabled = true;
+    settings.depth_filter_min = {-0.25f, -0.25f, -6.0f};
+    settings.depth_filter_max = {0.25f, 0.25f, 0.0f};
+    settings.depth_filter_transform =
+        lfs::geometry::EuclideanTransform(glm::quat(1.0f, 0.0f, 0.0f, 0.0f), glm::vec3(0.0f, 0.0f, 3.0f));
+    rendering_manager_->updateSettings(settings);
+
+    service_->setTestingScreenPositions(make_screen_positions({
+        10.0f,
+        10.0f,
+        20.0f,
+        20.0f,
+    }));
+    lfs::vis::SelectionFilterState filters;
+    filters.depth_filter = true;
+    ASSERT_TRUE(service_->beginInteractiveSelection(
+        lfs::vis::SelectionShape::Brush,
+        lfs::vis::SelectionMode::Replace,
+        {10.0f, 10.0f},
+        5.0f,
+        filters));
+    service_->updateInteractiveSelection({20.0f, 20.0f});
+
+    // Widen the box to the whole viewport: the second gaussian is in range now.
+    settings.depth_filter_min = lfs::vis::RenderSettings{}.depth_filter_min;
+    settings.depth_filter_max = lfs::vis::RenderSettings{}.depth_filter_max;
+    rendering_manager_->updateSettings(settings);
+    service_->updateInteractiveSelection({20.0f, 20.0f});
+
+    const auto result = service_->finishInteractiveSelection();
+    ASSERT_TRUE(result.success);
+    EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{1, 1}));
+}
+
 TEST_F(SelectionServiceInteractionsTest, CommandRingSelectionUsesHoveredGaussianOverride) {
     service_->setTestingHoveredGaussianId(1);
 

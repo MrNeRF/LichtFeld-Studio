@@ -656,7 +656,7 @@ namespace lfs::vis {
                          },
                          .focal_length_mm = settings.focal_length_mm,
                          .orthographic = settings.orthographic,
-                         .ortho_scale = viewport->ortho_scale_override.value_or(settings.ortho_scale)},
+                         .ortho_scale = viewport->effectiveOrthoScale(settings.ortho_scale)},
                     .viewport_pos = {screen_viewport_pos.x + offset_x, screen_viewport_pos.y},
                     .viewport_size = {width, screen_viewport_size.y},
                 });
@@ -1089,6 +1089,24 @@ namespace lfs::vis {
             return environment;
         }
 
+        // Linear splat depth becomes the NDC depth meshes are tested against. A perspective
+        // mapping barely depends on the far plane, but the orthographic one is linear in
+        // both planes, so there the blit must use exactly the planes of the mesh
+        // projection: populateMeshFrame projects with ViewportData's default clip planes.
+        void setLinearDepthBlitProjection(lfs::vis::VulkanDepthBlitParams& target,
+                                          const bool orthographic,
+                                          const float near_plane,
+                                          const float far_plane) {
+            target.orthographic = orthographic;
+            if (orthographic) {
+                target.near_plane = lfs::rendering::DEFAULT_NEAR_PLANE;
+                target.far_plane = lfs::rendering::DEFAULT_FAR_PLANE;
+                return;
+            }
+            target.near_plane = near_plane > 0.0f ? near_plane : 0.1f;
+            target.far_plane = far_plane > 0.0f ? far_plane : 1000.0f;
+        }
+
         // Per-frame mesh-pass payload (without depth blit). The Vulkan splat path
         // publishes this every frame so the viewport pass sees the current camera;
         // otherwise the mesh stays anchored to whichever frame last set it.
@@ -1102,6 +1120,7 @@ namespace lfs::vis {
             const auto vp_data = frame_ctx.makeViewportData();
             frame.view_projection = vp_data.getProjectionMatrix() * vp_data.getViewMatrix();
             frame.camera_position = vp_data.translation;
+            frame.orthographic = vp_data.orthographic;
             if (!frame_ctx.scene_state.meshes.empty()) {
                 frame.depth_view = settings.depth_view;
                 frame.depth_view_min = settings.depth_view_min;
@@ -1163,6 +1182,14 @@ namespace lfs::vis {
                 .half_depth = polygon->half_depth,
                 .inverse = pc_request.filters.crop_inverse,
                 .desaturate = pc_request.filters.crop_desaturate};
+        }
+        // The depth filter is a separate volume: it composes with whichever crop is set.
+        if (const auto& volume = pc_request.filters.view_volume) {
+            vk_req.view_volume = PointCloudVulkanRenderer::ViewVolume{
+                .to_local = volume->transform,
+                .min = volume->min,
+                .max = volume->max,
+                .cull_outside = pc_request.filters.cull_outside_view_volume};
         }
         vk_req.view = view;
         vk_req.view_projection = clip_y_flip * projection * view;
@@ -1737,7 +1764,8 @@ namespace lfs::vis {
         const VksplatSelectionMaskShape shape,
         const std::vector<glm::vec4>& primitives,
         const std::vector<glm::vec2>& polygon_vertices,
-        std::uint32_t* const picked_ring_id_out) {
+        std::uint32_t* const picked_ring_id_out,
+        const std::optional<lfs::rendering::BoundingBox>& view_volume) {
         LOG_TIMER("RenderingManager::buildVksplatSelectionMask");
         const auto settings = getSettings();
         if (!lfs::rendering::isVkSplatBackend(settings.raster_backend)) {
@@ -1800,6 +1828,7 @@ namespace lfs::vis {
             .mip_filter = settings.mip_filter,
             .ring_width = settings.ring_width,
             .picked_ring_id_out = picked_ring_id_out,
+            .view_volume = view_volume,
         };
 
         const bool force_input_upload =
@@ -2939,6 +2968,20 @@ namespace lfs::vis {
             if (scene_manager)
                 attachCustomEffect(scene_state, *scene_manager, scene_time_);
         }
+        // Stored orthographic scales refer to the on-screen viewport height. An export
+        // frame names the height its scale was measured at.
+        const int ortho_reference_height =
+            context.offscreen_capture && context.offscreen_reference_height > 0
+                ? context.offscreen_reference_height
+                : context.viewport.windowSize.y;
+        if (!context.offscreen_capture) {
+            live_ortho_reference_height_.store(context.viewport.windowSize.y, std::memory_order_relaxed);
+            live_ortho_scale_override_.store(
+                context.viewport.ortho_scale_override
+                    ? lfs::rendering::sanitizeOrthoScale(*context.viewport.ortho_scale_override)
+                    : 0.0f,
+                std::memory_order_relaxed);
+        }
         FrameContext frame_ctx{
             .viewport = context.viewport,
             .viewport_region = context.viewport_region,
@@ -2949,6 +2992,7 @@ namespace lfs::vis {
             .settings = frame_settings,
             .render_size = render_size,
             .viewport_pos = {0, 0},
+            .ortho_reference_height = ortho_reference_height,
             .frame_dirty = frame_dirty,
             .training_active = is_training,
             .has_learned_skybox = has_learned_skybox,
@@ -3085,7 +3129,8 @@ namespace lfs::vis {
                         .view_projection = frame.view_projection,
                         .camera_position = frame.camera_position,
                         .camera_backward = frame.camera_backward,
-                        .full_viewport_projection = true};
+                        .full_viewport_projection = true,
+                        .orthographic = frame.orthographic};
                     if (frame_settings.equirectangular) {
                         const auto view = frame_ctx.makeViewportData();
                         panel.view = view.getViewMatrix();
@@ -3120,7 +3165,8 @@ namespace lfs::vis {
                             .end_position = layout.end_position,
                             .view_projection = panel_view.getProjectionMatrix() * panel_view.getViewMatrix(),
                             .camera_position = panel_view.translation,
-                            .camera_backward = panel_view.rotation[2]};
+                            .camera_backward = panel_view.rotation[2],
+                            .orthographic = panel_view.orthographic};
                         if (frame_settings.equirectangular) {
                             panel.view = panel_view.getViewMatrix();
                             panel.projection = panel_view.getProjectionMatrix();
@@ -3501,12 +3547,8 @@ namespace lfs::vis {
                         depth_blit.external_image_generation = result->depth_generation;
                         depth_blit.depth_is_ndc = false;
                         depth_blit.flip_y = result->flip_y;
-                        depth_blit.near_plane = request.frame_view.near_plane > 0.0f
-                                                    ? request.frame_view.near_plane
-                                                    : 0.1f;
-                        depth_blit.far_plane = request.frame_view.far_plane > 0.0f
-                                                   ? request.frame_view.far_plane
-                                                   : 1000.0f;
+                        setLinearDepthBlitProjection(depth_blit, request.frame_view.orthographic,
+                                                     request.frame_view.near_plane, request.frame_view.far_plane);
                         const glm::ivec2 depth_alloc =
                             result->alloc_size.x > 0 && result->alloc_size.y > 0
                                 ? result->alloc_size
@@ -4790,6 +4832,7 @@ namespace lfs::vis {
                             projection[2][2], projection[3][2],
                             projection[2][3], projection[3][3]};
                         mesh_frame.depth_blit.flip_y = render_result->flip_y;
+                        mesh_frame.depth_blit.orthographic = pc_request.frame_view.orthographic;
                     }
                     setVulkanMeshFrame(std::move(mesh_frame));
                 } else {
@@ -4936,13 +4979,13 @@ namespace lfs::vis {
                     {
                         const auto& fv = request.frame_view;
                         if (fv.orthographic) {
-                            params.pixel_scale_limit = fv.ortho_scale / static_cast<float>(fv.size.y);
-                            if (fv.ortho_scale > 0.0f) {
-                                params.ortho_half_width =
-                                    static_cast<float>(fv.size.x) / (2.0f * fv.ortho_scale);
-                                params.ortho_half_height =
-                                    static_cast<float>(fv.size.y) / (2.0f * fv.ortho_scale);
-                            }
+                            // A node of world radius r covers r * ortho_scale pixels at any
+                            // depth, so it refines while r > 1 / ortho_scale: zooming in
+                            // lowers the limit and adds detail.
+                            const float ortho_scale = lfs::rendering::sanitizeOrthoScale(fv.ortho_scale);
+                            params.pixel_scale_limit = 1.0f / ortho_scale;
+                            params.ortho_half_width = static_cast<float>(fv.size.x) / (2.0f * ortho_scale);
+                            params.ortho_half_height = static_cast<float>(fv.size.y) / (2.0f * ortho_scale);
                         } else {
                             float vfov = lfs::rendering::focalLengthToVFov(fv.focal_length_mm);
                             float half_tan_fov = std::tan(glm::radians(vfov) * 0.5f);
@@ -5102,12 +5145,10 @@ namespace lfs::vis {
                                     mesh_frame.depth_blit.external_image_generation = render_result.depth_generation;
                                     mesh_frame.depth_blit.depth_is_ndc = false;
                                     mesh_frame.depth_blit.flip_y = render_result.flip_y;
-                                    mesh_frame.depth_blit.near_plane = request.frame_view.near_plane > 0.0f
-                                                                           ? request.frame_view.near_plane
-                                                                           : 0.1f;
-                                    mesh_frame.depth_blit.far_plane = request.frame_view.far_plane > 0.0f
-                                                                          ? request.frame_view.far_plane
-                                                                          : 1000.0f;
+                                    setLinearDepthBlitProjection(mesh_frame.depth_blit,
+                                                                 request.frame_view.orthographic,
+                                                                 request.frame_view.near_plane,
+                                                                 request.frame_view.far_plane);
                                     const glm::ivec2 depth_valid = render_result.size;
                                     const glm::ivec2 depth_alloc =
                                         render_result.alloc_size.x > 0 && render_result.alloc_size.y > 0
@@ -5530,12 +5571,8 @@ namespace lfs::vis {
                     // Depth and color tensors share storage orientation; the viewport
                     // pass already flips the screen quad's UVs for the color image.
                     target.flip_y = false;
-                    target.near_plane = rendered_metadata.near_plane > 0.0f
-                                            ? rendered_metadata.near_plane
-                                            : 0.1f;
-                    target.far_plane = rendered_metadata.far_plane > 0.0f
-                                           ? rendered_metadata.far_plane
-                                           : 1000.0f;
+                    setLinearDepthBlitProjection(target, rendered_metadata.orthographic,
+                                                 rendered_metadata.near_plane, rendered_metadata.far_plane);
                 };
                 const auto& first_depth = rendered_metadata.depth_panels[0].depth;
                 populate_depth(gpu_mesh_frame.depth_blit, first_depth);

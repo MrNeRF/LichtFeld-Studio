@@ -28,6 +28,7 @@
 #include "theme/theme.hpp"
 #include "visualizer/app_store.hpp"
 #include "visualizer/visualizer.hpp"
+#include "visualizer_impl.hpp"
 #include "window/window_manager.hpp"
 
 #include <RmlUi/Core.h>
@@ -2199,18 +2200,27 @@ namespace lfs::vis::gui {
         } else if (action == "toggle_projection") {
             if (!rm)
                 return;
-            const bool ortho = rm->getSettings().orthographic;
-            float viewport_height = 0.0f;
-            float distance_to_pivot = 0.0f;
-            if (const auto view = lfs::vis::get_current_view_info(); view.has_value()) {
-                viewport_height = static_cast<float>(view->height);
-                const glm::vec3 eye(view->translation[0], view->translation[1], view->translation[2]);
-                const glm::vec3 pivot(view->pivot[0], view->pivot[1], view->pivot[2]);
-                distance_to_pivot = glm::length(pivot - eye);
+            const bool ortho = rm->getCameraProjectionSettings().orthographic;
+            auto* const viewer = lfs::python::get_visualizer();
+            if (auto* const impl = dynamic_cast<lfs::vis::VisualizerImpl*>(viewer)) {
+                rm->setOrthographic(!ortho, impl->getViewport());
+            } else {
+                float viewport_height = 0.0f;
+                float pivot_depth = 0.0f;
+                if (const auto view = lfs::vis::get_current_view_info(); view.has_value()) {
+                    viewport_height = static_cast<float>(view->height);
+                    const glm::vec3 eye(view->translation[0], view->translation[1], view->translation[2]);
+                    const glm::vec3 pivot(view->pivot[0], view->pivot[1], view->pivot[2]);
+                    // ViewInfo stores the rotation row-major; its third column is camera backward.
+                    const glm::vec3 forward(-view->rotation[2], -view->rotation[5], -view->rotation[8]);
+                    pivot_depth = glm::dot(forward, pivot - eye);
+                    if (!(pivot_depth > 0.0f))
+                        pivot_depth = glm::length(pivot - eye);
+                }
+                rm->setOrthographic(!ortho, viewport_height, pivot_depth);
+                lfs::vis::apply_set_ortho_scale(std::nullopt);
             }
-            rm->setOrthographic(!ortho, viewport_height, distance_to_pivot);
-            lfs::vis::apply_set_ortho_scale(std::nullopt);
-            if (auto* const viewer = lfs::python::get_visualizer())
+            if (viewer)
                 viewer->projectMarkSessionChapterCommitted("VIEW");
         } else if (action == "toggle_depth_view") {
             if (!rm)

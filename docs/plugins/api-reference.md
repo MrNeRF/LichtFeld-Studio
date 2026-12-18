@@ -190,7 +190,7 @@ selection strokes, previews, and viewport-space hit data.
 | `draw_polygon_preview(points, closed=False, add_mode=True)` | `None` | Polygon preview overlay |
 | `draw_lasso_preview(points, add_mode=True)` | `None` | Lasso preview overlay |
 | `has_screen_positions()` / `get_screen_positions()` | `bool` / `Tensor \| None` | Viewport-projected positions `[N, 2]` |
-| `set_depth_filter_range(enabled, depth_near=0, depth_far=100, frustum_half_width=50)` | `None` | Camera-space selection depth filter |
+| `set_depth_filter_range(enabled, depth_near=0, depth_far=100, frustum_half_width=0)` | `None` | Camera-space selection depth filter; `frustum_half_width=0` spans the whole viewport |
 | `get_depth_filter_range()` | `tuple[bool, float, float, float]` | `(enabled, near, far, half_width)` |
 | `set_crop_filter(enabled)` / `apply_crop_filter()` | `None` | Crop-box constrained selection |
 | `screen_to_render(screen_x, screen_y)` | `tuple[float, float]` | Convert screen to render coordinates |

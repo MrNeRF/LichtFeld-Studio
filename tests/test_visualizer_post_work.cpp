@@ -10338,13 +10338,16 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
             .viewport = &viewport,
             .render_size = viewport.windowSize,
             .pixel = viewport.windowSize / 2};
-        const float full_depth = rendering->renderExpectedDepthAtPixel(sample);
+        const auto full_sample = rendering->renderExpectedDepthSampleAt(sample);
+        ASSERT_TRUE(full_sample.hit());
+        const float full_depth = full_sample.view_depth;
         ASSERT_GT(full_depth, 0.0f);
 
         settings.isolate_selected_gaussians = true;
         rendering->updateSettings(settings);
-        const float isolated_depth = rendering->renderExpectedDepthAtPixel(sample);
-        EXPECT_GT(isolated_depth, full_depth + 1.0f);
+        const auto isolated_sample = rendering->renderExpectedDepthSampleAt(sample);
+        ASSERT_TRUE(isolated_sample.hit());
+        EXPECT_GT(isolated_sample.view_depth, full_depth + 1.0f);
     }
 
     TEST_F(VisualizerImplResetTest, ZeroExtentComparisonValidationRetiresProvisionalResources) {

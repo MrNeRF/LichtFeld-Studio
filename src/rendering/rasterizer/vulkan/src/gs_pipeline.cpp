@@ -31,7 +31,8 @@
 #undef min
 #endif
 
-static constexpr size_t MAX_UNIFORM_SIZE = sizeof(VulkanGSRendererUniforms);
+static constexpr size_t MAX_UNIFORM_SIZE =
+    std::max(sizeof(VulkanGSRendererUniforms), sizeof(VulkanGSSelectionMaskUniforms));
 
 // The pre-wave renderer fits in the legacy 96-query budget. Each armed depth
 // wave adds one independently accumulated cumsum interval (begin + end), and

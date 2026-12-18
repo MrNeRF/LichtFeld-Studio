@@ -10,6 +10,7 @@
 #include "operation/undo_entry.hpp"
 #include "operation/undo_history.hpp"
 #include "operator/operator_registry.hpp"
+#include "rendering/coordinate_conventions.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "scene/scene_manager.hpp"
 #include "visualizer/scene_coordinate_utils.hpp"
@@ -18,6 +19,7 @@
 #include <cmath>
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <utility>
 
 namespace lfs::vis::op {
 
@@ -65,7 +67,10 @@ namespace lfs::vis::op {
     }
 
     void AlignPickPointOperator::pointSampleApplied() {
-        services().setAlignCameraPosition(resolvePickPanelCameraPosition());
+        const auto facing = pickPanelFacing();
+        services().setAlignCameraPosition(facing.camera_pos);
+        pick_camera_backward_ = facing.camera_backward;
+        pick_orthographic_ = facing.orthographic;
     }
 
     bool AlignPickPointOperator::applyPickedPoints(OperatorContext& ctx, float /*value*/) {
@@ -98,25 +103,28 @@ namespace lfs::vis::op {
         return !resolvePointPickTargets(ctx, true).empty();
     }
 
-    glm::vec3 AlignPickPointOperator::resolvePickPanelCameraPosition() const {
+    AlignViewFacing AlignPickPointOperator::capturedFacing() const {
+        return {services().getAlignCameraPosition(), pick_camera_backward_, pick_orthographic_};
+    }
+
+    AlignViewFacing AlignPickPointOperator::pickPanelFacing() const {
         auto* rm = services().renderingOrNull();
         auto* gm = services().guiOrNull();
         if (!rm || !gm || !gm->getViewer()) {
-            return glm::vec3(0.0f);
+            return {};
         }
 
-        const auto viewport_pos = gm->getViewportPos();
-        const auto viewport_size = gm->getViewportSize();
-        const auto panel_info = rm->resolveViewerPanel(
-            gm->getViewer()->getViewport(),
-            viewport_pos,
-            viewport_size,
+        const Viewport& primary = gm->getViewer()->getViewport();
+        const auto panel_info = std::as_const(*rm).resolveViewerPanel(
+            primary,
+            gm->getViewportPos(),
+            gm->getViewportSize(),
             std::nullopt,
             pick_panel_);
-        if (!panel_info || !panel_info->valid() || !panel_info->viewport) {
-            return gm->getViewer()->getViewport().camera.t;
-        }
-        return panel_info->viewport->camera.t;
+        const Viewport& viewport = panel_info && panel_info->valid() ? *panel_info->viewport : primary;
+        return {viewport.camera.t,
+                lfs::rendering::cameraBackward(viewport.camera.R),
+                rm->getCameraProjectionSettings().orthographic};
     }
 
     void AlignPickPointOperator::restorePreview(OperatorContext& ctx) {
@@ -153,9 +161,10 @@ namespace lfs::vis::op {
                 return false;
             }
             preview_snap_world_ = resolveAlignSnapTargetWorld(ctx.scene());
-            preview_camera_ = services().getAlignCameraPosition();
+            preview_facing_ = capturedFacing();
         }
-        AlignTransformInputs inputs{picked_points_[0], picked_points_[1], picked_points_[2], preview_camera_, std::nullopt, false};
+        AlignTransformInputs inputs{.p0 = picked_points_[0], .p1 = picked_points_[1], .p2 = picked_points_[2]};
+        inputs.setFacing(preview_facing_);
         if (services().getAlignAxisSnapEnabled()) {
             inputs.snap_node_world = preview_snap_world_;
         }
@@ -224,8 +233,8 @@ namespace lfs::vis::op {
         return true;
     }
 
-    void faceNormalTowardCamera(glm::vec3& normal, const glm::vec3& center, const glm::vec3& camera_pos) {
-        if (glm::dot(normal, camera_pos - center) < 0.0f) {
+    void faceNormalTowardViewer(glm::vec3& normal, const glm::vec3& center, const AlignViewFacing& facing) {
+        if (glm::dot(normal, facing.towardViewer(center)) < 0.0f) {
             normal = -normal;
         }
     }
@@ -284,7 +293,7 @@ namespace lfs::vis::op {
 
         glm::vec3 normal = cross_v / cross_len;
         const glm::vec3 center = (in.p0 + in.p1 + in.p2) / 3.0f;
-        faceNormalTowardCamera(normal, center, in.camera_pos);
+        faceNormalTowardViewer(normal, center, in.facing());
 
         if (in.snap_node_world) {
             (void)snapAlignNormalToNodeAxes(normal, *in.snap_node_world);

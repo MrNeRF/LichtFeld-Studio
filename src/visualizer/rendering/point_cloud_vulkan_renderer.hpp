@@ -69,6 +69,16 @@ namespace lfs::vis {
             bool desaturate = false;
         };
 
+        // Camera-relative depth filter: an oriented box independent of the crop
+        // volumes, so both compose. Points outside are dimmed, or dropped when
+        // cull_outside is set.
+        struct ViewVolume {
+            glm::mat4 to_local{1.0f}; // world -> box
+            glm::vec3 min{0.0f};
+            glm::vec3 max{0.0f};
+            bool cull_outside = false;
+        };
+
         struct RenderRequest {
             // Positions/colors are float [N, 3] tensors. Either CUDA or CPU; we
             // copy to Vulkan device-local on first use and cache by pointer plus
@@ -107,6 +117,10 @@ namespace lfs::vis {
             std::optional<CropEllipsoid> crop_ellipsoid;
             std::optional<CropPolygon> crop_polygon;
 
+            // Optional depth filter, applied after the model transforms and on
+            // top of any crop. Disabled when empty.
+            std::optional<ViewVolume> view_volume;
+
             glm::mat4 view{1.0f};
             glm::mat4 view_projection{1.0f};
             glm::ivec2 size{0, 0};
@@ -114,7 +128,7 @@ namespace lfs::vis {
             bool transparent_background = false;
             bool orthographic = false;
             bool equirectangular = false;
-            float ortho_scale = 1.0f;
+            float ortho_scale = 1.0f; // pixels per world unit
             float focal_y = 1.0f;
             float voxel_size = 0.01f;
             float scaling_modifier = 1.0f;

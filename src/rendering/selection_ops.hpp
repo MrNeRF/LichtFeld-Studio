@@ -181,7 +181,12 @@ namespace lfs::rendering {
         bool inverse = false;
     };
 
-    void filter_selection_by_crop(
+    // Clears the selected rows outside the given volumes. Returns false when the selection
+    // and means do not match (nothing is changed) or when a volume that was passed could not
+    // be evaluated (the others are still applied). Callers that must not commit an
+    // unfiltered selection check the result. Without per-row transform indices every row
+    // uses model transform 0.
+    bool filter_selection_by_crop(
         Tensor& selection,
         const Tensor& means,
         const Tensor* crop_box_transform,

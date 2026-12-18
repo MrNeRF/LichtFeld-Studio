@@ -774,6 +774,8 @@ namespace lfs::vis::gui {
                 VulkanMeshPassParams mesh_params{
                     .view_projection = projection * viewport.getViewMatrix(),
                     .camera_position = viewport.translation,
+                    .camera_backward = viewport.rotation[2],
+                    .orthographic = viewport.orthographic,
                     .items = {},
                     .panels = {},
                     .frame_slot = 0,
@@ -3998,8 +4000,9 @@ namespace lfs::vis::gui {
             {.width = render_size.width, .height = render_size.height},
             sequence_uuid || lfs::python::has_scene_time_callback() ? nullptr : snapshot_result->gaussianModel(), &render_settings, sequence_uuid.has_value() || lfs::python::has_scene_time_callback());
 
-        if (export_options.camera_width > 0 && render_settings.orthographic && !render_settings.equirectangular)
-            render_settings.ortho_scale *= static_cast<float>(render_size.height) / std::max(1, rendering_manager->getRenderedSize().y);
+        // Every output size shows the world extent of the viewport panel.
+        if (render_settings.orthographic && !render_settings.equirectangular)
+            render_settings.ortho_scale = rendering_manager->liveOrthoScaleForHeight(render_size.height);
 
         std::vector<lfs::sequencer::CameraState> frame_states;
         frame_states.reserve(total_frames);

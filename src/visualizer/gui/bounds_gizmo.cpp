@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "gui/bounds_gizmo.hpp"
+#include "rendering/render_constants.hpp"
 
 #include <algorithm>
 #include <array>
@@ -19,6 +20,11 @@ namespace lfs::vis::gui {
         constexpr float DASH_DUTY = 0.55f;
         constexpr int MAX_DASHES_PER_EDGE = 160;
         constexpr float DELTA_EPSILON = 0.000001f;
+        constexpr float MIN_PIXELS_PER_WORLD = 1e-6f;
+        // Screen length below which a projected probe is float noise.
+        constexpr float MIN_PROJECTED_AXIS_PX = 1e-3f;
+        // A drag axis seen closer than about one degree to end-on has no usable screen direction.
+        constexpr float MIN_AXIS_FORESHORTENING = 1.0f / 64.0f;
         constexpr OverlayColor BOUNDS_LINE_COLOR = overlayColor(0xAA, 0xAA, 0xAA, 255);
         constexpr OverlayColor BOUNDS_LINE_SHADOW = overlayColor(0, 0, 0, 130);
         constexpr OverlayColor ANCHOR_COLOR = overlayColor(0xAA, 0xAA, 0xAA, 255);
@@ -50,7 +56,7 @@ namespace lfs::vis::gui {
             glm::mat3 orientation_world{1.0f};
             glm::vec2 start_mouse{0.0f};
             glm::vec2 screen_axis{1.0f, 0.0f};
-            float pixels_per_world = 64.0f;
+            float pixels_per_world = 1.0f;
             glm::vec3 applied_center_world{0.0f};
             glm::vec3 applied_half_extents_world{0.5f};
         };
@@ -139,12 +145,29 @@ namespace lfs::vis::gui {
                    p.y <= config.viewport_pos.y + config.viewport_size.y;
         }
 
+        [[nodiscard]] glm::vec3 cameraRight(const glm::mat4& view) {
+            return safeNormalize(glm::vec3(view[0][0], view[1][0], view[2][0]), glm::vec3(1.0f, 0.0f, 0.0f));
+        }
+
+        [[nodiscard]] glm::vec3 cameraBackward(const glm::mat4& view) {
+            return safeNormalize(glm::vec3(view[0][2], view[1][2], view[2][2]), glm::vec3(0.0f, 0.0f, 1.0f));
+        }
+
         [[nodiscard]] glm::vec3 cameraPosition(const glm::mat4& view) {
             const glm::vec3 right(view[0][0], view[1][0], view[2][0]);
             const glm::vec3 up(view[0][1], view[1][1], view[2][1]);
             const glm::vec3 back(view[0][2], view[1][2], view[2][2]);
             const glm::vec3 translation(view[3]);
             return -(right * translation.x + up * translation.y + back * translation.z);
+        }
+
+        // Unit vector from the box toward the viewer. Orthographic rays are parallel, so the
+        // direction is the camera's backward axis wherever the box sits in the view.
+        [[nodiscard]] glm::vec3 towardViewer(const BoundsGizmoConfig& config) {
+            if (lfs::rendering::isOrthographicProjection(config.projection)) {
+                return cameraBackward(config.view);
+            }
+            return safeNormalize(cameraPosition(config.view) - config.center_world, glm::vec3(0.0f, 0.0f, 1.0f));
         }
 
         [[nodiscard]] glm::vec3 cornerVector(const std::array<AxisVisual, 3>& axes,
@@ -158,8 +181,7 @@ namespace lfs::vis::gui {
         [[nodiscard]] std::array<PlaneRect, 3> visiblePlaneRects(const BoundsGizmoConfig& config,
                                                                  const std::array<AxisVisual, 3>& axes,
                                                                  int& count) {
-            const glm::vec3 view_direction =
-                safeNormalize(cameraPosition(config.view) - config.center_world, glm::vec3(0.0f, 0.0f, 1.0f));
+            const glm::vec3 view_direction = towardViewer(config);
 
             std::array<float, 3> alignment{};
             int best_axis = 0;
@@ -418,7 +440,7 @@ namespace lfs::vis::gui {
 
             const float distance_world =
                 glm::dot(mouse - g_active.start_mouse, g_active.screen_axis) /
-                std::max(1.0f, g_active.pixels_per_world);
+                std::max(MIN_PIXELS_PER_WORLD, g_active.pixels_per_world);
 
             glm::vec3 next_center = g_active.start_center_world;
             glm::vec3 next_half_extents = g_active.start_half_extents_world;
@@ -478,12 +500,57 @@ namespace lfs::vis::gui {
             return result;
         }
 
+        struct DragAxis {
+            glm::vec2 screen_axis{1.0f, 0.0f};
+            float pixels_per_world = 0.0f;
+            bool valid = false;
+        };
+
+        // Screen direction and scale of a handle's drag axis, measured by projecting the handle
+        // offset. The scale may be far below one pixel per world unit for a large or distant
+        // box. The axis is unusable only when it is foreshortened to nothing against a probe of
+        // the same world length that lies in the view plane.
+        [[nodiscard]] DragAxis measureDragAxis(const BoundsGizmoConfig& config,
+                                               const glm::mat4& view_projection,
+                                               const std::array<AxisVisual, 3>& axes,
+                                               const HandleHit& hit,
+                                               const glm::vec2& center_screen) {
+            const glm::vec3 half_extents = glm::max(config.half_extents_world, config.min_half_extents_world);
+            glm::vec3 offset_world(0.0f);
+            if (hit.handle == BoundsGizmoHandle::Corner) {
+                offset_world = cornerVector(axes, half_extents, hit.corner_signs);
+            } else if (hit.axis >= 0) {
+                offset_world = axes[static_cast<size_t>(hit.axis)].direction * (hit.sign * half_extents[hit.axis]);
+            }
+            const float world_length = glm::length(offset_world);
+            if (!std::isfinite(world_length) || world_length <= 0.0f) {
+                return {};
+            }
+
+            glm::vec2 handle_screen;
+            glm::vec2 reference_screen;
+            if (!projectPoint(view_projection, config.viewport_pos, config.viewport_size,
+                              config.center_world + offset_world, handle_screen) ||
+                !projectPoint(view_projection, config.viewport_pos, config.viewport_size,
+                              config.center_world + cameraRight(config.view) * world_length, reference_screen)) {
+                return {};
+            }
+
+            const glm::vec2 projected_axis = handle_screen - center_screen;
+            const float projected_length = glm::length(projected_axis);
+            const float reference_length = glm::length(reference_screen - center_screen);
+            if (!std::isfinite(projected_length) || !std::isfinite(reference_length) ||
+                projected_length <= MIN_PROJECTED_AXIS_PX ||
+                projected_length <= reference_length * MIN_AXIS_FORESHORTENING) {
+                return {};
+            }
+            return {projected_axis / projected_length, projected_length / world_length, true};
+        }
+
         void beginDrag(const BoundsGizmoConfig& config,
-                       const glm::mat4& view_projection,
-                       const std::array<AxisVisual, 3>& axes,
+                       const DragAxis& drag_axis,
                        const HandleHit& hit,
-                       const glm::vec2& mouse,
-                       const glm::vec2& center_screen) {
+                       const glm::vec2& mouse) {
             g_active = ActiveState{};
             g_active.active = true;
             g_active.id = config.id;
@@ -499,28 +566,8 @@ namespace lfs::vis::gui {
             g_active.start_mouse = mouse;
             g_active.applied_center_world = g_active.start_center_world;
             g_active.applied_half_extents_world = g_active.start_half_extents_world;
-
-            glm::vec3 direction_world{1.0f, 0.0f, 0.0f};
-            float world_length = 1.0f;
-            if (hit.handle == BoundsGizmoHandle::Corner) {
-                direction_world = cornerVector(axes, g_active.start_half_extents_world, hit.corner_signs);
-                world_length = std::max(0.0001f, glm::length(direction_world));
-                direction_world /= world_length;
-            } else if (hit.axis >= 0) {
-                direction_world = axes[static_cast<size_t>(hit.axis)].direction * hit.sign;
-                world_length = std::max(0.0001f, g_active.start_half_extents_world[hit.axis]);
-            }
-
-            glm::vec2 handle_screen;
-            const glm::vec3 probe_world = config.center_world + direction_world * world_length;
-            if (projectPoint(view_projection, config.viewport_pos, config.viewport_size, probe_world, handle_screen)) {
-                const glm::vec2 projected_axis = handle_screen - center_screen;
-                const float projected_length = glm::length(projected_axis);
-                g_active.screen_axis = safeNormalize(projected_axis, glm::vec2(1.0f, 0.0f));
-                if (projected_length > 1.0f) {
-                    g_active.pixels_per_world = projected_length / world_length;
-                }
-            }
+            g_active.screen_axis = drag_axis.screen_axis;
+            g_active.pixels_per_world = drag_axis.pixels_per_world;
         }
     } // namespace
 
@@ -563,8 +610,16 @@ namespace lfs::vis::gui {
 
         const glm::vec2 mouse = config.input.mouse_pos;
         HandleHit hovered_hit;
+        DragAxis hovered_drag_axis;
         if (isInViewport(draw_config, mouse) && (!g_active.active || g_active.id == config.id)) {
             hovered_hit = nearestHandle(projected_rects, rect_count, mouse);
+        }
+        if (hovered_hit.handle != BoundsGizmoHandle::None && !g_active.active) {
+            // A handle whose drag axis points at the viewer cannot be dragged: no hover, no drag.
+            hovered_drag_axis = measureDragAxis(draw_config, view_projection, axes, hovered_hit, center_screen);
+            if (!hovered_drag_axis.valid) {
+                hovered_hit = {};
+            }
         }
 
         const bool release_active_drag =
@@ -575,7 +630,7 @@ namespace lfs::vis::gui {
         if (!g_active.active && config.input_enabled &&
             hovered_hit.handle != BoundsGizmoHandle::None &&
             config.input.mouse_left_clicked) {
-            beginDrag(draw_config, view_projection, axes, hovered_hit, mouse, center_screen);
+            beginDrag(draw_config, hovered_drag_axis, hovered_hit, mouse);
             result.active = true;
         }
 

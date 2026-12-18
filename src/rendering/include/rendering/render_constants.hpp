@@ -8,6 +8,7 @@
 #include <cmath>
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <optional>
 #include <string_view>
 
 namespace lfs::rendering {
@@ -102,7 +103,80 @@ namespace lfs::rendering {
     constexpr float MAX_FOCAL_LENGTH_MM = 200.0f;
     constexpr float DEFAULT_FOCAL_LENGTH_MM = 35.0f;
 
+    // Orthographic zoom is stored as on-screen viewport pixels per world unit.
     constexpr float DEFAULT_ORTHO_SCALE = 100.0f;
+    constexpr float MIN_VALID_ORTHO_SCALE = 1.0e-5f;
+    // Interactive zoom range. Framing may go below the minimum to fit a very large scene.
+    constexpr float MIN_ORTHO_SCALE = 1.0f;
+    constexpr float MAX_ORTHO_SCALE = 10000.0f;
+
+    [[nodiscard]] inline bool isValidOrthoScale(const float scale) {
+        return std::isfinite(scale) && scale > MIN_VALID_ORTHO_SCALE;
+    }
+
+    // Every projection consumer resolves an unusable scale the same way.
+    [[nodiscard]] inline float sanitizeOrthoScale(const float scale) {
+        return isValidOrthoScale(scale) ? scale : DEFAULT_ORTHO_SCALE;
+    }
+
+    // The stored zoom refers to the on-screen viewport height. A raster target of another
+    // height (render scale, upscaling, previews, exports) shows the same world extent at
+    // this scale. A non-positive height leaves the scale unchanged.
+    [[nodiscard]] inline float orthoScaleForRasterHeight(const float viewport_scale,
+                                                         const int raster_height,
+                                                         const int viewport_height) {
+        if (raster_height <= 0 || viewport_height <= 0 || raster_height == viewport_height)
+            return viewport_scale;
+        return static_cast<float>(static_cast<double>(viewport_scale) * raster_height / viewport_height);
+    }
+
+    // View depth is the signed distance along the camera's forward axis. Renderers publish
+    // 1e9 and above for an empty pixel.
+    constexpr float MAX_VALID_VIEW_DEPTH = 1.0e9f;
+
+    // Perspective depth is positive. Orthographic depth is signed: the eye setback renders
+    // geometry at and behind the eye plane, so -2, -1 and 0 are ordinary surface depths.
+    [[nodiscard]] inline bool isValidViewDepth(const float depth, const bool orthographic) {
+        return std::isfinite(depth) && std::abs(depth) < MAX_VALID_VIEW_DEPTH && (orthographic || depth > 0.0f);
+    }
+
+    enum class DepthStatus : unsigned char {
+        Hit,         // view_depth is a surface depth
+        Background,  // sampled, nothing there
+        Pending,     // the sample is still being produced; ask again
+        Unavailable, // no depth source for this pixel
+    };
+
+    // A depth query result. The status carries validity, so a signed orthographic depth
+    // never collides with a failure value.
+    struct DepthSample {
+        DepthStatus status = DepthStatus::Unavailable;
+        float view_depth = 0.0f;
+
+        // Float contract of dedicated depth samplers (point clouds): a positive depth,
+        // this value while the sample is still being produced, or any other value for none.
+        static constexpr float LEGACY_PENDING = -2.0f;
+
+        [[nodiscard]] static DepthSample makeHit(const float depth) { return {DepthStatus::Hit, depth}; }
+        [[nodiscard]] static DepthSample background() { return {DepthStatus::Background, 0.0f}; }
+        [[nodiscard]] static DepthSample pendingSample() { return {DepthStatus::Pending, 0.0f}; }
+        [[nodiscard]] static DepthSample unavailable() { return {DepthStatus::Unavailable, 0.0f}; }
+
+        // Classifies a raw view depth read from a renderer output.
+        [[nodiscard]] static DepthSample fromViewDepth(const float depth, const bool orthographic) {
+            return isValidViewDepth(depth, orthographic) ? makeHit(depth) : background();
+        }
+
+        // Reads the float contract, which only knows positive depths.
+        [[nodiscard]] static DepthSample fromLegacy(const float depth) {
+            if (depth == LEGACY_PENDING)
+                return pendingSample();
+            return isValidViewDepth(depth, false) ? makeHit(depth) : background();
+        }
+
+        [[nodiscard]] bool hit() const { return status == DepthStatus::Hit; }
+        [[nodiscard]] bool pending() const { return status == DepthStatus::Pending; }
+    };
 
     struct CameraIntrinsics {
         float focal_x = 0.0f;
@@ -129,11 +203,21 @@ namespace lfs::rendering {
                                             const float far_plane = DEFAULT_FAR_PLANE) {
         const float aspect = static_cast<float>(viewport_size.x) / viewport_size.y;
         if (orthographic) {
-            const float half_width = viewport_size.x / (2.0f * ortho_scale);
-            const float half_height = viewport_size.y / (2.0f * ortho_scale);
+            const float scale = sanitizeOrthoScale(ortho_scale);
+            const float half_width = viewport_size.x / (2.0f * scale);
+            const float half_height = viewport_size.y / (2.0f * scale);
             return glm::ortho(-half_width, half_width, -half_height, half_height, near_plane, far_plane);
         }
         return glm::perspective(glm::radians(fov_degrees), aspect, near_plane, far_plane);
+    }
+
+    // True for an affine (parallel) projection matrix: w stays 1 and no row divides by depth.
+    [[nodiscard]] inline bool isOrthographicProjection(const glm::mat4& projection) {
+        constexpr float EPSILON = 1.0e-4f;
+        return std::abs(projection[3][3] - 1.0f) < EPSILON &&
+               std::abs(projection[0][3]) < EPSILON &&
+               std::abs(projection[1][3]) < EPSILON &&
+               std::abs(projection[2][3]) < EPSILON;
     }
 
     inline glm::mat4 createProjectionMatrixFromFocal(const glm::ivec2& viewport_size, const float focal_length_mm,

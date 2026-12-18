@@ -10,6 +10,7 @@
 #include "operator/ops/align_ops.hpp"
 #include "operator/ops/model_alignment_ops.hpp"
 #include "point_pick_overlay.hpp"
+#include "rendering/coordinate_conventions.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "rendering/screen_overlay_renderer.hpp"
 #include "scene/scene_manager.hpp"
@@ -197,7 +198,7 @@ namespace lfs::vis::tools {
                                  const glm::vec3& p0,
                                  const glm::vec3& p1,
                                  const glm::vec3& p2,
-                                 const glm::vec3& camera_pos,
+                                 const op::AlignViewFacing& facing,
                                  const float label_size,
                                  const bool filled,
                                  const std::optional<glm::mat4>& snap_target_world) {
@@ -215,7 +216,7 @@ namespace lfs::vis::tools {
                 if (normal.y < 0.0f)
                     normal = -normal;
             } else {
-                op::faceNormalTowardCamera(normal, center, camera_pos);
+                op::faceNormalTowardViewer(normal, center, facing);
             }
 
             bool snapped = false;
@@ -226,17 +227,22 @@ namespace lfs::vis::tools {
             const float line_length = glm::max(glm::length(v01) * 0.5f, 0.1f);
             const glm::vec3 normal_end = center + normal * line_length;
 
-            if (!projectToScreenChecked(panel_proj, p0).valid ||
-                !projectToScreenChecked(panel_proj, p1).valid ||
-                !projectToScreenChecked(panel_proj, p2).valid ||
-                !projectToScreenChecked(panel_proj, normal_end).valid) {
+            const auto center_projected = projectToScreenChecked(panel_proj, center);
+            const auto normal_projected = projectToScreenChecked(panel_proj, normal_end);
+            const auto p0_projected = projectToScreenChecked(panel_proj, p0);
+            const auto p1_projected = projectToScreenChecked(panel_proj, p1);
+            const auto p2_projected = projectToScreenChecked(panel_proj, p2);
+            if (!center_projected.valid || !normal_projected.valid ||
+                !p0_projected.valid || !p1_projected.valid || !p2_projected.valid) {
                 return;
             }
-            const glm::vec2 center_screen = projectToScreen(panel_proj, center);
-            const glm::vec2 normal_screen = projectToScreen(panel_proj, normal_end);
-            const glm::vec2 p0_screen = projectToScreen(panel_proj, p0);
-            const glm::vec2 p1_screen = projectToScreen(panel_proj, p1);
-            const glm::vec2 p2_screen = projectToScreen(panel_proj, p2);
+            const glm::vec2 center_screen = center_projected.pos;
+            const glm::vec2 normal_screen = normal_projected.pos;
+            const glm::vec2 p0_screen = p0_projected.pos;
+            const glm::vec2 p1_screen = p1_projected.pos;
+            const glm::vec2 p2_screen = p2_projected.pos;
+
+            const ScopedPanelClip panel_clip(overlay, panel_proj);
 
             constexpr lfs::rendering::OverlayColor YELLOW{1.0f, 1.0f, 0.0f, 1.0f};
             constexpr lfs::rendering::OverlayColor TRI_RED{1.0f, 0.0f, 0.0f, 200.0f / 255.0f};
@@ -263,11 +269,13 @@ namespace lfs::vis::tools {
                 // Target direction for the first edge after apply: world +X from centroid.
                 const float tick_len = glm::max(line_length * 0.75f, 0.08f);
                 const glm::vec3 x_end = center + glm::vec3(tick_len, 0.0f, 0.0f);
-                const glm::vec2 x_screen = projectToScreen(panel_proj, x_end);
-                constexpr lfs::rendering::OverlayColor X_COLOR{1.0f, 0.35f, 0.35f, 1.0f};
-                overlay.addLine(center_screen, x_screen, X_COLOR, 3.0f);
-                overlay.addCircleFilled(x_screen, 7.0f, X_COLOR);
-                drawLabel(overlay, {x_screen.x + 10.0f, x_screen.y - 6.0f}, "X", X_COLOR, label_size);
+                if (const auto x_projected = projectToScreenChecked(panel_proj, x_end); x_projected.valid) {
+                    const glm::vec2 x_screen = x_projected.pos;
+                    constexpr lfs::rendering::OverlayColor X_COLOR{1.0f, 0.35f, 0.35f, 1.0f};
+                    overlay.addLine(center_screen, x_screen, X_COLOR, 3.0f);
+                    overlay.addCircleFilled(x_screen, 7.0f, X_COLOR);
+                    drawLabel(overlay, {x_screen.x + 10.0f, x_screen.y - 6.0f}, "X", X_COLOR, label_size);
+                }
             }
 
             overlay.addLine(p0_screen, p1_screen, TRI_RED, 2.0f);
@@ -301,6 +309,7 @@ namespace lfs::vis::tools {
         const auto& mouse_pos = frame.mouse_pos;
         const auto& bounds = tool_context_->getViewportBounds();
 
+        // The HUD and cursor label may span the viewport; world-space geometry clips to its panel.
         const lfs::rendering::ScreenOverlayRenderer::ScopedClipRect clip(
             *overlay,
             {bounds.x, bounds.y},
@@ -395,8 +404,18 @@ namespace lfs::vis::tools {
             return;
         }
         const bool in_review = picked_points.size() == 3;
-        const glm::vec3 camera_pos = in_review ? services().getAlignCameraPosition()
-                                               : panel_proj.viewport.camera.t;
+        // Review keeps the view captured with the picks. The live triangle uses what the next
+        // pick would capture: the pick panel's camera, whichever panel the mouse is over.
+        const auto picker = std::dynamic_pointer_cast<const op::AlignPickPointOperator>(
+            op::operators().activeCppModal(op::BuiltinOp::AlignPickPoint));
+        op::AlignViewFacing facing{panel_proj.viewport.camera.t,
+                                   lfs::rendering::cameraBackward(panel_proj.viewport.camera.R),
+                                   panel_proj.orthographic};
+        if (picker) {
+            facing = in_review ? picker->capturedFacing() : picker->pickPanelFacing();
+        } else if (in_review) {
+            facing.camera_pos = services().getAlignCameraPosition();
+        }
         const auto snap_target_world =
             sm ? op::resolveAlignSnapTargetWorld(*sm) : std::optional<glm::mat4>{};
 
@@ -405,7 +424,7 @@ namespace lfs::vis::tools {
         if (in_review) {
             drawTrianglePreview(*overlay, panel_proj,
                                 picked_points[0], picked_points[1], picked_points[2],
-                                camera_pos, label_size, true, snap_target_world);
+                                facing, label_size, true, snap_target_world);
         }
 
         const auto cancel_key = pointPickShortcut(input::Action::CANCEL_POLYGON);
@@ -431,12 +450,13 @@ namespace lfs::vis::tools {
             if (picked_points.size() == 2) {
                 drawTrianglePreview(*overlay, panel_proj,
                                     picked_points[0], picked_points[1], preview_point,
-                                    camera_pos, label_size, false, snap_target_world);
+                                    facing, label_size, false, snap_target_world);
                 drew_live_triangle = true;
             }
         }
 
         if (!in_review && !drew_live_triangle && picked_points.size() == 2) {
+            const ScopedPanelClip panel_clip(*overlay, panel_proj);
             drawEdgeLengthLabels(*overlay, panel_proj,
                                  {picked_points[0], picked_points[1]},
                                  toOverlay(t.overlay.text), label_size);

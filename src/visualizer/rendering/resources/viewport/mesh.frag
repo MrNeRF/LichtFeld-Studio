@@ -14,7 +14,7 @@ layout(set = 0, binding = 0) uniform LightUbo {
     vec4 params;     // x = intensity, y = ambient, z = shadow_enabled, w unused
     vec4 selection;  // x = emphasized, y = dim others, z = panorama, w = reserved
     mat4 light_vp;   // light view-projection (for sampling shadow map)
-    vec4 camera_forward; // xyz = world-space view direction
+    vec4 camera_forward; // xyz = world-space view direction, w = orthographic (1.0)
     vec4 depth_view; // x = enabled, y = near, z = far, w = grayscale
     mat4 view;
     mat4 projection;
@@ -150,7 +150,10 @@ void main() {
         N = normalize(inTBN * normal_sample);
     }
 
-    vec3 V = normalize(u_light.camera_pos.xyz - inWorldPos);
+    // Orthographic rays are parallel: the direction to the viewer is constant.
+    vec3 V = u_light.camera_forward.w > 0.5
+                 ? -normalize(u_light.camera_forward.xyz)
+                 : normalize(u_light.camera_pos.xyz - inWorldPos);
     vec3 L = normalize(u_light.light_dir.xyz);
     vec3 H = normalize(V + L);
 

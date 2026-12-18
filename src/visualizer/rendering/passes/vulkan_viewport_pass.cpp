@@ -2222,6 +2222,7 @@ namespace lfs::vis {
                 .view_projection = params.mesh_view_projection,
                 .camera_position = params.mesh_camera_position,
                 .camera_backward = params.mesh_camera_backward,
+                .orthographic = params.mesh_orthographic,
                 .depth_view = params.mesh_depth_view,
                 .depth_view_min = params.mesh_depth_view_min,
                 .depth_view_max = params.mesh_depth_view_max,
@@ -2389,12 +2390,16 @@ namespace lfs::vis {
 
         [[nodiscard]] const VulkanDepthBlitParams* surfaceHoverDepth(const VulkanViewportPassParams& params) const {
             // Meshes can occlude the Gaussian depth used for picking.
-            if (!params.surface_hover || !params.mesh_items.empty() || !std::isfinite(params.surface_hover->view_depth) ||
-                params.surface_hover->view_depth <= 0.0f)
+            if (!params.surface_hover || !params.mesh_items.empty())
                 return nullptr;
             if (params.split_view.enabled && !sceneSplitActive(params))
                 return nullptr;
             const auto& panel = params.surface_hover->right_panel ? params.split_view.right : params.split_view.left;
+            // Orthographic view depth is signed: a surface at or behind the eye plane is
+            // drawn, so its hover depth is valid as long as it is finite.
+            const bool orthographic = (sceneSplitActive(params) ? panel.depth_blit : params.depth_blit).orthographic;
+            if (!lfs::rendering::isValidViewDepth(params.surface_hover->view_depth, orthographic))
+                return nullptr;
             // Only reuse a split depth image when its UVs cover this panel directly.
             if (sceneSplitActive(params) &&
                 (!panel.normalize_x_to_panel || panel.texcoord_scale != glm::vec2(1.0f) ||
@@ -2652,6 +2657,7 @@ namespace lfs::vis {
             const bool split_mesh_panels_active = split_active && !params.mesh_panels.empty();
             VulkanMeshPassParams mesh_params{
                 .camera_backward = params.mesh_camera_backward,
+                .orthographic = params.mesh_orthographic,
                 .depth_view = params.mesh_depth_view,
                 .depth_view_min = params.mesh_depth_view_min,
                 .depth_view_max = params.mesh_depth_view_max,
@@ -2680,6 +2686,7 @@ namespace lfs::vis {
                     mesh_params.view_projection = panel.view_projection;
                     mesh_params.camera_position = panel.camera_position;
                     mesh_params.camera_backward = panel.camera_backward;
+                    mesh_params.orthographic = panel.orthographic;
                     mesh_params.draw_group = panel_index;
                     const VkRect2D mesh_rect{
                         .offset = {x0, rect.y},
@@ -2702,6 +2709,7 @@ namespace lfs::vis {
                 mesh_params.view_projection = params.mesh_view_projection;
                 mesh_params.camera_position = params.mesh_camera_position;
                 mesh_params.camera_backward = params.mesh_camera_backward;
+                mesh_params.orthographic = params.mesh_orthographic;
                 if (params.environment.equirectangular_view) {
                     glm::mat4 camera_to_world(params.environment.camera_to_world);
                     camera_to_world[3] = glm::vec4(params.mesh_camera_position, 1.0f);
@@ -3006,10 +3014,13 @@ namespace lfs::vis {
                 static_cast<float>(rect.width),
                 static_cast<float>(rect.height)};
             const bool depth_available = depth_blit_pass.hasDepth(params.frame_slot);
+            // w tells the overlay shaders that view depth is orthographic, hence signed:
+            // overlay vertices and the sampled surface may lie at or behind the eye plane.
             const glm::vec4 world_depth_params_push{
                 depth_available ? 1.0f : 0.0f,
                 params.depth_blit.flip_y ? 1.0f : 0.0f,
-                0.0f, 0.0f};
+                0.0f,
+                params.depth_blit.orthographic ? 1.0f : 0.0f};
             bindShapeOverlayDepth(
                 frame,
                 depth_available ? depth_blit_pass.depthView(params.frame_slot) : VK_NULL_HANDLE,
@@ -3188,6 +3199,7 @@ namespace lfs::vis {
                 .view_projection = params.mesh_view_projection,
                 .camera_position = params.mesh_camera_position,
                 .camera_backward = params.mesh_camera_backward,
+                .orthographic = params.mesh_orthographic,
                 .depth_view = params.mesh_depth_view,
                 .depth_view_min = params.mesh_depth_view_min,
                 .depth_view_max = params.mesh_depth_view_max,

@@ -325,6 +325,11 @@ namespace lfs::rendering {
         std::optional<CropPolygon> crop_polygon;
         bool crop_inverse = false;
         bool crop_desaturate = false;
+        // Camera-relative depth filter, independent of the crop volumes so both compose.
+        // transform maps world to the box, as in GaussianFilterState. Points outside are
+        // dimmed, or dropped when cull_outside_view_volume is set.
+        std::optional<BoundingBox> view_volume;
+        bool cull_outside_view_volume = false;
     };
 
     struct PointCloudRenderState {

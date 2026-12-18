@@ -4,7 +4,6 @@
 
 #include "vksplat_viewport_renderer.hpp"
 #include "core/native_fs.hpp"
-#include "point_cloud_vulkan_renderer.hpp"
 #include "rendering/rasterizer/vulkan/src/display_color.h"
 
 #include "lod_page_dequant_cuda.hpp"
@@ -4793,12 +4792,17 @@ namespace lfs::vis {
         const bool polygon_dims =
             std::any_of(request.filters.crop_polygon_regions.begin(), request.filters.crop_polygon_regions.end(),
                         [](const auto& polygon) { return polygon.desaturate; });
+        // A depth filter that does not hide dims what lies outside it; the dimming is
+        // applied by the overlay shader, so that path has to run.
+        const bool view_volume_dims =
+            request.filters.view_volume.has_value() && !request.filters.cull_outside_view_volume;
         const bool raster_overlays_active =
             selection_enabled ||
             preview_enabled ||
             crop_dims ||
             ellipsoid_dims ||
             polygon_dims ||
+            view_volume_dims ||
             emphasis.dim_non_emphasized ||
             emphasis.focused_gaussian_id >= 0 ||
             request.overlay.cursor.enabled ||
@@ -7850,7 +7854,7 @@ namespace lfs::vis {
         return {};
     }
 
-    std::expected<float, std::string> VksplatViewportRenderer::sampleDepthAtPixel(
+    std::expected<lfs::rendering::DepthSample, std::string> VksplatViewportRenderer::sampleDepth(
         VulkanContext& context,
         const DepthSampleRequest& request) const {
         const auto readback_t0 = std::chrono::steady_clock::now();
@@ -7890,10 +7894,10 @@ namespace lfs::vis {
             y = scale_coord(y, request.source_size.y, output.size.y);
         }
         if (x < 0 || y < 0 || x >= output.size.x || y >= output.size.y) {
-            return -1.0f;
+            return lfs::rendering::DepthSample::unavailable();
         }
         if (request.require_exact_depth && !output.full_exact_depth)
-            return PointCloudVulkanRenderer::kDepthSamplePending;
+            return lfs::rendering::DepthSample::pendingSample();
         // Wait until graphics submits that may still fragment-sample this depth
         // image have retired (serial watermark). Producer timeline below covers
         // the independent compute queue.
@@ -7970,7 +7974,7 @@ namespace lfs::vis {
             return std::unexpected(vkError("vkEndCommandBuffer(VkSplat depth sample)", result));
         }
 
-        float depth = -1.0f;
+        float depth = std::numeric_limits<float>::infinity();
         ReadbackTicketRing::TicketMeta meta{};
         meta.ring_cell = ring_.latestRingSlot(outputSlotIndex(request.output_slot));
         meta.source_depth_image = output.depth_image.image;
@@ -7996,14 +8000,12 @@ namespace lfs::vis {
         if (const auto waited = waitReadbackTicketLocked(*ticket); !waited) {
             return std::unexpected(waited.error());
         }
-        if (!std::isfinite(depth) || depth <= 0.0f || depth >= 1.0e9f) {
-            depth = -1.0f;
-        }
         LOG_PERF("vksplat.readback.sampleDepthAtPixel took_us={}",
                  std::chrono::duration_cast<std::chrono::microseconds>(
                      std::chrono::steady_clock::now() - readback_t0)
                      .count());
-        return depth;
+        // An empty pixel holds the far sentinel. Orthographic depth keeps its sign.
+        return lfs::rendering::DepthSample::fromViewDepth(depth, request.orthographic);
     }
 
     float VksplatViewportRenderer::orthographicEyeSetback(const lfs::rendering::FrameView& frame_view,
@@ -8467,6 +8469,18 @@ namespace lfs::vis {
         selection_uniforms.aabb_y0 = polygon_aabb.y0;
         selection_uniforms.aabb_w = polygon_aabb.w;
         selection_uniforms.aabb_h = polygon_aabb.h;
+        if (const auto& volume = request.view_volume) {
+            selection_uniforms.view_volume_enabled = 1u;
+            for (int row = 0; row < 3; ++row) {
+                for (int column = 0; column < 4; ++column) {
+                    selection_uniforms.view_volume_rows[row * 4 + column] = volume->transform[column][row];
+                }
+            }
+            for (int axis = 0; axis < 3; ++axis) {
+                selection_uniforms.view_volume_min[axis] = volume->min[axis];
+                selection_uniforms.view_volume_max[axis] = volume->max[axis];
+            }
+        }
 
         if (renderer_.isCommandBatchInProgress()) {
             return std::unexpected("VkSplat selection query cannot run inside an active command batch");

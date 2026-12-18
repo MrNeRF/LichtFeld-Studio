@@ -100,13 +100,19 @@ float calcDepth(vec3 p) {
 void main() {
     GridUniform u = grid_buffer.grids[push.grid_index];
     int plane = clamp(int(u.view_position_plane.w), 0, 2);
-    // A camera on the grid plane projects the same axis over the whole image.
-    // Camera navigation often reaches this exact pose (the first SLAM frame).
-    if (abs(dot(u.view_position_plane.xyz, planes[plane].xyz)) < 1e-5) {
-        discard;
-    }
+    bool orthographic = u.opacity_ortho.y > 0.5;
     vec3 p = rayOrigin;
     vec3 v = normalize(rayDir);
+    // A perspective camera on the grid plane projects the same axis over the whole
+    // image. Camera navigation often reaches this exact pose (the first SLAM frame).
+    // Orthographic ray origins vary across the image, so the eye position says
+    // nothing there: that view degenerates only when its rays run along the plane.
+    bool degenerate = orthographic
+                          ? abs(dot(v, planes[plane].xyz)) < 1e-5
+                          : abs(dot(u.view_position_plane.xyz, planes[plane].xyz)) < 1e-5;
+    if (degenerate) {
+        discard;
+    }
 
     float t;
     if (!intersectPlane(t, p, v, planes[plane])) {
@@ -121,7 +127,7 @@ void main() {
 
     // Soft horizon: fade out where the view ray grazes the plane. Orthographic rays are all
     // parallel, so there is no horizon and the floor fade alone bounds the grid.
-    float horizon = u.opacity_ortho.y > 0.5 ? 1.0 : smoothstep(0.0, 0.18, abs(dot(v, planes[plane].xyz)));
+    float horizon = orthographic ? 1.0 : smoothstep(0.0, 0.18, abs(dot(v, planes[plane].xyz)));
     float fade = horizon * clamp(u.opacity_ortho.x, 0.0, 1.0);
     // The grid is a floor under the orbit pivot that dissolves outward.
     vec3 pivot = u.pivot_radius.xyz;

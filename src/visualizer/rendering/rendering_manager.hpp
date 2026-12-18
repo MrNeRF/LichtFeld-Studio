@@ -40,6 +40,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -206,7 +207,8 @@ namespace lfs::vis {
             VksplatSelectionMaskShape shape,
             const std::vector<glm::vec4>& primitives,
             const std::vector<glm::vec2>& polygon_vertices = {},
-            std::uint32_t* picked_ring_id_out = nullptr);
+            std::uint32_t* picked_ring_id_out = nullptr,
+            const std::optional<lfs::rendering::BoundingBox>& view_volume = std::nullopt);
 
         // Render preview image without touching the shared viewport presentation textures.
         // Custom effects see `scene_time`, the scene time by default.
@@ -426,6 +428,15 @@ namespace lfs::vis {
         // Entering computes ortho_scale so the view at the pivot matches the current
         // lens. Leaving ortho keeps the focal length the user set.
         void setOrthographic(bool enabled, float viewport_height, float distance_to_pivot);
+        // Projection switch for the live viewport. Entering derives each panel's scale from
+        // the axial depth of its pivot; leaving moves each eye along its view axis so the
+        // pivot plane keeps its on-screen size. Clears the primary panel's scale override.
+        void setOrthographic(bool enabled, Viewport& primary_viewport);
+        // Orthographic scale (raster pixels per world unit) at which a target of
+        // target_height pixels shows the world extent of the live primary panel. Stored
+        // scales are on-screen viewport pixels per world unit, so previews and exports of
+        // another size must go through this.
+        [[nodiscard]] float liveOrthoScaleForHeight(int target_height) const;
 
         float getFovDegrees() const;
         float getFocalLengthMm() const;
@@ -510,6 +521,12 @@ namespace lfs::vis {
                        render_width > 0 &&
                        render_height > 0;
             }
+
+            // Orthographic zoom of this panel for a projection sized to its render target.
+            // A projection in on-screen pixels uses viewport->effectiveOrthoScale() as it is.
+            [[nodiscard]] float renderOrthoScale(const float settings_ortho_scale) const {
+                return viewport->rasterOrthoScale(settings_ortho_scale, render_height, height);
+            }
         };
         struct MutableViewerPanelInfo {
             SplitViewPanelId panel = SplitViewPanelId::Left;
@@ -527,6 +544,12 @@ namespace lfs::vis {
                        height > 0.0f &&
                        render_width > 0 &&
                        render_height > 0;
+            }
+
+            // Orthographic zoom of this panel for a projection sized to its render target.
+            // A projection in on-screen pixels uses viewport->effectiveOrthoScale() as it is.
+            [[nodiscard]] float renderOrthoScale(const float settings_ortho_scale) const {
+                return viewport->rasterOrthoScale(settings_ortho_scale, render_height, height);
             }
         };
         [[nodiscard]] std::optional<MutableViewerPanelInfo> resolveViewerPanel(
@@ -630,10 +653,13 @@ namespace lfs::vis {
         // Camera frustum picking
         int pickCameraFrustum(const glm::vec2& mouse_pos);
 
-        // Depth access for tools (returns camera-space depth at pixel, or -1 if invalid).
-        float getDepthAtPixel(int x, int y, std::optional<SplitViewPanelId> panel = std::nullopt, bool nonblocking = false) const;
+        // Depth access for tools: camera-space depth along the view axis at a pixel. The
+        // sample carries its own validity, so a signed orthographic depth (the eye setback
+        // draws geometry at and behind the eye plane, including depths of -2, -1 and 0)
+        // never reads as a failed or pending query.
+        [[nodiscard]] lfs::rendering::DepthSample sampleDepthAt(int x, int y, std::optional<SplitViewPanelId> panel = std::nullopt, bool nonblocking = false) const;
         // GUI-thread surface tools require exact published coverage or a pending retry.
-        float getSurfaceDepthAtPixel(int x, int y, glm::ivec2 source_size, std::optional<SplitViewPanelId> panel = std::nullopt);
+        [[nodiscard]] lfs::rendering::DepthSample sampleSurfaceDepthAt(int x, int y, glm::ivec2 source_size, std::optional<SplitViewPanelId> panel = std::nullopt);
         struct ExpectedDepthSampleRequest {
             SceneManager* scene_manager = nullptr;
             const Viewport* viewport = nullptr;
@@ -645,7 +671,7 @@ namespace lfs::vis {
             std::optional<SplitViewPanelId> panel;
         };
         // Renders a fresh expected-depth preview for precise picking on sparse or low-opacity splats.
-        float renderExpectedDepthAtPixel(const ExpectedDepthSampleRequest& request);
+        [[nodiscard]] lfs::rendering::DepthSample renderExpectedDepthSampleAt(const ExpectedDepthSampleRequest& request);
         glm::ivec2 getRenderedSize() const { return viewport_artifact_service_.renderedSize(); }
         std::shared_ptr<lfs::core::Tensor> getViewportImageIfAvailable() const;
         std::shared_ptr<lfs::core::Tensor> captureViewportImage();
@@ -762,6 +788,8 @@ namespace lfs::vis {
             glm::mat4 view_projection{1.0f};
             glm::vec3 camera_position{0.0f};
             glm::vec3 camera_backward{0.0f, 0.0f, 1.0f};
+            // view_projection is orthographic: meshes shade along camera_backward.
+            bool orthographic = false;
             bool depth_view = false;
             float depth_view_min = 0.0f;
             float depth_view_max = 1.0f;
@@ -1188,6 +1216,10 @@ namespace lfs::vis {
         std::function<void()> wake_callback_;
         FrameDemandLedger frame_demand_ledger_;
         glm::ivec2 vulkan_viewport_image_size_{0, 0};
+        // On-screen height and scale override of the primary panel at the last live frame.
+        // A zero override means the panel follows settings_.ortho_scale.
+        std::atomic<int> live_ortho_reference_height_{0};
+        std::atomic<float> live_ortho_scale_override_{0.0f};
         glm::ivec2 vulkan_viewport_image_alloc_size_{0, 0};
         glm::ivec2 vulkan_viewport_coordinate_size_{0, 0};
         bool vulkan_viewport_image_flip_y_ = false;
@@ -1344,7 +1376,7 @@ namespace lfs::vis {
         ViewportOverlayService viewport_overlay_service_;
         bool gaussian_selection_visible_ = true;
         bool exact_surface_picking_ = false;
-        float sampleDepthAtPixel(int x, int y, std::optional<SplitViewPanelId> panel, bool nonblocking, bool require_exact_depth, glm::ivec2 source_size = {0, 0}) const;
+        [[nodiscard]] lfs::rendering::DepthSample sampleDepthAtPixel(int x, int y, std::optional<SplitViewPanelId> panel, bool nonblocking, bool require_exact_depth, glm::ivec2 source_size = {0, 0}) const;
 
         lfs::event::ScopedHandler event_handlers_;
 

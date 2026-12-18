@@ -521,7 +521,8 @@ namespace lfs::vis {
         const auto& node = nodes_[node_index];
         const glm::vec3 delta = node.center - traversal.view.origin;
         float radial_dist = glm::length(delta);
-        if (radial_dist <= 0.0f) {
+        // An orthographic footprint does not depend on the distance to the eye.
+        if (!traversal.orthographic && radial_dist <= 0.0f) {
             result.pixel_scale = std::numeric_limits<float>::max();
             return result;
         }
@@ -534,7 +535,11 @@ namespace lfs::vis {
         // Foveation: match Spark's compute_pixel_scale exactly.
         float forward_dot = glm::dot(delta, traversal.view.forward);
         float foveate;
-        if (forward_dot <= 0.0f) {
+        if (traversal.orthographic) {
+            // Parallel rays have no view cone and no eye to be behind: every
+            // node is seen along the view axis. Mirrors lod_select_threshold.slang.
+            foveate = 1.0f;
+        } else if (forward_dot <= 0.0f) {
             foveate = traversal.behind_camera_penalty;
         } else {
             float inv_distance = 1.0f / radial_dist;
@@ -612,6 +617,12 @@ namespace lfs::vis {
             foveate = std::min(foveate, viewport_foveate);
         }
 
+        if (traversal.orthographic) {
+            // The scale is the world radius; pixel_scale_limit is world units
+            // per pixel in this mode (1 / (ortho_scale * lod_render_scale)).
+            result.pixel_scale = radius * foveate;
+            return result;
+        }
         result.behind_view = result.behind_view || forward_dot <= 0.0f;
         result.pixel_scale = (radius / distance_for_scale) * foveate;
         return result;

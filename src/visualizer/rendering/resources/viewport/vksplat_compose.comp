@@ -165,7 +165,12 @@ void main() {
             hi = lo + 1.0;
         }
 
-        const bool empty = alpha < 0.02 || depth >= 1.0e9 || depth <= 0.0;
+        // Orthographic view depth is signed: the eye setback renders geometry at
+        // and behind the eye plane. 1e9 and above marks an empty pixel.
+        const bool orthographic = (pc.normal_projection.x & 255u) == 1u;
+        const bool depth_valid = !isnan(depth) && !isinf(depth) && abs(depth) < 1.0e9 &&
+                                 (orthographic || depth > 0.0);
+        const bool empty = alpha < 0.02 || !depth_valid;
         const float depth_t = empty ? 1.0 : normalizedDepth(depth, lo, hi);
         const float near_t = 1.0 - depth_t;
         vec3 depth_color = pc.depth_visualization_mode == 1u

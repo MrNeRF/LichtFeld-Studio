@@ -16,6 +16,8 @@ namespace lfs::rendering::pcraster {
 
         constexpr std::uint64_t kEmptyPacked = ~0ULL;
         constexpr int kMaxPointRadiusPx = 32;
+        // Matches DEPTH_FILTER_BRIGHTNESS in viewport/point_cloud.vert and the splat overlay.
+        constexpr float kDepthFilterBrightness = 0.25f;
 
         __device__ inline float matMulRow(const float* M, int row, float x, float y, float z, float w) {
             return M[row + 0] * x + M[row + 4] * y + M[row + 8] * z + M[row + 12] * w;
@@ -152,6 +154,23 @@ namespace lfs::rendering::pcraster {
                 }
             }
 
+            bool dim = false;
+            if (params.has_view_volume) {
+                const float* T = params.view_volume.to_local;
+                const float lx = matMulRow(T, 0, x, y, z, 1.0f);
+                const float ly = matMulRow(T, 1, x, y, z, 1.0f);
+                const float lz = matMulRow(T, 2, x, y, z, 1.0f);
+                const bool inside = (lx >= params.view_volume.min[0] && lx <= params.view_volume.max[0] &&
+                                     ly >= params.view_volume.min[1] && ly <= params.view_volume.max[1] &&
+                                     lz >= params.view_volume.min[2] && lz <= params.view_volume.max[2]);
+                if (!inside) {
+                    if (params.view_volume.cull_outside) {
+                        return;
+                    }
+                    dim = true;
+                }
+            }
+
             const float* V = params.view;
             const float view_x = matMulRow(V, 0, x, y, z, 1.0f);
             const float view_y = matMulRow(V, 1, x, y, z, 1.0f);
@@ -196,9 +215,11 @@ namespace lfs::rendering::pcraster {
                     ndc_z < 0.0f || ndc_z > 1.0f) {
                     return;
                 }
-                pixel_x = (ndc_x * 0.5f + 0.5f) * static_cast<float>(params.camera_width - 1) -
+                // Integer pixel indices sit at pixel centers: NDC spans the full
+                // camera_width x camera_height, and index i covers [i, i + 1).
+                pixel_x = (ndc_x * 0.5f + 0.5f) * static_cast<float>(params.camera_width) - 0.5f -
                           static_cast<float>(params.origin_x);
-                pixel_y = (0.5f - ndc_y * 0.5f) * static_cast<float>(params.camera_height - 1) -
+                pixel_y = (0.5f - ndc_y * 0.5f) * static_cast<float>(params.camera_height) - 0.5f -
                           static_cast<float>(params.origin_y);
                 depth = params.orthographic ? -view_z : fmaxf(-view_z, 0.0f);
                 if (depth <= 0.0f && !params.orthographic) {
@@ -209,8 +230,8 @@ namespace lfs::rendering::pcraster {
             const float voxel = fmaxf(params.voxel_size * params.scaling_modifier, 1e-5f);
             float radius_f = 0.0f;
             if (params.orthographic) {
-                const float pixels_per_world =
-                    static_cast<float>(params.camera_height) / fmaxf(params.ortho_scale, 1e-5f);
+                // ortho_scale is already pixels per world unit.
+                const float pixels_per_world = fmaxf(params.ortho_scale, 1e-5f);
                 radius_f = voxel * pixels_per_world * 0.5f;
             } else {
                 radius_f = voxel * params.focal_y / fmaxf(depth, 1e-4f);
@@ -236,6 +257,10 @@ namespace lfs::rendering::pcraster {
                 r = r + (gray - r) * DESATURATE_BLEND;
                 g = g + (gray - g) * DESATURATE_BLEND;
                 b = b + (gray - b) * DESATURATE_BLEND;
+            }
+            if (dim) {
+                const float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                r = g = b = lum * kDepthFilterBrightness;
             }
 
             // Match the selection-group and additive/subtractive preview colors

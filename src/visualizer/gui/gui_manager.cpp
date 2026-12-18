@@ -457,6 +457,12 @@ namespace lfs::vis::gui {
             }
         };
 
+        // Orthographic zoom of a panel in its render pixels. The stored zoom counts on-screen
+        // pixels per world unit, so a projection sized to the render target rescales it.
+        [[nodiscard]] float panelRenderOrthoScale(const VulkanGuidePanelTarget& panel, const RenderSettings& settings) {
+            return panel.viewport->rasterOrthoScale(settings.ortho_scale, panel.render_size.y, panel.size.y);
+        }
+
         [[nodiscard]] glm::vec4 guideColor(const ThemeColor& color, const float alpha) {
             return {color.x, color.y, color.z, std::clamp(alpha, 0.0f, 1.0f)};
         }
@@ -1260,7 +1266,7 @@ namespace lfs::vis::gui {
             const RenderSettings& settings,
             const glm::vec3& world_a,
             const glm::vec3& world_b) {
-            const float ortho_scale = panel.viewport->ortho_scale_override.value_or(settings.ortho_scale);
+            const float ortho_scale = panelRenderOrthoScale(panel, settings);
             const auto& camera = panel.camera_override;
             const bool orthographic = !camera && settings.orthographic;
             const glm::mat3 rotation = camera ? camera->rotation : panel.viewport->getRotationMatrix();
@@ -1331,7 +1337,10 @@ namespace lfs::vis::gui {
                           {{0.0f, fy, cy - panel.render_size.y}, 0.0f},
                       }};
 
-            const auto clipped = clipGuideSegment(view_a, view_b, clip_planes);
+            // A parallel projection has no eye to clip against: geometry at and behind the
+            // camera position is drawn, and its guides with it. Only the screen edges bound it.
+            const auto clipped = clipGuideSegment(
+                view_a, view_b, std::span<const GuideClipPlane>(clip_planes).subspan(orthographic ? 1 : 0));
             if (!clipped) {
                 return std::nullopt;
             }
@@ -1626,7 +1635,7 @@ namespace lfs::vis::gui {
                                                                                  panel.render_size.y * 0.5f};
             glm::vec2 proj;
             if (orthographic) {
-                const float ortho_scale = panel.viewport->ortho_scale_override.value_or(settings.ortho_scale);
+                const float ortho_scale = panelRenderOrthoScale(panel, settings);
                 if (!std::isfinite(ortho_scale) || ortho_scale <= 0.0f)
                     return std::nullopt;
                 proj = glm::vec2(cx + view.x * ortho_scale, cy - view.y * ortho_scale);
@@ -1640,7 +1649,8 @@ namespace lfs::vis::gui {
             const glm::vec2 pmax = panel.pos + panel.size + glm::vec2(32.0f);
             if (screen.x < pmin.x || screen.y < pmin.y || screen.x > pmax.x || screen.y > pmax.y)
                 return std::nullopt;
-            return ProjectedWorldPoint{.screen = screen, .depth = std::max(depth, 1e-3f)};
+            // Orthographic depth keeps its sign for depth-aware overlays.
+            return ProjectedWorldPoint{.screen = screen, .depth = orthographic ? depth : std::max(depth, 1e-3f)};
         }
 
         void appendProjectedCircle(VulkanViewportPassParams& params,
@@ -3273,10 +3283,16 @@ namespace lfs::vis::gui {
             return transforms;
         }
 
+        // Frustums close to the eye fade out so they do not fill the view. A parallel
+        // projection draws them at one size wherever its eye sits on the view axis, so
+        // there the distance says nothing and they stay opaque.
         [[nodiscard]] float cameraFrustumVisibilityAlpha(const glm::vec3& camera_position,
                                                          const glm::vec3& view_position,
                                                          const float scale,
-                                                         const bool disabled) {
+                                                         const bool disabled,
+                                                         const bool orthographic) {
+            if (orthographic)
+                return disabled ? 0.4f : 1.0f;
             constexpr float kFadeStartMultiplier = 5.0f;
             constexpr float kFadeEndMultiplier = 0.2f;
             constexpr float kMinVisibleMultiplier = 0.1f;
@@ -3589,7 +3605,7 @@ namespace lfs::vis::gui {
                 return false;
             }
 
-            const float ortho_scale = panel.viewport->ortho_scale_override.value_or(settings.ortho_scale);
+            const float ortho_scale = panelRenderOrthoScale(panel, settings);
             const glm::mat3 rotation = panel.viewport->getRotationMatrix();
             const glm::vec3 translation = panel.viewport->getTranslation();
             const glm::mat3 world_to_panel_rotation = glm::transpose(rotation);
@@ -3623,7 +3639,8 @@ namespace lfs::vis::gui {
                     v.screen = panel.pos + glm::vec2(eq_uv.u * panel.size.x, eq_uv.v * panel.size.y);
                     v.depth = len;
                 } else {
-                    if (view.z >= -1e-4f)
+                    // Only a perspective eye has geometry behind it to reject.
+                    if (!settings.orthographic && view.z >= -1e-4f)
                         return v;
                     const glm::vec2 projected = settings.orthographic
                                                     ? glm::vec2(cx + view.x * ortho_scale,
@@ -3991,7 +4008,7 @@ namespace lfs::vis::gui {
                 hashCombine(key.view_projection_hash, hashViewportPose(*panel.viewport));
                 if (settings.orthographic && !settings.equirectangular) {
                     // Quantize relative scale so tiny valid overrides still track meaningful zoom.
-                    const float ortho_scale = panel.viewport->ortho_scale_override.value_or(settings.ortho_scale);
+                    const float ortho_scale = panelRenderOrthoScale(panel, settings);
                     hashCombine(key.view_projection_hash,
                                 hashQuantizedFloat(std::log2(ortho_scale), 1.0e-5f));
                 }
@@ -4112,7 +4129,7 @@ namespace lfs::vis::gui {
                     const auto& panel = panels[panel_index];
                     if (!panel.valid())
                         continue;
-                    const float ortho_scale = panel.viewport->ortho_scale_override.value_or(settings.ortho_scale);
+                    const float ortho_scale = panelRenderOrthoScale(panel, settings);
                     const glm::mat3 rotation = panel.viewport->getRotationMatrix();
                     const glm::vec3 translation = panel.viewport->getTranslation();
                     const glm::mat3 world_to_panel_rotation = glm::transpose(rotation);
@@ -4137,7 +4154,8 @@ namespace lfs::vis::gui {
                                                 ? 1.0f
                                                 : cameraFrustumVisibilityAlpha(
                                                       cache.positions[camera_index], translation,
-                                                      style.displayScale(settings.camera_frustum_scale), disabled);
+                                                      style.displayScale(settings.camera_frustum_scale), disabled,
+                                                      settings.orthographic && !settings.equirectangular);
                         if (alpha <= 0.01f)
                             return FrustumEmit::None;
                         const bool emphasized = cache.emphasized_cameras[camera_index] != 0;
@@ -4240,7 +4258,8 @@ namespace lfs::vis::gui {
                                                                         (ndc_y * 0.5f + 0.5f) * panel.size.y);
                                 depths[corner] = len;
                             } else {
-                                if (view.z >= -1e-4f) {
+                                // Only a perspective eye has geometry behind it to reject.
+                                if (!settings.orthographic && view.z >= -1e-4f) {
                                     quad_visible = false;
                                     break;
                                 }
@@ -4340,7 +4359,8 @@ namespace lfs::vis::gui {
                                                 ? 1.0f
                                                 : cameraFrustumVisibilityAlpha(
                                                       cache.positions[camera_index], view_position,
-                                                      style.displayScale(settings.camera_frustum_scale), disabled);
+                                                      style.displayScale(settings.camera_frustum_scale), disabled,
+                                                      settings.orthographic && !settings.equirectangular);
                         cache.camera_colors[panel_index * camera_count + camera_index] =
                             cachedCameraFrustumColor(
                                 cache.validation_cameras[camera_index] != 0,
@@ -4505,33 +4525,110 @@ namespace lfs::vis::gui {
             }
         }
 
+        // The selection depth filter lives in the frame of the camera it follows.
+        [[nodiscard]] bool showsDepthFilterCamera(const VulkanGuidePanelTarget& panel, const RenderSettings& settings) {
+            if (panel.camera_override)
+                return false;
+            constexpr float kPoseTolerance = 1.0e-4f;
+            const glm::mat4 filter_to_world = settings.depth_filter_transform.toMat4();
+            const glm::mat3 rotation = panel.viewport->getRotationMatrix();
+            const glm::vec3 translation = panel.viewport->getTranslation();
+            const float scale = std::max(1.0f, glm::length(translation));
+            if (glm::length(glm::vec3(filter_to_world[3]) - translation) > kPoseTolerance * scale)
+                return false;
+            for (int axis = 0; axis < 3; ++axis) {
+                if (glm::length(glm::vec3(filter_to_world[axis]) - rotation[axis]) > kPoseTolerance)
+                    return false;
+            }
+            return true;
+        }
+
+        void appendDepthFilterEdge(VulkanViewportPassParams& params,
+                                   const VulkanGuidePanelTarget& panel,
+                                   const RenderSettings& settings,
+                                   const glm::vec3& a,
+                                   const glm::vec3& b) {
+            addProjectedOverlayLine(params, panel, settings, a, b, glm::vec4(0.0f, 0.0f, 0.0f, 0.85f), 5.0f);
+            addProjectedOverlayLine(params, panel, settings, a, b, glm::vec4(1.0f, 1.0f, 1.0f, 0.95f), 2.5f);
+        }
+
+        // Depth filter guide. A finite camera-aligned box is drawn as a box. The ordinary
+        // filter is a depth range across the whole viewport: seen from its own camera it has
+        // no outline, so that panel gets a border, and another split camera sees the part of
+        // the owner's view volume between the near and far depth.
+        void appendDepthFilterGuide(VulkanViewportPassParams& params,
+                                    const VulkanGuidePanelTarget& panel,
+                                    const RenderSettings& settings,
+                                    const VulkanGuidePanelTarget* const owner) {
+            constexpr std::array<std::pair<int, int>, 12> edges{{{0, 1}, {1, 2}, {2, 3}, {3, 0}, {4, 5}, {5, 6}, {6, 7}, {7, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7}}};
+            const glm::mat4 filter_to_world = settings.depth_filter_transform.toMat4();
+            const auto draw = [&](const std::array<glm::vec3, 8>& corners) {
+                for (const auto& [a, b] : edges)
+                    appendDepthFilterEdge(params, panel, settings, corners[static_cast<size_t>(a)],
+                                          corners[static_cast<size_t>(b)]);
+            };
+
+            if (!depthFilterSpansViewport(settings.depth_filter_min, settings.depth_filter_max)) {
+                draw(boxCorners(settings.depth_filter_min, settings.depth_filter_max, filter_to_world));
+                return;
+            }
+
+            if (showsDepthFilterCamera(panel, settings)) {
+                constexpr float kInsetPx = 2.0f;
+                const glm::vec2 lo = panel.pos + glm::vec2(kInsetPx);
+                const glm::vec2 hi = panel.pos + panel.size - glm::vec2(kInsetPx);
+                if (hi.x <= lo.x || hi.y <= lo.y)
+                    return;
+                const std::array corners{lo, glm::vec2(hi.x, lo.y), hi, glm::vec2(lo.x, hi.y)};
+                const lfs::rendering::OverlayClipRect clip{.min = panel.pos, .max = panel.pos + panel.size};
+                for (size_t i = 0; i < corners.size(); ++i) {
+                    const auto& a = corners[i];
+                    const auto& b = corners[(i + 1) % corners.size()];
+                    appendShapeOverlayLine(params.shape_overlay_triangles, params, a, b,
+                                           glm::vec4(0.0f, 0.0f, 0.0f, 0.35f), 3.0f, 0.0f, 0.0f, clip);
+                    appendShapeOverlayLine(params.shape_overlay_triangles, params, a, b,
+                                           glm::vec4(1.0f, 1.0f, 1.0f, 0.55f), 1.5f, 0.0f, 0.0f, clip);
+                }
+                return;
+            }
+            if (!owner || owner == &panel || owner->size.x <= 0.0f || owner->size.y <= 0.0f)
+                return;
+
+            const auto range = depthFilterRangeOfBox(settings.depth_filter_min, settings.depth_filter_max);
+            const float aspect = owner->size.x / owner->size.y;
+            const bool orthographic = settings.orthographic && !settings.equirectangular;
+            const float ortho_half_height =
+                0.5f * owner->size.y / owner->viewport->effectiveOrthoScale(settings.ortho_scale);
+            const float tan_half_fov = std::tan(lfs::rendering::focalLengthToVFovRad(settings.focal_length_mm) * 0.5f);
+            // Half extents of the owner's view at a depth. A perspective view starts at the eye.
+            const auto rect = [&](const float depth) {
+                const float half_height = orthographic ? ortho_half_height : depth * tan_half_fov;
+                return glm::vec3(half_height * aspect, half_height, depth);
+            };
+            const auto near_rect = rect(orthographic ? range.depth_near : std::max(range.depth_near, 0.0f));
+            const auto far_rect = rect(range.depth_far);
+            std::array<glm::vec3, 8> corners{};
+            const std::array signs{glm::vec2(-1.0f, -1.0f), glm::vec2(1.0f, -1.0f), glm::vec2(1.0f, 1.0f),
+                                   glm::vec2(-1.0f, 1.0f)};
+            for (size_t i = 0; i < signs.size(); ++i) {
+                const auto place = [&](const glm::vec3& r) {
+                    return glm::vec3(filter_to_world * glm::vec4(signs[i].x * r.x, signs[i].y * r.y, -r.z, 1.0f));
+                };
+                corners[i] = place(far_rect);
+                corners[i + 4] = place(near_rect);
+            }
+            draw(corners);
+        }
+
         void appendCropAndFilterOverlays(VulkanViewportPassParams& params,
                                          const VulkanGuidePanelTarget& panel,
                                          const RenderSettings& settings,
                                          const SceneRenderState* scene_state,
                                          const SceneManager* scene_manager,
-                                         const GizmoState& gizmo) {
-            if (settings.depth_filter_enabled) {
-                const glm::mat4 filter_to_world = settings.depth_filter_transform.toMat4();
-                appendProjectedBox(params, panel, settings,
-                                   settings.depth_filter_min,
-                                   settings.depth_filter_max,
-                                   filter_to_world,
-                                   glm::vec4(0.0f, 0.0f, 0.0f, 0.85f),
-                                   9.0f);
-                appendProjectedBox(params, panel, settings,
-                                   settings.depth_filter_min,
-                                   settings.depth_filter_max,
-                                   filter_to_world,
-                                   glm::vec4(1.0f, 1.0f, 1.0f, 0.90f),
-                                   6.0f);
-                appendProjectedBox(params, panel, settings,
-                                   settings.depth_filter_min,
-                                   settings.depth_filter_max,
-                                   filter_to_world,
-                                   glm::vec4(1.0f, 1.0f, 1.0f, 1.0f),
-                                   4.5f);
-            }
+                                         const GizmoState& gizmo,
+                                         const VulkanGuidePanelTarget* const depth_filter_owner) {
+            if (settings.depth_filter_enabled)
+                appendDepthFilterGuide(params, panel, settings, depth_filter_owner);
 
             // The dataset point cloud's ROI and Crop, and the training ROI, are always drawn in their role colour.
             const auto point_crop = [&](const core::NodeId id) -> const core::SceneNode* {
@@ -4701,7 +4798,7 @@ namespace lfs::vis::gui {
                 panel.render_size,
                 settings.focal_length_mm,
                 settings.orthographic,
-                panel.viewport->ortho_scale_override.value_or(settings.ortho_scale),
+                panelRenderOrthoScale(panel, settings),
                 lfs::rendering::DEFAULT_NEAR_PLANE,
                 settings.depth_clip_enabled ? settings.depth_clip_far : lfs::rendering::DEFAULT_FAR_PLANE);
             const glm::vec4 clip = projection * view * glm::vec4(pivot_world, 1.0f);
@@ -4764,12 +4861,24 @@ namespace lfs::vis::gui {
                 glm::vec3(0.0f, 0.0f, 1.0f),
             };
 
+            // The panel whose camera the selection depth filter follows.
+            const VulkanGuidePanelTarget* depth_filter_owner = nullptr;
+            if (settings.depth_filter_enabled) {
+                for (const auto& panel : panels) {
+                    if (panel.valid() && showsDepthFilterCamera(panel, settings)) {
+                        depth_filter_owner = &panel;
+                        break;
+                    }
+                }
+            }
+
             for (const auto& panel : panels) {
                 if (!panel.valid()) {
                     continue;
                 }
 
-                appendCropAndFilterOverlays(params, panel, settings, scene_state, scene_manager, gizmo);
+                appendCropAndFilterOverlays(params, panel, settings, scene_state, scene_manager, gizmo,
+                                            depth_filter_owner);
                 if (settings.show_coord_axes) {
                     for (size_t axis = 0; axis < axes.size(); ++axis) {
                         if (settings.axes_visibility[axis]) {
@@ -6726,6 +6835,7 @@ namespace lfs::vis::gui {
         params.mesh_view_projection = mesh_frame.view_projection;
         params.mesh_camera_position = mesh_frame.camera_position;
         params.mesh_camera_backward = mesh_frame.camera_backward;
+        params.mesh_orthographic = mesh_frame.orthographic;
         params.mesh_depth_view = mesh_frame.depth_view;
         params.mesh_depth_view_min = mesh_frame.depth_view_min;
         params.mesh_depth_view_max = mesh_frame.depth_view_max;
@@ -6812,7 +6922,7 @@ namespace lfs::vis::gui {
                         panel.render_size,
                         settings.focal_length_mm,
                         settings.orthographic,
-                        panel.viewport->ortho_scale_override.value_or(settings.ortho_scale),
+                        panelRenderOrthoScale(panel, settings),
                         lfs::rendering::DEFAULT_NEAR_PLANE,
                         settings.depth_clip_enabled ? settings.depth_clip_far : lfs::rendering::DEFAULT_FAR_PLANE);
                     VulkanViewportGridOverlay grid{};
@@ -9513,7 +9623,8 @@ namespace lfs::vis::gui {
                                 world_point,
                                 render_settings.focal_length_mm,
                                 render_settings.orthographic,
-                                projection_viewport.ortho_scale_override.value_or(render_settings.ortho_scale));
+                                projection_viewport.rasterOrthoScale(
+                                    render_settings.ortho_scale, projection_viewport.windowSize.y, panel_ctx.height));
                             if (!projected) {
                                 all_visible = false;
                                 break;
@@ -9899,6 +10010,7 @@ namespace lfs::vis::gui {
                 params.mesh_view_projection = frame.view_projection;
                 params.mesh_camera_position = frame.camera_position;
                 params.mesh_camera_backward = frame.camera_backward;
+                params.mesh_orthographic = frame.orthographic;
                 params.mesh_depth_view = frame.depth_view;
                 params.mesh_depth_view_min = frame.depth_view_min;
                 params.mesh_depth_view_max = frame.depth_view_max;

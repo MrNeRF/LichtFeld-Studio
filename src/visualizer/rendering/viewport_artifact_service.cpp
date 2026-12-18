@@ -12,28 +12,32 @@ namespace lfs::vis {
 
     namespace {
 
-        [[nodiscard]] float linearizeDepthSample(const float depth_sample,
-                                                 const float near_plane,
-                                                 const float far_plane,
-                                                 const bool orthographic,
-                                                 const bool depth_is_ndc) {
+        // Converts a stored depth value to a view-depth sample. Linear depth keeps its
+        // sign for an orthographic frame, whose eye setback draws geometry at and behind
+        // the eye plane; 1e9 and above marks an empty pixel.
+        [[nodiscard]] lfs::rendering::DepthSample linearizeDepthSample(const float depth_sample,
+                                                                       const float near_plane,
+                                                                       const float far_plane,
+                                                                       const bool orthographic,
+                                                                       const bool depth_is_ndc) {
+            using lfs::rendering::DepthSample;
             if (!depth_is_ndc) {
-                return depth_sample < 1e9f ? depth_sample : -1.0f;
+                return DepthSample::fromViewDepth(depth_sample, orthographic);
             }
 
             constexpr float DEPTH_BG_THRESHOLD = 0.9999f;
-            if (depth_sample >= DEPTH_BG_THRESHOLD) {
-                return -1.0f;
+            if (!std::isfinite(depth_sample) || depth_sample >= DEPTH_BG_THRESHOLD) {
+                return DepthSample::background();
             }
 
             if (orthographic) {
-                return near_plane + depth_sample * (far_plane - near_plane);
+                return DepthSample::fromViewDepth(near_plane + depth_sample * (far_plane - near_plane), true);
             }
 
             const float z_ndc = depth_sample * 2.0f - 1.0f;
             const float A = (far_plane + near_plane) / (far_plane - near_plane);
             const float B = (2.0f * far_plane * near_plane) / (far_plane - near_plane);
-            return B / (A - z_ndc);
+            return DepthSample::fromViewDepth(B / (A - z_ndc), false);
         }
 
     } // namespace
@@ -145,13 +149,15 @@ namespace lfs::vis {
         return image;
     }
 
-    float ViewportArtifactService::sampleLinearDepthAt(
+    lfs::rendering::DepthSample ViewportArtifactService::sampleLinearDepth(
         const int x,
         const int y,
         const glm::ivec2& fallback_viewport_size,
         const std::optional<SplitViewPanelId> panel, const bool nonblocking) const {
+        using lfs::rendering::DepthSample;
+        // Dedicated samplers (point clouds) report positive depth through the float contract.
         if (depth_sampler_)
-            return depth_sampler_(x, y, panel, nonblocking);
+            return DepthSample::fromLegacy(depth_sampler_(x, y, panel, nonblocking));
 
         int viewport_width = rendered_size_.x;
         int viewport_height = rendered_size_.y;
@@ -159,11 +165,11 @@ namespace lfs::vis {
             viewport_width = fallback_viewport_size.x;
             viewport_height = fallback_viewport_size.y;
             if (viewport_width <= 0 || viewport_height <= 0) {
-                return -1.0f;
+                return DepthSample::unavailable();
             }
         }
 
-        float splat_depth = -1.0f;
+        DepthSample splat_depth = DepthSample::unavailable();
 
         const float active_near_plane =
             (gpu_frame_ && gpu_frame_->valid()) ? gpu_frame_->near_plane
@@ -250,10 +256,7 @@ namespace lfs::vis {
             }
         }
 
-        if (splat_depth > 0.0f) {
-            return splat_depth;
-        }
-        return -1.0f;
+        return splat_depth;
     }
 
 } // namespace lfs::vis

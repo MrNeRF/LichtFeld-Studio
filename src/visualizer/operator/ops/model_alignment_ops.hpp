@@ -48,6 +48,9 @@ namespace lfs::vis::op {
             Viewport* primary_viewport;
             Viewport previous_primary;
             Viewport previous_secondary;
+            // Global orthographic zoom at entry. Zooming the primary panel writes it during the
+            // session, and a restored viewport without an override of its own falls back to it.
+            float previous_ortho_scale = lfs::rendering::DEFAULT_ORTHO_SCALE;
             std::optional<glm::mat4> preview;
             ModelAlignmentDisplayMode display_mode = ModelAlignmentDisplayMode::Separate;
             [[nodiscard]] std::optional<SplitViewPanelId> compositePanel() const {
@@ -98,6 +101,9 @@ namespace lfs::vis::op {
         void setDisplayMode(ModelAlignmentDisplayMode mode);
         void toggleCameraLink();
         void syncCamera(const Viewport&);
+        // Frames world bounds in one alignment panel. An orthographic view keeps its projected
+        // size when the camera moves back, so the panel zoom is fitted to the bounds as well.
+        bool frameBounds(Viewport& viewport, const glm::vec3& bounds_min, const glm::vec3& bounds_max);
 
     private:
         friend class ModelAlignmentTest;

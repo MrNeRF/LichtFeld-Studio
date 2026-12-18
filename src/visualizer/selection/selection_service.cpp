@@ -37,6 +37,7 @@
 #include <exception>
 #include <functional>
 #include <glm/geometric.hpp>
+#include <glm/gtc/quaternion.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <glm/trigonometric.hpp>
 #include <limits>
@@ -98,6 +99,15 @@ namespace lfs::vis {
             };
         }
 
+        // Orthographic pixels per world unit of a viewer panel's selection raster. The
+        // stored zoom, the panel's own or the shared one, refers to the on-screen panel
+        // height, while selection projects at the render size.
+        [[nodiscard]] float viewerRasterOrthoScale(const Viewport& viewport,
+                                                   const SelectionService::ViewportInfo& info,
+                                                   const RenderSettings& settings) {
+            return viewport.rasterOrthoScale(settings.ortho_scale, info.render_height, info.height);
+        }
+
         [[nodiscard]] std::vector<std::pair<float, float>> screenPointsToRender(
             const std::vector<glm::vec2>& points, const SelectionService::ViewportInfo& info) {
             std::vector<std::pair<float, float>> render_points;
@@ -138,6 +148,58 @@ namespace lfs::vis {
             for (int i = 0; i < 16; ++i) {
                 hashFloat(seed, ptr[i]);
             }
+        }
+
+        // Frame of the depth filter box. A depth range that follows the camera is measured
+        // from the camera the selection is made through, a finite box keeps its own frame.
+        [[nodiscard]] const lfs::geometry::EuclideanTransform& depthFilterFrame(
+            const SelectionFilterState& filters, const RenderSettings& settings) {
+            return filters.depth_filter_camera &&
+                           depthFilterSpansViewport(settings.depth_filter_min, settings.depth_filter_max)
+                       ? *filters.depth_filter_camera
+                       : settings.depth_filter_transform;
+        }
+
+        // The depth filter as the world -> box volume it is evaluated in, or nothing while
+        // it is off. The exact ring pick takes it, so its nearest-ring reduction only sees
+        // eligible rings.
+        [[nodiscard]] std::optional<rendering::BoundingBox> depthFilterVolume(
+            const SelectionFilterState& filters, const RenderSettings& settings) {
+            if (!filters.depth_filter || !settings.depth_filter_enabled) {
+                return std::nullopt;
+            }
+            return rendering::BoundingBox{
+                .min = settings.depth_filter_min,
+                .max = settings.depth_filter_max,
+                .transform = depthFilterFrame(filters, settings).inv().toMat4()};
+        }
+
+        // Everything that decides which rows the selection filters accept. Previews and
+        // accumulated strokes are rebuilt when it changes.
+        [[nodiscard]] std::size_t resolvedFilterKey(const SelectionFilterState& filters,
+                                                    const RenderSettings& settings) {
+            std::size_t key = 0;
+            hashCombine(key, std::hash<bool>{}(filters.crop_filter));
+            hashCombine(key, std::hash<bool>{}(filters.restrict_to_selected_nodes));
+            hashCombine(key, std::hash<bool>{}(filters.displayed_rows_only));
+            hashCombine(key, std::hash<bool>{}(filters.match_isolation));
+            const bool depth_active = filters.depth_filter && settings.depth_filter_enabled;
+            hashCombine(key, std::hash<bool>{}(depth_active));
+            if (depth_active) {
+                hashVec3(key, settings.depth_filter_min);
+                hashVec3(key, settings.depth_filter_max);
+                hashMat4(key, depthFilterFrame(filters, settings).toMat4());
+            }
+            return key;
+        }
+
+        // One element of a device selection mask. Reads a single byte back.
+        [[nodiscard]] bool selectionElement(const core::Tensor& selection, const int index) {
+            if (!selection.is_valid() || index < 0 || static_cast<size_t>(index) >= selection.numel()) {
+                return false;
+            }
+            const auto value = selection.slice(0, index, index + 1).cpu().contiguous();
+            return value.ptr<bool>()[0];
         }
 
         void hashTensorIdentity(std::size_t& seed, const core::Tensor* const tensor) {
@@ -591,14 +653,37 @@ namespace lfs::vis {
             const int width = std::max(camera.image_width(), camera.camera_width());
             const int height = std::max(camera.image_height(), camera.camera_height());
 
+            // An orthographic dataset camera is calibrated with a pixel density (pixels per
+            // world unit) in place of a focal length, for camera_height rows. The view has
+            // one isotropic scale and a centered principal point.
+            const bool orthographic = camera.camera_model_type() == core::CameraModelType::ORTHO;
+            const float ortho_scale =
+                orthographic ? rendering::orthoScaleForRasterHeight(camera.focal_y(), height, camera.camera_height())
+                             : rendering::DEFAULT_ORTHO_SCALE;
+
             return rendering::ViewportData{
                 .rotation = pose.rotation,
                 .translation = pose.translation,
                 .size = glm::ivec2(width, height),
-                .focal_length_mm = rendering::vFovToFocalLength(glm::degrees(camera.FoVy())),
-                .orthographic = false,
-                .ortho_scale = 1.0f,
+                .focal_length_mm = orthographic ? rendering::DEFAULT_FOCAL_LENGTH_MM
+                                                : rendering::vFovToFocalLength(glm::degrees(camera.FoVy())),
+                .orthographic = orthographic,
+                .ortho_scale = ortho_scale,
             };
+        }
+
+        // Camera frame of a dataset camera, for a depth range measured from that camera.
+        [[nodiscard]] std::optional<lfs::geometry::EuclideanTransform> datasetCameraFrame(
+            const SceneManager* const scene_manager, const int camera_index) {
+            if (!scene_manager || camera_index < 0) {
+                return std::nullopt;
+            }
+            const auto cameras = scene_manager->getScene().getAllCameras();
+            if (camera_index >= static_cast<int>(cameras.size()) || !cameras[camera_index]) {
+                return std::nullopt;
+            }
+            const auto view = viewportDataFromCamera(*cameras[camera_index]);
+            return lfs::geometry::EuclideanTransform(glm::quat_cast(view.rotation), view.translation);
         }
 
         [[nodiscard]] core::Tensor uploadModelTransformsToCuda(const std::vector<glm::mat4>& model_transforms) {
@@ -628,7 +713,7 @@ namespace lfs::vis {
                 .size = glm::ivec2(info.render_width, info.render_height),
                 .focal_length_mm = settings.focal_length_mm,
                 .orthographic = settings.orthographic,
-                .ortho_scale = settings.ortho_scale,
+                .ortho_scale = viewerRasterOrthoScale(viewport, info, settings),
             };
         }
 
@@ -666,13 +751,15 @@ namespace lfs::vis {
             const bool equirectangular,
             const RenderingManager::VksplatSelectionMaskShape shape,
             const std::vector<glm::vec4>& primitives,
-            std::uint32_t* const picked_ring_id_out = nullptr) {
+            std::uint32_t* const picked_ring_id_out = nullptr,
+            const std::optional<rendering::BoundingBox>& view_volume = std::nullopt) {
             if (!scene_manager || !rendering_manager || primitives.empty()) {
                 return std::nullopt;
             }
 
             auto result = rendering_manager->buildVksplatSelectionMask(
-                *scene_manager, frame_view, equirectangular, shape, primitives, {}, picked_ring_id_out);
+                *scene_manager, frame_view, equirectangular, shape, primitives, {}, picked_ring_id_out,
+                view_volume);
             if (result) {
                 return std::move(*result);
             }
@@ -1147,7 +1234,7 @@ namespace lfs::vis {
         if (!scene_manager_ || !rendering_manager_) {
             return {false, 0, "Missing managers"};
         }
-        const auto filters = defaultFilterState();
+        const auto filters = commandFilterState(camera_index);
         if (const auto context = resolveCommandViewerContext(camera_index)) {
             core::Tensor selection;
             const glm::vec2 point(context->info.x + x, context->info.y + y);
@@ -1184,7 +1271,7 @@ namespace lfs::vis {
         if (!scene_manager_ || !rendering_manager_) {
             return {false, 0, "Missing managers"};
         }
-        const auto filters = defaultFilterState();
+        const auto filters = commandFilterState(camera_index);
         if (const auto context = resolveCommandViewerContext(camera_index)) {
             core::Tensor selection;
             const glm::vec2 origin(context->info.x, context->info.y);
@@ -1266,7 +1353,7 @@ namespace lfs::vis {
             return {false, 0, "Polygon requires at least 3 vertices"};
         }
 
-        const auto filters = defaultFilterState();
+        const auto filters = commandFilterState(camera_index);
         if (const auto context = resolveCommandViewerContext(camera_index)) {
             core::Tensor selection;
             std::vector<glm::vec2> points;
@@ -1320,7 +1407,7 @@ namespace lfs::vis {
             return {false, 0, "Missing managers"};
         }
 
-        const auto filters = defaultFilterState();
+        const auto filters = commandFilterState(camera_index);
         const size_t total = activeSelectionGaussianCount(scene_manager_);
         if (total == 0) {
             return {false, 0, "No gaussians"};
@@ -1345,16 +1432,29 @@ namespace lfs::vis {
                             (static_cast<float>(context->info.render_width) / context->info.width);
         }
         const std::vector<glm::vec4> primitives{{query_point.x, query_point.y, query_padding, 0.0f}};
+        std::optional<core::Tensor> rejected_exact_pick;
         if (frame_view) {
             std::uint32_t picked_ring_id = std::numeric_limits<std::uint32_t>::max();
             if (auto selection = tryBuildVksplatSelectionMask(
                     scene_manager_, rendering_manager_, *frame_view, settings.equirectangular,
-                    RenderingManager::VksplatSelectionMaskShape::Ring, primitives, &picked_ring_id);
+                    RenderingManager::VksplatSelectionMaskShape::Ring, primitives, &picked_ring_id,
+                    depthFilterVolume(filters, settings));
                 selection) {
-                if (picked_ring_id != std::numeric_limits<std::uint32_t>::max()) {
+                if (picked_ring_id == std::numeric_limits<std::uint32_t>::max()) {
+                    return {false, 0, "No hovered gaussian"};
+                }
+                // The exact pick applies the depth filter and then reduces to the nearest
+                // ring before the other filters run. When they reject that ring, the
+                // center pick below, which filters first, still reaches an eligible ring
+                // behind it.
+                if (!applyFilters(*selection, filters, effectiveNodeMask(true))) {
+                    return {false, 0, "Selection filters could not be evaluated"};
+                }
+                if (picked_ring_id < selection->numel() &&
+                    selectionElement(*selection, static_cast<int>(picked_ring_id))) {
                     return commitSelection(*selection, mode, effectiveNodeMask(true), filters, "selection.ring");
                 }
-                return {false, 0, "No hovered gaussian"};
+                rejected_exact_pick = std::move(*selection);
             }
         }
 
@@ -1364,17 +1464,24 @@ namespace lfs::vis {
             rendering::set_selection_element(selection.ptr<bool>(), *hovered_id, true);
             return commitSelection(selection, mode, effectiveNodeMask(true), filters, "selection.ring");
         }
+        if (rejected_exact_pick) {
+            // Only filtered rings under the cursor: the command applies an empty pick.
+            return commitSelection(*rejected_exact_pick, mode, effectiveNodeMask(true), filters, "selection.ring");
+        }
 
         return {false, 0, "No hovered gaussian"};
     }
 
     SelectionResult SelectionService::selectByColorAt(const float x, const float y, const SelectionMode mode,
-                                                      const SelectionFilterState filters,
+                                                      SelectionFilterState filters,
                                                       const int camera_index) {
         if (const auto motion = displayedSplatMotion(rendering_manager_); motion != SplatMotion::None)
             return selectionBlocked(motion, true);
         if (!scene_manager_ || !rendering_manager_) {
             return {false, 0, "Missing managers"};
+        }
+        if (filters.depth_filter && !filters.depth_filter_camera) {
+            filters.depth_filter_camera = datasetCameraFrame(scene_manager_, camera_index);
         }
 
         const auto hovered_id = resolveCommandHoveredGaussianId(x, y, camera_index, filters);
@@ -1535,7 +1642,9 @@ namespace lfs::vis {
             return selectionBlocked(motion, true);
         const auto node_mask = effectiveNodeMask(filters.restrict_to_selected_nodes);
         auto filter_mask = core::Tensor::ones({total}, core::Device::CUDA, core::DataType::Bool);
-        applyFilters(filter_mask, filters, node_mask);
+        if (!applyFilters(filter_mask, filters, node_mask)) {
+            return {false, 0, "Selection filters could not be evaluated"};
+        }
 
         const auto& scene = scene_manager_->getScene();
         const uint8_t group_id = scene.getActiveSelectionGroup();
@@ -1964,6 +2073,7 @@ namespace lfs::vis {
         interactive_selection_.mode = mode;
         interactive_selection_.generation = ++interactive_selection_generation_;
         interactive_selection_.filters = filters;
+        interactive_selection_.live_depth_filter_enabled = rendering_manager_->getSettings().depth_filter_enabled;
         interactive_selection_.brush_radius = brush_radius;
         interactive_selection_.start_pos = start_pos;
         interactive_selection_.cursor_pos = start_pos;
@@ -2285,6 +2395,14 @@ namespace lfs::vis {
                 hash_combine(preview_key, context->viewport->camera.R[column][row]);
             }
         }
+        // The projection the ring is picked through and the filters that decide whether
+        // it is eligible.
+        const auto settings = rendering_manager_->getSettings();
+        hash_combine(preview_key, settings.focal_length_mm);
+        hash_combine(preview_key, settings.orthographic);
+        hash_combine(preview_key, viewerRasterOrthoScale(*context->viewport, context->info, settings));
+        hash_combine(preview_key, settings.equirectangular);
+        hash_combine(preview_key, resolvedFilterKey(filters, settings));
         if (passive_ring_preview_key_valid_ && passive_ring_preview_key_ == preview_key) {
             return;
         }
@@ -2304,7 +2422,8 @@ namespace lfs::vis {
 
         auto& selection = resetBoolScratchBuffer(command_selection_buffer_, total);
         int picked_ring_id = -1;
-        const auto exact_hit = buildRingSelectionForContext(*context, cursor_pos, selection, &picked_ring_id);
+        const auto exact_hit =
+            buildRingSelectionForContext(*context, cursor_pos, filters, selection, &picked_ring_id);
         bool hit = exact_hit.value_or(false);
         if (!exact_hit.has_value()) {
             const auto hovered_id = renderHoveredGaussianIdForViewerContext(*context, cursor_pos, filters);
@@ -2314,7 +2433,12 @@ namespace lfs::vis {
                 hit = true;
             }
         }
-        applyFilters(selection, filters, effectiveNodeMask(filters.restrict_to_selected_nodes));
+        // The exact pick already passed through rings outside the depth filter. It knows
+        // no other filter: a ring they reject shows no hover, an eligible ring behind it
+        // is reached on click (see buildSelectionMaskForInteractiveSession).
+        if (!applyFilters(selection, filters, effectiveNodeMask(filters.restrict_to_selected_nodes))) {
+            selection.zero_();
+        }
 
         rendering::count_selection_groups_async(selection, pending_passive_ring_count_.scratch);
         rendering::enqueue_selection_group_count_read(
@@ -2399,6 +2523,7 @@ namespace lfs::vis {
             return;
         }
 
+        syncInteractiveFilterState();
         const bool continuous_refresh = (session.shape == SelectionShape::Polygon) ||
                                         (session.shape == SelectionShape::Rings);
         if (!session.preview_dirty && !continuous_refresh) {
@@ -2492,7 +2617,7 @@ namespace lfs::vis {
                 (session.shape == SelectionShape::Brush)
                     ? buildInteractiveBrushPreviewIncremental()
                     : buildSelectionMaskForInteractiveSession(selection, true, &picked_ring_id);
-            if (has_preview_selection) {
+            if (has_preview_selection && (session.shape != SelectionShape::Rings || session.ring_has_hit)) {
                 rendering_manager_->setPreviewSelection(&interactive_selection_.working_selection, add_mode);
             }
             if (session.shape == SelectionShape::Rings) {
@@ -2533,9 +2658,41 @@ namespace lfs::vis {
         const auto settings = rendering_manager_->getSettings();
         hash_combine(key, settings.focal_length_mm);
         hash_combine(key, settings.orthographic);
-        hash_combine(key, settings.ortho_scale);
+        hash_combine(key, viewerRasterOrthoScale(*context.viewport, context.info, settings));
         hash_combine(key, settings.equirectangular);
+        hash_combine(key, resolvedFilterKey(interactive_selection_.filters, settings));
         return key;
+    }
+
+    void SelectionService::syncInteractiveFilterState() {
+        auto& session = interactive_selection_;
+        if (!session.active || !rendering_manager_) {
+            return;
+        }
+
+        // A stroke keeps the choice it was started with until the depth filter itself is
+        // switched while it is drawn; from then on it follows the switch.
+        const auto settings = rendering_manager_->getSettings();
+        if (settings.depth_filter_enabled != session.live_depth_filter_enabled) {
+            session.live_depth_filter_enabled = settings.depth_filter_enabled;
+            session.filters.depth_filter = settings.depth_filter_enabled;
+        }
+
+        const std::size_t key = resolvedFilterKey(session.filters, settings);
+        if (session.filter_key == key) {
+            return;
+        }
+        const bool stroke_built = session.filter_key.has_value();
+        session.filter_key = key;
+        if (!stroke_built) {
+            return;
+        }
+
+        // Rows the previous filters rejected may pass the new ones. The accumulated
+        // stroke holds filtered rows only, so it is built again from the stroke itself.
+        session.preview_brush_point_count = 0;
+        session.ring_filters_stale = true;
+        session.preview_dirty = true;
     }
 
     SelectionResult SelectionService::commitSelection(const core::Tensor& selection, const SelectionMode mode,
@@ -2571,7 +2728,10 @@ namespace lfs::vis {
 
         {
             LOG_TIMER_THRESHOLD("SelectionService::commitSelection.apply_filters", 1.0);
-            applyFilters(selection_mask, filters, effective_node_mask);
+            // An unfiltered mask must not replace the selection.
+            if (!applyFilters(selection_mask, filters, effective_node_mask)) {
+                return {false, 0, "Selection filters could not be evaluated"};
+            }
         }
 
         const auto existing_mask = scene.getSelectionMask();
@@ -2877,42 +3037,44 @@ namespace lfs::vis {
             return std::nullopt;
         }
 
+        const size_t total = activeSelectionGaussianCount(scene_manager_);
+        if (total == 0 || !screen_positions.is_valid() || screen_positions.ndim() != 2 ||
+            screen_positions.size(1) != 2) {
+            return std::nullopt;
+        }
+        const auto& node_mask = effectiveNodeMask(filters.restrict_to_selected_nodes);
+
+        // Rows the filters reject are not pickable. They leave the candidates before the
+        // nearest row is chosen, so an eligible row behind a rejected one stays reachable.
         auto positions = screen_positions;
-        if (filters.displayed_rows_only && rendering_manager_ && screen_positions.is_valid() &&
-            screen_positions.ndim() == 2 && screen_positions.size(1) == 2) {
-            auto visible = rendering_manager_->selectionVisibility(*scene_manager_, filters.match_isolation);
-            if (visible.is_valid() && visible.numel() == screen_positions.size(0)) {
-                if (visible.device() != screen_positions.device())
-                    visible = visible.to(screen_positions.device());
-                const auto hidden = visible.logical_not().unsqueeze(1);
-                positions = screen_positions.clone();
-                positions.masked_fill_(hidden, std::numeric_limits<float>::infinity());
+        const bool filter_first = screen_positions.size(0) == total;
+        if (filter_first) {
+            auto eligible = core::Tensor::ones({total}, core::Device::CUDA, core::DataType::Bool);
+            if (!applyFilters(eligible, filters, node_mask)) {
+                return std::nullopt;
             }
+            if (eligible.device() != screen_positions.device()) {
+                eligible = eligible.to(screen_positions.device());
+            }
+            positions = screen_positions.clone();
+            positions.masked_fill_(eligible.logical_not().unsqueeze(1), std::numeric_limits<float>::infinity());
         }
+
         const auto hovered_result = pickProjectedGaussian(positions, cursor_pos);
-        if (!hovered_result) {
+        if (!hovered_result || *hovered_result < 0 || static_cast<size_t>(*hovered_result) >= total) {
             return std::nullopt;
         }
-
         const int hovered_id = *hovered_result;
-        if (hovered_id < 0 ||
-            static_cast<size_t>(hovered_id) >= activeSelectionGaussianCount(scene_manager_)) {
-            return std::nullopt;
-        }
 
-        if (filters.crop_filter || filters.depth_filter || filters.restrict_to_selected_nodes) {
-            auto candidate = core::Tensor::zeros(
-                {activeSelectionGaussianCount(scene_manager_)},
-                core::Device::CUDA,
-                core::DataType::Bool);
+        // Positions that do not line up with the selection rows cannot be filtered ahead
+        // of the pick, so the picked row is checked on its own.
+        if (!filter_first) {
+            auto candidate = core::Tensor::zeros({total}, core::Device::CUDA, core::DataType::Bool);
             rendering::set_selection_element(candidate.ptr<bool>(), hovered_id, true);
-            applyFilters(candidate, filters, effectiveNodeMask(filters.restrict_to_selected_nodes));
-            const auto candidate_value = candidate.slice(0, hovered_id, hovered_id + 1).cpu().contiguous();
-            if (!candidate_value.ptr<bool>()[0]) {
+            if (!applyFilters(candidate, filters, node_mask) || !selectionElement(candidate, hovered_id)) {
                 return std::nullopt;
             }
         }
-
         return hovered_id;
     }
 
@@ -2993,7 +3155,9 @@ namespace lfs::vis {
 
         {
             LOG_TIMER("SelectionService::buildInteractiveBrushPreviewIncremental.applyFilters");
-            applyFilters(delta_selection, session.filters, node_mask);
+            if (!applyFilters(delta_selection, session.filters, node_mask)) {
+                return session.preview_brush_point_count > 0;
+            }
         }
 
         if (session.preview_brush_point_count == 0) {
@@ -3034,6 +3198,9 @@ namespace lfs::vis {
             return false;
         }
 
+        // Preview and commit resolve the same filters.
+        syncInteractiveFilterState();
+
         bool success = false;
         switch (session.shape) {
         case SelectionShape::Brush:
@@ -3063,22 +3230,76 @@ namespace lfs::vis {
             success = buildPolygonSelection(session.points, selection_out);
             break;
         case SelectionShape::Rings: {
+            const auto node_mask = effectiveNodeMask(session.filters.restrict_to_selected_nodes);
+            const auto remember_ring = [&session](const int id) {
+                if (std::find(session.ring_candidates.begin(), session.ring_candidates.end(), id) ==
+                    session.ring_candidates.end()) {
+                    session.ring_candidates.push_back(id);
+                }
+            };
+
             if (!session.working_selection.is_valid() || session.working_selection.numel() != total) {
                 (void)resetBoolScratchBuffer(session.working_selection, total);
+                session.ring_candidates.clear();
                 session.ring_has_hit = false;
+            } else if (session.ring_filters_stale) {
+                // Filter every ring the stroke picked again: one the previous filters
+                // rejected may pass the new ones.
+                (void)resetBoolScratchBuffer(session.working_selection, total);
+                session.ring_has_hit = false;
+                for (const int id : session.ring_candidates) {
+                    if (static_cast<size_t>(id) < total) {
+                        rendering::set_selection_element(session.working_selection.ptr<bool>(), id, true);
+                    }
+                }
+                if (!session.ring_candidates.empty()) {
+                    if (!applyFilters(session.working_selection, session.filters, node_mask)) {
+                        return false;
+                    }
+                    session.ring_has_hit =
+                        std::any_of(session.ring_candidates.begin(), session.ring_candidates.end(),
+                                    [&session](const int id) {
+                                        return selectionElement(session.working_selection, id);
+                                    });
+                }
             }
+            session.ring_filters_stale = false;
+
             auto& hit = resetBoolScratchBuffer(session.live_delta_selection, total);
             int picked_ring_id = -1;
-            if (buildRingSelection(session.cursor_pos, hit, true, false, &picked_ring_id)) {
-                applyFilters(hit, session.filters, effectiveNodeMask(session.filters.restrict_to_selected_nodes));
-                rendering::merge_selection_mask_or(session.working_selection, hit);
-                session.ring_has_hit |= picked_ring_id >= 0;
+            if (buildRingSelection(session.cursor_pos, hit, true, false, &picked_ring_id) && picked_ring_id >= 0) {
+                remember_ring(picked_ring_id);
+                if (!applyFilters(hit, session.filters, node_mask)) {
+                    return false;
+                }
+                bool eligible = selectionElement(hit, picked_ring_id);
+                if (!eligible && !testing_hovered_gaussian_id_ && session.viewport_context) {
+                    // The exact pick reduces to the nearest ring inside the depth filter
+                    // before the other filters run. The center pick filters first, so it
+                    // still reaches an eligible ring behind the rejected one.
+                    picked_ring_id = renderHoveredGaussianIdForViewerContext(
+                                         *session.viewport_context, session.cursor_pos, session.filters)
+                                         .value_or(-1);
+                    if (picked_ring_id >= 0 && static_cast<size_t>(picked_ring_id) < total) {
+                        rendering::set_selection_element(hit.ptr<bool>(), picked_ring_id, true);
+                        remember_ring(picked_ring_id);
+                        eligible = true;
+                    }
+                }
+                if (eligible) {
+                    rendering::merge_selection_mask_or(session.working_selection, hit);
+                    session.ring_has_hit = true;
+                } else {
+                    picked_ring_id = -1;
+                }
             }
             if (picked_ring_id_out) {
                 *picked_ring_id_out = picked_ring_id;
             }
             selection_out = session.working_selection;
-            success = session.ring_has_hit;
+            // A stroke that only touched filtered rings still completes, with nothing
+            // selected, like any other shape whose rows the filters all rejected.
+            success = !session.ring_candidates.empty();
             break;
         }
         case SelectionShape::Box:
@@ -3094,8 +3315,8 @@ namespace lfs::vis {
             return false;
         }
 
-        applyFilters(selection_out, session.filters, effectiveNodeMask(session.filters.restrict_to_selected_nodes));
-        return true;
+        return applyFilters(selection_out, session.filters,
+                            effectiveNodeMask(session.filters.restrict_to_selected_nodes));
     }
 
     bool SelectionService::buildBrushSelection(const std::vector<glm::vec2>& points, const float radius,
@@ -3301,6 +3522,8 @@ namespace lfs::vis {
             session.viewport_context->info.render_width,
             session.viewport_context->info.render_height};
         const auto settings = rendering_manager_->getSettings();
+        const float ortho_scale =
+            viewerRasterOrthoScale(projection_viewport, session.viewport_context->info, settings);
 
         std::vector<glm::vec2> render_points;
         render_points.reserve(world_points.size());
@@ -3312,7 +3535,7 @@ namespace lfs::vis {
                 wp,
                 settings.focal_length_mm,
                 settings.orthographic,
-                settings.ortho_scale);
+                ortho_scale);
             if (!projected) {
                 return false;
             }
@@ -3371,7 +3594,8 @@ namespace lfs::vis {
             !testing_screen_positions_ &&
             !testing_viewport_) {
             if (const auto exact_hit =
-                    buildRingSelectionForContext(*session.viewport_context, cursor_pos, selection_out, picked_ring_id_out)) {
+                    buildRingSelectionForContext(*session.viewport_context, cursor_pos, session.filters,
+                                                 selection_out, picked_ring_id_out)) {
                 return *exact_hit || !require_exact_ring_hit;
             }
         }
@@ -3395,6 +3619,7 @@ namespace lfs::vis {
 
     std::optional<bool> SelectionService::buildRingSelectionForContext(const ViewerViewportContext& context,
                                                                        const glm::vec2 cursor_pos,
+                                                                       const SelectionFilterState& filters,
                                                                        core::Tensor& selection_out,
                                                                        int* const picked_ring_id_out) const {
         if (picked_ring_id_out) {
@@ -3418,7 +3643,8 @@ namespace lfs::vis {
         std::uint32_t picked_ring_id = std::numeric_limits<std::uint32_t>::max();
         if (auto selection = tryBuildVksplatSelectionMask(
                 scene_manager_, rendering_manager_, frame_view, settings.equirectangular,
-                RenderingManager::VksplatSelectionMaskShape::Ring, primitives, &picked_ring_id);
+                RenderingManager::VksplatSelectionMaskShape::Ring, primitives, &picked_ring_id,
+                depthFilterVolume(filters, settings));
             selection && copySelectionIfSameSize(*selection, selection_out)) {
             if (picked_ring_id != std::numeric_limits<std::uint32_t>::max() &&
                 picked_ring_id < selection_out.numel() &&
@@ -3452,15 +3678,17 @@ namespace lfs::vis {
         const auto settings = rendering_manager_->getSettings();
         const auto render_point = screenToRender(session.cursor_pos, info);
         const glm::vec3 forward = rendering::cameraForward(projection_viewport.camera.R);
+        // Depth along the view axis. In a parallel projection it is signed: a center at or
+        // behind the eye plane is drawn and dragged like any other.
         float depth = glm::dot(center_world - projection_viewport.camera.t, forward);
-        if (!std::isfinite(depth) || depth <= 0.0f) {
+        if (!rendering::isValidViewDepth(depth, settings.orthographic)) {
             depth = glm::length(center_world - projection_viewport.camera.t);
         }
-        if (!std::isfinite(depth) || depth <= 0.0f) {
+        if (!rendering::isValidViewDepth(depth, settings.orthographic)) {
             return std::nullopt;
         }
 
-        const float ortho_scale = projection_viewport.ortho_scale_override.value_or(settings.ortho_scale);
+        const float ortho_scale = viewerRasterOrthoScale(projection_viewport, info, settings);
         const glm::vec3 drag_world = projection_viewport.unprojectPixel(
             render_point.x,
             render_point.y,
@@ -3674,11 +3902,13 @@ namespace lfs::vis {
         Viewport projection_viewport = viewport;
         projection_viewport.windowSize = {info.render_width, info.render_height};
         const auto render_point = screenToRender(screen_point, info);
-        const float depth = rendering_manager.getDepthAtPixel(
+        // The sample carries its own validity: an orthographic hit at or behind the eye
+        // plane has a zero or negative depth and is still a surface.
+        const auto depth = rendering_manager.sampleDepthAt(
             static_cast<int>(render_point.x), static_cast<int>(render_point.y), panel);
-        const float ortho_scale = projection_viewport.ortho_scale_override.value_or(settings.ortho_scale);
+        const float ortho_scale = viewerRasterOrthoScale(projection_viewport, info, settings);
 
-        if (depth > 0.0f) {
+        if (depth.hit()) {
             const glm::vec3 world = projection_viewport.unprojectPixel(
                 render_point.x,
                 render_point.y,
@@ -3691,8 +3921,19 @@ namespace lfs::vis {
             }
         }
 
-        const float pivot_distance = glm::length(projection_viewport.camera.pivot - projection_viewport.camera.t);
-        const float fallback_distance = pivot_distance > 0.1f ? pivot_distance : 10.0f;
+        // No surface under the pixel: the point lies at the pivot's depth. A parallel
+        // projection measures that depth along the view axis, where it may be negative.
+        const glm::vec3 forward = rendering::cameraForward(projection_viewport.camera.R);
+        const glm::vec3 to_pivot = projection_viewport.camera.pivot - projection_viewport.camera.t;
+        float fallback_distance = 10.0f;
+        if (settings.orthographic) {
+            if (const float pivot_depth = glm::dot(to_pivot, forward);
+                rendering::isValidViewDepth(pivot_depth, true)) {
+                fallback_distance = pivot_depth;
+            }
+        } else if (const float pivot_distance = glm::length(to_pivot); pivot_distance > 0.1f) {
+            fallback_distance = pivot_distance;
+        }
         const glm::vec3 fallback_world =
             projection_viewport.unprojectPixel(
                 render_point.x,
@@ -3705,7 +3946,6 @@ namespace lfs::vis {
             return fallback_world;
         }
 
-        const glm::vec3 forward = rendering::cameraForward(projection_viewport.camera.R);
         return projection_viewport.camera.t + forward * fallback_distance;
     }
 
@@ -3720,7 +3960,7 @@ namespace lfs::vis {
         Viewport projection_viewport = *session.viewport_context->viewport;
         projection_viewport.windowSize = {info.render_width, info.render_height};
         const auto settings = rendering_manager_->getSettings();
-        const float ortho_scale = projection_viewport.ortho_scale_override.value_or(settings.ortho_scale);
+        const float ortho_scale = viewerRasterOrthoScale(projection_viewport, info, settings);
         const auto projected = rendering::projectWorldPoint(
             projection_viewport.camera.R,
             projection_viewport.camera.t,
@@ -3759,11 +3999,11 @@ namespace lfs::vis {
                glm::distance(close_anchor, session.cursor_pos) < POLYGON_CLOSE_DISTANCE_PX;
     }
 
-    void SelectionService::applyFilters(core::Tensor& selection, const SelectionFilterState& filters,
+    bool SelectionService::applyFilters(core::Tensor& selection, const SelectionFilterState& filters,
                                         const std::vector<bool>& node_mask) const {
         LOG_TIMER("SelectionService::applyFilters");
         if (!scene_manager_ || !rendering_manager_ || !selection.is_valid()) {
-            return;
+            return false;
         }
 
         if (filters.displayed_rows_only) {
@@ -3786,9 +4026,7 @@ namespace lfs::vis {
         if (filters.crop_filter) {
             applyCropFilter(selection);
         }
-        if (filters.depth_filter) {
-            applyDepthFilter(selection);
-        }
+        return !filters.depth_filter || applyDepthFilter(selection, filters);
     }
 
     void SelectionService::applyCropFilter(core::Tensor& selection,
@@ -3939,15 +4177,15 @@ namespace lfs::vis {
         }
     }
 
-    void SelectionService::applyDepthFilter(core::Tensor& selection) const {
+    bool SelectionService::applyDepthFilter(core::Tensor& selection, const SelectionFilterState& filters) const {
         LOG_TIMER("SelectionService::applyDepthFilter");
         if (!scene_manager_ || !rendering_manager_ || !selection.is_valid()) {
-            return;
+            return false;
         }
 
         const auto settings = rendering_manager_->getSettings();
         if (!settings.depth_filter_enabled) {
-            return;
+            return true;
         }
 
         auto render_lock = [&] {
@@ -3957,15 +4195,17 @@ namespace lfs::vis {
         auto render_state = rendering_manager_->buildSelectionRenderState(*scene_manager_);
         const auto* const model = render_state.combined_model;
         if (!model || model->size() == 0) {
-            return;
+            LOG_WARN("SelectionService: depth filter has no model to evaluate");
+            return false;
         }
 
         const auto& means = model->means();
         if (!means.is_valid() || means.size(0) != selection.size(0)) {
-            return;
+            LOG_WARN("SelectionService: depth filter cannot be evaluated, selection and model sizes differ");
+            return false;
         }
 
-        const glm::mat4 world_to_filter = settings.depth_filter_transform.inv().toMat4();
+        const glm::mat4 world_to_filter = depthFilterFrame(filters, settings).inv().toMat4();
         const float* const t_ptr = glm::value_ptr(world_to_filter);
         const auto depth_t = core::Tensor::from_vector(std::vector<float>(t_ptr, t_ptr + 16), {4, 4});
         const auto depth_min = core::Tensor::from_vector(
@@ -3994,15 +4234,23 @@ namespace lfs::vis {
             }
         }
 
-        {
-            LOG_TIMER("applyDepthFilter.filter_selection_by_crop");
-            rendering::filter_selection_by_crop(
-                selection, means,
-                &depth_t, &depth_min, &depth_max, false,
-                nullptr, nullptr, false,
-                model_transforms_ptr,
-                transform_indices_ptr);
+        // Without per-row indices every row takes model transform 0. That is exact for one
+        // transform and wrong for rows of any model placed differently.
+        const auto& transforms = render_state.model_transforms;
+        if (!transform_indices_ptr &&
+            std::any_of(transforms.begin(), transforms.end(),
+                        [&transforms](const glm::mat4& transform) { return transform != transforms.front(); })) {
+            LOG_WARN("SelectionService: depth filter cannot be evaluated, model transform indices are missing");
+            return false;
         }
+
+        LOG_TIMER("applyDepthFilter.filter_selection_by_crop");
+        return rendering::filter_selection_by_crop(
+            selection, means,
+            &depth_t, &depth_min, &depth_max, false,
+            nullptr, nullptr, false,
+            model_transforms_ptr,
+            transform_indices_ptr);
     }
 
     void SelectionService::clearInteractivePreviewState() {
@@ -4087,6 +4335,25 @@ namespace lfs::vis {
         filters.crop_filter = settings.crop_filter_for_selection;
         filters.depth_filter = settings.depth_filter_enabled;
         filters.restrict_to_selected_nodes = true;
+        return filters;
+    }
+
+    SelectionFilterState SelectionService::commandFilterState(const int camera_index) const {
+        auto filters = defaultFilterState();
+        if (!filters.depth_filter) {
+            return filters;
+        }
+        // A depth range is measured from the camera the command selects through: the
+        // dataset camera, else the viewer panel. The frame stored in the render settings
+        // only follows the viewer while the selection tool is active.
+        filters.depth_filter_camera = datasetCameraFrame(scene_manager_, camera_index);
+        if (!filters.depth_filter_camera) {
+            if (const auto context = resolveCommandViewerContext(camera_index); context && context->valid()) {
+                const auto& camera = context->viewport->camera;
+                filters.depth_filter_camera =
+                    lfs::geometry::EuclideanTransform(glm::quat_cast(camera.R), camera.t);
+            }
+        }
         return filters;
     }
 

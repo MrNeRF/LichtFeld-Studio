@@ -27,10 +27,19 @@ namespace lfs::core::crop_polygon {
         return glm::dot(pivot - camera_position, camera_forward / length) > kMinHalfDepth;
     }
 
+    bool pivotPlaneIsUsable(const glm::vec3& camera_position, const glm::vec3& camera_forward,
+                            const glm::vec3& pivot, const bool orthographic) {
+        if (!orthographic)
+            return pivotIsInFront(camera_position, camera_forward, pivot);
+        return isFinite(camera_position) && isFinite(camera_forward) && isFinite(pivot) &&
+               glm::length(camera_forward) > 1e-8f;
+    }
+
     std::optional<Plane> makeDrawingPlane(const glm::vec3& camera_position, const glm::vec3& camera_forward,
                                           const glm::vec3& pivot,
-                                          const std::optional<glm::vec3>& first_click_point) {
-        if (pivotIsInFront(camera_position, camera_forward, pivot))
+                                          const std::optional<glm::vec3>& first_click_point,
+                                          const bool orthographic) {
+        if (pivotPlaneIsUsable(camera_position, camera_forward, pivot, orthographic))
             return makePlane(camera_forward, pivot);
         return first_click_point ? makePlane(camera_forward, *first_click_point) : std::nullopt;
     }
@@ -43,12 +52,12 @@ namespace lfs::core::crop_polygon {
         return Ray{.origin = near_point, .direction = direction / length};
     }
 
-    std::optional<glm::vec3> intersect(const Ray& ray, const Plane& plane) {
+    std::optional<glm::vec3> intersect(const Ray& ray, const Plane& plane, const bool forward_only) {
         const float denominator = glm::dot(ray.direction, plane.normal);
         if (!std::isfinite(denominator) || std::abs(denominator) < 1e-6f)
             return std::nullopt;
         const float t = glm::dot(plane.point - ray.origin, plane.normal) / denominator;
-        if (!std::isfinite(t) || t < 0.0f)
+        if (!std::isfinite(t) || (forward_only && t < 0.0f))
             return std::nullopt;
         const glm::vec3 hit = ray.origin + ray.direction * t;
         return isFinite(hit) ? std::optional<glm::vec3>(hit) : std::nullopt;

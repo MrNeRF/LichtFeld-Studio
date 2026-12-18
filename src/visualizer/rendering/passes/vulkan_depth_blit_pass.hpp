@@ -30,6 +30,9 @@ namespace lfs::vis {
         bool flip_y = false;
         float near_plane = 0.1f;
         float far_plane = 1000.0f;
+        // View depth comes from an orthographic camera: it maps linearly to NDC
+        // between the planes and may be zero or negative (eye setback).
+        bool orthographic = false;
         // When set, the pass binds this VkImageView (a CUDA/Vulkan interop depth view
         // published by the viewport interop path) and skips the staging upload path.
         VkImageView external_image_view = VK_NULL_HANDLE;

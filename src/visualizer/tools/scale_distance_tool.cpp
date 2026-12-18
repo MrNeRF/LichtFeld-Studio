@@ -60,8 +60,8 @@ namespace lfs::vis::tools {
         const auto& panel_proj = frame.panel;
         const auto& mouse_pos = frame.mouse_pos;
         const auto& bounds = tool_context_->getViewportBounds();
-        auto* const rendering_manager = tool_context_->getRenderingManager();
 
+        // The HUD and cursor label may span the viewport; world-space geometry clips to its panel below.
         const lfs::rendering::ScreenOverlayRenderer::ScopedClipRect clip(
             *overlay,
             {bounds.x, bounds.y},
@@ -84,6 +84,7 @@ namespace lfs::vis::tools {
             const auto s0 = projectToScreenChecked(panel_proj, picked_points[0]);
             const auto s1 = projectToScreenChecked(panel_proj, picked_points[1]);
             if (s0.valid && s1.valid) {
+                const ScopedPanelClip panel_clip(*overlay, panel_proj);
                 overlay->addLine(s0.pos, s1.pos, LINE_COLOR, 2.5f);
 
                 const glm::vec2 mid = (s0.pos + s1.pos) * 0.5f;
@@ -113,15 +114,16 @@ namespace lfs::vis::tools {
                                                   picked_points.size(),
                                                   SPHERE_COLOR, label_size)) {
             const auto& preview_point = *hover;
-            const auto screen_pos = projectToScreen(panel_proj, preview_point);
             if (picked_points.size() == 1) {
                 const auto s0 = projectToScreenChecked(panel_proj, picked_points[0]);
-                if (s0.valid) {
-                    overlay->addLine(s0.pos, screen_pos, toOverlay(LINE_COLOR, 0.6f), 1.5f);
+                const auto s1 = projectToScreenChecked(panel_proj, preview_point);
+                if (s0.valid && s1.valid) {
+                    const ScopedPanelClip panel_clip(*overlay, panel_proj);
+                    overlay->addLine(s0.pos, s1.pos, toOverlay(LINE_COLOR, 0.6f), 1.5f);
                     const float live_len = glm::length(preview_point - picked_points[0]);
                     char live_buf[32];
                     std::snprintf(live_buf, sizeof(live_buf), "%.3f", static_cast<double>(live_len));
-                    const glm::vec2 mid = (s0.pos + screen_pos) * 0.5f;
+                    const glm::vec2 mid = (s0.pos + s1.pos) * 0.5f;
                     drawLabel(*overlay, mid + glm::vec2(0.0f, -14.0f), live_buf,
                               toOverlay(LINE_COLOR, 0.8f), label_size);
                 }

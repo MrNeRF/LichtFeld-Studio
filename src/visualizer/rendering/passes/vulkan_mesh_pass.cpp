@@ -97,7 +97,7 @@ namespace lfs::vis {
             float params[4];         // x = intensity, y = ambient, z = shadow_enabled
             float selection[4];      // x = emphasized, y = dim others, z = panorama, w = reserved
             float light_vp[16];      // light view-projection (column-major) for shadow sampling
-            float camera_forward[4]; // xyz = world-space view direction
+            float camera_forward[4]; // xyz = world-space view direction, w = orthographic (1.0)
             float depth_view[4];     // x = enabled, y = near, z = far, w = grayscale
             float view[16];
             float projection[16];
@@ -2456,6 +2456,8 @@ namespace lfs::vis {
             ubo.camera_forward[0] = -params.camera_backward.x;
             ubo.camera_forward[1] = -params.camera_backward.y;
             ubo.camera_forward[2] = -params.camera_backward.z;
+            // mesh.frag shades with a constant view vector when the rays are parallel.
+            ubo.camera_forward[3] = params.orthographic ? 1.0f : 0.0f;
             ubo.depth_view[0] = params.depth_view ? 1.0f : 0.0f;
             ubo.depth_view[1] = params.depth_view_min;
             ubo.depth_view[2] = params.depth_view_max;

@@ -51,7 +51,8 @@ namespace lfs::vis {
         constexpr std::uint32_t kBindingDeletedMask = 6;
         constexpr std::uint32_t kBindingCropPolygon = 7;
         constexpr std::uint32_t kBindingPointOrder = 8;
-        constexpr std::uint32_t kDescriptorBindingCount = 9;
+        constexpr std::uint32_t kBindingViewVolume = 9;
+        constexpr std::uint32_t kDescriptorBindingCount = 10;
 
         constexpr std::uint32_t kCullBindingChunks = 0;
         constexpr std::uint32_t kCullBindingTransforms = 1;
@@ -59,7 +60,8 @@ namespace lfs::vis {
         constexpr std::uint32_t kCullBindingFastDraws = 3;
         constexpr std::uint32_t kCullBindingDiskDraws = 4;
         constexpr std::uint32_t kCullBindingDrawCounts = 5;
-        constexpr std::uint32_t kCullBindingCount = 6;
+        constexpr std::uint32_t kCullBindingViewVolume = 6;
+        constexpr std::uint32_t kCullBindingCount = 7;
 
         // Phase 7C-P2: point-cloud is the ResetPreWaitReplacement row only.
         constexpr lfs::rendering::SubmissionFencePolicy kPointCloudFencePolicy =
@@ -106,6 +108,8 @@ namespace lfs::vis {
             kFlagHasPointOrder = 1 << 13,
             kFlagDisableLod = 1 << 14,
             kFlagCompactIndirect = 1 << 15,
+            kFlagViewVolume = 1 << 16,
+            kFlagViewVolumeCull = 1 << 17,
         };
         struct PushConstants {
             float view_proj[16];        // 64
@@ -118,6 +122,16 @@ namespace lfs::vis {
         };
         static_assert(sizeof(PushConstants) == 256,
                       "Push constants must fit Vulkan's portable upper bound");
+
+        // The push constants are full, so the depth filter box lives in its own
+        // storage buffer: six vec4 mirroring view_volume[] in point_cloud.vert
+        // and point_cloud_cull.comp.
+        struct ViewVolumeGpu {
+            float to_local[16]; // world -> box, column-major
+            float min[4];       // xyz = min, w unused
+            float max[4];       // xyz = max, w unused
+        };
+        static_assert(sizeof(ViewVolumeGpu) == 6 * 4 * sizeof(float));
 
         [[nodiscard]] std::uint64_t nextManagedBufferGeneration() noexcept {
             static std::atomic<std::uint64_t> counter{1};
@@ -400,9 +414,8 @@ namespace lfs::vis {
             pc.crop_max[3] = req.depth_view_max;
 
             const float voxel = req.voxel_size * req.scaling_modifier;
-            const float ortho_pixels_per_world = req.ortho_scale > 1e-5f
-                                                     ? static_cast<float>(req.size.y) / req.ortho_scale
-                                                     : static_cast<float>(req.size.y);
+            // ortho_scale is already pixels per world unit, resolved like the projection.
+            const float ortho_pixels_per_world = lfs::rendering::sanitizeOrthoScale(req.ortho_scale);
             pc.voxel_focal_ortho[0] = voxel;
             pc.voxel_focal_ortho[1] = req.focal_y;
             pc.voxel_focal_ortho[2] = ortho_pixels_per_world;
@@ -456,6 +469,12 @@ namespace lfs::vis {
             if (req.disable_lod) {
                 flags |= kFlagDisableLod;
             }
+            if (req.view_volume) {
+                flags |= kFlagViewVolume;
+                if (req.view_volume->cull_outside) {
+                    flags |= kFlagViewVolumeCull;
+                }
+            }
             pc.counts[0] = n_transforms;
             pc.counts[1] = n_visibility;
             pc.counts[2] = flags;
@@ -466,6 +485,18 @@ namespace lfs::vis {
         [[nodiscard]] bool hasCropPolygon(const PointCloudVulkanRenderer::RenderRequest& req) {
             return req.crop_polygon && req.crop_polygon->vertices.size() >= lfs::core::crop_polygon::kMinVertices &&
                    req.crop_polygon->vertices.size() <= lfs::core::crop_polygon::kMaxVertices;
+        }
+
+        [[nodiscard]] ViewVolumeGpu makeViewVolumeGpu(const PointCloudVulkanRenderer::ViewVolume& volume) {
+            ViewVolumeGpu gpu{};
+            std::memcpy(gpu.to_local, glm::value_ptr(volume.to_local), sizeof(gpu.to_local));
+            gpu.min[0] = volume.min.x;
+            gpu.min[1] = volume.min.y;
+            gpu.min[2] = volume.min.z;
+            gpu.max[0] = volume.max.x;
+            gpu.max[1] = volume.max.y;
+            gpu.max[2] = volume.max.z;
+            return gpu;
         }
 
         [[nodiscard]] bool hasPointMask(const lfs::core::Tensor* const mask,
@@ -513,6 +544,7 @@ namespace lfs::vis {
             PointBuffer preview_selection_mask;
             ManagedBuffer selection_colors;
             ManagedBuffer crop_polygon;
+            ManagedBuffer view_volume;
 
             // Spatial chunk acceleration buffers (active for large clouds).
             PointBuffer chunk_meta;
@@ -557,6 +589,8 @@ namespace lfs::vis {
             std::array<glm::vec4, lfs::rendering::kSelectionColorTableCount> cached_selection_colors{};
             bool cached_selection_colors_valid = false;
             std::vector<glm::vec2> cached_crop_polygon;
+            ViewVolumeGpu cached_view_volume{};
+            bool cached_view_volume_valid = false;
         };
         InputCache cache;
 
@@ -1650,6 +1684,8 @@ namespace lfs::vis {
             destroyBuffer(allocator, cache.visibility);
             destroyBuffer(allocator, cache.selection_colors);
             destroyBuffer(allocator, cache.crop_polygon);
+            destroyBuffer(allocator, cache.view_volume);
+            cache.cached_view_volume_valid = false;
             destroyBuffer(allocator, cache.indirect_fast);
             destroyBuffer(allocator, cache.indirect_disk);
             destroyBuffer(allocator, cache.indirect_counts);
@@ -2535,10 +2571,26 @@ namespace lfs::vis {
                 cache.cached_crop_polygon.assign(req.crop_polygon->vertices.begin(), req.crop_polygon->vertices.end());
             }
 
+            // 96 bytes that follow the filter's camera, uploaded only when they change.
+            if (req.view_volume) {
+                const ViewVolumeGpu volume = makeViewVolumeGpu(*req.view_volume);
+                if (cache.view_volume.buffer == VK_NULL_HANDLE || !cache.cached_view_volume_valid ||
+                    std::memcmp(&cache.cached_view_volume, &volume, sizeof(volume)) != 0) {
+                    cache.cached_view_volume_valid = false;
+                    if (auto r = uploadInto(cb, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &volume, sizeof(volume),
+                                            cache.view_volume, "view volume");
+                        !r) {
+                        return r;
+                    }
+                    cache.cached_view_volume = volume;
+                    cache.cached_view_volume_valid = true;
+                }
+            }
+
             return {};
         }
 
-        void updateDescriptorSet(const bool has_polygon) {
+        void updateDescriptorSet(const bool has_polygon, const bool has_view_volume) {
             const DescriptorBinding unused = managedBinding(placeholder);
             const DescriptorBinding transforms_binding =
                 (cache.cached_n_transforms > 0 && cache.transforms.buffer != VK_NULL_HANDLE)
@@ -2562,6 +2614,10 @@ namespace lfs::vis {
                 (has_polygon && cache.crop_polygon.buffer != VK_NULL_HANDLE)
                     ? managedBinding(cache.crop_polygon)
                     : unused;
+            const DescriptorBinding view_volume_binding =
+                (has_view_volume && cache.view_volume.buffer != VK_NULL_HANDLE)
+                    ? managedBinding(cache.view_volume)
+                    : unused;
             const DescriptorBinding raw_point_order = bindingWithGen(cache.point_order);
             const DescriptorBinding point_order_binding =
                 (cache.cached_spatial_chunked && cache.cached_has_point_order &&
@@ -2584,6 +2640,7 @@ namespace lfs::vis {
                 cache.cached_deleted_mask_count > 0 ? bindingWithGen(cache.deleted_mask) : unused;
             bindings[kBindingCropPolygon] = crop_polygon_binding;
             bindings[kBindingPointOrder] = point_order_binding;
+            bindings[kBindingViewVolume] = view_volume_binding;
 
             const auto same_binding = [](const DescriptorBinding& a, const DescriptorBinding& b) {
                 return a.generation != 0 &&
@@ -2622,6 +2679,7 @@ namespace lfs::vis {
                 cull_bindings[kCullBindingFastDraws] = managedBinding(cache.indirect_fast);
                 cull_bindings[kCullBindingDiskDraws] = managedBinding(cache.indirect_disk);
                 cull_bindings[kCullBindingDrawCounts] = managedBinding(cache.indirect_counts);
+                cull_bindings[kCullBindingViewVolume] = view_volume_binding;
 
                 bool cull_dirty = !cull_descriptors_valid;
                 for (std::size_t i = 0; !cull_dirty && i < cull_bindings.size(); ++i) {
@@ -2795,7 +2853,7 @@ namespace lfs::vis {
                 vkCmdPipelineBarrier2(command_buffer, &xfer_dependency);
             }
 
-            updateDescriptorSet(hasCropPolygon(req));
+            updateDescriptorSet(hasCropPolygon(req), req.view_volume.has_value());
 
             const VkDescriptorBufferInfo positions = binding(cache.positions);
             const VkDescriptorBufferInfo colors = binding(cache.colors);
@@ -2859,6 +2917,10 @@ namespace lfs::vis {
             hash(&req.preview_selection_revision, sizeof(req.preview_selection_revision));
             if (hasCropPolygon(req))
                 hash(req.crop_polygon->vertices.data(), req.crop_polygon->vertices.size_bytes());
+            if (req.view_volume) {
+                const ViewVolumeGpu volume = makeViewVolumeGpu(*req.view_volume);
+                hash(&volume, sizeof(volume));
+            }
             if (req.model_transforms)
                 hash(req.model_transforms->data(), req.model_transforms->size() * sizeof(glm::mat4));
             if (req.node_visibility_mask)

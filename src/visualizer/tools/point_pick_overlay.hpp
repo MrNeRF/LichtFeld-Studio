@@ -34,9 +34,23 @@ namespace lfs::vis::tools {
         float screen_scale_x = 1.0f;
         float screen_scale_y = 1.0f;
     };
+    // pos is meaningful only when valid: a point the panel camera cannot project must not be drawn.
     struct ProjectedScreen {
         glm::vec2 pos{-1000.0f, -1000.0f};
         bool valid = false;
+    };
+
+    // Clips world-space overlay geometry to the panel it is projected for, so a split view
+    // never shows one panel's markers and lines over the other.
+    class ScopedPanelClip {
+    public:
+        ScopedPanelClip(lfs::rendering::ScreenOverlayRenderer& overlay, const PanelProjection& proj)
+            : clip_(overlay,
+                    {proj.info.x, proj.info.y},
+                    {proj.info.x + proj.info.width, proj.info.y + proj.info.height}) {}
+
+    private:
+        lfs::rendering::ScreenOverlayRenderer::ScopedClipRect clip_;
     };
 
     struct PointPickOverlayFrame {
@@ -51,7 +65,6 @@ namespace lfs::vis::tools {
     void drawLabel(lfs::rendering::ScreenOverlayRenderer& overlay, const glm::vec2& pos,
                    const char* text, const lfs::rendering::OverlayColor& color, float size);
     [[nodiscard]] ProjectedScreen projectToScreenChecked(const PanelProjection& proj, const glm::vec3& world_pos);
-    [[nodiscard]] glm::vec2 projectToScreen(const PanelProjection& proj, const glm::vec3& world_pos);
     [[nodiscard]] PointPickOverlayFrame pointPickOverlayFrame(const ToolContext& ctx,
                                                               std::optional<SplitViewPanelId> panel = std::nullopt);
     void drawPointMarker(lfs::rendering::ScreenOverlayRenderer& overlay, const PanelProjection& panel_proj,

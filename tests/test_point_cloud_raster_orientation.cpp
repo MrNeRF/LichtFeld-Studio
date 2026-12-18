@@ -141,6 +141,62 @@ namespace {
             return std::string(name) + (transparent ? "Rgba" : "Rgb");
         });
 
+    // ortho_scale is pixels per world unit: an orthographic point is voxel_size * ortho_scale
+    // pixels across, whatever the raster height and the depth of the point.
+    TEST(PointCloudRasterTest, OrthographicSplatRadiusFollowsPixelsPerWorldUnit) {
+        int device_count = 0;
+        if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+            GTEST_SKIP() << "CUDA device unavailable";
+        }
+
+        const auto row_coverage = [](const int width, const int height, const float ortho_scale,
+                                     const float depth) -> int {
+            auto positions = Tensor::from_vector({0.0f, 0.0f, -depth}, {1, 3}, Device::CUDA);
+            auto colors = Tensor::from_vector({1.0f, 1.0f, 1.0f}, {1, 3}, Device::CUDA);
+            auto image = Tensor::empty({3, static_cast<size_t>(height), static_cast<size_t>(width)}, Device::CUDA);
+            auto depth_image = Tensor::empty({1, static_cast<size_t>(height), static_cast<size_t>(width)}, Device::CUDA);
+            const glm::mat4 view(1.0f);
+            const auto projection = lfs::rendering::createProjectionMatrix(
+                {width, height}, 90.0f, true, ortho_scale, 0.1f, 100.0f);
+
+            lfs::rendering::pcraster::LaunchParams params{};
+            params.positions = positions.ptr<float>();
+            params.colors = colors.ptr<float>();
+            params.n_points = 1;
+            std::copy_n(glm::value_ptr(view), 16, params.view);
+            std::copy_n(glm::value_ptr(projection), 16, params.view_proj);
+            params.width = width;
+            params.height = height;
+            params.channels = 3;
+            params.orthographic = true;
+            params.ortho_scale = ortho_scale;
+            params.focal_y = height / 2.0f;
+            params.voxel_size = 0.5f;
+            params.scaling_modifier = 1.0f;
+            params.far_plane = 100.0f;
+            params.bg_a = 1.0f;
+            params.image = image.ptr<float>();
+            params.depth = depth_image.ptr<float>();
+            params.stream = image.stream();
+            if (cudaDeviceSynchronize() != cudaSuccess ||
+                lfs::rendering::pcraster::launchPointCloudRaster(params) != cudaSuccess ||
+                cudaStreamSynchronize(params.stream) != cudaSuccess) {
+                return -1;
+            }
+            const auto image_cpu = image.cpu();
+            const float* const red = image_cpu.ptr<float>() + (height / 2) * width;
+            return static_cast<int>(std::count_if(red, red + width, [](const float value) { return value > 0.5f; }));
+        };
+
+        // Radius 0.5 * 0.5 * 16 = 4 px: nine pixels across the centre row.
+        EXPECT_EQ(row_coverage(129, 65, 16.0f, 2.0f), 9);
+        EXPECT_EQ(row_coverage(129, 65, 32.0f, 2.0f), 17);
+        // Neither the raster height nor the depth is part of it.
+        EXPECT_EQ(row_coverage(129, 129, 16.0f, 2.0f), 9);
+        EXPECT_EQ(row_coverage(129, 257, 16.0f, 2.0f), 9);
+        EXPECT_EQ(row_coverage(129, 65, 16.0f, 60.0f), 9);
+    }
+
     // Catches a CUDA point-cloud render (video export, Python rendering) that ignores a crop polygon or crops by its
     // bounds: of an L outline only the point in its arm stays; the points in its notch and past its slab go.
     TEST(PointCloudRasterTest, CropPolygonKeepsOnlyPointsInsideThePrism) {
@@ -278,8 +334,12 @@ namespace {
         metadata.depth_panels[0].depth = std::make_shared<Tensor>(std::move(depth));
         lfs::vis::ViewportArtifactService artifacts;
         artifacts.updateFromImageOutput({}, metadata, {2, 2}, true);
-        EXPECT_FLOAT_EQ(artifacts.sampleLinearDepthAt(0, 0, {2, 2}, std::nullopt), 2.0f);
-        EXPECT_FLOAT_EQ(artifacts.sampleLinearDepthAt(1, 1, {2, 2}, std::nullopt), 5.0f);
+        const auto first = artifacts.sampleLinearDepth(0, 0, {2, 2}, std::nullopt);
+        const auto last = artifacts.sampleLinearDepth(1, 1, {2, 2}, std::nullopt);
+        ASSERT_TRUE(first.hit());
+        ASSERT_TRUE(last.hit());
+        EXPECT_FLOAT_EQ(first.view_depth, 2.0f);
+        EXPECT_FLOAT_EQ(last.view_depth, 5.0f);
     }
 
 } // namespace

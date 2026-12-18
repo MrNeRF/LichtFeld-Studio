@@ -186,7 +186,7 @@ PACK_STRUCT(struct VulkanGSSelectionMaskUniforms {
     uint32_t image_width;
     uint32_t camera_model;
     uint32_t deleted_mask_enabled;
-    uint32_t pad1;
+    uint32_t view_volume_enabled;
     float fx;
     float fy;
     float cx;
@@ -201,8 +201,12 @@ PACK_STRUCT(struct VulkanGSSelectionMaskUniforms {
     uint32_t mip_filter;
     uint32_t ring_pick_phase;
     uint32_t pad2;
+    // View volume: three rows of the world-to-box transform, then box min and max (xyz).
+    float view_volume_rows[12];
+    float view_volume_min[4];
+    float view_volume_max[4];
 });
-static_assert(sizeof(VulkanGSSelectionMaskUniforms) == 176);
+static_assert(sizeof(VulkanGSSelectionMaskUniforms) == 256);
 
 PACK_STRUCT(struct VulkanGSSelectionPolygonRasterizeUniforms {
     uint32_t vertex_count;

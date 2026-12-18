@@ -37,7 +37,6 @@ namespace lfs::vis {
         // Large exports render in bands of at most this much per-pixel state. Rendering is cheap
         // next to encoding, so small bands keep export VRAM flat at any output size.
         constexpr std::size_t kMaxNativePreviewPixelStateBytes = std::size_t{256} << 20;
-        constexpr float kMaxValidDepth = 1e9f;
         constexpr int kMinPreviewSubdivisionHeight = 512;
         constexpr int kPreviewTileHeightAlignment = HIGS_MACRO_TILE_HEIGHT_TILES * HIGS_TILE_HEIGHT;
         static_assert(kPreviewTileHeightAlignment % TILE_HEIGHT == 0);
@@ -78,33 +77,34 @@ namespace lfs::vis {
                             height / kPreviewTileHeightAlignment * kPreviewTileHeightAlignment);
         }
 
-        [[nodiscard]] std::optional<float> sampleDepthTensorAt(
+        // Reads one pixel of a linear view-depth tensor. An orthographic render keeps the
+        // sign of its depth; only the far sentinel marks an empty pixel there.
+        [[nodiscard]] lfs::rendering::DepthSample sampleDepthTensorAt(
             const lfs::core::Tensor& depth,
-            const glm::ivec2& pixel) {
+            const glm::ivec2& pixel,
+            const bool orthographic) {
+            using lfs::rendering::DepthSample;
             if (!depth.is_valid() ||
                 depth.device() != lfs::core::Device::CPU ||
                 depth.dtype() != lfs::core::DataType::Float32 ||
                 depth.ndim() != 2 ||
                 !depth.is_contiguous()) {
-                return std::nullopt;
+                return DepthSample::unavailable();
             }
             const int width = static_cast<int>(depth.size(1));
             const int height = static_cast<int>(depth.size(0));
             if (width <= 0 || height <= 0 ||
                 pixel.x < 0 || pixel.y < 0 ||
                 pixel.x >= width || pixel.y >= height) {
-                return std::nullopt;
+                return DepthSample::unavailable();
             }
             const float* const values = depth.ptr<float>();
             if (!values) {
-                return std::nullopt;
+                return DepthSample::unavailable();
             }
             const float value = values[static_cast<std::size_t>(pixel.y) * static_cast<std::size_t>(width) +
                                        static_cast<std::size_t>(pixel.x)];
-            if (!std::isfinite(value) || value <= 0.0f || value >= kMaxValidDepth) {
-                return std::nullopt;
-            }
-            return value;
+            return DepthSample::fromViewDepth(value, orthographic);
         }
 
         [[nodiscard]] lfs::rendering::CameraIntrinsics previewTileIntrinsics(
@@ -197,6 +197,7 @@ namespace lfs::vis {
                     .view_projection = {},
                     .camera_position = view.translation,
                     .camera_backward = view.rotation[2],
+                    .orthographic = view.orthographic,
                     .items = buildViewportMeshDrawItems(state, settings, view.rotation[2]),
                     .panels = {},
                 },
@@ -690,12 +691,17 @@ namespace lfs::vis {
         if (!scale || reference_height <= 0) {
             return scale;
         }
-        // Orthographic intrinsics are pixels per world unit at the actual
-        // viewport render resolution. Scale once to avoid double rounding.
-        const int source_height = vulkan_viewport_image_size_.y > 0
-                                      ? vulkan_viewport_image_size_.y
-                                      : reference_height;
-        return static_cast<float>(static_cast<double>(*scale) * target_height / source_height);
+        // The caller's scale is on-screen viewport pixels per world unit at
+        // reference_height, whatever resolution the viewport is rendered at.
+        return lfs::rendering::orthoScaleForRasterHeight(*scale, target_height, reference_height);
+    }
+
+    float RenderingManager::liveOrthoScaleForHeight(const int target_height) const {
+        const float override_scale = live_ortho_scale_override_.load(std::memory_order_relaxed);
+        const float scale = lfs::rendering::sanitizeOrthoScale(
+            override_scale > 0.0f ? override_scale : getCameraProjectionSettings().ortho_scale);
+        return lfs::rendering::orthoScaleForRasterHeight(
+            scale, target_height, live_ortho_reference_height_.load(std::memory_order_relaxed));
     }
 
     std::shared_ptr<lfs::core::Tensor> RenderingManager::renderPreviewImageRgb8(SceneManager* const scene_manager,
@@ -791,8 +797,10 @@ namespace lfs::vis {
         settings.depth_filter_enabled = true;
         settings.hide_outside_depth_box = true;
         settings.depth_filter_transform = lfs::geometry::EuclideanTransform(glm::quat_cast(rotation), position);
-        settings.depth_filter_min = glm::vec3(-1.0e9f, -1.0e9f, -far_distance);
-        settings.depth_filter_max = glm::vec3(1.0e9f, 1.0e9f, -near_distance);
+        settings.depth_filter_min =
+            glm::vec3(-kDepthFilterUnboundedExtent, -kDepthFilterUnboundedExtent, -far_distance);
+        settings.depth_filter_max =
+            glm::vec3(kDepthFilterUnboundedExtent, kDepthFilterUnboundedExtent, -near_distance);
         const float focal = height / (2.0f * std::tan(glm::radians(fov_degrees) * 0.5f));
         const lfs::rendering::CameraIntrinsics intrinsics{
             .focal_x = focal,
@@ -1956,18 +1964,20 @@ namespace lfs::vis {
         return std::make_shared<lfs::core::Tensor>(std::move(output));
     }
 
-    float RenderingManager::getDepthAtPixel(const int x, const int y,
-                                            const std::optional<SplitViewPanelId> panel, const bool nonblocking) const {
+    lfs::rendering::DepthSample RenderingManager::sampleDepthAt(const int x, const int y,
+                                                                const std::optional<SplitViewPanelId> panel,
+                                                                const bool nonblocking) const {
         return sampleDepthAtPixel(x, y, panel, nonblocking, false);
     }
 
-    float RenderingManager::getSurfaceDepthAtPixel(const int x, const int y, const glm::ivec2 source_size,
-                                                   const std::optional<SplitViewPanelId> panel) {
+    lfs::rendering::DepthSample RenderingManager::sampleSurfaceDepthAt(const int x, const int y,
+                                                                       const glm::ivec2 source_size,
+                                                                       const std::optional<SplitViewPanelId> panel) {
         if (x < 0 || y < 0 || x >= source_size.x || y >= source_size.y)
-            return -1.0f;
-        const float depth = sampleDepthAtPixel(x, y, panel, true, exactSurfacePicking(), source_size);
+            return lfs::rendering::DepthSample::unavailable();
+        const auto depth = sampleDepthAtPixel(x, y, panel, true, exactSurfacePicking(), source_size);
         // Point-cloud readback already schedules its own GUI-only retry.
-        if (depth == PointCloudVulkanRenderer::kDepthSamplePending && !viewport_artifact_service_.hasDepthSampler()) {
+        if (depth.pending() && !viewport_artifact_service_.hasDepthSampler()) {
             markDirty(DirtyFlag::VIEWPORT, FrameReason::Overlay);
             // Resolve a pending click after the requested image has been published,
             // even if there is no further mouse or camera input.
@@ -1976,21 +1986,26 @@ namespace lfs::vis {
         return depth;
     }
 
-    float RenderingManager::sampleDepthAtPixel(const int x, const int y,
-                                               const std::optional<SplitViewPanelId> panel, const bool nonblocking,
-                                               const bool require_exact_depth, glm::ivec2 source_size) const {
+    lfs::rendering::DepthSample RenderingManager::sampleDepthAtPixel(const int x, const int y,
+                                                                     const std::optional<SplitViewPanelId> panel,
+                                                                     const bool nonblocking,
+                                                                     const bool require_exact_depth,
+                                                                     glm::ivec2 source_size) const {
+        using lfs::rendering::DepthSample;
         const bool wipe = isSplitWipeActive();
-        const float cached_depth = wipe ? -1.0f : viewport_artifact_service_.sampleLinearDepthAt(x, y, frame_lifecycle_service_.lastViewportSize(), panel, nonblocking);
+        const DepthSample cached_depth =
+            wipe ? DepthSample::unavailable()
+                 : viewport_artifact_service_.sampleLinearDepth(x, y, frame_lifecycle_service_.lastViewportSize(), panel, nonblocking);
         // Captured Gaussian tensors do not carry the published exact-depth coverage.
         // Dedicated samplers (point clouds / GT) retain their own depth contract.
         const bool full_frame_depth = !require_exact_depth || splitViewUsesGTComparison(settings_.split_view_mode) ||
                                       splitViewUsesNodeComparison(settings_.split_view_mode);
-        if (!wipe && (viewport_artifact_service_.hasDepthSampler() || (full_frame_depth && cached_depth > 0.0f))) {
+        if (!wipe && (viewport_artifact_service_.hasDepthSampler() || (full_frame_depth && cached_depth.hit()))) {
             return cached_depth;
         }
 
         if (!vksplat_viewport_renderer_ || !last_vulkan_context_) {
-            return -1.0f;
+            return DepthSample::unavailable();
         }
 
         VksplatViewportRenderer::OutputSlot output_slot = VksplatViewportRenderer::OutputSlot::Main;
@@ -2010,22 +2025,26 @@ namespace lfs::vis {
             }
         }
 
-        const auto depth = vksplat_viewport_renderer_->sampleDepthAtPixel(
+        // GT comparison renders the source camera, which is never orthographic.
+        const bool orthographic = settings_.orthographic && !splitViewUsesGTComparison(settings_.split_view_mode);
+        const auto depth = vksplat_viewport_renderer_->sampleDepth(
             *last_vulkan_context_,
             VksplatViewportRenderer::DepthSampleRequest{
                 .pixel = {x, y},
                 .source_size = source_size,
                 .output_slot = output_slot,
                 .require_exact_depth = require_exact_depth,
+                .orthographic = orthographic,
             });
         if (!depth) {
             LOG_TRACE("VkSplat depth sample failed: {}", depth.error());
-            return -1.0f;
+            return DepthSample::unavailable();
         }
         return *depth;
     }
 
-    float RenderingManager::renderExpectedDepthAtPixel(const ExpectedDepthSampleRequest& request) {
+    lfs::rendering::DepthSample RenderingManager::renderExpectedDepthSampleAt(const ExpectedDepthSampleRequest& request) {
+        using lfs::rendering::DepthSample;
         if (!request.scene_manager ||
             !request.viewport ||
             request.render_size.x <= 0 ||
@@ -2034,7 +2053,7 @@ namespace lfs::vis {
             request.pixel.y < 0 ||
             request.pixel.x >= request.render_size.x ||
             request.pixel.y >= request.render_size.y) {
-            return -1.0f;
+            return DepthSample::unavailable();
         }
 
         auto render_lock = acquireLiveModelRenderLock(request.scene_manager);
@@ -2079,7 +2098,7 @@ namespace lfs::vis {
             model = scene_state.combined_model;
         }
         if (!hasRenderableGaussians(model)) {
-            return -1.0f;
+            return DepthSample::unavailable();
         }
 
         auto rendered = renderDepthCaptureToPreviewSlotWithState(
@@ -2098,7 +2117,7 @@ namespace lfs::vis {
             request.ortho_scale);
         if (!rendered) {
             LOG_TRACE("Expected-depth pixel render failed: {}", rendered.error());
-            return -1.0f;
+            return DepthSample::unavailable();
         }
 
         auto depth = vksplat_viewport_renderer_->readPreviewDepth(
@@ -2106,10 +2125,10 @@ namespace lfs::vis {
             VksplatViewportRenderer::OutputSlot::Preview);
         if (!depth) {
             LOG_TRACE("Expected-depth pixel readback failed: {}", depth.error());
-            return -1.0f;
+            return DepthSample::unavailable();
         }
 
-        return sampleDepthTensorAt(**depth, request.pixel).value_or(-1.0f);
+        return sampleDepthTensorAt(**depth, request.pixel, request.orthographic);
     }
 
 } // namespace lfs::vis

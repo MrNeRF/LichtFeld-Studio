@@ -11,6 +11,7 @@
 #include "operator/ops/edit_ops.hpp"
 #include "operator/ops/model_alignment_ops.hpp"
 #include "rendering/point_cloud_vulkan_renderer.hpp"
+#include "rendering/rendering_manager.hpp"
 #include "rendering/viewport_artifact_service.hpp"
 #include "rendering/viewport_request_builder.hpp"
 #include "scene/scene_manager.hpp"
@@ -232,8 +233,10 @@ namespace {
     TEST(AlignDepth, PointDepthSamplerFollowsPublishedOutput) {
         lfs::vis::ViewportArtifactService artifacts;
         artifacts.setDepthSampler([](int x, int y, auto, bool) { return x == 2 && y == 3 ? 4.0f : -1.0f; });
-        EXPECT_FLOAT_EQ(artifacts.sampleLinearDepthAt(2, 3, {10, 10}), 4.0f);
-        EXPECT_FLOAT_EQ(artifacts.sampleLinearDepthAt(0, 0, {10, 10}), -1.0f);
+        const auto surface = artifacts.sampleLinearDepth(2, 3, {10, 10});
+        ASSERT_TRUE(surface.hit());
+        EXPECT_FLOAT_EQ(surface.view_depth, 4.0f);
+        EXPECT_FALSE(artifacts.sampleLinearDepth(0, 0, {10, 10}).hit());
         artifacts.updateFromImageOutput({}, {}, {10, 10}, true);
         EXPECT_FALSE(artifacts.hasDepthSampler());
         artifacts.setDepthSampler([](int, int, auto, bool) { return 5.0f; });
@@ -345,11 +348,26 @@ namespace {
         settings.orthographic = true;
         settings.ortho_scale = 100.0f;
         Viewport panel(800, 600);
-        EXPECT_FLOAT_EQ(lfs::vis::op::pointPickPanelOrthoScale(panel, settings), 100.0f);
+        lfs::vis::RenderingManager::ViewerPanelInfo info{
+            .viewport = &panel,
+            .width = 800.0f,
+            .height = 600.0f,
+            .render_width = 800,
+            .render_height = 600,
+        };
+        EXPECT_FLOAT_EQ(info.renderOrthoScale(settings.ortho_scale), 100.0f);
 
         // A split-view panel zoomed on its own must draw and pick markers at its own scale.
         panel.ortho_scale_override = 400.0f;
-        EXPECT_FLOAT_EQ(lfs::vis::op::pointPickPanelOrthoScale(panel, settings), 400.0f);
+        EXPECT_FLOAT_EQ(info.renderOrthoScale(settings.ortho_scale), 400.0f);
+
+        // Markers are projected in render pixels. The stored zoom counts on-screen pixels,
+        // so a half-resolution render target halves the scale and keeps the world extent.
+        info.render_width = 400;
+        info.render_height = 300;
+        EXPECT_FLOAT_EQ(info.renderOrthoScale(settings.ortho_scale), 200.0f);
+        EXPECT_FLOAT_EQ(static_cast<float>(info.render_height) / info.renderOrthoScale(settings.ortho_scale),
+                        info.height / panel.effectiveOrthoScale(settings.ortho_scale));
     }
 
     TEST(AlignEdgeToWorldX, IdentityUpMapsPositiveZEdgeToPlusX) {
@@ -452,7 +470,7 @@ namespace {
         ASSERT_TRUE(xform.has_value());
 
         glm::vec3 normal = glm::normalize(glm::cross(in.p1 - in.p0, in.p2 - in.p0));
-        lfs::vis::op::faceNormalTowardCamera(normal, (in.p0 + in.p1 + in.p2) / 3.0f, in.camera_pos);
+        lfs::vis::op::faceNormalTowardViewer(normal, (in.p0 + in.p1 + in.p2) / 3.0f, {.camera_pos = in.camera_pos});
         const glm::vec3 transformed = glm::mat3(*xform) * normal;
         EXPECT_NEAR(transformed.x, 0.0f, 1e-5f);
         EXPECT_NEAR(transformed.y, 1.0f, 1e-5f);
@@ -487,7 +505,7 @@ namespace {
         ASSERT_TRUE(xform.has_value());
 
         glm::vec3 normal = glm::normalize(glm::cross(in.p1 - in.p0, in.p2 - in.p0));
-        lfs::vis::op::faceNormalTowardCamera(normal, (in.p0 + in.p1 + in.p2) / 3.0f, in.camera_pos);
+        lfs::vis::op::faceNormalTowardViewer(normal, (in.p0 + in.p1 + in.p2) / 3.0f, {.camera_pos = in.camera_pos});
         EXPECT_LT(normal.y, 0.0f);
 
         const glm::vec3 transformed = glm::normalize(glm::mat3(*xform) * normal);
