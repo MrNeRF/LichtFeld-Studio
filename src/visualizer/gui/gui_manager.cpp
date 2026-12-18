@@ -5543,7 +5543,7 @@ namespace lfs::vis::gui {
 
     std::optional<GuiManager::SelectionRingCursorParameters>
     GuiManager::computeSelectionRingCursorParameters(const float mouse_x, const float mouse_y) const {
-        if (!viewer_ || ui_hidden_ || guiFocusState().want_capture_mouse ||
+        if (!viewer_ || guiFocusState().want_capture_mouse ||
             !isPositionInViewport(mouse_x, mouse_y)) {
             return std::nullopt;
         }
@@ -6891,7 +6891,7 @@ namespace lfs::vis::gui {
 
         // Use the same window-relative snapshot as cursor selection and hit tests.
         // Wayland global coordinates are synthesized, not a late pointer sample.
-        if (viewer_ && !ui_hidden_ && !guiFocusState().want_capture_mouse) {
+        if (viewer_ && !guiFocusState().want_capture_mouse) {
             if (auto* const sel = viewer_->getSelectionTool(); sel && sel->isEnabled()) {
                 const auto& input = viewer_->getWindowManager()->frameInput();
                 const glm::vec2 mp{input.mouse_x, input.mouse_y};
@@ -9328,7 +9328,9 @@ namespace lfs::vis::gui {
         }
 
         const bool mouse_over_ui = guiFocusState().want_capture_mouse;
-        if (!ui_hidden_ && !mouse_over_ui && viewport_layout_.size.x > 0 && viewport_layout_.size.y > 0) {
+        const auto* const selection_tool = ctx.viewer->getSelectionTool();
+        if ((!ui_hidden_ || (selection_tool && selection_tool->isEnabled())) &&
+            !mouse_over_ui && viewport_layout_.size.x > 0 && viewport_layout_.size.y > 0) {
             auto* rm = ctx.viewer->getRenderingManager();
             lfs::rendering::ScreenOverlayRenderer* overlay = nullptr;
             if (rm) {
@@ -9746,6 +9748,11 @@ namespace lfs::vis::gui {
         panel_layout_.setSideDockCollapsed(lfs::core::SideDock::Left, ui_target_left_collapsed_);
         panel_layout_.setSideDockCollapsed(lfs::core::SideDock::Right, ui_target_right_collapsed_);
         panel_layout_.setSideDockCollapsed(lfs::core::SideDock::Bottom, ui_target_bottom_collapsed_);
+        if (viewer_ && ui_hidden_ != ui_visibility_target_hidden_) {
+            // An in-flight stroke retains the old viewport coordinates.
+            if (auto* const selection_tool = viewer_->getSelectionTool(); selection_tool && selection_tool->isEnabled())
+                selection_tool->cancelSelectionGesture();
+        }
         ui_hidden_ = ui_visibility_target_hidden_;
         if (viewer_) {
             viewer_->projectMarkSessionChapterCommitted("GUIL");

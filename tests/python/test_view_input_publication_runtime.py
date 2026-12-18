@@ -160,6 +160,52 @@ def test_ui_tool_invoke_without_submode_keeps_centers_default(runtime):
     assert activated["active_submode_id"] == "centers"
 
 
+def test_hide_ui_preserves_depth_filtered_rectangle_selection(runtime):
+    endpoint, _, _ = runtime
+    _tool(endpoint, "ui_tool_invoke", {"tool_id": "builtin.select", "submode_id": "rectangle"})
+
+    def select_viewport(expect_enabled):
+        output = _python(endpoint, 'print(*map(int, lf.selection.get_viewport_bounds()))')["output"]["text"]
+        _, _, width, height = map(int, output.split())
+        state = _tool(endpoint, "render_settings_get", {})
+        assert state["settings"]["depth_filter_enabled"] == expect_enabled
+        result = _tool(endpoint, "selection_rect", {
+            "x0": 0, "y0": 0, "x1": width - 1, "y1": height - 1, "camera_index": -1,
+        })
+        assert result["success"], result
+        return width, result["selected_count"]
+
+    _python(endpoint, 'lf.set_camera((0, 0, 4), (0, 0, 0))\n'
+            'lf.selection.set_depth_filter_range(True, 20.0, 21.0)')
+    hidden = False
+    try:
+        _settle(endpoint)
+        visible_width, selected = select_viewport(True)
+        assert selected == 0
+        for expected_hidden in (True, False, True):
+            _python(endpoint, 'lf.toggle_ui()')
+            hidden = expected_hidden
+            _settle(endpoint)
+            width, selected = select_viewport(True)
+            if hidden:
+                assert width > visible_width
+            else:
+                assert width == visible_width
+            assert selected == 0, (hidden, selected)
+            result = _tool(endpoint, "selection_get", {"max_indices": 1})
+            assert result["selected_count"] == 0, result
+        _python(endpoint, 'lf.selection.set_depth_filter_range(False, 20.0, 21.0)')
+        _, selected = select_viewport(False)
+        assert selected == 400
+    finally:
+        if hidden:
+            _python(endpoint, 'lf.toggle_ui()')
+        _python(endpoint, 'lf.selection.set_depth_filter_range(False)')
+        _tool(endpoint, "selection_clear", {})
+        _tool(endpoint, "ui_tool_clear_active", {"clear_submode": True})
+        _settle(endpoint)
+
+
 def test_editing_actions_request_render(runtime):
     endpoint, log, path = runtime
     actions = [

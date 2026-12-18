@@ -136,6 +136,7 @@ namespace lfs::vis {
             struct ToolStateStamp {
                 bool valid = false;
                 bool ui_hidden = false;
+                bool model_alignment = false;
                 bool gt_compare = false;
                 bool has_scene_manager = false;
                 bool has_selected_node = false;

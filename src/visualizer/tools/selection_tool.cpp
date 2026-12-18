@@ -358,7 +358,7 @@ namespace lfs::vis::tools {
         rm->markDirty(DirtyFlag::SELECTION, lfs::vis::FrameReason::Selection);
     }
 
-    void SelectionTool::onSelectionModeChanged() {
+    void SelectionTool::cancelSelectionGesture() {
         if (!tool_context_) {
             return;
         }
