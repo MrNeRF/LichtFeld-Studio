@@ -70,7 +70,8 @@ float local_blur_circle(ivec2 p, float coc, float limit) {
 
     // The median depth can switch layers in one pixel. Smooth the local
     // kernel width over a few pixels only where both layers are blurred.
-    int span = max(1, int(round(min(4.0, -coc * 0.2) * pc.render_scale)));
+    // Keep the sample positions fixed during a focus pull.
+    int span = max(1, int(round(4.0 * pc.render_scale)));
     const ivec2 axes[4] = ivec2[](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
     float total = coc;
     float weights = 1.0;

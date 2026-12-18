@@ -51,20 +51,80 @@ else:
             assert image.size == (320, 240)
 
 
-def _splat_fixture(path, *, side=5):
-    # A translucent colored grid exposes accidental straight-alpha RGB capture.
+def _write_splats(path, vertices):
     properties = ["x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2",
                   "opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"]
-    header = f"ply\nformat binary_little_endian 1.0\nelement vertex {side * side}\n"
+    header = f"ply\nformat binary_little_endian 1.0\nelement vertex {len(vertices)}\n"
     header += "".join(f"property float {name}\n" for name in properties) + "end_header\n"
     with path.open("wb") as output:
         output.write(header.encode())
-        step = 1.0 / (side - 1)
-        scale = -2 + math.log(step * 4)
-        for y in range(side):
-            for x in range(side):
-                output.write(struct.pack("<17f", x * step - 0.5, y * step - 0.5, 0, 0, 0, 0,
-                                         1.5, 0.6, -0.5, 0, scale, scale, scale, 1, 0, 0, 0))
+        for vertex in vertices:
+            output.write(struct.pack("<17f", *vertex))
+
+
+def _splat_fixture(path, *, side=5):
+    # A translucent colored grid exposes accidental straight-alpha RGB capture.
+    step = 1.0 / (side - 1)
+    scale = -2 + math.log(step * 4)
+    _write_splats(path, [
+        (x * step - 0.5, y * step - 0.5, 0, 0, 0, 0,
+         1.5, 0.6, -0.5, 0, scale, scale, scale, 1, 0, 0, 0)
+        for y in range(side) for x in range(side)
+    ])
+
+
+@pytest.mark.parametrize("backend", ["3dgs", "3dgut"])
+def test_extreme_dof_does_not_sharpen_translucent_splat_edge(tmp_path, backend):
+    from PIL import Image
+
+    def splat(x, y, z, gray, opacity, sx, sy):
+        dc = (gray - 0.5) / 0.2820947918
+        return (x, y, z, 0, 0, 0, dc, dc, dc, math.log(opacity / (1 - opacity)),
+                math.log(sx), math.log(sy), math.log(0.002), 1, 0, 0, 0)
+
+    model = tmp_path / "overlapping-splats.ply"
+    # The striped back plane makes leakage at the median-depth contour visible.
+    background = [
+        splat(x * 0.045, y * 0.035, 6, 0.94 if y % 4 < 2 else 0.06, 0.99, 0.048, 0.024)
+        for y in range(-42, 43) for x in range(-60, 61)
+    ]
+    _write_splats(model, background + [splat(0, 0, 1.75, 0.4, 0.85, 0.13, 0.13)])
+
+    def edge_step(image):
+        # The upper intersection of the center column with the coverage contour.
+        column = [image.getpixel((300, y)) for y in range(213, 231)]
+        return max(abs(a - b) for a, b in zip(column, column[1:]))
+
+    with isolated_app(tmp_path) as endpoint:
+        _tool(endpoint, "scene_load_ply", {"path": str(model)})
+        job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+        assert job["success"], job
+        _editor(endpoint, f"""import lichtfeld as lf
+lf.set_camera((0, 0, 0), (0, 0, -1))
+s = lf.get_render_settings()
+s.raster_backend = {backend!r}
+s.show_grid = False
+s.focal_length_mm = 70
+s.lens_scene_units_per_meter = 1
+s.render_scale = 0.75
+s.aperture_fstop = 0.7
+""")
+        images = []
+        for name, enabled, focus in (("pinhole", False, 6), ("near", True, 0.01), ("far", True, 100000)):
+            output = tmp_path / f"{name}.png"
+            _editor(endpoint, f"""s.depth_of_field = {enabled!r}
+s.focus_distance = {focus!r}
+lf.export_viewport_image({str(output)!r}, width=600, height=800, include_provenance=False)
+""")
+            with Image.open(output) as image:
+                images.append(image.convert("L"))
+        pinhole, *defocused = images
+        # Check that the sampled stripe actually passes through the front splat.
+        assert pinhole.getpixel((300, 220)) - pinhole.getpixel((80, 220)) > 16
+        assert all(_difference(pinhole, image) > 1 for image in defocused)
+        baseline = edge_step(pinhole)
+        near_step, far_step = map(edge_step, defocused)
+        assert max(near_step, far_step) <= baseline, (near_step, far_step, baseline)
 
 
 @pytest.fixture(scope="module")
