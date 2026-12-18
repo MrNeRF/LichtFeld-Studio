@@ -760,6 +760,10 @@ EXPECTED_ADVANCED_IDS = (
     "densify_structure_weight",
     "morton_reorder_interval",
     "min_opacity",
+    "surface_consistent_depth",
+    "lidar_depth_weight",
+    "lidar_depth_late_floor",
+    "normal_prior_depth_weight",
     "grow_fraction",
     "opacity_decay",
     "scale_decay",
@@ -809,7 +813,7 @@ def test_full_migration_inventory_and_schema_are_exact(lf):
     group_info = lf.ui.property_group_info("optimization")
     resolved_runs = property_view.resolve_runs(group_info)
     rendered = tuple(prop for run in resolved_runs for prop in run.prop_ids)
-    assert len(EXPECTED_RENDERED_PROP_IDS) == 128
+    assert len(EXPECTED_RENDERED_PROP_IDS) == 132
     assert len(rendered) == len(set(rendered)) == len(EXPECTED_RENDERED_PROP_IDS)
     assert set(rendered) == EXPECTED_RENDERED_PROP_IDS
 
@@ -862,18 +866,21 @@ def test_registry_placement_groups_auto_rows_and_leaves_new_ones_in_more_paramet
     assert resolved["learning_rates_registry"] == (
         "means_lr_end", "ray_depth_lr", "scaling_lr_end", "late_lr_anneal", "cropbox_lr_scale"
     )
-    # Crop-at-end has no curated placement and remains in More Parameters.
-    assert sorted(placed) == sorted(set(EXPECTED_ADVANCED_IDS) - {"crop_to_cropbox"})
-    assert resolved[property_view.AUTO_ADVANCED_RUN_ID] == ("crop_to_cropbox",)
+    expected_more_parameters = (
+        "crop_to_cropbox",
+        "surface_consistent_depth",
+        "lidar_depth_weight",
+        "lidar_depth_late_floor",
+        "normal_prior_depth_weight",
+    )
+    assert sorted(placed) == sorted(set(EXPECTED_ADVANCED_IDS) - set(expected_more_parameters))
+    assert resolved[property_view.AUTO_ADVANCED_RUN_ID] == expected_more_parameters
 
     future_group = {
         "properties": [*group_info["properties"], {"id": "future_scalar", "type": "float"}]
     }
     resolved = {run.id: run.prop_ids for run in property_view.resolve_runs(future_group)}
-    assert resolved[property_view.AUTO_ADVANCED_RUN_ID] == (
-        "crop_to_cropbox",
-        "future_scalar",
-    )
+    assert resolved[property_view.AUTO_ADVANCED_RUN_ID] == (*expected_more_parameters, "future_scalar")
 
 
 def test_strategy_applicability_filters_auto_rows_and_search(lf):
