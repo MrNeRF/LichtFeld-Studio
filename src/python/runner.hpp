@@ -259,7 +259,6 @@ namespace lfs::python {
      * @brief Whether captures open in the separate Camera Tracking window instead of Capture.
      * @return The saved preference, or false while Python is not running.
      */
-    [[nodiscard]] LFS_PYTHON_RUNTIME_API bool uses_legacy_capture_windows();
 
     /**
      * @brief Open the Camera Tracking panel with a local capture loaded.

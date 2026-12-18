@@ -18,7 +18,6 @@ __all__ = [
     "pick_capture_paths",
     "preferences",
     "reset_for_new_project",
-    "use_legacy_windows",
 ]
 
 
@@ -41,10 +40,6 @@ def __getattr__(name: str):
 def get_controller():
     from . import controller as controller_mod
     return controller_mod.get()
-
-
-def use_legacy_windows() -> bool:
-    return preferences.use_legacy_windows()
 
 
 def open_capture(

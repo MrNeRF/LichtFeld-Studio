@@ -224,7 +224,7 @@ class NativeWindowsClient:
         # enabled target is not necessarily on top; don't drag a different
         # panel's title or an underlying control using the target's bounds.
         # Keep existing desktop hosts open for the multi-window assertions.
-        for other_id in ("lfs.preferences", "lfs.plugin_marketplace", "native.video_extractor"):
+        for other_id in ("lfs.preferences", "lfs.plugin_marketplace"):
             if other_id == panel_id:
                 continue
             other = self.call("ui_panel_describe", panel_id=other_id)["panel"]
@@ -275,7 +275,7 @@ def native_client():
 
 def test_opening_embedded_panels_does_not_create_desktop_hosts(native_client):
     assert len(native_client.windows()) == 1
-    for panel_id in ("lfs.preferences", "lfs.plugin_marketplace", "native.video_extractor"):
+    for panel_id in ("lfs.preferences", "lfs.plugin_marketplace"):
         native_client.call("ui_panel_update", panel_id=panel_id, enabled=True)
         native_client.until(lambda: native_client.call("ui_panel_describe", panel_id=panel_id)["panel"].get("floating_bounds"))
         assert len(native_client.windows()) == 1
@@ -419,13 +419,7 @@ def test_confirmation_stays_a_popup_and_preserves_callback(native_client):
     assert result["button"] == "OK"
 
 
-def test_video_extractor_uses_a_separate_window(native_client):
-    extractor = native_client.open("native.video_extractor")
-    preferences = native_client.open("lfs.preferences")
-    assert extractor["hwnd"] != preferences["hwnd"]
-
-
-@pytest.mark.parametrize("panel_id", [None, "lfs.preferences", "native.video_extractor"])
+@pytest.mark.parametrize("panel_id", [None, "lfs.preferences"])
 def test_native_window_capture_contains_rendered_controls(native_client, panel_id):
     assert_rendered_capture(native_client, panel_id)
 
@@ -480,7 +474,7 @@ def test_moving_geometry_is_buffered_then_flushed_at_rest_and_close(native_clien
     assert reopened["rect"][:2] == (160, 120)
 
 
-@pytest.mark.parametrize("panel_id", ["lfs.preferences", "lfs.plugin_marketplace", "native.video_extractor"])
+@pytest.mark.parametrize("panel_id", ["lfs.preferences", "lfs.plugin_marketplace"])
 def test_closing_external_panels_destroys_their_desktop_hosts(native_client, panel_id):
     window = native_client.open(panel_id)
     native_client.call("ui_panel_update", panel_id=panel_id, enabled=False)
@@ -498,7 +492,7 @@ def test_repeated_close_reopen_keeps_rendering_valid(native_client):
         native_client.until(lambda: not native_client.user32.IsWindow(window["hwnd"]))
 
 
-@pytest.mark.parametrize("panel_id", ["lfs.preferences", "lfs.plugin_marketplace", "native.video_extractor"])
+@pytest.mark.parametrize("panel_id", ["lfs.preferences", "lfs.plugin_marketplace"])
 @pytest.mark.parametrize("reset_action", ["reset_window_state", "reset_layout"])
 def test_reset_discards_closed_external_panel_reopen_position(native_client, panel_id, reset_action):
     native = native_client.open(panel_id)
@@ -512,7 +506,7 @@ def test_reset_discards_closed_external_panel_reopen_position(native_client, pan
     assert not any(window["title"] == native["title"] for window in native_client.windows())
 
 
-@pytest.mark.parametrize("panel_id", ["lfs.preferences", "lfs.plugin_marketplace", "native.video_extractor"])
+@pytest.mark.parametrize("panel_id", ["lfs.preferences", "lfs.plugin_marketplace"])
 def test_native_window_actions_minimize_maximize_and_restore(native_client, panel_id):
     window = native_client.open(panel_id)
     hwnd = window["hwnd"]
@@ -533,18 +527,8 @@ def test_native_window_actions_minimize_maximize_and_restore(native_client, pane
         return struct.unpack_from(">II", png, 16)
 
     def click(identifier):
-        client_width, _ = native_client.until(lambda: (size := rendered_size()) and size[0] > 0 and size)
-        if panel_id == "native.video_extractor":
-            # C++ panels do not register a Python Rml document. Probe their shared
-            # title controls in client coordinates, then verify the native hit test.
-            preference = native_client.python("import lichtfeld as lf,json\nprint('NATIVE_WINDOWS_TEST:'+json.dumps(lf.ui.get_ui_scale_preference()))")
-            native_client.user32.GetDpiForWindow.argtypes = [wintypes.HWND]
-            scale = preference if preference > 0 else native_client.user32.GetDpiForWindow(hwnd) / 96
-            x = client_width - (82 if identifier == "minimize-btn" else 52) * scale
-            y, width, height = 16 * scale, 0, 0
-        else:
-            x, y, width, height = native_client.panel_elements(panel_id, [identifier])[identifier]
-            assert width > 0 and height > 0
+        x, y, width, height = native_client.panel_elements(panel_id, [identifier])[identifier]
+        assert width > 0 and height > 0
         # The control belongs to the client area, not the native drag region.
         point = wintypes.POINT(int(x + width / 2), int(y + height / 2))
         assert native_client.user32.ClientToScreen(hwnd, ctypes.byref(point))
@@ -581,7 +565,7 @@ def test_native_window_actions_minimize_maximize_and_restore(native_client, pane
     def normal_geometry_saved():
         try:
             preferences = json.loads((native_client.profile / "config/preferences.json").read_text(encoding="utf-8"))
-            return preferences.get("floating_window_geometry", {}).get("video_extractor" if panel_id == "native.video_extractor" else panel_id, [])[2:] == [760, 540]
+            return preferences.get("floating_window_geometry", {}).get(panel_id, [])[2:] == [760, 540]
         except (OSError, json.JSONDecodeError):
             return False
 

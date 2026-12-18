@@ -20,7 +20,10 @@ from typing import Any
 import lichtfeld as lf
 
 from . import preferences as capture_prefs
-from .camera_director import _capture_dataset_location, _request_overlay_sync, _work_root, resolve_fit_metric
+from .camera_director import (
+    _capture_dataset_location, _chase_34_view, _request_overlay_sync,
+    _work_root, auto_slam_voxel_size, resolve_fit_metric,
+)
 
 SLAM_STEPS = (
     ("Tracking", ("initializing", "tracking")),
@@ -539,7 +542,6 @@ class SlamHandoffMixin:
             self._last_auto_voxel_size = float(settings.voxel_size)
             self.render_mode_set = True
         if unit is not None:
-            from .. import slam_panel as sp
             unit_f = max(0.08, float(unit))
             if self.voxel_unit is None or abs(unit_f - self.voxel_unit) > 0.15 * self.voxel_unit:
                 # Respect manual user adjustments to the Point Size slider during capture.
@@ -549,7 +551,7 @@ class SlamHandoffMixin:
                     and abs(cur_voxel - self._last_auto_voxel_size) > 1e-5
                 )
                 if not user_overrode:
-                    auto_voxel = sp.auto_slam_voxel_size(unit_f)
+                    auto_voxel = auto_slam_voxel_size(unit_f)
                     settings.voxel_size = auto_voxel
                     self._last_auto_voxel_size = auto_voxel
                 self.voxel_unit = unit_f
@@ -976,9 +978,6 @@ class SlamHandoffMixin:
             else:
                 self.camera.mode = "idle"
             return
-
-        from .. import slam_panel as sp
-
         now = time.monotonic()
         snap = self.snap or {}
         coord_frame = (
@@ -1043,7 +1042,7 @@ class SlamHandoffMixin:
         sway_alpha = 1.0 - math.exp(-dt / 0.65)
         c["sway_scale"] = (1.0 - sway_alpha) * float(c.get("sway_scale", 0.0)) + sway_alpha * target_sway
 
-        eye, target, _up, c["center"], c["fwd"] = sp._chase_34_view(
+        eye, target, _up, c["center"], c["fwd"] = _chase_34_view(
             c["eye"],
             c["target"],
             c["center"],

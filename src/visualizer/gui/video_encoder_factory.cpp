@@ -2,20 +2,11 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
-#include "visualizer/gui/video_widget_interface.hpp"
+#include "visualizer/gui/video_encoder_factory.hpp"
 
 namespace lfs::gui {
 
-    static VideoWidgetFactory g_video_widget_factory;
     static VideoEncoderFactory g_video_encoder_factory;
-
-    void setVideoWidgetFactory(VideoWidgetFactory factory) {
-        g_video_widget_factory = std::move(factory);
-    }
-
-    std::unique_ptr<IVideoExtractorWidget> createVideoWidget() {
-        return g_video_widget_factory ? g_video_widget_factory() : nullptr;
-    }
 
     void setVideoEncoderFactory(VideoEncoderFactory factory) {
         g_video_encoder_factory = std::move(factory);

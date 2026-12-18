@@ -9,7 +9,6 @@
 #include "core/path_utils.hpp"
 #include "core/utc_time.hpp"
 #include "gui/assisted_masking.hpp"
-#include "gui/windows/video_extractor_dialog.hpp"
 #include "io/video_frame_extractor.hpp"
 #include "licht_test_support.hpp"
 #include "long_path_test_support.hpp"
@@ -29,32 +28,6 @@
 #include <memory>
 #include <thread>
 
-namespace lfs::gui {
-    class VideoExtractorDialogTestAccess {
-    public:
-        static void completedFrames(VideoExtractorDialog& dialog) {
-            dialog.review_frames_.resize(3);
-            for (int i = 0; i < 3; ++i) {
-                auto& frame = dialog.review_frames_[i];
-                frame.path = std::array{"late.png", "second.png", "first.png"}[i];
-                frame.timestamp = i == 0 ? 2 : 1;
-                frame.source_frame = std::array{8, 5, 3}[i];
-                frame.width = 32;
-                frame.height = 16;
-            }
-            dialog.review_weights_ = "local-model.lfw";
-            dialog.review_run_ = lfs::core::generate_uuid_v4();
-            dialog.review_video_ = "clip.mp4";
-            dialog.review_output_ = "frames";
-        }
-        static void review(VideoExtractorDialog& dialog, bool extracting) {
-            dialog.extracting_.store(extracting);
-            dialog.handleClick("btn-review-frames");
-            dialog.extracting_.store(false);
-        }
-        static void clear(VideoExtractorDialog& dialog) { dialog.clearBatchVideos(); }
-    };
-} // namespace lfs::gui
 
 namespace {
     using namespace lfs::vis;
@@ -639,36 +612,6 @@ namespace {
         }
         service.shutdown();
         EXPECT_FALSE(jobs.anyRunning(JobType::AssistedMask));
-    }
-
-    TEST(AssistedMasking, ExtractorReviewUsesCompletedFramesInSourceOrderAndPreservesWeights) {
-        using Event = lfs::core::events::cmd::OpenImagePreview;
-        struct Subscription {
-            lfs::event::HandlerId id;
-            ~Subscription() { lfs::event::EventBridge::instance().unsubscribe(typeid(Event), id); }
-        };
-        std::vector<Event> opened;
-        const Subscription subscription{Event::when([&](const Event& event) { opened.push_back(event); })};
-        lfs::gui::VideoExtractorDialog dialog;
-        using Access = lfs::gui::VideoExtractorDialogTestAccess;
-        Access::review(dialog, false);
-        EXPECT_TRUE(opened.empty());
-        Access::completedFrames(dialog);
-        Access::review(dialog, true);
-        EXPECT_TRUE(opened.empty());
-        Access::review(dialog, false);
-        ASSERT_EQ(opened.size(), 1);
-        EXPECT_EQ(opened[0].paths, (std::vector<std::filesystem::path>{"first.png", "second.png", "late.png"}));
-        EXPECT_EQ(opened[0].weights, "local-model.lfw");
-        EXPECT_EQ(opened[0].video, "clip.mp4");
-        EXPECT_EQ(opened[0].output, "frames");
-        EXPECT_FALSE(opened[0].run.is_nil());
-        ASSERT_EQ(opened[0].frames.size(), 3);
-        EXPECT_EQ(opened[0].frames[0].source_frame, 3);
-        EXPECT_EQ(opened[0].frames[0].width, 32);
-        Access::clear(dialog);
-        Access::review(dialog, false);
-        EXPECT_EQ(opened.size(), 1);
     }
 
     TEST(AssistedMaskingGpu, ReviewedSequenceProtectsSeedsAndSavesOnlyApprovedOriginalMasks) {

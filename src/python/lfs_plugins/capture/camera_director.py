@@ -238,12 +238,8 @@ class CameraDirector:
         if self.commanded is None:
             return False
         cur = self._current()
-        if cur is None:
-            return False
-        eye, tgt = cur
-        ce, ct = self.commanded
-        eps = max(0.02, 0.004 * math.dist(ce, ct))
-        return math.dist(eye, ce) > eps or math.dist(tgt, ct) > eps
+        # Compare camera readbacks so even a small drag takes control.
+        return cur is not None and cur != self.commanded
 
     def check_user_override(self) -> bool:
         if self.user_override:
@@ -363,3 +359,122 @@ class CameraDirector:
         lf.set_camera(eye_t, tgt_t, (0.0, 1.0, 0.0))
         cur = self._current()
         self.commanded = cur if cur is not None else (eye_t, tgt_t)
+
+
+def _lerp_vec3(previous, desired, alpha):
+    if previous is None:
+        return tuple(float(v) for v in desired)
+    inv = 1.0 - alpha
+    return tuple(inv * previous[i] + alpha * desired[i] for i in range(3))
+
+
+def _normalize_vec3(v, fallback=(0.0, 0.0, 1.0)):
+    n = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    if n < 1e-6 or not math.isfinite(n):
+        return fallback
+    return (v[0] / n, v[1] / n, v[2] / n)
+
+
+def _chase_34_view(
+    previous_eye,
+    previous_target,
+    smooth_center,
+    smooth_fwd,
+    pose,
+    dt,
+    elapsed,
+    *,
+    tracking_unstable: bool = False,
+    sway_scale: float | None = None,
+):
+    center = tuple(float(v) for v in pose["center"])
+    raw_fwd = tuple(float(v) for v in pose["forward"])
+    # Project heading onto the horizontal plane so pitch wobbles never swing the elevated camera.
+    horiz_fwd = _normalize_vec3((raw_fwd[0], 0.0, raw_fwd[2]), fallback=(0.0, 0.0, 1.0))
+
+    alpha_pos = 1.0 - math.exp(-dt / 0.45)
+    alpha_fwd = 1.0 - math.exp(-dt / 1.60)
+    alpha_eye = 1.0 - math.exp(-dt / 0.38)
+
+    unit = max(0.25, float(pose.get("scene_scale_unit", 1.0)))
+
+    # Calm procedural sway on sharp turns, tracking instability, and stationary pauses.
+    if sway_scale is None:
+        if tracking_unstable:
+            eff_sway = 0.0
+        else:
+            if smooth_center is not None:
+                step_dist = math.dist(center, smooth_center)
+                move_rate = step_dist / max(unit * max(dt, 0.04), 1e-3)
+                move_gate = min(1.0, max(0.0, move_rate / 0.16))
+            else:
+                move_gate = 0.0
+            if smooth_fwd is not None:
+                turn_cos = max(-1.0, min(1.0, horiz_fwd[0] * smooth_fwd[0] + horiz_fwd[2] * smooth_fwd[2]))
+                turn_gate = min(1.0, max(0.0, (turn_cos - 0.82) / 0.16))
+            else:
+                turn_gate = 1.0
+            eff_sway = move_gate * turn_gate
+    else:
+        eff_sway = max(0.0, min(1.0, float(sway_scale)))
+
+    sm_center = _lerp_vec3(smooth_center, center, alpha_pos)
+    if smooth_fwd is None:
+        sm_fwd = horiz_fwd
+    else:
+        cur_yaw = math.atan2(smooth_fwd[0], smooth_fwd[2])
+        tgt_yaw = math.atan2(horiz_fwd[0], horiz_fwd[2])
+        delta_yaw = (tgt_yaw - cur_yaw + math.pi) % (2.0 * math.pi) - math.pi
+        if abs(abs(delta_yaw) - math.pi) < 1e-6:
+            delta_yaw = math.pi
+        new_yaw = cur_yaw + delta_yaw * alpha_fwd
+        sm_fwd = (math.sin(new_yaw), 0.0, math.cos(new_yaw))
+
+    # Right vector in Y-up visualizer coordinates: cross(fwd, +Y) = (-fwd.z, 0, fwd.x).
+    right = _normalize_vec3((-sm_fwd[2], 0.0, sm_fwd[0]), fallback=(1.0, 0.0, 0.0))
+
+    span = max(float(pose.get("camera_span", unit * 4.0)), unit * 2.0)
+    growth = min(1.0, max(0.0, (span / max(unit, 1e-3) - 3.0) / 22.0))
+
+    # Elevated 3/4 architectural cutaway framing matching the live reconstruction showcase.
+    sway = math.sin(elapsed * 0.12) * 0.22 * eff_sway + 0.30
+    if pose.get("ceiling_cutaway_active", False):
+        dist = unit * (7.2 + 4.4 * growth)
+        elev = unit * (6.2 + 3.6 * growth)
+    else:
+        dist = unit * (4.2 + 3.0 * growth)
+        elev = unit * (3.2 + 2.4 * growth)
+    look_ahead = unit * (1.8 - 0.5 * growth)
+
+    chase_dir = (
+        -sm_fwd[0] * math.cos(sway) + right[0] * math.sin(sway),
+        0.0,
+        -sm_fwd[2] * math.cos(sway) + right[2] * math.sin(sway),
+    )
+    desired_eye = (
+        sm_center[0] + chase_dir[0] * dist,
+        sm_center[1] + elev,
+        sm_center[2] + chase_dir[2] * dist,
+    )
+    chase_target = (
+        sm_center[0] + sm_fwd[0] * look_ahead,
+        sm_center[1] - 0.20 * unit,
+        sm_center[2] + sm_fwd[2] * look_ahead,
+    )
+    map_center = pose.get("map_center")
+    if map_center is not None and growth > 0.05:
+        blend_map = 0.22 * growth
+        desired_target = tuple(
+            (1.0 - blend_map) * chase_target[i] + blend_map * float(map_center[i])
+            for i in range(3)
+        )
+    else:
+        desired_target = chase_target
+    eye = _lerp_vec3(previous_eye, desired_eye, alpha_eye)
+    target = _lerp_vec3(previous_target, desired_target, alpha_eye)
+    return eye, target, (0.0, 1.0, 0.0), sm_center, sm_fwd
+
+
+def auto_slam_voxel_size(scene_scale_unit: float) -> float:
+    unit = max(0.08, float(scene_scale_unit))
+    return max(0.0004, min(0.0045, 0.0022 * unit))
