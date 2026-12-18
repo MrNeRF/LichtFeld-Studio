@@ -27,7 +27,17 @@ def _wait(predicate, timeout=90):
     raise AssertionError("training state did not settle")
 
 
-def _dataset(root, color):
+def _stop_training(tool):
+    def job():
+        return tool("runtime_job_describe", job_id="training.main")
+
+    if job()["actions"]["cancel"]:
+        tool("runtime_job_control", job_id="training.main", action="cancel")
+    # Stopping is already inactive in the job API, but the worker still owns the scene.
+    _wait(lambda: job()["status"] in {"finished", "failed"})
+
+
+def _dataset(root, color, camera_count=2):
     images = root / "images"
     sparse = root / "sparse" / "0"
     images.mkdir(parents=True)
@@ -37,7 +47,7 @@ def _dataset(root, color):
         return (struct.pack(">I", len(data)) + kind + data
                 + struct.pack(">I", zlib.crc32(kind + data)))
 
-    for index in range(2):
+    for index in range(camera_count):
         pixels = b"".join(b"\0" + bytes(
             component for x in range(64)
             for component in ((color + x + index * 20) % 256, y * 3, 70)
@@ -48,7 +58,8 @@ def _dataset(root, color):
         (images / f"{index}.png").write_bytes(png)
     (sparse / "cameras.txt").write_text("1 PINHOLE 64 64 50 50 32 32\n")
     (sparse / "images.txt").write_text(
-        "1 1 0 0 0 0 0 4 1 0.png\n\n2 1 0 0 0 0.3 0 4 1 1.png\n\n")
+        "".join(f"{i + 1} 1 0 0 0 {i * .3:g} 0 4 1 {i}.png\n\n" for i in range(camera_count))
+    )
     (sparse / "points3D.txt").write_text("".join(
         f"{y * 20 + x + 1} {(x - 9.5) * .1} {(y - 9.5) * .1} 0 200 100 50 0\n"
         for y in range(20) for x in range(20)))
@@ -76,7 +87,7 @@ def endpoint(tmp_path):
     home = tmp_path / "home"
     for directory in (home, home / ".config", home / ".cache", home / ".local/share", home / "tmp"):
         directory.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
+    env = dict(os.environ, LFS_HOME=str(home), HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
                XDG_CACHE_HOME=str(home / ".cache"), XDG_DATA_HOME=str(home / ".local/share"),
                TMPDIR=str(home / "tmp"), NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost")
     for name in ("PYTHONHOME", "PYTHONPATH"):
@@ -162,11 +173,120 @@ def test_dataset_load_preserves_active_training(tmp_path, paused, endpoint):
             tool("runtime_job_control", job_id="training.main", action="resume")
         _wait(lambda: state()["iteration"] > before["iteration"])
     finally:
-        if tool("runtime_job_describe", job_id="training.main")["actions"]["cancel"]:
-            tool("runtime_job_control", job_id="training.main", action="cancel")
-        tool("runtime_job_wait", job_id="training.main", until="inactive", timeout_ms=90000)
+        _stop_training(tool)
 
     # Explicit stop still permits replacement with the requested settings.
     assert load(replacement, tmp_path / "after-stop")["success"]
     tool("runtime_job_wait", job_id="import.dataset", until="inactive", timeout_ms=90000)
     assert not state()["is_running"]
+
+
+@pytest.mark.parametrize("state", ["stopped", "running", "paused"])
+def test_reset_training_preserves_dataset_edits(tmp_path, state, endpoint):
+    dataset = Path(_dataset(tmp_path / "source", 60, camera_count=4))
+
+    def tool(name, **arguments):
+        return _tool(endpoint, name, arguments)
+
+    def edit(code):
+        result = tool("editor_run", code="import lichtfeld as lf\n" + code,
+                      wait_for_completion=True, show_console=False)
+        assert result["success"] and "Traceback" not in result["output"]["text"], result
+        return result["output"]["text"].strip()
+
+    def nodes():
+        return {node["name"]: node for node in tool("scene_list_nodes")["nodes"]}
+
+    def start(*, optimize_poses=False):
+        tool("training_params_set", values={"strategy": "mrnf", "iterations": 1200 if optimize_poses else 1000000,
+                                           "max_cap": 2000, "pose_opt": optimize_poses})
+        tool("training_start")
+        _wait(lambda: tool("training_get_state")["iteration"] > (200 if optimize_poses else 10))
+
+    def poses():
+        return edit("s=lf.get_scene(); print([(s.get_node(n).camera_R.tolist(), "
+                    "s.get_node(n).camera_T.tolist()) for n in ('0.png', '2.png', '3.png')])")
+
+    assert tool("scene_load_dataset", path=str(dataset), min_track_length=0,
+                output_path=str(tmp_path / "output"))["success"]
+    tool("runtime_job_wait", job_id="import.dataset", until="inactive", timeout_ms=90000)
+    _wait(lambda: "PointCloud" in nodes())
+    modal = tool("ui_modal_get")
+    if modal["open"] and modal["title"] == "Set as Default Application":
+        tool("ui_modal_press", label="Don't Ask Again")
+
+    def activate(role):
+        edit("lf.select_node('PointCloud')")
+        _wait(lambda: edit(f"print(lf.ui.activate_crop_tool({role!r}))") == "True")
+
+    if state == "stopped":
+        edit("s=lf.get_scene(); p=s.get_node('PointCloud'); "
+             "group=s.add_group('Training seed group', p.parent_id); assert s.reparent(p.id, group)")
+
+    activate("roi")
+    roi = edit("print(lf.get_scene().get_node('PointCloud_ROI').uuid)")
+    activate("crop")
+    edit("s=lf.get_scene(); s.get_node('PointCloud_Crop').cropbox().max=(0, 2, 2); "
+         "lf.ui.apply_crop_tool(); s.remove_node('1.png', False)")
+    def seed_contents():
+        return edit("import hashlib; p=lf.get_scene().get_node('PointCloud').point_cloud(); "
+                    "print(hashlib.sha256(repr((p.means.tolist(), p.colors.tolist())).encode()).hexdigest())")
+
+    assert nodes()["PointCloud"]["gaussian_count"] == 200
+    original_seed = seed_contents()
+    seed_parent = edit("s=lf.get_scene(); print(s.get_node_by_id(s.get_node('PointCloud').parent_id).uuid)")
+    if state == "stopped":
+        edit("lf.reset_training()")
+        assert nodes()["PointCloud"]["gaussian_count"] == 200
+        assert "1.png" not in nodes()
+    original_poses = poses()
+    start(optimize_poses=state == "stopped")
+    if state == "stopped":
+        _stop_training(tool)
+        assert poses() != original_poses
+        # Rehome to the current model parent if the original seed group was removed.
+        seed_parent = edit("s=lf.get_scene(); group=s.get_node('Training seed group'); "
+                           "parent=group.parent_id; assert s.reparent(s.get_node('Model').id, parent); "
+                           "s.remove_node(group.name, False); print(s.get_node_by_id(parent).uuid)")
+        edit("s=lf.get_scene(); roi=s.get_node('PointCloud_ROI'); roi.locked=True; "
+             "assert not s.reparent(roi.id, -1)")
+    elif state == "paused":
+        tool("runtime_job_control", job_id="training.main", action="pause")
+        _wait(lambda: tool("training_get_state")["is_paused"])
+    edit("lf.get_scene().set_camera_training_enabled('0.png', False)")
+    # A reset must use the exact cropped seed even when the source has changed.
+    points = dataset / "sparse" / "0" / "points3D.txt"
+    points.rename(points.with_suffix(".original"))
+    if state == "stopped":
+        # A singular model frame makes the staged seed unsuitable as a parent for the ROI.
+        edit("lf.set_node_transform('Model', lf.compose_transform([1, 2, 3], [0, 0, 0], [0, 1, 1]))")
+        tool("project_save_as", path=str(tmp_path / "before-rejected-reset.licht"))
+        _wait(lambda: not tool("project_get_info")["dirty"])
+        before_failed_reset = nodes()
+        before_poses = poses()
+        before_iteration = tool("training_get_state")["iteration"]
+        edit("lf.reset_training()")
+        assert nodes() == before_failed_reset
+        assert poses() == before_poses
+        assert not tool("project_get_info")["dirty"]
+        assert tool("training_get_state")["iteration"] == before_iteration
+        edit("lf.set_node_transform('Model', lf.compose_transform([1, 2, 3], [0, 0, 0], [1, 1, 1]))")
+        expected_model_pose = edit("print(lf.get_scene().get_node('Model').world_transform)")
+        expected_roi_pose = edit("print(lf.get_scene().get_node('PointCloud_ROI').world_transform)")
+    edit("lf.reset_training()")
+    _wait(lambda: tool("training_get_state")["iteration"] == 0)
+    restored = nodes()
+    assert "1.png" not in restored and "Model" not in restored
+    assert restored["PointCloud"]["gaussian_count"] == 200
+    assert seed_contents() == original_seed
+    assert edit("s=lf.get_scene(); print(s.get_node_by_id(s.get_node('PointCloud').parent_id).uuid)") == seed_parent
+    if state == "stopped":
+        assert poses() == original_poses
+        assert tool("project_get_info")["dirty"]
+        assert edit("print(lf.get_scene().get_node('PointCloud_ROI').locked)") == "True"
+        assert edit("print(lf.get_scene().get_node('PointCloud').world_transform)") == expected_model_pose
+        assert edit("print(lf.get_scene().get_node('PointCloud_ROI').world_transform)") == expected_roi_pose
+    assert edit("s=lf.get_scene(); print(s.get_node('PointCloud_ROI').uuid)") == roi
+    assert edit("print(lf.get_scene().get_node('0.png').get('training_enabled'))") == "False"
+    start()
+    _stop_training(tool)

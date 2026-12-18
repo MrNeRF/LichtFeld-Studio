@@ -5575,6 +5575,13 @@ namespace lfs::training {
         releaseInitializationGlobals();
     }
 
+    void Trainer::restore_camera_poses_before_reset() {
+        if (pose_refinement_) {
+            std::unique_lock lock(render_mutex_);
+            pose_refinement_->restore();
+        }
+    }
+
     void Trainer::prewarm_image_decoders() {
         if (image_decoder_warmup_.valid() || !scene_)
             return;

@@ -25,6 +25,7 @@
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/size_bucketed_pool.hpp"
 #include "core/tensor/internal/tensor_ops.hpp"
+#include "core/transform_utils.hpp"
 #include "gui/gui_manager.hpp"
 #include "python/gil.hpp"
 #include "python/python_runtime.hpp"
@@ -503,6 +504,7 @@ namespace lfs::vis {
                 if (!had_model) {
                     if (const auto* node = scene.getDatasetPointCloudNode()) {
                         point_cloud = makeRestoreNodeDesc(*node);
+                        point_cloud_parent = scene.getNodeUuid(node->parent_id);
                         for (const auto child_id : node->children) {
                             const auto* child = scene.getNodeById(child_id);
                             if (child && child->cropRole())
@@ -535,6 +537,9 @@ namespace lfs::vis {
             }
 
             void commit() noexcept { committed = true; }
+            std::optional<core::Scene::RestoreNodeDesc> takePointCloud() { return std::exchange(point_cloud, std::nullopt); }
+            core::Uuid pointCloudParent() const { return point_cloud_parent; }
+            bool pointCloudWasModified() const { return point_cloud_modified; }
 
             void noteGraphWillMutate() noexcept { graph_mutated = true; }
 
@@ -615,6 +620,7 @@ namespace lfs::vis {
             std::string model_name;
             std::unique_ptr<lfs::core::SplatData> original_model;
             std::optional<lfs::core::Scene::RestoreNodeDesc> point_cloud;
+            core::Uuid point_cloud_parent;
             std::vector<lfs::core::Scene::RestoreNodeDesc> crop_volumes;
             std::shared_ptr<lfs::core::PointCloud> initial_point_cloud;
             bool point_cloud_modified = false;
@@ -624,6 +630,13 @@ namespace lfs::vis {
             bool graph_mutated = false;
         };
     } // namespace
+
+    struct TrainerManager::ResetSeed {
+        core::Scene::RestoreNodeDesc point_cloud;
+        core::Uuid model_uuid;
+        core::Uuid parent_uuid;
+        bool point_cloud_modified = false;
+    };
 
     TrainerManager::TrainerManager() {
         setupEventHandlers();
@@ -1314,6 +1327,113 @@ namespace lfs::vis {
         }
     }
 
+    std::optional<bool> TrainerManager::resetFromCurrentDataset(const core::param::TrainingParameters& params) {
+        if (!scene_ || !trainer_ || params.temporal_training)
+            return std::nullopt;
+
+        if (isTrainingActive() || isCompletionPending() || trainer_->is_running_save_hooks())
+            return false;
+        if (trainer_->getParams().temporal_training)
+            return std::nullopt;
+
+        auto& scene = *scene_;
+        const auto model_id = scene.getTrainingModelNodeId();
+        if (trainer_->isInitialized()) {
+            if (!reset_seed_ || scene.getTrainingModelNodeUuid() != reset_seed_->model_uuid)
+                return std::nullopt;
+        } else if (model_id != core::NULL_NODE || !scene.getDatasetPointCloudNode()) {
+            return std::nullopt;
+        }
+        if (!scene.hasTrainingData(false))
+            return false;
+
+        auto replacement = std::make_unique<lfs::training::Trainer>(scene);
+        replacement->setParams(params);
+        if (trainer_->isInitialized()) {
+            const auto* model = scene.getNodeById(model_id);
+            if (!model || scene.hasExternalPreview(model_id))
+                return false;
+
+            const auto& seed = reset_seed_->point_cloud;
+            auto seed_parent = scene.getNodeIdByUuid(reset_seed_->parent_uuid);
+            if (!reset_seed_->parent_uuid.is_nil() && seed_parent == core::NULL_NODE)
+                seed_parent = model->parent_id;
+            const auto seed_transform = core::finiteLocalTransform(
+                seed_parent == core::NULL_NODE ? glm::mat4(1.0f) : scene.getWorldTransform(seed_parent),
+                scene.getWorldTransform(model_id));
+            if (!seed_transform)
+                return false;
+
+            const auto original_points = scene.getInitialPointCloud();
+            const bool original_points_modified = scene.isPointCloudModified();
+            const auto children = model->children;
+            const auto model_parent = model->parent_id;
+            constexpr auto lock_policy = core::Scene::ReparentLockPolicy::PreserveForReplacement;
+            std::vector<std::pair<core::NodeId, glm::mat4>> moved;
+            moved.reserve(children.size());
+            core::Scene::Transaction transaction(scene);
+            std::optional<core::Scene::Transaction> staging(std::in_place, scene, true);
+            const auto seed_id = scene.restoreNodeWithUuid({
+                .uuid = seed.uuid,
+                .preferred_id = seed.preferred_id,
+                .type = core::NodeType::POINTCLOUD,
+                .name = seed.name,
+                .parent = seed_parent,
+                .gaussian_count = seed.gaussian_count,
+                .local_transform = *seed_transform,
+                .visible = seed.visible,
+                .locked = seed.locked,
+                .training_enabled = seed.training_enabled,
+                .payload_diverged = seed.payload_diverged,
+                .point_cloud_source = seed.point_cloud_source,
+                .payload_hydration = seed.payload_hydration,
+                .georef_pose = seed.georef_pose,
+                .point_cloud = seed.point_cloud,
+            });
+            if (seed_id == core::NULL_NODE)
+                return false;
+
+            ScopeExit rollback([&] {
+                try {
+                    for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
+                        if (scene.reparent(it->first, model_id, lock_policy))
+                            scene.setNodeTransform(it->first, it->second);
+                    }
+                    // If restoration fails, keep any children still attached to the seed.
+                    if (const auto* restored = scene.getNodeById(seed_id); restored && restored->children.empty())
+                        scene.removeNodeById(seed_id, false);
+                    scene.setInitialPointCloud(original_points);
+                    scene.setPointCloudModified(original_points_modified);
+                } catch (const std::exception& error) {
+                    LOG_ERROR("Training reset rollback failed: {}", error.what());
+                }
+            });
+            for (const auto id : children) {
+                const auto* child = scene.getNodeById(id);
+                if (!child)
+                    continue;
+                const auto transform = child->transform();
+                if (!scene.reparent(id, child->cropRole() ? seed_id : model_parent, lock_policy))
+                    return false;
+                moved.emplace_back(id, transform);
+            }
+
+            const auto points = seed.point_cloud;
+            const bool point_cloud_modified = reset_seed_->point_cloud_modified;
+            if (!clearTrainer(/*restore_training_poses=*/true))
+                return false;
+            rollback.release();
+            staging.reset();
+            scene.removeNodeById(model_id, false);
+            scene.setInitialPointCloud(original_points ? original_points : points);
+            scene.setPointCloudModified(point_cloud_modified);
+        } else if (!clearTrainer()) {
+            return false;
+        }
+        installTrainer(std::move(replacement));
+        return true;
+    }
+
     void TrainerManager::setTrainer(std::unique_ptr<lfs::training::Trainer> trainer) {
         LOG_TIMER_TRACE("TrainerManager::setTrainer");
 
@@ -1322,6 +1442,10 @@ namespace lfs::vis {
             return;
         }
 
+        installTrainer(std::move(trainer));
+    }
+
+    void TrainerManager::installTrainer(std::unique_ptr<lfs::training::Trainer> trainer) {
         if (trainer) {
             clearStoredSessionPresentation();
             const auto& params = trainer->getParams();
@@ -1634,6 +1758,10 @@ namespace lfs::vis {
     }
 
     bool TrainerManager::clearTrainer() {
+        return clearTrainer(/*restore_training_poses=*/false);
+    }
+
+    bool TrainerManager::clearTrainer(const bool restore_training_poses) {
         LOG_DEBUG("Clearing trainer");
 
         // A save hook running on this thread, as lf.clear_scene() from one does, cannot
@@ -1666,6 +1794,10 @@ namespace lfs::vis {
             }
         }
 
+        if (restore_training_poses && trainer_) {
+            trainer_->restore_camera_poses_before_reset();
+        }
+
         // Pause events and no-thread stops do not run TrainingEnd's clear_snapshot.
         lfs::training::CommandCenter::instance().reset_snapshot();
 
@@ -1677,6 +1809,7 @@ namespace lfs::vis {
             }
             released_trainer = trainer_ != nullptr;
             trainer_.reset();
+            reset_seed_.reset();
             trainer_generation_.fetch_add(1, std::memory_order_release);
             // Model tensors retain their own shared ownership while edit/view mode
             // still uses the exportable block. The manager must not remain the final
@@ -2039,6 +2172,7 @@ namespace lfs::vis {
             trainer_->set_lpips_weights_preparer([preparer = evaluation_weights_preparer_, allow_download = !trainer_->getParams().no_download] { return preparer(allow_download); });
 
         std::optional<TrainingSceneInitializationRollback> scene_rollback;
+        core::Uuid installed_model_uuid;
         std::optional<lfs::training::TrainingModelGraphCapture> graph_capture;
         std::vector<std::shared_ptr<core::Camera>> frozen_cameras;
         if (frozen_start)
@@ -2185,6 +2319,10 @@ namespace lfs::vis {
                             }
                             install_result = lfs::training::installTrainingModel(
                                 *scene_, std::move(*pending_install));
+                            if (install_result && graph_capture->point_cloud_node_id != core::NULL_NODE &&
+                                !scene_->getNodeById(graph_capture->point_cloud_node_id)) {
+                                installed_model_uuid = scene_->getTrainingModelNodeUuid();
+                            }
                         } else if (auto* model = graph_capture->training_model) {
                             scene_->syncTrainingModelTopology(static_cast<size_t>(model->size()));
                             scene_->notifyMutation(lfs::core::Scene::MutationType::MODEL_CHANGED);
@@ -2222,6 +2360,17 @@ namespace lfs::vis {
             LOG_DEBUG("Training stop requested during initialization");
         }
         if (scene_rollback) {
+            if (!params.temporal_training && !installed_model_uuid.is_nil()) {
+                auto seed = std::make_unique<ResetSeed>();
+                if (auto source = scene_rollback->takePointCloud()) {
+                    source->preferred_id = graph_capture->point_cloud_node_id;
+                    seed->point_cloud = std::move(*source);
+                    seed->model_uuid = installed_model_uuid;
+                    seed->parent_uuid = scene_rollback->pointCloudParent();
+                    seed->point_cloud_modified = scene_rollback->pointCloudWasModified();
+                    reset_seed_ = std::move(seed);
+                }
+            }
             scene_rollback->commit();
         }
 

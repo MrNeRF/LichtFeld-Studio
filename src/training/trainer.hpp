@@ -443,6 +443,7 @@ namespace lfs::training {
         std::shared_ptr<lfs::io::PipelinedImageLoader> getActiveImageLoader() const;
         // Builds the GPU image decoders in the background so the first training batch skips their setup.
         void prewarm_image_decoders();
+        void restore_camera_poses_before_reset();
         GTLoadConfigSnapshot getGTLoadConfigSnapshot() const;
         std::expected<CameraMetricsSnapshot, std::string> computeCameraMetrics(
             lfs::core::Camera& camera,
