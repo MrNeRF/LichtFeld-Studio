@@ -174,7 +174,7 @@ namespace lfs::slam::lidar {
         constexpr double kGyroNoise = 0.015;
         constexpr double kAccNoise = 0.15;
         constexpr double kBgWalk = 1e-4;
-        constexpr double kBaWalk = 2.0e-4;
+        constexpr double kBaWalk = 2e-5;
 
         for (int s = 0; s < n_sub; ++s) {
             const Eigen::Matrix3d R_prev = nav.R;
@@ -425,10 +425,6 @@ namespace lfs::slam::lidar {
             scan_gyro_raw_sum += w_raw;
             scan_gyro_max = std::max(scan_gyro_max, wm_norm);
             ++scan_imu_count;
-            // Do NOT gate per-sample calm gravity accumulation on (R*am + g): during handheld
-            // walking, footstep oscillations and small unconverged bias/tilt exceed 0.9 m/s^2 per
-            // sample even though they cancel in the scan mean, and gating here creates a Catch-22
-            // that shuts off the gravity/bias observation needed to re-converge R and ba.
             if (wm_norm < 0.28 && std::abs(am_norm - params.gravity_mag) < 0.9 && am_norm > 1.0) {
                 calm_accel_raw_sum += a_raw;
                 res.calm_accel_body_sum += am / am_norm;
@@ -447,18 +443,69 @@ namespace lfs::slam::lidar {
                 (scan_acc_sq_sum / double(scan_imu_count) - a_mean.cwiseProduct(a_mean)).cwiseMax(0.0);
             const double a_std = std::sqrt(a_var.sum());
             const double a_mag_err = std::abs(a_mean.norm() - params.gravity_mag);
-            // Vector world-frame proper-acceleration residual rejects horizontal linear acceleration
-            // (which barely changes scalar |a|), and a tight low-velocity gate prevents normal
-            // smooth constant-velocity motion from triggering ZUPT.
+            // Vector world-frame proper-acceleration residual rejects sustained horizontal linear
+            // acceleration (which barely changes scalar |a|) while tolerating up to ~4.4 deg (calm)
+            // / ~4.1 deg (static) of tilt error before gravity/PGO converges. A moderate speed gate
+            // (0.55 m/s) prevents brisk constant-velocity cruise from triggering ZUPT while avoiding
+            // velocity-slip lockouts during stationary dwells.
             const double a_world_err = nav.gravity_locked ? (nav.R * a_mean + nav.g).norm() : a_mag_err;
-            if (scan_gyro_max < 0.06 && a_std < 0.08 && a_mag_err < 0.40 && a_world_err < 0.45) {
+            if (scan_gyro_max < 0.06 && a_std < 0.08 && a_mag_err < 0.40 && a_world_err < 0.75) {
                 imu_calm_gravity = true;
             }
-            if (scan_imu_count >= 12 && scan_gyro_max < 0.035 && a_std < 0.045 && a_mag_err < 0.35 &&
-                a_world_err < 0.35 && (!nav.gravity_locked || nav.v.norm() < 0.10)) {
-                imu_physically_static = true;
+            const bool imu_still_kin =
+                (scan_imu_count >= 12 || (nav.static_imu_streak >= 3u && scan_imu_count >= 5)) &&
+                scan_gyro_max < 0.035 && a_std < 0.045 && a_mag_err < 0.35 && a_world_err < 0.70;
+            if (imu_still_kin) {
+                if (!nav.gravity_locked || nav.v.norm() < 0.55) {
+                    imu_physically_static = true;
+                } else if (surfel_map.voxelCount() > 50 && !res.scan_imu_poses.empty()) {
+                    // Galilean-invariant static recovery: when IMU is dead-still after a velocity
+                    // slip (v >= 0.55 m/s), verify against map surfaces facing the velocity axis
+                    // whether the sensor stayed at p_still rather than advancing to nav.p.
+                    const Eigen::Vector3d p_still = res.scan_imu_poses.front().p;
+                    const Eigen::Vector3d v_dir = nav.v.normalized();
+                    const double min_r2 = std::max(1.44, params.min_range_m * params.min_range_m);
+                    const double max_r2 = params.max_range_m * params.max_range_m;
+                    size_t inl_s = 0, face_s = 0, face_p = 0;
+                    double fsum_s = 0.0, fsum_p = 0.0;
+                    const size_t stride = std::max<size_t>(1, scan.points.size() / 400);
+                    for (size_t i = 0; i < scan.points.size(); i += stride) {
+                        const auto& pt = scan.points[i];
+                        if ((pt.tag & 0x30) != 0 || (pt.tag & 0x03) > 1)
+                            continue;
+                        const double r2 = double(pt.x) * pt.x + double(pt.y) * pt.y + double(pt.z) * pt.z;
+                        if (!(r2 >= min_r2 && r2 <= max_r2))
+                            continue;
+                        const Eigen::Vector3d pb = R_imu_lidar * Eigen::Vector3d(pt.x, pt.y, pt.z) + t_imu_lidar;
+                        const Eigen::Vector3d r_pb = nav.R * pb;
+                        Eigen::Vector3d c, n;
+                        if (surfel_map.findNearestPlane(r_pb + p_still, 0.36, c, n, 1)) {
+                            const double ar = std::abs(n.dot(r_pb + p_still - c));
+                            if (ar < 0.30) {
+                                ++inl_s;
+                                if (std::abs(n.dot(v_dir)) >= 0.35) {
+                                    ++face_s;
+                                    fsum_s += ar;
+                                }
+                            }
+                        }
+                        if (surfel_map.findNearestPlane(r_pb + nav.p, 0.36, c, n, 1)) {
+                            const double ar = std::abs(n.dot(r_pb + nav.p - c));
+                            if (ar < 0.30 && std::abs(n.dot(v_dir)) >= 0.35) {
+                                ++face_p;
+                                fsum_p += ar;
+                            }
+                        }
+                    }
+                    const double fmean_s = face_s > 0 ? (fsum_s / double(face_s)) : 1e9;
+                    const double fmean_p = face_p > 0 ? (fsum_p / double(face_p)) : 1e9;
+                    if (inl_s >= 30 && face_s >= 10 && face_p >= 4 && fmean_s + 0.010 < fmean_p) {
+                        imu_physically_static = true;
+                    }
+                }
             }
         }
+        res.imu_calm_gravity = imu_calm_gravity;
         if (imu_physically_static)
             ++nav.static_imu_streak;
         else
@@ -627,6 +674,7 @@ namespace lfs::slam::lidar {
             for (int iter = 0; iter < max_iters; ++iter) {
                 Eigen::Matrix<double, 18, 18> HTH = Eigen::Matrix<double, 18, 18>::Zero();
                 Eigen::Matrix<double, 18, 1> HTr = Eigen::Matrix<double, 18, 1>::Zero();
+                Eigen::Matrix3d M_damp_p = Eigen::Matrix3d::Zero();
                 size_t valid_obs = 0;
                 double sq_sum = 0.0;
 
@@ -708,52 +756,44 @@ namespace lfs::slam::lidar {
                         HTH.block<6, 6>(0, 0) = total.H6;
                         HTr.head<6>() = total.g6;
 
-                        // Coupled Schur-complement translation observability for diagnostics, plus
-                        // eigenspace Fisher attenuation on HTH(3:6,3:6) along genuinely underconstrained
-                        // corridor / foliage modes. Attenuating both Fisher information AND gradient
-                        // symmetrically ([I 0; 0 S] H [I 0; 0 S]) — equivalent to inflating measurement
-                        // variance along weak eigenvectors — prevents foliage gradients from kicking
-                        // velocity while keeping nav.P truthfully wider along the corridor (propagating
-                        // anisotropic 6x6 uncertainty into KeyframePoseClone).
+                        // Coupled Schur-complement translation observability in physical 1/m^2 units.
+                        // Along genuinely underconstrained translation modes, add an explicit
+                        // directional prior damping toward nav_pred.p on the solve only (kept out
+                        // of posterior covariance nav.P) so weak modes shrink monotonically toward
+                        // IMU prediction without distorting rotation-translation coupling.
                         const Eigen::Matrix3d H_RR_reg = HTH.block<3, 3>(0, 0) + P_inv_RR;
                         Eigen::Matrix3d Lambda_t =
                             HTH.block<3, 3>(3, 3) -
                             HTH.block<3, 3>(3, 0) * H_RR_reg.ldlt().solve(HTH.block<3, 3>(0, 3));
                         Lambda_t = 0.5 * (Lambda_t + Lambda_t.transpose());
-                        Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_schur(Lambda_t);
-                        if (eig_schur.info() == Eigen::Success) {
-                            const Eigen::Vector3d ev_s = eig_schur.eigenvalues().cwiseMax(0.0);
-                            res.min_trans_eig = ev_s(0);
-                            res.mid_trans_eig = ev_s(1);
-                            res.max_trans_eig = ev_s(2);
-                        }
-                        Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_t(HTH.block<3, 3>(3, 3));
+                        Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_t(Lambda_t);
                         if (eig_t.info() == Eigen::Success) {
                             const Eigen::Vector3d ev = eig_t.eigenvalues().cwiseMax(0.0);
+                            res.min_trans_eig = ev(0);
+                            res.mid_trans_eig = ev(1);
+                            res.max_trans_eig = ev(2);
                             const double lmax = std::max(ev(2), 1.0);
-                            constexpr double kRatioThresh = 0.08;
-                            constexpr double kAbsThresh = 12.0 / (0.06 * 0.06);
-                            Eigen::Vector3d s_sqrt = Eigen::Vector3d::Ones();
+                            constexpr double kRatioThresh = 0.02;
+                            constexpr double kAbsThresh = 250.0;
+                            Eigen::Vector3d mu_mode = Eigen::Vector3d::Zero();
                             bool any_degen = false;
                             for (int k = 0; k < 3; ++k) {
                                 const double r_ratio = ev(k) / (kRatioThresh * lmax);
                                 const double r_abs = ev(k) / kAbsThresh;
-                                const double alpha = std::clamp(std::min(r_ratio, r_abs), 0.0, 1.0);
+                                double alpha = std::clamp(std::max(r_ratio, r_abs), 0.0, 1.0);
+                                // Also damp isotropically starved scans where all modes have tiny absolute info.
+                                if (ev(k) < 50.0)
+                                    alpha = std::min(alpha, std::clamp(ev(k) / 50.0, 0.0, 1.0));
                                 const double wk = alpha * alpha;
                                 if (wk < 0.999) {
                                     any_degen = true;
-                                    s_sqrt(k) = std::sqrt(wk);
+                                    mu_mode(k) = ((1.0 - wk) / std::max(wk, 1e-2)) * std::max(ev(k), 10.0);
                                 }
                             }
                             if (any_degen) {
                                 res.degenerate_translation = true;
                                 const Eigen::Matrix3d V = eig_t.eigenvectors();
-                                const Eigen::Matrix3d S = V * s_sqrt.asDiagonal() * V.transpose();
-                                const Eigen::Matrix3d H_rt = HTH.block<3, 3>(0, 3) * S;
-                                HTH.block<3, 3>(0, 3) = H_rt;
-                                HTH.block<3, 3>(3, 0) = H_rt.transpose();
-                                HTH.block<3, 3>(3, 3) = S * HTH.block<3, 3>(3, 3) * S;
-                                HTr.segment<3>(3) = S * HTr.segment<3>(3);
+                                M_damp_p = V * mu_mode.asDiagonal() * V.transpose();
                             }
                         }
                     } else if (!zupt_active && !apply_static_gravity) {
@@ -761,47 +801,44 @@ namespace lfs::slam::lidar {
                     }
                 }
 
-                // Joint calm-IMU gravity measurement observing both roll/pitch (R) and accelerometer
-                // bias (ba): r_g = R * (a_raw_mean - ba) + g. Heading changes separate body bias ba
-                // from world tilt; capped at static_imu_streak <= 15 so long motionless dwells do not
-                // over-collapse posterior bias covariance.
-                if (nav.gravity_locked) {
-                    if (res.calm_accel_count >= 5 && nav.static_imu_streak <= 15u) {
-                        const Eigen::Vector3d a_raw_mean = calm_accel_raw_sum / double(res.calm_accel_count);
-                        const Eigen::Vector3d am_mean = a_raw_mean - nav.ba;
-                        const Eigen::Vector3d r_g = nav.R * am_mean + nav.g;
-                        const double rg_norm = r_g.norm();
-                        constexpr double kGravAccelSigma = 0.12;
-                        constexpr double kGravAccelHuber = 0.60;
-                        const double hw_g = rg_norm <= kGravAccelHuber ? 1.0 : (kGravAccelHuber / rg_norm);
-                        const double w_g = hw_g / (kGravAccelSigma * kGravAccelSigma);
-                        const Eigen::Matrix3d J_r = -nav.R * engine::skew(am_mean);
-                        const Eigen::Matrix3d J_ba = -nav.R;
-                        HTH.block<3, 3>(0, 0).noalias() += w_g * (J_r.transpose() * J_r);
-                        HTH.block<3, 3>(0, 12).noalias() += w_g * (J_r.transpose() * J_ba);
-                        HTH.block<3, 3>(12, 0).noalias() += w_g * (J_ba.transpose() * J_r);
-                        HTH.block<3, 3>(12, 12).noalias() += w_g * (J_ba.transpose() * J_ba);
-                        HTr.segment<3>(0).noalias() += w_g * (J_r.transpose() * r_g);
-                        HTr.segment<3>(12).noalias() += w_g * (J_ba.transpose() * r_g);
-                    }
-                    // Gentle zero-mean regularizer keeps ba bounded during straight corridors while
-                    // still allowing genuine sensor accelerometer bias to converge across heading turns.
-                    constexpr double kBaSoftReg = 0.05;
-                    HTH.block<3, 3>(12, 12).diagonal().array() += kBaSoftReg;
-                    HTr.segment<3>(12).noalias() += kBaSoftReg * nav.ba;
+                // Joint static-IMU gravity measurement observing both roll/pitch (R) and accelerometer
+                // bias (ba): r_g = R * (a_raw_mean - ba) + g. Restricted to verified static intervals
+                // (1 <= static_imu_streak <= 15) so neither walking accelerations nor long motionless
+                // dwells can corrupt ba.
+                if (apply_static_gravity) {
+                    const Eigen::Vector3d a_raw_mean = calm_accel_raw_sum / double(res.calm_accel_count);
+                    const Eigen::Vector3d am_mean = a_raw_mean - nav.ba;
+                    const Eigen::Vector3d r_g = nav.R * am_mean + nav.g;
+                    const double rg_norm = r_g.norm();
+                    constexpr double kGravAccelSigma = 0.15;
+                    constexpr double kGravAccelHuber = 0.60;
+                    const double hw_g = rg_norm <= kGravAccelHuber ? 1.0 : (kGravAccelHuber / rg_norm);
+                    const double w_g = hw_g / (kGravAccelSigma * kGravAccelSigma);
+                    const Eigen::Matrix3d J_r = -nav.R * engine::skew(am_mean);
+                    const Eigen::Matrix3d J_ba = -nav.R;
+                    HTH.block<3, 3>(0, 0).noalias() += w_g * (J_r.transpose() * J_r);
+                    HTH.block<3, 3>(0, 12).noalias() += w_g * (J_r.transpose() * J_ba);
+                    HTH.block<3, 3>(12, 0).noalias() += w_g * (J_ba.transpose() * J_r);
+                    HTH.block<3, 3>(12, 12).noalias() += w_g * (J_ba.transpose() * J_ba);
+                    HTr.segment<3>(0).noalias() += w_g * (J_r.transpose() * r_g);
+                    HTr.segment<3>(12).noalias() += w_g * (J_ba.transpose() * r_g);
                 }
 
-                // True IMU-physics stationary constraints (ZUPT + bounded zero-angular-rate)
-                // after >= 3 consecutive physically static scans (~0.3 s). Do not inject a
-                // pseudo-absolute position fix on nav.p, which would collapse absolute position
-                // covariance P(3:6,3:6) during dwells and double-count v = 0.
+                // True IMU-physics stationary constraints (ZUPT + zero-displacement + zero-angular-rate)
+                // after >= 3 consecutive physically static scans (~0.3 s).
                 if (zupt_active) {
                     constexpr double kZuptSigmaV = 0.025;
                     constexpr double kWZuptV = 1.0 / (kZuptSigmaV * kZuptSigmaV);
                     HTH.block<3, 3>(6, 6).diagonal().array() += kWZuptV;
                     HTr.segment<3>(6).noalias() += kWZuptV * nav.v;
 
-                    if (scan_imu_count >= 12 && nav.static_imu_streak <= 15u) {
+                    constexpr double kZuptSigmaP = 0.015;
+                    constexpr double kWZuptP = 1.0 / (kZuptSigmaP * kZuptSigmaP);
+                    const Eigen::Vector3d dp_still = nav.p - res.scan_imu_poses.front().p;
+                    HTH.block<3, 3>(3, 3).diagonal().array() += kWZuptP;
+                    HTr.segment<3>(3).noalias() += kWZuptP * dp_still;
+
+                    if (scan_imu_count >= 12) {
                         constexpr double kZuptSigmaW = 0.015;
                         constexpr double kWZuptW = 1.0 / (kZuptSigmaW * kZuptSigmaW);
                         const Eigen::Vector3d w_raw_mean = scan_gyro_raw_sum / double(scan_imu_count);
@@ -831,8 +868,14 @@ namespace lfs::slam::lidar {
 
                 final_A_scaled = D * HTH * D + prior_H_scaled;
                 final_A_scaled = 0.5 * (final_A_scaled + final_A_scaled.transpose());
-                const Eigen::Matrix<double, 18, 1> rhs_scaled = -(D * HTr + prior_g_scaled);
-                const Eigen::Matrix<double, 18, 1> y = final_A_scaled.ldlt().solve(rhs_scaled);
+                Eigen::Matrix<double, 18, 18> A_solve_scaled = final_A_scaled;
+                Eigen::Matrix<double, 18, 1> rhs_scaled = -(D * HTr + prior_g_scaled);
+                if (M_damp_p.squaredNorm() > 0.0) {
+                    const auto D_p = scale_vec.segment<3>(3).asDiagonal();
+                    A_solve_scaled.block<3, 3>(3, 3).noalias() += D_p * M_damp_p * D_p;
+                    rhs_scaled.segment<3>(3).noalias() -= D_p * (M_damp_p * dx_prior.segment<3>(3));
+                }
+                const Eigen::Matrix<double, 18, 1> y = A_solve_scaled.ldlt().solve(rhs_scaled);
                 if (!y.allFinite())
                     break;
                 const Eigen::Matrix<double, 18, 1> delta = D * y;
@@ -876,16 +919,6 @@ namespace lfs::slam::lidar {
                         if (dv_norm > 0.30)
                             dv *= (0.30 / dv_norm);
                         nav.v = nav_pred.v + dv;
-                        if (last_scan_end_ns > 0 && scan_end_ns > last_scan_end_ns && !res.scan_imu_poses.empty()) {
-                            const double dt_s = double(scan_end_ns - last_scan_end_ns) * 1e-9;
-                            if (dt_s >= 0.02 && dt_s <= 0.5) {
-                                const Eigen::Vector3d v_kin = (nav.p - res.scan_imu_poses.front().p) / dt_s;
-                                if ((nav.v - v_kin).norm() > 1.0)
-                                    nav.v = 0.70 * nav.v + 0.30 * v_kin;
-                                if (res.calm_accel_count >= 12 && scan_gyro_max < 0.06 && v_kin.norm() < 0.08)
-                                    nav.v *= 0.65;
-                            }
-                        }
                     }
                     Eigen::Matrix<double, 18, 18> A_inv_scaled = final_A_scaled.ldlt().solve(I18);
                     if (A_inv_scaled.allFinite()) {

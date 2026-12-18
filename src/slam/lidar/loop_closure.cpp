@@ -56,6 +56,554 @@ namespace lfs::slam::lidar {
         Eigen::Matrix3d leftJacobianInverseSO3(const Eigen::Vector3d& phi) noexcept {
             return rightJacobianInverseSO3(-phi);
         }
+
+        struct LoopPathGate {
+            double trans_m = 1.2;
+            double z_m = 1.0;
+            double yaw_rad = 5.0 * (std::numbers::pi / 180.0);
+            double tilt_rad = 6.5 * (std::numbers::pi / 180.0);
+        };
+
+        std::vector<double> computeCumulativePathLengths(const std::vector<LidarKeyframe>& lidar_kfs) {
+            std::vector<double> cum(lidar_kfs.size(), 0.0);
+            for (size_t i = 1; i < lidar_kfs.size(); ++i)
+                cum[i] = cum[i - 1] + (lidar_kfs[i].p_WI - lidar_kfs[i - 1].p_WI).norm();
+            return cum;
+        }
+
+        LoopPathGate loopGateForPathLength(const double path_len_m) noexcept {
+            constexpr double kDeg = std::numbers::pi / 180.0;
+            const double L = std::max(0.0, path_len_m);
+            return {
+                std::clamp(0.8 + 0.012 * L, 1.2, 15.0),
+                std::clamp(0.5 + 0.005 * L, 1.0, 6.0),
+                kDeg * std::clamp(2.5 + 0.35 * std::sqrt(L), 5.0, 18.0),
+                kDeg * 6.5,
+            };
+        }
+
+        // Exact world-Z twist angle of relative rotation E = R_cur * R_ref^T (in [-pi, pi]).
+        // Returns false if near the 180-deg flip singularity.
+        bool worldYawResidualAndJacobian(const Eigen::Matrix3d& R_cur,
+                                         const Eigen::Matrix3d& R_ref,
+                                         double& r_yaw_out,
+                                         Eigen::RowVector3d* J_body_out = nullptr) noexcept {
+            const Eigen::Matrix3d E = R_cur * R_ref.transpose();
+            const double s = E(1, 0) - E(0, 1);
+            const double c = E(0, 0) + E(1, 1);
+            const double n = s * s + c * c;
+            if (n < 1e-8)
+                return false;
+            r_yaw_out = std::atan2(s, c);
+            if (J_body_out != nullptr) {
+                const Eigen::RowVector3d J_world((s * E(2, 1) - c * E(2, 0)) / n,
+                                                 -(c * E(2, 1) + s * E(2, 0)) / n,
+                                                 1.0);
+                *J_body_out = J_world * R_cur;
+            }
+            return true;
+        }
+
+        struct CoarseBevSeed {
+            Eigen::Matrix3d R_target_from_src = Eigen::Matrix3d::Identity();
+            Eigen::Vector3d t_target_from_src = Eigen::Vector3d::Zero();
+            double fwd_score = 0.0;
+            double rev_score = 0.0;
+            double second_ratio = 1.0;
+            double dx_w = 0.0;
+            double dy_w = 0.0;
+            double dz_w = 0.0;
+            double dyaw = 0.0;
+        };
+
+        struct BevStructureMap {
+            static constexpr int kSize = 288;
+            static constexpr float kRes = 0.4f;
+            static constexpr float kInvRes = 2.5f;
+            static constexpr int kGroundSize = 144;
+            static constexpr float kGroundRes = 0.8f;
+            static constexpr float kInvGroundRes = 1.25f;
+            static constexpr float kHalfSpan = 0.5f * float(kSize) * kRes; // 57.6 m
+
+            Eigen::Vector2f origin = Eigen::Vector2f::Zero();
+            std::vector<uint8_t> soft;
+            std::vector<uint8_t> pooled;
+            std::vector<Eigen::Vector2f> occ_centers;
+            std::vector<float> ground_z;
+            std::vector<uint8_t> has_ground;
+            float fallback_ground_z = 0.0f;
+
+            void build(const std::vector<Eigen::Vector3d>& pts_w,
+                       const Eigen::Vector2f& center_xy,
+                       const bool build_pooled) {
+                origin = center_xy - Eigen::Vector2f(kHalfSpan, kHalfSpan);
+                soft.assign(size_t(kSize * kSize), 0u);
+                ground_z.assign(size_t(kGroundSize * kGroundSize), 0.0f);
+                has_ground.assign(size_t(kGroundSize * kGroundSize), 0u);
+                occ_centers.clear();
+
+                // 1. Collect per-cell z samples on 0.8 m ground grid within 45 m XY of center.
+                std::vector<std::vector<float>> g_bins(size_t(kGroundSize * kGroundSize));
+                std::vector<float> all_z;
+                all_z.reserve(std::min<size_t>(pts_w.size(), 12000));
+                constexpr float kMaxRange2 = 45.0f * 45.0f;
+                const size_t z_stride = std::max<size_t>(1, pts_w.size() / 12000);
+                for (size_t i = 0; i < pts_w.size(); ++i) {
+                    if (!pts_w[i].allFinite())
+                        continue;
+                    const float x = float(pts_w[i].x());
+                    const float y = float(pts_w[i].y());
+                    const float z = float(pts_w[i].z());
+                    const float rx = x - center_xy.x();
+                    const float ry = y - center_xy.y();
+                    if (!(rx * rx + ry * ry <= kMaxRange2))
+                        continue;
+                    const int gx = int(std::floor((x - origin.x()) * kInvGroundRes));
+                    const int gy = int(std::floor((y - origin.y()) * kInvGroundRes));
+                    if (unsigned(gx) < kGroundSize && unsigned(gy) < kGroundSize)
+                        g_bins[size_t(gy * kGroundSize + gx)].push_back(z);
+                    if (i % z_stride == 0)
+                        all_z.push_back(z);
+                }
+                if (all_z.empty())
+                    return;
+                const size_t p10 = all_z.size() / 10;
+                std::nth_element(all_z.begin(), all_z.begin() + ptrdiff_t(p10), all_z.end());
+                fallback_ground_z = all_z[p10];
+
+                for (size_t idx = 0; idx < g_bins.size(); ++idx) {
+                    auto& v = g_bins[idx];
+                    if (v.size() < 2)
+                        continue;
+                    const size_t p5 = v.size() / 20;
+                    std::nth_element(v.begin(), v.begin() + ptrdiff_t(p5), v.end());
+                    ground_z[idx] = v[p5];
+                    has_ground[idx] = 1u;
+                }
+
+                auto localGround = [&](const float x, const float y) -> float {
+                    const int gx = int(std::floor((x - origin.x()) * kInvGroundRes));
+                    const int gy = int(std::floor((y - origin.y()) * kInvGroundRes));
+                    if (unsigned(gx) < kGroundSize && unsigned(gy) < kGroundSize) {
+                        const size_t idx = size_t(gy * kGroundSize + gx);
+                        if (has_ground[idx])
+                            return ground_z[idx];
+                    }
+                    float best_z = 1e9f;
+                    bool found = false;
+                    for (int dy = -2; dy <= 2; ++dy) {
+                        const int ny = gy + dy;
+                        if (unsigned(ny) >= kGroundSize)
+                            continue;
+                        for (int dx = -2; dx <= 2; ++dx) {
+                            const int nx = gx + dx;
+                            if (unsigned(nx) >= kGroundSize)
+                                continue;
+                            const size_t nidx = size_t(ny * kGroundSize + nx);
+                            if (has_ground[nidx]) {
+                                best_z = std::min(best_z, ground_z[nidx]);
+                                found = true;
+                            }
+                        }
+                    }
+                    return found ? best_z : fallback_ground_z;
+                };
+
+                // 2. Accumulate vertical structure occupancy on 0.4 m grid.
+                struct CellStat {
+                    float z_min = 1e9f;
+                    float z_max = -1e9f;
+                    uint16_t cnt = 0;
+                };
+                std::vector<CellStat> cells(size_t(kSize * kSize));
+                for (const auto& pt : pts_w) {
+                    if (!pt.allFinite())
+                        continue;
+                    const float x = float(pt.x());
+                    const float y = float(pt.y());
+                    const float z = float(pt.z());
+                    const float rx = x - center_xy.x();
+                    const float ry = y - center_xy.y();
+                    if (!(rx * rx + ry * ry <= kMaxRange2))
+                        continue;
+                    const int ix = int(std::floor((x - origin.x()) * kInvRes));
+                    const int iy = int(std::floor((y - origin.y()) * kInvRes));
+                    if (unsigned(ix) >= kSize || unsigned(iy) >= kSize)
+                        continue;
+                    const float dz_g = z - localGround(x, y);
+                    if (dz_g < 0.40f || dz_g > 12.0f)
+                        continue;
+                    auto& c = cells[size_t(iy * kSize + ix)];
+                    c.z_min = std::min(c.z_min, z);
+                    c.z_max = std::max(c.z_max, z);
+                    if (c.cnt < 65000u)
+                        ++c.cnt;
+                }
+
+                for (int iy = 0; iy < kSize; ++iy) {
+                    for (int ix = 0; ix < kSize; ++ix) {
+                        const auto& c = cells[size_t(iy * kSize + ix)];
+                        if (c.cnt < 2u || (c.z_max - c.z_min) < 0.50f)
+                            continue;
+                        occ_centers.emplace_back(origin.x() + (float(ix) + 0.5f) * kRes,
+                                                 origin.y() + (float(iy) + 0.5f) * kRes);
+                        soft[size_t(iy * kSize + ix)] = 255u;
+                        for (int dy = -1; dy <= 1; ++dy) {
+                            const int ny = iy + dy;
+                            if (unsigned(ny) >= kSize)
+                                continue;
+                            for (int dx = -1; dx <= 1; ++dx) {
+                                const int nx = ix + dx;
+                                if (unsigned(nx) >= kSize)
+                                    continue;
+                                auto& v = soft[size_t(ny * kSize + nx)];
+                                if (v < 128u)
+                                    v = 128u;
+                            }
+                        }
+                    }
+                }
+
+                if (build_pooled) {
+                    // Separable 5x5 max-pooling (radius 2 = +/-0.8 m) guarantees a true upper bound
+                    // on soft[] for stride-4 (1.6 m) coarse lattice evaluation.
+                    std::vector<uint8_t> tmp(size_t(kSize * kSize), 0u);
+                    pooled.assign(size_t(kSize * kSize), 0u);
+                    for (int iy = 0; iy < kSize; ++iy) {
+                        const int row = iy * kSize;
+                        for (int ix = 0; ix < kSize; ++ix) {
+                            uint8_t m = 0;
+                            const int x0 = std::max(0, ix - 2);
+                            const int x1 = std::min(kSize - 1, ix + 2);
+                            for (int x = x0; x <= x1; ++x)
+                                m = std::max(m, soft[size_t(row + x)]);
+                            tmp[size_t(row + ix)] = m;
+                        }
+                    }
+                    for (int iy = 0; iy < kSize; ++iy) {
+                        const int y0 = std::max(0, iy - 2);
+                        const int y1 = std::min(kSize - 1, iy + 2);
+                        for (int ix = 0; ix < kSize; ++ix) {
+                            uint8_t m = 0;
+                            for (int y = y0; y <= y1; ++y)
+                                m = std::max(m, tmp[size_t(y * kSize + ix)]);
+                            pooled[size_t(iy * kSize + ix)] = m;
+                        }
+                    }
+                }
+            }
+        };
+
+        // Coarse 4-DOF (x, y, z, yaw) bird's-eye-view alignment in world-level Z-up frame for
+        // long-range loop closures whose drift exceeds direct ICP capture radius (~3 m).
+        std::vector<CoarseBevSeed> coarseAlignBev4Dof(
+            const std::vector<Eigen::Vector3d>& tgt_pts_t,
+            const std::vector<Eigen::Vector3d>& src_pts_s,
+            const Eigen::Matrix3d& R_t,
+            const Eigen::Vector3d& p_t,
+            const Eigen::Matrix3d& R_s,
+            const Eigen::Vector3d& p_s,
+            const LoopPathGate& gate) {
+            if (tgt_pts_t.size() < 200 || src_pts_s.size() < 200 ||
+                !R_t.allFinite() || !p_t.allFinite() || !R_s.allFinite() || !p_s.allFinite())
+                return {};
+
+            const Eigen::Vector3d c_w = p_s - p_t;
+            std::vector<Eigen::Vector3d> tgt_w;
+            tgt_w.reserve(tgt_pts_t.size());
+            for (const auto& q : tgt_pts_t)
+                tgt_w.push_back(R_t * q);
+            std::vector<Eigen::Vector3d> src_w;
+            src_w.reserve(src_pts_s.size());
+            for (const auto& q : src_pts_s)
+                src_w.push_back(R_s * q + c_w);
+
+            const Eigen::Vector2f pivot(float(c_w.x()), float(c_w.y()));
+            BevStructureMap tgt_bev, src_bev;
+            tgt_bev.build(tgt_w, Eigen::Vector2f::Zero(), true);
+            src_bev.build(src_w, pivot, false);
+            if (tgt_bev.occ_centers.size() < 60 || src_bev.occ_centers.size() < 60)
+                return {};
+
+            // Cap evaluated source cells to <= 1200 by uniform striding for sub-15 ms runtime.
+            std::vector<Eigen::Vector2f> src_eval;
+            constexpr size_t kMaxSrcCells = 1200;
+            if (src_bev.occ_centers.size() <= kMaxSrcCells) {
+                src_eval = src_bev.occ_centers;
+            } else {
+                src_eval.reserve(kMaxSrcCells);
+                const double step = double(src_bev.occ_centers.size()) / double(kMaxSrcCells);
+                for (size_t i = 0; i < kMaxSrcCells; ++i)
+                    src_eval.push_back(src_bev.occ_centers[size_t(double(i) * step)]);
+            }
+
+            constexpr int kSize = BevStructureMap::kSize;
+            constexpr float kRes = BevStructureMap::kRes;
+            constexpr float kInvRes = BevStructureMap::kInvRes;
+            constexpr int kCoarseStride = 4;
+            constexpr float kCoarseStep = float(kCoarseStride) * kRes; // 1.6 m
+            constexpr float kYawStep = float(std::numbers::pi / 180.0);
+
+            const float max_r = float(gate.trans_m);
+            const float max_r2 = max_r * max_r;
+            const int n_shift = int(std::ceil(max_r / kCoarseStep));
+            const int n_yaw = int(std::ceil(float(gate.yaw_rad) / kYawStep));
+            const float norm_fwd = 1.0f / (255.0f * float(src_eval.size()));
+
+            struct Peak {
+                float yaw = 0.0f;
+                float dx = 0.0f;
+                float dy = 0.0f;
+                float score = 0.0f;
+            };
+            std::vector<Peak> coarse_all;
+            coarse_all.reserve(size_t((2 * n_yaw + 1) * (2 * n_shift + 1) * (2 * n_shift + 1)));
+
+            std::vector<int> gx(src_eval.size());
+            std::vector<int> gy(src_eval.size());
+            const uint8_t* pooled_ptr = tgt_bev.pooled.data();
+            const uint8_t* soft_ptr = tgt_bev.soft.data();
+
+            for (int iy = -n_yaw; iy <= n_yaw; ++iy) {
+                const float yaw = float(iy) * kYawStep;
+                const float cy = std::cos(yaw);
+                const float sy = std::sin(yaw);
+                for (size_t i = 0; i < src_eval.size(); ++i) {
+                    const float rx = src_eval[i].x() - pivot.x();
+                    const float ry = src_eval[i].y() - pivot.y();
+                    const float qx = cy * rx - sy * ry + pivot.x();
+                    const float qy = sy * rx + cy * ry + pivot.y();
+                    gx[i] = int(std::floor((qx - tgt_bev.origin.x()) * kInvRes));
+                    gy[i] = int(std::floor((qy - tgt_bev.origin.y()) * kInvRes));
+                }
+                for (int dy_i = -n_shift; dy_i <= n_shift; ++dy_i) {
+                    const float dy = float(dy_i) * kCoarseStep;
+                    const int dgy = dy_i * kCoarseStride;
+                    for (int dx_i = -n_shift; dx_i <= n_shift; ++dx_i) {
+                        const float dx = float(dx_i) * kCoarseStep;
+                        if (dx * dx + dy * dy > max_r2)
+                            continue;
+                        const int dgx = dx_i * kCoarseStride;
+                        uint32_t sum = 0;
+                        for (size_t i = 0; i < src_eval.size(); ++i) {
+                            const int x = gx[i] + dgx;
+                            const int y = gy[i] + dgy;
+                            if (unsigned(x) < kSize && unsigned(y) < kSize)
+                                sum += pooled_ptr[y * kSize + x];
+                        }
+                        const float sc = float(sum) * norm_fwd;
+                        if (sc >= 0.18f)
+                            coarse_all.push_back({yaw, dx, dy, sc});
+                    }
+                }
+            }
+            if (coarse_all.empty())
+                return {};
+
+            std::sort(coarse_all.begin(), coarse_all.end(),
+                      [](const Peak& a, const Peak& b) { return a.score > b.score; });
+
+            // Non-maximum suppression: keep top 5 well-separated coarse peaks (2.4 m, 3 deg).
+            std::vector<Peak> top_coarse;
+            top_coarse.reserve(5);
+            for (const auto& p : coarse_all) {
+                bool near = false;
+                for (const auto& kept : top_coarse) {
+                    const float d2 = (p.dx - kept.dx) * (p.dx - kept.dx) + (p.dy - kept.dy) * (p.dy - kept.dy);
+                    if (d2 < 2.4f * 2.4f && std::abs(p.yaw - kept.yaw) < 3.0f * kYawStep) {
+                        near = true;
+                        break;
+                    }
+                }
+                if (!near) {
+                    top_coarse.push_back(p);
+                    if (top_coarse.size() >= 5)
+                        break;
+                }
+            }
+
+            // Refine each coarse peak on unpooled soft grid (+/-1.6 m at 0.4 m, +/-1.0 deg at 0.25 deg).
+            std::vector<Peak> refined;
+            refined.reserve(top_coarse.size());
+            for (const auto& cp : top_coarse) {
+                Peak best = {cp.yaw, cp.dx, cp.dy, -1.0f};
+                for (int iy = -4; iy <= 4; ++iy) {
+                    const float yaw = cp.yaw + float(iy) * (0.25f * kYawStep);
+                    if (std::abs(yaw) > float(gate.yaw_rad) + 1e-4f)
+                        continue;
+                    const float cy = std::cos(yaw);
+                    const float sy = std::sin(yaw);
+                    for (size_t i = 0; i < src_eval.size(); ++i) {
+                        const float rx = src_eval[i].x() - pivot.x();
+                        const float ry = src_eval[i].y() - pivot.y();
+                        const float qx = cy * rx - sy * ry + pivot.x() + cp.dx;
+                        const float qy = sy * rx + cy * ry + pivot.y() + cp.dy;
+                        gx[i] = int(std::floor((qx - tgt_bev.origin.x()) * kInvRes));
+                        gy[i] = int(std::floor((qy - tgt_bev.origin.y()) * kInvRes));
+                    }
+                    for (int dy_i = -4; dy_i <= 4; ++dy_i) {
+                        const float dy = cp.dy + float(dy_i) * kRes;
+                        for (int dx_i = -4; dx_i <= 4; ++dx_i) {
+                            const float dx = cp.dx + float(dx_i) * kRes;
+                            if (dx * dx + dy * dy > max_r2)
+                                continue;
+                            uint32_t sum = 0;
+                            for (size_t i = 0; i < src_eval.size(); ++i) {
+                                const int x = gx[i] + dx_i;
+                                const int y = gy[i] + dy_i;
+                                if (unsigned(x) < kSize && unsigned(y) < kSize)
+                                    sum += soft_ptr[y * kSize + x];
+                            }
+                            const float sc = float(sum) * norm_fwd;
+                            if (sc > best.score)
+                                best = {yaw, dx, dy, sc};
+                        }
+                    }
+                }
+                if (best.score >= 0.22f)
+                    refined.push_back(best);
+            }
+            if (refined.empty())
+                return {};
+
+            std::sort(refined.begin(), refined.end(),
+                      [](const Peak& a, const Peak& b) { return a.score > b.score; });
+
+            // Deduplicate refined peaks and compute distinct second-best ratio.
+            std::vector<Peak> unique_ref;
+            for (const auto& p : refined) {
+                bool near = false;
+                for (const auto& kept : unique_ref) {
+                    const float d2 = (p.dx - kept.dx) * (p.dx - kept.dx) + (p.dy - kept.dy) * (p.dy - kept.dy);
+                    if (d2 < 2.4f * 2.4f && std::abs(p.yaw - kept.yaw) < 3.0f * kYawStep) {
+                        near = true;
+                        break;
+                    }
+                }
+                if (!near)
+                    unique_ref.push_back(p);
+            }
+            if (unique_ref.empty())
+                return {};
+
+            const double s1 = double(unique_ref[0].score);
+            const double s2 = unique_ref.size() > 1 ? double(unique_ref[1].score) : 0.0;
+            const double second_ratio = s1 > 1e-6 ? (s2 / s1) : 1.0;
+
+            const Eigen::Matrix3d Rt_T = R_t.transpose();
+            const Eigen::Vector3d t_init = Rt_T * c_w;
+            std::vector<CoarseBevSeed> seeds;
+            const size_t n_emit = std::min<size_t>(2, unique_ref.size());
+            for (size_t pi = 0; pi < n_emit; ++pi) {
+                const auto& pk = unique_ref[pi];
+                // Reverse BEV overlap check (target cells inside source 45 m footprint -> src soft grid).
+                const float cy = std::cos(-pk.yaw);
+                const float sy = std::sin(-pk.yaw);
+                uint32_t rev_sum = 0;
+                size_t rev_cnt = 0;
+                const size_t t_stride = std::max<size_t>(1, tgt_bev.occ_centers.size() / 1200);
+                for (size_t i = 0; i < tgt_bev.occ_centers.size(); i += t_stride) {
+                    const float tx = tgt_bev.occ_centers[i].x() - pk.dx - pivot.x();
+                    const float ty = tgt_bev.occ_centers[i].y() - pk.dy - pivot.y();
+                    if (tx * tx + ty * ty > 42.0f * 42.0f)
+                        continue;
+                    ++rev_cnt;
+                    const float sx_w = cy * tx - sy * ty + pivot.x();
+                    const float sy_w = sy * tx + cy * ty + pivot.y();
+                    const int ix = int(std::floor((sx_w - src_bev.origin.x()) * kInvRes));
+                    const int iy = int(std::floor((sy_w - src_bev.origin.y()) * kInvRes));
+                    if (unsigned(ix) < kSize && unsigned(iy) < kSize)
+                        rev_sum += src_bev.soft[size_t(iy * kSize + ix)];
+                }
+                const double rev_score = rev_cnt >= 30 ? (double(rev_sum) / (255.0 * double(rev_cnt))) : 0.0;
+                if (rev_score < 0.18)
+                    continue;
+
+                // Estimate Z offset via overlapping 0.8 m ground-cell histogram mode + median.
+                std::vector<float> dz_vals;
+                dz_vals.reserve(512);
+                const float fcy = std::cos(pk.yaw);
+                const float fsy = std::sin(pk.yaw);
+                constexpr int kGS = BevStructureMap::kGroundSize;
+                constexpr float kGR = BevStructureMap::kGroundRes;
+                constexpr float kIGR = BevStructureMap::kInvGroundRes;
+                for (int gy_i = 0; gy_i < kGS; ++gy_i) {
+                    for (int gx_i = 0; gx_i < kGS; ++gx_i) {
+                        const size_t sidx = size_t(gy_i * kGS + gx_i);
+                        if (!src_bev.has_ground[sidx])
+                            continue;
+                        const float sx_w = src_bev.origin.x() + (float(gx_i) + 0.5f) * kGR;
+                        const float sy_w = src_bev.origin.y() + (float(gy_i) + 0.5f) * kGR;
+                        const float rx = sx_w - pivot.x();
+                        const float ry = sy_w - pivot.y();
+                        const float tx_w = fcy * rx - fsy * ry + pivot.x() + pk.dx;
+                        const float ty_w = fsy * rx + fcy * ry + pivot.y() + pk.dy;
+                        const int tgx = int(std::floor((tx_w - tgt_bev.origin.x()) * kIGR));
+                        const int tgy = int(std::floor((ty_w - tgt_bev.origin.y()) * kIGR));
+                        if (unsigned(tgx) >= kGS || unsigned(tgy) >= kGS)
+                            continue;
+                        const size_t tidx = size_t(tgy * kGS + tgx);
+                        if (!tgt_bev.has_ground[tidx])
+                            continue;
+                        const float dz = tgt_bev.ground_z[tidx] - src_bev.ground_z[sidx];
+                        if (std::abs(dz) <= float(gate.z_m))
+                            dz_vals.push_back(dz);
+                    }
+                }
+                double dz_est = std::clamp(double(tgt_bev.fallback_ground_z - src_bev.fallback_ground_z),
+                                           -gate.z_m, gate.z_m);
+                if (dz_vals.size() >= 15) {
+                    const float z_max = float(gate.z_m);
+                    constexpr float kBinW = 0.10f;
+                    const int n_bins = std::max(3, int(std::ceil(2.0f * z_max / kBinW)) + 1);
+                    std::vector<float> hist(size_t(n_bins), 0.0f);
+                    for (const float dz : dz_vals) {
+                        const int bi = std::clamp(int(std::floor((dz + z_max) / kBinW)), 0, n_bins - 1);
+                        hist[size_t(bi)] += 1.0f;
+                    }
+                    int best_bin = 0;
+                    float best_h = -1.0f;
+                    for (int bi = 0; bi < n_bins; ++bi) {
+                        float sm = hist[size_t(bi)];
+                        if (bi > 0)
+                            sm += 0.5f * hist[size_t(bi - 1)];
+                        if (bi + 1 < n_bins)
+                            sm += 0.5f * hist[size_t(bi + 1)];
+                        if (sm > best_h) {
+                            best_h = sm;
+                            best_bin = bi;
+                        }
+                    }
+                    const float mode_z = -z_max + (float(best_bin) + 0.5f) * kBinW;
+                    std::vector<float> in_mode;
+                    in_mode.reserve(dz_vals.size());
+                    for (const float dz : dz_vals) {
+                        if (std::abs(dz - mode_z) <= 0.25f)
+                            in_mode.push_back(dz);
+                    }
+                    if (in_mode.size() >= 10) {
+                        std::nth_element(in_mode.begin(),
+                                         in_mode.begin() + ptrdiff_t(in_mode.size() / 2),
+                                         in_mode.end());
+                        dz_est = double(in_mode[in_mode.size() / 2]);
+                    }
+                }
+
+                const Eigen::Matrix3d R_z = engine::expSO3(Eigen::Vector3d(0.0, 0.0, double(pk.yaw)));
+                CoarseBevSeed seed;
+                seed.R_target_from_src = engine::orthonormalizeSO3(Rt_T * R_z * R_s);
+                seed.t_target_from_src = t_init + Rt_T * Eigen::Vector3d(double(pk.dx), double(pk.dy), dz_est);
+                seed.fwd_score = double(pk.score);
+                seed.rev_score = rev_score;
+                seed.second_ratio = second_ratio;
+                seed.dx_w = double(pk.dx);
+                seed.dy_w = double(pk.dy);
+                seed.dz_w = dz_est;
+                seed.dyaw = double(pk.yaw);
+                seeds.push_back(seed);
+            }
+            return seeds;
+        }
     } // namespace
 
     IcpResult runPointToPlaneIcp(
@@ -368,18 +916,30 @@ namespace lfs::slam::lidar {
         std::optional<PoseGraphEdge> best_edge;
         IcpResult best_icp;
         IcpResult last_icp;
+        const std::vector<double> cum_path = computeCumulativePathLengths(lidar_kfs);
         for (const size_t cand_j : cand_js) {
+            const double path_len_m = cum_path[cur_id] - cum_path[cand_j];
+            const LoopPathGate gate = loopGateForPathLength(path_len_m);
+            const double eff_max_trans = std::min(max_trans_corr_m, gate.trans_m);
+            const double eff_max_dz = std::min(max_dz_m, gate.z_m);
+            const double rot_gate = std::min(max_trans_corr_m > 4.0 ? 0.35 : 0.28, gate.yaw_rad + 0.08);
+
             // Build local fine (0.25 m) and optional coarse (1.0 m) target submaps in cand_j's IMU frame.
             VoxelSurfelMap submap(0.25, 20, 0.08, 120'000);
+            const bool can_use_bev = (path_len_m >= 60.0 && eff_max_trans > 2.2);
             std::optional<VoxelSurfelMap> coarse_submap;
-            if (max_trans_corr_m > 4.0)
+            if (!can_use_bev && eff_max_trans > 4.0)
                 coarse_submap.emplace(1.0, 40, 0.15, 30'000);
-            const Eigen::Matrix3d Rj_T = lidar_kfs[cand_j].R_WI.transpose();
+            const Eigen::Matrix3d& Rj = lidar_kfs[cand_j].R_WI;
+            const Eigen::Matrix3d Rj_T = Rj.transpose();
             const Eigen::Vector3d& pj = lidar_kfs[cand_j].p_WI;
             const size_t j0 = cand_j > 5 ? cand_j - 5 : 0;
             const size_t j1 = std::min(lidar_kfs.size() - 1, cand_j + 5);
             double submap_z_sum = 0.0;
             size_t submap_z_cnt = 0;
+            std::vector<Eigen::Vector3d> tgt_pts_all;
+            if (can_use_bev)
+                tgt_pts_all.reserve(24'000);
             for (size_t k = j0; k <= j1; ++k) {
                 const Eigen::Matrix3d R_jk = Rj_T * lidar_kfs[k].R_WI;
                 const Eigen::Vector3d t_jk = Rj_T * (lidar_kfs[k].p_WI - pj);
@@ -399,6 +959,8 @@ namespace lfs::slam::lidar {
                 submap.insert(pts_j, kf_refl);
                 if (coarse_submap)
                     coarse_submap->insert(pts_j, kf_refl);
+                if (can_use_bev)
+                    tgt_pts_all.insert(tgt_pts_all.end(), pts_j.begin(), pts_j.end());
             }
             submap.finalizePlanes();
             if (coarse_submap)
@@ -413,56 +975,112 @@ namespace lfs::slam::lidar {
                            ? &lidar_kfs[cur_id].scan_imu_icp_refl
                            : nullptr);
 
-            const Eigen::Matrix3d init_R = Rj_T * lidar_kfs[cur_id].R_WI;
-            const Eigen::Vector3d init_t = Rj_T * (lidar_kfs[cur_id].p_WI - pj);
-            const double rot_gate = max_trans_corr_m > 4.0 ? 0.35 : 0.28;
+            const Eigen::Matrix3d& R_cur = lidar_kfs[cur_id].R_WI;
+            const Eigen::Vector3d& p_cur = lidar_kfs[cur_id].p_WI;
+            const Eigen::Matrix3d init_R = Rj_T * R_cur;
+            const Eigen::Vector3d init_t = Rj_T * (p_cur - pj);
 
-            auto attemptIcpFrom = [&](const Eigen::Matrix3d& start_R, const Eigen::Vector3d& start_t) -> IcpResult {
+            auto checkPathAndOrientationGates = [&](IcpResult& res) {
+                if (!res.accepted)
+                    return;
+                const Eigen::Vector3d dt_j = res.t_target_from_src - init_t;
+                const Eigen::Vector3d dt_w = Rj * dt_j;
+                const double tot_t = dt_j.norm();
+                const double tot_r = engine::logSO3(init_R.transpose() * res.R_target_from_src).norm();
+                if (tot_t >= eff_max_trans || std::abs(dt_w.z()) > eff_max_dz || tot_r >= rot_gate) {
+                    res.accepted = false;
+                    return;
+                }
+                // Separate world yaw vs tilt change: gravity constrains tilt tightly even on long loops.
+                const Eigen::Matrix3d R_cur_corr = Rj * res.R_target_from_src;
+                double dyaw_w = 0.0;
+                if (worldYawResidualAndJacobian(R_cur_corr, R_cur, dyaw_w)) {
+                    if (std::abs(dyaw_w) > gate.yaw_rad + 0.04) {
+                        res.accepted = false;
+                        return;
+                    }
+                    const Eigen::Matrix3d R_no_yaw = engine::expSO3(Eigen::Vector3d(0.0, 0.0, -dyaw_w)) * R_cur_corr;
+                    const double dtilt = engine::logSO3(R_cur.transpose() * R_no_yaw).norm();
+                    if (dtilt > gate.tilt_rad) {
+                        res.accepted = false;
+                        return;
+                    }
+                }
+            };
+
+            auto attemptIcpFrom = [&](const Eigen::Matrix3d& start_R, const Eigen::Vector3d& start_t,
+                                      const bool from_bev_seed = false) -> IcpResult {
                 Eigen::Matrix3d seed_R = start_R;
                 Eigen::Vector3d seed_t = start_t;
-                bool coarse_seeded = false;
-                if (coarse_submap && coarse_submap->voxelCount() >= 40) {
+                bool coarse_seeded = from_bev_seed;
+                if (!from_bev_seed && coarse_submap && coarse_submap->voxelCount() >= 40) {
                     const auto coarse = runPointToPlaneIcp(
                         *coarse_submap, lidar_kfs[cur_id].scan_imu_icp, start_R, start_t,
-                        max_trans_corr_m, rot_gate, cur_refl);
+                        eff_max_trans, rot_gate, cur_refl);
                     if (coarse.t_target_from_src.allFinite() &&
-                        (coarse.t_target_from_src - init_t).norm() < max_trans_corr_m &&
+                        (coarse.t_target_from_src - init_t).norm() < eff_max_trans &&
                         engine::logSO3(init_R.transpose() * coarse.R_target_from_src).norm() < rot_gate) {
                         seed_R = coarse.R_target_from_src;
                         seed_t = coarse.t_target_from_src;
                         coarse_seeded = true;
                     }
                 }
-                const double fine_trans_gate = coarse_seeded ? std::min(max_trans_corr_m, 4.0) : max_trans_corr_m;
+                const double fine_trans_gate = from_bev_seed
+                                                   ? 2.0
+                                                   : (can_use_bev
+                                                          ? std::min(eff_max_trans, 2.5)
+                                                          : (coarse_seeded ? std::min(eff_max_trans, 4.0) : eff_max_trans));
+                const double fine_rot_gate = from_bev_seed ? 0.12 : rot_gate;
                 auto res = runPointToPlaneIcp(
                     submap, lidar_kfs[cur_id].scan_imu_icp, seed_R, seed_t,
-                    fine_trans_gate, rot_gate, cur_refl);
-                // Enforce total displacement gate relative to original odometry init_R/init_t.
-                if (res.accepted) {
-                    const double tot_t = (res.t_target_from_src - init_t).norm();
-                    const double tot_r = engine::logSO3(init_R.transpose() * res.R_target_from_src).norm();
-                    if (tot_t >= max_trans_corr_m || tot_r >= rot_gate)
-                        res.accepted = false;
-                }
+                    fine_trans_gate, fine_rot_gate, cur_refl);
+                checkPathAndOrientationGates(res);
                 return res;
             };
 
-            auto icp = attemptIcpFrom(init_R, init_t);
+            auto icp = attemptIcpFrom(init_R, init_t, false);
 
-            // If vertical drift exceeds the coarse ICP capture radius (~3 m), retry once with a
-            // Z-centroid-aligned seed while still enforcing the strict total displacement and
-            // tight verification gates relative to original (init_R, init_t).
-            if (!icp.accepted && max_trans_corr_m > 4.0 && submap_z_cnt > 100 &&
+            // For long-range revisits, run global 4-DOF BEV vertical-structure alignment + Z-mode
+            // whenever direct tight ICP failed OR had moderate inlier ratio (< 0.75) so a flat-ground
+            // local minimum can never shadow the true vertical-structure global alignment.
+            if (can_use_bev && !tgt_pts_all.empty() && (!icp.accepted || icp.inlier_ratio < 0.75)) {
+                std::vector<Eigen::Vector3d> src_pts_local;
+                const size_t c0 = cur_id > 2 ? cur_id - 2 : 0;
+                const size_t c1 = std::min(lidar_kfs.size() - 1, cur_id + 2);
+                const Eigen::Matrix3d R_cur_T = R_cur.transpose();
+                src_pts_local.reserve(10'000);
+                for (size_t k = c0; k <= c1; ++k) {
+                    const Eigen::Matrix3d R_ck = R_cur_T * lidar_kfs[k].R_WI;
+                    const Eigen::Vector3d t_ck = R_cur_T * (lidar_kfs[k].p_WI - p_cur);
+                    for (const auto& pt : lidar_kfs[k].scan_imu_icp)
+                        src_pts_local.push_back(R_ck * pt + t_ck);
+                }
+                const auto bev_seeds =
+                    coarseAlignBev4Dof(tgt_pts_all, src_pts_local, Rj, pj, R_cur, p_cur, gate);
+                for (const auto& seed : bev_seeds) {
+                    const auto retry = attemptIcpFrom(seed.R_target_from_src, seed.t_target_from_src, true);
+                    if (retry.accepted &&
+                        (!icp.accepted || retry.inlier_ratio > icp.inlier_ratio + 1e-4 ||
+                         (std::abs(retry.inlier_ratio - icp.inlier_ratio) <= 1e-4 &&
+                          retry.median_res < icp.median_res))) {
+                        icp = retry;
+                    }
+                }
+            }
+
+            // If vertical drift still exceeds coarse capture radius, retry once with a Z-centroid
+            // seed while strictly enforcing total path-length and verification gates.
+            if (!icp.accepted && eff_max_trans > 4.0 && submap_z_cnt > 100 &&
                 !lidar_kfs[cur_id].scan_imu_icp.empty()) {
                 double src_z_sum = 0.0;
                 for (const auto& pt : lidar_kfs[cur_id].scan_imu_icp)
-                    src_z_sum += (lidar_kfs[cur_id].R_WI * pt + lidar_kfs[cur_id].p_WI).z();
+                    src_z_sum += (R_cur * pt + p_cur).z();
                 const double submap_z_mean = submap_z_sum / double(submap_z_cnt);
                 const double src_z_mean = src_z_sum / double(lidar_kfs[cur_id].scan_imu_icp.size());
-                const double dz_world = std::clamp(submap_z_mean - src_z_mean, -max_dz_m, max_dz_m);
+                const double dz_world = std::clamp(submap_z_mean - src_z_mean, -eff_max_dz, eff_max_dz);
                 if (std::abs(dz_world) > 1.2) {
                     const Eigen::Vector3d shifted_t = init_t + Rj_T * Eigen::Vector3d(0.0, 0.0, dz_world);
-                    const auto retry = attemptIcpFrom(init_R, shifted_t);
+                    const auto retry = attemptIcpFrom(init_R, shifted_t, false);
                     if (retry.accepted)
                         icp = retry;
                 }
@@ -650,9 +1268,15 @@ namespace lfs::slam::lidar {
         for (size_t i = 0; i < N; ++i)
             init_body_up[i] = R_list[i].transpose() * Eigen::Vector3d::UnitZ();
 
-        constexpr double kWGravBase = 1.0 / (0.02 * 0.02);
-        constexpr double kGravCauchy = 0.05 * 0.05;
-        const size_t grav_start = (valid_gnss_count < 3) ? 1 : 0;
+        // Honest accel-bias-limited gravity weight (sigma ~0.005 rad = 0.29 deg) when no 3D RTK
+        // sets global vertical, and softer weight when 3D RTK vertical anchors the world frame.
+        const double kWGravBase =
+            (valid_gnss_count >= 3 && any_gnss_vertical) ? (1.0 / (0.015 * 0.015)) : (1.0 / (0.005 * 0.005));
+        constexpr double kGravCauchy = 0.03 * 0.03;
+        // When no RTK gauge is active but gravity observations exist, pin only p[0] (3 DOF) and
+        // world-Z yaw of R[0] (1 DOF) so KF 0's roll/pitch can unbend freely to true gravity.
+        const bool yaw_only_gauge = (valid_gnss_count < 3) && any_gravity_obs;
+        const size_t grav_start = (valid_gnss_count < 3 && !yaw_only_gauge) ? 1 : 0;
 
         auto evalObjective = [&](const std::vector<Eigen::Matrix3d>& R_cur,
                                  const std::vector<Eigen::Vector3d>& p_cur,
@@ -661,9 +1285,14 @@ namespace lfs::slam::lidar {
                                  const double w_tilt_init) -> double {
             double cost = 0.0;
             if (valid_gnss_count < 3) {
-                const Eigen::Vector3d er0 = engine::logSO3(R0_anchor.transpose() * R_cur[0]);
                 const Eigen::Vector3d ep0 = p_cur[0] - p0_anchor;
-                cost += 0.5 * 1e9 * (er0.squaredNorm() + ep0.squaredNorm());
+                double r_yaw = 0.0;
+                if (yaw_only_gauge && worldYawResidualAndJacobian(R_cur[0], R0_anchor, r_yaw)) {
+                    cost += 0.5 * 1e9 * (r_yaw * r_yaw + ep0.squaredNorm());
+                } else {
+                    const Eigen::Vector3d er0 = engine::logSO3(R0_anchor.transpose() * R_cur[0]);
+                    cost += 0.5 * 1e9 * (er0.squaredNorm() + ep0.squaredNorm());
+                }
             } else {
                 if (!any_gravity_obs) {
                     const Eigen::Vector3d e_tilt = R_cur[0] * u0_world_up_body - Eigen::Vector3d::UnitZ();
@@ -781,16 +1410,30 @@ namespace lfs::slam::lidar {
                 };
 
                 if (valid_gnss_count < 3) {
-                    // Anchor keyframe 0 tightly when no absolute RTK position gauge is active.
-                    const Eigen::Vector3d er0 = engine::logSO3(R0_anchor.transpose() * R_list[0]);
-                    const Eigen::Matrix3d Jr0 = rightJacobianInverseSO3(er0);
-                    const Eigen::Matrix3d Hr0 = 1e9 * (Jr0.transpose() * Jr0);
-                    const Eigen::Vector3d gr0 = 1e9 * (Jr0.transpose() * er0);
-                    for (int r = 0; r < 3; ++r) {
-                        b(r) += gr0(r);
-                        for (int c = 0; c < 3; ++c)
-                            if (Hr0(r, c) != 0.0)
-                                triplets.emplace_back(r, c, Hr0(r, c));
+                    // Anchor keyframe 0 translation and either world-Z yaw only (when gravity
+                    // observations fix global roll/pitch) or full SO(3) when no gravity exists.
+                    double r_yaw = 0.0;
+                    Eigen::RowVector3d J_yaw;
+                    if (yaw_only_gauge && worldYawResidualAndJacobian(R_list[0], R0_anchor, r_yaw, &J_yaw)) {
+                        const Eigen::Matrix3d Hr0 = 1e9 * (J_yaw.transpose() * J_yaw);
+                        const Eigen::Vector3d gr0 = 1e9 * (J_yaw.transpose() * r_yaw);
+                        for (int r = 0; r < 3; ++r) {
+                            b(r) += gr0(r);
+                            for (int c = 0; c < 3; ++c)
+                                if (Hr0(r, c) != 0.0)
+                                    triplets.emplace_back(r, c, Hr0(r, c));
+                        }
+                    } else {
+                        const Eigen::Vector3d er0 = engine::logSO3(R0_anchor.transpose() * R_list[0]);
+                        const Eigen::Matrix3d Jr0 = rightJacobianInverseSO3(er0);
+                        const Eigen::Matrix3d Hr0 = 1e9 * (Jr0.transpose() * Jr0);
+                        const Eigen::Vector3d gr0 = 1e9 * (Jr0.transpose() * er0);
+                        for (int r = 0; r < 3; ++r) {
+                            b(r) += gr0(r);
+                            for (int c = 0; c < 3; ++c)
+                                if (Hr0(r, c) != 0.0)
+                                    triplets.emplace_back(r, c, Hr0(r, c));
+                        }
                     }
                     const Eigen::Vector3d ep0 = p_list[0] - p0_anchor;
                     for (int k = 0; k < 3; ++k) {
@@ -1468,9 +2111,13 @@ namespace lfs::slam::lidar {
 
             if (sm.points_kf.size() >= kMinPointsForSubmap &&
                 sm.points_even_kf.size() >= 200u && sm.points_odd_kf.size() >= 200u) {
-                // Deduplicate micro-splits of the same physical stationary pause (< 0.5 m apart).
-                if (has_emitted_ && !submaps_.empty() &&
-                    (anchor_p_WI_ - last_emitted_p_WI_).norm() < 0.50) {
+                // Deduplicate micro-splits of the same physical stationary pause (< 0.5 m and <= 10 s apart),
+                // never collapsing a grand loop revisit that returns to the starting spot minutes later.
+                const bool is_micro_split =
+                    has_emitted_ && !submaps_.empty() &&
+                    (anchor_p_WI_ - last_emitted_p_WI_).norm() < 0.50 &&
+                    sm.start_t_ns <= submaps_.back().end_t_ns + 10'000'000'000ULL;
+                if (is_micro_split) {
                     if (sm.points_kf.size() > submaps_.back().points_kf.size()) {
                         submaps_.back() = std::move(sm);
                         last_emitted_p_WI_ = anchor_p_WI_;
@@ -1512,10 +2159,13 @@ namespace lfs::slam::lidar {
             }
         });
 
+        const std::vector<double> cum_path = computeCumulativePathLengths(lidar_kfs);
         struct CandPair {
             size_t a = 0;
             size_t b = 0;
             double d_odom = 0.0;
+            double path_len_m = 0.0;
+            bool near_seq = false;
         };
         std::vector<CandPair> cands;
         for (size_t a = 0; a < S; ++a) {
@@ -1529,10 +2179,16 @@ namespace lfs::slam::lidar {
                 if (kf_a == kf_b)
                     continue;
                 const double d_odom = (lidar_kfs[kf_b].p_WI - lidar_kfs[kf_a].p_WI).norm();
-                if (d_odom < 2.0 || d_odom > 28.0)
-                    continue;
+                const double path_len_m =
+                    cum_path[std::max(kf_a, kf_b)] - cum_path[std::min(kf_a, kf_b)];
                 const bool near_seq = (b <= a + 2);
-                if (!near_seq && d_odom > 20.0)
+                const bool is_long_revisit = (path_len_m >= 25.0);
+                // Never skip a grand loop revisit whose drifted pose happens to land within 2 m!
+                if (!is_long_revisit && d_odom < 2.0)
+                    continue;
+                const LoopPathGate gate = loopGateForPathLength(path_len_m);
+                const double max_cand_dist = near_seq ? 28.0 : std::max(20.0, gate.trans_m + 5.0);
+                if (d_odom > max_cand_dist)
                     continue;
                 if (existing_loops != nullptr) {
                     bool dup = false;
@@ -1548,7 +2204,7 @@ namespace lfs::slam::lidar {
                     if (dup)
                         continue;
                 }
-                cands.push_back({a, b, d_odom});
+                cands.push_back({a, b, d_odom, path_len_m, near_seq});
             }
         }
         if (cands.empty())
@@ -1681,184 +2337,207 @@ namespace lfs::slam::lidar {
                 const Eigen::Matrix3d R_init = kf_a.R_WI.transpose() * kf_b.R_WI;
                 const Eigen::Vector3d t_init = kf_a.R_WI.transpose() * (kf_b.p_WI - kf_a.p_WI);
                 const bool both_grav = sm_a.has_gravity && sm_b.has_gravity;
+                const LoopPathGate gate = loopGateForPathLength(c.path_len_m);
+                const double max_dt_corr = std::max(gate.trans_m, c.near_seq ? (0.15 * c.d_odom) : 0.0);
+                const double max_dr_corr = std::max(0.15, gate.yaw_rad + 0.05);
 
-                Eigen::Matrix3d R_sym = R_init;
-                Eigen::Vector3d t_sym = t_init;
-                if (!runSymReg(*maps[c.a], *maps[c.b], queries[c.a], queries[c.b],
-                               sm_a.gravity_body_down, sm_b.gravity_body_down, both_grav,
-                               R_init, t_init, {true, true, true, 16, false}, R_sym, t_sym)) {
-                    continue;
-                }
+                auto tryVerifyCandidate = [&](const Eigen::Matrix3d& R_seed,
+                                              const Eigen::Vector3d& t_seed) -> std::optional<PoseGraphEdge> {
+                    Eigen::Matrix3d R_sym = R_seed;
+                    Eigen::Vector3d t_sym = t_seed;
+                    if (!runSymReg(*maps[c.a], *maps[c.b], queries[c.a], queries[c.b],
+                                   sm_a.gravity_body_down, sm_b.gravity_body_down, both_grav,
+                                   R_seed, t_seed, {true, true, true, 16, false}, R_sym, t_sym)) {
+                        return std::nullopt;
+                    }
 
-                // Displacement & rotation sanity relative to odometry (prevents false periodic/zero snaps).
-                const double max_dt_corr = std::max(1.5, 0.15 * c.d_odom);
-                const double dt_corr = (t_sym - t_init).norm();
-                const double dr_corr = engine::logSO3(R_init.transpose() * R_sym).norm();
-                if (dt_corr > max_dt_corr || dr_corr > 0.15)
-                    continue;
-                if (both_grav) {
-                    const double tilt_err = (R_sym * sm_b.gravity_body_down - sm_a.gravity_body_down).norm();
-                    if (tilt_err > 0.06)
-                        continue;
-                }
+                    // Path-length displacement & rotation sanity relative to odometry.
+                    const Eigen::Vector3d dt_j = t_sym - t_init;
+                    const Eigen::Vector3d dt_w = kf_a.R_WI * dt_j;
+                    const double dt_corr = dt_j.norm();
+                    const double dr_corr = engine::logSO3(R_init.transpose() * R_sym).norm();
+                    if (dt_corr > max_dt_corr || std::abs(dt_w.z()) > gate.z_m || dr_corr > max_dr_corr)
+                        return std::nullopt;
+                    if (both_grav) {
+                        const double tilt_err = (R_sym * sm_b.gravity_body_down - sm_a.gravity_body_down).norm();
+                        if (tilt_err > 0.06)
+                            return std::nullopt;
+                    }
 
-                // Tight bidirectional coverage (conditioned on the mutually overlapping surfel region
-                // so occluded non-overlapping walls/foliage at 15-45 m do not penalize true overlap),
-                // median residual check, and observable-mode 6x6 Hessian.
-                const Eigen::Matrix3d RT = R_sym.transpose();
-                std::vector<double> fwd_res, rev_res;
-                fwd_res.reserve(queries[c.b].size());
-                rev_res.reserve(queries[c.a].size());
-                size_t fwd_overlap = 0;
-                size_t rev_overlap = 0;
-                Eigen::Matrix<double, 6, 6> H_ver = Eigen::Matrix<double, 6, 6>::Zero();
-                for (const auto& p : queries[c.b]) {
-                    const Eigen::Vector3d pw = R_sym * p + t_sym;
-                    Eigen::Vector3d c_pln, n_pln;
-                    if (!maps[c.a]->findNearestPlane(pw, 0.40 * 0.40, c_pln, n_pln, 1))
-                        continue;
-                    ++fwd_overlap;
-                    const double ar = std::abs(n_pln.dot(pw - c_pln));
-                    if (ar <= 0.15) {
-                        fwd_res.push_back(ar);
-                        const double sig = 0.045 + 0.001 * p.norm();
-                        Eigen::Matrix<double, 6, 1> J;
-                        J.head<3>() = p.cross(RT * n_pln);
-                        J.tail<3>() = n_pln;
-                        H_ver.noalias() += (1.0 / (sig * sig)) * (J * J.transpose());
+                    // Tight bidirectional coverage, median residual check, and observable-mode 6x6 Hessian.
+                    const Eigen::Matrix3d RT = R_sym.transpose();
+                    std::vector<double> fwd_res, rev_res;
+                    fwd_res.reserve(queries[c.b].size());
+                    rev_res.reserve(queries[c.a].size());
+                    size_t fwd_overlap = 0;
+                    size_t rev_overlap = 0;
+                    Eigen::Matrix<double, 6, 6> H_ver = Eigen::Matrix<double, 6, 6>::Zero();
+                    for (const auto& p : queries[c.b]) {
+                        const Eigen::Vector3d pw = R_sym * p + t_sym;
+                        Eigen::Vector3d c_pln, n_pln;
+                        if (!maps[c.a]->findNearestPlane(pw, 0.40 * 0.40, c_pln, n_pln, 1))
+                            continue;
+                        ++fwd_overlap;
+                        const double ar = std::abs(n_pln.dot(pw - c_pln));
+                        if (ar <= 0.15) {
+                            fwd_res.push_back(ar);
+                            const double sig = 0.045 + 0.001 * p.norm();
+                            Eigen::Matrix<double, 6, 1> J;
+                            J.head<3>() = p.cross(RT * n_pln);
+                            J.tail<3>() = n_pln;
+                            H_ver.noalias() += (1.0 / (sig * sig)) * (J * J.transpose());
+                        }
+                    }
+                    for (const auto& q : queries[c.a]) {
+                        const Eigen::Vector3d u = RT * (q - t_sym);
+                        Eigen::Vector3d c_pln, n_pln;
+                        if (!maps[c.b]->findNearestPlane(u, 0.40 * 0.40, c_pln, n_pln, 1))
+                            continue;
+                        ++rev_overlap;
+                        const double ar = std::abs(n_pln.dot(u - c_pln));
+                        if (ar <= 0.15) {
+                            rev_res.push_back(ar);
+                            const double sig = 0.045 + 0.001 * q.norm();
+                            Eigen::Matrix<double, 6, 1> J;
+                            J.head<3>() = n_pln.cross(u);
+                            J.tail<3>() = -(R_sym * n_pln);
+                            H_ver.noalias() += (1.0 / (sig * sig)) * (J * J.transpose());
+                        }
+                    }
+                    const double fwd_ratio = double(fwd_res.size()) / double(queries[c.b].size());
+                    const double rev_ratio = double(rev_res.size()) / double(queries[c.a].size());
+                    const double fwd_ov_ratio = fwd_overlap > 0 ? (double(fwd_res.size()) / double(fwd_overlap)) : 0.0;
+                    const double rev_ov_ratio = rev_overlap > 0 ? (double(rev_res.size()) / double(rev_overlap)) : 0.0;
+                    if (fwd_res.size() < 350 || rev_res.size() < 350 || fwd_ratio < 0.06 || rev_ratio < 0.06 ||
+                        fwd_ov_ratio < 0.70 || rev_ov_ratio < 0.70) {
+                        return std::nullopt;
+                    }
+                    std::nth_element(fwd_res.begin(), fwd_res.begin() + fwd_res.size() / 2, fwd_res.end());
+                    std::nth_element(rev_res.begin(), rev_res.begin() + rev_res.size() / 2, rev_res.end());
+                    if (fwd_res[fwd_res.size() / 2] > 0.07 || rev_res[rev_res.size() / 2] > 0.07)
+                        return std::nullopt;
+
+                    // Independent even/odd split-scan consistency check.
+                    Eigen::Matrix3d R_even, R_odd;
+                    Eigen::Vector3d t_even, t_odd;
+                    if (!runSymReg(*maps[c.a], *maps[c.b], sm_a.points_even_kf, sm_b.points_even_kf,
+                                   sm_a.gravity_body_down, sm_b.gravity_body_down, both_grav,
+                                   R_sym, t_sym, {true, true, true, 8, true}, R_even, t_even)) {
+                        return std::nullopt;
+                    }
+                    if (!runSymReg(*maps[c.a], *maps[c.b], sm_a.points_odd_kf, sm_b.points_odd_kf,
+                                   sm_a.gravity_body_down, sm_b.gravity_body_down, both_grav,
+                                   R_sym, t_sym, {true, true, true, 8, true}, R_odd, t_odd)) {
+                        return std::nullopt;
+                    }
+                    if ((t_even - t_odd).norm() > 0.12 ||
+                        engine::logSO3(R_even.transpose() * R_odd).norm() > 0.025) {
+                        return std::nullopt;
+                    }
+
+                    // Directional one-way consistency check (catches corridor/periodic ambiguities).
+                    Eigen::Matrix3d R_fwd, R_rev;
+                    Eigen::Vector3d t_fwd, t_rev;
+                    if (!runSymReg(*maps[c.a], *maps[c.b], queries[c.a], queries[c.b],
+                                   sm_a.gravity_body_down, sm_b.gravity_body_down, both_grav,
+                                   R_sym, t_sym, {true, false, true, 6, true}, R_fwd, t_fwd)) {
+                        return std::nullopt;
+                    }
+                    if (!runSymReg(*maps[c.a], *maps[c.b], queries[c.a], queries[c.b],
+                                   sm_a.gravity_body_down, sm_b.gravity_body_down, both_grav,
+                                   R_sym, t_sym, {false, true, true, 6, true}, R_rev, t_rev)) {
+                        return std::nullopt;
+                    }
+                    if ((t_fwd - t_rev).norm() > 0.35 ||
+                        engine::logSO3(R_fwd.transpose() * R_rev).norm() > 0.04) {
+                        return std::nullopt;
+                    }
+
+                    // Construct PSD observable-mode directional 6x6 information matrix via exact Schur
+                    // factorization: unobservable corridor translation modes are cleanly projected to 0.
+                    const double total_obs = double(fwd_res.size() + rev_res.size());
+                    const double eff_scale = 0.5 * std::min(1.0, 120.0 / std::max(total_obs, 1.0));
+                    H_ver = (0.5 * eff_scale * (H_ver + H_ver.transpose())).eval();
+
+                    Eigen::Matrix3d H_RR = 0.5 * (H_ver.block<3, 3>(0, 0) + H_ver.block<3, 3>(0, 0).transpose());
+                    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_r(H_RR);
+                    if (eig_r.info() != Eigen::Success || eig_r.eigenvalues()(0) < 10.0)
+                        return std::nullopt;
+
+                    const Eigen::Matrix3d H_Rt = H_ver.block<3, 3>(0, 3);
+                    const Eigen::Matrix3d H_tR = H_Rt.transpose();
+                    const Eigen::Matrix3d H_RR_inv_Rt = H_RR.ldlt().solve(H_Rt);
+                    if (!H_RR_inv_Rt.allFinite())
+                        return std::nullopt;
+                    Eigen::Matrix3d Lambda_t = H_ver.block<3, 3>(3, 3) - H_tR * H_RR_inv_Rt;
+                    Lambda_t = 0.5 * (Lambda_t + Lambda_t.transpose());
+                    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_t(Lambda_t);
+                    if (eig_t.info() != Eigen::Success)
+                        return std::nullopt;
+                    const Eigen::Vector3d ev_t = eig_t.eigenvalues().cwiseMax(0.0);
+                    if (ev_t(2) < 50.0 || ev_t(1) < 20.0)
+                        return std::nullopt;
+
+                    constexpr double kMaxInfoR = 1.0 / (0.005 * 0.005);
+                    constexpr double kMaxInfoT = 1.0 / (0.015 * 0.015);
+                    Eigen::Vector3d ev_r_c = eig_r.eigenvalues().cwiseMax(0.0).cwiseMin(kMaxInfoR);
+                    Eigen::Vector3d ev_t_c = Eigen::Vector3d::Zero();
+                    const double t_obs_thresh = std::max(0.005 * ev_t(2), 15.0);
+                    int obs_t_modes = 0;
+                    for (int k = 0; k < 3; ++k) {
+                        if (ev_t(k) >= t_obs_thresh) {
+                            ev_t_c(k) = std::min(ev_t(k), kMaxInfoT);
+                            ++obs_t_modes;
+                        } else if (std::abs(eig_t.eigenvectors().col(k).dot(dt_j)) > 0.35) {
+                            // Reject large shift along an unobservable translation mode.
+                            return std::nullopt;
+                        }
+                    }
+                    if (obs_t_modes < 2)
+                        return std::nullopt;
+
+                    const Eigen::Matrix3d H_RR_c =
+                        eig_r.eigenvectors() * ev_r_c.asDiagonal() * eig_r.eigenvectors().transpose();
+                    const Eigen::Matrix3d Lambda_t_c =
+                        eig_t.eigenvectors() * ev_t_c.asDiagonal() * eig_t.eigenvectors().transpose();
+                    const Eigen::Matrix3d L_tr = H_RR_inv_Rt.transpose();
+
+                    Eigen::Matrix<double, 6, 6> info_clean = Eigen::Matrix<double, 6, 6>::Zero();
+                    info_clean.block<3, 3>(0, 0) = H_RR_c;
+                    info_clean.block<3, 3>(0, 3) = H_RR_c * L_tr.transpose();
+                    info_clean.block<3, 3>(3, 0) = L_tr * H_RR_c;
+                    info_clean.block<3, 3>(3, 3) = L_tr * H_RR_c * L_tr.transpose() + Lambda_t_c;
+                    info_clean = 0.5 * (info_clean + info_clean.transpose());
+                    if (!info_clean.allFinite())
+                        return std::nullopt;
+
+                    PoseGraphEdge edge;
+                    edge.from = sm_a.kf_id;
+                    edge.to = sm_b.kf_id;
+                    edge.R_from_to = R_sym;
+                    edge.t_from_to = t_sym;
+                    edge.info_r = ev_r_c.mean();
+                    edge.info_t = ev_t_c.mean();
+                    edge.info_6x6 = info_clean;
+                    edge.use_info_6x6 = true;
+                    edge.is_loop = true;
+                    return edge;
+                };
+
+                auto edge = tryVerifyCandidate(R_init, t_init);
+                if (!edge && c.path_len_m >= 60.0) {
+                    // Long-range stationary revisit exceeded local capture radius (~0.9 m): run
+                    // 4-DOF BEV vertical-structure alignment + Z-mode to seed symmetric fine ICP.
+                    const auto bev_seeds = coarseAlignBev4Dof(
+                        sm_a.points_kf, sm_b.points_kf, kf_a.R_WI, kf_a.p_WI, kf_b.R_WI, kf_b.p_WI, gate);
+                    for (const auto& seed : bev_seeds) {
+                        edge = tryVerifyCandidate(seed.R_target_from_src, seed.t_target_from_src);
+                        if (edge)
+                            break;
                     }
                 }
-                for (const auto& q : queries[c.a]) {
-                    const Eigen::Vector3d u = RT * (q - t_sym);
-                    Eigen::Vector3d c_pln, n_pln;
-                    if (!maps[c.b]->findNearestPlane(u, 0.40 * 0.40, c_pln, n_pln, 1))
-                        continue;
-                    ++rev_overlap;
-                    const double ar = std::abs(n_pln.dot(u - c_pln));
-                    if (ar <= 0.15) {
-                        rev_res.push_back(ar);
-                        const double sig = 0.045 + 0.001 * q.norm();
-                        Eigen::Matrix<double, 6, 1> J;
-                        J.head<3>() = n_pln.cross(u);
-                        J.tail<3>() = -(R_sym * n_pln);
-                        H_ver.noalias() += (1.0 / (sig * sig)) * (J * J.transpose());
-                    }
-                }
-                const double fwd_ratio = double(fwd_res.size()) / double(queries[c.b].size());
-                const double rev_ratio = double(rev_res.size()) / double(queries[c.a].size());
-                const double fwd_ov_ratio = fwd_overlap > 0 ? (double(fwd_res.size()) / double(fwd_overlap)) : 0.0;
-                const double rev_ov_ratio = rev_overlap > 0 ? (double(rev_res.size()) / double(rev_overlap)) : 0.0;
-                if (fwd_res.size() < 350 || rev_res.size() < 350 || fwd_ratio < 0.06 || rev_ratio < 0.06 ||
-                    fwd_ov_ratio < 0.70 || rev_ov_ratio < 0.70) {
-                    continue;
-                }
-                std::nth_element(fwd_res.begin(), fwd_res.begin() + fwd_res.size() / 2, fwd_res.end());
-                std::nth_element(rev_res.begin(), rev_res.begin() + rev_res.size() / 2, rev_res.end());
-                if (fwd_res[fwd_res.size() / 2] > 0.07 || rev_res[rev_res.size() / 2] > 0.07)
-                    continue;
-
-                // Independent even/odd split-scan consistency check.
-                Eigen::Matrix3d R_even, R_odd;
-                Eigen::Vector3d t_even, t_odd;
-                if (!runSymReg(*maps[c.a], *maps[c.b], sm_a.points_even_kf, sm_b.points_even_kf,
-                               sm_a.gravity_body_down, sm_b.gravity_body_down, both_grav,
-                               R_sym, t_sym, {true, true, true, 8, true}, R_even, t_even)) {
-                    continue;
-                }
-                if (!runSymReg(*maps[c.a], *maps[c.b], sm_a.points_odd_kf, sm_b.points_odd_kf,
-                               sm_a.gravity_body_down, sm_b.gravity_body_down, both_grav,
-                               R_sym, t_sym, {true, true, true, 8, true}, R_odd, t_odd)) {
-                    continue;
-                }
-                if ((t_even - t_odd).norm() > 0.12 ||
-                    engine::logSO3(R_even.transpose() * R_odd).norm() > 0.025) {
-                    continue;
-                }
-
-                // Directional one-way consistency check (catches corridor/periodic ambiguities).
-                Eigen::Matrix3d R_fwd, R_rev;
-                Eigen::Vector3d t_fwd, t_rev;
-                if (!runSymReg(*maps[c.a], *maps[c.b], queries[c.a], queries[c.b],
-                               sm_a.gravity_body_down, sm_b.gravity_body_down, both_grav,
-                               R_sym, t_sym, {true, false, true, 6, true}, R_fwd, t_fwd)) {
-                    continue;
-                }
-                if (!runSymReg(*maps[c.a], *maps[c.b], queries[c.a], queries[c.b],
-                               sm_a.gravity_body_down, sm_b.gravity_body_down, both_grav,
-                               R_sym, t_sym, {false, true, true, 6, true}, R_rev, t_rev)) {
-                    continue;
-                }
-                if ((t_fwd - t_rev).norm() > 0.35 ||
-                    engine::logSO3(R_fwd.transpose() * R_rev).norm() > 0.04) {
-                    continue;
-                }
-
-                // Construct PSD observable-mode directional 6x6 information matrix via exact Schur
-                // factorization: unobservable corridor translation modes are cleanly projected to 0.
-                const double total_obs = double(fwd_res.size() + rev_res.size());
-                const double eff_scale = 0.5 * std::min(1.0, 120.0 / std::max(total_obs, 1.0));
-                H_ver = 0.5 * eff_scale * (H_ver + H_ver.transpose());
-
-                Eigen::Matrix3d H_RR = 0.5 * (H_ver.block<3, 3>(0, 0) + H_ver.block<3, 3>(0, 0).transpose());
-                Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_r(H_RR);
-                if (eig_r.info() != Eigen::Success || eig_r.eigenvalues()(0) < 10.0)
-                    continue;
-
-                const Eigen::Matrix3d H_Rt = H_ver.block<3, 3>(0, 3);
-                const Eigen::Matrix3d H_tR = H_Rt.transpose();
-                const Eigen::Matrix3d H_RR_inv_Rt = H_RR.ldlt().solve(H_Rt);
-                if (!H_RR_inv_Rt.allFinite())
-                    continue;
-                Eigen::Matrix3d Lambda_t = H_ver.block<3, 3>(3, 3) - H_tR * H_RR_inv_Rt;
-                Lambda_t = 0.5 * (Lambda_t + Lambda_t.transpose());
-                Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_t(Lambda_t);
-                if (eig_t.info() != Eigen::Success)
-                    continue;
-                const Eigen::Vector3d ev_t = eig_t.eigenvalues().cwiseMax(0.0);
-                if (ev_t(2) < 50.0 || ev_t(1) < 20.0)
-                    continue;
-
-                constexpr double kMaxInfoR = 1.0 / (0.005 * 0.005);
-                constexpr double kMaxInfoT = 1.0 / (0.015 * 0.015);
-                Eigen::Vector3d ev_r_c = eig_r.eigenvalues().cwiseMax(0.0).cwiseMin(kMaxInfoR);
-                Eigen::Vector3d ev_t_c = Eigen::Vector3d::Zero();
-                const double t_obs_thresh = std::max(0.005 * ev_t(2), 15.0);
-                int obs_t_modes = 0;
-                for (int k = 0; k < 3; ++k) {
-                    if (ev_t(k) >= t_obs_thresh) {
-                        ev_t_c(k) = std::min(ev_t(k), kMaxInfoT);
-                        ++obs_t_modes;
-                    }
-                }
-                if (obs_t_modes < 2)
-                    continue;
-
-                const Eigen::Matrix3d H_RR_c =
-                    eig_r.eigenvectors() * ev_r_c.asDiagonal() * eig_r.eigenvectors().transpose();
-                const Eigen::Matrix3d Lambda_t_c =
-                    eig_t.eigenvectors() * ev_t_c.asDiagonal() * eig_t.eigenvectors().transpose();
-                const Eigen::Matrix3d L_tr = H_RR_inv_Rt.transpose();
-
-                Eigen::Matrix<double, 6, 6> info_clean = Eigen::Matrix<double, 6, 6>::Zero();
-                info_clean.block<3, 3>(0, 0) = H_RR_c;
-                info_clean.block<3, 3>(0, 3) = H_RR_c * L_tr.transpose();
-                info_clean.block<3, 3>(3, 0) = L_tr * H_RR_c;
-                info_clean.block<3, 3>(3, 3) = L_tr * H_RR_c * L_tr.transpose() + Lambda_t_c;
-                info_clean = 0.5 * (info_clean + info_clean.transpose());
-                if (!info_clean.allFinite())
-                    continue;
-
-                PoseGraphEdge edge;
-                edge.from = sm_a.kf_id;
-                edge.to = sm_b.kf_id;
-                edge.R_from_to = R_sym;
-                edge.t_from_to = t_sym;
-                edge.info_r = ev_r_c.mean();
-                edge.info_t = ev_t_c.mean();
-                edge.info_6x6 = info_clean;
-                edge.use_info_6x6 = true;
-                edge.is_loop = true;
-                out_edges[ci] = edge;
+                if (edge)
+                    out_edges[ci] = std::move(edge);
             }
         });
 

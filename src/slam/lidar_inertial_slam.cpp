@@ -1183,7 +1183,7 @@ namespace lfs::slam {
 
             for (size_t i = 1; i < upd.scan_imu_poses.size(); ++i)
                 continuous_poses.push_back(upd.scan_imu_poses[i]);
-            if (upd.calm_accel_count >= 5) {
+            if (upd.imu_calm_gravity && upd.calm_accel_count >= 5) {
                 const Eigen::Vector3d a_up = upd.calm_accel_body_sum.normalized();
                 if (a_up.allFinite())
                     calm_gravity_samples.push_back({scan_end_ns, a_up});
@@ -1280,7 +1280,7 @@ namespace lfs::slam {
                 kf.gravity_body_down_sum.setZero();
                 kf.gravity_obs_count = 0;
                 kf.has_gravity_obs = false;
-                if (upd.calm_accel_count >= 5 && upd.calm_accel_body_sum.norm() > 1e-3) {
+                if (upd.imu_calm_gravity && upd.calm_accel_count >= 5 && upd.calm_accel_body_sum.norm() > 1e-3) {
                     accumulateKeyframeGravity(kf, nav.R, upd.calm_accel_body_sum);
                 }
                 {
@@ -1338,13 +1338,14 @@ namespace lfs::slam {
                     upd.deskewed_imu, nav.R, nav.p, scan_end_ns,
                     upd.deskewed_reflectivity.size() == upd.deskewed_imu.size() ? &upd.deskewed_reflectivity : nullptr);
             }
-            if (upd.calm_accel_count >= 5 && !lidar_kfs.empty() && lidar_kfs.back().t_ns != scan_end_ns) {
+            if (upd.imu_calm_gravity && upd.calm_accel_count >= 5 && !lidar_kfs.empty() &&
+                lidar_kfs.back().t_ns != scan_end_ns) {
                 accumulateKeyframeGravity(lidar_kfs.back(), nav.R, upd.calm_accel_body_sum);
             }
             if (scan_reliable_for_map && !lidar_kfs.empty()) {
                 stationary_builder.feedScan(
                     scan_end_ns, upd.deskewed_imu, nav.R, nav.p, nav.static_imu_streak,
-                    upd.calm_accel_count, upd.calm_accel_body_sum, lidar_kfs.back());
+                    upd.imu_calm_gravity ? upd.calm_accel_count : 0u, upd.calm_accel_body_sum, lidar_kfs.back());
             }
 
             ++scans_processed;
@@ -1599,12 +1600,22 @@ namespace lfs::slam {
                 return false;
             };
 
-            // Evaluate every 2nd keyframe on pass 1 (and every unclosed / moved KF on subsequent
-            // zipper passes); existing_loops is passed into tryLoopClosure so a local turnaround
-            // loop never blocks discovering a distant global revisit on the same keyframe.
+            // Evaluate every 2nd keyframe on pass 1 (always including the final keyframe and every
+            // stationary dwell keyframe), and every unclosed / moved KF on subsequent zipper passes.
+            std::vector<uint8_t> cand_mask(lidar_kfs.size(), 0);
+            for (size_t cur_id = 20; cur_id < lidar_kfs.size(); cur_id += 2)
+                cand_mask[cur_id] = 1;
+            if (lidar_kfs.size() > 20)
+                cand_mask[lidar_kfs.size() - 1] = 1;
+            for (const auto& sm : stationary_builder.submaps()) {
+                if (sm.kf_id >= 20 && sm.kf_id < lidar_kfs.size())
+                    cand_mask[sm.kf_id] = 1;
+            }
             std::vector<size_t> cand_ids;
-            cand_ids.reserve(lidar_kfs.size() / 2);
-            for (size_t cur_id = 20; cur_id < lidar_kfs.size(); cur_id += 2) {
+            cand_ids.reserve(lidar_kfs.size() / 2 + 8);
+            for (size_t cur_id = 20; cur_id < lidar_kfs.size(); ++cur_id) {
+                if (!cand_mask[cur_id])
+                    continue;
                 if (hasLongRangeLoopNear(cur_id))
                     continue;
                 if (pass_idx >= 2 && prev_p && cur_id < prev_p->size()) {
@@ -1664,6 +1675,7 @@ namespace lfs::slam {
             return added;
         };
 
+        stationary_builder.flush();
         if (lidar_kfs.size() >= 25 && !stop.stop_requested()) {
             state.phase = SlamPhase::LoopClosure;
             state.state = "Loop detection";
@@ -1671,7 +1683,6 @@ namespace lfs::slam {
             publish(state);
             (void)runGlobalLoopSweep(1);
         }
-        stationary_builder.flush();
         if (stationary_builder.submaps().size() >= 2 && !stop.stop_requested()) {
             const auto stat_edges =
                 registerStationarySubmaps(lidar_kfs, stationary_builder.submaps(), &loop_pairs_found);
@@ -1700,8 +1711,13 @@ namespace lfs::slam {
             return;
         }
 
+        size_t n_grav_kfs = 0;
+        for (const auto& kf : lidar_kfs) {
+            if (kf.has_gravity_obs)
+                ++n_grav_kfs;
+        }
         bool post_loop_leveled = false;
-        if (!loop_pairs_found.empty() || !rtk_priors.empty()) {
+        if (!loop_pairs_found.empty() || !rtk_priors.empty() || (n_grav_kfs >= 2 && lidar_kfs.size() >= 3)) {
             state.phase = SlamPhase::LoopClosure;
             state.state = "Loop optimization";
             state.message = std::format("Optimizing 6-DOF pose graph ({} loop closures, {} RTK priors)",

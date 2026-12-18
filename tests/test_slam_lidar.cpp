@@ -3371,3 +3371,259 @@ TEST(GnssRtkTest, VerticalSpikeDoesNotDropNeighborsAndGeoRefCountsMatchedKeyfram
     EXPECT_EQ(geo.gnss_matched_keyframes, align.matches.size());
     EXPECT_GE(geo.gnss_matched_keyframes, 15u);
 }
+
+TEST(IeskfGravityAndDegeneracyTest, OpenParkGeometryIsNonDegenerateAndTiltedStaticDwellLocksZupt) {
+    // Build an open-park surfel map: extensive flat ground + surrounding orthogonal facades
+    // (dominant vertical Fisher eigenvalue, healthy horizontal eigenvalues > 300).
+    std::vector<Eigen::Vector3d> park;
+    for (double x = -14.0; x <= 14.0; x += 0.16)
+        for (double y = -14.0; y <= 14.0; y += 0.16)
+            park.emplace_back(x, y, -1.5);
+    for (double a = -8.0; a <= 8.0; a += 0.16) {
+        for (double z = -1.5; z <= 3.5; z += 0.16) {
+            park.emplace_back(13.0, a, z);
+            park.emplace_back(-13.0, a, z);
+            park.emplace_back(a, 13.0, z);
+            park.emplace_back(a, -13.0, z);
+        }
+    }
+    VoxelSurfelMap map(0.40, 20, 0.08, 120'000);
+    map.insert(park);
+    map.finalizePlanes();
+
+    LioParams params;
+    const uint64_t t0 = 50'000'000'000ULL;
+    std::vector<Ros1ImuSample> init_samples;
+    for (int i = 0; i < 80; ++i) {
+        Ros1ImuSample s;
+        s.timestamp_ns = t0 + uint64_t(i) * 5'000'000ULL;
+        s.accel = {0.0, 0.0, params.gravity_mag};
+        s.gyro = {0.0, 0.0, 0.0};
+        init_samples.push_back(s);
+    }
+    NavState nav;
+    const auto init = initImuFromStatic(init_samples, params, nav, false);
+    ASSERT_TRUE(init.initialized);
+    ASSERT_TRUE(init.static_verified);
+
+    // Inject a 3.0 deg pitch error (a_world_err ~= 0.51 m/s^2) and small velocity slip (0.35 m/s)
+    // while physically stationary: must NOT lock out ZUPT or falsely flag open park as degenerate.
+    const double tilt_rad = 3.0 * std::numbers::pi / 180.0;
+    nav.R = engine::expSO3(Eigen::Vector3d(0.0, tilt_rad, 0.0));
+    nav.p.setZero();
+    nav.v = Eigen::Vector3d(0.35, 0.0, 0.0);
+
+    std::deque<Ros1ImuSample> imu_q;
+    uint64_t last_end = t0 + 400'000'000ULL;
+    for (int s_idx = 0; s_idx < 8; ++s_idx) {
+        const uint64_t scan_start = last_end;
+        for (int k = 1; k <= 20; ++k) {
+            Ros1ImuSample im;
+            im.timestamp_ns = scan_start + uint64_t(k) * 5'000'000ULL;
+            im.accel = {0.0, 0.0, params.gravity_mag};
+            im.gyro = {0.0, 0.0, 0.0};
+            imu_q.push_back(im);
+        }
+        LivoxLidarScan scan;
+        scan.timebase_ns = scan_start;
+        scan.points.reserve(park.size());
+        for (size_t i = 0; i < park.size(); ++i) {
+            const Eigen::Vector3d lp = nav.R.transpose() * park[i];
+            scan.points.push_back({static_cast<uint32_t>((i * 95'000'000ULL) / park.size()),
+                                   float(lp.x()), float(lp.y()), float(lp.z()), 80u, 0u, 0u});
+        }
+        const auto upd = propagateDeskewAndUpdateIeskf(
+            scan, imu_q, last_end, init.accel_scale,
+            Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(), params, map, nav);
+        ASSERT_TRUE(upd.accepted);
+        EXPECT_FALSE(upd.degenerate_translation) << "Open park must not trigger false degeneracy (scan " << s_idx << ")";
+        EXPECT_TRUE(upd.imu_calm_gravity);
+    }
+    EXPECT_GE(nav.static_imu_streak, 5u);
+    EXPECT_LT(nav.v.norm(), 0.05);
+
+    // Walking oscillation (+/- 1.2 m/s^2) must NOT mark imu_calm_gravity true while keeping calm_accel_count.
+    nav.v = Eigen::Vector3d(0.9, 0.0, 0.0);
+    nav.static_imu_streak = 0;
+    const uint64_t walk_start = last_end;
+    for (int k = 1; k <= 20; ++k) {
+        Ros1ImuSample im;
+        im.timestamp_ns = walk_start + uint64_t(k) * 5'000'000ULL;
+        const double vib = (k % 2 == 0) ? 1.2 : -1.2;
+        im.accel = {vib, 0.0, params.gravity_mag};
+        im.gyro = {0.0, 0.0, 0.0};
+        imu_q.push_back(im);
+    }
+    LivoxLidarScan walk_scan;
+    walk_scan.timebase_ns = walk_start;
+    for (size_t i = 0; i < park.size(); ++i) {
+        walk_scan.points.push_back({static_cast<uint32_t>((i * 95'000'000ULL) / park.size()),
+                                    float(park[i].x()), float(park[i].y()), float(park[i].z()), 80u, 0u, 0u});
+    }
+    const auto walk_upd = propagateDeskewAndUpdateIeskf(
+        walk_scan, imu_q, last_end, init.accel_scale,
+        Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(), params, map, nav);
+    EXPECT_FALSE(walk_upd.imu_calm_gravity);
+    EXPECT_EQ(nav.static_imu_streak, 0u);
+}
+
+TEST(LoopClosureAndGravityTest, CoarseBevClosesLargeDriftGrandLoopAndPathGateRejectsShortSpanShift) {
+    // Build an asymmetric outdoor plaza with dense ground + L-shaped walls + 2 offset towers so
+    // both 0.25 m planar surfels (>= 4 pts/voxel) and BEV vertical structure are well-populated.
+    std::vector<Eigen::Vector3d> plaza;
+    for (double x = -14.0; x <= 14.0; x += 0.16)
+        for (double y = -14.0; y <= 14.0; y += 0.16)
+            plaza.emplace_back(x, y, -1.5);
+    auto addBox = [&](double x0, double x1, double y0, double y1, double z0, double z1, double step) {
+        for (double z = z0; z <= z1; z += step) {
+            for (double x = x0; x <= x1; x += step) {
+                plaza.emplace_back(x, y0, z);
+                plaza.emplace_back(x, y1, z);
+            }
+            for (double y = y0; y <= y1; y += step) {
+                plaza.emplace_back(x0, y, z);
+                plaza.emplace_back(x1, y, z);
+            }
+        }
+    };
+    addBox(8.0, 14.0, -9.0, 6.0, -1.5, 4.5, 0.14);
+    addBox(-13.0, -3.0, 7.0, 13.0, -1.5, 4.0, 0.14);
+    addBox(-11.0, -8.0, -11.5, -8.5, -1.5, 4.5, 0.14);
+    addBox(1.0, 3.8, 9.5, 12.5, -1.5, 4.2, 0.14);
+    const auto plaza_ds = voxelDownsample(plaza, 0.12);
+
+    // 1. Long-range grand loop (~1000 m path length) with 5.8 m XY + 1.5 m Z + 4.0 deg yaw drift.
+    constexpr size_t kN = 86;
+    const Eigen::Vector3d drift_t(4.6, -3.5, 1.5);
+    const double drift_yaw = 4.0 * std::numbers::pi / 180.0;
+    const Eigen::Matrix3d drift_R = engine::expSO3(Eigen::Vector3d(0.0, 0.0, drift_yaw));
+
+    auto buildLoopKfs = [&](const double radius_m) {
+        std::vector<LidarKeyframe> kfs(kN);
+        for (size_t i = 0; i < kN; ++i) {
+            kfs[i].id = i;
+            kfs[i].t_ns = uint64_t(i) * 1'000'000'000ULL;
+            kfs[i].end_t_ns = kfs[i].t_ns;
+            const double ang = 2.0 * std::numbers::pi * double(i) / double(kN - 1);
+            kfs[i].R_WI = Eigen::Matrix3d::Identity();
+            kfs[i].p_WI = Eigen::Vector3d(radius_m * (1.0 - std::cos(ang)), radius_m * std::sin(ang), 0.0);
+        }
+        // Populate dense plaza scans around start (0..6) at true origin.
+        for (size_t k = 0; k <= 6; ++k) {
+            kfs[k].scan_imu_icp.reserve(plaza_ds.size());
+            for (const auto& pw : plaza_ds)
+                kfs[k].scan_imu_icp.push_back(kfs[k].R_WI.transpose() * (pw - kfs[k].p_WI));
+        }
+        // Final KFs (kN-5..kN-1) physically revisit origin, but odometry drifted by (drift_R, drift_t).
+        for (size_t k = kN - 5; k < kN; ++k) {
+            const Eigen::Vector3d p_true = kfs[k].p_WI;
+            kfs[k].p_WI = p_true + drift_t;
+            kfs[k].R_WI = drift_R;
+            kfs[k].scan_imu_icp.reserve(plaza_ds.size());
+            for (const auto& pw : plaza_ds)
+                kfs[k].scan_imu_icp.push_back(pw - p_true);
+        }
+        return kfs;
+    };
+
+    const auto long_kfs = buildLoopKfs(160.0); // path length ~= 2*pi*160 ~= 1005 m
+    IcpResult icp_long;
+    bool had_cand = false;
+    const auto long_edge = tryLoopClosure(long_kfs, kN - 1, 20, 20.0, &icp_long, &had_cand, 15.0, 12.0);
+    ASSERT_TRUE(had_cand);
+    ASSERT_TRUE(long_edge.has_value()) << "BEV coarse-to-fine must close 6 m / 4 deg grand loop";
+    EXPECT_TRUE(icp_long.accepted);
+    EXPECT_LE(long_edge->from, 6u);
+    EXPECT_EQ(long_edge->to, kN - 1);
+    const Eigen::Vector3d est_p = long_kfs[long_edge->from].R_WI * long_edge->t_from_to + long_kfs[long_edge->from].p_WI;
+    const Eigen::Matrix3d est_R = long_kfs[long_edge->from].R_WI * long_edge->R_from_to;
+    EXPECT_LT(est_p.norm(), 0.08);
+    EXPECT_LT(engine::logSO3(est_R).norm(), 0.015);
+
+    // 2. Short-span trajectory (~45 m path length) with the same 6 m shift MUST be rejected by path gate.
+    const auto short_kfs = buildLoopKfs(7.0); // path length ~= 44 m -> gate ~= 1.33 m
+    IcpResult icp_short;
+    const auto short_edge = tryLoopClosure(short_kfs, kN - 1, 20, 20.0, &icp_short, nullptr, 15.0, 12.0);
+    EXPECT_FALSE(short_edge.has_value()) << "Short-span path gate must reject 6 m shift";
+
+    // 3. Stationary submap grand return: both 6 m drift AND < 1 m drift (d_odom < 2.0) must register!
+    auto makeStationaryPair = [&](const std::vector<LidarKeyframe>& kfs_in) {
+        StationarySubmapBuilder b;
+        const Eigen::Vector3d calm_up(0.0, 0.0, 9.80665 * 10.0);
+        for (int i = 0; i < 20; ++i) {
+            b.feedScan(kfs_in.front().t_ns + uint64_t(i) * 100'000'000ULL, plaza,
+                       kfs_in.front().R_WI, kfs_in.front().p_WI, static_cast<uint32_t>(i + 1),
+                       10, calm_up, kfs_in.front());
+        }
+        b.feedScan(kfs_in[1].t_ns, plaza, kfs_in[1].R_WI, kfs_in[1].p_WI, 0, 0, Eigen::Vector3d::Zero(), kfs_in[1]);
+        for (int i = 0; i < 20; ++i) {
+            b.feedScan(kfs_in.back().t_ns + uint64_t(i) * 100'000'000ULL, plaza,
+                       kfs_in.back().R_WI, kfs_in.back().p_WI, static_cast<uint32_t>(i + 1),
+                       10, calm_up, kfs_in.back());
+        }
+        b.flush();
+        return b.submaps();
+    };
+    const auto sm_far = makeStationaryPair(long_kfs);
+    ASSERT_EQ(sm_far.size(), 2u);
+    const auto stat_far = registerStationarySubmaps(long_kfs, sm_far);
+    ASSERT_EQ(stat_far.size(), 1u) << "Stationary submap BEV must close 6 m grand revisit";
+    EXPECT_LT(stat_far.front().t_from_to.norm(), 0.08);
+    EXPECT_LT(engine::logSO3(stat_far.front().R_from_to).norm(), 0.015);
+
+    auto close_return_kfs = long_kfs;
+    close_return_kfs.back().p_WI = Eigen::Vector3d(0.35, -0.25, 0.10);
+    close_return_kfs.back().R_WI = Eigen::Matrix3d::Identity();
+    const auto sm_close = makeStationaryPair(close_return_kfs);
+    ASSERT_EQ(sm_close.size(), 2u);
+    const auto stat_close = registerStationarySubmaps(close_return_kfs, sm_close);
+    ASSERT_EQ(stat_close.size(), 1u) << "Grand return with d_odom < 2.0 m must never be skipped";
+    EXPECT_LT(stat_close.front().t_from_to.norm(), 0.06);
+}
+
+TEST(LoopClosureAndGravityTest, YawOnlyGaugeUnbendsTiltedKeyframeZeroWhilePreservingYawAndOrigin) {
+    // 60-KF straight 120 m trajectory whose initial pose R[0] is tilted by 2.5 deg in pitch/roll
+    // (creating a 5.2 m Z ramp), with true calm gravity observations on all keyframes and NO RTK.
+    constexpr size_t kN = 60;
+    const double init_yaw = 37.0 * std::numbers::pi / 180.0;
+    const Eigen::Matrix3d R_yaw = engine::expSO3(Eigen::Vector3d(0.0, 0.0, init_yaw));
+    const Eigen::Matrix3d R_tilt = engine::expSO3(Eigen::Vector3d(0.025, -0.036, 0.0)); // ~2.5 deg
+    const Eigen::Matrix3d R0_tilted = R_tilt * R_yaw;
+    const Eigen::Vector3d p0_orig(3.0, -2.0, 1.0);
+
+    std::vector<LidarKeyframe> kfs(kN);
+    std::vector<Eigen::Matrix3d> R_opt(kN);
+    std::vector<Eigen::Vector3d> p_opt(kN);
+    std::vector<Eigen::Vector3d> grav_b(kN);
+    std::vector<uint8_t> has_grav(kN, 1u);
+    for (size_t i = 0; i < kN; ++i) {
+        kfs[i].id = i;
+        kfs[i].t_ns = uint64_t(i) * 1'000'000'000ULL;
+        kfs[i].R_WI = R0_tilted;
+        kfs[i].p_WI = p0_orig + R0_tilted * Eigen::Vector3d(2.0 * double(i), 0.0, 0.0);
+        R_opt[i] = kfs[i].R_WI;
+        p_opt[i] = kfs[i].p_WI;
+        // True body-frame gravity down for the level trajectory (R_true = R_yaw):
+        grav_b[i] = R_yaw.transpose() * Eigen::Vector3d(0.0, 0.0, -1.0);
+    }
+    ASSERT_GT(std::abs(p_opt.back().z() - p_opt.front().z()), 4.0);
+
+    std::vector<PoseGraphEdge> edges;
+    for (size_t i = 1; i < kN; ++i)
+        edges.push_back(makeOdometryEdge(kfs[i - 1], kfs[i]));
+
+    optimizePoseGraph(R_opt, p_opt, edges, grav_b, &has_grav, nullptr, false);
+
+    // Origin p[0] and world-Z yaw of R[0] remain tightly anchored.
+    EXPECT_LT((p_opt[0] - p0_orig).norm(), 1e-4);
+    const Eigen::Matrix3d E0 = R_opt[0] * R0_tilted.transpose();
+    const double yaw_shift = std::atan2(E0(1, 0) - E0(0, 1), E0(0, 0) + E0(1, 1));
+    EXPECT_LT(std::abs(yaw_shift), 1e-3);
+
+    // KF 0 and all subsequent keyframes must unbend to true level Z-up!
+    for (size_t i = 0; i < kN; ++i) {
+        const Eigen::Vector3d g_err = R_opt[i] * grav_b[i] - Eigen::Vector3d(0.0, 0.0, -1.0);
+        EXPECT_LT(g_err.norm(), 0.003) << "KF " << i << " did not unbend to gravity";
+    }
+    EXPECT_LT(std::abs(p_opt.back().z() - p_opt.front().z()), 0.25);
+}
