@@ -249,6 +249,37 @@ namespace lfs::slam {
                 cap.R_imu_lidar = readMat3(xform.at("rotation"));
                 cap.t_imu_lidar = readVec3(xform.at("position"));
             }
+            if (imu0.contains("gnss_to_imu_transform") && imu0.at("gnss_to_imu_transform").is_object() &&
+                imu0.at("gnss_to_imu_transform").contains("position")) {
+                cap.t_imu_gnss = readVec3(imu0.at("gnss_to_imu_transform").at("position"));
+                cap.has_gnss_lever_arm = true;
+            }
+        }
+        if (!cap.has_gnss_lever_arm) {
+            for (const char* key : {"gnss", "rtk"}) {
+                if (!cj.contains(key) || !cj.at(key).is_object())
+                    continue;
+                const auto& gj = cj.at(key);
+                if (gj.contains("lever_arm_imu") && gj.at("lever_arm_imu").is_array() &&
+                    gj.at("lever_arm_imu").size() == 3) {
+                    cap.t_imu_gnss = readVec3(gj.at("lever_arm_imu"));
+                    cap.has_gnss_lever_arm = true;
+                    break;
+                }
+                if (gj.contains("transform_from_imu") && gj.at("transform_from_imu").is_object() &&
+                    gj.at("transform_from_imu").contains("position")) {
+                    cap.t_imu_gnss = readVec3(gj.at("transform_from_imu").at("position"));
+                    cap.has_gnss_lever_arm = true;
+                    break;
+                }
+                if (gj.contains("transform_from_lidar") && gj.at("transform_from_lidar").is_object() &&
+                    gj.at("transform_from_lidar").contains("position")) {
+                    const Eigen::Vector3d t_lidar_gnss = readVec3(gj.at("transform_from_lidar").at("position"));
+                    cap.t_imu_gnss = cap.R_imu_lidar * t_lidar_gnss + cap.t_imu_lidar;
+                    cap.has_gnss_lever_arm = true;
+                    break;
+                }
+            }
         }
 
         const Eigen::Matrix3d R_lidar_imu = cap.R_imu_lidar.transpose();

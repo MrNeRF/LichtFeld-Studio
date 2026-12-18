@@ -55,8 +55,8 @@ namespace lfs::slam::rig {
                 return;
             }
             const size_t n = points_.size();
-            positions = core::Tensor::empty({n, 3}, core::Device::CPU);
-            colors = core::Tensor::empty({n, 3}, core::Device::CPU);
+            positions = core::Tensor::empty_unpinned({n, 3});
+            colors = core::Tensor::empty_unpinned({n, 3});
             assert(positions.ndim() == 2 && positions.shape()[1] == 3);
             assert(colors.shape() == positions.shape());
             auto* xyz = positions.ptr<float>();
@@ -65,15 +65,15 @@ namespace lfs::slam::rig {
             int32_t* tracks = nullptr;
             float* par = nullptr;
             if (normals) {
-                *normals = core::Tensor::empty({n, 3}, core::Device::CPU);
+                *normals = core::Tensor::empty_unpinned({n, 3});
                 nrm = normals->ptr<float>();
             }
             if (track_lengths) {
-                *track_lengths = core::Tensor::empty({n}, core::Device::CPU, core::DataType::Int32);
+                *track_lengths = core::Tensor::empty_unpinned({n}, core::DataType::Int32);
                 tracks = track_lengths->ptr<int32_t>();
             }
             if (parallax_deg) {
-                *parallax_deg = core::Tensor::empty({n}, core::Device::CPU);
+                *parallax_deg = core::Tensor::empty_unpinned({n});
                 par = parallax_deg->ptr<float>();
             }
             for (size_t i = 0; i < n; ++i) {

@@ -60,6 +60,10 @@ namespace lfs::slam {
         Eigen::Matrix3d R_imu_lidar = Eigen::Matrix3d::Identity();
         Eigen::Vector3d t_imu_lidar = Eigen::Vector3d::Zero();
 
+        // Optional GNSS antenna phase-center lever arm expressed in IMU body frame.
+        Eigen::Vector3d t_imu_gnss = Eigen::Vector3d::Zero();
+        bool has_gnss_lever_arm = false;
+
         std::vector<TersusCameraCalibration> cameras; // Ordered [left, right]
         std::string imu_topic = "/livox/imu";
         std::string lidar_topic = "/livox/lidar";

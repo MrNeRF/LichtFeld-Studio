@@ -185,9 +185,13 @@ namespace lfs::slam {
         if (!raw)
             throw std::bad_alloc();
         raw->interrupt_callback = {[](void* opaque) { return int(static_cast<ReadBudget*>(opaque)->interrupted()); }, &budget};
-        if (avformat_open_input(&raw, core::path_to_utf8(video).c_str(), nullptr, nullptr) < 0) {
+        const int open_err = avformat_open_input(&raw, core::path_to_utf8(video).c_str(), nullptr, nullptr);
+        if (open_err < 0) {
             avformat_free_context(raw);
-            throw std::runtime_error("Cannot open recording metadata");
+            char err_buf[AV_ERROR_MAX_STRING_SIZE] = {};
+            av_strerror(open_err, err_buf, sizeof(err_buf));
+            throw std::runtime_error(std::string("Cannot open video container (") + err_buf +
+                                     "): file may be corrupt, truncated, or unsupported");
         }
         const auto close = [](AVFormatContext* context) { avformat_close_input(&context); };
         std::unique_ptr<AVFormatContext, decltype(close)> context(raw, close);

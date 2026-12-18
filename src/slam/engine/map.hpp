@@ -166,6 +166,11 @@ namespace lfs::slam::engine {
         std::vector<float> canonical_depth;
         double inference_fx = 0.0, inference_fy = 0.0;
         double inference_metric_factor = 1.0;
+        // Cached GPS ENU position for the last queried clip time offset (guarded by SlamMap::mutex).
+        mutable bool cached_gps_enu_valid = false;
+        mutable bool cached_gps_enu_has_value = false;
+        mutable double cached_gps_enu_dt = std::numeric_limits<double>::quiet_NaN();
+        mutable Eigen::Vector3d cached_gps_enu = Eigen::Vector3d::Zero();
         // Independent unit conversion set by metric initialization and Sim(3)
         // gauge changes. Zero means the component has no metric observation.
         double map_units_per_meter = 0.0;
@@ -362,6 +367,7 @@ namespace lfs::slam::engine {
         struct TrajectoryRefineStats {
             size_t total_non_kf = 0;
             size_t refined = 0;
+            size_t bridged = 0;
             size_t fallback = 0;
             double median_err_before_px = 0.0;
             double median_err_after_px = 0.0;
@@ -369,6 +375,10 @@ namespace lfs::slam::engine {
         TrajectoryRefineStats refineTrajectoryAgainstMap(const CameraModel& camera);
         [[nodiscard]] SE3 resolvePose(const TrackedPoseRecord& rec) const;
         [[nodiscard]] std::vector<SE3> resolveTrajectoryPoses() const;
+        // Resolves trajectory poses for all indices >= start_idx (bit-identical to
+        // resolveTrajectoryPoses()[i] for i >= start_idx) by walking back only to the
+        // preceding surviving keyframe so incremental map snapshots stay O(N_dirty).
+        [[nodiscard]] std::vector<SE3> resolveTrajectoryPosesFrom(size_t start_idx, size_t& out_base_idx) const;
 
         struct MemoryStats {
             size_t total_keyframes = 0;

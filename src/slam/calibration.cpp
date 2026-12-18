@@ -135,10 +135,23 @@ namespace lfs::slam {
             c.cx = json.at("cx").get<double>();
             c.cy = json.at("cy").get<double>();
             if (c.model == Calibration::Model::Fisheye) {
-                const auto coefficients = json.at("distortion_coefficients_k1_k2_k3_k4").get<std::vector<double>>();
-                if (coefficients.size() != 4)
-                    throw std::runtime_error("Fisheye calibration requires four coefficients");
-                std::copy(coefficients.begin(), coefficients.end(), c.k.begin());
+                if (json.contains("distortion_coefficients_k1_k2_k3_k4")) {
+                    const auto coefficients = json.at("distortion_coefficients_k1_k2_k3_k4").get<std::vector<double>>();
+                    if (coefficients.size() != 4)
+                        throw std::runtime_error("Fisheye calibration requires four coefficients");
+                    std::copy(coefficients.begin(), coefficients.end(), c.k.begin());
+                } else if (json.contains("distortion_coeffs")) {
+                    const auto coefficients = json.at("distortion_coeffs").get<std::vector<double>>();
+                    if (coefficients.size() != 4)
+                        throw std::runtime_error("Fisheye calibration requires four coefficients");
+                    std::copy(coefficients.begin(), coefficients.end(), c.k.begin());
+                } else if (json.contains("k1") || json.contains("k2") || json.contains("k3") || json.contains("k4")) {
+                    for (size_t i = 0; i < 4; ++i)
+                        c.k[i] = json.value("k" + std::to_string(i + 1), 0.0);
+                } else {
+                    throw std::runtime_error(
+                        "Fisheye calibration requires distortion_coefficients_k1_k2_k3_k4, distortion_coeffs, or k1..k4");
+                }
             } else if (c.model == Calibration::Model::RadialTangential) {
                 for (size_t i = 0; i < 3; ++i)
                     c.k[i] = json.value("k" + std::to_string(i + 1), 0.0);

@@ -1340,12 +1340,17 @@ namespace lfs::slam::engine {
             (!use_dense && n_var > 0)
                 ? (2.0 * double(block_keys.size())) / (double(n_var) * double(n_var))
                 : 0.0;
+        const bool tight_live_budget = options.budget_seconds > 0.0 && options.budget_seconds <= 5.0;
         const bool use_blocked_dense_llt =
             !use_dense &&
+            (!tight_live_budget || n_var <= 450) &&
             ((n_var <= 1600 && block_density >= 0.12) ||
              (n_var <= 1200 && block_density >= 0.08) ||
              (n_var <= 650 && block_keys.size() >= 6000));
         const bool use_pcg = !use_dense && !use_blocked_dense_llt && n_var > 120;
+        const bool dense_large_schur = use_pcg && n_var > 800 && block_density >= 0.08;
+        const bool pcg_first_live = use_pcg && ((tight_live_budget && n_var > 400) || dense_large_schur);
+        const bool pcg_only_live = (use_pcg && tight_live_budget && n_var > 400 && block_density >= 0.08) || dense_large_schur;
         Eigen::MatrixXd S_dense_blocked;
         if (use_blocked_dense_llt)
             S_dense_blocked.resize(cam_dim, cam_dim);
@@ -1387,7 +1392,8 @@ namespace lfs::slam::engine {
                 // across long weakly-coupled loops always converge, while intermediate steps
                 // run fast TBB-parallel 6x6 Block-Jacobi PCG.
                 const int exact_period = has_inertial_chain ? 4 : 8;
-                bool iter_use_pcg = use_pcg && !force_exact_next && (iter % exact_period != 0);
+                bool iter_use_pcg =
+                    use_pcg && !force_exact_next && (pcg_first_live || (iter % exact_period != 0));
                 force_exact_next = false;
                 const auto ta0 = std::chrono::steady_clock::now();
                 for (int vc = 0; vc < n_var; ++vc) {
@@ -2237,6 +2243,8 @@ namespace lfs::slam::engine {
                                         reject_indefinite = true;
                                     } else {
                                         for (int cg = 0; cg < max_pcg; ++cg) {
+                                            if ((cg & 15) == 15 && over_budget())
+                                                break;
                                             spmv(pcg_p, pcg_pi, pcg_Ap, pcg_Api);
                                             const double pAp =
                                                 pcg_p.dot(pcg_Ap) + (opt_mono ? pcg_pi.dot(pcg_Api) : 0.0);
@@ -2292,9 +2300,25 @@ namespace lfs::slam::engine {
                         }
 
                         if (reject_indefinite) {
+                            if (pcg_only_live) {
+                                t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
+                                reject_trial();
+                                continue;
+                            }
                             // If PCG hit an indefinite/poorly preconditioned direction, retry exact LDLT at same lambda.
                             iter_use_pcg = false;
                             reject_indefinite = false;
+                        }
+
+                        if (!solved && over_budget()) {
+                            t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
+                            break;
+                        }
+
+                        if (!solved && pcg_only_live) {
+                            t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
+                            reject_trial();
+                            continue;
                         }
 
                         if (!solved) {
@@ -2559,7 +2583,7 @@ namespace lfs::slam::engine {
                         }
                         if (small_gain_streak >= 3 ||
                             (rel_gain < 1e-6 && delta_c.norm() < 1e-5 && delta_i.norm() < 1e-5)) {
-                            if (iter_use_pcg && iter + 1 < max_iters) {
+                            if (iter_use_pcg && !pcg_only_live && iter + 1 < max_iters) {
                                 // Confirm convergence with one exact LDLT solve before terminating,
                                 // ensuring no low-frequency global scale mode remains stalled in PCG.
                                 force_exact_next = true;
@@ -2570,7 +2594,7 @@ namespace lfs::slam::engine {
                         }
                         break;
                     }
-                    if (trial_used_pcg) {
+                    if (trial_used_pcg && !pcg_only_live) {
                         // Inexact PCG step did not decrease cost; retry exact LDLT at the same lambda before damping.
                         iter_use_pcg = false;
                         continue;

@@ -5031,6 +5031,46 @@ TEST(MultiCameraRig, CalibrationJsonAcceptsModelAliasAlongsideProjectionModel) {
     EXPECT_DOUBLE_EQ(single_cal.k[0], -0.08);
     EXPECT_DOUBLE_EQ(single_cal.k[1], 0.015);
 
+    // Single-camera OPENCV_FISHEYE loadCalibration also accepts scalar k1..k4 keys.
+    const auto single_fisheye_json = tmp / "single_fisheye_scalar.json";
+    {
+        std::ofstream out(lfs::core::native_fs::native_path(single_fisheye_json));
+        out << R"({"projection_model": "OPENCV_FISHEYE", "width": 1280, "height": 720,
+                   "fx": 420, "fy": 420, "cx": 640, "cy": 360,
+                   "k1": -0.04, "k2": 0.012, "k3": -0.002, "k4": 0.0003})";
+    }
+    const auto fisheye_cal = loadCalibration({}, single_fisheye_json, 1280, 720, CameraVendor::Auto, stop.get_token());
+    EXPECT_EQ(fisheye_cal.model, Calibration::Model::Fisheye);
+    EXPECT_DOUBLE_EQ(fisheye_cal.k[0], -0.04);
+    EXPECT_DOUBLE_EQ(fisheye_cal.k[1], 0.012);
+    EXPECT_DOUBLE_EQ(fisheye_cal.k[2], -0.002);
+    EXPECT_DOUBLE_EQ(fisheye_cal.k[3], 0.0003);
+
+    // Single-camera OPENCV_FISHEYE accepts distortion_coeffs alias and rejects missing distortion keys.
+    const auto single_fisheye_alias = tmp / "single_fisheye_coeffs_alias.json";
+    {
+        std::ofstream out(lfs::core::native_fs::native_path(single_fisheye_alias));
+        out << R"({"projection_model": "OPENCV_FISHEYE", "width": 1280, "height": 720,
+                   "fx": 420, "fy": 420, "cx": 640, "cy": 360,
+                   "distortion_coeffs": [-0.04, 0.012, -0.002, 0.0003]})";
+    }
+    const auto alias_cal = loadCalibration({}, single_fisheye_alias, 1280, 720, CameraVendor::Auto, stop.get_token());
+    EXPECT_EQ(alias_cal.model, Calibration::Model::Fisheye);
+    EXPECT_DOUBLE_EQ(alias_cal.k[0], -0.04);
+    EXPECT_DOUBLE_EQ(alias_cal.k[1], 0.012);
+    EXPECT_DOUBLE_EQ(alias_cal.k[2], -0.002);
+    EXPECT_DOUBLE_EQ(alias_cal.k[3], 0.0003);
+
+    const auto single_fisheye_missing = tmp / "single_fisheye_missing_dist.json";
+    {
+        std::ofstream out(lfs::core::native_fs::native_path(single_fisheye_missing));
+        out << R"({"projection_model": "OPENCV_FISHEYE", "width": 1280, "height": 720,
+                   "fx": 420, "fy": 420, "cx": 640, "cy": 360})";
+    }
+    EXPECT_THROW(
+        (void)loadCalibration({}, single_fisheye_missing, 1280, 720, CameraVendor::Auto, stop.get_token()),
+        std::runtime_error);
+
     std::error_code ec;
     lfs::core::native_fs::remove_all(tmp, ec);
 }
@@ -5891,6 +5931,62 @@ TEST(SlamTrajectoryRefine, RecoversPoseAfterFocalChangeFollowsReplacementsReject
         EXPECT_LT(logSE3(map.resolvePose(map.trajectory[i]) * after[i].inverse()).norm(), 1e-12)
             << "Resolver drift at trajectory index " << i;
     }
+}
+
+TEST(NativeSlamEngine, ResolveTrajectoryPosesFromMatchesFullResolution) {
+    SlamMap map;
+    auto make_kf = [&](uint32_t frame_id, double ts, const SE3& online_pose, const SE3& opt_pose) {
+        auto kf = std::make_shared<Keyframe>();
+        kf->frame_id = frame_id;
+        kf->timestamp = ts;
+        kf->pose_cw = online_pose;
+        auto added = map.addKeyframe(kf);
+        map.recordTrackedPose(frame_id, ts, added->id, online_pose, false);
+        added->pose_cw = opt_pose;
+        return added;
+    };
+
+    const SE3 T0{};
+    const SE3 T0_opt(expSO3(Eigen::Vector3d(0.01, -0.02, 0.01)), Eigen::Vector3d(0.05, -0.03, 0.02));
+    auto k0 = make_kf(0, 0.0, T0, T0_opt);
+    // Mid-interval non-KF frames between k0 and k1
+    map.recordTrackedPose(1, 0.1, k0->id, SE3(expSO3(Eigen::Vector3d(0.0, 0.01, 0.0)), Eigen::Vector3d(0.2, 0.0, 0.0)), false);
+    map.recordTrackedPose(2, 0.2, k0->id, SE3(expSO3(Eigen::Vector3d(0.0, 0.02, 0.0)), Eigen::Vector3d(0.4, 0.0, 0.0)), false);
+
+    // An erased keyframe in the middle of the interval
+    auto k_erased = make_kf(3, 0.3, SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(0.6, 0.0, 0.0)),
+                            SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(0.6, 0.0, 0.0)));
+    k_erased->erased = true;
+    map.recordTrackedPose(4, 0.4, k0->id, SE3(expSO3(Eigen::Vector3d(0.0, 0.04, 0.0)), Eigen::Vector3d(0.8, 0.0, 0.0)), false);
+
+    const SE3 T1(expSO3(Eigen::Vector3d(0.0, 0.05, 0.0)), Eigen::Vector3d(1.0, 0.0, 0.0));
+    const SE3 T1_opt(expSO3(Eigen::Vector3d(0.02, 0.04, -0.01)), Eigen::Vector3d(1.15, 0.08, -0.04));
+    auto k1 = make_kf(5, 0.5, T1, T1_opt);
+
+    // Segment break followed by another interval and trailing non-KF frame
+    map.recordTrackedPose(6, 0.6, k1->id, SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(1.3, 0.1, 0.0)), true);
+    const SE3 T2(Eigen::Matrix3d::Identity(), Eigen::Vector3d(1.6, 0.2, 0.0));
+    const SE3 T2_opt(expSO3(Eigen::Vector3d(-0.01, 0.02, 0.01)), Eigen::Vector3d(1.75, 0.25, 0.05));
+    auto k2 = make_kf(7, 0.7, T2, T2_opt);
+    map.recordTrackedPose(8, 0.8, k2->id, SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(1.9, 0.3, 0.0)), false);
+
+    const auto full = map.resolveTrajectoryPoses();
+    ASSERT_EQ(full.size(), map.trajectory.size());
+    for (size_t start = 0; start < map.trajectory.size(); ++start) {
+        size_t base = 9999;
+        const auto partial = map.resolveTrajectoryPosesFrom(start, base);
+        ASSERT_LE(base, start);
+        ASSERT_EQ(partial.size(), map.trajectory.size() - base);
+        for (size_t i = start; i < map.trajectory.size(); ++i) {
+            EXPECT_LT(logSE3(partial[i - base] * full[i].inverse()).norm(), 1e-12)
+                << "Mismatch at start=" << start << " idx=" << i << " base=" << base;
+        }
+    }
+    size_t oob_base = 0;
+    EXPECT_TRUE(map.resolveTrajectoryPosesFrom(map.trajectory.size(), oob_base).empty());
+    EXPECT_EQ(oob_base, map.trajectory.size());
+    EXPECT_TRUE(map.resolveTrajectoryPosesFrom(map.trajectory.size() + 5, oob_base).empty());
+    EXPECT_EQ(oob_base, map.trajectory.size());
 }
 
 TEST(NativeSlamEngine, MetricMapLoopClosesNarrowConeWithSE3) {
@@ -12500,4 +12596,331 @@ TEST(GpmfTelemetry, IntegrateRotationRoundTripAndCaptureMotionQualification) {
         bad_motion.observe(fm, R.transpose(), true);
     }
     EXPECT_FALSE(bad_motion.diagnostics().value("rotation_qualified", false));
+}
+
+TEST(SlamMapRefinement, BracketSeededPnpAndFallbackBridgingEliminateNonKfSpikes) {
+    Calibration cal;
+    cal.model = Calibration::Model::Pinhole;
+    cal.width = 640;
+    cal.height = 480;
+    cal.fx = 500.0;
+    cal.fy = 500.0;
+    cal.cx = 320.0;
+    cal.cy = 240.0;
+    cal.source = "synthetic_calibrated";
+    const CameraModel cam = CameraModel::fromMono(cal);
+
+    SlamMap map;
+    auto pose_at = [](double t) {
+        const Eigen::Vector3d c(1.0 * t, 0.0, 0.0);
+        return SE3(Eigen::Matrix3d::Identity(), -c);
+    };
+
+    // Populate a rich 3D point cloud visible across x in [0, 1].
+    std::mt19937 rng(778899);
+    std::uniform_real_distribution<double> ux(-1.5, 2.5);
+    std::uniform_real_distribution<double> uy(-1.2, 1.2);
+    std::uniform_real_distribution<double> uz(2.5, 6.0);
+    std::vector<std::shared_ptr<Landmark>> lms;
+    for (int i = 0; i < 60; ++i) {
+        auto lm = std::make_shared<Landmark>();
+        lm->id = uint32_t(i + 1);
+        lm->position = Eigen::Vector3d(ux(rng), uy(rng), uz(rng));
+        map.landmarks[lm->id] = lm;
+        lms.push_back(lm);
+    }
+
+    auto make_kf = [&](uint32_t id, uint64_t fid, double t) {
+        auto kf = std::make_shared<Keyframe>();
+        kf->id = id;
+        kf->clip_id = 0;
+        kf->frame_id = fid;
+        kf->timestamp = t;
+        kf->pose_cw = pose_at(t);
+        map.keyframes[id] = kf;
+        map.keyframe_order.push_back(id);
+        return kf;
+    };
+    const auto kf1 = make_kf(1, 0, 0.0);
+    const auto kf2 = make_kf(2, 4, 0.40);
+
+    auto make_anchors = [&](const SE3& true_pose, size_t max_count) {
+        std::vector<TrackedPoseAnchor> out;
+        for (const auto& lm : lms) {
+            if (out.size() >= max_count)
+                break;
+            Eigen::Vector2d uv;
+            if (cam.projectRig(0, true_pose * lm->position, uv, true)) {
+                out.push_back({lm->id, float(uv.x()), float(uv.y()), 1.0f, 0});
+            }
+        }
+        return out;
+    };
+
+    // Frame 0: KF 1 at t=0.0
+    {
+        TrackedPoseRecord r;
+        r.frame_id = 0;
+        r.timestamp = 0.0;
+        r.ref_kf_id = kf1->id;
+        r.cached_pose_cw = kf1->pose_cw;
+        r.pose_epoch = 0;
+        map.trajectory.push_back(r);
+    }
+    // Frame 1: Non-KF at t=0.10 with 16 anchors (< 24 old cutoff) and 0.15m corrupted init pose.
+    {
+        const SE3 gt = pose_at(0.10);
+        const SE3 bad(gt.R, -(gt.center() + Eigen::Vector3d(0.0, 0.15, 0.0)));
+        TrackedPoseRecord r;
+        r.frame_id = 1;
+        r.timestamp = 0.10;
+        r.ref_kf_id = kf1->id;
+        r.rel_pose_from_ref = bad * kf1->pose_cw.inverse();
+        r.cached_pose_cw = bad;
+        r.pose_epoch = 1; // Deliberately skip resolveTrajectoryPoses smoothing to simulate stale fallback.
+        r.anchors = make_anchors(gt, 16);
+        ASSERT_GE(r.anchors.size(), 14u);
+        map.trajectory.push_back(r);
+    }
+    // Frame 2: Non-KF at t=0.20 with 36 anchors and 1.5m stale pre-loop-closure spike pose.
+    {
+        const SE3 gt = pose_at(0.20);
+        const SE3 bad(gt.R, -(gt.center() + Eigen::Vector3d(0.0, 1.50, -0.50)));
+        TrackedPoseRecord r;
+        r.frame_id = 2;
+        r.timestamp = 0.20;
+        r.ref_kf_id = kf1->id;
+        r.rel_pose_from_ref = bad * kf1->pose_cw.inverse();
+        r.cached_pose_cw = bad;
+        r.pose_epoch = 1;
+        r.anchors = make_anchors(gt, 36);
+        ASSERT_GE(r.anchors.size(), 28u);
+        map.trajectory.push_back(r);
+    }
+    // Frame 3: Non-KF at t=0.30 with 0 anchors (blur/pruned) and 0.8m spike pose.
+    {
+        const SE3 gt = pose_at(0.30);
+        const SE3 bad(gt.R, -(gt.center() + Eigen::Vector3d(0.0, -0.80, 0.20)));
+        TrackedPoseRecord r;
+        r.frame_id = 3;
+        r.timestamp = 0.30;
+        r.ref_kf_id = kf1->id;
+        r.rel_pose_from_ref = bad * kf1->pose_cw.inverse();
+        r.cached_pose_cw = bad;
+        r.pose_epoch = 1;
+        map.trajectory.push_back(r);
+    }
+    // Frame 4: KF 2 at t=0.40
+    {
+        TrackedPoseRecord r;
+        r.frame_id = 4;
+        r.timestamp = 0.40;
+        r.ref_kf_id = kf2->id;
+        r.cached_pose_cw = kf2->pose_cw;
+        r.pose_epoch = 0;
+        map.trajectory.push_back(r);
+    }
+
+    const auto stats = map.refineTrajectoryAgainstMap(cam);
+    EXPECT_EQ(stats.total_non_kf, 3u);
+    EXPECT_EQ(stats.refined, 2u);
+    EXPECT_EQ(stats.bridged, 1u);
+    EXPECT_EQ(stats.fallback, 0u);
+    EXPECT_EQ(stats.refined + stats.bridged + stats.fallback, stats.total_non_kf);
+    EXPECT_LT((map.trajectory[1].cached_pose_cw.center() - pose_at(0.10).center()).norm(), 0.01);
+    EXPECT_LT((map.trajectory[2].cached_pose_cw.center() - pose_at(0.20).center()).norm(), 0.01);
+    EXPECT_LT((map.trajectory[3].cached_pose_cw.center() - pose_at(0.30).center()).norm(), 0.01);
+}
+
+TEST(SlamMapRefinement, PreservesVisuallyCorroboratedTurnAndDemotesAlternatingSpikeRun) {
+    Calibration cal;
+    cal.model = Calibration::Model::Pinhole;
+    cal.width = 640;
+    cal.height = 480;
+    cal.fx = 500.0;
+    cal.fy = 500.0;
+    cal.cx = 320.0;
+    cal.cy = 240.0;
+    cal.source = "synthetic_calibrated";
+    const CameraModel cam = CameraModel::fromMono(cal);
+
+    // Case 1: Visually corroborated non-KF (< 12 anchors, so PnP skips) with a genuine 18 deg turn
+    // must NOT be overwritten by linear bracket interpolation.
+    {
+        SlamMap map;
+        auto pose_at = [](double t) {
+            const Eigen::Vector3d c(1.0 * t, 0.0, 0.0);
+            return SE3(Eigen::Matrix3d::Identity(), -c);
+        };
+        const double yaw_rad = 18.0 * std::numbers::pi / 180.0;
+        const Eigen::Matrix3d R_turn = Eigen::AngleAxisd(yaw_rad, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        const SE3 turned_pose(R_turn, -(R_turn * Eigen::Vector3d(0.20, 0.0, 0.0)));
+
+        std::mt19937 rng(424242);
+        std::uniform_real_distribution<double> ux(-1.2, 1.8);
+        std::uniform_real_distribution<double> uy(-1.0, 1.0);
+        std::uniform_real_distribution<double> uz(3.0, 6.0);
+        std::vector<TrackedPoseAnchor> anchors;
+        for (int i = 0; i < 80 && anchors.size() < 10; ++i) {
+            auto lm = std::make_shared<Landmark>();
+            lm->id = uint32_t(i + 1);
+            lm->position = Eigen::Vector3d(ux(rng), uy(rng), uz(rng));
+            Eigen::Vector2d uv;
+            if (cam.projectRig(0, turned_pose * lm->position, uv, true)) {
+                map.landmarks[lm->id] = lm;
+                anchors.push_back({lm->id, float(uv.x()), float(uv.y()), 1.0f, 0});
+            }
+        }
+        ASSERT_EQ(anchors.size(), 10u);
+
+        auto add_kf = [&](uint32_t id, uint64_t fid, double t) {
+            auto kf = std::make_shared<Keyframe>();
+            kf->id = id;
+            kf->frame_id = fid;
+            kf->timestamp = t;
+            kf->pose_cw = pose_at(t);
+            map.keyframes[id] = kf;
+            map.keyframe_order.push_back(id);
+            TrackedPoseRecord r;
+            r.frame_id = fid;
+            r.timestamp = t;
+            r.ref_kf_id = id;
+            r.cached_pose_cw = kf->pose_cw;
+            map.trajectory.push_back(r);
+        };
+        add_kf(1, 0, 0.0);
+        {
+            TrackedPoseRecord r;
+            r.frame_id = 1;
+            r.timestamp = 0.20;
+            r.ref_kf_id = 1;
+            r.rel_pose_from_ref = turned_pose * pose_at(0.0).inverse();
+            r.cached_pose_cw = turned_pose;
+            r.pose_epoch = 1;
+            r.anchors = anchors;
+            map.trajectory.push_back(r);
+        }
+        add_kf(2, 2, 0.40);
+
+        const auto stats = map.refineTrajectoryAgainstMap(cam);
+        EXPECT_EQ(stats.bridged, 0u);
+        EXPECT_EQ(stats.fallback, 1u);
+        const double rot_err_deg =
+            logSO3(map.trajectory[1].cached_pose_cw.R * turned_pose.R.transpose()).norm() * 180.0 / std::numbers::pi;
+        EXPECT_LT(rot_err_deg, 0.5);
+    }
+
+    // Case 2: Alternating A -> B -> A -> B -> A excursion creates a contiguous run of 3 spike
+    // candidates; evaluating the run against outer trusted poses must demote and bridge both B spikes.
+    {
+        SlamMap map;
+        auto pose_at = [](double t) {
+            const Eigen::Vector3d c(1.0 * t, 0.0, 0.0);
+            return SE3(Eigen::Matrix3d::Identity(), -c);
+        };
+        auto add_kf = [&](uint32_t id, uint64_t fid, double t) {
+            auto kf = std::make_shared<Keyframe>();
+            kf->id = id;
+            kf->frame_id = fid;
+            kf->timestamp = t;
+            kf->pose_cw = pose_at(t);
+            map.keyframes[id] = kf;
+            map.keyframe_order.push_back(id);
+            TrackedPoseRecord r;
+            r.frame_id = fid;
+            r.timestamp = t;
+            r.ref_kf_id = id;
+            r.cached_pose_cw = kf->pose_cw;
+            map.trajectory.push_back(r);
+        };
+        add_kf(1, 0, 0.0);
+        for (int k = 1; k <= 3; ++k) {
+            const double t = 0.10 * double(k);
+            SE3 p = pose_at(t);
+            if (k == 1 || k == 3) {
+                p = SE3(p.R, -(p.center() + Eigen::Vector3d(0.0, 1.20, 0.0)));
+            }
+            TrackedPoseRecord r;
+            r.frame_id = uint64_t(k);
+            r.timestamp = t;
+            r.ref_kf_id = 1;
+            r.rel_pose_from_ref = p * pose_at(0.0).inverse();
+            r.cached_pose_cw = p;
+            r.pose_epoch = 1;
+            map.trajectory.push_back(r);
+        }
+        add_kf(2, 4, 0.40);
+
+        const auto stats = map.refineTrajectoryAgainstMap(cam);
+        EXPECT_GE(stats.bridged, 2u);
+        for (int k = 1; k <= 3; ++k) {
+            const double err = (map.trajectory[size_t(k)].cached_pose_cw.center() - pose_at(0.10 * double(k)).center()).norm();
+            EXPECT_LT(err, 0.05) << "Frame " << k << " remained spiky";
+        }
+    }
+}
+
+TEST(OptimizerLiveBudget, DenseLargeLiveGraphProgressesWithinShortBudget) {
+    Calibration cal;
+    cal.model = Calibration::Model::Pinhole;
+    cal.width = 640;
+    cal.height = 480;
+    cal.fx = 500.0;
+    cal.fy = 500.0;
+    cal.cx = 320.0;
+    cal.cy = 240.0;
+    const CameraModel cam = CameraModel::fromMono(cal);
+
+    // 420 cameras observing a shared 3D landmark ring produces block_density >> 0.12 (previously hit
+    // dense blocked Cholesky cliff on tight live budgets).
+    constexpr int kNumPoses = 420;
+    constexpr int kNumPts = 80;
+    std::mt19937 rng(20261217);
+    std::normal_distribution<double> pos_noise(0.0, 0.02);
+    std::uniform_real_distribution<double> ux(-2.0, 2.0);
+    std::uniform_real_distribution<double> uy(-1.5, 1.5);
+    std::uniform_real_distribution<double> uz(4.0, 8.0);
+
+    std::vector<BaPose> poses;
+    poses.reserve(kNumPoses);
+    std::vector<SE3> gt_poses;
+    gt_poses.reserve(kNumPoses);
+    for (int i = 0; i < kNumPoses; ++i) {
+        const double ang = 0.002 * double(i - kNumPoses / 2);
+        const Eigen::Vector3d c(0.005 * double(i - kNumPoses / 2), 0.1 * std::sin(0.05 * i), 0.0);
+        const Eigen::Matrix3d R = Eigen::AngleAxisd(ang, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        gt_poses.emplace_back(R, -(R * c));
+        SE3 noisy = gt_poses.back();
+        if (i > 0)
+            noisy.t += Eigen::Vector3d(pos_noise(rng), pos_noise(rng), pos_noise(rng));
+        poses.push_back({uint32_t(i + 1), noisy, i == 0});
+    }
+
+    std::vector<BaPoint> points;
+    points.reserve(kNumPts);
+    std::vector<BaEdge> edges;
+    for (int p = 0; p < kNumPts; ++p) {
+        const Eigen::Vector3d X(ux(rng), uy(rng), uz(rng));
+        points.push_back({uint32_t(p + 1), X + Eigen::Vector3d(pos_noise(rng), pos_noise(rng), pos_noise(rng)), false});
+        for (int i = 0; i < kNumPoses; ++i) {
+            Eigen::Vector2d uv;
+            if (cam.projectRig(0, gt_poses[size_t(i)] * X, uv, true))
+                edges.push_back({i, p, uint32_t(p), 0, uv, 1.0, false});
+        }
+    }
+    ASSERT_GT(edges.size(), 10000u);
+
+    BaOptions opts;
+    opts.max_iterations = 4;
+    opts.second_pass_iterations = 0;
+    opts.budget_seconds = 2.0;
+    opts.reject_outliers = false;
+    std::stop_source stop;
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto stats = optimizeBundleAdjustment(cam, poses, points, edges, {}, opts, stop.get_token());
+    const double wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    EXPECT_TRUE(stats.applied);
+    EXPECT_GE(stats.iterations, 1);
+    EXPECT_LT(stats.final_cost, stats.initial_cost);
+    EXPECT_LT(wall_s, 3.0);
 }
