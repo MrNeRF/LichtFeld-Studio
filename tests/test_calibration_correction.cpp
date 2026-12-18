@@ -665,3 +665,62 @@ TEST(CalibrationCorrectionTest, PriorsFollowThePhotoThroughTheField) {
                     << x << ", " << y;
         }
 }
+
+// Mapped split-view accumulation exercises both uniform-cell and mixed-cell 32x16 tiles without warp divergence deadlocks.
+TEST(CalibrationCorrectionTest, MappedFisheyeViewAccumulatesAcrossUniformAndMixedTiles) {
+    constexpr int w = 160, h = 128;
+    UndistortParams view{};
+    view.src_fx = view.src_fy = 120.f;
+    view.src_cx = 0.5f * w;
+    view.src_cy = 0.5f * h;
+    view.dst_fx = view.dst_fy = 110.f;
+    view.dst_cx = 0.5f * w;
+    view.dst_cy = 0.5f * h;
+    view.src_width = view.dst_width = w;
+    view.src_height = view.dst_height = h;
+    view.model_type = CameraModelType::FISHEYE;
+    view.distortion[0] = -0.05f;
+    view.distortion[1] = 0.01f;
+    view.num_distortion = 4;
+    view.view = true;
+
+    const auto sample_pattern = [](float x, float y, int c) {
+        return 0.5f + 0.25f * std::sin(0.18f * x + 0.11f * y + 1.9f * c) +
+               0.18f * std::cos(0.09f * x - 0.21f * y + 0.7f * c);
+    };
+    std::vector<float> photo_pixels(3 * w * h), render_pixels(3 * w * h);
+    for (int c = 0; c < 3; ++c)
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                const int i = (c * h + y) * w + x;
+                photo_pixels[i] = sample_pattern(float(x), float(y), c);
+                render_pixels[i] = sample_pattern(float(x) + 1.25f, float(y) - 0.75f, c);
+            }
+    auto photo = Tensor::from_vector(photo_pixels, {3, h, w}, Device::CUDA);
+    auto render = Tensor::from_vector(render_pixels, {3, h, w}, Device::CUDA);
+
+    CalibrationCorrection fit(1);
+    losses::PhotometricLoss loss;
+    float initial_loss = 0.f, final_loss = 0.f;
+    for (int iteration = 0; iteration < 12; ++iteration) {
+        Tensor mask, structure, edge;
+        const auto target = fit.warp(0, view.dst_fx, view.dst_fy, 0, 0, photo, render, mask, structure, edge, true, nullptr, false, &view);
+        auto result = loss.forward(render, target, {.lambda_dssim = 0.f});
+        ASSERT_TRUE(result) << result.error();
+        const float current_loss = result->first.item();
+        if (iteration == 0)
+            initial_loss = current_loss;
+        final_loss = current_loss;
+        fit.accumulate(render, result->second.grad_image, {}, 3 * w * h);
+        fit.update();
+    }
+
+    const auto field = fit.field().to_vector();
+    float max_abs = 0.f;
+    for (float v : field) {
+        ASSERT_TRUE(std::isfinite(v));
+        max_abs = std::max(max_abs, std::abs(v));
+    }
+    EXPECT_GT(max_abs, 1.f);
+    EXPECT_LT(final_loss, initial_loss * 0.6f);
+}

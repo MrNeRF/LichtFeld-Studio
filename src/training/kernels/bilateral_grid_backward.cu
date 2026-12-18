@@ -648,7 +648,7 @@ namespace lfs::training::kernels {
     }
 
     // coeff_grad(const GridGradPixel&, float (&dL)[C]) fills dL/dcoefficient for one pixel.
-    template <int C, bool kCHW, typename CoeffGrad>
+    template <int C, bool kCHW, bool Mapped, typename CoeffGrad>
     __device__ __forceinline__ void accumulate_slice_grid_grad(
         const float* __restrict__ rgb,
         const float* __restrict__ grad_output,
@@ -656,10 +656,11 @@ namespace lfs::training::kernels {
         const int L, const int H, const int W,
         const int h, const int w,
         const int fx_cap, const int fy_cap,
+        const GridCoordinates coords,
         CoeffGrad coeff_grad) {
         static_assert(2 * C <= 32, "one owner lane per coefficient and z corner");
         extern __shared__ float hist[];
-        __shared__ float stage[kGradWarps][(C + 2) * kGradStageStride];
+        __shared__ float stage[kGradWarps][(C + (Mapped ? 3 : 2)) * kGradStageStride];
         __shared__ int stage_key[kGradWarps][32];
 
         const int lane = threadIdx.x & 31;
@@ -669,20 +670,23 @@ namespace lfs::training::kernels {
         const int px1 = min(px0 + kGradTileX, w);
         const int py1 = min(py0 + kGradTileY, h);
 
-        // Cells the tile touches; coordinates grow with the pixel index, so the end pixels bound them.
-        const int xmin = static_cast<int>(floorf(grid_coord(px0, w, W)));
-        const int ymin = static_cast<int>(floorf(grid_coord(py0, h, H)));
-        const int xmax = min(static_cast<int>(floorf(grid_coord(px1 - 1, w, W))) + 1, W - 1);
-        const int ymax = min(static_cast<int>(floorf(grid_coord(py1 - 1, h, H))) + 1, H - 1);
-        const int tile_fx = xmax - xmin + 1;
-        const int tile_fy = ymax - ymin + 1;
-        const bool use_hist = tile_fx <= fx_cap && tile_fy <= fy_cap;
-        const int nslots = use_hist ? C * L * tile_fx * tile_fy : 0;
-        for (int i = threadIdx.x; i < nslots; i += blockDim.x)
-            hist[i] = 0.0f;
-        __syncthreads();
+        int xmin = 0, ymin = 0, tile_fx = 0, nslots = 0;
+        if constexpr (!Mapped) {
+            // Cells the tile touches; coordinates grow with the pixel index, so the end pixels bound them.
+            xmin = static_cast<int>(floorf(grid_coord(px0, w, W)));
+            ymin = static_cast<int>(floorf(grid_coord(py0, h, H)));
+            const int xmax = min(static_cast<int>(floorf(grid_coord(px1 - 1, w, W))) + 1, W - 1);
+            const int ymax = min(static_cast<int>(floorf(grid_coord(py1 - 1, h, H))) + 1, H - 1);
+            tile_fx = xmax - xmin + 1;
+            const int tile_fy = ymax - ymin + 1;
+            const bool use_hist = tile_fx <= fx_cap && tile_fy <= fy_cap;
+            nslots = use_hist ? C * L * tile_fx * tile_fy : 0;
+            for (int i = threadIdx.x; i < nslots; i += blockDim.x)
+                hist[i] = 0.0f;
+            __syncthreads();
+        }
 
-        const GridGradTarget target{use_hist ? hist : nullptr, xmin, ymin, tile_fx};
+        const GridGradTarget target{nslots > 0 ? hist : nullptr, xmin, ymin, tile_fx};
         const bool owner = lane < 2 * C;
         const int ci = lane >> 1;
         const int zc = lane & 1;
@@ -692,26 +696,55 @@ namespace lfs::training::kernels {
 
         const int hi = py0 + warp;
         if (hi < h) {
-            const float y = grid_coord(hi, h, H);
-            const int y0 = floorf(y);
-            const int y1 = min(y0 + 1, H - 1);
-            const float fy = y - y0;
+            const float row_y = Mapped ? 0.0f : grid_coord(hi, h, H);
+            const int row_y0 = Mapped ? 0 : static_cast<int>(floorf(row_y));
+            const int row_y1 = Mapped ? 0 : min(row_y0 + 1, H - 1);
+            const float row_fy = Mapped ? 0.0f : (row_y - row_y0);
 
             int run_key = -1;
-            float acc0 = 0.0f, acc1 = 0.0f;
+            float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
             const auto switch_run = [&](const int key) {
-                if (owner && run_key >= 0)
-                    flush_grid_grad_run<C>(grad_grid, target, L, H, W, run_key, ci, zc, y0, y1, fy, acc0, acc1);
-                acc0 = 0.0f;
-                acc1 = 0.0f;
+                if (owner && run_key >= 0) {
+                    if constexpr (Mapped) {
+                        const int z0 = run_key % L;
+                        const int xy = run_key / L;
+                        const int x0 = xy % W;
+                        const int y0 = xy / W;
+                        const int x1 = coords.periodic ? (x0 + 1) % W : min(x0 + 1, W - 1);
+                        const int y1 = min(y0 + 1, H - 1);
+                        const int zi = min(z0 + zc, L - 1);
+                        const int base = (ci * L + zi) * H * W;
+                        if (acc00 != 0.0f)
+                            atomicAdd(grad_grid + base + y0 * W + x0, acc00);
+                        if (acc01 != 0.0f)
+                            atomicAdd(grad_grid + base + y0 * W + x1, acc01);
+                        if (acc10 != 0.0f)
+                            atomicAdd(grad_grid + base + y1 * W + x0, acc10);
+                        if (acc11 != 0.0f)
+                            atomicAdd(grad_grid + base + y1 * W + x1, acc11);
+                    } else {
+                        flush_grid_grad_run<C>(grad_grid, target, L, H, W, run_key, ci, zc, row_y0, row_y1, row_fy, acc00, acc01);
+                    }
+                }
+                acc00 = acc01 = acc10 = acc11 = 0.0f;
                 run_key = key;
             };
             const auto add_pixel = [&](const int p) {
                 const float fx = st[C * kGradStageStride + p];
                 const float fz = st[(C + 1) * kGradStageStride + p];
                 const float t = (zc ? fz : 1 - fz) * st[ci * kGradStageStride + p];
-                acc0 += (1 - fx) * t;
-                acc1 += fx * t;
+                if constexpr (Mapped) {
+                    const float fy = st[(C + 2) * kGradStageStride + p];
+                    const float t0 = (1 - fy) * t;
+                    const float t1 = fy * t;
+                    acc00 += (1 - fx) * t0;
+                    acc01 += fx * t0;
+                    acc10 += (1 - fx) * t1;
+                    acc11 += fx * t1;
+                } else {
+                    acc00 += (1 - fx) * t;
+                    acc01 += fx * t;
+                }
             };
             for (int seg = px0; seg < px1; seg += 32) {
                 const int wi = seg + lane;
@@ -743,18 +776,24 @@ namespace lfs::training::kernels {
                     s.dg = isfinite(s.dg) ? s.dg : 0.0f;
                     s.db = isfinite(s.db) ? s.db : 0.0f;
 
-                    const float x = grid_coord(wi, w, W);
+                    const auto position = grid_position<Mapped>(coords, wi, hi, w, h, W, H);
                     const float guidance = fminf(1.0f, fmaxf(0.0f, kC2G_r * s.sr + kC2G_g * s.sg + kC2G_b * s.sb));
                     const float z = guidance * (L - 1);
-                    s.x0 = floorf(x);
-                    s.x1 = min(s.x0 + 1, W - 1);
-                    s.y0 = y0;
-                    s.y1 = y1;
+                    s.x0 = floorf(position.x);
+                    s.x1 = Mapped && coords.periodic ? (s.x0 + 1) % W : min(s.x0 + 1, W - 1);
+                    if constexpr (Mapped) {
+                        s.y0 = floorf(position.y);
+                        s.y1 = min(s.y0 + 1, H - 1);
+                        s.fy = position.y - s.y0;
+                    } else {
+                        s.y0 = row_y0;
+                        s.y1 = row_y1;
+                        s.fy = row_fy;
+                    }
                     const int zf = floorf(z);
                     s.z0 = min(max(zf, 0), L - 1);
                     s.z1 = min(max(zf + 1, 0), L - 1);
-                    s.fx = x - s.x0;
-                    s.fy = fy;
+                    s.fx = position.x - s.x0;
                     s.fz = z - s.z0;
 
                     float dL[C];
@@ -764,20 +803,40 @@ namespace lfs::training::kernels {
                         st[c * kGradStageStride + lane] = dL[c];
                     st[C * kGradStageStride + lane] = s.fx;
                     st[(C + 1) * kGradStageStride + lane] = s.fz;
-                    key = (s.x0 << 16) | s.z0;
-                    sk[lane] = key;
+                    if constexpr (Mapped) {
+                        st[(C + 2) * kGradStageStride + lane] = s.fy;
+                        key = (s.y0 * W + s.x0) * L + s.z0;
+                    } else {
+                        key = (s.x0 << 16) | s.z0;
+                        sk[lane] = key;
+                    }
                 }
                 __syncwarp();
 
                 // Whole segment in one cell (the usual case on large images): no key checks per pixel.
                 const int first = __shfl_sync(0xffffffffu, key, 0);
-                if (__all_sync(0xffffffffu, key == first)) {
+                if (first >= 0 && __all_sync(0xffffffffu, key == first)) {
                     if (first != run_key)
                         switch_run(first);
                     if (owner) {
 #pragma unroll
                         for (int p = 0; p < 32; ++p)
                             add_pixel(p);
+                    }
+                } else if constexpr (Mapped) {
+                    // Group matching (y0, x0, z0) cells across the warp so textured or seam-crossing
+                    // segments flush once per distinct cell instead of once per guidance transition.
+                    unsigned remaining = __ballot_sync(0xffffffffu, wi < px1);
+                    while (remaining) {
+                        const int k = __shfl_sync(0xffffffffu, key, __ffs(remaining) - 1);
+                        const unsigned group = __ballot_sync(0xffffffffu, wi < px1 && key == k);
+                        remaining &= ~group;
+                        if (k != run_key)
+                            switch_run(k);
+                        if (owner) {
+                            for (unsigned m = group; m; m &= m - 1)
+                                add_pixel(__ffs(m) - 1);
+                        }
                     }
                 } else {
                     const int count = min(32, px1 - seg);
@@ -792,20 +851,22 @@ namespace lfs::training::kernels {
             }
             switch_run(-1);
         }
-        __syncthreads();
 
-        for (int i = threadIdx.x; i < nslots; i += blockDim.x) {
-            const float v = hist[i];
-            if (v == 0.0f)
-                continue;
-            int rest = i;
-            const int c = rest % C;
-            rest /= C;
-            const int zi = rest % L;
-            rest /= L;
-            const int lx = rest % tile_fx;
-            const int ly = rest / tile_fx;
-            atomicAdd(grad_grid + ((c * L + zi) * H + ymin + ly) * W + xmin + lx, v);
+        if constexpr (!Mapped) {
+            __syncthreads();
+            for (int i = threadIdx.x; i < nslots; i += blockDim.x) {
+                const float v = hist[i];
+                if (v == 0.0f)
+                    continue;
+                int rest = i;
+                const int c = rest % C;
+                rest /= C;
+                const int zi = rest % L;
+                rest /= L;
+                const int lx = rest % tile_fx;
+                const int ly = rest / tile_fx;
+                atomicAdd(grad_grid + ((c * L + zi) * H + ymin + ly) * W + xmin + lx, v);
+            }
         }
     }
 
@@ -814,7 +875,7 @@ namespace lfs::training::kernels {
     // once and spilled past 250 registers; splitting keeps both below the spill
     // threshold and restores occupancy.
 
-    template <bool kCHW>
+    template <bool kCHW, bool Mapped>
     __global__ void bilateral_grid_slice_backward_rgbgrad_kernel(
         const float* __restrict__ grid,
         const float* __restrict__ rgb,
@@ -822,7 +883,8 @@ namespace lfs::training::kernels {
         float* grad_rgb,
         const int L, const int H, const int W,
         const int h, const int w,
-        const float* __restrict__ shared_offset) {
+        const float* __restrict__ shared_offset,
+        const GridCoordinates coords) {
         const int wi = blockIdx.x * blockDim.x + threadIdx.x;
         const int hi = blockIdx.y * blockDim.y + threadIdx.y;
         if (wi >= w || hi >= h)
@@ -855,14 +917,14 @@ namespace lfs::training::kernels {
         dg = isfinite(dg) ? dg : 0.0f;
         db = isfinite(db) ? db : 0.0f;
 
-        const float x = w > 1 ? static_cast<float>(wi) / (w - 1) * (W - 1) : 0.0f;
-        const float y = h > 1 ? static_cast<float>(hi) / (h - 1) * (H - 1) : 0.0f;
+        const auto position = grid_position<Mapped>(coords, wi, hi, w, h, W, H);
+        const float x = position.x, y = position.y;
         const float guidance = fminf(1.0f, fmaxf(0.0f, kC2G_r * sr + kC2G_g * sg + kC2G_b * sb));
         const float z = guidance * (L - 1);
 
         const int x0 = floorf(x), y0 = floorf(y);
         int z0 = floorf(z);
-        const int x1 = min(x0 + 1, W - 1);
+        const int x1 = Mapped && coords.periodic ? (x0 + 1) % W : min(x0 + 1, W - 1);
         const int y1 = min(y0 + 1, H - 1);
         int z1 = z0 + 1;
         z0 = min(max(z0, 0), L - 1);
@@ -918,16 +980,17 @@ namespace lfs::training::kernels {
         }
     }
 
-    template <bool kCHW>
+    template <bool kCHW, bool Mapped>
     __global__ void __launch_bounds__(kGradWarps * 32) bilateral_grid_slice_gridgrad_kernel(
         const float* __restrict__ rgb,
         const float* __restrict__ grad_output,
         float* __restrict__ grad_grid,
         const int L, const int H, const int W,
         const int h, const int w,
-        const int fx_cap, const int fy_cap) {
-        accumulate_slice_grid_grad<12, kCHW>(
-            rgb, grad_output, grad_grid, L, H, W, h, w, fx_cap, fy_cap,
+        const int fx_cap, const int fy_cap,
+        const GridCoordinates coords) {
+        accumulate_slice_grid_grad<12, kCHW, Mapped>(
+            rgb, grad_output, grad_grid, L, H, W, h, w, fx_cap, fy_cap, coords,
             [](const GridGradPixel& s, float(&dL)[12]) {
 #pragma unroll
                 for (int ci = 0; ci < 12; ++ci) {
@@ -942,7 +1005,7 @@ namespace lfs::training::kernels {
             });
     }
 
-    template <bool kCHW>
+    template <bool kCHW, bool Mapped>
     __global__ void bilateral_grid_slice_backward_exposure_chroma_rgbgrad_kernel(
         const float* __restrict__ grid,
         const float* __restrict__ rgb,
@@ -950,7 +1013,8 @@ namespace lfs::training::kernels {
         float* grad_rgb,
         const int L, const int H, const int W,
         const int h, const int w,
-        const float* __restrict__ shared_offset) {
+        const float* __restrict__ shared_offset,
+        const GridCoordinates coords) {
         const int wi = blockIdx.x * blockDim.x + threadIdx.x;
         const int hi = blockIdx.y * blockDim.y + threadIdx.y;
         if (wi >= w || hi >= h)
@@ -983,14 +1047,14 @@ namespace lfs::training::kernels {
         dg = isfinite(dg) ? dg : 0.0f;
         db = isfinite(db) ? db : 0.0f;
 
-        const float x = w > 1 ? static_cast<float>(wi) / (w - 1) * (W - 1) : 0.0f;
-        const float y = h > 1 ? static_cast<float>(hi) / (h - 1) * (H - 1) : 0.0f;
+        const auto position = grid_position<Mapped>(coords, wi, hi, w, h, W, H);
+        const float x = position.x, y = position.y;
         const float guidance = fminf(1.0f, fmaxf(0.0f, kC2G_r * sr + kC2G_g * sg + kC2G_b * sb));
         const float z = guidance * (L - 1);
 
         const int x0 = floorf(x), y0 = floorf(y);
         int z0 = floorf(z);
-        const int x1 = min(x0 + 1, W - 1);
+        const int x1 = Mapped && coords.periodic ? (x0 + 1) % W : min(x0 + 1, W - 1);
         const int y1 = min(y0 + 1, H - 1);
         int z1 = z0 + 1;
         z0 = min(max(z0, 0), L - 1);
@@ -1037,7 +1101,7 @@ namespace lfs::training::kernels {
         }
     }
 
-    template <bool kCHW>
+    template <bool kCHW, bool Mapped>
     __global__ void __launch_bounds__(kGradWarps * 32) bilateral_grid_slice_exposure_chroma_gridgrad_kernel(
         const float* __restrict__ grid,
         const float* __restrict__ rgb,
@@ -1046,9 +1110,10 @@ namespace lfs::training::kernels {
         const int L, const int H, const int W,
         const int h, const int w,
         const float* __restrict__ shared_offset,
-        const int fx_cap, const int fy_cap) {
-        accumulate_slice_grid_grad<9, kCHW>(
-            rgb, grad_output, grad_grid, L, H, W, h, w, fx_cap, fy_cap,
+        const int fx_cap, const int fy_cap,
+        const GridCoordinates coords) {
+        accumulate_slice_grid_grad<9, kCHW, Mapped>(
+            rgb, grad_output, grad_grid, L, H, W, h, w, fx_cap, fy_cap, coords,
             [=](const GridGradPixel& s, float(&dL)[9]) {
                 float sampled[9];
                 sample_exposure_chroma_grid_bwd(
@@ -1073,12 +1138,15 @@ namespace lfs::training::kernels {
         return std::min(N, static_cast<int>(span) + 3);
     }
 
-    static GridGradLaunch grid_grad_launch(const int C, const int L, const int H, const int W, const int h, const int w) {
+    static GridGradLaunch grid_grad_launch(const int C, const int L, const int H, const int W, const int h, const int w,
+                                           const bool mapped) {
         GridGradLaunch launch{
             dim3((w + kGradTileX - 1) / kGradTileX, (h + kGradTileY - 1) / kGradTileY),
-            grid_grad_footprint_bound(kGradTileX, w, W),
-            grid_grad_footprint_bound(kGradTileY, h, H),
+            mapped ? 0 : grid_grad_footprint_bound(kGradTileX, w, W),
+            mapped ? 0 : grid_grad_footprint_bound(kGradTileY, h, H),
             0};
+        if (mapped)
+            return launch;
         const size_t bytes = sizeof(float) * C * L * launch.fx_cap * launch.fy_cap;
         if (bytes > kGradMaxHistBytes) {
             launch.fx_cap = 0;
@@ -1089,25 +1157,84 @@ namespace lfs::training::kernels {
         return launch;
     }
 
+    template <bool kCHW>
+    static void dispatch_affine_backward(
+        const float* grid, const float* rgb, const float* grad_output,
+        float* grad_grid, float* grad_rgb,
+        const int L, const int H, const int W, const int h, const int w,
+        const float* shared_offset, cudaStream_t stream, const GridCoordinates coords) {
+        assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
+        stream = resolve_stream(stream);
+        const dim3 block(kBwdThreads, kBwdThreads);
+        const dim3 pix_grid((w + kBwdThreads - 1) / kBwdThreads, (h + kBwdThreads - 1) / kBwdThreads);
+        const GridGradLaunch gg = grid_grad_launch(12, L, H, W, h, w, coords.uv != nullptr);
+        const auto run = [&]<bool Mapped>() {
+            bilateral_grid_slice_gridgrad_kernel<kCHW, Mapped>
+                <<<gg.blocks, kGradWarps * 32, gg.smem, stream>>>(
+                    rgb, grad_output, grad_grid, L, H, W, h, w, gg.fx_cap, gg.fy_cap, coords);
+            if constexpr (kCHW) {
+                LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_chw");
+            } else {
+                LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward");
+            }
+            bilateral_grid_slice_backward_rgbgrad_kernel<kCHW, Mapped>
+                <<<pix_grid, block, 0, stream>>>(
+                    grid, rgb, grad_output, grad_rgb, L, H, W, h, w, shared_offset, coords);
+            if constexpr (kCHW) {
+                LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_rgbgrad_chw");
+            } else {
+                LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_rgbgrad");
+            }
+        };
+        if (coords.uv)
+            run.template operator()<true>();
+        else
+            run.template operator()<false>();
+    }
+
+    template <bool kCHW>
+    static void dispatch_exposure_chroma_backward(
+        const float* grid, const float* rgb, const float* grad_output,
+        float* grad_grid, float* grad_rgb,
+        const int L, const int H, const int W, const int h, const int w,
+        const float* shared_offset, cudaStream_t stream, const GridCoordinates coords) {
+        assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
+        stream = resolve_stream(stream);
+        const dim3 block(kBwdThreads, kBwdThreads);
+        const dim3 pix_grid((w + kBwdThreads - 1) / kBwdThreads, (h + kBwdThreads - 1) / kBwdThreads);
+        const GridGradLaunch gg = grid_grad_launch(9, L, H, W, h, w, coords.uv != nullptr);
+        const auto run = [&]<bool Mapped>() {
+            bilateral_grid_slice_exposure_chroma_gridgrad_kernel<kCHW, Mapped>
+                <<<gg.blocks, kGradWarps * 32, gg.smem, stream>>>(
+                    grid, rgb, grad_output, grad_grid, L, H, W, h, w, shared_offset, gg.fx_cap, gg.fy_cap, coords);
+            if constexpr (kCHW) {
+                LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_exposure_chroma_chw");
+            } else {
+                LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_exposure_chroma");
+            }
+            bilateral_grid_slice_backward_exposure_chroma_rgbgrad_kernel<kCHW, Mapped>
+                <<<pix_grid, block, 0, stream>>>(
+                    grid, rgb, grad_output, grad_rgb, L, H, W, h, w, shared_offset, coords);
+            if constexpr (kCHW) {
+                LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_exposure_chroma_rgbgrad_chw");
+            } else {
+                LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_exposure_chroma_rgbgrad");
+            }
+        };
+        if (coords.uv)
+            run.template operator()<true>();
+        else
+            run.template operator()<false>();
+    }
+
     void launch_bilateral_grid_slice_backward(
         const float* grid, const float* rgb, const float* grad_output,
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream) {
-        assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
-        stream = resolve_stream(stream);
-        const dim3 block(kBwdThreads, kBwdThreads);
-        const dim3 pix_grid((w + kBwdThreads - 1) / kBwdThreads, (h + kBwdThreads - 1) / kBwdThreads);
-        const GridGradLaunch gg = grid_grad_launch(12, L, H, W, h, w);
-        bilateral_grid_slice_gridgrad_kernel<false>
-            <<<gg.blocks, kGradWarps * 32, gg.smem, stream>>>(
-                rgb, grad_output, grad_grid, L, H, W, h, w, gg.fx_cap, gg.fy_cap);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward");
-        bilateral_grid_slice_backward_rgbgrad_kernel<false>
-            <<<pix_grid, block, 0, stream>>>(
-                grid, rgb, grad_output, grad_rgb, L, H, W, h, w, shared_offset);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_rgbgrad");
+        cudaStream_t stream, GridCoordinates coords) {
+        dispatch_affine_backward<false>(grid, rgb, grad_output, grad_grid, grad_rgb, L, H, W, h, w, shared_offset,
+                                        stream, coords);
     }
 
     void launch_bilateral_grid_slice_backward_chw(
@@ -1115,20 +1242,9 @@ namespace lfs::training::kernels {
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream) {
-        assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
-        stream = resolve_stream(stream);
-        const dim3 block(kBwdThreads, kBwdThreads);
-        const dim3 pix_grid((w + kBwdThreads - 1) / kBwdThreads, (h + kBwdThreads - 1) / kBwdThreads);
-        const GridGradLaunch gg = grid_grad_launch(12, L, H, W, h, w);
-        bilateral_grid_slice_gridgrad_kernel<true>
-            <<<gg.blocks, kGradWarps * 32, gg.smem, stream>>>(
-                rgb, grad_output, grad_grid, L, H, W, h, w, gg.fx_cap, gg.fy_cap);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_chw");
-        bilateral_grid_slice_backward_rgbgrad_kernel<true>
-            <<<pix_grid, block, 0, stream>>>(
-                grid, rgb, grad_output, grad_rgb, L, H, W, h, w, shared_offset);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_rgbgrad_chw");
+        cudaStream_t stream, GridCoordinates coords) {
+        dispatch_affine_backward<true>(grid, rgb, grad_output, grad_grid, grad_rgb, L, H, W, h, w, shared_offset,
+                                       stream, coords);
     }
 
     void launch_bilateral_grid_slice_backward_exposure_chroma(
@@ -1136,20 +1252,9 @@ namespace lfs::training::kernels {
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream) {
-        assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
-        stream = resolve_stream(stream);
-        const dim3 block(kBwdThreads, kBwdThreads);
-        const dim3 pix_grid((w + kBwdThreads - 1) / kBwdThreads, (h + kBwdThreads - 1) / kBwdThreads);
-        const GridGradLaunch gg = grid_grad_launch(9, L, H, W, h, w);
-        bilateral_grid_slice_exposure_chroma_gridgrad_kernel<false>
-            <<<gg.blocks, kGradWarps * 32, gg.smem, stream>>>(
-                grid, rgb, grad_output, grad_grid, L, H, W, h, w, shared_offset, gg.fx_cap, gg.fy_cap);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_exposure_chroma");
-        bilateral_grid_slice_backward_exposure_chroma_rgbgrad_kernel<false>
-            <<<pix_grid, block, 0, stream>>>(
-                grid, rgb, grad_output, grad_rgb, L, H, W, h, w, shared_offset);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_exposure_chroma_rgbgrad");
+        cudaStream_t stream, GridCoordinates coords) {
+        dispatch_exposure_chroma_backward<false>(grid, rgb, grad_output, grad_grid, grad_rgb, L, H, W, h, w,
+                                                 shared_offset, stream, coords);
     }
 
     void launch_bilateral_grid_slice_backward_exposure_chroma_chw(
@@ -1157,20 +1262,9 @@ namespace lfs::training::kernels {
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream) {
-        assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
-        stream = resolve_stream(stream);
-        const dim3 block(kBwdThreads, kBwdThreads);
-        const dim3 pix_grid((w + kBwdThreads - 1) / kBwdThreads, (h + kBwdThreads - 1) / kBwdThreads);
-        const GridGradLaunch gg = grid_grad_launch(9, L, H, W, h, w);
-        bilateral_grid_slice_exposure_chroma_gridgrad_kernel<true>
-            <<<gg.blocks, kGradWarps * 32, gg.smem, stream>>>(
-                grid, rgb, grad_output, grad_grid, L, H, W, h, w, shared_offset, gg.fx_cap, gg.fy_cap);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_exposure_chroma_chw");
-        bilateral_grid_slice_backward_exposure_chroma_rgbgrad_kernel<true>
-            <<<pix_grid, block, 0, stream>>>(
-                grid, rgb, grad_output, grad_rgb, L, H, W, h, w, shared_offset);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_exposure_chroma_rgbgrad_chw");
+        cudaStream_t stream, GridCoordinates coords) {
+        dispatch_exposure_chroma_backward<true>(grid, rgb, grad_output, grad_grid, grad_rgb, L, H, W, h, w,
+                                                shared_offset, stream, coords);
     }
 
     __global__ void bilateral_grid_adam_update_kernel(

@@ -454,27 +454,19 @@ namespace lfs::training {
         LFS_CUDA_CHECK(cudaMemsetAsync(
             grad_grid_ptr, 0, slice_elements() * sizeof(float), core::getCurrentCUDAStream()));
 
-        // Face UVs preserve the tiled reduction's spatial locality. A parent
-        // projection can cross any number of cells or a longitude seam.
-        const auto launch = [&](auto tiled, auto scatter) {
-            if (coords.uv)
-                scatter(grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(), grad_grid_ptr, grad_rgb.ptr<float>(),
-                        grid_guidance_, grid_height_, grid_width_, layout.height, layout.width, offset_ptr, nullptr, coords);
-            else
-                tiled(grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(), grad_grid_ptr, grad_rgb.ptr<float>(),
-                      grid_guidance_, grid_height_, grid_width_, layout.height, layout.width, offset_ptr, nullptr);
-        };
         const bool chroma = parameterization_ == BilateralGridParameterization::ExposureChroma;
+        const auto dispatch = [&](auto kernel) {
+            kernel(grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(), grad_grid_ptr, grad_rgb.ptr<float>(),
+                   grid_guidance_, grid_height_, grid_width_, layout.height, layout.width, offset_ptr, nullptr, coords);
+        };
         if (layout.chw && chroma)
-            launch(kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw,
-                   kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw_reference);
+            dispatch(kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw);
         else if (layout.chw)
-            launch(kernels::launch_bilateral_grid_slice_backward_chw, kernels::launch_bilateral_grid_slice_backward_chw_reference);
+            dispatch(kernels::launch_bilateral_grid_slice_backward_chw);
         else if (chroma)
-            launch(kernels::launch_bilateral_grid_slice_backward_exposure_chroma,
-                   kernels::launch_bilateral_grid_slice_backward_exposure_chroma_reference);
+            dispatch(kernels::launch_bilateral_grid_slice_backward_exposure_chroma);
         else
-            launch(kernels::launch_bilateral_grid_slice_backward, kernels::launch_bilateral_grid_slice_backward_reference);
+            dispatch(kernels::launch_bilateral_grid_slice_backward);
     }
 
     lfs::core::Tensor BilateralGrid::tv_loss_gpu() {

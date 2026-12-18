@@ -24,6 +24,7 @@ namespace {
     using lfs::core::Tensor;
     using lfs::training::BilateralGrid;
     using lfs::training::BilateralGridParameterization;
+    using lfs::training::kernels::GridCoordinates;
     using lfs::training::kernels::launch_bilateral_grid_slice_backward;
     using lfs::training::kernels::launch_bilateral_grid_slice_backward_chw;
     using lfs::training::kernels::launch_bilateral_grid_slice_backward_chw_reference;
@@ -469,6 +470,192 @@ namespace {
                               << (content == Content::Noise ? " noise " : " smooth ") << "median_ms=" << median
                               << " grad_rgb_fnv=" << std::hex << fnv1a(cpu_copy(grad_rgb)) << std::dec << "\n";
                 }
+            }
+        }
+    }
+
+    Tensor make_mapped_uv(const int h, const int w, const bool periodic) {
+        std::vector<float> uv(static_cast<size_t>(h) * static_cast<size_t>(w) * 2u);
+        for (int y = 0; y < h; ++y) {
+            const float fy = static_cast<float>(y) / static_cast<float>(std::max(1, h - 1));
+            for (int x = 0; x < w; ++x) {
+                const float fx = static_cast<float>(x) / static_cast<float>(std::max(1, w - 1));
+                float u = 0.0f;
+                float v = 0.0f;
+                if (periodic) {
+                    // Crosses the 1.0 -> 0.0 panorama seam horizontally while curving vertically.
+                    u = std::fmod(0.82f + 0.36f * fx + 0.04f * std::sin(3.14159f * fy), 1.0f);
+                    if (u < 0.0f)
+                        u += 1.0f;
+                    v = std::clamp(0.15f + 0.70f * fy + 0.05f * std::cos(6.28318f * fx), 0.0f, 1.0f);
+                } else {
+                    // Fisheye-like curved sub-region spanning multiple parent grid cells.
+                    const float dx = fx - 0.5f;
+                    const float dy = fy - 0.5f;
+                    const float r2 = dx * dx + dy * dy;
+                    u = std::clamp(0.5f + 0.78f * dx * (1.0f - 0.25f * r2), 0.0f, 1.0f);
+                    v = std::clamp(0.5f + 0.78f * dy * (1.0f - 0.25f * r2), 0.0f, 1.0f);
+                }
+                const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 2u;
+                uv[idx + 0] = u;
+                uv[idx + 1] = v;
+            }
+        }
+        return Tensor::from_vector(uv, {static_cast<size_t>(h), static_cast<size_t>(w), size_t{2}}, Device::CUDA);
+    }
+
+    Tensor make_alternating_image(const int h, const int w, const bool chw) {
+        const size_t hw = static_cast<size_t>(h) * static_cast<size_t>(w);
+        std::vector<float> values(3 * hw);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const size_t pix = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+                const float lum = ((x + y) & 1) ? 0.92f : 0.08f;
+                for (int c = 0; c < 3; ++c) {
+                    const float v = std::clamp(lum + 0.03f * static_cast<float>(c - 1), 0.0f, 1.0f);
+                    values[chw ? static_cast<size_t>(c) * hw + pix : pix * 3 + static_cast<size_t>(c)] = v;
+                }
+            }
+        }
+        return Tensor::from_vector(values,
+                                   chw ? lfs::core::TensorShape{size_t{3}, static_cast<size_t>(h), static_cast<size_t>(w)}
+                                       : lfs::core::TensorShape{static_cast<size_t>(h), static_cast<size_t>(w), size_t{3}},
+                                   Device::CUDA);
+    }
+
+    TEST_F(BilateralGridBackwardTiledTest, MappedCoordinatesMatchReferenceAcrossLayoutsAndSeam) {
+        struct Size {
+            int w;
+            int h;
+        };
+        const Size sizes[] = {{333, 97}, {256, 192}};
+        uint32_t seed = 401;
+        for (const Size size : sizes) {
+            for (const bool periodic : {false, true}) {
+                const auto uv = make_mapped_uv(size.h, size.w, periodic);
+                const GridCoordinates coords{reinterpret_cast<const float2*>(uv.ptr<float>()), periodic};
+                for (const int pattern : {0, 1, 2}) {
+                    for (const BackwardVariant& variant : kVariants) {
+                        ++seed;
+                        const std::string ctx = std::string(variant.name) + " " + std::to_string(size.w) + "x" +
+                                                std::to_string(size.h) + (periodic ? " periodic" : " clamped") +
+                                                (pattern == 0 ? " smooth" : pattern == 1 ? " noise"
+                                                                                         : " alternating");
+                        BilateralGrid grid(1, 16, 16, 8, 20, {}, variant.param);
+                        fill_grid(grid, 0.43f * static_cast<float>(seed));
+                        const auto image = pattern == 2
+                                               ? make_alternating_image(size.h, size.w, variant.chw)
+                                               : make_image(size.h, size.w, variant.chw,
+                                                            pattern == 0 ? Content::Smooth : Content::Noise, seed);
+                        const auto gout = make_grad(image.shape(), seed + 13);
+
+                        grid.zero_grad();
+                        const auto grad_rgb = grid.backward(image, gout, 0, coords);
+                        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess) << ctx;
+                        const auto got_grid = cpu_copy(grid.grad_slice());
+                        const auto got_rgb = cpu_copy(grad_rgb);
+
+                        auto ref_grid = Tensor::zeros(grid.grad_slice().shape(), Device::CUDA);
+                        auto ref_rgb = Tensor::empty(image.shape(), Device::CUDA);
+                        const auto grid_cuda = grid.grids().cuda().contiguous();
+                        variant.reference(grid_cuda.ptr<float>(), image.ptr<float>(), gout.ptr<float>(),
+                                          ref_grid.ptr<float>(), ref_rgb.ptr<float>(),
+                                          grid.grid_guidance(), grid.grid_height(), grid.grid_width(),
+                                          size.h, size.w, grid.shared_offset().ptr<float>(), nullptr, coords);
+                        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess) << ctx;
+
+                        const RelError grid_err = relative_error(got_grid, cpu_copy(ref_grid));
+                        const RelError rgb_err = relative_error(got_rgb, cpu_copy(ref_rgb));
+                        EXPECT_LT(grid_err.normwise, 2e-5) << ctx;
+                        EXPECT_LT(grid_err.elementwise, 5e-4) << ctx;
+                        EXPECT_LT(rgb_err.normwise, 1e-5) << ctx;
+
+                        auto in_place = gout.clone();
+                        grid.backward_in_place(image, in_place, 0, coords);
+                        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess) << ctx;
+                        EXPECT_EQ(cpu_copy(in_place), got_rgb) << ctx;
+                        EXPECT_LT(relative_error(cpu_copy(grid.grad_slice()), got_grid).normwise, 1e-5) << ctx;
+                    }
+                }
+            }
+        }
+    }
+
+    TEST_F(BilateralGridBackwardTiledTest, DISABLED_MicroBenchBackwardMapped) {
+        constexpr int w = 2000;
+        constexpr int h = 2000;
+        const auto uv_periodic = make_mapped_uv(h, w, true);
+        const auto uv_clamped = make_mapped_uv(h, w, false);
+        struct Case {
+            const char* label;
+            int pattern; // 0=constant, 1=smooth, 2=noise, 3=alternating
+            bool periodic;
+        };
+        const Case cases[] = {
+            {"const_clamped", 0, false},
+            {"smooth_clamped", 1, false},
+            {"noise_clamped", 2, false},
+            {"alt_seam", 3, true},
+        };
+        for (const Case& c : cases) {
+            const auto& uv = c.periodic ? uv_periodic : uv_clamped;
+            const GridCoordinates coords{reinterpret_cast<const float2*>(uv.ptr<float>()), c.periodic};
+            for (const BackwardVariant& variant : {kVariants[1], kVariants[3]}) {
+                BilateralGrid grid(1, 16, 16, 8, 20, {}, variant.param);
+                fill_grid(grid, 4.1f);
+                const auto image = c.pattern == 0
+                                       ? Tensor::full({size_t{3}, size_t{h}, size_t{w}}, 0.45f, Device::CUDA)
+                                   : c.pattern == 3 ? make_alternating_image(h, w, true)
+                                                    : make_image(h, w, true, c.pattern == 1 ? Content::Smooth : Content::Noise, 21);
+                const auto gout = make_grad(image.shape(), 23);
+                auto grad_grid = Tensor::zeros(grid.grad_slice().shape(), Device::CUDA);
+                auto grad_rgb = Tensor::empty(image.shape(), Device::CUDA);
+                const auto grid_cuda = grid.grids().cuda().contiguous();
+                const auto measure = [&](auto fn) {
+                    for (int i = 0; i < 5; ++i)
+                        fn();
+                    cudaDeviceSynchronize();
+                    cudaEvent_t start = nullptr, stop = nullptr;
+                    cudaEventCreate(&start);
+                    cudaEventCreate(&stop);
+                    std::vector<float> times;
+                    for (int i = 0; i < 30; ++i) {
+                        cudaEventRecord(start);
+                        fn();
+                        cudaEventRecord(stop);
+                        cudaEventSynchronize(stop);
+                        float ms = 0.0f;
+                        cudaEventElapsedTime(&ms, start, stop);
+                        times.push_back(ms);
+                    }
+                    cudaEventDestroy(start);
+                    cudaEventDestroy(stop);
+                    std::sort(times.begin(), times.end());
+                    return 0.5f * (times[14] + times[15]);
+                };
+                const float tiled_ms = measure([&]() {
+                    if (variant.param == BilateralGridParameterization::ExposureChroma)
+                        launch_bilateral_grid_slice_backward_exposure_chroma_chw(
+                            grid_cuda.ptr<float>(), image.ptr<float>(), gout.ptr<float>(),
+                            grad_grid.ptr<float>(), grad_rgb.ptr<float>(),
+                            grid.grid_guidance(), grid.grid_height(), grid.grid_width(),
+                            h, w, grid.shared_offset().ptr<float>(), nullptr, coords);
+                    else
+                        launch_bilateral_grid_slice_backward_chw(
+                            grid_cuda.ptr<float>(), image.ptr<float>(), gout.ptr<float>(),
+                            grad_grid.ptr<float>(), grad_rgb.ptr<float>(),
+                            grid.grid_guidance(), grid.grid_height(), grid.grid_width(),
+                            h, w, grid.shared_offset().ptr<float>(), nullptr, coords);
+                });
+                const float ref_ms = measure([&]() {
+                    variant.reference(grid_cuda.ptr<float>(), image.ptr<float>(), gout.ptr<float>(),
+                                      grad_grid.ptr<float>(), grad_rgb.ptr<float>(),
+                                      grid.grid_guidance(), grid.grid_height(), grid.grid_width(),
+                                      h, w, grid.shared_offset().ptr<float>(), nullptr, coords);
+                });
+                std::cout << "[MappedBwdMicroBench] " << variant.name << " " << c.label
+                          << " tiled_ms=" << tiled_ms << " ref_ms=" << ref_ms
+                          << " speedup=" << (ref_ms / std::max(1e-4f, tiled_ms)) << "x\n";
             }
         }
     }
