@@ -560,6 +560,30 @@ def test_project_manager_preferences_round_trip_and_reset(preferences_panel_modu
     }
 
 
+def test_slam_work_directory_reset_follows_general_section(preferences_panel_module, tmp_path):
+    module, _state = preferences_panel_module
+    from lfs_plugins.capture import preferences as capture_prefs
+
+    panel = module.PreferencesPanel()
+    panel._mcp_safe_mode = True
+    module.lf.ui.reset_layout = lambda: None
+    capture_prefs.set_slam_work_directory(str(tmp_path))
+    capture_prefs.set_use_legacy_windows(True)
+
+    panel._set_project_location_draft("")
+    assert panel._commit_project_location()
+    assert capture_prefs.read_preferences()["slam_work_directory"] == str(tmp_path)
+
+    panel._reset_section("interface")
+    assert capture_prefs.read_preferences()["slam_work_directory"] == str(tmp_path)
+    assert not capture_prefs.use_legacy_windows()
+
+    capture_prefs.set_use_legacy_windows(True)
+    panel._reset_section("general")
+    assert capture_prefs.read_preferences()["slam_work_directory"] == ""
+    assert capture_prefs.use_legacy_windows()
+
+
 def test_project_folders_preferences_add_remove_and_protect_default(preferences_panel_module, monkeypatch):
     module, _state = preferences_panel_module
     panel = module.PreferencesPanel()
