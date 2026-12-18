@@ -65,8 +65,7 @@ float separation_weight(float separation, float center_coc, float sample_coc) {
 }
 
 float local_blur_circle(ivec2 p, float coc, float limit) {
-    const float min_blur = 2.0;
-    if (coc >= -min_blur)
+    if (coc >= -4.0)
         return coc;
 
     // The median depth can switch layers in one pixel. Smooth the local
@@ -78,7 +77,7 @@ float local_blur_circle(ivec2 p, float coc, float limit) {
     float weights = 1.0;
     for (int i = 0; i < 4; ++i) {
         float sample_coc = clamp(signed_circle(reciprocal_depth(p + span * axes[i])), -limit, limit);
-        float weight = smoothstep(min_blur, 5.0, min(-coc, -sample_coc));
+        float weight = smoothstep(4.0, 8.0, min(-coc, -sample_coc));
         total += weight * sample_coc;
         weights += weight;
     }
