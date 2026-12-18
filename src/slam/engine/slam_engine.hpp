@@ -11,6 +11,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -112,10 +113,56 @@ namespace lfs::slam::engine {
         // calibration for the new clip (returning its camera index in CameraModel).
         uint8_t beginNewClip(uint32_t clip_id, const Calibration* mono_calibration = nullptr);
 
+        struct HighResKeyframeRequest {
+            uint32_t kf_id = 0;
+            uint32_t clip_id = 0;
+            double timestamp = 0.0;
+            double source_local_timestamp = 0.0;
+            int64_t source_pts = std::numeric_limits<int64_t>::min();
+            int source_width = 0;
+            int source_height = 0;
+            std::filesystem::path source_video_path;
+            std::filesystem::path source_image_path;
+        };
+
+        struct HighResKeyframeFeatures {
+            uint32_t kf_id = 0;
+            int extract_width = 0;
+            int extract_height = 0;
+            std::vector<Eigen::Vector2d> pixels; // Tracking-space sub-pixel coordinates
+            std::vector<float> sigmas;           // Tracking-space localization sigma (px)
+            std::vector<uint8_t> descriptors;    // Row-major N * 128 quantized RootSIFT
+        };
+
+        using HighResExtractFn = std::function<bool(
+            const std::vector<HighResKeyframeRequest>& requests,
+            std::vector<HighResKeyframeFeatures>& out_features,
+            std::chrono::steady_clock::time_point deadline)>;
+
+        struct HighResRefinementDiag {
+            bool ran_ba = false;
+            bool frozen_guard_evaluated = false;
+            bool frozen_guard_accepted = false;
+            bool committed = false;
+            size_t degraded_kfs = 0;
+            double pre_high3_frac = 0.0;
+            double post_high3_frac = 0.0;
+        };
+
+        [[nodiscard]] HighResRefinementDiag lastHighResRefinementDiag() const {
+            return last_highres_diag_;
+        }
+
+        // Test hook invoked immediately before acquiring the commit lock after Stage 3E passes all guards.
+        void setHighResBeforeCommitHookForTest(std::function<void()> hook) {
+            highres_before_commit_hook_ = std::move(hook);
+        }
+
         // Drain async local mapping & loop closing threads, enrich spatial covisibility,
         // optionally refine rig calibration on the full map, and run bounded Global BA.
         BaStats finish(const std::function<void()>& on_progress = {},
-                       const std::function<bool(SlamMap&, CameraModel&)>& on_refine_camera = {});
+                       const std::function<bool(SlamMap&, CameraModel&)>& on_refine_camera = {},
+                       const HighResExtractFn& on_extract_highres = {});
 
         // Update the active camera model (e.g., after post-SLAM rig refinement) and re-unproject KF bearings.
         void updateCameraModel(const CameraModel& camera);
@@ -244,15 +291,21 @@ namespace lfs::slam::engine {
         void resumeWorkers();
         size_t enrichSpatialCovisibility(bool allow_pnp_bridge = true,
                                          std::vector<DeferredLoopSeed>* loop_seeds = nullptr,
-                                         double reproj_gate_px = 3.5);
+                                         double reproj_gate_px = 3.5,
+                                         bool wide_baseline = false);
         size_t repairOutlierKeyframes(bool post_ba_chord_repair = false);
-        size_t retriangulateAndFilterMap();
+        size_t retriangulateAndFilterMap(double reproj_gate_px = 2.0);
         BaStats refineSoftRigPerSensorPoses(double budget_seconds, bool refine_intrinsics = true,
                                             double outlier_chi2 = 5.991);
+        BaStats refineHighResMonocular(const HighResExtractFn& on_extract_highres,
+                                       double budget_seconds,
+                                       bool opt_mono_intrinsics);
 
         CameraModel camera_;
         EngineConfig config_;
         std::stop_token stop_;
+        HighResRefinementDiag last_highres_diag_{};
+        std::function<void()> highres_before_commit_hook_;
 
         SlamMap map_;
         Initializer initializer_;

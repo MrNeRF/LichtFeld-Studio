@@ -33,10 +33,12 @@ namespace lfs::slam {
     };
 
     struct SiftExtractRequest {
-        core::Tensor rgb;
+        core::Tensor rgb; // [H, W, 3] RGB or [H, W] uint8 grayscale, CPU or CUDA.
         bool canonical_order = false;
         bool compute_hashes = false;
         bool allow_low_texture_boost = true;
+        bool skip_physical_groups = false;
+        std::optional<TrackingExtractConfig> config_override;
     };
 
     struct SiftExtractResult {

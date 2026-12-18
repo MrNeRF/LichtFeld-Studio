@@ -684,59 +684,85 @@ namespace lfs::slam::engine {
         return resolveTrajectoryPosesFrom(0, base);
     }
 
-    std::vector<SE3> SlamMap::resolveTrajectoryPosesFrom(const size_t start_idx, size_t& out_base_idx) const {
-        const size_t n = trajectory.size();
+    bool SlamMap::resolveTrajectoryPosesWithLookup(const std::vector<TrackedPoseRecord>& traj,
+                                                   const size_t start_idx,
+                                                   const size_t kf_hint_count,
+                                                   const KeyframePoseLookupFn& lookup_kf,
+                                                   std::vector<SE3>& out_resolved,
+                                                   size_t& out_base_idx,
+                                                   const std::function<bool()>& should_abort) {
+        const size_t n = traj.size();
         if (n == 0 || start_idx >= n) {
             out_base_idx = n;
-            return {};
+            out_resolved.clear();
+            return !should_abort || !should_abort();
         }
+        if (should_abort && should_abort())
+            return false;
 
         // Walk back from start_idx to include the immediately preceding surviving keyframe
         // so interval smoothing for any frame at or after start_idx matches full resolution.
         size_t base = std::min(start_idx, n - 1);
+        size_t walk_steps = 0;
         while (base > 0) {
-            const auto& rec = trajectory[base];
+            if (should_abort && (walk_steps++ & 1023u) == 0 && should_abort())
+                return false;
+            const auto& rec = traj[base];
             if (!rec.pruned && rec.ref_kf_id != 0) {
-                if (const auto kf = getKeyframe(rec.ref_kf_id);
-                    kf && !kf->erased && kf->clip_id == rec.clip_id && kf->frame_id == rec.frame_id)
+                SE3 kf_pose;
+                uint32_t kf_clip = 0;
+                uint64_t kf_frame = 0;
+                if (lookup_kf(rec.ref_kf_id, kf_pose, kf_clip, kf_frame) && kf_clip == rec.clip_id &&
+                    kf_frame == rec.frame_id) {
                     break;
+                }
             }
             --base;
         }
         out_base_idx = base;
 
         const size_t count = n - base;
-        std::vector<SE3> resolved(count);
+        out_resolved.resize(count);
 
         std::vector<size_t> kf_indices;
-        kf_indices.reserve(std::min(keyframes.size(), count));
+        kf_indices.reserve(std::min(kf_hint_count, count));
         for (size_t i = base; i < n; ++i) {
-            const auto& rec = trajectory[i];
-            resolved[i - base] = resolvePose(rec);
-            if (!rec.pruned && rec.ref_kf_id != 0) {
-                if (const auto kf = getKeyframe(rec.ref_kf_id);
-                    kf && !kf->erased && kf->clip_id == rec.clip_id && kf->frame_id == rec.frame_id)
+            if (should_abort && ((i - base) & 1023u) == 0 && should_abort())
+                return false;
+            const auto& rec = traj[i];
+            SE3 kf_pose;
+            uint32_t kf_clip = 0;
+            uint64_t kf_frame = 0;
+            if (rec.ref_kf_id != 0 && lookup_kf(rec.ref_kf_id, kf_pose, kf_clip, kf_frame)) {
+                out_resolved[i - base] = rec.rel_pose_from_ref * kf_pose;
+                if (!rec.pruned && kf_clip == rec.clip_id && kf_frame == rec.frame_id)
                     kf_indices.push_back(i);
+            } else {
+                out_resolved[i - base] = rec.cached_pose_cw;
             }
         }
         if (kf_indices.size() < 2)
-            return resolved;
+            return !should_abort || !should_abort();
 
         // Sim(3)-consistent bidirectional SE(3) interval smoothing between consecutive surviving
         // keyframes so Global BA / loop closure adjustments propagate continuously to non-KF frames
         // while preserving exact high-frequency frame-to-frame camera motion.
         for (size_t k = 0; k + 1 < kf_indices.size(); ++k) {
+            if (should_abort && (k & 63u) == 0 && should_abort())
+                return false;
             const size_t ia = kf_indices[k];
             const size_t ib = kf_indices[k + 1];
             if (ib <= ia + 1)
                 continue;
-            const auto& rec_a = trajectory[ia];
-            const auto& rec_b = trajectory[ib];
+            const auto& rec_a = traj[ia];
+            const auto& rec_b = traj[ib];
             if (rec_a.clip_id != rec_b.clip_id || rec_a.pose_epoch != rec_b.pose_epoch)
                 continue;
             bool segment_break = false;
             for (size_t i = ia + 1; i <= ib; ++i) {
-                if (trajectory[i].starts_segment || trajectory[i].clip_id != rec_a.clip_id) {
+                if (should_abort && ((i - ia) & 1023u) == 0 && should_abort())
+                    return false;
+                if (traj[i].starts_segment || traj[i].clip_id != rec_a.clip_id) {
                     segment_break = true;
                     break;
                 }
@@ -744,19 +770,22 @@ namespace lfs::slam::engine {
             if (segment_break)
                 continue;
 
-            const auto kf_a = getKeyframe(rec_a.ref_kf_id);
-            const auto kf_b = getKeyframe(rec_b.ref_kf_id);
-            if (!kf_a || !kf_b || kf_a->erased || kf_b->erased)
+            SE3 T_a_post;
+            SE3 T_b_post;
+            uint32_t clip_a = 0, clip_b = 0;
+            uint64_t frame_a = 0, frame_b = 0;
+            if (!lookup_kf(rec_a.ref_kf_id, T_a_post, clip_a, frame_a) ||
+                !lookup_kf(rec_b.ref_kf_id, T_b_post, clip_b, frame_b)) {
                 continue;
-            const SE3& T_a_post = kf_a->pose_cw;
-            const SE3& T_b_post = kf_b->pose_cw;
+            }
             const SE3& T_a_onl = rec_a.cached_pose_cw;
             const SE3& T_b_onl = rec_b.cached_pose_cw;
             if (!T_a_post.R.allFinite() || !T_a_post.t.allFinite() ||
                 !T_b_post.R.allFinite() || !T_b_post.t.allFinite() ||
                 !T_a_onl.R.allFinite() || !T_a_onl.t.allFinite() ||
-                !T_b_onl.R.allFinite() || !T_b_onl.t.allFinite())
+                !T_b_onl.R.allFinite() || !T_b_onl.t.allFinite()) {
                 continue;
+            }
 
             const double d_onl = (T_b_onl.center() - T_a_onl.center()).norm();
             const double d_post = (T_b_post.center() - T_a_post.center()).norm();
@@ -778,10 +807,13 @@ namespace lfs::slam::engine {
             const SE3 T_a_onl_inv = T_a_onl.inverse();
             const SE3 T_b_onl_inv = T_b_onl.inverse();
             for (size_t i = ia + 1; i < ib; ++i) {
-                const auto& rec = trajectory[i];
+                if (should_abort && ((i - ia) & 255u) == 0 && should_abort())
+                    return false;
+                const auto& rec = traj[i];
                 if (rec.pruned || rec.pose_epoch != rec_a.pose_epoch ||
-                    !rec.cached_pose_cw.R.allFinite() || !rec.cached_pose_cw.t.allFinite())
+                    !rec.cached_pose_cw.R.allFinite() || !rec.cached_pose_cw.t.allFinite()) {
                     continue;
+                }
                 const double alpha =
                     (dt_ab > 1e-6)
                         ? std::clamp((rec.timestamp - rec_a.timestamp) / dt_ab, 0.0, 1.0)
@@ -797,26 +829,72 @@ namespace lfs::slam::engine {
                     continue;
                 const SE3 blended = expSE3(alpha * xi) * P_fwd;
                 if (blended.R.allFinite() && blended.t.allFinite())
-                    resolved[i - base] = blended;
+                    out_resolved[i - base] = blended;
             }
         }
-        return resolved;
+        return !should_abort || !should_abort();
     }
 
-    void SlamMap::advanceWarpEpoch() {
-        const auto resolved = resolveTrajectoryPoses();
-        const uint64_t next_epoch = warp_epoch + 1;
-        for (size_t i = 0; i < trajectory.size(); ++i) {
-            auto& rec = trajectory[i];
+    bool SlamMap::prepareAdvancedWarpEpoch(std::vector<TrackedPoseRecord>& traj,
+                                           const uint64_t next_warp_epoch,
+                                           const size_t kf_hint_count,
+                                           const KeyframePoseLookupFn& lookup_kf,
+                                           const std::function<bool()>& should_abort) {
+        if (traj.empty())
+            return !should_abort || !should_abort();
+        std::vector<SE3> resolved;
+        size_t base_idx = 0;
+        if (!resolveTrajectoryPosesWithLookup(traj, 0, kf_hint_count, lookup_kf, resolved, base_idx, should_abort))
+            return false;
+        for (size_t i = 0; i < traj.size(); ++i) {
+            if (should_abort && (i & 1023u) == 0 && should_abort())
+                return false;
+            auto& rec = traj[i];
             if (rec.pruned)
                 continue;
             if (resolved[i].R.allFinite() && resolved[i].t.allFinite()) {
                 rec.cached_pose_cw = resolved[i];
-                if (const auto ref = getKeyframe(rec.ref_kf_id); ref && !ref->erased)
-                    rec.rel_pose_from_ref = resolved[i] * ref->pose_cw.inverse();
-                rec.pose_epoch = next_epoch;
+                SE3 ref_pose;
+                uint32_t ref_clip = 0;
+                uint64_t ref_frame = 0;
+                if (rec.ref_kf_id != 0 && lookup_kf(rec.ref_kf_id, ref_pose, ref_clip, ref_frame))
+                    rec.rel_pose_from_ref = resolved[i] * ref_pose.inverse();
+                rec.pose_epoch = next_warp_epoch;
             }
         }
+        return !should_abort || !should_abort();
+    }
+
+    std::vector<SE3> SlamMap::resolveTrajectoryPosesFrom(const size_t start_idx, size_t& out_base_idx) const {
+        std::vector<SE3> resolved;
+        const auto live_lookup = [this](const uint32_t kf_id, SE3& out_pose, uint32_t& out_clip,
+                                        uint64_t& out_frame) -> bool {
+            const auto kf = getKeyframe(kf_id);
+            if (!kf || kf->erased)
+                return false;
+            out_pose = kf->pose_cw;
+            out_clip = kf->clip_id;
+            out_frame = kf->frame_id;
+            return true;
+        };
+        (void)resolveTrajectoryPosesWithLookup(trajectory, start_idx, keyframes.size(), live_lookup, resolved,
+                                               out_base_idx);
+        return resolved;
+    }
+
+    void SlamMap::advanceWarpEpoch() {
+        const uint64_t next_epoch = warp_epoch + 1;
+        const auto live_lookup = [this](const uint32_t kf_id, SE3& out_pose, uint32_t& out_clip,
+                                        uint64_t& out_frame) -> bool {
+            const auto kf = getKeyframe(kf_id);
+            if (!kf || kf->erased)
+                return false;
+            out_pose = kf->pose_cw;
+            out_clip = kf->clip_id;
+            out_frame = kf->frame_id;
+            return true;
+        };
+        (void)prepareAdvancedWarpEpoch(trajectory, next_epoch, keyframes.size(), live_lookup);
         warp_epoch = next_epoch;
     }
 
