@@ -60,7 +60,7 @@ namespace lfs::training {
         }
 
         void adam_update(lfs::core::Tensor& param, lfs::core::Tensor& exp_avg,
-                         lfs::core::Tensor& exp_avg_sq, const lfs::core::Tensor& grad);
+                         lfs::core::Tensor& exp_avg_sq, lfs::core::Tensor& grad);
 
         // Conv layers (fixed random features, not trained)
         lfs::core::Tensor conv1_w_, conv1_b_;

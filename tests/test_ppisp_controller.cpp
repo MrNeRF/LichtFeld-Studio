@@ -1,12 +1,16 @@
 /* SPDX-FileCopyrightText: 2025 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include <cmath>
+#include <cuda_runtime.h>
 #include <gtest/gtest.h>
 #include <sstream>
 
 #include "components/ppisp.hpp"
 #include "components/ppisp_controller.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
+#include "core/tensor/internal/memory_pool.hpp"
 
 namespace {
 
@@ -215,6 +219,65 @@ namespace {
         }
 
         EXPECT_LT(final_loss, initial_loss);
+    }
+
+    TEST_F(PPISPControllerTest, PredictAndTrainStepFollowNonBlockingStreamAndReturnToDefaultStream) {
+        cudaStream_t non_default = nullptr;
+        ASSERT_EQ(cudaStreamCreateWithFlags(&non_default, cudaStreamNonBlocking), cudaSuccess);
+        {
+            lfs::training::PPISPControllerConfig config;
+            config.lr = 0.01;
+            config.warmup_steps = 1;
+            lfs::training::PPISPController controller(1000, config);
+
+            auto make_input = [](const float base) {
+                return lfs::core::Tensor::full({1, 3, 48, 48}, base, lfs::core::Device::CUDA);
+            };
+            const auto ref_a = controller.predict(make_input(0.2f), 0.5f).cpu().to_vector();
+            const auto ref_b = controller.predict(make_input(0.8f), 1.0f).cpu().to_vector();
+            ASSERT_EQ(ref_a.size(), 9u);
+            ASSERT_EQ(ref_b.size(), 9u);
+
+            std::vector<float> after_step_stream;
+            {
+                const lfs::core::CUDAStreamGuard guard(non_default);
+                const auto stream_in_a = make_input(0.2f);
+                const auto pred_stream = controller.predict(stream_in_a, 0.5f);
+                EXPECT_EQ(pred_stream.stream(), non_default);
+                const auto pred_stream_cpu = pred_stream.cpu().to_vector();
+                for (size_t i = 0; i < 9; ++i) {
+                    EXPECT_NEAR(pred_stream_cpu[i], ref_a[i], 1e-4f);
+                }
+
+                const auto grad = lfs::core::Tensor::ones({1, 9}, lfs::core::Device::CUDA);
+                controller.backward(grad);
+                controller.optimizer_step();
+                controller.zero_grad();
+
+                const auto updated = controller.predict(stream_in_a, 0.5f);
+                EXPECT_EQ(updated.stream(), non_default);
+                after_step_stream = updated.cpu().to_vector();
+            }
+
+            bool changed = false;
+            for (size_t i = 0; i < 9; ++i) {
+                ASSERT_TRUE(std::isfinite(after_step_stream[i]));
+                if (std::abs(after_step_stream[i] - ref_a[i]) > 1e-6f) {
+                    changed = true;
+                }
+            }
+            EXPECT_TRUE(changed);
+
+            // Returning to the default stream must see the weights updated on the nonblocking stream.
+            const auto restored_a = controller.predict(make_input(0.2f), 0.5f);
+            EXPECT_EQ(restored_a.stream(), lfs::core::getCurrentCUDAStream());
+            const auto restored_a_cpu = restored_a.cpu().to_vector();
+            for (size_t i = 0; i < 9; ++i) {
+                EXPECT_NEAR(restored_a_cpu[i], after_step_stream[i], 1e-4f);
+            }
+        }
+        lfs::core::CudaMemoryPool::instance().release_stream(non_default);
+        EXPECT_EQ(cudaStreamDestroy(non_default), cudaSuccess);
     }
 
 } // namespace

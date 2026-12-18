@@ -2372,6 +2372,18 @@ namespace lfs::io {
                         }
                     }
                 }
+            }
+
+            // Free the last host RAM reference and stale spill files outside the cache lock
+            // BEFORE marking the writer idle so drain_spill_writer() only returns once RAM is reclaimed.
+            dropped_inflight.reset();
+            for (const auto& path : stale_files) {
+                std::error_code ec;
+                lfs::core::native_fs::remove(path, ec);
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
                 if (spill_write_queue_.empty()) {
                     spill_writer_active_ = false;
                     queue_drained = true;
@@ -2379,11 +2391,6 @@ namespace lfs::io {
                 }
             }
 
-            dropped_inflight.reset();
-            for (const auto& path : stale_files) {
-                std::error_code ec;
-                lfs::core::native_fs::remove(path, ec);
-            }
             if (bytes_since_trim >= MALLOC_TRIM_BYTES_INTERVAL ||
                 (queue_drained && bytes_since_trim >= MALLOC_TRIM_DRAIN_MIN_BYTES)) {
                 return_freed_heap_to_os();
