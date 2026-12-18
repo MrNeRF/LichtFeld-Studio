@@ -92,6 +92,17 @@
           <span class="preferences-description preferences-setting-hint">{{ project_location_hint }}</span>
           </div>
           <div class="preferences-setting">
+            <div class="preferences-row">
+              <span class="preferences-label">@tr:capture.slam_work_directory</span>
+              <div class="preferences-inline-actions">
+                <button class="btn btn--secondary" data-event-click="browse_slam_work_directory">@tr:common.browse</button>
+                <button class="btn btn--secondary" data-event-click="reset_slam_work_directory" data-attrif-disabled="slam_work_directory == ''">@tr:preferences.use_default</button>
+              </div>
+            </div>
+            <span class="preferences-description preferences-setting-hint" data-if="slam_work_directory != ''">{{slam_work_directory}}</span>
+            <span class="preferences-description">@tr:capture.slam_work_directory_desc</span>
+          </div>
+          <div class="preferences-setting">
             <div class="preferences-row preferences-checkbox-row">
               <span class="preferences-label">@tr:menu.file.auto_save_on_close</span>
               <input type="checkbox" data-checked="auto_save_on_close" />
@@ -792,17 +803,6 @@
             <input type="checkbox" data-checked="use_legacy_capture_windows"/>
           </div>
           <span class="preferences-description">@tr:capture.legacy_windows_desc</span>
-          <div class="preferences-setting">
-            <div class="preferences-row">
-              <span class="preferences-label">@tr:capture.slam_work_directory</span>
-              <div class="preferences-inline-actions">
-                <button class="btn btn--secondary" data-event-click="browse_slam_work_directory">@tr:common.browse</button>
-                <button class="btn btn--secondary" data-event-click="reset_slam_work_directory" data-attrif-disabled="slam_work_directory == ''">@tr:preferences.use_default</button>
-              </div>
-            </div>
-            <span class="preferences-description preferences-setting-hint" data-if="slam_work_directory != ''">{{slam_work_directory}}</span>
-            <span class="preferences-description">@tr:capture.slam_work_directory_desc</span>
-          </div>
         </div>
       </div>
 

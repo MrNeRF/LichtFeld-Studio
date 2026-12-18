@@ -1952,6 +1952,8 @@ class PreferencesPanel(Panel):
                 set_preference(key, value)
             lf.ui.set_language("en")
             lf.ui.clear_project_location()
+            from .capture import preferences as capture_prefs
+            capture_prefs.set_slam_work_directory("")
             setter = getattr(lf.ui, "set_embed_dataset_by_default", None)
             if setter:
                 setter(False)
@@ -2002,7 +2004,6 @@ class PreferencesPanel(Panel):
             lf.ui.set_native_floating_windows(False)
             from .capture import preferences as capture_prefs
             capture_prefs.set_use_legacy_windows(False)
-            capture_prefs.set_slam_work_directory("")
             if not self._mcp_safe_mode:
                 lf.ui.set_scene_graph_selection_markers(False)
                 lf.ui.set_splat_drag_preferences({"format": "ply", "sh_degree": 3, "up_axis": -2})
