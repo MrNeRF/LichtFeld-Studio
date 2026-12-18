@@ -5390,6 +5390,8 @@ namespace lfs::slam::engine {
             if (gimbal_fit.valid && gimbal_fit.median_err_deg < 8.0) {
                 live_gimbal_anchor_ = {true, gimbal_fit.R_map_from_enu, gimbal_fit.median_err_deg};
             }
+            last_local_gps_fit_kfs_ = ordered_kfs.size();
+            last_local_gps_fit_warp_epoch_ = map_.warp_epoch;
             if (live_gimbal_anchor_.valid) {
                 const double sigma_rad = 2.5 * kDegToRad;
                 const double rot_iv = 1.0 / std::max(1e-8, sigma_rad * sigma_rad);
@@ -6143,6 +6145,8 @@ namespace lfs::slam::engine {
             // Invalidate pre-rescale coordinate-frame anchors and loop streak entries.
             live_gps_anchor_ = {};
             last_gps_dt_search_kfs_ = 0;
+            last_local_gps_fit_kfs_ = 0;
+            last_local_gps_fit_warp_epoch_ = UINT64_MAX;
             live_gimbal_anchor_ = {};
             loop_consistency_.clear();
             map_.advanceWarpEpoch();
@@ -6632,6 +6636,8 @@ namespace lfs::slam::engine {
             }
             live_gps_anchor_ = {};
             last_gps_dt_search_kfs_ = 0;
+            last_local_gps_fit_kfs_ = 0;
+            last_local_gps_fit_warp_epoch_ = UINT64_MAX;
             live_gimbal_anchor_ = {};
             loop_consistency_.clear();
             map_.advanceWarpEpoch();

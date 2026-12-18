@@ -2213,12 +2213,15 @@ namespace lfs::slam {
                         }
                         {
                             const auto& sharp_src =
-                                (frame.cameras[lens].rgb.is_valid() && frame.cameras[lens].rgb.ndim() == 3 &&
+                                (frame.cameras[lens].rgb.is_valid() && frame.cameras[lens].rgb.device() == core::Device::CPU &&
+                                 frame.cameras[lens].rgb.ndim() == 3 &&
                                  frame.cameras[lens].rgb.shape()[2] == 3 &&
                                  frame.cameras[lens].rgb.dtype() == core::DataType::UInt8 &&
                                  frame.cameras[lens].rgb.shape()[1] >= 3 && frame.cameras[lens].rgb.shape()[0] >= 3)
                                     ? frame.cameras[lens].rgb
-                                    : frame.cameras[lens].preview_rgb;
+                                    : (frame.cameras[lens].preview_rgb.is_valid()
+                                           ? frame.cameras[lens].preview_rgb
+                                           : frame.cameras[lens].rgb);
                             if (sharp_src.is_valid() && sharp_src.ndim() == 3 && sharp_src.shape()[2] == 3 &&
                                 sharp_src.dtype() == core::DataType::UInt8 &&
                                 sharp_src.shape()[1] >= 3 && sharp_src.shape()[0] >= 3) {
@@ -2836,7 +2839,7 @@ namespace lfs::slam {
             state.software_frames += frame.counters.cpu_frames;
             state.hardware_decode = state.hardware_decode && frame.counters.hardware_active;
             state.decoder_fallback = state.decoder_fallback || frame.counters.cpu_fallback;
-            if (p.tracker && frame.preview_rgb.is_valid())
+            if (p.options.render_live_preview && p.tracker && frame.preview_rgb.is_valid())
                 p.tracker->cacheRigPreview(state.timestamp, lens, frame.preview_rgb);
             if (!encode_preview)
                 continue;

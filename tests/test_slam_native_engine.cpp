@@ -5908,6 +5908,62 @@ TEST(SlamTrajectoryRefine, RecoversPoseAfterFocalChangeFollowsReplacementsReject
     }
 }
 
+TEST(NativeSlamEngine, ResolveTrajectoryPosesFromMatchesFullResolution) {
+    SlamMap map;
+    auto make_kf = [&](uint32_t frame_id, double ts, const SE3& online_pose, const SE3& opt_pose) {
+        auto kf = std::make_shared<Keyframe>();
+        kf->frame_id = frame_id;
+        kf->timestamp = ts;
+        kf->pose_cw = online_pose;
+        auto added = map.addKeyframe(kf);
+        map.recordTrackedPose(frame_id, ts, added->id, online_pose, false);
+        added->pose_cw = opt_pose;
+        return added;
+    };
+
+    const SE3 T0{};
+    const SE3 T0_opt(expSO3(Eigen::Vector3d(0.01, -0.02, 0.01)), Eigen::Vector3d(0.05, -0.03, 0.02));
+    auto k0 = make_kf(0, 0.0, T0, T0_opt);
+    // Mid-interval non-KF frames between k0 and k1
+    map.recordTrackedPose(1, 0.1, k0->id, SE3(expSO3(Eigen::Vector3d(0.0, 0.01, 0.0)), Eigen::Vector3d(0.2, 0.0, 0.0)), false);
+    map.recordTrackedPose(2, 0.2, k0->id, SE3(expSO3(Eigen::Vector3d(0.0, 0.02, 0.0)), Eigen::Vector3d(0.4, 0.0, 0.0)), false);
+
+    // An erased keyframe in the middle of the interval
+    auto k_erased = make_kf(3, 0.3, SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(0.6, 0.0, 0.0)),
+                            SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(0.6, 0.0, 0.0)));
+    k_erased->erased = true;
+    map.recordTrackedPose(4, 0.4, k0->id, SE3(expSO3(Eigen::Vector3d(0.0, 0.04, 0.0)), Eigen::Vector3d(0.8, 0.0, 0.0)), false);
+
+    const SE3 T1(expSO3(Eigen::Vector3d(0.0, 0.05, 0.0)), Eigen::Vector3d(1.0, 0.0, 0.0));
+    const SE3 T1_opt(expSO3(Eigen::Vector3d(0.02, 0.04, -0.01)), Eigen::Vector3d(1.15, 0.08, -0.04));
+    auto k1 = make_kf(5, 0.5, T1, T1_opt);
+
+    // Segment break followed by another interval and trailing non-KF frame
+    map.recordTrackedPose(6, 0.6, k1->id, SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(1.3, 0.1, 0.0)), true);
+    const SE3 T2(Eigen::Matrix3d::Identity(), Eigen::Vector3d(1.6, 0.2, 0.0));
+    const SE3 T2_opt(expSO3(Eigen::Vector3d(-0.01, 0.02, 0.01)), Eigen::Vector3d(1.75, 0.25, 0.05));
+    auto k2 = make_kf(7, 0.7, T2, T2_opt);
+    map.recordTrackedPose(8, 0.8, k2->id, SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(1.9, 0.3, 0.0)), false);
+
+    const auto full = map.resolveTrajectoryPoses();
+    ASSERT_EQ(full.size(), map.trajectory.size());
+    for (size_t start = 0; start < map.trajectory.size(); ++start) {
+        size_t base = 9999;
+        const auto partial = map.resolveTrajectoryPosesFrom(start, base);
+        ASSERT_LE(base, start);
+        ASSERT_EQ(partial.size(), map.trajectory.size() - base);
+        for (size_t i = start; i < map.trajectory.size(); ++i) {
+            EXPECT_LT(logSE3(partial[i - base] * full[i].inverse()).norm(), 1e-12)
+                << "Mismatch at start=" << start << " idx=" << i << " base=" << base;
+        }
+    }
+    size_t oob_base = 0;
+    EXPECT_TRUE(map.resolveTrajectoryPosesFrom(map.trajectory.size(), oob_base).empty());
+    EXPECT_EQ(oob_base, map.trajectory.size());
+    EXPECT_TRUE(map.resolveTrajectoryPosesFrom(map.trajectory.size() + 5, oob_base).empty());
+    EXPECT_EQ(oob_base, map.trajectory.size());
+}
+
 TEST(NativeSlamEngine, MetricMapLoopClosesNarrowConeWithSE3) {
     const Calibration cal = makePinhole(1280, 720, 900.0);
     const CameraModel cam = CameraModel::fromMono(cal);
