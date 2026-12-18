@@ -39,9 +39,6 @@ namespace lfs::vis {
             }
 
             void expectNoImmediateVideoAction() {
-                core::events::cmd::ShowVideoExtractor::when([](const auto&) {
-                    ADD_FAILURE() << "Unexpected direct video extraction";
-                });
                 core::events::cmd::OpenSlamCapture::when([](const auto&) {
                     ADD_FAILURE() << "Unexpected direct camera tracking";
                 });

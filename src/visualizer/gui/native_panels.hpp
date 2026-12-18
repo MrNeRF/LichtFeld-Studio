@@ -18,44 +18,9 @@ namespace lfs::vis::gui {
 
 } // namespace lfs::vis::gui
 
-namespace lfs::gui {
-    class IVideoExtractorWidget;
-}
-
 namespace lfs::vis::gui::native_panels {
 
     inline constexpr std::string_view SEQUENCER_PANEL_ID = "native.sequencer";
-
-    class VideoExtractorPanel : public IPanel {
-    public:
-        explicit VideoExtractorPanel(lfs::gui::IVideoExtractorWidget* widget);
-        SDL_Window* nativeWindow() const override;
-        bool detachToDesktop(float x, float y, float w, float h) override;
-        bool restoreDesktopWindow() override;
-        void releaseDesktopWindow() override;
-        void suspendInput() override;
-        void resetDesktopRestoreState() override;
-        void draw(const PanelDrawContext& ctx) override;
-        PanelRenderCapabilities renderCapabilities() const override;
-        PanelDirectRenderResult renderDirect(const PanelDirectRenderRequest& request,
-                                             const PanelDrawContext& ctx) override;
-        bool needsAnimationFrame() const override;
-        void reloadRmlResources() override;
-
-    private:
-        void preloadDirect(float w, float h, const PanelDrawContext& ctx,
-                           float clip_y_min, float clip_y_max,
-                           const PanelInputState* input);
-        void drawDirect(float x, float y, float w, float h, const PanelDrawContext& ctx);
-        bool drawDirectCached(float x, float y, float w, float h,
-                              const PanelDrawContext& ctx);
-        float getDirectDrawHeight() const;
-        void setInput(const PanelInputState* input);
-        void setInputClipY(float y_min, float y_max);
-        void setForcedHeight(float h);
-        void setPanelSpace(PanelSpace space);
-        lfs::gui::IVideoExtractorWidget* widget_;
-    };
 
     class SelectionOverlayPanel : public IPanel {
     public:

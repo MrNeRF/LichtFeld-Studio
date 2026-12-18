@@ -4504,8 +4504,6 @@
     "approximate_panorama": "Przybliżony widok 360°",
     "tab_label": "Capture",
     "timeline_label": "Oś czasu Capture",
-    "legacy_windows_label": "Use legacy Camera Tracking & Video Extractor windows",
-    "legacy_windows_desc": "Pokaż starsze panele Śledzenie kamery i Ekstraktor wideo zamiast karty Przechwytywanie.",
     "no_source": "Brak nagrania",
     "source_dual_fisheye": "Film z dwoma obiektywami typu rybie oko",
     "source_rig": "Zestaw wielokamerowy",

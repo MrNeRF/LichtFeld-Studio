@@ -64,7 +64,7 @@
 #include "training/training_manager.hpp"
 #include "training/training_setup.hpp"
 #include "visualizer/app_store.hpp"
-#include "visualizer/gui/video_widget_interface.hpp"
+#include "visualizer/gui/video_encoder_factory.hpp"
 #include "visualizer/scene_coordinate_utils.hpp"
 #include "visualizer_impl.hpp"
 #include "window/vulkan_context.hpp"

@@ -4504,8 +4504,6 @@
     "approximate_panorama": "Vista a 360° approssimata",
     "tab_label": "Capture",
     "timeline_label": "Timeline di Capture",
-    "legacy_windows_label": "Use legacy Camera Tracking & Video Extractor windows",
-    "legacy_windows_desc": "Mostra i pannelli legacy Tracciamento fotocamera ed Estrattore video invece della scheda Acquisizione.",
     "no_source": "Nessuna acquisizione",
     "source_dual_fisheye": "Video a doppio fisheye",
     "source_rig": "Rig multicamera",

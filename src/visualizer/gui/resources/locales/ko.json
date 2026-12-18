@@ -4504,8 +4504,6 @@
     "approximate_panorama": "근사 360° 보기",
     "tab_label": "Capture",
     "timeline_label": "Capture 타임라인",
-    "legacy_windows_label": "Use legacy Camera Tracking & Video Extractor windows",
-    "legacy_windows_desc": "캡처 탭 대신 기존 카메라 트래킹 및 비디오 추출기 패널을 표시합니다.",
     "no_source": "캡처 없음",
     "source_dual_fisheye": "이중 어안 동영상",
     "source_rig": "멀티 카메라 리그",

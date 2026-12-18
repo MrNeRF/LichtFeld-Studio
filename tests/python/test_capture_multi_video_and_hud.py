@@ -68,7 +68,6 @@ def capture_modules(monkeypatch, tmp_path):
             hud=hud_mod,
             rail=rail_mod,
             timeline=tl_mod,
-            legacy=importlib.import_module(f"{package.__name__}.slam_panel"),
         )
 
 
@@ -1207,79 +1206,6 @@ def test_capture_device_preview_does_not_touch_occupied_scene(capture_modules, m
     scene.remove_node.assert_not_called()
     lf.get_render_settings.assert_not_called()
     ctrl.frame_bounds.assert_not_called()
-
-
-@pytest.fixture
-def legacy_tracking(capture_modules, monkeypatch):
-    lf = capture_modules.lf
-    native_session = SimpleNamespace(snapshot=lambda *_: None, start=Mock())
-    publisher = SimpleNamespace(name="", publish=lambda *_: False, render_cache_stats=lambda: {})
-    monkeypatch.setattr(lf, "slam", SimpleNamespace(
-        Session=lambda: native_session, ScenePublisher=lambda: publisher,
-        RecordingPlayback=Mock, DEPTH_PRODUCTION_TOKENS=972,
-    ), raising=False)
-    panel = capture_modules.legacy.SlamPanel()
-    panel._video = "source.mp4"
-    panel._metadata = {"tracking_calibration_ready": True}
-    panel._update_viewport = lambda *_: False
-    panel._handle = SimpleNamespace(dirty_all=Mock())
-    return panel, native_session
-
-
-def test_legacy_tracking_rechecks_project_before_start_and_refreshes_when_closed(
-    capture_modules, legacy_tracking, monkeypatch,
-):
-    panel, session = legacy_tracking
-    lf = capture_modules.lf
-    monkeypatch.setattr(lf, "has_scene", lambda: True)
-    capture_modules.legacy.start_tracking()
-    session.start.assert_not_called()
-    assert panel._tracking_unavailable_reason() == "capture.err_slam_project_open"
-    panel.on_update(None)
-    panel._handle.dirty_all.reset_mock()
-
-    monkeypatch.setattr(lf, "has_scene", lambda: False)
-    assert panel.on_update(None)
-    panel._handle.dirty_all.assert_called_once()
-    assert panel._tracking_unavailable_reason() == ""
-    assert not panel.on_update(None)
-
-
-def test_legacy_tracking_restarts_only_with_its_own_subtree(
-    capture_modules, legacy_tracking, monkeypatch,
-):
-    panel, session = legacy_tracking
-    lf = capture_modules.lf
-    root = SimpleNamespace(id=1, uuid="owned", parent_id=-1, children=[2])
-    camera_group = SimpleNamespace(id=2, children=[3])
-    camera = SimpleNamespace(id=3, children=[])
-    nodes = [root, camera_group, camera]
-    scene = SimpleNamespace(
-        get_node=lambda name: root if name == "Camera Tracking" else None,
-        get_nodes=lambda: nodes,
-        has_training_data=lambda: True,
-    )
-    monkeypatch.setattr(lf, "has_scene", lambda: True)
-    monkeypatch.setattr(lf, "get_scene", lambda: scene, raising=False)
-    panel._published_root = ("Camera Tracking", "owned")
-
-    nodes.append(SimpleNamespace(id=4, children=[]))
-    capture_modules.legacy.start_tracking()
-    session.start.assert_not_called()
-    nodes.pop()
-    root.uuid = "replacement"
-    capture_modules.legacy.start_tracking()
-    session.start.assert_not_called()
-    root.uuid = "owned"
-    monkeypatch.setattr(lf, "project_has_path", lambda: True, raising=False)
-    capture_modules.legacy.start_tracking()
-    session.start.assert_not_called()
-    monkeypatch.setattr(lf, "project_has_path", lambda: False)
-
-    capture_modules.legacy.start_tracking()
-
-    session.start.assert_called_once()
-    assert panel._state["running"]
 
 
 def test_dataset_export_keeps_existing_folder_and_stays_in_capture(capture_modules, monkeypatch, tmp_path):
@@ -2902,7 +2828,7 @@ def test_legacy_preferences_migrate_to_capture_json(tmp_path, monkeypatch):
     }), encoding="utf-8")
 
     loaded = prefs.read_preferences()
-    assert loaded["use_legacy_windows"] is True
+    assert "use_legacy_windows" not in loaded
     assert loaded["recent_captures"] == ["/tmp/sample_a.mp4", "/tmp/sample_b.mp4"]
     assert (tmp_path / "capture.json").is_file()
 
@@ -3094,11 +3020,11 @@ def test_timeline_filmstrip_reuses_surviving_clip_after_removal(capture_modules,
     assert s.pool.submit.call_count == 2
 
 
-def test_file_menu_routes_slam_capture_to_capture_not_legacy():
+def test_file_menu_routes_capture_and_extraction_to_their_own_tabs():
     package = ModuleType("_file_menu_route_test")
     package.__path__ = [str(ROOT / "src" / "python" / "lfs_plugins")]
-    open_capture_mock = Mock()
-    open_legacy_mock = Mock()
+    open_capture_mock = Mock(return_value=True)
+    open_extraction_mock = Mock(return_value=True)
     fake_lf = SimpleNamespace(
         _has_temporal_capture_manifest=lambda _p: False,
         is_dataset_path=lambda _p: False,
@@ -3110,17 +3036,20 @@ def test_file_menu_routes_slam_capture_to_capture_not_legacy():
         f"{package.__name__}.import_panels": SimpleNamespace(open_new_project_panel=Mock(return_value=True)),
         f"{package.__name__}.capture": SimpleNamespace(
             open_capture=open_capture_mock,
-            use_legacy_windows=lambda: False,
+            open_for_extraction=open_extraction_mock,
         ),
-        f"{package.__name__}.slam_panel": SimpleNamespace(open_video=open_legacy_mock),
         "lichtfeld": fake_lf,
     }
     with patch.dict(sys.modules, modules):
         fm = importlib.import_module(f"{package.__name__}.file_menu")
         fm._open_dataset_import_checked("/tmp/multi_video_dir")
+        assert fm.CameraTrackingOperator().execute(None) == {"FINISHED"}
+        assert fm.ExtractVideoFramesOperator().execute(None) == {"FINISHED"}
+        open_extraction_mock.return_value = False
+        assert fm.ExtractVideoFramesOperator().execute(None) == {"CANCELLED"}
 
-    open_capture_mock.assert_called_once_with("/tmp/multi_video_dir")
-    open_legacy_mock.assert_not_called()
+    assert [call.args for call in open_capture_mock.call_args_list] == [("/tmp/multi_video_dir",), ()]
+    assert open_extraction_mock.call_count == 2
 
 
 def test_no_capture_studio_branding_remains_in_locales():

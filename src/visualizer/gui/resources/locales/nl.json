@@ -4504,8 +4504,6 @@
     "approximate_panorama": "Geschatte 360°-weergave",
     "tab_label": "Capture",
     "timeline_label": "Capture-tijdlijn",
-    "legacy_windows_label": "Use legacy Camera Tracking & Video Extractor windows",
-    "legacy_windows_desc": "Toon de verouderde panelen voor Cameratracking en Video-extractor in plaats van het tabblad Opname.",
     "no_source": "Geen opname",
     "source_dual_fisheye": "Video met twee fisheye-lenzen",
     "source_rig": "Multicamerarig",

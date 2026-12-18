@@ -4504,8 +4504,6 @@
     "approximate_panorama": "近似 360° ビュー",
     "tab_label": "Capture",
     "timeline_label": "Capture タイムライン",
-    "legacy_windows_label": "Use legacy Camera Tracking & Video Extractor windows",
-    "legacy_windows_desc": "キャプチャタブの代わりに従来のカメラトラッキングと動画抽出パネルを表示します。",
     "no_source": "キャプチャなし",
     "source_dual_fisheye": "デュアル魚眼動画",
     "source_rig": "マルチカメラリグ",

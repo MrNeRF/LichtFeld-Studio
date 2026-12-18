@@ -262,8 +262,6 @@ class PreferencesPanel(Panel):
         model.bind_func("slam_work_directory", capture_prefs.slam_work_directory)
         model.bind_event("browse_slam_work_directory", lambda *_: self._choose_slam_work_directory())
         model.bind_event("reset_slam_work_directory", lambda *_: self._choose_slam_work_directory(reset=True))
-        model.bind("use_legacy_capture_windows", capture_prefs.use_legacy_windows,
-                   lambda value: capture_prefs.set_use_legacy_windows(bool(value)))
         model.bind(
             "scene_upscaler_idx",
             self._scene_upscaler_index,
@@ -2002,8 +2000,6 @@ class PreferencesPanel(Panel):
         elif section == "interface":
             lf.ui.clear_startup_sidebar()
             lf.ui.set_native_floating_windows(False)
-            from .capture import preferences as capture_prefs
-            capture_prefs.set_use_legacy_windows(False)
             if not self._mcp_safe_mode:
                 lf.ui.set_scene_graph_selection_markers(False)
                 lf.ui.set_splat_drag_preferences({"format": "ply", "sh_degree": 3, "up_axis": -2})
@@ -2033,7 +2029,6 @@ class PreferencesPanel(Panel):
             self._handle.dirty("scale_idx")
             self._handle.dirty("mask_overlay_color_idx")
             self._handle.dirty("native_floating_windows")
-            self._handle.dirty("use_legacy_capture_windows")
             self._handle.dirty("slam_work_directory")
             self._handle.dirty("scene_upscaler_idx")
             self._handle.dirty("scene_upscaler_preset_idx")

@@ -4504,8 +4504,6 @@
     "approximate_panorama": "近似 360° 视图",
     "tab_label": "Capture",
     "timeline_label": "Capture 时间轴",
-    "legacy_windows_label": "Use legacy Camera Tracking & Video Extractor windows",
-    "legacy_windows_desc": "显示旧版相机跟踪和视频提取面板，而不是采集选项卡。",
     "no_source": "未加载采集数据",
     "source_dual_fisheye": "双鱼眼视频",
     "source_rig": "多相机组合",

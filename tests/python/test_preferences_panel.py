@@ -570,7 +570,6 @@ def test_slam_work_directory_reset_follows_general_section(preferences_panel_mod
     dirty = []
     panel._handle = SimpleNamespace(dirty=dirty.append, update_record_list=lambda *_: None)
     capture_prefs.set_slam_work_directory(str(tmp_path))
-    capture_prefs.set_use_legacy_windows(True)
 
     panel._set_project_location_draft("")
     assert panel._commit_project_location()
@@ -578,14 +577,11 @@ def test_slam_work_directory_reset_follows_general_section(preferences_panel_mod
 
     panel._reset_section("interface")
     assert capture_prefs.read_preferences()["slam_work_directory"] == str(tmp_path)
-    assert not capture_prefs.use_legacy_windows()
 
-    capture_prefs.set_use_legacy_windows(True)
     dirty.clear()
     panel._reset_section("general")
     assert "slam_work_directory" in dirty
     assert capture_prefs.slam_work_directory() == ""
-    assert capture_prefs.use_legacy_windows()
 
 
 def test_project_folders_preferences_add_remove_and_protect_default(preferences_panel_module, monkeypatch):

@@ -5336,7 +5336,6 @@ namespace lfs::vis::gui {
         rml_toast_overlay_ = std::make_unique<RmlToastOverlay>(&rmlui_manager_);
         global_context_menu_ = std::make_unique<GlobalContextMenu>(&rmlui_manager_);
         lfs::python::set_global_context_menu(global_context_menu_.get());
-        video_widget_ = lfs::gui::createVideoWidget();
 
         // Initialize window states
         applyDefaultWindowStates(window_states_);
@@ -6745,8 +6744,6 @@ namespace lfs::vis::gui {
         if (auto* const window_manager = viewer_ ? viewer_->getWindowManager() : nullptr)
             saveWindowState(window_manager->persistentWindowState());
 
-        if (video_widget_)
-            video_widget_->shutdown();
 
         rmlui_manager_.setPreviewMemoryProvider({});
         rmlui_manager_.setPreviewCameraUndistortResolver({});
@@ -6863,12 +6860,6 @@ namespace lfs::vis::gui {
             native_panel_storage_.push_back(panel);
             reg_panel("lfs.scene", "Scene", panel, PanelSpace::SceneHeader, 0);
         }
-
-        reg_panel("native.video_extractor", "Video Extractor",
-                  make_panel(VideoExtractorPanel(video_widget_.get())),
-                  PanelSpace::Floating, 11,
-                  static_cast<uint32_t>(PanelOption::DEFAULT_CLOSED),
-                  1082.0f, 920.0f);
 
         // Viewport overlays (ordered by draw priority)
         reg_panel("native.selection_overlay", "Selection Overlay",
@@ -10320,29 +10311,6 @@ namespace lfs::vis::gui {
             enqueueModal(std::move(request));
         });
 
-        cmd::ShowVideoExtractor::when([this](const auto& e) {
-            auto& panels = PanelRegistry::instance();
-            panels.set_panel_enabled("native.video_extractor", true);
-            panels.bring_panel_to_front("native.video_extractor");
-            if (!video_widget_) {
-                LOG_ERROR("Video extractor widget is not available");
-                return;
-            }
-            const std::vector<std::filesystem::path> video_paths =
-                !e.video_paths.empty() ? e.video_paths : std::vector<std::filesystem::path>{e.video_path};
-            if (video_paths.size() > 1) {
-                if (!video_widget_->openVideoPaths(video_paths)) {
-                    LOG_WARN("Failed to open {} dropped videos in extractor (first: {})",
-                             video_paths.size(), lfs::core::path_to_utf8(video_paths.front()));
-                }
-            } else if (!video_paths.empty() && !video_paths.front().empty()) {
-                if (!video_widget_->openVideoPath(video_paths.front())) {
-                    LOG_WARN("Failed to open dropped video in extractor: {}",
-                             lfs::core::path_to_utf8(video_paths.front()));
-                }
-            }
-        });
-
         cmd::OpenSlamCapture::when([this](const auto& e) {
             if (asyncTasks().sceneReplacementPending()) {
                 auto event = e;
@@ -10942,8 +10910,6 @@ namespace lfs::vis::gui {
             return true;
         if (sequencer_ui_.needsAnimationFrame(!ui_hidden_))
             return true;
-        if (video_widget_ && video_widget_->isVideoPlaying())
-            return true;
         if (ui_layout_settle_frames_ > 0)
             return true;
         if (rml_viewport_overlay_.needsAnimationFrame())
@@ -11002,7 +10968,6 @@ namespace lfs::vis::gui {
         }
         add(rml_toast_overlay_ && rml_toast_overlay_->needsAnimationFrame(), "toast_overlay");
         add(global_context_menu_ && global_context_menu_->needsAnimationFrame(), "context_menu");
-        add(video_widget_ && video_widget_->isVideoPlaying(), "video");
         add(ui_layout_settle_frames_ > 0, "layout_settle");
         add(rml_viewport_overlay_.needsAnimationFrame(), "viewport_overlay");
         add(rml_menu_bar_.needsAnimationFrame(), "menu_bar");

@@ -89,14 +89,9 @@ def _open_dataset_import_checked(path: str) -> None:
         return
     resolved_capture = _resolve_slam_capture(path)
     if resolved_capture:
-        from .capture import open_capture, use_legacy_windows
+        from .capture import open_capture
 
-        if use_legacy_windows():
-            from .slam_panel import open_video
-
-            open_video(resolved_capture)
-        else:
-            open_capture(resolved_capture)
+        open_capture(resolved_capture)
         return
     raise _ImportRejected(
         "dataset format was not recognized",
@@ -348,21 +343,15 @@ class ImportSlamCaptureOperator(Operator):
     description = "Import video(s) (.mp4, .insv, .osv) or an .mcap capture into Capture"
 
     def execute(self, context) -> set:
-        from .capture import open_capture, pick_capture_paths, use_legacy_windows
+        from .capture import open_capture, pick_capture_paths
 
         picked = pick_capture_paths()
         if not picked:
             return {"FINISHED"}
         target = picked if len(picked) > 1 else picked[0]
         label_path = picked[0]
-        if use_legacy_windows():
-            from .slam_panel import open_video
-
-            if not _run_import(label_path, lambda: open_video(target)):
-                return {"CANCELLED"}
-        else:
-            if not _run_import(label_path, lambda: open_capture(target)):
-                return {"CANCELLED"}
+        if not _run_import(label_path, lambda: open_capture(target)):
+            return {"CANCELLED"}
         return {"FINISHED"}
 
 
@@ -475,11 +464,9 @@ class ExtractVideoFramesOperator(Operator):
     description = "menu.file.extract_video_frames"
 
     def execute(self, context) -> set:
-        from .capture import open_for_extraction, use_legacy_windows
+        from .capture import open_for_extraction
 
-        if use_legacy_windows():
-            lf.ui.set_panel_enabled("native.video_extractor", True)
-        elif not open_for_extraction():
+        if not open_for_extraction():
             return {"CANCELLED"}
         return {"FINISHED"}
 
@@ -489,14 +476,9 @@ class CameraTrackingOperator(Operator):
     description = "Track a calibrated capture with a live camera and map preview"
 
     def execute(self, context) -> set:
-        from .capture import open_capture, use_legacy_windows
+        from .capture import open_capture
 
-        if use_legacy_windows():
-            lf.ui.set_panel_enabled("lfs.slam", True)
-            activate = getattr(lf.ui, "activate_bottom_dock_tab", None)
-            if callable(activate):
-                activate("lfs.slam")
-        elif not open_capture():
+        if not open_capture():
             return {"CANCELLED"}
         return {"FINISHED"}
 
