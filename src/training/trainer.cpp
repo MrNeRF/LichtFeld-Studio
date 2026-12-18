@@ -16,6 +16,7 @@
 #include "control/control_boundary.hpp"
 #include "core/assert.hpp"
 #include "core/camera_frame_normalizer.hpp"
+#include "core/camera_training.hpp"
 #include "core/camera_views.hpp"
 #include "core/checked_arithmetic.hpp"
 #include "core/checkpoint_format.hpp"
@@ -2300,9 +2301,6 @@ namespace lfs::training {
             config.lr = params_.optimization.ppisp_controller_lr;
 
             const int activation_step = params_.optimization.resolved_ppisp_controller_activation_step(get_total_iterations());
-            if (params_.optimization.ppisp_controller_activation_step < 0) {
-                params_.optimization.ppisp_controller_activation_step = activation_step;
-            }
             int distillation_iters = get_total_iterations() - activation_step;
             int num_cameras = ppisp_->num_cameras();
 
@@ -5554,7 +5552,7 @@ namespace lfs::training {
         if (train_dataset_) {
             for (size_t i = 0; i < train_dataset_->size(); ++i) {
                 const auto* camera = train_dataset_->get_camera(i);
-                const auto seconds = temporalObservationTime(camera);
+                const auto seconds = core::temporalObservationTime(camera);
                 if (!seconds)
                     return seconds.error();
                 range.first_seconds = std::min(range.first_seconds, *seconds);
@@ -14294,7 +14292,7 @@ namespace lfs::training {
             if (temporal_range_) {
                 std::map<double, std::vector<size_t>> by_time;
                 for (size_t i = 0; i < train_dataset_->size(); ++i) {
-                    auto seconds = temporalObservationTime(train_dataset_->get_camera(i));
+                    auto seconds = core::temporalObservationTime(train_dataset_->get_camera(i));
                     if (!seconds)
                         return lfs::Status::failure(attach_train_stamp(std::move(seconds.error())));
                     by_time[*seconds].push_back(i);

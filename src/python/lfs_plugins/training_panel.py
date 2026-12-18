@@ -178,22 +178,10 @@ DATASET_BOOL_PROPS = ["use_cpu_cache", "use_16bit_color"]
 DATASET_SLIDER_PROPS = ["sharpen_amount", "sharpen_radius", "sharpen_threshold"]
 SHARPEN_KERNELS = ("usm", "laplacian4", "laplacian8")
 
-def _resolved_ppisp_activation_step(
-    params,
-):  # Must match OptimizationParameters::resolved_ppisp_controller_activation_step()
-    if params is None or not params.has_params():
-        return 0
-    scaler = max(float(getattr(params, "steps_scaler", 1.0)), 1.0)
-    iterations = int(getattr(params, "iterations", 0))
-    tail_iters = int(5000.0 * scaler + 0.5)
-    return max(0, iterations - tail_iters)
-
-
 def _display_ppisp_activation_step(params):
     if params is None or not params.has_params():
         return 0
-    step = int(getattr(params, "ppisp_controller_activation_step", -1))
-    return step if step >= 0 else _resolved_ppisp_activation_step(params)
+    return int(params.resolved_ppisp_activation_step)
 
 
 SLIDER_PROPS = ["lambda_dssim", "init_opacity"]
@@ -269,10 +257,6 @@ class TrainingPanel(Panel):
         self._handle = None
         self._project_saved_time = 0.0
         self._new_save_step = 7000
-        self._auto_scaled_for_cameras = 0
-        self._auto_scale_steps_locked = True
-        self._auto_scale_user_override = False
-        self._auto_scale_dataset_path = ""
         self._last_state = ""
         self._last_session = None
         self._last_save_steps = None
@@ -327,17 +311,24 @@ class TrainingPanel(Panel):
         )
 
     def capture_chrome(self):
+        params = lf.optimization_params()
+        auto_locked = bool(
+            params.auto_schedule_locked
+            if params and params.has_params()
+            else True
+        )
         return {
             "expanded": sorted(set(SECTIONS) - self._collapsed),
             "property_search": self._pv_search_query,
-            "steps_scaling_lock": bool(self._auto_scale_steps_locked),
+            "steps_scaling_lock": auto_locked,
         }
 
     def apply_chrome(self, payload):
         self._collapsed = set(INITIALLY_COLLAPSED)
         self._pv_search_query = ""
-        self._auto_scale_steps_locked = True
+        auto_locked = True
         if not isinstance(payload, dict):
+            self._restore_auto_scale_steps_locked(auto_locked)
             if self._handle:
                 self._handle.dirty_all()
             return
@@ -348,7 +339,8 @@ class TrainingPanel(Panel):
         if isinstance(search, str):
             self._pv_search_query = search
         if "steps_scaling_lock" in payload:
-            self._auto_scale_steps_locked = bool(payload.get("steps_scaling_lock"))
+            auto_locked = bool(payload.get("steps_scaling_lock"))
+        self._restore_auto_scale_steps_locked(auto_locked)
         if self._handle:
             self._handle.dirty_all()
 
@@ -1271,7 +1263,13 @@ class TrainingPanel(Panel):
                 strategy_changed and path and path.startswith("optimization.")
             )
             if key == "ppisp_activation_step_str" and changed is not None:
-                affected |= bool(changed & {"optimization.iterations", "optimization.steps_scaler"})
+                affected |= bool(changed & {
+                    "optimization.iterations",
+                    "optimization.steps_scaler",
+                    "optimization.enable_sparsity",
+                    "optimization.popspa_sparsify_steps",
+                    "optimization.popspa_refine_steps",
+                })
             if affected and not (preserve_active and self._escape_revert.is_editing(key)):
                 self._text_bufs[key] = self._canonical_text_buf_value(key)
         if changed is None or strategy_changed or "optimization.bg_color" in changed:
@@ -1563,10 +1561,10 @@ class TrainingPanel(Panel):
 
     def _step_scaling_auto_effective(self):
         params = lf.optimization_params()
-        return self._auto_scale_steps_locked and not (
-            params
-            and params.has_params()
-            and getattr(params, "temporal_training", False)
+        if not params or not params.has_params():
+            return True
+        return bool(params.auto_schedule_locked) and not (
+            getattr(params, "temporal_training", False)
             and getattr(params, "temporal_auto_manual", False)
         )
 
@@ -1697,14 +1695,6 @@ class TrainingPanel(Panel):
 
             lf.ui.schedule_on_ui_thread(request)
 
-    def _sync_auto_scale_markers(self):
-        d = lf.dataset_params()
-        dataset_path = d.data_path if d and d.has_params() else ""
-        if dataset_path != self._auto_scale_dataset_path:
-            self._auto_scale_dataset_path = dataset_path
-            self._auto_scaled_for_cameras = 0
-            self._auto_scale_user_override = False
-
     def _unsubscribe_reactive_state(self):
         self._params_subscription_generation += 1
         self._params_changed.clear()
@@ -1772,7 +1762,6 @@ class TrainingPanel(Panel):
     def on_update(self, doc):
         if not self._handle:
             return False
-        self._sync_auto_scale_markers()
 
         params_changed = self._params_refresh_pending
         self._params_refresh_pending = False
@@ -1844,14 +1833,6 @@ class TrainingPanel(Panel):
                 self._last_project_saved_visible = project_saved_visible
                 self._handle.dirty("show_project_saved")
                 dirty = True
-
-        if state == "ready" and RuntimeState.iteration.value == 0:
-            params = lf.optimization_params()
-            if params and params.has_params():
-                if self._try_auto_scale_steps(params):
-                    self._sync_text_bufs()
-                    self._handle.dirty_all()
-                    dirty = True
 
         dirty |= self._update_step_repeat()
         dirty |= self._update_progress()
@@ -2117,11 +2098,6 @@ class TrainingPanel(Panel):
             return False
         if prop == "enable_eval" and val:
             self._add_save_steps_to_eval_steps(params)
-        if prop == "undistort" and RuntimeState.trainer_state.value == "ready" and RuntimeState.iteration.value == 0:
-            try:
-                self._try_auto_scale_steps(params)
-            except ValueError as error:
-                lf.ui.message_dialog(tr("status.error"), str(error), style="error")
         if prop in RENDER_SYNC:
             self._sync_render_setting(RENDER_SYNC[prop], val)
         if self._handle:
@@ -2290,7 +2266,7 @@ class TrainingPanel(Panel):
         if prop != "keep_all_checkpoints" and not self._can_edit_configuration():
             return None
         # Preserve the coupled-step lock, even if an event is dispatched directly.
-        if self._auto_scale_steps_locked and any(
+        if self._step_scaling_auto_effective() and any(
                 run.disabled_condition_id == "step_scaling_params_locked" and prop in run.prop_ids
                 for run in property_view.RUNS):
             return None
@@ -2318,6 +2294,13 @@ class TrainingPanel(Panel):
         binding = self._pv_binding_by_prop.get(prop)
         if binding is not None:
             binding.finish_edit(prop)
+        if prop == "iterations" and not params.temporal_training:
+            try:
+                params.clear_auto_schedule_manual_override_and_reconcile()
+            except ValueError as error:
+                lf.ui.message_dialog(
+                    tr("status.error"), str(error), style="error"
+                )
         self._sync_text_bufs()
         if self._handle:
             self._handle.dirty_all()
@@ -2359,12 +2342,10 @@ class TrainingPanel(Panel):
         if current == val:
             return True
 
-        params.set_scaled_iterations(val)
+        params.set_scaled_iterations(val, manual_override=True)
         if self._handle:
             self._sync_text_bufs()
             self._handle.dirty_all()
-        if not params.temporal_training:
-            self._auto_scale_user_override = True
         return True
 
     def _set_ppisp_activation_step(self, val_str):
@@ -3124,6 +3105,13 @@ class TrainingPanel(Panel):
                     p = lf.optimization_params()
                     if p and p.has_params():
                         p.undistort = True
+                        try:
+                            p.reconcile_auto_schedule()
+                        except ValueError as error:
+                            lf.ui.message_dialog(
+                                tr("status.error"), str(error), style="error"
+                            )
+                            return
                     if self._handle:
                         self._handle.dirty_all()
                     lf.start_training()
@@ -3281,98 +3269,29 @@ class TrainingPanel(Panel):
             return
         params.remove_eval_step(step)
 
-    def _auto_scale_camera_count(self, params):
-        get_scene = getattr(lf, "get_scene", None)
-        if not callable(get_scene):
-            return 0
-        try:
-            scene = get_scene()
-        except (AttributeError, RuntimeError, TypeError):
-            return 0
-        if scene is None:
-            return 0
-        undistort = bool(getattr(params, "undistort", False)) if params is not None else False
-        view_count_fn = getattr(scene, "active_training_view_count", None)
-        if callable(view_count_fn):
-            try:
-                return max(0, int(view_count_fn(undistort)))
-            except (AttributeError, RuntimeError, TypeError, ValueError):
-                pass
-        try:
-            return max(0, int(getattr(scene, "active_camera_count", 0)))
-        except (AttributeError, TypeError, ValueError):
-            return 0
-
-    @staticmethod
-    def _temporal_auto_key(params, scene):
-        return params.strategy, scene.camera_list_generation, scene.camera_training_generation
-
-    def _try_auto_scale_steps(self, params):
-        self._sync_auto_scale_markers()
-        if not self._auto_scale_steps_locked:
-            return False
-        if params.temporal_training:
-            if params.temporal_auto_manual:
-                return False
-        elif self._auto_scale_user_override:
-            return False
-        if params.temporal_training:
-            scene = lf.get_scene()
-            if scene is None:
-                return False
-            key = self._temporal_auto_key(params, scene)
-            if key == self._auto_scaled_for_cameras:
-                return False
-            camera_count = scene.active_camera_count
-        else:
-            camera_count = self._auto_scale_camera_count(params)
-            key = camera_count
-            if key == self._auto_scaled_for_cameras:
-                return False
-        if camera_count == 0:
-            return False
-        params.auto_scale_steps(camera_count)
-        self._auto_scaled_for_cameras = key
-        return True
+    def _restore_auto_scale_steps_locked(self, locked):
+        params = lf.optimization_params()
+        if params:
+            params.restore_auto_schedule_locked(bool(locked))
 
     def _set_auto_scale_steps_locked(self, locked):
         locked = bool(locked)
-        camera_count = 0
-        params = None
-        scene = None
-        temporal_manual = False
-        if locked:
-            params = lf.optimization_params()
-            if params and params.has_params():
-                temporal_manual = params.temporal_training and params.temporal_auto_manual
-        if self._auto_scale_steps_locked == locked and not temporal_manual:
+        params = lf.optimization_params()
+        if not params or not params.has_params():
             return
-        if locked:
-            if params and params.has_params():
-                if params.temporal_training:
-                    scene = lf.get_scene()
-                    camera_count = max(0, int(scene.active_camera_count)) if scene is not None else 0
-                else:
-                    camera_count = self._auto_scale_camera_count(params)
-                if camera_count:
-                    try:
-                        if temporal_manual:
-                            params.auto_scale_steps(camera_count, resume_manual=True)
-                        else:
-                            params.auto_scale_steps(camera_count)
-                    except ValueError as error:
-                        lf.ui.message_dialog(tr("status.error"), str(error), style="error")
-                        return
-            self._sync_auto_scale_markers()
-            self._auto_scaled_for_cameras = (
-                self._temporal_auto_key(params, scene)
-                if camera_count and params and params.temporal_training
-                else camera_count
+        temporal_manual = bool(
+            locked and params.temporal_training and params.temporal_auto_manual
+        )
+        if params.auto_schedule_locked == locked and not temporal_manual:
+            return
+        try:
+            changed = params.set_auto_schedule_locked(
+                locked, resume_manual=temporal_manual
             )
-            self._auto_scale_user_override = False
-
-        self._auto_scale_steps_locked = locked
-        if camera_count:
+        except ValueError as error:
+            lf.ui.message_dialog(tr("status.error"), str(error), style="error")
+            return
+        if changed:
             self._sync_text_bufs()
         if self._handle:
             self._handle.dirty_all()

@@ -332,6 +332,7 @@ namespace lfs::vis {
             void pollCameraSelectionCompletion();
             void cancelCameraSelection();
             [[nodiscard]] std::optional<JobSnapshot> cameraSelectionStatus() const { return jobs_.peek(camera_selection_state_.job); }
+            [[nodiscard]] bool activeCameraSelectionMutatesTrainingMask() const;
 
         private:
             bool startExternalPreviewWorker(std::shared_ptr<ExternalPreviewUpdate> update);
@@ -592,7 +593,7 @@ namespace lfs::vis {
                 std::atomic<Completion> completion{Completion::Idle};
                 mutable std::mutex mutex;
                 uint64_t document_epoch = 0;
-                uint64_t scene_generation = 0;
+                CameraSelectionOperation operation = CameraSelectionOperation::Random;
                 std::vector<core::Uuid> camera_uuids;
                 std::vector<CameraSnapshot> cameras;
                 core::Uuid camera_group_uuid;
@@ -607,6 +608,12 @@ namespace lfs::vis {
                 std::optional<std::jthread> thread;
             };
             CameraSelectionState camera_selection_state_;
+            [[nodiscard]] static CameraSelectionState::CameraSnapshot snapshotCameraSelectionInput(
+                const core::Scene& scene, const core::SceneNode& node,
+                bool geometry, bool image_path);
+            [[nodiscard]] static bool sameCameraSelectionGeometry(
+                const CameraSelectionState::CameraSnapshot& first,
+                const CameraSelectionState::CameraSnapshot& second);
         };
 
     } // namespace gui

@@ -631,6 +631,33 @@ namespace lfs::vis::op {
         SceneTopologyProof expected_topology_;
     };
 
+    struct CameraTrainingFlagDiff {
+        lfs::core::Uuid camera_uuid;
+        bool before = true;
+        bool after = true;
+    };
+
+    class LFS_VIS_API CameraTrainingMaskEntry : public UndoEntry {
+    public:
+        CameraTrainingMaskEntry(SceneManager& scene,
+                                std::string name,
+                                std::vector<CameraTrainingFlagDiff> diffs);
+
+        void undo() override;
+        void redo() override;
+        [[nodiscard]] std::string name() const override { return name_; }
+        [[nodiscard]] UndoMetadata metadata() const override;
+        [[nodiscard]] size_t estimatedBytes() const override;
+        [[nodiscard]] DirtyMask dirtyFlags() const override;
+
+    private:
+        void apply(bool use_after_state);
+
+        SceneManager& scene_;
+        std::string name_;
+        std::vector<CameraTrainingFlagDiff> diffs_;
+    };
+
     class LFS_VIS_API SceneGraphPatchEntry : public UndoEntry {
     public:
         static SceneGraphStateSnapshot captureState(const SceneManager& scene,

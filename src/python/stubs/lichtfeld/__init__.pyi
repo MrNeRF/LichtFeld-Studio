@@ -2211,7 +2211,7 @@ class OptimizationParams:
     def builtin_default(self, name: str) -> object:
         """Get the built-in default for the active method and step scaling"""
 
-    def set_scaled_iterations(self, target: int) -> None:
+    def set_scaled_iterations(self, target: int, manual_override: bool = False) -> None:
         """Set the iteration limit and rescale its schedule together"""
 
     def set(self, name: str, value: object) -> None:
@@ -2465,6 +2465,41 @@ class OptimizationParams:
     def temporal_auto_manual(self) -> bool:
         """Whether the temporal iteration schedule was set manually"""
 
+    @property
+    def auto_schedule_locked(self) -> bool:
+        """Whether automatic training schedule reconciliation is locked"""
+
+    @auto_schedule_locked.setter
+    def auto_schedule_locked(self, arg: bool, /) -> None: ...
+
+    @property
+    def auto_schedule_static_manual_override(self) -> bool:
+        """Whether static iterations have a manual override"""
+
+    @property
+    def auto_schedule_unresolved_error(self) -> str:
+        """Last unresolved automatic schedule validation error"""
+
+    @property
+    def auto_schedule_generation(self) -> int:
+        """Automatic schedule policy generation"""
+
+    def reconcile_auto_schedule(self) -> bool:
+        """Reconcile the training schedule with the active camera mask"""
+
+    def set_auto_schedule_locked(self, locked: bool, resume_manual: bool = False) -> bool:
+        """
+        Set the automatic schedule lock and optionally resume a temporal manual schedule
+        """
+
+    def restore_auto_schedule_locked(self, locked: bool) -> bool:
+        """Restore the automatic schedule lock without reconciling parameters"""
+
+    def clear_auto_schedule_manual_override_and_reconcile(self) -> bool:
+        """
+        Clear the static manual override and reconcile the current camera count
+        """
+
     def auto_scale_steps(self, image_count: int, resume_manual: bool = False) -> None:
         """
         Auto-scale schedules using active capture times for temporal training or image count for static training
@@ -2675,6 +2710,10 @@ class OptimizationParams:
 
     @ppisp_controller_activation_step.setter
     def ppisp_controller_activation_step(self, arg: int, /) -> None: ...
+
+    @property
+    def resolved_ppisp_activation_step(self) -> int:
+        """Resolved controller activation iteration for the current schedule"""
 
     @property
     def ppisp_controller_lr(self) -> float:

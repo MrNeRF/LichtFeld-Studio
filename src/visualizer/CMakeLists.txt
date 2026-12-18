@@ -160,6 +160,7 @@ add_library(lfs_visualizer ${LFS_VIS_LIB_TYPE}
         input/sdl_key_mapping.cpp
 
         # Training integration
+        training/auto_schedule_policy.cpp
         training/training_state.cpp
         training/training_manager.cpp
 

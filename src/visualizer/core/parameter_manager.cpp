@@ -8,14 +8,12 @@
 #include "core/optimization_step_schedule.hpp"
 #include "core/scene.hpp"
 #include "io/project_chapters.hpp"
-#include "training/training_setup.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
 #include <limits>
-#include <unordered_set>
 
 namespace lfs::vis {
 
@@ -44,7 +42,7 @@ namespace lfs::vis {
             const float ratio = enabled ? new_scaler / p.image_count_scaler : new_scaler;
             const float steps_scaler = user_scaler * new_scaler;
             const bool changed = p.image_count_scaler != new_scaler || p.steps_scaler != steps_scaler;
-            const bool rescale = std::abs(ratio - 1.0f) >= 0.001f;
+            const bool rescale = ratio != 1.0f;
             if (rescale)
                 p.scale_steps(ratio);
             p.image_count_scaler = new_scaler;
@@ -553,41 +551,37 @@ namespace lfs::vis {
         return static_cast<size_t>(it - roles.begin());
     }
 
-    void ParameterManager::autoScaleSteps(const size_t image_count, const core::Scene* temporal_scene, const bool resume_manual) {
+    ParameterManager::PreparedAutoScale ParameterManager::prepareAutoScaleSteps(
+        const size_t image_count, const std::optional<size_t> temporal_distinct_times,
+        const bool resume_manual) const {
+        assert(temporal_distinct_times || image_count > 0);
         std::optional<size_t> temporal_target;
-        if (temporal_scene) {
-            std::unordered_set<double> times;
-            for (const auto& camera : temporal_scene->getActiveCameras()) {
-                const auto time = training::temporalObservationTime(camera.get());
-                if (!time)
-                    throw std::invalid_argument(lfs::format_for_developer(time.error()));
-                times.insert(*time);
-            }
-            if (times.empty())
-                return;
+        if (temporal_distinct_times) {
             constexpr size_t steps_per_time = 100;
             constexpr size_t minimum_steps = 6000;
-            if (times.size() > std::numeric_limits<int>::max() / steps_per_time)
+            if (*temporal_distinct_times > std::numeric_limits<int>::max() / steps_per_time)
                 throw std::invalid_argument("Temporal iteration count exceeds the trainer limit");
-            temporal_target = std::max(minimum_steps, times.size() * steps_per_time);
+            temporal_target = std::max(minimum_steps, *temporal_distinct_times * steps_per_time);
         }
-        assert(temporal_scene || image_count > 0);
         const float new_scaler = (image_count <= BASE_IMAGE_COUNT)
                                      ? 1.0f
                                      : static_cast<float>(image_count) / static_cast<float>(BASE_IMAGE_COUNT);
 
         std::lock_guard lock(params_mutex_);
-        std::array candidates{mcmc_current_, mrnf_current_, igs_current_};
-        auto schedules = temporal_auto_;
-        bool changed = false;
-        for (size_t i = 0; i < candidates.size(); ++i) {
-            auto& params = candidates[i];
+        PreparedAutoScale prepared;
+        prepared.candidates_ = {mcmc_current_, mrnf_current_, igs_current_};
+        prepared.temporal_auto_ = temporal_auto_;
+        prepared.source_serial_ = dirtySerial();
+        prepared.temporal_target_ = temporal_target;
+        prepared.image_count_ = image_count;
+        for (size_t i = 0; i < prepared.candidates_.size(); ++i) {
+            auto& params = prepared.candidates_[i];
             if (cli_step_locked_strategy_ &&
                 lfs::core::param::canonical_strategy_name(params.strategy) == *cli_step_locked_strategy_) {
                 LOG_INFO("Auto-scale skipped for {}: step values set on the command line", *cli_step_locked_strategy_);
                 continue;
             }
-            auto& state = schedules[i];
+            auto& state = prepared.temporal_auto_[i];
             if (temporal_target) {
                 const bool resume = state.manual && resume_manual && io::project::temporal_auto_roles[i] == active_strategy_;
                 if (state.manual && !resume)
@@ -615,23 +609,54 @@ namespace lfs::vis {
             }
             if (const auto error = params.validate(); !error.empty())
                 throw std::invalid_argument(params.strategy + ": " + error);
-            changed = true;
+            prepared.changed_ = true;
         }
-        // The panel reapplies image scaling when a restored session becomes Ready.
-        // Preserve the clean baseline when all parameter values already match.
-        if (changed) {
-            temporal_auto_ = std::move(schedules);
-            mcmc_current_ = std::move(candidates[0]);
-            mrnf_current_ = std::move(candidates[1]);
-            igs_current_ = std::move(candidates[2]);
-            markDirty();
+        return prepared;
+    }
+
+    ParameterManager::AutoScaleCommitResult ParameterManager::commitAutoScaleSteps(
+        PreparedAutoScale prepared) {
+        std::lock_guard lock(params_mutex_);
+        if (dirtySerial() != prepared.source_serial_)
+            return AutoScaleCommitResult::Stale;
+        if (!prepared.changed_)
+            return AutoScaleCommitResult::Unchanged;
+        temporal_auto_ = std::move(prepared.temporal_auto_);
+        mcmc_current_ = std::move(prepared.candidates_[0]);
+        mrnf_current_ = std::move(prepared.candidates_[1]);
+        igs_current_ = std::move(prepared.candidates_[2]);
+        markDirty();
+        return AutoScaleCommitResult::Applied;
+    }
+
+    void ParameterManager::autoScaleSteps(const size_t image_count, const core::Scene* temporal_scene,
+                                          const bool resume_manual) {
+        std::optional<size_t> temporal_distinct_times;
+        if (temporal_scene) {
+            auto times = temporal_scene->getProspectiveTrainingCaptureTimes();
+            if (!times)
+                throw std::invalid_argument(std::string(times.error().user_message()));
+            if (times->empty())
+                return;
+            temporal_distinct_times = times->size();
         }
-        if (temporal_target && !changed)
+        AutoScaleCommitResult committed = AutoScaleCommitResult::Stale;
+        while (committed == AutoScaleCommitResult::Stale) {
+            auto prepared = prepareAutoScaleSteps(
+                image_count, temporal_distinct_times, resume_manual);
+            committed = commitAutoScaleSteps(std::move(prepared));
+        }
+        if (temporal_distinct_times && committed == AutoScaleCommitResult::Unchanged)
             return;
-        if (temporal_target)
-            LOG_INFO("Auto-scaled temporal schedule to {} iterations", *temporal_target);
-        else
+        if (temporal_distinct_times) {
+            LOG_INFO("Auto-scaled temporal schedule to {} iterations",
+                     std::max<size_t>(6000, *temporal_distinct_times * 100));
+        } else {
+            const float new_scaler = (image_count <= BASE_IMAGE_COUNT)
+                                         ? 1.0f
+                                         : static_cast<float>(image_count) / static_cast<float>(BASE_IMAGE_COUNT);
             LOG_INFO("Auto-scaled steps for {} images: scaler={:.2f}", image_count, new_scaler);
+        }
     }
 
     lfs::core::param::TrainingParameters ParameterManager::createForDataset(

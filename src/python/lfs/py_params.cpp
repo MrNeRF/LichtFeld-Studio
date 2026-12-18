@@ -65,6 +65,29 @@ namespace lfs::python {
             return value;
         }
 
+        template <typename F>
+        auto on_viewer_thread(F&& fn) -> std::invoke_result_t<F> {
+            using Result = std::invoke_result_t<F>;
+            auto* const viewer = get_visualizer();
+            if (!viewer || viewer->isOnViewerThread())
+                return std::invoke(std::forward<F>(fn));
+            nb::gil_scoped_release release;
+            return vis::post_work_and_wait(
+                [viewer](vis::Visualizer::WorkItem work) {
+                    return viewer->postWork(std::move(work));
+                },
+                std::forward<F>(fn),
+                []() -> Result {
+                    throw std::runtime_error(LOC("runtime.viewer_shutting_down"));
+                });
+        }
+
+        bool auto_schedule_changed(const vis::TrainerManager::AutoScheduleResult& result) {
+            if (result.failed())
+                throw std::invalid_argument(result.error);
+            return result.applied();
+        }
+
     } // namespace
 
     std::any resolve_optimization_default(
@@ -528,8 +551,24 @@ namespace lfs::python {
         }
     }
 
-    void PyOptimizationParams::set_scaled_iterations(const size_t target) {
+    void PyOptimizationParams::set_scaled_iterations(
+        const size_t target, const bool manual_override) {
+        if (manual_override) {
+            if (auto* const viewer = get_visualizer();
+                viewer && !viewer->isOnViewerThread()) {
+                on_viewer_thread([this, target] {
+                    set_scaled_iterations(target, true);
+                });
+                return;
+            }
+        }
         set_impl("iterations", nb::cast(target), true);
+        if (manual_override) {
+            if (auto* const manager = get_trainer_manager();
+                manager && !temporal_training_scene()) {
+                manager->markAutoScheduleStaticManualOverride();
+            }
+        }
     }
 
     void PyOptimizationParams::set(const std::string& prop_id, nb::object value) {
@@ -1139,7 +1178,7 @@ namespace lfs::python {
             .def("get", &PyOptimizationParams::get, nb::arg("name"), "Get property value by name")
             .def("builtin_default", &PyOptimizationParams::builtin_default, nb::arg("name"),
                  "Get the built-in default for the active method and step scaling")
-            .def("set_scaled_iterations", &PyOptimizationParams::set_scaled_iterations, nb::arg("target"),
+            .def("set_scaled_iterations", &PyOptimizationParams::set_scaled_iterations, nb::arg("target"), nb::arg("manual_override") = false,
                  "Set the iteration limit and rescale its schedule together")
             .def("set", &PyOptimizationParams::set, nb::arg("name"), nb::arg("value"), "Set property value by name")
             .def("__getattr__", &PyOptimizationParams::get, nb::arg("name"), "Get property value by attribute name")
@@ -1339,6 +1378,48 @@ namespace lfs::python {
                     return false;
                 },
                 "Whether the temporal iteration schedule was set manually")
+            .def_prop_rw("auto_schedule_locked", [](PyOptimizationParams&) {
+                    if (const auto* const manager = get_trainer_manager())
+                        return manager->autoScheduleLocked();
+                    return true; }, [](PyOptimizationParams&, const bool locked) { on_viewer_thread([locked] {
+                                                                                                                                   if (auto* const manager = get_trainer_manager())
+                                                                                                                                       auto_schedule_changed(manager->setAutoScheduleLocked(locked));
+                                                                                                                               }); }, "Whether automatic training schedule reconciliation is locked")
+            .def_prop_ro("auto_schedule_static_manual_override", [](PyOptimizationParams&) {
+                    if (const auto* const manager = get_trainer_manager())
+                        return manager->autoScheduleStaticManualOverride();
+                    return false; }, "Whether static iterations have a manual override")
+            .def_prop_ro("auto_schedule_unresolved_error", [](PyOptimizationParams&) {
+                    if (const auto* const manager = get_trainer_manager())
+                        return manager->autoScheduleUnresolvedError();
+                    return std::string{}; }, "Last unresolved automatic schedule validation error")
+            .def_prop_ro("auto_schedule_generation", [](PyOptimizationParams&) {
+                    if (const auto* const manager = get_trainer_manager())
+                        return manager->autoScheduleGeneration();
+                    return std::uint64_t{0}; }, "Automatic schedule policy generation")
+            .def("reconcile_auto_schedule", [](PyOptimizationParams&) { return on_viewer_thread([] {
+                                                                            if (auto* const manager = get_trainer_manager())
+                                                                                return auto_schedule_changed(
+                                                                                    manager->reconcileTrainingSchedule(false));
+                                                                            return false;
+                                                                        }); }, "Reconcile the training schedule with the active camera mask")
+            .def("set_auto_schedule_locked", [](PyOptimizationParams&, const bool locked, const bool resume_manual) { return on_viewer_thread([locked, resume_manual] {
+                                                                                                                          if (auto* const manager = get_trainer_manager())
+                                                                                                                              return auto_schedule_changed(
+                                                                                                                                  manager->setAutoScheduleLocked(locked, resume_manual));
+                                                                                                                          return false;
+                                                                                                                      }); }, nb::arg("locked"), nb::arg("resume_manual") = false, "Set the automatic schedule lock and optionally resume a temporal manual schedule")
+            .def("restore_auto_schedule_locked", [](PyOptimizationParams&, const bool locked) { return on_viewer_thread([locked] {
+                                                                                                    if (auto* const manager = get_trainer_manager())
+                                                                                                        return manager->restoreAutoScheduleLocked(locked);
+                                                                                                    return false;
+                                                                                                }); }, nb::arg("locked"), "Restore the automatic schedule lock without reconciling parameters")
+            .def("clear_auto_schedule_manual_override_and_reconcile", [](PyOptimizationParams&) { return on_viewer_thread([] {
+                                                                                                      if (auto* const manager = get_trainer_manager())
+                                                                                                          return auto_schedule_changed(
+                                                                                                              manager->clearAutoScheduleManualOverrideAndReconcile());
+                                                                                                      return false;
+                                                                                                  }); }, "Clear the static manual override and reconcile the current camera count")
             .def("auto_scale_steps", [](PyOptimizationParams&, const size_t image_count, const bool resume_manual) {
                     if (auto* pm = get_parameter_manager())
                         pm->autoScaleSteps(image_count, temporal_training_scene(), resume_manual); }, nb::arg("image_count"), nb::arg("resume_manual") = false, "Auto-scale schedules using active capture times for temporal training or image count for static training")
@@ -1377,6 +1458,9 @@ namespace lfs::python {
             .def_prop_rw("ppisp_freeze_from_sidecar", [](PyOptimizationParams& self) { return self.params().ppisp_freeze_from_sidecar; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.ppisp_freeze_from_sidecar = v; }); }, "Freeze PPISP learning and reuse a PPISP sidecar during training")
             .def_prop_rw("ppisp_sidecar_path", [](PyOptimizationParams& self) { return lfs::core::path_to_utf8(self.params().ppisp_sidecar_path); }, [](PyOptimizationParams& self, const std::string& v) { self.params().ppisp_sidecar_path = lfs::core::utf8_to_path(v); }, "Path to a PPISP sidecar used for frozen PPISP training")
             .def_prop_rw("ppisp_controller_activation_step", [](PyOptimizationParams& self) { return self.params().ppisp_controller_activation_step; }, [](PyOptimizationParams& self, int v) { self.set("ppisp_controller_activation_step", nb::cast(v)); }, "Iteration to start controller distillation (negative = default schedule)")
+            .def_prop_ro("resolved_ppisp_activation_step", [](PyOptimizationParams& self) {
+                const auto& params = self.params();
+                return params.resolved_ppisp_controller_activation_step(params.resolved_total_iterations()); }, "Resolved controller activation iteration for the current schedule")
             .def_prop_rw("ppisp_controller_lr", [](PyOptimizationParams& self) { return self.params().ppisp_controller_lr; }, [](PyOptimizationParams& self, float v) { self.set("ppisp_controller_lr", nb::cast(v)); }, "Learning rate for PPISP controller")
             .def_prop_rw("ppisp_freeze_gaussians", [](PyOptimizationParams& self) { return self.params().ppisp_freeze_gaussians_on_distill; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.ppisp_freeze_gaussians_on_distill = v; }); }, "Freeze Gaussians during controller distillation")
             .def_prop_rw("export_sky_shell", [](PyOptimizationParams& self) { return self.params().export_sky_shell; }, [](PyOptimizationParams& self, bool v) { self.set("export_sky_shell", nb::cast(v)); }, "Export the learned skysphere as a separate Gaussian shell")

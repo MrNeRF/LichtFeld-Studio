@@ -4,6 +4,7 @@
 
 #include "undo_entry.hpp"
 #include "core/collision.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "core/events.hpp"
 #include "core/logger.hpp"
 #include "core/scene.hpp"
@@ -299,10 +300,12 @@ namespace lfs::vis::op {
             scene.setNodeTransform(current_name, target.local_transform);
             node->visible.set(target.visible, false);
             node->locked.set(target.locked, false);
-            if (node->type == lfs::core::NodeType::CAMERA)
-                scene.setCameraTrainingEnabled(node->id, target.training_enabled);
-            else
+            if (node->type == lfs::core::NodeType::CAMERA) {
+                if (node->training_enabled != target.training_enabled)
+                    scene.setCameraTrainingEnabled(node->id, target.training_enabled);
+            } else {
                 node->training_enabled = target.training_enabled;
+            }
             node->payload_diverged = target.payload_diverged;
             node->point_cloud_source = target.point_cloud_source;
             restorePlyPathForSnapshot(scene_manager, target.uuid, target.source_path);
@@ -3806,6 +3809,57 @@ namespace lfs::vis::op {
 
     DirtyMask SceneGraphMetadataEntry::dirtyFlags() const {
         return sceneGraphMetadataDirtyFlags();
+    }
+
+    CameraTrainingMaskEntry::CameraTrainingMaskEntry(
+        SceneManager& scene, std::string name, std::vector<CameraTrainingFlagDiff> diffs)
+        : scene_(scene), name_(std::move(name)), diffs_(std::move(diffs)) {}
+
+    void CameraTrainingMaskEntry::apply(const bool use_after_state) {
+        std::vector<lfs::core::Scene::CameraTrainingFlag> flags;
+        flags.reserve(diffs_.size());
+        for (const auto& diff : diffs_) {
+            const auto id = scene_.getScene().getNodeIdByUuid(diff.camera_uuid);
+            const auto* const node = scene_.getScene().getNodeById(id);
+            if (!node || node->type != lfs::core::NodeType::CAMERA) {
+                throw HistoryStaleEntryError(LOC("scene.camera_training_history_stale"));
+            }
+            flags.push_back({
+                .camera_id = id,
+                .enabled = use_after_state ? diff.after : diff.before,
+            });
+        }
+
+        auto result = scene_.restoreCameraTrainingFlagsFromHistory(flags);
+        if (!result) {
+            throw HistoryStaleEntryError(std::string(result.error().user_message()));
+        }
+    }
+
+    void CameraTrainingMaskEntry::undo() {
+        apply(false);
+    }
+
+    void CameraTrainingMaskEntry::redo() {
+        apply(true);
+    }
+
+    UndoMetadata CameraTrainingMaskEntry::metadata() const {
+        return UndoMetadata{
+            .id = "scene_graph.camera_training_mask",
+            .label = name_,
+            .source = "core",
+            .scope = "scene_graph",
+        };
+    }
+
+    size_t CameraTrainingMaskEntry::estimatedBytes() const {
+        return sizeof(*this) + name_.capacity() +
+               diffs_.capacity() * sizeof(CameraTrainingFlagDiff);
+    }
+
+    DirtyMask CameraTrainingMaskEntry::dirtyFlags() const {
+        return DirtyFlag::CAMERA | DirtyFlag::VIEWPORT;
     }
 
     SceneGraphStateSnapshot SceneGraphPatchEntry::captureState(const SceneManager& scene_manager,

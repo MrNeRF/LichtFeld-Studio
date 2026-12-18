@@ -24,7 +24,7 @@ namespace lfs::python {
     class PyOptimizationParams {
     public:
         PyOptimizationParams() = default;
-        void set_scaled_iterations(size_t target);
+        void set_scaled_iterations(size_t target, bool manual_override = false);
 
         [[nodiscard]] nb::object get(const std::string& prop_id) const;
         void set(const std::string& prop_id, nb::object value);

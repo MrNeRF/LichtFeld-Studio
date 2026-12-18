@@ -2453,17 +2453,6 @@ namespace {
         }
     }
 
-    void apply_ppisp_defaults(lfs::core::param::TrainingParameters& params) {
-        auto& opt = params.optimization;
-        if (!opt.ppisp_use_controller)
-            return;
-
-        if (opt.ppisp_controller_activation_step < 0) {
-            opt.ppisp_controller_activation_step =
-                opt.resolved_ppisp_controller_activation_step(opt.resolved_total_iterations());
-        }
-    }
-
     std::vector<std::string> convert_args(int argc, const char* const argv[]) {
         return std::vector<std::string>(argv, argv + argc);
     }
@@ -2640,7 +2629,6 @@ lfs::core::args::parse_args_and_params(int argc, const char* const argv[], const
         return std::unexpected("--eval-mask-report needs --eval-mask");
     if (params->optimization.eval_all && flag_given("--test-every"))
         return std::unexpected("--test-every selects held-out images; --eval-all trains on every image and evaluates all of them");
-    apply_ppisp_defaults(*params);
     if (params->temporal_training)
         params->apply_temporal_defaults();
 

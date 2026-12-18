@@ -4393,12 +4393,24 @@ namespace lfs::vis {
             return;
         }
 
-        auto& scene = scene_manager->getScene();
+        const auto& scene = scene_manager->getScene();
+        std::vector<core::Scene::CameraTrainingFlag> flags;
+        flags.reserve(selected_names.size());
         for (const auto& selected_name : selected_names) {
             const auto* const node = scene.getNode(selected_name);
-            if (node && node->type == core::NodeType::CAMERA) {
-                scene.setCameraTrainingEnabled(node->name, enabled);
-            }
+            if (node && node->type == core::NodeType::CAMERA)
+                flags.push_back({.camera_id = node->id, .enabled = enabled});
+        }
+        if (flags.empty())
+            return;
+        const auto result = flags.size() == 1
+                                ? scene_manager->setCameraTrainingEnabledWithHistory(
+                                      flags.front().camera_id, enabled)
+                                : scene_manager->setCameraTrainingFlagsWithHistory(flags);
+        if (!result) {
+            if (auto* gui = services().guiOrNull())
+                gui->enqueueToast({.title = LOC("scene.camera_selection"),
+                                   .message = std::string(result.error().user_message())});
         }
     }
 
@@ -4532,10 +4544,15 @@ namespace lfs::vis {
                     return;
                 }
 
-                if (action == "enable_train") {
-                    scene_manager->getScene().setCameraTrainingEnabled(camera_name, true);
-                } else if (action == "disable_train") {
-                    scene_manager->getScene().setCameraTrainingEnabled(camera_name, false);
+                const auto camera_id = scene_manager->getScene().getNodeIdByName(camera_name);
+                if (action == "enable_train" || action == "disable_train") {
+                    const auto result = scene_manager->setCameraTrainingEnabledWithHistory(
+                        camera_id, action == "enable_train");
+                    if (!result) {
+                        if (auto* gui = services().guiOrNull())
+                            gui->enqueueToast({.title = LOC("scene.camera_selection"),
+                                               .message = std::string(result.error().user_message())});
+                    }
                 }
             });
     }

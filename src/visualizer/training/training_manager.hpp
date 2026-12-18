@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "auto_schedule_policy.hpp"
 #include "core/camera.hpp"
 #include "core/error_latch.hpp"
 #include "core/event_bridge/event_bridge.hpp"
@@ -138,7 +139,46 @@ namespace lfs::vis {
         [[nodiscard]] const TrainingStateMachine& getStateMachine() const { return state_machine_; }
         [[nodiscard]] bool canPerform(TrainingAction action) const;
         [[nodiscard]] std::string_view getActionBlockedReason(TrainingAction action) const;
-        [[nodiscard]] std::string_view getResourceBlockedReason() const;
+        [[nodiscard]] std::string_view getResourceBlockedReason(TrainingAction action) const;
+
+        using AutoScheduleResult = AutoSchedulePolicy::Result;
+        using PreparedAutoSchedule = AutoSchedulePolicy::Prepared;
+        [[nodiscard]] AutoScheduleResult reconcileTrainingSchedule(bool surface_failure = true);
+        [[nodiscard]] PreparedAutoSchedule prepareTrainingScheduleForMask(
+            std::span<const core::Scene::CameraTrainingFlag> mask, bool mask_will_change);
+        [[nodiscard]] AutoScheduleResult commitPreparedTrainingSchedule(PreparedAutoSchedule prepared);
+        void requestAutoScheduleReconciliation(bool defer = false);
+        [[nodiscard]] bool autoScheduleLocked() const { return auto_schedule_policy_.locked(); }
+        [[nodiscard]] bool autoScheduleStaticManualOverride() const {
+            return auto_schedule_policy_.staticManualOverride();
+        }
+        [[nodiscard]] std::string autoScheduleUnresolvedError() const {
+            return auto_schedule_policy_.unresolvedError();
+        }
+        [[nodiscard]] std::uint64_t autoScheduleGeneration() const {
+            return auto_schedule_policy_.generation();
+        }
+        [[nodiscard]] AutoScheduleResult setAutoScheduleLocked(bool locked, bool resume_manual = false);
+        [[nodiscard]] bool restoreAutoScheduleLocked(bool locked);
+        [[nodiscard]] AutoScheduleResult clearAutoScheduleManualOverrideAndReconcile();
+        void markAutoScheduleStaticManualOverride();
+        void clearAutoScheduleSession();
+
+        class AutoScheduleSuspension {
+        public:
+            AutoScheduleSuspension() = default;
+            explicit AutoScheduleSuspension(TrainerManager& manager);
+            AutoScheduleSuspension(const AutoScheduleSuspension&) = delete;
+            AutoScheduleSuspension& operator=(const AutoScheduleSuspension&) = delete;
+            AutoScheduleSuspension(AutoScheduleSuspension&& other) noexcept;
+            AutoScheduleSuspension& operator=(AutoScheduleSuspension&& other) noexcept;
+            ~AutoScheduleSuspension();
+
+        private:
+            TrainerManager* manager_ = nullptr;
+        };
+
+        [[nodiscard]] AutoScheduleSuspension suspendAutoScheduleReconciliation();
 
         // State queries (delegate to the state machine). getState() overlays
         // a stored, not-yet-hydrated project session as Paused or Finished.
@@ -254,6 +294,9 @@ namespace lfs::vis {
         [[nodiscard]] std::string applyPendingParams();
 
     private:
+        [[nodiscard]] AutoScheduleResult executeAutoSchedule(
+            ParameterManager& parameters,
+            const AutoSchedulePolicy::PrepareOptions& options);
         void notifyUnusedCameraMasks();
         void notifySkysphereNotice();
 
@@ -296,6 +339,11 @@ namespace lfs::vis {
                                     const std::optional<lfs::Error>& typed_error = std::nullopt);
         void setupEventHandlers();
         void setupStateMachineCallbacks();
+        [[nodiscard]] AutoSchedulePolicy::PrepareOptions autoSchedulePrepareOptions(
+            std::span<const core::Scene::CameraTrainingFlag> mask, bool mask_will_change,
+            bool resume_manual = false, bool force = false) const;
+        void finishAutoScheduleSuspension();
+        void publishAutoScheduleResult(const AutoScheduleResult& result, bool surface_failure);
 
         [[nodiscard]] lfs::Result<lfs::core::SplatTensorAllocator> createTrainingSplatTensorAllocator(
             const lfs::core::param::TrainingParameters& params,
@@ -346,6 +394,7 @@ namespace lfs::vis {
 
         // State machine (single source of truth for state)
         TrainingStateMachine state_machine_;
+        AutoSchedulePolicy auto_schedule_policy_;
         std::string last_error_;
         core::ErrorLatch last_training_error_;
         mutable std::mutex state_mutex_;

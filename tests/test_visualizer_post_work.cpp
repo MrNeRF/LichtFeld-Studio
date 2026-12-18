@@ -4,6 +4,7 @@
 #include "python/python_compat.hpp"
 #include <SDL3/SDL.h>
 
+#include "app/mcp_gui_tools.hpp"
 #include "core/checkpoint_format.hpp"
 #include "core/cuda/memory_arena.hpp"
 #include "core/error_bus.hpp"
@@ -60,6 +61,7 @@
 #include "io/splat_chapter.hpp"
 #include "ipc/render_settings_convert.hpp"
 #include "licht_test_support.hpp"
+#include "mcp/mcp_tools.hpp"
 #include "operation/undo_history.hpp"
 #include "operator/operator_registry.hpp"
 #include "python/gil.hpp"
@@ -661,6 +663,32 @@ protected:
     lfs::test::licht::TemporaryDirectory temporary_{"lfs-visualizer-project"};
     std::optional<ScopedLfsHome> isolated_home_;
 };
+
+TEST_F(VisualizerImplResetTest, CameraSelectionMcpRejectsInvalidEveryNBeforeDispatch) {
+    lfs::mcp::ToolRegistry registry;
+    int dispatch_count = 0;
+    registry.register_tool(
+        lfs::mcp::McpTool{
+            .name = "test.camera_selection.start",
+            .description = "Camera selection schema validation test",
+            .input_schema = lfs::app::camera_selection_start_input_schema(),
+        },
+        [&dispatch_count](const nlohmann::json&) {
+            ++dispatch_count;
+            return nlohmann::json{{"success", true}};
+        });
+
+    for (const auto every_n : {nlohmann::json(2.5), nlohmann::json(1'000'001)}) {
+        const auto result = registry.call_tool(
+            "test.camera_selection.start",
+            nlohmann::json{{"operation", "every_n"},
+                           {"camera_group", "Training"},
+                           {"every_n", every_n}});
+        EXPECT_EQ(result["error"]["code"], "InvalidArgument") << result.dump();
+        EXPECT_EQ(result["error"]["details"]["parameter"], "every_n") << result.dump();
+    }
+    EXPECT_EQ(dispatch_count, 0);
+}
 
 namespace {
 
@@ -1788,6 +1816,58 @@ namespace lfs::vis {
         const auto nodes = saved->scene_graph().nodes();
         ASSERT_TRUE(nodes);
         EXPECT_TRUE(std::ranges::any_of(*nodes, [&](const auto& n) { return n.camera && n.camera->mask_asset_uuid == asset; }));
+    }
+
+    TEST_F(CameraMaskApplyTest, ResetPreservesExactCameraTrainingMaskAndSchedule) {
+        const auto dataset = temporary_.path / "reset-training-mask-dataset";
+        write_transforms_dataset_with_cameras(dataset, 301);
+        VisualizerImpl viewer(projectOptions());
+        installSessionTestInputController(viewer);
+        ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
+        core::param::TrainingParameters params;
+        params.optimization = core::param::OptimizationParameters::mrnf_defaults();
+        params.dataset.data_path = dataset;
+        viewer.getDataLoader()->setParameters(params);
+        ASSERT_TRUE(viewer.getDataLoader()->loadDataset(dataset));
+
+        auto& scene = viewer.getScene();
+        const auto find_training_group = [&scene]() -> const core::SceneNode* {
+            const auto nodes = scene.getNodes();
+            const auto found = std::ranges::find_if(nodes, [](const auto* node) {
+                return node && node->type == core::NodeType::CAMERA_GROUP &&
+                       node->name == "Training";
+            });
+            return found == nodes.end() ? nullptr : *found;
+        };
+        const auto* group = find_training_group();
+        ASSERT_NE(group, nullptr);
+        ASSERT_EQ(group->children.size(), 301u);
+        std::unordered_set<core::NodeId> every_third;
+        for (size_t index = 0; index < group->children.size(); ++index) {
+            if (index % 3 == 0)
+                every_third.insert(group->children[index]);
+        }
+        const auto selected = viewer.getSceneManager()
+                                  ->setCameraGroupTrainingSelectionWithHistory(
+                                      group->id, every_third);
+        ASSERT_TRUE(selected) << selected.error().user_message();
+        EXPECT_EQ(scene.getActiveTrainingViewCount(false), 101u);
+        EXPECT_EQ(viewer.getParameterManager()->copyActiveParams().iterations,
+                  30'000u);
+
+        core::events::cmd::ResetTraining{}.emit();
+
+        group = find_training_group();
+        ASSERT_NE(group, nullptr);
+        ASSERT_EQ(group->children.size(), 301u);
+        for (size_t index = 0; index < group->children.size(); ++index) {
+            const auto* const camera = scene.getNodeById(group->children[index]);
+            ASSERT_NE(camera, nullptr);
+            EXPECT_EQ(camera->training_enabled, index % 3 == 0) << index;
+        }
+        EXPECT_EQ(scene.getActiveTrainingViewCount(false), 101u);
+        EXPECT_EQ(viewer.getParameterManager()->copyActiveParams().iterations,
+                  30'000u);
     }
 
     TEST_F(CameraMaskApplyTest, UnsavedMaskSurvivesTrainingCompletionAndReopen) {

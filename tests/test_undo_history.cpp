@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <any>
+#include <array>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
@@ -1087,6 +1088,42 @@ TEST_F(UndoHistoryTest, SceneGraphMetadataEntryRejectsTopologyChangedReplayBefor
     EXPECT_THROW(entry.undo(), lfs::vis::op::HistoryCorruptionError);
     ASSERT_NE(scene.getNode("model"), nullptr);
     EXPECT_FALSE(scene.getNode("model")->visible);
+}
+
+TEST_F(UndoHistoryTest, SceneGraphMetadataRestoreAcceptsCameraShellWithoutPayload) {
+    auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
+    lfs::vis::services().set(scene_manager.get());
+    auto& scene = scene_manager->getScene();
+    const auto group = scene.addCameraGroup("Cameras", lfs::core::NULL_NODE, 1);
+    const auto camera = scene.addCamera(
+        "Shell", group, make_test_camera("shell.png", 99));
+    ASSERT_NE(camera, lfs::core::NULL_NODE);
+    scene.getMutableNode("Shell")->camera.reset();
+    ASSERT_EQ(scene.getNodeById(camera)->camera, nullptr);
+
+    auto before =
+        lfs::vis::op::SceneGraphMetadataEntry::captureNodes(*scene_manager, {"Shell"});
+    ASSERT_EQ(before.size(), 1u);
+    scene.setCameraTrainingEnabled(camera, false);
+    ASSERT_FALSE(scene.getNodeById(camera)->training_enabled);
+    scene.setNodeVisibility(camera, false);
+    auto after =
+        lfs::vis::op::SceneGraphMetadataEntry::captureNodes(*scene_manager, {"Shell"});
+    ASSERT_EQ(after.size(), 1u);
+
+    lfs::vis::op::SceneGraphMetadataEntry entry(
+        *scene_manager,
+        "camera.shell.metadata",
+        {lfs::vis::op::SceneGraphNodeMetadataDiff{
+            .before = std::move(before.front()),
+            .after = std::move(after.front()),
+        }});
+    EXPECT_NO_THROW(entry.undo());
+    EXPECT_TRUE(scene.getNodeById(camera)->training_enabled);
+    EXPECT_TRUE(scene.getNodeById(camera)->visible);
+    EXPECT_NO_THROW(entry.redo());
+    EXPECT_FALSE(scene.getNodeById(camera)->training_enabled);
+    EXPECT_FALSE(scene.getNodeById(camera)->visible);
 }
 
 TEST_F(UndoHistoryTest, SceneSnapshotRejectsTopologyChangedReplayWithoutMutatingSelection) {
@@ -3963,6 +4000,61 @@ TEST_F(UndoHistoryTest, CameraTrainingUndoRedoPublishesTrainingChange) {
     ASSERT_EQ(changes.size(), 2u);
     EXPECT_NE(changes.back() & camera_training_changed, 0u);
     EXPECT_EQ(scene.getActiveCameraCount(), 0u);
+}
+
+TEST_F(UndoHistoryTest, CameraTrainingMaskOperationUndoRedoRestoresExactTemporalPartialMask) {
+    auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
+    lfs::vis::services().set(scene_manager.get());
+    auto& scene = scene_manager->getScene();
+    const auto static_group = scene.addCameraGroup(
+        "Static training", lfs::core::NULL_NODE, 2);
+    const auto static_first = scene.addCamera(
+        "static-1.png", static_group, make_test_camera("static-1.png", 1));
+    const auto static_second = scene.addCamera(
+        "static-2.png", static_group, make_test_camera("static-2.png", 2));
+    const auto dataset = scene.addDataset("Temporal");
+    const auto temporal_group = scene.addCameraGroup("Temporal training", dataset, 2);
+    auto temporal_first_camera = make_test_camera("temporal-1.png", 3);
+    temporal_first_camera->set_capture_seconds(1.0);
+    const auto temporal_first = scene.addCamera(
+        "temporal-1.png", temporal_group, std::move(temporal_first_camera));
+    auto temporal_second_camera = make_test_camera("temporal-2.png", 4);
+    temporal_second_camera->set_capture_seconds(2.0);
+    const auto temporal_second = scene.addCamera(
+        "temporal-2.png", temporal_group, std::move(temporal_second_camera));
+
+    const std::array flags{
+        lfs::core::Scene::CameraTrainingFlag{.camera_id = static_first,
+                                             .enabled = false},
+        lfs::core::Scene::CameraTrainingFlag{.camera_id = static_second,
+                                             .enabled = true},
+        lfs::core::Scene::CameraTrainingFlag{.camera_id = temporal_first,
+                                             .enabled = false},
+        lfs::core::Scene::CameraTrainingFlag{.camera_id = temporal_second,
+                                             .enabled = true},
+    };
+    const auto committed = scene_manager->setCameraTrainingFlagsWithHistory(flags);
+    ASSERT_TRUE(committed) << committed.error().user_message();
+    EXPECT_EQ(*committed,
+              lfs::vis::SceneManager::CameraTrainingCommitOutcome::Changed);
+    EXPECT_EQ(lfs::vis::op::undoHistory().undoCount(), 1u);
+    EXPECT_FALSE(scene.getNodeById(static_first)->training_enabled);
+    EXPECT_TRUE(scene.getNodeById(static_second)->training_enabled);
+    EXPECT_FALSE(scene.getNodeById(temporal_first)->training_enabled);
+    EXPECT_TRUE(scene.getNodeById(temporal_second)->training_enabled);
+
+    const auto undo = lfs::vis::op::undoHistory().undo();
+    ASSERT_TRUE(undo.success) << undo.error;
+    for (const auto id : {static_first, static_second, temporal_first,
+                          temporal_second})
+        EXPECT_TRUE(scene.getNodeById(id)->training_enabled);
+
+    const auto redo = lfs::vis::op::undoHistory().redo();
+    ASSERT_TRUE(redo.success) << redo.error;
+    EXPECT_FALSE(scene.getNodeById(static_first)->training_enabled);
+    EXPECT_TRUE(scene.getNodeById(static_second)->training_enabled);
+    EXPECT_FALSE(scene.getNodeById(temporal_first)->training_enabled);
+    EXPECT_TRUE(scene.getNodeById(temporal_second)->training_enabled);
 }
 
 TEST_F(UndoHistoryTest, ReparentNodeCreatesUndoableSceneGraphEntry) {

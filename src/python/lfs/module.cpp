@@ -2599,30 +2599,39 @@ NB_MODULE(lichtfeld, m) {
 
     m.def(
         "set_camera_training_enabled", [](const std::string& name, bool enabled) {
-            auto* scene = get_scene_internal();
-            if (!scene)
-                return;
-            if (auto* sm = lfs::python::get_scene_manager()) {
-                const auto* node = scene->getNode(name);
-                if (!node || node->training_enabled == enabled)
-                    return;
-
-                const auto before = lfs::vis::op::SceneGraphMetadataEntry::captureNodes(*sm, {name});
-                scene->setCameraTrainingEnabled(name, enabled);
-                std::vector<lfs::vis::op::SceneGraphNodeMetadataDiff> diffs;
-                const auto after = lfs::vis::op::SceneGraphMetadataEntry::captureNodes(*sm, {name});
-                if (!before.empty() && !after.empty()) {
-                    diffs.push_back(lfs::vis::op::SceneGraphNodeMetadataDiff{
-                        .before = before.front(),
-                        .after = after.front(),
-                    });
-                    lfs::vis::op::undoHistory().push(
-                        std::make_unique<lfs::vis::op::SceneGraphMetadataEntry>(
-                            *sm, "Set Camera Training", std::move(diffs)));
+            auto* const viewer = lfs::python::get_visualizer();
+            const auto apply = [name, enabled]() -> lfs::Status {
+                auto* const scene_manager = lfs::python::get_scene_manager();
+                if (!scene_manager) {
+                    return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                        .code = lfs::ErrorCode::Unavailable,
+                        .domain = lfs::ErrorDomain::Python,
+                        .user_message = LOC("scene.camera_selection_no_scene"),
+                        .detection = LFS_SOURCE_SITE_CURRENT(),
+                    }));
                 }
-                return;
+                const auto camera_id = scene_manager->getScene().getNodeIdByName(name);
+                auto result = scene_manager->setCameraTrainingEnabledWithHistory(camera_id, enabled);
+                if (!result)
+                    return lfs::Status::failure(std::move(result).error());
+                return {};
+            };
+
+            lfs::Status result;
+            if (!viewer || viewer->isOnViewerThread()) {
+                result = apply();
+            } else {
+                nb::gil_scoped_release release;
+                const lfs::core::TaskContext context{
+                    .name = "python.set_camera_training_enabled",
+                    .domain = lfs::ErrorDomain::Python,
+                    .operation_id = lfs::OperationId::generate(),
+                    .site = LFS_SOURCE_SITE_CURRENT(),
+                };
+                result = lfs::vis::post_guarded_and_wait<void>(
+                    *viewer, context, apply, python_viewer_shutdown_error());
             }
-            scene->setCameraTrainingEnabled(name, enabled);
+            lfs::python::unwrap(std::move(result));
         },
         nb::arg("name"), nb::arg("enabled"), "Enable or disable a camera for training by name");
 
@@ -2709,7 +2718,7 @@ NB_MODULE(lichtfeld, m) {
                 handle = *result;
             }
             if (!*handle)
-                throw std::runtime_error(lfs::format_for_developer(handle->error()));
+                throw lfs::Exception(std::move(handle->error()));
             nb::dict result;
             result["job_id"] = "camera.selection";
             result["handle"] = handle->value().id;

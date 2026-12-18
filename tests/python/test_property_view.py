@@ -1059,7 +1059,11 @@ def test_iteration_edit_through_the_training_panel(lf, monkeypatch, case):
 
     original, original_eval, original_save = snapshot()
     panel = TrainingPanel()
-    panel._auto_scale_steps_locked = case != "unlocked"
+    monkeypatch.setattr(
+        panel,
+        "_step_scaling_auto_effective",
+        lambda: case != "unlocked",
+    )
     row = next(row for row in _all_rows(lf) if row["id"] == "iterations")
     binding = property_view.SectionBinding(
         "training", [row], lambda: params, {}, lambda _: None,
@@ -1105,40 +1109,47 @@ def test_iteration_edit_through_the_training_panel(lf, monkeypatch, case):
 def test_rejected_relock_preserves_panel_and_shows_warmup_error(lf, monkeypatch):
     from lfs_plugins.training_panel import TrainingPanel
 
-    params = lf.optimization_params()
-    fields = ("iterations", "steps_scaler", "color_variance_warmup_iters", "color_variance_weight")
-    original = [params.get(name) for name in fields]
-    # The headless store exposes the native scaler and validator without a viewer's camera service.
-    def scale_for_cameras(count):
-        assert count == 300
-        params.apply_step_scaling(count / 300)
+    fields = {
+        "iterations": 60_000,
+        "steps_scaler": 2.0,
+        "color_variance_warmup_iters": 59_999,
+        "color_variance_weight": 1.0,
+    }
+    params = SimpleNamespace(
+        has_params=lambda: True,
+        temporal_training=False,
+        temporal_auto_manual=False,
+        auto_schedule_locked=False,
+    )
 
+    def reject_relock(locked, resume_manual=False):
+        assert locked is True
+        assert resume_manual is False
+        raise ValueError(
+            "color_variance_warmup_iters must be less than iterations"
+        )
+
+    params.set_auto_schedule_locked = reject_relock
     notices = []
-    monkeypatch.setattr(type(params), "has_params", lambda self: True)
-    monkeypatch.setattr(type(params), "auto_scale_steps", lambda self, count: scale_for_cameras(count))
-    monkeypatch.setattr(lf, "get_scene", lambda: SimpleNamespace(active_camera_count=300))
+    monkeypatch.setattr(lf, "optimization_params", lambda: params)
     monkeypatch.setattr(lf.ui, "message_dialog", lambda title, message, style: notices.append((message, style)))
     panel = TrainingPanel()
+
     panel._on_step_scaling_lock_toggle()
-    panel._auto_scaled_for_cameras = 600
-    panel._auto_scale_user_override = True
-    try:
-        for name, value in zip(fields, (60000, 2.0, 59999, 1.0)):
-            params.set(name, value)
-        assert not params.validate()
-        panel._on_step_scaling_lock_toggle()
-        assert not panel._auto_scale_steps_locked
-        assert panel._auto_scaled_for_cameras == 600
-        assert panel._auto_scale_user_override
-        assert [params.get(name) for name in fields] == [60000, 2.0, 59999, 1.0]
-        assert len(notices) == 1
-        assert "color_variance_warmup_iters must be less than iterations" in notices[0][0]
-        assert notices[0][1] == "error"
-    finally:
-        params.set("color_variance_weight", 0.0)
-        params.set("color_variance_warmup_iters", 0)
-        for name, value in zip(fields, original):
-            params.set(name, value)
+
+    assert not params.auto_schedule_locked
+    assert fields == {
+        "iterations": 60_000,
+        "steps_scaler": 2.0,
+        "color_variance_warmup_iters": 59_999,
+        "color_variance_weight": 1.0,
+    }
+    assert notices == [
+        (
+            "color_variance_warmup_iters must be less than iterations",
+            "error",
+        )
+    ]
 
 
 def test_direct_step_scaling_preserves_parameters_on_rejection(lf):

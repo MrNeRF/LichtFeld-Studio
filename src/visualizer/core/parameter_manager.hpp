@@ -9,8 +9,10 @@
 #include "core/optimization_step_schedule.hpp"
 #include "core/parameters.hpp"
 #include "io/project_chapters.hpp"
+#include <array>
 #include <atomic>
 #include <expected>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -26,6 +28,26 @@ namespace lfs::vis {
     // Session defaults come from the most recent explicit source (CLI, JSON, checkpoint/import); current params are user-editable.
     class LFS_VIS_API ParameterManager {
     public:
+        class PreparedAutoScale {
+        public:
+            [[nodiscard]] bool changesParameters() const noexcept { return changed_; }
+
+        private:
+            friend class ParameterManager;
+            std::array<lfs::core::param::OptimizationParameters, 3> candidates_;
+            lfs::io::project::TemporalAutoStates temporal_auto_;
+            std::uint64_t source_serial_ = 0;
+            std::optional<size_t> temporal_target_;
+            size_t image_count_ = 0;
+            bool changed_ = false;
+        };
+
+        enum class AutoScaleCommitResult : uint8_t {
+            Unchanged,
+            Applied,
+            Stale,
+        };
+
         std::expected<void, std::string> ensureLoaded();
 
         [[nodiscard]] lfs::core::param::OptimizationParameters& getCurrentParams(std::string_view strategy);
@@ -64,6 +86,10 @@ namespace lfs::vis {
 
         void bindTrainingDataset(const core::param::DatasetConfig& dataset, bool temporal, bool restoring_project = false);
         [[nodiscard]] bool temporalAutoManual() const;
+        [[nodiscard]] PreparedAutoScale prepareAutoScaleSteps(
+            size_t image_count, std::optional<size_t> temporal_distinct_times = std::nullopt,
+            bool resume_manual = false) const;
+        [[nodiscard]] AutoScaleCommitResult commitAutoScaleSteps(PreparedAutoScale prepared);
         void autoScaleSteps(size_t image_count, const core::Scene* temporal_scene = nullptr, bool resume_manual = false);
 
         [[nodiscard]] lfs::core::param::TrainingParameters createForDataset(
@@ -108,21 +134,41 @@ namespace lfs::vis {
 
         template <typename F>
         void modifyActiveParams(F&& fn, std::optional<std::string_view> manual_temporal_strategy = std::nullopt) {
-            std::lock_guard lock(params_mutex_);
-            lfs::io::project::TemporalAutoState* state = nullptr;
-            std::optional<nlohmann::json> source;
-            if (manual_temporal_strategy) {
-                state = &temporal_auto_[temporalRoleIndex(*manual_temporal_strategy)];
-                if (!state->source)
-                    source = core::param::capture_step_schedule(getCurrentParams(*manual_temporal_strategy));
+            bool undistort_changed = false;
+            {
+                std::lock_guard lock(params_mutex_);
+                lfs::io::project::TemporalAutoState* state = nullptr;
+                std::optional<nlohmann::json> source;
+                if (manual_temporal_strategy) {
+                    state = &temporal_auto_[temporalRoleIndex(*manual_temporal_strategy)];
+                    if (!state->source)
+                        source = core::param::capture_step_schedule(getCurrentParams(*manual_temporal_strategy));
+                }
+                auto& active = getActiveParams();
+                const bool previous_undistort = active.undistort;
+                fn(active);
+                undistort_changed = active.undistort != previous_undistort;
+                if (state) {
+                    if (source)
+                        state->source = std::move(source);
+                    state->manual = true;
+                }
+                markDirty();
             }
-            fn(getActiveParams());
-            if (state) {
-                if (source)
-                    state->source = std::move(source);
-                state->manual = true;
+            if (undistort_changed) {
+                std::function<void()> callback;
+                {
+                    std::lock_guard lock(auto_schedule_callback_mutex_);
+                    callback = auto_schedule_reconcile_callback_;
+                }
+                if (callback)
+                    callback();
             }
-            markDirty();
+        }
+
+        void setAutoScheduleReconcileCallback(std::function<void()> callback) {
+            std::lock_guard lock(auto_schedule_callback_mutex_);
+            auto_schedule_reconcile_callback_ = std::move(callback);
         }
 
     private:
@@ -166,6 +212,8 @@ namespace lfs::vis {
         std::vector<lfs::core::param::OutputFormat> export_formats_;
 
         mutable std::mutex params_mutex_;
+        mutable std::mutex auto_schedule_callback_mutex_;
+        std::function<void()> auto_schedule_reconcile_callback_;
         std::atomic<bool> dirty_{false};
         std::atomic<std::uint64_t> dirty_serial_{0};
     };

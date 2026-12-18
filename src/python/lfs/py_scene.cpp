@@ -1126,21 +1126,16 @@ namespace lfs::python {
     }
 
     void PyScene::set_camera_training_enabled(const std::string& name, bool enabled) {
-        if (auto* const scene_manager = get_scene_manager()) {
-            const auto* node = scene_->getNode(name);
-            if (!node || node->training_enabled == enabled) {
+        scene_access(scene_, "python.scene.set_camera_training_enabled", [&] {
+            if (auto* const scene_manager = get_scene_manager()) {
+                const auto camera_id = scene_->getNodeIdByName(name);
+                auto result = scene_manager->setCameraTrainingEnabledWithHistory(camera_id, enabled);
+                if (!result)
+                    throw lfs::Exception(std::move(result).error());
                 return;
             }
-            const auto before = vis::op::SceneGraphMetadataEntry::captureNodes(*scene_manager, {name});
             scene_->setCameraTrainingEnabled(name, enabled);
-            push_scene_graph_metadata_history(
-                *scene_manager,
-                "Set Camera Training",
-                before,
-                vis::op::SceneGraphMetadataEntry::captureNodes(*scene_manager, {name}));
-            return;
-        }
-        scene_->setCameraTrainingEnabled(name, enabled);
+        });
     }
 
     nb::tuple PyScene::get_world_transform(int32_t node_id) const {

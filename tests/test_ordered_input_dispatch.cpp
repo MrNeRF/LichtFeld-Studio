@@ -45,6 +45,7 @@
 #include "rendering/render_constants.hpp"
 #include "sequencer/sequencer_controller.hpp"
 #include "tools/unified_tool_registry.hpp"
+#include "training/trainer.hpp"
 #include "visualizer/app_store.hpp"
 #include "visualizer/scene_coordinate_utils.hpp"
 #include "visualizer_impl.hpp"
@@ -63,6 +64,7 @@
 #include <limits>
 #include <set>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
@@ -3698,6 +3700,12 @@ namespace lfs::vis {
     protected:
         bool keepSceneHandlers() const override { return true; }
 
+        void SetUp() override {
+            WindowInputDispatchTest::SetUp();
+            viewer_->getTrainerManager()->setScene(
+                &viewer_->getSceneManager()->getScene());
+        }
+
         core::NodeId addCamera(core::Scene& scene, const std::string& name,
                                const core::NodeId parent, const std::filesystem::path& image_path,
                                const int uid) {
@@ -4100,6 +4108,53 @@ namespace lfs::vis {
         EXPECT_TRUE(scene.getNodeById(child)->training_enabled);
     }
 
+    TEST_F(ScenePanelRefreshTest, CamerasParentMenuScopesActionsToOrderedChildGroups) {
+        auto& scene = viewer_->getSceneManager()->getScene();
+        const auto cameras = scene.addGroup("Cameras");
+        const auto training = scene.addCameraGroup("Training", cameras, 1);
+        const auto validation = scene.addCameraGroup("Validation", cameras, 1);
+        addCamera(scene, "Train", training, {}, 101);
+        addCamera(scene, "Validate", validation, {}, 102);
+        gui::NativeScenePanel panel(&manager());
+        gui::PanelDrawContext ctx;
+        ctx.scene = &scene;
+
+        auto* document = openCameraMenu(panel, ctx, cameras);
+        ASSERT_NE(document, nullptr);
+        const auto html = document->GetInnerRML();
+        const auto training_action = html.find(
+            "scene_panel:enable_group_train:" + std::to_string(training));
+        const auto validation_action = html.find(
+            "scene_panel:enable_group_train:" + std::to_string(validation));
+        ASSERT_NE(training_action, std::string::npos);
+        ASSERT_NE(validation_action, std::string::npos);
+        EXPECT_LT(training_action, validation_action);
+        EXPECT_NE(html.find("scene_panel:camera_selection:every_n:" +
+                            std::to_string(training)),
+                  std::string::npos);
+        EXPECT_NE(html.find("scene_panel:camera_selection:every_n:" +
+                            std::to_string(validation)),
+                  std::string::npos);
+        EXPECT_NE(html.find("scene_panel:add_group:" + std::to_string(cameras)),
+                  std::string::npos);
+        EXPECT_NE(html.find("scene_panel:ungroup:" + std::to_string(cameras)),
+                  std::string::npos);
+
+        const auto temporal_dataset = scene.addDataset("Temporal");
+        const auto temporal_group = scene.addCameraGroup(
+            "Temporal observations", temporal_dataset, 1);
+        auto temporal_camera = addCamera(scene, "Frame", temporal_group, {}, 103);
+        scene.getNodeById(temporal_camera)->camera->set_capture_seconds(1.0);
+        scene.setCameraTrainingEnabled(temporal_camera, false);
+        document = openCameraMenu(panel, ctx, temporal_group);
+        ASSERT_NE(document, nullptr);
+        auto* remove = document->QuerySelector(
+            "[data-ctx-action='scene_panel:remove_disabled_cameras:" +
+            std::to_string(temporal_group) + "']");
+        ASSERT_NE(remove, nullptr);
+        EXPECT_TRUE(remove->HasAttribute("disabled"));
+    }
+
     TEST_F(ScenePanelRefreshTest, CameraGroupMenuPreservesChildSelectionAndTrainingTargets) {
         auto& scene_manager = *viewer_->getSceneManager();
         auto& scene = scene_manager.getScene();
@@ -4224,6 +4279,20 @@ namespace lfs::vis {
         const auto unavailable = addCamera(scene, "Unavailable image", group, {}, 76);
         scene.getNodeById(unavailable)->camera->set_has_image(false);
         scene.setCameraTrainingEnabled(disabled, false);
+        auto* const parameters = viewer_->getParameterManager();
+        ASSERT_NE(parameters, nullptr);
+        ASSERT_TRUE(parameters->ensureLoaded());
+        lfs::core::param::TrainingParameters defaults;
+        defaults.optimization =
+            lfs::core::param::OptimizationParameters::mrnf_defaults();
+        parameters->setSessionDefaults(defaults);
+        auto* const trainer_manager = viewer_->getTrainerManager();
+        trainer_manager->setTrainer(
+            std::make_unique<lfs::training::Trainer>(scene));
+        const auto schedule_before_blurry =
+            parameters->copyActiveParams().to_json();
+        const auto marker_before_blurry =
+            trainer_manager->autoScheduleGeneration();
         auto& tasks = viewer_->getGuiManager()->asyncTasks();
         const auto start = [&](double threshold) {
             return tasks.startCameraSelection({.operation = gui::AsyncTaskManager::CameraSelectionOperation::Blurry,
@@ -4243,6 +4312,7 @@ namespace lfs::vis {
         manager.selectNodesById({other});
         const auto generation = scene.renderGeneration();
         ASSERT_TRUE(start(sharp_score));
+        EXPECT_FALSE(tasks.activeCameraSelectionMutatesTrainingMask());
         scene.syncTrainingModelTopology(42);
         const auto refined_generation = scene.renderGeneration();
         ASSERT_NE(refined_generation, generation);
@@ -4256,6 +4326,10 @@ namespace lfs::vis {
         EXPECT_FALSE(scene.getNodeById(disabled)->training_enabled);
         EXPECT_TRUE(scene.getNodeById(other)->training_enabled);
         EXPECT_TRUE(scene.getNodeById(unavailable)->training_enabled);
+        EXPECT_EQ(parameters->copyActiveParams().to_json(),
+                  schedule_before_blurry);
+        EXPECT_EQ(trainer_manager->autoScheduleGeneration(),
+                  marker_before_blurry);
 
         ASSERT_TRUE(start(0.0));
         state = finish();
@@ -4356,6 +4430,311 @@ namespace lfs::vis {
         ASSERT_TRUE(state);
         ASSERT_EQ(state->status, JobStatus::Completed) << state->error;
         EXPECT_TRUE(manager.getSelectedNodeIds().empty());
+    }
+
+    TEST_F(ScenePanelRefreshTest, EveryNUsesImageCandidatesAndIgnoresUnrelatedRenderChanges) {
+        auto& scene = viewer_->getSceneManager()->getScene();
+        const auto group = scene.addCameraGroup("Training", core::NULL_NODE, 6);
+        std::vector<core::NodeId> cameras;
+        for (int index = 0; index < 6; ++index)
+            cameras.push_back(addCamera(scene, std::format("Camera {}", index),
+                                        group, {}, 110 + index));
+        scene.getNodeById(cameras[1])->camera->set_has_image(false);
+        scene.getNodeById(cameras[4])->camera->set_has_image(false);
+        viewer_->getTrainerManager()->setTrainer(
+            std::make_unique<lfs::training::Trainer>(scene));
+        auto& tasks = viewer_->getGuiManager()->asyncTasks();
+
+        const auto started = tasks.startCameraSelection({
+            .operation = gui::AsyncTaskManager::CameraSelectionOperation::EveryN,
+            .every_n = 2,
+            .camera_group_id = group,
+        });
+        ASSERT_TRUE(started) << started.error().user_message();
+        EXPECT_TRUE(tasks.activeCameraSelectionMutatesTrainingMask());
+        EXPECT_FALSE(viewer_->getTrainerManager()
+                         ->getResourceBlockedReason(TrainingAction::Start)
+                         .empty());
+        EXPECT_TRUE(viewer_->getTrainerManager()
+                        ->getResourceBlockedReason(TrainingAction::Resume)
+                        .empty());
+        EXPECT_EQ(app_store().camera_selection_state.get().handle, started->id);
+        scene.syncTrainingModelTopology(17);
+
+        const auto pending_deadline = std::chrono::steady_clock::now() +
+                                      std::chrono::seconds(5);
+        auto pending = tasks.cameraSelectionStatus();
+        while (pending && pending->status != JobStatus::CompletionPending &&
+               std::chrono::steady_clock::now() < pending_deadline) {
+            std::this_thread::yield();
+            pending = tasks.cameraSelectionStatus();
+        }
+        ASSERT_TRUE(pending);
+        ASSERT_EQ(pending->status, JobStatus::CompletionPending);
+        EXPECT_FALSE(viewer_->getTrainerManager()
+                         ->getResourceBlockedReason(TrainingAction::Start)
+                         .empty());
+        EXPECT_TRUE(viewer_->getTrainerManager()
+                        ->getResourceBlockedReason(TrainingAction::Resume)
+                        .empty());
+
+        const auto finish = [&] {
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::seconds(5);
+            auto state = tasks.cameraSelectionStatus();
+            while (state && state->running() &&
+                   std::chrono::steady_clock::now() < deadline) {
+                tasks.pollCameraSelectionCompletion();
+                std::this_thread::yield();
+                state = tasks.cameraSelectionStatus();
+            }
+            return state;
+        };
+        auto state = finish();
+        ASSERT_TRUE(state);
+        ASSERT_EQ(state->status, JobStatus::Completed) << state->error;
+        const auto skipped_images =
+            LOCF("scene.camera_selection_images_skipped", 2);
+        EXPECT_EQ(state->stage, skipped_images);
+        EXPECT_TRUE(viewer_->getTrainerManager()
+                        ->getResourceBlockedReason(TrainingAction::Start)
+                        .empty());
+        EXPECT_TRUE(scene.getNodeById(cameras[0])->training_enabled);
+        EXPECT_FALSE(scene.getNodeById(cameras[1])->training_enabled);
+        EXPECT_FALSE(scene.getNodeById(cameras[2])->training_enabled);
+        EXPECT_TRUE(scene.getNodeById(cameras[3])->training_enabled);
+        EXPECT_FALSE(scene.getNodeById(cameras[4])->training_enabled);
+        EXPECT_FALSE(scene.getNodeById(cameras[5])->training_enabled);
+
+        const auto unchanged = tasks.startCameraSelection({
+            .operation = gui::AsyncTaskManager::CameraSelectionOperation::EveryN,
+            .every_n = 2,
+            .camera_group_id = group,
+        });
+        ASSERT_TRUE(unchanged);
+        state = finish();
+        ASSERT_TRUE(state);
+        ASSERT_EQ(state->status, JobStatus::Completed) << state->error;
+        EXPECT_EQ(state->stage,
+                  std::format("{} {}", skipped_images,
+                              LOC("scene.camera_selection_no_change")));
+
+        const auto random_all = tasks.startCameraSelection({
+            .operation = gui::AsyncTaskManager::CameraSelectionOperation::Random,
+            .percentage = 100.0F,
+            .camera_group_id = group,
+        });
+        ASSERT_TRUE(random_all);
+        state = finish();
+        ASSERT_TRUE(state);
+        ASSERT_EQ(state->status, JobStatus::Completed) << state->error;
+        EXPECT_TRUE(scene.getNodeById(cameras[0])->training_enabled);
+        EXPECT_FALSE(scene.getNodeById(cameras[1])->training_enabled);
+        EXPECT_TRUE(scene.getNodeById(cameras[2])->training_enabled);
+        EXPECT_TRUE(scene.getNodeById(cameras[3])->training_enabled);
+        EXPECT_FALSE(scene.getNodeById(cameras[4])->training_enabled);
+        EXPECT_TRUE(scene.getNodeById(cameras[5])->training_enabled);
+
+        for (const int invalid : {0, -1, 1'000'001}) {
+            const auto rejected = tasks.startCameraSelection({
+                .operation = gui::AsyncTaskManager::CameraSelectionOperation::EveryN,
+                .every_n = invalid,
+                .camera_group_id = group,
+            });
+            ASSERT_FALSE(rejected);
+            EXPECT_EQ(rejected.error().code(), lfs::ErrorCode::InvalidArgument);
+        }
+
+        const auto blurry = tasks.startCameraSelection({
+            .operation = gui::AsyncTaskManager::CameraSelectionOperation::Blurry,
+            .sharpness_threshold = 10.0,
+            .camera_group_id = group,
+        });
+        ASSERT_TRUE(blurry);
+        EXPECT_TRUE(viewer_->getTrainerManager()
+                        ->getResourceBlockedReason(TrainingAction::Start)
+                        .empty());
+        EXPECT_TRUE(viewer_->getTrainerManager()
+                        ->getResourceBlockedReason(TrainingAction::Resume)
+                        .empty());
+        tasks.cancelCameraSelection();
+        state = finish();
+        ASSERT_TRUE(state);
+        EXPECT_FALSE(state->running());
+
+        const auto disable_all = tasks.startCameraSelection({
+            .operation = gui::AsyncTaskManager::CameraSelectionOperation::DisableAll,
+            .camera_group_id = group,
+        });
+        ASSERT_TRUE(disable_all);
+        state = finish();
+        ASSERT_TRUE(state);
+        ASSERT_EQ(state->status, JobStatus::Completed) << state->error;
+        EXPECT_FALSE(viewer_->getTrainerManager()->startTraining());
+        EXPECT_EQ(viewer_->getTrainerManager()->getLastError(),
+                  LOC("training.no_usable_cameras"));
+    }
+
+    TEST_F(ScenePanelRefreshTest, SceneChangedReconcilesScheduleWithoutPythonPanel) {
+        auto& scene = viewer_->getSceneManager()->getScene();
+        auto* const parameters = viewer_->getParameterManager();
+        ASSERT_NE(parameters, nullptr);
+        ASSERT_TRUE(parameters->ensureLoaded());
+        lfs::core::param::TrainingParameters defaults;
+        defaults.optimization =
+            lfs::core::param::OptimizationParameters::mrnf_defaults();
+        parameters->setSessionDefaults(defaults);
+        const auto group = scene.addCameraGroup("Training", core::NULL_NODE, 301);
+        std::vector<core::Scene::CameraTrainingFlag> reduced;
+        reduced.reserve(301);
+        for (int index = 0; index < 301; ++index) {
+            const auto camera = addCamera(
+                scene, std::format("Camera {}", index), group, {}, 500 + index);
+            reduced.push_back({.camera_id = camera, .enabled = index != 300});
+        }
+
+        viewer_->getTrainerManager()->setTrainer(
+            std::make_unique<lfs::training::Trainer>(scene));
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 30'100u);
+
+        const auto changed = scene.setCameraTrainingFlags(reduced);
+        ASSERT_TRUE(changed);
+        ASSERT_TRUE(*changed);
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 30'000u);
+        const auto start_snapshot = viewer_->getTrainerManager()->pendingTrainingParams(
+            viewer_->getTrainerManager()->getTrainer()->getParams());
+        EXPECT_EQ(start_snapshot.optimization.iterations, 30'000u);
+        EXPECT_EQ(scene.getActiveTrainingViewCount(false), 300u);
+    }
+
+    TEST_F(ScenePanelRefreshTest, CameraTrainingMaskUndoRedoReconcilesSchedule) {
+        auto& scene_manager = *viewer_->getSceneManager();
+        auto& scene = scene_manager.getScene();
+        auto* const parameters = viewer_->getParameterManager();
+        ASSERT_NE(parameters, nullptr);
+        ASSERT_TRUE(parameters->ensureLoaded());
+        lfs::core::param::TrainingParameters defaults;
+        defaults.optimization =
+            lfs::core::param::OptimizationParameters::mrnf_defaults();
+        parameters->setSessionDefaults(defaults);
+
+        const auto group = scene.addCameraGroup("Training", core::NULL_NODE, 600);
+        std::vector<core::NodeId> cameras;
+        std::unordered_set<core::NodeId> first_half;
+        cameras.reserve(600);
+        for (int index = 0; index < 600; ++index) {
+            const auto camera = addCamera(
+                scene, std::format("Camera {}", index), group, {}, 900 + index);
+            cameras.push_back(camera);
+            if (index < 300)
+                first_half.insert(camera);
+        }
+
+        viewer_->getTrainerManager()->setTrainer(
+            std::make_unique<lfs::training::Trainer>(scene));
+        ASSERT_EQ(parameters->copyActiveParams().iterations, 60'000u);
+        op::undoHistory().clear();
+        const auto selected =
+            scene_manager.setCameraGroupTrainingSelectionWithHistory(group, first_half);
+        ASSERT_TRUE(selected) << selected.error().user_message();
+        ASSERT_EQ(*selected,
+                  SceneManager::CameraTrainingCommitOutcome::Changed);
+        EXPECT_EQ(scene.getActiveTrainingViewCount(false), 300u);
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 30'000u);
+        const auto start_snapshot = viewer_->getTrainerManager()->pendingTrainingParams(
+            viewer_->getTrainerManager()->getTrainer()->getParams());
+        EXPECT_EQ(start_snapshot.optimization.iterations, 30'000u);
+
+        ASSERT_TRUE(op::undoHistory().undo().success);
+        EXPECT_EQ(scene.getActiveTrainingViewCount(false), 600u);
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 60'000u);
+        EXPECT_TRUE(scene.getNodeById(cameras.front())->training_enabled);
+        EXPECT_TRUE(scene.getNodeById(cameras.back())->training_enabled);
+
+        ASSERT_TRUE(op::undoHistory().redo().success);
+        EXPECT_EQ(scene.getActiveTrainingViewCount(false), 300u);
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 30'000u);
+        EXPECT_TRUE(scene.getNodeById(cameras.front())->training_enabled);
+        EXPECT_FALSE(scene.getNodeById(cameras.back())->training_enabled);
+    }
+
+    TEST_F(ScenePanelRefreshTest, SingleToggleFailureKeepsMaskUntilLaterChangeRepairsSchedule) {
+        auto& scene_manager = *viewer_->getSceneManager();
+        auto& scene = scene_manager.getScene();
+        auto* const parameters = viewer_->getParameterManager();
+        ASSERT_NE(parameters, nullptr);
+        ASSERT_TRUE(parameters->ensureLoaded());
+        lfs::core::param::TrainingParameters defaults;
+        defaults.optimization =
+            lfs::core::param::OptimizationParameters::mrnf_defaults();
+        parameters->setSessionDefaults(defaults);
+
+        const auto group = scene.addCameraGroup("Training", core::NULL_NODE, 600);
+        std::vector<core::NodeId> cameras;
+        cameras.reserve(600);
+        for (int index = 0; index < 600; ++index) {
+            cameras.push_back(scene.addCamera(
+                std::format("Camera {}", index), group,
+                std::make_shared<core::Camera>(
+                    core::Tensor::eye(3, core::Device::CPU),
+                    core::Tensor::zeros({3}, core::Device::CPU), 100.f, 110.f,
+                    32.f, 24.f, core::Tensor{}, core::Tensor{},
+                    core::CameraModelType::PINHOLE, std::format("Camera {}", index),
+                    std::filesystem::path{}, std::filesystem::path{}, 64, 48,
+                    1'600 + index),
+                index < 300));
+        }
+
+        auto* const trainer_manager = viewer_->getTrainerManager();
+        trainer_manager->setTrainer(
+            std::make_unique<lfs::training::Trainer>(scene));
+        ASSERT_EQ(parameters->copyActiveParams().iterations, 30'000u);
+        parameters->modifyActiveParams([](auto& params) {
+            params.iterations =
+                static_cast<size_t>(std::numeric_limits<int>::max());
+        });
+
+        const auto first =
+            scene_manager.setCameraTrainingEnabledWithHistory(cameras[300], true);
+        ASSERT_TRUE(first) << first.error().user_message();
+        EXPECT_TRUE(scene.getNodeById(cameras[300])->training_enabled);
+        const auto unresolved = trainer_manager->autoScheduleUnresolvedError();
+        ASSERT_FALSE(unresolved.empty());
+        EXPECT_FALSE(trainer_manager->startTraining());
+        EXPECT_EQ(trainer_manager->getLastError(), unresolved);
+
+        parameters->modifyActiveParams(
+            [](auto& params) { params.iterations = 30'000; });
+        const auto second =
+            scene_manager.setCameraTrainingEnabledWithHistory(cameras[301], true);
+        ASSERT_TRUE(second) << second.error().user_message();
+        EXPECT_TRUE(scene.getNodeById(cameras[301])->training_enabled);
+        EXPECT_TRUE(trainer_manager->autoScheduleUnresolvedError().empty());
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 30'200u);
+    }
+
+    TEST_F(ScenePanelRefreshTest, TemporalStartRequiresTwoDistinctCaptureTimes) {
+        auto& scene = viewer_->getSceneManager()->getScene();
+        const auto dataset = scene.addDataset("Temporal");
+        const auto group = scene.addCameraGroup("Training", dataset, 2);
+        for (int index = 0; index < 2; ++index) {
+            const auto camera = addCamera(
+                scene, std::format("Observation {}", index), group, {}, 2'300 + index);
+            scene.getNodeById(camera)->camera->set_capture_seconds(0.0);
+        }
+
+        auto trainer = std::make_unique<lfs::training::Trainer>(scene);
+        auto temporal = trainer->getParams();
+        temporal.temporal_training = true;
+        temporal.apply_temporal_defaults();
+        trainer->setParams(temporal);
+        ASSERT_TRUE(trainer->getParams().temporal_training);
+        auto* const trainer_manager = viewer_->getTrainerManager();
+        trainer_manager->setTrainer(std::move(trainer));
+
+        EXPECT_FALSE(trainer_manager->startTraining());
+        EXPECT_EQ(trainer_manager->getLastError(),
+                  LOC("training.temporal_two_capture_times"));
     }
 
     TEST_F(ScenePanelRefreshTest, CameraMenuRemovesDisabledCameras) {
