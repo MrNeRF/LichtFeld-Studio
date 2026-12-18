@@ -256,6 +256,43 @@ namespace lfs::training {
             return {v.y * scale, -u.y * scale, -v.x * scale, u.x * scale};
         }
 
+        __device__ __forceinline__ float warp_reduce_sum(float v) {
+            for (int offset = 16; offset; offset /= 2)
+                v += __shfl_down_sync(0xffffffffu, v, offset);
+            return v;
+        }
+
+        __device__ __forceinline__ void reduce_warps_20(const float (&sums)[4][5],
+                                                        float (&warps)[threads / 32][20]) {
+            const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+            for (int k = 0; k < 4; ++k)
+                for (int f = 0; f < 5; ++f) {
+                    const float v = warp_reduce_sum(sums[k][f]);
+                    if (lane == 0)
+                        warps[warp][k * 5 + f] = v;
+                }
+        }
+
+        __device__ __forceinline__ void flush_warp_bins(float* partials, int cur_bin,
+                                                        const float (&sums)[4][5], bool differs, int lane) {
+            unsigned active = __ballot_sync(0xffffffffu, cur_bin >= 0);
+            while (active) {
+                const int target = __shfl_sync(0xffffffffu, cur_bin, __ffs(active) - 1);
+                const bool mine = cur_bin == target;
+                active &= ~__ballot_sync(0xffffffffu, mine);
+                const bool group_differs = __any_sync(0xffffffffu, mine && differs);
+                auto* dst = partials + target * partial_size;
+                if (lane == 0 && group_differs)
+                    atomicExch(dst + 20, 1.f);
+                for (int k = 0; k < 4; ++k)
+                    for (int f = 0; f < 5; ++f) {
+                        const float v = warp_reduce_sum(mine ? sums[k][f] : 0.f);
+                        if (lane == 0 && v != 0.f)
+                            atomicAdd(dst + 5 * k + f, v);
+                    }
+            }
+        }
+
         // Each block owns four corners of a single cell. Only the update gathers across cells.
         template <bool Mapped>
         __global__ void accumulate_tile(Tile t, const float2* row, const float* image, const float* rendered,
@@ -269,86 +306,98 @@ namespace lfs::training {
             const int mx = t.w > 2 * margin ? margin : 0, my = t.h > 2 * margin ? margin : 0;
             // A tile spanning a panorama's full width continues across the seam for the central differences.
             const bool seam = t.wrap && t.w == t.width;
+            const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
             float sums[4][5]{};
             bool differs = false;
-            for (int j = threadIdx.x; j < chunk; j += threads) {
-                const int idx = chunk * blockIdx.x + j;
-                if (idx >= (x1 - x0) * (y1 - y0))
-                    break;
-                const int x = x0 + idx % (x1 - x0), y = y0 + idx / (x1 - x0);
-                const int xx = x - t.x, yy = y - t.y;
-                if (xx < 0 || yy < 0 || xx >= t.w || yy >= t.h)
-                    continue;
-                const int a = yy * t.w + xx;
-                const auto p = locate<Mapped>(t, x, y, row);
-                Source s{};
-                if (!source(p, t, s))
-                    continue;
-                if ((!seam && (xx == 0 || xx == t.w - 1)) || yy == 0 || yy == t.h - 1)
-                    continue;
-                float w = 1;
-                if (weight) {
-                    w = float_weight ? static_cast<const float*>(weight)[a] : float(static_cast<const uint8_t*>(weight)[a] > 0);
-                    if (!(w > 0))
-                        continue;
-                }
-                const int left = xx == 0 ? t.w - 1 : -1, right = xx == t.w - 1 ? 1 - t.w : 1;
-                float4 jac{};
-                if constexpr (Mapped)
-                    jac = control_jacobian(t.view, p.x, p.y);
-                float q[5]{}, ss = 0;
-                for (int c = 0; c < 3; ++c) {
-                    const int i = c * t.w * t.h + a;
-                    const float ix = .5f * (image[i + right] - image[i + left]), iy = .5f * (image[i + t.w] - image[i - t.w]);
-                    const float dx = Mapped ? jac.x * ix + jac.y * iy : t.sx * ix;
-                    const float dy = Mapped ? jac.z * ix + jac.w * iy : t.sy * iy;
-                    const float residual = image[i] - rendered[i];
-                    ss += residual * residual;
-                    const float g = grad ? -epsilon * values * (grad[i] + (raw_grad ? raw_grad[i] : 0.0f)) : residual;
-                    q[0] += dx * g;
-                    q[1] += dy * g;
-                    q[2] += dx * dx;
-                    q[3] += dx * dy;
-                    q[4] += dy * dy;
-                }
-                if (!isfinite(ss))
-                    continue;
-                const float rho = epsilon * rsqrtf(ss / 3 + epsilon * epsilon);
-                // Weighted least squares: a loss gradient already carries the pixel's weight, the curvature needs it too.
-                const bool counted = xx >= mx && yy >= my && xx < t.w - mx && yy < t.h - my;
-                const float curvature = counted ? rho * w : 0.f;
-                for (int f = 2; f < 5; ++f)
-                    q[f] *= curvature;
-                if (!grad)
-                    for (int f = 0; f < 2; ++f)
-                        q[f] *= rho * w;
-                if (!(isfinite(q[0]) && isfinite(q[1]) && isfinite(q[2]) && isfinite(q[3]) && isfinite(q[4])))
-                    continue;
+            int cur_bin = -1;
+            const int iter_count = Mapped ? 4 : ((chunk - 1 - threadIdx.x) / threads + 1);
+            for (int step = 0; step < iter_count; ++step) {
+                int x = 0, y = 0;
+                bool in_bounds = true;
                 if constexpr (Mapped) {
-                    const int bin = p.cell - p.cell / t.side;
-                    auto* dst = partials + bin * partial_size;
-                    if (ss > 0)
-                        atomicExch(dst + 20, 1.f);
+                    x = t.x + int(blockIdx.x) * 32 + lane;
+                    y = t.y + int(blockIdx.y) * 16 + warp * 4 + step;
+                    in_bounds = x < x1 && y < y1;
+                } else {
+                    const int idx = chunk * blockIdx.x + threadIdx.x + step * threads;
+                    if (idx >= (x1 - x0) * (y1 - y0))
+                        break;
+                    x = x0 + idx % (x1 - x0);
+                    y = y0 + idx / (x1 - x0);
+                }
+                int bin = -1;
+                bool px_differs = false;
+                Location p{};
+                float q[5]{};
+                if (in_bounds) {
+                    const int xx = x - t.x, yy = y - t.y;
+                    if (xx >= 0 && yy >= 0 && xx < t.w && yy < t.h &&
+                        (seam || (xx > 0 && xx < t.w - 1)) && yy > 0 && yy < t.h - 1) {
+                        const int a = yy * t.w + xx;
+                        p = locate<Mapped>(t, x, y, row);
+                        Source s{};
+                        float w = 1.f;
+                        if (weight)
+                            w = float_weight ? static_cast<const float*>(weight)[a] : float(static_cast<const uint8_t*>(weight)[a] > 0);
+                        if (w > 0.f && source(p, t, s)) {
+                            const int left = xx == 0 ? t.w - 1 : -1, right = xx == t.w - 1 ? 1 - t.w : 1;
+                            float4 jac{};
+                            if constexpr (Mapped)
+                                jac = control_jacobian(t.view, p.x, p.y);
+                            float ss = 0.f;
+                            for (int c = 0; c < 3; ++c) {
+                                const int i = c * t.w * t.h + a;
+                                const float ix = .5f * (image[i + right] - image[i + left]), iy = .5f * (image[i + t.w] - image[i - t.w]);
+                                const float dx = Mapped ? jac.x * ix + jac.y * iy : t.sx * ix;
+                                const float dy = Mapped ? jac.z * ix + jac.w * iy : t.sy * iy;
+                                const float residual = image[i] - rendered[i];
+                                ss += residual * residual;
+                                const float g = grad ? -epsilon * values * (grad[i] + (raw_grad ? raw_grad[i] : 0.0f)) : residual;
+                                q[0] += dx * g;
+                                q[1] += dy * g;
+                                q[2] += dx * dx;
+                                q[3] += dx * dy;
+                                q[4] += dy * dy;
+                            }
+                            if (isfinite(ss)) {
+                                const float rho = epsilon * rsqrtf(ss / 3 + epsilon * epsilon);
+                                // Weighted least squares: a loss gradient already carries the pixel's weight, the curvature needs it too.
+                                const bool counted = xx >= mx && yy >= my && xx < t.w - mx && yy < t.h - my;
+                                const float curvature = counted ? rho * w : 0.f;
+                                for (int f = 2; f < 5; ++f)
+                                    q[f] *= curvature;
+                                if (!grad)
+                                    for (int f = 0; f < 2; ++f)
+                                        q[f] *= rho * w;
+                                if (isfinite(q[0]) && isfinite(q[1]) && isfinite(q[2]) && isfinite(q[3]) && isfinite(q[4])) {
+                                    px_differs = ss > 0.f;
+                                    bin = Mapped ? (p.cell - p.cell / t.side) : 0;
+                                }
+                            }
+                        }
+                    }
+                }
+                if constexpr (Mapped) {
+                    if (__any_sync(0xffffffffu, bin >= 0 && cur_bin >= 0 && bin != cur_bin)) {
+                        flush_warp_bins(partials, cur_bin, sums, differs, lane);
+                        cur_bin = -1;
+                        differs = false;
+                        for (int k = 0; k < 4; ++k)
+                            for (int f = 0; f < 5; ++f)
+                                sums[k][f] = 0.f;
+                    }
+                }
+                if (bin >= 0) {
+                    cur_bin = bin;
+                    differs |= px_differs;
                     for (int k = 0; k < 4; ++k)
                         for (int f = 0; f < 5; ++f)
-                            atomicAdd(dst + 5 * k + f, p.weight(k) * q[f]);
-                    continue;
+                            sums[k][f] += p.weight(k) * q[f];
                 }
-                differs |= ss > 0;
-                for (int k = 0; k < 4; ++k)
-                    for (int f = 0; f < 5; ++f)
-                        sums[k][f] += p.weight(k) * q[f];
             }
+            __shared__ float warps[threads / 32][20];
             if constexpr (!Mapped) {
-                __shared__ float warps[threads / 32][20];
-                for (int k = 0; k < 4; ++k)
-                    for (int f = 0; f < 5; ++f) {
-                        float v = sums[k][f];
-                        for (int offset = 16; offset; offset /= 2)
-                            v += __shfl_down_sync(0xffffffff, v, offset);
-                        if (threadIdx.x % 32 == 0)
-                            warps[threadIdx.x / 32][k * 5 + f] = v;
-                    }
+                reduce_warps_20(sums, warps);
                 const bool any_difference = __syncthreads_or(differs);
                 auto* block = partials + (cell * chunks + blockIdx.x) * partial_size;
                 if (threadIdx.x == 20)
@@ -359,6 +408,35 @@ namespace lfs::training {
                         sum += warps[w][threadIdx.x];
                     float& dst = block[threadIdx.x];
                     dst = first ? sum : dst + sum;
+                }
+            } else {
+                __shared__ int warp_bin[threads / 32];
+                const unsigned active = __ballot_sync(0xffffffffu, cur_bin >= 0);
+                const int first_bin = active ? __shfl_sync(0xffffffffu, cur_bin, __ffs(active) - 1) : -1;
+                if (lane == 0)
+                    warp_bin[warp] = first_bin;
+                __syncthreads();
+                int common = -1;
+                for (int w = 0; w < threads / 32; ++w)
+                    if (warp_bin[w] >= 0) {
+                        common = warp_bin[w];
+                        break;
+                    }
+                if (__syncthreads_and(common >= 0 && (cur_bin < 0 || cur_bin == common))) {
+                    reduce_warps_20(sums, warps);
+                    const bool any_difference = __syncthreads_or(differs);
+                    auto* dst = partials + common * partial_size;
+                    if (threadIdx.x == 20 && any_difference)
+                        atomicExch(dst + 20, 1.f);
+                    if (threadIdx.x < 20) {
+                        float sum = 0.f;
+                        for (int w = 0; w < threads / 32; ++w)
+                            sum += warps[w][threadIdx.x];
+                        if (sum != 0.f)
+                            atomicAdd(dst + threadIdx.x, sum);
+                    }
+                } else {
+                    flush_warp_bins(partials, cur_bin, sums, differs, lane);
                 }
             }
         }
@@ -575,7 +653,7 @@ namespace lfs::training {
         if (tile_.view.view) {
             if (first_tile_)
                 partials_.fill_(0.f, stream);
-            launch.template operator()<true>(dim3((tile_.w * tile_.h + chunk - 1) / chunk));
+            launch.template operator()<true>(dim3((tile_.w + 31) / 32, (tile_.h + 15) / 16));
         } else
             launch.template operator()<false>(dim3(chunks, cells * cells));
     }

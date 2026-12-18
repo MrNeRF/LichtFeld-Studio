@@ -93,7 +93,6 @@ namespace lfs::io {
         constexpr std::array<uint8_t, 8> FLOAT_NORMAL_MAGIC{'L', 'F', 'N', 'O', 'R', 'M', 'F', 1};
         constexpr std::array<uint8_t, 8> U8_NORMAL_MAGIC{'L', 'F', 'N', 'O', 'R', 'M', '8', 1};
         constexpr std::array<uint8_t, 8> FLOAT_CHW_MAGIC{'L', 'F', 'C', 'H', 'W', '3', 'F', 1};
-        constexpr std::array<uint8_t, 8> U8_CHW_MAGIC{'L', 'F', 'C', 'H', 'W', '3', '8', 1};
         constexpr size_t RAW_IMAGE_HEADER_BYTES = 16;
 
         bool has_cache_magic(const std::vector<uint8_t>& bytes, const std::array<uint8_t, 8>& magic) {
@@ -118,27 +117,23 @@ namespace lfs::io {
             return cpu.to(lfs::core::Device::CUDA, stream);
         }
 
-        // Derived CHW images keep their training dtype, including unquantized float normals.
-        std::vector<uint8_t> encode_chw(const lfs::core::Tensor& image) {
+        // Exact Float32 CHW storage for unquantized decode_float derived RGB.
+        std::vector<uint8_t> encode_float_chw(const lfs::core::Tensor& image) {
             using namespace lfs::core;
-            if (image.ndim() != 3 || image.shape()[0] != 3 || (image.dtype() != DataType::UInt8 && image.dtype() != DataType::Float32))
-                throw std::invalid_argument("Expected a byte or float CHW image");
+            if (image.ndim() != 3 || image.shape()[0] != 3 || image.dtype() != DataType::Float32)
+                throw std::invalid_argument("Expected a float CHW image");
             const auto cpu = image.contiguous().cpu();
-            const auto& magic = image.dtype() == DataType::UInt8 ? U8_CHW_MAGIC : FLOAT_CHW_MAGIC;
             std::vector<uint8_t> bytes(RAW_IMAGE_HEADER_BYTES + cpu.bytes());
             const std::array<uint32_t, 2> dimensions{uint32_t(image.shape()[1]), uint32_t(image.shape()[2])};
-            std::memcpy(bytes.data(), magic.data(), magic.size());
-            std::memcpy(bytes.data() + magic.size(), dimensions.data(), sizeof(dimensions));
+            std::memcpy(bytes.data(), FLOAT_CHW_MAGIC.data(), FLOAT_CHW_MAGIC.size());
+            std::memcpy(bytes.data() + FLOAT_CHW_MAGIC.size(), dimensions.data(), sizeof(dimensions));
             std::memcpy(bytes.data() + RAW_IMAGE_HEADER_BYTES, cpu.data_ptr(), cpu.bytes());
             return bytes;
         }
 
-        lfs::core::Tensor decode_chw(const std::vector<uint8_t>& bytes, cudaStream_t stream) {
-            using namespace lfs::core;
-            if (has_cache_magic(bytes, U8_CHW_MAGIC))
-                return decode_raw_image(bytes, DataType::UInt8, stream, true);
+        lfs::core::Tensor decode_float_chw(const std::vector<uint8_t>& bytes, cudaStream_t stream) {
             if (has_cache_magic(bytes, FLOAT_CHW_MAGIC))
-                return decode_raw_image(bytes, DataType::Float32, stream, true);
+                return decode_raw_image(bytes, lfs::core::DataType::Float32, stream, true);
             return {};
         }
 
@@ -760,7 +755,7 @@ namespace lfs::io {
             const LoadParams& params,
             const bool apply_processing) {
             if (!apply_processing && params.undistort) {
-                if (auto cached = decode_chw(*jpeg_data, static_cast<cudaStream_t>(params.cuda_stream)); cached.is_valid())
+                if (auto cached = decode_float_chw(*jpeg_data, static_cast<cudaStream_t>(params.cuda_stream)); cached.is_valid())
                     return cached;
             }
             auto tensor = nvcodec->load_image_from_memory_gpu(
@@ -851,17 +846,10 @@ namespace lfs::io {
                      static_cast<double>(min_free) / double(1ull << 30),
                      spill_enabled ? "on" : "off");
         }
-        // Reserve headroom for original compressed images and auxiliary data.
-        size_t budget = config_.max_cache_bytes;
-        if (!run_spill_folder_.empty()) {
-            std::error_code ec;
-            const auto disk = lfs::core::native_fs::space(run_spill_folder_, ec);
-            if (!ec && disk.available > config_.min_spill_free_bytes) {
-                const size_t free = disk.available - config_.min_spill_free_bytes;
-                budget += config_.max_spill_bytes ? std::min(free, config_.max_spill_bytes) : free;
-            }
-        }
-        derived_budget_ = budget - budget / 4;
+        total_physical_ram_bytes_ = get_total_physical_memory();
+        // Bound derived undistort caching strictly by RAM cache capacity (excluding disk spill)
+        // so oversized working sets keep compact source JPEGs in RAM instead of spilling.
+        derived_budget_ = config_.max_cache_bytes - config_.max_cache_bytes / 4;
         if (config_.derived_working_set_bytes > derived_budget_)
             derived_budget_ = 0;
 
@@ -1716,11 +1704,13 @@ namespace lfs::io {
                                                    const LoadParams& params) {
         if (params.skip_blob_cache)
             return;
-        if (params.undistort) {
+        if (params.undistort && derived_budget_ == 0)
+            return;
+        if (params.undistort && params.decode_float && tensor.dtype() == lfs::core::DataType::Float32) {
             if (tensor.bytes() + 32 > derived_budget_)
                 return;
             const lfs::core::CUDAStreamGuard guard(static_cast<cudaStream_t>(cuda_stream));
-            put_in_jpeg_cache(cache_key, encode_chw(tensor));
+            put_in_jpeg_cache(cache_key, encode_float_chw(tensor));
             return;
         }
         const bool lossless = decodes_16bit(params);
@@ -1807,20 +1797,13 @@ namespace lfs::io {
             return;
         const bool raw = kind == SidecarCacheFormat::DepthFloat || kind == SidecarCacheFormat::NormalSamplesFloat ||
                          kind == SidecarCacheFormat::NormalSamples8;
-        const bool view_normal =
-            kind == SidecarCacheFormat::Normal && item.undistort && lfs::core::is_view(*item.undistort);
-        if (!raw && !view_normal && !jpeg2k_cache_available_.load(std::memory_order_relaxed)) {
+        if (!raw && !jpeg2k_cache_available_.load(std::memory_order_relaxed)) {
             return;
         }
 
         try {
             std::vector<uint8_t> bytes;
-            if (view_normal) {
-                if (tensor.bytes() + 32 > derived_budget_)
-                    return;
-                const lfs::core::CUDAStreamGuard guard(static_cast<cudaStream_t>(cuda_stream));
-                bytes = encode_chw(tensor);
-            } else if (raw) {
+            if (raw) {
                 if (kind != SidecarCacheFormat::DepthFloat && (tensor.ndim() != 3 || tensor.shape()[2] != 3)) {
                     throw std::runtime_error("Normal sample cache expects [H,W,3] tensor");
                 }
@@ -1864,7 +1847,7 @@ namespace lfs::io {
             put_in_jpeg_cache(item.cache_key, std::make_shared<std::vector<uint8_t>>(std::move(bytes)));
         } catch (...) {
             const auto message = describe_current_exception("non-standard nvImageCodec exception");
-            if (raw || view_normal) {
+            if (raw) {
                 LOG_DEBUG("[PipelinedImageLoader] Sidecar cache write skipped for {}: {}",
                           lfs::core::path_to_utf8(item.path), message);
             } else if (jpeg2k_cache_available_.exchange(false)) {
@@ -1893,8 +1876,6 @@ namespace lfs::io {
             return finish_cached_sidecar(item, decode_raw_image(bytes, lfs::core::DataType::Float32, stream), stream);
         if (item.is_normal && has_cache_magic(bytes, U8_NORMAL_MAGIC))
             return finish_cached_sidecar(item, decode_raw_image(bytes, lfs::core::DataType::UInt8, stream), stream);
-        if (item.is_normal && has_cache_magic(bytes, FLOAT_CHW_MAGIC))
-            return decode_chw(bytes, stream);
         // J2K: 8-bit depth decodes to UInt8, 16-bit samples to Float32 [0,1].
         auto sidecar = finish_cached_sidecar(
             item, nvcodec.decode_jpeg2k_16bit_from_memory_gpu(bytes, cuda_stream, false, true), stream);
@@ -2000,6 +1981,22 @@ namespace lfs::io {
         return {target_w, target_h};
     }
 
+    HostMemorySnapshot PipelinedImageLoader::sample_host_memory_cached() const {
+        const auto now = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lock(host_mem_mutex_);
+            if (cached_host_mem_.available_ram != 0 && now < next_host_mem_sample_)
+                return cached_host_mem_;
+        }
+        HostMemorySnapshot snap = get_host_memory_snapshot();
+        if (snap.total_ram == 0)
+            snap.total_ram = total_physical_ram_bytes_;
+        std::lock_guard<std::mutex> lock(host_mem_mutex_);
+        cached_host_mem_ = snap;
+        next_host_mem_sample_ = now + PUT_RAM_SAMPLE_INTERVAL;
+        return snap;
+    }
+
     std::shared_ptr<std::vector<uint8_t>> PipelinedImageLoader::get_from_jpeg_cache(const std::string& cache_key) {
         std::filesystem::path spill_path;
         {
@@ -2020,7 +2017,46 @@ namespace lfs::io {
         if (spill_path.empty())
             return nullptr;
         try {
-            return std::make_shared<std::vector<uint8_t>>(read_file(spill_path));
+            auto data = std::make_shared<std::vector<uint8_t>>(read_file(spill_path));
+            const size_t entry_bytes = data->size();
+            {
+                std::lock_guard<std::mutex> lock(stats_mutex_);
+                stats_.total_bytes_read += entry_bytes;
+            }
+            std::filesystem::path promoted_spill_path;
+            if (entry_bytes > 0 && entry_bytes <= config_.max_cache_bytes &&
+                host_cache_release_active_.load(std::memory_order_acquire) == 0) {
+                const auto snap = sample_host_memory_cached();
+                const size_t total = snap.total_ram ? snap.total_ram : total_physical_ram_bytes_;
+                const size_t promotion_floor = static_cast<size_t>(
+                    static_cast<double>(total) *
+                    (HOST_FREE_RAM_EVICTION_RATIO + HOST_FREE_RAM_RELIEF_HYSTERESIS_RATIO));
+                const bool swap_pressure =
+                    snap.total_swap > 0 &&
+                    snap.free_swap < static_cast<size_t>(static_cast<double>(snap.total_swap) * HOST_FREE_SWAP_EVICTION_RATIO);
+                if (snap.available_ram >= promotion_floor + entry_bytes && !swap_pressure) {
+                    std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
+                    const auto it = spill_cache_.find(cache_key);
+                    if (host_cache_release_active_.load(std::memory_order_acquire) == 0 &&
+                        it != spill_cache_.end() && it->second.path == spill_path &&
+                        !jpeg_cache_.contains(cache_key) &&
+                        !inflight_spills_.contains(cache_key) &&
+                        jpeg_cache_bytes_.load(std::memory_order_relaxed) + entry_bytes <= config_.max_cache_bytes) {
+                        spill_cache_bytes_ -= it->second.size_bytes;
+                        promoted_spill_path = std::move(it->second.path);
+                        spill_lru_.erase(it->second.lru_it);
+                        spill_cache_.erase(it);
+                        jpeg_lru_.push_front(cache_key);
+                        jpeg_cache_[cache_key] = JpegCacheEntry{data, jpeg_lru_.begin(), entry_bytes};
+                        jpeg_cache_bytes_ += entry_bytes;
+                    }
+                }
+            }
+            if (!promoted_spill_path.empty()) {
+                std::error_code ec;
+                lfs::core::native_fs::remove(promoted_spill_path, ec);
+            }
+            return data;
         } catch (const std::exception& e) {
             LOG_WARN("[PipelinedImageLoader] Run spill read failed for {}: {}",
                      lfs::core::path_to_utf8(spill_path), e.what());
@@ -2051,16 +2087,21 @@ namespace lfs::io {
         }
         const size_t size = data->size();
         std::filesystem::path stale_spill_path;
+        std::vector<std::shared_ptr<std::vector<uint8_t>>> dropped_buffers;
         bool wake_writer = false;
         bool need_sync_drain = false;
         {
             std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
             if (const auto it = jpeg_cache_.find(cache_key); it != jpeg_cache_.end()) {
                 jpeg_cache_bytes_ -= it->second.size_bytes;
+                dropped_buffers.push_back(std::move(it->second.data));
                 jpeg_lru_.erase(it->second.lru_it);
                 jpeg_cache_.erase(it);
             }
-            inflight_spills_.erase(cache_key);
+            if (const auto it = inflight_spills_.find(cache_key); it != inflight_spills_.end()) {
+                dropped_buffers.push_back(std::move(it->second.data));
+                inflight_spills_.erase(it);
+            }
             if (const auto it = spill_cache_.find(cache_key); it != spill_cache_.end()) {
                 spill_cache_bytes_ -= it->second.size_bytes;
                 stale_spill_path = std::move(it->second.path);
@@ -2070,8 +2111,9 @@ namespace lfs::io {
             const size_t queued_before = spill_write_queue_.size();
             evict_jpeg_cache_if_needed_locked(size);
             if (size > config_.max_cache_bytes) {
+                const size_t before_oversized = spill_write_queue_.size();
                 enqueue_spill_entry_locked(cache_key, std::move(data), false);
-                need_sync_drain = true;
+                need_sync_drain = spill_write_queue_.size() > before_oversized;
             } else {
                 jpeg_lru_.push_front(cache_key);
                 jpeg_cache_[cache_key] = JpegCacheEntry{std::move(data), jpeg_lru_.begin(), size};
@@ -2079,6 +2121,7 @@ namespace lfs::io {
             }
             wake_writer = spill_write_queue_.size() > queued_before;
         }
+        dropped_buffers.clear();
         if (!stale_spill_path.empty()) {
             std::error_code ec;
             lfs::core::native_fs::remove(stale_spill_path, ec);
@@ -2097,14 +2140,19 @@ namespace lfs::io {
 
     void PipelinedImageLoader::invalidate_cache_entry(const std::string& cache_key) {
         std::filesystem::path stale_spill_path;
+        std::vector<std::shared_ptr<std::vector<uint8_t>>> dropped_buffers;
         {
             std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
             if (const auto it = jpeg_cache_.find(cache_key); it != jpeg_cache_.end()) {
                 jpeg_cache_bytes_ -= it->second.size_bytes;
+                dropped_buffers.push_back(std::move(it->second.data));
                 jpeg_lru_.erase(it->second.lru_it);
                 jpeg_cache_.erase(it);
             }
-            inflight_spills_.erase(cache_key);
+            if (const auto it = inflight_spills_.find(cache_key); it != inflight_spills_.end()) {
+                dropped_buffers.push_back(std::move(it->second.data));
+                inflight_spills_.erase(it);
+            }
             if (const auto it = spill_cache_.find(cache_key); it != spill_cache_.end()) {
                 spill_cache_bytes_ -= it->second.size_bytes;
                 stale_spill_path = std::move(it->second.path);
@@ -2112,6 +2160,7 @@ namespace lfs::io {
                 spill_cache_.erase(it);
             }
         }
+        dropped_buffers.clear();
         if (!stale_spill_path.empty()) {
             std::error_code ec;
             lfs::core::native_fs::remove(stale_spill_path, ec);
@@ -2120,33 +2169,15 @@ namespace lfs::io {
 
     void PipelinedImageLoader::evict_jpeg_cache_if_needed_locked(size_t required_bytes) {
         size_t target = config_.max_cache_bytes;
-        const size_t total = get_total_physical_memory();
-        const size_t min_free = static_cast<size_t>(total * HOST_FREE_RAM_EVICTION_RATIO);
-
-        const std::int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                     std::chrono::steady_clock::now().time_since_epoch())
-                                     .count();
-        size_t available = cached_available_ram_bytes_.load(std::memory_order_relaxed);
-        size_t total_swap = cached_total_swap_bytes_.load(std::memory_order_relaxed);
-        size_t free_swap = cached_free_swap_bytes_.load(std::memory_order_relaxed);
-        std::int64_t due = next_put_ram_sample_ns_.load(std::memory_order_relaxed);
-        if (available == 0 || now >= due) {
-            const auto snap = get_host_memory_snapshot();
-            available = snap.available_ram;
-            total_swap = snap.total_swap;
-            free_swap = snap.free_swap;
-            cached_available_ram_bytes_.store(available, std::memory_order_relaxed);
-            cached_total_swap_bytes_.store(total_swap, std::memory_order_relaxed);
-            cached_free_swap_bytes_.store(free_swap, std::memory_order_relaxed);
-            next_put_ram_sample_ns_.store(
-                now + std::chrono::nanoseconds(PUT_RAM_SAMPLE_INTERVAL).count(),
-                std::memory_order_relaxed);
-        }
+        const auto snap = sample_host_memory_cached();
+        const size_t total = snap.total_ram ? snap.total_ram : total_physical_ram_bytes_;
+        const size_t min_free = static_cast<size_t>(static_cast<double>(total) * HOST_FREE_RAM_EVICTION_RATIO);
+        const size_t available = snap.available_ram;
 
         const size_t cached = jpeg_cache_bytes_.load(std::memory_order_relaxed);
         const bool swap_pressure =
-            total_swap > 0 &&
-            free_swap < static_cast<size_t>(static_cast<double>(total_swap) * HOST_FREE_SWAP_EVICTION_RATIO);
+            snap.total_swap > 0 &&
+            snap.free_swap < static_cast<size_t>(static_cast<double>(snap.total_swap) * HOST_FREE_SWAP_EVICTION_RATIO);
         if (cached > 0 && (available < min_free + required_bytes || swap_pressure)) {
             const size_t ram_deficit = available < min_free + required_bytes
                                            ? (min_free + required_bytes) - available
@@ -2176,7 +2207,7 @@ namespace lfs::io {
         const size_t size = data->size();
         if (config_.max_spill_bytes > 0 && size > config_.max_spill_bytes)
             return;
-        if (allow_drop_if_backlogged && spill_queued_bytes_ >= MAX_SPILL_QUEUE_BYTES)
+        if (allow_drop_if_backlogged && spill_queued_bytes_ > 0 && spill_queued_bytes_ + size > MAX_SPILL_QUEUE_BYTES)
             return;
         const std::uint64_t gen = ++spill_generation_;
         inflight_spills_[cache_key] = PendingSpillEntry{data, gen, size};
@@ -2305,12 +2336,14 @@ namespace lfs::io {
 
             bool queue_drained = false;
             std::vector<std::filesystem::path> stale_files;
+            std::shared_ptr<std::vector<uint8_t>> dropped_inflight;
             {
                 std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
                 spill_queued_bytes_ = spill_queued_bytes_ >= data_size ? (spill_queued_bytes_ - data_size) : 0;
                 bool committed = false;
                 if (const auto it = inflight_spills_.find(task.key);
                     it != inflight_spills_.end() && it->second.generation == task.generation) {
+                    dropped_inflight = std::move(it->second.data);
                     inflight_spills_.erase(it);
                     if (wrote_file && !spill_writer_stop_) {
                         if (const auto old = spill_cache_.find(task.key); old != spill_cache_.end()) {
@@ -2339,6 +2372,18 @@ namespace lfs::io {
                         }
                     }
                 }
+            }
+
+            // Free the last host RAM reference and stale spill files outside the cache lock
+            // BEFORE marking the writer idle so drain_spill_writer() only returns once RAM is reclaimed.
+            dropped_inflight.reset();
+            for (const auto& path : stale_files) {
+                std::error_code ec;
+                lfs::core::native_fs::remove(path, ec);
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
                 if (spill_write_queue_.empty()) {
                     spill_writer_active_ = false;
                     queue_drained = true;
@@ -2346,10 +2391,6 @@ namespace lfs::io {
                 }
             }
 
-            for (const auto& path : stale_files) {
-                std::error_code ec;
-                lfs::core::native_fs::remove(path, ec);
-            }
             if (bytes_since_trim >= MALLOC_TRIM_BYTES_INTERVAL ||
                 (queue_drained && bytes_since_trim >= MALLOC_TRIM_DRAIN_MIN_BYTES)) {
                 return_freed_heap_to_os();
@@ -2359,6 +2400,14 @@ namespace lfs::io {
     }
 
     size_t PipelinedImageLoader::release_host_cache(const size_t bytes) {
+        struct ReleaseGuard {
+            std::atomic<uint32_t>& counter;
+            explicit ReleaseGuard(std::atomic<uint32_t>& c) : counter(c) {
+                counter.fetch_add(1, std::memory_order_acq_rel);
+            }
+            ~ReleaseGuard() { counter.fetch_sub(1, std::memory_order_acq_rel); }
+        } release_guard(host_cache_release_active_);
+
         size_t released = 0;
         {
             std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
@@ -2369,6 +2418,10 @@ namespace lfs::io {
             spill_writer_cv_.notify_one();
             drain_spill_writer();
             return_freed_heap_to_os();
+            {
+                std::lock_guard<std::mutex> lock(host_mem_mutex_);
+                next_host_mem_sample_ = std::chrono::steady_clock::time_point{};
+            }
             LOG_INFO("[PipelinedImageLoader] Moved {:.1f} MiB of cached images from RAM to the run spill "
                      "to free host memory",
                      static_cast<double>(released) / (1024.0 * 1024.0));
@@ -2377,8 +2430,9 @@ namespace lfs::io {
     }
 
     void PipelinedImageLoader::relieve_host_memory_pressure() {
+        const auto now_tp = std::chrono::steady_clock::now();
         const std::int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     now_tp.time_since_epoch())
                                      .count();
         std::int64_t due = next_host_memory_check_ns_.load(std::memory_order_relaxed);
         if (now < due ||
@@ -2391,15 +2445,14 @@ namespace lfs::io {
             return;
 
         const auto snap = get_host_memory_snapshot();
-        const size_t total = snap.total_ram;
-        const auto min_free = static_cast<size_t>(total * HOST_FREE_RAM_EVICTION_RATIO);
+        const size_t total = snap.total_ram ? snap.total_ram : total_physical_ram_bytes_;
+        const auto min_free = static_cast<size_t>(static_cast<double>(total) * HOST_FREE_RAM_EVICTION_RATIO);
         const size_t available = snap.available_ram;
-        cached_available_ram_bytes_.store(available, std::memory_order_relaxed);
-        cached_total_swap_bytes_.store(snap.total_swap, std::memory_order_relaxed);
-        cached_free_swap_bytes_.store(snap.free_swap, std::memory_order_relaxed);
-        next_put_ram_sample_ns_.store(
-            now + std::chrono::nanoseconds(PUT_RAM_SAMPLE_INTERVAL).count(),
-            std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(host_mem_mutex_);
+            cached_host_mem_ = snap;
+            next_host_mem_sample_ = now_tp + PUT_RAM_SAMPLE_INTERVAL;
+        }
         const bool swap_pressure =
             snap.total_swap > 0 &&
             snap.free_swap < static_cast<size_t>(static_cast<double>(snap.total_swap) * HOST_FREE_SWAP_EVICTION_RATIO);
@@ -3455,7 +3508,7 @@ namespace lfs::io {
 
                         } else {
                             if (batch[i].params.undistort && !batch[i].needs_processing) {
-                                if (auto cached = decode_chw(*batch[i].jpeg_data, decode_stream_); cached.is_valid()) {
+                                if (auto cached = decode_float_chw(*batch[i].jpeg_data, decode_stream_); cached.is_valid()) {
                                     try_complete_pair(batch[i].sequence_id, batch[i].loader_generation, std::move(cached), std::nullopt, nullptr);
                                     continue;
                                 }
@@ -4158,7 +4211,7 @@ namespace lfs::io {
                         write_derived_cache(*nvcodec, decoded, item.cache_key, rgb_stream, item.params);
                     }
                     decoded.set_stream(rgb_stream);
-                    if (rgb_stream && !item.undistort) {
+                    if (rgb_stream && (!item.undistort || item.params.sharpen.enabled())) {
                         log_cuda_error_if_failed(cudaStreamSynchronize(rgb_stream), "cudaStreamSynchronize(rgb)");
                     }
 

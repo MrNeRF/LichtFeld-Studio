@@ -4,6 +4,7 @@
 #include "core/crash_handler.hpp"
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/tensor_ops.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
 #include "lfs/kernels/ppisp.cuh"
@@ -220,6 +221,22 @@ namespace lfs::training {
         const size_t W = rendered_rgb.shape()[3];
         assert(H <= shared_buf_h_ && W <= shared_buf_w_);
 
+        // Rehome preallocated buffers onto the active stream (bridging prior writes)
+        // and sync weights/biases so conv and dense layers observe any prior optimizer step.
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const cudaStream_t conv1_stream = rendered_rgb.stream();
+        conv1_w_.sync_to_stream(conv1_stream);
+        conv1_b_.sync_to_stream(conv1_stream);
+        for (const auto* param : {&conv2_w_, &conv2_b_, &conv3_w_, &conv3_b_,
+                                  &fc1_w_, &fc1_b_, &fc2_w_, &fc2_b_,
+                                  &fc3_w_, &fc3_b_, &fc4_w_, &fc4_b_}) {
+            param->sync_to_stream(stream);
+        }
+        for (auto* buffer : {&shared_buf_pool2_, &fc_input_buffer_, &buf_fc1_, &buf_fc2_, &buf_fc3_, &buf_output_}) {
+            if (buffer->stream() != stream)
+                buffer->set_stream(stream);
+        }
+
         // Allocate correctly-sized intermediate tensors (cheap GPU allocations)
         const size_t pool_h = H / POOL_STRIDE;
         const size_t pool_w = W / POOL_STRIDE;
@@ -228,7 +245,11 @@ namespace lfs::training {
         auto conv2_out = lfs::core::Tensor::empty({1, CNN_CH2, pool_h, pool_w}, lfs::core::Device::CUDA);
         auto conv3_out = lfs::core::Tensor::empty({1, CNN_CH3, pool_h, pool_w}, lfs::core::Device::CUDA);
 
+        if (rendered_rgb.stream() != stream)
+            conv1_out.set_stream(rendered_rgb.stream());
         rendered_rgb.conv1x1_bias_out(conv1_w_, conv1_b_, conv1_out);
+        if (conv1_out.stream() != stream)
+            conv1_out.set_stream(stream);
         conv1_out.max_pool2d_out(POOL_STRIDE, POOL_STRIDE, 0, pool_out);
         pool_out.relu_out(pool_out);
         pool_out.conv1x1_bias_relu_out(conv2_w_, conv2_b_, conv2_out);
@@ -237,10 +258,10 @@ namespace lfs::training {
 
         auto flat = shared_buf_pool2_.flatten(1);
         cudaMemcpyAsync(fc_input_buffer_.ptr<float>(), flat.ptr<float>(), CNN_FLAT_DIM * sizeof(float),
-                        cudaMemcpyDeviceToDevice, nullptr);
+                        cudaMemcpyDeviceToDevice, stream);
         if (exposure_prior != 1.0f) {
             cudaMemcpyAsync(fc_input_buffer_.ptr<float>() + CNN_FLAT_DIM, &exposure_prior, sizeof(float),
-                            cudaMemcpyHostToDevice, nullptr);
+                            cudaMemcpyHostToDevice, stream);
         }
         cached_flat_ = fc_input_buffer_;
 
@@ -257,7 +278,17 @@ namespace lfs::training {
         assert(grad_output.shape()[0] == 1 && grad_output.shape()[1] == FC_OUTPUT_DIM);
 
         const float* const grad_fc4 = grad_output.ptr<float>();
-        cudaStream_t stream = nullptr;
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        grad_output.sync_to_stream(stream);
+        for (const auto* activation : {&cached_flat_, &buf_fc1_, &buf_fc2_, &buf_fc3_, &fc2_w_, &fc3_w_, &fc4_w_}) {
+            activation->sync_to_stream(stream);
+        }
+        for (auto* buffer : {&bwd_grad_fc3_out_, &bwd_grad_fc2_out_, &bwd_grad_fc1_out_,
+                             &fc1_w_grad_, &fc1_b_grad_, &fc2_w_grad_, &fc2_b_grad_,
+                             &fc3_w_grad_, &fc3_b_grad_, &fc4_w_grad_, &fc4_b_grad_}) {
+            if (buffer->stream() != stream)
+                buffer->set_stream(stream);
+        }
 
         launch_outer_product_accumulate(grad_fc4, buf_fc3_.ptr<float>(), fc4_w_grad_.ptr<float>(), FC_OUTPUT_DIM,
                                         FC_HIDDEN_DIM, 1.0f, stream);
@@ -295,7 +326,7 @@ namespace lfs::training {
     }
 
     void PPISPController::adam_update(lfs::core::Tensor& param, lfs::core::Tensor& exp_avg,
-                                      lfs::core::Tensor& exp_avg_sq, const lfs::core::Tensor& grad) {
+                                      lfs::core::Tensor& exp_avg_sq, lfs::core::Tensor& grad) {
         float bc1_rcp, bc2_sqrt_rcp;
         compute_bias_corrections(bc1_rcp, bc2_sqrt_rcp);
 
@@ -304,9 +335,14 @@ namespace lfs::training {
         const float beta2 = static_cast<float>(config_.beta2);
         const float eps = static_cast<float>(config_.eps);
 
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        for (auto* state : {&param, &exp_avg, &exp_avg_sq, &grad}) {
+            if (state->stream() != stream)
+                state->set_stream(stream);
+        }
         kernels::launch_ppisp_adam_update(param.ptr<float>(), exp_avg.ptr<float>(), exp_avg_sq.ptr<float>(),
                                           grad.ptr<float>(), static_cast<int>(param.numel()), lr, beta1, beta2, bc1_rcp,
-                                          bc2_sqrt_rcp, eps, nullptr);
+                                          bc2_sqrt_rcp, eps, stream);
     }
 
     void PPISPController::optimizer_step() {
@@ -321,14 +357,13 @@ namespace lfs::training {
     }
 
     void PPISPController::zero_grad() {
-        fc1_w_grad_.zero_();
-        fc1_b_grad_.zero_();
-        fc2_w_grad_.zero_();
-        fc2_b_grad_.zero_();
-        fc3_w_grad_.zero_();
-        fc3_b_grad_.zero_();
-        fc4_w_grad_.zero_();
-        fc4_b_grad_.zero_();
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        for (auto* grad : {&fc1_w_grad_, &fc1_b_grad_, &fc2_w_grad_, &fc2_b_grad_,
+                           &fc3_w_grad_, &fc3_b_grad_, &fc4_w_grad_, &fc4_b_grad_}) {
+            if (grad->stream() != stream)
+                grad->set_stream(stream);
+            grad->zero_();
+        }
     }
 
     void PPISPController::scheduler_step() {

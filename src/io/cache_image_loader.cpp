@@ -112,10 +112,9 @@ namespace lfs::io {
         if (GlobalMemoryStatusEx(&mem_info)) {
             snap.total_ram = static_cast<std::size_t>(mem_info.ullTotalPhys);
             snap.available_ram = static_cast<std::size_t>(mem_info.ullAvailPhys);
-            if (mem_info.ullTotalPageFile > mem_info.ullTotalPhys) {
-                snap.total_swap = static_cast<std::size_t>(mem_info.ullTotalPageFile - mem_info.ullTotalPhys);
-                const std::size_t avail_pf = static_cast<std::size_t>(mem_info.ullAvailPageFile);
-                snap.free_swap = std::min(snap.total_swap, avail_pf);
+            if (mem_info.ullTotalPageFile > 0) {
+                snap.total_swap = static_cast<std::size_t>(mem_info.ullTotalPageFile);
+                snap.free_swap = static_cast<std::size_t>(mem_info.ullAvailPageFile);
             }
             return snap;
         }

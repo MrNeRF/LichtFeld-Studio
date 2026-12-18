@@ -552,6 +552,7 @@ namespace lfs::io {
         CUevent_st* record_sidecar_ready_event(cudaStream_t stream);
         std::pair<int, int> sidecar_target_size(const PrefetchedImage& item, int src_w, int src_h) const;
 
+        [[nodiscard]] HostMemorySnapshot sample_host_memory_cached() const;
         std::shared_ptr<std::vector<uint8_t>> get_from_jpeg_cache(const std::string& cache_key);
         void put_in_jpeg_cache(const std::string& cache_key, std::shared_ptr<std::vector<uint8_t>> data);
         void put_in_jpeg_cache(const std::string& cache_key, std::vector<uint8_t>&& data);
@@ -641,10 +642,11 @@ namespace lfs::io {
         mutable std::mutex jpeg_cache_mutex_;
         std::atomic<size_t> jpeg_cache_bytes_{0};
         std::atomic<std::int64_t> next_host_memory_check_ns_{0};
-        std::atomic<std::int64_t> next_put_ram_sample_ns_{0};
-        std::atomic<size_t> cached_available_ram_bytes_{0};
-        std::atomic<size_t> cached_total_swap_bytes_{0};
-        std::atomic<size_t> cached_free_swap_bytes_{0};
+        size_t total_physical_ram_bytes_ = 0;
+        mutable std::mutex host_mem_mutex_;
+        mutable HostMemorySnapshot cached_host_mem_{};
+        mutable std::chrono::steady_clock::time_point next_host_mem_sample_{};
+        std::atomic<uint32_t> host_cache_release_active_{0};
 
         struct SpillCacheEntry {
             std::filesystem::path path;

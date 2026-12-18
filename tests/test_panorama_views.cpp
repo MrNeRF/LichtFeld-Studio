@@ -1034,8 +1034,21 @@ namespace {
                     rgb = pixels;
                     normals = ready.normal->to_vector();
                 } else {
-                    EXPECT_EQ(rgb, pixels);
-                    EXPECT_EQ(normals, ready.normal->to_vector());
+                    if (bytes) {
+                        ASSERT_EQ(rgb.size(), pixels.size());
+                        double sum_abs = 0.0;
+                        for (size_t i = 0; i < rgb.size(); ++i)
+                            sum_abs += std::abs(rgb[i] - pixels[i]);
+                        // UInt8 tensor converted to Float32 has range [0, 255]; JPEG Q95 on
+                        // synthetic pixel-frequency noise stays within a few byte levels.
+                        EXPECT_LT(sum_abs / static_cast<double>(rgb.size()), 5.0);
+                    } else {
+                        EXPECT_EQ(rgb, pixels);
+                    }
+                    const auto hot_normals = ready.normal->to_vector();
+                    ASSERT_EQ(normals.size(), hot_normals.size());
+                    for (size_t i = 0; i < normals.size(); ++i)
+                        EXPECT_NEAR(normals[i], hot_normals[i], 2e-4f);
                 }
             }
         }

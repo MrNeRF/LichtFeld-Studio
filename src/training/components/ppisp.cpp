@@ -5,6 +5,7 @@
 #include "config_serialization.hpp"
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
 #include <algorithm>
 #include <array>
@@ -481,12 +482,16 @@ namespace lfs::training {
         const int full_h = region.full_height > 0 ? region.full_height : h;
         assert(region.y_offset >= 0 && region.y_offset + h <= full_h && "PPISP region out of bounds");
 
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        rgb.sync_to_stream(stream);
+        vignetting_params_.sync_to_stream(stream);
+        crf_params_.sync_to_stream(stream);
         auto output = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA);
 
         kernels::launch_ppisp_forward_chw_region(exposure, vignetting_params_.ptr<float>(), color,
                                                  crf_params_.ptr<float>(), rgb.ptr<float>(), output.ptr<float>(), h, w,
                                                  region.y_offset, full_h, num_cameras_, num_frames, camera_idx,
-                                                 frame_idx, nullptr);
+                                                 frame_idx, stream);
 
         return output;
     }
@@ -495,6 +500,9 @@ namespace lfs::training {
         assert(finalized_ && "Must call finalize() before apply()");
         const int camera_idx = translate_camera(camera_id);
         const int frame_idx = translate_frame(uid);
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        exposure_params_.sync_to_stream(stream);
+        color_params_.sync_to_stream(stream);
         return apply_forward(rgb, camera_idx, frame_idx, exposure_params_.ptr<float>(), color_params_.ptr<float>(),
                              num_frames_, region);
     }
@@ -532,6 +540,11 @@ namespace lfs::training {
             exposure = exposure + exposure_delta;
         auto color = color_params_.slice(0, left * 8, left * 8 + 8) * (1.0f - fraction) +
                      color_params_.slice(0, right * 8, right * 8 + 8) * fraction;
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        if (exposure.stream() != stream)
+            exposure.set_stream(stream);
+        if (color.stream() != stream)
+            color.set_stream(stream);
         return apply_forward(rgb, translate_camera(camera_id), 0, exposure.ptr<float>(), color.ptr<float>(), 1, {});
     }
 
@@ -540,7 +553,11 @@ namespace lfs::training {
         assert(finalized_ && "Must call finalize() before apply_with_exposure()");
         const int camera_idx = translate_camera(camera_id);
         const float clamped = std::clamp(exposure_ev, -16.0f, 16.0f); // PPISP_MIN/MAX_EXPOSURE_EV
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        if (override_exposure_.stream() != stream)
+            override_exposure_.set_stream(stream);
         override_exposure_.fill_(clamped);
+        identity_color_.sync_to_stream(stream);
         return apply_forward(rgb, camera_idx, 0, override_exposure_.ptr<float>(), identity_color_.ptr<float>(), 1,
                              region);
     }
@@ -560,14 +577,18 @@ namespace lfs::training {
         const int full_h = region.full_height > 0 ? region.full_height : h;
         assert(region.y_offset >= 0 && region.y_offset + h <= full_h && "PPISP region out of bounds");
 
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        rgb.sync_to_stream(stream);
         auto output = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA);
 
         const float clamped = std::clamp(exposure_ev + ov.exposure_offset, -16.0f, 16.0f);
+        if (override_exposure_.stream() != stream)
+            override_exposure_.set_stream(stream);
         override_exposure_.fill_(clamped);
 
         constexpr float COLOR_SCALE = 12.0f;
         constexpr float WB_SCALE = 24.0f;
-        std::vector<float> color(8, 0.0f);
+        std::array<float, 8> color{};
         color[0] = ov.color_blue_x * COLOR_SCALE;
         color[1] = ov.color_blue_y * COLOR_SCALE;
         color[2] = ov.color_red_x * COLOR_SCALE;
@@ -576,10 +597,14 @@ namespace lfs::training {
         color[5] = ov.color_green_y * COLOR_SCALE;
         color[6] = ov.wb_temperature * WB_SCALE;
         color[7] = ov.wb_tint * WB_SCALE;
-        LFS_CUDA_CHECK(cudaMemcpy(override_color_.ptr<float>(), color.data(), 8 * sizeof(float),
-                                  cudaMemcpyHostToDevice));
+        if (override_color_.stream() != stream)
+            override_color_.set_stream(stream);
+        LFS_CUDA_CHECK(cudaMemcpyAsync(override_color_.ptr<float>(), color.data(), color.size() * sizeof(float),
+                                       cudaMemcpyHostToDevice, stream));
 
         auto vignetting_modified = vignetting_params_.clone();
+        if (vignetting_modified.stream() != stream)
+            vignetting_modified.set_stream(stream);
         {
             auto vig_cpu = vignetting_modified.cpu();
             float* vig_ptr = vig_cpu.ptr<float>();
@@ -591,12 +616,16 @@ namespace lfs::training {
                 vig_ptr[base + 4] *= mult;
             }
             const size_t copy_offset = static_cast<size_t>(camera_idx) * 15;
-            LFS_CUDA_CHECK(cudaMemcpy(
-                vignetting_modified.ptr<float>() + copy_offset, vig_ptr + copy_offset, 15 * sizeof(float),
-                cudaMemcpyHostToDevice));
+            std::array<float, 15> vig_slice{};
+            std::memcpy(vig_slice.data(), vig_ptr + copy_offset, vig_slice.size() * sizeof(float));
+            LFS_CUDA_CHECK(cudaMemcpyAsync(
+                vignetting_modified.ptr<float>() + copy_offset, vig_slice.data(), vig_slice.size() * sizeof(float),
+                cudaMemcpyHostToDevice, stream));
         }
 
         auto crf_modified = crf_params_.clone();
+        if (crf_modified.stream() != stream)
+            crf_modified.set_stream(stream);
         {
             auto crf_cpu = crf_modified.cpu();
             float* crf_ptr = crf_cpu.ptr<float>();
@@ -609,15 +638,17 @@ namespace lfs::training {
                 crf_ptr[base + 2] += log_gamma_mult + gamma_offsets[ch];
             }
             const size_t copy_offset = static_cast<size_t>(camera_idx) * 12;
-            LFS_CUDA_CHECK(cudaMemcpy(
-                crf_modified.ptr<float>() + copy_offset, crf_ptr + copy_offset, 12 * sizeof(float),
-                cudaMemcpyHostToDevice));
+            std::array<float, 12> crf_slice{};
+            std::memcpy(crf_slice.data(), crf_ptr + copy_offset, crf_slice.size() * sizeof(float));
+            LFS_CUDA_CHECK(cudaMemcpyAsync(
+                crf_modified.ptr<float>() + copy_offset, crf_slice.data(), crf_slice.size() * sizeof(float),
+                cudaMemcpyHostToDevice, stream));
         }
 
         kernels::launch_ppisp_forward_chw_region(override_exposure_.ptr<float>(), vignetting_modified.ptr<float>(),
                                                  override_color_.ptr<float>(), crf_modified.ptr<float>(),
                                                  rgb.ptr<float>(), output.ptr<float>(), h, w, region.y_offset, full_h,
-                                                 num_cameras_, 1, camera_idx, 0, nullptr);
+                                                 num_cameras_, 1, camera_idx, 0, stream);
         return output;
     }
 
@@ -641,13 +672,19 @@ namespace lfs::training {
         auto exposure_temp = controller_params.slice(1, 0, 1).reshape({1});
         auto color_temp = controller_params.slice(1, 1, 9).reshape({8});
 
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        controller_params.sync_to_stream(stream);
+        rgb.sync_to_stream(stream);
+        vignetting_params_.sync_to_stream(stream);
+        crf_params_.sync_to_stream(stream);
+
         auto output = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA);
 
         // Use controller-predicted exposure and color, but existing vignetting and CRF from camera
         kernels::launch_ppisp_forward_chw_region(exposure_temp.ptr<float>(), vignetting_params_.ptr<float>(),
                                                  color_temp.ptr<float>(), crf_params_.ptr<float>(), rgb.ptr<float>(),
                                                  output.ptr<float>(), h, w, region.y_offset, full_h, num_cameras_, 1,
-                                                 camera_idx, 0, nullptr);
+                                                 camera_idx, 0, stream);
 
         return output;
     }
@@ -669,24 +706,32 @@ namespace lfs::training {
         const int full_h = region.full_height > 0 ? region.full_height : h;
         assert(region.y_offset >= 0 && region.y_offset + h <= full_h && "PPISP region out of bounds");
 
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        rgb.sync_to_stream(stream);
+        controller_params.sync_to_stream(stream);
         auto output = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA);
 
         // Extract and modify exposure from controller output
         auto exposure_temp = controller_params.slice(1, 0, 1).reshape({1}).clone();
+        if (exposure_temp.stream() != stream)
+            exposure_temp.set_stream(stream);
         if (ov.exposure_offset != 0.0f) {
             auto exp_cpu = exposure_temp.cpu();
-            exp_cpu.ptr<float>()[0] += ov.exposure_offset;
-            LFS_CUDA_CHECK(cudaMemcpy(
-                exposure_temp.ptr<float>(), exp_cpu.ptr<float>(), sizeof(float), cudaMemcpyHostToDevice));
+            const float exp_val = exp_cpu.ptr<float>()[0] + ov.exposure_offset;
+            LFS_CUDA_CHECK(cudaMemcpyAsync(
+                exposure_temp.ptr<float>(), &exp_val, sizeof(float), cudaMemcpyHostToDevice, stream));
         }
 
         // Color params [b.x, b.y, r.x, r.y, g.x, g.y, n.x, n.y] - latent space, scaled for ZCA transform
         constexpr float COLOR_SCALE = 12.0f;
         constexpr float WB_SCALE = 24.0f;
         auto color_temp = controller_params.slice(1, 1, 9).reshape({8}).clone();
+        if (color_temp.stream() != stream)
+            color_temp.set_stream(stream);
         {
             auto color_cpu = color_temp.cpu();
-            float* p = color_cpu.ptr<float>();
+            std::array<float, 8> p{};
+            std::memcpy(p.data(), color_cpu.ptr<float>(), p.size() * sizeof(float));
             p[0] += ov.color_blue_x * COLOR_SCALE;
             p[1] += ov.color_blue_y * COLOR_SCALE;
             p[2] += ov.color_red_x * COLOR_SCALE;
@@ -695,12 +740,14 @@ namespace lfs::training {
             p[5] += ov.color_green_y * COLOR_SCALE;
             p[6] += ov.wb_temperature * WB_SCALE;
             p[7] += ov.wb_tint * WB_SCALE;
-            LFS_CUDA_CHECK(cudaMemcpy(
-                color_temp.ptr<float>(), p, 8 * sizeof(float), cudaMemcpyHostToDevice));
+            LFS_CUDA_CHECK(cudaMemcpyAsync(
+                color_temp.ptr<float>(), p.data(), p.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
         }
 
         // Vignetting: multiply alpha coefficients by strength (or zero if disabled)
         auto vignetting_modified = vignetting_params_.clone();
+        if (vignetting_modified.stream() != stream)
+            vignetting_modified.set_stream(stream);
         {
             auto vig_cpu = vignetting_modified.cpu();
             float* vig_ptr = vig_cpu.ptr<float>();
@@ -712,13 +759,17 @@ namespace lfs::training {
                 vig_ptr[base + 4] *= mult;
             }
             const size_t copy_offset = static_cast<size_t>(camera_idx) * 15;
-            LFS_CUDA_CHECK(cudaMemcpy(
-                vignetting_modified.ptr<float>() + copy_offset, vig_ptr + copy_offset, 15 * sizeof(float),
-                cudaMemcpyHostToDevice));
+            std::array<float, 15> vig_slice{};
+            std::memcpy(vig_slice.data(), vig_ptr + copy_offset, vig_slice.size() * sizeof(float));
+            LFS_CUDA_CHECK(cudaMemcpyAsync(
+                vignetting_modified.ptr<float>() + copy_offset, vig_slice.data(), vig_slice.size() * sizeof(float),
+                cudaMemcpyHostToDevice, stream));
         }
 
         // CRF params [toe, shoulder, gamma, center] per channel
         auto crf_modified = crf_params_.clone();
+        if (crf_modified.stream() != stream)
+            crf_modified.set_stream(stream);
         {
             auto crf_cpu = crf_modified.cpu();
             float* crf_ptr = crf_cpu.ptr<float>();
@@ -731,15 +782,17 @@ namespace lfs::training {
                 crf_ptr[base + 2] += log_gamma_mult + gamma_offsets[ch];
             }
             const size_t copy_offset = static_cast<size_t>(camera_idx) * 12;
-            LFS_CUDA_CHECK(cudaMemcpy(
-                crf_modified.ptr<float>() + copy_offset, crf_ptr + copy_offset, 12 * sizeof(float),
-                cudaMemcpyHostToDevice));
+            std::array<float, 12> crf_slice{};
+            std::memcpy(crf_slice.data(), crf_ptr + copy_offset, crf_slice.size() * sizeof(float));
+            LFS_CUDA_CHECK(cudaMemcpyAsync(
+                crf_modified.ptr<float>() + copy_offset, crf_slice.data(), crf_slice.size() * sizeof(float),
+                cudaMemcpyHostToDevice, stream));
         }
 
         kernels::launch_ppisp_forward_chw_region(exposure_temp.ptr<float>(), vignetting_modified.ptr<float>(),
                                                  color_temp.ptr<float>(), crf_modified.ptr<float>(), rgb.ptr<float>(),
                                                  output.ptr<float>(), h, w, region.y_offset, full_h, num_cameras_, 1,
-                                                 camera_idx, 0, nullptr);
+                                                 camera_idx, 0, stream);
 
         return output;
     }
@@ -758,20 +811,26 @@ namespace lfs::training {
         const int full_h = region.full_height > 0 ? region.full_height : h;
         assert(region.y_offset >= 0 && region.y_offset + h <= full_h && "PPISP region out of bounds");
 
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        rgb.sync_to_stream(stream);
         auto output = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA);
 
         // Exposure: add offset to learned value
         auto exposure_modified = exposure_params_.clone();
+        if (exposure_modified.stream() != stream)
+            exposure_modified.set_stream(stream);
         if (ov.exposure_offset != 0.0f) {
             auto exp_cpu = exposure_modified.slice(0, frame_idx, frame_idx + 1).cpu();
-            exp_cpu.ptr<float>()[0] += ov.exposure_offset;
-            LFS_CUDA_CHECK(cudaMemcpy(
-                exposure_modified.ptr<float>() + frame_idx, exp_cpu.ptr<float>(), sizeof(float),
-                cudaMemcpyHostToDevice));
+            const float exp_val = exp_cpu.ptr<float>()[0] + ov.exposure_offset;
+            LFS_CUDA_CHECK(cudaMemcpyAsync(
+                exposure_modified.ptr<float>() + frame_idx, &exp_val, sizeof(float),
+                cudaMemcpyHostToDevice, stream));
         }
 
         // Vignetting: multiply alpha coefficients by strength (or zero if disabled)
         auto vignetting_modified = vignetting_params_.clone();
+        if (vignetting_modified.stream() != stream)
+            vignetting_modified.set_stream(stream);
         {
             auto vig_cpu = vignetting_modified.cpu();
             float* vig_ptr = vig_cpu.ptr<float>();
@@ -783,15 +842,19 @@ namespace lfs::training {
                 vig_ptr[base + 4] *= mult;
             }
             const size_t copy_offset = static_cast<size_t>(camera_idx) * 15;
-            LFS_CUDA_CHECK(cudaMemcpy(
-                vignetting_modified.ptr<float>() + copy_offset, vig_ptr + copy_offset, 15 * sizeof(float),
-                cudaMemcpyHostToDevice));
+            std::array<float, 15> vig_slice{};
+            std::memcpy(vig_slice.data(), vig_ptr + copy_offset, vig_slice.size() * sizeof(float));
+            LFS_CUDA_CHECK(cudaMemcpyAsync(
+                vignetting_modified.ptr<float>() + copy_offset, vig_slice.data(), vig_slice.size() * sizeof(float),
+                cudaMemcpyHostToDevice, stream));
         }
 
         // Color params [b.x, b.y, r.x, r.y, g.x, g.y, n.x, n.y] - latent space, scaled for ZCA transform
         constexpr float COLOR_SCALE = 12.0f;
         constexpr float WB_SCALE = 24.0f;
         auto color_modified = color_params_.clone();
+        if (color_modified.stream() != stream)
+            color_modified.set_stream(stream);
         {
             auto color_cpu = color_modified.cpu();
             float* p = color_cpu.ptr<float>();
@@ -804,12 +867,17 @@ namespace lfs::training {
             p[base + 5] += ov.color_green_y * COLOR_SCALE;
             p[base + 6] += ov.wb_temperature * WB_SCALE;
             p[base + 7] += ov.wb_tint * WB_SCALE;
-            LFS_CUDA_CHECK(cudaMemcpy(
-                color_modified.ptr<float>() + base, p + base, 8 * sizeof(float), cudaMemcpyHostToDevice));
+            std::array<float, 8> color_slice{};
+            std::memcpy(color_slice.data(), p + base, color_slice.size() * sizeof(float));
+            LFS_CUDA_CHECK(cudaMemcpyAsync(
+                color_modified.ptr<float>() + base, color_slice.data(), color_slice.size() * sizeof(float),
+                cudaMemcpyHostToDevice, stream));
         }
 
         // CRF params [toe, shoulder, gamma, center] per channel
         auto crf_modified = crf_params_.clone();
+        if (crf_modified.stream() != stream)
+            crf_modified.set_stream(stream);
         {
             auto crf_cpu = crf_modified.cpu();
             float* crf_ptr = crf_cpu.ptr<float>();
@@ -822,15 +890,17 @@ namespace lfs::training {
                 crf_ptr[base + 2] += log_gamma_mult + gamma_offsets[ch];
             }
             const size_t copy_offset = static_cast<size_t>(camera_idx) * 12;
-            LFS_CUDA_CHECK(cudaMemcpy(
-                crf_modified.ptr<float>() + copy_offset, crf_ptr + copy_offset, 12 * sizeof(float),
-                cudaMemcpyHostToDevice));
+            std::array<float, 12> crf_slice{};
+            std::memcpy(crf_slice.data(), crf_ptr + copy_offset, crf_slice.size() * sizeof(float));
+            LFS_CUDA_CHECK(cudaMemcpyAsync(
+                crf_modified.ptr<float>() + copy_offset, crf_slice.data(), crf_slice.size() * sizeof(float),
+                cudaMemcpyHostToDevice, stream));
         }
 
         kernels::launch_ppisp_forward_chw_region(exposure_modified.ptr<float>(), vignetting_modified.ptr<float>(),
                                                  color_modified.ptr<float>(), crf_modified.ptr<float>(),
                                                  rgb.ptr<float>(), output.ptr<float>(), h, w, region.y_offset, full_h,
-                                                 num_cameras_, num_frames_, camera_idx, frame_idx, nullptr);
+                                                 num_cameras_, num_frames_, camera_idx, frame_idx, stream);
 
         return output;
     }
@@ -847,13 +917,24 @@ namespace lfs::training {
         const int h = static_cast<int>(shape[1]);
         const int w = static_cast<int>(shape[2]);
 
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        rgb.sync_to_stream(stream);
+        grad_output.sync_to_stream(stream);
+        for (const auto* in : {&exposure_params_, &vignetting_params_, &color_params_, &crf_params_}) {
+            in->sync_to_stream(stream);
+        }
+        for (auto* grad : {&exposure_grad_, &vignetting_grad_, &color_grad_, &crf_grad_}) {
+            if (grad->stream() != stream)
+                grad->set_stream(stream);
+        }
+
         auto grad_rgb = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA);
 
         kernels::launch_ppisp_backward_chw(
             exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(), color_params_.ptr<float>(),
             crf_params_.ptr<float>(), rgb.ptr<float>(), grad_output.ptr<float>(), exposure_grad_.ptr<float>(),
             vignetting_grad_.ptr<float>(), color_grad_.ptr<float>(), crf_grad_.ptr<float>(), grad_rgb.ptr<float>(), h,
-            w, num_cameras_, num_frames_, camera_idx, frame_idx, nullptr, /*restoring_highlight_clamp=*/true);
+            w, num_cameras_, num_frames_, camera_idx, frame_idx, stream, /*restoring_highlight_clamp=*/true);
 
         return grad_rgb;
     }
@@ -867,12 +948,22 @@ namespace lfs::training {
         const auto& shape = rgb.shape();
         assert(shape.rank() == 3 && shape[0] == 3 && "Expected CHW layout with 3 channels");
 
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        rgb.sync_to_stream(stream);
+        for (const auto* in : {&exposure_params_, &vignetting_params_, &color_params_, &crf_params_}) {
+            in->sync_to_stream(stream);
+        }
+        for (auto* out : {&grad, &exposure_grad_, &vignetting_grad_, &color_grad_, &crf_grad_}) {
+            if (out->stream() != stream)
+                out->set_stream(stream);
+        }
+
         kernels::launch_ppisp_backward_chw(
             exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(), color_params_.ptr<float>(),
             crf_params_.ptr<float>(), rgb.ptr<float>(), grad.ptr<float>(), exposure_grad_.ptr<float>(),
             vignetting_grad_.ptr<float>(), color_grad_.ptr<float>(), crf_grad_.ptr<float>(), grad.ptr<float>(),
             static_cast<int>(shape[1]), static_cast<int>(shape[2]), num_cameras_, num_frames_, camera_idx, frame_idx,
-            nullptr, /*restoring_highlight_clamp=*/true);
+            stream, /*restoring_highlight_clamp=*/true);
     }
 
     lfs::core::Tensor PPISP::backward_with_controller_params(const lfs::core::Tensor& rgb,
@@ -900,13 +991,25 @@ namespace lfs::training {
         auto exposure_temp = controller_params.slice(1, 0, 1).reshape({1});
         auto color_temp = controller_params.slice(1, 1, 9).reshape({8});
 
-        // Zero preallocated gradient scratch buffers
-        LFS_CUDA_CHECK(cudaMemsetAsync(ctrl_bwd_exposure_.ptr<float>(), 0, sizeof(float), nullptr));
-        LFS_CUDA_CHECK(cudaMemsetAsync(ctrl_bwd_color_.ptr<float>(), 0, 8 * sizeof(float), nullptr));
+        // Zero preallocated gradient scratch buffers on the active CUDA stream
+        // (ColorPPISPParams requires 8-byte alignment, so keep exposure/color scratch separate).
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        controller_params.sync_to_stream(stream);
+        rgb.sync_to_stream(stream);
+        grad_output.sync_to_stream(stream);
+        vignetting_params_.sync_to_stream(stream);
+        crf_params_.sync_to_stream(stream);
+        for (auto* buffer : {&ctrl_bwd_exposure_, &ctrl_bwd_color_, &ctrl_bwd_vignetting_,
+                             &ctrl_bwd_crf_, &ctrl_bwd_rgb_, &ctrl_bwd_output_}) {
+            if (buffer->stream() != stream)
+                buffer->set_stream(stream);
+        }
+        LFS_CUDA_CHECK(cudaMemsetAsync(ctrl_bwd_exposure_.ptr<float>(), 0, sizeof(float), stream));
+        LFS_CUDA_CHECK(cudaMemsetAsync(ctrl_bwd_color_.ptr<float>(), 0, 8 * sizeof(float), stream));
         LFS_CUDA_CHECK(cudaMemsetAsync(
-            ctrl_bwd_vignetting_.ptr<float>(), 0, ctrl_bwd_vignetting_.numel() * sizeof(float), nullptr));
+            ctrl_bwd_vignetting_.ptr<float>(), 0, ctrl_bwd_vignetting_.numel() * sizeof(float), stream));
         LFS_CUDA_CHECK(cudaMemsetAsync(
-            ctrl_bwd_crf_.ptr<float>(), 0, ctrl_bwd_crf_.numel() * sizeof(float), nullptr));
+            ctrl_bwd_crf_.ptr<float>(), 0, ctrl_bwd_crf_.numel() * sizeof(float), stream));
 
         kernels::launch_ppisp_backward_chw(exposure_temp.ptr<float>(), vignetting_params_.ptr<float>(),
                                            color_temp.ptr<float>(), crf_params_.ptr<float>(), rgb.ptr<float>(),
@@ -914,15 +1017,15 @@ namespace lfs::training {
                                            ctrl_bwd_vignetting_.ptr<float>(), ctrl_bwd_color_.ptr<float>(),
                                            ctrl_bwd_crf_.ptr<float>(), ctrl_bwd_rgb_.ptr<float>(),
                                            static_cast<int>(h), static_cast<int>(w), num_cameras_, 1, camera_idx, 0,
-                                           nullptr);
+                                           stream);
 
         // Assemble [exposure(1), color(8)] -> [9] via D2D copy into preallocated output
         LFS_CUDA_CHECK(cudaMemcpyAsync(
             ctrl_bwd_output_.ptr<float>(), ctrl_bwd_exposure_.ptr<float>(), sizeof(float),
-            cudaMemcpyDeviceToDevice, nullptr));
+            cudaMemcpyDeviceToDevice, stream));
         LFS_CUDA_CHECK(cudaMemcpyAsync(
             ctrl_bwd_output_.ptr<float>() + 1, ctrl_bwd_color_.ptr<float>(), 8 * sizeof(float),
-            cudaMemcpyDeviceToDevice, nullptr));
+            cudaMemcpyDeviceToDevice, stream));
 
         return ctrl_bwd_output_.reshape({1, 9});
     }
@@ -951,13 +1054,17 @@ namespace lfs::training {
         const bool skip_mean = config_.exposure_mean <= 0.0f && config_.color_mean <= 0.0f;
         const bool skip_crf = !config_.train_crf || config_.crf_channel <= 0.0f;
         if (skip_mean && skip_crf) {
+            const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+            if (vig_reg_loss_.stream() != stream)
+                vig_reg_loss_.set_stream(stream);
             LFS_CUDA_CHECK(cudaMemsetAsync(
-                vig_reg_loss_.ptr<float>(), 0, sizeof(float), nullptr));
+                vig_reg_loss_.ptr<float>(), 0, sizeof(float), stream));
             if (vignetting_steps()) {
+                vignetting_params_.sync_to_stream(stream);
                 kernels::launch_ppisp_vignetting_reg(
                     vignetting_params_.ptr<float>(), nullptr, vig_reg_loss_.ptr<float>(),
                     num_cameras_, config_.vig_center, config_.vig_channel, config_.vig_non_pos,
-                    kVignettingMagnitudeRatio * config_.vig_non_pos, nullptr);
+                    kVignettingMagnitudeRatio * config_.vig_non_pos, stream);
             }
             return vig_reg_loss_;
         }
@@ -1110,10 +1217,14 @@ namespace lfs::training {
         const bool skip_crf = !config_.train_crf || config_.crf_channel <= 0.0f;
         if (skip_mean && skip_crf) {
             if (vignetting_steps()) {
+                const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+                vignetting_params_.sync_to_stream(stream);
+                if (vignetting_grad_.stream() != stream)
+                    vignetting_grad_.set_stream(stream);
                 kernels::launch_ppisp_vignetting_reg(
                     vignetting_params_.ptr<float>(), vignetting_grad_.ptr<float>(), nullptr,
                     num_cameras_, config_.vig_center, config_.vig_channel, config_.vig_non_pos,
-                    kVignettingMagnitudeRatio * config_.vig_non_pos, nullptr);
+                    kVignettingMagnitudeRatio * config_.vig_non_pos, stream);
             }
             return;
         }
@@ -1286,8 +1397,25 @@ namespace lfs::training {
         const float exp_lr_scale = static_cast<float>(config_.exposure_lr_scale);
         const float col_lr_scale = static_cast<float>(config_.color_lr_scale);
 
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const auto rehome = [stream](lfs::core::Tensor& t) {
+            if (t.is_valid() && t.stream() != stream)
+                t.set_stream(stream);
+        };
+        for (auto* t : {&exposure_params_, &exposure_exp_avg_, &exposure_exp_avg_sq_, &exposure_grad_,
+                        &color_params_, &color_exp_avg_, &color_exp_avg_sq_, &color_grad_}) {
+            rehome(*t);
+        }
+        if (sparse) {
+            rehome(exposure_steps_);
+            rehome(color_steps_);
+        }
+
         kernels::PPISPAdamGroup crf_group{};
         if (config_.train_crf) {
+            for (auto* t : {&crf_params_, &crf_exp_avg_, &crf_exp_avg_sq_, &crf_grad_}) {
+                rehome(*t);
+            }
             crf_group = {crf_params_.ptr<float>(), crf_exp_avg_.ptr<float>(), crf_exp_avg_sq_.ptr<float>(),
                          crf_grad_.ptr<float>(), static_cast<int>(crf_params_.numel()), nullptr, 1.0f};
         }
@@ -1299,9 +1427,12 @@ namespace lfs::training {
             {color_params_.ptr<float>(), color_exp_avg_.ptr<float>(), color_exp_avg_sq_.ptr<float>(),
              color_grad_.ptr<float>(), static_cast<int>(color_params_.numel()),
              sparse ? color_steps_.ptr<int32_t>() : nullptr, col_lr_scale},
-            crf_group, lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps, nullptr);
+            crf_group, lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps, stream);
 
         if (vignetting_steps()) {
+            for (auto* t : {&vignetting_params_, &vignetting_exp_avg_, &vignetting_exp_avg_sq_, &vignetting_grad_}) {
+                rehome(*t);
+            }
             // The group's moments start at vignetting_start_step, so its bias correction does too.
             const double steps = static_cast<double>(step_ - vignetting_start_step() + 1);
             const float vig_bc1_rcp = static_cast<float>(1.0 / (1.0 - std::pow(config_.beta1, steps)));
@@ -1309,19 +1440,24 @@ namespace lfs::training {
             kernels::launch_ppisp_vignetting_step(
                 vignetting_params_.ptr<float>(), vignetting_exp_avg_.ptr<float>(),
                 vignetting_exp_avg_sq_.ptr<float>(), vignetting_grad_.ptr<float>(), num_cameras_, lr, beta1, beta2,
-                vig_bc1_rcp, vig_bc2_sqrt_rcp, eps, kVignettingBoundR2, kVignettingMinFalloff, nullptr);
+                vig_bc1_rcp, vig_bc2_sqrt_rcp, eps, kVignettingBoundR2, kVignettingMinFalloff, stream);
         }
     }
 
     void PPISP::zero_grad() {
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        for (auto* grad : {&exposure_grad_, &vignetting_grad_, &color_grad_, &crf_grad_}) {
+            if (grad->stream() != stream)
+                grad->set_stream(stream);
+        }
         LFS_CUDA_CHECK(cudaMemsetAsync(
-            exposure_grad_.ptr<float>(), 0, exposure_grad_.numel() * sizeof(float), nullptr));
+            exposure_grad_.ptr<float>(), 0, exposure_grad_.numel() * sizeof(float), stream));
         LFS_CUDA_CHECK(cudaMemsetAsync(
-            vignetting_grad_.ptr<float>(), 0, vignetting_grad_.numel() * sizeof(float), nullptr));
+            vignetting_grad_.ptr<float>(), 0, vignetting_grad_.numel() * sizeof(float), stream));
         LFS_CUDA_CHECK(cudaMemsetAsync(
-            color_grad_.ptr<float>(), 0, color_grad_.numel() * sizeof(float), nullptr));
+            color_grad_.ptr<float>(), 0, color_grad_.numel() * sizeof(float), stream));
         LFS_CUDA_CHECK(cudaMemsetAsync(
-            crf_grad_.ptr<float>(), 0, crf_grad_.numel() * sizeof(float), nullptr));
+            crf_grad_.ptr<float>(), 0, crf_grad_.numel() * sizeof(float), stream));
     }
 
     void PPISP::scheduler_step() {
