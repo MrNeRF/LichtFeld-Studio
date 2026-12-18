@@ -190,3 +190,31 @@ def test_focus_distance_drag_scales_with_the_current_distance(mounted_scrubs):
     assert 0.01 < start < 0.2
     assert 10 < float(state.fill.attrs["data-fill-width"].rstrip("%")) < 20
     assert drag(start, -180.0) == 0.0
+
+
+@pytest.mark.parametrize("low,high,step,start", [
+    (0.7, 64.0, 0.1, 4.0),
+    (0.01, 100000.0, 0.01, 5.0),
+    (0.001, 1000.0, 0.001, 1.0),
+])
+def test_log_drag_can_track_pointer_in_both_directions(mounted_scrubs, low, high, step, start):
+    from lfs_plugins.scrub_fields import ScrubFieldSpec
+
+    controller, values, _, _ = mounted_scrubs
+    prop = "histogram_bin_count"
+    values[prop] = start
+    controller.set_spec(prop, ScrubFieldSpec(low, high, step, "%.3f", logarithmic=True, log_drag_widths=1.0))
+    state = controller._fields[prop]
+    state.field.absolute_width = 300.0
+    state.drag_value = start
+    state.drag_last_mouse_x = 100.0
+    event = SimpleNamespace(get_bool_parameter=lambda name, default=False: default)
+
+    def fill_px():
+        return float(state.fill.attrs["data-fill-width"].rstrip("%")) * 3.0
+
+    initial = fill_px()
+    controller._apply_drag_position(state, 130.0, event)
+    assert fill_px() == pytest.approx(initial + 30.0, abs=1.0)
+    controller._apply_drag_position(state, 100.0, event)
+    assert fill_px() == pytest.approx(initial, abs=1.0)

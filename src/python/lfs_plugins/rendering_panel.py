@@ -93,9 +93,9 @@ SLIDER_PROPS = [
 ]
 
 SCRUB_FIELD_DEFS = {
-    "aperture_fstop": ScrubFieldSpec(0.7, 64.0, 0.1, "%.1f", logarithmic=True),
-    "focus_distance": ScrubFieldSpec(0.01, 100000.0, 0.01, "%.2f", logarithmic=True),
-    "lens_scene_units_per_meter": ScrubFieldSpec(0.001, 1000.0, 0.001, "%.3f", logarithmic=True),
+    "aperture_fstop": ScrubFieldSpec(0.7, 64.0, 0.1, "%.1f", logarithmic=True, log_drag_widths=1.0),
+    "focus_distance": ScrubFieldSpec(0.01, 100000.0, 0.01, "%.2f", logarithmic=True, log_drag_widths=1.0),
+    "lens_scene_units_per_meter": ScrubFieldSpec(0.001, 1000.0, 0.001, "%.3f", logarithmic=True, log_drag_widths=1.0),
     "haze_strength": ScrubFieldSpec(0.0, 100.0, 1.0, "%.0f"),
     "haze_visibility": ScrubFieldSpec(0.01, 100000.0, 0.01, "%.2f", logarithmic=True),
     "haze_start": ScrubFieldSpec(0.0, 100000.0, 0.01, "%.2f", logarithmic=True),
