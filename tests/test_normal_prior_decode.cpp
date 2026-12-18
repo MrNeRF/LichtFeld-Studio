@@ -73,6 +73,16 @@ TEST(NormalPriorDecodeTest, SrgbNormalPriorToLinearChwFixesUnitNorm) {
     }
 }
 
+TEST(NormalPriorDecodeTest, IsNeutralNormalPriorRejectsNeutralGreyAndAcceptsUnitVectors) {
+    // 8-bit 128/255 neutral grey (encoded in [0, 1]) has norm ~0.0068 < 0.1 -> neutral.
+    EXPECT_TRUE(lfs::core::is_neutral_normal_prior(0.5f, 0.5f, 0.5f));
+    EXPECT_TRUE(lfs::core::is_neutral_normal_prior(128.0f / 255.0f, 128.0f / 255.0f, 128.0f / 255.0f));
+    // Valid encoded unit normals (both linear and sRGB-encoded) must not be dropped as neutral.
+    EXPECT_FALSE(lfs::core::is_neutral_normal_prior(0.5f, 0.5f, 1.0f));
+    EXPECT_FALSE(lfs::core::is_neutral_normal_prior(0.5f, 0.5f, 0.0f));
+    EXPECT_FALSE(lfs::core::is_neutral_normal_prior(0.7354f, 0.7354f, 1.0f));
+}
+
 namespace {
     constexpr int normal_width = 64;
     constexpr int normal_height = 64;

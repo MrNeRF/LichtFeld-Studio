@@ -66,9 +66,11 @@ namespace lfs::training {
         const LidarMonoDepthFusionConfig& cfg = {},
         cudaStream_t stream = nullptr);
 
-    // Produces a fused camera-space normal map [3, H, W] and per-pixel weight [H, W]:
-    // - Where `||lidar_normal|| >= min_prior_norm`: keeps exact LiDAR normal at `base_weight * 1.0`.
-    // - Elsewhere: fills non-edge, non-sky pixels with unit `mono_normal` at `base_weight * mono_weight_scale`.
+    // Produces a fused camera-space normal map [3, H, W] and per-pixel confidence [H, W]:
+    // - Where `||lidar_normal|| >= min_prior_norm`: keeps exact LiDAR normal at
+    //   `lidar_normal_conf` (or 1.0 when null).
+    // - Elsewhere: fills non-edge, non-sky pixels with unit `mono_normal` at `mono_weight_scale`.
+    // Masked pixels (`base_weight <= 0`) always receive 0.
     void fuse_lidar_mono_normals(
         const core::Tensor& lidar_normal,
         const core::Tensor& mono_normal,
@@ -77,7 +79,8 @@ namespace lfs::training {
         core::Tensor& fused_normal_out,
         core::Tensor& fused_weight_out,
         const LidarMonoNormalFusionConfig& cfg = {},
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        const float* lidar_normal_conf = nullptr);
 
     // Tightens `fg_bwd_mask_inout` [H, W] UInt8 (0 = open sky for skysphere backward,
     // 255 = foreground) by marking interior non-sky pixels where every pixel in a

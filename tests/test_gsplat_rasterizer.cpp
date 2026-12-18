@@ -2898,3 +2898,26 @@ TEST(RasterizerBackgroundImage, RejectsBackgroundOfAnotherSize) {
         release_ctx_arena(ok->second);
     }
 }
+
+TEST_F(GsplatRasterizerTest, NonMipGutDoesNotCullSubpixelGaussianWithOpacity) {
+    constexpr int width = 32;
+    constexpr int height = 32;
+    auto camera = make_camera(width, height);
+    auto model = make_visible_splat(1);
+    // Land dead-center on pixel (16, 16) at pixel coordinate (16.5, 16.5) with z = 3, fx = 500.
+    const float px_world = (16.5f - 16.0f) * 3.0f / 500.0f;
+    model->means_raw().copy_from(Tensor::from_vector({px_world, px_world, 0.0f}, {1, 3}, Device::CUDA));
+    // Sub-pixel scale: 500 * 8e-5 / 3 = 0.0133 px -> mip compensation ~ 6e-4, so
+    // opacity(0.5) * compensation (~3e-4) < 1/255 would falsely cull if applied when mip_filter=false.
+    model->scaling_raw().fill_(std::log(8.0e-5f));
+    model->opacity_raw().fill_(0.0f); // sigmoid(0) = 0.5
+    auto background = Tensor::zeros({3}, Device::CUDA);
+
+    auto result = gsplat_rasterize_forward(
+        camera, *model, background, 0, 0, 0, 0, 1.0f, /*mip_filter=*/false,
+        GsplatRenderMode::RGB, /*use_gut=*/true);
+    ASSERT_TRUE(result.has_value()) << result.error();
+    const auto alpha_cpu = result->first.alpha.cpu().to_vector();
+    release_ctx_arena(result->second);
+    EXPECT_NEAR(alpha_cpu[16 * width + 16], 0.5f, 0.05f);
+}

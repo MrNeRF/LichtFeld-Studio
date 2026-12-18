@@ -174,6 +174,7 @@ namespace lfs::training {
         int sky_render_alpha_h = 0;
         float depth_coherence_reg_weight = 0.0f;
         const float* lidar_depth_map = nullptr;
+        const uint8_t* lidar_los_block_mask = nullptr;
         float lidar_los_weight = 0.0f;
         const float* lidar_solid_depth_map = nullptr;
         float lidar_solid_weight = 0.0f;

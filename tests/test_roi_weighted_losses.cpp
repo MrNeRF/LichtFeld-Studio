@@ -487,11 +487,14 @@ TEST_F(RoiWeightedLossTest, ComposedUserMaskSuppressesAllNormalLossCenters) {
             expect_tensors_near(normal.grad_normal, normal_reference.grad_normal, 1.0e-6f);
 
             const auto consistency = run_consistency_loss(rendered, depth, alpha, weight);
-            const auto consistency_reference = run_consistency_loss(active_rendered, depth, alpha, roi);
+            // Independent oracle: zero alpha in the masked half so the unweighted
+            // path rejects the exact same 4-neighbor stencils across the mask edge.
+            const auto active_alpha = alpha * half_weight;
+            const auto consistency_reference = run_consistency_loss(active_rendered, depth, active_alpha, roi);
             EXPECT_EQ(consistency.grad_normal.slice(2, 0, width / 2).abs().max().item<float>(), 0.0f);
             expect_tensors_near(consistency.grad_normal, consistency_reference.grad_normal, 1.0e-6f);
             const auto prior_depth = run_prior_depth_loss(prior, depth, alpha, weight);
-            const auto prior_depth_reference = run_prior_depth_loss(active_prior, depth, alpha, roi);
+            const auto prior_depth_reference = run_prior_depth_loss(active_prior, depth, active_alpha, roi);
             for (const auto& pair : {std::pair{consistency, consistency_reference},
                                      std::pair{prior_depth, prior_depth_reference}}) {
                 const auto& actual = pair.first;
@@ -502,11 +505,177 @@ TEST_F(RoiWeightedLossTest, ComposedUserMaskSuppressesAllNormalLossCenters) {
                 expect_tensors_near(actual.loss, reference.loss, 1.0e-6f);
                 expect_tensors_near(actual.grad_depth, reference.grad_depth, 1.0e-6f);
                 expect_tensors_near(actual.grad_alpha, reference.grad_alpha, 1.0e-6f);
-                // The stencil writes one pixel beyond an active centre. Only
-                // that boundary column can receive neighbouring contributions.
-                EXPECT_EQ(actual.grad_depth.slice(1, 0, width / 2 - 1).abs().max().item<float>(), 0.0f);
-                EXPECT_EQ(actual.grad_alpha.slice(1, 0, width / 2 - 1).abs().max().item<float>(), 0.0f);
+                // All 4 stencil neighbors are gated on pixel_weight > 0, so zero
+                // gradients leak into the masked half [0, width / 2).
+                EXPECT_EQ(actual.grad_depth.slice(1, 0, width / 2).abs().max().item<float>(), 0.0f);
+                EXPECT_EQ(actual.grad_alpha.slice(1, 0, width / 2).abs().max().item<float>(), 0.0f);
             }
         }
     }
+}
+
+TEST_F(RoiWeightedLossTest, DepthLossFlatRenderMetricFloorFitGateAndConfidence) {
+    using namespace lfs::training::kernels;
+    constexpr int height = 16;
+    constexpr int width = 16;
+    const size_t pixels = static_cast<size_t>(height) * width;
+
+    // 1. Flat render at 2.0m vs flat metric target at 2.2m must keep strong gradient via sigma_p floor.
+    const auto flat_depth = Tensor::full({size_t{height}, size_t{width}}, 2.0f, Device::CUDA);
+    const auto alpha = Tensor::ones({size_t{height}, size_t{width}}, Device::CUDA);
+    const auto flat_target = Tensor::full({size_t{height}, size_t{width}}, 2.2f, Device::CUDA);
+    DepthAnchor metric_anchor{
+        .valid = true,
+        .model = 1,
+        .scale = 1.0f,
+        .shift = 0.0f,
+        .floor = 0.05f,
+        .metric = true};
+    const auto metric_res = run_depth_loss(flat_depth, alpha, flat_target, metric_anchor);
+    EXPECT_GT(metric_res.loss.item<float>(), 1.0e-3f);
+    // Rendered depth (2.0m) < target (2.2m), so dL/ddepth must be negative (push depth upward).
+    EXPECT_LT(metric_res.grad_depth.mean().item<float>(), -1.0e-5f);
+
+    // 2. Pixels with fit <= 0 must be excluded from kSumAlpha (denominator matches active valid set).
+    std::vector<float> target_half_bad(pixels, 1.5f);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width / 2; ++x) {
+            target_half_bad[static_cast<size_t>(y) * width + x] = 0.1f; // fit = 0.1 - 0.5 = -0.4 <= 0
+        }
+    }
+    const auto target_bad = Tensor::from_vector(
+        target_half_bad, {size_t{height}, size_t{width}}, Device::CUDA);
+    DepthAnchor shift_anchor{
+        .valid = true,
+        .model = 0,
+        .scale = 1.0f,
+        .shift = -0.5f,
+        .floor = 0.05f};
+    auto partials_bad = Tensor::empty({depth_loss_partial_count(pixels)}, Device::CUDA);
+    auto loss_bad = Tensor::empty({size_t{1}}, Device::CUDA);
+    auto gd_bad = Tensor::empty({size_t{height}, size_t{width}}, Device::CUDA);
+    auto ga_bad = Tensor::empty({size_t{height}, size_t{width}}, Device::CUDA);
+    launch_depth_loss(
+        flat_depth.ptr<float>(), alpha.ptr<float>(), target_bad.ptr<float>(),
+        gd_bad.ptr<float>(), ga_bad.ptr<float>(), loss_bad.ptr<float>(),
+        partials_bad.ptr<float>(), width, height, 0.7f, 0.0f, 0.0f, &shift_anchor,
+        flat_depth.stream());
+    EXPECT_FLOAT_EQ(
+        partials_bad.slice(0, depth_loss_slots::kSumAlpha, depth_loss_slots::kSumAlpha + 1).item<float>(),
+        static_cast<float>(pixels / 2));
+    EXPECT_EQ(gd_bad.slice(1, 0, width / 2).abs().max().item<float>(), 0.0f);
+
+    // 3. Uniform sub-unit confidence c = 0.20 must scale loss and grad_depth by exact 0.20.
+    const auto conf_full = Tensor::ones({size_t{height}, size_t{width}}, Device::CUDA);
+    const auto conf_mono = Tensor::full({size_t{height}, size_t{width}}, 0.20f, Device::CUDA);
+    auto run_with_conf = [&](const Tensor& conf) {
+        DepthResult out{
+            .loss = Tensor::empty({size_t{1}}, Device::CUDA),
+            .grad_depth = Tensor::empty(flat_depth.shape(), Device::CUDA),
+            .grad_alpha = Tensor::empty(alpha.shape(), Device::CUDA)};
+        auto p = Tensor::empty({depth_loss_partial_count(pixels)}, Device::CUDA);
+        launch_depth_loss(
+            flat_depth.ptr<float>(), alpha.ptr<float>(), flat_target.ptr<float>(),
+            out.grad_depth.ptr<float>(), out.grad_alpha.ptr<float>(), out.loss.ptr<float>(),
+            p.ptr<float>(), width, height, 0.7f, 0.0f, 0.0f, &metric_anchor,
+            flat_depth.stream(), nullptr, nullptr, conf.ptr<float>());
+        return out;
+    };
+    const auto res_full = run_with_conf(conf_full);
+    const auto res_mono = run_with_conf(conf_mono);
+    EXPECT_NEAR(res_mono.loss.item<float>(), 0.20f * res_full.loss.item<float>(), 1.0e-6f);
+    expect_tensors_near(res_mono.grad_depth, res_full.grad_depth * 0.20f, 1.0e-6f);
+}
+
+TEST_F(RoiWeightedLossTest, DepthLossEquirectangularWrapsHorizontalSeam) {
+    using namespace lfs::training::kernels;
+    constexpr int height = 8;
+    constexpr int width = 16;
+    const size_t pixels = static_cast<size_t>(height) * width;
+    std::vector<float> depth_vals(pixels, 2.0f);
+    for (int y = 0; y < height; ++y) {
+        for (int x = width / 2; x < width; ++x) {
+            depth_vals[static_cast<size_t>(y) * width + x] = 2.6f;
+        }
+    }
+    const auto depth = Tensor::from_vector(depth_vals, {size_t{height}, size_t{width}}, Device::CUDA);
+    const auto alpha = Tensor::ones({size_t{height}, size_t{width}}, Device::CUDA);
+    const auto target = Tensor::full({size_t{height}, size_t{width}}, 2.0f, Device::CUDA);
+    DepthAnchor anchor{.valid = true, .model = 1, .scale = 1.0f, .shift = 0.0f, .floor = 0.05f, .metric = true};
+
+    auto run_wrap = [&](const bool wrap_h) {
+        DepthResult out{
+            .loss = Tensor::empty({size_t{1}}, Device::CUDA),
+            .grad_depth = Tensor::empty(depth.shape(), Device::CUDA),
+            .grad_alpha = Tensor::empty(alpha.shape(), Device::CUDA)};
+        auto p = Tensor::empty({depth_loss_partial_count(pixels)}, Device::CUDA);
+        launch_depth_loss(
+            depth.ptr<float>(), alpha.ptr<float>(), target.ptr<float>(),
+            out.grad_depth.ptr<float>(), out.grad_alpha.ptr<float>(), out.loss.ptr<float>(),
+            p.ptr<float>(), width, height, 1.0f, 1.0f, 0.0f, &anchor,
+            depth.stream(), nullptr, nullptr, nullptr, wrap_h);
+        return out;
+    };
+    const auto nowrap = run_wrap(false);
+    const auto wrapped = run_wrap(true);
+    // Wrapping couples the depth step across x = width - 1 <-> x = 0, increasing loss
+    // and creating distinct gradients on both seam columns.
+    EXPECT_GT(wrapped.loss.item<float>(), nowrap.loss.item<float>());
+    EXPECT_GT((wrapped.grad_depth.slice(1, 0, 1) - nowrap.grad_depth.slice(1, 0, 1)).abs().max().item<float>(), 1.0e-5f);
+    EXPECT_GT((wrapped.grad_depth.slice(1, width - 1, width) - nowrap.grad_depth.slice(1, width - 1, width)).abs().max().item<float>(), 1.0e-5f);
+}
+
+TEST_F(RoiWeightedLossTest, NormalLossAndPriorDepthRespectContinuousConfidence) {
+    using namespace lfs::training::kernels;
+    constexpr int height = 16;
+    constexpr int width = 16;
+    const size_t pixels = static_cast<size_t>(height) * width;
+    std::vector<float> rendered_vals(3 * pixels, 0.0f);
+    std::vector<float> prior_vals(3 * pixels, 0.0f);
+    std::fill(rendered_vals.begin(), rendered_vals.begin() + pixels, 0.6f);
+    std::fill(rendered_vals.begin() + 2 * pixels, rendered_vals.end(), -0.8f);
+    std::fill(prior_vals.begin(), prior_vals.begin() + pixels, -0.6f);
+    std::fill(prior_vals.begin() + 2 * pixels, prior_vals.end(), -0.8f);
+    const auto rendered = Tensor::from_vector(rendered_vals, {size_t{3}, size_t{height}, size_t{width}}, Device::CUDA);
+    const auto prior = Tensor::from_vector(prior_vals, {size_t{3}, size_t{height}, size_t{width}}, Device::CUDA);
+    const auto depth = Tensor::full({size_t{height}, size_t{width}}, 2.0f, Device::CUDA);
+    const auto alpha = Tensor::ones({size_t{height}, size_t{width}}, Device::CUDA);
+    const auto conf_one = Tensor::ones({size_t{height}, size_t{width}}, Device::CUDA);
+    const auto conf_quarter = Tensor::full({size_t{height}, size_t{width}}, 0.25f, Device::CUDA);
+
+    auto run_n = [&](const Tensor& conf) {
+        NormalResult out{
+            .loss = Tensor::empty({size_t{1}}, Device::CUDA),
+            .grad_normal = Tensor::empty(rendered.shape(), Device::CUDA)};
+        auto p = Tensor::empty({normal_loss_partial_count(pixels)}, Device::CUDA);
+        launch_normal_loss(
+            rendered.ptr<float>(), alpha.ptr<float>(), prior.ptr<float>(),
+            out.grad_normal.ptr<float>(), out.loss.ptr<float>(), p.ptr<float>(),
+            width, height, 0.4f, rendered.stream(), nullptr, conf.ptr<float>());
+        return out;
+    };
+    const auto n_full = run_n(conf_one);
+    const auto n_quarter = run_n(conf_quarter);
+    EXPECT_NEAR(n_quarter.loss.item<float>(), 0.25f * n_full.loss.item<float>(), 1.0e-6f);
+    expect_tensors_near(n_quarter.grad_normal, n_full.grad_normal * 0.25f, 1.0e-6f);
+
+    auto run_pd = [&](const Tensor& conf) {
+        ConsistencyResult out{
+            .loss = Tensor::empty({size_t{1}}, Device::CUDA),
+            .grad_normal = {},
+            .grad_depth = Tensor::zeros(depth.shape(), Device::CUDA),
+            .grad_alpha = Tensor::zeros(alpha.shape(), Device::CUDA)};
+        auto p = Tensor::empty({normal_consistency_partial_count(pixels)}, Device::CUDA);
+        launch_normal_prior_depth_loss(
+            prior.ptr<float>(), depth.ptr<float>(), alpha.ptr<float>(),
+            out.grad_depth.ptr<float>(), out.grad_alpha.ptr<float>(),
+            out.loss.ptr<float>(), p.ptr<float>(), width, height,
+            20.0f, 20.0f, width * 0.5f, height * 0.5f, 0.3f,
+            depth.stream(), nullptr, nullptr, false, conf.ptr<float>());
+        return out;
+    };
+    const auto pd_full = run_pd(conf_one);
+    const auto pd_quarter = run_pd(conf_quarter);
+    EXPECT_NEAR(pd_quarter.loss.item<float>(), 0.25f * pd_full.loss.item<float>(), 1.0e-6f);
+    expect_tensors_near(pd_quarter.grad_depth, pd_full.grad_depth * 0.25f, 1.0e-6f);
 }

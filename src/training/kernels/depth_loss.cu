@@ -25,9 +25,10 @@ namespace lfs::training::kernels {
 
         constexpr float kMinFloorAbs = 1.0e-8f;
         constexpr double kMinVariance = 1.0e-20;
+        constexpr double kMinSigmaSq = 1.0e-20;
 
-        constexpr int kPrimaryStatCount = 3;
-        constexpr int kInverseStatCount = 2;
+        constexpr int kPrimaryStatCount = 7;
+        constexpr int kInverseStatCount = 3;
         constexpr int kLossStatCount = 2;
 
         [[nodiscard]] size_t depth_loss_block_count(const size_t num_pixels) {
@@ -127,162 +128,26 @@ namespace lfs::training::kernels {
             }
         };
 
-        template <bool Weighted, typename Depth>
-        __global__ void depth_loss_stats_primary_kernel(
-            const Depth rendered_depth_accum,
-            const float* __restrict__ rendered_alpha_accum,
-            const float* __restrict__ target_depth,
-            const float* __restrict__ pixel_weight,
-            double* __restrict__ block_partials,
-            const size_t num_pixels,
-            const int num_blocks) {
-
-            double sums[kPrimaryStatCount] = {};
-            for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-                 idx < num_pixels;
-                 idx += static_cast<size_t>(blockDim.x) * gridDim.x) {
-                const float t = target_depth[idx];
-                const float d_raw = rendered_depth_accum[idx];
-                const float a = rendered_alpha_accum[idx];
-                if (!pixel_active(t, d_raw, a)) {
-                    continue;
-                }
-                const float w = load_pixel_weight<Weighted>(pixel_weight, idx);
-                if (w == 0.0f) {
-                    continue;
-                }
-                const double aw = static_cast<double>(a) * w;
-                const double e = fmaxf(d_raw, 0.0f) / a;
-                sums[0] += aw;
-                sums[1] += aw * e;
-                sums[2] += 1.0;
-            }
-            reduce_and_store(sums, block_partials, num_blocks);
-        }
-
-        __global__ void depth_loss_finalize_primary_kernel(
-            const double* __restrict__ block_partials,
-            float* __restrict__ finals,
-            const int num_blocks) {
-
-            double sums[kPrimaryStatCount] = {};
-            reduce_block_partials(block_partials, sums, num_blocks);
-            if (threadIdx.x != 0) {
-                return;
-            }
-
-            const double sum_alpha = sums[0];
-            const double count = sums[2];
-            const bool valid = sum_alpha > 0.0;
-            const double mean_e = valid ? sums[1] / sum_alpha : 0.0;
-
-            finals[slots::kValid] = valid ? 1.0f : 0.0f;
-            finals[slots::kFloor] = fmaxf(kMinFloorAbs,
-                                          kDepthLossFloorFraction * static_cast<float>(mean_e));
-            finals[slots::kSumAlpha] = static_cast<float>(sum_alpha);
-            finals[slots::kCount] = static_cast<float>(count);
-            finals[slots::kMeanExpectedDepth] = static_cast<float>(mean_e);
-        }
-
-        template <bool Weighted, typename Depth>
-        __global__ void depth_loss_stats_inverse_kernel(
-            const Depth rendered_depth_accum,
-            const float* __restrict__ rendered_alpha_accum,
-            const float* __restrict__ target_depth,
-            const float* __restrict__ pixel_weight,
-            const float* __restrict__ finals,
-            double* __restrict__ block_partials,
-            const size_t num_pixels,
-            const int num_blocks,
-            const float floor_override) {
-
-            const float floor_f = floor_override > 0.0f ? floor_override : finals[slots::kFloor];
-            const bool valid = finals[slots::kValid] > 0.5f;
-
-            double sums[kInverseStatCount] = {};
-            if (valid) {
-                for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-                     idx < num_pixels;
-                     idx += static_cast<size_t>(blockDim.x) * gridDim.x) {
-                    const float t = target_depth[idx];
-                    const float d_raw = rendered_depth_accum[idx];
-                    const float a = rendered_alpha_accum[idx];
-                    if (!pixel_active(t, d_raw, a)) {
-                        continue;
-                    }
-                    const float w = load_pixel_weight<Weighted>(pixel_weight, idx);
-                    if (w == 0.0f) {
-                        continue;
-                    }
-                    const float e = fmaxf(d_raw, 0.0f) / a;
-                    const double p = 1.0f / (e + floor_f);
-                    const double aw = static_cast<double>(a) * w;
-                    sums[0] += aw * p;
-                    sums[1] += aw * p * p;
-                }
-            }
-            reduce_and_store(sums, block_partials, num_blocks);
-        }
-
-        __global__ void depth_loss_finalize_alignment_kernel(
-            const double* __restrict__ block_partials,
-            float* __restrict__ finals,
-            const int num_blocks,
-            const int anchor_model,
-            const float anchor_scale,
-            const float anchor_shift,
-            const float anchor_floor) {
-
-            double sums[kInverseStatCount] = {};
-            reduce_block_partials(block_partials, sums, num_blocks);
-            if (threadIdx.x != 0) {
-                return;
-            }
-
-            bool valid = finals[slots::kValid] > 0.5f &&
-                         anchor_floor > 0.0f &&
-                         isfinite(anchor_scale) &&
-                         isfinite(anchor_shift);
-            const double sum_alpha = finals[slots::kSumAlpha];
-
-            double mean_p = 0.0;
-            double var_p = 0.0;
-            double sigma_p = 0.0;
-            if (valid) {
-                mean_p = sums[0] / sum_alpha;
-                var_p = fmax(sums[1] / sum_alpha - mean_p * mean_p, 0.0);
-                sigma_p = sqrt(fmax(var_p, kMinVariance));
-            }
-
-            if (valid) {
-                finals[slots::kFloor] = anchor_floor;
-            }
-
-            finals[slots::kValid] = valid ? 1.0f : 0.0f;
-            finals[slots::kModel] = static_cast<float>(anchor_model);
-            finals[slots::kScale] = anchor_scale;
-            finals[slots::kShift] = anchor_shift;
-            finals[slots::kSigmaP] = static_cast<float>(sigma_p);
-            finals[slots::kInvNorm] = valid ? static_cast<float>(1.0 / sum_alpha) : 0.0f;
-        }
-
         struct PixelSample {
             bool ok;
             float alpha;
             float weighted_alpha;
+            float norm_alpha;
             float e;
             float p;
             float d;
+            float fit;
             float delta;
         };
 
-        template <bool Weighted, typename Depth>
+        template <bool Weighted, bool HasConfidence, typename Depth>
         __device__ __forceinline__ PixelSample load_sample(
             const size_t idx,
             const Depth rendered_depth_accum,
             const float* __restrict__ rendered_alpha_accum,
             const float* __restrict__ target_depth,
             const float* __restrict__ pixel_weight,
+            const float* __restrict__ confidence,
             const int model,
             const float a,
             const float b,
@@ -301,21 +166,28 @@ namespace lfs::training::kernels {
             if (w == 0.0f) {
                 return s;
             }
-            s.alpha = alpha;
-            s.weighted_alpha = alpha * w;
-            s.e = fmaxf(d_raw, 0.0f) / alpha;
-            s.p = 1.0f / (s.e + floor_f);
-            const float fit = a * t + b;
-            if (model == 0) {
-                if (!(fit > 0.0f)) {
+            float conf = 1.0f;
+            if constexpr (HasConfidence) {
+                const float c = confidence[idx];
+                if (!isfinite(c) || c <= 0.0f) {
                     return s;
                 }
+                conf = c;
+            }
+            const float fit = a * t + b;
+            if (!(fit > 0.0f) || !isfinite(fit)) {
+                return s;
+            }
+            s.alpha = alpha;
+            s.weighted_alpha = alpha * w * conf;
+            s.norm_alpha = alpha * w * fmaxf(conf, 1.0f);
+            s.e = fmaxf(d_raw, 0.0f) / alpha;
+            s.p = 1.0f / (s.e + floor_f);
+            s.fit = fit;
+            if (model == 0) {
                 s.d = fminf(fit, p_max);
                 s.delta = half_step;
             } else {
-                if (!(fit > 0.0f)) {
-                    return s;
-                }
                 s.d = 1.0f / (fit + floor_f);
                 s.delta = half_step * s.d * s.d;
             }
@@ -323,12 +195,183 @@ namespace lfs::training::kernels {
             return s;
         }
 
-        template <bool Weighted, typename Depth>
+        template <bool Weighted, bool HasConfidence, typename Depth>
+        __global__ void depth_loss_stats_primary_kernel(
+            const Depth rendered_depth_accum,
+            const float* __restrict__ rendered_alpha_accum,
+            const float* __restrict__ target_depth,
+            const float* __restrict__ pixel_weight,
+            const float* __restrict__ confidence,
+            double* __restrict__ block_partials,
+            const size_t num_pixels,
+            const int num_blocks,
+            const bool use_anchor,
+            const int model,
+            const float a,
+            const float b,
+            const float floor_f,
+            const float half_step,
+            const bool metric) {
+
+            double sums[kPrimaryStatCount] = {};
+            if (use_anchor && floor_f > 0.0f && isfinite(a) && isfinite(b)) {
+                const float p_max = 1.0f / floor_f;
+                for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+                     idx < num_pixels;
+                     idx += static_cast<size_t>(blockDim.x) * gridDim.x) {
+                    const PixelSample s = load_sample<Weighted, HasConfidence>(
+                        idx, rendered_depth_accum, rendered_alpha_accum, target_depth,
+                        pixel_weight, confidence, model, a, b, floor_f, p_max, half_step);
+                    if (!s.ok) {
+                        continue;
+                    }
+                    const double wa = static_cast<double>(s.weighted_alpha);
+                    const double floor_i =
+                        metric ? static_cast<double>(
+                                     (kDepthLossMetricSigmaAbs + kDepthLossMetricSigmaRel * s.fit) * s.d * s.d)
+                               : static_cast<double>(s.delta);
+                    sums[0] += wa;
+                    sums[1] += wa * static_cast<double>(s.e);
+                    sums[2] += 1.0;
+                    sums[3] += wa * static_cast<double>(s.p);
+                    sums[4] += wa * static_cast<double>(s.d);
+                    sums[5] += wa * floor_i;
+                    sums[6] += static_cast<double>(s.norm_alpha);
+                }
+            }
+            reduce_and_store(sums, block_partials, num_blocks);
+        }
+
+        __global__ void depth_loss_finalize_primary_kernel(
+            const double* __restrict__ block_partials,
+            float* __restrict__ finals,
+            const int num_blocks,
+            const bool use_anchor,
+            const int anchor_model,
+            const float anchor_scale,
+            const float anchor_shift,
+            const float anchor_floor) {
+
+            double sums[kPrimaryStatCount] = {};
+            reduce_block_partials(block_partials, sums, num_blocks);
+            if (threadIdx.x != 0) {
+                return;
+            }
+
+            const double sum_wa = sums[0];
+            const double count = sums[2];
+            const double sum_norm = sums[6];
+            const bool valid = use_anchor &&
+                               sum_wa > 0.0 &&
+                               sum_norm > 0.0 &&
+                               anchor_floor > 0.0f &&
+                               isfinite(anchor_scale) &&
+                               isfinite(anchor_shift);
+            const double mean_e = valid ? sums[1] / sum_wa : 0.0;
+            const double mean_p = valid ? sums[3] / sum_wa : 0.0;
+            const double mean_d = valid ? sums[4] / sum_wa : 0.0;
+            const double mean_floor = valid ? sums[5] / sum_wa : 0.0;
+
+            finals[slots::kValid] = valid ? 1.0f : 0.0f;
+            finals[slots::kModel] = static_cast<float>(anchor_model);
+            finals[slots::kScale] = anchor_scale;
+            finals[slots::kShift] = anchor_shift;
+            finals[slots::kFloor] = valid ? anchor_floor : kMinFloorAbs;
+            finals[slots::kInvNorm] = valid ? static_cast<float>(1.0 / sum_norm) : 0.0f;
+            finals[slots::kSumAlpha] = static_cast<float>(sum_wa);
+            finals[slots::kCount] = static_cast<float>(count);
+            finals[slots::kMeanExpectedDepth] = static_cast<float>(mean_e);
+            finals[slots::kMeanP] = static_cast<float>(mean_p);
+            finals[slots::kMeanD] = static_cast<float>(mean_d);
+            finals[slots::kSigmaFloor] = static_cast<float>(mean_floor);
+        }
+
+        template <bool Weighted, bool HasConfidence, typename Depth>
+        __global__ void depth_loss_stats_inverse_kernel(
+            const Depth rendered_depth_accum,
+            const float* __restrict__ rendered_alpha_accum,
+            const float* __restrict__ target_depth,
+            const float* __restrict__ pixel_weight,
+            const float* __restrict__ confidence,
+            const float* __restrict__ finals,
+            double* __restrict__ block_partials,
+            const size_t num_pixels,
+            const int num_blocks,
+            const float half_step) {
+
+            const bool valid = finals[slots::kValid] > 0.5f;
+            const int model = static_cast<int>(finals[slots::kModel]);
+            const float a = finals[slots::kScale];
+            const float b = finals[slots::kShift];
+            const float floor_f = finals[slots::kFloor];
+            const double mean_p = static_cast<double>(finals[slots::kMeanP]);
+            const double mean_d = static_cast<double>(finals[slots::kMeanD]);
+
+            double sums[kInverseStatCount] = {};
+            if (valid) {
+                const float p_max = 1.0f / floor_f;
+                for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+                     idx < num_pixels;
+                     idx += static_cast<size_t>(blockDim.x) * gridDim.x) {
+                    const PixelSample s = load_sample<Weighted, HasConfidence>(
+                        idx, rendered_depth_accum, rendered_alpha_accum, target_depth,
+                        pixel_weight, confidence, model, a, b, floor_f, p_max, half_step);
+                    if (!s.ok) {
+                        continue;
+                    }
+                    const double wa = static_cast<double>(s.weighted_alpha);
+                    const double dp = static_cast<double>(s.p) - mean_p;
+                    const double dd = static_cast<double>(s.d) - mean_d;
+                    sums[0] += wa;
+                    sums[1] += wa * dp * dp;
+                    sums[2] += wa * dd * dd;
+                }
+            }
+            reduce_and_store(sums, block_partials, num_blocks);
+        }
+
+        __global__ void depth_loss_finalize_alignment_kernel(
+            const double* __restrict__ block_partials,
+            float* __restrict__ finals,
+            const int num_blocks,
+            const bool metric) {
+
+            double sums[kInverseStatCount] = {};
+            reduce_block_partials(block_partials, sums, num_blocks);
+            if (threadIdx.x != 0) {
+                return;
+            }
+
+            const bool valid = finals[slots::kValid] > 0.5f && sums[0] > 0.0;
+            double sigma_p = 0.0;
+            if (valid) {
+                const double sum_wa = sums[0];
+                const double var_p = fmax(sums[1] / sum_wa, 0.0);
+                const double var_d = fmax(sums[2] / sum_wa, 0.0);
+                const double mean_p = static_cast<double>(finals[slots::kMeanP]);
+                const double mean_floor = static_cast<double>(finals[slots::kSigmaFloor]);
+                const double sigma_floor =
+                    metric ? mean_floor : fmax(mean_floor, static_cast<double>(kDepthLossMinRelSigma) * mean_p);
+                constexpr double kFracSq =
+                    static_cast<double>(kDepthLossTargetSigmaFraction) *
+                    static_cast<double>(kDepthLossTargetSigmaFraction);
+                const double var_floor = fmax(sigma_floor * sigma_floor, kMinSigmaSq);
+                sigma_p = sqrt(fmax(fmax(var_p, kFracSq * var_d), var_floor));
+            }
+            finals[slots::kValid] = valid ? 1.0f : 0.0f;
+            finals[slots::kSigmaP] = static_cast<float>(sigma_p);
+            if (!valid) {
+                finals[slots::kInvNorm] = 0.0f;
+            }
+        }
+
+        template <bool Weighted, bool HasConfidence, typename Depth>
         __global__ void depth_loss_grad_kernel(
             const Depth rendered_depth_accum,
             const float* __restrict__ rendered_alpha_accum,
             const float* __restrict__ target_depth,
             const float* __restrict__ pixel_weight,
+            const float* __restrict__ confidence,
             float* __restrict__ grad_depth,
             float* __restrict__ grad_alpha,
             const float* __restrict__ finals,
@@ -338,7 +381,8 @@ namespace lfs::training::kernels {
             const float weight,
             const float lambda_grad,
             const float quantization_step,
-            const int num_blocks) {
+            const int num_blocks,
+            const bool wrap_x) {
 
             const bool valid = finals[slots::kValid] > 0.5f;
             const int model = static_cast<int>(finals[slots::kModel]);
@@ -352,6 +396,7 @@ namespace lfs::training::kernels {
             const float p_max = 1.0f / floor_f;
             const float half_step = 0.5f * quantization_step * fabsf(a);
             const size_t num_pixels = static_cast<size_t>(width) * height;
+            const bool wrap = wrap_x && width > 2;
 
             double sums[kLossStatCount] = {};
             for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -364,8 +409,9 @@ namespace lfs::training::kernels {
                 }
                 const int x = static_cast<int>(idx % width);
                 const int y = static_cast<int>(idx / width);
-                const PixelSample c = load_sample<Weighted>(
-                    idx, rendered_depth_accum, rendered_alpha_accum, target_depth, pixel_weight,
+                const size_t row = static_cast<size_t>(y) * width;
+                const PixelSample c = load_sample<Weighted, HasConfidence>(
+                    idx, rendered_depth_accum, rendered_alpha_accum, target_depth, pixel_weight, confidence,
                     model, a, b, floor_f, p_max, half_step);
 
                 float gp = 0.0f;
@@ -377,9 +423,10 @@ namespace lfs::training::kernels {
                         gp += c.weighted_alpha * robust_psi(x_r) * inv_scaled_sigma;
                     }
 
-                    if (x + 1 < width) {
-                        const PixelSample n = load_sample<Weighted>(
-                            idx + 1, rendered_depth_accum, rendered_alpha_accum, target_depth, pixel_weight,
+                    if (x + 1 < width || wrap) {
+                        const size_t right_idx = row + static_cast<size_t>((x + 1) % width);
+                        const PixelSample n = load_sample<Weighted, HasConfidence>(
+                            right_idx, rendered_depth_accum, rendered_alpha_accum, target_depth, pixel_weight, confidence,
                             model, a, b, floor_f, p_max, half_step);
                         if (n.ok) {
                             const float h = (n.p - c.p) - (n.d - c.d);
@@ -393,8 +440,8 @@ namespace lfs::training::kernels {
                         }
                     }
                     if (y + 1 < height) {
-                        const PixelSample n = load_sample<Weighted>(
-                            idx + width, rendered_depth_accum, rendered_alpha_accum, target_depth, pixel_weight,
+                        const PixelSample n = load_sample<Weighted, HasConfidence>(
+                            idx + width, rendered_depth_accum, rendered_alpha_accum, target_depth, pixel_weight, confidence,
                             model, a, b, floor_f, p_max, half_step);
                         if (n.ok) {
                             const float v = (n.p - c.p) - (n.d - c.d);
@@ -407,9 +454,10 @@ namespace lfs::training::kernels {
                             }
                         }
                     }
-                    if (x > 0) {
-                        const PixelSample n = load_sample<Weighted>(
-                            idx - 1, rendered_depth_accum, rendered_alpha_accum, target_depth, pixel_weight,
+                    if (x > 0 || wrap) {
+                        const size_t left_idx = row + static_cast<size_t>((x + width - 1) % width);
+                        const PixelSample n = load_sample<Weighted, HasConfidence>(
+                            left_idx, rendered_depth_accum, rendered_alpha_accum, target_depth, pixel_weight, confidence,
                             model, a, b, floor_f, p_max, half_step);
                         if (n.ok) {
                             const float h = (c.p - n.p) - (c.d - n.d);
@@ -422,8 +470,8 @@ namespace lfs::training::kernels {
                         }
                     }
                     if (y > 0) {
-                        const PixelSample n = load_sample<Weighted>(
-                            idx - width, rendered_depth_accum, rendered_alpha_accum, target_depth, pixel_weight,
+                        const PixelSample n = load_sample<Weighted, HasConfidence>(
+                            idx - width, rendered_depth_accum, rendered_alpha_accum, target_depth, pixel_weight, confidence,
                             model, a, b, floor_f, p_max, half_step);
                         if (n.ok) {
                             const float v = (c.p - n.p) - (c.d - n.d);
@@ -456,9 +504,10 @@ namespace lfs::training::kernels {
         constexpr size_t kMaxAnchorSamples = 262144;
         constexpr size_t kRansacScoreSubset = 16384;
         constexpr int kRansacIterations = 256;
-        constexpr int kMinAnchorSamples = 256;
         constexpr float kMinAnchorCorr = 0.35f;
         constexpr float kMinAnchorInlierFraction = 0.3f;
+        constexpr uint32_t kAnchorFrontInfBits = 0x7f7fffffu;
+        constexpr float kAnchorVisibilityTol = 1.08f;
 
         // Projects every stride-th point, samples the prior at the landing
         // pixel, and appends (prior value, camera-space depth) pairs.
@@ -505,6 +554,111 @@ namespace lfs::training::kernels {
             return uv.valid_flag ? make_float2(uv.imagePoint.x, uv.imagePoint.y) : make_float2(-1.f, -1.f);
         }
 
+        struct ProjectedAnchorPoint {
+            bool ok = false;
+            int u = 0;
+            int v = 0;
+            float depth = 0.0f;
+            float prior_val = 0.0f;
+        };
+
+        __device__ __forceinline__ ProjectedAnchorPoint project_anchor_sample(
+            const float* __restrict__ points_xyz,
+            const size_t idx,
+            const float4 r1,
+            const float4 r2,
+            const float4 r3,
+            const float fx,
+            const float fy,
+            const float cx,
+            const float cy,
+            const float* __restrict__ prior,
+            const int width,
+            const int height,
+            const float near_plane,
+            const float3 aabb_lo,
+            const float3 aabb_hi,
+            const DepthCameraProjection& projection) {
+            ProjectedAnchorPoint out{};
+            const float x = points_xyz[idx * 3 + 0];
+            const float y = points_xyz[idx * 3 + 1];
+            const float zw = points_xyz[idx * 3 + 2];
+            if (!isfinite(x) || !isfinite(y) || !isfinite(zw))
+                return out;
+            if (x < aabb_lo.x || x > aabb_hi.x ||
+                y < aabb_lo.y || y > aabb_hi.y ||
+                zw < aabb_lo.z || zw > aabb_hi.z)
+                return out;
+            const float z = r3.x * x + r3.y * y + r3.z * zw + r3.w;
+            const float xc = r1.x * x + r1.y * y + r1.z * zw + r1.w;
+            const float yc = r2.x * x + r2.y * y + r2.z * zw + r2.w;
+            if (projection.pinhole_ray_distance && !(z > near_plane))
+                return out;
+            const float depth = projection.model == CameraModelType::PINHOLE && !projection.pinhole_ray_distance
+                                    ? z
+                                    : sqrtf(xc * xc + yc * yc + z * z);
+            if (!(depth > near_plane) || !isfinite(depth))
+                return out;
+            const float2 uv = project_anchor(projection, xc, yc, z, fx, fy, cx, cy, width, height);
+            if (!isfinite(uv.x) || !isfinite(uv.y))
+                return out;
+            const int u = static_cast<int>(floorf(uv.x));
+            const int v = static_cast<int>(floorf(uv.y));
+            if (u < 0 || u >= width || v < 0 || v >= height)
+                return out;
+            const float t = prior[static_cast<size_t>(v) * width + u];
+            if (!(t > 0.0f) || !isfinite(t))
+                return out;
+            out.ok = true;
+            out.u = u;
+            out.v = v;
+            out.depth = depth;
+            out.prior_val = t;
+            return out;
+        }
+
+        __global__ void init_u32_kernel(uint32_t* __restrict__ buf, const size_t count, const uint32_t value) {
+            const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i < count)
+                buf[i] = value;
+        }
+
+        __global__ void depth_anchor_front_buffer_kernel(
+            const float* __restrict__ points_xyz,
+            const size_t num_samples,
+            const size_t stride,
+            const float* __restrict__ w2c,
+            const float fx,
+            const float fy,
+            const float cx,
+            const float cy,
+            const float* __restrict__ prior,
+            const int width,
+            const int height,
+            const float near_plane,
+            const float3 aabb_lo,
+            const float3 aabb_hi,
+            uint32_t* __restrict__ front_z_u32,
+            const int grid_w,
+            const int cell_px,
+            const DepthCameraProjection projection) {
+            const float4 r1 = make_float4(w2c[0], w2c[1], w2c[2], w2c[3]);
+            const float4 r2 = make_float4(w2c[4], w2c[5], w2c[6], w2c[7]);
+            const float4 r3 = make_float4(w2c[8], w2c[9], w2c[10], w2c[11]);
+
+            for (size_t s = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+                 s < num_samples;
+                 s += static_cast<size_t>(blockDim.x) * gridDim.x) {
+                const ProjectedAnchorPoint p = project_anchor_sample(
+                    points_xyz, s * stride, r1, r2, r3, fx, fy, cx, cy,
+                    prior, width, height, near_plane, aabb_lo, aabb_hi, projection);
+                if (!p.ok)
+                    continue;
+                const int cell = (p.v / cell_px) * grid_w + (p.u / cell_px);
+                atomicMin(&front_z_u32[cell], __float_as_uint(p.depth));
+            }
+        }
+
         __global__ void depth_anchor_collect_kernel(
             const float* __restrict__ points_xyz,
             const size_t num_samples,
@@ -523,7 +677,10 @@ namespace lfs::training::kernels {
             float2* __restrict__ pairs_out,
             int* __restrict__ pair_count,
             const int pair_capacity,
-            const DepthCameraProjection projection) {
+            const DepthCameraProjection projection,
+            const uint32_t* __restrict__ front_z_u32,
+            const int grid_w,
+            const int cell_px) {
 
             const float4 r1 = make_float4(w2c[0], w2c[1], w2c[2], w2c[3]);
             const float4 r2 = make_float4(w2c[4], w2c[5], w2c[6], w2c[7]);
@@ -532,43 +689,23 @@ namespace lfs::training::kernels {
             for (size_t s = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
                  s < num_samples;
                  s += static_cast<size_t>(blockDim.x) * gridDim.x) {
-                const size_t idx = s * stride;
-                const float x = points_xyz[idx * 3 + 0];
-                const float y = points_xyz[idx * 3 + 1];
-                const float zw = points_xyz[idx * 3 + 2];
-                if (!isfinite(x) || !isfinite(y) || !isfinite(zw)) {
+                const ProjectedAnchorPoint p = project_anchor_sample(
+                    points_xyz, s * stride, r1, r2, r3, fx, fy, cx, cy,
+                    prior, width, height, near_plane, aabb_lo, aabb_hi, projection);
+                if (!p.ok)
                     continue;
-                }
-                if (x < aabb_lo.x || x > aabb_hi.x ||
-                    y < aabb_lo.y || y > aabb_hi.y ||
-                    zw < aabb_lo.z || zw > aabb_hi.z) {
-                    continue;
-                }
-                const float z = r3.x * x + r3.y * y + r3.z * zw + r3.w;
-                const float xc = r1.x * x + r1.y * y + r1.z * zw + r1.w;
-                const float yc = r2.x * x + r2.y * y + r2.z * zw + r2.w;
-                if (projection.pinhole_ray_distance && !(z > near_plane))
-                    continue;
-                const float depth = projection.model == CameraModelType::PINHOLE && !projection.pinhole_ray_distance
-                                        ? z
-                                        : sqrtf(xc * xc + yc * yc + z * z);
-                if (!(depth > near_plane) || !isfinite(depth))
-                    continue;
-                const float2 uv = project_anchor(projection, xc, yc, z, fx, fy, cx, cy, width, height);
-                if (!isfinite(uv.x) || !isfinite(uv.y))
-                    continue;
-                const int u = static_cast<int>(floorf(uv.x));
-                const int v = static_cast<int>(floorf(uv.y));
-                if (u < 0 || u >= width || v < 0 || v >= height) {
-                    continue;
-                }
-                const float t = prior[static_cast<size_t>(v) * width + u];
-                if (!(t > 0.0f) || !isfinite(t)) {
-                    continue;
+                if (front_z_u32 != nullptr) {
+                    const int cell = (p.v / cell_px) * grid_w + (p.u / cell_px);
+                    const uint32_t front_bits = front_z_u32[cell];
+                    if (front_bits != kAnchorFrontInfBits) {
+                        const float front = __uint_as_float(front_bits);
+                        if (p.depth > kAnchorVisibilityTol * front)
+                            continue;
+                    }
                 }
                 const int slot = atomicAdd(pair_count, 1);
                 if (slot < pair_capacity) {
-                    pairs_out[slot] = make_float2(t, depth);
+                    pairs_out[slot] = make_float2(p.prior_val, p.depth);
                 }
             }
         }
@@ -742,10 +879,11 @@ namespace lfs::training::kernels {
         const float aabb_lo[3],
         const float aabb_hi[3],
         cudaStream_t stream,
-        const DepthCameraProjection& projection) {
+        const DepthCameraProjection& projection,
+        const DepthAnchorCollectOptions options) {
         stream = resolve_stream(stream);
 
-        if (num_points == 0) {
+        if (num_points == 0 || width <= 0 || height <= 0) {
             return {};
         }
         const size_t stride = std::max<size_t>(1, num_points / kMaxAnchorSamples);
@@ -756,6 +894,9 @@ namespace lfs::training::kernels {
 
         float2* pairs_dev = nullptr;
         int* count_dev = nullptr;
+        uint32_t* front_dev = nullptr;
+        int grid_w = 0;
+        int cell_px = 1;
         if (cudaMallocAsync(&pairs_dev, sizeof(float2) * kMaxAnchorSamples, stream) != cudaSuccess) {
             return {};
         }
@@ -765,18 +906,51 @@ namespace lfs::training::kernels {
         }
         cudaMemsetAsync(count_dev, 0, sizeof(int), stream);
 
+        const auto cleanup = [&]() {
+            if (front_dev != nullptr)
+                cudaFreeAsync(front_dev, stream);
+            cudaFreeAsync(pairs_dev, stream);
+            cudaFreeAsync(count_dev, stream);
+        };
+
+        const float3 lo = make_float3(aabb_lo[0], aabb_lo[1], aabb_lo[2]);
+        const float3 hi = make_float3(aabb_hi[0], aabb_hi[1], aabb_hi[2]);
+
+        if (options.visibility) {
+            const double area = static_cast<double>(width) * static_cast<double>(height);
+            cell_px = std::clamp(
+                static_cast<int>(std::ceil(std::sqrt(8.0 * area / static_cast<double>(std::max<size_t>(num_samples, 1))))),
+                4, 64);
+            grid_w = (width + cell_px - 1) / cell_px;
+            const int grid_h = (height + cell_px - 1) / cell_px;
+            const size_t grid_cells = static_cast<size_t>(grid_w) * static_cast<size_t>(grid_h);
+            if (cudaMallocAsync(&front_dev, sizeof(uint32_t) * grid_cells, stream) != cudaSuccess) {
+                cleanup();
+                return {};
+            }
+            const int init_blocks = static_cast<int>((grid_cells + kThreadsPerBlock - 1) / kThreadsPerBlock);
+            init_u32_kernel<<<init_blocks, kThreadsPerBlock, 0, stream>>>(front_dev, grid_cells, kAnchorFrontInfBits);
+            depth_anchor_front_buffer_kernel<<<num_blocks, kThreadsPerBlock, 0, stream>>>(
+                points_xyz, num_samples, stride, w2c, fx, fy, cx, cy,
+                prior, width, height, near_plane, lo, hi,
+                front_dev, grid_w, cell_px, projection);
+            if (const cudaError_t err = cudaGetLastError(); err != cudaSuccess) {
+                LOG_ERROR("depth_anchor_front_buffer_kernel launch failed: %s", cudaGetErrorString(err));
+                cleanup();
+                return {};
+            }
+        }
+
         const auto anchor_ticket =
             ::lfs::core::cuda_record_range(stream, "training.depth.anchor_collect_pipeline");
         depth_anchor_collect_kernel<<<num_blocks, kThreadsPerBlock, 0, stream>>>(
             points_xyz, num_samples, stride, w2c, fx, fy, cx, cy,
-            prior, width, height, near_plane,
-            make_float3(aabb_lo[0], aabb_lo[1], aabb_lo[2]),
-            make_float3(aabb_hi[0], aabb_hi[1], aabb_hi[2]),
-            pairs_dev, count_dev, pair_capacity, projection);
+            prior, width, height, near_plane, lo, hi,
+            pairs_dev, count_dev, pair_capacity, projection,
+            front_dev, grid_w, cell_px);
         if (const cudaError_t err = cudaGetLastError(); err != cudaSuccess) {
             LOG_ERROR("depth_anchor_collect_kernel launch failed: %s", cudaGetErrorString(err));
-            cudaFreeAsync(pairs_dev, stream);
-            cudaFreeAsync(count_dev, stream);
+            cleanup();
             return {};
         }
 
@@ -786,14 +960,13 @@ namespace lfs::training::kernels {
             LFS_CUDA_AWAIT(anchor_ticket, cudaStreamSynchronize(stream), "training.depth.anchor_count_readback");
         } catch (const std::exception& e) {
             LOG_ERROR("depth anchor count readback failed: %s", e.what());
-            cudaFreeAsync(pairs_dev, stream);
-            cudaFreeAsync(count_dev, stream);
+            cleanup();
             return {};
         }
         pair_count = std::min(pair_count, pair_capacity);
-        if (pair_count < kMinAnchorSamples) {
-            cudaFreeAsync(pairs_dev, stream);
-            cudaFreeAsync(count_dev, stream);
+        const int min_required = std::max(1, options.min_samples);
+        if (pair_count < min_required) {
+            cleanup();
             return {};
         }
 
@@ -806,12 +979,10 @@ namespace lfs::training::kernels {
             LFS_CUDA_AWAIT(pairs_ticket, cudaStreamSynchronize(stream), "training.depth.anchor_pairs_readback");
         } catch (const std::exception& e) {
             LOG_ERROR("depth anchor pairs readback failed: %s", e.what());
-            cudaFreeAsync(pairs_dev, stream);
-            cudaFreeAsync(count_dev, stream);
+            cleanup();
             return {};
         }
-        cudaFreeAsync(pairs_dev, stream);
-        cudaFreeAsync(count_dev, stream);
+        cleanup();
         return pairs;
     }
 
@@ -919,7 +1090,7 @@ namespace lfs::training::kernels {
     }
 
     namespace {
-        template <bool Weighted, typename Depth>
+        template <bool Weighted, bool HasConfidence, typename Depth>
         void launch_depth_loss_impl(
             const Depth rendered_depth_accum,
             const float* rendered_alpha_accum,
@@ -935,52 +1106,73 @@ namespace lfs::training::kernels {
             const float prior_quantization_step,
             const DepthAnchor* anchor,
             const float* pixel_weight,
+            const float* confidence,
+            const bool wrap_horizontal,
             const cudaStream_t stream) {
             const size_t num_pixels = static_cast<size_t>(width) * height;
             const int num_blocks = static_cast<int>(depth_loss_block_count(num_pixels));
             float* finals = partial_sums;
             double* block_partials = reinterpret_cast<double*>(partial_sums + slots::kSlotCount);
             const bool use_anchor = anchor != nullptr && anchor->valid;
+            const int model = use_anchor ? anchor->model : 0;
+            const float scale = use_anchor ? anchor->scale : 0.0f;
+            const float shift = use_anchor ? anchor->shift : 0.0f;
+            const float floor_f = use_anchor ? anchor->floor : 0.0f;
+            const bool metric = use_anchor && anchor->metric;
+            const float q_step = fmaxf(prior_quantization_step, 0.0f);
+            const float half_step = 0.5f * q_step * fabsf(scale);
 
-            depth_loss_stats_primary_kernel<Weighted><<<num_blocks, kThreadsPerBlock, 0, stream>>>(
+            depth_loss_stats_primary_kernel<Weighted, HasConfidence><<<num_blocks, kThreadsPerBlock, 0, stream>>>(
                 rendered_depth_accum,
                 rendered_alpha_accum,
                 target_depth,
                 pixel_weight,
+                confidence,
                 block_partials,
                 num_pixels,
-                num_blocks);
+                num_blocks,
+                use_anchor,
+                model,
+                scale,
+                shift,
+                floor_f,
+                half_step,
+                metric);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.depth.stats_primary");
             depth_loss_finalize_primary_kernel<<<1, kThreadsPerBlock, 0, stream>>>(
                 block_partials,
                 finals,
-                num_blocks);
+                num_blocks,
+                use_anchor,
+                model,
+                scale,
+                shift,
+                floor_f);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.depth.finalize_primary");
-            depth_loss_stats_inverse_kernel<Weighted><<<num_blocks, kThreadsPerBlock, 0, stream>>>(
+            depth_loss_stats_inverse_kernel<Weighted, HasConfidence><<<num_blocks, kThreadsPerBlock, 0, stream>>>(
                 rendered_depth_accum,
                 rendered_alpha_accum,
                 target_depth,
                 pixel_weight,
+                confidence,
                 finals,
                 block_partials,
                 num_pixels,
                 num_blocks,
-                use_anchor ? anchor->floor : 0.0f);
+                half_step);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.depth.stats_inverse");
             depth_loss_finalize_alignment_kernel<<<1, kThreadsPerBlock, 0, stream>>>(
                 block_partials,
                 finals,
                 num_blocks,
-                use_anchor ? anchor->model : 0,
-                use_anchor ? anchor->scale : 0.0f,
-                use_anchor ? anchor->shift : 0.0f,
-                use_anchor ? anchor->floor : 0.0f);
+                metric);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.depth.finalize_alignment");
-            depth_loss_grad_kernel<Weighted><<<num_blocks, kThreadsPerBlock, 0, stream>>>(
+            depth_loss_grad_kernel<Weighted, HasConfidence><<<num_blocks, kThreadsPerBlock, 0, stream>>>(
                 rendered_depth_accum,
                 rendered_alpha_accum,
                 target_depth,
                 pixel_weight,
+                confidence,
                 grad_depth,
                 grad_alpha,
                 finals,
@@ -989,8 +1181,9 @@ namespace lfs::training::kernels {
                 height,
                 weight,
                 gradient_term_weight,
-                fmaxf(prior_quantization_step, 0.0f),
-                num_blocks);
+                q_step,
+                num_blocks,
+                wrap_horizontal);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.depth.grad");
             depth_loss_finalize_loss_kernel<<<1, kThreadsPerBlock, 0, stream>>>(
                 block_partials,
@@ -1019,19 +1212,31 @@ namespace lfs::training::kernels {
         const DepthAnchor* anchor,
         cudaStream_t stream,
         const float* pixel_weight,
-        const DepthRayGrid* ray_grid) {
+        const DepthRayGrid* ray_grid,
+        const float* confidence,
+        const bool wrap_horizontal) {
         stream = resolve_stream(stream);
         const auto launch = [&](const auto depth) {
-            if (pixel_weight) {
-                launch_depth_loss_impl<true>(
+            if (pixel_weight && confidence) {
+                launch_depth_loss_impl<true, true>(
                     depth, rendered_alpha_accum, target_depth, grad_depth, grad_alpha, loss_out,
                     partial_sums, width, height, weight, gradient_term_weight, prior_quantization_step,
-                    anchor, pixel_weight, stream);
+                    anchor, pixel_weight, confidence, wrap_horizontal, stream);
+            } else if (pixel_weight) {
+                launch_depth_loss_impl<true, false>(
+                    depth, rendered_alpha_accum, target_depth, grad_depth, grad_alpha, loss_out,
+                    partial_sums, width, height, weight, gradient_term_weight, prior_quantization_step,
+                    anchor, pixel_weight, nullptr, wrap_horizontal, stream);
+            } else if (confidence) {
+                launch_depth_loss_impl<false, true>(
+                    depth, rendered_alpha_accum, target_depth, grad_depth, grad_alpha, loss_out,
+                    partial_sums, width, height, weight, gradient_term_weight, prior_quantization_step,
+                    anchor, nullptr, confidence, wrap_horizontal, stream);
             } else {
-                launch_depth_loss_impl<false>(
+                launch_depth_loss_impl<false, false>(
                     depth, rendered_alpha_accum, target_depth, grad_depth, grad_alpha, loss_out,
                     partial_sums, width, height, weight, gradient_term_weight, prior_quantization_step,
-                    anchor, nullptr, stream);
+                    anchor, nullptr, nullptr, wrap_horizontal, stream);
             }
         };
         if (ray_grid)

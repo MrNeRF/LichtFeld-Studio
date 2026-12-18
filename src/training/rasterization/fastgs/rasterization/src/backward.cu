@@ -166,6 +166,7 @@ bool fast_lfs::rasterization::backward(
                 depth_coherence.depth_map,
                 alpha,
                 depth_coherence.lidar_depth_map,
+                depth_coherence.lidar_los_block_mask,
                 depth_coherence.lidar_solid_depth_map,
                 depth_coherence.lidar_band_depth_map,
                 depth_coherence.valid_pixel_mask,

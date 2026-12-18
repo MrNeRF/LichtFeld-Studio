@@ -1048,6 +1048,7 @@ namespace lfs::training {
             }
             depth_coherence.weight = fused_extra_gradients.depth_coherence_reg_weight;
             depth_coherence.lidar_depth_map = fused_extra_gradients.lidar_depth_map;
+            depth_coherence.lidar_los_block_mask = fused_extra_gradients.lidar_los_block_mask;
             depth_coherence.lidar_los_weight = fused_extra_gradients.lidar_los_weight;
             depth_coherence.lidar_solid_depth_map = fused_extra_gradients.lidar_solid_depth_map;
             depth_coherence.lidar_solid_weight = fused_extra_gradients.lidar_solid_weight;

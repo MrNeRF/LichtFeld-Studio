@@ -1034,7 +1034,7 @@ namespace lfs::training {
                         fine_table, fine_payload_idx, fine_surfel_pos, fine_surfel_nrm, fine_solid,
                         fine_mask, inv_fine_voxel, fine_voxel_size, mx, my, mz);
                     const float solid_band_tol = fmaxf(0.025f, 0.50f * fine_voxel_size);
-                    if (phi_res.valid && (phi_res.on_corner || fabsf(phi_res.phi) <= solid_band_tol)) {
+                    if (phi_res.on_corner || phi_res.within(solid_band_tol)) {
                         in_fine_solid_band = true;
                     }
                 }

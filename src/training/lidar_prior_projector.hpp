@@ -89,7 +89,8 @@ namespace lfs::training {
                      int tile_x_offset = 0,
                      int tile_y_offset = 0,
                      int full_width = 0,
-                     int full_height = 0);
+                     int full_height = 0,
+                     core::Tensor* normal_confidence_out = nullptr);
 
         // Projects front-most metric LiDAR depth only ([H, W] CUDA float32; 0 = uncovered)
         // using a fast single-pass Z-buffer splat (used by multi-view free-space sweeps).
@@ -375,8 +376,9 @@ namespace lfs::training {
         core::Tensor normals_;        // [M, 3] CUDA float32 (unit length, or 0 if invalid)
         core::Tensor reflectivity_;   // Optional [M] CUDA float32 normalized in [0, 1]
         core::Tensor planarity_;      // [M]    CUDA float32 (raw [0, 1] kNN PCA planarity)
-        core::Tensor normal_weights_; // [M]    CUDA float32 ([0, 1] planarity confidence)
-        core::Tensor radii_;          // [M]    CUDA float32 (world-space surfel disk radius)
+        core::Tensor normal_weights_;  // [M]    CUDA float32 ([0, 1] planarity confidence)
+        core::Tensor surfel_oriented_; // [M]    CUDA uint8 (1 if stored viewpoint-oriented normal was valid)
+        core::Tensor radii_;           // [M]    CUDA float32 (world-space surfel disk radius)
 
         // 2-level GPU 3D LiDAR occupancy hash grid (near fine shell + mid/far coarse shell)
         // plus compacted GPU LidarSurfelField payloads indexed by occupied voxel slots.

@@ -1283,6 +1283,7 @@ namespace lfs::training {
         int last_freespace_sweep_iter_ = 0;
         core::Tensor lidar_depth_buffer_;
         core::Tensor lidar_normal_buffer_;
+        core::Tensor lidar_normal_conf_buffer_;
         core::Tensor lidar_fused_depth_buffer_;
         core::Tensor lidar_fused_depth_weight_;
         core::Tensor lidar_fused_normal_buffer_;

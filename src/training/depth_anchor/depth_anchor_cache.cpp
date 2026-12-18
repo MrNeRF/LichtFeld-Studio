@@ -28,7 +28,7 @@
 namespace lfs::training {
     namespace {
 
-        constexpr int kSchemaVersion = 3;
+        constexpr int kSchemaVersion = 4;
 
         void hash_bytes(std::uint64_t& hash, const void* data, const std::size_t size) {
             const auto* bytes = static_cast<const unsigned char*>(data);
@@ -292,44 +292,56 @@ namespace lfs::training {
             const float sx = static_cast<float>(prior_w) / static_cast<float>(cam->camera_width());
             const float sy = static_cast<float>(prior_h) / static_cast<float>(cam->camera_height());
 
-            // The camera's own SfM observations are the points it sees. Projecting the whole cloud also
-            // pairs points hidden behind the visible surface with that surface's prior value, which biased
-            // every fit toward larger depths.
+            // Prefer the camera's own SfM observations (guaranteed visible). If a camera has fewer
+            // than kDepthAnchorMinSamples observed samples (0 < n < 256), supplement with a
+            // visibility-filtered projection of the full cloud instead of dropping supervision.
             const auto& observations = cam->sfm_observations();
-            lfs::core::Tensor observed_points;
+            const cudaStream_t stream = prior.stream();
+            const auto proj = depth_camera_projection(*cam);
+            const auto collect_from = [&](const lfs::core::Tensor& pts, const size_t count,
+                                          const kernels::DepthAnchorCollectOptions opts) {
+                pts.sync_to_stream(stream);
+                return lfs::training::kernels::collect_depth_anchor_samples(
+                    pts.ptr<float>(),
+                    count,
+                    cam->world_view_transform_ptr(),
+                    cam->focal_x() * sx,
+                    cam->focal_y() * sy,
+                    cam->center_x() * sx,
+                    cam->center_y() * sy,
+                    prior.ptr<float>(),
+                    prior_w,
+                    prior_h,
+                    0.01f,
+                    aabb_lo,
+                    aabb_hi,
+                    stream,
+                    proj,
+                    opts);
+            };
+
+            std::vector<float2> samples;
             if (!observations.empty()) {
                 std::vector<float> xyz;
                 xyz.reserve(observations.size() * 3);
                 for (const auto& observation : observations) {
                     xyz.insert(xyz.end(), {observation.x, observation.y, observation.z});
                 }
-                observed_points = lfs::core::Tensor::from_vector(
+                const auto observed_points = lfs::core::Tensor::from_vector(
                     xyz, lfs::core::TensorShape({observations.size(), std::size_t{3}}), lfs::core::Device::CUDA);
+                samples = collect_from(
+                    observed_points, observations.size(),
+                    {.visibility = false, .min_samples = 1});
             }
-            const bool use_observations = observed_points.is_valid();
-
-            // The prior's lazy ops materialize on their own stream; the collect
-            // kernel reads raw pointers, so settle the device first (startup only).
-            prior.ptr<float>();
-            cudaDeviceSynchronize();
-
-            auto samples = lfs::training::kernels::collect_depth_anchor_samples(
-                use_observations ? observed_points.ptr<float>() : means.ptr<float>(),
-                use_observations ? observations.size() : num_points,
-                cam->world_view_transform_ptr(),
-                cam->focal_x() * sx,
-                cam->focal_y() * sy,
-                cam->center_x() * sx,
-                cam->center_y() * sy,
-                prior.ptr<float>(),
-                prior_w,
-                prior_h,
-                0.01f,
-                aabb_lo,
-                aabb_hi, nullptr, depth_camera_projection(*cam));
+            if (samples.size() < static_cast<size_t>(kernels::kDepthAnchorMinSamples)) {
+                auto cloud_samples = collect_from(
+                    means, num_points,
+                    {.visibility = true, .min_samples = 1});
+                samples.insert(samples.end(), cloud_samples.begin(), cloud_samples.end());
+            }
             cam->release_depth_cache();
 
-            if (samples.empty()) {
+            if (samples.size() < static_cast<size_t>(kernels::kDepthAnchorMinSamples)) {
                 continue;
             }
             {
@@ -366,9 +378,13 @@ namespace lfs::training {
     DepthAnchorFingerprint computeAnchorFingerprint(
         std::uint64_t hash,
         const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+        const int resize_factor,
+        const int max_width,
         const DepthAnchorProgress& progress) {
         DepthAnchorFingerprint fingerprint;
         fingerprint.version = kSchemaVersion;
+        hash_scalar(hash, resize_factor);
+        hash_scalar(hash, max_width);
 
         std::vector<const lfs::core::Camera*> depth_cameras;
         depth_cameras.reserve(cameras.size());
@@ -403,6 +419,23 @@ namespace lfs::training {
                 const auto& params = cam->undistort_params();
                 for (const float v : params.view_rotation)
                     hash_scalar(hash, v);
+            }
+            if (cam->is_undistort_prepared()) {
+                const auto orig = photograph_projection(*cam);
+                hash_scalar(hash, orig.model);
+                for (const float v : orig.radial)
+                    hash_scalar(hash, v);
+                for (const float v : orig.tangential)
+                    hash_scalar(hash, v);
+                for (const float v : orig.thin_prism)
+                    hash_scalar(hash, v);
+                const auto& up = cam->undistort_params();
+                hash_scalar(hash, up.dst_fx);
+                hash_scalar(hash, up.dst_fy);
+                hash_scalar(hash, up.dst_cx);
+                hash_scalar(hash, up.dst_cy);
+                hash_scalar(hash, up.dst_width);
+                hash_scalar(hash, up.dst_height);
             }
             for (float v : projection.radial)
                 hash_scalar(hash, v);

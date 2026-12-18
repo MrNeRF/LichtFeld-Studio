@@ -431,6 +431,9 @@ namespace lfs::training {
             raw_views.reserve(probe_cams.size());
             for (size_t idx = 0; idx < probe_cams.size(); ++idx) {
                 auto samples = probe_futures[idx].get();
+                std::erase_if(samples, [](const auto& s) {
+                    return lfs::core::is_neutral_normal_prior(s.r, s.g, s.b);
+                });
                 if (samples.empty()) {
                     continue;
                 }
@@ -3413,7 +3416,8 @@ namespace lfs::training {
         const lfs::core::param::OptimizationParameters& step_params,
         const int iter,
         const bool readback_count) {
-        if (!lidar_priors_active_ || !lidar_prior_projector_ || !strategy_) {
+        if (!lidar_priors_active_ || !lidar_prior_projector_ || !strategy_ ||
+            step_params.geometry_frozen()) {
             return 0;
         }
         auto& model = strategy_->get_model();
@@ -4194,10 +4198,12 @@ namespace lfs::training {
                 nvtxRangePush("depth_anchors/fingerprint");
                 const FitRange fingerprint_range;
                 const auto start = std::chrono::steady_clock::now();
-                fingerprint = computeAnchorFingerprint(*seed, cameras, [](std::size_t file, std::size_t total) {
-                    if (file == 1 || file == total || file % 256 == 0)
-                        LOG_INFO("Depth anchors: checking depth file {}/{}", file, total);
-                });
+                fingerprint = computeAnchorFingerprint(
+                    *seed, cameras, params_.dataset.resize_factor, params_.dataset.max_width,
+                    [](std::size_t file, std::size_t total) {
+                        if (file == 1 || file == total || file % 256 == 0)
+                            LOG_INFO("Depth anchors: checking depth file {}/{}", file, total);
+                    });
                 fingerprint_ms += phase_ms(start);
             }
             nvtxRangePush("depth_anchors/read_sidecar");
@@ -4279,25 +4285,37 @@ namespace lfs::training {
                  fingerprint_ms, cached ? "sidecar load" : "recompute", source_ms);
 
         nvtxRangePush("depth_anchors/resolve");
+        // Vote model type and scale sign once per source photograph (not once per split view UID)
+        // so a 6-face panorama or 5-view fisheye photograph has the same vote weight as a pinhole.
+        struct PhotoAnchorGroup {
+            lfs::training::kernels::DepthAnchor anchor;
+            std::vector<int> view_uids;
+        };
+        std::vector<PhotoAnchorGroup> photo_groups;
+        photo_groups.reserve(photographs.size());
         size_t processed = 0;
         for (const auto& [photograph, drawn] : photographs) {
             const auto it = raw.find(depthAnchorCameraKey(*photograph));
+            std::vector<int> uids;
             for (const auto& cam : drawn) {
                 if (!cam || !cam->has_depth()) {
                     continue;
                 }
                 ++processed;
                 if (it != raw.end()) {
-                    depth_anchors_[cam->uid()] = it->second;
+                    uids.push_back(cam->uid());
                 }
+            }
+            if (!uids.empty()) {
+                photo_groups.push_back(PhotoAnchorGroup{it->second, std::move(uids)});
             }
         }
 
         DepthAnchorCandidateStats disparity_stats;
         DepthAnchorCandidateStats depth_stats;
-        for (const auto& entry : depth_anchors_) {
-            disparity_stats.add(entry.second.disparity);
-            depth_stats.add(entry.second.depth);
+        for (const auto& group : photo_groups) {
+            disparity_stats.add(group.anchor.disparity);
+            depth_stats.add(group.anchor.depth);
         }
         if (configured_depth_prior == lfs::training::kernels::DepthPriorType::Auto) {
             if (disparity_stats.count > 0 || depth_stats.count > 0) {
@@ -4306,7 +4324,7 @@ namespace lfs::training {
                         ? lfs::training::kernels::DepthPriorType::Disparity
                         : lfs::training::kernels::DepthPriorType::Depth;
                 LOG_INFO("Depth anchors: auto resolved dataset prior as {} "
-                         "(disparity: {} candidates, mean |corr| {:.3f}; depth: {} candidates, mean |corr| {:.3f})",
+                         "(disparity: {} photographs, mean |corr| {:.3f}; depth: {} photographs, mean |corr| {:.3f})",
                          depth_prior_name(resolved_depth_prior_),
                          disparity_stats.count, disparity_stats.mean_abs_corr(),
                          depth_stats.count, depth_stats.mean_abs_corr());
@@ -4320,8 +4338,8 @@ namespace lfs::training {
         if (resolved_depth_prior_ != lfs::training::kernels::DepthPriorType::Auto) {
             size_t positive = 0;
             size_t negative = 0;
-            for (const auto& entry : depth_anchors_) {
-                const auto* candidate = depth_anchor_candidate_for_prior(entry.second, resolved_depth_prior_);
+            for (const auto& group : photo_groups) {
+                const auto* candidate = depth_anchor_candidate_for_prior(group.anchor, resolved_depth_prior_);
                 if (candidate == nullptr || !candidate->valid) {
                     continue;
                 }
@@ -4330,21 +4348,20 @@ namespace lfs::training {
             const bool filter_sign = positive != negative && (positive + negative) > 0;
             const bool keep_positive = positive > negative;
 
-            for (auto it = depth_anchors_.begin(); it != depth_anchors_.end();) {
-                auto& anchor = it->second;
-                const auto* candidate = depth_anchor_candidate_for_prior(anchor, resolved_depth_prior_);
+            for (auto& group : photo_groups) {
+                const auto* candidate = depth_anchor_candidate_for_prior(group.anchor, resolved_depth_prior_);
                 if (candidate == nullptr || !candidate->valid) {
-                    it = depth_anchors_.erase(it);
-                    ++dropped_unusable;
+                    dropped_unusable += group.view_uids.size();
                     continue;
                 }
                 if (filter_sign && ((candidate->scale > 0.0f) != keep_positive)) {
-                    it = depth_anchors_.erase(it);
-                    ++dropped_sign;
+                    dropped_sign += group.view_uids.size();
                     continue;
                 }
-                select_depth_anchor_candidate(anchor, resolved_depth_prior_, *candidate);
-                ++it;
+                select_depth_anchor_candidate(group.anchor, resolved_depth_prior_, *candidate);
+                for (const int uid : group.view_uids) {
+                    depth_anchors_[uid] = group.anchor;
+                }
             }
             if (dropped_unusable > 0 || dropped_sign > 0) {
                 LOG_INFO("Depth anchors: dropped {} anchors without a {} fit and {} sign-inconsistent fits",
@@ -9274,9 +9291,9 @@ namespace lfs::training {
                                         *cam, cam->image_width(), cam->image_height(), skybox.up_axis(),
                                         lidar_fg_mask_, lidar_fg_bwd_mask_, lidar_behind_porous_mask_,
                                         lidar_solid_depth_buffer_, training_stream_, 0, 0, gt_image)) {
-                                    LidarPriorProjector::build_foreground_seal_mask(
-                                        lidar_solid_depth_buffer_, lidar_fg_mask_, lidar_fg_bwd_mask_,
-                                        lidar_solid_only_mask_, lidar_seal_depth_buffer_, training_stream_);
+                                    // Refine sky backward mask BEFORE build_foreground_seal_mask so
+                                    // open-sky -2.0f sentinels strictly require a 5x5 window of final
+                                    // open-sky (bwd == 0) pixels and never carve distant buildings.
                                     if (pipelined_depth_.is_valid() && pipelined_depth_.numel() > 0 &&
                                         lidar_fg_bwd_mask_.is_valid() && lidar_fg_bwd_mask_.numel() > 0) {
                                         lfs::core::Tensor mono_sky_depth = pipelined_depth_;
@@ -9305,6 +9322,9 @@ namespace lfs::training {
                                                 mono_sky_depth, lidar_fg_bwd_mask_, /*erode_radius=*/2, training_stream_);
                                         }
                                     }
+                                    LidarPriorProjector::build_foreground_seal_mask(
+                                        lidar_solid_depth_buffer_, lidar_fg_mask_, lidar_fg_bwd_mask_,
+                                        lidar_solid_only_mask_, lidar_seal_depth_buffer_, training_stream_);
                                     if (const auto ignore_mask = load_ignore_mask_for_sky(); ignore_mask.is_valid()) {
                                         LidarPriorProjector::apply_ignore_mask_to_sky_and_seal_maps(
                                             ignore_mask, /*segment_and_ignore=*/false,
@@ -9576,7 +9596,8 @@ namespace lfs::training {
                         if (step_params.use_lidar_priors) {
                             sanitize_model_live_rotations(model, training_stream_);
                         }
-                        if (lidar_priors_active_ && lidar_prior_projector_ && refining && iter >= 200) {
+                        if (lidar_priors_active_ && lidar_prior_projector_ && refining && iter >= 200 &&
+                            !step_params.geometry_frozen()) {
                             const int total_iters = get_total_iterations();
                             const int stop_refine_iter = static_cast<int>(step_params.stop_refine);
                             const int start_refine_iter = static_cast<int>(step_params.start_refine);
@@ -10708,7 +10729,8 @@ namespace lfs::training {
                             ((iter >= 2400 && iter <= 2580) || (iter >= 4400 && iter <= 4580) ||
                              (iter >= 6900 && iter <= 7080) || (iter >= 9900 && iter <= 10080)) &&
                             (iter % (lidar_solid_labels_valid ? 12 : 8) == 0);
-                        if (in_void_seed_window && pending_void_log_scales_.size() < 512 && !in_popspa &&
+                        if (in_void_seed_window && !step_params.geometry_frozen() &&
+                            pending_void_log_scales_.size() < 512 && !in_popspa &&
                             !in_sparsification && fast_ctx.has_value() && fast_ctx->tile_x_offset == 0 &&
                             fast_ctx->tile_y_offset == 0 &&
                             (cam->is_undistort_prepared() ||
@@ -11178,7 +11200,8 @@ namespace lfs::training {
                             const int ty = fast_ctx ? fast_ctx->tile_y_offset : gsplat_ctx->render_tile_y_offset;
                             lidar_priors_projected = lidar_prior_projector_->project(
                                 *cam, proj_w, proj_h, lidar_depth_buffer_, lidar_normal_buffer_,
-                                proj_stream, tx, ty, cam->image_width(), cam->image_height());
+                                proj_stream, tx, ty, cam->image_width(), cam->image_height(),
+                                &lidar_normal_conf_buffer_);
                             if (lidar_priors_projected && step_params.lidar_solid_field &&
                                 lidar_prior_projector_->has_solid_field() &&
                                 skybox_ && !skybox_->is_closed_black() && skybox_->values().is_valid() &&
@@ -11197,16 +11220,21 @@ namespace lfs::training {
                                 cam->camera_model_type() == lfs::core::CameraModelType::PINHOLE) {
                                 const float los_view_weight = temporal_fastgs ? view_weight : 1.0f;
                                 bool set_lidar_ray_grid = false;
+                                const bool los_using_solid_depth =
+                                    lidar_solid_labels_valid && lidar_solid_depth_buffer_.is_valid() &&
+                                    lidar_solid_depth_buffer_.numel() == output.depth.numel();
                                 const auto& los_depth_buf =
-                                    (lidar_solid_labels_valid && lidar_solid_depth_buffer_.is_valid() &&
-                                     lidar_solid_depth_buffer_.numel() == output.depth.numel())
-                                        ? lidar_solid_depth_buffer_
-                                        : lidar_depth_buffer_;
+                                    los_using_solid_depth ? lidar_solid_depth_buffer_ : lidar_depth_buffer_;
                                 if (lidar_priors_projected &&
                                     fused_extra_gradients.depth_coherence_reg_weight > 0.0f &&
                                     los_depth_buf.is_valid() && output.depth.is_valid() &&
                                     los_depth_buf.numel() == output.depth.numel()) {
                                     fused_extra_gradients.lidar_depth_map = los_depth_buf.ptr<float>();
+                                    if (los_using_solid_depth && lidar_behind_porous_mask_.is_valid() &&
+                                        lidar_behind_porous_mask_.numel() == output.depth.numel()) {
+                                        fused_extra_gradients.lidar_los_block_mask =
+                                            lidar_behind_porous_mask_.ptr<uint8_t>();
+                                    }
                                     // Step-averaged 0.10 on stride-4 SOLID-only zconc steps -> 0.40 on active steps
                                     // (never X-ray carving porous bushes, trees, or grazing grass).
                                     fused_extra_gradients.lidar_los_weight = 0.40f * los_view_weight;
@@ -11677,6 +11705,7 @@ namespace lfs::training {
                                         metric_anchor.floor = lidar_prior_projector_
                                                                   ? lidar_prior_projector_->median_depth_floor()
                                                                   : 0.25f;
+                                        metric_anchor.metric = true;
                                         depth_anchor = &metric_anchor;
                                     } else if (alignment == DepthTargetAlignment::FittedAnchor &&
                                                depth_anchor_fit_attempted_) {
@@ -11694,8 +11723,9 @@ namespace lfs::training {
                                         // without parallax blur while still suppressing >2cm floaters cleanly.
                                         const float depth_prior_qstep =
                                             depth_from_lidar ? 0.04f : cam->depth_prior_quantization_step();
-                                        const float* depth_pixel_weight =
+                                        const float* const depth_pixel_weight =
                                             normal_weight_ptr_on_stream(depth_stream);
+                                        const float* depth_confidence = nullptr;
                                         const int x0 = fast_ctx ? fast_ctx->tile_x_offset : gsplat_ctx->render_tile_x_offset;
                                         const int y0 = fast_ctx ? fast_ctx->tile_y_offset : gsplat_ctx->render_tile_y_offset;
                                         if (depth_from_lidar) {
@@ -11747,16 +11777,19 @@ namespace lfs::training {
                                                         lidar_fused_depth_buffer_, lidar_fused_depth_weight_,
                                                         fusion_cfg, depth_stream);
                                                     target_depth = lidar_fused_depth_buffer_;
-                                                    depth_pixel_weight = lidar_fused_depth_weight_.ptr<float>();
+                                                    depth_confidence = lidar_fused_depth_weight_.ptr<float>();
                                                 }
                                             }
                                         }
                                         lfs::core::pin_operands({&rendered_depth, &rendered_alpha, &target_depth});
-                                        if (lidar_fused_depth_weight_.is_valid() &&
-                                            depth_pixel_weight == lidar_fused_depth_weight_.ptr<float>()) {
+                                        if (depth_confidence != nullptr && lidar_fused_depth_weight_.is_valid()) {
                                             lfs::core::pin_operands({&lidar_fused_depth_weight_});
                                         }
                                         const auto ray_grid = depth_prior_ray_grid(*cam, x0, y0);
+                                        const bool depth_wrap_x =
+                                            gsplat_ctx &&
+                                            gsplat_ctx->camera_model == ::CameraModelType::EQUIRECTANGULAR &&
+                                            x0 == 0 && depth_width == cam->image_width();
                                         lfs::training::kernels::launch_depth_loss(
                                             rendered_depth.ptr<float>(),
                                             rendered_alpha.ptr<float>(),
@@ -11773,7 +11806,9 @@ namespace lfs::training {
                                             depth_anchor,
                                             depth_stream,
                                             depth_pixel_weight,
-                                            ray_grid ? &*ray_grid : nullptr);
+                                            ray_grid ? &*ray_grid : nullptr,
+                                            depth_confidence,
+                                            depth_wrap_x);
 
                                         tile_loss = tile_loss + depth_loss_scalar_;
                                         // Rendered against an external depth target, the loss changes along the
@@ -11892,8 +11927,13 @@ namespace lfs::training {
                                     }
                                     normal_loss_partials_.set_stream(normal_stream);
 
-                                    const float* normal_pixel_weight =
+                                    const float* const normal_pixel_weight =
                                         normal_weight_ptr_on_stream(normal_stream);
+                                    const float* normal_confidence =
+                                        (normal_from_lidar && lidar_normal_conf_buffer_.is_valid() &&
+                                         lidar_normal_conf_buffer_.numel() == num_normal_pixels)
+                                            ? lidar_normal_conf_buffer_.ptr<float>()
+                                            : nullptr;
                                     if (normal_from_lidar && normal_prior_usable_ &&
                                         pipelined_normal_.is_valid() && pipelined_normal_.numel() > 0) {
                                         const int n_tx = fast_ctx ? fast_ctx->tile_x_offset : gsplat_ctx->render_tile_x_offset;
@@ -11949,9 +11989,9 @@ namespace lfs::training {
                                                         target_normal, mn, mono_depth_tile,
                                                         normal_pixel_weight,
                                                         lidar_fused_normal_buffer_, lidar_fused_normal_weight_,
-                                                        n_cfg, normal_stream);
+                                                        n_cfg, normal_stream, normal_confidence);
                                                     target_normal = lidar_fused_normal_buffer_;
-                                                    normal_pixel_weight = lidar_fused_normal_weight_.ptr<float>();
+                                                    normal_confidence = lidar_fused_normal_weight_.ptr<float>();
                                                 }
                                             }
                                         }
@@ -11971,9 +12011,14 @@ namespace lfs::training {
                                                0.5f * (1.0f + std::cos(3.14159265f * progress));
                                     }();
                                     lfs::core::pin_operands({&rendered_normal, &rendered_alpha, &target_normal});
-                                    if (lidar_fused_normal_weight_.is_valid() &&
-                                        normal_pixel_weight == lidar_fused_normal_weight_.ptr<float>()) {
-                                        lfs::core::pin_operands({&lidar_fused_normal_weight_});
+                                    if (normal_confidence != nullptr) {
+                                        if (lidar_fused_normal_weight_.is_valid() &&
+                                            normal_confidence == lidar_fused_normal_weight_.ptr<float>()) {
+                                            lfs::core::pin_operands({&lidar_fused_normal_weight_});
+                                        } else if (lidar_normal_conf_buffer_.is_valid() &&
+                                                   normal_confidence == lidar_normal_conf_buffer_.ptr<float>()) {
+                                            lfs::core::pin_operands({&lidar_normal_conf_buffer_});
+                                        }
                                     }
                                     lfs::training::kernels::launch_normal_loss(
                                         rendered_normal.ptr<float>(),
@@ -11986,7 +12031,8 @@ namespace lfs::training {
                                         render_h,
                                         normal_weight_now,
                                         normal_stream,
-                                        normal_pixel_weight);
+                                        normal_pixel_weight,
+                                        normal_confidence);
 
                                     if (output.depth.is_valid() &&
                                         output.depth.numel() > 0 &&
@@ -12031,6 +12077,10 @@ namespace lfs::training {
                                                                         : gsplat_ctx->render_tile_y_offset;
                                             const float cx = cx_full - static_cast<float>(tile_x);
                                             const float cy = cy_full - static_cast<float>(tile_y);
+                                            const bool normal_wrap_x =
+                                                gsplat_ctx &&
+                                                gsplat_ctx->camera_model == ::CameraModelType::EQUIRECTANGULAR &&
+                                                tile_x == 0 && render_w == cam->image_width();
 
                                             lfs::core::pin_operands({&target_normal, &rendered_depth, &rendered_alpha});
                                             lfs::training::kernels::launch_normal_prior_depth_loss(
@@ -12051,7 +12101,8 @@ namespace lfs::training {
                                                 normal_stream,
                                                 normal_pixel_weight,
                                                 gsplat_ctx ? gsplat_ctx->camera_rays.ptr<float>() : nullptr,
-                                                gsplat_ctx && gsplat_ctx->camera_model == ::CameraModelType::EQUIRECTANGULAR);
+                                                normal_wrap_x,
+                                                normal_confidence);
                                             tile_loss = tile_loss + normal_prior_depth_scalar_;
                                             if (normal_weight_now > 0.0f)
                                                 strategy_->get_optimizer().skip_ray_depth_step();
@@ -12153,6 +12204,10 @@ namespace lfs::training {
                                     {&rendered_normal, &rendered_depth, &rendered_alpha, &tile_grad_normal});
                                 const float* const consistency_pixel_weight =
                                     normal_weight_ptr_on_stream(consistency_stream);
+                                const bool consistency_wrap_x =
+                                    gsplat_ctx &&
+                                    gsplat_ctx->camera_model == ::CameraModelType::EQUIRECTANGULAR &&
+                                    tile_x == 0 && render_w == cam->image_width();
                                 lfs::training::kernels::launch_normal_consistency_loss(
                                     rendered_normal.ptr<float>(),
                                     rendered_depth.ptr<float>(),
@@ -12172,7 +12227,7 @@ namespace lfs::training {
                                     consistency_stream,
                                     consistency_pixel_weight,
                                     gsplat_ctx ? gsplat_ctx->camera_rays.ptr<float>() : nullptr,
-                                    gsplat_ctx && gsplat_ctx->camera_model == ::CameraModelType::EQUIRECTANGULAR);
+                                    consistency_wrap_x);
 
                                 tile_loss = tile_loss + normal_consistency_scalar_;
                             }
@@ -13031,7 +13086,8 @@ namespace lfs::training {
                             current_phase = StepPhase::RefinementCommit;
                             ++mutation_epoch_;
                             persistent_commit = true;
-                            if (lidar_priors_active_ && lidar_prior_projector_ && refining && iter >= 200) {
+                            if (lidar_priors_active_ && lidar_prior_projector_ && refining && iter >= 200 &&
+                            !step_params.geometry_frozen()) {
                                 (void)enforce_lidar_support_shell(step_params, iter, /*readback_count=*/false);
                             }
                             post_backward_or_undo(iter, r_output, refine_undone);
@@ -13045,7 +13101,8 @@ namespace lfs::training {
                                 training_stream_,
                                 planarity_gated_flatness ? &lidar_prior_projector_->flat_class_mask() : nullptr,
                                 planarity_gated_flatness);
-                            if (lidar_priors_active_ && lidar_prior_projector_ && refining && iter >= 200) {
+                            if (lidar_priors_active_ && lidar_prior_projector_ && refining && iter >= 200 &&
+                            !step_params.geometry_frozen()) {
                                 (void)enforce_lidar_support_shell(step_params, iter, /*readback_count=*/false);
                             }
                             enforce_model_elongation(

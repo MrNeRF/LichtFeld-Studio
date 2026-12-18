@@ -308,7 +308,8 @@ namespace gsplat_lfs {
         float extend = 3.33f;
         if (opacities != nullptr) {
             float opacity = activated_opacity(opacities[gid]);
-            opacity *= compensation;
+            if (dilations != nullptr)
+                opacity *= compensation;
             if (opacity < ALPHA_THRESHOLD) {
                 radii[idx * 2] = 0;
                 radii[idx * 2 + 1] = 0;

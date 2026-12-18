@@ -87,12 +87,23 @@ namespace lfs::training {
     [[nodiscard]] DepthAnchorFingerprint computeAnchorFingerprint(
         std::uint64_t seed_fingerprint,
         const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+        int resize_factor,
+        int max_width,
         const DepthAnchorProgress& progress = {});
 
     [[nodiscard]] inline DepthAnchorFingerprint computeAnchorFingerprint(
+        const std::uint64_t seed_fingerprint,
+        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+        const DepthAnchorProgress& progress = {}) {
+        return computeAnchorFingerprint(seed_fingerprint, cameras, -1, 0, progress);
+    }
+
+    [[nodiscard]] inline DepthAnchorFingerprint computeAnchorFingerprint(
         const lfs::core::Tensor& means,
-        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras) {
-        return computeAnchorFingerprint(computeAnchorSeedFingerprint(means), cameras);
+        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+        const int resize_factor = -1,
+        const int max_width = 0) {
+        return computeAnchorFingerprint(computeAnchorSeedFingerprint(means), cameras, resize_factor, max_width);
     }
 
     // Sidecar lives next to the depth priors it aligns: derived from the shared

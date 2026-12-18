@@ -792,6 +792,84 @@ namespace lfs::core {
             NORMAL
         };
 
+        __device__ __forceinline__ bool valid_normal_vec(const float nx, const float ny, const float nz) {
+            return isfinite(nx) && isfinite(ny) && isfinite(nz) &&
+                   (nx * nx + ny * ny + nz * nz) >= 0.25f;
+        }
+
+        __device__ __forceinline__ bool sample_valid_normal(
+            const float* __restrict__ src,
+            const int width, const int height, const int input_plane,
+            const float sx, const float sy, const bool panorama, float out[3]) {
+            const float* __restrict__ p0 = src;
+            const float* __restrict__ p1 = src + input_plane;
+            const float* __restrict__ p2 = src + 2 * input_plane;
+            const auto fetch = [&](const int x, const int y, const bool half, float& nx, float& ny, float& nz) {
+                const int idx = y * width + x;
+                if (half) {
+                    const int idx2 = y * width + (x + 1) % width;
+                    nx = 0.5f * (__ldg(p0 + idx) + __ldg(p0 + idx2));
+                    ny = 0.5f * (__ldg(p1 + idx) + __ldg(p1 + idx2));
+                    nz = 0.5f * (__ldg(p2 + idx) + __ldg(p2 + idx2));
+                } else {
+                    nx = __ldg(p0 + idx);
+                    ny = __ldg(p1 + idx);
+                    nz = __ldg(p2 + idx);
+                }
+            };
+
+            // Nearest texel must be valid (mirrors resize_prior_kernel to prevent neutral-sky bleed).
+            int nx_i = static_cast<int>(floorf(sx + 0.5f));
+            int ny_i = static_cast<int>(floorf(sy + 0.5f));
+            bool nhalf = false;
+            if (!remap_tap(nx_i, ny_i, nhalf, width, height, panorama))
+                return false;
+            float near_x = 0.0f, near_y = 0.0f, near_z = 0.0f;
+            fetch(nx_i, ny_i, nhalf, near_x, near_y, near_z);
+            if (!valid_normal_vec(near_x, near_y, near_z))
+                return false;
+
+            const int x0 = static_cast<int>(floorf(sx));
+            const int y0 = static_cast<int>(floorf(sy));
+            const float fx = sx - static_cast<float>(x0);
+            const float fy = sy - static_cast<float>(y0);
+            float acc_x = 0.0f, acc_y = 0.0f, acc_z = 0.0f;
+            float weight_sum = 0.0f;
+            for (int dy = 0; dy < 2; ++dy) {
+                const float wy = dy == 0 ? 1.0f - fy : fy;
+                for (int dx = 0; dx < 2; ++dx) {
+                    int x = x0 + dx;
+                    int y = y0 + dy;
+                    bool half = false;
+                    if (!remap_tap(x, y, half, width, height, panorama))
+                        continue;
+                    float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+                    fetch(x, y, half, vx, vy, vz);
+                    if (!valid_normal_vec(vx, vy, vz))
+                        continue;
+                    const float w = (dx == 0 ? 1.0f - fx : fx) * wy;
+                    acc_x += vx * w;
+                    acc_y += vy * w;
+                    acc_z += vz * w;
+                    weight_sum += w;
+                }
+            }
+            if (weight_sum <= 1.0e-8f)
+                return false;
+            const float inv_w = 1.0f / weight_sum;
+            const float bx = acc_x * inv_w;
+            const float by = acc_y * inv_w;
+            const float bz = acc_z * inv_w;
+            const float norm_sq = bx * bx + by * by + bz * bz;
+            if (!isfinite(norm_sq) || norm_sq < 0.25f)
+                return false;
+            const float inv_n = rsqrtf(norm_sq);
+            out[0] = bx * inv_n;
+            out[1] = by * inv_n;
+            out[2] = bz * inv_n;
+            return true;
+        }
+
         __device__ __forceinline__ void accumulate_bilinear_multichannel(
             const float* __restrict__ src,
             const int width, const int height, const int input_plane,
@@ -871,6 +949,16 @@ namespace lfs::core {
                             result[0] += sample;
                             valid_samples += 1.0f;
                         }
+                    } else if (mode == AreaFilterMode::NORMAL) {
+                        float sample_n[3];
+                        if (sample_valid_normal(
+                                src, params.src_width, params.src_height, input_plane,
+                                source.x, source.y, panorama, sample_n)) {
+                            result[0] += sample_n[0];
+                            result[1] += sample_n[1];
+                            result[2] += sample_n[2];
+                            valid_samples += 1.0f;
+                        }
                     } else {
                         accumulate_bilinear_multichannel(
                             src, params.src_width, params.src_height, input_plane,
@@ -882,7 +970,9 @@ namespace lfs::core {
 
             const int output_index = oy * params.dst_width + ox;
             const int output_plane = params.dst_width * params.dst_height;
-            if (valid_samples <= 0.0f) {
+            if (valid_samples <= 0.0f ||
+                (mode == AreaFilterMode::NORMAL &&
+                 2.0f * valid_samples < static_cast<float>(qx_count * qy_count))) {
                 for (int channel = 0; channel < channels; ++channel)
                     dst[channel * output_plane + output_index] = 0.0f;
                 return;
@@ -890,12 +980,13 @@ namespace lfs::core {
             for (int channel = 0; channel < channels; ++channel)
                 result[channel] /= valid_samples;
             if (mode == AreaFilterMode::NORMAL) {
-                const float norm = sqrtf(result[0] * result[0] + result[1] * result[1] +
-                                         result[2] * result[2]);
-                if (norm > 1.0e-8f && isfinite(norm)) {
-                    result[0] /= norm;
-                    result[1] /= norm;
-                    result[2] /= norm;
+                const float norm_sq = result[0] * result[0] + result[1] * result[1] +
+                                      result[2] * result[2];
+                if (norm_sq >= 0.25f && isfinite(norm_sq)) {
+                    const float inv_norm = rsqrtf(norm_sq);
+                    result[0] *= inv_norm;
+                    result[1] *= inv_norm;
+                    result[2] *= inv_norm;
                 } else {
                     result[0] = result[1] = result[2] = 0.0f;
                 }
@@ -945,6 +1036,16 @@ namespace lfs::core {
                             result[0] += sample;
                             valid_samples += 1.0f;
                         }
+                    } else if (mode == AreaFilterMode::NORMAL) {
+                        float sample_n[3];
+                        if (sample_valid_normal(
+                                src, params.dst_width, params.dst_height, input_plane,
+                                sx, sy, false, sample_n)) {
+                            result[0] += sample_n[0];
+                            result[1] += sample_n[1];
+                            result[2] += sample_n[2];
+                            valid_samples += 1.0f;
+                        }
                     } else {
                         accumulate_bilinear_multichannel(
                             src, params.dst_width, params.dst_height, input_plane,
@@ -956,7 +1057,9 @@ namespace lfs::core {
 
             const int output_index = oy * params.src_width + ox;
             const int output_plane = params.src_width * params.src_height;
-            if (!converged || valid_samples <= 0.0f) {
+            if (!converged || valid_samples <= 0.0f ||
+                (mode == AreaFilterMode::NORMAL &&
+                 2.0f * valid_samples < static_cast<float>(AREA_QUADRATURE * AREA_QUADRATURE))) {
                 for (int channel = 0; channel < channels; ++channel)
                     dst[channel * output_plane + output_index] = 0.0f;
                 return;
@@ -964,12 +1067,13 @@ namespace lfs::core {
             for (int channel = 0; channel < channels; ++channel)
                 result[channel] /= valid_samples;
             if (mode == AreaFilterMode::NORMAL) {
-                const float norm = sqrtf(result[0] * result[0] + result[1] * result[1] +
-                                         result[2] * result[2]);
-                if (norm > 1.0e-8f && isfinite(norm)) {
-                    result[0] /= norm;
-                    result[1] /= norm;
-                    result[2] /= norm;
+                const float norm_sq = result[0] * result[0] + result[1] * result[1] +
+                                      result[2] * result[2];
+                if (norm_sq >= 0.25f && isfinite(norm_sq)) {
+                    const float inv_norm = rsqrtf(norm_sq);
+                    result[0] *= inv_norm;
+                    result[1] *= inv_norm;
+                    result[2] *= inv_norm;
                 } else {
                     result[0] = result[1] = result[2] = 0.0f;
                 }

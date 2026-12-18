@@ -3603,6 +3603,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         const float* __restrict__ depth_map,
         const float* __restrict__ alpha_map,
         const float* __restrict__ lidar_depth_map,
+        const std::uint8_t* __restrict__ lidar_los_block_mask,
         const float* __restrict__ lidar_solid_depth_map,
         const float* __restrict__ lidar_band_depth_map,
         const float* __restrict__ valid_pixel_mask,
@@ -3728,7 +3729,14 @@ namespace fast_lfs::rasterization::kernels::backward {
                             inv_tau = 1.0f / tau;
                             inv_tau_sq_scaled = (weight * inv_hw) * inv_tau * inv_tau;
                         }
-                        if (lidar_los_weight > 0.0f && grad_opacity_helper != nullptr) {
+                        const bool los_blocked =
+                            lidar_los_block_mask != nullptr &&
+                            (lidar_los_block_mask[p] != 0u ||
+                             lidar_los_block_mask[p - 1u] != 0u ||
+                             lidar_los_block_mask[p + 1u] != 0u ||
+                             lidar_los_block_mask[p - width] != 0u ||
+                             lidar_los_block_mask[p + width] != 0u);
+                        if (!los_blocked && lidar_los_weight > 0.0f && grad_opacity_helper != nullptr) {
                             if (all5_valid && (d_max - d_near <= fmaxf(0.15f, 0.08f * d_near))) {
                                 los_depth = d_near;
                                 los_margin = fmaxf(0.09f, 0.035f * d_near);

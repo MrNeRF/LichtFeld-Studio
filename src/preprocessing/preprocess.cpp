@@ -869,7 +869,7 @@ namespace {
             }
             means = means.to(lfs::core::Device::CUDA);
 
-            const auto fingerprint = lfs::training::computeAnchorFingerprint(means, scene->cameras);
+            const auto fingerprint = lfs::training::computeAnchorFingerprint(means, scene->cameras, -1, 0);
 
             std::optional<indicators::ProgressBar> anchor_bar;
             lfs::training::DepthAnchorProgress progress;

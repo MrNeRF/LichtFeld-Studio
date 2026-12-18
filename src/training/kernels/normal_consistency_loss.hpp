@@ -84,6 +84,7 @@ namespace lfs::training::kernels {
         cudaStream_t stream = nullptr,
         const float* pixel_weight = nullptr,
         const float* camera_rays = nullptr, // optional [H,W,3], Z or radial convention
-        bool wrap_horizontal = false);
+        bool wrap_horizontal = false,
+        const float* confidence = nullptr);
 
 } // namespace lfs::training::kernels

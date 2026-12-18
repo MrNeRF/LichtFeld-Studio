@@ -1452,4 +1452,51 @@ namespace {
             EXPECT_LT(worst, 0.001f) << face;
         }
     }
+
+    TEST(PanoramaUndistort, DepthAnchorVisibilityRejectsBackWallAndSchemaV4HashesParams) {
+        using namespace lfs::training::kernels;
+        constexpr int w = 64, h = 64;
+        // Front wall at z = 2.0m and back wall at z = 8.0m overlapping the exact same pixels.
+        std::vector<float> pts;
+        for (int iy = -10; iy < 10; ++iy) {
+            for (int ix = -10; ix < 10; ++ix) {
+                const float nx = (ix + 0.5f) * 0.03f;
+                const float ny = (iy + 0.5f) * 0.03f;
+                pts.push_back(nx * 2.0f);
+                pts.push_back(ny * 2.0f);
+                pts.push_back(2.0f);
+                pts.push_back(nx * 8.0f);
+                pts.push_back(ny * 8.0f);
+                pts.push_back(8.0f);
+            }
+        }
+        const size_t n = pts.size() / 3;
+        const auto pts_gpu = Tensor::from_vector(pts, {n, 3}, Device::CUDA);
+        const auto w2c_gpu = Tensor::eye(4, Device::CUDA);
+        const auto prior = Tensor::full({size_t{h}, size_t{w}}, 0.5f, Device::CUDA);
+        const float lo[3] = {-100.f, -100.f, -100.f};
+        const float hi[3] = {100.f, 100.f, 100.f};
+
+        const auto vis_samples = collect_depth_anchor_samples(
+            pts_gpu.ptr<float>(), n, w2c_gpu.ptr<float>(),
+            50.0f, 50.0f, 32.0f, 32.0f, prior.ptr<float>(), w, h, 0.1f, lo, hi,
+            nullptr, {}, DepthAnchorCollectOptions{.visibility = true, .min_samples = 64});
+        ASSERT_GE(vis_samples.size(), 200u);
+        int back_wall_hits = 0;
+        for (const auto& s : vis_samples) {
+            if (s.y > 4.0f) {
+                ++back_wall_hits;
+            }
+        }
+        EXPECT_EQ(back_wall_hits, 0) << "visibility Z-buffer must reject occluded back-wall points";
+
+        // Schema v4 fingerprint must distinguish resize_factor and max_width.
+        auto cam = photograph(CameraModelType::PINHOLE, 1);
+        const auto fp_a = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, 2, 1600);
+        const auto fp_b = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, 4, 1600);
+        const auto fp_c = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, 2, 3200);
+        EXPECT_EQ(fp_a.version, 4);
+        EXPECT_NE(fp_a.hash, fp_b.hash);
+        EXPECT_NE(fp_a.hash, fp_c.hash);
+    }
 } // namespace
