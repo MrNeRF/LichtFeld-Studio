@@ -45,7 +45,6 @@
 #include "core/tensor/internal/memory_pool.hpp"
 #include "core/tensor/internal/size_bucketed_pool.hpp"
 #include "depth_anchor_cache.hpp"
-#include "prior_window.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "io/cache_image_loader.hpp"
 #include "io/capture_omit_filter.hpp"
@@ -74,6 +73,7 @@
 #include "normal_auto_generate.hpp"
 #include "optimizer/adam_optimizer.hpp"
 #include "preprocessing/lens_priors.hpp"
+#include "prior_window.hpp"
 #include "python/runner.hpp"
 #include "rasterization/fast_rasterizer.hpp"
 #include "rasterization/gsplat/GeometryFeatures.h"
@@ -12608,7 +12608,8 @@ namespace lfs::training {
                                                           edge_weight_scoring_active_ ? edge_score_scratch : lfs::core::Tensor{},
                                                           tile_grad_depth, tile_grad_normal,
                                                           normal_supervision_started ? step_params.normal_flatten_weight * view_weight : 0.f,
-                                                          temporal_sample ? &batch.fastgs_temporal_gradients : nullptr);
+                                                          temporal_sample ? &batch.fastgs_temporal_gradients : nullptr,
+                                                          value_only_geom);
                                 if (edge_weight_scoring_active_) {
                                     strategy_->on_edge_score_accumulated(iter);
                                 }
@@ -13087,7 +13088,7 @@ namespace lfs::training {
                             ++mutation_epoch_;
                             persistent_commit = true;
                             if (lidar_priors_active_ && lidar_prior_projector_ && refining && iter >= 200 &&
-                            !step_params.geometry_frozen()) {
+                                !step_params.geometry_frozen()) {
                                 (void)enforce_lidar_support_shell(step_params, iter, /*readback_count=*/false);
                             }
                             post_backward_or_undo(iter, r_output, refine_undone);
@@ -13102,7 +13103,7 @@ namespace lfs::training {
                                 planarity_gated_flatness ? &lidar_prior_projector_->flat_class_mask() : nullptr,
                                 planarity_gated_flatness);
                             if (lidar_priors_active_ && lidar_prior_projector_ && refining && iter >= 200 &&
-                            !step_params.geometry_frozen()) {
+                                !step_params.geometry_frozen()) {
                                 (void)enforce_lidar_support_shell(step_params, iter, /*readback_count=*/false);
                             }
                             enforce_model_elongation(

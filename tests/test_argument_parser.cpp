@@ -2772,12 +2772,17 @@ TEST(ArgumentParserTest, ResumeCliDepthAndNormalFlagsPopulateAndClearOverrides) 
     // 1. Metric depth mode + auto-generate + normal window flags are captured into resume overrides.
     {
         const char* argv[] = {
-            "LichtFeld-Studio", "--resume", project_text.c_str(),
-            "--depth-loss-mode", "metric",
+            "LichtFeld-Studio",
+            "--resume",
+            project_text.c_str(),
+            "--depth-loss-mode",
+            "metric",
             "--no-depth-auto-generate",
             "--no-normal-auto-generate",
-            "--normal-start-fraction", "0.10",
-            "--normal-end-fraction", "0.60",
+            "--normal-start-fraction",
+            "0.10",
+            "--normal-end-fraction",
+            "0.60",
         };
         auto parsed = lfs::core::args::parse_args_and_params(
             static_cast<int>(std::size(argv)), argv);
@@ -2803,8 +2808,11 @@ TEST(ArgumentParserTest, ResumeCliDepthAndNormalFlagsPopulateAndClearOverrides) 
     // 2. Switching back to a non-metric depth mode clears a previously saved metric overlay.
     {
         const char* argv[] = {
-            "LichtFeld-Studio", "--resume", project_text.c_str(),
-            "--depth-loss-mode", "ssi-depth",
+            "LichtFeld-Studio",
+            "--resume",
+            project_text.c_str(),
+            "--depth-loss-mode",
+            "ssi-depth",
         };
         auto parsed = lfs::core::args::parse_args_and_params(
             static_cast<int>(std::size(argv)), argv);

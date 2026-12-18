@@ -512,12 +512,12 @@ namespace lfs::training::kernels {
                     conf = c;
                 }
                 const float wa = aw * conf;
-                const float norm_a = aw * fmaxf(conf, 1.0f);
+                const float conf2_a = aw * conf * conf;
                 const float cos = s.nd.x * prior_hat.x + s.nd.y * prior_hat.y + s.nd.z * prior_hat.z;
                 sums[0] += wa;
                 sums[1] += 1.0;
                 sums[2] += static_cast<double>(wa) * cos;
-                sums[3] += norm_a;
+                sums[3] += conf2_a;
             }
             reduce_and_store(sums, block_partials, num_blocks);
         }
@@ -536,16 +536,17 @@ namespace lfs::training::kernels {
 
             const double sum_alpha = sums[0];
             const double count = sums[1];
-            const double sum_norm = sums[3];
+            const double c_eff = (sum_alpha > 0.0) ? fmin(sums[3] / sum_alpha, 1.0) : 0.0;
+            const double n_eff = (c_eff > 1.0e-12) ? (sum_alpha / c_eff) : 0.0;
             const bool valid = count >= kNormalConsistencyMinValidCount &&
-                               sum_norm >= kNormalConsistencyMinValidWeight &&
+                               n_eff >= kNormalConsistencyMinValidWeight &&
                                sum_alpha > 0.0;
 
             finals[slots::kValid] = valid ? 1.0f : 0.0f;
             finals[slots::kSumAlpha] = static_cast<float>(sum_alpha);
             finals[slots::kCount] = static_cast<float>(count);
             finals[slots::kMeanCos] = sum_alpha > 0.0 ? static_cast<float>(sums[2] / sum_alpha) : 0.0f;
-            finals[slots::kInvNorm] = valid ? static_cast<float>(weight / fmax(sum_norm, 1.0)) : 0.0f;
+            finals[slots::kInvNorm] = valid ? static_cast<float>(weight / fmax(n_eff, 1.0)) : 0.0f;
         }
 
         template <bool Weighted, bool HasConfidence>

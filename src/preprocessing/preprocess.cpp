@@ -1143,8 +1143,8 @@ namespace {
             if (lens == lenses.end()) {
                 lfs::core::nn::models::Da3Intrinsics intrinsics{};
                 if (const auto pin = pinholes.find(key); pin != pinholes.end() &&
-                    loaded.original.width > 0 && loaded.original.height > 0 &&
-                    pin->second.width > 0 && pin->second.height > 0) {
+                                                         loaded.original.width > 0 && loaded.original.height > 0 &&
+                                                         pin->second.width > 0 && pin->second.height > 0) {
                     const double img_aspect =
                         static_cast<double>(loaded.original.width) / static_cast<double>(loaded.original.height);
                     const double cal_aspect =

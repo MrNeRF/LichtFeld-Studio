@@ -30,6 +30,33 @@ namespace lfs::training {
 
         constexpr int kSchemaVersion = 4;
 
+        [[nodiscard]] std::pair<int, int> effective_depth_dimensions(
+            const lfs::core::Camera& cam,
+            const int resize_factor,
+            const int max_width) {
+            if (cam.is_undistort_prepared()) {
+                const auto grid = lfs::core::compute_undistort_grid(
+                    cam.undistort_params(), resize_factor, max_width);
+                return {grid.width, grid.height};
+            }
+            int w = cam.camera_width();
+            int h = cam.camera_height();
+            if (resize_factor > 0) {
+                w /= resize_factor;
+                h /= resize_factor;
+            }
+            if (max_width > 0 && (w > max_width || h > max_width)) {
+                if (w > h) {
+                    h = (h * max_width) / std::max(w, 1);
+                    w = max_width;
+                } else {
+                    w = (w * max_width) / std::max(h, 1);
+                    h = max_width;
+                }
+            }
+            return {w, h};
+        }
+
         void hash_bytes(std::uint64_t& hash, const void* data, const std::size_t size) {
             const auto* bytes = static_cast<const unsigned char*>(data);
             for (std::size_t i = 0; i < size; ++i) {
@@ -338,6 +365,16 @@ namespace lfs::training {
                     means, num_points,
                     {.visibility = true, .min_samples = 1});
                 samples.insert(samples.end(), cloud_samples.begin(), cloud_samples.end());
+                // Deduplicate points present in both camera observations and the full cloud so
+                // overlapping samples cannot double-count toward kDepthAnchorMinSamples.
+                std::sort(samples.begin(), samples.end(), [](const float2& a, const float2& b) {
+                    return a.x != b.x ? (a.x < b.x) : (a.y < b.y);
+                });
+                samples.erase(
+                    std::unique(samples.begin(), samples.end(), [](const float2& a, const float2& b) {
+                        return std::abs(a.x - b.x) < 1.0e-4f && std::abs(a.y - b.y) < 1.0e-4f;
+                    }),
+                    samples.end());
             }
             cam->release_depth_cache();
 
@@ -383,8 +420,6 @@ namespace lfs::training {
         const DepthAnchorProgress& progress) {
         DepthAnchorFingerprint fingerprint;
         fingerprint.version = kSchemaVersion;
-        hash_scalar(hash, resize_factor);
-        hash_scalar(hash, max_width);
 
         std::vector<const lfs::core::Camera*> depth_cameras;
         depth_cameras.reserve(cameras.size());
@@ -412,6 +447,9 @@ namespace lfs::training {
             hash_scalar(hash, cam->center_y());
             hash_scalar(hash, cam->camera_width());
             hash_scalar(hash, cam->camera_height());
+            const auto [eff_w, eff_h] = effective_depth_dimensions(*cam, resize_factor, max_width);
+            hash_scalar(hash, eff_w);
+            hash_scalar(hash, eff_h);
             const auto projection = depth_camera_projection(*cam);
             hash_scalar(hash, projection.model);
             if (projection.pinhole_ray_distance) {

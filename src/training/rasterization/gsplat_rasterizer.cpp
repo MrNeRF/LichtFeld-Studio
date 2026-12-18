@@ -728,7 +728,8 @@ namespace lfs::training {
         const core::Tensor& grad_depth,
         const core::Tensor& grad_normal,
         float flatten_weight,
-        TemporalRasterTensors* temporal_gradient_scratch) {
+        TemporalRasterTensors* temporal_gradient_scratch,
+        bool value_only_geometry_grad) {
 
         // Get arena for temporary allocations
         auto& arena = core::GlobalArenaManager::instance().get_arena();
@@ -870,8 +871,10 @@ namespace lfs::training {
                         LFS_CUDA_CHECK(cudaMemcpyAsync(v_render_alphas_ptr, grad_alpha.ptr<float>(), plane_bytes, cudaMemcpyDeviceToDevice, stream));
                     }
                     const size_t depth_offset = channels == 1 ? 0 : 3ULL * H * W;
-                    gsplat_lfs::expected_depth_bwd(ctx.render_colors_ptr + depth_offset, ctx.render_alphas_ptr,
-                                                   v_render_colors_ptr + depth_offset, v_render_alphas_ptr, H * W, stream);
+                    gsplat_lfs::expected_depth_bwd(
+                        ctx.render_colors_ptr + depth_offset, ctx.render_alphas_ptr,
+                        v_render_colors_ptr + depth_offset,
+                        value_only_geometry_grad ? nullptr : v_render_alphas_ptr, H * W, stream);
                 }
             }
             UnscentedTransformParameters ut_params;
@@ -982,7 +985,8 @@ namespace lfs::training {
                 pixel_error_map_ptr,
                 edge_weight_map_ptr,
                 edge_score_out_ptr,
-                stream, ctx.batches, ctx.tiles_per_gauss_ptr, ctx.shN_bounds_ptr, sh_grads);
+                stream, ctx.batches, ctx.tiles_per_gauss_ptr, ctx.shN_bounds_ptr, sh_grads,
+                value_only_geometry_grad);
 
             gsplat_lfs::flatten_scale_grad(ctx.scales.ptr<float>(), v_scales_ptr, N, flatten_weight, stream);
             if (!stage_temporal)

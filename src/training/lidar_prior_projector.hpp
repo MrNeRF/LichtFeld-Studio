@@ -372,10 +372,10 @@ namespace lfs::training {
         bool oriented_normals_ = false;
         float default_depth_floor_ = 0.25f;
 
-        core::Tensor positions_;      // [M, 3] CUDA float32
-        core::Tensor normals_;        // [M, 3] CUDA float32 (unit length, or 0 if invalid)
-        core::Tensor reflectivity_;   // Optional [M] CUDA float32 normalized in [0, 1]
-        core::Tensor planarity_;      // [M]    CUDA float32 (raw [0, 1] kNN PCA planarity)
+        core::Tensor positions_;       // [M, 3] CUDA float32
+        core::Tensor normals_;         // [M, 3] CUDA float32 (unit length, or 0 if invalid)
+        core::Tensor reflectivity_;    // Optional [M] CUDA float32 normalized in [0, 1]
+        core::Tensor planarity_;       // [M]    CUDA float32 (raw [0, 1] kNN PCA planarity)
         core::Tensor normal_weights_;  // [M]    CUDA float32 ([0, 1] planarity confidence)
         core::Tensor surfel_oriented_; // [M]    CUDA uint8 (1 if stored viewpoint-oriented normal was valid)
         core::Tensor radii_;           // [M]    CUDA float32 (world-space surfel disk radius)

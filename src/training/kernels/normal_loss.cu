@@ -26,7 +26,7 @@ namespace lfs::training::kernels {
         struct PixelSample {
             bool active;
             float alpha;
-            float norm_alpha;
+            float conf2_alpha;
             float cos;
             float3 target_hat;
             float3 render_hat;
@@ -92,7 +92,7 @@ namespace lfs::training::kernels {
                     s.render_hat.y * s.target_hat.y +
                     s.render_hat.z * s.target_hat.z;
             s.alpha = aw * conf;
-            s.norm_alpha = aw * fmaxf(conf, 1.0f);
+            s.conf2_alpha = aw * conf * conf;
             s.render_norm = n_norm;
             s.active = true;
             return s;
@@ -156,7 +156,7 @@ namespace lfs::training::kernels {
                 sums[0] += s.alpha;
                 sums[1] += 1.0;
                 sums[2] += static_cast<double>(s.alpha) * s.cos;
-                sums[3] += s.norm_alpha;
+                sums[3] += s.conf2_alpha;
             }
             reduce_and_store(sums, block_partials, num_blocks);
         }
@@ -175,16 +175,17 @@ namespace lfs::training::kernels {
 
             const double sum_alpha = sums[0];
             const double count = sums[1];
-            const double sum_norm = sums[3];
+            const double c_eff = (sum_alpha > 0.0) ? fmin(sums[3] / sum_alpha, 1.0) : 0.0;
+            const double n_eff = (c_eff > 1.0e-12) ? (sum_alpha / c_eff) : 0.0;
             const bool valid = count >= kNormalLossMinValidCount &&
-                               sum_norm >= kNormalLossMinValidWeight &&
+                               n_eff >= kNormalLossMinValidWeight &&
                                sum_alpha > 0.0;
 
             finals[slots::kValid] = valid ? 1.0f : 0.0f;
             finals[slots::kSumAlpha] = static_cast<float>(sum_alpha);
             finals[slots::kCount] = static_cast<float>(count);
             finals[slots::kMeanCos] = sum_alpha > 0.0 ? static_cast<float>(sums[2] / sum_alpha) : 0.0f;
-            finals[slots::kInvNorm] = valid ? static_cast<float>(weight / fmax(sum_norm, 1.0)) : 0.0f;
+            finals[slots::kInvNorm] = valid ? static_cast<float>(weight / fmax(n_eff, 1.0)) : 0.0f;
         }
 
         template <bool Weighted, bool HasConfidence>

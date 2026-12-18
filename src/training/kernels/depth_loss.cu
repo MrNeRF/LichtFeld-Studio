@@ -132,7 +132,7 @@ namespace lfs::training::kernels {
             bool ok;
             float alpha;
             float weighted_alpha;
-            float norm_alpha;
+            float conf2_alpha;
             float e;
             float p;
             float d;
@@ -180,7 +180,7 @@ namespace lfs::training::kernels {
             }
             s.alpha = alpha;
             s.weighted_alpha = alpha * w * conf;
-            s.norm_alpha = alpha * w * fmaxf(conf, 1.0f);
+            s.conf2_alpha = alpha * w * conf * conf;
             s.e = fmaxf(d_raw, 0.0f) / alpha;
             s.p = 1.0f / (s.e + floor_f);
             s.fit = fit;
@@ -236,7 +236,7 @@ namespace lfs::training::kernels {
                     sums[3] += wa * static_cast<double>(s.p);
                     sums[4] += wa * static_cast<double>(s.d);
                     sums[5] += wa * floor_i;
-                    sums[6] += static_cast<double>(s.norm_alpha);
+                    sums[6] += static_cast<double>(s.conf2_alpha);
                 }
             }
             reduce_and_store(sums, block_partials, num_blocks);
@@ -260,10 +260,10 @@ namespace lfs::training::kernels {
 
             const double sum_wa = sums[0];
             const double count = sums[2];
-            const double sum_norm = sums[6];
+            const double c_eff = (sum_wa > 0.0) ? fmin(sums[6] / sum_wa, 1.0) : 0.0;
             const bool valid = use_anchor &&
                                sum_wa > 0.0 &&
-                               sum_norm > 0.0 &&
+                               c_eff > 0.0 &&
                                anchor_floor > 0.0f &&
                                isfinite(anchor_scale) &&
                                isfinite(anchor_shift);
@@ -277,7 +277,7 @@ namespace lfs::training::kernels {
             finals[slots::kScale] = anchor_scale;
             finals[slots::kShift] = anchor_shift;
             finals[slots::kFloor] = valid ? anchor_floor : kMinFloorAbs;
-            finals[slots::kInvNorm] = valid ? static_cast<float>(1.0 / sum_norm) : 0.0f;
+            finals[slots::kInvNorm] = valid ? static_cast<float>(c_eff / sum_wa) : 0.0f;
             finals[slots::kSumAlpha] = static_cast<float>(sum_wa);
             finals[slots::kCount] = static_cast<float>(count);
             finals[slots::kMeanExpectedDepth] = static_cast<float>(mean_e);
@@ -930,6 +930,11 @@ namespace lfs::training::kernels {
             }
             const int init_blocks = static_cast<int>((grid_cells + kThreadsPerBlock - 1) / kThreadsPerBlock);
             init_u32_kernel<<<init_blocks, kThreadsPerBlock, 0, stream>>>(front_dev, grid_cells, kAnchorFrontInfBits);
+            if (const cudaError_t err = cudaGetLastError(); err != cudaSuccess) {
+                LOG_ERROR("init_u32_kernel launch failed: %s", cudaGetErrorString(err));
+                cleanup();
+                return {};
+            }
             depth_anchor_front_buffer_kernel<<<num_blocks, kThreadsPerBlock, 0, stream>>>(
                 points_xyz, num_samples, stride, w2c, fx, fy, cx, cy,
                 prior, width, height, near_plane, lo, hi,

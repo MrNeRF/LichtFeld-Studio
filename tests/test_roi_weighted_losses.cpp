@@ -678,4 +678,21 @@ TEST_F(RoiWeightedLossTest, NormalLossAndPriorDepthRespectContinuousConfidence) 
     const auto pd_quarter = run_pd(conf_quarter);
     EXPECT_NEAR(pd_quarter.loss.item<float>(), 0.25f * pd_full.loss.item<float>(), 1.0e-6f);
     expect_tensors_near(pd_quarter.grad_depth, pd_full.grad_depth * 0.25f, 1.0e-6f);
+
+    // Mixed confidence (half LiDAR c=1.0, half mono fill c=0.25): effective support n_eff < N,
+    // so high-confidence c=1.0 pixels keep strictly higher gradient than naive 1/N dilution
+    // while maintaining exact 4:1 relative weighting against c=0.25 pixels.
+    std::vector<float> mixed_vals(pixels, 0.25f);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width / 2; ++x) {
+            mixed_vals[static_cast<size_t>(y) * width + x] = 1.0f;
+        }
+    }
+    const auto conf_mixed = Tensor::from_vector(mixed_vals, {size_t{height}, size_t{width}}, Device::CUDA);
+    const auto n_mixed = run_n(conf_mixed);
+    const float g_hi = n_mixed.grad_normal.slice(2, 0, width / 2).abs().mean().item<float>();
+    const float g_lo = n_mixed.grad_normal.slice(2, width / 2, width).abs().mean().item<float>();
+    const float g_full = n_full.grad_normal.abs().mean().item<float>();
+    EXPECT_NEAR(g_hi / g_lo, 4.0f, 1.0e-4f);
+    EXPECT_GT(g_hi, 1.25f * g_full);
 }

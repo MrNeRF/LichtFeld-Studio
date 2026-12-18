@@ -1490,12 +1490,27 @@ namespace {
         }
         EXPECT_EQ(back_wall_hits, 0) << "visibility Z-buffer must reject occluded back-wall points";
 
-        // Schema v4 fingerprint must distinguish resize_factor and max_width.
-        auto cam = photograph(CameraModelType::PINHOLE, 1);
+        // Schema v4 fingerprint must distinguish effective resized dimensions (while
+        // treating no-op max_width >= camera_width identically so full-res preprocess
+        // sidecars remain reusable by training).
+        lfs::test::licht::TemporaryDirectory temp;
+        const auto depth_file = temp.path / "depth.png";
+        const std::vector<uint16_t> depth_img(16 * 16, 20000);
+        ASSERT_TRUE(save_png(depth_file, depth_img.data(), 16, 16, 1, 16, 0));
+        auto cam = std::make_shared<Camera>(
+            Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+            3000.0f, 3000.0f, 2000.0f, 1500.0f,
+            Tensor(), Tensor(), CameraModelType::PINHOLE,
+            "highres.png", temp.path / "highres.png", std::filesystem::path{},
+            4000, 3000, 1);
+        cam->set_depth_path(depth_file);
+        const auto fp_full = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, -1, 0);
+        const auto fp_noop = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, -1, 4096);
         const auto fp_a = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, 2, 1600);
         const auto fp_b = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, 4, 1600);
         const auto fp_c = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, 2, 3200);
         EXPECT_EQ(fp_a.version, 4);
+        EXPECT_EQ(fp_full.hash, fp_noop.hash);
         EXPECT_NE(fp_a.hash, fp_b.hash);
         EXPECT_NE(fp_a.hash, fp_c.hash);
     }
