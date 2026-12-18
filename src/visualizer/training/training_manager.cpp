@@ -1337,9 +1337,20 @@ namespace lfs::vis {
             return std::nullopt;
 
         auto& scene = *scene_;
+        // The prepared grid replaces the source calibration on the live camera.
+        // Reload through the existing dataset path to recover the original grid.
+        if (std::ranges::any_of(*scene.getAllCamerasCached(), [](const auto& camera) {
+                return camera && camera->is_undistort_prepared();
+            }))
+            return std::nullopt;
+
         const auto model_id = scene.getTrainingModelNodeId();
+        const ResetSeed* reset_seed = nullptr;
         if (trainer_->isInitialized()) {
-            if (!reset_seed_ || scene.getTrainingModelNodeUuid() != reset_seed_->model_uuid)
+            // The worker has finished. Capture its publication before scene-owner teardown.
+            std::lock_guard lock(trainer_lifetime_mutex_);
+            reset_seed = reset_seed_.get();
+            if (!reset_seed || scene.getTrainingModelNodeUuid() != reset_seed->model_uuid)
                 return std::nullopt;
         } else if (model_id != core::NULL_NODE || !scene.getDatasetPointCloudNode()) {
             return std::nullopt;
@@ -1354,15 +1365,23 @@ namespace lfs::vis {
             if (!model || scene.hasExternalPreview(model_id))
                 return false;
 
-            const auto& seed = reset_seed_->point_cloud;
-            auto seed_parent = scene.getNodeIdByUuid(reset_seed_->parent_uuid);
-            if (!reset_seed_->parent_uuid.is_nil() && seed_parent == core::NULL_NODE)
+            const auto& seed = reset_seed->point_cloud;
+            auto seed_parent = scene.getNodeIdByUuid(reset_seed->parent_uuid);
+            if (!reset_seed->parent_uuid.is_nil() && seed_parent == core::NULL_NODE)
                 seed_parent = model->parent_id;
             const auto seed_transform = core::finiteLocalTransform(
                 seed_parent == core::NULL_NODE ? glm::mat4(1.0f) : scene.getWorldTransform(seed_parent),
                 scene.getWorldTransform(model_id));
             if (!seed_transform)
                 return false;
+
+            auto seed_name = seed.name;
+            if (scene.getNode(seed_name)) {
+                std::unordered_set<std::string> names;
+                for (const auto* node : scene.getNodes())
+                    names.insert(node->name);
+                seed_name = core::makeUniqueNodeName(names, seed_name);
+            }
 
             const auto original_points = scene.getInitialPointCloud();
             const bool original_points_modified = scene.isPointCloudModified();
@@ -1377,7 +1396,7 @@ namespace lfs::vis {
                 .uuid = seed.uuid,
                 .preferred_id = seed.preferred_id,
                 .type = core::NodeType::POINTCLOUD,
-                .name = seed.name,
+                .name = std::move(seed_name),
                 .parent = seed_parent,
                 .gaussian_count = seed.gaussian_count,
                 .local_transform = *seed_transform,
@@ -1419,7 +1438,7 @@ namespace lfs::vis {
             }
 
             const auto points = seed.point_cloud;
-            const bool point_cloud_modified = reset_seed_->point_cloud_modified;
+            const bool point_cloud_modified = reset_seed->point_cloud_modified;
             if (!clearTrainer(/*restore_training_poses=*/true))
                 return false;
             rollback.release();
@@ -1795,7 +1814,12 @@ namespace lfs::vis {
         }
 
         if (restore_training_poses && trainer_) {
-            trainer_->restore_camera_poses_before_reset();
+            try {
+                trainer_->restore_camera_poses_before_reset();
+            } catch (const std::exception& error) {
+                LOG_ERROR("Training reset could not restore camera poses: {}", error.what());
+                return false;
+            }
         }
 
         // Pause events and no-thread stops do not run TrainingEnd's clear_snapshot.
@@ -2368,6 +2392,7 @@ namespace lfs::vis {
                     seed->model_uuid = installed_model_uuid;
                     seed->parent_uuid = scene_rollback->pointCloudParent();
                     seed->point_cloud_modified = scene_rollback->pointCloudWasModified();
+                    std::lock_guard lock(trainer_lifetime_mutex_);
                     reset_seed_ = std::move(seed);
                 }
             }

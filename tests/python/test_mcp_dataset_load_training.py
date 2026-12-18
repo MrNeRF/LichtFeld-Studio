@@ -326,3 +326,80 @@ def test_reset_reloads_changed_colmap_track_filter(tmp_path, endpoint):
                   wait_for_completion=True, show_console=False)
     assert result["success"] and "Traceback" not in result["output"]["text"], result
     assert point_count() == 200
+
+def test_reset_reloads_original_calibration_after_undistorted_training(tmp_path, endpoint):
+    dataset = Path(_dataset(tmp_path / "source", 60))
+    (dataset / "sparse" / "0" / "cameras.txt").write_text(
+        "1 SIMPLE_RADIAL 64 64 50 32 32 0.2\n", encoding="ascii"
+    )
+
+    def tool(name, **arguments):
+        return _tool(endpoint, name, arguments)
+
+    def edit(code):
+        response = tool("editor_run", code="import lichtfeld as lf\n" + code,
+                        wait_for_completion=True, show_console=False)
+        assert response["success"] and "Traceback" not in response["output"]["text"], response
+        return response["output"]["text"].strip()
+
+    def intrinsics():
+        return edit("c=lf.get_scene().get_node('0.png'); "
+                    "print(c.camera_focal_x, c.camera_focal_y, c.camera_center_x, "
+                    "c.camera_center_y, c.camera_width, c.camera_height)")
+
+    assert tool("scene_load_dataset", path=str(dataset), min_track_length=0,
+                output_path=str(tmp_path / "output"))["success"]
+    tool("runtime_job_wait", job_id="import.dataset", until="inactive", timeout_ms=90000)
+    original = intrinsics()
+    tool("training_params_set", values={"strategy": "mrnf", "iterations": 1200, "max_cap": 2000,
+                                       "undistort": True})
+    tool("training_start")
+    _wait(lambda: tool("training_get_state")["iteration"] > 3)
+    _stop_training(tool)
+    assert intrinsics() != original
+
+    edit("lf.reset_training()")
+    _wait(lambda: tool("training_get_state")["iteration"] == 0)
+    assert intrinsics() == original
+    tool("training_params_set", values={"strategy": "mrnf", "iterations": 1200, "max_cap": 2000,
+                                       "undistort": False, "gut": True})
+    tool("training_start")
+    try:
+        _wait(lambda: tool("training_get_state")["iteration"] > 3)
+        assert intrinsics() == original
+    finally:
+        _stop_training(tool)
+
+
+def test_reset_preserves_seed_identity_when_name_is_taken(tmp_path, endpoint):
+    def tool(name, **arguments):
+        return _tool(endpoint, name, arguments)
+
+    def edit(code):
+        response = tool("editor_run", code="import lichtfeld as lf\n" + code,
+                        wait_for_completion=True, show_console=False)
+        assert response["success"] and "Traceback" not in response["output"]["text"], response
+
+    def nodes():
+        return tool("scene_list_nodes")["nodes"]
+
+    assert tool("scene_load_dataset", path=_dataset(tmp_path / "source", 60), min_track_length=0,
+                output_path=str(tmp_path / "output"))["success"]
+    tool("runtime_job_wait", job_id="import.dataset", until="inactive", timeout_ms=90000)
+    seed = next(node for node in nodes() if node["name"] == "PointCloud")
+    tool("training_params_set", values={"strategy": "mrnf", "iterations": 1200, "max_cap": 2000})
+    tool("training_start")
+    _wait(lambda: tool("training_get_state")["iteration"] > 3)
+    _stop_training(tool)
+    edit("s=lf.get_scene(); s.add_group('PointCloud'); s.add_group('PointCloud_2')")
+    occupied = {node["name"]: node["uuid"] for node in nodes() if node["name"].startswith("PointCloud")}
+
+    edit("lf.reset_training()")
+    _wait(lambda: tool("training_get_state")["iteration"] == 0)
+    restored = nodes()
+    assert {node["name"]: node["uuid"] for node in restored
+            if node["name"] in occupied} == occupied
+    assert len({node["name"] for node in restored}) == len(restored)
+    point_cloud = next(node for node in restored if node["uuid"] == seed["uuid"])
+    assert point_cloud["name"] == "PointCloud_3"
+    assert point_cloud["gaussian_count"] == seed["gaussian_count"]
