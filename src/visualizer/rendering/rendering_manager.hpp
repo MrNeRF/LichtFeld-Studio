@@ -224,7 +224,8 @@ namespace lfs::vis {
             const std::vector<glm::vec2>& polygon_vertices = {},
             std::uint32_t* picked_ring_id_out = nullptr,
             const std::optional<lfs::rendering::BoundingBox>& view_volume = std::nullopt,
-            const lfs::core::Tensor* eligibility_mask = nullptr);
+            const lfs::core::Tensor* eligibility_mask = nullptr,
+            std::optional<SplitViewPanelId> panel = std::nullopt);
 
         // Render preview image without touching the shared viewport presentation textures.
         // Custom effects see `scene_time`, the scene time by default.
@@ -238,7 +239,8 @@ namespace lfs::vis {
                                                               std::optional<float> ortho_scale_override = std::nullopt,
                                                               bool equirectangular = false,
                                                               bool deterministic_export = true,
-                                                              std::optional<float> scene_time = std::nullopt);
+                                                              std::optional<float> scene_time = std::nullopt,
+                                                              int reference_height = 0);
         std::shared_ptr<lfs::core::Tensor> renderPreviewImageRgb8(SceneManager* scene_manager,
                                                                   const glm::mat3& camera_rotation,
                                                                   const glm::vec3& camera_position,
@@ -268,7 +270,10 @@ namespace lfs::vis {
                                                float focal_length_mm,
                                                int width, int height,
                                                bool expected_depth = false,
-                                               std::optional<glm::vec3> background_color_override = std::nullopt);
+                                               std::optional<glm::vec3> background_color_override = std::nullopt,
+                                               std::optional<bool> orthographic_override = std::nullopt,
+                                               std::optional<float> ortho_scale_override = std::nullopt,
+                                               int reference_height = 0);
         std::shared_ptr<lfs::core::Tensor> renderPreviewImageRgba8(SceneManager* scene_manager,
                                                                    const glm::mat3& camera_rotation,
                                                                    const glm::vec3& camera_position,
@@ -406,9 +411,31 @@ namespace lfs::vis {
             CustomEffect, // the frame on screen ran a custom program, which may move them
         };
         [[nodiscard]] SplatMotion displayedSplatMotion() const;
-        [[nodiscard]] SceneRenderState buildSelectionRenderState(SceneManager& scene_manager, bool match_isolation = false);
+        [[nodiscard]] SceneRenderState buildSelectionRenderState(
+            SceneManager& scene_manager,
+            bool match_isolation = false,
+            std::optional<SplitViewPanelId> panel = std::nullopt);
         [[nodiscard]] bool selectionIsolationEnabled() const;
         [[nodiscard]] core::Tensor selectionVisibility(SceneManager& scene_manager, bool match_isolation);
+        struct SelectionVisibilityRevision {
+            bool isolation_enabled = false;
+            SplitViewMode split_view_mode = SplitViewMode::Disabled;
+            std::uint64_t isolation_revision = 0;
+            bool temporal_active = false;
+            double temporal_seconds = 0.0;
+            std::uint64_t temporal_revision = 0;
+        };
+        [[nodiscard]] SelectionVisibilityRevision selectionVisibilityRevision() const;
+        [[nodiscard]] std::optional<int32_t> resolveComparisonPanelNodeId(
+            const core::Scene& scene, SplitViewPanelId panel) const;
+        [[nodiscard]] std::optional<std::vector<bool>> panelSelectionNodeMask(
+            const SceneManager& scene_manager,
+            std::optional<SplitViewPanelId> panel) const;
+        void applyPanelSelectionScope(
+            const SceneManager& scene_manager,
+            SceneRenderState& scene_state,
+            std::optional<SplitViewPanelId> panel) const;
+        [[nodiscard]] static bool validateSelectionTransformMapping(const SceneRenderState& scene_state);
 
         // Interactive edits validate changed environment maps before committing settings.
         [[nodiscard]] lfs::Result<void> updateSettingsFromUser(const RenderSettings& settings);
@@ -449,10 +476,11 @@ namespace lfs::vis {
         // pivot plane keeps its on-screen size. Clears the primary panel's scale override.
         void setOrthographic(bool enabled, Viewport& primary_viewport);
         // Orthographic scale (raster pixels per world unit) at which a target of
-        // target_height pixels shows the world extent of the live primary panel. Stored
-        // scales are on-screen viewport pixels per world unit, so previews and exports of
-        // another size must go through this.
-        [[nodiscard]] float liveOrthoScaleForHeight(int target_height) const;
+        // target_height pixels shows the world extent of the live panel (focused panel
+        // in independent split by default, or primary panel otherwise).
+        [[nodiscard]] float liveOrthoScaleForHeight(
+            int target_height,
+            std::optional<SplitViewPanelId> panel = std::nullopt) const;
 
         float getFovDegrees() const;
         float getFocalLengthMm() const;
@@ -604,6 +632,12 @@ namespace lfs::vis {
             const glm::vec2& viewport_size,
             std::optional<glm::vec2> screen_point = std::nullopt,
             std::optional<SplitViewPanelId> panel_override = std::nullopt) const;
+        // Aspect ratio and split-panel width fraction used to size finite depth-filter boxes.
+        [[nodiscard]] std::pair<float, float> resolveDepthFilterBoxLayout(
+            const Viewport& primary_viewport,
+            const glm::vec2& viewport_pos,
+            const glm::vec2& viewport_size,
+            SplitViewPanelId panel) const;
 
         struct ContentBounds {
             float x, y, width, height;
@@ -1035,7 +1069,8 @@ namespace lfs::vis {
             bool deterministic_export = false,
             bool equirectangular = false,
             const RenderSettings* settings_override = nullptr,
-            bool gaussian_selection_visible = true);
+            bool gaussian_selection_visible = true,
+            bool require_exact_depth = false);
         [[nodiscard]] std::expected<void, std::string> renderDepthCaptureToPreviewSlotWithState(
             SceneManager* scene_manager,
             const lfs::core::SplatData& model,
@@ -1268,10 +1303,10 @@ namespace lfs::vis {
         std::function<void()> wake_callback_;
         FrameDemandLedger frame_demand_ledger_;
         glm::ivec2 vulkan_viewport_image_size_{0, 0};
-        // On-screen height and scale override of the primary panel at the last live frame.
-        // A zero override means the panel follows settings_.ortho_scale.
+        // On-screen height and per-panel scale overrides at the last live frame.
+        // A zero override means that panel follows settings_.ortho_scale.
         std::atomic<int> live_ortho_reference_height_{0};
-        std::atomic<float> live_ortho_scale_override_{0.0f};
+        std::array<std::atomic<float>, 2> live_ortho_scale_overrides_{{0.0f, 0.0f}};
         glm::ivec2 vulkan_viewport_image_alloc_size_{0, 0};
         glm::ivec2 vulkan_viewport_coordinate_size_{0, 0};
         bool vulkan_viewport_image_flip_y_ = false;
@@ -1371,7 +1406,7 @@ namespace lfs::vis {
             std::uint64_t temporal_revision = 0;
             bool operator==(const IsolationViewKey&) const = default;
         };
-        std::mutex isolation_mutex_;
+        mutable std::mutex isolation_mutex_;
         IsolationViewKey isolation_view_key_;
         std::shared_ptr<const core::SplatData> isolation_view_;
         // Use a disjoint range from the canonical model's deletion revisions.

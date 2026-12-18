@@ -8123,6 +8123,10 @@ namespace lfs::vis {
 
         auto& slot = cuda_selection_query_;
         const bool transform_indices_enabled = hasTransformIndices(request.scene.transform_indices, num_splats);
+        if (!transform_indices_enabled && requiresTransformIndices(request.scene)) {
+            return std::unexpected(
+                "VkSplat selection query requires valid transform indices for multi-node scene");
+        }
         const bool node_visibility_enabled = !request.scene.node_visibility_mask.empty();
         const bool eligibility_enabled = request.eligibility_mask != nullptr;
         if (eligibility_enabled &&
@@ -10175,8 +10179,7 @@ namespace lfs::vis {
         ring_.publishCompletion(ring_slot, completion_value);
         auto& output = ring_.slotAt(outputSlotIndex(output_slot), ring_slot);
         output.completion_value = completion_value;
-        output.full_exact_depth = (request.depth_view || request.normal_view || request.require_exact_depth) &&
-                                  request.exact_depth_sample_mask.empty();
+        output.full_exact_depth = publishesFullExactDepth(request, depth_capture_mode_);
         output.pixel_geometry = {
             .storage_size = size,
             .full_raster_size = request.frame_view.cameraSize(),
@@ -10239,6 +10242,33 @@ namespace lfs::vis {
             .custom_active = custom.active,
             .custom_pending = request.custom_effect.has_value() && !custom.active,
         };
+    }
+
+    bool VksplatViewportRenderer::publishesFullExactDepth(
+        const lfs::rendering::ViewportRenderRequest& request,
+        const bool depth_capture_mode) {
+        return (depth_capture_mode || request.depth_view || request.normal_view ||
+                request.require_exact_depth) &&
+               request.exact_depth_sample_mask.empty();
+    }
+
+    bool VksplatViewportRenderer::requiresTransformIndices(
+        const lfs::rendering::GaussianSceneState& scene) {
+        if (scene.model_transforms && scene.model_transforms->size() > 1) {
+            const auto& first = scene.model_transforms->front();
+            if (std::any_of(scene.model_transforms->begin() + 1, scene.model_transforms->end(),
+                            [&first](const glm::mat4& transform) { return transform != first; })) {
+                return true;
+            }
+        }
+        if (scene.node_visibility_mask.size() > 1) {
+            const bool first = scene.node_visibility_mask.front();
+            if (std::any_of(scene.node_visibility_mask.begin() + 1, scene.node_visibility_mask.end(),
+                            [first](const bool visible) { return visible != first; })) {
+                return true;
+            }
+        }
+        return false;
     }
 
     std::vector<float> vksplat_overlay::buildParams(const lfs::rendering::ViewportRenderRequest& request,

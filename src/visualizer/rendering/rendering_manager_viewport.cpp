@@ -151,6 +151,7 @@ namespace lfs::vis {
                                                                    const RenderingManager::ExportImageRequest& request,
                                                                    const float rasterization_scale,
                                                                    const std::optional<float> ortho_scale) {
+            const bool orthographic = request.orthographic_override.value_or(settings.orthographic);
             const lfs::rendering::ViewportData view{
                 .rotation = request.rotation,
                 .translation = request.translation,
@@ -158,9 +159,13 @@ namespace lfs::vis {
                 .focal_length_mm = std::clamp(request.focal_length_mm,
                                               lfs::rendering::MIN_FOCAL_LENGTH_MM,
                                               lfs::rendering::MAX_FOCAL_LENGTH_MM),
-                .orthographic = request.orthographic_override.value_or(settings.orthographic),
-                .ortho_scale = ortho_scale && std::isfinite(*ortho_scale) && *ortho_scale > 0.0f ? *ortho_scale
-                                                                                                 : settings.ortho_scale,
+                .orthographic = orthographic,
+                .ortho_scale = ortho_scale && lfs::rendering::isValidRasterOrthoScale(*ortho_scale)
+                                   ? *ortho_scale
+                                   : settings.ortho_scale,
+                .near_plane = lfs::rendering::defaultNearPlane(orthographic),
+                .far_plane = lfs::rendering::effectiveFarPlane(settings.depth_clip_enabled,
+                                                               settings.depth_clip_far),
             };
             ExportMeshPass pass{
                 .params = {
@@ -294,9 +299,8 @@ namespace lfs::vis {
                     .size = {resolved.render_width, resolved.render_height},
                     .focal_length_mm = settings_.focal_length_mm,
                     .near_plane = lfs::rendering::defaultNearPlane(settings_.orthographic),
-                    .far_plane = settings_.depth_clip_enabled
-                                     ? settings_.depth_clip_far
-                                     : lfs::rendering::DEFAULT_FAR_PLANE,
+                    .far_plane = lfs::rendering::effectiveFarPlane(settings_.depth_clip_enabled,
+                                                                   settings_.depth_clip_far),
                     .orthographic = settings_.orthographic,
                     .ortho_scale = resolved.raster_ortho_scale,
                     .background_color = settings_.background_color,
@@ -447,6 +451,27 @@ namespace lfs::vis {
             primary_viewport, viewport_pos, viewport_size, screen_point, panel_override);
     }
 
+    std::pair<float, float> RenderingManager::resolveDepthFilterBoxLayout(
+        const Viewport& primary_viewport,
+        const glm::vec2& viewport_pos,
+        const glm::vec2& viewport_size,
+        const SplitViewPanelId panel) const {
+        const float aspect = (viewport_size.y > 0.0f)
+                                 ? std::max(viewport_size.x / viewport_size.y, 0.1f)
+                                 : 1.0f;
+        float panel_width_fraction = 1.0f;
+        if (viewport_size.x > 0.0f) {
+            if (const auto info = resolveViewerPanel(primary_viewport,
+                                                     viewport_pos,
+                                                     viewport_size,
+                                                     std::nullopt,
+                                                     panel)) {
+                panel_width_fraction = std::clamp(info->width / viewport_size.x, 0.0f, 1.0f);
+            }
+        }
+        return {aspect, panel_width_fraction};
+    }
+
     lfs::rendering::RenderingEngine* RenderingManager::getRenderingEngine() {
         // The Vulkan path sets initialized_ without creating engine_ — it only
         // builds the auxiliary CPU engine lazily for point-cloud renders. Other
@@ -550,9 +575,18 @@ namespace lfs::vis {
                                                                             std::optional<float> ortho_scale_override,
                                                                             const bool equirectangular,
                                                                             const bool deterministic_export,
-                                                                            const std::optional<float> scene_time) {
+                                                                            const std::optional<float> scene_time,
+                                                                            const int reference_height) {
         if (width <= 0 || height <= 0) {
             return {};
+        }
+        if (ortho_scale_override) {
+            ortho_scale_override = exportOrthoScale(ortho_scale_override, height, reference_height);
+        } else if (reference_height > 0) {
+            ortho_scale_override = lfs::rendering::orthoScaleForRasterHeight(
+                lfs::rendering::sanitizeOrthoScale(getCameraProjectionSettings().ortho_scale),
+                height,
+                reference_height);
         }
         auto render_lock = acquireLiveModelRenderLock(scene_manager);
         auto render_state = scene_manager ? scene_manager->buildRenderState({.current_geometry = true}) : SceneRenderState{};
@@ -662,7 +696,10 @@ namespace lfs::vis {
             std::nullopt,
             1.0f,
             false,
-            equirectangular);
+            equirectangular,
+            nullptr,
+            true,
+            /*require_exact_depth=*/true);
         return rendered;
     }
 
@@ -674,10 +711,21 @@ namespace lfs::vis {
         const int width,
         const int height,
         const bool expected_depth,
-        std::optional<glm::vec3> background_color_override) {
+        std::optional<glm::vec3> background_color_override,
+        std::optional<bool> orthographic_override,
+        std::optional<float> ortho_scale_override,
+        const int reference_height) {
         PreviewRgbd result{};
         if (width <= 0 || height <= 0) {
             return result;
+        }
+        if (ortho_scale_override) {
+            ortho_scale_override = exportOrthoScale(ortho_scale_override, height, reference_height);
+        } else if (reference_height > 0) {
+            ortho_scale_override = lfs::rendering::orthoScaleForRasterHeight(
+                lfs::rendering::sanitizeOrthoScale(getCameraProjectionSettings().ortho_scale),
+                height,
+                reference_height);
         }
         auto render_lock = acquireLiveModelRenderLock(scene_manager);
         auto render_state = scene_manager ? scene_manager->buildRenderState({.current_geometry = true}) : SceneRenderState{};
@@ -701,8 +749,8 @@ namespace lfs::vis {
             expected_depth,
             std::nullopt,
             background_color_override,
-            std::nullopt,
-            std::nullopt,
+            orthographic_override,
+            ortho_scale_override,
             false);
         if (!rendered) {
             LOG_ERROR("Gaussian preview rgbd render failed: {}", rendered.error());
@@ -752,8 +800,19 @@ namespace lfs::vis {
         return lfs::rendering::orthoScaleForRasterHeight(*scale, target_height, reference_height);
     }
 
-    float RenderingManager::liveOrthoScaleForHeight(const int target_height) const {
-        const float override_scale = live_ortho_scale_override_.load(std::memory_order_relaxed);
+    float RenderingManager::liveOrthoScaleForHeight(const int target_height,
+                                                    const std::optional<SplitViewPanelId> panel) const {
+        SplitViewPanelId resolved_panel = SplitViewPanelId::Left;
+        if (panel) {
+            resolved_panel = *panel;
+        } else {
+            const auto settings = getSettings();
+            if (splitViewUsesIndependentPanels(settings.split_view_mode)) {
+                resolved_panel = split_view_service_.focusedPanel();
+            }
+        }
+        const float override_scale =
+            live_ortho_scale_overrides_[splitViewPanelIndex(resolved_panel)].load(std::memory_order_relaxed);
         const float scale = lfs::rendering::sanitizeOrthoScale(
             override_scale > 0.0f ? override_scale : getCameraProjectionSettings().ortho_scale);
         return lfs::rendering::orthoScaleForRasterHeight(
@@ -1774,7 +1833,8 @@ namespace lfs::vis {
         const bool deterministic_export,
         const bool equirectangular,
         const RenderSettings* settings_override,
-        const bool gaussian_selection_visible) {
+        const bool gaussian_selection_visible,
+        const bool require_exact_depth) {
         if (width <= 0 || height <= 0) {
             return std::unexpected("invalid preview render dimensions");
         }
@@ -1806,9 +1866,6 @@ namespace lfs::vis {
         if (orthographic_override) {
             preview_settings.orthographic = *orthographic_override;
         }
-        if (ortho_scale_override && std::isfinite(*ortho_scale_override) && *ortho_scale_override > 0.0f) {
-            preview_settings.ortho_scale = *ortho_scale_override;
-        }
 
         Viewport preview_viewport(
             static_cast<std::size_t>(width),
@@ -1831,6 +1888,14 @@ namespace lfs::vis {
         };
 
         auto request = buildViewportRenderRequest(frame_ctx, frame_ctx.render_size);
+        if (ortho_scale_override && lfs::rendering::isValidRasterOrthoScale(*ortho_scale_override)) {
+            // Preserve valid sub-minimum raster scales without re-clamping through logical UI limits.
+            request.frame_view.ortho_scale = *ortho_scale_override;
+        }
+        if (require_exact_depth) {
+            request.require_exact_depth = true;
+            request.exact_depth_sample_mask.clear();
+        }
         if (transparent_background_override) {
             request.transparent_background = *transparent_background_override;
         }
@@ -2065,10 +2130,14 @@ namespace lfs::vis {
         const DepthSample cached_depth =
             viewport_artifact_service_.sampleLinearDepth(pixel, source_size, panel, nonblocking);
         // Captured Gaussian tensors do not carry the published exact-depth coverage.
-        // Dedicated samplers (point clouds / GT) retain their own depth contract.
-        const bool full_frame_depth = !require_exact_depth || splitViewUsesGTComparison(settings_.split_view_mode) ||
+        // Dedicated samplers and exact CUDA point-cloud depth panels own their panel's depth.
+        const bool panel_owns_cached_depth =
+            viewport_artifact_service_.hasDepthSampler() ||
+            viewport_artifact_service_.panelHasExactCachedDepth(panel);
+        const bool full_frame_depth = !require_exact_depth || panel_owns_cached_depth ||
+                                      splitViewUsesGTComparison(settings_.split_view_mode) ||
                                       splitViewUsesNodeComparison(settings_.split_view_mode);
-        if (viewport_artifact_service_.hasDepthSampler() ||
+        if (panel_owns_cached_depth ||
             (full_frame_depth && cached_depth.status != lfs::rendering::DepthStatus::Unavailable)) {
             return cached_depth;
         }

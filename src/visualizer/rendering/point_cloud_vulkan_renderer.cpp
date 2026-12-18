@@ -3234,7 +3234,8 @@ namespace lfs::vis {
             VulkanContext& ctx,
             OutputSlot output_slot,
             const PointCloudVulkanRenderer::DepthSampleRequest* depth_request = nullptr,
-            bool uint8_rgba = false) {
+            bool uint8_rgba = false,
+            lfs::rendering::DepthSample* depth_sample_out = nullptr) {
             std::lock_guard<std::mutex> command_lock(command_mutex);
             if (!initialized || context == nullptr) {
                 return std::unexpected<std::string>("Point-cloud output readback requested before renderer initialization");
@@ -3503,19 +3504,24 @@ namespace lfs::vis {
 
             if (depth_request) {
                 const float ndc = *static_cast<const float*>(staging.allocation_info.pMappedData);
-                float depth = lfs::rendering::MAX_VALID_VIEW_DEPTH;
+                auto sample = lfs::rendering::DepthSample::background();
                 if (std::isfinite(ndc) && ndc < 1.0f) {
                     // Vulkan stores clip Z/W directly. Use the submitted projection,
                     // including orthographic mode, rather than current UI settings.
                     const float nx = 2.0f * (depth_pixel.x + 0.5f) / slot.size.x - 1.0f;
                     const float ny = 2.0f * (depth_pixel.y + 0.5f) / slot.size.y - 1.0f;
                     const glm::vec4 view = slot.clip_to_view * glm::vec4(nx, ny, ndc, 1);
-                    depth = -view.z / view.w;
-                    if (!lfs::rendering::isValidViewDepth(depth, slot.orthographic))
-                        depth = lfs::rendering::MAX_VALID_VIEW_DEPTH;
+                    const float depth = -view.z / view.w;
+                    sample = lfs::rendering::DepthSample::fromViewDepth(depth, slot.orthographic);
                 }
+                if (depth_sample_out) {
+                    *depth_sample_out = sample;
+                    return std::shared_ptr<lfs::core::Tensor>{};
+                }
+                const float raw_depth =
+                    sample.hit() ? sample.view_depth : lfs::rendering::EMPTY_VIEW_DEPTH;
                 return std::make_shared<lfs::core::Tensor>(lfs::core::Tensor::from_vector(
-                    std::vector<float>{depth}, {std::size_t{1}}, lfs::core::Device::CPU));
+                    std::vector<float>{raw_depth}, {std::size_t{1}}, lfs::core::Device::CPU));
             }
 
             const auto* const rgba = static_cast<const std::uint8_t*>(staging.allocation_info.pMappedData);
@@ -3580,14 +3586,11 @@ namespace lfs::vis {
             request.pixel.x >= request.source_size.x || request.pixel.y >= request.source_size.y) {
             return lfs::rendering::DepthSample::unavailable();
         }
-        auto result = impl_->readOutputImage(context, request.output_slot, &request);
+        auto sample = lfs::rendering::DepthSample::unavailable();
+        auto result = impl_->readOutputImage(context, request.output_slot, &request, false, &sample);
         if (!result)
             return Impl::depthSampleError(std::move(result.error()));
-        const std::size_t slot_index = static_cast<std::size_t>(request.output_slot);
-        if (slot_index >= impl_->slots.size())
-            return lfs::rendering::DepthSample::unavailable();
-        return lfs::rendering::DepthSample::fromViewDepth(
-            (*result)->ptr<float>()[0], impl_->slots[slot_index].orthographic);
+        return sample;
     }
 
     bool PointCloudVulkanRenderer::takeRefinementRequest() {

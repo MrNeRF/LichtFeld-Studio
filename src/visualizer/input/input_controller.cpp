@@ -1168,8 +1168,29 @@ namespace lfs::vis {
                              : glm::vec3(Viewport::INVALID_WORLD_POS);
             if (rendering->hasVulkanMeshItems()) {
                 // Both candidates lie on the pixel's ray; the nearer one along it is visible.
-                const auto [origin, direction] = computePickRay(x, y);
-                if (const auto mesh = scene->pickMeshPointByRay(origin, direction);
+                auto [origin, direction] = computePickRay(x, y);
+                const auto interaction = resolvePanelInteraction(x, y);
+                const auto panel_id = interaction ? interaction->panel : SplitViewPanelId::Left;
+                const auto panel_node_id = rendering->resolveComparisonPanelNodeId(scene->getScene(), panel_id);
+                const auto settings = rendering->getSettings();
+                const auto& pick_camera = rendering->resolvePanelViewport(viewport_, panel_id).camera;
+                if (settings.orthographic) {
+                    glm::vec3 mesh_min(0.0f), mesh_max(0.0f);
+                    if (scene->computeVisibleMeshWorldBounds(mesh_min, mesh_max, true, panel_node_id)) {
+                        origin -= direction * lfs::rendering::orthographicEyeSetback(
+                                                  lfs::rendering::FrameView{.rotation = pick_camera.R,
+                                                                            .translation = pick_camera.t},
+                                                  mesh_min, mesh_max, nullptr);
+                    }
+                }
+                const SceneManager::RayClipBounds clip_bounds{
+                    .camera_position = pick_camera.t,
+                    .camera_forward = lfs::rendering::cameraForward(pick_camera.R),
+                    .near_clip = lfs::rendering::defaultNearPlane(settings.orthographic),
+                    .far_clip = lfs::rendering::effectiveFarPlane(settings.depth_clip_enabled,
+                                                                  settings.depth_clip_far),
+                };
+                if (const auto mesh = scene->pickMeshPointByRay(origin, direction, true, panel_node_id, clip_bounds);
                     mesh && (!Viewport::isValidWorldPosition(point) ||
                              glm::dot(direction, *mesh - origin) < glm::dot(direction, point - origin))) {
                     point = *mesh;
@@ -1754,20 +1775,34 @@ namespace lfs::vis {
                         if (drag_dist < CLICK_THRESHOLD_PX && point_pick_enabled) {
                             // Point pick via ray-AABB intersection
                             auto [ray_origin, ray_dir] = computePickRay(x, y);
-                            if (const auto* const rendering = services().renderingOrNull();
-                                rendering && rendering->getCameraProjectionSettings().orthographic) {
-                                // An orthographic view also draws splats at and behind the eye
-                                // plane. The ray test only looks forward, so start it behind them.
-                                glm::vec3 scene_min, scene_max;
-                                if (computeWholeSceneBounds(scene_min, scene_max)) {
-                                    const auto& pick_camera = rendering->resolvePanelViewport(viewport_, node_rect_panel_).camera;
-                                    ray_origin -= ray_dir * lfs::rendering::orthographicEyeSetback(
-                                                                lfs::rendering::FrameView{.rotation = pick_camera.R,
-                                                                                          .translation = pick_camera.t},
-                                                                scene_min, scene_max, nullptr);
+                            std::optional<core::NodeId> panel_node_id;
+                            std::optional<SceneManager::RayClipBounds> clip_bounds;
+                            if (const auto* const rendering = services().renderingOrNull()) {
+                                const auto settings = rendering->getSettings();
+                                const auto& pick_camera = rendering->resolvePanelViewport(viewport_, node_rect_panel_).camera;
+                                panel_node_id = rendering->resolveComparisonPanelNodeId(
+                                    scene_manager->getScene(), node_rect_panel_);
+                                clip_bounds = SceneManager::RayClipBounds{
+                                    .camera_position = pick_camera.t,
+                                    .camera_forward = lfs::rendering::cameraForward(pick_camera.R),
+                                    .near_clip = lfs::rendering::defaultNearPlane(settings.orthographic),
+                                    .far_clip = lfs::rendering::effectiveFarPlane(settings.depth_clip_enabled,
+                                                                                  settings.depth_clip_far),
+                                };
+                                if (settings.orthographic) {
+                                    // An orthographic view also draws splats at and behind the eye
+                                    // plane. The ray test only looks forward, so start it behind them.
+                                    glm::vec3 scene_min, scene_max;
+                                    if (computeWholeSceneBounds(scene_min, scene_max)) {
+                                        ray_origin -= ray_dir * lfs::rendering::orthographicEyeSetback(
+                                                                    lfs::rendering::FrameView{.rotation = pick_camera.R,
+                                                                                              .translation = pick_camera.t},
+                                                                    scene_min, scene_max, nullptr);
+                                    }
                                 }
                             }
-                            const std::string picked = scene_manager->pickNodeByRay(ray_origin, ray_dir);
+                            const std::string picked = scene_manager->pickNodeByRay(
+                                ray_origin, ray_dir, panel_node_id, clip_bounds);
                             if (!picked.empty()) {
                                 const auto* const picked_node = scene_manager->getScene().getNode(picked);
                                 const bool ctrl_held =

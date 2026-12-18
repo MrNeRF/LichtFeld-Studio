@@ -358,10 +358,10 @@ namespace lfs::vis::gui::native_panels {
             orthographic = settings.orthographic && !settings.equirectangular;
             ortho_scale = vp.effectiveOrthoScale(settings.ortho_scale);
             if (settings.depth_clip_enabled)
-                far_plane = settings.depth_clip_far;
+                far_plane = lfs::rendering::effectiveFarPlane(settings.depth_clip_far);
         }
         const auto proj = vp.getProjectionMatrix(focal_mm, orthographic, ortho_scale,
-                                                 lfs::rendering::DEFAULT_NEAR_PLANE, far_plane);
+                                                 lfs::rendering::defaultNearPlane(orthographic), far_plane);
         const float vp_pos[] = {ctx.viewport->pos.x, ctx.viewport->pos.y};
         const float vp_size[] = {ctx.viewport->size.x, ctx.viewport->size.y};
         const float cam_pos[] = {vp.camera.t.x, vp.camera.t.y, vp.camera.t.z};

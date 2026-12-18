@@ -1572,7 +1572,7 @@ TEST_F(SelectionServiceInteractionsTest, RingsStrokeKeepsEveryHoveredGaussian) {
     EXPECT_EQ(result.affected_count, 2u);
 }
 
-TEST_F(SelectionServiceInteractionsTest, RingsStrokeRetainsEveryDistinctContextPixelWithoutCap) {
+TEST_F(SelectionServiceInteractionsTest, RingsStrokeRetainsEveryDistinctFractionalSampleWithoutCap) {
     service_->setTestingHoveredGaussianId(0);
     ASSERT_TRUE(service_->beginInteractiveSelection(
         lfs::vis::SelectionShape::Rings, lfs::vis::SelectionMode::Replace,
@@ -1586,10 +1586,38 @@ TEST_F(SelectionServiceInteractionsTest, RingsStrokeRetainsEveryDistinctContextP
     }
     EXPECT_EQ(service_->interactiveRingSampleCountForTesting(), kDistinctSamples);
 
+    // Identical repeated cursor positions deduplicate.
+    service_->updateInteractiveSelection({0.25f, 0.25f});
+    service_->updateInteractiveSelection({29.25f, 19.25f});
+    EXPECT_EQ(service_->interactiveRingSampleCountForTesting(), kDistinctSamples);
+
+    // Distinct sub-pixel positions within the same integer pixel stay distinct so live
+    // evaluation and replay never collapse a hit onto a prior miss in the same pixel.
     service_->updateInteractiveSelection({0.75f, 0.75f});
     service_->updateInteractiveSelection({29.75f, 19.75f});
-    EXPECT_EQ(service_->interactiveRingSampleCountForTesting(), kDistinctSamples);
+    EXPECT_EQ(service_->interactiveRingSampleCountForTesting(), kDistinctSamples + 2);
     service_->cancelInteractiveSelection();
+}
+
+TEST_F(SelectionServiceInteractionsTest, RingsStrokeEvaluatesAllIntermediateSamplesBeforeCommit) {
+    service_->setTestingScreenPositions(make_screen_positions({
+        50.0f,
+        50.0f,
+        80.0f,
+        80.0f,
+    }));
+    ASSERT_TRUE(service_->beginInteractiveSelection(
+        lfs::vis::SelectionShape::Rings, lfs::vis::SelectionMode::Replace,
+        {10.0f, 10.0f}, 0.0f));
+
+    // Two mouse updates without intermediate preview ticks: the first touches Gaussian 0
+    // and the second moves onto empty space. Commit must still evaluate the intermediate hit.
+    service_->updateInteractiveSelection({50.0f, 50.0f});
+    service_->updateInteractiveSelection({10.0f, 90.0f});
+
+    const auto result = service_->finishInteractiveSelection();
+    ASSERT_TRUE(result.success) << result.error;
+    EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{1, 0}));
 }
 
 TEST_F(SelectionServiceInteractionsTest, RingsStrokeCanRemoveSeveralGaussians) {

@@ -108,6 +108,14 @@ namespace lfs::rendering {
     [[nodiscard]] constexpr float effectiveNearPlane(const bool orthographic, const float near_plane) {
         return orthographic && near_plane == DEFAULT_NEAR_PLANE ? ORTHO_NEAR_PLANE : near_plane;
     }
+
+    [[nodiscard]] inline float effectiveFarPlane(const float far_plane) {
+        return (std::isfinite(far_plane) && far_plane > 0.0f) ? far_plane : DEFAULT_FAR_PLANE;
+    }
+
+    [[nodiscard]] inline float effectiveFarPlane(const bool depth_clip_enabled, const float depth_clip_far) {
+        return depth_clip_enabled ? effectiveFarPlane(depth_clip_far) : DEFAULT_FAR_PLANE;
+    }
     // 35mm full-frame sensor dimensions
     constexpr float SENSOR_WIDTH_35MM = 36.0f;
     constexpr float SENSOR_HEIGHT_35MM = 24.0f;

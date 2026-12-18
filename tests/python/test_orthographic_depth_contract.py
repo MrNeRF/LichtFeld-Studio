@@ -158,3 +158,28 @@ def test_overlays_and_depth_shaders_do_not_use_zero_sentinels_or_negative_ndc_cl
     assert "showsDepthFilterCamera(" not in gui_manager
     assert "resolveDepthFilterGuideOwnerIndex(" in gui_manager
     assert "def _depth_near_floor():" in depth_controls
+
+
+def test_rgbd_export_panel_layout_and_custom_far_clip_contracts():
+    py_rendering = _read("src/python/lfs/py_rendering.cpp")
+    py_selection = _read("src/python/lfs/py_selection.cpp")
+    rm_viewport = _read("src/visualizer/rendering/rendering_manager_viewport.cpp")
+    rm_vulkan = _read("src/visualizer/rendering/rendering_manager_vulkan.cpp")
+
+    assert "renderPreviewImageAndDepth(" in py_rendering
+    assert "orthographic_override" in py_rendering
+    assert "ortho_scale_override" in py_rendering
+    assert "reference_height" in py_rendering
+
+    assert "resolveDepthFilterBoxLayout(" in py_selection
+    assert "get_view_info_for_panel(filter_panel)" in py_selection
+
+    assert "isValidRasterOrthoScale(*ortho_scale_override)" in rm_viewport
+    assert "request.require_exact_depth = true;" in rm_viewport
+    assert "panelHasExactCachedDepth(panel)" in rm_viewport
+
+    assert "target.far_plane = lfs::rendering::effectiveFarPlane(far_plane);" in rm_vulkan
+    assert re.search(
+        r"makeSplitMetadata\(\s*lfs::rendering::FrameMetadata\{\},\s*compare_panel\.metadata",
+        rm_vulkan,
+    )

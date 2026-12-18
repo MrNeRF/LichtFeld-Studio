@@ -3001,11 +3001,11 @@ namespace lfs::vis {
         };
 
         // NaN-free slab AABB ray intersection supporting axis-aligned orthographic rays
-        // (zero direction components) and upper bound pruning against current closest hit.
+        // (zero direction components) and [min_t, max_t] interval pruning.
         [[nodiscard]] bool rayAABBEntry(const glm::vec3& origin, const glm::vec3& dir,
                                         const glm::vec3& aabb_min, const glm::vec3& aabb_max,
-                                        const float max_t, float& t_entry_out) {
-            float t_min = 0.0f;
+                                        const float min_t, const float max_t, float& t_entry_out) {
+            float t_min = min_t;
             float t_max = max_t;
             for (int axis = 0; axis < 3; ++axis) {
                 const float d = dir[axis];
@@ -3066,7 +3066,7 @@ namespace lfs::vis {
             std::vector<int32_t> prim_indices;
 
             [[nodiscard]] size_t memoryBytes() const {
-                return nodes.size() * sizeof(MeshBvhNode) + prim_indices.size() * sizeof(int32_t);
+                return nodes.capacity() * sizeof(MeshBvhNode) + prim_indices.capacity() * sizeof(int32_t);
             }
 
             [[nodiscard]] static std::shared_ptr<const MeshBvh> build(const core::Tensor& verts_cpu,
@@ -3174,22 +3174,27 @@ namespace lfs::vis {
                 };
 
                 build_node(build_node, 0, 0, prims.size());
+                bvh->nodes.shrink_to_fit();
+                bvh->prim_indices.shrink_to_fit();
                 return bvh;
             }
 
             [[nodiscard]] float rayIntersect(const core::Tensor& verts_cpu,
                                              const core::Tensor& idx_cpu,
                                              const glm::vec3& origin,
-                                             const glm::vec3& dir) const {
-                if (nodes.empty() || !verts_cpu.is_valid() || !idx_cpu.is_valid()) {
+                                             const glm::vec3& dir,
+                                             const float min_t = 0.0f,
+                                             const float max_t = std::numeric_limits<float>::max()) const {
+                if (nodes.empty() || !verts_cpu.is_valid() || !idx_cpu.is_valid() || max_t < min_t) {
                     return -1.0f;
                 }
                 const float* const vp = verts_cpu.ptr<float>();
                 const int32_t* const ip = idx_cpu.ptr<int32_t>();
 
-                float closest = std::numeric_limits<float>::max();
+                float closest = max_t;
+                bool found_hit = false;
                 float root_t = 0.0f;
-                if (!rayAABBEntry(origin, dir, nodes[0].aabb_min, nodes[0].aabb_max, closest, root_t)) {
+                if (!rayAABBEntry(origin, dir, nodes[0].aabb_min, nodes[0].aabb_max, min_t, closest, root_t)) {
                     return -1.0f;
                 }
 
@@ -3219,7 +3224,7 @@ namespace lfs::vis {
                 push_entry({0u, root_t});
                 while (sp > 0 || !overflow_stack.empty()) {
                     const StackEntry current = pop_entry();
-                    if (current.t_entry >= closest) {
+                    if (current.t_entry > closest || (found_hit && current.t_entry >= closest)) {
                         continue;
                     }
                     const MeshBvhNode& node = nodes[current.node];
@@ -3235,8 +3240,9 @@ namespace lfs::vis {
                             const glm::vec3 v1(vp[i1 * 3 + 0], vp[i1 * 3 + 1], vp[i1 * 3 + 2]);
                             const glm::vec3 v2(vp[i2 * 3 + 0], vp[i2 * 3 + 1], vp[i2 * 3 + 2]);
                             const float t = rayTriangleIntersect(origin, dir, v0, v1, v2);
-                            if (t > 0.0f && t < closest) {
+                            if (t > 0.0f && t >= min_t && (found_hit ? t < closest : t <= closest)) {
                                 closest = t;
+                                found_hit = true;
                             }
                         }
                         continue;
@@ -3247,9 +3253,9 @@ namespace lfs::vis {
                     float t_left = 0.0f;
                     float t_right = 0.0f;
                     const bool hit_left =
-                        rayAABBEntry(origin, dir, nodes[left].aabb_min, nodes[left].aabb_max, closest, t_left);
+                        rayAABBEntry(origin, dir, nodes[left].aabb_min, nodes[left].aabb_max, min_t, closest, t_left);
                     const bool hit_right =
-                        rayAABBEntry(origin, dir, nodes[right].aabb_min, nodes[right].aabb_max, closest, t_right);
+                        rayAABBEntry(origin, dir, nodes[right].aabb_min, nodes[right].aabb_max, min_t, closest, t_right);
                     if (hit_left && hit_right) {
                         if (t_left <= t_right) {
                             push_entry({right, t_right});
@@ -3264,7 +3270,7 @@ namespace lfs::vis {
                         push_entry({right, t_right});
                     }
                 }
-                return closest < std::numeric_limits<float>::max() ? closest : -1.0f;
+                return found_hit ? closest : -1.0f;
             }
         };
 
@@ -3479,17 +3485,20 @@ namespace lfs::vis {
                 out_max = aabb_max;
             }
 
-            float rayIntersect(const glm::vec3& origin, const glm::vec3& dir) {
-                if (!idx_cpu.is_valid())
+            float rayIntersect(const glm::vec3& origin, const glm::vec3& dir,
+                               const float min_t = 0.0f,
+                               const float max_t = std::numeric_limits<float>::max()) {
+                if (!idx_cpu.is_valid() || max_t < min_t)
                     return -1.0f;
                 if (bvh) {
-                    return bvh->rayIntersect(verts_cpu, idx_cpu, origin, dir);
+                    return bvh->rayIntersect(verts_cpu, idx_cpu, origin, dir, min_t, max_t);
                 }
                 auto va = verts_cpu.accessor<float, 2>();
                 auto ia = idx_cpu.accessor<int32_t, 2>();
                 const int64_t nv = verts_cpu.size(0);
                 const int64_t nf = idx_cpu.size(0);
-                float closest = std::numeric_limits<float>::max();
+                float closest = max_t;
+                bool found_hit = false;
                 for (int64_t f = 0; f < nf; ++f) {
                     const int32_t i0 = ia(f, 0);
                     const int32_t i1 = ia(f, 1);
@@ -3500,37 +3509,50 @@ namespace lfs::vis {
                     const glm::vec3 v1(va(i1, 0), va(i1, 1), va(i1, 2));
                     const glm::vec3 v2(va(i2, 0), va(i2, 1), va(i2, 2));
                     const float t = rayTriangleIntersect(origin, dir, v0, v1, v2);
-                    if (t > 0.0f && t < closest)
+                    if (t > 0.0f && t >= min_t && (found_hit ? t < closest : t <= closest)) {
                         closest = t;
+                        found_hit = true;
+                    }
                 }
-                return closest < std::numeric_limits<float>::max() ? closest : -1.0f;
+                return found_hit ? closest : -1.0f;
             }
         };
     } // namespace
 
-    std::string SceneManager::pickNodeByRay(const glm::vec3& ray_origin, const glm::vec3& ray_dir) const {
-        return closestNodeRayHit(ray_origin, ray_dir, false).first;
+    std::string SceneManager::pickNodeByRay(
+        const glm::vec3& ray_origin, const glm::vec3& ray_dir,
+        const std::optional<core::NodeId> only_node_id,
+        const std::optional<RayClipBounds>& clip_bounds) const {
+        return closestNodeRayHit(ray_origin, ray_dir, false, true, only_node_id, clip_bounds).first;
     }
 
     std::optional<glm::vec3> SceneManager::pickMeshPointByRay(
         const glm::vec3& ray_origin, const glm::vec3& ray_dir,
-        const bool allow_uncached_download) const {
+        const bool allow_uncached_download,
+        const std::optional<core::NodeId> only_node_id,
+        const std::optional<RayClipBounds>& clip_bounds) const {
         if (glm::dot(ray_dir, ray_dir) == 0.0f)
             return std::nullopt;
-        const auto [name, distance] = closestNodeRayHit(ray_origin, ray_dir, true, allow_uncached_download);
+        const auto [name, distance] =
+            closestNodeRayHit(ray_origin, ray_dir, true, allow_uncached_download, only_node_id, clip_bounds);
         if (name.empty())
             return std::nullopt;
         return ray_origin + glm::normalize(ray_dir) * distance;
     }
 
     bool SceneManager::computeVisibleMeshWorldBounds(
-        glm::vec3& out_min, glm::vec3& out_max, const bool allow_uncached_download) const {
+        glm::vec3& out_min, glm::vec3& out_max,
+        const bool allow_uncached_download,
+        const std::optional<core::NodeId> only_node_id) const {
         glm::vec3 total_min(std::numeric_limits<float>::max());
         glm::vec3 total_max(std::numeric_limits<float>::lowest());
         bool found = false;
         for (const auto* node : scene_.getNodes()) {
             if (!node || node->type != core::NodeType::MESH || !node->mesh ||
                 !scene_.isNodeEffectivelyVisible(node->id)) {
+                continue;
+            }
+            if (only_node_id.has_value() && node->id != *only_node_id) {
                 continue;
             }
             const auto accessor = CpuMeshAccessor::from(node->id, node->mesh, allow_uncached_download);
@@ -3562,11 +3584,50 @@ namespace lfs::vis {
 
     std::pair<std::string, float> SceneManager::closestNodeRayHit(
         const glm::vec3& ray_origin, const glm::vec3& ray_dir, bool mesh_only,
-        const bool allow_uncached_download) const {
-        float closest_world_dist = std::numeric_limits<float>::max();
+        const bool allow_uncached_download,
+        const std::optional<core::NodeId> only_node_id,
+        const std::optional<RayClipBounds>& clip_bounds) const {
+        const float dir_len_sq = glm::dot(ray_dir, ray_dir);
+        if (dir_len_sq <= 0.0f) {
+            return {{}, std::numeric_limits<float>::max()};
+        }
+        const glm::vec3 ray_dir_unit = ray_dir / std::sqrt(dir_len_sq);
+        float min_ray_dist = 0.0f;
+        float max_ray_dist = std::numeric_limits<float>::max();
+        if (clip_bounds) {
+            const float cos_theta = glm::dot(ray_dir_unit, clip_bounds->camera_forward);
+            const float origin_depth = glm::dot(ray_origin - clip_bounds->camera_position, clip_bounds->camera_forward);
+            if (std::abs(cos_theta) <= 1e-6f) {
+                if (origin_depth < clip_bounds->near_clip || origin_depth > clip_bounds->far_clip) {
+                    return {{}, std::numeric_limits<float>::max()};
+                }
+            } else if (cos_theta > 0.0f) {
+                if (std::isfinite(clip_bounds->near_clip)) {
+                    min_ray_dist = std::max(0.0f, (clip_bounds->near_clip - origin_depth) / cos_theta);
+                }
+                if (std::isfinite(clip_bounds->far_clip)) {
+                    max_ray_dist = (clip_bounds->far_clip - origin_depth) / cos_theta;
+                }
+            } else {
+                if (std::isfinite(clip_bounds->far_clip)) {
+                    min_ray_dist = std::max(0.0f, (clip_bounds->far_clip - origin_depth) / cos_theta);
+                }
+                if (std::isfinite(clip_bounds->near_clip)) {
+                    max_ray_dist = (clip_bounds->near_clip - origin_depth) / cos_theta;
+                }
+            }
+            if (max_ray_dist < min_ray_dist) {
+                return {{}, std::numeric_limits<float>::max()};
+            }
+        }
+
+        float closest_world_dist = max_ray_dist;
+        bool found_hit = false;
         std::string closest_name;
 
         for (const auto* node : scene_.getNodes()) {
+            if (only_node_id.has_value() && (!node || node->id != *only_node_id))
+                continue;
             if (mesh_only && (node->type != core::NodeType::MESH || !node->mesh))
                 continue;
             if (node->type != core::NodeType::SPLAT && node->type != core::NodeType::MESH && node->type != core::NodeType::POINTCLOUD)
@@ -3577,13 +3638,8 @@ namespace lfs::vis {
             const glm::mat4 local_to_world = scene_coords::nodeVisualizerWorldTransform(scene_, node->id);
             const glm::mat4 world_to_local = glm::inverse(local_to_world);
             const glm::vec3 local_origin = glm::vec3(world_to_local * glm::vec4(ray_origin, 1.0f));
-            const glm::vec3 local_dir = glm::vec3(world_to_local * glm::vec4(ray_dir, 0.0f));
-
-            auto toWorldDist = [&](float local_t) {
-                const glm::vec3 local_hit = local_origin + local_t * local_dir;
-                const glm::vec3 world_hit = glm::vec3(local_to_world * glm::vec4(local_hit, 1.0f));
-                return glm::length(world_hit - ray_origin);
-            };
+            // Because ray_dir_unit is unit-length, local ray parameter t equals world distance.
+            const glm::vec3 local_dir = glm::vec3(world_to_local * glm::vec4(ray_dir_unit, 0.0f));
 
             if (node->type == core::NodeType::MESH && node->mesh) {
                 auto accessor = CpuMeshAccessor::from(node->id, node->mesh, allow_uncached_download);
@@ -3593,35 +3649,33 @@ namespace lfs::vis {
                 glm::vec3 aabb_min, aabb_max;
                 accessor->getBounds(aabb_min, aabb_max);
 
-                float aabb_t;
-                if (!rayAABBIntersect(local_origin, local_dir, aabb_min, aabb_max, aabb_t))
+                float aabb_t = 0.0f;
+                if (!rayAABBEntry(local_origin, local_dir, aabb_min, aabb_max, min_ray_dist, closest_world_dist, aabb_t))
                     continue;
 
-                const float t_hit = accessor->rayIntersect(local_origin, local_dir);
-                if (t_hit > 0.0f) {
-                    const float world_dist = toWorldDist(t_hit);
-                    if (world_dist < closest_world_dist) {
-                        closest_world_dist = world_dist;
-                        closest_name = node->name;
-                    }
+                const float t_hit = accessor->rayIntersect(local_origin, local_dir, min_ray_dist, closest_world_dist);
+                if (t_hit > 0.0f && (!found_hit || t_hit < closest_world_dist)) {
+                    closest_world_dist = t_hit;
+                    closest_name = node->name;
+                    found_hit = true;
                 }
             } else {
                 glm::vec3 local_min, local_max;
                 if (!scene_.getNodeBounds(node->id, local_min, local_max))
                     continue;
 
-                float t_hit;
-                if (!rayAABBIntersect(local_origin, local_dir, local_min, local_max, t_hit))
+                float t_hit = 0.0f;
+                if (!rayAABBEntry(local_origin, local_dir, local_min, local_max, min_ray_dist, closest_world_dist, t_hit))
                     continue;
 
-                const float world_dist = toWorldDist(t_hit);
-                if (world_dist < closest_world_dist) {
-                    closest_world_dist = world_dist;
+                if (!found_hit || t_hit < closest_world_dist) {
+                    closest_world_dist = t_hit;
                     closest_name = node->name;
+                    found_hit = true;
                 }
             }
         }
-        return {std::move(closest_name), closest_world_dist};
+        return {std::move(closest_name), found_hit ? closest_world_dist : std::numeric_limits<float>::max()};
     }
 
     std::vector<std::string> SceneManager::pickNodesInScreenRect(

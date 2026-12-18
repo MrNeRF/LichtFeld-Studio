@@ -304,6 +304,8 @@ namespace lfs::rendering {
         [[nodiscard]] FrameMetadata makePointCloudFrameMetadata(
             const RasterImageResult& result,
             const FrameView& frame_view) {
+            const float near_plane = effectiveNearPlane(frame_view.orthographic, frame_view.near_plane);
+            const float far_plane = effectiveFarPlane(frame_view.far_plane);
             return FrameMetadata{
                 .depth_panels = {FramePanelMetadata{
                     .depth = result.depth.is_valid() ? std::make_shared<Tensor>(result.depth) : nullptr,
@@ -314,15 +316,17 @@ namespace lfs::rendering {
                         .full_raster_size = frame_view.cameraSize(),
                         .storage_origin = frame_view.subregion_origin,
                     },
-                    .near_plane = effectiveNearPlane(frame_view.orthographic, frame_view.near_plane),
-                    .far_plane = frame_view.far_plane,
+                    .near_plane = near_plane,
+                    .far_plane = far_plane,
                     .orthographic = frame_view.orthographic,
                     .depth_is_ndc = false,
+                    .exact_depth = result.depth.is_valid(),
                 }},
                 .depth_panel_count = 1,
                 .valid = result.valid,
                 .flip_y = result.flip_y,
-                .far_plane = result.far_plane,
+                .near_plane = near_plane,
+                .far_plane = far_plane,
                 .orthographic = result.orthographic};
         }
 

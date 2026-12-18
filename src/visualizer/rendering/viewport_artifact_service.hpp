@@ -59,6 +59,8 @@ namespace lfs::vis {
             glm::ivec2, glm::ivec2, std::optional<SplitViewPanelId>, bool)>;
         [[nodiscard]] bool hasDepthSampler() const { return static_cast<bool>(depth_sampler_); }
         void setDepthSampler(DepthSampleFn fn) { depth_sampler_ = std::move(fn); }
+        [[nodiscard]] bool panelHasExactCachedDepth(
+            std::optional<SplitViewPanelId> panel = std::nullopt) const;
 
         // Status-carrying depth query: a signed orthographic depth stays distinct from an
         // empty pixel, a pending sample or no depth at all.

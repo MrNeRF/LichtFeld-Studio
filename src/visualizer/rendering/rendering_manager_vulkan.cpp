@@ -1054,6 +1054,8 @@ namespace lfs::vis {
                      panel_metadata(right, split_position, 1.0f)},
                 .depth_panel_count = 2,
                 .valid = true,
+                .depth_is_ndc = left.valid ? left.depth_is_ndc : right.depth_is_ndc,
+                .near_plane = left.valid ? left.near_plane : right.near_plane,
                 .far_plane = left.valid ? left.far_plane : right.far_plane,
                 .orthographic = left.valid ? left.orthographic : right.orthographic};
             return metadata;
@@ -1096,22 +1098,15 @@ namespace lfs::vis {
             return environment;
         }
 
-        // Linear splat depth becomes the NDC depth meshes are tested against. A perspective
-        // mapping barely depends on the far plane, but the orthographic one is linear in
-        // both planes, so there the blit must use exactly the planes of the mesh
-        // projection: populateMeshFrame projects with ViewportData's default clip planes.
+        // Linear splat depth becomes the NDC depth meshes are tested against. Both
+        // perspective and orthographic paths share the frame's resolved clip interval.
         void setLinearDepthBlitProjection(lfs::vis::VulkanDepthBlitParams& target,
                                           const bool orthographic,
                                           const float near_plane,
                                           const float far_plane) {
             target.orthographic = orthographic;
-            if (orthographic) {
-                target.near_plane = lfs::rendering::ORTHO_NEAR_PLANE;
-                target.far_plane = lfs::rendering::DEFAULT_FAR_PLANE;
-                return;
-            }
-            target.near_plane = near_plane > 0.0f ? near_plane : lfs::rendering::DEFAULT_NEAR_PLANE;
-            target.far_plane = far_plane > 0.0f ? far_plane : lfs::rendering::DEFAULT_FAR_PLANE;
+            target.near_plane = lfs::rendering::effectiveNearPlane(orthographic, near_plane);
+            target.far_plane = lfs::rendering::effectiveFarPlane(far_plane);
         }
 
         // Per-frame mesh-pass payload (without depth blit). The Vulkan splat path
@@ -1124,20 +1119,19 @@ namespace lfs::vis {
             const std::shared_ptr<const std::filesystem::path>& environment_map_path,
             const std::shared_ptr<const lfs::core::SkyboxSHSnapshot>& learned_skybox) {
             RenderingManager::VulkanMeshFrame frame;
-            const auto vp_data = frame_ctx.makeViewportData();
-            frame.view_projection = vp_data.getProjectionMatrix() * vp_data.getViewMatrix();
-            frame.camera_position = vp_data.translation;
-            frame.orthographic = vp_data.orthographic;
+            const auto frame_view = frame_ctx.makeFrameView();
+            frame.view_projection = frame_view.getProjectionMatrix() * frame_view.getViewMatrix();
+            frame.camera_position = frame_view.translation;
+            frame.orthographic = frame_view.orthographic;
             if (!frame_ctx.scene_state.meshes.empty()) {
                 frame.depth_view = settings.depth_view;
                 frame.depth_view_min = settings.depth_view_min;
                 frame.depth_view_max = settings.depth_view_max;
                 frame.depth_grayscale = settings.depth_visualization_mode == lfs::rendering::DepthVisualizationMode::Grayscale;
-                frame.camera_backward = vp_data.rotation[2];
+                frame.camera_backward = frame_view.rotation[2];
                 frame.items = buildViewportMeshDrawItems(frame_ctx.scene_state, settings, frame.camera_backward);
             }
 
-            const auto frame_view = frame_ctx.makeFrameView();
             frame.environment = makeEnvironmentParams(
                 frame_view, settings, environment_map_path, learned_skybox,
                 skyboxWorldToData(frame_ctx.scene_state));
@@ -1780,7 +1774,8 @@ namespace lfs::vis {
         const std::vector<glm::vec2>& polygon_vertices,
         std::uint32_t* const picked_ring_id_out,
         const std::optional<lfs::rendering::BoundingBox>& view_volume,
-        const lfs::core::Tensor* const eligibility_mask) {
+        const lfs::core::Tensor* const eligibility_mask,
+        const std::optional<SplitViewPanelId> panel) {
         LOG_TIMER("RenderingManager::buildVksplatSelectionMask");
         const auto settings = getSettings();
         if (!lfs::rendering::isVkSplatBackend(settings.raster_backend)) {
@@ -1805,10 +1800,13 @@ namespace lfs::vis {
         }
 
         auto render_lock = acquireLiveModelRenderLock(&scene_manager);
-        auto scene_state = buildSelectionRenderState(scene_manager, true);
+        auto scene_state = buildSelectionRenderState(scene_manager, true, panel);
         const lfs::core::SplatData* const model = scene_state.combined_model;
         if (!hasRenderableGaussians(model)) {
             return std::unexpected("VkSplat selection query found no renderable Gaussian model");
+        }
+        if (!validateSelectionTransformMapping(scene_state)) {
+            return std::unexpected("VkSplat selection query cannot evaluate multi-node scene without valid transform indices");
         }
 
         if (!vksplat_viewport_renderer_) {
@@ -3017,9 +3015,15 @@ namespace lfs::vis {
                 : context.viewport.windowSize.y;
         if (!context.offscreen_capture) {
             live_ortho_reference_height_.store(context.viewport.windowSize.y, std::memory_order_relaxed);
-            live_ortho_scale_override_.store(
+            live_ortho_scale_overrides_[0].store(
                 context.viewport.ortho_scale_override
                     ? lfs::rendering::sanitizeOrthoScale(*context.viewport.ortho_scale_override)
+                    : 0.0f,
+                std::memory_order_relaxed);
+            const auto& secondary_viewport = split_view_service_.secondaryViewport();
+            live_ortho_scale_overrides_[1].store(
+                secondary_viewport.ortho_scale_override
+                    ? lfs::rendering::sanitizeOrthoScale(*secondary_viewport.ortho_scale_override)
                     : 0.0f,
                 std::memory_order_relaxed);
         }
@@ -4376,7 +4380,10 @@ namespace lfs::vis {
                                 pending_split_view.left = {std::move(gt_image), 0.0f, frame_settings.split_position, false, true};
                                 pending_split_view.right =
                                     make_split_panel(compare_panel, frame_settings.split_position, 1.0f, false);
-                                rendered_metadata = compare_panel.metadata;
+                                // Ground truth owns the left half without scene depth; preserve
+                                // the rendered comparison panel's explicit Right-panel depth identity.
+                                rendered_metadata = makeSplitMetadata(
+                                    lfs::rendering::FrameMetadata{}, compare_panel.metadata, frame_settings.split_position);
                                 rendered_image_contains_ground_truth = true;
                                 if (render_camera) {
                                     rendered_gt_camera = GTComparisonGuideCamera{*render_camera, render_gt_size};
@@ -5610,28 +5617,33 @@ namespace lfs::vis {
             // retain one depth tensor per panel and need both before mesh drawing.
             if ((rendered_image || pending_split_view.enabled) && rendered_metadata.depth_panel_count > 0) {
                 const auto populate_depth = [&](lfs::vis::VulkanDepthBlitParams& target,
-                                                const std::shared_ptr<lfs::core::Tensor>& depth) {
-                    if (!depth || !depth->is_valid()) {
+                                                const lfs::rendering::FramePanelMetadata& panel_meta) {
+                    if (!panel_meta.depth || !panel_meta.depth->is_valid()) {
                         return;
                     }
-                    target.depth = depth;
-                    target.depth_is_ndc = rendered_metadata.depth_is_ndc;
+                    target.depth = panel_meta.depth;
+                    target.depth_is_ndc = panel_meta.depth_is_ndc;
                     // Depth and color tensors share storage orientation; the viewport
                     // pass already flips the screen quad's UVs for the color image.
                     target.flip_y = false;
-                    setLinearDepthBlitProjection(target, rendered_metadata.orthographic,
-                                                 rendered_metadata.near_plane, rendered_metadata.far_plane);
+                    setLinearDepthBlitProjection(target, panel_meta.orthographic,
+                                                 panel_meta.near_plane, panel_meta.far_plane);
                 };
-                const auto& first_depth = rendered_metadata.depth_panels[0].depth;
-                populate_depth(gpu_mesh_frame.depth_blit, first_depth);
+                if (rendered_metadata.depth_panels[0].depth &&
+                    rendered_metadata.depth_panels[0].depth->is_valid()) {
+                    populate_depth(gpu_mesh_frame.depth_blit, rendered_metadata.depth_panels[0]);
+                } else if (rendered_metadata.depth_panel_count > 1 &&
+                           rendered_metadata.depth_panels[1].depth &&
+                           rendered_metadata.depth_panels[1].depth->is_valid()) {
+                    populate_depth(gpu_mesh_frame.depth_blit, rendered_metadata.depth_panels[1]);
+                }
                 for (std::size_t panel = 0;
                      panel < std::min<std::size_t>(rendered_metadata.depth_panel_count,
                                                    gpu_mesh_frame.split_view.enabled ? 2 : 1);
                      ++panel) {
                     auto& target = panel == 0 ? gpu_mesh_frame.split_view.left.depth_blit
                                               : gpu_mesh_frame.split_view.right.depth_blit;
-                    populate_depth(target,
-                                   rendered_metadata.depth_panels[panel].depth);
+                    populate_depth(target, rendered_metadata.depth_panels[panel]);
                 }
             }
 
@@ -5984,7 +5996,10 @@ namespace lfs::vis {
         return true;
     }
 
-    SceneRenderState RenderingManager::buildSelectionRenderState(SceneManager& scene_manager, const bool match_isolation) {
+    SceneRenderState RenderingManager::buildSelectionRenderState(
+        SceneManager& scene_manager,
+        const bool match_isolation,
+        const std::optional<SplitViewPanelId> panel) {
         auto state = scene_manager.buildRenderState();
         // Script-created splats can be editable before a file import sets the scene content type.
         if (!state.combined_model)
@@ -5994,7 +6009,152 @@ namespace lfs::vis {
             const auto [enabled, split_mode] = selectionIsolationSettings();
             (void)applySelectionIsolation(scene_manager, state, enabled, split_mode);
         }
+        applyPanelSelectionScope(scene_manager, state, panel);
         return state;
+    }
+
+    RenderingManager::SelectionVisibilityRevision RenderingManager::selectionVisibilityRevision() const {
+        const auto [isolation_enabled, split_mode] = selectionIsolationSettings();
+        std::uint64_t isolation_revision = 0;
+        {
+            std::lock_guard lock(isolation_mutex_);
+            isolation_revision = isolation_revision_;
+        }
+        return {
+            .isolation_enabled = isolation_enabled,
+            .split_view_mode = split_mode,
+            .isolation_revision = isolation_revision,
+            .temporal_active = temporal_splat_seconds_.has_value(),
+            .temporal_seconds = temporal_splat_seconds_.value_or(0.0),
+            .temporal_revision = temporal_sample_revision_,
+        };
+    }
+
+    std::optional<int32_t> RenderingManager::resolveComparisonPanelNodeId(
+        const core::Scene& scene, const SplitViewPanelId panel) const {
+        const auto settings = getSettings();
+        if (!splitViewUsesNodeComparison(settings.split_view_mode)) {
+            return std::nullopt;
+        }
+        const auto pair = resolveNodeComparisonPair(
+            scene,
+            settings.split_view_offset,
+            settings.split_view_left_node_id,
+            settings.split_view_right_node_id);
+        if (!pair) {
+            return core::NULL_NODE;
+        }
+        const auto& slot = panel == SplitViewPanelId::Right ? pair->right : pair->left;
+        return slot.node ? slot.node->id : core::NULL_NODE;
+    }
+
+    std::optional<std::vector<bool>> RenderingManager::panelSelectionNodeMask(
+        const SceneManager& scene_manager,
+        const std::optional<SplitViewPanelId> panel) const {
+        if (!panel) {
+            return std::nullopt;
+        }
+        const auto settings = getSettings();
+        const auto& scene = scene_manager.getScene();
+        const auto slots = scene.getVisibleSplatNodeSlots();
+        const std::size_t slot_count = std::max<std::size_t>(slots.size(), 1u);
+
+        if (splitViewUsesNodeComparison(settings.split_view_mode)) {
+            std::vector<bool> mask(slot_count, false);
+            const auto pair = resolveNodeComparisonPair(
+                scene,
+                settings.split_view_offset,
+                settings.split_view_left_node_id,
+                settings.split_view_right_node_id);
+            if (!pair) {
+                return mask;
+            }
+            const auto& entry = *panel == SplitViewPanelId::Right ? pair->right : pair->left;
+            if (entry.node && entry.node->type == core::NodeType::SPLAT &&
+                scene.isNodeEffectivelyVisible(entry.node->id) &&
+                entry.splat_slot && *entry.splat_slot < mask.size()) {
+                mask[*entry.splat_slot] = true;
+            }
+            return mask;
+        }
+
+        if (splitViewUsesIndependentPanels(settings.split_view_mode) && independent_panel_overrides_) {
+            const auto& overrides = independent_panel_overrides_->panels[splitViewPanelIndex(*panel)];
+            std::vector<bool> mask(slot_count, false);
+            for (const auto& slot : slots) {
+                if (!slot.node || slot.slot_index >= mask.size()) {
+                    continue;
+                }
+                mask[slot.slot_index] = std::find(overrides.visible_nodes.begin(),
+                                                  overrides.visible_nodes.end(),
+                                                  slot.node->uuid) != overrides.visible_nodes.end();
+            }
+            return mask;
+        }
+
+        return std::nullopt;
+    }
+
+    void RenderingManager::applyPanelSelectionScope(
+        const SceneManager& scene_manager,
+        SceneRenderState& scene_state,
+        const std::optional<SplitViewPanelId> panel) const {
+        if (!panel) {
+            return;
+        }
+        const auto settings = getSettings();
+        const auto panel_mask = panelSelectionNodeMask(scene_manager, panel);
+        if (!panel_mask) {
+            return;
+        }
+
+        const std::size_t target_size = std::max({scene_state.model_transforms.size(),
+                                                  scene_state.node_visibility_mask.size(),
+                                                  panel_mask->size()});
+        if (scene_state.node_visibility_mask.empty()) {
+            scene_state.node_visibility_mask.assign(target_size, true);
+        } else if (scene_state.node_visibility_mask.size() < target_size) {
+            scene_state.node_visibility_mask.resize(target_size, false);
+        }
+        for (std::size_t i = 0; i < target_size; ++i) {
+            const bool panel_allows = i < panel_mask->size() && (*panel_mask)[i];
+            scene_state.node_visibility_mask[i] = scene_state.node_visibility_mask[i] && panel_allows;
+        }
+
+        if (splitViewUsesIndependentPanels(settings.split_view_mode) && independent_panel_overrides_) {
+            const auto& overrides = independent_panel_overrides_->panels[splitViewPanelIndex(*panel)];
+            const auto& scene = scene_manager.getScene();
+            for (const auto& slot : scene.getVisibleSplatNodeSlots()) {
+                if (!slot.node || slot.slot_index >= scene_state.model_transforms.size()) {
+                    continue;
+                }
+                for (const auto& [uuid, transform] : overrides.transforms) {
+                    if (slot.node->uuid == uuid) {
+                        scene_state.model_transforms[slot.slot_index] =
+                            transform * scene_state.model_transforms[slot.slot_index];
+                    }
+                }
+            }
+        }
+    }
+
+    bool RenderingManager::validateSelectionTransformMapping(const SceneRenderState& scene_state) {
+        const auto* const model = scene_state.combined_model;
+        if (!model || model->size() == 0) {
+            return true;
+        }
+        const bool has_indices = scene_state.transform_indices &&
+                                 scene_state.transform_indices->is_valid() &&
+                                 scene_state.transform_indices->numel() >= model->size();
+        if (has_indices) {
+            return true;
+        }
+        const lfs::rendering::GaussianSceneState scene{
+            .model_transforms = &scene_state.model_transforms,
+            .transform_indices = scene_state.transform_indices,
+            .node_visibility_mask = scene_state.node_visibility_mask,
+        };
+        return !VksplatViewportRenderer::requiresTransformIndices(scene);
     }
 
     std::pair<bool, SplitViewMode> RenderingManager::selectionIsolationSettings() const {

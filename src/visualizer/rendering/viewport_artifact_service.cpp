@@ -149,6 +149,23 @@ namespace lfs::vis {
         return image;
     }
 
+    bool ViewportArtifactService::panelHasExactCachedDepth(
+        const std::optional<SplitViewPanelId> panel) const {
+        if (!metadata_.valid || metadata_.depth_panel_count == 0) {
+            return false;
+        }
+        if (metadata_.depth_panel_count > 1 && !panel) {
+            return false;
+        }
+        const size_t panel_index = panel && *panel == SplitViewPanelId::Right ? 1u : 0u;
+        if (panel_index >= metadata_.depth_panel_count ||
+            panel_index >= metadata_.depth_panels.size()) {
+            return false;
+        }
+        const auto& depth_panel = metadata_.depth_panels[panel_index];
+        return depth_panel.exact_depth && depth_panel.depth && depth_panel.depth->is_valid();
+    }
+
     lfs::rendering::DepthSample ViewportArtifactService::sampleLinearDepth(
         const glm::ivec2 pixel,
         const glm::ivec2 source_size,

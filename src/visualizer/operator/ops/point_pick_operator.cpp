@@ -618,37 +618,43 @@ namespace lfs::vis::op {
         // Meshes are surfaces as well. The nearer candidate along the view axis is the one
         // on screen, whichever projection draws it.
         if (auto* const scene = services().sceneOrNull(); scene && rm->hasVulkanMeshItems()) {
+            const auto panel_node_id = rm->resolveComparisonPanelNodeId(scene->getScene(), panel);
             const glm::vec3 pixel_point = sampling_frame.unprojectRasterPixel(
                 glm::vec2(depth_x, depth_y), sampling_frame.orthographic ? 0.0f : 1.0f);
             glm::vec3 origin = sampling_frame.orthographic
                                    ? pixel_point
                                    : sampling_frame.translation;
+            const glm::vec3 forward = lfs::rendering::cameraForward(sampling_frame.rotation);
             const glm::vec3 direction = sampling_frame.orthographic
-                                            ? lfs::rendering::cameraForward(sampling_frame.rotation)
+                                            ? forward
                                             : glm::normalize(pixel_point - sampling_frame.translation);
             const float near_clip =
                 lfs::rendering::effectiveNearPlane(sampling_frame.orthographic, sampling_frame.near_plane);
-            const float far_clip = sampling_frame.far_plane;
+            const float far_clip = lfs::rendering::effectiveFarPlane(sampling_frame.far_plane);
             if (sampling_frame.orthographic) {
                 glm::vec3 mesh_min(0.0f);
                 glm::vec3 mesh_max(0.0f);
                 if (scene->computeVisibleMeshWorldBounds(
-                        mesh_min, mesh_max, /*allow_uncached_download=*/!hover)) {
+                        mesh_min, mesh_max, /*allow_uncached_download=*/!hover, panel_node_id)) {
                     const float setback = lfs::rendering::orthographicEyeSetback(
                         sampling_frame, mesh_min, mesh_max, nullptr);
                     origin -= direction * setback;
                 }
             }
+            const SceneManager::RayClipBounds clip_bounds{
+                .camera_position = sampling_frame.translation,
+                .camera_forward = forward,
+                .near_clip = near_clip,
+                .far_clip = far_clip,
+            };
             if (const auto mesh = scene->pickMeshPointByRay(
-                    origin, direction, /*allow_uncached_download=*/!hover)) {
+                    origin, direction, /*allow_uncached_download=*/!hover, panel_node_id, clip_bounds)) {
                 const auto view_depth = [&](const glm::vec3& point) {
                     return lfs::rendering::axialViewDepth(
                         sampling_frame.rotation, sampling_frame.translation, point);
                 };
                 const float mesh_depth = view_depth(*mesh);
-                const bool in_clip_range = mesh_depth >= near_clip && mesh_depth <= far_clip;
-                if (in_clip_range &&
-                    (!Viewport::isValidWorldPosition(world) || mesh_depth < view_depth(world))) {
+                if (!Viewport::isValidWorldPosition(world) || mesh_depth < view_depth(world)) {
                     world = *mesh;
                 }
             }

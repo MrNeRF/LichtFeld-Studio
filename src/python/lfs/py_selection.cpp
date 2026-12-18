@@ -99,18 +99,63 @@ namespace lfs::python {
             vis::op::pushSceneSnapshotIfChanged(std::move(snapshot));
         }
 
-        // Depth filter of a session without an active selection tool. Uses the same
-        // centralized volume derivation as SelectionTool and session restore.
+        // Depth filter of a session without an active selection tool. Uses the owner
+        // panel's actual camera/layout and the same centralized volume derivation as SelectionTool.
         void configure_depth_filter(vis::RenderSettings& settings, const bool enabled,
                                     const float depth_near, const float depth_far,
                                     const float frustum_half_width,
                                     const vis::SplitViewPanelId filter_panel = vis::SplitViewPanelId::Left) {
-            const auto view_info = vis::get_current_view_info();
-            const float aspect = (view_info && view_info->height > 0 && view_info->width > 0)
-                                     ? static_cast<float>(view_info->width) / static_cast<float>(view_info->height)
-                                     : 1.0f;
+            float aspect = 1.0f;
+            float panel_width_fraction = 1.0f;
+            std::optional<glm::mat3> owner_rotation;
+            std::optional<glm::vec3> owner_translation;
+
+            if (const auto* const rm = get_rm()) {
+                if (auto* const gm = get_gui_manager(); gm && gm->getViewer()) {
+                    const auto vp_pos = gm->getViewportPos();
+                    const auto vp_size = gm->getViewportSize();
+                    const auto& primary_viewport = gm->getViewer()->getViewport();
+                    std::tie(aspect, panel_width_fraction) = rm->resolveDepthFilterBoxLayout(
+                        primary_viewport, {vp_pos.x, vp_pos.y}, {vp_size.x, vp_size.y}, filter_panel);
+                    if (const auto panel_info = rm->resolveViewerPanel(
+                            primary_viewport, {vp_pos.x, vp_pos.y}, {vp_size.x, vp_size.y},
+                            std::nullopt, filter_panel)) {
+                        owner_rotation = panel_info->viewport->getRotationMatrix();
+                        owner_translation = panel_info->viewport->getTranslation();
+                    }
+                }
+            }
+            if (!owner_rotation) {
+                const auto panel_view = vis::get_view_info_for_panel(filter_panel);
+                const auto view_info = panel_view ? panel_view : vis::get_current_view_info();
+                if (view_info) {
+                    if (vis::splitViewUsesIndependentPanels(settings.split_view_mode)) {
+                        const float split_pos = std::clamp(settings.split_position, 0.0f, 1.0f);
+                        panel_width_fraction =
+                            filter_panel == vis::SplitViewPanelId::Right ? (1.0f - split_pos) : split_pos;
+                    }
+                    if (view_info->height > 0 && view_info->width > 0) {
+                        const float full_width =
+                            panel_width_fraction > 1e-4f
+                                ? static_cast<float>(view_info->width) / panel_width_fraction
+                                : static_cast<float>(view_info->width);
+                        aspect = std::max(full_width / static_cast<float>(view_info->height), 0.1f);
+                    }
+                    glm::mat3 rotation(1.0f);
+                    for (int row = 0; row < 3; ++row) {
+                        for (int col = 0; col < 3; ++col) {
+                            rotation[col][row] = view_info->rotation[row * 3 + col];
+                        }
+                    }
+                    owner_rotation = rotation;
+                    owner_translation = glm::vec3(view_info->translation[0],
+                                                  view_info->translation[1],
+                                                  view_info->translation[2]);
+                }
+            }
+
             const auto volume = vis::makeDepthFilterVolume(
-                depth_near, depth_far, settings.orthographic, frustum_half_width, aspect);
+                depth_near, depth_far, settings.orthographic, frustum_half_width, aspect, panel_width_fraction);
 
             settings.depth_filter_enabled = enabled;
             settings.depth_filter_panel = filter_panel;
@@ -121,19 +166,9 @@ namespace lfs::python {
                 return;
             }
 
-            if (view_info) {
-                glm::mat3 rotation(1.0f);
-                for (int row = 0; row < 3; ++row) {
-                    for (int col = 0; col < 3; ++col) {
-                        rotation[col][row] = view_info->rotation[row * 3 + col];
-                    }
-                }
-
+            if (owner_rotation && owner_translation) {
                 settings.depth_filter_transform = lfs::geometry::EuclideanTransform(
-                    glm::quat_cast(rotation),
-                    glm::vec3(view_info->translation[0],
-                              view_info->translation[1],
-                              view_info->translation[2]));
+                    glm::quat_cast(*owner_rotation), *owner_translation);
             }
         }
 

@@ -324,6 +324,11 @@ namespace lfs::vis {
             const lfs::core::SplatData& splat_data,
             const SelectionMaskRequest& request,
             bool force_input_upload);
+        [[nodiscard]] LFS_VIS_API static bool publishesFullExactDepth(
+            const lfs::rendering::ViewportRenderRequest& request,
+            bool depth_capture_mode);
+        [[nodiscard]] LFS_VIS_API static bool requiresTransformIndices(
+            const lfs::rendering::GaussianSceneState& scene);
 
         void releasePreviewResources();
         void releaseVrResources();

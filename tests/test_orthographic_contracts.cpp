@@ -3,6 +3,7 @@
 
 #include "core/crop_polygon.hpp"
 #include "core/mesh_data.hpp"
+#include "core/splat_data.hpp"
 #include "gui/bounds_gizmo.hpp"
 #include "gui/gizmo_ray_utils.hpp"
 #include "gui/line_renderer.hpp"
@@ -16,6 +17,8 @@
 #include "rendering/render_pass.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "rendering/rendering_types.hpp"
+#include "rendering/viewport_artifact_service.hpp"
+#include "rendering/vksplat_viewport_renderer.hpp"
 #include "scene/scene_manager.hpp"
 #include "tools/selection_tool.hpp"
 
@@ -968,5 +971,247 @@ namespace lfs::vis {
         }
         EXPECT_GE(hit_count, 5);
         ASSERT_TRUE(scene_manager.clear());
+    }
+
+    namespace {
+        std::unique_ptr<core::SplatData> makeMinimalTestSplat(const std::vector<float>& xyz) {
+            const size_t count = xyz.size() / 3;
+            auto means = core::Tensor::from_vector(xyz, {count, size_t{3}}, core::Device::CUDA).to(core::DataType::Float32);
+            auto sh0 = core::Tensor::zeros({count, size_t{1}, size_t{3}}, core::Device::CUDA, core::DataType::Float32);
+            auto shN = core::Tensor::zeros({count, size_t{3}, size_t{3}}, core::Device::CUDA, core::DataType::Float32);
+            auto scaling = core::Tensor::zeros({count, size_t{3}}, core::Device::CUDA, core::DataType::Float32);
+            std::vector<float> rot(count * 4, 0.0f);
+            for (size_t i = 0; i < count; ++i)
+                rot[i * 4] = 1.0f;
+            auto rotation = core::Tensor::from_vector(rot, {count, size_t{4}}, core::Device::CUDA).to(core::DataType::Float32);
+            auto opacity = core::Tensor::zeros({count, size_t{1}}, core::Device::CUDA, core::DataType::Float32);
+            return std::make_unique<core::SplatData>(
+                1, std::move(means), std::move(sh0), std::move(shN),
+                std::move(scaling), std::move(rotation), std::move(opacity), 1.0f);
+        }
+
+        // Mesh vertices live in data coordinates; DATA_TO_VISUALIZER_WORLD_AXES flips Y and Z.
+        std::shared_ptr<core::MeshData> makeQuadMeshAtWorldZ(const float world_z, const float half = 2.0f) {
+            const float data_z = -world_z;
+            auto mesh = std::make_shared<core::MeshData>();
+            mesh->vertices = core::Tensor::from_vector(
+                {-half, -half, data_z, half, -half, data_z, half, half, data_z, -half, half, data_z},
+                {size_t{4}, size_t{3}}, core::Device::CPU);
+            mesh->indices = core::Tensor::from_vector(
+                std::vector<int32_t>{0, 1, 2, 0, 2, 3}, {size_t{2}, size_t{3}}, core::Device::CPU);
+            return mesh;
+        }
+    } // namespace
+
+    TEST(OrthographicDepthContract, ComparisonSelectionScopeRestrictsRenderStateAndMeshPicking) {
+        SceneManager scene_manager;
+        RenderingManager rendering_manager;
+        auto& scene = scene_manager.getScene();
+        const auto left_id = scene.addSplat("left_splat", makeMinimalTestSplat({0.0f, 0.0f, -2.0f}));
+        const auto right_id = scene.addSplat("right_splat", makeMinimalTestSplat({0.0f, 0.0f, -5.0f}));
+        const auto near_mesh_id = scene.addMesh("near_mesh", makeQuadMeshAtWorldZ(-2.0f));
+        const auto far_mesh_id = scene.addMesh("far_mesh", makeQuadMeshAtWorldZ(-5.0f));
+
+        auto settings = rendering_manager.getSettings();
+        settings.split_view_mode = SplitViewMode::NodeComparison;
+        settings.split_view_left_node_id = left_id;
+        settings.split_view_right_node_id = right_id;
+        rendering_manager.updateSettings(settings);
+
+        EXPECT_EQ(rendering_manager.resolveComparisonPanelNodeId(scene, SplitViewPanelId::Left), left_id);
+        EXPECT_EQ(rendering_manager.resolveComparisonPanelNodeId(scene, SplitViewPanelId::Right), right_id);
+
+        const auto left_state = rendering_manager.buildSelectionRenderState(
+            scene_manager, true, SplitViewPanelId::Left);
+        const auto right_state = rendering_manager.buildSelectionRenderState(
+            scene_manager, true, SplitViewPanelId::Right);
+        ASSERT_NE(left_state.combined_model, nullptr);
+        ASSERT_NE(right_state.combined_model, nullptr);
+        EXPECT_EQ(left_state.combined_model->size(), 2u);
+        EXPECT_EQ(right_state.combined_model->size(), 2u);
+        EXPECT_EQ(left_state.node_visibility_mask, (std::vector<bool>{true, false}));
+        EXPECT_EQ(right_state.node_visibility_mask, (std::vector<bool>{false, true}));
+
+        // Switch Right panel to far_mesh and Left panel to near_mesh: mesh picking scoped
+        // to Right must hit far_mesh at z=-5 and ignore nearer near_mesh at z=-2.
+        settings.split_view_left_node_id = near_mesh_id;
+        settings.split_view_right_node_id = far_mesh_id;
+        rendering_manager.updateSettings(settings);
+        const auto right_panel_node = rendering_manager.resolveComparisonPanelNodeId(scene, SplitViewPanelId::Right);
+        ASSERT_EQ(right_panel_node, far_mesh_id);
+        const auto hit = scene_manager.pickMeshPointByRay(
+            {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, true, right_panel_node);
+        ASSERT_TRUE(hit.has_value());
+        EXPECT_NEAR(hit->z, -5.0f, 1e-4f);
+
+        // When a comparison panel holds a splat (not a mesh), scoped mesh picking must miss
+        // and splat panel mask for a mesh panel must disallow every splat slot.
+        const auto mesh_panel_splat_mask =
+            rendering_manager.panelSelectionNodeMask(scene_manager, SplitViewPanelId::Right);
+        ASSERT_TRUE(mesh_panel_splat_mask.has_value());
+        EXPECT_EQ(*mesh_panel_splat_mask, (std::vector<bool>{false, false}));
+        EXPECT_FALSE(scene_manager.pickMeshPointByRay(
+                                      {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, true, left_id)
+                         .has_value());
+        ASSERT_TRUE(scene_manager.clear());
+    }
+
+    TEST(OrthographicDepthContract, SplitPointCloudExactDepthPreservesRightGtAndIndependentOwnership) {
+        ViewportArtifactService artifacts;
+        auto right_depth = core::Tensor::full({size_t{1}, size_t{1}, size_t{4}}, -3.5f, core::Device::CUDA, core::DataType::Float32);
+        auto left_depth = core::Tensor::full({size_t{1}, size_t{1}, size_t{4}}, 7.25f, core::Device::CUDA, core::DataType::Float32);
+
+        // GT comparison: Left has no depth, Right owns exact CUDA point-cloud depth.
+        lfs::rendering::FrameMetadata gt_meta{
+            .depth_panels = {
+                lfs::rendering::FramePanelMetadata{
+                    .depth = nullptr,
+                    .start_position = 0.0f,
+                    .end_position = 0.5f,
+                    .exact_depth = false,
+                },
+                lfs::rendering::FramePanelMetadata{
+                    .depth = std::make_shared<core::Tensor>(right_depth),
+                    .start_position = 0.5f,
+                    .end_position = 1.0f,
+                    .pixel_geometry = {.storage_size = {4, 1}, .full_raster_size = {4, 1}},
+                    .orthographic = true,
+                    .depth_is_ndc = false,
+                    .exact_depth = true,
+                },
+            },
+            .depth_panel_count = 2,
+            .valid = true,
+            .orthographic = true,
+        };
+        artifacts.updateFromImageOutput(nullptr, gt_meta, {8, 1}, true);
+        EXPECT_FALSE(artifacts.panelHasExactCachedDepth(SplitViewPanelId::Left));
+        EXPECT_TRUE(artifacts.panelHasExactCachedDepth(SplitViewPanelId::Right));
+        EXPECT_EQ(artifacts.sampleLinearDepth({1, 0}, {4, 1}, SplitViewPanelId::Left).status,
+                  lfs::rendering::DepthStatus::Unavailable);
+        const auto gt_right = artifacts.sampleLinearDepth({1, 0}, {4, 1}, SplitViewPanelId::Right);
+        ASSERT_TRUE(gt_right.hit());
+        EXPECT_FLOAT_EQ(gt_right.view_depth, -3.5f);
+
+        // Independent split: both panels own exact CUDA point-cloud depth tensors.
+        gt_meta.depth_panels[0].depth = std::make_shared<core::Tensor>(left_depth);
+        gt_meta.depth_panels[0].pixel_geometry = {.storage_size = {4, 1}, .full_raster_size = {4, 1}};
+        gt_meta.depth_panels[0].orthographic = true;
+        gt_meta.depth_panels[0].exact_depth = true;
+        artifacts.updateFromImageOutput(nullptr, gt_meta, {8, 1}, true);
+        EXPECT_TRUE(artifacts.panelHasExactCachedDepth(SplitViewPanelId::Left));
+        EXPECT_TRUE(artifacts.panelHasExactCachedDepth(SplitViewPanelId::Right));
+        EXPECT_FLOAT_EQ(artifacts.sampleLinearDepth({1, 0}, {4, 1}, SplitViewPanelId::Left).view_depth, 7.25f);
+        EXPECT_FLOAT_EQ(artifacts.sampleLinearDepth({1, 0}, {4, 1}, SplitViewPanelId::Right).view_depth, -3.5f);
+    }
+
+    TEST(OrthographicDepthContract, ExpectedDepthCaptureModePublishesFullExactDepth) {
+        lfs::rendering::ViewportRenderRequest req{};
+        req.depth_view = false;
+        req.normal_view = false;
+        req.require_exact_depth = false;
+        req.exact_depth_sample_mask.clear();
+        EXPECT_FALSE(VksplatViewportRenderer::publishesFullExactDepth(req, false));
+        EXPECT_TRUE(VksplatViewportRenderer::publishesFullExactDepth(req, true));
+
+        req.exact_depth_sample_mask = {1u};
+        EXPECT_FALSE(VksplatViewportRenderer::publishesFullExactDepth(req, true));
+    }
+
+    TEST(OrthographicDepthContract, MissingTransformIndicesFailClosedForMultiNodeSelection) {
+        auto splat = makeMinimalTestSplat({0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f});
+        SceneRenderState state{};
+        state.combined_model = splat.get();
+        state.model_transforms = {glm::mat4(1.0f), glm::translate(glm::mat4(1.0f), {5.0f, 0.0f, 0.0f})};
+        EXPECT_FALSE(RenderingManager::validateSelectionTransformMapping(state));
+
+        // Differing node visibility also requires valid transform indices.
+        state.model_transforms = {glm::mat4(1.0f), glm::mat4(1.0f)};
+        state.node_visibility_mask = {true, false};
+        EXPECT_FALSE(RenderingManager::validateSelectionTransformMapping(state));
+
+        // Undersized transform indices must still fail closed.
+        state.transform_indices = std::make_shared<core::Tensor>(
+            core::Tensor::zeros({size_t{1}}, core::Device::CUDA, core::DataType::Int32));
+        EXPECT_FALSE(RenderingManager::validateSelectionTransformMapping(state));
+
+        // Full-sized transform indices pass validation.
+        state.transform_indices = std::make_shared<core::Tensor>(
+            core::Tensor::zeros({size_t{2}}, core::Device::CUDA, core::DataType::Int32));
+        EXPECT_TRUE(RenderingManager::validateSelectionTransformMapping(state));
+    }
+
+    TEST(OrthographicDepthContract, CustomDepthClipFarUnifiesProjectionAndRayPicking) {
+        Viewport vp(800, 600);
+        RenderSettings settings{};
+        settings.orthographic = true;
+        settings.ortho_scale = 20.0f;
+        settings.depth_clip_enabled = true;
+        settings.depth_clip_far = 100.0f;
+        FrameContext ctx{
+            .viewport = vp,
+            .settings = settings,
+            .render_size = {800, 600},
+            .ortho_reference_height = 600,
+        };
+        const auto frame_view = ctx.makeFrameView();
+        const auto vp_data = ctx.makeViewportData();
+        EXPECT_FLOAT_EQ(frame_view.far_plane, 100.0f);
+        EXPECT_FLOAT_EQ(vp_data.far_plane, 100.0f);
+        const glm::mat4 p_frame = frame_view.getProjectionMatrix();
+        const glm::mat4 p_vp = vp_data.getProjectionMatrix();
+        for (int c = 0; c < 4; ++c)
+            for (int r = 0; r < 4; ++r)
+                EXPECT_NEAR(p_frame[c][r], p_vp[c][r], 1e-6f);
+
+        // With far=100, view-space depth 50 maps inside NDC while depth 200 maps beyond +1.
+        const glm::vec4 clip_in = p_vp * glm::vec4(0.0f, 0.0f, -50.0f, 1.0f);
+        const glm::vec4 clip_out = p_vp * glm::vec4(0.0f, 0.0f, -200.0f, 1.0f);
+        EXPECT_LE(clip_in.z / clip_in.w, 1.0f);
+        EXPECT_GT(clip_out.z / clip_out.w, 1.0f);
+
+        // Ray picking (both mesh & node) rejects geometry beyond configured far plane.
+        SceneManager scene_manager;
+        (void)scene_manager.getScene().addMesh("far_mesh", makeQuadMeshAtWorldZ(-200.0f));
+        const SceneManager::RayClipBounds clip{
+            .camera_position = {0.0f, 0.0f, 0.0f},
+            .camera_forward = {0.0f, 0.0f, -1.0f},
+            .near_clip = lfs::rendering::ORTHO_NEAR_PLANE,
+            .far_clip = 100.0f,
+        };
+        EXPECT_FALSE(scene_manager.pickMeshPointByRay(
+                                      {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, true, std::nullopt, clip)
+                         .has_value());
+        EXPECT_TRUE(scene_manager.pickNodeByRay(
+                                     {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, std::nullopt, clip)
+                        .empty());
+
+        (void)scene_manager.getScene().addMesh("near_mesh", makeQuadMeshAtWorldZ(-50.0f));
+        const auto in_range_hit = scene_manager.pickMeshPointByRay(
+            {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, true, std::nullopt, clip);
+        ASSERT_TRUE(in_range_hit.has_value());
+        EXPECT_NEAR(in_range_hit->z, -50.0f, 1e-4f);
+        EXPECT_EQ(scene_manager.pickNodeByRay(
+                      {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, std::nullopt, clip),
+                  "near_mesh");
+        ASSERT_TRUE(scene_manager.clear());
+    }
+
+    TEST(DepthFilterContract, BoxLayoutUsesOwnerPanelWidthFractionInIndependentSplit) {
+        RenderingManager rm;
+        auto settings = rm.getSettings();
+        settings.split_view_mode = SplitViewMode::IndependentDual;
+        settings.split_position = 0.35f;
+        rm.updateSettings(settings);
+
+        Viewport primary(1000, 500);
+        const auto [left_aspect, left_frac] = rm.resolveDepthFilterBoxLayout(
+            primary, {0.0f, 0.0f}, {1000.0f, 500.0f}, SplitViewPanelId::Left);
+        const auto [right_aspect, right_frac] = rm.resolveDepthFilterBoxLayout(
+            primary, {0.0f, 0.0f}, {1000.0f, 500.0f}, SplitViewPanelId::Right);
+        EXPECT_FLOAT_EQ(left_aspect, 2.0f);
+        EXPECT_FLOAT_EQ(right_aspect, 2.0f);
+        EXPECT_NEAR(left_frac, 0.35f, 1e-3f);
+        EXPECT_NEAR(right_frac, 0.65f, 1e-3f);
     }
 } // namespace lfs::vis

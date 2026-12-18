@@ -224,14 +224,29 @@ namespace lfs::vis {
         [[nodiscard]] const SelectionState& selectionState() const { return selection_; }
         void invalidateNodeSelectionMask();
 
+        // Optional axial clip interval along the camera forward direction so ray picking
+        // matches the frame's configured near/far clip planes.
+        struct RayClipBounds {
+            glm::vec3 camera_position{0.0f};
+            glm::vec3 camera_forward{0.0f, 0.0f, -1.0f};
+            float near_clip = -std::numeric_limits<float>::infinity();
+            float far_clip = std::numeric_limits<float>::infinity();
+        };
+
         // Node picking
-        [[nodiscard]] std::string pickNodeByRay(const glm::vec3& ray_origin, const glm::vec3& ray_dir) const;
+        [[nodiscard]] std::string pickNodeByRay(
+            const glm::vec3& ray_origin, const glm::vec3& ray_dir,
+            std::optional<core::NodeId> only_node_id = std::nullopt,
+            const std::optional<RayClipBounds>& clip_bounds = std::nullopt) const;
         [[nodiscard]] std::optional<glm::vec3> pickMeshPointByRay(
             const glm::vec3& ray_origin, const glm::vec3& ray_dir,
-            bool allow_uncached_download = true) const;
+            bool allow_uncached_download = true,
+            std::optional<core::NodeId> only_node_id = std::nullopt,
+            const std::optional<RayClipBounds>& clip_bounds = std::nullopt) const;
         [[nodiscard]] bool computeVisibleMeshWorldBounds(
             glm::vec3& out_min, glm::vec3& out_max,
-            bool allow_uncached_download = true) const;
+            bool allow_uncached_download = true,
+            std::optional<core::NodeId> only_node_id = std::nullopt) const;
         [[nodiscard]] std::vector<std::string> pickNodesInScreenRect(
             const glm::vec2& rect_min, const glm::vec2& rect_max,
             const glm::mat4& view, const glm::mat4& proj,
@@ -437,7 +452,9 @@ namespace lfs::vis {
     private:
         [[nodiscard]] std::pair<std::string, float> closestNodeRayHit(
             const glm::vec3& ray_origin, const glm::vec3& ray_dir, bool mesh_only,
-            bool allow_uncached_download = true) const;
+            bool allow_uncached_download = true,
+            std::optional<core::NodeId> only_node_id = std::nullopt,
+            const std::optional<RayClipBounds>& clip_bounds = std::nullopt) const;
         enum class HistoryMode : uint8_t {
             Record,
             RecordFull,

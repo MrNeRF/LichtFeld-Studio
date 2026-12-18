@@ -51,19 +51,14 @@ namespace lfs::vis::tools {
         [[nodiscard]] std::pair<float, float> depthFilterBoxLayout(const ToolContext& ctx,
                                                                    const SplitViewPanelId panel) {
             const auto& bounds = ctx.getViewportBounds();
+            if (const auto* const rm = ctx.getRenderingManager()) {
+                return rm->resolveDepthFilterBoxLayout(
+                    ctx.getViewport(), {bounds.x, bounds.y}, {bounds.width, bounds.height}, panel);
+            }
             const float aspect = (bounds.height > 0.0f)
                                      ? std::max(bounds.width / bounds.height, 0.1f)
                                      : 1.0f;
-            float panel_width_fraction = 1.0f;
-            if (const auto* const rm = ctx.getRenderingManager(); rm && bounds.width > 0.0f) {
-                if (const auto info = rm->resolveViewerPanel(ctx.getViewport(),
-                                                             {bounds.x, bounds.y},
-                                                             {bounds.width, bounds.height},
-                                                             std::nullopt, panel)) {
-                    panel_width_fraction = std::clamp(info->width / bounds.width, 0.0f, 1.0f);
-                }
-            }
-            return {aspect, panel_width_fraction};
+            return {aspect, 1.0f};
         }
 
         [[nodiscard]] const Viewport& selectionFilterViewport(const ToolContext& ctx, const SplitViewPanelId panel) {

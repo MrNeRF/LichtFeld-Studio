@@ -94,7 +94,8 @@ namespace lfs::rendering {
         }
 
         [[nodiscard]] glm::mat4 getProjectionMatrix() const {
-            return getProjectionMatrix(effectiveNearPlane(orthographic, near_plane), far_plane);
+            return getProjectionMatrix(effectiveNearPlane(orthographic, near_plane),
+                                       effectiveFarPlane(far_plane));
         }
 
         [[nodiscard]] glm::mat4 getProjectionMatrix(

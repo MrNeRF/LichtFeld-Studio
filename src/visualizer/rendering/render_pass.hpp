@@ -138,8 +138,8 @@ namespace lfs::vis {
                     .focal_length_mm = settings.focal_length_mm,
                     .intrinsics_override = std::nullopt,
                     .near_plane = lfs::rendering::defaultNearPlane(settings.orthographic),
-                    .far_plane = settings.depth_clip_enabled ? settings.depth_clip_far
-                                                             : lfs::rendering::DEFAULT_FAR_PLANE,
+                    .far_plane = lfs::rendering::effectiveFarPlane(settings.depth_clip_enabled,
+                                                                   settings.depth_clip_far),
                     .orthographic = settings.orthographic,
                     .ortho_scale = rasterOrthoScale(source, size.y),
                     .background_color = settings.background_color};
@@ -161,7 +161,9 @@ namespace lfs::vis {
                     .size = frame_view.size,
                     .focal_length_mm = frame_view.focal_length_mm,
                     .orthographic = frame_view.orthographic,
-                    .ortho_scale = frame_view.ortho_scale};
+                    .ortho_scale = frame_view.ortho_scale,
+                    .near_plane = frame_view.near_plane,
+                    .far_plane = frame_view.far_plane};
         }
 
         [[nodiscard]] lfs::rendering::ViewportData makeViewportData() const {
@@ -182,6 +184,7 @@ namespace lfs::vis {
         float far_plane = lfs::rendering::DEFAULT_FAR_PLANE;
         bool orthographic = false;
         bool depth_is_ndc = false;
+        bool exact_depth = false;
 
         [[nodiscard]] bool valid() const {
             return end_position > start_position;
@@ -221,6 +224,7 @@ namespace lfs::vis {
                 .far_plane = result.depth_panels[i].far_plane,
                 .orthographic = result.depth_panels[i].orthographic,
                 .depth_is_ndc = result.depth_panels[i].depth_is_ndc,
+                .exact_depth = result.depth_panels[i].exact_depth,
             };
         }
         return metadata;

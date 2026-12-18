@@ -57,13 +57,16 @@ namespace lfs::rendering {
         float focal_length_mm = DEFAULT_FOCAL_LENGTH_MM;
         bool orthographic = false;
         float ortho_scale = DEFAULT_ORTHO_SCALE;
+        float near_plane = DEFAULT_NEAR_PLANE;
+        float far_plane = DEFAULT_FAR_PLANE;
 
         [[nodiscard]] glm::mat4 getViewMatrix() const {
             return makeViewMatrix(rotation, translation);
         }
 
         [[nodiscard]] glm::mat4 getProjectionMatrix() const {
-            return getProjectionMatrix(defaultNearPlane(orthographic), DEFAULT_FAR_PLANE);
+            return getProjectionMatrix(effectiveNearPlane(orthographic, near_plane),
+                                       effectiveFarPlane(far_plane));
         }
 
         [[nodiscard]] glm::mat4 getProjectionMatrix(const float near_plane,
@@ -366,6 +369,7 @@ namespace lfs::rendering {
         float far_plane = DEFAULT_FAR_PLANE;
         bool orthographic = false;
         bool depth_is_ndc = false;
+        bool exact_depth = false;
 
         [[nodiscard]] bool valid() const {
             return end_position > start_position;
