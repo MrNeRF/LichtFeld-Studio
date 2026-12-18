@@ -2823,7 +2823,7 @@ namespace lfs::slam {
         state.decoded_source_frames = state.hardware_frames = state.software_frames = 0;
         state.hardware_decode = true;
         state.decoder_fallback = false;
-        const bool encode_preview = publish_snapshot &&
+        const bool encode_preview = p.options.render_live_preview && publish_snapshot &&
                                     (p.last_preview == Clock::time_point{} || elapsed(p.last_preview) >= Impl::preview_publish_interval);
         const auto preview_begin = Clock::now();
         for (unsigned lens = 0; lens < 2; ++lens) {

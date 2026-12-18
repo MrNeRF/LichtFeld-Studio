@@ -1348,8 +1348,9 @@ namespace lfs::slam::engine {
              (n_var <= 1200 && block_density >= 0.08) ||
              (n_var <= 650 && block_keys.size() >= 6000));
         const bool use_pcg = !use_dense && !use_blocked_dense_llt && n_var > 120;
-        const bool pcg_first_live = use_pcg && tight_live_budget && n_var > 400;
-        const bool pcg_only_live = pcg_first_live && block_density >= 0.08;
+        const bool dense_large_schur = use_pcg && n_var > 800 && block_density >= 0.08;
+        const bool pcg_first_live = use_pcg && ((tight_live_budget && n_var > 400) || dense_large_schur);
+        const bool pcg_only_live = (use_pcg && tight_live_budget && n_var > 400 && block_density >= 0.08) || dense_large_schur;
         Eigen::MatrixXd S_dense_blocked;
         if (use_blocked_dense_llt)
             S_dense_blocked.resize(cam_dim, cam_dim);

@@ -340,6 +340,8 @@ namespace lfs::slam::engine {
         std::atomic<size_t> loop_closures_{0};
         size_t last_live_gps_ba_kfs_ = 0;
         size_t last_gps_dt_search_kfs_ = 0;
+        size_t last_local_gps_fit_kfs_ = 0;
+        uint64_t last_local_gps_fit_warp_epoch_ = UINT64_MAX;
 
         // Cached GPS/gimbal alignment anchors (guarded by map_.mutex) for live tracking & recovery.
         struct CachedGpsAnchor {

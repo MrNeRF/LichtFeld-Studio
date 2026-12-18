@@ -3356,18 +3356,27 @@ namespace lfs::slam::engine {
                 const Eigen::Vector3d frame_z = frame.pose_cw.R.row(2).transpose();
                 const bool omnidirectional_rig = camera_.isRig() && !camera_.hasOverlappingRigSensors();
                 std::vector<std::pair<double, uint32_t>> gps_kfs;
-                gps_kfs.reserve(map_.keyframe_order.size());
+                gps_kfs.reserve(64);
+                constexpr double kMaxGpsDistSq = 45.0 * 45.0;
                 for (const uint32_t id : map_.keyframe_order) {
-                    if (local_kfs.contains(id))
-                        continue;
                     const auto kf = map_.getKeyframe(id);
                     if (!kf || kf->erased)
                         continue;
-                    const auto kf_enu = framePositionEnu(kf->motion, live_gps_anchor_.timeOffsetFor(kf->clip_id, kf->motion));
-                    if (!kf_enu)
+                    const double dt = live_gps_anchor_.timeOffsetFor(kf->clip_id, kf->motion);
+                    if (!kf->cached_gps_enu_valid || kf->cached_gps_enu_dt != dt) {
+                        const auto p = framePositionEnu(kf->motion, dt);
+                        kf->cached_gps_enu_valid = true;
+                        kf->cached_gps_enu_dt = dt;
+                        kf->cached_gps_enu_has_value = p.has_value();
+                        if (p)
+                            kf->cached_gps_enu = *p;
+                    }
+                    if (!kf->cached_gps_enu_has_value)
                         continue;
-                    const double dist_m = (*kf_enu - frame_enu).norm();
-                    if (dist_m > 45.0)
+                    const double dist_sq = (kf->cached_gps_enu - frame_enu).squaredNorm();
+                    if (dist_sq > kMaxGpsDistSq)
+                        continue;
+                    if (local_kfs.contains(id))
                         continue;
                     if (!omnidirectional_rig) {
                         double cos_dir = kf->pose_cw.R.row(2).dot(frame_z);
@@ -3382,7 +3391,7 @@ namespace lfs::slam::engine {
                         if (cos_dir < 0.35)
                             continue;
                     }
-                    gps_kfs.emplace_back(dist_m, id);
+                    gps_kfs.emplace_back(dist_sq, id);
                 }
                 const size_t max_gps_kfs = wide_gps_search ? 16 : 10;
                 if (gps_kfs.size() > max_gps_kfs) {
@@ -5133,26 +5142,40 @@ namespace lfs::slam::engine {
 
             // Soft live GPS ENU position priors and global gimbal attitude priors prevent
             // monocular scale and yaw drift across multi-orbit flights during live tracking.
-            std::vector<std::shared_ptr<Keyframe>> all_kfs;
-            all_kfs.reserve(map_.keyframe_order.size());
-            for (const uint32_t id : map_.keyframe_order) {
-                if (auto k = map_.getKeyframe(id); k && !k->erased)
-                    all_kfs.push_back(std::move(k));
-            }
-            const bool search_dt =
-                !live_gps_anchor_.valid || all_kfs.size() >= last_gps_dt_search_kfs_ + 20;
-            const GpsSim3Fit gps_fit =
-                search_dt ? fitGpsSim3(all_kfs, nullptr, live_gps_anchor_.valid ? &live_gps_anchor_.clip_time_offsets : nullptr)
-                          : fitGpsSim3(all_kfs, &live_gps_anchor_.clip_time_offsets);
-            if (search_dt)
-                last_gps_dt_search_kfs_ = all_kfs.size();
-            if (acceptsLiveGpsFit(gps_fit)) {
-                live_gps_anchor_ = {true, gps_fit.uses_gps_track, gps_fit.scale, gps_fit.R_map_from_enu,
-                                    gps_fit.t_map, gps_fit.time_offset_s, gps_fit.clip_time_offsets,
-                                    gps_fit.median_err_m, gps_fit.span_m};
-            } else if (live_gps_anchor_.valid && live_gps_anchor_.uses_gps_track && all_kfs.size() >= 25 &&
-                       (!gps_fit.valid || gps_fit.median_err_m >= std::min(4.0, 0.08 * gps_fit.span_m))) {
-                live_gps_anchor_ = {};
+            const size_t total_live_kfs = map_.numKeyframes();
+            const size_t gps_refit_interval = total_live_kfs < 50 ? 1 : std::max<size_t>(10, total_live_kfs / 40);
+            const bool need_live_anchor_refit =
+                map_.warp_epoch != last_local_gps_fit_warp_epoch_ ||
+                total_live_kfs < last_local_gps_fit_kfs_ ||
+                total_live_kfs >= last_local_gps_fit_kfs_ + gps_refit_interval;
+            if (need_live_anchor_refit) {
+                std::vector<std::shared_ptr<Keyframe>> all_kfs;
+                all_kfs.reserve(map_.keyframe_order.size());
+                for (const uint32_t id : map_.keyframe_order) {
+                    if (auto k = map_.getKeyframe(id); k && !k->erased)
+                        all_kfs.push_back(std::move(k));
+                }
+                const bool search_dt =
+                    !live_gps_anchor_.valid || all_kfs.size() >= last_gps_dt_search_kfs_ + 20;
+                const GpsSim3Fit gps_fit =
+                    search_dt ? fitGpsSim3(all_kfs, nullptr, live_gps_anchor_.valid ? &live_gps_anchor_.clip_time_offsets : nullptr)
+                              : fitGpsSim3(all_kfs, &live_gps_anchor_.clip_time_offsets);
+                if (search_dt)
+                    last_gps_dt_search_kfs_ = all_kfs.size();
+                if (acceptsLiveGpsFit(gps_fit)) {
+                    live_gps_anchor_ = {true, gps_fit.uses_gps_track, gps_fit.scale, gps_fit.R_map_from_enu,
+                                        gps_fit.t_map, gps_fit.time_offset_s, gps_fit.clip_time_offsets,
+                                        gps_fit.median_err_m, gps_fit.span_m};
+                } else if (live_gps_anchor_.valid && live_gps_anchor_.uses_gps_track && all_kfs.size() >= 25 &&
+                           (!gps_fit.valid || gps_fit.median_err_m >= std::min(4.0, 0.08 * gps_fit.span_m))) {
+                    live_gps_anchor_ = {};
+                }
+                const GimbalWorldFit gimbal_fit = fitGimbalWorldRotation(all_kfs);
+                if (gimbal_fit.valid && gimbal_fit.median_err_deg < 8.0) {
+                    live_gimbal_anchor_ = {true, gimbal_fit.R_map_from_enu, gimbal_fit.median_err_deg};
+                }
+                last_local_gps_fit_kfs_ = total_live_kfs;
+                last_local_gps_fit_warp_epoch_ = map_.warp_epoch;
             }
             if (live_gps_anchor_.valid) {
                 const double eff_sigma_m = effectiveGpsSigmaM(1.8, live_gps_anchor_.median_err_m, 1.5);
@@ -5168,10 +5191,6 @@ namespace lfs::slam::engine {
                         }
                     }
                 }
-            }
-            const GimbalWorldFit gimbal_fit = fitGimbalWorldRotation(all_kfs);
-            if (gimbal_fit.valid && gimbal_fit.median_err_deg < 8.0) {
-                live_gimbal_anchor_ = {true, gimbal_fit.R_map_from_enu, gimbal_fit.median_err_deg};
             }
             if (live_gimbal_anchor_.valid) {
                 constexpr double kLiveGimbalSigmaDeg = 2.5;

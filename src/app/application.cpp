@@ -1108,6 +1108,11 @@ namespace lfs::app {
             slam_options.realtime = false;
             slam_options.ordered_offline_reconstruction = true;
             slam_options.no_dense = params.slam_no_dense;
+            slam_options.render_live_preview = false;
+            if (slam_options.no_dense) {
+                slam_options.bulk_publish_interval = 2.0;
+                slam_options.sparse_publish_interval = 0.25;
+            }
             if (!params.slam_packed_fisheye.empty()) {
                 slam_options.packed_fisheye = lfs::slam::packedFisheyeFromString(
                     params.slam_packed_fisheye, params.slam_reverse_packed_lenses);

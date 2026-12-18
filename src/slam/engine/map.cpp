@@ -680,16 +680,39 @@ namespace lfs::slam::engine {
     }
 
     std::vector<SE3> SlamMap::resolveTrajectoryPoses() const {
+        size_t base = 0;
+        return resolveTrajectoryPosesFrom(0, base);
+    }
+
+    std::vector<SE3> SlamMap::resolveTrajectoryPosesFrom(const size_t start_idx, size_t& out_base_idx) const {
         const size_t n = trajectory.size();
-        std::vector<SE3> resolved(n);
-        if (n == 0)
-            return resolved;
+        if (n == 0 || start_idx >= n) {
+            out_base_idx = n;
+            return {};
+        }
+
+        // Walk back from start_idx to include the immediately preceding surviving keyframe
+        // so interval smoothing for any frame at or after start_idx matches full resolution.
+        size_t base = std::min(start_idx, n - 1);
+        while (base > 0) {
+            const auto& rec = trajectory[base];
+            if (!rec.pruned && rec.ref_kf_id != 0) {
+                if (const auto kf = getKeyframe(rec.ref_kf_id);
+                    kf && !kf->erased && kf->clip_id == rec.clip_id && kf->frame_id == rec.frame_id)
+                    break;
+            }
+            --base;
+        }
+        out_base_idx = base;
+
+        const size_t count = n - base;
+        std::vector<SE3> resolved(count);
 
         std::vector<size_t> kf_indices;
-        kf_indices.reserve(keyframes.size());
-        for (size_t i = 0; i < n; ++i) {
+        kf_indices.reserve(std::min(keyframes.size(), count));
+        for (size_t i = base; i < n; ++i) {
             const auto& rec = trajectory[i];
-            resolved[i] = resolvePose(rec);
+            resolved[i - base] = resolvePose(rec);
             if (!rec.pruned && rec.ref_kf_id != 0) {
                 if (const auto kf = getKeyframe(rec.ref_kf_id);
                     kf && !kf->erased && kf->clip_id == rec.clip_id && kf->frame_id == rec.frame_id)
@@ -774,7 +797,7 @@ namespace lfs::slam::engine {
                     continue;
                 const SE3 blended = expSE3(alpha * xi) * P_fwd;
                 if (blended.R.allFinite() && blended.t.allFinite())
-                    resolved[i] = blended;
+                    resolved[i - base] = blended;
             }
         }
         return resolved;
