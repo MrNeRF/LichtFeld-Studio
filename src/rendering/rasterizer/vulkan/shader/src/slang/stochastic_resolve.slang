@@ -148,7 +148,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID,
             resolved_color[index] = current;
             return;
         }
-        float2 camera_pixel = float2(p) + u.origins.xy;
+        // Rays pass through pixel centers, as in the rasterizer.
+        float2 camera_pixel = float2(p) + 0.5f + u.origins.xy;
         float2 xy = (camera_pixel - u.intrinsics.zw) / u.intrinsics.xy;
         // A perspective background sample is a homogeneous direction at
         // infinity (w=0): rotation reprojects it, translation drops out.
@@ -166,7 +167,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID,
         }
         float2 previous_xy = u.previous_orthographic != 0u
             ? previous_view.xy : previous_view.xy / previous_view.z;
-        previous_pixel = previous_xy * u.previous_intrinsics.xy + u.previous_intrinsics.zw - u.origins.zw;
+        previous_pixel = previous_xy * u.previous_intrinsics.xy + u.previous_intrinsics.zw - u.origins.zw - 0.5f;
         if (!all(isfinite(previous_pixel)) || any(previous_pixel < float2(2.0f)) ||
             any(previous_pixel >= float2(u.width, u.height) - 2.0f)) {
             resolved_color[index] = current;

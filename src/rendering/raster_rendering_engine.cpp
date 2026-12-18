@@ -302,17 +302,31 @@ namespace lfs::rendering {
         }
 
         [[nodiscard]] FrameMetadata makePointCloudFrameMetadata(
-            const RasterImageResult& result) {
+            const RasterImageResult& result,
+            const FrameView& frame_view) {
+            const float near_plane = effectiveNearPlane(frame_view.orthographic, frame_view.near_plane);
+            const float far_plane = effectiveFarPlane(frame_view.far_plane);
             return FrameMetadata{
                 .depth_panels = {FramePanelMetadata{
                     .depth = result.depth.is_valid() ? std::make_shared<Tensor>(result.depth) : nullptr,
                     .start_position = 0.0f,
                     .end_position = 1.0f,
+                    .pixel_geometry = {
+                        .storage_size = frame_view.size,
+                        .full_raster_size = frame_view.cameraSize(),
+                        .storage_origin = frame_view.subregion_origin,
+                    },
+                    .near_plane = near_plane,
+                    .far_plane = far_plane,
+                    .orthographic = frame_view.orthographic,
+                    .depth_is_ndc = false,
+                    .exact_depth = result.depth.is_valid(),
                 }},
                 .depth_panel_count = 1,
                 .valid = result.valid,
                 .flip_y = result.flip_y,
-                .far_plane = result.far_plane,
+                .near_plane = near_plane,
+                .far_plane = far_plane,
                 .orthographic = result.orthographic};
         }
 
@@ -428,6 +442,37 @@ namespace lfs::rendering {
             return glm::vec2(
                 request.viewport_pos.x + projected->x * scale_x,
                 request.viewport_pos.y + projected->y * scale_y);
+        }
+
+        // Screen segment of a frustum edge, clipped as frustum.vert draws it: a perspective
+        // edge crossing the eye plane keeps its visible part, an orthographic edge is never
+        // clipped there. Empty when nothing of the edge can be drawn.
+        [[nodiscard]] std::optional<std::pair<glm::vec2, glm::vec2>> projectFrustumEdge(
+            glm::vec3 world_a,
+            glm::vec3 world_b,
+            const CameraFrustumPickRequest& request) {
+            if (!request.viewport.orthographic) {
+                constexpr float kMinViewZ = -1e-4f;
+                const glm::mat3 world_to_view = glm::transpose(request.viewport.rotation);
+                const glm::vec3 view_a = world_to_view * (world_a - request.viewport.translation);
+                const glm::vec3 view_b = world_to_view * (world_b - request.viewport.translation);
+                const bool a_behind = view_a.z >= kMinViewZ;
+                const bool b_behind = view_b.z >= kMinViewZ;
+                if (a_behind && b_behind)
+                    return std::nullopt;
+                if (a_behind != b_behind) {
+                    // Step just inside the plane so the clipped endpoint still projects.
+                    constexpr float kClipViewZ = 2.0f * kMinViewZ;
+                    const float t = (kClipViewZ - view_a.z) / (view_b.z - view_a.z);
+                    const glm::vec3 clipped = world_a + (world_b - world_a) * std::clamp(t, 0.0f, 1.0f);
+                    (a_behind ? world_a : world_b) = clipped;
+                }
+            }
+            const auto a = projectFrustumPoint(world_a, request);
+            const auto b = projectFrustumPoint(world_b, request);
+            if (!a || !b)
+                return std::nullopt;
+            return std::pair{*a, *b};
         }
 
         struct SoftwarePointCloudCache {
@@ -652,14 +697,17 @@ namespace lfs::rendering {
                     colors, {kSelectionColorTableCount, size_t{4}}, lfs::core::Device::CUDA);
             }
 
+            static_assert(pcraster::kEmptyViewDepth == EMPTY_VIEW_DEPTH);
             const glm::mat4 view = request.frame_view.getViewMatrix();
             const glm::ivec2 camera_size = request.frame_view.cameraSize();
+            const float near_plane =
+                effectiveNearPlane(request.frame_view.orthographic, request.frame_view.near_plane);
             const glm::mat4 projection = createProjectionMatrix(
                 camera_size,
                 focalLengthToVFov(request.frame_view.focal_length_mm),
                 request.frame_view.orthographic,
                 request.frame_view.ortho_scale,
-                request.frame_view.near_plane,
+                near_plane,
                 request.frame_view.far_plane);
             const glm::mat4 view_proj = projection * view;
 
@@ -741,6 +789,17 @@ namespace lfs::rendering {
                 params.crop_polygon.half_depth = polygon->half_depth;
                 params.crop_polygon.inverse = request.filters.crop_inverse;
                 params.crop_polygon.desaturate = request.filters.crop_desaturate;
+            }
+            // The depth filter composes with the crop volumes instead of replacing one.
+            params.has_view_volume = request.filters.view_volume.has_value();
+            if (params.has_view_volume) {
+                const auto& volume = *request.filters.view_volume;
+                std::copy_n(glm::value_ptr(volume.transform), 16, params.view_volume.to_local);
+                for (int axis = 0; axis < 3; ++axis) {
+                    params.view_volume.min[axis] = volume.min[axis];
+                    params.view_volume.max[axis] = volume.max[axis];
+                }
+                params.view_volume.cull_outside = request.filters.cull_outside_view_volume;
             }
             std::copy_n(glm::value_ptr(view), 16, params.view);
             std::copy_n(glm::value_ptr(view_proj), 16, params.view_proj);
@@ -979,7 +1038,7 @@ namespace lfs::rendering {
 
             return PointCloudImageResult{
                 .image = std::make_shared<Tensor>(std::move(result->image)),
-                .metadata = makePointCloudFrameMetadata(*result)};
+                .metadata = makePointCloudFrameMetadata(*result, request.frame_view)};
         }
 
         Result<PointCloudImageResult> renderPointCloudImage(
@@ -998,7 +1057,7 @@ namespace lfs::rendering {
 
             return PointCloudImageResult{
                 .image = std::make_shared<Tensor>(std::move(result->image)),
-                .metadata = makePointCloudFrameMetadata(*result)};
+                .metadata = makePointCloudFrameMetadata(*result, request.frame_view)};
         }
 
         Result<GpuFrame> renderPointCloudGpuFrame(
@@ -1074,13 +1133,18 @@ namespace lfs::rendering {
             float best_score = HIT_RADIUS_PIXELS;
             float best_depth = std::numeric_limits<float>::max();
             const glm::vec3 viewer_position = request.viewport.translation;
+            // Equally close candidates resolve by what is in front. Orthographic rays are
+            // parallel, so that is the depth along the view axis, not the eye distance.
+            const bool orthographic = request.viewport.orthographic;
             for (size_t i = 0; i < frustums.size(); ++i) {
                 const auto& frustum = frustums[i];
                 if (frustum.points.empty()) {
                     continue;
                 }
                 const float camera_best = pick_distances_[i];
-                const float depth = glm::length(frustum.position - viewer_position);
+                const float depth = orthographic
+                                        ? axialViewDepth(request.viewport.rotation, viewer_position, frustum.position)
+                                        : glm::length(frustum.position - viewer_position);
                 if (camera_best < best_score ||
                     (std::abs(camera_best - best_score) <= 1e-3f && depth < best_depth)) {
                     best_score = camera_best;
@@ -1191,9 +1255,10 @@ namespace lfs::rendering {
                 return best;
 
             // Fast bounding-sphere screen rejection when the entire lens shape lies in front of the viewer.
+            // An orthographic sphere projects to the same disc at any depth, also behind the eye plane.
             const glm::vec3 center_view =
                 glm::transpose(request.viewport.rotation) * (frustum.bounds_center - request.viewport.translation);
-            if (center_view.z + frustum.bounds_radius < -1e-4f) {
+            if (request.viewport.orthographic || center_view.z + frustum.bounds_radius < -1e-4f) {
                 if (const auto center_screen = projectFrustumPoint(frustum.bounds_center, request)) {
                     const float sx = request.viewport_size.x /
                                      static_cast<float>(std::max(request.viewport.size.x, 1));
@@ -1218,10 +1283,8 @@ namespace lfs::rendering {
 
             const size_t edge_count = points.size() / 2;
             for (size_t e = 0; e < edge_count; ++e) {
-                const auto a = projectFrustumPoint(points[e * 2], request);
-                const auto b = projectFrustumPoint(points[e * 2 + 1], request);
-                if (a && b)
-                    best = std::min(best, pointSegmentDistance(mouse, *a, *b));
+                if (const auto edge = projectFrustumEdge(points[e * 2], points[e * 2 + 1], request))
+                    best = std::min(best, pointSegmentDistance(mouse, edge->first, edge->second));
             }
             return best;
         }

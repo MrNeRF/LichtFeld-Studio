@@ -242,10 +242,12 @@ namespace lfs::io::project {
                 {"mesh_shadow_enabled", false},
                 {"mesh_shadow_resolution", 2048},
                 {"depth_filter_enabled", false},
+                // Same defaults as RenderSettings: the filter frame looks down -Z, and the
+                // box is a depth range from 0 to 6 across the whole viewport.
                 {"depth_filter_min",
-                 vec3(-50.0, -10000.0, 0.0)},
+                 vec3(-1.0e9, -1.0e9, -6.0)},
                 {"depth_filter_max",
-                 vec3(50.0, 10000.0, 100.0)},
+                 vec3(1.0e9, 1.0e9, 0.0)},
                 {"depth_filter_transform",
                  {
                      {"rotation", identity_rotation()},

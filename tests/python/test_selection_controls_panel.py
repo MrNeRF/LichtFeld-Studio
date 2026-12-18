@@ -257,6 +257,57 @@ def test_selection_depth_toggle_and_sliders_use_selection_api(selection_controls
     assert state.depth_calls[-1] == (True, 1.5, 2.0, 1.35)
 
 
+def test_selection_depth_panel_keeps_the_whole_viewport_range(selection_controls_module):
+    module, state = selection_controls_module
+    state.depth_width = 0.0
+    panel = module.SelectionControlsController()
+    model = _DataModelStub()
+
+    panel.bind_model(model)
+    panel.update(_DocumentStub())
+
+    # 0 is the range across the whole viewport; the panel never narrows it to a box.
+    model.bound_events["selection_action"](None, None, ["toggle_depth"])
+    assert state.depth_calls[-1] == (True, 0.25, 7.5, 0.0)
+    model.bound_binds["selection_depth_far_value"][1]("3.0")
+    assert state.depth_calls[-1] == (True, 0.25, 3.0, 0.0)
+
+    # A negative or unreadable width from the API is the whole viewport as well.
+    state.depth_width = -4.0
+    panel.update(_DocumentStub())
+    model.bound_binds["selection_depth_far_value"][1]("4.0")
+    assert state.depth_calls[-1] == (True, 0.25, 4.0, 0.0)
+
+
+def test_selection_depth_near_is_signed_only_in_orthographic(selection_controls_module, monkeypatch):
+    module, state = selection_controls_module
+    lf_stub = sys.modules["lichtfeld"]
+    orthographic = {"value": False}
+    monkeypatch.setattr(lf_stub, "is_orthographic", lambda: orthographic["value"], raising=False)
+    panel = module.SelectionControlsController()
+    model = _DataModelStub()
+
+    panel.bind_model(model)
+    panel.update(_DocumentStub())
+
+    # Perspective depth starts at the eye.
+    assert model.bound_funcs["selection_depth_near_slider_min"]() == "0.000"
+    panel._mark_depth_user_edit("near")
+    model.bound_binds["selection_depth_near_value"][1]("-2.0")
+    assert state.depth_calls[-1][1] == 0.0
+
+    # An orthographic view also shows what lies behind the camera position.
+    orthographic["value"] = True
+    state.depth_near = -2.0
+    panel.update(_DocumentStub())
+    assert float(model.bound_binds["selection_depth_near_str"][0]()) == -2.0
+    assert float(model.bound_funcs["selection_depth_near_slider_min"]()) < 0.0
+    panel._mark_depth_user_edit("near")
+    model.bound_binds["selection_depth_near_value"][1]("-3.5")
+    assert state.depth_calls[-1][1] == -3.5
+    assert state.depth_calls[-1][2] == 7.5
+
+
 def test_selection_depth_user_edit_mark_expires(selection_controls_module, monkeypatch):
     module, state = selection_controls_module
     panel = module.SelectionControlsController()

@@ -1180,6 +1180,126 @@ namespace lfs::vis {
         EXPECT_EQ(service.secondaryViewport().getRotationMatrix(), primary_viewport.getRotationMatrix());
     }
 
+    TEST(RenderingRefactorServices, ViewerPanelResolverRoutesDividerAndArtifactSlots) {
+        RenderingManager manager;
+        Viewport primary(800, 400);
+        const glm::vec2 origin{10.0f, 20.0f};
+        const glm::vec2 size{800.0f, 400.0f};
+
+        auto settings = manager.getSettings();
+        settings.split_position = 0.25f;
+        settings.split_view_offset = 7;
+        settings.split_view_mode = SplitViewMode::NodeComparison;
+        settings.split_view_left_node_id = 11;
+        settings.split_view_right_node_id = 22;
+        manager.updateSettings(settings);
+
+        const auto left = std::as_const(manager).resolveViewerPanel(
+            primary, origin, size, origin + glm::vec2(199.0f, 100.0f));
+        const auto right = std::as_const(manager).resolveViewerPanel(
+            primary, origin, size, origin + glm::vec2(200.0f, 100.0f));
+        ASSERT_TRUE(left);
+        ASSERT_TRUE(right);
+        EXPECT_EQ(left->panel, SplitViewPanelId::Left);
+        EXPECT_EQ(left->depth_slot, RenderingManager::ViewerArtifactSlot::SplitLeft);
+        EXPECT_EQ(left->content_node_id, 11);
+        EXPECT_EQ(right->panel, SplitViewPanelId::Right);
+        EXPECT_EQ(right->depth_slot, RenderingManager::ViewerArtifactSlot::SplitRight);
+        EXPECT_EQ(right->content_node_id, 22);
+        EXPECT_EQ(left->viewport, &primary);
+        EXPECT_EQ(right->viewport, &primary);
+        EXPECT_EQ(left->width, size.x);
+        EXPECT_EQ(right->width, size.x);
+
+        auto mutable_right = manager.resolveViewerPanel(
+            primary, origin, size, origin + glm::vec2(200.0f, 100.0f));
+        ASSERT_TRUE(mutable_right);
+        EXPECT_EQ(mutable_right->panel, right->panel);
+        EXPECT_EQ(mutable_right->depth_slot, right->depth_slot);
+        EXPECT_EQ(mutable_right->content_node_id, right->content_node_id);
+        EXPECT_EQ(mutable_right->viewport, &primary);
+    }
+
+    TEST(RenderingRefactorServices, ViewerPanelResolverKeepsIndependentAndWipeOwnershipDistinct) {
+        RenderingManager manager;
+        Viewport primary(800, 400);
+        auto settings = manager.getSettings();
+        settings.split_view_mode = SplitViewMode::IndependentDual;
+        settings.split_position = 0.25f;
+        settings.split_view_offset = 9;
+        manager.updateSettings(settings);
+
+        const auto independent_right = std::as_const(manager).resolveViewerPanel(
+            primary, {10.0f, 20.0f}, {800.0f, 400.0f}, glm::vec2(210.0f, 120.0f));
+        ASSERT_TRUE(independent_right);
+        EXPECT_EQ(independent_right->panel, SplitViewPanelId::Right);
+        EXPECT_EQ(independent_right->camera_panel, SplitViewPanelId::Right);
+        EXPECT_EQ(independent_right->viewport, &manager.projectSecondaryViewport());
+        EXPECT_EQ(independent_right->x, 210.0f);
+        EXPECT_EQ(independent_right->width, 600.0f);
+        EXPECT_EQ(independent_right->depth_slot, RenderingManager::ViewerArtifactSlot::SplitRight);
+
+        RenderingManager::IndependentSplitOverrides overrides;
+        overrides.wipe = true;
+        manager.setIndependentPanelOverrides(std::move(overrides));
+        const auto wipe_right = std::as_const(manager).resolveViewerPanel(
+            primary, {10.0f, 20.0f}, {800.0f, 400.0f}, glm::vec2(210.0f, 120.0f));
+        ASSERT_TRUE(wipe_right);
+        EXPECT_EQ(wipe_right->panel, SplitViewPanelId::Right);
+        EXPECT_EQ(wipe_right->camera_panel, SplitViewPanelId::Left);
+        EXPECT_EQ(wipe_right->viewport, &primary);
+        EXPECT_EQ(wipe_right->x, 10.0f);
+        EXPECT_EQ(wipe_right->width, 800.0f);
+        EXPECT_EQ(wipe_right->depth_slot, RenderingManager::ViewerArtifactSlot::SplitRight);
+    }
+
+    TEST(RenderingRefactorServices, ViewerPanelResolverMarksGtReferenceHalfUnavailable) {
+        RenderingManager manager;
+        Viewport primary(800, 400);
+        RenderingManager::VulkanMeshFrame frame;
+        frame.gt_camera = RenderingManager::GTComparisonGuideCamera{
+            .camera = GTRenderCamera{
+                .rotation = glm::mat3(0.0f, 1.0f, 0.0f,
+                                      -1.0f, 0.0f, 0.0f,
+                                      0.0f, 0.0f, 1.0f),
+                .translation = {2.0f, 3.0f, 4.0f},
+                .intrinsics = lfs::rendering::CameraIntrinsics{
+                    .focal_x = 700.0f,
+                    .focal_y = 710.0f,
+                    .center_x = 301.0f,
+                    .center_y = 199.0f,
+                },
+                .equirectangular = false,
+            },
+            .render_size = {640, 480},
+        };
+        manager.setVulkanMeshFrame(std::move(frame));
+        auto settings = manager.getSettings();
+        settings.split_view_mode = SplitViewMode::GTComparison;
+        settings.split_position = 0.4f;
+        settings.split_view_offset = 13;
+        manager.updateSettings(settings);
+
+        const auto reference = std::as_const(manager).resolveViewerPanel(
+            primary, {0.0f, 0.0f}, {800.0f, 400.0f}, glm::vec2(319.0f, 200.0f));
+        const auto rendered = std::as_const(manager).resolveViewerPanel(
+            primary, {0.0f, 0.0f}, {800.0f, 400.0f}, glm::vec2(320.0f, 200.0f));
+        ASSERT_TRUE(reference);
+        ASSERT_TRUE(rendered);
+        EXPECT_EQ(reference->panel, SplitViewPanelId::Left);
+        EXPECT_EQ(reference->depth_slot, RenderingManager::ViewerArtifactSlot::None);
+        EXPECT_EQ(rendered->panel, SplitViewPanelId::Right);
+        EXPECT_EQ(rendered->depth_slot, RenderingManager::ViewerArtifactSlot::SplitRight);
+        ASSERT_TRUE(rendered->sampling_frame.has_value());
+        EXPECT_EQ(rendered->sampling_frame->size, glm::ivec2(640, 480));
+        EXPECT_EQ(rendered->sampling_frame->translation, glm::vec3(2.0f, 3.0f, 4.0f));
+        ASSERT_TRUE(rendered->sampling_frame->intrinsics_override.has_value());
+        EXPECT_FLOAT_EQ(rendered->sampling_frame->intrinsics_override->focal_x, 700.0f);
+        EXPECT_FLOAT_EQ(rendered->sampling_frame->intrinsics_override->focal_y, 710.0f);
+        EXPECT_FLOAT_EQ(rendered->sampling_frame->intrinsics_override->center_x, 301.0f);
+        EXPECT_FLOAT_EQ(rendered->sampling_frame->intrinsics_override->center_y, 199.0f);
+    }
+
     TEST(SplitViewServiceTest, IndependentDualToggleOffDisablesModeAndResetsFocus) {
         SplitViewService service;
         RenderSettings settings;
@@ -5064,11 +5184,21 @@ namespace lfs::vis {
                      .depth = std::make_shared<lfs::core::Tensor>(std::move(left_depth)),
                      .start_position = 0.0f,
                      .end_position = 0.5f,
+                     .pixel_geometry = {
+                         .storage_size = {512, 1},
+                         .full_raster_size = {512, 1},
+                         .storage_origin = {0, 0},
+                     },
                  },
                  CachedRenderPanelMetadata{
                      .depth = std::make_shared<lfs::core::Tensor>(std::move(right_depth)),
                      .start_position = 0.5f,
                      .end_position = 1.0f,
+                     .pixel_geometry = {
+                         .storage_size = {512, 1},
+                         .full_raster_size = {512, 1},
+                         .storage_origin = {0, 0},
+                     },
                  }},
             .depth_panel_count = 2,
             .valid = true,
@@ -5077,9 +5207,10 @@ namespace lfs::vis {
         resources.cached_result_size = {1024, 1};
         artifacts.updateFromFrameResources(resources, false);
 
-        EXPECT_FLOAT_EQ(
-            artifacts.sampleLinearDepthAt(256, 0, {1024, 1}, SplitViewPanelId::Right),
-            42.0f);
+        const auto depth = artifacts.sampleLinearDepth(
+            {256, 0}, {512, 1}, SplitViewPanelId::Right);
+        ASSERT_TRUE(depth.hit());
+        EXPECT_FLOAT_EQ(depth.view_depth, 42.0f);
     }
 
     TEST(ViewportFrameLifecycleServiceTest, MissingViewportOutputForcesFreshRedraw) {

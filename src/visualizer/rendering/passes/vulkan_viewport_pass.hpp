@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/export.hpp"
+#include "rendering/rendering_types.hpp"
 #include "rendering/scene_upscaler_registry.hpp"
 #include "rendering/screen_overlay_renderer.hpp"
 #include "vulkan_camera_effects_pass.hpp"
@@ -40,10 +41,14 @@ namespace lfs::vis {
         glm::vec2 p1{0.0f};
         glm::vec4 color{1.0f};
         glm::vec4 params{0.0f};
-        // Linear view-space depth (positive forward). 0 means "always in front"
-        // — used by UI overlays (gizmos, pivot) so they don't fade behind splats.
+        // Linear view-space depth (positive forward; signed in orthographic mode).
         float view_depth = 0.0f;
+        // Explicit depth-test flag: 1.0 = depth-test against scene surface (including
+        // genuine orthographic view_depth == 0.0), 0.0 = always visible (UI / gizmos).
+        float depth_test = 0.0f;
     };
+    static_assert(offsetof(VulkanViewportShapeOverlayVertex, depth_test) ==
+                  offsetof(VulkanViewportShapeOverlayVertex, view_depth) + sizeof(float));
 
     struct VulkanViewportPivotOverlay {
         glm::vec2 center_ndc{0.0f};
@@ -55,10 +60,13 @@ namespace lfs::vis {
     struct VulkanViewportTexturedOverlayVertex {
         glm::vec2 position{0.0f};
         glm::vec2 uv{0.0f};
-        // Linear view-space depth (positive forward). 0 = "always in front", skips
-        // the splat-depth occlusion test.
+        // Linear view-space depth (positive forward; signed in orthographic mode).
         float view_depth = 0.0f;
+        // Explicit depth-test flag: 1.0 = depth-test against scene surface, 0.0 = always visible.
+        float depth_test = 0.0f;
     };
+    static_assert(offsetof(VulkanViewportTexturedOverlayVertex, depth_test) ==
+                  offsetof(VulkanViewportTexturedOverlayVertex, view_depth) + sizeof(float));
 
     struct VulkanViewportTexturedOverlay {
         std::uintptr_t texture_id = 0;
@@ -99,6 +107,7 @@ namespace lfs::vis {
 
     // One instanced draw range for a viewport panel.
     struct VulkanViewportFrustumBatch {
+        SplitViewPanelId panel = SplitViewPanelId::Left;
         glm::mat4 view{1.0f};
         glm::vec2 viewport_pos{0.0f, 0.0f};
         glm::vec2 viewport_size{0.0f, 0.0f};
@@ -184,6 +193,7 @@ namespace lfs::vis {
         glm::mat4 mesh_view_projection{1.0f};
         glm::vec3 mesh_camera_position{0.0f};
         glm::vec3 mesh_camera_backward{0.0f, 0.0f, 1.0f};
+        bool mesh_orthographic = false;
         bool mesh_depth_view = false;
         float mesh_depth_view_min = 0.0f;
         float mesh_depth_view_max = 1.0f;

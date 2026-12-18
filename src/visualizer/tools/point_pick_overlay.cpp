@@ -90,7 +90,8 @@ namespace lfs::vis::tools {
             proj.focal_length_mm = fallback_focal_length_mm;
         }
         proj.orthographic = settings.orthographic;
-        proj.ortho_scale = op::pointPickPanelOrthoScale(*panel_info->viewport, settings);
+        // Markers are projected in the panel's render pixels.
+        proj.ortho_scale = panel_info->renderOrthoScale(settings.ortho_scale);
 
         proj.viewport = *panel_info->viewport;
         proj.viewport.windowSize = {panel_info->render_width, panel_info->render_height};
@@ -118,10 +119,6 @@ namespace lfs::vis::tools {
             return {};
         }
         return {renderToScreen(proj, glm::vec2(projected->x, projected->y)), true};
-    }
-
-    [[nodiscard]] glm::vec2 projectToScreen(const PanelProjection& proj, const glm::vec3& world_pos) {
-        return projectToScreenChecked(proj, world_pos).pos;
     }
 
     [[nodiscard]] float markerScreenRadius(const glm::vec3& world_pos, const PanelProjection& panel_proj) {
@@ -176,7 +173,7 @@ namespace lfs::vis::tools {
             const auto settings = rendering_manager->getSettings();
             panel_proj_fallback.focal_length_mm = settings.focal_length_mm;
             panel_proj_fallback.orthographic = settings.orthographic;
-            panel_proj_fallback.ortho_scale = op::pointPickPanelOrthoScale(ctx.getViewport(), settings);
+            panel_proj_fallback.ortho_scale = panel_proj_fallback.info.renderOrthoScale(settings.ortho_scale);
         }
         panel_proj_fallback.viewport = ctx.getViewport();
         panel_proj_fallback.viewport.windowSize = {fallback_render_width, fallback_render_height};
@@ -189,8 +186,12 @@ namespace lfs::vis::tools {
     void drawPointMarker(lfs::rendering::ScreenOverlayRenderer& overlay, const PanelProjection& panel_proj,
                          const glm::vec3& world, bool selected, const lfs::rendering::OverlayColor& color,
                          float label_size, std::string_view label, bool translucent) {
+        const auto projected = projectToScreenChecked(panel_proj, world);
+        if (!projected.valid)
+            return;
+        const ScopedPanelClip panel_clip(overlay, panel_proj);
         const auto& t = theme();
-        const auto screen_pos = projectToScreen(panel_proj, world);
+        const auto& screen_pos = projected.pos;
         const float radius = markerScreenRadius(world, panel_proj);
         auto fill = color;
         if (translucent)
@@ -288,6 +289,7 @@ namespace lfs::vis::tools {
             .view_depth = -(projection.viewport.getViewMatrix() * glm::vec4(point, 1.0f)).z,
             .right_panel = panel.panel == SplitViewPanelId::Right,
         });
+        const ScopedPanelClip panel_clip(overlay, projection);
         overlay.addCircleFilled(screen.pos, radius, toOverlay(color, 0.6f), 32);
         overlay.addCircle(screen.pos, radius, toOverlay(theme().palette.text, 0.6f), 32, 1.5f);
         const auto size = overlay.measureText(label, label_size);

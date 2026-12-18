@@ -62,11 +62,13 @@
 #include "visualizer/rendering/scene_upscaler_registry.hpp"
 #include "visualizer/scene/scene_manager.hpp"
 #include "visualizer/scene_coordinate_utils.hpp"
+#include "visualizer/tools/selection_tool.hpp"
 #include "visualizer/visualizer.hpp"
 #include "visualizer/visualizer_impl.hpp"
 #include "visualizer/window/vulkan_context.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -91,6 +93,7 @@
 #include <vector>
 
 #include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
 #include <glm/gtx/euler_angles.hpp>
 
 namespace lfs::app {
@@ -1035,6 +1038,13 @@ namespace lfs::app {
             return json{{"strategy", params.strategy}, {"properties", std::move(properties)}};
         }
 
+        // True for a depth range across the whole viewport, false for a finite box.
+        [[nodiscard]] bool depth_filter_spans_viewport(const vis::RenderSettingsProxy& settings) {
+            return vis::depthFilterSpansViewport(
+                glm::vec3(settings.depth_filter_min[0], settings.depth_filter_min[1], settings.depth_filter_min[2]),
+                glm::vec3(settings.depth_filter_max[0], settings.depth_filter_max[1], settings.depth_filter_max[2]));
+        }
+
         json render_settings_json(const vis::RenderSettingsProxy& settings) {
             return json{
                 {"success", true},
@@ -1137,10 +1147,106 @@ namespace lfs::app {
                                  {"mesh_shadow_enabled", settings.mesh_shadow_enabled},
                                  {"mesh_shadow_resolution", settings.mesh_shadow_resolution},
                                  {"depth_filter_enabled", settings.depth_filter_enabled},
+                                 // The box lives in its own frame, which looks down -Z like a
+                                 // camera: near and far are the range along that axis.
+                                 {"depth_filter_near", -settings.depth_filter_max[2]},
+                                 {"depth_filter_far", -settings.depth_filter_min[2]},
+                                 {"depth_filter_spans_viewport", depth_filter_spans_viewport(settings)},
                                  {"depth_filter_min", json::array({settings.depth_filter_min[0], settings.depth_filter_min[1], settings.depth_filter_min[2]})},
                                  {"depth_filter_max", json::array({settings.depth_filter_max[0], settings.depth_filter_max[1], settings.depth_filter_max[2]})},
+                                 {"depth_filter_rotation", json::array({settings.depth_filter_rotation[0], settings.depth_filter_rotation[1], settings.depth_filter_rotation[2], settings.depth_filter_rotation[3]})},
+                                 {"depth_filter_translation", json::array({settings.depth_filter_translation[0], settings.depth_filter_translation[1], settings.depth_filter_translation[2]})},
                              }},
             };
+        }
+
+        constexpr std::array kDepthFilterSettingKeys{
+            "depth_filter_enabled",
+            "depth_filter_near",
+            "depth_filter_far",
+            "depth_filter_min",
+            "depth_filter_max",
+            "depth_filter_rotation",
+            "depth_filter_translation",
+        };
+
+        [[nodiscard]] bool touches_depth_filter(const json& args) {
+            return std::ranges::any_of(kDepthFilterSettingKeys,
+                                       [&args](const char* const key) { return args.contains(key); });
+        }
+
+        // Depth filter writes. depth_filter_near/far set a depth range across the whole
+        // viewport, measured along the view axis. depth_filter_min/max set a raw box in the
+        // filter frame instead. Without an explicit frame a range takes the current view.
+        lfs::Status apply_depth_filter_patch(const json& args, vis::RenderSettingsProxy& settings) {
+            const auto invalid = [](std::string message) {
+                return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::InvalidArgument,
+                    .domain = lfs::ErrorDomain::MCP,
+                    .user_message = std::move(message),
+                    .detection = LFS_SOURCE_SITE_CURRENT()}));
+            };
+            const bool has_range = args.contains("depth_filter_near") || args.contains("depth_filter_far");
+            const bool has_box = args.contains("depth_filter_min") || args.contains("depth_filter_max");
+            if (has_range && has_box) {
+                return invalid("Set either the depth range (depth_filter_near, depth_filter_far) "
+                               "or the raw box (depth_filter_min, depth_filter_max)");
+            }
+
+            if (has_range) {
+                float depth_near = -settings.depth_filter_max[2];
+                float depth_far = -settings.depth_filter_min[2];
+                for (const auto& [key, target] : {std::pair{"depth_filter_near", &depth_near},
+                                                  std::pair{"depth_filter_far", &depth_far}}) {
+                    if (!args.contains(key))
+                        continue;
+                    if (!args[key].is_number() || !std::isfinite(args[key].get<float>()))
+                        return invalid(std::format("Field '{}' must be a finite number", key));
+                    *target = args[key].get<float>();
+                }
+                if (!(depth_near < depth_far))
+                    return invalid("depth_filter_near must be below depth_filter_far");
+                if (depth_near < 0.0f && !settings.orthographic)
+                    return invalid("depth_filter_near must not be negative in a perspective view");
+                const auto range = vis::clampDepthFilterRange(depth_near, depth_far, settings.orthographic);
+                settings.depth_filter_min = {-vis::kDepthFilterUnboundedExtent, -vis::kDepthFilterUnboundedExtent,
+                                             -range.depth_far};
+                settings.depth_filter_max = {vis::kDepthFilterUnboundedExtent, vis::kDepthFilterUnboundedExtent,
+                                             -range.depth_near};
+            } else if (has_box) {
+                for (std::size_t axis = 0; axis < 3; ++axis) {
+                    if (!(settings.depth_filter_min[axis] < settings.depth_filter_max[axis]))
+                        return invalid("depth_filter_min must be below depth_filter_max on every axis");
+                }
+            }
+
+            const bool has_rotation = args.contains("depth_filter_rotation");
+            if (has_rotation) {
+                const auto& value = args["depth_filter_rotation"];
+                if (!value.is_array() || value.size() != 4 ||
+                    !std::ranges::all_of(value, [](const json& item) { return item.is_number(); })) {
+                    return invalid("Field 'depth_filter_rotation' must be a quaternion [w, x, y, z]");
+                }
+                const glm::quat rotation(value[0].get<float>(), value[1].get<float>(),
+                                         value[2].get<float>(), value[3].get<float>());
+                const float length = glm::length(rotation);
+                if (!std::isfinite(length) || length < 1.0e-6f)
+                    return invalid("Field 'depth_filter_rotation' must be a finite non-zero quaternion");
+                const glm::quat unit = rotation / length;
+                settings.depth_filter_rotation = {unit.w, unit.x, unit.y, unit.z};
+            }
+
+            const bool enabling = args.contains("depth_filter_enabled") && settings.depth_filter_enabled;
+            if ((has_range || enabling) && !has_rotation && !args.contains("depth_filter_translation") &&
+                depth_filter_spans_viewport(settings)) {
+                if (const auto view = vis::get_current_view_info()) {
+                    const glm::quat rotation =
+                        glm::quat_cast(lfs::rendering::mat3FromRowMajor3x3(view->rotation.data()));
+                    settings.depth_filter_rotation = {rotation.w, rotation.x, rotation.y, rotation.z};
+                    settings.depth_filter_translation = view->translation;
+                }
+            }
+            return {};
         }
 
         std::expected<void, std::string> apply_render_settings_patch(const json& args, vis::RenderSettingsProxy& settings) {
@@ -1402,6 +1508,13 @@ namespace lfs::app {
                 return result;
             if (auto result = set_vec3("depth_filter_max", settings.depth_filter_max); !result)
                 return result;
+            if (auto result = set_vec3("depth_filter_translation", settings.depth_filter_translation); !result)
+                return result;
+            if (touches_depth_filter(args)) {
+                if (const auto status = apply_depth_filter_patch(args, settings); !status)
+                    return std::unexpected(std::string(status.error().user_message()));
+                touched = true;
+            }
 
             if (args.contains("ppisp_exposure")) {
                 settings.ppisp.exposure_offset = args["ppisp_exposure"].get<float>();
@@ -3812,6 +3925,14 @@ namespace lfs::app {
                         {"use_crop_box", json{{"type", "boolean"}}},
                         {"show_ellipsoid", json{{"type", "boolean"}}},
                         {"use_ellipsoid", json{{"type", "boolean"}}},
+                        {"depth_filter_enabled", json{{"type", "boolean"}, {"description", "Restrict selection to the depth filter volume"}}},
+                        {"depth_filter_near", json{{"type", "number"}, {"description", "Near distance of the depth range along the view axis, across the whole viewport. May be negative in an orthographic view. While the selection tool is active the range follows the viewer camera; selection commands through a dataset camera measure it from that camera"}}},
+                        {"depth_filter_far", json{{"type", "number"}, {"description", "Far distance of the depth range along the view axis"}}},
+                        {"depth_filter_min", json{{"type", "array"}, {"items", json{{"type", "number"}}}, {"minItems", 3}, {"maxItems", 3}, {"description", "Raw box minimum in the filter frame, which looks down -Z. Use in place of the depth range. An active selection tool replaces a raw box with its own range"}}},
+                        {"depth_filter_max", json{{"type", "array"}, {"items", json{{"type", "number"}}}, {"minItems", 3}, {"maxItems", 3}, {"description", "Raw box maximum in the filter frame"}}},
+                        {"depth_filter_rotation", json{{"type", "array"}, {"items", json{{"type", "number"}}}, {"minItems", 4}, {"maxItems", 4}, {"description", "Filter frame rotation, box to world, as a quaternion [w, x, y, z]"}}},
+                        {"depth_filter_translation", json{{"type", "array"}, {"items", json{{"type", "number"}}}, {"minItems", 3}, {"maxItems", 3}, {"description", "Filter frame origin in world space"}}},
+                        {"hide_outside_depth_box", json{{"type", "boolean"}}},
                         {"ppisp_exposure", json{{"type", "number"}}},
                         {"ppisp", json{{"type", "object"}}}},
                     .required = {}}},
@@ -3828,6 +3949,18 @@ namespace lfs::app {
                         vis::update_render_settings(*settings);
                     } catch (const std::invalid_argument& error) {
                         return mcp::invalid_argument_result(error.what(), "environment_map_path");
+                    }
+                    // The selection tool keeps the depth range and writes it back on its next
+                    // update, so it takes the new state here. While it is active it follows
+                    // the viewer camera with that range.
+                    if (touches_depth_filter(args)) {
+                        if (auto* const selection_tool = viewer_impl->getSelectionTool()) {
+                            selection_tool->setDepthFilterRange(
+                                settings->depth_filter_enabled,
+                                -settings->depth_filter_max[2],
+                                -settings->depth_filter_min[2],
+                                depth_filter_spans_viewport(*settings) ? 0.0f : settings->depth_filter_max[0]);
+                        }
                     }
                     if (args.size() != 1 || !vis::RenderSettingsProxy::isViewportOnly(args.begin().key()))
                         viewer_impl->projectMarkSessionChapterCommitted("VIEW");

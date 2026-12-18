@@ -6,9 +6,11 @@
 #include "core/export.hpp"
 #include "core/scene.hpp"
 #include "core/tensor.hpp"
+#include "geometry/euclidean_transform.hpp"
 #include "operation/undo_entry.hpp"
 #include "rendering/rendering_types.hpp"
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <glm/mat4x4.hpp>
@@ -18,6 +20,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace lfs::rendering {
@@ -66,6 +69,11 @@ namespace lfs::vis {
         bool restrict_to_selected_nodes = true;
         bool displayed_rows_only = true;
         bool match_isolation = true;
+        // Camera frame for a depth range that follows the camera. The selection service
+        // sets it for a command that selects through a dataset camera, so the range is
+        // measured from that camera and not from the viewer. Empty: the frame stored in
+        // the render settings. A finite depth box always keeps its stored frame.
+        std::optional<lfs::geometry::EuclideanTransform> depth_filter_camera = std::nullopt;
     };
 
     struct SelectionCommitOptions {
@@ -170,6 +178,7 @@ namespace lfs::vis {
         void setTestingViewport(ViewportInfo viewport);
         void setTestingHoveredGaussianId(std::optional<int> hovered_gaussian_id);
         [[nodiscard]] const core::Tensor* interactivePreviewSelectionForTesting() const;
+        [[nodiscard]] size_t interactiveRingSampleCountForTesting() const;
         // Applies completed GPU count readbacks without waiting. The scene
         // manager calls this once per render-state build; selection commands
         // also poll before starting a new commit.
@@ -207,11 +216,54 @@ namespace lfs::vis {
             SplitViewPanelId panel = SplitViewPanelId::Left;
             ViewportInfo info;
             const Viewport* viewport = nullptr;
+            rendering::FrameView frame_view;
+            std::optional<core::NodeId> content_node_id;
+            bool equirectangular = false;
 
-            [[nodiscard]] bool valid() const { return viewport != nullptr && info.valid(); }
+            [[nodiscard]] bool valid() const {
+                return viewport != nullptr && info.valid() &&
+                       frame_view.size.x > 0 && frame_view.size.y > 0;
+            }
         };
 
         struct InteractiveSelectionState {
+            struct RingQueryContext {
+                rendering::FrameView frame;
+                std::optional<SplitViewPanelId> panel;
+                bool equirectangular = false;
+                std::size_t key = 0;
+            };
+            struct RingStrokeSample {
+                glm::vec2 render_position{0.0f};
+                float padding = 0.0f;
+                std::uint32_t context_index = 0;
+
+                [[nodiscard]] static std::uint32_t canonicalFloatBits(const float value) noexcept {
+                    return std::bit_cast<std::uint32_t>(value == 0.0f ? 0.0f : value);
+                }
+
+                [[nodiscard]] friend bool operator==(const RingStrokeSample& a,
+                                                     const RingStrokeSample& b) noexcept {
+                    return a.context_index == b.context_index &&
+                           canonicalFloatBits(a.render_position.x) == canonicalFloatBits(b.render_position.x) &&
+                           canonicalFloatBits(a.render_position.y) == canonicalFloatBits(b.render_position.y) &&
+                           canonicalFloatBits(a.padding) == canonicalFloatBits(b.padding);
+                }
+            };
+            struct RingStrokeSampleHash {
+                [[nodiscard]] std::size_t operator()(const RingStrokeSample& sample) const noexcept {
+                    const auto mix = [](std::size_t& seed, const std::uint32_t value) noexcept {
+                        seed ^= std::hash<std::uint32_t>{}(value) + 0x9e3779b9u +
+                                (seed << 6u) + (seed >> 2u);
+                    };
+                    std::size_t seed = std::hash<std::uint32_t>{}(sample.context_index);
+                    mix(seed, RingStrokeSample::canonicalFloatBits(sample.render_position.x));
+                    mix(seed, RingStrokeSample::canonicalFloatBits(sample.render_position.y));
+                    mix(seed, RingStrokeSample::canonicalFloatBits(sample.padding));
+                    return seed;
+                }
+            };
+
             bool active = false;
             SelectionShape shape = SelectionShape::Brush;
             SelectionMode mode = SelectionMode::Replace;
@@ -229,7 +281,19 @@ namespace lfs::vis {
             std::optional<std::size_t> preview_view_key;
             core::Tensor working_selection;
             core::Tensor live_delta_selection;
+            // Every distinct query sample is retained. Filters or model revisions replay
+            // these immutable projection contexts instead of replaying previously picked ids.
+            std::vector<RingQueryContext> ring_query_contexts;
+            std::vector<RingStrokeSample> ring_samples;
+            std::unordered_set<RingStrokeSample, RingStrokeSampleHash> ring_sample_keys;
+            std::size_t ring_processed_sample_count = 0;
+            bool ring_filters_stale = false;
+            // The stroke holds at least one ring the filters accept.
             bool ring_has_hit = false;
+            // The resolved filters the accumulated stroke was built with, and the live
+            // state of the depth filter they were resolved from.
+            std::optional<std::size_t> filter_key;
+            bool live_depth_filter_enabled = false;
             std::vector<bool> live_preview_node_mask;
             size_t preview_brush_point_count = 0;
             uint64_t generation = 0;
@@ -254,7 +318,9 @@ namespace lfs::vis {
                                                       const std::vector<bool>& node_mask,
                                                       const SelectionFilterState& filters,
                                                       const char* undo_name,
-                                                      SelectionCommitOptions options = {});
+                                                      SelectionCommitOptions options = {},
+                                                      bool filters_preapplied = false,
+                                                      std::optional<SplitViewPanelId> panel = std::nullopt);
         [[nodiscard]] static core::Tensor& resetBoolScratchBuffer(core::Tensor& buffer, size_t size);
         [[nodiscard]] std::optional<ViewerViewportContext> resolveCommandViewerContext(int camera_index) const;
         [[nodiscard]] std::optional<ViewerViewportContext> resolveViewerViewportContext(
@@ -273,13 +339,16 @@ namespace lfs::vis {
             const ViewerViewportContext& context,
             glm::vec2 cursor_pos,
             const SelectionFilterState& filters) const;
-        [[nodiscard]] std::optional<int> renderHoveredGaussianId(const rendering::ViewportData& viewport,
-                                                                 glm::vec2 cursor_pos,
-                                                                 const SelectionFilterState& filters) const;
+        [[nodiscard]] std::optional<int> renderHoveredGaussianId(
+            const rendering::FrameView& frame_view,
+            bool equirectangular,
+            glm::vec2 cursor_pos,
+            const SelectionFilterState& filters) const;
         [[nodiscard]] std::optional<int> pickHoveredGaussianIdFromScreenPositions(
             const core::Tensor& screen_positions,
             glm::vec2 cursor_pos,
-            const SelectionFilterState& filters) const;
+            const SelectionFilterState& filters,
+            std::optional<SplitViewPanelId> panel = std::nullopt) const;
         [[nodiscard]] std::optional<int> renderHoveredGaussianIdForCamera(float x, float y, int camera_index,
                                                                           const SelectionFilterState& filters);
         [[nodiscard]] std::optional<int> renderHoveredGaussianIdForCurrentViewport(float x, float y,
@@ -296,14 +365,24 @@ namespace lfs::vis {
                                                  core::Tensor& selection_out, const ViewerViewportContext* context = nullptr) const;
         [[nodiscard]] bool buildWorldPolygonSelection(const std::vector<glm::vec3>& world_points,
                                                       core::Tensor& selection_out) const;
+        // Exact nearest-ring pick. Every active restriction decides eligibility
+        // before the reduction.
         [[nodiscard]] std::optional<bool> buildRingSelectionForContext(const ViewerViewportContext& context,
                                                                        glm::vec2 cursor_pos,
+                                                                       const SelectionFilterState& filters,
                                                                        core::Tensor& selection_out,
                                                                        int* picked_ring_id_out = nullptr) const;
         [[nodiscard]] bool buildRingSelection(glm::vec2 cursor_pos, core::Tensor& selection_out,
                                               bool try_exact_ring_pick = true,
                                               bool require_exact_ring_hit = true,
                                               int* picked_ring_id_out = nullptr) const;
+        void rememberInteractiveRingSample(glm::vec2 cursor_pos);
+        [[nodiscard]] bool evaluateInteractiveRingSamples(std::size_t first_sample,
+                                                          std::size_t end_sample,
+                                                          core::Tensor& selection_out,
+                                                          bool replace_output,
+                                                          int* last_picked_ring_id_out);
+        [[nodiscard]] bool replayInteractiveRingSamples(core::Tensor& selection_out);
         [[nodiscard]] std::optional<InteractiveVolumeGeometry> buildInteractiveVolumeGeometry() const;
         [[nodiscard]] bool buildVolumeSelection(const InteractiveVolumeGeometry& geometry,
                                                 core::Tensor& selection_out) const;
@@ -315,20 +394,41 @@ namespace lfs::vis {
         [[nodiscard]] std::optional<glm::vec3> resolveInteractivePolygonWorldPoint(glm::vec2 screen_point) const;
         [[nodiscard]] std::optional<glm::vec2> projectInteractivePolygonWorldPoint(glm::vec3 world_point) const;
         [[nodiscard]] bool shouldClosePolygonPreview() const;
-        void applyFilters(core::Tensor& selection, const SelectionFilterState& filters,
-                          const std::vector<bool>& node_mask) const;
+        // False when an active filter could not be evaluated. The selection may then
+        // still hold rows the filter would have removed and must not be committed.
+        [[nodiscard]] bool applyFilters(core::Tensor& selection, const SelectionFilterState& filters,
+                                        const std::vector<bool>& node_mask,
+                                        std::optional<SplitViewPanelId> panel = std::nullopt) const;
+        // Returns std::nullopt when eligibility evaluation failed (fail closed),
+        // nullptr when no non-depth eligibility mask is required, or the cached mask.
+        [[nodiscard]] std::optional<const core::Tensor*> ringEligibilityMask(
+            const SelectionFilterState& filters,
+            const std::vector<bool>& node_mask,
+            std::size_t expected_size,
+            std::optional<SplitViewPanelId> panel = std::nullopt) const;
         void applyCropFilter(core::Tensor& selection,
                              const core::Tensor* crop_box_transform = nullptr,
                              const core::Tensor* crop_box_min = nullptr,
                              const core::Tensor* crop_box_max = nullptr,
                              const core::Tensor* ellipsoid_transform = nullptr,
                              const core::Tensor* ellipsoid_radii = nullptr,
-                             bool use_scene_filters = true) const;
-        void applyDepthFilter(core::Tensor& selection) const;
+                             bool use_scene_filters = true,
+                             std::optional<SplitViewPanelId> panel = std::nullopt) const;
+        [[nodiscard]] bool applyDepthFilter(core::Tensor& selection, const SelectionFilterState& filters,
+                                            std::optional<SplitViewPanelId> panel = std::nullopt) const;
+        // Follows depth-filter changes made while a stroke is drawn. True when the
+        // resolved filters differ from the ones the accumulated stroke was built with.
+        void syncInteractiveFilterState();
         void clearInteractivePreviewState();
         bool allowPassiveHoverPreview(glm::vec2 cursor_pos);
         [[nodiscard]] const std::vector<bool>& effectiveNodeMask(bool restrict_to_selected_nodes) const;
+        [[nodiscard]] std::vector<bool> effectiveNodeMaskForPanel(
+            bool restrict_to_selected_nodes,
+            std::optional<SplitViewPanelId> panel) const;
         [[nodiscard]] SelectionFilterState defaultFilterState() const;
+        // Filters of a selection command. A command that selects through a dataset camera
+        // measures a camera-following depth range from that camera.
+        [[nodiscard]] SelectionFilterState commandFilterState(int camera_index) const;
 
         SceneManager* scene_manager_;
         RenderingManager* rendering_manager_;
@@ -345,6 +445,14 @@ namespace lfs::vis {
         core::Tensor stroke_selection_;
         std::shared_ptr<core::Tensor> selection_before_stroke_;
         mutable core::Tensor command_selection_buffer_;
+        struct RingEligibilityCache {
+            std::uint64_t model_revision = 0;
+            std::size_t filter_key = 0;
+            std::size_t count = 0;
+            const core::SplatData* model = nullptr;
+            core::Tensor mask;
+        };
+        mutable RingEligibilityCache ring_eligibility_cache_;
         core::Tensor locked_groups_device_mask_;
         std::array<uint32_t, 8> locked_groups_host_mask_{};
         bool locked_groups_host_mask_valid_ = false;

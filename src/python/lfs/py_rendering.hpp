@@ -58,12 +58,16 @@ namespace lfs::python {
 
     [[nodiscard]] std::optional<PyTensor> render_view(const PyTensor& rotation, const PyTensor& translation, int width,
                                                       int height, float fov_degrees = 60.0f,
-                                                      const PyTensor* bg_color = nullptr);
+                                                      const PyTensor* bg_color = nullptr,
+                                                      std::optional<bool> orthographic = std::nullopt,
+                                                      std::optional<float> ortho_scale = std::nullopt,
+                                                      int reference_height = 0);
     [[nodiscard]] std::optional<PyTensor> render_view_u8(const PyTensor& rotation, const PyTensor& translation,
                                                          int width, int height, float fov_degrees = 60.0f,
                                                          const PyTensor* bg_color = nullptr,
                                                          std::optional<bool> orthographic = std::nullopt,
-                                                         std::optional<float> ortho_scale = std::nullopt);
+                                                         std::optional<float> ortho_scale = std::nullopt,
+                                                         int reference_height = 0);
 
     [[nodiscard]] std::optional<PyTensor> compute_screen_positions(const PyTensor& rotation, const PyTensor& translation,
                                                                    int width, int height, float fov_degrees = 60.0f);

@@ -175,17 +175,19 @@ namespace lfs::rendering {
             const float3 translation,
             const float pixel_focal_x,
             const float pixel_focal_y,
+            const float principal_x,
+            const float principal_y,
             const bool orthographic,
             const float ortho_scale,
             const float* __restrict__ model_transforms,
             const int* __restrict__ transform_indices,
             const int num_model_transforms,
             const uint8_t* __restrict__ node_visibility,
-            const int node_visibility_count) {
+            const int node_visibility_count,
+            const float near_clip,
+            const float far_clip) {
             // The host launch caps the grid at kCountMaxBlocks. Stride across the
             // whole cloud so splats past the first 4096*256 still get a position.
-            const float cx = static_cast<float>(width) * 0.5f;
-            const float cy = static_cast<float>(height) * 0.5f;
             const int stride = blockDim.x * gridDim.x;
             for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += stride) {
                 int transform_idx = transform_indices != nullptr ? transform_indices[idx] : 0;
@@ -200,7 +202,10 @@ namespace lfs::rendering {
 
                 float3 pos = means[idx];
                 if (model_transforms != nullptr && num_model_transforms > 0) {
-                    transform_idx = min(max(transform_idx, 0), num_model_transforms - 1);
+                    if (transform_idx < 0 || transform_idx >= num_model_transforms) {
+                        writeInvalidScreenPosition(output, idx);
+                        continue;
+                    }
                     const float* const m = model_transforms + transform_idx * 16;
                     pos = make_float3(
                         m[0] * pos.x + m[1] * pos.y + m[2] * pos.z + m[3],
@@ -214,24 +219,37 @@ namespace lfs::rendering {
                 const float view_x = view_row0.x * dx + view_row0.y * dy + view_row0.z * dz;
                 const float view_y = view_row1.x * dx + view_row1.y * dy + view_row1.z * dz;
                 const float view_z = view_row2.x * dx + view_row2.y * dy + view_row2.z * dz;
-                if (!isfinite(view_x) || !isfinite(view_y) || !isfinite(view_z) || view_z >= -1.0e-6f) {
+                if (!isfinite(view_x) || !isfinite(view_y) || !isfinite(view_z)) {
                     writeInvalidScreenPosition(output, idx);
                     continue;
                 }
 
+                const float depth = -view_z;
+                if (depth < near_clip || depth > far_clip) {
+                    writeInvalidScreenPosition(output, idx);
+                    continue;
+                }
+
+                // A parallel projection draws splats at and behind the eye plane within
+                // the signed clip interval [near_clip, far_clip].
                 if (orthographic) {
                     if (!isfinite(ortho_scale) || ortho_scale <= 0.0f) {
                         writeInvalidScreenPosition(output, idx);
                         continue;
                     }
-                    output[idx] = make_float2(cx + view_x * ortho_scale, cy - view_y * ortho_scale);
+                    output[idx] = make_float2(
+                        principal_x + view_x * ortho_scale - 0.5f,
+                        principal_y - view_y * ortho_scale - 0.5f);
                     continue;
                 }
 
-                const float depth = -view_z;
+                if (view_z >= -1.0e-6f) {
+                    writeInvalidScreenPosition(output, idx);
+                    continue;
+                }
                 output[idx] = make_float2(
-                    cx + view_x * pixel_focal_x / depth,
-                    cy - view_y * pixel_focal_y / depth);
+                    principal_x + view_x * pixel_focal_x / depth - 0.5f,
+                    principal_y - view_y * pixel_focal_y / depth - 0.5f);
             }
         }
 
@@ -652,8 +670,12 @@ namespace lfs::rendering {
             float3 pos = means[idx];
             if (model_transforms != nullptr && num_model_transforms > 0) {
                 const int transform_idx = transform_indices != nullptr
-                                              ? min(max(transform_indices[idx], 0), num_model_transforms - 1)
+                                              ? transform_indices[idx]
                                               : 0;
+                if (transform_idx < 0 || transform_idx >= num_model_transforms) {
+                    selection[idx] = false;
+                    return;
+                }
                 const float* const m = model_transforms + transform_idx * 16;
                 pos = make_float3(
                     m[0] * pos.x + m[1] * pos.y + m[2] * pos.z + m[3],
@@ -843,6 +865,29 @@ namespace lfs::rendering {
         const Tensor* const model_transforms,
         const Tensor* const transform_indices,
         const std::vector<bool>& node_visibility_mask) {
+        return project_screen_positions_tensor(
+            means, width, height, view_rotation_rows, translation,
+            pixel_focal_x, pixel_focal_y, orthographic, ortho_scale,
+            model_transforms, transform_indices, node_visibility_mask,
+            {static_cast<float>(width) * 0.5f, static_cast<float>(height) * 0.5f});
+    }
+
+    Tensor project_screen_positions_tensor(
+        const Tensor& means,
+        const int width,
+        const int height,
+        const std::array<float, 9>& view_rotation_rows,
+        const std::array<float, 3>& translation,
+        const float pixel_focal_x,
+        const float pixel_focal_y,
+        const bool orthographic,
+        const float ortho_scale,
+        const Tensor* const model_transforms,
+        const Tensor* const transform_indices,
+        const std::vector<bool>& node_visibility_mask,
+        const std::array<float, 2>& principal_point,
+        const float near_clip,
+        const float far_clip) {
         if (!means.is_valid() || means.size(0) == 0) {
             return {};
         }
@@ -883,7 +928,7 @@ namespace lfs::rendering {
         Tensor transform_indices_contig;
         const int* transform_indices_ptr = nullptr;
         if (transform_indices && transform_indices->is_valid() &&
-            transform_indices->numel() >= static_cast<std::size_t>(n)) {
+            transform_indices->numel() == static_cast<std::size_t>(n)) {
             transform_indices_contig = *transform_indices;
             if (transform_indices_contig.dtype() != lfs::core::DataType::Int32) {
                 transform_indices_contig = transform_indices_contig.to(lfs::core::DataType::Int32);
@@ -921,13 +966,17 @@ namespace lfs::rendering {
             make_float3(translation[0], translation[1], translation[2]),
             pixel_focal_x,
             pixel_focal_y,
+            principal_point[0],
+            principal_point[1],
             orthographic,
             ortho_scale,
             prepared_transforms.ptr,
             transform_indices_ptr,
             prepared_transforms.count,
             visibility_ptr,
-            visibility_count);
+            visibility_count,
+            near_clip,
+            far_clip);
         LFS_CUDA_LAUNCH_CHECK(stream, "render.selection.project_screen");
         // Selection consumers enqueue their test on the same stream. The
         // previous fence made projection a synchronous 3.3M-row round trip;
@@ -1295,19 +1344,24 @@ namespace lfs::rendering {
         LFS_CUDA_LAUNCH_CHECK(currentSelectionStream(&accumulated_mask), "render.selection.merge_mask_or");
     }
 
-    void filter_selection_by_node_mask(
+    bool filter_selection_by_node_mask(
         Tensor& selection,
         const Tensor& transform_indices,
         const std::vector<bool>& valid_nodes) {
-        if (!selection.is_valid() || !transform_indices.is_valid() || valid_nodes.empty()) {
-            return;
+        if (!selection.is_valid()) {
+            return false;
         }
-        if (!nodeMaskRestrictsSelection(valid_nodes)) {
-            return;
+        if (valid_nodes.empty() || !nodeMaskRestrictsSelection(valid_nodes)) {
+            return true;
         }
         const int n = checkedToInt(selection.size(0), "selection size exceeds int range");
-        if (transform_indices.numel() != static_cast<std::size_t>(n)) {
-            return;
+        if (n == 0) {
+            return true;
+        }
+        if (!transform_indices.is_valid() ||
+            transform_indices.numel() != static_cast<std::size_t>(n)) {
+            selection.zero_();
+            return false;
         }
         const int num_nodes = checkedToInt(valid_nodes.size(), "node count exceeds int range");
         const Tensor valid_nodes_gpu = uploadBoolMask(valid_nodes);
@@ -1319,9 +1373,10 @@ namespace lfs::rendering {
             n,
             num_nodes);
         LFS_CUDA_LAUNCH_CHECK(currentSelectionStream(&selection), "render.selection.filter_node_mask");
+        return true;
     }
 
-    void filter_selection_by_crop(
+    bool filter_selection_by_crop(
         Tensor& selection,
         const Tensor& means,
         const Tensor* const crop_box_transform,
@@ -1336,13 +1391,16 @@ namespace lfs::rendering {
         const int parent_node_index,
         const SelectionCropPolygon* const crop_polygon) {
         if (!selection.is_valid() || !means.is_valid()) {
-            return;
+            return false;
         }
 
         const int n = checkedToInt(selection.size(0), "selection size exceeds int range");
         if (means.size(0) != static_cast<std::size_t>(n)) {
-            return;
+            return false;
         }
+
+        const bool crop_box_requested = crop_box_transform || crop_box_min || crop_box_max;
+        const bool ellipsoid_requested = ellipsoid_transform || ellipsoid_radii;
 
         const float* crop_t_ptr = nullptr;
         const float3* crop_min_ptr = nullptr;
@@ -1377,8 +1435,12 @@ namespace lfs::rendering {
             polygon_vertex_count = checkedToInt(crop_polygon->vertices->size(0), "polygon size exceeds int range");
         }
 
+        // A volume the caller passed but that cannot be read must not pass for "no volume".
+        const bool all_volumes_evaluated = !(crop_box_requested && !crop_t_ptr) &&
+                                           !(ellipsoid_requested && !ellip_t_ptr) &&
+                                           !(crop_polygon && !polygon_t_ptr);
         if (!crop_t_ptr && !ellip_t_ptr && !polygon_t_ptr) {
-            return;
+            return all_volumes_evaluated;
         }
 
         const auto prepared_transforms = PreparedModelTransforms::from(model_transforms);
@@ -1423,6 +1485,7 @@ namespace lfs::rendering {
         } else {
             launch.template operator()<false>();
         }
+        return all_volumes_evaluated;
     }
 
     namespace config {

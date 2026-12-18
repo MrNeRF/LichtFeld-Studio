@@ -7,6 +7,7 @@
 #include "core/logger.hpp"
 #include "core/tensor.hpp"
 #include "diagnostics/vram_profiler.hpp"
+#include "rendering/render_constants.hpp"
 #include "rendering/vulkan_wait.hpp"
 #include "window/vulkan_barrier2.hpp"
 #include "window/vulkan_context.hpp"
@@ -14,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstring>
 #include <format>
 #include <limits>
@@ -38,8 +40,10 @@ namespace lfs::vis {
             float hover_color[4];
             float hover_viewport[4]; // framebuffer origin and inverse extent
             float hover_view_depth;
+            float orthographic;
         };
-        static_assert(sizeof(DepthBlitPush) == 84);
+        static_assert(sizeof(DepthBlitPush) == 88);
+        static_assert(offsetof(DepthBlitPush, orthographic) == 84);
 
         [[nodiscard]] const char* waitOutcomeLabel(const lfs::rendering::WaitOutcome outcome) noexcept {
             using lfs::rendering::WaitOutcome;
@@ -1040,6 +1044,7 @@ namespace lfs::vis {
             push.uv_scale[1] = params.uv_scale.y;
             push.uv_clamp_max[0] = params.uv_clamp_max.x;
             push.uv_clamp_max[1] = params.uv_clamp_max.y;
+            push.orthographic = params.orthographic ? 1.0f : 0.0f;
             if (hover) {
                 push.hover[0] = hover->center.x;
                 push.hover[1] = hover->center.y;
@@ -1094,7 +1099,9 @@ namespace lfs::vis {
 
     void VulkanDepthBlitPass::recordSurfaceHover(VkCommandBuffer cb, VkRect2D rect, const VulkanDepthBlitParams& params,
                                                  const std::size_t frame_slot, const VulkanSurfaceHover& hover) {
-        if (impl_ && !params.depth_is_ndc && hover.view_depth > 0.0f)
+        // Orthographic view depth is signed; the shader floors its tolerance scale.
+        if (impl_ && !params.depth_is_ndc &&
+            lfs::rendering::isValidViewDepth(hover.view_depth, params.orthographic))
             impl_->record(cb, rect, params, frame_slot, &hover);
     }
 

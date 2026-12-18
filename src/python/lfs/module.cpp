@@ -91,6 +91,8 @@
 #include "git_version.h"
 #include "input/input_controller.hpp"
 #include "python/runner.hpp"
+#include "rendering/coordinate_conventions.hpp"
+#include "rendering/render_constants.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "theme/theme.hpp"
 #include "training/components/temporal_capture.hpp"
@@ -113,6 +115,7 @@
 #include "visualizer/scene_coordinate_utils.hpp"
 #include "visualizer/training/training_manager.hpp"
 #include "visualizer/visualizer.hpp"
+#include "visualizer/visualizer_impl.hpp"
 #include "visualizer/window/vulkan_context.hpp"
 #include "visualizer/window/window_manager.hpp"
 
@@ -3808,7 +3811,16 @@ NB_MODULE(lichtfeld, m) {
                 viewport_height = static_cast<float>(view->height);
                 const glm::vec3 eye(view->translation[0], view->translation[1], view->translation[2]);
                 const glm::vec3 pivot(view->pivot[0], view->pivot[1], view->pivot[2]);
-                distance_to_pivot = glm::length(pivot - eye);
+                // The orthographic scale matches the perspective framing of the plane
+                // through the pivot, so it takes the pivot's depth along the view axis.
+                // The distance from the eye is larger for a pivot off that axis and only
+                // stands in when the pivot is not in front of the camera.
+                constexpr float MIN_PIVOT_DEPTH = 0.01f;
+                const float pivot_depth = lfs::rendering::axialViewDepth(
+                    lfs::rendering::mat3FromRowMajor3x3(view->rotation.data()), eye, pivot);
+                distance_to_pivot = std::isfinite(pivot_depth) && pivot_depth > MIN_PIVOT_DEPTH
+                                        ? pivot_depth
+                                        : glm::length(pivot - eye);
             }
 
             const auto orthographic_state = [rm] {
@@ -3818,8 +3830,9 @@ NB_MODULE(lichtfeld, m) {
             };
             const auto before = orthographic_state();
             if (extent_world) {
+                // The same validity every projection consumer applies to a stored scale.
                 const float scale = static_cast<float>(viewport_height / *extent_world);
-                if (!std::isfinite(scale) || scale <= 0.0f)
+                if (!lfs::rendering::isValidOrthoScale(scale))
                     throw nb::value_error("Open a viewport with a representable orthographic extent");
                 auto settings = rm->getSettings();
                 settings.orthographic = true;
@@ -3827,6 +3840,10 @@ NB_MODULE(lichtfeld, m) {
                 settings.ortho_scale = scale;
                 rm->updateSettings(settings, lfs::vis::DirtyFlag::ALL);
                 lfs::vis::apply_set_ortho_scale(std::nullopt);
+            } else if (auto* const viewer = dynamic_cast<lfs::vis::VisualizerImpl*>(lfs::python::get_visualizer())) {
+                // The GUI toggle's path: the switch keeps the framing of the pivot plane in
+                // both directions, per panel.
+                rm->setOrthographic(ortho, viewer->getViewport());
             } else {
                 rm->setOrthographic(ortho, viewport_height, distance_to_pivot);
                 lfs::vis::apply_set_ortho_scale(std::nullopt);

@@ -48,13 +48,19 @@ layout(set = 0, binding = 8) readonly buffer PointOrder {
     uint point_order[];
 };
 
+// Camera-relative depth filter box: world -> box columns in [0..3], min in [4],
+// max in [5]; read only with FLAG_VIEW_VOLUME.
+layout(set = 0, binding = 9) readonly buffer ViewVolume {
+    vec4 view_volume[];
+};
+
 layout(push_constant) uniform PushConstants {
     mat4 view_proj;
     mat4 view;
     mat4 crop_to_local;
     vec4 crop_min;             // xyz = min (polygon: x = half depth, y = vertex count), w = depth view min
     vec4 crop_max;             // xyz = max, w unused
-    vec4 voxel_focal_ortho;    // x = voxel_size * scaling_modifier, y = focal_y, z = ortho pixels_per_world, w = depth_view
+    vec4 voxel_focal_ortho;    // x = voxel_size * scaling_modifier, y = focal_y, z = ortho pixels per world unit (ortho_scale), w = depth_view
     ivec4 counts;              // x = n_transforms, y = n_visibility, z = flags, w = max_point_size
 } pc;
 
@@ -71,6 +77,8 @@ const int FLAG_CROP_ELLIPSOID  = 1 << 10;
 const int FLAG_EQUIRECTANGULAR = 1 << 11;
 const int FLAG_CROP_POLYGON    = 1 << 12;
 const int FLAG_HAS_POINT_ORDER = 1 << 13;
+const int FLAG_VIEW_VOLUME     = 1 << 16;
+const int FLAG_VIEW_VOLUME_CULL = 1 << 17;
 const uint SELECTION_GROUP_MAX = 255u;
 const uint SELECTION_PREVIEW_COLOR_INDEX = 256u;
 const float SELECTION_COMMITTED_BLEND = 0.75;
@@ -78,6 +86,8 @@ const float SELECTION_PREVIEW_BLEND = 0.9;
 const float SELECTION_COMMITTED_SCALE = 1.35;
 const float SELECTION_PREVIEW_SCALE = 1.6;
 const float DESATURATE_BLEND = 0.75;
+// Matches the splat overlay's dimming outside the depth filter.
+const float DEPTH_FILTER_BRIGHTNESS = 0.25;
 
 #define PC_N_TRANSFORMS    pc.counts.x
 #define PC_N_VISIBILITY    pc.counts.y
@@ -181,6 +191,22 @@ void main() {
         }
     }
 
+    // The depth filter composes with the crop: outside points dim, or drop when culling.
+    bool dim = false;
+    if ((PC_FLAGS & FLAG_VIEW_VOLUME) != 0) {
+        mat4 to_local = mat4(view_volume[0], view_volume[1], view_volume[2], view_volume[3]);
+        vec3 local = (to_local * vec4(ws, 1.0)).xyz;
+        bool inside = all(greaterThanEqual(local, view_volume[4].xyz)) &&
+                      all(lessThanEqual(local, view_volume[5].xyz));
+        if (!inside) {
+            if ((PC_FLAGS & FLAG_VIEW_VOLUME_CULL) != 0) {
+                reject();
+                return;
+            }
+            dim = true;
+        }
+    }
+
     vec4 view_pos = pc.view * vec4(ws, 1.0);
     bool equirectangular = (PC_FLAGS & FLAG_EQUIRECTANGULAR) != 0;
     bool orthographic = (PC_FLAGS & FLAG_ORTHOGRAPHIC) != 0;
@@ -227,6 +253,9 @@ void main() {
     if (desaturate) {
         float gray = dot(color, vec3(0.299, 0.587, 0.114));
         color = mix(color, vec3(gray), DESATURATE_BLEND);
+    }
+    if (dim) {
+        color = vec3(dot(color, vec3(0.2126, 0.7152, 0.0722)) * DEPTH_FILTER_BRIGHTNESS);
     }
 
     uint selection_group = 0u;

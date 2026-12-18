@@ -2,12 +2,16 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/tensor.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
+#include "core/tensor/internal/memory_pool.hpp"
 #include "rendering/selection_ops.hpp"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
+#include <thread>
 
 using lfs::core::DataType;
 using lfs::core::Device;
@@ -516,6 +520,133 @@ TEST_F(SelectionRasterizationOpsTest, CropFilterAppliesModelTransformsBeforeWorl
     EXPECT_EQ(selection.cpu().to_vector_bool(), (std::vector<bool>{true, false}));
 }
 
+TEST_F(SelectionRasterizationOpsTest, CropFilterRejectsOutOfRangeTransformIndex) {
+    auto selection = make_bool_mask({1, 1});
+    const auto means = make_float32_values({0.0f, 0.0f, 0.0f,
+                                            0.0f, 0.0f, 0.0f},
+                                           {2, 3});
+    const auto identity = make_float32_values(
+        {1.0f, 0.0f, 0.0f, 0.0f,
+         0.0f, 1.0f, 0.0f, 0.0f,
+         0.0f, 0.0f, 1.0f, 0.0f,
+         0.0f, 0.0f, 0.0f, 1.0f},
+        {4, 4});
+    const auto crop_min = make_float32_values({-1.0f, -1.0f, -1.0f}, {3});
+    const auto crop_max = make_float32_values({1.0f, 1.0f, 1.0f}, {3});
+    const auto model_transforms = identity.reshape({1, 4, 4});
+    const auto transform_indices = make_int32_values({0, 1});
+
+    ASSERT_TRUE(lfs::rendering::filter_selection_by_crop(
+        selection,
+        means,
+        &identity,
+        &crop_min,
+        &crop_max,
+        false,
+        nullptr,
+        nullptr,
+        false,
+        &model_transforms,
+        &transform_indices));
+
+    EXPECT_EQ(selection.cpu().to_vector_bool(), (std::vector<bool>{true, false}));
+}
+
+TEST_F(SelectionRasterizationOpsTest, ProjectedCentersMatchRasterPixelCoordinates) {
+    const auto means = make_float32_values({0.0f, 0.0f, 0.0f,
+                                            1.0f, -2.0f, 0.0f},
+                                           {2, 3});
+    constexpr std::array<float, 9> identity{1.0f, 0.0f, 0.0f,
+                                            0.0f, 1.0f, 0.0f,
+                                            0.0f, 0.0f, 1.0f};
+
+    const auto perspective = lfs::rendering::project_screen_positions_tensor(
+        means, 100, 80, identity, {0.0f, 0.0f, 5.0f}, 100.0f, 100.0f, false, 1.0f);
+    const auto perspective_values = perspective.cpu().to_vector();
+    ASSERT_EQ(perspective_values.size(), 4u);
+    EXPECT_FLOAT_EQ(perspective_values[0], 49.5f);
+    EXPECT_FLOAT_EQ(perspective_values[1], 39.5f);
+    EXPECT_FLOAT_EQ(perspective_values[2], 69.5f);
+    EXPECT_FLOAT_EQ(perspective_values[3], 79.5f);
+
+    const auto orthographic = lfs::rendering::project_screen_positions_tensor(
+        means, 100, 80, identity, {0.0f, 0.0f, 5.0f}, 100.0f, 100.0f, true, 4.0f);
+    const auto orthographic_values = orthographic.cpu().to_vector();
+    ASSERT_EQ(orthographic_values.size(), 4u);
+    EXPECT_FLOAT_EQ(orthographic_values[0], 49.5f);
+    EXPECT_FLOAT_EQ(orthographic_values[1], 39.5f);
+    EXPECT_FLOAT_EQ(orthographic_values[2], 53.5f);
+    EXPECT_FLOAT_EQ(orthographic_values[3], 47.5f);
+}
+
+TEST_F(SelectionRasterizationOpsTest, ProjectionUsesExplicitPrincipalPoint) {
+    const auto means = make_float32_values({0.0f, 0.0f, 0.0f}, {1, 3});
+    constexpr std::array<float, 9> identity{1.0f, 0.0f, 0.0f,
+                                            0.0f, 1.0f, 0.0f,
+                                            0.0f, 0.0f, 1.0f};
+
+    for (const bool orthographic : {false, true}) {
+        const auto projected = lfs::rendering::project_screen_positions_tensor(
+            means,
+            100,
+            80,
+            identity,
+            {0.0f, 0.0f, 5.0f},
+            100.0f,
+            100.0f,
+            orthographic,
+            4.0f,
+            nullptr,
+            nullptr,
+            {},
+            {25.0f, 30.0f});
+        const auto values = projected.cpu().to_vector();
+        ASSERT_EQ(values.size(), 2u);
+        EXPECT_FLOAT_EQ(values[0], 24.5f);
+        EXPECT_FLOAT_EQ(values[1], 29.5f);
+    }
+}
+
+TEST_F(SelectionRasterizationOpsTest, SelectionStreamHandoffOrdersProducerBeforeFilter) {
+    cudaStream_t producer = nullptr;
+    cudaStream_t consumer = nullptr;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&producer, cudaStreamNonBlocking), cudaSuccess);
+    ASSERT_EQ(cudaStreamCreateWithFlags(&consumer, cudaStreamNonBlocking), cudaSuccess);
+
+    {
+        Tensor selection;
+        {
+            const lfs::core::CUDAStreamGuard producer_guard(producer);
+            selection = Tensor::zeros({2}, Device::CUDA, DataType::Bool);
+            ASSERT_EQ(cudaLaunchHostFunc(
+                          producer,
+                          [](void*) { std::this_thread::sleep_for(std::chrono::milliseconds(50)); },
+                          nullptr),
+                      cudaSuccess);
+            ASSERT_EQ(cudaMemsetAsync(selection.ptr<bool>(), 1, selection.bytes(), producer), cudaSuccess);
+        }
+
+        Tensor transform_indices;
+        {
+            const lfs::core::CUDAStreamGuard consumer_guard(consumer);
+            transform_indices = make_int32_values({0, 1});
+            selection.sync_to_stream(consumer);
+            selection.set_stream(consumer);
+            lfs::rendering::filter_selection_by_node_mask(
+                selection, transform_indices, {true, false});
+        }
+
+        EXPECT_EQ(selection.cpu().to_vector_bool(), (std::vector<bool>{true, false}));
+        ASSERT_EQ(cudaStreamSynchronize(producer), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(consumer), cudaSuccess);
+    }
+
+    lfs::core::CudaMemoryPool::instance().release_stream(producer);
+    lfs::core::CudaMemoryPool::instance().release_stream(consumer);
+    ASSERT_EQ(cudaStreamDestroy(producer), cudaSuccess);
+    ASSERT_EQ(cudaStreamDestroy(consumer), cudaSuccess);
+}
+
 TEST_F(SelectionRasterizationOpsTest, ProjectsSplatsPastTheCappedLaunch) {
     // The projection launch is capped at 4096 blocks of 256 threads. Rectangle,
     // polygon (lasso), and brush selection all read this buffer, so a splat past
@@ -536,12 +667,12 @@ TEST_F(SelectionRasterizationOpsTest, ProjectsSplatsPastTheCappedLaunch) {
         const auto row = positions.slice(0, index, index + 1).cpu().contiguous();
         return std::array<float, 2>{row.ptr<float>()[0], row.ptr<float>()[1]};
     };
-    EXPECT_FLOAT_EQ(at(0)[0], 50.0f);
-    EXPECT_FLOAT_EQ(at(0)[1], 40.0f);
-    EXPECT_FLOAT_EQ(at(kPrefix)[0], 50.0f);
-    EXPECT_FLOAT_EQ(at(kPrefix)[1], 40.0f);
-    EXPECT_FLOAT_EQ(at(n - 1)[0], 70.0f);
-    EXPECT_FLOAT_EQ(at(n - 1)[1], 40.0f);
+    EXPECT_FLOAT_EQ(at(0)[0], 49.5f);
+    EXPECT_FLOAT_EQ(at(0)[1], 39.5f);
+    EXPECT_FLOAT_EQ(at(kPrefix)[0], 49.5f);
+    EXPECT_FLOAT_EQ(at(kPrefix)[1], 39.5f);
+    EXPECT_FLOAT_EQ(at(n - 1)[0], 69.5f);
+    EXPECT_FLOAT_EQ(at(n - 1)[1], 39.5f);
 
     auto rect = Tensor::zeros({n}, Device::CUDA, DataType::Bool);
     auto polygon = Tensor::zeros({n}, Device::CUDA, DataType::Bool);

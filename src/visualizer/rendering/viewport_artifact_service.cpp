@@ -12,28 +12,32 @@ namespace lfs::vis {
 
     namespace {
 
-        [[nodiscard]] float linearizeDepthSample(const float depth_sample,
-                                                 const float near_plane,
-                                                 const float far_plane,
-                                                 const bool orthographic,
-                                                 const bool depth_is_ndc) {
+        // Converts a stored depth value to a view-depth sample. Linear depth keeps its
+        // sign for an orthographic frame, whose eye setback draws geometry at and behind
+        // the eye plane; 1e9 and above marks an empty pixel.
+        [[nodiscard]] lfs::rendering::DepthSample linearizeDepthSample(const float depth_sample,
+                                                                       const float near_plane,
+                                                                       const float far_plane,
+                                                                       const bool orthographic,
+                                                                       const bool depth_is_ndc) {
+            using lfs::rendering::DepthSample;
             if (!depth_is_ndc) {
-                return depth_sample < 1e9f ? depth_sample : -1.0f;
+                return DepthSample::fromViewDepth(depth_sample, orthographic);
             }
 
             constexpr float DEPTH_BG_THRESHOLD = 0.9999f;
-            if (depth_sample >= DEPTH_BG_THRESHOLD) {
-                return -1.0f;
+            if (!std::isfinite(depth_sample) || depth_sample >= DEPTH_BG_THRESHOLD) {
+                return DepthSample::background();
             }
 
             if (orthographic) {
-                return near_plane + depth_sample * (far_plane - near_plane);
+                return DepthSample::fromViewDepth(near_plane + depth_sample * (far_plane - near_plane), true);
             }
 
             const float z_ndc = depth_sample * 2.0f - 1.0f;
             const float A = (far_plane + near_plane) / (far_plane - near_plane);
             const float B = (2.0f * far_plane * near_plane) / (far_plane - near_plane);
-            return B / (A - z_ndc);
+            return DepthSample::fromViewDepth(B / (A - z_ndc), false);
         }
 
     } // namespace
@@ -145,98 +149,56 @@ namespace lfs::vis {
         return image;
     }
 
-    float ViewportArtifactService::sampleLinearDepthAt(
-        const int x,
-        const int y,
-        const glm::ivec2& fallback_viewport_size,
-        const std::optional<SplitViewPanelId> panel, const bool nonblocking) const {
-        if (depth_sampler_)
-            return depth_sampler_(x, y, panel, nonblocking);
+    bool ViewportArtifactService::panelHasExactCachedDepth(
+        const std::optional<SplitViewPanelId> panel) const {
+        if (!metadata_.valid || metadata_.depth_panel_count == 0) {
+            return false;
+        }
+        if (metadata_.depth_panel_count > 1 && !panel) {
+            return false;
+        }
+        const size_t panel_index = panel && *panel == SplitViewPanelId::Right ? 1u : 0u;
+        if (panel_index >= metadata_.depth_panel_count ||
+            panel_index >= metadata_.depth_panels.size()) {
+            return false;
+        }
+        const auto& depth_panel = metadata_.depth_panels[panel_index];
+        return depth_panel.exact_depth && depth_panel.depth && depth_panel.depth->is_valid();
+    }
 
-        int viewport_width = rendered_size_.x;
-        int viewport_height = rendered_size_.y;
-        if (viewport_width <= 0 || viewport_height <= 0) {
-            viewport_width = fallback_viewport_size.x;
-            viewport_height = fallback_viewport_size.y;
-            if (viewport_width <= 0 || viewport_height <= 0) {
-                return -1.0f;
-            }
+    lfs::rendering::DepthSample ViewportArtifactService::sampleLinearDepth(
+        const glm::ivec2 pixel,
+        const glm::ivec2 source_size,
+        const std::optional<SplitViewPanelId> panel, const bool nonblocking) const {
+        using lfs::rendering::DepthSample;
+        if (source_size.x <= 0 || source_size.y <= 0 ||
+            pixel.x < 0 || pixel.y < 0 ||
+            pixel.x >= source_size.x || pixel.y >= source_size.y) {
+            return DepthSample::unavailable();
         }
 
-        float splat_depth = -1.0f;
+        if (depth_sampler_)
+            return depth_sampler_(pixel, source_size, panel, nonblocking);
 
-        const float active_near_plane =
-            (gpu_frame_ && gpu_frame_->valid()) ? gpu_frame_->near_plane
-                                                : (metadata_.valid ? metadata_.near_plane
-                                                                   : lfs::rendering::DEFAULT_NEAR_PLANE);
-        const float active_far_plane =
-            (gpu_frame_ && gpu_frame_->valid()) ? gpu_frame_->far_plane
-                                                : (metadata_.valid ? metadata_.far_plane
-                                                                   : lfs::rendering::DEFAULT_FAR_PLANE);
-        const bool active_orthographic =
-            (gpu_frame_ && gpu_frame_->valid()) ? gpu_frame_->orthographic
-                                                : metadata_.orthographic;
+        DepthSample splat_depth = DepthSample::unavailable();
 
         if (metadata_.valid) {
-            const lfs::core::Tensor* depth_ptr = nullptr;
-            int panel_local_x = x;
-            int panel_viewport_width = viewport_width;
-
-            if (metadata_.depth_panel_count > 0) {
-                size_t panel_index = 0;
-                int panel_start_x = 0;
-                int panel_end_x = viewport_width;
-
-                if (panel && metadata_.depth_panel_count > 1) {
-                    panel_index = (*panel == SplitViewPanelId::Right) ? 1 : 0;
-                } else if (!panel && metadata_.depth_panel_count > 1) {
-                    for (size_t i = 0; i < metadata_.depth_panel_count && i < metadata_.depth_panels.size(); ++i) {
-                        const auto& depth_panel = metadata_.depth_panels[i];
-                        const int candidate_start =
-                            static_cast<int>(std::lround(static_cast<float>(viewport_width) * depth_panel.start_position));
-                        const int candidate_end =
-                            static_cast<int>(std::lround(static_cast<float>(viewport_width) * depth_panel.end_position));
-                        if (x >= candidate_start && (x < candidate_end || i + 1 == metadata_.depth_panel_count)) {
-                            panel_index = i;
-                            panel_start_x = candidate_start;
-                            panel_end_x = candidate_end;
-                            break;
-                        }
-                    }
-                }
-
-                if (panel_index < metadata_.depth_panel_count && panel_index < metadata_.depth_panels.size()) {
-                    const auto& depth_panel = metadata_.depth_panels[panel_index];
-                    panel_start_x =
-                        static_cast<int>(std::lround(static_cast<float>(viewport_width) * depth_panel.start_position));
-                    panel_end_x =
-                        static_cast<int>(std::lround(static_cast<float>(viewport_width) * depth_panel.end_position));
-                    panel_viewport_width = std::max(panel_end_x - panel_start_x, 1);
-                    if (!panel) {
-                        panel_local_x -= panel_start_x;
-                    }
-                    if (depth_panel.depth && depth_panel.depth->is_valid()) {
-                        depth_ptr = depth_panel.depth.get();
-                    }
-                }
-            }
-
-            if (depth_ptr && depth_ptr->ndim() == 3) {
-                const int depth_height = static_cast<int>(depth_ptr->size(1));
+            if (metadata_.depth_panel_count > 1 && !panel)
+                return DepthSample::unavailable();
+            const size_t panel_index = panel && *panel == SplitViewPanelId::Right ? 1u : 0u;
+            if (panel_index < metadata_.depth_panel_count &&
+                panel_index < metadata_.depth_panels.size()) {
+                const auto& depth_panel = metadata_.depth_panels[panel_index];
+                const auto* const depth_ptr = depth_panel.depth.get();
+                if (!depth_ptr || !depth_ptr->is_valid() || depth_ptr->ndim() != 3)
+                    return splat_depth;
                 const int depth_width = static_cast<int>(depth_ptr->size(2));
-
-                int scaled_x = x;
-                int scaled_y = y;
-                if (depth_width != panel_viewport_width || depth_height != viewport_height) {
-                    scaled_x = static_cast<int>(static_cast<float>(panel_local_x) * depth_width / panel_viewport_width);
-                    scaled_y = static_cast<int>(static_cast<float>(y) * depth_height / viewport_height);
-                } else {
-                    scaled_x = panel_local_x;
-                }
-
-                if (scaled_x >= 0 && scaled_x < depth_width && scaled_y >= 0 && scaled_y < depth_height) {
+                const auto artifact_pixel = lfs::rendering::mapPixelCenterToArtifact(
+                    pixel, source_size, depth_panel.pixel_geometry);
+                if (artifact_pixel) {
                     float d;
-                    const float* gpu_ptr = depth_ptr->ptr<float>() + scaled_y * depth_width + scaled_x;
+                    const float* gpu_ptr = depth_ptr->ptr<float>() +
+                                           artifact_pixel->y * depth_width + artifact_pixel->x;
                     const cudaStream_t stream = depth_ptr->stream();
                     LFS_CUDA_CHECK(cudaMemcpyAsync(&d,
                                                    gpu_ptr,
@@ -245,15 +207,16 @@ namespace lfs::vis {
                                                    stream));
                     LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
                     splat_depth = linearizeDepthSample(
-                        d, active_near_plane, active_far_plane, active_orthographic, metadata_.depth_is_ndc);
+                        d,
+                        depth_panel.near_plane,
+                        depth_panel.far_plane,
+                        depth_panel.orthographic,
+                        depth_panel.depth_is_ndc);
                 }
             }
         }
 
-        if (splat_depth > 0.0f) {
-            return splat_depth;
-        }
-        return -1.0f;
+        return splat_depth;
     }
 
 } // namespace lfs::vis

@@ -102,10 +102,31 @@ namespace lfs::vis {
         controller.handleScroll(0.0, 1.0);
         EXPECT_NEAR(renderedScale(viewport, rendering), 110.0f, 1e-4f);
         EXPECT_NEAR(rendering.getSettings().ortho_scale, 110.0f, 1e-4f);
+        // A step out undoes a step in: the zoom is exponential.
         controller.handleScroll(0.0, -1.0);
-        EXPECT_NEAR(renderedScale(viewport, rendering), 99.0f, 1e-4f);
+        EXPECT_NEAR(renderedScale(viewport, rendering), 100.0f, 1e-4f);
+        EXPECT_NEAR(rendering.getSettings().ortho_scale, 100.0f, 1e-4f);
         EXPECT_EQ(viewport.camera.t, eye);
         EXPECT_EQ(viewport.camera.pivot, pivot);
+    }
+
+    TEST_F(OrthographicZoomTest, WheelZoomIsReversibleAtEveryZoomSpeed) {
+        for (const float zoom_speed : {1.0f, 11.0f, 50.0f, 100.0f}) {
+            SCOPED_TRACE(zoom_speed);
+            Viewport viewport(200, 200);
+            viewport.camera.setZoomSpeed(zoom_speed);
+            InputController controller(nullptr, viewport);
+            RenderingManager rendering;
+            configure(rendering);
+            for (const double steps : {1.0, 3.0, -2.0}) {
+                controller.handleScroll(0.0, steps);
+                const float zoomed = renderedScale(viewport, rendering);
+                EXPECT_EQ(zoomed > 70.0f, steps > 0.0);
+                controller.handleScroll(0.0, -steps);
+                EXPECT_NEAR(renderedScale(viewport, rendering), 70.0f, 1e-3f) << steps;
+            }
+            services().clear();
+        }
     }
 
     TEST_F(OrthographicZoomTest, WheelUsesGlobalScaleWithoutCreatingPrimaryOverride) {
@@ -158,6 +179,36 @@ namespace lfs::vis {
                                      (2.0f * glm::length(viewport.camera.home_pivot - viewport.camera.home_t) *
                                       std::tan(glm::radians(vfov) * 0.5f));
         EXPECT_FLOAT_EQ(renderedScale(viewport, rendering), expected_scale);
+        EXPECT_EQ(viewport.camera.t, viewport.camera.home_t);
+        EXPECT_EQ(viewport.camera.pivot, viewport.camera.home_pivot);
+    }
+
+    // A home saved in orthographic projection carries its framing: wheel zoom leaves the
+    // pose untouched, so the pose alone cannot restore it.
+    TEST_F(OrthographicZoomTest, HomeKeyRestoresTheFramingSavedWithTheHome) {
+        Viewport viewport(200, 200);
+        InputController controller(nullptr, viewport);
+        input::InputRouter router;
+        router.setInputController(&controller);
+        router.focusViewportKeyboard();
+        controller.setInputRouter(&router);
+        controller.initialize();
+        RenderingManager rendering;
+        configure(rendering);
+        viewport.camera.t = glm::vec3(0.0f, 0.0f, 10.0f);
+        viewport.camera.pivot = glm::vec3(0.0f);
+        viewport.camera.R = glm::mat3(1.0f);
+        // 4 world units tall in a 200 px viewport: 50 px per world unit.
+        viewport.camera.saveHomePosition(4.0f);
+
+        controller.handleScroll(0.0, 5.0);
+        ASSERT_GT(renderedScale(viewport, rendering), 70.0f);
+        EXPECT_EQ(viewport.camera.t, viewport.camera.home_t);
+
+        controller.handleKey(input::KEY_H, input::ACTION_PRESS, input::KEYMOD_NONE);
+
+        EXPECT_FLOAT_EQ(renderedScale(viewport, rendering), 50.0f);
+        EXPECT_FLOAT_EQ(rendering.getSettings().ortho_scale, 50.0f);
         EXPECT_EQ(viewport.camera.t, viewport.camera.home_t);
         EXPECT_EQ(viewport.camera.pivot, viewport.camera.home_pivot);
     }
@@ -379,10 +430,16 @@ namespace lfs::vis {
         EXPECT_NEAR(second.grid_overlays.front().projection[0][0], 1.0f, 1e-5f);
 
         // Python/project overrides can be much smaller than wheel zoom's minimum.
-        viewport.ortho_scale_override = 1.0e-6f;
+        viewport.ortho_scale_override = 1.0e-4f;
         (void)overlays(viewer);
-        viewport.ortho_scale_override = 2.0e-6f;
+        viewport.ortho_scale_override = 2.0e-4f;
         const auto small = overlays(viewer);
-        EXPECT_EQ(small.frustum_overlay_data->frustum_batches.front().focal_x, 2.0e-6f);
+        EXPECT_EQ(small.frustum_overlay_data->frustum_batches.front().focal_x, 2.0e-4f);
+
+        // An unusable override resolves to the default like every projection consumer.
+        viewport.ortho_scale_override = 1.0e-6f;
+        const auto unusable = overlays(viewer);
+        EXPECT_EQ(unusable.frustum_overlay_data->frustum_batches.front().focal_x,
+                  lfs::rendering::DEFAULT_ORTHO_SCALE);
     }
 } // namespace lfs::vis

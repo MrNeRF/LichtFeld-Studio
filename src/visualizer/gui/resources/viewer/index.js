@@ -78471,7 +78471,9 @@ void main(void) {
 		clr.a *= corner.aaFactor;
 	#endif
 	#if SH_BANDS > 0
-		vec3 dir = normalize(center.view * mat3(center.modelView));
+		// Orthographic rays are parallel: every splat is seen along the view axis.
+		vec3 viewDir = camera_params.w == 1.0 ? vec3(0.0, 0.0, -1.0) : center.view;
+		vec3 dir = normalize(viewDir * mat3(center.modelView));
 		vec3 sh[SH_COEFFS];
 		float scale;
 		readSHData(source, sh, scale);
@@ -79267,7 +79269,9 @@ fn vertexMain(input: VertexInput) -> VertexOutput {
 	#endif
 	#if SH_BANDS > 0
 		let modelView3x3 = mat3x3f(center.modelView[0].xyz, center.modelView[1].xyz, center.modelView[2].xyz);
-		let dir = normalize(center.view * modelView3x3);
+		// Orthographic rays are parallel: every splat is seen along the view axis.
+		let viewDir = select(center.view, vec3f(0.0, 0.0, -1.0), uniform.camera_params.w == 1.0);
+		let dir = normalize(viewDir * modelView3x3);
 		var sh: array<vec3f, SH_COEFFS>;
 		var scale: f32;
 		readSHData(&source, &sh, &scale);

@@ -32,6 +32,8 @@
 #endif
 
 static constexpr size_t MAX_UNIFORM_SIZE = sizeof(VulkanGSRendererUniforms);
+static_assert(MAX_UNIFORM_SIZE == sizeof(VulkanGSRendererUniforms));
+static_assert(sizeof(VulkanGSSelectionMaskUniforms) <= MAX_UNIFORM_SIZE);
 
 // The pre-wave renderer fits in the legacy 96-query budget. Each armed depth
 // wave adds one independently accumulated cumsum interval (begin + end), and
@@ -218,6 +220,22 @@ lfs::Error vksplatProgramError(const lfs::ErrorCode code, std::string detail, co
         .detail = std::move(detail),
         .detection = site,
     });
+}
+
+lfs::Status validateVksplatPushConstantLimit(const std::uint32_t required_bytes,
+                                             const std::uint32_t device_limit_bytes,
+                                             const std::string_view device_name) {
+    if (required_bytes <= device_limit_bytes) {
+        return {};
+    }
+    return lfs::Status::failure(vksplatProgramError(
+        lfs::ErrorCode::Unsupported,
+        std::format(
+            "VkSplat requires {} push-constant bytes, but device '{}' exposes only {} bytes",
+            required_bytes,
+            device_name.empty() ? "unknown" : device_name,
+            device_limit_bytes),
+        LFS_SOURCE_SITE_CURRENT()));
 }
 
 [[noreturn]] static void throwRendererContractViolation(std::string detail,
@@ -454,6 +472,15 @@ void VulkanGSPipeline::initializeExternal(VkInstance external_instance,
     }
     debug_name_writer_.initialize(device);
 
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(physical_device, &properties);
+    if (auto supported = validateVksplatPushConstantLimit(
+            static_cast<std::uint32_t>(MAX_UNIFORM_SIZE),
+            properties.limits.maxPushConstantsSize,
+            properties.deviceName);
+        !supported) {
+        throw lfs::Exception(std::move(supported).error());
+    }
     populateDeviceInfo(physical_device);
     createCommandPool();
     createFence();

@@ -55,15 +55,20 @@ namespace lfs::vis {
         [[nodiscard]] std::shared_ptr<lfs::core::Tensor> resolveLazyCapture();
         [[nodiscard]] bool hasLazyCapture() const { return static_cast<bool>(lazy_capture_); }
 
-        using DepthSampleFn = std::function<float(int, int, std::optional<SplitViewPanelId>, bool)>;
+        using DepthSampleFn = std::function<lfs::rendering::DepthSample(
+            glm::ivec2, glm::ivec2, std::optional<SplitViewPanelId>, bool)>;
         [[nodiscard]] bool hasDepthSampler() const { return static_cast<bool>(depth_sampler_); }
         void setDepthSampler(DepthSampleFn fn) { depth_sampler_ = std::move(fn); }
+        [[nodiscard]] bool panelHasExactCachedDepth(
+            std::optional<SplitViewPanelId> panel = std::nullopt) const;
 
-        [[nodiscard]] float sampleLinearDepthAt(int x,
-                                                int y,
-                                                const glm::ivec2& fallback_viewport_size,
-                                                std::optional<SplitViewPanelId> panel = std::nullopt,
-                                                bool nonblocking = false) const;
+        // Status-carrying depth query: a signed orthographic depth stays distinct from an
+        // empty pixel, a pending sample or no depth at all.
+        [[nodiscard]] lfs::rendering::DepthSample sampleLinearDepth(
+            glm::ivec2 pixel,
+            glm::ivec2 source_size,
+            std::optional<SplitViewPanelId> panel = std::nullopt,
+            bool nonblocking = false) const;
 
     private:
         void invalidateCapture();

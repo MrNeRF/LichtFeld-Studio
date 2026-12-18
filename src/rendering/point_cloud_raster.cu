@@ -16,16 +16,35 @@ namespace lfs::rendering::pcraster {
 
         constexpr std::uint64_t kEmptyPacked = ~0ULL;
         constexpr int kMaxPointRadiusPx = 32;
+        // Matches DEPTH_FILTER_BRIGHTNESS in viewport/point_cloud.vert and the splat overlay.
+        constexpr float kDepthFilterBrightness = 0.25f;
 
         __device__ inline float matMulRow(const float* M, int row, float x, float y, float z, float w) {
             return M[row + 0] * x + M[row + 4] * y + M[row + 8] * z + M[row + 12] * w;
+        }
+
+        // Maps any finite IEEE-754 float (including negative orthographic view depths)
+        // to an order-preserving uint32 key so unsigned atomicMin selects the smallest
+        // signed depth, and every finite key stays strictly below kEmptyPacked's high word.
+        __device__ inline std::uint32_t encodeSortableFloat(float value) {
+            if (value == 0.0f) {
+                value = 0.0f;
+            }
+            const std::uint32_t bits = __float_as_uint(value);
+            const std::uint32_t mask = (bits & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+            return bits ^ mask;
+        }
+
+        __device__ inline float decodeSortableFloat(std::uint32_t key) {
+            const std::uint32_t mask = (key & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
+            return __uint_as_float(key ^ mask);
         }
 
         __device__ inline std::uint64_t packDepthColor(float depth, float r, float g, float b) {
             r = fminf(fmaxf(r, 0.0f), 1.0f);
             g = fminf(fmaxf(g, 0.0f), 1.0f);
             b = fminf(fmaxf(b, 0.0f), 1.0f);
-            const std::uint32_t depth_u = __float_as_uint(fmaxf(depth, 0.0f));
+            const std::uint32_t depth_u = encodeSortableFloat(depth);
             const std::uint32_t r8 = static_cast<std::uint32_t>(r * 255.0f + 0.5f);
             const std::uint32_t g8 = static_cast<std::uint32_t>(g * 255.0f + 0.5f);
             const std::uint32_t b8 = static_cast<std::uint32_t>(b * 255.0f + 0.5f);
@@ -152,6 +171,23 @@ namespace lfs::rendering::pcraster {
                 }
             }
 
+            bool dim = false;
+            if (params.has_view_volume) {
+                const float* T = params.view_volume.to_local;
+                const float lx = matMulRow(T, 0, x, y, z, 1.0f);
+                const float ly = matMulRow(T, 1, x, y, z, 1.0f);
+                const float lz = matMulRow(T, 2, x, y, z, 1.0f);
+                const bool inside = (lx >= params.view_volume.min[0] && lx <= params.view_volume.max[0] &&
+                                     ly >= params.view_volume.min[1] && ly <= params.view_volume.max[1] &&
+                                     lz >= params.view_volume.min[2] && lz <= params.view_volume.max[2]);
+                if (!inside) {
+                    if (params.view_volume.cull_outside) {
+                        return;
+                    }
+                    dim = true;
+                }
+            }
+
             const float* V = params.view;
             const float view_x = matMulRow(V, 0, x, y, z, 1.0f);
             const float view_y = matMulRow(V, 1, x, y, z, 1.0f);
@@ -196,12 +232,14 @@ namespace lfs::rendering::pcraster {
                     ndc_z < 0.0f || ndc_z > 1.0f) {
                     return;
                 }
-                pixel_x = (ndc_x * 0.5f + 0.5f) * static_cast<float>(params.camera_width - 1) -
+                // Integer pixel indices sit at pixel centers: NDC spans the full
+                // camera_width x camera_height, and index i covers [i, i + 1).
+                pixel_x = (ndc_x * 0.5f + 0.5f) * static_cast<float>(params.camera_width) - 0.5f -
                           static_cast<float>(params.origin_x);
-                pixel_y = (0.5f - ndc_y * 0.5f) * static_cast<float>(params.camera_height - 1) -
+                pixel_y = (0.5f - ndc_y * 0.5f) * static_cast<float>(params.camera_height) - 0.5f -
                           static_cast<float>(params.origin_y);
                 depth = params.orthographic ? -view_z : fmaxf(-view_z, 0.0f);
-                if (depth <= 0.0f && !params.orthographic) {
+                if (!isfinite(depth) || (!params.orthographic && depth <= 0.0f)) {
                     return;
                 }
             }
@@ -209,8 +247,8 @@ namespace lfs::rendering::pcraster {
             const float voxel = fmaxf(params.voxel_size * params.scaling_modifier, 1e-5f);
             float radius_f = 0.0f;
             if (params.orthographic) {
-                const float pixels_per_world =
-                    static_cast<float>(params.camera_height) / fmaxf(params.ortho_scale, 1e-5f);
+                // ortho_scale is already pixels per world unit.
+                const float pixels_per_world = fmaxf(params.ortho_scale, 1e-5f);
                 radius_f = voxel * pixels_per_world * 0.5f;
             } else {
                 radius_f = voxel * params.focal_y / fmaxf(depth, 1e-4f);
@@ -236,6 +274,10 @@ namespace lfs::rendering::pcraster {
                 r = r + (gray - r) * DESATURATE_BLEND;
                 g = g + (gray - g) * DESATURATE_BLEND;
                 b = b + (gray - b) * DESATURATE_BLEND;
+            }
+            if (dim) {
+                const float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                r = g = b = lum * kDepthFilterBrightness;
             }
 
             // Match the selection-group and additive/subtractive preview colors
@@ -299,7 +341,7 @@ namespace lfs::rendering::pcraster {
         __global__ void unpackKernel(const std::uint64_t* packed_buffer,
                                      int width, int height, int channels,
                                      float bg_r, float bg_g, float bg_b, float bg_a,
-                                     bool transparent, float far_plane,
+                                     bool transparent,
                                      float* image, float* depth) {
             const int x = blockIdx.x * blockDim.x + threadIdx.x;
             const int y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -317,13 +359,13 @@ namespace lfs::rendering::pcraster {
                 if (channels == 4) {
                     image[3 * pixel_count + idx] = transparent ? 0.0f : bg_a;
                 }
-                depth[idx] = far_plane;
+                depth[idx] = kEmptyViewDepth;
                 return;
             }
 
             const std::uint32_t color_u = static_cast<std::uint32_t>(packed & 0xFFFFFFFFu);
             const std::uint32_t depth_u = static_cast<std::uint32_t>(packed >> 32);
-            const float depth_v = __uint_as_float(depth_u);
+            const float depth_v = decodeSortableFloat(depth_u);
 
             image[0 * pixel_count + idx] = static_cast<float>(color_u & 0xFFu) / 255.0f;
             image[1 * pixel_count + idx] = static_cast<float>((color_u >> 8) & 0xFFu) / 255.0f;
@@ -391,7 +433,7 @@ namespace lfs::rendering::pcraster {
             packed,
             params.width, params.height, params.channels,
             params.bg_r, params.bg_g, params.bg_b, params.bg_a,
-            params.transparent_background, params.far_plane,
+            params.transparent_background,
             params.image, params.depth);
         status = cudaGetLastError();
         if (owns_packed) {

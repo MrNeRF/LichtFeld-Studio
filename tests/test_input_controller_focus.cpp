@@ -499,7 +499,10 @@ namespace lfs::vis {
         EXPECT_TRUE(controller.needsCameraAnimationFrame());
     }
 
-    TEST_F(InputControllerFocusTest, OrthographicWasdMatchesPerspectiveThroughUpdate) {
+    // Sliding the eye along the view axis does not change a parallel projection, so
+    // forward and backward zoom by scale. Sideways motion keeps the perspective world
+    // speed at every zoom level.
+    TEST_F(InputControllerFocusTest, OrthographicWasdSlidesAtWorldSpeedAndDolliesByScale) {
         RenderingManager rendering;
         services().set(&rendering);
         auto settings = rendering.getSettings();
@@ -523,21 +526,26 @@ namespace lfs::vis {
         ortho_router.focusViewportKeyboard();
         const auto eye = ortho.camera.t;
         const auto pivot = ortho.camera.pivot;
-        const float distance_to_pivot = glm::length(pivot - eye);
         hold(ortho_controller, input::KEY_A);
-        const float ortho_pixels = glm::length(ortho.camera.t - eye) * settings.ortho_scale;
+        const glm::vec3 ortho_slide = ortho.camera.t - eye;
+        EXPECT_GT(glm::length(ortho_slide), 0.0f);
+        EXPECT_LT(glm::length((ortho.camera.pivot - pivot) - ortho_slide), 1e-5f);
+        EXPECT_NEAR(glm::dot(ortho_slide, lfs::rendering::cameraForward(ortho.camera.R)), 0.0f, 1e-5f);
+        EXPECT_FLOAT_EQ(rendering.getSettings().ortho_scale, 70.0f);
+
         settings.ortho_scale = 140.0f;
         rendering.updateSettings(settings);
         ortho.camera.clearWasdMomentum();
         ortho.camera.t = eye;
         ortho.camera.pivot = pivot;
         hold(ortho_controller, input::KEY_A);
-        const float wide_ortho_pixels = glm::length(ortho.camera.t - eye) * settings.ortho_scale;
+        const glm::vec3 zoomed_slide = ortho.camera.t - eye;
+        EXPECT_LT(glm::length(zoomed_slide - ortho_slide), 1e-5f);
+
         settings.ortho_scale = 70.0f;
         rendering.updateSettings(settings);
         Viewport forward_ortho(200, 200);
         forward_ortho.camera.t = eye;
-        forward_ortho.camera.pivot = pivot;
         forward_ortho.camera.pivot = pivot;
         InputController forward_controller(nullptr, forward_ortho);
         input::InputRouter forward_router;
@@ -545,14 +553,30 @@ namespace lfs::vis {
         forward_controller.initialize();
         forward_router.focusViewportKeyboard();
         hold(forward_controller, input::KEY_W);
-        EXPECT_GT(rendering.getSettings().ortho_scale, settings.ortho_scale);
-        const glm::vec3 forward = lfs::rendering::cameraForward(forward_ortho.camera.R);
-        const float moved_distance = glm::dot(forward_ortho.camera.t - eye, forward);
-        EXPECT_GT(moved_distance, 0.0f);
-        const float next_distance = glm::length(forward_ortho.camera.pivot - forward_ortho.camera.t);
+        const float zoomed_in = rendering.getSettings().ortho_scale;
+        EXPECT_GT(zoomed_in, 70.0f);
+        EXPECT_LT(glm::length(forward_ortho.camera.t - eye), 1e-5f);
         EXPECT_LT(glm::length(forward_ortho.camera.pivot - pivot), 1e-5f);
-        EXPECT_NEAR(next_distance * rendering.getSettings().ortho_scale,
-                    distance_to_pivot * settings.ortho_scale, 1e-3f);
+        settings.ortho_scale = 70.0f;
+        rendering.updateSettings(settings);
+        Viewport backward_ortho(200, 200);
+        backward_ortho.camera.t = eye;
+        backward_ortho.camera.pivot = pivot;
+        InputController backward_controller(nullptr, backward_ortho);
+        input::InputRouter backward_router;
+        backward_controller.setInputRouter(&backward_router);
+        backward_controller.initialize();
+        backward_router.focusViewportKeyboard();
+        hold(backward_controller, input::KEY_S);
+        const float zoomed_out = rendering.getSettings().ortho_scale;
+        EXPECT_LT(zoomed_out, 70.0f);
+        // The dolly travels at the walking speed of the equivalent perspective camera, whose
+        // distance is proportional to 1 / scale: the same hold covers the same distance
+        // in either direction.
+        EXPECT_NEAR(1.0f / zoomed_in + 1.0f / zoomed_out, 2.0f / 70.0f, 2e-5f);
+        EXPECT_LT(glm::length(backward_ortho.camera.t - eye), 1e-5f);
+        EXPECT_LT(glm::length(backward_ortho.camera.pivot - pivot), 1e-5f);
+
         settings.orthographic = false;
         rendering.updateSettings(settings);
         Viewport perspective(200, 200);
@@ -572,12 +596,7 @@ namespace lfs::vis {
         perspective_controller.handleKey(input::KEY_A, input::ACTION_RELEASE, input::KEYMOD_NONE);
         EXPECT_EQ(perspective.camera.t, expected.t);
         EXPECT_EQ(perspective.camera.pivot, expected.pivot);
-        const float perspective_pixels = glm::length(perspective.camera.t - eye) *
-                                         (perspective.windowSize.y /
-                                          (2.0f * distance_to_pivot *
-                                           std::tan(glm::radians(rendering.getFovDegrees()) * 0.5f)));
-        EXPECT_NEAR(ortho_pixels, perspective_pixels, 0.75f);
-        EXPECT_NEAR(wide_ortho_pixels, perspective_pixels, 0.75f);
+        EXPECT_LT(glm::length((perspective.camera.t - eye) - ortho_slide), 1e-5f);
     }
 
     TEST_F(InputControllerFocusTest, PausedOrbitDecaysWithoutFrameTicks) {

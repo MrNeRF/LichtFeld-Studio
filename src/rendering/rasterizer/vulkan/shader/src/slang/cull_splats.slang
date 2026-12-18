@@ -84,20 +84,28 @@ void main(
                     uniforms.fx, uniforms.fy, uniforms.cx, uniforms.cy,
                     base_camera_model(uniforms.camera_model), uniforms.dist_coeffs,
                     camera_height, camera_width);
+                const float4 clip_visibility = overlay_params[OVERLAY_PARAM_VISIBILITY_FLAGS];
+                const float clip_near = clip_visibility.y;
+                const float clip_far = clip_visibility.z;
+                const bool clip_enabled = overlay_enabled(clip_visibility.w);
               // LFS_3DGUT_PROJECTION is never set on cull SPVs today (CMake only
               // enables it on projection shaders). Kept for a future HiGS-cull +
               // 3DGUT product combo so the center test matches GUT projection.
               #if LFS_3DGUT_PROJECTION
               #if LFS_REVEAL
-                survives = splat_center_potentially_visible_gut(reveal_mean, cam);
+                survives = splat_center_potentially_visible_gut(
+                    reveal_mean, cam, uniforms.depth_offset, clip_near, clip_far, clip_enabled);
               #else
-                survives = splat_center_potentially_visible_gut(state.mean_ws, cam);
+                survives = splat_center_potentially_visible_gut(
+                    state.mean_ws, cam, uniforms.depth_offset, clip_near, clip_far, clip_enabled);
               #endif
               #else
               #if LFS_REVEAL
-                survives = splat_center_potentially_visible(reveal_mean, cam);
+                survives = splat_center_potentially_visible(
+                    reveal_mean, cam, uniforms.depth_offset, clip_near, clip_far, clip_enabled);
               #else
-                survives = splat_center_potentially_visible(state.mean_ws, cam);
+                survives = splat_center_potentially_visible(
+                    state.mean_ws, cam, uniforms.depth_offset, clip_near, clip_far, clip_enabled);
               #endif
               #endif
 #if LFS_REVEAL

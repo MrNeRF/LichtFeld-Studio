@@ -44,14 +44,16 @@ const float kAxisAlpha = 1.0;
 // Lines closer than this many pixels are not drawn; each decade fades in above it.
 const float kMinSpacingPx = 8.0;
 
-bool intersectPlane(inout float t, vec3 pos, vec3 dir, vec4 plane) {
+bool intersectPlane(inout float t, vec3 pos, vec3 dir, vec4 plane, bool orthographic) {
     float d = dot(dir, plane.xyz);
     if (abs(d) < 1e-06) {
         return false;
     }
 
     float n = -(dot(pos, plane.xyz) + plane.w) / d;
-    if (n < 0.0) {
+    // Perspective rays only hit planes in front of the eye. Orthographic views
+    // render geometry at and behind the eye plane, so signed t is valid there.
+    if (!orthographic && n < 0.0) {
         return false;
     }
 
@@ -100,16 +102,22 @@ float calcDepth(vec3 p) {
 void main() {
     GridUniform u = grid_buffer.grids[push.grid_index];
     int plane = clamp(int(u.view_position_plane.w), 0, 2);
-    // A camera on the grid plane projects the same axis over the whole image.
-    // Camera navigation often reaches this exact pose (the first SLAM frame).
-    if (abs(dot(u.view_position_plane.xyz, planes[plane].xyz)) < 1e-5) {
-        discard;
-    }
+    bool orthographic = u.opacity_ortho.y > 0.5;
     vec3 p = rayOrigin;
     vec3 v = normalize(rayDir);
+    // A perspective camera on the grid plane projects the same axis over the whole
+    // image. Camera navigation often reaches this exact pose (the first SLAM frame).
+    // Orthographic ray origins vary across the image, so the eye position says
+    // nothing there: that view degenerates only when its rays run along the plane.
+    bool degenerate = orthographic
+                          ? abs(dot(v, planes[plane].xyz)) < 1e-5
+                          : abs(dot(u.view_position_plane.xyz, planes[plane].xyz)) < 1e-5;
+    if (degenerate) {
+        discard;
+    }
 
     float t;
-    if (!intersectPlane(t, p, v, planes[plane])) {
+    if (!intersectPlane(t, p, v, planes[plane], orthographic)) {
         discard;
     }
 
@@ -121,7 +129,7 @@ void main() {
 
     // Soft horizon: fade out where the view ray grazes the plane. Orthographic rays are all
     // parallel, so there is no horizon and the floor fade alone bounds the grid.
-    float horizon = u.opacity_ortho.y > 0.5 ? 1.0 : smoothstep(0.0, 0.18, abs(dot(v, planes[plane].xyz)));
+    float horizon = orthographic ? 1.0 : smoothstep(0.0, 0.18, abs(dot(v, planes[plane].xyz)));
     float fade = horizon * clamp(u.opacity_ortho.x, 0.0, 1.0);
     // The grid is a floor under the orbit pivot that dissolves outward.
     vec3 pivot = u.pivot_radius.xyz;
@@ -147,6 +155,10 @@ void main() {
     if (color.a < 1.0 / 255.0) {
         discard;
     }
+    float depth = calcDepth(worldPos);
+    if (depth < 0.0 || depth > 1.0) {
+        discard;
+    }
     FragColor = color;
-    gl_FragDepth = calcDepth(worldPos);
+    gl_FragDepth = depth;
 }

@@ -40,7 +40,8 @@ namespace {
             request.size = {256, 128};
             request.focal_y = 64.0f;
             request.voxel_size = 0.05f;
-            request.ortho_scale = 8.0f;
+            // Pixels per world unit of the orthographic projection below: 128 px over 8 units.
+            request.ortho_scale = 16.0f;
             projection(false);
         }
 
@@ -70,21 +71,29 @@ namespace {
         }
 
         void expectDepth(glm::ivec2 pixel, float expected) {
-            Renderer::DepthSampleRequest sample{.pixel = pixel, .source_size = request.size};
+            Renderer::DepthSampleRequest sample(pixel, request.size);
             const auto cold = renderer->sampleDepthAtPixel(*context, sample);
             ASSERT_TRUE(cold);
-            EXPECT_TRUE(std::isfinite(*cold));
-            EXPECT_NEAR(*cold, expected, 2e-4f);
+            if (expected < 0.0f) {
+                EXPECT_EQ(cold->status, lfs::rendering::DepthStatus::Background);
+            } else {
+                ASSERT_TRUE(cold->hit());
+                EXPECT_TRUE(std::isfinite(cold->view_depth));
+                EXPECT_NEAR(cold->view_depth, expected, 2e-4f);
+            }
             sample.nonblocking = true;
             auto cached = renderer->sampleDepthAtPixel(*context, sample);
             ASSERT_TRUE(cached);
-            if (*cached == Renderer::kDepthSamplePending) {
+            if (cached->pending()) {
                 ASSERT_TRUE(context->deviceWaitIdle());
                 cached = renderer->sampleDepthAtPixel(*context, sample);
             }
             ASSERT_TRUE(cached);
-            EXPECT_TRUE(std::isfinite(*cached));
-            EXPECT_FLOAT_EQ(*cached, *cold);
+            EXPECT_EQ(cached->status, cold->status);
+            if (cold->hit()) {
+                EXPECT_TRUE(std::isfinite(cached->view_depth));
+                EXPECT_FLOAT_EQ(cached->view_depth, cold->view_depth);
+            }
         }
 
         void expectColor(const Tensor& image, glm::ivec2 pixel, glm::vec3 expected) {
@@ -187,6 +196,71 @@ namespace {
             }
             expectDepth({224, 64}, -1.0f);
         }
+    }
+
+    TEST_F(PointCloudVulkanProjectionTest, OrthographicSignedClippingRendersAndReadsBackBehindEyeDepths) {
+        // Points behind the eye plane (z = +10 -> depth = -10, z = +2 -> depth = -2),
+        // on the eye plane (z = 0 -> depth = 0), and in front (z = -4 -> depth = +4).
+        points({-4, 0, 10, -4, 0, 2, 0, 0, 0, 4, 0, -4},
+               {1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0});
+        request.orthographic = true;
+        glm::mat4 flip(1.0f);
+        flip[1][1] = -1.0f;
+        const glm::mat4 proj = lfs::rendering::createProjectionMatrix(
+            request.size, 90.0f, true, request.ortho_scale,
+            lfs::rendering::ORTHO_NEAR_PLANE, lfs::rendering::DEFAULT_FAR_PLANE);
+        request.view_projection = flip * proj * request.view;
+
+        ASSERT_TRUE(renderer->render(*context, request));
+        const auto image = renderer->readOutputImage(*context);
+        ASSERT_TRUE(image);
+
+        // Nearer behind-eye point (-10, red) occludes (-2, green) at x = -4 -> pixel 64.
+        expectColor(**image, {64, 64}, {1, 0, 0});
+        expectColor(**image, {128, 64}, {0, 0, 1});
+        expectColor(**image, {192, 64}, {1, 1, 0});
+
+        const auto expect_signed_hit = [&](const glm::ivec2 pixel, const float expected_depth) {
+            Renderer::DepthSampleRequest sample(pixel, request.size);
+            const auto cold = renderer->sampleDepthAtPixel(*context, sample);
+            ASSERT_TRUE(cold);
+            ASSERT_TRUE(cold->hit()) << pixel.x << "," << pixel.y;
+            EXPECT_NEAR(cold->view_depth, expected_depth, 0.05f);
+        };
+        expect_signed_hit({64, 64}, -10.0f);
+        expect_signed_hit({128, 64}, 0.0f);
+        expect_signed_hit({192, 64}, 4.0f);
+        expectDepth({0, 0}, -1.0f); // background pixel
+    }
+
+    // ortho_scale is pixels per world unit: a point is voxel_size * ortho_scale pixels
+    // across, at any depth.
+    TEST_F(PointCloudVulkanProjectionTest, OrthographicPointSizeFollowsPixelsPerWorldUnit) {
+        request.voxel_size = 0.5f;
+        const auto row_coverage = [&](const float half_height_world, const float depth) -> int {
+            points({0, 0, -depth}, {1, 1, 1});
+            request.orthographic = true;
+            request.ortho_scale = static_cast<float>(request.size.y) / (2.0f * half_height_world);
+            glm::mat4 flip(1.0f);
+            flip[1][1] = -1.0f;
+            request.view_projection =
+                flip * glm::ortho(-2.0f * half_height_world, 2.0f * half_height_world, -half_height_world, half_height_world, 0.1f, 100.0f) *
+                request.view;
+            if (!renderer->render(*context, request))
+                return -1;
+            const auto image = renderer->readOutputImage(*context);
+            if (!image)
+                return -1;
+            const auto* rgb = (*image)->ptr<float>() + 3 * (request.size.y / 2) * request.size.x;
+            int covered = 0;
+            for (int x = 0; x < request.size.x; ++x)
+                covered += rgb[3 * x] > 0.5f;
+            return covered;
+        };
+        // 16 px per world unit: 8 px across. 32 px per world unit: 16 px across.
+        EXPECT_NEAR(row_coverage(4.0f, 4.0f), 8, 1);
+        EXPECT_NEAR(row_coverage(4.0f, 40.0f), 8, 1);
+        EXPECT_NEAR(row_coverage(2.0f, 4.0f), 16, 1);
     }
 
     TEST_F(PointCloudVulkanProjectionTest, PanoramaUsesViewAndModelTransforms) {

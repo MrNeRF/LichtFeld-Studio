@@ -16,11 +16,26 @@ layout(push_constant) uniform Push {
     vec4 hover_color;
     vec4 hover_viewport;
     float hover_view_depth;
+    float orthographic; // 1 = orthographic view depth: signed, linear in NDC
 } pc;
+
+bool is_orthographic() {
+    return pc.orthographic > 0.5;
+}
+
+// 1e9 and above marks an empty pixel. Orthographic view depth is signed: the eye
+// setback renders geometry at and behind the eye plane.
+bool valid_view_depth(float d) {
+    if (isnan(d) || isinf(d) || d >= 1e9)
+        return false;
+    return is_orthographic() ? d > -1e9 : d > 0.0;
+}
 
 float view_depth_to_ndc(float z) {
     float n = pc.params.x;
     float f = pc.params.y;
+    if (is_orthographic())
+        return (z - n) / (f - n);
     return f / (f - n) * (1.0 - n / max(z, n));
 }
 
@@ -37,16 +52,18 @@ void main() {
         vec2 viewport_origin = pc.hover_viewport.xy;
         vec2 inverse_extent = pc.hover_viewport.zw;
         float d = sample_depth((gl_FragCoord.xy - viewport_origin) * inverse_extent);
-        if (!(d > 0.0 && d < 1e9))
+        if (!valid_view_depth(d))
             discard;
         // A superseded depth image or a mismatched panel must not paint an unrelated surface.
         float center_depth = sample_depth((pc.hover.xy - viewport_origin) * inverse_extent);
         float picked_depth = pc.hover_view_depth;
-        if (!(center_depth > 0.0 && center_depth < 1e9) ||
-            abs(center_depth - picked_depth) > 0.01 * picked_depth)
+        // Signed orthographic depth passes through zero; floor its tolerance scale at one unit.
+        float depth_scale = is_orthographic() ? max(abs(picked_depth), 1.0) : picked_depth;
+        if (!valid_view_depth(center_depth) ||
+            abs(center_depth - picked_depth) > 0.01 * depth_scale)
             discard;
         float radial = 1.0 - smoothstep(0.0, 1.0, length((gl_FragCoord.xy - pc.hover.xy) / pc.hover.zw));
-        float relative_gap = abs(d - picked_depth) / picked_depth;
+        float relative_gap = abs(d - picked_depth) / depth_scale;
         float surface = 1.0 - smoothstep(0.01, 0.04, relative_gap);
         gl_FragDepth = gl_FragCoord.z;
         FragColor = vec4(pc.hover_color.rgb, pc.hover_color.a * radial * surface);
@@ -57,7 +74,7 @@ void main() {
     float ndc;
     if (pc.params.z > 0.5) {
         // View-space depth from tensor-backed render outputs: convert to NDC.
-        if (d <= 0.0 || d >= 1e9) {
+        if (!valid_view_depth(d)) {
             // sentinel: leave depth at far (no occlusion contribution)
             discard;
         }
@@ -68,5 +85,8 @@ void main() {
         }
         ndc = d;
     }
-    gl_FragDepth = clamp(ndc, 0.0, 1.0);
+    if (ndc < 0.0 || ndc >= 1.0) {
+        discard;
+    }
+    gl_FragDepth = ndc;
 }

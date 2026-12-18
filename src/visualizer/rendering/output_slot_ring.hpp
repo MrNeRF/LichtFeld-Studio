@@ -6,6 +6,7 @@
 
 #include "core/error.hpp"
 #include "core/export.hpp"
+#include "rendering/coordinate_conventions.hpp"
 #include "window/vulkan_context.hpp"
 
 #include <array>
@@ -40,6 +41,8 @@ namespace lfs::vis {
         std::uint64_t completion_value = 0;
         // Coverage belongs to this published image, including cached-frame reuse.
         bool full_exact_depth = false;
+        lfs::rendering::ArtifactPixelGeometry pixel_geometry;
+        bool orthographic = false;
     };
 
     // Host bookkeeping for the 3-deep frame ring × 6 logical output slots.

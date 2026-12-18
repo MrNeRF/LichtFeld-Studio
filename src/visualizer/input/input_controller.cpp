@@ -40,6 +40,7 @@
 #include "python/python_runtime.hpp"
 #include "python/runner.hpp"
 #include "rendering/coordinate_conventions.hpp"
+#include "rendering/frame_contract.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "rendering/viewport_request_builder.hpp"
 #include "scene/scene_manager.hpp"
@@ -444,6 +445,106 @@ namespace lfs::vis {
             }
         }
 
+        // Stored orthographic scales are on-screen pixels per world unit at the primary
+        // viewport's height, which independent panels share. A region measured in other
+        // pixels needs the scale of its own pixels.
+        [[nodiscard]] float panelOrthoScale(const Viewport& panel_viewport, const Viewport& primary_viewport,
+                                            const float settings_scale, const float region_height) {
+            return panel_viewport.rasterOrthoScale(
+                settings_scale, static_cast<int>(region_height), static_cast<float>(primary_viewport.windowSize.y));
+        }
+
+        // Scale of an orthographic panel in the pixels pointer positions are measured in,
+        // or nothing for a perspective view.
+        [[nodiscard]] std::optional<float> pointerOrthoScale(const Viewport& panel_viewport,
+                                                             const Viewport& primary_viewport,
+                                                             const float bounds_height) {
+            const auto* const rendering = services().renderingOrNull();
+            if (!rendering)
+                return std::nullopt;
+            const auto projection = rendering->getCameraProjectionSettings();
+            if (!projection.orthographic)
+                return std::nullopt;
+            return panelOrthoScale(panel_viewport, primary_viewport, projection.ortho_scale, bounds_height);
+        }
+
+        // Distance at which a perspective camera of this lens shows what the orthographic
+        // panel shows. Speeds tuned as a fraction of the working distance use it, so they
+        // follow the visible world extent instead of the pivot distance.
+        [[nodiscard]] float orthoEquivalentDistance(const float focal_length_mm, const int reference_height,
+                                                    const float ortho_scale) {
+            const float half_tan_fov = std::tan(glm::radians(lfs::rendering::focalLengthToVFov(focal_length_mm)) * 0.5f);
+            const float extent = static_cast<float>(std::max(reference_height, 1)) /
+                                 lfs::rendering::sanitizeOrthoScale(ortho_scale);
+            return half_tan_fov > 0.0f ? extent / (2.0f * half_tan_fov) : extent;
+        }
+
+        // Writes an orthographic zoom where the renderer reads it for this panel: the
+        // panel's own override when it is the secondary panel or already carries one, and
+        // the shared setting for the primary panel.
+        void applyPanelOrthoScale(RenderingManager& rendering, Viewport& target_viewport,
+                                  const Viewport& primary_viewport, const float scale) {
+            if (!lfs::rendering::isValidOrthoScale(scale))
+                return;
+            const bool primary = &target_viewport == &primary_viewport;
+            if (!primary || target_viewport.ortho_scale_override)
+                target_viewport.ortho_scale_override = scale;
+            if (primary)
+                rendering.setOrthographicScale(scale);
+        }
+
+        // On-screen size of the panel a viewport is drawn in, in the pixels its
+        // orthographic scale refers to.
+        [[nodiscard]] glm::ivec2 panelReferenceSize(const RenderingManager& rendering, const Viewport& panel_viewport,
+                                                    const Viewport& primary_viewport, const glm::vec2 bounds_pos,
+                                                    const glm::vec2 bounds_size) {
+            const glm::ivec2 reference = glm::max(primary_viewport.windowSize, glm::ivec2(1));
+            if (bounds_size.x <= 0.0f || bounds_size.y <= 0.0f)
+                return reference;
+            const auto panel = &panel_viewport == &rendering.projectSecondaryViewport() ? SplitViewPanelId::Right
+                                                                                        : SplitViewPanelId::Left;
+            const auto info = rendering.resolveViewerPanel(primary_viewport, bounds_pos, bounds_size, std::nullopt, panel);
+            if (!info || !info->valid())
+                return reference;
+            const float to_reference = static_cast<float>(reference.y) / info->height;
+            return {std::max(static_cast<int>(std::lround(info->width * to_reference)), 1), reference.y};
+        }
+
+        // Frames world bounds in a panel. A parallel projection keeps its size when the
+        // camera moves back, so an orthographic panel is fitted by zoom.
+        void frameBoundsInPanel(Viewport& panel_viewport, const Viewport& primary_viewport,
+                                const glm::vec2 bounds_pos, const glm::vec2 bounds_size,
+                                const glm::vec3& bounds_min, const glm::vec3& bounds_max) {
+            auto* const rendering = services().renderingOrNull();
+            if (!rendering) {
+                panel_viewport.camera.focusOnBounds(bounds_min, bounds_max);
+                return;
+            }
+            const auto projection = rendering->getCameraProjectionSettings();
+            if (projection.orthographic) {
+                const auto panel_size = panelReferenceSize(*rendering, panel_viewport, primary_viewport,
+                                                           bounds_pos, bounds_size);
+                if (const auto scale = panel_viewport.camera.focusOnBoundsOrthographic(bounds_min, bounds_max, panel_size)) {
+                    applyPanelOrthoScale(*rendering, panel_viewport, primary_viewport, *scale);
+                    return;
+                }
+            }
+            panel_viewport.camera.focusOnBounds(bounds_min, bounds_max, projection.focal_length_mm);
+        }
+
+        // Scale at which a perspective camera of this lens shows the plane at view_depth
+        // the way the orthographic panel would.
+        [[nodiscard]] std::optional<float> orthoScaleAtViewDepth(const float focal_length_mm,
+                                                                 const int reference_height,
+                                                                 const float view_depth) {
+            constexpr float kMinDistance = 0.01f;
+            const float half_tan_fov = std::tan(glm::radians(lfs::rendering::focalLengthToVFov(focal_length_mm)) * 0.5f);
+            if (reference_height <= 0 || !(view_depth > kMinDistance) || !(half_tan_fov > 0.0f))
+                return std::nullopt;
+            const float scale = static_cast<float>(reference_height) / (2.0f * view_depth * half_tan_fov);
+            return lfs::rendering::isValidOrthoScale(scale) ? std::optional<float>(scale) : std::nullopt;
+        }
+
         void resetViewportToHome(Viewport& target_viewport, const Viewport& primary_viewport) {
             target_viewport.camera.resetToHome();
 
@@ -451,32 +552,23 @@ namespace lfs::vis {
             if (!rendering)
                 return;
 
-            auto settings = rendering->getSettings();
-            if (!settings.orthographic)
+            const auto projection = rendering->getCameraProjectionSettings();
+            if (!projection.orthographic)
                 return;
 
-            constexpr float kMinDistance = 0.01f;
-            constexpr float kMinScale = 1.0f;
-            constexpr float kMaxScale = 10000.0f;
-            constexpr float kDefaultScale = 100.0f;
-            const float distance = glm::length(target_viewport.camera.home_pivot - target_viewport.camera.home_t);
-            float scale = kDefaultScale;
-            if (target_viewport.windowSize.y > 0 && distance > kMinDistance) {
-                const float vfov = lfs::rendering::focalLengthToVFov(settings.focal_length_mm);
-                const float half_tan_fov = std::tan(glm::radians(vfov) * 0.5f);
-                scale = std::clamp(static_cast<float>(target_viewport.windowSize.y) /
-                                       (2.0f * distance * half_tan_fov),
-                                   kMinScale, kMaxScale);
+            // A home saved in orthographic projection carries its framing. Wheel zoom leaves
+            // the pose untouched, so an older home can only offer the lens-equivalent scale
+            // at its pivot distance.
+            const int reference_height = primary_viewport.windowSize.y;
+            float scale = lfs::rendering::DEFAULT_ORTHO_SCALE;
+            if (const auto extent = target_viewport.camera.home_ortho_extent_world; extent && reference_height > 0) {
+                scale = static_cast<float>(reference_height) / *extent;
+            } else if (const auto fitted = orthoScaleAtViewDepth(
+                           projection.focal_length_mm, reference_height,
+                           glm::length(target_viewport.camera.home_pivot - target_viewport.camera.home_t))) {
+                scale = std::clamp(*fitted, lfs::rendering::MIN_ORTHO_SCALE, lfs::rendering::MAX_ORTHO_SCALE);
             }
-
-            if (&target_viewport == &primary_viewport) {
-                settings.ortho_scale = scale;
-                if (target_viewport.ortho_scale_override)
-                    target_viewport.ortho_scale_override = scale;
-                rendering->updateSettings(settings);
-            } else {
-                target_viewport.ortho_scale_override = scale;
-            }
+            applyPanelOrthoScale(*rendering, target_viewport, primary_viewport, scale);
         }
     } // namespace
 
@@ -1075,10 +1167,32 @@ namespace lfs::vis {
                              ? unprojectScreenPoint(x, y, std::numeric_limits<float>::quiet_NaN(), true)
                              : glm::vec3(Viewport::INVALID_WORLD_POS);
             if (rendering->hasVulkanMeshItems()) {
-                const auto [origin, direction] = computePickRay(x, y);
-                if (const auto mesh = scene->pickMeshPointByRay(origin, direction);
+                // Both candidates lie on the pixel's ray; the nearer one along it is visible.
+                auto [origin, direction] = computePickRay(x, y);
+                const auto interaction = resolvePanelInteraction(x, y);
+                const auto panel_id = interaction ? interaction->panel : SplitViewPanelId::Left;
+                const auto panel_scope = rendering->resolvePanelRayPickScope(scene->getScene(), panel_id);
+                const auto settings = rendering->getSettings();
+                const auto& pick_camera = rendering->resolvePanelViewport(viewport_, panel_id).camera;
+                if (settings.orthographic) {
+                    glm::vec3 mesh_min(0.0f), mesh_max(0.0f);
+                    if (scene->computeVisibleMeshWorldBounds(mesh_min, mesh_max, true, panel_scope)) {
+                        origin -= direction * lfs::rendering::orthographicEyeSetback(
+                                                  lfs::rendering::FrameView{.rotation = pick_camera.R,
+                                                                            .translation = pick_camera.t},
+                                                  mesh_min, mesh_max, nullptr);
+                    }
+                }
+                const SceneManager::RayClipBounds clip_bounds{
+                    .camera_position = pick_camera.t,
+                    .camera_forward = lfs::rendering::cameraForward(pick_camera.R),
+                    .near_clip = lfs::rendering::defaultNearPlane(settings.orthographic),
+                    .far_clip = lfs::rendering::effectiveFarPlane(settings.depth_clip_enabled,
+                                                                  settings.depth_clip_far),
+                };
+                if (const auto mesh = scene->pickMeshPointByRay(origin, direction, true, panel_scope, clip_bounds);
                     mesh && (!Viewport::isValidWorldPosition(point) ||
-                             glm::distance(origin, *mesh) < glm::distance(origin, point))) {
+                             glm::dot(direction, *mesh - origin) < glm::dot(direction, point - origin))) {
                     point = *mesh;
                 }
             }
@@ -1660,8 +1774,61 @@ namespace lfs::vis {
 
                         if (drag_dist < CLICK_THRESHOLD_PX && point_pick_enabled) {
                             // Point pick via ray-AABB intersection
-                            const auto [ray_origin, ray_dir] = computePickRay(x, y);
-                            const std::string picked = scene_manager->pickNodeByRay(ray_origin, ray_dir);
+                            auto [ray_origin, ray_dir] = computePickRay(x, y);
+                            std::optional<RayPickScope> panel_scope;
+                            std::optional<SceneManager::RayClipBounds> clip_bounds;
+                            if (const auto* const rendering = services().renderingOrNull()) {
+                                const auto settings = rendering->getSettings();
+                                const auto& pick_camera = rendering->resolvePanelViewport(viewport_, node_rect_panel_).camera;
+                                panel_scope = rendering->resolvePanelRayPickScope(
+                                    scene_manager->getScene(), node_rect_panel_);
+                                clip_bounds = SceneManager::RayClipBounds{
+                                    .camera_position = pick_camera.t,
+                                    .camera_forward = lfs::rendering::cameraForward(pick_camera.R),
+                                    .near_clip = lfs::rendering::defaultNearPlane(settings.orthographic),
+                                    .far_clip = lfs::rendering::effectiveFarPlane(settings.depth_clip_enabled,
+                                                                                  settings.depth_clip_far),
+                                };
+                                if (settings.orthographic) {
+                                    // An orthographic view also draws splats at and behind the eye
+                                    // plane. The ray test only looks forward, so start it behind them.
+                                    glm::vec3 scene_min(0.0f), scene_max(0.0f);
+                                    bool has_bounds = computeWholeSceneBounds(scene_min, scene_max);
+                                    if (panel_scope && !panel_scope->transform_overrides.empty()) {
+                                        const auto& scene = scene_manager->getScene();
+                                        for (const auto& [override_id, _] : panel_scope->transform_overrides) {
+                                            glm::vec3 local_min(0.0f), local_max(0.0f);
+                                            if (!scene.getNodeBounds(override_id, local_min, local_max)) {
+                                                continue;
+                                            }
+                                            const glm::mat4 world = panel_scope->applyTransformOverride(
+                                                override_id, scene_coords::nodeVisualizerWorldTransform(scene, override_id));
+                                            for (int corner = 0; corner < 8; ++corner) {
+                                                const glm::vec3 local{
+                                                    (corner & 1) ? local_max.x : local_min.x,
+                                                    (corner & 2) ? local_max.y : local_min.y,
+                                                    (corner & 4) ? local_max.z : local_min.z};
+                                                const glm::vec3 p = glm::vec3(world * glm::vec4(local, 1.0f));
+                                                if (!has_bounds) {
+                                                    scene_min = scene_max = p;
+                                                    has_bounds = true;
+                                                } else {
+                                                    scene_min = glm::min(scene_min, p);
+                                                    scene_max = glm::max(scene_max, p);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (has_bounds) {
+                                        ray_origin -= ray_dir * lfs::rendering::orthographicEyeSetback(
+                                                                    lfs::rendering::FrameView{.rotation = pick_camera.R,
+                                                                                              .translation = pick_camera.t},
+                                                                    scene_min, scene_max, nullptr);
+                                    }
+                                }
+                            }
+                            const std::string picked = scene_manager->pickNodeByRay(
+                                ray_origin, ray_dir, panel_scope, clip_bounds);
                             if (!picked.empty()) {
                                 const auto* const picked_node = scene_manager->getScene().getNode(picked);
                                 const bool ctrl_held =
@@ -1713,17 +1880,26 @@ namespace lfs::vis {
                                 std::max(node_rect_start_.y, node_rect_end_.y) - vp_offset.y);
 
                             Viewport pick_viewport = viewport_;
+                            RenderingManager::CameraProjectionSettings pick_projection{
+                                false, lfs::rendering::DEFAULT_FOCAL_LENGTH_MM, lfs::rendering::DEFAULT_ORTHO_SCALE};
                             if (auto* const rendering = services().renderingOrNull()) {
                                 pick_viewport = rendering->resolvePanelViewport(viewport_, node_rect_panel_);
+                                pick_projection = rendering->getCameraProjectionSettings();
                             }
                             pick_viewport.windowSize = glm::ivec2(
                                 std::max(static_cast<int>(panel_width), 1),
                                 std::max(static_cast<int>(viewport_bounds_.height), 1));
 
+                            // The rectangle is tested against the projection the panel is drawn
+                            // with: its lens, or its orthographic zoom.
                             const std::vector<std::string> picked_nodes = scene_manager->pickNodesInScreenRect(
                                 rect_min, rect_max,
                                 pick_viewport.getViewMatrix(),
-                                pick_viewport.getProjectionMatrix(),
+                                pick_viewport.getProjectionMatrix(
+                                    pick_projection.focal_length_mm,
+                                    pick_projection.orthographic,
+                                    panelOrthoScale(pick_viewport, viewport_, pick_projection.ortho_scale,
+                                                    viewport_bounds_.height)),
                                 pick_viewport.windowSize);
 
                             // Modifier-driven selection mode, mirroring the
@@ -1992,6 +2168,8 @@ namespace lfs::vis {
             switch (drag_mode_) {
             case DragMode::Pan: {
                 const float current_time = static_cast<float>(SDL_GetTicks() / 1000.0f);
+                target_viewport->camera.setOrthographicPanScale(
+                    pointerOrthoScale(*target_viewport, viewport_, viewport_bounds_.height));
                 target_viewport->camera.panDrag(pos, current_time);
                 pan_coast_viewport_ = target_viewport;
                 break;
@@ -2054,12 +2232,20 @@ namespace lfs::vis {
 
         const int mods = getModifierKeys();
         const input::Action scroll_action = scrollActionForPointer(mods);
-        if (selection_tool_ && selection_tool_->isEnabled()) {
-            if (scroll_action == input::Action::DEPTH_ADJUST_FAR &&
-                selection_tool_->isDepthFilterEnabled()) {
-                selection_tool_->adjustDepthFar((yoff > 0) ? 1.1f : 0.9f);
+        if (scroll_action == input::Action::DEPTH_ADJUST_FAR && selection_tool_ && selection_tool_->isEnabled() &&
+            selection_tool_->isDepthFilterEnabled()) {
+            // The depth range belongs to the viewport: a scroll over a panel, during a gizmo
+            // or splitter drag, or sideways leaves it alone.
+            if (yoff == 0.0 || over_gui || !isInViewport(mouse_x, mouse_y) ||
+                drag_mode_ == DragMode::Gizmo || drag_mode_ == DragMode::Splitter)
                 return;
-            }
+            // Reciprocal steps: scrolling out and back in returns to the same far depth.
+            selection_tool_->adjustDepthFar(std::pow(1.1f, static_cast<float>(yoff)));
+            if (auto* const rendering = services().renderingOrNull())
+                rendering->markDirty(DirtyFlag::SELECTION | DirtyFlag::OVERLAY, lfs::vis::FrameReason::Selection);
+            if (auto* const viewer = lfs::python::get_visualizer())
+                viewer->projectMarkSessionChapterCommitted("VIEW");
+            return;
         }
 
         // Brush radius adjustment for the selection tool. Modal operators
@@ -2094,36 +2280,26 @@ namespace lfs::vis {
 
         const bool carry_pivot = camera_navigation_mode_ == CameraNavigationMode::FPV ||
                                  camera_navigation_mode_ == CameraNavigationMode::Drone;
-        if (camera_navigation_mode_ == CameraNavigationMode::Walk)
+        auto* const rendering = services().renderingOrNull();
+        const auto projection = rendering ? rendering->getCameraProjectionSettings()
+                                          : RenderingManager::CameraProjectionSettings{};
+        const bool orthographic_zoom = rendering && projection.orthographic &&
+                                       scroll_action == input::Action::CAMERA_ZOOM;
+        // Walking keeps its feet on the ground, so the wheel cannot dolly there. An
+        // orthographic zoom changes no pose and stays available.
+        if (camera_navigation_mode_ == CameraNavigationMode::Walk && !orthographic_zoom)
             return;
 
         pauseGamepadNavigation();
         if (scroll_action == input::Action::CAMERA_ROLL) {
             target_viewport.camera.rotate_roll(delta);
+        } else if (orthographic_zoom) {
+            // A parallel projection zooms by scale; the camera does not move.
+            const float current = target_viewport.effectiveOrthoScale(projection.ortho_scale);
+            applyPanelOrthoScale(*rendering, target_viewport, viewport_,
+                                 target_viewport.camera.zoomOrthographic(delta, current));
         } else if (scroll_action == input::Action::CAMERA_ZOOM) {
-            // In orthographic mode, adjust ortho_scale instead of camera position
-            if (services().renderingOrNull()) {
-                auto settings = services().renderingOrNull()->getSettings();
-                if (settings.orthographic) {
-                    constexpr float ORTHO_ZOOM_FACTOR = 0.1f;
-                    constexpr float MIN_ORTHO_SCALE = 1.0f;
-                    constexpr float MAX_ORTHO_SCALE = 10000.0f;
-                    const float scale_factor = 1.0f + delta * ORTHO_ZOOM_FACTOR;
-                    const float current = target_viewport.ortho_scale_override.value_or(settings.ortho_scale);
-                    const float scale = std::clamp(current * scale_factor, MIN_ORTHO_SCALE, MAX_ORTHO_SCALE);
-                    if (&target_viewport != &viewport_ || target_viewport.ortho_scale_override) {
-                        target_viewport.ortho_scale_override = scale;
-                    }
-                    if (&target_viewport == &viewport_) {
-                        settings.ortho_scale = scale;
-                        services().renderingOrNull()->updateSettings(settings);
-                    }
-                } else {
-                    target_viewport.camera.zoom(delta, carry_pivot);
-                }
-            } else {
-                target_viewport.camera.zoom(delta, carry_pivot);
-            }
+            target_viewport.camera.zoom(delta, carry_pivot);
         } else {
             return;
         }
@@ -3019,8 +3195,6 @@ namespace lfs::vis {
         auto* rendering = services().renderingOrNull();
         const auto projection = rendering ? rendering->getCameraProjectionSettings()
                                           : RenderingManager::CameraProjectionSettings{};
-        context.supported_projection = !projection.orthographic ||
-                                       camera_navigation_mode_ == CameraNavigationMode::Orbit || camera_navigation_mode_ == CameraNavigationMode::Trackball;
         const auto intent = gamepad_session_.update(window->gamepads().navigationSample(), gamepad_settings_, context, delta_time);
         const auto status = std::string_view(gamepad_session_.status());
         if (status != "ready" && status != "moving") {
@@ -3044,18 +3218,12 @@ namespace lfs::vis {
             gamepad_frame_demand_ = true;
             return true;
         }
-        if (!context.supported_projection) {
-            // Editing remains available, but old perspective-camera momentum
-            // must not continue after switching to an incompatible projection.
-            stopGamepadMotion();
-            return false;
-        }
         if (intent.exit_walk) {
             setCameraNavigationMode(CameraNavigationMode::Orbit);
             return true;
         }
         if (intent.navigation_step) {
-            const bool changed = input::cycleGamepadNavigation(context.mode, intent.navigation_step, projection.orthographic,
+            const bool changed = input::cycleGamepadNavigation(context.mode, intent.navigation_step,
                                                                [&](input::GamepadNavigationMode candidate) {
                                                                    const auto mode = cameraNavigationModeFromName(std::string(input::gamepad_modes[static_cast<size_t>(candidate)]));
                                                                    return mode && setCameraNavigationModeImpl(*mode, false, &target);
@@ -3107,29 +3275,37 @@ namespace lfs::vis {
         case CameraNavigationMode::Orbit:
         case CameraNavigationMode::Trackball: {
             camera.advanceOrbit(dt, intent.look, camera_navigation_mode_ == CameraNavigationMode::Trackball);
-            float pan_factor = 0.5f * intent.speed;
-            if (projection.orthographic && target.windowSize.y > 0) {
-                const float scale = target.ortho_scale_override.value_or(projection.ortho_scale);
-                const float distance = std::max(glm::length(camera.pivot - camera.t), 0.01f);
-                const float perspective_scale = target.windowSize.y /
-                                                (2.0f * distance * std::tan(glm::radians(lfs::rendering::focalLengthToVFov(projection.focal_length_mm)) * 0.5f));
-                pan_factor *= perspective_scale / std::max(scale, 1e-6f);
+            const float pan_factor = 0.5f * intent.speed;
+            if (rendering && projection.orthographic) {
+                const float scale = target.effectiveOrthoScale(projection.ortho_scale);
+                // Pan speed follows the visible world extent, whatever the pivot distance.
+                camera.advanceOrthographicPan(
+                    dt, intent.move * pan_factor *
+                            orthoEquivalentDistance(projection.focal_length_mm, viewport_.windowSize.y, scale));
                 const float next_scale = camera.advanceOrthographicDolly(dt, intent.vertical * 0.8f * intent.speed, scale);
-                if (next_scale != scale) {
-                    if (&target != &viewport_ || target.ortho_scale_override)
-                        target.ortho_scale_override = next_scale;
-                    if (&target == &viewport_ && rendering)
-                        rendering->setOrthographicScale(next_scale);
-                }
+                if (next_scale != scale)
+                    applyPanelOrthoScale(*rendering, target, viewport_, next_scale);
             } else {
                 camera.advanceDolly(dt, intent.vertical * 0.8f * intent.speed);
+                camera.advancePan(dt, intent.move * pan_factor);
             }
-            camera.advancePan(dt, intent.move * pan_factor);
             break;
         }
         case CameraNavigationMode::FPV:
             camera.advanceLook(dt, intent.look);
-            camera.advanceWasd(dt, movement, additional_speed);
+            if (rendering && projection.orthographic) {
+                // Travel along the view axis is invisible in a parallel projection, so
+                // forward and backward zoom; sideways and vertical motion translate.
+                const float scale = target.effectiveOrthoScale(projection.ortho_scale);
+                const float next_scale = camera.advanceOrthographicWasd(
+                    dt, movement, scale,
+                    orthoEquivalentDistance(projection.focal_length_mm, viewport_.windowSize.y, scale),
+                    additional_speed);
+                if (next_scale != scale)
+                    applyPanelOrthoScale(*rendering, target, viewport_, next_scale);
+            } else {
+                camera.advanceWasd(dt, movement, additional_speed);
+            }
             break;
         case CameraNavigationMode::Drone:
             camera.advanceDroneLook(dt, intent.look);
@@ -3439,25 +3615,17 @@ namespace lfs::vis {
                 auto* const rendering = services().renderingOrNull();
                 const auto projection = rendering ? rendering->getCameraProjectionSettings()
                                                   : RenderingManager::CameraProjectionSettings{};
-                if (rendering && projection.orthographic && movement_viewport->windowSize.y > 0) {
-                    const float distance = std::max(
-                        glm::length(movement_viewport->camera.pivot - movement_viewport->camera.t), 0.01f);
-                    const float half_tan_fov = std::tan(glm::radians(
-                                                            lfs::rendering::focalLengthToVFov(projection.focal_length_mm)) *
-                                                        0.5f);
-                    const float perspective_scale =
-                        static_cast<float>(movement_viewport->windowSize.y) / (2.0f * distance * half_tan_fov);
-                    const float current_scale = movement_viewport->ortho_scale_override.value_or(projection.ortho_scale);
+                if (rendering && projection.orthographic) {
+                    // Forward and backward zoom by scale at a rate set by the visible world
+                    // extent, not by the pivot distance.
+                    const float current_scale = movement_viewport->effectiveOrthoScale(projection.ortho_scale);
                     const float next_scale = movement_viewport->camera.advanceOrthographicWasd(
                         delta_time, move_forward, move_backward, move_left, move_right, move_up, move_down,
-                        current_scale, perspective_scale, distance, movement_speed_bonus);
-                    if (next_scale != current_scale) {
-                        if (movement_viewport != &viewport_ || movement_viewport->ortho_scale_override)
-                            movement_viewport->ortho_scale_override = next_scale;
-                        if (movement_viewport == &viewport_) {
-                            rendering->setOrthographicScale(next_scale);
-                        }
-                    }
+                        current_scale,
+                        orthoEquivalentDistance(projection.focal_length_mm, viewport_.windowSize.y, current_scale),
+                        movement_speed_bonus);
+                    if (next_scale != current_scale)
+                        applyPanelOrthoScale(*rendering, *movement_viewport, viewport_, next_scale);
                 } else {
                     movement_viewport->camera.advanceWasd(
                         delta_time,
@@ -3839,11 +4007,6 @@ namespace lfs::vis {
 
         target_viewport.camera.updatePivotFromCamera(pivot_distance);
 
-        // Save as home position if this is the first camera view
-        if (!target_viewport.camera.home_saved) {
-            target_viewport.camera.saveHomePosition();
-        }
-
         // Get camera intrinsics using the proper method
         const float focal_y = std::get<1>(cam_data->get_intrinsics());
         const float height = static_cast<float>(cam_data->image_height());
@@ -3854,28 +4017,52 @@ namespace lfs::vis {
 
         const bool is_equirectangular =
             cam_data->camera_model_type() == lfs::core::CameraModelType::EQUIRECTANGULAR;
+        // An orthographic camera has no field of view: its focal length is a pixel density.
+        const bool is_orthographic_camera =
+            cam_data->camera_model_type() == lfs::core::CameraModelType::ORTHO;
 
         const auto focal_mm = lfs::rendering::vFovToFocalLength(fov_y_deg);
         auto render_settings_event = ui::RenderSettingsChanged{};
         render_settings_event.focal_length_mm =
-            is_equirectangular ? std::nullopt : std::optional(focal_mm);
+            is_equirectangular || is_orthographic_camera ? std::nullopt : std::optional(focal_mm);
         render_settings_event.equirectangular = is_equirectangular;
         render_settings_event.emit();
 
-        // In orthographic mode, recalculate ortho_scale to match the equivalent perspective view
-        if (auto* rm = services().renderingOrNull()) {
-            auto settings = rm->getSettings();
-            if (settings.orthographic && !is_equirectangular) {
-                const float distance_to_pivot = glm::length(target_viewport.camera.pivot - target_viewport.camera.t);
-                const float half_tan_fov = std::tan(glm::radians(fov_y_deg) * 0.5f);
-                const float viewport_height = static_cast<float>(viewport_.windowSize.y);
-                constexpr float MIN_SCALE = 1.0f;
-                constexpr float MAX_SCALE = 10000.0f;
-                settings.ortho_scale = std::clamp(
-                    viewport_height / (2.0f * distance_to_pivot * half_tan_fov),
-                    MIN_SCALE, MAX_SCALE);
-                rm->updateSettings(settings);
+        // The zoom of the panel that shows the camera, on-screen pixels per world unit.
+        if (auto* const rm = services().renderingOrNull(); rm && !is_equirectangular) {
+            const int reference_height = viewport_.windowSize.y;
+            if (is_orthographic_camera) {
+                if (!rm->getCameraProjectionSettings().orthographic)
+                    rm->setOrthographic(true, viewport_);
+                // The camera is calibrated in pixels per world unit of its own image, so
+                // the panel shows the world extent that image covers.
+                if (height > 0.0f && focal_y > 0.0f && reference_height > 0) {
+                    applyPanelOrthoScale(*rm, target_viewport, viewport_,
+                                         focal_y * static_cast<float>(reference_height) / height);
+                }
+            } else if (const auto projection = rm->getCameraProjectionSettings(); projection.orthographic) {
+                // A perspective camera shown in the orthographic viewer keeps the framing
+                // its lens has at the pivot plane.
+                if (const auto scale = orthoScaleAtViewDepth(projection.focal_length_mm, reference_height,
+                                                             target_viewport.camera.pivotViewDepth())) {
+                    applyPanelOrthoScale(*rm, target_viewport, viewport_,
+                                         std::clamp(*scale, lfs::rendering::MIN_ORTHO_SCALE,
+                                                    lfs::rendering::MAX_ORTHO_SCALE));
+                }
             }
+        }
+
+        // Save as home position after projection and orthographic zoom are applied so the
+        // first orthographic camera captures its world extent too.
+        if (!target_viewport.camera.home_saved) {
+            std::optional<float> ortho_extent_world;
+            if (const auto* const rm = services().renderingOrNull(); rm && viewport_.windowSize.y > 0) {
+                if (const auto projection = rm->getCameraProjectionSettings(); projection.orthographic) {
+                    ortho_extent_world = static_cast<float>(viewport_.windowSize.y) /
+                                         target_viewport.effectiveOrthoScale(projection.ortho_scale);
+                }
+            }
+            target_viewport.camera.saveHomePosition(ortho_extent_world);
         }
 
         // Force immediate camera update
@@ -3939,7 +4126,15 @@ namespace lfs::vis {
         expandNodeWorldBounds(scene, node, minimum, maximum, true, preview_transform);
         if (minimum.x > maximum.x)
             return false;
-        viewport.camera.focusOnBounds(minimum, maximum);
+        // An alignment session frames its own panels, zoom included.
+        if (auto* const alignment = op::ModelAlignmentOperator::active();
+            alignment && alignment->frameBounds(viewport, minimum, maximum)) {
+            return true;
+        }
+        frameBoundsInPanel(viewport, viewport_,
+                           {viewport_bounds_.x, viewport_bounds_.y},
+                           {viewport_bounds_.width, viewport_bounds_.height},
+                           minimum, maximum);
         return true;
     }
 
@@ -3983,7 +4178,10 @@ namespace lfs::vis {
         }
 
         if (has_bounds) {
-            target_viewport.camera.focusOnBounds(total_min, total_max);
+            frameBoundsInPanel(target_viewport, viewport_,
+                               {viewport_bounds_.x, viewport_bounds_.y},
+                               {viewport_bounds_.width, viewport_bounds_.height},
+                               total_min, total_max);
             publishCameraMove(&target_viewport);
             return true;
         }
@@ -4070,7 +4268,15 @@ namespace lfs::vis {
 
     void InputController::setHome() {
         auto& target = activeKeyboardViewport();
-        target.camera.saveHomePosition();
+        // Orthographic zoom is not part of the pose, so the home keeps the world extent it shows.
+        std::optional<float> ortho_extent_world;
+        if (const auto* const rendering = services().renderingOrNull(); rendering && viewport_.windowSize.y > 0) {
+            if (const auto projection = rendering->getCameraProjectionSettings(); projection.orthographic) {
+                ortho_extent_world = static_cast<float>(viewport_.windowSize.y) /
+                                     target.effectiveOrthoScale(projection.ortho_scale);
+            }
+        }
+        target.camera.saveHomePosition(ortho_extent_world);
         publishCameraMove(&target);
         if (auto* const viewer = lfs::python::get_visualizer()) {
             viewer->projectMarkSessionChapterCommitted("VIEW");
@@ -4242,6 +4448,8 @@ namespace lfs::vis {
         const float current_time = static_cast<float>(SDL_GetTicks() / 1000.0f);
         interaction.viewport->camera.finishGlide();
         interaction.viewport->camera.setSceneExtent(sceneExtent());
+        interaction.viewport->camera.setOrthographicPanScale(
+            pointerOrthoScale(*interaction.viewport, viewport_, viewport_bounds_.height));
         interaction.viewport->camera.startPan(glm::vec2(x, y), current_time);
         drag_viewport_ = interaction.viewport;
         drag_split_panel_ = interaction.panel;
@@ -4695,63 +4903,87 @@ namespace lfs::vis {
 
         const float local_x = static_cast<float>(x) - interaction->x;
         const float local_y = static_cast<float>(y) - interaction->y;
-        const auto render_settings = rendering->getSettings();
-        const float focal_length_mm = render_settings.focal_length_mm;
-        const float ortho_scale = target_viewport->ortho_scale_override.value_or(render_settings.ortho_scale);
-        Viewport projection_viewport = *target_viewport;
-        projection_viewport.windowSize = glm::ivec2(
-            std::max(static_cast<int>(interaction->width), 1),
-            std::max(static_cast<int>(interaction->height), 1));
+        if (!interaction->sampling_frame) {
+            const glm::vec3 forward = lfs::rendering::cameraForward(target_viewport->camera.R);
+            return target_viewport->camera.t + forward * fallback_distance;
+        }
+        const auto& sampling_frame = *interaction->sampling_frame;
 
         const int sample_x = static_cast<int>(local_x);
         const int sample_y = static_cast<int>(local_y);
-        float depth = -1.0f;
+        const glm::ivec2 sample_source_size{
+            std::max(static_cast<int>(interaction->width), 1),
+            std::max(static_cast<int>(interaction->height), 1)};
+        // The sample carries its own validity: an orthographic surface at or behind the
+        // eye plane has a zero or negative depth and is still a hit.
+        lfs::rendering::DepthSample depth;
         const bool wipe = rendering->isSplitWipeActive();
-        if (use_visible_depth) {
-            depth = rendering->getDepthAtPixel(sample_x, sample_y, interaction->panel);
+        glm::ivec2 depth_pixel{sample_x, sample_y};
+        glm::ivec2 depth_source_size = sample_source_size;
+        if (interaction->depth_slot == RenderingManager::ViewerArtifactSlot::None) {
+            depth = lfs::rendering::DepthSample::unavailable();
+        } else if (use_visible_depth) {
+            depth = rendering->sampleDepthAt(
+                {sample_x, sample_y}, sample_source_size, interaction->panel);
         } else if (wipe) {
             // Wipe depth uses full viewport coordinates and one output slot per side.
             const glm::ivec2 rendered_size{interaction->render_width, interaction->render_height};
             const glm::ivec2 pixel{local_x * rendered_size.x / interaction->width,
                                    local_y * rendered_size.y / interaction->height};
-            depth = rendering->getSurfaceDepthAtPixel(pixel.x, pixel.y, rendered_size, interaction->panel);
+            depth_pixel = pixel;
+            depth_source_size = rendered_size;
+            depth = rendering->sampleSurfaceDepthAt(pixel, rendered_size, interaction->panel);
         } else if (auto* const scene_manager = services().sceneOrNull()) {
-            depth = rendering->renderExpectedDepthAtPixel(
-                RenderingManager::ExpectedDepthSampleRequest{
-                    .scene_manager = scene_manager,
-                    .viewport = &projection_viewport,
-                    .render_size = projection_viewport.windowSize,
-                    .pixel = {sample_x, sample_y},
-                    .focal_length_mm = focal_length_mm,
-                    .orthographic = render_settings.orthographic,
-                    .ortho_scale = ortho_scale,
-                    .panel = interaction->panel,
-                });
+            RenderingManager::ExpectedDepthSampleRequest request(
+                {sample_x, sample_y}, sample_source_size, sampling_frame);
+            request.scene_manager = scene_manager;
+            request.equirectangular = interaction->equirectangular;
+            request.panel = interaction->panel;
+            depth = rendering->renderExpectedDepthSampleAt(
+                request);
         }
-        if (depth <= 0.0f && !wipe && !use_visible_depth) {
-            depth = rendering->getDepthAtPixel(sample_x, sample_y, interaction->panel);
+        if (!depth.hit() && !wipe && !use_visible_depth) {
+            depth = rendering->sampleDepthAt(
+                {sample_x, sample_y}, sample_source_size, interaction->panel);
         }
 
-        if (depth > 0.0f) {
-            const glm::vec3 world = projection_viewport.unprojectPixel(
-                local_x, local_y, depth, focal_length_mm, render_settings.orthographic, ortho_scale);
-            if (Viewport::isValidWorldPosition(world)) {
-                return world;
+        if (depth.hit()) {
+            const glm::ivec2 full_raster_size = sampling_frame.cameraSize();
+            const auto raster_pixel = lfs::rendering::mapPixelCenterToArtifact(
+                depth_pixel,
+                depth_source_size,
+                {.storage_size = full_raster_size,
+                 .full_raster_size = full_raster_size,
+                 .storage_origin = {0, 0}});
+            if (raster_pixel) {
+                const glm::vec3 world = sampling_frame.unprojectRasterPixel(
+                    glm::vec2(*raster_pixel), depth.view_depth);
+                if (Viewport::isValidWorldPosition(world)) {
+                    return world;
+                }
             }
         }
 
         if (!std::isfinite(fallback_distance))
             return glm::vec3(Viewport::INVALID_WORLD_POS);
 
-        const glm::vec3 fallback_world =
-            projection_viewport.unprojectPixel(
-                local_x, local_y, fallback_distance, focal_length_mm, render_settings.orthographic, ortho_scale);
+        const glm::ivec2 full_raster_size = sampling_frame.cameraSize();
+        const auto fallback_pixel = lfs::rendering::mapPixelCenterToArtifact(
+            {sample_x, sample_y},
+            sample_source_size,
+            {.storage_size = full_raster_size,
+             .full_raster_size = full_raster_size,
+             .storage_origin = {0, 0}});
+        const glm::vec3 fallback_world = fallback_pixel
+                                             ? sampling_frame.unprojectRasterPixel(
+                                                   glm::vec2(*fallback_pixel), fallback_distance)
+                                             : glm::vec3(Viewport::INVALID_WORLD_POS);
         if (Viewport::isValidWorldPosition(fallback_world)) {
             return fallback_world;
         }
 
-        const glm::vec3 forward = lfs::rendering::cameraForward(target_viewport->camera.R);
-        return target_viewport->camera.t + forward * fallback_distance;
+        const glm::vec3 forward = lfs::rendering::cameraForward(sampling_frame.rotation);
+        return sampling_frame.translation + forward * fallback_distance;
     }
 
     std::pair<glm::vec3, glm::vec3> InputController::computePickRay(double x, double y) const {
@@ -4772,17 +5004,20 @@ namespace lfs::vis {
             return {camera_pos, forward};
         }
 
-        const float local_x = static_cast<float>(x) - interaction->x;
-        const float local_y = static_cast<float>(y) - interaction->y;
-        const glm::vec3 world_dir = lfs::rendering::computePickRayDirection(
+        // A perspective ray leaves the eye. An orthographic ray is parallel to the view
+        // axis and starts on the eye plane under the pointer.
+        const auto projection = rendering->getCameraProjectionSettings();
+        return lfs::rendering::computePickRay(
             R,
+            camera_pos,
             glm::ivec2(
                 std::max(static_cast<int>(interaction->width), 1),
                 std::max(static_cast<int>(interaction->height), 1)),
-            local_x,
-            local_y,
-            rendering->getFocalLengthMm());
-        return {camera_pos, world_dir};
+            static_cast<float>(x) - interaction->x,
+            static_cast<float>(y) - interaction->y,
+            projection.focal_length_mm,
+            projection.orthographic,
+            panelOrthoScale(*target_viewport, viewport_, projection.ortho_scale, interaction->height));
     }
 
     input::Action InputController::dragActionForPointer(const input::MouseButton button, const int modifiers) const {

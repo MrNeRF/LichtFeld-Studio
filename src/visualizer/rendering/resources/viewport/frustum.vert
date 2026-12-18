@@ -11,7 +11,7 @@ layout(location = 1) out vec2 P0;
 layout(location = 2) out vec2 P1;
 layout(location = 3) out vec4 Color;
 layout(location = 4) out vec4 Params;
-layout(location = 5) out float ViewDepth;
+layout(location = 5) out vec2 ViewDepth;
 
 struct FrustumInstance {
     mat4 model;
@@ -267,7 +267,7 @@ void emitDegenerate() {
     P1 = vec2(0.0);
     Color = vec4(0.0);
     Params = vec4(0.0, 1.0, 0.0, 1.0);
-    ViewDepth = 0.0;
+    ViewDepth = vec2(0.0);
     gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
 }
 
@@ -318,7 +318,9 @@ void main() {
     bool equirectangular = pc.params.w > 1.5;
     bool ortho = pc.params.w > 0.5 && pc.params.w < 1.5;
 
-    if (!equirectangular) {
+    // Orthographic projection has no singularity at the eye plane: geometry
+    // behind the eye still projects, so only perspective clips against it.
+    if (!equirectangular && !ortho) {
         const float kMinViewZ = -1e-4;
         bool a_behind = view_a.z >= kMinViewZ;
         bool b_behind = view_b.z >= kMinViewZ;
@@ -357,8 +359,9 @@ void main() {
         float ortho_scale = max(pc.projection.z, 1.0e-6);
         screen_a = panel_pos + vec2(cx + view_a.x * ortho_scale, cy - view_a.y * ortho_scale) * scale;
         screen_b = panel_pos + vec2(cx + view_b.x * ortho_scale, cy - view_b.y * ortho_scale) * scale;
-        depth_a = max(-view_a.z, 0.0);
-        depth_b = max(-view_b.z, 0.0);
+        // Signed view depth; shape_overlay.frag reads the same projection mode.
+        depth_a = -view_a.z;
+        depth_b = -view_b.z;
     } else {
         float perspective_depth_a = max(-view_a.z, 1.0e-6);
         float perspective_depth_b = max(-view_b.z, 1.0e-6);
@@ -392,7 +395,7 @@ void main() {
     P1 = screen_b;
     Color = is_arrow ? vec4(0.15, 0.8, 1.0, inst.color.a) : inst.color;
     Params = vec4(0.0, thickness, 0.0, 1.0);
-    ViewDepth = (end_sel < 0.5) ? depth_a : depth_b;
+    ViewDepth = vec2((end_sel < 0.5) ? depth_a : depth_b, 1.0);
 
     vec2 ndc = vec2((screen.x - panel_pos.x) / panel_size.x,
                     (screen.y - panel_pos.y) / panel_size.y) * 2.0 - 1.0;

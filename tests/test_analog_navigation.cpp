@@ -77,16 +77,16 @@ TEST(AnalogNavigation, OrthographicPanIsProportionalAndDollyPreservesPivot) {
     auto half = full;
     const auto pivot = full.pivot;
     for (int frame = 0; frame < 60; ++frame) {
-        full.advanceOrthographicWasd(1.0f / 60, Movement::fromAnalog({1, 0, 0}), 100, 50, 5);
-        half.advanceOrthographicWasd(1.0f / 60, Movement::fromAnalog({0.5f, 0, 0}), 100, 50, 5);
+        full.advanceOrthographicWasd(1.0f / 60, Movement::fromAnalog({1, 0, 0}), 100, 2.5f);
+        half.advanceOrthographicWasd(1.0f / 60, Movement::fromAnalog({0.5f, 0, 0}), 100, 2.5f);
     }
     expectVectorNear(half.t, full.t * 0.5f);
     auto dolly_full = cameraAtOrigin();
     auto dolly_half = dolly_full;
     const float full_scale = dolly_full.advanceOrthographicWasd(
-        0.1f, Movement::fromAnalog({0, 0, 1}), 100, 50, 5);
+        0.1f, Movement::fromAnalog({0, 0, 1}), 100, 2.5f);
     const float half_scale = dolly_half.advanceOrthographicWasd(
-        0.1f, Movement::fromAnalog({0, 0, 0.5f}), 100, 50, 5);
+        0.1f, Movement::fromAnalog({0, 0, 0.5f}), 100, 2.5f);
     EXPECT_GT(full_scale, half_scale);
     EXPECT_GT(half_scale, 100.0f);
     expectVectorNear(dolly_full.pivot, pivot);

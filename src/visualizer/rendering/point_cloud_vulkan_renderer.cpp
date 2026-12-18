@@ -51,7 +51,8 @@ namespace lfs::vis {
         constexpr std::uint32_t kBindingDeletedMask = 6;
         constexpr std::uint32_t kBindingCropPolygon = 7;
         constexpr std::uint32_t kBindingPointOrder = 8;
-        constexpr std::uint32_t kDescriptorBindingCount = 9;
+        constexpr std::uint32_t kBindingViewVolume = 9;
+        constexpr std::uint32_t kDescriptorBindingCount = 10;
 
         constexpr std::uint32_t kCullBindingChunks = 0;
         constexpr std::uint32_t kCullBindingTransforms = 1;
@@ -59,7 +60,8 @@ namespace lfs::vis {
         constexpr std::uint32_t kCullBindingFastDraws = 3;
         constexpr std::uint32_t kCullBindingDiskDraws = 4;
         constexpr std::uint32_t kCullBindingDrawCounts = 5;
-        constexpr std::uint32_t kCullBindingCount = 6;
+        constexpr std::uint32_t kCullBindingViewVolume = 6;
+        constexpr std::uint32_t kCullBindingCount = 7;
 
         // Phase 7C-P2: point-cloud is the ResetPreWaitReplacement row only.
         constexpr lfs::rendering::SubmissionFencePolicy kPointCloudFencePolicy =
@@ -106,6 +108,8 @@ namespace lfs::vis {
             kFlagHasPointOrder = 1 << 13,
             kFlagDisableLod = 1 << 14,
             kFlagCompactIndirect = 1 << 15,
+            kFlagViewVolume = 1 << 16,
+            kFlagViewVolumeCull = 1 << 17,
         };
         struct PushConstants {
             float view_proj[16];        // 64
@@ -118,6 +122,16 @@ namespace lfs::vis {
         };
         static_assert(sizeof(PushConstants) == 256,
                       "Push constants must fit Vulkan's portable upper bound");
+
+        // The push constants are full, so the depth filter box lives in its own
+        // storage buffer: six vec4 mirroring view_volume[] in point_cloud.vert
+        // and point_cloud_cull.comp.
+        struct ViewVolumeGpu {
+            float to_local[16]; // world -> box, column-major
+            float min[4];       // xyz = min, w unused
+            float max[4];       // xyz = max, w unused
+        };
+        static_assert(sizeof(ViewVolumeGpu) == 6 * 4 * sizeof(float));
 
         [[nodiscard]] std::uint64_t nextManagedBufferGeneration() noexcept {
             static std::atomic<std::uint64_t> counter{1};
@@ -400,9 +414,8 @@ namespace lfs::vis {
             pc.crop_max[3] = req.depth_view_max;
 
             const float voxel = req.voxel_size * req.scaling_modifier;
-            const float ortho_pixels_per_world = req.ortho_scale > 1e-5f
-                                                     ? static_cast<float>(req.size.y) / req.ortho_scale
-                                                     : static_cast<float>(req.size.y);
+            // ortho_scale is already pixels per world unit, resolved like the projection.
+            const float ortho_pixels_per_world = lfs::rendering::sanitizeRasterOrthoScale(req.ortho_scale);
             pc.voxel_focal_ortho[0] = voxel;
             pc.voxel_focal_ortho[1] = req.focal_y;
             pc.voxel_focal_ortho[2] = ortho_pixels_per_world;
@@ -456,6 +469,12 @@ namespace lfs::vis {
             if (req.disable_lod) {
                 flags |= kFlagDisableLod;
             }
+            if (req.view_volume) {
+                flags |= kFlagViewVolume;
+                if (req.view_volume->cull_outside) {
+                    flags |= kFlagViewVolumeCull;
+                }
+            }
             pc.counts[0] = n_transforms;
             pc.counts[1] = n_visibility;
             pc.counts[2] = flags;
@@ -466,6 +485,18 @@ namespace lfs::vis {
         [[nodiscard]] bool hasCropPolygon(const PointCloudVulkanRenderer::RenderRequest& req) {
             return req.crop_polygon && req.crop_polygon->vertices.size() >= lfs::core::crop_polygon::kMinVertices &&
                    req.crop_polygon->vertices.size() <= lfs::core::crop_polygon::kMaxVertices;
+        }
+
+        [[nodiscard]] ViewVolumeGpu makeViewVolumeGpu(const PointCloudVulkanRenderer::ViewVolume& volume) {
+            ViewVolumeGpu gpu{};
+            std::memcpy(gpu.to_local, glm::value_ptr(volume.to_local), sizeof(gpu.to_local));
+            gpu.min[0] = volume.min.x;
+            gpu.min[1] = volume.min.y;
+            gpu.min[2] = volume.min.z;
+            gpu.max[0] = volume.max.x;
+            gpu.max[1] = volume.max.y;
+            gpu.max[2] = volume.max.z;
+            return gpu;
         }
 
         [[nodiscard]] bool hasPointMask(const lfs::core::Tensor* const mask,
@@ -513,6 +544,7 @@ namespace lfs::vis {
             PointBuffer preview_selection_mask;
             ManagedBuffer selection_colors;
             ManagedBuffer crop_polygon;
+            ManagedBuffer view_volume;
 
             // Spatial chunk acceleration buffers (active for large clouds).
             PointBuffer chunk_meta;
@@ -557,6 +589,8 @@ namespace lfs::vis {
             std::array<glm::vec4, lfs::rendering::kSelectionColorTableCount> cached_selection_colors{};
             bool cached_selection_colors_valid = false;
             std::vector<glm::vec2> cached_crop_polygon;
+            ViewVolumeGpu cached_view_volume{};
+            bool cached_view_volume_valid = false;
         };
         InputCache cache;
 
@@ -585,7 +619,9 @@ namespace lfs::vis {
             std::string depth_vram_label;
 
             glm::ivec2 size{0, 0};
+            lfs::rendering::ArtifactPixelGeometry pixel_geometry;
             glm::mat4 clip_to_view{1.0f};
+            bool orthographic = false;
             std::uint64_t depth_identity = 0;
             VkImageLayout color_layout = VK_IMAGE_LAYOUT_UNDEFINED;
             VkImageLayout depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -613,31 +649,38 @@ namespace lfs::vis {
             std::uint64_t identity = 0;
             std::uint64_t resource = 0;
             glm::ivec2 size{0};
+            lfs::rendering::ArtifactPixelGeometry pixel_geometry;
             glm::mat4 clip_to_view{1.0f};
+            bool orthographic = false;
 
             bool matches(OutputSlot requested_target, const OutputSlotResources& slot) const {
                 return state == State::Ready && target == requested_target &&
                        identity == slot.depth_identity && resource == slot.image_generation && size == slot.size;
             }
 
-            float sample(glm::ivec2 pixel, glm::ivec2 source) const {
-                const glm::ivec2 p{pixel.x * size.x / source.x, pixel.y * size.y / source.y};
+            lfs::rendering::DepthSample sample(const glm::ivec2 pixel,
+                                               const glm::ivec2 source) const {
+                const auto mapped_pixel = lfs::rendering::mapPixelCenterToArtifact(
+                    pixel, source, pixel_geometry);
+                if (!mapped_pixel)
+                    return lfs::rendering::DepthSample::unavailable();
+                const glm::ivec2 p = *mapped_pixel;
                 const float ndc = static_cast<const float*>(mapped)[p.y * size.x + p.x];
                 if (!std::isfinite(ndc) || ndc >= 1.0f)
-                    return -1.0f;
+                    return lfs::rendering::DepthSample::background();
                 const float nx = 2.0f * (p.x + 0.5f) / size.x - 1.0f;
                 const float ny = 2.0f * (p.y + 0.5f) / size.y - 1.0f;
                 const glm::vec4 view = clip_to_view * glm::vec4(nx, ny, ndc, 1);
                 const float depth = -view.z / view.w;
-                return std::isfinite(depth) && depth > 0 ? depth : -1.0f;
+                return lfs::rendering::DepthSample::fromViewDepth(depth, orthographic);
             }
         } depth_snapshot;
 
-        float requestDepthRetry() {
+        lfs::rendering::DepthSample requestDepthRetry() {
             depth_snapshot.redraw = true;
             // Retry at display cadence instead of waking the idle loop every millisecond.
             lfs::python::request_redraw_after(1.0 / 60.0);
-            return PointCloudVulkanRenderer::kDepthSamplePending;
+            return lfs::rendering::DepthSample::pendingSample();
         }
 
         [[nodiscard]] static lfs::Error depthSampleError(std::string detail) {
@@ -650,7 +693,9 @@ namespace lfs::vis {
             });
         }
 
-        lfs::Result<float> sampleDepthAsync(VulkanContext& context_arg, const PointCloudVulkanRenderer::DepthSampleRequest& request) {
+        lfs::Result<lfs::rendering::DepthSample> sampleDepthAsync(
+            VulkanContext& context_arg,
+            const PointCloudVulkanRenderer::DepthSampleRequest& request) {
             std::lock_guard lock(command_mutex);
             const auto slot_index = static_cast<std::size_t>(request.output_slot);
             if (!initialized || &context_arg != context || slot_index >= slots.size() ||
@@ -661,7 +706,7 @@ namespace lfs::vis {
             const auto pixel = request.pixel;
             if (source.x <= 0 || source.y <= 0 || pixel.x < 0 || pixel.y < 0 ||
                 pixel.x >= source.x || pixel.y >= source.y)
-                return depthSampleError("Point-cloud depth pixel is outside the viewport");
+                return lfs::rendering::DepthSample::unavailable();
             if (depth_snapshot.state == DepthSnapshot::State::Pending) {
                 const auto status = vkGetFenceStatus(device, depth_snapshot.fence);
                 if (status == VK_NOT_READY) {
@@ -690,7 +735,9 @@ namespace lfs::vis {
             depth_snapshot.identity = slot.depth_identity;
             depth_snapshot.resource = slot.image_generation;
             depth_snapshot.size = slot.size;
+            depth_snapshot.pixel_geometry = slot.pixel_geometry;
             depth_snapshot.clip_to_view = slot.clip_to_view;
+            depth_snapshot.orthographic = slot.orthographic;
             return requestDepthRetry();
         }
 
@@ -1650,6 +1697,8 @@ namespace lfs::vis {
             destroyBuffer(allocator, cache.visibility);
             destroyBuffer(allocator, cache.selection_colors);
             destroyBuffer(allocator, cache.crop_polygon);
+            destroyBuffer(allocator, cache.view_volume);
+            cache.cached_view_volume_valid = false;
             destroyBuffer(allocator, cache.indirect_fast);
             destroyBuffer(allocator, cache.indirect_disk);
             destroyBuffer(allocator, cache.indirect_counts);
@@ -2535,10 +2584,26 @@ namespace lfs::vis {
                 cache.cached_crop_polygon.assign(req.crop_polygon->vertices.begin(), req.crop_polygon->vertices.end());
             }
 
+            // 96 bytes that follow the filter's camera, uploaded only when they change.
+            if (req.view_volume) {
+                const ViewVolumeGpu volume = makeViewVolumeGpu(*req.view_volume);
+                if (cache.view_volume.buffer == VK_NULL_HANDLE || !cache.cached_view_volume_valid ||
+                    std::memcmp(&cache.cached_view_volume, &volume, sizeof(volume)) != 0) {
+                    cache.cached_view_volume_valid = false;
+                    if (auto r = uploadInto(cb, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &volume, sizeof(volume),
+                                            cache.view_volume, "view volume");
+                        !r) {
+                        return r;
+                    }
+                    cache.cached_view_volume = volume;
+                    cache.cached_view_volume_valid = true;
+                }
+            }
+
             return {};
         }
 
-        void updateDescriptorSet(const bool has_polygon) {
+        void updateDescriptorSet(const bool has_polygon, const bool has_view_volume) {
             const DescriptorBinding unused = managedBinding(placeholder);
             const DescriptorBinding transforms_binding =
                 (cache.cached_n_transforms > 0 && cache.transforms.buffer != VK_NULL_HANDLE)
@@ -2562,6 +2627,10 @@ namespace lfs::vis {
                 (has_polygon && cache.crop_polygon.buffer != VK_NULL_HANDLE)
                     ? managedBinding(cache.crop_polygon)
                     : unused;
+            const DescriptorBinding view_volume_binding =
+                (has_view_volume && cache.view_volume.buffer != VK_NULL_HANDLE)
+                    ? managedBinding(cache.view_volume)
+                    : unused;
             const DescriptorBinding raw_point_order = bindingWithGen(cache.point_order);
             const DescriptorBinding point_order_binding =
                 (cache.cached_spatial_chunked && cache.cached_has_point_order &&
@@ -2584,6 +2653,7 @@ namespace lfs::vis {
                 cache.cached_deleted_mask_count > 0 ? bindingWithGen(cache.deleted_mask) : unused;
             bindings[kBindingCropPolygon] = crop_polygon_binding;
             bindings[kBindingPointOrder] = point_order_binding;
+            bindings[kBindingViewVolume] = view_volume_binding;
 
             const auto same_binding = [](const DescriptorBinding& a, const DescriptorBinding& b) {
                 return a.generation != 0 &&
@@ -2622,6 +2692,7 @@ namespace lfs::vis {
                 cull_bindings[kCullBindingFastDraws] = managedBinding(cache.indirect_fast);
                 cull_bindings[kCullBindingDiskDraws] = managedBinding(cache.indirect_disk);
                 cull_bindings[kCullBindingDrawCounts] = managedBinding(cache.indirect_counts);
+                cull_bindings[kCullBindingViewVolume] = view_volume_binding;
 
                 bool cull_dirty = !cull_descriptors_valid;
                 for (std::size_t i = 0; !cull_dirty && i < cull_bindings.size(); ++i) {
@@ -2795,7 +2866,7 @@ namespace lfs::vis {
                 vkCmdPipelineBarrier2(command_buffer, &xfer_dependency);
             }
 
-            updateDescriptorSet(hasCropPolygon(req));
+            updateDescriptorSet(hasCropPolygon(req), req.view_volume.has_value());
 
             const VkDescriptorBufferInfo positions = binding(cache.positions);
             const VkDescriptorBufferInfo colors = binding(cache.colors);
@@ -2859,6 +2930,10 @@ namespace lfs::vis {
             hash(&req.preview_selection_revision, sizeof(req.preview_selection_revision));
             if (hasCropPolygon(req))
                 hash(req.crop_polygon->vertices.data(), req.crop_polygon->vertices.size_bytes());
+            if (req.view_volume) {
+                const ViewVolumeGpu volume = makeViewVolumeGpu(*req.view_volume);
+                hash(&volume, sizeof(volume));
+            }
             if (req.model_transforms)
                 hash(req.model_transforms->data(), req.model_transforms->size() * sizeof(glm::mat4));
             if (req.node_visibility_mask)
@@ -3132,6 +3207,14 @@ namespace lfs::vis {
             slot.depth_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             ++slot.generation;
             slot.clip_to_view = req.view * glm::inverse(req.view_projection);
+            slot.pixel_geometry = req.pixel_geometry.valid()
+                                      ? req.pixel_geometry
+                                      : lfs::rendering::ArtifactPixelGeometry{
+                                            .storage_size = slot.size,
+                                            .full_raster_size = slot.size,
+                                            .storage_origin = {0, 0},
+                                        };
+            slot.orthographic = req.orthographic;
 
             RenderResult result{};
             result.image = slot.color_image;
@@ -3151,7 +3234,8 @@ namespace lfs::vis {
             VulkanContext& ctx,
             OutputSlot output_slot,
             const PointCloudVulkanRenderer::DepthSampleRequest* depth_request = nullptr,
-            bool uint8_rgba = false) {
+            bool uint8_rgba = false,
+            lfs::rendering::DepthSample* depth_sample_out = nullptr) {
             std::lock_guard<std::mutex> command_lock(command_mutex);
             if (!initialized || context == nullptr) {
                 return std::unexpected<std::string>("Point-cloud output readback requested before renderer initialization");
@@ -3176,13 +3260,12 @@ namespace lfs::vis {
 
             glm::ivec2 depth_pixel{0, 0};
             if (depth_request) {
-                const auto source = depth_request->source_size;
-                const auto pixel = depth_request->pixel;
-                if (source.x <= 0 || source.y <= 0 || pixel.x < 0 || pixel.y < 0 ||
-                    pixel.x >= source.x || pixel.y >= source.y) {
+                const auto mapped = lfs::rendering::mapPixelCenterToArtifact(
+                    depth_request->pixel, depth_request->source_size, slot.pixel_geometry);
+                if (!mapped) {
                     return std::unexpected("Point-cloud depth pixel is outside the viewport");
                 }
-                depth_pixel = {pixel.x * slot.size.x / source.x, pixel.y * slot.size.y / source.y};
+                depth_pixel = *mapped;
             }
             const auto image = depth_request ? slot.depth_image : slot.color_image;
             const auto aspect = depth_request ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
@@ -3421,19 +3504,24 @@ namespace lfs::vis {
 
             if (depth_request) {
                 const float ndc = *static_cast<const float*>(staging.allocation_info.pMappedData);
-                float depth = -1.0f;
+                auto sample = lfs::rendering::DepthSample::background();
                 if (std::isfinite(ndc) && ndc < 1.0f) {
                     // Vulkan stores clip Z/W directly. Use the submitted projection,
                     // including orthographic mode, rather than current UI settings.
                     const float nx = 2.0f * (depth_pixel.x + 0.5f) / slot.size.x - 1.0f;
                     const float ny = 2.0f * (depth_pixel.y + 0.5f) / slot.size.y - 1.0f;
                     const glm::vec4 view = slot.clip_to_view * glm::vec4(nx, ny, ndc, 1);
-                    depth = -view.z / view.w;
-                    if (!std::isfinite(depth) || depth <= 0.0f)
-                        depth = -1.0f;
+                    const float depth = -view.z / view.w;
+                    sample = lfs::rendering::DepthSample::fromViewDepth(depth, slot.orthographic);
                 }
+                if (depth_sample_out) {
+                    *depth_sample_out = sample;
+                    return std::shared_ptr<lfs::core::Tensor>{};
+                }
+                const float raw_depth =
+                    sample.hit() ? sample.view_depth : lfs::rendering::EMPTY_VIEW_DEPTH;
                 return std::make_shared<lfs::core::Tensor>(lfs::core::Tensor::from_vector(
-                    std::vector<float>{depth}, {std::size_t{1}}, lfs::core::Device::CPU));
+                    std::vector<float>{raw_depth}, {std::size_t{1}}, lfs::core::Device::CPU));
             }
 
             const auto* const rgba = static_cast<const std::uint8_t*>(staging.allocation_info.pMappedData);
@@ -3489,14 +3577,20 @@ namespace lfs::vis {
         return impl_->readOutputImage(context, output_slot, nullptr, uint8_rgba);
     }
 
-    lfs::Result<float> PointCloudVulkanRenderer::sampleDepthAtPixel(
+    lfs::Result<lfs::rendering::DepthSample> PointCloudVulkanRenderer::sampleDepthAtPixel(
         VulkanContext& context, const DepthSampleRequest& request) {
         if (request.nonblocking)
             return impl_->sampleDepthAsync(context, request);
-        auto result = impl_->readOutputImage(context, request.output_slot, &request);
+        if (request.source_size.x <= 0 || request.source_size.y <= 0 ||
+            request.pixel.x < 0 || request.pixel.y < 0 ||
+            request.pixel.x >= request.source_size.x || request.pixel.y >= request.source_size.y) {
+            return lfs::rendering::DepthSample::unavailable();
+        }
+        auto sample = lfs::rendering::DepthSample::unavailable();
+        auto result = impl_->readOutputImage(context, request.output_slot, &request, false, &sample);
         if (!result)
             return Impl::depthSampleError(std::move(result.error()));
-        return (*result)->ptr<float>()[0];
+        return sample;
     }
 
     bool PointCloudVulkanRenderer::takeRefinementRequest() {

@@ -19,6 +19,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <limits>
+#include <utility>
 
 namespace lfs::vis::op {
 
@@ -450,14 +451,15 @@ namespace lfs::vis::op {
             .primary_viewport = &primary,
             .previous_primary = primary,
             .previous_secondary = renderer->projectSecondaryViewport(),
+            .previous_ortho_scale = settings.ortho_scale,
         });
         active_ = this;
         publishSavedView();
         renderer->restoreSplitViewMode(SplitViewMode::IndependentDual, primary,
                                        splitViewUsesIndependentPanels(settings.split_view_mode) ? std::nullopt : std::optional{0.5f});
         auto& secondary = renderer->projectSecondaryViewport();
-        primary.ortho_scale_override = primary.ortho_scale_override.value_or(settings.ortho_scale);
-        secondary.ortho_scale_override = secondary.ortho_scale_override.value_or(settings.ortho_scale);
+        primary.ortho_scale_override = primary.effectiveOrthoScale(settings.ortho_scale);
+        secondary.ortho_scale_override = secondary.effectiveOrthoScale(settings.ortho_scale);
         renderer->setFocusedSplitPanel(SplitViewPanelId::Left);
         publishView();
         return true;
@@ -476,6 +478,9 @@ namespace lfs::vis::op {
         active_ = nullptr;
         if (auto* renderer = services().renderingOrNull()) {
             renderer->setIndependentPanelOverrides(std::nullopt);
+            // Restored before the split view, which seeds panel zoom from the global scale.
+            if (renderer->getCameraProjectionSettings().ortho_scale != saved->previous_ortho_scale)
+                renderer->setOrthographicScale(saved->previous_ortho_scale);
             auto& primary = *saved->primary_viewport;
             auto restored_mode = saved->previous_mode;
             auto restored_left = saved->previous_left_node_id;
@@ -645,6 +650,35 @@ namespace lfs::vis::op {
         target.camera.pivot = source.camera.pivot;
         target.camera.R = source.camera.R;
         target.ortho_scale_override = source.ortho_scale_override;
+    }
+
+    bool ModelAlignmentOperator::frameBounds(Viewport& viewport, const glm::vec3& bounds_min,
+                                             const glm::vec3& bounds_max) {
+        auto* renderer = services().renderingOrNull();
+        if (!renderer || !session_ || glm::any(glm::greaterThan(bounds_min, bounds_max)))
+            return false;
+        if (!renderer->getCameraProjectionSettings().orthographic) {
+            viewport.camera.focusOnBounds(bounds_min, bounds_max);
+            return true;
+        }
+
+        // The stored zoom counts on-screen pixels of the panel that shows this viewport,
+        // whatever the size of its render target.
+        glm::ivec2 panel_size = viewport.windowSize;
+        if (const auto* gui = services().guiOrNull(); gui && gui->getViewer()) {
+            const bool secondary = &viewport == &renderer->projectSecondaryViewport();
+            const auto panel = secondary ? SplitViewPanelId::Right : SplitViewPanelId::Left;
+            const auto info = std::as_const(*renderer).resolveViewerPanel(
+                *session_->primary_viewport, gui->getViewportPos(), gui->getViewportSize(), std::nullopt, panel);
+            if (info && info->valid())
+                panel_size = {static_cast<int>(std::lround(info->width)), static_cast<int>(std::lround(info->height))};
+        }
+        // A panel override is not bound by the interactive zoom minimum, so a large model still fits.
+        if (const auto scale = viewport.camera.focusOnBoundsOrthographic(bounds_min, bounds_max, panel_size))
+            viewport.ortho_scale_override = std::min(*scale, lfs::rendering::MAX_ORTHO_SCALE);
+        else
+            viewport.camera.focusOnBounds(bounds_min, bounds_max);
+        return true;
     }
 
     std::optional<glm::dmat4> computePairAlignment(

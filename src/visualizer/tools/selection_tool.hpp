@@ -29,20 +29,27 @@ namespace lfs::vis::tools {
 
         void cancelSelectionGesture();
 
-        // Depth filter
+        // Depth filter: keeps the splats whose depth along the camera axis lies between near
+        // and far, across the whole viewport. In an orthographic view near may be negative,
+        // since that view also shows splats behind the camera position.
         [[nodiscard]] bool isDepthFilterEnabled() const { return depth_filter_enabled_; }
         [[nodiscard]] float getDepthNear() const { return depth_near_; }
         [[nodiscard]] float getDepthFar() const { return depth_far_; }
-        [[nodiscard]] float getDepthFrustumHalfWidth() const { return frustum_half_width_; }
+        // Half width of an explicitly requested camera-aligned box, 0 for the whole viewport.
+        [[nodiscard]] float getDepthFrustumHalfWidth() const { return depth_box_half_width_; }
         void setDepthFilterEnabled(bool enabled);
-        void setDepthFilterRange(bool enabled, float depth_near, float depth_far, float frustum_half_width);
-        // Inverse of the box applySelectionFilterSettings writes; a box saved in split view is narrowed in x.
-        void restoreDepthFilterBox(const glm::vec3& box_min, const glm::vec3& box_max, bool saved_in_split_view);
+        // A positive frustum_half_width narrows the range to a camera-aligned box of that half width.
+        void setDepthFilterRange(bool enabled, float depth_near, float depth_far, float frustum_half_width = 0.0f);
+        // Project restore: takes near and far from a saved depth box. Its lateral extents
+        // were never a user setting and are dropped. Leaves the enabled state alone.
+        void restoreDepthFilterBox(const glm::vec3& box_min, const glm::vec3& box_max);
         void toggleDepthFilter() { setDepthFilterEnabled(!depth_filter_enabled_); }
         void adjustDepthFar(float scale);
         void syncDepthFilterToCamera(const Viewport& viewport);
-        // The split panel the user selects in owns the depth box; camera navigation in the other panel does not.
+        // The split panel the user selects in owns the depth filter; camera navigation in the other panel does not.
+        [[nodiscard]] SplitViewPanelId getFilterPanel() const { return filter_panel_; }
         void setFilterPanel(SplitViewPanelId panel);
+        void restoreFilterPanel(SplitViewPanelId panel) { filter_panel_ = panel; }
 
         // Crop filter (use scene crop box/ellipsoid as selection filter)
         [[nodiscard]] bool isCropFilterEnabled() const { return crop_filter_enabled_; }
@@ -66,6 +73,8 @@ namespace lfs::vis::tools {
                 restrict_to_selected_nodes;
             armPreserveRestoredRenderState();
         }
+        // The configured range outlives a disabled filter, so a project restores it on its own.
+        void restoreDepthFilterRange(float depth_near, float depth_far, float frustum_half_width);
         void armPreserveRestoredRenderState() {
             preserve_restored_render_state_ = true;
         }
@@ -81,8 +90,8 @@ namespace lfs::vis::tools {
         // Depth filter
         bool depth_filter_enabled_ = false;
         float depth_near_ = 0.0f;
-        float depth_far_ = DEFAULT_DEPTH_FAR;
-        float frustum_half_width_ = DEFAULT_FRUSTUM_HALF_WIDTH;
+        float depth_far_ = kDefaultDepthFilterFar;
+        float depth_box_half_width_ = 0.0f;
         SplitViewPanelId filter_panel_ = SplitViewPanelId::Left;
 
         // Crop filter
@@ -90,12 +99,15 @@ namespace lfs::vis::tools {
         bool restrict_to_selected_nodes_ = true;
         bool preserve_restored_render_state_ = false;
 
-        static constexpr float DEPTH_MIN = 0.01f;
-        static constexpr float DEPTH_MAX = 1000.0f;
-        static constexpr float DEFAULT_DEPTH_FAR = 6.0f;
-        static constexpr float DEFAULT_FRUSTUM_HALF_WIDTH = 1.35f;
+        static constexpr float DEPTH_MIN = kDepthFilterMinRange;
+        static constexpr float DEPTH_MAX = kDepthFilterMaxDistance;
 
+        void storeDepthFilterRange(float depth_near, float depth_far, float frustum_half_width, bool signed_near);
+        [[nodiscard]] bool orthographicView() const;
+        // The one place the filter volume is built, in the frame of the camera it follows.
+        [[nodiscard]] DepthFilterVolume depthFilterVolume(const ToolContext& ctx, bool orthographic) const;
         void applySelectionFilterSettings(const ToolContext& ctx) const;
+        void applySelectionFilterSettings(const ToolContext& ctx, const Viewport& filter_camera) const;
         void clearSelectionRenderState(const ToolContext& ctx) const;
     };
 

@@ -1146,9 +1146,13 @@ namespace lfs::vis {
     }
 
     void RenderingManager::setOrthographicScale(const float scale) {
+        // Interactive zoom is bounded by its caller. A fitted or restored scale is taken as
+        // it is: a large scene needs less than one pixel per world unit.
+        if (!lfs::rendering::isValidOrthoScale(scale))
+            return;
         {
             std::lock_guard<std::mutex> lock(settings_mutex_);
-            settings_.ortho_scale = std::clamp(scale, 1.0f, 10000.0f);
+            settings_.ortho_scale = scale;
             markDirty(DirtyFlag::CAMERA, lfs::vis::FrameReason::CameraMotion);
         }
         auto& generation = app_store().render_settings_generation;
@@ -1181,21 +1185,18 @@ namespace lfs::vis {
         }
 
         constexpr float MIN_DISTANCE = 0.01f;
-        constexpr float MIN_SCALE = 1.0f;
-        constexpr float MAX_SCALE = 10000.0f;
-        constexpr float DEFAULT_SCALE = 100.0f;
 
         if (viewport_height <= 0.0f || distance_to_pivot <= MIN_DISTANCE) {
             LOG_WARN("setOrthographic: invalid viewport_height={} or distance={}", viewport_height, distance_to_pivot);
             if (enabled && !settings_.orthographic) {
-                settings_.ortho_scale = DEFAULT_SCALE;
+                settings_.ortho_scale = lfs::rendering::DEFAULT_ORTHO_SCALE;
             }
         } else if (enabled && !settings_.orthographic) {
             const float vfov = lfs::rendering::focalLengthToVFov(settings_.focal_length_mm);
             const float half_tan_fov = std::tan(glm::radians(vfov) * 0.5f);
             settings_.ortho_scale = std::clamp(
                 viewport_height / (2.0f * distance_to_pivot * half_tan_fov),
-                MIN_SCALE, MAX_SCALE);
+                lfs::rendering::MIN_ORTHO_SCALE, lfs::rendering::MAX_ORTHO_SCALE);
         }
 
         settings_.orthographic = enabled;
@@ -1206,6 +1207,55 @@ namespace lfs::vis {
             auto& generation = app_store().render_settings_generation;
             generation.set(generation.get() + 1);
         }
+    }
+
+    void RenderingManager::setOrthographic(const bool enabled, Viewport& primary_viewport) {
+        constexpr float MIN_DISTANCE = 0.01f;
+        const auto pivot_depth = [](const Viewport& viewport) {
+            const float axial = viewport.camera.pivotViewDepth();
+            if (std::isfinite(axial) && axial > MIN_DISTANCE)
+                return axial;
+            return glm::length(viewport.camera.pivot - viewport.camera.t);
+        };
+
+        const auto before = getCameraProjectionSettings();
+        const bool independent = isIndependentSplitViewActive();
+        const float viewport_height = static_cast<float>(primary_viewport.windowSize.y);
+        const float half_tan_fov =
+            std::tan(glm::radians(lfs::rendering::focalLengthToVFov(before.focal_length_mm)) * 0.5f);
+        const bool valid_lens = viewport_height > 0.0f && std::isfinite(half_tan_fov) && half_tan_fov > 0.0f;
+
+        if (enabled == before.orthographic) {
+            setOrthographic(enabled, viewport_height, pivot_depth(primary_viewport));
+            return;
+        }
+
+        if (enabled) {
+            setOrthographic(true, viewport_height, pivot_depth(primary_viewport));
+            primary_viewport.ortho_scale_override.reset();
+            if (independent) {
+                auto& secondary = split_view_service_.secondaryViewport();
+                const float depth = pivot_depth(secondary);
+                secondary.ortho_scale_override =
+                    valid_lens && depth > MIN_DISTANCE
+                        ? std::clamp(viewport_height / (2.0f * depth * half_tan_fov),
+                                     lfs::rendering::MIN_ORTHO_SCALE, lfs::rendering::MAX_ORTHO_SCALE)
+                        : getCameraProjectionSettings().ortho_scale;
+            }
+            return;
+        }
+
+        const auto dolly_to_match = [&](Viewport& viewport) {
+            if (!valid_lens)
+                return;
+            const float scale = viewport.effectiveOrthoScale(before.ortho_scale);
+            viewport.camera.setPivotViewDepth(viewport_height / (2.0f * scale * half_tan_fov));
+        };
+        dolly_to_match(primary_viewport);
+        if (independent)
+            dolly_to_match(split_view_service_.secondaryViewport());
+        setOrthographic(false, viewport_height, pivot_depth(primary_viewport));
+        primary_viewport.ortho_scale_override.reset();
     }
 
     float RenderingManager::getFovDegrees() const {

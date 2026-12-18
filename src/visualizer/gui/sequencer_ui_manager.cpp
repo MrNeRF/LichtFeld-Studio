@@ -2173,12 +2173,8 @@ namespace lfs::vis::gui {
                                        break;
                                    const bool panoramic = action == "panoramic";
                                    const bool orthographic = action == "orthographic";
-                                   if (rendering->getSettings().orthographic != orthographic) {
-                                       const auto& camera = viewer_->getViewport().camera;
-                                       rendering->setOrthographic(orthographic, viewer_->getGuiManager()->getViewportSize().y,
-                                                                  glm::length(camera.pivot - camera.t));
-                                       lfs::vis::apply_set_ortho_scale(std::nullopt);
-                                   }
+                                   if (rendering->getCameraProjectionSettings().orthographic != orthographic)
+                                       rendering->setOrthographic(orthographic, viewer_->getViewport());
                                    ui_state_.equirectangular = panoramic;
                                    core::events::ui::RenderSettingsChanged{.equirectangular = panoramic}.emit();
                                    viewer_->projectMarkSessionChapterCommitted("VIEW");
@@ -2359,6 +2355,12 @@ namespace lfs::vis::gui {
             }
         }
 
+        // The stored zoom counts on-screen pixels per world unit; the path is projected in
+        // the panel's render pixels.
+        const auto pathPanelOrthoScale = [&](const CameraPathPanel& panel) {
+            return panel.viewport->rasterOrthoScale(settings.ortho_scale, panel.render_size.y, panel.projection_size.y);
+        };
+
         const auto projectToScreen = [&](const CameraPathPanel& panel,
                                          const glm::vec3& pos) -> glm::vec2 {
             const auto projected = lfs::rendering::projectWorldPoint(
@@ -2368,7 +2370,7 @@ namespace lfs::vis::gui {
                 pos,
                 settings.focal_length_mm,
                 settings.orthographic,
-                panel.viewport->ortho_scale_override.value_or(settings.ortho_scale));
+                pathPanelOrthoScale(panel));
             if (!projected)
                 return {-10000.0f, -10000.0f};
             const float scale_x =
@@ -2390,7 +2392,7 @@ namespace lfs::vis::gui {
                 pos,
                 settings.focal_length_mm,
                 settings.orthographic,
-                panel.viewport->ortho_scale_override.value_or(settings.ortho_scale));
+                pathPanelOrthoScale(panel));
             if (!projected)
                 return false;
             const float margin_x =
@@ -2696,7 +2698,7 @@ namespace lfs::vis::gui {
             render_size,
             settings.focal_length_mm,
             settings.orthographic,
-            gizmo_viewport->ortho_scale_override.value_or(settings.ortho_scale));
+            gizmo_viewport->rasterOrthoScale(settings.ortho_scale, render_size.y, rect_size.y));
 
         const glm::mat3 rot_mat = glm::mat3_cast(kf->rotation);
         glm::mat4 gizmo_matrix(rot_mat);
@@ -3282,8 +3284,7 @@ namespace lfs::vis::gui {
         if (const auto* rendering = viewer_->getRenderingManager()) {
             const auto settings = rendering->getSettings();
             key.orthographic = settings.orthographic;
-            const int reference_height = std::max(1, rendering->getRenderedSize().y);
-            key.ortho_scale = settings.ortho_scale * static_cast<float>(key.height) / reference_height;
+            key.ortho_scale = rendering->liveOrthoScaleForHeight(key.height);
             key.custom_effect_generation = rendering->customEffectGeneration();
         }
 

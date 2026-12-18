@@ -533,7 +533,11 @@ namespace lfs::python {
                     height,
                     background_color_override,
                     orthographic_override,
-                    ortho_scale_override);
+                    ortho_scale_override,
+                    /*equirectangular=*/false,
+                    /*deterministic_export=*/true,
+                    /*scene_time=*/std::nullopt,
+                    reference_height);
             }
             if (readback != PreviewReadback::FloatRgb) {
                 rendering_manager->releasePreviewImageResources();
@@ -577,7 +581,10 @@ namespace lfs::python {
             const int width,
             const int height,
             const float fov_degrees,
-            const bool expected_depth) {
+            const bool expected_depth,
+            const std::optional<bool> orthographic_override = std::nullopt,
+            const std::optional<float> ortho_scale_override = std::nullopt,
+            const int reference_height = 0) {
             if (width <= 0 || height <= 0 || !std::isfinite(fov_degrees) || fov_degrees <= 0.0f) {
                 return std::nullopt;
             }
@@ -595,7 +602,10 @@ namespace lfs::python {
                 width,
                 height,
                 expected_depth,
-                std::nullopt);
+                std::nullopt,
+                orthographic_override,
+                ortho_scale_override,
+                reference_height);
             if (!rgbd.image || !rgbd.depth || !rgbd.image->is_valid() || !rgbd.depth->is_valid()) {
                 return std::nullopt;
             }
@@ -616,10 +626,15 @@ namespace lfs::python {
             const int width,
             const int height,
             const float fov_degrees,
-            const bool expected_depth) {
+            const bool expected_depth,
+            const std::optional<bool> orthographic_override = std::nullopt,
+            const std::optional<float> ortho_scale_override = std::nullopt,
+            const int reference_height = 0) {
             const auto frame = [width, height] { return vis::RenderingManager::ExportFrame{.width = width, .height = height, .depth = true}; };
             return drawWithViewportShaders(std::nullopt, frame, [&] {
-                return renderViewAndDepthOnViewerThread(rotation, translation, width, height, fov_degrees, expected_depth);
+                return renderViewAndDepthOnViewerThread(
+                    rotation, translation, width, height, fov_degrees, expected_depth,
+                    orthographic_override, ortho_scale_override, reference_height);
             });
         }
     } // namespace
@@ -897,9 +912,10 @@ namespace lfs::python {
                    "native");
         add_bool(&Proxy::normal_view, "normal_view", "Normals View", "Render camera-space surface normals", false);
         add_float(&Proxy::depth_view_min, "depth_view_min", "Depth Near", "Depth-map visualization near range",
-                  lfs::rendering::DEFAULT_DEPTH_VIEW_MIN, 0.0, lfs::rendering::MAX_DEPTH_VIEW_DISTANCE);
+                  lfs::rendering::DEFAULT_DEPTH_VIEW_MIN, -lfs::rendering::MAX_DEPTH_VIEW_DISTANCE,
+                  lfs::rendering::MAX_DEPTH_VIEW_DISTANCE);
         add_float(&Proxy::depth_view_max, "depth_view_max", "Depth Far", "Depth-map visualization far range",
-                  lfs::rendering::DEFAULT_DEPTH_VIEW_MAX, lfs::rendering::DEFAULT_DEPTH_VIEW_MIN,
+                  lfs::rendering::DEFAULT_DEPTH_VIEW_MAX, -lfs::rendering::MAX_DEPTH_VIEW_DISTANCE,
                   lfs::rendering::MAX_DEPTH_VIEW_DISTANCE);
         add_int_enum(&Proxy::depth_visualization_mode, "depth_visualization_mode", "Depth Mode",
                      "Depth-map visualization mode",
@@ -1533,7 +1549,10 @@ namespace {
 namespace lfs::python {
 
     std::optional<PyTensor> render_view(const PyTensor& rotation, const PyTensor& translation, int width, int height,
-                                        float fov_degrees, const PyTensor* bg_color) {
+                                        float fov_degrees, const PyTensor* bg_color,
+                                        std::optional<bool> orthographic,
+                                        std::optional<float> ortho_scale,
+                                        int reference_height) {
         (void)bg_color;
 
         const auto rotation_matrix = tensorToVisualizerRotation(rotation);
@@ -1549,7 +1568,10 @@ namespace lfs::python {
             height,
             fov_degrees,
             PreviewReadback::FloatRgb,
-            std::nullopt);
+            std::nullopt,
+            orthographic,
+            ortho_scale,
+            reference_height);
         if (!image || !image->is_valid() || image->ndim() != 3) {
             return std::nullopt;
         }
@@ -1571,7 +1593,8 @@ namespace lfs::python {
     std::optional<PyTensor> render_view_u8(const PyTensor& rotation, const PyTensor& translation, int width, int height,
                                            float fov_degrees, const PyTensor* bg_color,
                                            std::optional<bool> orthographic,
-                                           std::optional<float> ortho_scale) {
+                                           std::optional<float> ortho_scale,
+                                           int reference_height) {
         (void)bg_color;
 
         const auto rotation_matrix = tensorToVisualizerRotation(rotation);
@@ -1589,7 +1612,8 @@ namespace lfs::python {
             PreviewReadback::UInt8Rgb,
             std::nullopt,
             orthographic,
-            ortho_scale);
+            ortho_scale,
+            reference_height);
         if (!image || !image->is_valid() || image->ndim() != 3) {
             return std::nullopt;
         }
@@ -1866,9 +1890,14 @@ Returns:
             "render_view",
             [](const PyTensor& rotation, const PyTensor& translation, int width, int height,
                float fov_degrees, const PyTensor* bg_color, bool with_depth,
-               const std::string& depth_mode) -> nb::object {
+               const std::string& depth_mode,
+               std::optional<bool> orthographic,
+               std::optional<float> ortho_scale,
+               int reference_height) -> nb::object {
                 if (!with_depth) {
-                    auto image = render_view(rotation, translation, width, height, fov_degrees, bg_color);
+                    auto image = render_view(
+                        rotation, translation, width, height, fov_degrees, bg_color,
+                        orthographic, ortho_scale, reference_height);
                     if (!image) {
                         return nb::none();
                     }
@@ -1881,7 +1910,8 @@ Returns:
                 }
                 const bool expected_depth = depth_mode == "expected";
                 auto rgbd = renderViewAndDepthThreadSafe(
-                    *rotation_matrix, *translation_vector, width, height, fov_degrees, expected_depth);
+                    *rotation_matrix, *translation_vector, width, height, fov_degrees, expected_depth,
+                    orthographic, ortho_scale, reference_height);
                 if (!rgbd) {
                     return nb::none();
                 }
@@ -1892,6 +1922,8 @@ Returns:
             nb::arg("rotation"), nb::arg("translation"), nb::arg("width"), nb::arg("height"),
             nb::arg("fov") = DEFAULT_FOV, nb::arg("bg_color") = nb::none(), nb::arg("with_depth") = false,
             nb::arg("depth_mode") = std::string("median"),
+            nb::arg("orthographic") = nb::none(), nb::arg("ortho_scale") = nb::none(),
+            nb::arg("reference_height") = 0,
             R"doc(
 Render scene from arbitrary camera parameters.
 
@@ -1905,6 +1937,9 @@ Args:
     with_depth: If True, also return the per-pixel linear depth from the same render
     depth_mode: "median" (default) = depth at 50% transmittance (sharp, undefined where
         coverage < 50%); "expected" = alpha-weighted depth (dense/hole-free, softer at edges)
+    orthographic: Optional projection override. None uses current render settings.
+    ortho_scale: Optional orthographic pixels-per-world-unit override.
+    reference_height: Optional viewport height in pixels that ortho_scale refers to.
 
 Returns:
     with_depth=False: CPU Tensor [H, W, 3] RGB image
@@ -1915,6 +1950,7 @@ Returns:
         m.def("render_view_u8", &render_view_u8, nb::arg("rotation"), nb::arg("translation"), nb::arg("width"), nb::arg("height"),
               nb::arg("fov") = DEFAULT_FOV, nb::arg("bg_color") = nb::none(),
               nb::arg("orthographic") = nb::none(), nb::arg("ortho_scale") = nb::none(),
+              nb::arg("reference_height") = 0,
               R"doc(
 Render scene from arbitrary camera parameters as an 8-bit RGB image.
 

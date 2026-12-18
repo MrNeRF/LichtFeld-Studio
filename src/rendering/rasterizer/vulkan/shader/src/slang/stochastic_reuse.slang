@@ -24,13 +24,21 @@ layout(binding=3) StructuredBuffer<float4> conics;
 layout(binding=4) RWStructuredBuffer<uint4> history; // Two entries per element.
 layout(binding=5) RWStructuredBuffer<float4> outgoing_weights;
 
-// Monotone key of the squared radial distance: its float exponent within
+// Monotone key of the squared sort distance: its float exponent within
 // [2^-28, 2^36) and the top 10 mantissa bits. The distance keeps 11 bits of
 // relative precision up to 2^18; farther splats and the background saturate.
 uint depth_key(float metric) {
     const uint low = (127u - 28u) << 23;
     uint bits = asuint(metric);
     return bits < low ? 0u : min((bits - low) >> 13, 0xffffu);
+}
+
+// The sampler's metric is the projection's sort key: the squared radial
+// distance, or the positive shifted axial depth of an orthographic view.
+// Squaring the latter gives both the same key range and precision.
+float squared_sort_distance(float metric, Uniforms uniforms) {
+    return base_camera_model(uniforms.camera_model) == uint(CameraModel::ORTHO)
+        ? metric * metric : metric;
 }
 
 // Steps of 1/15. Code 15 is exactly 1; larger ratios clamp to it.
@@ -73,7 +81,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uniform Uniforms uniform
         target_alpha[d] = fragment_alpha(id, xy + float2(OFFSETS[d]), uniforms);
     float4 weights = source_alpha > 0.0f ? target_alpha / source_alpha : float4(0.0f);
 
-    uint key = depth_key(depth);
+    uint key = depth_key(squared_sort_distance(depth, uniforms));
     uint2 entries[HISTORY_SIZE];
     for (uint i = 0; i < HISTORY_SIZE / 2u; ++i) {
         uint4 pair = uniforms.stochastic_history_valid != 0u

@@ -320,6 +320,7 @@ if(BUILD_VISUALIZER_TESTS)
         test_align_transform.cpp
         test_scale_distance.cpp
         test_orthographic_zoom.cpp
+        test_orthographic_contracts.cpp
         test_ui_visibility_transition.cpp
         test_summary_labels.cpp
         test_menu_bar_title.cpp
@@ -983,6 +984,7 @@ set(TEST_FILES
     test_video_hdr_logic.cpp
     test_visualizer_post_work.cpp
     test_orthographic_zoom.cpp
+    test_orthographic_contracts.cpp
     test_collision_project_open.cpp
     test_file_association.cpp
     test_panel_registry_animation_demand.cpp

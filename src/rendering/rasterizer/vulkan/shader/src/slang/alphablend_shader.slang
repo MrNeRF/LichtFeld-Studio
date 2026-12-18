@@ -407,7 +407,7 @@ void main(
     uint outline_id = uniforms.depth_wave > 0u && is_inside ? outline_ids[pix_id] & 0x3fffffffu : 0u;
     const bool outline_has_indices = overlay_enabled(overlay_params[OVERLAY_PARAM_EMPHASIS_FLAGS].y);
     // All lanes in this workgroup belong to the same render tile. The
-    // prepass stores its final selected rank in the canonical radial sort.
+    // prepass stores its final selected rank in the canonical depth sort.
     uint outline_tile_bound = outline_tiles[groupID.y * uniforms.grid_width + groupID.x];
     uint outline_rank_offset = uniforms.grid_width * uniforms.grid_height;
     bool outline_active = is_inside && outline_tile_bound != 0u;
@@ -582,6 +582,7 @@ void main(
               #endif
 #if LFS_STOCHASTIC_RASTER
                 float splat_depth = collected_depth[j];
+                // The projection's sort key: axial in orthographic views, radial otherwise.
                 float depth_metric = collected_depth_metric[j];
                 // Unsorted traversal still permits an early depth test. Reject
                 // farther fragments before evaluating their Gaussian kernel.
@@ -792,7 +793,8 @@ void main(
 #if !LFS_OUTLINE_ONLY
 #if LFS_STOCHASTIC_RASTER
         n_contributors[pix_id] = asint(selected_id);
-        // Preserve native alpha blending's radial ordering while retaining
+        // Preserve native alpha blending's sort ordering (squared radial
+        // distance; shifted axial depth in orthographic views) while retaining
         // view-space Z separately for reprojection, picking, and mesh depth.
         pixel_depth_weight[pix_id] = nearest_metric;
 #else

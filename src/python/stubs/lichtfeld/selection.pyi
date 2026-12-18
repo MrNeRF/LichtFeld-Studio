@@ -69,20 +69,24 @@ def has_screen_positions() -> bool:
 def get_screen_positions() -> lichtfeld.Tensor | None:
     """Get screen positions tensor [N, 2]"""
 
-def set_depth_filter(enabled: bool, depth_far: float = 100.0, frustum_half_width: float = 50.0, depth_near: float = 0.0) -> None:
-    """Set selection depth filter in camera space."""
-
-def set_depth_filter_range(enabled: bool, depth_near: float = 0.0, depth_far: float = 100.0, frustum_half_width: float = 50.0) -> None:
+def set_depth_filter(enabled: bool, depth_far: float = 100.0, frustum_half_width: float = 0.0, depth_near: float = 0.0) -> None:
     """
-    Set selection depth filter range in camera space as (near, far, width).
+    Set the selection depth filter: a depth range along the view axis, across the whole viewport. A positive frustum_half_width limits it to a box of that half width instead.
+    """
+
+def set_depth_filter_range(enabled: bool, depth_near: float = 0.0, depth_far: float = 100.0, frustum_half_width: float = 0.0) -> None:
+    """
+    Set the selection depth filter range (near, far) along the view axis, across the whole viewport. An orthographic view accepts a negative near. A positive frustum_half_width limits the filter to a box of that half width instead.
     """
 
 def get_depth_filter() -> tuple[bool, float, float]:
-    """Get depth filter state: (enabled, depth_far, frustum_half_width)."""
+    """
+    Get depth filter state: (enabled, depth_far, frustum_half_width). frustum_half_width is 0 for a range across the whole viewport.
+    """
 
 def get_depth_filter_range() -> tuple[bool, float, float, float]:
     """
-    Get selection depth filter state: (enabled, depth_near, depth_far, frustum_half_width).
+    Get selection depth filter state: (enabled, depth_near, depth_far, frustum_half_width). frustum_half_width is 0 for a range across the whole viewport.
     """
 
 def set_crop_filter(enabled: bool) -> None:
@@ -118,7 +122,7 @@ class PickResult:
 
 def pick_at_screen(screen_x: float, screen_y: float) -> PickResult | None:
     """
-    Pick at screen coordinates. Returns PickResult with depth and world_position at the given coords. The index field reflects the gaussian under the current cursor, not the queried coordinates.
+    Pick at screen coordinates. Returns PickResult with depth and world_position at the given coords. Depth is measured along the view axis; in an orthographic view it can be zero or negative. The index field reflects the gaussian under the current cursor, not the queried coordinates.
     """
 
 def get_active_group() -> int:

@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
+#include <limits>
 #include <vector>
 
 namespace lfs::rendering {
@@ -97,6 +98,22 @@ namespace lfs::rendering {
         const Tensor* model_transforms,
         const Tensor* transform_indices,
         const std::vector<bool>& node_visibility_mask);
+    [[nodiscard]] Tensor project_screen_positions_tensor(
+        const Tensor& means,
+        int width,
+        int height,
+        const std::array<float, 9>& view_rotation_rows,
+        const std::array<float, 3>& translation,
+        float pixel_focal_x,
+        float pixel_focal_y,
+        bool orthographic,
+        float ortho_scale,
+        const Tensor* model_transforms,
+        const Tensor* transform_indices,
+        const std::vector<bool>& node_visibility_mask,
+        const std::array<float, 2>& principal_point,
+        float near_clip = -std::numeric_limits<float>::infinity(),
+        float far_clip = std::numeric_limits<float>::infinity());
     [[nodiscard]] int pick_projected_gaussian_tensor(
         const Tensor& screen_positions,
         float x,
@@ -167,7 +184,7 @@ namespace lfs::rendering {
 
     void merge_selection_mask_or(Tensor& accumulated_mask, const Tensor& delta_mask);
 
-    void filter_selection_by_node_mask(
+    bool filter_selection_by_node_mask(
         Tensor& selection,
         const Tensor& transform_indices,
         const std::vector<bool>& valid_nodes);
@@ -181,7 +198,12 @@ namespace lfs::rendering {
         bool inverse = false;
     };
 
-    void filter_selection_by_crop(
+    // Clears the selected rows outside the given volumes. Returns false when the selection
+    // and means do not match (nothing is changed) or when a volume that was passed could not
+    // be evaluated (the others are still applied). Callers that must not commit an
+    // unfiltered selection check the result. Without per-row transform indices every row
+    // uses model transform 0.
+    bool filter_selection_by_crop(
         Tensor& selection,
         const Tensor& means,
         const Tensor* crop_box_transform,

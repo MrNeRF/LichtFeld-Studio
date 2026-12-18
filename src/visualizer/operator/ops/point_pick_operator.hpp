@@ -64,7 +64,7 @@ namespace lfs::vis::op {
         void resolvePendingPoint();
         [[nodiscard]] bool requestPoint(const PendingPick& pick);
         [[nodiscard]] bool applyPointSample(const PointSample& sample, std::optional<int> index);
-        [[nodiscard]] PointSample sampleScreenPoint(const PendingPick& pick) const;
+        [[nodiscard]] PointSample sampleScreenPoint(const PendingPick& pick, bool hover = false) const;
         [[nodiscard]] std::optional<int> hitTestPoint(double x, double y) const;
         void syncPickedPointsToServices();
         void removeLastPoint();
@@ -86,11 +86,6 @@ namespace lfs::vis::op {
     [[nodiscard]] core::NodeId resolvePointPickTargetId(const core::Scene& scene, const core::SceneNode& node,
                                                         bool include_crop_polygon);
     [[nodiscard]] std::vector<core::NodeId> resolvePointPickTargets(const OperatorContext& ctx, bool include_crop_polygon);
-
-    // Orthographic pixels per world unit for one viewer panel: a split-view panel can carry its own zoom.
-    [[nodiscard]] inline float pointPickPanelOrthoScale(const Viewport& panel_viewport, const RenderSettings& settings) {
-        return panel_viewport.ortho_scale_override.value_or(settings.ortho_scale);
-    }
 
     inline constexpr float kPointPickMarkerWorldRadius = 0.05f;
     [[nodiscard]] float pointPickMarkerScreenRadius(const glm::vec3& world_pos,

@@ -631,16 +631,26 @@ namespace lfs::vis {
                 }
             }
         }
-        void applyGaussianViewVolume(lfs::rendering::GaussianFilterState& filters, const FrameContext& ctx) {
+        // The selection depth filter as a world -> box volume, shared by the Gaussian and
+        // point-cloud requests so both modes show the same filtered geometry.
+        [[nodiscard]] std::optional<lfs::rendering::BoundingBox> depthFilterViewVolume(const FrameContext& ctx) {
             if (!ctx.settings.depth_filter_enabled) {
-                return;
+                return std::nullopt;
             }
-
-            filters.view_volume = lfs::rendering::BoundingBox{
+            return lfs::rendering::BoundingBox{
                 .min = ctx.settings.depth_filter_min,
                 .max = ctx.settings.depth_filter_max,
                 .transform = ctx.settings.depth_filter_transform.inv().toMat4()};
-            filters.cull_outside_view_volume = ctx.settings.hide_outside_depth_box;
+        }
+
+        void applyGaussianViewVolume(lfs::rendering::GaussianFilterState& filters, const FrameContext& ctx) {
+            filters.view_volume = depthFilterViewVolume(ctx);
+            filters.cull_outside_view_volume = filters.view_volume && ctx.settings.hide_outside_depth_box;
+        }
+
+        void applyPointCloudViewVolume(lfs::rendering::PointCloudFilterState& filters, const FrameContext& ctx) {
+            filters.view_volume = depthFilterViewVolume(ctx);
+            filters.cull_outside_view_volume = filters.view_volume && ctx.settings.hide_outside_depth_box;
         }
 
         void populateSelectionColors(
@@ -687,7 +697,11 @@ namespace lfs::vis {
                                                                      const glm::ivec2 subregion_origin,
                                                                      const glm::ivec2 subregion_full_size) {
         const Viewport& viewport = source_viewport ? *source_viewport : ctx.viewport;
-        const auto frame_view = ctx.makeFrameView(viewport, render_size);
+        auto frame_view = ctx.makeFrameView(viewport, render_size);
+        // A clipped target keeps the camera of the full image: its orthographic zoom
+        // follows the full height, never the height of the tile.
+        if (subregion_full_size.x > 0 && subregion_full_size.y > 0)
+            frame_view.ortho_scale = ctx.rasterOrthoScale(viewport, subregion_full_size.y);
         const bool selection_overlay_enabled = !ctx.training_active;
         const bool gaussian_selection_visible = selection_overlay_enabled && ctx.gaussian_selection_visible;
         const bool overlay_visible =
@@ -840,14 +854,15 @@ namespace lfs::vis {
             populateSelectionColors(state.overlay.selection_colors, ctx);
         }
         applyPointCloudCropVolume(state.filters, ctx);
+        applyPointCloudViewVolume(state.filters, ctx);
         return state;
     }
 
     static lfs::rendering::PointCloudRenderRequest buildPointCloudRenderRequestWithScene(
         const FrameContext& ctx, const glm::ivec2 render_size, const std::vector<glm::mat4>& model_transforms,
         const core::Scene* scene) {
-        auto frame_view = ctx.makeFrameView();
-        frame_view.size = render_size;
+        // Built for render_size, so an orthographic zoom follows that raster height.
+        const auto frame_view = ctx.makeFrameView(ctx.viewport, render_size);
 
         lfs::rendering::PointCloudRenderRequest request{
             .frame_view = frame_view,
@@ -875,6 +890,7 @@ namespace lfs::vis {
         }
 
         applyPointCloudCropVolume(request.filters, ctx, scene);
+        applyPointCloudViewVolume(request.filters, ctx);
         return request;
     }
 

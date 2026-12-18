@@ -26,7 +26,8 @@ namespace lfs::vis::op {
     namespace crop_polygon = core::crop_polygon;
 
     namespace {
-        // Two unprojections of the same pixel give the view ray for both projections.
+        // Two unprojections of the same pixel give the view ray for both projections. In
+        // orthographic mode they only fix the pixel's line: its plane hit may lie behind them.
         constexpr float kRayNearDepth = 1e-3f;
 
         struct PanelView {
@@ -67,7 +68,8 @@ namespace lfs::vis::op {
                 .ortho_scale = 1.0f,
             };
             view.viewport.windowSize = {panel->render_width, panel->render_height};
-            view.ortho_scale = view.viewport.ortho_scale_override.value_or(settings.ortho_scale);
+            // The view projects in the panel's render pixels.
+            view.ortho_scale = panel->renderOrthoScale(settings.ortho_scale);
             return view;
         }
 
@@ -81,6 +83,13 @@ namespace lfs::vis::op {
             if (!Viewport::isValidWorldPosition(near_point) || !Viewport::isValidWorldPosition(far_point))
                 return std::nullopt;
             return crop_polygon::rayThroughPoints(near_point, far_point);
+        }
+
+        // The drawing plane may sit behind an orthographic camera's logical eye, where the view
+        // still shows it. A perspective eye only sees the plane in front of it.
+        [[nodiscard]] std::optional<glm::vec3> planeHit(const PanelView& view, const crop_polygon::Plane& plane) {
+            const auto ray = pixelRay(view);
+            return ray ? crop_polygon::intersect(*ray, plane, !view.orthographic) : std::nullopt;
         }
 
         [[nodiscard]] std::optional<glm::vec2> projectToScreen(const PanelView& view, const glm::vec3& world) {
@@ -286,16 +295,16 @@ namespace lfs::vis::op {
             const auto& camera = view->viewport.camera;
             const glm::vec3 forward = rendering::cameraForward(camera.R);
             std::optional<glm::vec3> first_click;
-            if (!crop_polygon::pivotIsInFront(camera.t, forward, camera.pivot)) {
+            if (!crop_polygon::pivotPlaneIsUsable(camera.t, forward, camera.pivot, view->orthographic)) {
                 if (const auto* const rm = services().renderingOrNull())
                     first_click = SelectionService::resolveViewerWorldPoint(*rm, view->viewport, view->panel,
                                                                             view->info, screen_point);
             }
-            plane_ = crop_polygon::makeDrawingPlane(camera.t, forward, camera.pivot, first_click);
+            plane_ = crop_polygon::makeDrawingPlane(camera.t, forward, camera.pivot, first_click,
+                                                    view->orthographic);
             camera_right_ = rendering::cameraRight(camera.R);
         }
-        const auto ray = plane_ ? pixelRay(*view) : std::nullopt;
-        const auto hit = ray ? crop_polygon::intersect(*ray, *plane_) : std::nullopt;
+        const auto hit = plane_ ? planeHit(*view, *plane_) : std::nullopt;
         if (!hit) {
             if (points_.empty())
                 plane_.reset();
@@ -314,8 +323,7 @@ namespace lfs::vis::op {
             cursor_ = points_.front();
         } else {
             const auto view = resolvePanel(screen_point);
-            const auto ray = view ? pixelRay(*view) : std::nullopt;
-            cursor_ = ray ? crop_polygon::intersect(*ray, *plane_) : std::nullopt;
+            cursor_ = view ? planeHit(*view, *plane_) : std::nullopt;
         }
         publishDraft();
     }

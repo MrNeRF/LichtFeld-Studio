@@ -57,12 +57,19 @@ namespace lfs::rendering {
         float focal_length_mm = DEFAULT_FOCAL_LENGTH_MM;
         bool orthographic = false;
         float ortho_scale = DEFAULT_ORTHO_SCALE;
+        float near_plane = DEFAULT_NEAR_PLANE;
+        float far_plane = DEFAULT_FAR_PLANE;
 
         [[nodiscard]] glm::mat4 getViewMatrix() const {
             return makeViewMatrix(rotation, translation);
         }
 
-        [[nodiscard]] glm::mat4 getProjectionMatrix(const float near_plane = DEFAULT_NEAR_PLANE,
+        [[nodiscard]] glm::mat4 getProjectionMatrix() const {
+            return getProjectionMatrix(effectiveNearPlane(orthographic, near_plane),
+                                       effectiveFarPlane(far_plane));
+        }
+
+        [[nodiscard]] glm::mat4 getProjectionMatrix(const float near_plane,
                                                     const float far_plane = DEFAULT_FAR_PLANE) const {
             const float vfov = focalLengthToVFov(focal_length_mm);
             return createProjectionMatrix(size, vfov, orthographic, ortho_scale, near_plane, far_plane);
@@ -325,6 +332,11 @@ namespace lfs::rendering {
         std::optional<CropPolygon> crop_polygon;
         bool crop_inverse = false;
         bool crop_desaturate = false;
+        // Camera-relative depth filter, independent of the crop volumes so both compose.
+        // transform maps world to the box, as in GaussianFilterState. Points outside are
+        // dimmed, or dropped when cull_outside_view_volume is set.
+        std::optional<BoundingBox> view_volume;
+        bool cull_outside_view_volume = false;
     };
 
     struct PointCloudRenderState {
@@ -352,6 +364,12 @@ namespace lfs::rendering {
         std::shared_ptr<lfs::core::Tensor> depth;
         float start_position = 0.0f;
         float end_position = 1.0f;
+        ArtifactPixelGeometry pixel_geometry;
+        float near_plane = DEFAULT_NEAR_PLANE;
+        float far_plane = DEFAULT_FAR_PLANE;
+        bool orthographic = false;
+        bool depth_is_ndc = false;
+        bool exact_depth = false;
 
         [[nodiscard]] bool valid() const {
             return end_position > start_position;

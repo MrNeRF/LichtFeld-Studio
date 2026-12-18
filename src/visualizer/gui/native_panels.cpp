@@ -346,8 +346,22 @@ namespace lfs::vis::gui::native_panels {
         const auto& vp = ctx.ui->viewer->getViewport();
         const auto view = vp.getViewMatrix();
         auto* rm = ctx.ui->viewer->getRenderingManager();
-        const float focal_mm = rm ? rm->getFocalLengthMm() : lfs::rendering::DEFAULT_FOCAL_LENGTH_MM;
-        const auto proj = vp.getProjectionMatrix(focal_mm);
+        // Handlers place annotations with this matrix, so it is the projection the viewport
+        // is drawn with: its lens or its orthographic zoom, and its depth interval.
+        float focal_mm = lfs::rendering::DEFAULT_FOCAL_LENGTH_MM;
+        bool orthographic = false;
+        float ortho_scale = lfs::rendering::DEFAULT_ORTHO_SCALE;
+        float far_plane = lfs::rendering::DEFAULT_FAR_PLANE;
+        if (rm) {
+            const auto settings = rm->getSettings();
+            focal_mm = settings.focal_length_mm;
+            orthographic = settings.orthographic && !settings.equirectangular;
+            ortho_scale = vp.effectiveOrthoScale(settings.ortho_scale);
+            if (settings.depth_clip_enabled)
+                far_plane = lfs::rendering::effectiveFarPlane(settings.depth_clip_far);
+        }
+        const auto proj = vp.getProjectionMatrix(focal_mm, orthographic, ortho_scale,
+                                                 lfs::rendering::defaultNearPlane(orthographic), far_plane);
         const float vp_pos[] = {ctx.viewport->pos.x, ctx.viewport->pos.y};
         const float vp_size[] = {ctx.viewport->size.x, ctx.viewport->size.y};
         const float cam_pos[] = {vp.camera.t.x, vp.camera.t.y, vp.camera.t.z};

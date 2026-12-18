@@ -43,7 +43,12 @@ layout(set = 0, binding = 3, r32f) uniform writeonly image2D out_depth;
 
 const float ZERO_COVERAGE_ALPHA = 0.5 / 255.0;
 
-float normalizedDepth(float depth, float lo, float hi) {
+float normalizedDepth(float depth, float lo, float hi, bool orthographic) {
+    if (orthographic) {
+        hi = max(hi, lo + 1.0e-4);
+        const float linear_t = clamp((depth - lo) / max(hi - lo, 1.0e-5), 0.0, 1.0);
+        return smoothstep(0.0, 1.0, linear_t);
+    }
     lo = max(lo, 1.0e-4);
     hi = max(hi, lo + 1.0e-4);
     depth = clamp(depth, lo, hi);
@@ -165,8 +170,13 @@ void main() {
             hi = lo + 1.0;
         }
 
-        const bool empty = alpha < 0.02 || depth >= 1.0e9 || depth <= 0.0;
-        const float depth_t = empty ? 1.0 : normalizedDepth(depth, lo, hi);
+        // Orthographic view depth is signed: the eye setback renders geometry at
+        // and behind the eye plane. 1e9 and above marks an empty pixel.
+        const bool orthographic = (pc.normal_projection.x & 255u) == 1u;
+        const bool depth_valid = !isnan(depth) && !isinf(depth) && abs(depth) < 1.0e9 &&
+                                 (orthographic || depth > 0.0);
+        const bool empty = alpha < 0.02 || !depth_valid;
+        const float depth_t = empty ? 1.0 : normalizedDepth(depth, lo, hi, orthographic);
         const float near_t = 1.0 - depth_t;
         vec3 depth_color = pc.depth_visualization_mode == 1u
                                 ? vec3(near_t)

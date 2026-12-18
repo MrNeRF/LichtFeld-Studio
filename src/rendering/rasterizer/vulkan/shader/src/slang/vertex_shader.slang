@@ -432,6 +432,8 @@ SplatActiveState compute_splat_active_state(
             overlay_flags |= OVERLAY_FLAG_NONSELECTABLE;
             if (overlay_enabled(view_flags.y)) {
                 active = false;
+            } else {
+                overlay_flags |= OVERLAY_FLAG_DIM;
             }
         }
     }
@@ -492,22 +494,64 @@ bool custom_chain_bound(uint4 chain) {
 }
 #endif
 
+// Orthographic projection is affine: its Jacobian is the same everywhere, so a
+// center far outside the image can still own a footprint that reaches into it.
+// The center margin applies to the other models only; orthographic footprints
+// are culled by their tile rectangle once the covariance is known.
+[ForceInline]
+bool center_margin_cull_enabled(Camera cam) {
+    return cam.model != int(CameraModel::ORTHO);
+}
+
+[ForceInline]
+bool splat_depth_in_clip_range(
+    float shifted_z,
+    float depth_offset,
+    float clip_near,
+    float clip_far,
+    bool clip_enabled) {
+    if (shifted_z <= NEAR_CLIP || !isfinite(shifted_z)) {
+        return false;
+    }
+    if (clip_enabled) {
+        float view_depth = shifted_z - depth_offset;
+        if (view_depth < clip_near || view_depth > clip_far) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Position-level visibility tests, exact mirrors of the center rejects inside
 // project_gaussian_to_camera_model / _gut. The cull prepass must never reject
 // a splat the projection would keep — these are the same expressions, so the
 // survivor set is a strict superset of the finally-visible set.
 [ForceInline]
-bool splat_center_potentially_visible(float3 mean_ws, Camera cam) {
+bool splat_center_potentially_visible(
+    float3 mean_ws,
+    Camera cam,
+    float depth_offset,
+    float clip_near,
+    float clip_far,
+    bool clip_enabled) {
     float3 xyz_vs = project_point(mean_ws, cam);
-    return xyz_vs.z > NEAR_CLIP &&
+    return splat_depth_in_clip_range(xyz_vs.z, depth_offset, clip_near, clip_far, clip_enabled) &&
            isfinite(dot(xyz_vs, xyz_vs)) &&
-           image_point_in_image_bounds_margin(xyz_vs.xy, cam, 0.2f);
+           (!center_margin_cull_enabled(cam) ||
+            image_point_in_image_bounds_margin(xyz_vs.xy, cam, 0.2f));
 }
 
 [ForceInline]
-bool splat_center_potentially_visible_gut(float3 mean_ws, Camera cam) {
+bool splat_center_potentially_visible_gut(
+    float3 mean_ws,
+    Camera cam,
+    float depth_offset,
+    float clip_near,
+    float clip_far,
+    bool clip_enabled) {
     float3 mean_vs = project_point(mean_ws, cam);
-    return mean_vs.z > NEAR_CLIP && isfinite(dot(mean_vs, mean_vs));
+    return splat_depth_in_clip_range(mean_vs.z, depth_offset, clip_near, clip_far, clip_enabled) &&
+           isfinite(dot(mean_vs, mean_vs));
 }
 
 [Differentiable]
@@ -557,15 +601,21 @@ Splat_2D_Vertex project_gaussian_to_camera_model(
     bool model_transform_enabled,
     bool mip_filter,
     bool spark_rad_opacity_path,
-    bool standard_portal) {
+    bool standard_portal,
+    float depth_offset,
+    float clip_near,
+    float clip_far,
+    bool clip_enabled) {
     float3 xyz_vs = project_point(mean_ws, cam);
-    // Reject behind-camera, non-finite, and far off-screen means. The EWA
+    // Reject behind-camera, out-of-clip-range, non-finite, and far off-screen means. The EWA
     // projection Jacobian degenerates as the mean moves outside the frustum
     // and produces needle-like splats that streak across the visible tiles.
-    // CUDA reference uses clip_xy=1.4 (20% margin).
-    if (xyz_vs.z <= NEAR_CLIP ||
+    // CUDA reference uses clip_xy=1.4 (20% margin). Orthographic footprints
+    // skip the center margin and are culled by their tile rectangle instead.
+    if (!splat_depth_in_clip_range(xyz_vs.z, depth_offset, clip_near, clip_far, clip_enabled) ||
         !isfinite(dot(xyz_vs, xyz_vs)) ||
-        (!standard_portal && !image_point_in_image_bounds_margin(xyz_vs.xy, cam, 0.2f))) {
+        (!standard_portal && center_margin_cull_enabled(cam) &&
+         !image_point_in_image_bounds_margin(xyz_vs.xy, cam, 0.2f))) {
         return { float3(0.0), float3(0.0), float3(0.0), float4(0.0), 0.0 };
     }
     xyz_vs.xy -= 0.5;  // pixel offset
@@ -602,9 +652,24 @@ float3 rotation_column(float3x3 rotation, uint column) {
 
 [ForceInline]
 bool valid_gut_image_point(float3 projected, Camera cam) {
+    // An affine orthographic projection has no singularity at the eye plane or
+    // off screen: every finite sigma point yields the exact mean and covariance.
+    if (!center_margin_cull_enabled(cam))
+        return isfinite(dot(projected, projected));
     return projected.z > 0.0f &&
            isfinite(dot(projected, projected)) &&
            image_point_in_image_bounds_margin(projected.xy, cam, 0.1f);
+}
+
+// Front-to-back sort key, non-negative so its float-as-uint order is monotonic.
+// Orthographic rays are parallel: order follows the axial depth alone, and the
+// eye setback keeps that shifted view z positive for every surviving splat.
+[ForceInline]
+float splat_sort_metric(float3 mean_ws, float view_z, Camera cam) {
+    if (cam.model == int(CameraModel::ORTHO))
+        return view_z;
+    float3 sort_delta = mean_ws - camera_origin_ws(cam);
+    return dot(sort_delta, sort_delta);
 }
 
 Splat_2D_Vertex project_gaussian_to_camera_gut(
@@ -615,9 +680,14 @@ Splat_2D_Vertex project_gaussian_to_camera_gut(
     StructuredBuffer<float4> model_transform_rows,
     uint model_transform_base,
     bool model_transform_enabled,
-    bool mip_filter) {
+    bool mip_filter,
+    float depth_offset,
+    float clip_near,
+    float clip_far,
+    bool clip_enabled) {
     float3 mean_vs = project_point(mean_ws, cam);
-    if (mean_vs.z <= NEAR_CLIP || !isfinite(dot(mean_vs, mean_vs))) {
+    if (!splat_depth_in_clip_range(mean_vs.z, depth_offset, clip_near, clip_far, clip_enabled) ||
+        !isfinite(dot(mean_vs, mean_vs))) {
         return { float3(0.0), float3(0.0), float3(0.0), float4(0.0), 0.0 };
     }
 
@@ -1318,6 +1388,16 @@ void main(
         projection_cam.W = max(1, int(round(float(cam.W) / rasterization_scale)));
         projection_cam.H = max(1, int(round(float(cam.H) / rasterization_scale)));
     }
+  #if EXPORT_MODE == EXPORT_MODE_VULKAN_FORWARD
+    const float4 clip_visibility = overlay_params[OVERLAY_PARAM_VISIBILITY_FLAGS];
+    const float clip_near = clip_visibility.y;
+    const float clip_far = clip_visibility.z;
+    const bool clip_enabled = overlay_enabled(clip_visibility.w);
+  #else
+    const float clip_near = 0.0f;
+    const float clip_far = 0.0f;
+    const bool clip_enabled = false;
+  #endif
   #if LFS_3DGUT_PROJECTION
     Splat_2D_Vertex splat = project_gaussian_to_camera_gut(
         gauss,
@@ -1329,7 +1409,11 @@ void main(
         model_transform_enabled,
         // Portal GUT keeps its 0.3 dilation and raw opacity when AA is enabled.
         (uniforms.mip_filter & 1u) != 0u &&
-            (uniforms.splat_render_profile != 1u || spark_rad_opacity_path));
+            (uniforms.splat_render_profile != 1u || spark_rad_opacity_path),
+        uniforms.depth_offset,
+        clip_near,
+        clip_far,
+        clip_enabled);
   #else
     Splat_2D_Vertex splat = project_gaussian_to_camera_model(
         gauss,
@@ -1341,7 +1425,11 @@ void main(
         model_transform_enabled,
         (uniforms.mip_filter & 1u) != 0u,
         spark_rad_opacity_path,
-        uniforms.splat_render_profile == 1u && !spark_rad_opacity_path);
+        uniforms.splat_render_profile == 1u && !spark_rad_opacity_path,
+        uniforms.depth_offset,
+        clip_near,
+        clip_far,
+        clip_enabled);
   #endif
     if (rasterization_scale != 1.0f) {
         const float variance_scale = rasterization_scale * rasterization_scale;
@@ -1382,7 +1470,7 @@ void main(
     if (uniforms.splat_render_profile == 1u && !spark_rad_opacity_path)
         opacity_threshold = 1.0f / 255.0f;
 #endif
-    if (splat.xyz_vs.z <= NEAR_CLIP ||
+    if (!splat_depth_in_clip_range(splat.xyz_vs.z, uniforms.depth_offset, clip_near, clip_far, clip_enabled) ||
         splat.inv_cov_vs_opac.w <= opacity_threshold ||
         splat.det <= 0.0
     ) {
@@ -1478,12 +1566,10 @@ void main(
     out_rect_tile_space[out_idx] = reinterpret<int64_t>(rect_tile_space);
   #endif
 
-    // Same radial depth key as the N-wide path; ids are slots, so after the
+    // Same depth key as the N-wide path; ids are slots, so after the
     // depth radix sort the sorted ids index the compact outputs directly.
-    float3 cam_origin = no_diff camera_origin_ws(cam);
-    float3 sort_delta = mean_ws - cam_origin;
-    float radial_sort_metric = dot(sort_delta, sort_delta);
-    out_sort_keys[out_idx] = reinterpret<uint32_t>(radial_sort_metric);
+    float sort_metric = no_diff splat_sort_metric(mean_ws, splat.xyz_vs.z, cam);
+    out_sort_keys[out_idx] = reinterpret<uint32_t>(sort_metric);
     out_sort_ids[out_idx] = int32_t(out_idx);
     out_orig_ids[out_idx] = int32_t(logical_idx);
 #else
@@ -1502,14 +1588,13 @@ void main(
 
     // Two-stage sort: radial distance squared as the depth key, matching the
     // CUDA reference (`gsplat_fwd/kernels_forward.cuh: primitive_depth_keys[...]
-    // = __float_as_uint(radial_sort_metric)`). Float-as-uint preserves
-    // monotonic order for non-negative values, so the radix sort sees a
-    // canonical front-to-back ordering. Invisible primitives keep the 0xFFFFFFFFu
-    // sentinel pre-filled on the host.
-    float3 cam_origin = no_diff camera_origin_ws(cam);
-    float3 sort_delta = mean_ws - cam_origin;
-    float radial_sort_metric = dot(sort_delta, sort_delta);
-    out_primitive_depth_keys[out_idx] = reinterpret<uint32_t>(radial_sort_metric);
+    // = __float_as_uint(radial_sort_metric)`); orthographic views use the
+    // shifted axial depth. Float-as-uint preserves monotonic order for
+    // non-negative values, so the radix sort sees a canonical front-to-back
+    // ordering. Invisible primitives keep the 0xFFFFFFFFu sentinel pre-filled
+    // on the host.
+    float sort_metric = no_diff splat_sort_metric(mean_ws, splat.xyz_vs.z, cam);
+    out_primitive_depth_keys[out_idx] = reinterpret<uint32_t>(sort_metric);
 #endif  // LFS_PROJECTION_SURVIVORS
 
 #endif  // EXPORT_MODE != EXPORT_MODE_VULKAN_BACKWARD

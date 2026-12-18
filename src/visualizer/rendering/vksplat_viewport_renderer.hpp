@@ -146,15 +146,29 @@ namespace lfs::vis {
             bool mip_filter = false;
             float ring_width = 0.01f;
             std::uint32_t* picked_ring_id_out = nullptr;
+            // Optional one-byte-per-splat mask. When present, ineligible rows are
+            // rejected before projection and exact-ring reduction.
+            const lfs::core::Tensor* eligibility_mask = nullptr;
+            // World -> box volume a center must lie in to be selectable (the depth filter).
+            // Applied before the nearest-ring reduction, so a ring pick passes through
+            // excluded rings to an eligible one behind them.
+            std::optional<lfs::rendering::BoundingBox> view_volume;
         };
 
         struct DepthSampleRequest {
-            glm::ivec2 pixel{0, 0};
-            // Coordinate space of `pixel`. When positive, the renderer maps the
-            // sample into the actual output image size for the selected slot.
-            glm::ivec2 source_size{0, 0};
-            OutputSlot output_slot = OutputSlot::Main;
-            bool require_exact_depth = false;
+            glm::ivec2 pixel;
+            glm::ivec2 source_size;
+            OutputSlot output_slot;
+            bool require_exact_depth;
+
+            DepthSampleRequest(glm::ivec2 pixel_arg,
+                               glm::ivec2 source_size_arg,
+                               OutputSlot output_slot_arg = OutputSlot::Main,
+                               bool require_exact_depth_arg = false)
+                : pixel(pixel_arg),
+                  source_size(source_size_arg),
+                  output_slot(output_slot_arg),
+                  require_exact_depth(require_exact_depth_arg) {}
         };
 
         LFS_VIS_API VksplatViewportRenderer();
@@ -268,7 +282,9 @@ namespace lfs::vis {
             lfs::core::Tensor& destination,
             int destination_x,
             int destination_y) const;
-        [[nodiscard]] LFS_VIS_API std::expected<float, std::string> sampleDepthAtPixel(
+        // Status-carrying depth query: a signed orthographic depth (including -2, -1 and 0)
+        // stays distinct from an empty pixel, a pending exact-depth image or no depth at all.
+        [[nodiscard]] LFS_VIS_API std::expected<lfs::rendering::DepthSample, std::string> sampleDepth(
             VulkanContext& context,
             const DepthSampleRequest& request) const;
 
@@ -308,6 +324,11 @@ namespace lfs::vis {
             const lfs::core::SplatData& splat_data,
             const SelectionMaskRequest& request,
             bool force_input_upload);
+        [[nodiscard]] LFS_VIS_API static bool publishesFullExactDepth(
+            const lfs::rendering::ViewportRenderRequest& request,
+            bool depth_capture_mode);
+        [[nodiscard]] LFS_VIS_API static bool requiresTransformIndices(
+            const lfs::rendering::GaussianSceneState& scene);
 
         void releasePreviewResources();
         void releaseVrResources();
@@ -551,10 +572,12 @@ namespace lfs::vis {
             std::shared_ptr<lfs::core::ExportableBlock> block;
             VulkanContext::ExternalBuffer buffer{};
             lfs::core::Tensor copy_keep_alive;
+            lfs::core::Tensor eligibility_copy_keep_alive;
             std::array<std::size_t, kSelectionQueryRegionCount> region_offset{};
             std::array<std::size_t, kSelectionQueryRegionCount> region_bytes{};
             std::array<std::size_t, kSelectionQueryRegionCount> region_capacity_bytes{};
             lfs::core::Tensor transform_indices_source;
+            lfs::core::Tensor eligibility_source;
             std::vector<std::uint8_t> node_mask_upload_cpu;
             std::vector<float> model_transforms_upload_cpu;
             std::vector<float> primitive_upload_cpu;
@@ -563,6 +586,9 @@ namespace lfs::vis {
             const void* cached_transform_indices_ptr = nullptr;
             std::size_t cached_transform_indices_bytes = 0;
             bool transform_indices_uploaded = false;
+            const void* cached_eligibility_ptr = nullptr;
+            std::size_t cached_eligibility_bytes = 0;
+            bool eligibility_uploaded = false;
             std::vector<bool> cached_node_visibility_mask;
             bool node_mask_uploaded = false;
             std::vector<float> cached_model_transforms_cpu;

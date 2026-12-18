@@ -26,7 +26,6 @@ _DEPTH_SLIDER_MIN_SPAN = 1.0
 _DEPTH_USER_EDIT_MARK_TTL = 0.75
 _DEFAULT_DEPTH_NEAR = 0.0
 _DEFAULT_DEPTH_FAR = 6.0
-_DEFAULT_FRUSTUM_HALF_WIDTH = 1.35
 _MISSING = object()
 
 
@@ -55,6 +54,17 @@ def _parse_float(value, fallback):
 
 def _clamp(value, lower, upper):
     return min(max(value, lower), upper)
+
+
+def _depth_near_floor():
+    # Perspective depth starts at the eye. An orthographic view also shows what lies
+    # behind the camera position, so its near distance may be negative.
+    is_orthographic = getattr(lf, "is_orthographic", None)
+    try:
+        orthographic = callable(is_orthographic) and bool(is_orthographic())
+    except Exception:
+        orthographic = False
+    return -_DEPTH_MAX if orthographic else _DEPTH_MIN
 
 
 def _slider_bounds(center, lower, upper):
@@ -127,7 +137,10 @@ class SelectionControlsController:
         self._depth_enabled = False
         self._depth_near = _DEFAULT_DEPTH_NEAR
         self._depth_far = _DEFAULT_DEPTH_FAR
-        self._frustum_half_width = _DEFAULT_FRUSTUM_HALF_WIDTH
+        self._depth_near_floor = _DEPTH_MIN
+        # 0: the range spans the whole viewport, which is all this panel sets up. A
+        # positive value is a finite box an API caller asked for; range edits keep it.
+        self._depth_box_half_width = 0.0
         self._last_state_key = None
         self._last_state_items = None
         self._depth_echo_holdoff = 0
@@ -298,16 +311,19 @@ class SelectionControlsController:
             enabled = self._depth_enabled
             near = self._depth_near
             far = self._depth_far
-            width = self._frustum_half_width
+            width = self._depth_box_half_width
 
         self._depth_enabled = bool(enabled)
-        self._depth_near = _clamp(_parse_float(near, _DEFAULT_DEPTH_NEAR), _DEPTH_MIN, _DEPTH_MAX - _DEPTH_GAP)
+        self._depth_near_floor = _depth_near_floor()
+        self._depth_near = _clamp(
+            _parse_float(near, _DEFAULT_DEPTH_NEAR), self._depth_near_floor, _DEPTH_MAX - _DEPTH_GAP
+        )
         self._depth_far = _clamp(
             _parse_float(far, _DEFAULT_DEPTH_FAR),
             self._depth_near + _DEPTH_GAP,
             _DEPTH_MAX,
         )
-        self._frustum_half_width = max(_parse_float(width, _DEFAULT_FRUSTUM_HALF_WIDTH), 0.05)
+        self._depth_box_half_width = max(_parse_float(width, 0.0), 0.0)
 
     def _state_items(self):
         return (
@@ -321,6 +337,7 @@ class SelectionControlsController:
             ("depth_enabled", self._depth_enabled),
             ("depth_near", round(self._depth_near, 3)),
             ("depth_far", round(self._depth_far, 3)),
+            ("depth_near_floor", self._depth_near_floor),
         )
 
     def _state_key(self, state_items=None):
@@ -335,7 +352,7 @@ class SelectionControlsController:
         return [name for name, value in state_items if previous.get(name) != value]
 
     def _near_slider_bounds(self):
-        return _slider_bounds(self._depth_near, _DEPTH_MIN, self._depth_far - _DEPTH_GAP)
+        return _slider_bounds(self._depth_near, self._depth_near_floor, self._depth_far - _DEPTH_GAP)
 
     def _far_slider_bounds(self):
         return _slider_bounds(self._depth_far, self._depth_near + _DEPTH_GAP, _DEPTH_MAX)
@@ -389,7 +406,7 @@ class SelectionControlsController:
         if not self._depth_setter_allowed("near"):
             return
         self._refresh_depth_state()
-        near = _clamp(_parse_float(value, self._depth_near), _DEPTH_MIN, _DEPTH_MAX - _DEPTH_GAP)
+        near = _clamp(_parse_float(value, self._depth_near), self._depth_near_floor, _DEPTH_MAX - _DEPTH_GAP)
         far = max(self._depth_far, near + _DEPTH_GAP)
         self._apply_depth_range(self._depth_enabled, near, far)
 
@@ -415,7 +432,7 @@ class SelectionControlsController:
 
     def _apply_depth_range(self, enabled, near, far):
         self._depth_enabled = bool(enabled)
-        self._depth_near = _clamp(near, _DEPTH_MIN, _DEPTH_MAX - _DEPTH_GAP)
+        self._depth_near = _clamp(near, self._depth_near_floor, _DEPTH_MAX - _DEPTH_GAP)
         self._depth_far = _clamp(far, self._depth_near + _DEPTH_GAP, _DEPTH_MAX)
 
         try:
@@ -423,7 +440,7 @@ class SelectionControlsController:
                 self._depth_enabled,
                 self._depth_near,
                 self._depth_far,
-                self._frustum_half_width,
+                self._depth_box_half_width,
             )
         except Exception as exc:
             self._report_error(
@@ -608,6 +625,10 @@ class SelectionControlsController:
                 "selection_depth_far_value",
                 "selection_depth_far_slider_min",
                 "selection_depth_far_slider_max",
+                "selection_depth_near_slider_max",
+            ),
+            "depth_near_floor": (
+                "selection_depth_near_slider_min",
                 "selection_depth_near_slider_max",
             ),
         }

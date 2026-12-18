@@ -91,12 +91,16 @@ TEST(HiGSExactDepth, MedianSurvivesHalfPrecisionBatchBoundary) {
                                                 lfs::vis::VksplatViewportRenderer::OutputSlot::Main, false);
                 ASSERT_TRUE(rendered) << rendered.error();
             }
-            auto approximate = renderer.sampleDepthAtPixel(context, {.pixel = size / 2, .source_size = size});
+            auto approximate = renderer.sampleDepth(
+                context, lfs::vis::VksplatViewportRenderer::DepthSampleRequest(size / 2, size));
             ASSERT_TRUE(approximate) << approximate.error();
-            EXPECT_NEAR(*approximate, 4.0f, 1e-4f); // Confirms the HiGS approximate path is active.
-            auto uncovered = renderer.sampleDepthAtPixel(context, {.pixel = size / 2, .source_size = size, .require_exact_depth = true});
+            ASSERT_TRUE(approximate->hit());
+            EXPECT_NEAR(approximate->view_depth, 4.0f, 1e-4f); // Confirms the HiGS approximate path is active.
+            auto uncovered = renderer.sampleDepth(
+                context, lfs::vis::VksplatViewportRenderer::DepthSampleRequest(
+                             size / 2, size, lfs::vis::VksplatViewportRenderer::OutputSlot::Main, true));
             ASSERT_TRUE(uncovered) << uncovered.error();
-            EXPECT_EQ(*uncovered, lfs::vis::PointCloudVulkanRenderer::kDepthSamplePending);
+            EXPECT_TRUE(uncovered->pending());
             auto color = renderer.readOutputImageRgb8(context, lfs::vis::VksplatViewportRenderer::OutputSlot::Main);
             ASSERT_TRUE(color) << color.error();
             const auto* data = (*color)->ptr<uint8_t>();
@@ -117,19 +121,38 @@ TEST(HiGSExactDepth, MedianSurvivesHalfPrecisionBatchBoundary) {
                     auto rendered = renderer.render(context, model, request, false,
                                                     lfs::vis::VksplatViewportRenderer::OutputSlot::Main, false);
                     ASSERT_TRUE(rendered) << rendered.error();
-                    auto depth = renderer.sampleDepthAtPixel(context, {.pixel = size / 2, .source_size = size});
+                    auto depth = renderer.sampleDepth(
+                        context, lfs::vis::VksplatViewportRenderer::DepthSampleRequest(size / 2, size));
                     ASSERT_TRUE(depth) << depth.error();
-                    EXPECT_NEAR(*depth, 6.0f, 1e-4f);
-                    auto exact_pick = renderer.sampleDepthAtPixel(context, {.pixel = size / 2, .source_size = size, .require_exact_depth = true});
+                    ASSERT_TRUE(depth->hit());
+                    EXPECT_NEAR(depth->view_depth, 6.0f, 1e-4f);
+                    auto exact_pick = renderer.sampleDepth(
+                        context, lfs::vis::VksplatViewportRenderer::DepthSampleRequest(
+                                     size / 2, size,
+                                     lfs::vis::VksplatViewportRenderer::OutputSlot::Main, true));
                     ASSERT_TRUE(exact_pick) << exact_pick.error();
-                    EXPECT_NEAR(*exact_pick, masked ? lfs::vis::PointCloudVulkanRenderer::kDepthSamplePending : 6.0f, 1e-4f);
-                    auto scaled_pick = renderer.sampleDepthAtPixel(context, {.pixel = (size / 2) * 2, .source_size = size * 2, .require_exact_depth = true});
+                    EXPECT_EQ(exact_pick->pending(), masked);
+                    if (!masked) {
+                        ASSERT_TRUE(exact_pick->hit());
+                        EXPECT_NEAR(exact_pick->view_depth, 6.0f, 1e-4f);
+                    }
+                    auto scaled_pick = renderer.sampleDepth(
+                        context, lfs::vis::VksplatViewportRenderer::DepthSampleRequest(
+                                     (size / 2) * 2, size * 2,
+                                     lfs::vis::VksplatViewportRenderer::OutputSlot::Main, true));
                     ASSERT_TRUE(scaled_pick) << scaled_pick.error();
-                    EXPECT_NEAR(*scaled_pick, masked ? lfs::vis::PointCloudVulkanRenderer::kDepthSamplePending : 6.0f, 1e-4f);
+                    EXPECT_EQ(scaled_pick->pending(), masked);
+                    if (!masked) {
+                        ASSERT_TRUE(scaled_pick->hit());
+                        EXPECT_NEAR(scaled_pick->view_depth, 6.0f, 1e-4f);
+                    }
                     if (masked) {
-                        auto outside = renderer.sampleDepthAtPixel(context, {.pixel = {0, 0}, .source_size = size, .require_exact_depth = true});
+                        auto outside = renderer.sampleDepth(
+                            context, lfs::vis::VksplatViewportRenderer::DepthSampleRequest(
+                                         {0, 0}, size,
+                                         lfs::vis::VksplatViewportRenderer::OutputSlot::Main, true));
                         ASSERT_TRUE(outside) << outside.error();
-                        EXPECT_EQ(*outside, lfs::vis::PointCloudVulkanRenderer::kDepthSamplePending);
+                        EXPECT_TRUE(outside->pending());
                     }
                     auto exact_color = renderer.readOutputImageRgb8(context, lfs::vis::VksplatViewportRenderer::OutputSlot::Main);
                     ASSERT_TRUE(exact_color) << exact_color.error();
@@ -139,6 +162,112 @@ TEST(HiGSExactDepth, MedianSurvivesHalfPrecisionBatchBoundary) {
             }
         }
     }
+}
+
+TEST(HiGSExactDepth, SelectionMaskEligibilityReductionVolumeAndTransformBounds) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA device unavailable";
+    if (!SDL_InitSubSystem(SDL_INIT_VIDEO))
+        GTEST_SKIP() << SDL_GetError();
+    struct VideoGuard {
+        ~VideoGuard() { SDL_QuitSubSystem(SDL_INIT_VIDEO); }
+    } video_guard;
+    std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(
+        SDL_CreateWindow("selection mask shader contract", 64, 64, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN),
+        SDL_DestroyWindow);
+    ASSERT_TRUE(window) << SDL_GetError();
+    lfs::vis::VulkanContext context;
+    ASSERT_TRUE(context.init(window.get(), 64, 64)) << context.lastError();
+    lfs::rendering::setExpectedVulkanDeviceUuid(context.deviceUUID());
+
+    using lfs::core::DataType;
+    using lfs::core::Device;
+    using lfs::core::Tensor;
+    constexpr size_t count = 2;
+    const std::vector<float> means{0.0f, 0.0f, -2.0f,
+                                   0.0f, 0.0f, -5.0f};
+    const std::vector<float> scales{
+        std::log(0.1f), std::log(0.1f), std::log(0.1f),
+        std::log(0.25f), std::log(0.25f), std::log(0.25f)};
+    const std::vector<float> rotations{1.0f, 0.0f, 0.0f, 0.0f,
+                                       1.0f, 0.0f, 0.0f, 0.0f};
+    const auto external = [&](Tensor values) {
+        auto allocation = lfs::vis::makeVulkanExternalTensor(
+            context, values.shape(), values.dtype(), values.numel(), "selection-mask-fixture");
+        if (!allocation)
+            throw std::runtime_error(allocation.error());
+        allocation->copy_from(values);
+        return std::move(*allocation);
+    };
+    lfs::core::SplatData model(
+        0,
+        external(Tensor::from_vector(means, {count, size_t{3}}, Device::CPU)),
+        external(Tensor::zeros({count, size_t{1}, size_t{3}}, Device::CPU, DataType::Float32)),
+        Tensor::zeros({count, size_t{0}, size_t{3}}, Device::CUDA, DataType::Float32),
+        external(Tensor::from_vector(scales, {count, size_t{3}}, Device::CPU)),
+        external(Tensor::from_vector(rotations, {count, size_t{4}}, Device::CPU)),
+        external(Tensor::full({count, size_t{1}}, 4.0f, Device::CPU, DataType::Float32)),
+        1.0f);
+
+    lfs::vis::VksplatViewportRenderer renderer;
+    lfs::vis::VksplatViewportRenderer::SelectionMaskRequest request;
+    request.frame_view.size = {64, 64};
+    request.frame_view.focal_length_mm = 35.0f;
+    request.shape = lfs::vis::VksplatViewportRenderer::SelectionMaskShape::Ring;
+    request.ring_width = 0.08f;
+    for (int padding = 0; padding <= 80; ++padding) {
+        request.primitives.emplace_back(31.5f, 31.5f, static_cast<float>(padding) * 0.5f, 0.0f);
+    }
+
+    const auto run = [&] {
+        auto mask = renderer.buildSelectionMask(context, model, request, false);
+        EXPECT_TRUE(mask) << (mask ? "" : mask.error());
+        return mask ? mask->cpu().to_vector_bool() : std::vector<bool>{};
+    };
+
+    EXPECT_EQ(run(), (std::vector<bool>{true, false}));
+
+    auto eligibility = Tensor::from_vector(
+        std::vector<bool>{false, true}, {count}, Device::CUDA);
+    request.eligibility_mask = &eligibility;
+    EXPECT_EQ(run(), (std::vector<bool>{false, true}));
+
+    std::uint32_t picked_id = std::numeric_limits<std::uint32_t>::max();
+    request.primitives = {{31.5f, 31.5f, 16.5f, 0.0f}};
+    request.picked_ring_id_out = &picked_id;
+    auto exact = renderer.buildSelectionMask(context, model, request, false);
+    ASSERT_TRUE(exact) << exact.error();
+    EXPECT_EQ(picked_id, 1u);
+
+    auto no_eligibility = Tensor::from_vector(
+        std::vector<bool>{false, false}, {count}, Device::CUDA);
+    request.eligibility_mask = &no_eligibility;
+    picked_id = std::numeric_limits<std::uint32_t>::max();
+    exact = renderer.buildSelectionMask(context, model, request, false);
+    ASSERT_TRUE(exact) << exact.error();
+    EXPECT_EQ(picked_id, std::numeric_limits<std::uint32_t>::max());
+
+    request.eligibility_mask = nullptr;
+    request.picked_ring_id_out = nullptr;
+    request.primitives.clear();
+    for (int padding = 0; padding <= 80; ++padding) {
+        request.primitives.emplace_back(31.5f, 31.5f, static_cast<float>(padding) * 0.5f, 0.0f);
+    }
+    request.view_volume = lfs::rendering::BoundingBox{
+        .min = {-1.0f, -1.0f, -6.0f},
+        .max = {1.0f, 1.0f, -4.0f},
+    };
+    EXPECT_EQ(run(), (std::vector<bool>{false, true}));
+
+    request.view_volume.reset();
+    request.shape = lfs::vis::VksplatViewportRenderer::SelectionMaskShape::Brush;
+    request.primitives = {{31.5f, 31.5f, 4096.0f, 0.0f}};
+    const std::vector<glm::mat4> model_transforms{glm::mat4(1.0f)};
+    request.scene.model_transforms = &model_transforms;
+    request.scene.transform_indices = std::make_shared<Tensor>(
+        Tensor::from_vector(std::vector<int>{0, 1}, {count}, Device::CUDA).to(DataType::Int32));
+    EXPECT_EQ(run(), (std::vector<bool>{true, false}));
 }
 
 // Exercise the production compose shader directly: two tiny waves suffice to

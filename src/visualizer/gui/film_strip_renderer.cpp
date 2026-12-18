@@ -95,7 +95,8 @@ namespace lfs::vis::gui {
         const auto size = io::video::videoCameraRenderSize(THUMB_WIDTH, THUMB_HEIGHT,
                                                            settings.equirectangular ? 2 : std::clamp(options.camera_width, 1, 8192),
                                                            settings.equirectangular ? 1 : std::clamp(options.camera_height, 1, 8192), io::video::VideoFrameFit::FIT);
-        const float scale = settings.ortho_scale * static_cast<float>(size.height) / std::max(1, rm ? rm->getRenderedSize().y : 1);
+        // Thumbnails show the world extent of the viewport, not its pixel scale.
+        const float scale = rm ? rm->liveOrthoScaleForHeight(size.height) : settings.ortho_scale;
         const std::uint64_t custom_effect_generation = rm ? rm->customEffectGeneration() : 0;
         if (size.width != render_width_ || size.height != render_height_ || equirectangular_ != settings.equirectangular ||
             orthographic_ != settings.orthographic || (settings.orthographic && scale != ortho_scale_) ||
