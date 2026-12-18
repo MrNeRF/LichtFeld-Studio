@@ -159,14 +159,26 @@ namespace lfs::training {
 
                     const float r_world = fminf(fmaxf(1.15f * radii[i], 0.022f), 0.25f);
                     const float r_world2 = r_world * r_world;
-                    const int r_px = min(cam.max_splat_px, max(1, static_cast<int>(ceilf(cam.f_eff * r_world / proj_denom))));
-                    const int x0 = max(0, static_cast<int>(floorf(u)) - r_px);
-                    const int x1 = min(cam.width - 1, static_cast<int>(ceilf(u)) + r_px);
-                    const int y0 = max(0, static_cast<int>(floorf(v)) - r_px);
-                    const int y1 = min(cam.height - 1, static_cast<int>(ceilf(v)) + r_px);
+                    const int r_py = min(cam.max_splat_px, max(1, static_cast<int>(ceilf(cam.f_eff * r_world / proj_denom))));
+                    const float cos_lat = cam.wrap_x ? equirect_cos_lat(p_c, dist_c) : 1.0f;
+                    const int r_px = cam.wrap_x
+                                         ? equirect_x_radius(cam.f_eff, r_world, proj_denom, cos_lat, cam.max_splat_px)
+                                         : r_py;
+                    int x0 = static_cast<int>(floorf(u)) - r_px;
+                    int x1 = static_cast<int>(ceilf(u)) + r_px;
+                    if (!cam.wrap_x) {
+                        x0 = max(0, x0);
+                        x1 = min(cam.width - 1, x1);
+                    } else if (x1 - x0 + 1 >= cam.width) {
+                        x0 = 0;
+                        x1 = cam.width - 1;
+                    }
+                    const int y0 = max(0, static_cast<int>(floorf(v)) - r_py);
+                    const int y1 = min(cam.height - 1, static_cast<int>(ceilf(v)) + r_py);
                     for (int py = y0; py <= y1; ++py) {
                         const size_t row_off = static_cast<size_t>(py) * static_cast<size_t>(cam.width);
-                        for (int px = x0; px <= x1; ++px) {
+                        for (int px_raw = x0; px_raw <= x1; ++px_raw) {
+                            const int px = cam.wrap_x ? wrap_col(px_raw, cam.width) : px_raw;
                             const size_t idx = row_off + static_cast<size_t>(px);
                             const float4 ray = ray_lut[idx];
                             if (ray.w < 0.5f)
@@ -198,16 +210,27 @@ namespace lfs::training {
                                       ? fminf(fmaxf(0.75f * radii[i], 0.018f), 0.10f)
                                       : fminf(fmaxf(0.50f * radii[i], 0.008f), 0.030f);
             const int max_r = is_solid ? cam.max_splat_px : min(cam.max_splat_px, 6);
-            const int r_px = min(max_r, max(1, static_cast<int>(ceilf(cam.f_eff * r_world / proj_denom))));
+            const int r_py = min(max_r, max(1, static_cast<int>(ceilf(cam.f_eff * r_world / proj_denom))));
+            const float cos_lat = cam.wrap_x ? equirect_cos_lat(p_c, dist_c) : 1.0f;
+            const int r_px = cam.wrap_x
+                                 ? equirect_x_radius(cam.f_eff, r_world, proj_denom, cos_lat, max_r)
+                                 : r_py;
             const int cx = static_cast<int>(floorf(u));
             const int cy = static_cast<int>(floorf(v));
-            const int x0 = max(0, cx - r_px);
-            const int x1 = min(cam.width - 1, cx + r_px);
-            const int y0 = max(0, cy - r_px);
-            const int y1 = min(cam.height - 1, cy + r_px);
+            int x0 = cx - r_px;
+            int x1 = cx + r_px;
+            if (!cam.wrap_x) {
+                x0 = max(0, x0);
+                x1 = min(cam.width - 1, x1);
+            } else if (x1 - x0 + 1 >= cam.width) {
+                x0 = 0;
+                x1 = cam.width - 1;
+            }
+            const int y0 = max(0, cy - r_py);
+            const int y1 = min(cam.height - 1, cy + r_py);
             if (x0 > x1 || y0 > y1)
                 return;
-            const float r2 = static_cast<float>(r_px * r_px);
+            const float r2 = static_cast<float>(r_py * r_py);
             const uint32_t d_bits = __float_as_uint(d_center);
             uint32_t* const target_zbuf = is_solid ? zbuf_solid_u32 : zbuf_porous_u32;
             // Record atomicMax depth for locally planar sparse facade points (never 3D tree leaves)
@@ -218,9 +241,10 @@ namespace lfs::training {
             for (int py = y0; py <= y1; ++py) {
                 const float dy = static_cast<float>(py) + 0.5f - v;
                 const size_t row_off = static_cast<size_t>(py) * static_cast<size_t>(cam.width);
-                for (int px = x0; px <= x1; ++px) {
-                    const float dx = static_cast<float>(px) + 0.5f - u;
+                for (int px_raw = x0; px_raw <= x1; ++px_raw) {
+                    const float dx = (static_cast<float>(px_raw) + 0.5f - u) * cos_lat;
                     if (dx * dx + dy * dy <= r2) {
+                        const int px = cam.wrap_x ? wrap_col(px_raw, cam.width) : px_raw;
                         const size_t pidx = row_off + static_cast<size_t>(px);
                         atomicMin(&target_zbuf[pidx], d_bits);
                         if (record_planar_bg) {
@@ -1509,7 +1533,9 @@ namespace lfs::training {
                                                                 const core::Tensor& lidar_depth,
                                                                 cudaStream_t stream,
                                                                 const int tile_x_offset,
-                                                                const int tile_y_offset) {
+                                                                const int tile_y_offset,
+                                                                const int full_width,
+                                                                const int full_height) {
         if (!has_solid_field() || !fine_has_behind_.is_valid() ||
             !fine_sky_vis_cnt_.is_valid() || !fine_sky_see_through_cnt_.is_valid() ||
             width <= 6 || height <= 6) {
@@ -1582,7 +1608,8 @@ namespace lfs::training {
         }
 
         const ProjectorCameraParams cp = build_camera_params(
-            cam, width, height, tile_x_offset, tile_y_offset, config_, oriented_normals_);
+            cam, width, height, tile_x_offset, tile_y_offset, config_, oriented_normals_,
+            full_width, full_height);
         const int vox_blocks = static_cast<int>((num_fine_surfels_ + kThreads - 1) / kThreads);
         const float4* fine_line_ptr =
             (fine_surfel_line_.is_valid() && fine_surfel_line_.numel() == num_fine_surfels_ * 4)
@@ -1747,7 +1774,9 @@ namespace lfs::training {
                                                    cudaStream_t stream,
                                                    const int tile_x_offset,
                                                    const int tile_y_offset,
-                                                   const core::Tensor& photo_chw) {
+                                                   const core::Tensor& photo_chw,
+                                                   const int full_width,
+                                                   const int full_height) {
         if (!has_solid_field() || !point_solid_.is_valid() || count_ == 0 || width <= 0 || height <= 0)
             return false;
         const float* w2c = cam.world_view_transform_ptr();
@@ -1778,7 +1807,8 @@ namespace lfs::training {
         solid_depth_out.set_stream(stream);
 
         const ProjectorCameraParams cp = build_camera_params(
-            cam, width, height, tile_x_offset, tile_y_offset, config_, /*oriented_normals=*/false);
+            cam, width, height, tile_x_offset, tile_y_offset, config_, /*oriented_normals=*/false,
+            full_width, full_height);
         const int pixel_blocks = static_cast<int>((num_pixels + kThreads - 1) / kThreads);
         const int point_blocks = static_cast<int>((count_ + kThreads - 1) / kThreads);
         auto* zbuf_solid = reinterpret_cast<uint32_t*>(zbuf_u32_.ptr<int32_t>());
@@ -1860,7 +1890,9 @@ namespace lfs::training {
                                                        core::Tensor& solid_depth_out,
                                                        cudaStream_t stream,
                                                        const int tile_x_offset,
-                                                       const int tile_y_offset) {
+                                                       const int tile_y_offset,
+                                                       const int full_width,
+                                                       const int full_height) {
         if (!has_solid_field() || !point_solid_.is_valid() || count_ == 0 || width <= 0 || height <= 0)
             return false;
         const float* w2c = cam.world_view_transform_ptr();
@@ -1881,7 +1913,8 @@ namespace lfs::training {
         solid_depth_out.set_stream(stream);
 
         const ProjectorCameraParams cp = build_camera_params(
-            cam, width, height, tile_x_offset, tile_y_offset, config_, /*oriented_normals=*/false);
+            cam, width, height, tile_x_offset, tile_y_offset, config_, /*oriented_normals=*/false,
+            full_width, full_height);
         const int pixel_blocks = static_cast<int>((num_pixels + kThreads - 1) / kThreads);
         const int point_blocks = static_cast<int>((count_ + kThreads - 1) / kThreads);
         auto* zbuf_solid = reinterpret_cast<uint32_t*>(zbuf_u32_.ptr<int32_t>());

@@ -358,7 +358,8 @@ namespace gsplat_lfs {
         float* __restrict__ densification_error,
         const scalar_t* __restrict__ densification_error_map,
         const float* __restrict__ edge_weight_map,
-        float* __restrict__ edge_score_out, const TileRange tiles) {
+        float* __restrict__ edge_score_out, const TileRange tiles,
+        const bool /*value_only_geometry_grad*/) {
         auto block = cg::this_thread_block();
         const uint32_t cid = block.group_index().x;
         const uint32_t tile_id =
@@ -617,7 +618,8 @@ namespace gsplat_lfs {
         float* __restrict__ densification_error,              // [N] or nullptr
         const scalar_t* __restrict__ densification_error_map, // [H, W] or nullptr
         const float* __restrict__ edge_weight_map,
-        float* __restrict__ edge_score_out, const TileRange tiles) {
+        float* __restrict__ edge_score_out, const TileRange tiles,
+        const bool value_only_geometry_grad) {
         auto block = cg::this_thread_block();
         uint32_t cid = block.group_index().x;
         uint32_t tile_id =
@@ -853,6 +855,11 @@ namespace gsplat_lfs {
                         float v_alpha = 0.f;
 #pragma unroll
                         for (uint32_t k = 0; k < CDIM; ++k) {
+                            if constexpr (CDIM != 3u) {
+                                if (value_only_geometry_grad && (CDIM == 1u || k >= 3u)) {
+                                    continue;
+                                }
+                            }
                             v_alpha += (rgbs_batch[t * CDIM + k] * T - buffer[k] * ra) *
                                        v_render_c[k];
                         }
@@ -992,7 +999,7 @@ namespace gsplat_lfs {
         const float* densification_error_map,
         const float* edge_weight_map,
         float* edge_score_out,
-        cudaStream_t stream, TileRange tiles) {
+        cudaStream_t stream, TileRange tiles, bool value_only_geometry_grad) {
         const bool packed = false; // Only support non-packed for now
         const uint32_t tile_width = (image_width + tile_size - 1) / tile_size;
         const uint32_t tile_height = (image_height + tile_size - 1) / tile_size;
@@ -1053,7 +1060,7 @@ namespace gsplat_lfs {
                 densification_error,
                 densification_error_map,
                 edge_weight_map,
-                edge_score_out, tiles);
+                edge_score_out, tiles, value_only_geometry_grad);
             LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_to_pixels_bwd");
         };
 
@@ -1195,7 +1202,7 @@ namespace gsplat_lfs {
         const float* densification_error_map,                                  \
         const float* edge_weight_map,                                          \
         float* edge_score_out,                                                 \
-        cudaStream_t stream, TileRange tiles);
+        cudaStream_t stream, TileRange tiles, bool value_only_geometry_grad);
 
     __INS__(1)
     __INS__(3)

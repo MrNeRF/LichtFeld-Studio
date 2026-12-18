@@ -28,7 +28,10 @@ namespace lfs::training::kernels {
         constexpr int kCount = 7;
         constexpr int kMeanExpectedDepth = 8;
         constexpr int kSigmaP = 9;
-        constexpr int kSlotCount = 10;
+        constexpr int kMeanP = 10;
+        constexpr int kMeanD = 11;
+        constexpr int kSigmaFloor = 12;
+        constexpr int kSlotCount = 14;
     } // namespace depth_loss_slots
 
     // Softening floor for depth inversion, as a fraction of the weighted mean
@@ -38,6 +41,12 @@ namespace lfs::training::kernels {
     constexpr float kDepthLossMinAlpha = 1.0e-3f;
     // Geman-McClure influence peaks at |r| ~ 1.15*sigma and decays beyond; bounded influence replaces validity gates.
     constexpr float kDepthLossResidualScale = 2.0f;
+    // Minimum sigma bounds preventing flat-render gradient collapse (P1).
+    constexpr float kDepthLossTargetSigmaFraction = 0.5f;
+    constexpr float kDepthLossMinRelSigma = 0.02f;
+    constexpr float kDepthLossMetricSigmaAbs = 0.05f;
+    constexpr float kDepthLossMetricSigmaRel = 0.01f;
+    constexpr int kDepthAnchorMinSamples = 256;
     // Ridge term on the prior variance in the affine fits. Near the 8-bit
     // quantization noise floor the slope shrinks toward zero.
     constexpr float kDepthLossTargetVarRidge = 1.5e-5f;
@@ -65,6 +74,10 @@ namespace lfs::training::kernels {
         int samples = 0;
         DepthAnchorCandidate disparity;
         DepthAnchorCandidate depth;
+        // Trainer-only flag (not serialized in anchor sidecar JSON): when true,
+        // uses a physically calibrated metric inverse-depth sigma floor instead of
+        // the relative SSI dispersion floor.
+        bool metric = false;
     };
 
     // Projects sparse points into the camera, samples the prior, and fits both
@@ -99,6 +112,11 @@ namespace lfs::training::kernels {
         bool pinhole_ray_distance = false;
     };
 
+    struct DepthAnchorCollectOptions {
+        bool visibility = false;
+        int min_samples = kDepthAnchorMinSamples;
+    };
+
     [[nodiscard]] std::vector<float2> collect_depth_anchor_samples(
         const float* points_xyz, // [N,3] CUDA
         size_t num_points,
@@ -114,7 +132,8 @@ namespace lfs::training::kernels {
         const float aabb_lo[3],
         const float aabb_hi[3],
         cudaStream_t stream = nullptr,
-        const DepthCameraProjection& projection = {});
+        const DepthCameraProjection& projection = {},
+        DepthAnchorCollectOptions options = {});
 
     // CPU half of fit_depth_anchor: robust affine fits over collected samples.
     // Pure host work — safe to run across a worker thread pool.
@@ -160,6 +179,8 @@ namespace lfs::training::kernels {
         const DepthAnchor* anchor = nullptr,
         cudaStream_t stream = nullptr,
         const float* pixel_weight = nullptr,
-        const DepthRayGrid* ray_grid = nullptr);
+        const DepthRayGrid* ray_grid = nullptr,
+        const float* confidence = nullptr,
+        bool wrap_horizontal = false);
 
 } // namespace lfs::training::kernels

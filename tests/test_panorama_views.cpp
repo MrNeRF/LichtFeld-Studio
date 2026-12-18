@@ -534,6 +534,40 @@ namespace {
         }
     }
 
+    TEST(DepthPriors, UnsplitPreparedFisheyeUsesRayDistanceAndRayGrid) {
+        using namespace lfs::training;
+        Camera fisheye(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+                       32.f, 32.f, 32.f, 32.f, Tensor::from_vector({0.02f, -0.01f, 0.f, 0.f}, {4}, Device::CPU),
+                       {}, CameraModelType::FISHEYE, "fisheye.png", {}, {}, 64, 64, 0);
+        fisheye.prepare_undistortion();
+        ASSERT_TRUE(fisheye.is_undistort_prepared());
+        ASSERT_FALSE(fisheye.undistort_params().view);
+        EXPECT_TRUE(keeps_ray_distance(fisheye.undistort_params()));
+        const auto proj = depth_camera_projection(fisheye);
+        EXPECT_TRUE(proj.pinhole_ray_distance);
+        EXPECT_EQ(proj.model, static_cast<int>(CameraModelType::PINHOLE));
+        const auto grid = depth_prior_ray_grid(fisheye, 4, 3);
+        ASSERT_TRUE(grid.has_value());
+        EXPECT_GT(grid->fx, 0.f);
+        EXPECT_GT(grid->fy, 0.f);
+    }
+
+    TEST(DepthPriors, DepthTargetAlignmentTruthTable) {
+        using namespace lfs::training;
+        // LiDAR targets are always calibrated metric regardless of mode or quantization.
+        EXPECT_EQ(depth_target_alignment(true, true, 0.f), DepthTargetAlignment::Identity);
+        EXPECT_EQ(depth_target_alignment(true, false, 0.f), DepthTargetAlignment::Identity);
+        EXPECT_EQ(depth_target_alignment(true, true, 1.f / 255.f), DepthTargetAlignment::Identity);
+        // Non-LiDAR SSI mode always uses the per-camera fitted affine anchor.
+        EXPECT_EQ(depth_target_alignment(false, false, 0.f), DepthTargetAlignment::FittedAnchor);
+        EXPECT_EQ(depth_target_alignment(false, false, 1.f / 65535.f), DepthTargetAlignment::FittedAnchor);
+        // Non-LiDAR metric mode accepts continuous float maps (quantization_step == 0),
+        // but skips integer-encoded [0, 1] PNGs (quantization_step > 0).
+        EXPECT_EQ(depth_target_alignment(false, true, 0.f), DepthTargetAlignment::Identity);
+        EXPECT_EQ(depth_target_alignment(false, true, 1.f / 255.f), DepthTargetAlignment::Skip);
+        EXPECT_EQ(depth_target_alignment(false, true, 1.f / 65535.f), DepthTargetAlignment::Skip);
+    }
+
     TEST(UndistortResampling, PreservesRadialAndFisheyeSamples) {
         std::vector<float> pixels(41 * 23);
         for (size_t i = 0; i < pixels.size(); ++i)
@@ -1417,5 +1451,67 @@ namespace {
                 }
             EXPECT_LT(worst, 0.001f) << face;
         }
+    }
+
+    TEST(PanoramaUndistort, DepthAnchorVisibilityRejectsBackWallAndSchemaV4HashesParams) {
+        using namespace lfs::training::kernels;
+        constexpr int w = 64, h = 64;
+        // Front wall at z = 2.0m and back wall at z = 8.0m overlapping the exact same pixels.
+        std::vector<float> pts;
+        for (int iy = -10; iy < 10; ++iy) {
+            for (int ix = -10; ix < 10; ++ix) {
+                const float nx = (ix + 0.5f) * 0.03f;
+                const float ny = (iy + 0.5f) * 0.03f;
+                pts.push_back(nx * 2.0f);
+                pts.push_back(ny * 2.0f);
+                pts.push_back(2.0f);
+                pts.push_back(nx * 8.0f);
+                pts.push_back(ny * 8.0f);
+                pts.push_back(8.0f);
+            }
+        }
+        const size_t n = pts.size() / 3;
+        const auto pts_gpu = Tensor::from_vector(pts, {n, 3}, Device::CUDA);
+        const auto w2c_gpu = Tensor::eye(4, Device::CUDA);
+        const auto prior = Tensor::full({size_t{h}, size_t{w}}, 0.5f, Device::CUDA);
+        const float lo[3] = {-100.f, -100.f, -100.f};
+        const float hi[3] = {100.f, 100.f, 100.f};
+
+        const auto vis_samples = collect_depth_anchor_samples(
+            pts_gpu.ptr<float>(), n, w2c_gpu.ptr<float>(),
+            50.0f, 50.0f, 32.0f, 32.0f, prior.ptr<float>(), w, h, 0.1f, lo, hi,
+            nullptr, {}, DepthAnchorCollectOptions{.visibility = true, .min_samples = 64});
+        ASSERT_GE(vis_samples.size(), 200u);
+        int back_wall_hits = 0;
+        for (const auto& s : vis_samples) {
+            if (s.y > 4.0f) {
+                ++back_wall_hits;
+            }
+        }
+        EXPECT_EQ(back_wall_hits, 0) << "visibility Z-buffer must reject occluded back-wall points";
+
+        // Schema v4 fingerprint must distinguish effective resized dimensions (while
+        // treating no-op max_width >= camera_width identically so full-res preprocess
+        // sidecars remain reusable by training).
+        lfs::test::licht::TemporaryDirectory temp;
+        const auto depth_file = temp.path / "depth.png";
+        const std::vector<uint16_t> depth_img(16 * 16, 20000);
+        ASSERT_TRUE(save_png(depth_file, depth_img.data(), 16, 16, 1, 16, 0));
+        auto cam = std::make_shared<Camera>(
+            Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+            3000.0f, 3000.0f, 2000.0f, 1500.0f,
+            Tensor(), Tensor(), CameraModelType::PINHOLE,
+            "highres.png", temp.path / "highres.png", std::filesystem::path{},
+            4000, 3000, 1);
+        cam->set_depth_path(depth_file);
+        const auto fp_full = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, -1, 0);
+        const auto fp_noop = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, -1, 4096);
+        const auto fp_a = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, 2, 1600);
+        const auto fp_b = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, 4, 1600);
+        const auto fp_c = lfs::training::computeAnchorFingerprint(pts_gpu, {cam}, 2, 3200);
+        EXPECT_EQ(fp_a.version, 4);
+        EXPECT_EQ(fp_full.hash, fp_noop.hash);
+        EXPECT_NE(fp_a.hash, fp_b.hash);
+        EXPECT_NE(fp_a.hash, fp_c.hash);
     }
 } // namespace

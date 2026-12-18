@@ -87,7 +87,10 @@ namespace lfs::training {
                      core::Tensor& normal_out,
                      cudaStream_t stream = nullptr,
                      int tile_x_offset = 0,
-                     int tile_y_offset = 0);
+                     int tile_y_offset = 0,
+                     int full_width = 0,
+                     int full_height = 0,
+                     core::Tensor* normal_confidence_out = nullptr);
 
         // Projects front-most metric LiDAR depth only ([H, W] CUDA float32; 0 = uncovered)
         // using a fast single-pass Z-buffer splat (used by multi-view free-space sweeps).
@@ -105,7 +108,9 @@ namespace lfs::training {
                                 float near_max_dist = 0.0f,
                                 core::Tensor* max_depth_out = nullptr,
                                 float radius_mult = 0.50f,
-                                core::Tensor* solid_depth_out = nullptr);
+                                core::Tensor* solid_depth_out = nullptr,
+                                int full_width = 0,
+                                int full_height = 0);
 
         // Builds LiDAR-verified clear corridor bubbles around training camera centers AND
         // anchors for the 2-level (near/far) 3D LiDAR occupancy support shell.
@@ -144,7 +149,9 @@ namespace lfs::training {
                                                const core::Tensor& lidar_depth,
                                                cudaStream_t stream = nullptr,
                                                int tile_x_offset = 0,
-                                               int tile_y_offset = 0);
+                                               int tile_y_offset = 0,
+                                               int full_width = 0,
+                                               int full_height = 0);
 
         // Marks transient dynamic LiDAR voxels (moving vehicles/pedestrians baked into points3D)
         // as kSolidTransient, revokes their raw subvoxel immunity, excludes their points from
@@ -299,7 +306,9 @@ namespace lfs::training {
                                        cudaStream_t stream = nullptr,
                                        int tile_x_offset = 0,
                                        int tile_y_offset = 0,
-                                       const core::Tensor& photo_chw = {});
+                                       const core::Tensor& photo_chw = {},
+                                       int full_width = 0,
+                                       int full_height = 0);
 
         // Projects per-view 4-class LiDAR Solid Field labels (SOLID_CLEAN / SOLID_BEHIND_POROUS /
         // POROUS / OPEN):
@@ -320,7 +329,9 @@ namespace lfs::training {
                                   cudaStream_t stream = nullptr,
                                   int tile_x_offset = 0,
                                   int tile_y_offset = 0,
-                                  const core::Tensor& photo_chw = {});
+                                  const core::Tensor& photo_chw = {},
+                                  int full_width = 0,
+                                  int full_height = 0);
 
         // Projects ONLY eroded interior SOLID surface depth ([H, W] Float32; 0 elsewhere),
         // bit-identical to `project_solid_labels`'s `solid_depth_out`, without splatting porous
@@ -331,7 +342,9 @@ namespace lfs::training {
                                       core::Tensor& solid_depth_out,
                                       cudaStream_t stream = nullptr,
                                       int tile_x_offset = 0,
-                                      int tile_y_offset = 0);
+                                      int tile_y_offset = 0,
+                                      int full_width = 0,
+                                      int full_height = 0);
 
         // Adds `gamma * (1 - alpha) * valid_mask * roi_weight` into [H, W] float32 `error_map`
         // wherever `solid_depth > 0.25f` or `fg_render_mask == 254` (enclosed solid dropout hole)
@@ -359,12 +372,13 @@ namespace lfs::training {
         bool oriented_normals_ = false;
         float default_depth_floor_ = 0.25f;
 
-        core::Tensor positions_;      // [M, 3] CUDA float32
-        core::Tensor normals_;        // [M, 3] CUDA float32 (unit length, or 0 if invalid)
-        core::Tensor reflectivity_;   // Optional [M] CUDA float32 normalized in [0, 1]
-        core::Tensor planarity_;      // [M]    CUDA float32 (raw [0, 1] kNN PCA planarity)
-        core::Tensor normal_weights_; // [M]    CUDA float32 ([0, 1] planarity confidence)
-        core::Tensor radii_;          // [M]    CUDA float32 (world-space surfel disk radius)
+        core::Tensor positions_;       // [M, 3] CUDA float32
+        core::Tensor normals_;         // [M, 3] CUDA float32 (unit length, or 0 if invalid)
+        core::Tensor reflectivity_;    // Optional [M] CUDA float32 normalized in [0, 1]
+        core::Tensor planarity_;       // [M]    CUDA float32 (raw [0, 1] kNN PCA planarity)
+        core::Tensor normal_weights_;  // [M]    CUDA float32 ([0, 1] planarity confidence)
+        core::Tensor surfel_oriented_; // [M]    CUDA uint8 (1 if stored viewpoint-oriented normal was valid)
+        core::Tensor radii_;           // [M]    CUDA float32 (world-space surfel disk radius)
 
         // 2-level GPU 3D LiDAR occupancy hash grid (near fine shell + mid/far coarse shell)
         // plus compacted GPU LidarSurfelField payloads indexed by occupied voxel slots.

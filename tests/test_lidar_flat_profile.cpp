@@ -5241,4 +5241,253 @@ namespace {
         EXPECT_FLOAT_EQ(out[3], 0.20f);
     }
 
+    TEST(LidarFlatProfileTest, TiledProjectionMatchesFullFrameSlicesAndResizedStillScales) {
+        std::vector<float> pts;
+        std::vector<float> nrms;
+        for (int iy = -24; iy <= 24; ++iy) {
+            for (int ix = -24; ix <= 24; ++ix) {
+                const float x = static_cast<float>(ix) * 0.12f;
+                const float y = static_cast<float>(iy) * 0.12f;
+                // Slanted plane so depth varies across all four quadrants.
+                const float z = 4.0f + 0.15f * x - 0.10f * y;
+                pts.push_back(x);
+                pts.push_back(y);
+                pts.push_back(z);
+                nrms.push_back(-0.147f);
+                nrms.push_back(0.098f);
+                nrms.push_back(-0.984f);
+            }
+        }
+        const size_t n = pts.size() / 3;
+        LidarPriorProjector proj;
+        ASSERT_TRUE(proj.initialize(Tensor::from_vector(pts, {n, 3}, Device::CUDA),
+                                    Tensor::from_vector(nrms, {n, 3}, Device::CUDA)));
+
+        Camera cam = make_pinhole_camera(128, 128, 100.0f, 100.0f, 64.0f, 64.0f);
+        Tensor full_depth, full_normal;
+        ASSERT_TRUE(proj.project(cam, 128, 128, full_depth, full_normal));
+        cudaDeviceSynchronize();
+        const auto fd = full_depth.cpu().to_vector();
+        const auto fn = full_normal.cpu().to_vector();
+
+        int valid_pixels = 0;
+        for (int ty = 0; ty < 2; ++ty) {
+            for (int tx = 0; tx < 2; ++tx) {
+                const int x0 = tx * 64;
+                const int y0 = ty * 64;
+                Tensor tile_depth, tile_normal;
+                ASSERT_TRUE(proj.project(cam, 64, 64, tile_depth, tile_normal, nullptr, x0, y0, 128, 128));
+                cudaDeviceSynchronize();
+                const auto td = tile_depth.cpu().to_vector();
+                const auto tn = tile_normal.cpu().to_vector();
+                for (int y = 0; y < 64; ++y) {
+                    for (int x = 0; x < 64; ++x) {
+                        const size_t ti = static_cast<size_t>(y) * 64 + x;
+                        const size_t fi = static_cast<size_t>(y0 + y) * 128 + (x0 + x);
+                        EXPECT_NEAR(td[ti], fd[fi], 1e-4f) << "tile(" << tx << "," << ty << ") px(" << x << "," << y << ")";
+                        if (fd[fi] > 0.0f)
+                            ++valid_pixels;
+                        for (int c = 0; c < 3; ++c) {
+                            EXPECT_NEAR(tn[static_cast<size_t>(c) * 64 * 64 + ti],
+                                        fn[static_cast<size_t>(c) * 128 * 128 + fi], 1e-4f);
+                        }
+                    }
+                }
+            }
+        }
+        EXPECT_GT(valid_pixels, 1000);
+
+        // Resized full-frame render (full_width=0, full_height=0) must still scale the full 128x128 FOV down to 64x64.
+        Tensor half_depth, half_normal;
+        ASSERT_TRUE(proj.project(cam, 64, 64, half_depth, half_normal));
+        cudaDeviceSynchronize();
+        const auto hd = half_depth.cpu().to_vector();
+        // Bottom-right quadrant of resized full frame should see the bottom-right slanted depth (~4 + 0.15*x - 0.10*y),
+        // matching pixel (96, 96) of the 128x128 full frame (whereas tile(0,0) only saw top-left!).
+        EXPECT_GT(hd[48 * 64 + 48], 0.0f);
+        EXPECT_NEAR(hd[48 * 64 + 48], fd[96 * 128 + 96], 0.15f);
+    }
+
+    TEST(LidarFlatProfileTest, PinholeSolidDepthWritesCameraZOffAxis) {
+        // Dense planar wall at Z = 10.0m spanning wide FOV so corners have radial distance >> 10.0m.
+        std::vector<float> pts;
+        std::vector<float> nrms;
+        for (int iy = -60; iy <= 60; ++iy) {
+            for (int ix = -60; ix <= 60; ++ix) {
+                pts.push_back(static_cast<float>(ix) * 0.12f);
+                pts.push_back(static_cast<float>(iy) * 0.12f);
+                pts.push_back(10.0f);
+                nrms.push_back(0.0f);
+                nrms.push_back(0.0f);
+                nrms.push_back(-1.0f);
+            }
+        }
+        const size_t n = pts.size() / 3;
+        LidarPriorProjector proj;
+        ASSERT_TRUE(proj.initialize(Tensor::from_vector(pts, {n, 3}, Device::CUDA),
+                                    Tensor::from_vector(nrms, {n, 3}, Device::CUDA)));
+
+        auto cam = std::make_shared<Camera>(make_pinhole_camera(128, 128, 100.0f, 100.0f, 64.0f, 64.0f));
+        const std::vector<std::shared_ptr<Camera>> cams{cam};
+        ASSERT_GT(proj.set_camera_corridor(cams), 0u);
+        ASSERT_GT(proj.build_solid_field(cams), 100u);
+
+        Tensor solid_depth;
+        ASSERT_TRUE(proj.project_solid_depth_only(*cam, 128, 128, solid_depth));
+        cudaDeviceSynchronize();
+        const auto sd = solid_depth.cpu().to_vector();
+
+        // Off-axis corner at (114, 114): rx = ry = (114.5 - 64)/100 = 0.505 -> radial distance = 10 * sqrt(1 + 2*0.505^2) = 12.29m.
+        // Pinhole solid depth MUST record camera Z = 10.0m, NOT radial 12.29m.
+        const float corner_depth = sd[114 * 128 + 114];
+        EXPECT_NEAR(corner_depth, 10.0f, 0.15f);
+        EXPECT_LT(corner_depth, 11.0f);
+    }
+
+    TEST(LidarFlatProfileTest, SkyBwdRefinementBeforeSealPreventsContradiction) {
+        constexpr int h = 32, w = 32;
+        const size_t px = static_cast<size_t>(h) * w;
+        // Bottom half has solid LiDAR wall at 5m; top half is empty (0).
+        std::vector<float> solid_vals(px, 0.0f);
+        std::vector<uint8_t> fg_render_vals(px, 0);
+        std::vector<uint8_t> fg_bwd_vals(px, 0);
+        // Mono depth marks top-left quadrant as finite foreground (3m), top-right as sky (0).
+        std::vector<float> mono_vals(px, 0.0f);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const size_t i = static_cast<size_t>(y) * w + x;
+                if (y >= h / 2) {
+                    solid_vals[i] = 5.0f;
+                    fg_render_vals[i] = 255;
+                    fg_bwd_vals[i] = 255;
+                } else if (x < w / 2) {
+                    mono_vals[i] = 3.0f;
+                }
+            }
+        }
+        auto solid = Tensor::from_vector(solid_vals, {size_t{h}, size_t{w}}, Device::CUDA);
+        auto fg_render = make_u8_cuda_tensor(fg_render_vals, {size_t{h}, size_t{w}});
+        auto fg_bwd = make_u8_cuda_tensor(fg_bwd_vals, {size_t{h}, size_t{w}});
+        auto mono = Tensor::from_vector(mono_vals, {size_t{h}, size_t{w}}, Device::CUDA);
+
+        // Refining fg_bwd BEFORE building the foreground seal mask ensures no pixel
+        // can end up with bwd == 255 (protected) AND seal_depth == -2.0f (sky carve).
+        refine_sky_bwd_mask_with_mono_depth(mono, fg_bwd, /*erode_radius=*/2, nullptr);
+        Tensor seal_mask, seal_depth;
+        LidarPriorProjector::build_foreground_seal_mask(solid, fg_render, fg_bwd, seal_mask, seal_depth);
+        cudaDeviceSynchronize();
+
+        const auto bwd_cpu = fg_bwd.cpu();
+        const auto* bwd_ptr = bwd_cpu.ptr<uint8_t>();
+        const auto seal_cpu = seal_depth.cpu().to_vector();
+        int contradictions = 0;
+        int sky_carve_pixels = 0;
+        for (size_t i = 0; i < px; ++i) {
+            if (seal_cpu[i] < -1.5f) {
+                ++sky_carve_pixels;
+                if (bwd_ptr[i] != 0u) {
+                    ++contradictions;
+                }
+            }
+        }
+        EXPECT_EQ(contradictions, 0);
+        EXPECT_GT(sky_carve_pixels, 0);
+    }
+
+    TEST(LidarFlatProfileTest, OrientedNormalsExportConfidenceAndRejectBackFacingOnly) {
+        // Planar wall at Z = 4.0m:
+        // - Left half: explicitly BACK-FACING oriented normals (0, 0, +1) -> must be back-face culled.
+        // - Center strip: explicitly FRONT-FACING oriented normals (0, 0, -1) -> must splat with high confidence.
+        // - Right half: UNORIENTED (0, 0, 0) normals -> per-surfel surfel_oriented_[i]==0 must prevent
+        //   false back-face culling (PCA normal flips toward camera and produces valid depth/normal/confidence).
+        std::vector<float> pts;
+        std::vector<float> nrms;
+        for (int iy = -20; iy <= 20; ++iy) {
+            for (int ix = -24; ix <= 24; ++ix) {
+                pts.push_back(static_cast<float>(ix) * 0.08f);
+                pts.push_back(static_cast<float>(iy) * 0.08f);
+                pts.push_back(4.0f);
+                if (ix < -8) {
+                    nrms.push_back(0.0f);
+                    nrms.push_back(0.0f);
+                    nrms.push_back(1.0f); // back-facing (away from camera at origin)
+                } else if (ix <= 8) {
+                    nrms.push_back(0.0f);
+                    nrms.push_back(0.0f);
+                    nrms.push_back(-1.0f); // front-facing
+                } else {
+                    nrms.push_back(0.0f);
+                    nrms.push_back(0.0f);
+                    nrms.push_back(0.0f); // unoriented
+                }
+            }
+        }
+        const size_t n = pts.size() / 3;
+        LidarPriorProjector proj;
+        ASSERT_TRUE(proj.initialize(Tensor::from_vector(pts, {n, 3}, Device::CUDA),
+                                    Tensor::from_vector(nrms, {n, 3}, Device::CUDA)));
+        auto cam = make_pinhole_camera(64, 64, 60.0f, 60.0f, 32.0f, 32.0f);
+        Tensor depth_out, normal_out, conf_out;
+        ASSERT_TRUE(proj.project(cam, 64, 64, depth_out, normal_out, nullptr, 0, 0, 0, 0, &conf_out));
+        cudaDeviceSynchronize();
+        ASSERT_TRUE(conf_out.is_valid());
+        const auto depth = depth_out.cpu().to_vector();
+        const auto conf = conf_out.cpu().to_vector();
+        const auto nrm = normal_out.cpu().to_vector();
+        // Left (back-facing oriented): culled (depth == 0, conf == 0).
+        const size_t left_i = 32 * 64 + 10;
+        EXPECT_EQ(depth[left_i], 0.0f);
+        EXPECT_EQ(conf[left_i], 0.0f);
+        // Center (front-facing oriented): valid depth ~ 4m, high confidence, normal (0, 0, -1).
+        const size_t mid_i = 32 * 64 + 32;
+        EXPECT_NEAR(depth[mid_i], 4.0f, 0.1f);
+        EXPECT_GT(conf[mid_i], 0.5f);
+        EXPECT_LE(conf[mid_i], 1.0f);
+        EXPECT_NEAR(nrm[2 * 64 * 64 + mid_i], -1.0f, 0.1f);
+        // Right (unoriented): NOT culled despite oriented_normals_ being globally true; normal faces camera.
+        const size_t right_i = 32 * 64 + 54;
+        EXPECT_NEAR(depth[right_i], 4.0f, 0.1f);
+        EXPECT_GT(conf[right_i], 0.5f);
+        EXPECT_NEAR(nrm[2 * 64 * 64 + right_i], -1.0f, 0.1f);
+    }
+
+    TEST(LidarFlatProfileTest, EquirectangularLidarSplatWrapsAcrossSeam) {
+        // Dense vertical patch straddling the equirectangular wrap seam at -Z (yaw = +/- pi).
+        std::vector<float> pts;
+        std::vector<float> nrms;
+        for (int iy = -10; iy <= 10; ++iy) {
+            for (int ix = -10; ix <= 10; ++ix) {
+                pts.push_back(static_cast<float>(ix) * 0.04f);
+                pts.push_back(static_cast<float>(iy) * 0.04f);
+                pts.push_back(-3.0f);
+                nrms.push_back(0.0f);
+                nrms.push_back(0.0f);
+                nrms.push_back(1.0f);
+            }
+        }
+        const size_t n = pts.size() / 3;
+        LidarPriorProjector proj;
+        ASSERT_TRUE(proj.initialize(Tensor::from_vector(pts, {n, 3}, Device::CUDA),
+                                    Tensor::from_vector(nrms, {n, 3}, Device::CUDA)));
+        Tensor R = Tensor::eye(3, Device::CPU);
+        Tensor T = Tensor::zeros({3}, Device::CPU);
+        Camera equirect(R, T, 0.0f, 0.0f, 0.0f, 0.0f, Tensor(), Tensor(),
+                        CameraModelType::EQUIRECTANGULAR, "eq.png", {}, {}, 128, 64, 0, 1);
+        (void)equirect.world_view_transform();
+        Tensor depth_out, normal_out;
+        ASSERT_TRUE(proj.project(equirect, 128, 64, depth_out, normal_out));
+        cudaDeviceSynchronize();
+        const auto d = depth_out.cpu().to_vector();
+        // Both sides of the seam (x = 0 and x = 127 at equator y = 32) must receive depth ~ 3.0m.
+        EXPECT_NEAR(d[32 * 128 + 0], 3.0f, 0.2f);
+        EXPECT_NEAR(d[32 * 128 + 127], 3.0f, 0.2f);
+    }
+
+    TEST(LidarFlatProfileTest, GeometryFrozenTracksFreezeAllButColors) {
+        param::OptimizationParameters opt;
+        EXPECT_FALSE(opt.geometry_frozen());
+        opt.freeze_all_but_colors();
+        EXPECT_TRUE(opt.geometry_frozen());
+    }
+
 } // namespace

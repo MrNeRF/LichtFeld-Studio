@@ -2351,10 +2351,15 @@ namespace {
                 note_opt("use_depth_loss", use_depth_loss_flag);
                 note_opt("depth_loss_weight", depth_loss_weight_val.has_value());
                 note_opt("depth_loss_mode", depth_loss_mode_val.has_value());
+                note_opt("depth_loss_mode_v2", depth_loss_mode_val.has_value());
+                note_opt("depth_auto_generate", no_depth_auto_generate_flag);
                 note_opt("use_normal_loss", use_normal_loss_flag);
+                note_opt("normal_auto_generate", no_normal_auto_generate_flag);
                 note_opt("normal_loss_weight", normal_loss_weight_val.has_value());
                 note_opt("normal_consistency_weight", normal_consistency_weight_val.has_value());
                 note_opt("normal_flatten_weight", normal_flatten_weight_val.has_value());
+                note_opt("normal_start_fraction", normal_start_fraction_val.has_value());
+                note_opt("normal_end_fraction", normal_end_fraction_val.has_value());
                 note_opt("ppisp_holdout_appearance", ppisp_holdout_appearance_val.has_value());
                 note_opt("normal_loss_space", normal_loss_space_val.has_value());
                 note_opt("training_profile", training_profile_val.has_value());
@@ -2377,6 +2382,8 @@ namespace {
                         }
                         if (std::string_view(key) == "bg_image_path")
                             cli_opt[key] = lfs::core::path_to_utf8(opt.bg_image_path);
+                        else if (std::string_view(key) == "depth_loss_mode_v2")
+                            cli_opt[key] = "";
                     }
                     if (!cli_opt.empty()) {
                         lfs::core::param::merge_explicit_json_overlay(

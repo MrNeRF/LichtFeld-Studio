@@ -2898,3 +2898,73 @@ TEST(RasterizerBackgroundImage, RejectsBackgroundOfAnotherSize) {
         release_ctx_arena(ok->second);
     }
 }
+
+TEST_F(GsplatRasterizerTest, NonMipGutDoesNotCullSubpixelGaussianWithOpacity) {
+    constexpr int width = 32;
+    constexpr int height = 32;
+    auto camera = make_camera(width, height);
+    auto model = make_visible_splat(1);
+    // Land dead-center on pixel (16, 16) at pixel coordinate (16.5, 16.5) with z = 3, fx = 500.
+    const float px_world = (16.5f - 16.0f) * 3.0f / 500.0f;
+    model->means_raw().copy_from(Tensor::from_vector({px_world, px_world, 0.0f}, {1, 3}, Device::CUDA));
+    // Sub-pixel scale: 500 * 8e-5 / 3 = 0.0133 px -> mip compensation ~ 6e-4, so
+    // opacity(0.5) * compensation (~3e-4) < 1/255 would falsely cull if applied when mip_filter=false.
+    model->scaling_raw().fill_(std::log(8.0e-5f));
+    model->opacity_raw().fill_(0.0f); // sigmoid(0) = 0.5
+    auto background = Tensor::zeros({3}, Device::CUDA);
+
+    auto result = gsplat_rasterize_forward(
+        camera, *model, background, 0, 0, 0, 0, 1.0f, /*mip_filter=*/false,
+        GsplatRenderMode::RGB, /*use_gut=*/true);
+    ASSERT_TRUE(result.has_value()) << result.error();
+    const auto alpha_cpu = result->first.alpha.cpu().to_vector();
+    release_ctx_arena(result->second);
+    EXPECT_NEAR(alpha_cpu[16 * width + 16], 0.5f, 0.05f);
+}
+
+TEST_F(GsplatRasterizerTest, GUTValueOnlyGeometryGradAndFastGSGradDepthValidation) {
+    constexpr int w = 32;
+    constexpr int h = 32;
+    auto camera = make_camera(w, h);
+    auto bg = Tensor::zeros({3}, Device::CUDA);
+
+    auto means = Tensor::from_vector({0.0f, 0.0f, 3.0f}, {1, 3}, Device::CUDA);
+    auto rotation = Tensor::from_vector({1.f, 0.f, 0.f, 0.f}, {1, 4}, Device::CUDA);
+    auto scales = Tensor::from_vector({std::log(0.4f), std::log(0.4f), std::log(0.1f)}, {1, 3}, Device::CUDA);
+    SplatData splat(0, means, Tensor::full({1, 1, 3}, 0.5f, Device::CUDA),
+                    Tensor::zeros({1, 0, 3}, Device::CUDA), scales, rotation,
+                    Tensor::full({1}, 1.0f, Device::CUDA), 1.f);
+
+    // 1. GUT RGB_D_N and RGB_ED with value_only_geometry_grad=true must keep zero opacity grad
+    // from depth/normal gradients while preserving non-zero mean/scale/rotation geometry grads.
+    for (const auto mode : {GsplatRenderMode::RGB_D_N, GsplatRenderMode::RGB_ED}) {
+        auto fwd = gsplat_rasterize_forward(camera, splat, bg, 0, 0, 0, 0, 1.f, false, mode, true);
+        ASSERT_TRUE(fwd.has_value()) << fwd.error();
+        auto gd = Tensor::full({h, w}, 0.05f, Device::CUDA);
+        auto gn = (mode == GsplatRenderMode::RGB_D_N) ? Tensor::full({3, h, w}, 0.02f, Device::CUDA) : Tensor{};
+        AdamConfig cfg;
+        cfg.initial_capacity = 1;
+        AdamOptimizer opt(splat, cfg);
+        opt.allocate_gradients(1);
+        opt.zero_grad(0);
+        gsplat_rasterize_backward(fwd->second, Tensor::zeros_like(fwd->first.image),
+                                  Tensor::zeros_like(fwd->first.alpha), splat, opt,
+                                  {}, {}, {}, gd, gn, 0.f, nullptr, /*value_only_geometry_grad=*/true);
+        EXPECT_FLOAT_EQ(opt.get_grad(ParamType::Opacity).cpu().to_vector()[0], 0.0f);
+        EXPECT_GT(opt.get_grad(ParamType::Means).abs().max().item<float>(), 1.0e-5f);
+    }
+
+    // 2. FastGS RGB-only forward must throw cleanly if backward supplies grad_depth.
+    auto fwd_rgb = fast_rasterize_forward(camera, splat, bg, 0, 0, 0, 0, false, {}, false, false, 1.0f, false);
+    ASSERT_TRUE(fwd_rgb.has_value());
+    auto gd = Tensor::full({h, w}, 0.05f, Device::CUDA);
+    AdamConfig cfg;
+    cfg.initial_capacity = 1;
+    AdamOptimizer opt(splat, cfg);
+    opt.allocate_gradients(1);
+    opt.zero_grad(0);
+    EXPECT_THROW(
+        fast_rasterize_backward(fwd_rgb->second, Tensor::zeros_like(fwd_rgb->first.image), splat, opt, {}, {},
+                                DensificationType::None, 1, {}, gd, {}, /*defer_optimizer_step=*/true),
+        std::runtime_error);
+}

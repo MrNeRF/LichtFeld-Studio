@@ -2763,6 +2763,69 @@ TEST(ArgumentParserTest, ResumeCliFlagsPopulateExplicitOverrides) {
     EXPECT_EQ(restored.optimization.max_cap, 42);
 }
 
+TEST(ArgumentParserTest, ResumeCliDepthAndNormalFlagsPopulateAndClearOverrides) {
+    const auto directory = make_test_path("lfs_arg_parser_resume_depth_normal");
+    const auto project = std::filesystem::path(directory) / "session.licht";
+    std::ofstream(project).put('\n');
+    const auto project_text = project.string();
+
+    // 1. Metric depth mode + auto-generate + normal window flags are captured into resume overrides.
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio",
+            "--resume",
+            project_text.c_str(),
+            "--depth-loss-mode",
+            "metric",
+            "--no-depth-auto-generate",
+            "--no-normal-auto-generate",
+            "--normal-start-fraction",
+            "0.10",
+            "--normal-end-fraction",
+            "0.60",
+        };
+        auto parsed = lfs::core::args::parse_args_and_params(
+            static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed.has_value()) << parsed.error();
+        EXPECT_TRUE((*parsed)->overrides.has_optimization_key("depth_loss_mode_v2"));
+        EXPECT_TRUE((*parsed)->overrides.has_optimization_key("depth_auto_generate"));
+        EXPECT_TRUE((*parsed)->overrides.has_optimization_key("normal_auto_generate"));
+        EXPECT_TRUE((*parsed)->overrides.has_optimization_key("normal_start_fraction"));
+        EXPECT_TRUE((*parsed)->overrides.has_optimization_key("normal_end_fraction"));
+
+        lfs::core::param::TrainingParameters restored;
+        restored.optimization.depth_loss_mode = "ssi";
+        restored.optimization.depth_auto_generate = true;
+        restored.optimization.normal_auto_generate = true;
+        apply_explicit_training_overrides(restored, (*parsed)->overrides);
+        EXPECT_EQ(restored.optimization.depth_loss_mode, "metric");
+        EXPECT_FALSE(restored.optimization.depth_auto_generate);
+        EXPECT_FALSE(restored.optimization.normal_auto_generate);
+        EXPECT_FLOAT_EQ(restored.optimization.normal_start_fraction, 0.10f);
+        EXPECT_FLOAT_EQ(restored.optimization.normal_end_fraction, 0.60f);
+    }
+
+    // 2. Switching back to a non-metric depth mode clears a previously saved metric overlay.
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio",
+            "--resume",
+            project_text.c_str(),
+            "--depth-loss-mode",
+            "ssi-depth",
+        };
+        auto parsed = lfs::core::args::parse_args_and_params(
+            static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed.has_value()) << parsed.error();
+        EXPECT_TRUE((*parsed)->overrides.has_optimization_key("depth_loss_mode_v2"));
+
+        lfs::core::param::TrainingParameters restored;
+        restored.optimization.depth_loss_mode = "metric";
+        apply_explicit_training_overrides(restored, (*parsed)->overrides);
+        EXPECT_EQ(restored.optimization.depth_loss_mode, "ssi-depth");
+    }
+}
+
 TEST(ArgumentParserTest, ResumeRejectsExplicitInitFile) {
     const auto directory = make_test_path("lfs_arg_parser_resume_init_conflict");
     const auto project = std::filesystem::path(directory) / "session.licht";

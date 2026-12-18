@@ -21,6 +21,7 @@ namespace lfs::training {
             float* __restrict__ pca_normals,          // [N, 3] in/out: refined unit normals
             float* __restrict__ planarity,            // [N] in/out in [0, 1]
             float* __restrict__ normal_weights,       // [N] out in [0, 1]
+            uint8_t* __restrict__ surfel_oriented,    // [N] out: 1 if stored normal was valid
             float* __restrict__ radii,                // [N] in/out
             const size_t n,
             const float radius_scale,
@@ -58,6 +59,9 @@ namespace lfs::training {
                     sz *= inv_s;
                     has_stored = true;
                 }
+            }
+            if (surfel_oriented != nullptr) {
+                surfel_oriented[i] = has_stored ? 1u : 0u;
             }
 
             if (isfinite(n2) && n2 > 0.0625f) {
@@ -147,6 +151,7 @@ namespace lfs::training {
             const float* __restrict__ positions,
             const float* __restrict__ normals,
             const float* __restrict__ normal_weights,
+            const uint8_t* __restrict__ surfel_oriented,
             const float* __restrict__ radii,
             const uint8_t* __restrict__ point_solid,
             const size_t num_points,
@@ -193,7 +198,8 @@ namespace lfs::training {
                 w2c[8] * nx_w + w2c[9] * ny_w + w2c[10] * nz_w);
             float p_dot_n = p_c.x * n_c.x + p_c.y * n_c.y + p_c.z * n_c.z;
             const bool orig_front_facing = (p_dot_n <= 0.0f);
-            if (!cam.oriented_normals && p_dot_n > 0.0f) {
+            const bool oriented = cam.oriented_normals && (surfel_oriented == nullptr || surfel_oriented[i] != 0u);
+            if (!oriented && p_dot_n > 0.0f) {
                 n_c = make_float3(-n_c.x, -n_c.y, -n_c.z);
                 p_dot_n = -p_dot_n;
             }
@@ -223,12 +229,23 @@ namespace lfs::training {
             const float proj_denom = (cam.model == static_cast<int>(::CameraModelType::PINHOLE))
                                          ? fmaxf(p_c.z, cam.min_depth)
                                          : dist_c;
-            const int r_px = min(cam.max_splat_px, max(1, static_cast<int>(ceilf(f_eff * r_world / proj_denom))));
+            const int r_py = min(cam.max_splat_px, max(1, static_cast<int>(ceilf(f_eff * r_world / proj_denom))));
+            const float cos_lat = cam.wrap_x ? equirect_cos_lat(p_c, dist_c) : 1.0f;
+            const int r_px = cam.wrap_x
+                                 ? equirect_x_radius(f_eff, r_world, proj_denom, cos_lat, cam.max_splat_px)
+                                 : r_py;
 
-            const int x0 = max(0, static_cast<int>(floorf(u)) - r_px);
-            const int x1 = min(cam.width - 1, static_cast<int>(ceilf(u)) + r_px);
-            const int y0 = max(0, static_cast<int>(floorf(v)) - r_px);
-            const int y1 = min(cam.height - 1, static_cast<int>(ceilf(v)) + r_px);
+            int x0 = static_cast<int>(floorf(u)) - r_px;
+            int x1 = static_cast<int>(ceilf(u)) + r_px;
+            if (!cam.wrap_x) {
+                x0 = max(0, x0);
+                x1 = min(cam.width - 1, x1);
+            } else if (x1 - x0 + 1 >= cam.width) {
+                x0 = 0;
+                x1 = cam.width - 1;
+            }
+            const int y0 = max(0, static_cast<int>(floorf(v)) - r_py);
+            const int y1 = min(cam.height - 1, static_cast<int>(ceilf(v)) + r_py);
             if (x0 > x1 || y0 > y1)
                 return;
 
@@ -239,7 +256,8 @@ namespace lfs::training {
 
             for (int py = y0; py <= y1; ++py) {
                 const size_t row_off = static_cast<size_t>(py) * static_cast<size_t>(cam.width);
-                for (int px = x0; px <= x1; ++px) {
+                for (int px_raw = x0; px_raw <= x1; ++px_raw) {
+                    const int px = cam.wrap_x ? wrap_col(px_raw, cam.width) : px_raw;
                     const size_t idx = row_off + static_cast<size_t>(px);
                     const float4 ray = ray_lut[idx];
                     if (ray.w < 0.5f)
@@ -267,7 +285,11 @@ namespace lfs::training {
                     if constexpr (!AccumPass) {
                         const uint32_t d_bits = __float_as_uint(d_val);
                         atomicMin(&zbuf_u32[idx], d_bits);
-                        if (zbuf_max_u32 != nullptr && (!cam.zbuf_max_front_only || orig_front_facing)) {
+                        const bool zbuf_front_ok =
+                            !cam.zbuf_max_front_only ||
+                            (surfel_oriented != nullptr && surfel_oriented[i] == 0u) ||
+                            orig_front_facing;
+                        if (zbuf_max_u32 != nullptr && zbuf_front_ok) {
                             atomicMax(&zbuf_max_u32[idx], d_bits);
                         }
                         if (zbuf_solid_u32 != nullptr && !is_porous_pt) {
@@ -305,10 +327,12 @@ namespace lfs::training {
             const float* __restrict__ accum_nrm,
             float* __restrict__ depth_out,
             float* __restrict__ normal_out,
+            float* __restrict__ normal_conf_out,
             const int width,
             const int height,
             const int erosion_px,
-            const float f_eff) {
+            const float f_eff,
+            const bool wrap_x) {
             const size_t num_pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
             const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (idx >= num_pixels)
@@ -323,15 +347,25 @@ namespace lfs::training {
                     const float z_here = __uint_as_float(z_bits);
                     const int px = static_cast<int>(idx % static_cast<size_t>(width));
                     const int py = static_cast<int>(idx / static_cast<size_t>(width));
-                    const auto is_empty = [&](const int nx, const int ny) -> bool {
-                        if (nx < 0 || nx >= width || ny < 0 || ny >= height)
+                    const auto is_empty = [&](int nx, const int ny) -> bool {
+                        if (ny < 0 || ny >= height)
                             return false;
+                        if (wrap_x) {
+                            nx = wrap_col(nx, width);
+                        } else if (nx < 0 || nx >= width) {
+                            return false;
+                        }
                         return zbuf_u32[static_cast<size_t>(ny) * static_cast<size_t>(width) +
                                         static_cast<size_t>(nx)] == kFltMaxBits;
                     };
-                    const auto is_jump = [&](const int nx, const int ny) -> bool {
-                        if (nx < 0 || nx >= width || ny < 0 || ny >= height)
+                    const auto is_jump = [&](int nx, const int ny) -> bool {
+                        if (ny < 0 || ny >= height)
                             return false;
+                        if (wrap_x) {
+                            nx = wrap_col(nx, width);
+                        } else if (nx < 0 || nx >= width) {
+                            return false;
+                        }
                         const uint32_t nb_bits =
                             zbuf_u32[static_cast<size_t>(ny) * static_cast<size_t>(width) + static_cast<size_t>(nx)];
                         if (nb_bits == kFltMaxBits)
@@ -377,6 +411,8 @@ namespace lfs::training {
                         normal_out[idx] = 0.0f;
                         normal_out[num_pixels + idx] = 0.0f;
                         normal_out[2 * num_pixels + idx] = 0.0f;
+                        if (normal_conf_out != nullptr)
+                            normal_conf_out[idx] = 0.0f;
                         return;
                     }
                 }
@@ -389,21 +425,28 @@ namespace lfs::training {
                     const float nz = accum_nrm[2 * num_pixels + idx];
                     const float n2 = nx * nx + ny * ny + nz * nz;
                     if (n2 > 1e-12f) {
-                        const float inv = rsqrtf(n2);
+                        const float norm_n = sqrtf(n2);
+                        const float inv = 1.0f / norm_n;
                         normal_out[idx] = nx * inv;
                         normal_out[num_pixels + idx] = ny * inv;
                         normal_out[2 * num_pixels + idx] = nz * inv;
+                        if (normal_conf_out != nullptr)
+                            normal_conf_out[idx] = fminf(norm_n / w, 1.0f);
                         return;
                     }
                 }
                 normal_out[idx] = 0.0f;
                 normal_out[num_pixels + idx] = 0.0f;
                 normal_out[2 * num_pixels + idx] = 0.0f;
+                if (normal_conf_out != nullptr)
+                    normal_conf_out[idx] = 0.0f;
             } else {
                 depth_out[idx] = 0.0f;
                 normal_out[idx] = 0.0f;
                 normal_out[num_pixels + idx] = 0.0f;
                 normal_out[2 * num_pixels + idx] = 0.0f;
+                if (normal_conf_out != nullptr)
+                    normal_conf_out[idx] = 0.0f;
             }
         }
 
@@ -768,7 +811,7 @@ namespace lfs::training {
             build_ray_lut_and_clear_zbuf_kernel<<<pixel_blocks, kThreads, 0, stream>>>(cp, ray_lut, zbuf_u32);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.zbuf_clear");
             surfel_splat_kernel<false><<<point_blocks, kThreads, 0, stream>>>(
-                positions, normals, nullptr, radii, point_solid, count, w2c, cp, ray_lut,
+                positions, normals, nullptr, nullptr, radii, point_solid, count, w2c, cp, ray_lut,
                 zbuf_u32, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.zbuf_splat");
             finalize_zbuf_depth_kernel<<<pixel_blocks, kThreads, 0, stream>>>(zbuf_u32, depth_out, num_pixels);
@@ -837,6 +880,7 @@ namespace lfs::training {
         core::cuda::estimate_knn_normals(positions_, normals_, &planarity_, &linearity, &major_axis);
 
         normal_weights_ = core::Tensor::empty({n}, core::Device::CUDA, core::DataType::Float32);
+        surfel_oriented_ = core::Tensor::empty({n}, core::Device::CUDA, core::DataType::UInt8);
         radii_ = core::Tensor::empty({n}, core::Device::CUDA, core::DataType::Float32);
         core::cuda::mean_knn_distances(positions_, radii_);
 
@@ -848,6 +892,7 @@ namespace lfs::training {
             normals_.ptr<float>(),
             planarity_.ptr<float>(),
             normal_weights_.ptr<float>(),
+            surfel_oriented_.ptr<uint8_t>(),
             radii_.ptr<float>(),
             n,
             config_.radius_scale,
@@ -964,7 +1009,10 @@ namespace lfs::training {
                                       core::Tensor& normal_out,
                                       cudaStream_t stream,
                                       const int tile_x_offset,
-                                      const int tile_y_offset) {
+                                      const int tile_y_offset,
+                                      const int full_width,
+                                      const int full_height,
+                                      core::Tensor* normal_confidence_out) {
         if (count_ == 0 || width <= 0 || height <= 0)
             return false;
         const float* w2c = cam.world_view_transform_ptr();
@@ -994,8 +1042,22 @@ namespace lfs::training {
         }
         normal_out.set_stream(stream);
 
+        float* normal_conf_ptr = nullptr;
+        if (normal_confidence_out != nullptr) {
+            if (!normal_confidence_out->is_valid() || normal_confidence_out->ndim() != 2 ||
+                normal_confidence_out->shape()[0] != static_cast<size_t>(height) ||
+                normal_confidence_out->shape()[1] != static_cast<size_t>(width)) {
+                *normal_confidence_out = core::Tensor::empty(
+                    {static_cast<size_t>(height), static_cast<size_t>(width)},
+                    core::Device::CUDA, core::DataType::Float32);
+            }
+            normal_confidence_out->set_stream(stream);
+            normal_conf_ptr = normal_confidence_out->ptr<float>();
+        }
+
         ProjectorCameraParams cp = build_camera_params(
-            cam, width, height, tile_x_offset, tile_y_offset, config_, oriented_normals_);
+            cam, width, height, tile_x_offset, tile_y_offset, config_, oriented_normals_,
+            full_width, full_height);
         cp.porous_max_radius = 0.018f;
 
         const int pixel_blocks = static_cast<int>((num_pixels + kThreads - 1) / kThreads);
@@ -1011,15 +1073,17 @@ namespace lfs::training {
 
         const uint8_t* point_solid_ptr =
             (point_solid_.is_valid() && point_solid_.numel() == count_) ? point_solid_.ptr<uint8_t>() : nullptr;
+        const uint8_t* surfel_oriented_ptr =
+            (surfel_oriented_.is_valid() && surfel_oriented_.numel() == count_) ? surfel_oriented_.ptr<uint8_t>() : nullptr;
         surfel_splat_kernel<false><<<point_blocks, kThreads, 0, stream>>>(
-            positions_.ptr<float>(), normals_.ptr<float>(), normal_weights_.ptr<float>(),
+            positions_.ptr<float>(), normals_.ptr<float>(), normal_weights_.ptr<float>(), surfel_oriented_ptr,
             radii_.ptr<float>(), point_solid_ptr, count_, w2c, cp, ray_ptr, zbuf_ptr, nullptr, nullptr,
             accum_w_.ptr<float>(), accum_depth_.ptr<float>(),
             accum_nrm_w_.ptr<float>(), accum_nrm_.ptr<float>());
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.zpass");
 
         surfel_splat_kernel<true><<<point_blocks, kThreads, 0, stream>>>(
-            positions_.ptr<float>(), normals_.ptr<float>(), normal_weights_.ptr<float>(),
+            positions_.ptr<float>(), normals_.ptr<float>(), normal_weights_.ptr<float>(), surfel_oriented_ptr,
             radii_.ptr<float>(), point_solid_ptr, count_, w2c, cp, ray_ptr, zbuf_ptr, nullptr, nullptr,
             accum_w_.ptr<float>(), accum_depth_.ptr<float>(),
             accum_nrm_w_.ptr<float>(), accum_nrm_.ptr<float>());
@@ -1029,8 +1093,8 @@ namespace lfs::training {
             zbuf_ptr,
             accum_w_.ptr<float>(), accum_depth_.ptr<float>(),
             accum_nrm_w_.ptr<float>(), accum_nrm_.ptr<float>(),
-            depth_out.ptr<float>(), normal_out.ptr<float>(), width, height, cp.erosion_px,
-            cp.f_eff);
+            depth_out.ptr<float>(), normal_out.ptr<float>(), normal_conf_ptr,
+            width, height, cp.erosion_px, cp.f_eff, cp.wrap_x);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.finalize");
 
         return true;
@@ -1047,7 +1111,9 @@ namespace lfs::training {
                                                  const float near_max_dist,
                                                  core::Tensor* max_depth_out,
                                                  const float radius_mult,
-                                                 core::Tensor* solid_depth_out) {
+                                                 core::Tensor* solid_depth_out,
+                                                 const int full_width,
+                                                 const int full_height) {
         if (count_ == 0 || width <= 0 || height <= 0)
             return false;
         const float* w2c = cam.world_view_transform_ptr();
@@ -1100,7 +1166,8 @@ namespace lfs::training {
         // free-space Z-buffering (porous_max_radius = 0 so sparse bicycles/bushes/doorways never
         // x-ray); optional near_max_radius is used ONLY by build_solid_field Pass 2 pass-through.
         ProjectorCameraParams cp = build_camera_params(
-            cam, width, height, tile_x_offset, tile_y_offset, config_, /*oriented_normals=*/false);
+            cam, width, height, tile_x_offset, tile_y_offset, config_, /*oriented_normals=*/false,
+            full_width, full_height);
         cp.min_view_cos = 0.05f;
         cp.radius_mult = radius_mult;
         cp.porous_max_radius = 0.0f;
@@ -1120,8 +1187,10 @@ namespace lfs::training {
 
         const uint8_t* point_solid_ptr =
             (point_solid_.is_valid() && point_solid_.numel() == count_) ? point_solid_.ptr<uint8_t>() : nullptr;
+        const uint8_t* surfel_oriented_ptr =
+            (surfel_oriented_.is_valid() && surfel_oriented_.numel() == count_) ? surfel_oriented_.ptr<uint8_t>() : nullptr;
         surfel_splat_kernel<false><<<point_blocks, kThreads, 0, stream>>>(
-            positions_.ptr<float>(), normals_.ptr<float>(), nullptr,
+            positions_.ptr<float>(), normals_.ptr<float>(), nullptr, surfel_oriented_ptr,
             radii_.ptr<float>(), point_solid_ptr, count_, w2c, cp, ray_ptr, zbuf_ptr, zbuf_max_ptr, zbuf_solid_ptr,
             nullptr, nullptr, nullptr, nullptr);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.sweep_zpass");
@@ -1141,7 +1210,9 @@ namespace lfs::training {
                                                         cudaStream_t stream,
                                                         const int tile_x_offset,
                                                         const int tile_y_offset,
-                                                        const core::Tensor& photo_chw) {
+                                                        const core::Tensor& photo_chw,
+                                                        const int full_width,
+                                                        const int full_height) {
         if (count_ == 0 || width <= 0 || height <= 0)
             return false;
         const float* w2c = cam.world_view_transform_ptr();
@@ -1167,7 +1238,8 @@ namespace lfs::training {
         LFS_CUDA_CHECK(cudaMemsetAsync(fg_cov_raw_.ptr<uint8_t>(), 0, num_pixels, stream));
 
         const ProjectorCameraParams cp = build_camera_params(
-            cam, width, height, tile_x_offset, tile_y_offset, config_, /*oriented_normals=*/false);
+            cam, width, height, tile_x_offset, tile_y_offset, config_, /*oriented_normals=*/false,
+            full_width, full_height);
         const int point_blocks = static_cast<int>((count_ + kThreads - 1) / kThreads);
         const int pixel_blocks = static_cast<int>((num_pixels + kThreads - 1) / kThreads);
 

@@ -14,6 +14,7 @@
 #include "core/tensor/internal/memory_pool.hpp"
 #include "io/nvcodec_image_loader.hpp"
 #include "training/dataset.hpp"
+#include "training/prior_window.hpp"
 
 #include <cuda_runtime.h>
 
@@ -389,3 +390,32 @@ INSTANTIATE_TEST_SUITE_P(
         return std::string(info.param.rgb ? "rgb16_" : "gray8_") + std::to_string(info.param.height) + "x" +
                std::to_string(info.param.width);
     });
+
+TEST(PriorOwnSize, FitPriorToWindowTileMatchesSliceOfFullFit) {
+    if (!has_cuda_device())
+        GTEST_SKIP() << "CUDA device required";
+    using lfs::training::fit_prior_to_window;
+    using lfs::training::RenderWindow;
+
+    const auto depth = depth_prior(23, 37);
+    const auto normal = normal_prior(23, 37);
+    constexpr int full_h = 46;
+    constexpr int full_w = 74;
+    const RenderWindow full{.full_width = full_w, .full_height = full_h, .x0 = 0, .y0 = 0, .width = full_w, .height = full_h};
+    const RenderWindow tile{.full_width = full_w, .full_height = full_h, .x0 = 19, .y0 = 11, .width = 29, .height = 21};
+
+    for (const bool own_size : {true, false}) {
+        SCOPED_TRACE(own_size);
+        const auto depth_full = fit_prior_to_window(depth, own_size, full_h, full_w, full, nullptr);
+        const auto depth_tile = fit_prior_to_window(depth, own_size, full_h, full_w, tile, nullptr);
+        const auto depth_expected =
+            depth_full.slice(0, tile.y0, tile.y0 + tile.height).slice(1, tile.x0, tile.x0 + tile.width).contiguous();
+        expect_same(host(depth_tile), host(depth_expected));
+
+        const auto normal_full = fit_prior_to_window(normal, own_size, full_h, full_w, full, nullptr);
+        const auto normal_tile = fit_prior_to_window(normal, own_size, full_h, full_w, tile, nullptr);
+        const auto normal_expected =
+            normal_full.slice(1, tile.y0, tile.y0 + tile.height).slice(2, tile.x0, tile.x0 + tile.width).contiguous();
+        expect_same(host(normal_tile), host(normal_expected));
+    }
+}

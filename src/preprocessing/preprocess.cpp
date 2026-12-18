@@ -869,7 +869,7 @@ namespace {
             }
             means = means.to(lfs::core::Device::CUDA);
 
-            const auto fingerprint = lfs::training::computeAnchorFingerprint(means, scene->cameras);
+            const auto fingerprint = lfs::training::computeAnchorFingerprint(means, scene->cameras, -1, 0);
 
             std::optional<indicators::ProgressBar> anchor_bar;
             lfs::training::DepthAnchorProgress progress;
@@ -928,21 +928,27 @@ namespace {
         return path_to_string(ec ? path : canonical);
     }
 
-    // Images whose camera is not a pinhole: a monocular estimator assumes one, so these are estimated on
-    // pinhole faces of the lens instead. A bare image folder has no cameras and maps to nothing.
-    std::unordered_map<std::string, LensSource> load_lens_sources(
-        const lfs::core::param::PreprocessParameters& params) {
+    struct CameraCalibrationSources {
         std::unordered_map<std::string, LensSource> lenses;
+        std::unordered_map<std::string, LensSource> pinholes;
+    };
+
+    // Images with calibrated dataset cameras: non-pinhole lenses are estimated on pinhole faces,
+    // while calibrated pinholes supply scaled intrinsics so DA3 depth_to_normal uses true focal lengths.
+    // A bare image folder has no cameras and maps to nothing.
+    CameraCalibrationSources load_lens_sources(
+        const lfs::core::param::PreprocessParameters& params) {
+        CameraCalibrationSources sources;
         try {
             auto loader = lfs::io::Loader::create();
             lfs::io::LoadOptions options;
             options.images_folder = params.images_folder;
             auto result = loader->load(params.dataset_path, options);
             if (!result)
-                return lenses;
+                return sources;
             const auto* scene = std::get_if<lfs::io::LoadedScene>(&result->data);
             if (!scene)
-                return lenses;
+                return sources;
             const auto root = fs::absolute(params.dataset_path).lexically_normal();
             const auto folder = (root / params.images_folder).lexically_normal();
             std::unordered_map<std::string, const lfs::core::Camera*> owners;
@@ -972,9 +978,15 @@ namespace {
                 if (!cam)
                     continue;
                 const auto model = cam->camera_model_type();
-                if (model == lfs::core::CameraModelType::PINHOLE || model == lfs::core::CameraModelType::ORTHO)
+                if (model == lfs::core::CameraModelType::ORTHO)
                     continue;
                 auto lens = lfs::preprocessing::make_lens_camera(*cam);
+                if (model == lfs::core::CameraModelType::PINHOLE) {
+                    if (lens.width > 0 && lens.height > 0 && lens.fx > 0.0f && lens.fy > 0.0f) {
+                        sources.pinholes.emplace(key, lens);
+                    }
+                    continue;
+                }
                 // A lens with no face to estimate on would end the whole batch; its image is estimated as it is.
                 try {
                     (void)lfs::preprocessing::plan_lens_faces(lens, 1);
@@ -982,12 +994,12 @@ namespace {
                     LOG_WARN("{}: {}; estimating the raw image", key, e.what());
                     continue;
                 }
-                lenses.emplace(key, lens);
+                sources.lenses.emplace(key, lens);
             }
         } catch (const std::exception& e) {
             LOG_WARN("Lens cameras unavailable ({}); estimating on the raw images", e.what());
         }
-        return lenses;
+        return sources;
     }
 
     lfs::preprocessing::LensCamera lens_at(const LensSource& lens, const int width, const int height) {
@@ -1111,18 +1123,39 @@ namespace {
         if (!progress)
             std::cout << "Weights: " << path_to_string(model_path) << "\n";
 
-        const auto run_inference = [&](const Image& image, int64_t num_tokens) {
-            return native_session.run(image, num_tokens);
+        const auto run_inference = [&](const Image& image, int64_t num_tokens,
+                                       const lfs::core::nn::models::Da3Intrinsics& intrinsics = {}) {
+            return native_session.run(image, num_tokens, intrinsics);
         };
 
-        const auto lenses = load_lens_sources(params);
+        const auto cal_sources = load_lens_sources(params);
+        const auto& lenses = cal_sources.lenses;
+        const auto& pinholes = cal_sources.pinholes;
         if (!lenses.empty())
             LOG_INFO("Depth/normal estimation: {} images with a non-pinhole lens are estimated on pinhole faces",
                      lenses.size());
+        if (!pinholes.empty())
+            LOG_INFO("Depth/normal estimation: using calibrated pinhole intrinsics for {} images",
+                     pinholes.size());
         const auto estimate = [&](const PreprocessJob& job, const LoadedImage& loaded) -> HeadMaps {
-            const auto lens = lenses.find(lens_key(job.image_path));
-            if (lens == lenses.end())
-                return run_inference(loaded.inference, params.num_tokens);
+            const auto key = lens_key(job.image_path);
+            const auto lens = lenses.find(key);
+            if (lens == lenses.end()) {
+                lfs::core::nn::models::Da3Intrinsics intrinsics{};
+                if (const auto pin = pinholes.find(key); pin != pinholes.end() &&
+                                                         loaded.original.width > 0 && loaded.original.height > 0 &&
+                                                         pin->second.width > 0 && pin->second.height > 0) {
+                    const double img_aspect =
+                        static_cast<double>(loaded.original.width) / static_cast<double>(loaded.original.height);
+                    const double cal_aspect =
+                        static_cast<double>(pin->second.width) / static_cast<double>(pin->second.height);
+                    if (std::abs(img_aspect - cal_aspect) <= 0.01 * cal_aspect) {
+                        const auto scaled = lens_at(pin->second, loaded.inference.width, loaded.inference.height);
+                        intrinsics = {scaled.fx, scaled.fy, scaled.cx, scaled.cy};
+                    }
+                }
+                return run_inference(loaded.inference, params.num_tokens, intrinsics);
+            }
             const Image& original = loaded.original;
             const double grid_scale =
                 std::min(1.0, static_cast<double>(kLensGridSide) / std::max(original.width, original.height));
@@ -1131,9 +1164,11 @@ namespace {
                 lens_at(lens->second, std::max(1, static_cast<int>(std::lround(original.width * grid_scale))),
                         std::max(1, static_cast<int>(std::lround(original.height * grid_scale)))),
                 round_to_patch_multiple(params.max_side),
-                [&](const std::vector<float>& face_rgb, const int size) {
-                    auto maps = run_inference(Image{.width = size, .height = size, .rgb_hwc = face_rgb},
-                                              params.num_tokens);
+                [&](const std::vector<float>& face_rgb, const lfs::preprocessing::LensFace& face) {
+                    const float half = 0.5f * static_cast<float>(face.size);
+                    const lfs::core::nn::models::Da3Intrinsics face_k{face.focal, face.focal, half, half};
+                    auto maps = run_inference(Image{.width = face.size, .height = face.size, .rgb_hwc = face_rgb},
+                                              params.num_tokens, face_k);
                     return lfs::preprocessing::LensFaceOutputs{
                         .points = std::move(maps.points.xyz_hwc),
                         .normals = std::move(maps.normals.xyz_hwc),
@@ -1291,9 +1326,16 @@ namespace lfs::preprocessing {
 
     std::optional<LensCamera> lookup_lens_source(const core::param::PreprocessParameters& params,
                                                  const fs::path& image_path) {
-        const auto lenses = load_lens_sources(params);
-        const auto it = lenses.find(lens_key(image_path));
-        return it == lenses.end() ? std::nullopt : std::optional{it->second};
+        const auto sources = load_lens_sources(params);
+        const auto it = sources.lenses.find(lens_key(image_path));
+        return it == sources.lenses.end() ? std::nullopt : std::optional{it->second};
+    }
+
+    std::optional<LensCamera> lookup_pinhole_source(const core::param::PreprocessParameters& params,
+                                                    const fs::path& image_path) {
+        const auto sources = load_lens_sources(params);
+        const auto it = sources.pinholes.find(lens_key(image_path));
+        return it == sources.pinholes.end() ? std::nullopt : std::optional{it->second};
     }
 
     std::span<const ModelDescriptor> model_catalog() { return kModelCatalog; }

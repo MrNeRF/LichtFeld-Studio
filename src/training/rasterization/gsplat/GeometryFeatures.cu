@@ -14,7 +14,7 @@ namespace gsplat_lfs {
             const float a = fmaxf(alpha[i], 1.e-10f);
             const float g = gd[i];
             gd[i] = g / a;
-            if (alpha[i] >= 1.e-10f)
+            if (ga != nullptr && alpha[i] >= 1.e-10f)
                 ga[i] -= g * depth[i] / (a * a);
         }
         __global__ void rays_kernel(float* rays, uint32_t w, uint32_t h, const float* K,

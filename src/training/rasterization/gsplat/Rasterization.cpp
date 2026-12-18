@@ -132,7 +132,7 @@ namespace gsplat_lfs {
         const float* densification_error_map,
         const float* edge_weight_map,
         float* edge_score_out,
-        cudaStream_t stream, TileRange tiles) {
+        cudaStream_t stream, TileRange tiles, bool value_only_geometry_grad) {
         gsplat_lfs::debug_validate_cuda_pointer(means, "means");
         gsplat_lfs::debug_validate_cuda_pointer(quats, "quats");
         gsplat_lfs::debug_validate_cuda_pointer(scales, "scales");
@@ -149,23 +149,23 @@ namespace gsplat_lfs {
             return;
         }
 
-#define __LAUNCH_KERNEL__(CDIM)                                      \
-    case CDIM:                                                       \
-        launch_rasterize_to_pixels_from_world_3dgs_bwd_kernel<CDIM>( \
-            means, quats, scales, colors, opacities,                 \
-            backgrounds, bg_images, masks, compensations, dilations, \
-            C, N, n_isects,                                          \
-            image_width, image_height, tile_size,                    \
-            viewmats0, viewmats1, Ks, camera_model,                  \
-            ut_params, rs_type,                                      \
-            radial_coeffs, tangential_coeffs, thin_prism_coeffs,     \
-            tile_offsets, flatten_ids,                               \
-            render_alphas, last_ids,                                 \
-            v_render_colors, v_render_alphas,                        \
-            v_means, v_quats, v_scales, v_colors, v_opacities,       \
-            densification_weight, densification_error,               \
-            densification_error_map,                                 \
-            edge_weight_map, edge_score_out, stream, tiles);         \
+#define __LAUNCH_KERNEL__(CDIM)                                                        \
+    case CDIM:                                                                         \
+        launch_rasterize_to_pixels_from_world_3dgs_bwd_kernel<CDIM>(                   \
+            means, quats, scales, colors, opacities,                                   \
+            backgrounds, bg_images, masks, compensations, dilations,                   \
+            C, N, n_isects,                                                            \
+            image_width, image_height, tile_size,                                      \
+            viewmats0, viewmats1, Ks, camera_model,                                    \
+            ut_params, rs_type,                                                        \
+            radial_coeffs, tangential_coeffs, thin_prism_coeffs,                       \
+            tile_offsets, flatten_ids,                                                 \
+            render_alphas, last_ids,                                                   \
+            v_render_colors, v_render_alphas,                                          \
+            v_means, v_quats, v_scales, v_colors, v_opacities,                         \
+            densification_weight, densification_error,                                 \
+            densification_error_map,                                                   \
+            edge_weight_map, edge_score_out, stream, tiles, value_only_geometry_grad); \
         break;
 
         switch (channels) {
@@ -393,7 +393,8 @@ namespace gsplat_lfs {
         cudaStream_t stream,
         const std::vector<TileBatch>& batches, int32_t* tiles_per_gauss,
         const float* sh_value_bounds,
-        const ShGradientTarget& sh_grads) {
+        const ShGradientTarget& sh_grads,
+        bool value_only_geometry_grad) {
         // Determine output channels
         uint32_t channels = 3;
         if (render_mode == 1 || render_mode == 2) {
@@ -435,7 +436,7 @@ namespace gsplat_lfs {
                 v_means, v_quats, v_scales, v_colors, v_opacities,
                 densification_weight, densification_error, densification_error_map,
                 edge_weight_map, edge_score_out,
-                stream, tiles);
+                stream, tiles, value_only_geometry_grad);
         };
         if (batches.empty()) {
             render_backward({});

@@ -224,6 +224,10 @@ namespace lfs::core {
             return !canonical_training_profile_name(profile).empty();
         }
 
+        [[nodiscard]] inline constexpr bool is_metric_depth_mode(const std::string_view mode) noexcept {
+            return mode == "metric";
+        }
+
         [[nodiscard]] inline std::filesystem::path default_dataset_output_path(
             const std::filesystem::path& dataset_path) {
             auto base_path = dataset_path;
@@ -499,6 +503,11 @@ namespace lfs::core {
             // as loaded (no refinement, pruning, reset or decay), and the appearance model warms up over the first third
             // of the run and fits its grid over the last third. Call once the iteration count is final.
             void freeze_all_but_colors();
+            [[nodiscard]] bool geometry_frozen() const noexcept {
+                return means_lr <= 0.0f && means_lr_end <= 0.0f &&
+                       scaling_lr <= 0.0f && scaling_lr_end <= 0.0f &&
+                       rotation_lr <= 0.0f && opacity_lr <= 0.0f;
+            }
             [[nodiscard]] int resolved_total_iterations() const;
             [[nodiscard]] float color_variance_weight_at(int iteration) const;
             [[nodiscard]] bool normal_supervision_active(int iter) const;

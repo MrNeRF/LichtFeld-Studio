@@ -16,7 +16,7 @@ namespace lfs::training::kernels {
         constexpr int kThreadsPerBlock = 256;
         constexpr size_t kMaxBlocks = 1024;
 
-        constexpr int kStatCount = 3;
+        constexpr int kStatCount = 4;
         constexpr int kLossStatCount = 1;
 
         [[nodiscard]] size_t normal_loss_block_count(const size_t num_pixels) {
@@ -26,18 +26,20 @@ namespace lfs::training::kernels {
         struct PixelSample {
             bool active;
             float alpha;
+            float conf2_alpha;
             float cos;
             float3 target_hat;
             float3 render_hat;
             float render_norm;
         };
 
-        template <bool Weighted>
+        template <bool Weighted, bool HasConfidence>
         __device__ __forceinline__ PixelSample load_pixel(
             const float* __restrict__ rendered_normal,
             const float* __restrict__ rendered_alpha,
             const float* __restrict__ target_normal,
             const float* __restrict__ pixel_weight,
+            const float* __restrict__ confidence,
             const size_t idx,
             const size_t num_pixels) {
             PixelSample s = {};
@@ -56,13 +58,21 @@ namespace lfs::training::kernels {
                 return s;
             }
 
-            float effective_alpha = a;
+            float aw = a;
             if constexpr (Weighted) {
                 const float w = pixel_weight[idx];
                 if (!isfinite(w) || w <= 0.0f) {
                     return s;
                 }
-                effective_alpha *= w;
+                aw *= w;
+            }
+            float conf = 1.0f;
+            if constexpr (HasConfidence) {
+                const float c = confidence[idx];
+                if (!isfinite(c) || c <= 0.0f) {
+                    return s;
+                }
+                conf = c;
             }
 
             const float t_norm = sqrtf(tx * tx + ty * ty + tz * tz);
@@ -81,7 +91,8 @@ namespace lfs::training::kernels {
             s.cos = s.render_hat.x * s.target_hat.x +
                     s.render_hat.y * s.target_hat.y +
                     s.render_hat.z * s.target_hat.z;
-            s.alpha = effective_alpha;
+            s.alpha = aw * conf;
+            s.conf2_alpha = aw * conf * conf;
             s.render_norm = n_norm;
             s.active = true;
             return s;
@@ -122,12 +133,13 @@ namespace lfs::training::kernels {
             }
         }
 
-        template <bool Weighted>
+        template <bool Weighted, bool HasConfidence>
         __global__ void normal_loss_stats_kernel(
             const float* __restrict__ rendered_normal,
             const float* __restrict__ rendered_alpha,
             const float* __restrict__ target_normal,
             const float* __restrict__ pixel_weight,
+            const float* __restrict__ confidence,
             double* __restrict__ block_partials,
             const size_t num_pixels,
             const int num_blocks) {
@@ -136,14 +148,15 @@ namespace lfs::training::kernels {
             for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
                  idx < num_pixels;
                  idx += static_cast<size_t>(blockDim.x) * gridDim.x) {
-                const PixelSample s = load_pixel<Weighted>(
-                    rendered_normal, rendered_alpha, target_normal, pixel_weight, idx, num_pixels);
+                const PixelSample s = load_pixel<Weighted, HasConfidence>(
+                    rendered_normal, rendered_alpha, target_normal, pixel_weight, confidence, idx, num_pixels);
                 if (!s.active) {
                     continue;
                 }
                 sums[0] += s.alpha;
                 sums[1] += 1.0;
                 sums[2] += static_cast<double>(s.alpha) * s.cos;
+                sums[3] += s.conf2_alpha;
             }
             reduce_and_store(sums, block_partials, num_blocks);
         }
@@ -162,22 +175,26 @@ namespace lfs::training::kernels {
 
             const double sum_alpha = sums[0];
             const double count = sums[1];
+            const double c_eff = (sum_alpha > 0.0) ? fmin(sums[3] / sum_alpha, 1.0) : 0.0;
+            const double n_eff = (c_eff > 1.0e-12) ? (sum_alpha / c_eff) : 0.0;
             const bool valid = count >= kNormalLossMinValidCount &&
-                               sum_alpha >= kNormalLossMinValidWeight;
+                               n_eff >= kNormalLossMinValidWeight &&
+                               sum_alpha > 0.0;
 
             finals[slots::kValid] = valid ? 1.0f : 0.0f;
             finals[slots::kSumAlpha] = static_cast<float>(sum_alpha);
             finals[slots::kCount] = static_cast<float>(count);
             finals[slots::kMeanCos] = sum_alpha > 0.0 ? static_cast<float>(sums[2] / sum_alpha) : 0.0f;
-            finals[slots::kInvNorm] = valid ? static_cast<float>(weight / fmax(sum_alpha, 1.0)) : 0.0f;
+            finals[slots::kInvNorm] = valid ? static_cast<float>(weight / fmax(n_eff, 1.0)) : 0.0f;
         }
 
-        template <bool Weighted>
+        template <bool Weighted, bool HasConfidence>
         __global__ void normal_loss_grad_kernel(
             const float* __restrict__ rendered_normal,
             const float* __restrict__ rendered_alpha,
             const float* __restrict__ target_normal,
             const float* __restrict__ pixel_weight,
+            const float* __restrict__ confidence,
             float* __restrict__ grad_normal,
             const float* __restrict__ finals,
             double* __restrict__ block_partials,
@@ -190,8 +207,8 @@ namespace lfs::training::kernels {
             for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
                  idx < num_pixels;
                  idx += static_cast<size_t>(blockDim.x) * gridDim.x) {
-                const PixelSample s = load_pixel<Weighted>(
-                    rendered_normal, rendered_alpha, target_normal, pixel_weight, idx, num_pixels);
+                const PixelSample s = load_pixel<Weighted, HasConfidence>(
+                    rendered_normal, rendered_alpha, target_normal, pixel_weight, confidence, idx, num_pixels);
                 if (!s.active || inv_norm == 0.0f) {
                     grad_normal[idx] = 0.0f;
                     grad_normal[num_pixels + idx] = 0.0f;
@@ -232,7 +249,7 @@ namespace lfs::training::kernels {
     }
 
     namespace {
-        template <bool Weighted>
+        template <bool Weighted, bool HasConfidence>
         void launch_normal_loss_impl(
             const float* rendered_normal,
             const float* rendered_alpha,
@@ -244,17 +261,19 @@ namespace lfs::training::kernels {
             const int height,
             const float weight,
             const float* pixel_weight,
+            const float* confidence,
             const cudaStream_t stream) {
             const size_t num_pixels = static_cast<size_t>(width) * height;
             const int num_blocks = static_cast<int>(normal_loss_block_count(num_pixels));
             float* finals = partial_sums;
             double* block_partials = reinterpret_cast<double*>(partial_sums + slots::kSlotCount);
 
-            normal_loss_stats_kernel<Weighted><<<num_blocks, kThreadsPerBlock, 0, stream>>>(
+            normal_loss_stats_kernel<Weighted, HasConfidence><<<num_blocks, kThreadsPerBlock, 0, stream>>>(
                 rendered_normal,
                 rendered_alpha,
                 target_normal,
                 pixel_weight,
+                confidence,
                 block_partials,
                 num_pixels,
                 num_blocks);
@@ -265,11 +284,12 @@ namespace lfs::training::kernels {
                 num_blocks,
                 weight);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.normal_loss.finalize_stats");
-            normal_loss_grad_kernel<Weighted><<<num_blocks, kThreadsPerBlock, 0, stream>>>(
+            normal_loss_grad_kernel<Weighted, HasConfidence><<<num_blocks, kThreadsPerBlock, 0, stream>>>(
                 rendered_normal,
                 rendered_alpha,
                 target_normal,
                 pixel_weight,
+                confidence,
                 grad_normal,
                 finals,
                 block_partials,
@@ -296,34 +316,25 @@ namespace lfs::training::kernels {
         const int height,
         const float weight,
         cudaStream_t stream,
-        const float* pixel_weight) {
+        const float* pixel_weight,
+        const float* confidence) {
         stream = resolve_stream(stream);
-        if (pixel_weight) {
-            launch_normal_loss_impl<true>(
-                rendered_normal,
-                rendered_alpha,
-                target_normal,
-                grad_normal,
-                loss_out,
-                partial_sums,
-                width,
-                height,
-                weight,
-                pixel_weight,
-                stream);
+        if (pixel_weight && confidence) {
+            launch_normal_loss_impl<true, true>(
+                rendered_normal, rendered_alpha, target_normal, grad_normal, loss_out,
+                partial_sums, width, height, weight, pixel_weight, confidence, stream);
+        } else if (pixel_weight) {
+            launch_normal_loss_impl<true, false>(
+                rendered_normal, rendered_alpha, target_normal, grad_normal, loss_out,
+                partial_sums, width, height, weight, pixel_weight, nullptr, stream);
+        } else if (confidence) {
+            launch_normal_loss_impl<false, true>(
+                rendered_normal, rendered_alpha, target_normal, grad_normal, loss_out,
+                partial_sums, width, height, weight, nullptr, confidence, stream);
         } else {
-            launch_normal_loss_impl<false>(
-                rendered_normal,
-                rendered_alpha,
-                target_normal,
-                grad_normal,
-                loss_out,
-                partial_sums,
-                width,
-                height,
-                weight,
-                nullptr,
-                stream);
+            launch_normal_loss_impl<false, false>(
+                rendered_normal, rendered_alpha, target_normal, grad_normal, loss_out,
+                partial_sums, width, height, weight, nullptr, nullptr, stream);
         }
     }
 

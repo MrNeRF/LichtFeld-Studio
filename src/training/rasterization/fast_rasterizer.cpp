@@ -872,6 +872,9 @@ namespace lfs::training {
         core::Tensor grad_depth_2d;
         const float* grad_depth_ptr = nullptr;
         if (grad_depth.is_valid() && grad_depth.numel() > 0) {
+            if (!ctx.depth.is_valid() || ctx.depth.numel() == 0) {
+                throw std::runtime_error("grad_depth requires forward render_depth=true");
+            }
             grad_depth_2d = grad_depth;
             if (grad_depth_2d.ndim() == 3 && grad_depth_2d.shape()[0] == 1) {
                 grad_depth_2d = grad_depth_2d.squeeze(0);
@@ -1048,6 +1051,7 @@ namespace lfs::training {
             }
             depth_coherence.weight = fused_extra_gradients.depth_coherence_reg_weight;
             depth_coherence.lidar_depth_map = fused_extra_gradients.lidar_depth_map;
+            depth_coherence.lidar_los_block_mask = fused_extra_gradients.lidar_los_block_mask;
             depth_coherence.lidar_los_weight = fused_extra_gradients.lidar_los_weight;
             depth_coherence.lidar_solid_depth_map = fused_extra_gradients.lidar_solid_depth_map;
             depth_coherence.lidar_solid_weight = fused_extra_gradients.lidar_solid_weight;

@@ -6,6 +6,7 @@
 
 #include "helper_math.h"
 #include "lfs/training/splat_dilation.hpp"
+#include <cstdint>
 
 #define DEF inline constexpr
 
@@ -52,6 +53,7 @@ namespace fast_lfs::rasterization {
         // the LiDAR projector writes radial Euclidean distance), each sampled depth is converted
         // back to camera z-depth via `z = r / sqrt(1 + ((x+0.5-cx)/fx)^2 + ((y+0.5-cy)/fy)^2)`.
         const float* lidar_depth_map = nullptr;
+        const std::uint8_t* lidar_los_block_mask = nullptr;
         float lidar_los_weight = 0.0f;
         const float* lidar_solid_depth_map = nullptr;
         float lidar_solid_weight = 0.0f;

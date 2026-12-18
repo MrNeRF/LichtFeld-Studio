@@ -230,7 +230,7 @@ namespace lfs::training {
             const float ld = __ldg(lidar_depth + idx);
             if (isfinite(ld) && ld > 0.0f) {
                 fused_depth[idx] = ld;
-                fused_weight[idx] = bw;
+                fused_weight[idx] = 1.0f;
                 return;
             }
 
@@ -271,7 +271,7 @@ namespace lfs::training {
             const float inv_taper = far_taper_m > 0.0f ? (d_m / far_taper_m) : 0.0f;
             const float taper = 1.0f / (1.0f + inv_taper * inv_taper);
             fused_depth[idx] = d_m;
-            fused_weight[idx] = bw * mono_weight_scale * taper;
+            fused_weight[idx] = mono_weight_scale * taper;
         }
 
         __global__ void fuse_lidar_mono_normals_kernel(
@@ -279,6 +279,7 @@ namespace lfs::training {
             const float* __restrict__ mono_normal,
             const float* __restrict__ mono_depth,
             const float* __restrict__ base_weight,
+            const float* __restrict__ lidar_normal_conf,
             float* __restrict__ fused_normal,
             float* __restrict__ fused_weight,
             const int w,
@@ -313,10 +314,15 @@ namespace lfs::training {
             const bool lidar_ok = isfinite(lx) && isfinite(ly) && isfinite(lz) &&
                                   (lx * lx + ly * ly + lz * lz >= min_prior_norm * min_prior_norm);
             if (lidar_ok) {
+                float lconf = 1.0f;
+                if (lidar_normal_conf != nullptr) {
+                    const float c = __ldg(lidar_normal_conf + idx);
+                    lconf = (isfinite(c) && c > 0.0f) ? fminf(c, 1.0f) : 0.0f;
+                }
                 fused_normal[idx] = lx;
                 fused_normal[n_pix + idx] = ly;
                 fused_normal[2 * n_pix + idx] = lz;
-                fused_weight[idx] = bw;
+                fused_weight[idx] = lconf;
                 return;
             }
 
@@ -357,7 +363,7 @@ namespace lfs::training {
             fused_normal[idx] = mx * inv_mn;
             fused_normal[n_pix + idx] = my * inv_mn;
             fused_normal[2 * n_pix + idx] = mz * inv_mn;
-            fused_weight[idx] = bw * mono_weight_scale;
+            fused_weight[idx] = mono_weight_scale;
         }
 
         __global__ void refine_sky_bwd_mask_with_mono_depth_kernel(
@@ -571,7 +577,8 @@ namespace lfs::training {
         core::Tensor& fused_normal_out,
         core::Tensor& fused_weight_out,
         const LidarMonoNormalFusionConfig& cfg,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        const float* lidar_normal_conf) {
         if (!lidar_normal.is_valid() || !mono_normal.is_valid() ||
             lidar_normal.ndim() != 3 || mono_normal.ndim() != 3 ||
             lidar_normal.shape() != mono_normal.shape() ||
@@ -609,6 +616,7 @@ namespace lfs::training {
             mono_normal.ptr<float>(),
             mono_depth_ptr,
             base_weight,
+            lidar_normal_conf,
             fused_normal_out.ptr<float>(),
             fused_weight_out.ptr<float>(),
             w, h,

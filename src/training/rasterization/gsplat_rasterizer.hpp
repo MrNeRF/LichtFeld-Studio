@@ -158,7 +158,8 @@ namespace lfs::training {
         const lfs::core::Tensor& grad_depth = {},
         const lfs::core::Tensor& grad_normal = {},
         float flatten_weight = 0.f,
-        TemporalRasterTensors* temporal_gradient_scratch = nullptr);
+        TemporalRasterTensors* temporal_gradient_scratch = nullptr,
+        bool value_only_geometry_grad = false);
 
     // Release per-thread renderer caches before the owning CUDA stream is torn down.
     bool release_gsplat_rasterizer_thread_local_caches() noexcept;

@@ -282,7 +282,8 @@ namespace gsplat_lfs {
         const float* densification_error_map, // [H, W] or nullptr
         const float* edge_weight_map,         // [H, W] or nullptr
         float* edge_score_out,                // [N] or nullptr
-        cudaStream_t stream = nullptr, TileRange tiles = {});
+        cudaStream_t stream = nullptr, TileRange tiles = {},
+        bool value_only_geometry_grad = false);
 
     //=========================================================================
     // High-level API: Fully fused rasterization with SH evaluation
@@ -422,6 +423,7 @@ namespace gsplat_lfs {
         cudaStream_t stream = nullptr,
         const std::vector<TileBatch>& batches = {}, int32_t* tiles_per_gauss = nullptr,
         const float* sh_value_bounds = nullptr,
-        const ShGradientTarget& sh_grads = {});
+        const ShGradientTarget& sh_grads = {},
+        bool value_only_geometry_grad = false);
 
 } // namespace gsplat_lfs

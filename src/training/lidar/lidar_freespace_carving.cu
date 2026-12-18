@@ -191,8 +191,7 @@ namespace lfs::training {
                                 const SolidPhiResult tip_phi = eval_solid_phi(
                                     fine_table, fine_payload_idx, fine_surfel_pos, fine_surfel_nrm, fine_solid,
                                     fine_mask, inv_fine_voxel, fine_voxel_size, lx, ly, lz);
-                                if (tip_phi.valid &&
-                                    (tip_phi.on_corner || fabsf(tip_phi.phi) <= fmaxf(0.03f, 0.60f * fine_voxel_size))) {
+                                if (tip_phi.on_corner || tip_phi.within(fmaxf(0.03f, 0.60f * fine_voxel_size))) {
                                     continue;
                                 }
                             }
@@ -238,7 +237,7 @@ namespace lfs::training {
                 const SolidPhiResult c_phi = eval_solid_phi(
                     fine_table, fine_payload_idx, fine_surfel_pos, fine_surfel_nrm, fine_solid,
                     fine_mask, inv_fine_voxel, fine_voxel_size, px_w, py_w, pz_w);
-                if (c_phi.valid && fabsf(c_phi.phi) <= fmaxf(0.015f, 0.30f * fine_voxel_size)) {
+                if (c_phi.on_corner || c_phi.within(fmaxf(0.015f, 0.30f * fine_voxel_size))) {
                     return;
                 }
             }
@@ -615,7 +614,7 @@ namespace lfs::training {
                                         const SolidPhiResult pr = eval_solid_phi(
                                             fine_table, fine_payload_idx, fine_surfel_pos, fine_surfel_nrm,
                                             fine_solid, fine_mask, inv_fine_voxel, fine_voxel_size, lx, ly, lz);
-                                        ok = pr.valid && (pr.on_corner || fabsf(pr.phi) <= solid_tol);
+                                        ok = pr.on_corner || pr.within(solid_tol);
                                     }
                                     if (!ok)
                                         return false;

@@ -2157,3 +2157,37 @@ TEST(UndistortTest, PlanResolveCameraViewsAndDisplayLabels) {
     EXPECT_EQ(camera_view_display_label(pano_plan[0].suffix), "+X");
     EXPECT_EQ(camera_view_display_label(pano_plan[5].suffix), "-Z");
 }
+
+TEST(UndistortTest, NeutralNormalMapStaysZeroThroughUndistortAndDistort) {
+    const auto params = make_expanding_undistort_params();
+    // Neutral 8-bit grey (128/255 -> 1/255 in [-1, 1]) has tiny non-zero norm and must
+    // never be promoted to a unit vector during undistort or distort resampling.
+    const auto neutral = Tensor::full(
+        {3u, static_cast<size_t>(params.src_height), static_cast<size_t>(params.src_width)},
+        1.0f / 255.0f, Device::CUDA);
+    const auto undist_neutral = undistort_normal_area(neutral, params, nullptr);
+    ASSERT_EQ(undist_neutral.shape()[0], 3u);
+    EXPECT_EQ(undist_neutral.abs().max().item<float>(), 0.0f);
+
+    const auto neutral_dst = Tensor::full(
+        {3u, static_cast<size_t>(params.dst_height), static_cast<size_t>(params.dst_width)},
+        1.0f / 255.0f, Device::CUDA);
+    const auto redist_neutral = distort_normal_to_source_area(neutral_dst, params, nullptr);
+    ASSERT_EQ(redist_neutral.shape()[0], 3u);
+    EXPECT_EQ(redist_neutral.abs().max().item<float>(), 0.0f);
+
+    // Valid unit normals must survive undistort and distort with unit length at image center.
+    const size_t src_px = static_cast<size_t>(params.src_height) * params.src_width;
+    std::vector<float> unit_vals(3 * src_px, 0.0f);
+    std::fill(unit_vals.begin() + 2 * src_px, unit_vals.end(), -1.0f);
+    const auto valid_src = Tensor::from_vector(
+        unit_vals, {3u, static_cast<size_t>(params.src_height), static_cast<size_t>(params.src_width)}, Device::CUDA);
+    const auto undist_valid = undistort_normal_area(valid_src, params, nullptr);
+    const auto redist_valid = distort_normal_to_source_area(undist_valid, params, nullptr).cpu().to_vector();
+    const size_t cy = static_cast<size_t>(params.src_height / 2);
+    const size_t cx = static_cast<size_t>(params.src_width / 2);
+    const size_t cidx = cy * params.src_width + cx;
+    EXPECT_NEAR(redist_valid[cidx], 0.0f, 1e-4f);
+    EXPECT_NEAR(redist_valid[src_px + cidx], 0.0f, 1e-4f);
+    EXPECT_NEAR(redist_valid[2 * src_px + cidx], -1.0f, 1e-4f);
+}

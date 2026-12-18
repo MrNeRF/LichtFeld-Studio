@@ -882,3 +882,69 @@ TEST(NormalAutoGenerateIntegration, MixedImagesAndExtraFolderKeepDistinctNormalM
 
     fs::remove_all(root);
 }
+
+TEST(PriorAutoGenerateIntegration, MetricModeSkipsDepthAutoGenerateUnlessLidarActive) {
+    const auto root = fs::temp_directory_path() / "lfs_metric_depth_auto_generate";
+    fs::remove_all(root);
+    write_file(root / "images/a.jpg");
+
+    {
+        auto cam = make_camera("a.jpg", root / "images/a.jpg");
+        std::vector<std::shared_ptr<lfs::core::Camera>> cameras{cam};
+        lfs::core::param::TrainingParameters params;
+        params.dataset.data_path = root;
+        params.optimization.use_depth_loss = true;
+        params.optimization.depth_loss_weight = 0.5f;
+        params.optimization.depth_auto_generate = true;
+        params.optimization.depth_loss_mode = "metric";
+        params.optimization.use_lidar_priors = false;
+
+        EXPECT_FALSE(lfs::training::training_depth_auto_generate_enabled(params.optimization));
+
+        bool called = false;
+        const auto outcome = lfs::training::ensure_training_prior_maps(
+            params, cameras,
+            [&](std::span<const lfs::training::PriorMapJob>,
+                const lfs::training::PriorMapProgress&) -> std::expected<void, lfs::Error> {
+                called = true;
+                return {};
+            });
+        EXPECT_FALSE(called);
+        EXPECT_FALSE(outcome.attempted);
+        EXPECT_FALSE(cam->has_depth());
+    }
+
+    {
+        auto cam = make_camera("a.jpg", root / "images/a.jpg");
+        std::vector<std::shared_ptr<lfs::core::Camera>> cameras{cam};
+        lfs::core::param::TrainingParameters params;
+        params.dataset.data_path = root;
+        params.optimization.use_depth_loss = true;
+        params.optimization.depth_loss_weight = 0.5f;
+        params.optimization.depth_auto_generate = true;
+        params.optimization.depth_loss_mode = "metric";
+        params.optimization.use_lidar_priors = true;
+
+        EXPECT_TRUE(lfs::training::training_depth_auto_generate_enabled(params.optimization));
+
+        std::vector<lfs::training::PriorMapJob> seen;
+        const auto outcome = lfs::training::ensure_training_prior_maps(
+            params, cameras,
+            [&](const std::span<const lfs::training::PriorMapJob> jobs,
+                const lfs::training::PriorMapProgress&) -> std::expected<void, lfs::Error> {
+                for (const auto& job : jobs) {
+                    seen.push_back(job);
+                    if (!job.depth_output_path.empty())
+                        write_file(job.depth_output_path, "depth");
+                }
+                return {};
+            });
+        ASSERT_FALSE(outcome.failed);
+        EXPECT_TRUE(outcome.generated);
+        ASSERT_EQ(seen.size(), 1u);
+        EXPECT_EQ(seen[0].depth_output_path, root / "depth/a.png");
+        EXPECT_TRUE(cam->has_depth());
+    }
+
+    fs::remove_all(root);
+}

@@ -17,11 +17,12 @@ namespace lfs::training::kernels {
         constexpr int kThreadsPerBlock = 256;
         constexpr size_t kMaxBlocks = 1024;
 
-        constexpr int kStatCount = 3;
+        constexpr int kStatCount = 4;
         constexpr int kLossStatCount = 1;
 
         constexpr float kMinExpectedDepth = 1.0e-6f;
-        constexpr float kMinCrossNormSq = 1.0e-24f;
+        constexpr float kMinCrossNormSq = 1.0e-36f;
+        constexpr float kMinCrossSinSq = 1.0e-6f;
 
         [[nodiscard]] size_t consistency_block_count(const size_t num_pixels) {
             return std::min((num_pixels + kThreadsPerBlock - 1) / kThreadsPerBlock, kMaxBlocks);
@@ -94,9 +95,22 @@ namespace lfs::training::kernels {
             float neighbor_alpha[4];
         };
 
+        template <bool Weighted>
+        __device__ __forceinline__ bool weight_active_at(
+            const float* __restrict__ pixel_weight,
+            const size_t idx) {
+            if constexpr (Weighted) {
+                const float w = pixel_weight[idx];
+                return isfinite(w) && w > 0.0f;
+            }
+            return true;
+        }
+
+        template <bool Weighted>
         __device__ DepthNormalSample load_depth_normal_sample(
             const float* __restrict__ depth_accum,
             const float* __restrict__ alpha_map,
+            const float* __restrict__ pixel_weight,
             const Intrinsics k,
             const int x,
             const int y,
@@ -109,6 +123,9 @@ namespace lfs::training::kernels {
                 return s;
             }
             const size_t idx = static_cast<size_t>(y) * width + x;
+            if (!weight_active_at<Weighted>(pixel_weight, idx)) {
+                return s;
+            }
 
             float e_c, a_c;
             if (!expected_depth_at(depth_accum, alpha_map, idx, e_c, a_c)) {
@@ -120,6 +137,9 @@ namespace lfs::training::kernels {
                                             idx + width, idx - width};
             const float jump_limit = kNormalConsistencyMaxRelDepthJump * e_c;
             for (int i = 0; i < 4; ++i) {
+                if (!weight_active_at<Weighted>(pixel_weight, neighbor_idx[i])) {
+                    return s;
+                }
                 if (!expected_depth_at(depth_accum, alpha_map, neighbor_idx[i],
                                        s.neighbor_e[i], s.neighbor_alpha[i])) {
                     return s;
@@ -147,7 +167,10 @@ namespace lfs::training::kernels {
                 tx.z * ty.x - tx.x * ty.z,
                 tx.x * ty.y - tx.y * ty.x);
             const float nraw_norm_sq = n_raw.x * n_raw.x + n_raw.y * n_raw.y + n_raw.z * n_raw.z;
-            if (!isfinite(nraw_norm_sq) || nraw_norm_sq < kMinCrossNormSq) {
+            const float tx_norm_sq = tx.x * tx.x + tx.y * tx.y + tx.z * tx.z;
+            const float ty_norm_sq = ty.x * ty.x + ty.y * ty.y + ty.z * ty.z;
+            if (!isfinite(nraw_norm_sq) || nraw_norm_sq < kMinCrossNormSq ||
+                nraw_norm_sq < kMinCrossSinSq * tx_norm_sq * ty_norm_sq) {
                 return s;
             }
 
@@ -183,10 +206,12 @@ namespace lfs::training::kernels {
             float neighbor_alpha[4];
         };
 
+        template <bool Weighted>
         __device__ ConsistencySample load_sample(
             const float* __restrict__ rendered_normal,
             const float* __restrict__ depth_accum,
             const float* __restrict__ alpha_map,
+            const float* __restrict__ pixel_weight,
             const Intrinsics k,
             const int x,
             const int y,
@@ -194,8 +219,8 @@ namespace lfs::training::kernels {
             const int height,
             const size_t num_pixels) {
             ConsistencySample s = {};
-            const DepthNormalSample d = load_depth_normal_sample(
-                depth_accum, alpha_map, k, x, y, width, height, num_pixels);
+            const DepthNormalSample d = load_depth_normal_sample<Weighted>(
+                depth_accum, alpha_map, pixel_weight, k, x, y, width, height, num_pixels);
             if (!d.active) {
                 return s;
             }
@@ -336,8 +361,8 @@ namespace lfs::training::kernels {
                  idx += static_cast<size_t>(blockDim.x) * gridDim.x) {
                 const int x = static_cast<int>(idx % width);
                 const int y = static_cast<int>(idx / width);
-                const ConsistencySample s = load_sample(
-                    rendered_normal, depth_accum, alpha_map, k, x, y, width, height, num_pixels);
+                const ConsistencySample s = load_sample<Weighted>(
+                    rendered_normal, depth_accum, alpha_map, pixel_weight, k, x, y, width, height, num_pixels);
                 if (!s.active) {
                     continue;
                 }
@@ -348,6 +373,7 @@ namespace lfs::training::kernels {
                 sums[0] += aw;
                 sums[1] += 1.0;
                 sums[2] += static_cast<double>(aw) * s.cos;
+                sums[3] += aw;
             }
             reduce_and_store(sums, block_partials, num_blocks);
         }
@@ -401,8 +427,8 @@ namespace lfs::training::kernels {
                  idx += static_cast<size_t>(blockDim.x) * gridDim.x) {
                 const int x = static_cast<int>(idx % width);
                 const int y = static_cast<int>(idx / width);
-                const ConsistencySample s = load_sample(
-                    rendered_normal, depth_accum, alpha_map, k, x, y, width, height, num_pixels);
+                const ConsistencySample s = load_sample<Weighted>(
+                    rendered_normal, depth_accum, alpha_map, pixel_weight, k, x, y, width, height, num_pixels);
                 if (!s.active || inv_norm == 0.0f) {
                     continue;
                 }
@@ -447,12 +473,13 @@ namespace lfs::training::kernels {
             return true;
         }
 
-        template <bool Weighted>
+        template <bool Weighted, bool HasConfidence>
         __global__ void prior_depth_stats_kernel(
             const float* __restrict__ prior_normal,
             const float* __restrict__ depth_accum,
             const float* __restrict__ alpha_map,
             const float* __restrict__ pixel_weight,
+            const float* __restrict__ confidence,
             double* __restrict__ block_partials,
             const Intrinsics k,
             const int width,
@@ -466,8 +493,8 @@ namespace lfs::training::kernels {
                  idx += static_cast<size_t>(blockDim.x) * gridDim.x) {
                 const int x = static_cast<int>(idx % width);
                 const int y = static_cast<int>(idx / width);
-                const DepthNormalSample s = load_depth_normal_sample(
-                    depth_accum, alpha_map, k, x, y, width, height, num_pixels);
+                const DepthNormalSample s = load_depth_normal_sample<Weighted>(
+                    depth_accum, alpha_map, pixel_weight, k, x, y, width, height, num_pixels);
                 float3 prior_hat;
                 if (!s.active || !prior_normal_at(prior_normal, idx, num_pixels, prior_hat)) {
                     continue;
@@ -476,10 +503,21 @@ namespace lfs::training::kernels {
                 if (aw == 0.0f) {
                     continue;
                 }
+                float conf = 1.0f;
+                if constexpr (HasConfidence) {
+                    const float c = confidence[idx];
+                    if (!isfinite(c) || c <= 0.0f) {
+                        continue;
+                    }
+                    conf = c;
+                }
+                const float wa = aw * conf;
+                const float conf2_a = aw * conf * conf;
                 const float cos = s.nd.x * prior_hat.x + s.nd.y * prior_hat.y + s.nd.z * prior_hat.z;
-                sums[0] += aw;
+                sums[0] += wa;
                 sums[1] += 1.0;
-                sums[2] += static_cast<double>(aw) * cos;
+                sums[2] += static_cast<double>(wa) * cos;
+                sums[3] += conf2_a;
             }
             reduce_and_store(sums, block_partials, num_blocks);
         }
@@ -498,22 +536,26 @@ namespace lfs::training::kernels {
 
             const double sum_alpha = sums[0];
             const double count = sums[1];
+            const double c_eff = (sum_alpha > 0.0) ? fmin(sums[3] / sum_alpha, 1.0) : 0.0;
+            const double n_eff = (c_eff > 1.0e-12) ? (sum_alpha / c_eff) : 0.0;
             const bool valid = count >= kNormalConsistencyMinValidCount &&
-                               sum_alpha >= kNormalConsistencyMinValidWeight;
+                               n_eff >= kNormalConsistencyMinValidWeight &&
+                               sum_alpha > 0.0;
 
             finals[slots::kValid] = valid ? 1.0f : 0.0f;
             finals[slots::kSumAlpha] = static_cast<float>(sum_alpha);
             finals[slots::kCount] = static_cast<float>(count);
             finals[slots::kMeanCos] = sum_alpha > 0.0 ? static_cast<float>(sums[2] / sum_alpha) : 0.0f;
-            finals[slots::kInvNorm] = valid ? static_cast<float>(weight / fmax(sum_alpha, 1.0)) : 0.0f;
+            finals[slots::kInvNorm] = valid ? static_cast<float>(weight / fmax(n_eff, 1.0)) : 0.0f;
         }
 
-        template <bool Weighted>
+        template <bool Weighted, bool HasConfidence>
         __global__ void prior_depth_grad_kernel(
             const float* __restrict__ prior_normal,
             const float* __restrict__ depth_accum,
             const float* __restrict__ alpha_map,
             const float* __restrict__ pixel_weight,
+            const float* __restrict__ confidence,
             float* __restrict__ grad_depth_accum,
             float* __restrict__ grad_alpha,
             const float* __restrict__ finals,
@@ -532,8 +574,8 @@ namespace lfs::training::kernels {
                  idx += static_cast<size_t>(blockDim.x) * gridDim.x) {
                 const int x = static_cast<int>(idx % width);
                 const int y = static_cast<int>(idx / width);
-                const DepthNormalSample s = load_depth_normal_sample(
-                    depth_accum, alpha_map, k, x, y, width, height, num_pixels);
+                const DepthNormalSample s = load_depth_normal_sample<Weighted>(
+                    depth_accum, alpha_map, pixel_weight, k, x, y, width, height, num_pixels);
                 float3 prior_hat;
                 const bool active = s.active && prior_normal_at(prior_normal, idx, num_pixels, prior_hat);
                 float cos = 0.0f;
@@ -547,9 +589,18 @@ namespace lfs::training::kernels {
                 if (aw == 0.0f) {
                     continue;
                 }
+                float conf = 1.0f;
+                if constexpr (HasConfidence) {
+                    const float c = confidence[idx];
+                    if (!isfinite(c) || c <= 0.0f) {
+                        continue;
+                    }
+                    conf = c;
+                }
+                const float wa = aw * conf;
 
-                sums[0] += static_cast<double>(aw) * (1.0 - cos);
-                const float g_w = inv_norm * aw;
+                sums[0] += static_cast<double>(wa) * (1.0 - cos);
+                const float g_w = inv_norm * wa;
                 accumulate_depth_normal_backward(
                     s, prior_hat, cos, g_w, k, x, y, width, grad_depth_accum, grad_alpha);
             }
@@ -644,7 +695,7 @@ namespace lfs::training::kernels {
             LFS_CUDA_LAUNCH_CHECK(stream, "training.normal_consistency.finalize_loss");
         }
 
-        template <bool Weighted>
+        template <bool Weighted, bool HasConfidence>
         void launch_normal_prior_depth_loss_impl(
             const float* prior_normal,
             const float* rendered_depth_accum,
@@ -661,6 +712,7 @@ namespace lfs::training::kernels {
             const float cy,
             const float weight,
             const float* pixel_weight,
+            const float* confidence,
             const cudaStream_t stream,
             const float* camera_rays, bool wrap_horizontal) {
             const size_t num_pixels = static_cast<size_t>(width) * height;
@@ -669,11 +721,12 @@ namespace lfs::training::kernels {
             double* block_partials = reinterpret_cast<double*>(partial_sums + slots::kSlotCount);
             const Intrinsics k{fx, fy, cx, cy, camera_rays, width, wrap_horizontal};
 
-            prior_depth_stats_kernel<Weighted><<<num_blocks, kThreadsPerBlock, 0, stream>>>(
+            prior_depth_stats_kernel<Weighted, HasConfidence><<<num_blocks, kThreadsPerBlock, 0, stream>>>(
                 prior_normal,
                 rendered_depth_accum,
                 rendered_alpha,
                 pixel_weight,
+                confidence,
                 block_partials,
                 k,
                 width,
@@ -686,11 +739,12 @@ namespace lfs::training::kernels {
                 num_blocks,
                 weight);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.normal_prior_depth.finalize_stats");
-            prior_depth_grad_kernel<Weighted><<<num_blocks, kThreadsPerBlock, 0, stream>>>(
+            prior_depth_grad_kernel<Weighted, HasConfidence><<<num_blocks, kThreadsPerBlock, 0, stream>>>(
                 prior_normal,
                 rendered_depth_accum,
                 rendered_alpha,
                 pixel_weight,
+                confidence,
                 grad_depth_accum,
                 grad_alpha,
                 finals,
@@ -759,18 +813,29 @@ namespace lfs::training::kernels {
         const float weight,
         cudaStream_t stream,
         const float* pixel_weight,
-        const float* camera_rays, bool wrap_horizontal) {
+        const float* camera_rays, bool wrap_horizontal,
+        const float* confidence) {
         stream = resolve_stream(stream);
-        if (pixel_weight) {
-            launch_normal_prior_depth_loss_impl<true>(
+        if (pixel_weight && confidence) {
+            launch_normal_prior_depth_loss_impl<true, true>(
                 prior_normal, rendered_depth_accum, rendered_alpha,
                 grad_depth_accum, grad_alpha, loss_out, partial_sums,
-                width, height, fx, fy, cx, cy, weight, pixel_weight, stream, camera_rays, wrap_horizontal);
+                width, height, fx, fy, cx, cy, weight, pixel_weight, confidence, stream, camera_rays, wrap_horizontal);
+        } else if (pixel_weight) {
+            launch_normal_prior_depth_loss_impl<true, false>(
+                prior_normal, rendered_depth_accum, rendered_alpha,
+                grad_depth_accum, grad_alpha, loss_out, partial_sums,
+                width, height, fx, fy, cx, cy, weight, pixel_weight, nullptr, stream, camera_rays, wrap_horizontal);
+        } else if (confidence) {
+            launch_normal_prior_depth_loss_impl<false, true>(
+                prior_normal, rendered_depth_accum, rendered_alpha,
+                grad_depth_accum, grad_alpha, loss_out, partial_sums,
+                width, height, fx, fy, cx, cy, weight, nullptr, confidence, stream, camera_rays, wrap_horizontal);
         } else {
-            launch_normal_prior_depth_loss_impl<false>(
+            launch_normal_prior_depth_loss_impl<false, false>(
                 prior_normal, rendered_depth_accum, rendered_alpha,
                 grad_depth_accum, grad_alpha, loss_out, partial_sums,
-                width, height, fx, fy, cx, cy, weight, nullptr, stream, camera_rays, wrap_horizontal);
+                width, height, fx, fy, cx, cy, weight, nullptr, nullptr, stream, camera_rays, wrap_horizontal);
         }
     }
 

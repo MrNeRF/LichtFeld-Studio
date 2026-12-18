@@ -174,10 +174,27 @@ namespace lfs::training::lidar_detail {
                     return true;
             }
         }
-        for (int32_t dz = -1; dz <= 1; ++dz) {
-            for (int32_t dy = -1; dy <= 1; ++dy) {
-                for (int32_t dx = -1; dx <= 1; ++dx) {
+        const float r = sqrtf(fmaxf(r2, 0.0f));
+        const int32_t cr = min(max(static_cast<int32_t>(ceilf(r * inv_voxel)), 1), 2);
+        const float voxel = 1.0f / inv_voxel;
+        for (int32_t dz = -cr; dz <= cr; ++dz) {
+            const float cmin_z = static_cast<float>(iz + dz) * voxel;
+            const float dbox_z = pz < cmin_z ? (cmin_z - pz) : (pz > cmin_z + voxel ? (pz - (cmin_z + voxel)) : 0.0f);
+            const float dbox_z2 = dbox_z * dbox_z;
+            if (dbox_z2 > r2)
+                continue;
+            for (int32_t dy = -cr; dy <= cr; ++dy) {
+                const float cmin_y = static_cast<float>(iy + dy) * voxel;
+                const float dbox_y = py < cmin_y ? (cmin_y - py) : (py > cmin_y + voxel ? (py - (cmin_y + voxel)) : 0.0f);
+                const float dbox_yz2 = dbox_z2 + dbox_y * dbox_y;
+                if (dbox_yz2 > r2)
+                    continue;
+                for (int32_t dx = -cr; dx <= cr; ++dx) {
                     if (dx == 0 && dy == 0 && dz == 0)
+                        continue;
+                    const float cmin_x = static_cast<float>(ix + dx) * voxel;
+                    const float dbox_x = px < cmin_x ? (cmin_x - px) : (px > cmin_x + voxel ? (px - (cmin_x + voxel)) : 0.0f);
+                    if (dbox_yz2 + dbox_x * dbox_x > r2)
                         continue;
                     const int64_t slot = voxel_hash_lookup_slot(
                         table, mask, pack_voxel_key(ix + dx, iy + dy, iz + dz));
@@ -397,6 +414,10 @@ namespace lfs::training::lidar_detail {
         float best_dist2 = 1e30f;
         bool valid = false;
         bool on_corner = false;
+
+        __device__ __forceinline__ bool within(const float tol) const {
+            return valid && best_dist2 <= tol * tol;
+        }
     };
 
     // Analytic signed distance phi(x) over the 3x3x3 SOLID fine voxel neighborhood:
@@ -670,6 +691,7 @@ namespace lfs::training::lidar_detail {
         bool use_radial_depth = false;
         bool oriented_normals = false;
         bool zbuf_max_front_only = false;
+        bool wrap_x = false;
         float min_depth = 0.30f;
         float max_depth = 60.0f;
         float min_view_cos = 0.15f;
@@ -688,7 +710,9 @@ namespace lfs::training::lidar_detail {
                                                      const int tile_x_offset,
                                                      const int tile_y_offset,
                                                      const LidarPriorProjectorConfig& config,
-                                                     const bool oriented_normals) {
+                                                     const bool oriented_normals,
+                                                     const int full_width = 0,
+                                                     const int full_height = 0) {
         ProjectorCameraParams cp{};
         const bool undistorted = cam.is_undistort_prepared();
         const auto cam_model = undistorted
@@ -697,12 +721,19 @@ namespace lfs::training::lidar_detail {
         cp.model = static_cast<int>(cam_model);
         cp.width = width;
         cp.height = height;
+        const int eff_full_w = full_width > 0 ? full_width : width;
+        const int eff_full_h = full_height > 0 ? full_height : height;
+        assert((tile_x_offset == 0 && tile_y_offset == 0) || (full_width > 0 && full_height > 0));
+        assert(tile_x_offset >= 0 && tile_y_offset >= 0 &&
+               tile_x_offset + width <= eff_full_w && tile_y_offset + height <= eff_full_h);
+        assert(cam_model != ::CameraModelType::EQUIRECTANGULAR ||
+               (tile_x_offset == 0 && tile_y_offset == 0 && width == eff_full_w && height == eff_full_h));
         const auto [fx, fy, cx, cy] = cam.get_intrinsics();
-        const float sx = (tile_x_offset == 0 && cam.image_width() > 0)
-                             ? static_cast<float>(width) / static_cast<float>(cam.image_width())
+        const float sx = cam.image_width() > 0
+                             ? static_cast<float>(eff_full_w) / static_cast<float>(cam.image_width())
                              : 1.0f;
-        const float sy = (tile_y_offset == 0 && cam.image_height() > 0)
-                             ? static_cast<float>(height) / static_cast<float>(cam.image_height())
+        const float sy = cam.image_height() > 0
+                             ? static_cast<float>(eff_full_h) / static_cast<float>(cam.image_height())
                              : 1.0f;
         cp.fx = fx * sx;
         cp.fy = fy * sy;
@@ -731,11 +762,14 @@ namespace lfs::training::lidar_detail {
         }
         // Match depth_loss.cu + depth_prior_ray_grid convention:
         // - Non-pinhole native cameras render radial distance ||p_cam||.
-        // - Multi-view undistorted pinhole faces (is_view) have depth_prior_ray_grid convert z -> radial distance.
+        // - Undistorted split views and single-view undistorted non-pinhole lenses (keeps_ray_distance)
+        //   have depth_prior_ray_grid convert z -> radial distance.
         // - Plain pinhole cameras render planar z_cam.
-        const bool is_subview = undistorted && core::is_view(cam.undistort_params());
-        cp.use_radial_depth = (cam_model != ::CameraModelType::PINHOLE) || is_subview;
+        const bool radial_undistorted = undistorted && core::keeps_ray_distance(cam.undistort_params());
+        cp.use_radial_depth = (cam_model != ::CameraModelType::PINHOLE) || radial_undistorted;
         cp.oriented_normals = oriented_normals;
+        cp.wrap_x = (cam_model == ::CameraModelType::EQUIRECTANGULAR &&
+                     tile_x_offset == 0 && width == eff_full_w);
         cp.min_depth = config.min_depth;
         cp.max_depth = config.max_depth;
         cp.min_view_cos = config.min_view_cos;
@@ -746,6 +780,21 @@ namespace lfs::training::lidar_detail {
         cp.max_splat_px = LidarPriorProjector::scaled_max_splat_px(config.max_splat_px, f_eff);
         cp.erosion_px = LidarPriorProjector::scaled_erosion_px(f_eff);
         return cp;
+    }
+
+    __device__ __forceinline__ float equirect_cos_lat(const float3 p_c, const float dist_c) {
+        return fmaxf(sqrtf(p_c.x * p_c.x + p_c.z * p_c.z) / fmaxf(dist_c, 1e-6f), 0.25f);
+    }
+
+    __device__ __forceinline__ int equirect_x_radius(
+        const float f_eff, const float r_world, const float proj_denom,
+        const float cos_lat, const int max_r) {
+        return min(4 * max_r, max(1, static_cast<int>(ceilf(f_eff * r_world / (proj_denom * cos_lat)))));
+    }
+
+    __device__ __forceinline__ int wrap_col(const int px, const int width) {
+        const int m = px % width;
+        return m < 0 ? m + width : m;
     }
 
     __device__ __forceinline__ float4 compute_unit_camera_ray(

@@ -28,7 +28,34 @@
 namespace lfs::training {
     namespace {
 
-        constexpr int kSchemaVersion = 3;
+        constexpr int kSchemaVersion = 4;
+
+        [[nodiscard]] std::pair<int, int> effective_depth_dimensions(
+            const lfs::core::Camera& cam,
+            const int resize_factor,
+            const int max_width) {
+            if (cam.is_undistort_prepared()) {
+                const auto grid = lfs::core::compute_undistort_grid(
+                    cam.undistort_params(), resize_factor, max_width);
+                return {grid.width, grid.height};
+            }
+            int w = cam.camera_width();
+            int h = cam.camera_height();
+            if (resize_factor > 0) {
+                w /= resize_factor;
+                h /= resize_factor;
+            }
+            if (max_width > 0 && (w > max_width || h > max_width)) {
+                if (w > h) {
+                    h = (h * max_width) / std::max(w, 1);
+                    w = max_width;
+                } else {
+                    w = (w * max_width) / std::max(h, 1);
+                    h = max_width;
+                }
+            }
+            return {w, h};
+        }
 
         void hash_bytes(std::uint64_t& hash, const void* data, const std::size_t size) {
             const auto* bytes = static_cast<const unsigned char*>(data);
@@ -110,13 +137,13 @@ namespace lfs::training {
 
     kernels::DepthCameraProjection depth_camera_projection(const lfs::core::Camera& cam) {
         if (cam.is_undistort_prepared())
-            return {.pinhole_ray_distance = is_view(cam.undistort_params())};
+            return {.pinhole_ray_distance = lfs::core::keeps_ray_distance(cam.undistort_params())};
         return photograph_projection(cam);
     }
 
     std::optional<kernels::DepthRayGrid> depth_prior_ray_grid(
         const lfs::core::Camera& cam, const int tile_x, const int tile_y) {
-        if (!cam.is_undistort_prepared() || !is_view(cam.undistort_params()))
+        if (!cam.is_undistort_prepared() || !lfs::core::keeps_ray_distance(cam.undistort_params()))
             return std::nullopt;
         const auto [fx, fy, cx, cy] = cam.get_intrinsics();
         return kernels::DepthRayGrid{fx, fy, cx - tile_x, cy - tile_y};
@@ -292,44 +319,66 @@ namespace lfs::training {
             const float sx = static_cast<float>(prior_w) / static_cast<float>(cam->camera_width());
             const float sy = static_cast<float>(prior_h) / static_cast<float>(cam->camera_height());
 
-            // The camera's own SfM observations are the points it sees. Projecting the whole cloud also
-            // pairs points hidden behind the visible surface with that surface's prior value, which biased
-            // every fit toward larger depths.
+            // Prefer the camera's own SfM observations (guaranteed visible). If a camera has fewer
+            // than kDepthAnchorMinSamples observed samples (0 < n < 256), supplement with a
+            // visibility-filtered projection of the full cloud instead of dropping supervision.
             const auto& observations = cam->sfm_observations();
-            lfs::core::Tensor observed_points;
+            const cudaStream_t stream = prior.stream();
+            const auto proj = depth_camera_projection(*cam);
+            const auto collect_from = [&](const lfs::core::Tensor& pts, const size_t count,
+                                          const kernels::DepthAnchorCollectOptions opts) {
+                pts.sync_to_stream(stream);
+                return lfs::training::kernels::collect_depth_anchor_samples(
+                    pts.ptr<float>(),
+                    count,
+                    cam->world_view_transform_ptr(),
+                    cam->focal_x() * sx,
+                    cam->focal_y() * sy,
+                    cam->center_x() * sx,
+                    cam->center_y() * sy,
+                    prior.ptr<float>(),
+                    prior_w,
+                    prior_h,
+                    0.01f,
+                    aabb_lo,
+                    aabb_hi,
+                    stream,
+                    proj,
+                    opts);
+            };
+
+            std::vector<float2> samples;
             if (!observations.empty()) {
                 std::vector<float> xyz;
                 xyz.reserve(observations.size() * 3);
                 for (const auto& observation : observations) {
                     xyz.insert(xyz.end(), {observation.x, observation.y, observation.z});
                 }
-                observed_points = lfs::core::Tensor::from_vector(
+                const auto observed_points = lfs::core::Tensor::from_vector(
                     xyz, lfs::core::TensorShape({observations.size(), std::size_t{3}}), lfs::core::Device::CUDA);
+                samples = collect_from(
+                    observed_points, observations.size(),
+                    {.visibility = false, .min_samples = 1});
             }
-            const bool use_observations = observed_points.is_valid();
-
-            // The prior's lazy ops materialize on their own stream; the collect
-            // kernel reads raw pointers, so settle the device first (startup only).
-            prior.ptr<float>();
-            cudaDeviceSynchronize();
-
-            auto samples = lfs::training::kernels::collect_depth_anchor_samples(
-                use_observations ? observed_points.ptr<float>() : means.ptr<float>(),
-                use_observations ? observations.size() : num_points,
-                cam->world_view_transform_ptr(),
-                cam->focal_x() * sx,
-                cam->focal_y() * sy,
-                cam->center_x() * sx,
-                cam->center_y() * sy,
-                prior.ptr<float>(),
-                prior_w,
-                prior_h,
-                0.01f,
-                aabb_lo,
-                aabb_hi, nullptr, depth_camera_projection(*cam));
+            if (samples.size() < static_cast<size_t>(kernels::kDepthAnchorMinSamples)) {
+                auto cloud_samples = collect_from(
+                    means, num_points,
+                    {.visibility = true, .min_samples = 1});
+                samples.insert(samples.end(), cloud_samples.begin(), cloud_samples.end());
+                // Deduplicate points present in both camera observations and the full cloud so
+                // overlapping samples cannot double-count toward kDepthAnchorMinSamples.
+                std::sort(samples.begin(), samples.end(), [](const float2& a, const float2& b) {
+                    return a.x != b.x ? (a.x < b.x) : (a.y < b.y);
+                });
+                samples.erase(
+                    std::unique(samples.begin(), samples.end(), [](const float2& a, const float2& b) {
+                        return std::abs(a.x - b.x) < 1.0e-4f && std::abs(a.y - b.y) < 1.0e-4f;
+                    }),
+                    samples.end());
+            }
             cam->release_depth_cache();
 
-            if (samples.empty()) {
+            if (samples.size() < static_cast<size_t>(kernels::kDepthAnchorMinSamples)) {
                 continue;
             }
             {
@@ -366,6 +415,8 @@ namespace lfs::training {
     DepthAnchorFingerprint computeAnchorFingerprint(
         std::uint64_t hash,
         const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+        const int resize_factor,
+        const int max_width,
         const DepthAnchorProgress& progress) {
         DepthAnchorFingerprint fingerprint;
         fingerprint.version = kSchemaVersion;
@@ -396,6 +447,9 @@ namespace lfs::training {
             hash_scalar(hash, cam->center_y());
             hash_scalar(hash, cam->camera_width());
             hash_scalar(hash, cam->camera_height());
+            const auto [eff_w, eff_h] = effective_depth_dimensions(*cam, resize_factor, max_width);
+            hash_scalar(hash, eff_w);
+            hash_scalar(hash, eff_h);
             const auto projection = depth_camera_projection(*cam);
             hash_scalar(hash, projection.model);
             if (projection.pinhole_ray_distance) {
@@ -403,6 +457,23 @@ namespace lfs::training {
                 const auto& params = cam->undistort_params();
                 for (const float v : params.view_rotation)
                     hash_scalar(hash, v);
+            }
+            if (cam->is_undistort_prepared()) {
+                const auto orig = photograph_projection(*cam);
+                hash_scalar(hash, orig.model);
+                for (const float v : orig.radial)
+                    hash_scalar(hash, v);
+                for (const float v : orig.tangential)
+                    hash_scalar(hash, v);
+                for (const float v : orig.thin_prism)
+                    hash_scalar(hash, v);
+                const auto& up = cam->undistort_params();
+                hash_scalar(hash, up.dst_fx);
+                hash_scalar(hash, up.dst_fy);
+                hash_scalar(hash, up.dst_cx);
+                hash_scalar(hash, up.dst_cy);
+                hash_scalar(hash, up.dst_width);
+                hash_scalar(hash, up.dst_height);
             }
             for (float v : projection.radial)
                 hash_scalar(hash, v);
