@@ -264,10 +264,13 @@ def test_reset_training_preserves_dataset_edits(tmp_path, state, endpoint):
         _wait(lambda: not tool("project_get_info")["dirty"])
         before_failed_reset = nodes()
         before_poses = poses()
+        before_history = tool("history_get")["undo_names"]
+        assert before_history
         before_iteration = tool("training_get_state")["iteration"]
         edit("lf.reset_training()")
         assert nodes() == before_failed_reset
         assert poses() == before_poses
+        assert tool("history_get")["undo_names"] == before_history
         assert not tool("project_get_info")["dirty"]
         assert tool("training_get_state")["iteration"] == before_iteration
         edit("lf.set_node_transform('Model', lf.compose_transform([1, 2, 3], [0, 0, 0], [1, 1, 1]))")
@@ -276,6 +279,8 @@ def test_reset_training_preserves_dataset_edits(tmp_path, state, endpoint):
     edit("lf.reset_training()")
     _wait(lambda: tool("training_get_state")["iteration"] == 0)
     restored = nodes()
+    assert not tool("history_get")["can_undo"]
+    assert not tool("history_get")["can_redo"]
     assert "1.png" not in restored and "Model" not in restored
     assert restored["PointCloud"]["gaussian_count"] == 200
     assert seed_contents() == original_seed
@@ -288,5 +293,10 @@ def test_reset_training_preserves_dataset_edits(tmp_path, state, endpoint):
         assert edit("print(lf.get_scene().get_node('PointCloud_ROI').world_transform)") == expected_roi_pose
     assert edit("s=lf.get_scene(); print(s.get_node('PointCloud_ROI').uuid)") == roi
     assert edit("print(lf.get_scene().get_node('0.png').get('training_enabled'))") == "False"
+    if state == "stopped":
+        edit("lf.get_scene().add_group('After reset')")
+        assert "After reset" in nodes()
+        assert tool("history_undo")["success"]
+        assert nodes() == restored
     start()
     _stop_training(tool)

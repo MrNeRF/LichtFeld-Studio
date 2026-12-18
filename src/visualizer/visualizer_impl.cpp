@@ -5651,6 +5651,8 @@ namespace lfs::vis {
         if (trainer_manager_ && reset_params) {
             if (const auto reset = trainer_manager_->resetFromCurrentDataset(*reset_params)) {
                 if (*reset) {
+                    // Undo entries from the old training graph cannot be replayed after reset.
+                    op::undoHistory().clear();
                     data_loader_->setParameters(*reset_params);
                     restore_camera();
                 } else {
