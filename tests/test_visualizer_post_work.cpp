@@ -1802,8 +1802,8 @@ namespace lfs::vis {
         P5SessionCaptureTestAccess::initializeInputController(viewer);
         ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
         ASSERT_TRUE(viewer.getWindowManager()->init());
-        const auto* context = vulkanContextOrNull(viewer.getWindowManager()->getGraphicsContext());
-        if (!context || !context->externalMemoryInteropEnabled())
+        const auto* context = viewer.getWindowManager()->getGraphicsContext();
+        if (!context || !context->capabilities().external_memory_interop)
             GTEST_SKIP() << "Vulkan external memory interop unavailable";
         const auto wait = [&](auto condition) {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
