@@ -17,7 +17,10 @@
 #include "rendering/render_pass.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "rendering/rendering_types.hpp"
+#include "rendering/selection_ops.hpp"
 #include "rendering/viewport_artifact_service.hpp"
+#include "rendering/viewport_request_builder.hpp"
+#include "rendering/vksplat_overlay_params.hpp"
 #include "rendering/vksplat_viewport_renderer.hpp"
 #include "scene/scene_manager.hpp"
 #include "tools/selection_tool.hpp"
@@ -1037,10 +1040,12 @@ namespace lfs::vis {
         settings.split_view_left_node_id = near_mesh_id;
         settings.split_view_right_node_id = far_mesh_id;
         rendering_manager.updateSettings(settings);
-        const auto right_panel_node = rendering_manager.resolveComparisonPanelNodeId(scene, SplitViewPanelId::Right);
-        ASSERT_EQ(right_panel_node, far_mesh_id);
+        const auto right_panel_scope = rendering_manager.resolvePanelRayPickScope(scene, SplitViewPanelId::Right);
+        ASSERT_TRUE(right_panel_scope.has_value());
+        EXPECT_TRUE(right_panel_scope->allows(far_mesh_id));
+        EXPECT_FALSE(right_panel_scope->allows(near_mesh_id));
         const auto hit = scene_manager.pickMeshPointByRay(
-            {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, true, right_panel_node);
+            {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, true, right_panel_scope);
         ASSERT_TRUE(hit.has_value());
         EXPECT_NEAR(hit->z, -5.0f, 1e-4f);
 
@@ -1051,8 +1056,96 @@ namespace lfs::vis {
         ASSERT_TRUE(mesh_panel_splat_mask.has_value());
         EXPECT_EQ(*mesh_panel_splat_mask, (std::vector<bool>{false, false}));
         EXPECT_FALSE(scene_manager.pickMeshPointByRay(
-                                      {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, true, left_id)
+                                      {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, true, RayPickScope::onlyNode(left_id))
                          .has_value());
+        ASSERT_TRUE(scene_manager.clear());
+    }
+
+    TEST(OrthographicDepthContract, SparseComparisonSlotsKeepHigherVisibleSlotsSelectable) {
+        SceneManager scene_manager;
+        RenderingManager rendering_manager;
+        auto& scene = scene_manager.getScene();
+        const auto slot0_id = scene.addSplat("slot0", makeMinimalTestSplat({0.0f, 0.0f, -2.0f}));
+        const auto slot1_id = scene.addSplat("slot1", makeMinimalTestSplat({0.0f, 0.0f, -4.0f}));
+        const auto slot2_id = scene.addSplat("slot2", makeMinimalTestSplat({0.0f, 0.0f, -6.0f}));
+
+        // Consolidate all three slots so hiding slot 0 preserves sparse slot indices
+        // ([1, 2]) while the combined slot domain remains size 3.
+        ASSERT_EQ(scene.consolidateNodeModels(), 3u);
+        scene.setNodeVisibility(slot0_id, false);
+        const auto visible_slots = scene.getVisibleSplatNodeSlots();
+        ASSERT_EQ(visible_slots.size(), 2u);
+        EXPECT_EQ(visible_slots[0].slot_index, 1u);
+        EXPECT_EQ(visible_slots[1].slot_index, 2u);
+
+        auto settings = rendering_manager.getSettings();
+        settings.split_view_mode = SplitViewMode::NodeComparison;
+        settings.split_view_left_node_id = slot1_id;
+        settings.split_view_right_node_id = slot2_id;
+        rendering_manager.updateSettings(settings);
+
+        const auto left_mask = rendering_manager.panelSelectionNodeMask(scene_manager, SplitViewPanelId::Left);
+        const auto right_mask = rendering_manager.panelSelectionNodeMask(scene_manager, SplitViewPanelId::Right);
+        ASSERT_TRUE(left_mask.has_value());
+        ASSERT_TRUE(right_mask.has_value());
+        ASSERT_EQ(left_mask->size(), 3u);
+        ASSERT_EQ(right_mask->size(), 3u);
+        EXPECT_EQ(*left_mask, (std::vector<bool>{false, true, false}));
+        EXPECT_EQ(*right_mask, (std::vector<bool>{false, false, true}));
+
+        const auto right_state = rendering_manager.buildSelectionRenderState(
+            scene_manager, true, SplitViewPanelId::Right);
+        ASSERT_GE(right_state.node_visibility_mask.size(), 3u);
+        EXPECT_FALSE(right_state.node_visibility_mask[0]);
+        EXPECT_FALSE(right_state.node_visibility_mask[1]);
+        EXPECT_TRUE(right_state.node_visibility_mask[2]);
+        ASSERT_TRUE(scene_manager.clear());
+    }
+
+    TEST(OrthographicDepthContract, IndependentPanelRayPickRespectsVisibilityAndTransformOverrides) {
+        SceneManager scene_manager;
+        RenderingManager rendering_manager;
+        auto& scene = scene_manager.getScene();
+        const auto mesh_a_id = scene.addMesh("mesh_a", makeQuadMeshAtWorldZ(-2.0f));
+        const auto mesh_b_id = scene.addMesh("mesh_b", makeQuadMeshAtWorldZ(-5.0f));
+        const auto* mesh_a = scene.getNodeById(mesh_a_id);
+        const auto* mesh_b = scene.getNodeById(mesh_b_id);
+        ASSERT_NE(mesh_a, nullptr);
+        ASSERT_NE(mesh_b, nullptr);
+
+        auto settings = rendering_manager.getSettings();
+        settings.split_view_mode = SplitViewMode::IndependentDual;
+        rendering_manager.updateSettings(settings);
+
+        RenderingManager::IndependentSplitOverrides overrides{};
+        overrides.panels[0].visible_nodes = {mesh_a->uuid};
+        overrides.panels[1].visible_nodes = {mesh_b->uuid};
+        overrides.panels[1].transforms.emplace_back(
+            mesh_b->uuid, glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, -4.0f)));
+        rendering_manager.setIndependentPanelOverrides(overrides);
+
+        const auto left_scope = rendering_manager.resolvePanelRayPickScope(scene, SplitViewPanelId::Left);
+        const auto right_scope = rendering_manager.resolvePanelRayPickScope(scene, SplitViewPanelId::Right);
+        ASSERT_TRUE(left_scope.has_value());
+        ASSERT_TRUE(right_scope.has_value());
+
+        const auto left_hit = scene_manager.pickMeshPointByRay(
+            {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, true, left_scope);
+        ASSERT_TRUE(left_hit.has_value());
+        EXPECT_NEAR(left_hit->z, -2.0f, 1e-4f);
+        EXPECT_EQ(scene_manager.pickNodeByRay({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, left_scope), "mesh_a");
+
+        // Right panel hides mesh_a (at z=-2) and translates mesh_b from z=-5 to z=-9.
+        const auto right_hit = scene_manager.pickMeshPointByRay(
+            {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, true, right_scope);
+        ASSERT_TRUE(right_hit.has_value());
+        EXPECT_NEAR(right_hit->z, -9.0f, 1e-4f);
+        EXPECT_EQ(scene_manager.pickNodeByRay({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, right_scope), "mesh_b");
+
+        glm::vec3 bounds_min(0.0f), bounds_max(0.0f);
+        ASSERT_TRUE(scene_manager.computeVisibleMeshWorldBounds(bounds_min, bounds_max, true, right_scope));
+        EXPECT_NEAR(bounds_min.z, -9.0f, 1e-4f);
+        EXPECT_NEAR(bounds_max.z, -9.0f, 1e-4f);
         ASSERT_TRUE(scene_manager.clear());
     }
 
@@ -1130,15 +1223,111 @@ namespace lfs::vis {
         state.node_visibility_mask = {true, false};
         EXPECT_FALSE(RenderingManager::validateSelectionTransformMapping(state));
 
-        // Undersized transform indices must still fail closed.
+        // Undersized and oversized transform indices must both fail closed.
         state.transform_indices = std::make_shared<core::Tensor>(
             core::Tensor::zeros({size_t{1}}, core::Device::CUDA, core::DataType::Int32));
         EXPECT_FALSE(RenderingManager::validateSelectionTransformMapping(state));
-
-        // Full-sized transform indices pass validation.
         state.transform_indices = std::make_shared<core::Tensor>(
-            core::Tensor::zeros({size_t{2}}, core::Device::CUDA, core::DataType::Int32));
+            core::Tensor::zeros({size_t{3}}, core::Device::CUDA, core::DataType::Int32));
+        EXPECT_FALSE(RenderingManager::validateSelectionTransformMapping(state));
+
+        // filter_selection_by_node_mask must also fail closed and clear the mask on oversized indices.
+        auto selection = core::Tensor::ones({size_t{2}}, core::Device::CUDA, core::DataType::Bool);
+        EXPECT_FALSE(lfs::rendering::filter_selection_by_node_mask(
+            selection, *state.transform_indices, {true, false}));
+        const auto selection_cpu = selection.cpu().contiguous();
+        const bool* const sel_ptr = selection_cpu.ptr<bool>();
+        ASSERT_NE(sel_ptr, nullptr);
+        EXPECT_FALSE(sel_ptr[0]);
+        EXPECT_FALSE(sel_ptr[1]);
+
+        // Exact-sized transform indices pass validation and filter accurately.
+        state.transform_indices = std::make_shared<core::Tensor>(
+            core::Tensor::from_vector(std::vector<int32_t>{0, 1}, {size_t{2}}, core::Device::CUDA));
         EXPECT_TRUE(RenderingManager::validateSelectionTransformMapping(state));
+        selection = core::Tensor::ones({size_t{2}}, core::Device::CUDA, core::DataType::Bool);
+        EXPECT_TRUE(lfs::rendering::filter_selection_by_node_mask(
+            selection, *state.transform_indices, {true, false}));
+        const auto filtered_cpu = selection.cpu().contiguous();
+        EXPECT_TRUE(filtered_cpu.ptr<bool>()[0]);
+        EXPECT_FALSE(filtered_cpu.ptr<bool>()[1]);
+    }
+
+    TEST(OrthographicDepthContract, GaussianOverlayParamsAndScreenProjectionPropagateClipInterval) {
+        lfs::rendering::ViewportRenderRequest req{};
+        req.frame_view.orthographic = true;
+        req.frame_view.near_plane = lfs::rendering::DEFAULT_NEAR_PLANE;
+        req.frame_view.far_plane = 34.0f;
+        const auto ortho_params = vksplat_overlay::buildParams(req, false, false, false, 0, true);
+        const std::size_t vis_offset = static_cast<std::size_t>(vksplat_overlay::VisibilityFlags) * 4u;
+        ASSERT_GE(ortho_params.size(), vis_offset + 4u);
+        EXPECT_FLOAT_EQ(ortho_params[vis_offset + 0u], 1.0f);
+        EXPECT_FLOAT_EQ(ortho_params[vis_offset + 1u], lfs::rendering::ORTHO_NEAR_PLANE);
+        EXPECT_FLOAT_EQ(ortho_params[vis_offset + 2u], 34.0f);
+        EXPECT_FLOAT_EQ(ortho_params[vis_offset + 3u], 1.0f);
+
+        req.frame_view.orthographic = false;
+        req.frame_view.near_plane = 0.25f;
+        req.frame_view.far_plane = 42.0f;
+        const auto persp_params = vksplat_overlay::buildParams(req, false, false, false, 0, false);
+        ASSERT_GE(persp_params.size(), vis_offset + 4u);
+        EXPECT_FLOAT_EQ(persp_params[vis_offset + 0u], 0.0f);
+        EXPECT_FLOAT_EQ(persp_params[vis_offset + 1u], 0.25f);
+        EXPECT_FLOAT_EQ(persp_params[vis_offset + 2u], 42.0f);
+        EXPECT_FLOAT_EQ(persp_params[vis_offset + 3u], 1.0f);
+
+        // CUDA screen-position projection rejects splats outside [near_clip, far_clip]
+        // while keeping behind-eye orthographic splats inside the signed clip interval.
+        const auto means = core::Tensor::from_vector(
+            std::vector<float>{
+                0.0f, 0.0f, 5.0f,   // view_depth = -5 (behind eye, valid in ortho)
+                0.0f, 0.0f, -10.0f, // view_depth = +10 (inside far=20)
+                0.0f, 0.0f, -30.0f, // view_depth = +30 (beyond far=20, clipped)
+            },
+            {size_t{3}, size_t{3}}, core::Device::CUDA);
+        const std::array<float, 9> identity_rot{1, 0, 0, 0, 1, 0, 0, 0, 1};
+        const std::array<float, 3> origin{0.0f, 0.0f, 0.0f};
+        const auto projected = lfs::rendering::project_screen_positions_tensor(
+                                   means, 100, 100, identity_rot, origin, 50.0f, 50.0f,
+                                   true, 10.0f, nullptr, nullptr, {}, {50.0f, 50.0f},
+                                   -10.0f, 20.0f)
+                                   .cpu()
+                                   .contiguous();
+        const float* const xy = projected.ptr<float>();
+        ASSERT_NE(xy, nullptr);
+        EXPECT_NEAR(xy[0], 49.5f, 1e-3f);
+        EXPECT_NEAR(xy[2], 49.5f, 1e-3f);
+        EXPECT_LT(xy[4], -1.0e5f);
+    }
+
+    TEST(OrthographicDepthContract, PointCloudExportPreservesSubMinimumRasterOrthoScale) {
+        const float scaled = lfs::rendering::orthoScaleForRasterHeight(1.5e-5f, 500, 1000);
+        EXPECT_NEAR(scaled, 7.5e-6f, 1e-9f);
+        EXPECT_LT(scaled, lfs::rendering::MIN_VALID_ORTHO_SCALE);
+        EXPECT_TRUE(lfs::rendering::isValidRasterOrthoScale(scaled));
+
+        Viewport vp(500, 500);
+        RenderSettings settings{};
+        settings.orthographic = true;
+        settings.ortho_scale = 1.5e-5f;
+        FrameContext ctx{
+            .viewport = vp,
+            .settings = settings,
+            .render_size = {500, 500},
+        };
+        const std::vector<glm::mat4> transforms{glm::mat4(1.0f)};
+        auto pc_request = buildPointCloudRenderRequest(ctx, {500, 500}, transforms);
+        pc_request.frame_view.ortho_scale = scaled;
+
+        const glm::mat4 proj = lfs::rendering::createProjectionMatrix(
+            pc_request.frame_view.size,
+            lfs::rendering::focalLengthToVFov(pc_request.frame_view.focal_length_mm),
+            pc_request.frame_view.orthographic,
+            pc_request.frame_view.ortho_scale,
+            lfs::rendering::effectiveNearPlane(true, pc_request.frame_view.near_plane),
+            pc_request.frame_view.far_plane);
+        // Orthographic X scale = 2 * ortho_scale / width (not clamped to DEFAULT_ORTHO_SCALE).
+        EXPECT_NEAR(proj[0][0], 2.0f * scaled / 500.0f, 1e-10f);
     }
 
     TEST(OrthographicDepthContract, CustomDepthClipFarUnifiesProjectionAndRayPicking) {

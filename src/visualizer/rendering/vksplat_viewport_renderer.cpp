@@ -1224,6 +1224,11 @@ namespace lfs::vis {
             return tensor && tensor->is_valid() && tensor->numel() >= num_splats;
         }
 
+        [[nodiscard]] bool hasExactTransformIndices(const std::shared_ptr<Tensor>& tensor,
+                                                    const std::size_t num_splats) {
+            return tensor && tensor->is_valid() && tensor->numel() == num_splats;
+        }
+
         [[nodiscard]] std::expected<Tensor, std::string> prepareTransformIndicesTensor(
             const std::shared_ptr<Tensor>& tensor,
             const std::size_t num_splats) {
@@ -1633,9 +1638,15 @@ namespace lfs::vis {
                     writeMat4Rows(dst, ViewTransform, request.filters.view_volume->transform);
                 }
 
+                const float clip_near = lfs::rendering::effectiveNearPlane(
+                    request.frame_view.orthographic, request.frame_view.near_plane);
+                const float clip_far = lfs::rendering::effectiveFarPlane(request.frame_view.far_plane);
                 writeVec4(dst,
                           VisibilityFlags,
-                          glm::vec4(node_visibility_cull ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f));
+                          glm::vec4(node_visibility_cull ? 1.0f : 0.0f,
+                                    clip_near,
+                                    clip_far,
+                                    1.0f));
                 writeVec4(dst,
                           EmphasisFlags,
                           glm::vec4(request.overlay.emphasis.dim_non_emphasized ? 1.0f : 0.0f,
@@ -8122,7 +8133,7 @@ namespace lfs::vis {
         // into the Vulkan batch by the per-ring upload timeline.
 
         auto& slot = cuda_selection_query_;
-        const bool transform_indices_enabled = hasTransformIndices(request.scene.transform_indices, num_splats);
+        const bool transform_indices_enabled = hasExactTransformIndices(request.scene.transform_indices, num_splats);
         if (!transform_indices_enabled && requiresTransformIndices(request.scene)) {
             return std::unexpected(
                 "VkSplat selection query requires valid transform indices for multi-node scene");
@@ -8273,6 +8284,10 @@ namespace lfs::vis {
                                                         output_tensor_region_bytes,
                                                         output_storage->vkOffset());
 
+        const float eye_setback =
+            request.equirectangular
+                ? 0.0f
+                : orthographicEyeSetback(request.frame_view, splat_data, request.scene, force_input_upload);
         {
             LOG_TIMER("VksplatViewportRenderer::buildSelectionMask.staging");
             if (transform_indices_enabled) {
@@ -8356,6 +8371,11 @@ namespace lfs::vis {
                         volume.max[axis];
                 }
             }
+            const float clip_near = lfs::rendering::effectiveNearPlane(
+                request.frame_view.orthographic, request.frame_view.near_plane);
+            const float clip_far = lfs::rendering::effectiveFarPlane(request.frame_view.far_plane);
+            (*model_transforms_cpu)[volume_base + 15u] = clip_near + eye_setback;
+            (*model_transforms_cpu)[volume_base + 19u] = clip_far + eye_setback;
             const bool model_transforms_cache_hit =
                 slot.cached_model_transforms_cpu == *model_transforms_cpu;
             if (!model_transforms_cache_hit) {
@@ -8503,10 +8523,7 @@ namespace lfs::vis {
                                       request.equirectangular,
                                       request.gut,
                                       request.mip_filter,
-                                      request.equirectangular
-                                          ? 0.0f
-                                          : orthographicEyeSetback(request.frame_view, splat_data, request.scene,
-                                                                   force_input_upload));
+                                      eye_setback);
         VulkanGSSelectionMaskUniforms selection_uniforms{};
         selection_uniforms.num_splats = static_cast<std::uint32_t>(num_splats);
         selection_uniforms.primitive_count = static_cast<std::uint32_t>(request.primitives.size());
@@ -8540,9 +8557,7 @@ namespace lfs::vis {
         selection_uniforms.aabb_y0 = polygon_aabb.y0;
         selection_uniforms.aabb_w = polygon_aabb.w;
         selection_uniforms.aabb_h = polygon_aabb.h;
-        if (request.view_volume) {
-            selection_uniforms.view_volume_enabled = 1u;
-        }
+        selection_uniforms.view_volume_enabled = (request.view_volume ? 1u : 0u) | 2u;
 
         if (renderer_.isCommandBatchInProgress()) {
             return std::unexpected("VkSplat selection query cannot run inside an active command batch");
@@ -9595,7 +9610,9 @@ namespace lfs::vis {
         // far plane doubles as the expected-mode flag and bounds out junk far splats.
         // Surface normals need smooth alpha-weighted depth, rather than median
         // depth plateaus at individual splat centers.
-        uniforms.expected_far = (depth_capture_expected_ || request.normal_view) ? request.frame_view.far_plane : 0.0f;
+        uniforms.expected_far = (depth_capture_expected_ || request.normal_view)
+                                    ? lfs::rendering::effectiveFarPlane(request.frame_view.far_plane)
+                                    : 0.0f;
         // Projection/compaction storage is exact for the active render domain;
         // tile-instance scratch is independently fixed at K and reused per wave.
         const std::size_t visible_capacity = active_splat_count;

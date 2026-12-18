@@ -80,7 +80,7 @@ bool node_visible(uint splat_idx, SelectionUniforms uniforms)
 [ForceInline]
 bool inside_view_volume(float3 mean_ws, SelectionUniforms uniforms)
 {
-    if (uniforms.view_volume_enabled == 0u)
+    if ((uniforms.view_volume_enabled & 1u) == 0u)
         return true;
     uint volume_base = uniforms.num_model_transforms * 4u;
     float4 row0 = model_transforms[volume_base + 0u];
@@ -92,6 +92,23 @@ bool inside_view_volume(float3 mean_ws, SelectionUniforms uniforms)
                           dot(row1.xyz, mean_ws) + row1.w,
                           dot(row2.xyz, mean_ws) + row2.w);
     return all(local >= volume_min.xyz) && all(local <= volume_max.xyz);
+}
+
+// Mirrors the signed near/far clip interval applied by vertex_shader.slang so
+// selection never selects splats clipped out of the rendered view.
+[ForceInline]
+bool selection_depth_in_clip_range(float shifted_z, SelectionUniforms uniforms)
+{
+    if (shifted_z <= NEAR_CLIP || !isfinite(shifted_z))
+        return false;
+    if ((uniforms.view_volume_enabled & 2u) != 0u) {
+        uint volume_base = uniforms.num_model_transforms * 4u;
+        float clip_near = model_transforms[volume_base + 3u].w;
+        float clip_far = model_transforms[volume_base + 4u].w;
+        if (shifted_z < clip_near || shifted_z > clip_far)
+            return false;
+    }
+    return true;
 }
 
 [ForceInline]
@@ -153,7 +170,7 @@ bool project_gut_splat(
 {
     position = float2(0.0);
     float3 mean_vs = project_point(mean_ws, cam);
-    if (mean_vs.z <= NEAR_CLIP || !isfinite(dot(mean_vs, mean_vs)))
+    if (!selection_depth_in_clip_range(mean_vs.z, uniforms) || !isfinite(dot(mean_vs, mean_vs)))
         return false;
 
     static const uint D = 3u;
@@ -236,7 +253,7 @@ bool project_gut_ring_splat(
     depth = 0.0f;
 
     float3 mean_vs = project_point(mean_ws, cam);
-    if (mean_vs.z <= NEAR_CLIP || !isfinite(dot(mean_vs, mean_vs)))
+    if (!selection_depth_in_clip_range(mean_vs.z, uniforms) || !isfinite(dot(mean_vs, mean_vs)))
         return false;
     depth = mean_vs.z;
 
@@ -338,7 +355,7 @@ bool project_splat(uint splat_idx, SelectionUniforms uniforms, out float2 positi
     }
 
     float3 projected = project_point(mean, cam);
-    if (projected.z <= NEAR_CLIP)
+    if (!selection_depth_in_clip_range(projected.z, uniforms))
         return false;
 
     if (is_equirectangular_camera(cam)) {
@@ -385,7 +402,7 @@ bool project_ring_splat(
     }
 
     float3 projected = project_point(mean, cam);
-    if (projected.z <= NEAR_CLIP ||
+    if (!selection_depth_in_clip_range(projected.z, uniforms) ||
         !isfinite(dot(projected, projected)) ||
         (selection_center_margin_cull_enabled(cam) &&
          !image_point_in_image_bounds_margin(projected.xy, cam, 0.2f))) {

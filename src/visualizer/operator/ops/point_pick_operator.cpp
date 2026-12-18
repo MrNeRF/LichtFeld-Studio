@@ -618,7 +618,7 @@ namespace lfs::vis::op {
         // Meshes are surfaces as well. The nearer candidate along the view axis is the one
         // on screen, whichever projection draws it.
         if (auto* const scene = services().sceneOrNull(); scene && rm->hasVulkanMeshItems()) {
-            const auto panel_node_id = rm->resolveComparisonPanelNodeId(scene->getScene(), panel);
+            const auto panel_scope = rm->resolvePanelRayPickScope(scene->getScene(), panel);
             const glm::vec3 pixel_point = sampling_frame.unprojectRasterPixel(
                 glm::vec2(depth_x, depth_y), sampling_frame.orthographic ? 0.0f : 1.0f);
             glm::vec3 origin = sampling_frame.orthographic
@@ -635,7 +635,7 @@ namespace lfs::vis::op {
                 glm::vec3 mesh_min(0.0f);
                 glm::vec3 mesh_max(0.0f);
                 if (scene->computeVisibleMeshWorldBounds(
-                        mesh_min, mesh_max, /*allow_uncached_download=*/!hover, panel_node_id)) {
+                        mesh_min, mesh_max, /*allow_uncached_download=*/!hover, panel_scope)) {
                     const float setback = lfs::rendering::orthographicEyeSetback(
                         sampling_frame, mesh_min, mesh_max, nullptr);
                     origin -= direction * setback;
@@ -648,7 +648,7 @@ namespace lfs::vis::op {
                 .far_clip = far_clip,
             };
             if (const auto mesh = scene->pickMeshPointByRay(
-                    origin, direction, /*allow_uncached_download=*/!hover, panel_node_id, clip_bounds)) {
+                    origin, direction, /*allow_uncached_download=*/!hover, panel_scope, clip_bounds)) {
                 const auto view_depth = [&](const glm::vec3& point) {
                     return lfs::rendering::axialViewDepth(
                         sampling_frame.rotation, sampling_frame.translation, point);

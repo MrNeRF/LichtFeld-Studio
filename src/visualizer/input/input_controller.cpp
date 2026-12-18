@@ -1171,12 +1171,12 @@ namespace lfs::vis {
                 auto [origin, direction] = computePickRay(x, y);
                 const auto interaction = resolvePanelInteraction(x, y);
                 const auto panel_id = interaction ? interaction->panel : SplitViewPanelId::Left;
-                const auto panel_node_id = rendering->resolveComparisonPanelNodeId(scene->getScene(), panel_id);
+                const auto panel_scope = rendering->resolvePanelRayPickScope(scene->getScene(), panel_id);
                 const auto settings = rendering->getSettings();
                 const auto& pick_camera = rendering->resolvePanelViewport(viewport_, panel_id).camera;
                 if (settings.orthographic) {
                     glm::vec3 mesh_min(0.0f), mesh_max(0.0f);
-                    if (scene->computeVisibleMeshWorldBounds(mesh_min, mesh_max, true, panel_node_id)) {
+                    if (scene->computeVisibleMeshWorldBounds(mesh_min, mesh_max, true, panel_scope)) {
                         origin -= direction * lfs::rendering::orthographicEyeSetback(
                                                   lfs::rendering::FrameView{.rotation = pick_camera.R,
                                                                             .translation = pick_camera.t},
@@ -1190,7 +1190,7 @@ namespace lfs::vis {
                     .far_clip = lfs::rendering::effectiveFarPlane(settings.depth_clip_enabled,
                                                                   settings.depth_clip_far),
                 };
-                if (const auto mesh = scene->pickMeshPointByRay(origin, direction, true, panel_node_id, clip_bounds);
+                if (const auto mesh = scene->pickMeshPointByRay(origin, direction, true, panel_scope, clip_bounds);
                     mesh && (!Viewport::isValidWorldPosition(point) ||
                              glm::dot(direction, *mesh - origin) < glm::dot(direction, point - origin))) {
                     point = *mesh;
@@ -1775,12 +1775,12 @@ namespace lfs::vis {
                         if (drag_dist < CLICK_THRESHOLD_PX && point_pick_enabled) {
                             // Point pick via ray-AABB intersection
                             auto [ray_origin, ray_dir] = computePickRay(x, y);
-                            std::optional<core::NodeId> panel_node_id;
+                            std::optional<RayPickScope> panel_scope;
                             std::optional<SceneManager::RayClipBounds> clip_bounds;
                             if (const auto* const rendering = services().renderingOrNull()) {
                                 const auto settings = rendering->getSettings();
                                 const auto& pick_camera = rendering->resolvePanelViewport(viewport_, node_rect_panel_).camera;
-                                panel_node_id = rendering->resolveComparisonPanelNodeId(
+                                panel_scope = rendering->resolvePanelRayPickScope(
                                     scene_manager->getScene(), node_rect_panel_);
                                 clip_bounds = SceneManager::RayClipBounds{
                                     .camera_position = pick_camera.t,
@@ -1792,8 +1792,34 @@ namespace lfs::vis {
                                 if (settings.orthographic) {
                                     // An orthographic view also draws splats at and behind the eye
                                     // plane. The ray test only looks forward, so start it behind them.
-                                    glm::vec3 scene_min, scene_max;
-                                    if (computeWholeSceneBounds(scene_min, scene_max)) {
+                                    glm::vec3 scene_min(0.0f), scene_max(0.0f);
+                                    bool has_bounds = computeWholeSceneBounds(scene_min, scene_max);
+                                    if (panel_scope && !panel_scope->transform_overrides.empty()) {
+                                        const auto& scene = scene_manager->getScene();
+                                        for (const auto& [override_id, _] : panel_scope->transform_overrides) {
+                                            glm::vec3 local_min(0.0f), local_max(0.0f);
+                                            if (!scene.getNodeBounds(override_id, local_min, local_max)) {
+                                                continue;
+                                            }
+                                            const glm::mat4 world = panel_scope->applyTransformOverride(
+                                                override_id, scene_coords::nodeVisualizerWorldTransform(scene, override_id));
+                                            for (int corner = 0; corner < 8; ++corner) {
+                                                const glm::vec3 local{
+                                                    (corner & 1) ? local_max.x : local_min.x,
+                                                    (corner & 2) ? local_max.y : local_min.y,
+                                                    (corner & 4) ? local_max.z : local_min.z};
+                                                const glm::vec3 p = glm::vec3(world * glm::vec4(local, 1.0f));
+                                                if (!has_bounds) {
+                                                    scene_min = scene_max = p;
+                                                    has_bounds = true;
+                                                } else {
+                                                    scene_min = glm::min(scene_min, p);
+                                                    scene_max = glm::max(scene_max, p);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (has_bounds) {
                                         ray_origin -= ray_dir * lfs::rendering::orthographicEyeSetback(
                                                                     lfs::rendering::FrameView{.rotation = pick_camera.R,
                                                                                               .translation = pick_camera.t},
@@ -1802,7 +1828,7 @@ namespace lfs::vis {
                                 }
                             }
                             const std::string picked = scene_manager->pickNodeByRay(
-                                ray_origin, ray_dir, panel_node_id, clip_bounds);
+                                ray_origin, ray_dir, panel_scope, clip_bounds);
                             if (!picked.empty()) {
                                 const auto* const picked_node = scene_manager->getScene().getNode(picked);
                                 const bool ctrl_held =

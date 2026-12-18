@@ -236,17 +236,17 @@ namespace lfs::vis {
         // Node picking
         [[nodiscard]] std::string pickNodeByRay(
             const glm::vec3& ray_origin, const glm::vec3& ray_dir,
-            std::optional<core::NodeId> only_node_id = std::nullopt,
+            const std::optional<RayPickScope>& scope = std::nullopt,
             const std::optional<RayClipBounds>& clip_bounds = std::nullopt) const;
         [[nodiscard]] std::optional<glm::vec3> pickMeshPointByRay(
             const glm::vec3& ray_origin, const glm::vec3& ray_dir,
             bool allow_uncached_download = true,
-            std::optional<core::NodeId> only_node_id = std::nullopt,
+            const std::optional<RayPickScope>& scope = std::nullopt,
             const std::optional<RayClipBounds>& clip_bounds = std::nullopt) const;
         [[nodiscard]] bool computeVisibleMeshWorldBounds(
             glm::vec3& out_min, glm::vec3& out_max,
             bool allow_uncached_download = true,
-            std::optional<core::NodeId> only_node_id = std::nullopt) const;
+            const std::optional<RayPickScope>& scope = std::nullopt) const;
         [[nodiscard]] std::vector<std::string> pickNodesInScreenRect(
             const glm::vec2& rect_min, const glm::vec2& rect_max,
             const glm::mat4& view, const glm::mat4& proj,
@@ -453,7 +453,7 @@ namespace lfs::vis {
         [[nodiscard]] std::pair<std::string, float> closestNodeRayHit(
             const glm::vec3& ray_origin, const glm::vec3& ray_dir, bool mesh_only,
             bool allow_uncached_download = true,
-            std::optional<core::NodeId> only_node_id = std::nullopt,
+            const std::optional<RayPickScope>& scope = std::nullopt,
             const std::optional<RayClipBounds>& clip_bounds = std::nullopt) const;
         enum class HistoryMode : uint8_t {
             Record,

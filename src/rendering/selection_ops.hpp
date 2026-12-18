@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
+#include <limits>
 #include <vector>
 
 namespace lfs::rendering {
@@ -110,7 +111,9 @@ namespace lfs::rendering {
         const Tensor* model_transforms,
         const Tensor* transform_indices,
         const std::vector<bool>& node_visibility_mask,
-        const std::array<float, 2>& principal_point);
+        const std::array<float, 2>& principal_point,
+        float near_clip = -std::numeric_limits<float>::infinity(),
+        float far_clip = std::numeric_limits<float>::infinity());
     [[nodiscard]] int pick_projected_gaussian_tensor(
         const Tensor& screen_positions,
         float x,
@@ -181,7 +184,7 @@ namespace lfs::rendering {
 
     void merge_selection_mask_or(Tensor& accumulated_mask, const Tensor& delta_mask);
 
-    void filter_selection_by_node_mask(
+    bool filter_selection_by_node_mask(
         Tensor& selection,
         const Tensor& transform_indices,
         const std::vector<bool>& valid_nodes);

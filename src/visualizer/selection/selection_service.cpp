@@ -530,7 +530,9 @@ namespace lfs::vis {
                 return {};
             }
 
-            rendering::filter_selection_by_node_mask(scope, *transform_indices, node_mask);
+            if (!rendering::filter_selection_by_node_mask(scope, *transform_indices, node_mask)) {
+                return {};
+            }
             return scope;
         }
 
@@ -957,6 +959,26 @@ namespace lfs::vis {
                 if (means.dtype() != core::DataType::Float32) {
                     means = means.to(core::DataType::Float32);
                 }
+                const bool has_exact_transform_indices =
+                    scene.transform_indices && scene.transform_indices->is_valid() &&
+                    scene.transform_indices->numel() == count;
+                const bool requires_transform_indices =
+                    (scene.model_transforms && scene.model_transforms->size() > 1 &&
+                     std::any_of(scene.model_transforms->begin() + 1, scene.model_transforms->end(),
+                                 [&first = scene.model_transforms->front()](const glm::mat4& transform) {
+                                     return transform != first;
+                                 })) ||
+                    (scene.node_visibility_mask.size() > 1 &&
+                     std::any_of(scene.node_visibility_mask.begin() + 1, scene.node_visibility_mask.end(),
+                                 [first = scene.node_visibility_mask.front()](const bool visible) {
+                                     return visible != first;
+                                 }));
+                if (!has_exact_transform_indices && requires_transform_indices) {
+                    return nullptr;
+                }
+                const float near_clip =
+                    rendering::effectiveNearPlane(frame.orthographic, frame.near_plane);
+                const float far_clip = rendering::effectiveFarPlane(frame.far_plane);
                 if (means.device() == core::Device::CUDA) {
                     try {
                         if (!means.is_valid() || means.numel() == 0 ||
@@ -973,8 +995,7 @@ namespace lfs::vis {
 
                         core::Tensor transform_indices_cuda;
                         const core::Tensor* transform_indices_ptr = nullptr;
-                        if (scene.transform_indices && scene.transform_indices->is_valid() &&
-                            scene.transform_indices->numel() >= count) {
+                        if (has_exact_transform_indices) {
                             transform_indices_cuda = *scene.transform_indices;
                             if (transform_indices_cuda.dtype() != core::DataType::Int32) {
                                 transform_indices_cuda = transform_indices_cuda.to(core::DataType::Int32);
@@ -1019,7 +1040,9 @@ namespace lfs::vis {
                                 model_transforms_ptr,
                                 transform_indices_ptr,
                                 scene.node_visibility_mask,
-                                {intrinsics.center_x, intrinsics.center_y}));
+                                {intrinsics.center_x, intrinsics.center_y},
+                                near_clip,
+                                far_clip));
                     } catch (const std::exception& e) {
                         LOG_DEBUG("SelectionService: CUDA screen-position projection unavailable, falling back to CPU: {}",
                                   e.what());
@@ -1033,8 +1056,7 @@ namespace lfs::vis {
 
                 core::Tensor transform_indices_cpu;
                 const std::int32_t* transform_indices = nullptr;
-                if (scene.transform_indices && scene.transform_indices->is_valid() &&
-                    scene.transform_indices->numel() >= count) {
+                if (has_exact_transform_indices) {
                     transform_indices_cpu = *scene.transform_indices;
                     if (transform_indices_cpu.dtype() != core::DataType::Int32) {
                         transform_indices_cpu = transform_indices_cpu.to(core::DataType::Int32);
@@ -1078,6 +1100,9 @@ namespace lfs::vis {
                         continue;
                     }
                     const float depth = -view.z;
+                    if (depth < near_clip || depth > far_clip) {
+                        continue;
+                    }
                     const float x = frame.orthographic
                                         ? intrinsics.center_x + view.x * frame.ortho_scale
                                         : intrinsics.center_x + view.x * intrinsics.focal_x / depth;
@@ -2140,7 +2165,7 @@ namespace lfs::vis {
             // through to the production combined-model path.
         }
 
-        scene_state = rendering_manager_->buildSelectionRenderState(*scene_manager_);
+        scene_state = rendering_manager_->buildSelectionRenderState(*scene_manager_, false, context.panel);
         if (!hasRenderableGaussians(scene_state.combined_model)) {
             viewport_screen_positions_[panel_index].reset();
             viewport_screen_position_keys_[panel_index] = {};
@@ -4372,10 +4397,12 @@ namespace lfs::vis {
                 selection.zero_();
             } else if (const auto transform_indices = scene_manager_->getScene().getTransformIndices();
                        transform_indices && transform_indices->is_valid() &&
-                       transform_indices->numel() >= selection.numel()) {
-                rendering::filter_selection_by_node_mask(selection, *transform_indices, node_mask);
+                       transform_indices->numel() == selection.numel() &&
+                       rendering::filter_selection_by_node_mask(selection, *transform_indices, node_mask)) {
+                // Filtered in place.
             } else {
-                LOG_WARN("SelectionService: node scope cannot be evaluated, transform indices are missing");
+                selection.zero_();
+                LOG_WARN("SelectionService: node scope cannot be evaluated, transform indices are missing or mismatched");
                 return false;
             }
         }
@@ -4779,8 +4806,10 @@ namespace lfs::vis {
             return;
         }
         const auto transform_indices = scene_manager_->getScene().getTransformIndices();
-        if (transform_indices && transform_indices->is_valid()) {
-            rendering::filter_selection_by_node_mask(selection, *transform_indices, node_mask);
+        if (!transform_indices || !transform_indices->is_valid() ||
+            transform_indices->numel() != selection.numel() ||
+            !rendering::filter_selection_by_node_mask(selection, *transform_indices, node_mask)) {
+            selection.zero_();
         }
     }
 

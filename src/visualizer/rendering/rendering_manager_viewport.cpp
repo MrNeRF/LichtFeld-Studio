@@ -1329,11 +1329,15 @@ namespace lfs::vis {
                 if (request.orthographic_override) {
                     preview_settings.orthographic = *request.orthographic_override;
                 }
-                if (const auto ortho_scale =
-                        exportOrthoScale(request.ortho_scale_override, height, request.reference_height);
-                    ortho_scale && std::isfinite(*ortho_scale) && *ortho_scale > 0.0f) {
-                    preview_settings.ortho_scale = *ortho_scale;
-                }
+                const std::optional<float> exported_ortho_scale =
+                    request.ortho_scale_override
+                        ? exportOrthoScale(request.ortho_scale_override, height, request.reference_height)
+                        : (request.reference_height > 0
+                               ? std::optional<float>{lfs::rendering::orthoScaleForRasterHeight(
+                                     lfs::rendering::sanitizeOrthoScale(preview_settings.ortho_scale),
+                                     height,
+                                     request.reference_height)}
+                               : std::nullopt);
 
                 Viewport viewport(static_cast<std::size_t>(width), static_cast<std::size_t>(height));
                 viewport.setViewMatrix(request.rotation, request.translation);
@@ -1356,6 +1360,10 @@ namespace lfs::vis {
                     .view_panels = {},
                 };
                 auto pc_request = buildPointCloudRenderRequest(frame_ctx, {width, height}, transforms);
+                if (exported_ortho_scale && lfs::rendering::isValidRasterOrthoScale(*exported_ortho_scale)) {
+                    // Preserve valid sub-minimum raster scales without re-clamping through logical UI limits.
+                    pc_request.frame_view.ortho_scale = *exported_ortho_scale;
+                }
                 if (use_multi_pc) {
                     pc_request.scene.transform_indices = multi_pc_indices;
                     pc_request.scene.node_visibility_mask = multi_pc_visibility;

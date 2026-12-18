@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace lfs::vis {
 
@@ -54,6 +55,37 @@ namespace lfs::vis {
     struct DepthFilterVolume {
         glm::vec3 box_min{0.0f};
         glm::vec3 box_max{0.0f};
+    };
+
+    // Optional per-panel node visibility and visualizer-world transform overrides
+    // applied during ray picking so split/comparison panels only pick geometry
+    // drawn in that panel at its effective transform.
+    struct RayPickScope {
+        bool restrict_nodes = false;
+        std::vector<int32_t> allowed_nodes;
+        std::vector<std::pair<int32_t, glm::mat4>> transform_overrides;
+
+        [[nodiscard]] static RayPickScope onlyNode(const int32_t node_id) {
+            return RayPickScope{.restrict_nodes = true, .allowed_nodes = {node_id}};
+        }
+
+        [[nodiscard]] bool allows(const int32_t node_id) const {
+            if (!restrict_nodes) {
+                return true;
+            }
+            return std::find(allowed_nodes.begin(), allowed_nodes.end(), node_id) != allowed_nodes.end();
+        }
+
+        [[nodiscard]] glm::mat4 applyTransformOverride(const int32_t node_id,
+                                                       const glm::mat4& local_to_world) const {
+            glm::mat4 effective = local_to_world;
+            for (const auto& [override_id, delta] : transform_overrides) {
+                if (override_id == node_id) {
+                    effective = delta * effective;
+                }
+            }
+            return effective;
+        }
     };
 
     // Valid depth range closest to the requested one. Perspective depth starts at the eye.

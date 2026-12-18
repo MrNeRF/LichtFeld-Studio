@@ -428,6 +428,8 @@ namespace lfs::vis {
         [[nodiscard]] SelectionVisibilityRevision selectionVisibilityRevision() const;
         [[nodiscard]] std::optional<int32_t> resolveComparisonPanelNodeId(
             const core::Scene& scene, SplitViewPanelId panel) const;
+        [[nodiscard]] std::optional<RayPickScope> resolvePanelRayPickScope(
+            const core::Scene& scene, SplitViewPanelId panel) const;
         [[nodiscard]] std::optional<std::vector<bool>> panelSelectionNodeMask(
             const SceneManager& scene_manager,
             std::optional<SplitViewPanelId> panel) const;

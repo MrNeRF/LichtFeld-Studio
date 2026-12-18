@@ -183,7 +183,9 @@ namespace lfs::rendering {
             const int* __restrict__ transform_indices,
             const int num_model_transforms,
             const uint8_t* __restrict__ node_visibility,
-            const int node_visibility_count) {
+            const int node_visibility_count,
+            const float near_clip,
+            const float far_clip) {
             // The host launch caps the grid at kCountMaxBlocks. Stride across the
             // whole cloud so splats past the first 4096*256 still get a position.
             const int stride = blockDim.x * gridDim.x;
@@ -222,8 +224,14 @@ namespace lfs::rendering {
                     continue;
                 }
 
-                // A parallel projection draws splats at and behind the eye plane, so
-                // their depth is signed and none of them is rejected here.
+                const float depth = -view_z;
+                if (depth < near_clip || depth > far_clip) {
+                    writeInvalidScreenPosition(output, idx);
+                    continue;
+                }
+
+                // A parallel projection draws splats at and behind the eye plane within
+                // the signed clip interval [near_clip, far_clip].
                 if (orthographic) {
                     if (!isfinite(ortho_scale) || ortho_scale <= 0.0f) {
                         writeInvalidScreenPosition(output, idx);
@@ -239,7 +247,6 @@ namespace lfs::rendering {
                     writeInvalidScreenPosition(output, idx);
                     continue;
                 }
-                const float depth = -view_z;
                 output[idx] = make_float2(
                     principal_x + view_x * pixel_focal_x / depth - 0.5f,
                     principal_y - view_y * pixel_focal_y / depth - 0.5f);
@@ -878,7 +885,9 @@ namespace lfs::rendering {
         const Tensor* const model_transforms,
         const Tensor* const transform_indices,
         const std::vector<bool>& node_visibility_mask,
-        const std::array<float, 2>& principal_point) {
+        const std::array<float, 2>& principal_point,
+        const float near_clip,
+        const float far_clip) {
         if (!means.is_valid() || means.size(0) == 0) {
             return {};
         }
@@ -919,7 +928,7 @@ namespace lfs::rendering {
         Tensor transform_indices_contig;
         const int* transform_indices_ptr = nullptr;
         if (transform_indices && transform_indices->is_valid() &&
-            transform_indices->numel() >= static_cast<std::size_t>(n)) {
+            transform_indices->numel() == static_cast<std::size_t>(n)) {
             transform_indices_contig = *transform_indices;
             if (transform_indices_contig.dtype() != lfs::core::DataType::Int32) {
                 transform_indices_contig = transform_indices_contig.to(lfs::core::DataType::Int32);
@@ -965,7 +974,9 @@ namespace lfs::rendering {
             transform_indices_ptr,
             prepared_transforms.count,
             visibility_ptr,
-            visibility_count);
+            visibility_count,
+            near_clip,
+            far_clip);
         LFS_CUDA_LAUNCH_CHECK(stream, "render.selection.project_screen");
         // Selection consumers enqueue their test on the same stream. The
         // previous fence made projection a synchronous 3.3M-row round trip;
@@ -1333,19 +1344,24 @@ namespace lfs::rendering {
         LFS_CUDA_LAUNCH_CHECK(currentSelectionStream(&accumulated_mask), "render.selection.merge_mask_or");
     }
 
-    void filter_selection_by_node_mask(
+    bool filter_selection_by_node_mask(
         Tensor& selection,
         const Tensor& transform_indices,
         const std::vector<bool>& valid_nodes) {
-        if (!selection.is_valid() || !transform_indices.is_valid() || valid_nodes.empty()) {
-            return;
+        if (!selection.is_valid()) {
+            return false;
         }
-        if (!nodeMaskRestrictsSelection(valid_nodes)) {
-            return;
+        if (valid_nodes.empty() || !nodeMaskRestrictsSelection(valid_nodes)) {
+            return true;
         }
         const int n = checkedToInt(selection.size(0), "selection size exceeds int range");
-        if (transform_indices.numel() != static_cast<std::size_t>(n)) {
-            return;
+        if (n == 0) {
+            return true;
+        }
+        if (!transform_indices.is_valid() ||
+            transform_indices.numel() != static_cast<std::size_t>(n)) {
+            selection.zero_();
+            return false;
         }
         const int num_nodes = checkedToInt(valid_nodes.size(), "node count exceeds int range");
         const Tensor valid_nodes_gpu = uploadBoolMask(valid_nodes);
@@ -1357,6 +1373,7 @@ namespace lfs::rendering {
             n,
             num_nodes);
         LFS_CUDA_LAUNCH_CHECK(currentSelectionStream(&selection), "render.selection.filter_node_mask");
+        return true;
     }
 
     bool filter_selection_by_crop(

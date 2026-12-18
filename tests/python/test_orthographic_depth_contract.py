@@ -183,3 +183,35 @@ def test_rgbd_export_panel_layout_and_custom_far_clip_contracts():
         r"makeSplitMetadata\(\s*lfs::rendering::FrameMetadata\{\},\s*compare_panel\.metadata",
         rm_vulkan,
     )
+
+
+def test_round3_sparse_slots_independent_ray_scope_far_clip_and_pc_export_contracts():
+    rm_vulkan = _read("src/visualizer/rendering/rendering_manager_vulkan.cpp")
+    rm_viewport = _read("src/visualizer/rendering/rendering_manager_viewport.cpp")
+    sel_service = _read("src/visualizer/selection/selection_service.cpp")
+    sel_ops = _read("src/rendering/selection_ops.cu")
+    vksplat = _read("src/visualizer/rendering/vksplat_viewport_renderer.cpp")
+    vert_slang = _read("src/rendering/rasterizer/vulkan/shader/src/slang/vertex_shader.slang")
+    cull_slang = _read("src/rendering/rasterizer/vulkan/shader/src/slang/cull_splats.slang")
+    sel_slang = _read("src/rendering/rasterizer/vulkan/shader/src/slang/selection_mask.slang")
+
+    # P0-1a: sparse slot mask sized from combined splat slots.
+    assert "const auto combined_slots = scene.getCombinedSplatNodeSlots();" in rm_vulkan
+    # P0-1b: independent panel ray-pick scope + projection fallback carries context.panel.
+    assert "RenderingManager::resolvePanelRayPickScope(" in rm_vulkan
+    assert "buildSelectionRenderState(*scene_manager_, false, context.panel)" in sel_service
+    # P1-3: exact transform-index equality across host validation, service, VkSplat, and CUDA kernel.
+    assert "scene_state.transform_indices->numel() == model->size()" in rm_vulkan
+    assert "hasExactTransformIndices(request.scene.transform_indices, num_splats)" in vksplat
+    assert "transform_indices->numel() == selection.numel()" in sel_service
+    assert "transform_indices.numel() != static_cast<std::size_t>(n)" in sel_ops
+    # P1-4: Gaussian signed near/far clip interval propagated into projection, cull, and selection shaders.
+    assert "splat_depth_in_clip_range(" in vert_slang
+    assert "overlay_params[OVERLAY_PARAM_VISIBILITY_FLAGS]" in cull_slang
+    assert "selection_depth_in_clip_range(" in sel_slang
+    assert "(uniforms.view_volume_enabled & 2u) != 0u" in sel_slang
+    assert "(*model_transforms_cpu)[volume_base + 15u] = clip_near + eye_setback;" in vksplat
+    assert "(*model_transforms_cpu)[volume_base + 19u] = clip_far + eye_setback;" in vksplat
+    # P1-6: point-cloud export preserves sub-minimum raster ortho scale without routing via preview_settings.
+    assert "pc_request.frame_view.ortho_scale = *exported_ortho_scale;" in rm_viewport
+    assert "preview_settings.ortho_scale = *ortho_scale;" not in rm_viewport

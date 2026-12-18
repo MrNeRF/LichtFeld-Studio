@@ -3521,20 +3521,20 @@ namespace lfs::vis {
 
     std::string SceneManager::pickNodeByRay(
         const glm::vec3& ray_origin, const glm::vec3& ray_dir,
-        const std::optional<core::NodeId> only_node_id,
+        const std::optional<RayPickScope>& scope,
         const std::optional<RayClipBounds>& clip_bounds) const {
-        return closestNodeRayHit(ray_origin, ray_dir, false, true, only_node_id, clip_bounds).first;
+        return closestNodeRayHit(ray_origin, ray_dir, false, true, scope, clip_bounds).first;
     }
 
     std::optional<glm::vec3> SceneManager::pickMeshPointByRay(
         const glm::vec3& ray_origin, const glm::vec3& ray_dir,
         const bool allow_uncached_download,
-        const std::optional<core::NodeId> only_node_id,
+        const std::optional<RayPickScope>& scope,
         const std::optional<RayClipBounds>& clip_bounds) const {
         if (glm::dot(ray_dir, ray_dir) == 0.0f)
             return std::nullopt;
         const auto [name, distance] =
-            closestNodeRayHit(ray_origin, ray_dir, true, allow_uncached_download, only_node_id, clip_bounds);
+            closestNodeRayHit(ray_origin, ray_dir, true, allow_uncached_download, scope, clip_bounds);
         if (name.empty())
             return std::nullopt;
         return ray_origin + glm::normalize(ray_dir) * distance;
@@ -3543,7 +3543,7 @@ namespace lfs::vis {
     bool SceneManager::computeVisibleMeshWorldBounds(
         glm::vec3& out_min, glm::vec3& out_max,
         const bool allow_uncached_download,
-        const std::optional<core::NodeId> only_node_id) const {
+        const std::optional<RayPickScope>& scope) const {
         glm::vec3 total_min(std::numeric_limits<float>::max());
         glm::vec3 total_max(std::numeric_limits<float>::lowest());
         bool found = false;
@@ -3552,7 +3552,7 @@ namespace lfs::vis {
                 !scene_.isNodeEffectivelyVisible(node->id)) {
                 continue;
             }
-            if (only_node_id.has_value() && node->id != *only_node_id) {
+            if (scope && !scope->allows(node->id)) {
                 continue;
             }
             const auto accessor = CpuMeshAccessor::from(node->id, node->mesh, allow_uncached_download);
@@ -3562,7 +3562,10 @@ namespace lfs::vis {
             glm::vec3 local_min(0.0f);
             glm::vec3 local_max(0.0f);
             accessor->getBounds(local_min, local_max);
-            const glm::mat4 local_to_world = scene_coords::nodeVisualizerWorldTransform(scene_, node->id);
+            glm::mat4 local_to_world = scene_coords::nodeVisualizerWorldTransform(scene_, node->id);
+            if (scope) {
+                local_to_world = scope->applyTransformOverride(node->id, local_to_world);
+            }
             for (int corner = 0; corner < 8; ++corner) {
                 const glm::vec3 local{
                     (corner & 1) ? local_max.x : local_min.x,
@@ -3585,7 +3588,7 @@ namespace lfs::vis {
     std::pair<std::string, float> SceneManager::closestNodeRayHit(
         const glm::vec3& ray_origin, const glm::vec3& ray_dir, bool mesh_only,
         const bool allow_uncached_download,
-        const std::optional<core::NodeId> only_node_id,
+        const std::optional<RayPickScope>& scope,
         const std::optional<RayClipBounds>& clip_bounds) const {
         const float dir_len_sq = glm::dot(ray_dir, ray_dir);
         if (dir_len_sq <= 0.0f) {
@@ -3626,7 +3629,9 @@ namespace lfs::vis {
         std::string closest_name;
 
         for (const auto* node : scene_.getNodes()) {
-            if (only_node_id.has_value() && (!node || node->id != *only_node_id))
+            if (!node)
+                continue;
+            if (scope && !scope->allows(node->id))
                 continue;
             if (mesh_only && (node->type != core::NodeType::MESH || !node->mesh))
                 continue;
@@ -3635,7 +3640,10 @@ namespace lfs::vis {
             if (!scene_.isNodeEffectivelyVisible(node->id))
                 continue;
 
-            const glm::mat4 local_to_world = scene_coords::nodeVisualizerWorldTransform(scene_, node->id);
+            glm::mat4 local_to_world = scene_coords::nodeVisualizerWorldTransform(scene_, node->id);
+            if (scope) {
+                local_to_world = scope->applyTransformOverride(node->id, local_to_world);
+            }
             const glm::mat4 world_to_local = glm::inverse(local_to_world);
             const glm::vec3 local_origin = glm::vec3(world_to_local * glm::vec4(ray_origin, 1.0f));
             // Because ray_dir_unit is unit-length, local ray parameter t equals world distance.

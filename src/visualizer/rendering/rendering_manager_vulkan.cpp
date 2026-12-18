@@ -6048,6 +6048,49 @@ namespace lfs::vis {
         return slot.node ? slot.node->id : core::NULL_NODE;
     }
 
+    std::optional<RayPickScope> RenderingManager::resolvePanelRayPickScope(
+        const core::Scene& scene, const SplitViewPanelId panel) const {
+        const auto settings = getSettings();
+        if (splitViewUsesNodeComparison(settings.split_view_mode)) {
+            RayPickScope scope{.restrict_nodes = true};
+            const auto pair = resolveNodeComparisonPair(
+                scene,
+                settings.split_view_offset,
+                settings.split_view_left_node_id,
+                settings.split_view_right_node_id);
+            if (pair) {
+                const auto& slot = panel == SplitViewPanelId::Right ? pair->right : pair->left;
+                if (slot.node) {
+                    scope.allowed_nodes.push_back(slot.node->id);
+                }
+            }
+            return scope;
+        }
+
+        if (splitViewUsesIndependentPanels(settings.split_view_mode) && independent_panel_overrides_) {
+            const auto& overrides = independent_panel_overrides_->panels[splitViewPanelIndex(panel)];
+            RayPickScope scope{.restrict_nodes = true};
+            for (const auto* node : scene.getNodes()) {
+                if (!node) {
+                    continue;
+                }
+                if (std::find(overrides.visible_nodes.begin(),
+                              overrides.visible_nodes.end(),
+                              node->uuid) != overrides.visible_nodes.end()) {
+                    scope.allowed_nodes.push_back(node->id);
+                }
+                for (const auto& [uuid, delta] : overrides.transforms) {
+                    if (node->uuid == uuid) {
+                        scope.transform_overrides.emplace_back(node->id, delta);
+                    }
+                }
+            }
+            return scope;
+        }
+
+        return std::nullopt;
+    }
+
     std::optional<std::vector<bool>> RenderingManager::panelSelectionNodeMask(
         const SceneManager& scene_manager,
         const std::optional<SplitViewPanelId> panel) const {
@@ -6056,8 +6099,15 @@ namespace lfs::vis {
         }
         const auto settings = getSettings();
         const auto& scene = scene_manager.getScene();
-        const auto slots = scene.getVisibleSplatNodeSlots();
-        const std::size_t slot_count = std::max<std::size_t>(slots.size(), 1u);
+        const auto combined_slots = scene.getCombinedSplatNodeSlots();
+        const auto visible_slots = scene.getVisibleSplatNodeSlots();
+        std::size_t slot_count = std::max<std::size_t>(combined_slots.size(), 1u);
+        for (const auto& slot : combined_slots) {
+            slot_count = std::max(slot_count, slot.slot_index + 1u);
+        }
+        for (const auto& slot : visible_slots) {
+            slot_count = std::max(slot_count, slot.slot_index + 1u);
+        }
 
         if (splitViewUsesNodeComparison(settings.split_view_mode)) {
             std::vector<bool> mask(slot_count, false);
@@ -6072,7 +6122,10 @@ namespace lfs::vis {
             const auto& entry = *panel == SplitViewPanelId::Right ? pair->right : pair->left;
             if (entry.node && entry.node->type == core::NodeType::SPLAT &&
                 scene.isNodeEffectivelyVisible(entry.node->id) &&
-                entry.splat_slot && *entry.splat_slot < mask.size()) {
+                entry.splat_slot) {
+                if (*entry.splat_slot >= mask.size()) {
+                    mask.resize(*entry.splat_slot + 1u, false);
+                }
                 mask[*entry.splat_slot] = true;
             }
             return mask;
@@ -6081,7 +6134,7 @@ namespace lfs::vis {
         if (splitViewUsesIndependentPanels(settings.split_view_mode) && independent_panel_overrides_) {
             const auto& overrides = independent_panel_overrides_->panels[splitViewPanelIndex(*panel)];
             std::vector<bool> mask(slot_count, false);
-            for (const auto& slot : slots) {
+            for (const auto& slot : visible_slots) {
                 if (!slot.node || slot.slot_index >= mask.size()) {
                     continue;
                 }
@@ -6145,7 +6198,7 @@ namespace lfs::vis {
         }
         const bool has_indices = scene_state.transform_indices &&
                                  scene_state.transform_indices->is_valid() &&
-                                 scene_state.transform_indices->numel() >= model->size();
+                                 scene_state.transform_indices->numel() == model->size();
         if (has_indices) {
             return true;
         }
