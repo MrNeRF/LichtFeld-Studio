@@ -53,6 +53,36 @@ float signed_circle(float q) {
     return pc.optics.y * (pc.optics.x - q);
 }
 
+const int taps = 24;
+
+float separation_weight(float separation, float center_coc, float sample_coc) {
+    // When both surfaces are defocused toward the camera, their blur disks
+    // overlap. Relax the depth test relative to the smaller disk's radius.
+    // A sharp surface or a sample on the far side keeps the original test.
+    float shared_radius = max(0.0, min(-center_coc, -sample_coc));
+    float tolerance_scale = max(1.0, shared_radius);
+    return smoothstep(0.5, 2.5, separation / tolerance_scale);
+}
+
+float local_blur_circle(ivec2 p, float coc, float limit) {
+    if (coc >= -4.0)
+        return coc;
+
+    // The median depth can switch layers in one pixel. Smooth the local
+    // kernel width over a few pixels only where both layers are blurred.
+    int span = max(1, int(round(min(4.0, -coc * 0.2) * pc.render_scale)));
+    const ivec2 axes[4] = ivec2[](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+    float total = coc;
+    float weights = 1.0;
+    for (int i = 0; i < 4; ++i) {
+        float sample_coc = clamp(signed_circle(reciprocal_depth(p + span * axes[i])), -limit, limit);
+        float weight = smoothstep(4.0, 8.0, min(-coc, -sample_coc));
+        total += weight * sample_coc;
+        weights += weight;
+    }
+    return total / weights;
+}
+
 void accumulate_local(ivec2 p, float center_coc, float limit, float fraction,
                       inout vec3 sum, inout float weights) {
     // Compare the circles actually rendered, so surfaces with the same
@@ -62,7 +92,7 @@ void accumulate_local(ivec2 p, float center_coc, float limit, float fraction,
     // Far blur excludes nearer surfaces. Near blur also excludes farther
     // surfaces, whose colour would otherwise leak into the foreground rim.
     float separation = center_coc < 0.0 ? abs(delta) : -delta;
-    float weight = fraction * (1.0 - smoothstep(0.5, 2.5, separation));
+    float weight = fraction * (1.0 - separation_weight(separation, center_coc, sample_coc));
     if (weight > 0.0) {
         sum += weight * to_light(texelFetch(scene_color, valid_pixel(p), 0).rgb);
         weights += weight;
@@ -182,6 +212,7 @@ void main() {
     float limit = clamp(float(pc.extent.y) / pc.render_scale * 0.035, 8.0, 64.0);
     float q = reciprocal_depth(p);
     float coc = clamp(signed_circle(q), -limit, limit);
+    float local_coc = local_blur_circle(p, coc, limit);
     vec3 base = to_light(center.rgb);
     vec3 far_sum = base;
     float far_weight = 1.0;
@@ -191,7 +222,6 @@ void main() {
     // Fixed disk samples remain stable when neither camera nor focus changes.
     // The local gather uses depth to keep sharp nearer colours out of far blur.
     // The wider gather lets foreground blur extend over a sharp background.
-    const int taps = 24;
     const float golden_angle = 2.39996323;
     const mat2 rotate = mat2(cos(golden_angle), sin(golden_angle),
                              -sin(golden_angle), cos(golden_angle));
@@ -207,15 +237,15 @@ void main() {
             // Interpolate along the dominant axis of each ray. Weight and
             // normalise each texel separately so interpolation cannot cross
             // a silhouette rejected by the depth test.
-            vec2 offset = disk * (abs(coc) * pc.render_scale);
+            vec2 offset = disk * (abs(local_coc) * pc.render_scale);
             bool horizontal = abs(disk.x) >= abs(disk.y);
             float axis = horizontal ? offset.x : offset.y;
             ivec2 step_axis = horizontal ? ivec2(1, 0) : ivec2(0, 1);
             ivec2 sample_p = p + (horizontal ? ivec2(int(floor(axis)), int(round(offset.y)))
                                              : ivec2(int(round(offset.x)), int(floor(axis))));
             float fraction = fract(axis);
-            accumulate_local(sample_p, coc, limit, 1.0 - fraction, far_sum, far_weight);
-            accumulate_local(sample_p + step_axis, coc, limit, fraction, far_sum, far_weight);
+            accumulate_local(sample_p, local_coc, limit, 1.0 - fraction, far_sum, far_weight);
+            accumulate_local(sample_p + step_axis, local_coc, limit, fraction, far_sum, far_weight);
         }
 
         if (near_limit <= 0.5)
@@ -227,7 +257,7 @@ void main() {
         float distance_px = length(vec2(source - p)) / pc.render_scale;
         float coverage = smoothstep(distance_px - footprint, distance_px + footprint, radius) *
                          smoothstep(0.5, 2.0, radius) *
-                         smoothstep(0.5, 2.5, coc - source_coc);
+                         separation_weight(coc - source_coc, coc, source_coc);
         if (coverage > 0.0) {
             float weight = coverage * min(4.0, near_limit * near_limit / max(radius * radius, 1.0));
             near_sum += weight * to_light(texelFetch(scene_color, source, 0).rgb);
