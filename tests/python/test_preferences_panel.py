@@ -560,13 +560,15 @@ def test_project_manager_preferences_round_trip_and_reset(preferences_panel_modu
     }
 
 
-def test_slam_work_directory_reset_follows_general_section(preferences_panel_module, tmp_path):
+def test_slam_work_directory_reset_follows_general_section(preferences_panel_module, tmp_path, monkeypatch):
     module, _state = preferences_panel_module
     from lfs_plugins.capture import preferences as capture_prefs
 
     panel = module.PreferencesPanel()
-    panel._mcp_safe_mode = True
-    module.lf.ui.reset_layout = lambda: None
+    monkeypatch.setattr(module.lf.ui, "set_scene_graph_selection_markers", lambda _: None, raising=False)
+    monkeypatch.setattr(module.lf.ui, "reset_layout", lambda: None, raising=False)
+    dirty = []
+    panel._handle = SimpleNamespace(dirty=dirty.append, update_record_list=lambda *_: None)
     capture_prefs.set_slam_work_directory(str(tmp_path))
     capture_prefs.set_use_legacy_windows(True)
 
@@ -579,8 +581,10 @@ def test_slam_work_directory_reset_follows_general_section(preferences_panel_mod
     assert not capture_prefs.use_legacy_windows()
 
     capture_prefs.set_use_legacy_windows(True)
+    dirty.clear()
     panel._reset_section("general")
-    assert capture_prefs.read_preferences()["slam_work_directory"] == ""
+    assert "slam_work_directory" in dirty
+    assert capture_prefs.slam_work_directory() == ""
     assert capture_prefs.use_legacy_windows()
 
 
@@ -822,6 +826,13 @@ def test_general_preferences_expose_project_location_controls():
     assert 'data-value="project_location"' in rml
     assert 'data-event-click="browse_project_location"' in rml
     assert 'data-event-click="use_default_project_location"' in rml
+    from xml.etree import ElementTree
+    document = ElementTree.fromstring(rml)
+    for event in ("browse_slam_work_directory", "reset_slam_work_directory"):
+        general = document.find(".//div[@data-if='show_general']")
+        assert general is not None
+        assert general.find(f".//button[@data-event-click='{event}']") is not None
+        assert len(document.findall(f".//button[@data-event-click='{event}']")) == 1
 
 
 def test_project_manager_uses_a_standard_section_and_uniform_control_width():
