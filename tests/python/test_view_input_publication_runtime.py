@@ -180,16 +180,20 @@ def test_hide_ui_preserves_depth_filtered_rectangle_selection(runtime):
     hidden = False
     try:
         _settle(endpoint)
-        output = _python(endpoint, 'print(*map(int, lf.selection.get_viewport_bounds()))')["output"]["text"]
-        _, _, visible_width, _ = map(int, output.split())
-        _python(endpoint, 'lf.toggle_ui()')
-        hidden = True
-        _settle(endpoint)
-        hidden_width, selected = select_viewport(True)
-        assert hidden_width > visible_width
-        assert selected == 0, _python(endpoint,
-            'print(lf.ui.get_active_tool(), lf.ui.get_selection_submode(), lf.selection.get_depth_filter_range())'
-        )["output"]["text"]
+        visible_width, selected = select_viewport(True)
+        assert selected == 0
+        for expected_hidden in (True, False, True):
+            _python(endpoint, 'lf.toggle_ui()')
+            hidden = expected_hidden
+            _settle(endpoint)
+            width, selected = select_viewport(True)
+            if hidden:
+                assert width > visible_width
+            else:
+                assert width == visible_width
+            assert selected == 0, (hidden, selected)
+            result = _tool(endpoint, "selection_get", {"max_indices": 1})
+            assert result["selected_count"] == 0, result
         _python(endpoint, 'lf.selection.set_depth_filter_range(False, 20.0, 21.0)')
         _, selected = select_viewport(False)
         assert selected == 400

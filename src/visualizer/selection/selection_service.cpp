@@ -2561,7 +2561,9 @@ namespace lfs::vis {
         if (selection_mask.device() == core::Device::CUDA) {
             LOG_TIMER_THRESHOLD("SelectionService::commitSelection.sync_selection_stream", 1.0);
             try {
-                selection_mask.sync_to_stream(core::getCurrentCUDAStream());
+                // Filters write this mask in place. Hand it off to the commit stream
+                // so filtering and mask application are ordered on the same stream.
+                selection_mask.set_stream(core::getCurrentCUDAStream());
             } catch (const std::exception& e) {
                 return {false, 0, e.what()};
             }
