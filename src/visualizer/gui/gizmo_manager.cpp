@@ -1929,7 +1929,7 @@ namespace lfs::vis::gui {
         resetIdleGizmoHover();
 
         if (rendering_manager)
-            rendering_manager->setGaussianSelectionVisible(is_selection_mode);
+            rendering_manager->setGaussianSelectionVisible(is_selection_mode || active_tool_id == "builtin.mirror");
 
         if (scene_manager && !ui_hidden) {
             bool is_transform_tool = false;
