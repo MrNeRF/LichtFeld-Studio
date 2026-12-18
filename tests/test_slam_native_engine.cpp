@@ -3511,6 +3511,317 @@ TEST(DepthFusionConsolidation, NoisyAndTangentOffsetSameColorDoubledWallCollapse
     EXPECT_LT(offset_iqr, 0.025f);
 }
 
+TEST(DepthFusionConsolidation, SkyMaskCarvesFloatingGhostPreservingSolidSurfaceAndSilhouette) {
+    using namespace lfs::slam;
+    std::vector<glm::vec3> cameras;
+    for (int i = 0; i < 8; ++i)
+        cameras.push_back({(float(i) - 3.5f) * 0.05f, 0.f, 0.f});
+
+    std::vector<float> pts, nrms, cols;
+    auto push_pt = [&](float x, float y, float z) {
+        pts.insert(pts.end(), {x, y, z});
+        nrms.insert(nrms.end(), {0.f, 0.f, -1.f});
+        cols.insert(cols.end(), {0.5f, 0.5f, 0.5f});
+    };
+
+    // Solid object patch on the left (x in [-0.55, -0.25], y in [-0.15, 0.15], z = 2.00).
+    for (int iy = -6; iy <= 6; ++iy)
+        for (int ix = -6; ix <= 6; ++ix)
+            push_pt(-0.40f + float(ix) * 0.025f, float(iy) * 0.025f, 2.00f);
+
+    // Dense floating ghost patch on the right (x in [+0.25, +0.55], y in [-0.15, 0.15], z = 1.40)
+    // projecting onto open sky in 6 of the 8 cameras.
+    for (int iy = -6; iy <= 6; ++iy)
+        for (int ix = -6; ix <= 6; ++ix)
+            push_pt(0.40f + float(ix) * 0.025f, float(iy) * 0.025f, 1.40f);
+
+    constexpr int kW = 160, kH = 160;
+    constexpr float kF = 120.f, kCx = 80.f, kCy = 80.f;
+    std::vector<DepthFusionInput> views;
+    std::vector<lfs::core::Tensor> mask_holders;
+    mask_holders.reserve(cameras.size());
+    for (size_t c = 0; c < cameras.size(); ++c) {
+        std::vector<float> depth_buf(kW * kH, 0.f);
+        std::vector<float> mask_buf(kW * kH, 0.f); // default open sky
+        const bool ghost_view = c < 2;
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                // Project left solid object (x in [-0.58, -0.22], y in [-0.18, 0.18], z = 2.00).
+                const float wx_solid = cameras[c].x + (float(x) - kCx) * 2.00f / kF;
+                const float wy_solid = (float(y) - kCy) * 2.00f / kF;
+                if (wx_solid >= -0.58f && wx_solid <= -0.22f && std::abs(wy_solid) <= 0.18f) {
+                    depth_buf[size_t(y) * kW + x] = 2.00f;
+                    mask_buf[size_t(y) * kW + x] = 1.f;
+                    continue;
+                }
+                if (ghost_view) {
+                    const float wx_ghost = cameras[c].x + (float(x) - kCx) * 1.40f / kF;
+                    const float wy_ghost = (float(y) - kCy) * 1.40f / kF;
+                    if (wx_ghost >= 0.20f && wx_ghost <= 0.60f && std::abs(wy_ghost) <= 0.20f) {
+                        depth_buf[size_t(y) * kW + x] = 1.40f;
+                        mask_buf[size_t(y) * kW + x] = 1.f;
+                    }
+                }
+            }
+        }
+        mask_holders.push_back(lfs::core::Tensor::from_vector(mask_buf, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU));
+        const auto mask_tensor = mask_holders.back();
+        DepthFusionInput v;
+        v.depth = lfs::core::Tensor::from_vector(depth_buf, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
+        v.materialize_mask = [mask_tensor] { return mask_tensor; };
+        v.width = kW;
+        v.height = kH;
+        v.fx = kF;
+        v.fy = kF;
+        v.cx = kCx;
+        v.cy = kCy;
+        v.rotation = glm::mat3(1.f);
+        v.center = cameras[c];
+        v.keyframe_id = uint32_t(c);
+        v.timestamp = double(c);
+        views.push_back(std::move(v));
+    }
+
+    const size_t total = pts.size() / 3;
+    DepthFusionResult fused;
+    fused.points = lfs::core::Tensor::from_vector(pts, {total, 3}, lfs::core::Device::CUDA);
+    fused.normals = lfs::core::Tensor::from_vector(nrms, {total, 3}, lfs::core::Device::CUDA);
+    fused.colors = lfs::core::Tensor::from_vector(cols, {total, 3}, lfs::core::Device::CUDA);
+
+    SurfaceConsolidationParameters params;
+    params.remove_outliers = true;
+    params.carve_visibility = true;
+    params.carve_photometric = false;
+    params.tube_height_fraction = 0.f;
+
+    std::stop_source stop;
+    consolidateDepthSurface(fused, cameras, /*scene_span=*/2.0f, stop.get_token(), params, views);
+
+    const auto out_pts = fused.points.cpu().contiguous();
+    const float* p = out_pts.ptr<float>();
+    size_t solid_kept = 0, ghost_kept = 0;
+    for (size_t i = 0; i < out_pts.shape()[0]; ++i) {
+        if (p[3 * i + 0] < 0.f)
+            ++solid_kept;
+        else
+            ++ghost_kept;
+    }
+    constexpr size_t kPatch = 13 * 13;
+    EXPECT_GT(solid_kept, (kPatch * 85) / 100);
+    EXPECT_LT(ghost_kept, (kPatch * 15) / 100);
+    EXPECT_GT(fused.surface_consolidation.carving_see_through_removed, (kPatch * 80) / 100);
+}
+
+TEST(DepthFusionConsolidation, DenseGhostCarvedWhenOverrideRatioMetWithoutTripleRatio) {
+    using namespace lfs::slam;
+    std::vector<glm::vec3> cameras;
+    for (int i = 0; i < 10; ++i)
+        cameras.push_back({(float(i) - 4.5f) * 0.04f, 0.f, 0.f});
+
+    std::vector<float> pts, nrms, cols;
+    // Dense ghost sheet at z = 1.60: 4 cameras see z = 1.60 (agree = 4),
+    // 6 cameras see straight through to z = 2.40 (through = 6).
+    // 6 >= 5 and 6 >= 1.05 * 4, even though 6 < 3.0 * 4.
+    for (int iy = -6; iy <= 6; ++iy) {
+        for (int ix = -6; ix <= 6; ++ix) {
+            pts.insert(pts.end(), {float(ix) * 0.025f, float(iy) * 0.025f, 1.60f});
+            nrms.insert(nrms.end(), {0.f, 0.f, -1.f});
+            cols.insert(cols.end(), {0.5f, 0.5f, 0.5f});
+        }
+    }
+    // Real wall at z = 2.40 (seen by 6 cameras, zero see-through) — must survive.
+    for (int iy = -6; iy <= 6; ++iy) {
+        for (int ix = -6; ix <= 6; ++ix) {
+            pts.insert(pts.end(), {float(ix) * 0.025f, float(iy) * 0.025f, 2.40f});
+            nrms.insert(nrms.end(), {0.f, 0.f, -1.f});
+            cols.insert(cols.end(), {0.5f, 0.5f, 0.5f});
+        }
+    }
+
+    constexpr int kW = 128, kH = 128;
+    std::vector<DepthFusionInput> views;
+    auto d_ghost = lfs::core::Tensor::from_vector(std::vector<float>(kW * kH, 1.60f), {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
+    auto d_real = lfs::core::Tensor::from_vector(std::vector<float>(kW * kH, 2.40f), {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
+    for (size_t c = 0; c < cameras.size(); ++c) {
+        DepthFusionInput v;
+        v.depth = c < 4 ? d_ghost : d_real;
+        v.width = kW;
+        v.height = kH;
+        v.fx = 120.f;
+        v.fy = 120.f;
+        v.cx = 63.5f;
+        v.cy = 63.5f;
+        v.rotation = glm::mat3(1.f);
+        v.center = cameras[c];
+        v.keyframe_id = uint32_t(c);
+        v.timestamp = double(c);
+        views.push_back(std::move(v));
+    }
+
+    const size_t total = pts.size() / 3;
+    DepthFusionResult fused;
+    fused.points = lfs::core::Tensor::from_vector(pts, {total, 3}, lfs::core::Device::CUDA);
+    fused.normals = lfs::core::Tensor::from_vector(nrms, {total, 3}, lfs::core::Device::CUDA);
+    fused.colors = lfs::core::Tensor::from_vector(cols, {total, 3}, lfs::core::Device::CUDA);
+
+    SurfaceConsolidationParameters params;
+    params.remove_outliers = true;
+    params.carve_visibility = true;
+    params.carve_photometric = false;
+    params.carve_see_through_ratio = 3.f;
+    params.carve_dense_neighbors = 8;
+    params.carve_dense_override_see_through = 5;
+    params.carve_dense_override_ratio = 1.05f;
+    params.tube_height_fraction = 0.f;
+
+    std::stop_source stop;
+    consolidateDepthSurface(fused, cameras, /*scene_span=*/2.0f, stop.get_token(), params, views);
+
+    const auto out_pts = fused.points.cpu().contiguous();
+    const float* p = out_pts.ptr<float>();
+    size_t ghost_kept = 0, real_kept = 0;
+    for (size_t i = 0; i < out_pts.shape()[0]; ++i) {
+        if (std::abs(p[3 * i + 2] - 1.60f) < 0.15f)
+            ++ghost_kept;
+        else if (std::abs(p[3 * i + 2] - 2.40f) < 0.15f)
+            ++real_kept;
+    }
+    constexpr size_t kPatch = 13 * 13;
+    EXPECT_LT(ghost_kept, (kPatch * 15) / 100);
+    EXPECT_GT(real_kept, (kPatch * 85) / 100);
+}
+
+TEST(DepthFusionConsolidation, ProjectiveSurfelsRunsConsolidationCarving) {
+    using namespace lfs::slam;
+    constexpr int kW = 64, kH = 64;
+    constexpr float kF = 60.f, kCx = 32.f, kCy = 32.f;
+    std::vector<glm::vec3> cameras;
+    std::vector<DepthFusionInput> views;
+    std::vector<lfs::core::Tensor> masks;
+    auto rgb = lfs::core::Tensor::empty({size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    std::memset(rgb.data_ptr(), 140, rgb.bytes());
+    const auto nrm = lfs::core::Tensor::from_vector([&] {
+        std::vector<float> v(kW * kH * 3, 0.f);
+        for (int i = 0; i < kW * kH; ++i)
+            v[3 * i + 2] = -1.f;
+        return v;
+    }(),
+                                                    {size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU);
+
+    for (int i = 0; i < 6; ++i) {
+        cameras.push_back({float(i) * 0.10f, 0.f, 0.f});
+        std::vector<float> depth(kW * kH, 2.0f);
+        std::vector<float> mask(kW * kH, 1.f);
+        masks.push_back(lfs::core::Tensor::from_vector(mask, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU));
+        const auto m = masks.back();
+        DepthFusionInput v;
+        v.depth = lfs::core::Tensor::from_vector(depth, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
+        v.normal = nrm;
+        v.rgb = rgb;
+        v.materialize_mask = [m] { return m; };
+        v.width = kW;
+        v.height = kH;
+        v.fx = kF;
+        v.fy = kF;
+        v.cx = kCx;
+        v.cy = kCy;
+        v.rotation = glm::mat3(1.f);
+        v.center = cameras.back();
+        v.keyframe_id = uint32_t(i);
+        v.timestamp = double(i);
+        v.monocular = true;
+        views.push_back(std::move(v));
+    }
+
+    DepthFusionResult fused;
+    fused.points = lfs::core::Tensor::from_vector(std::vector<float>{0.f, 0.f, 2.f}, {1, 3}, lfs::core::Device::CUDA);
+    fused.normals = lfs::core::Tensor::from_vector(std::vector<float>{0.f, 0.f, -1.f}, {1, 3}, lfs::core::Device::CUDA);
+    fused.colors = lfs::core::Tensor::from_vector(std::vector<float>{0.5f, 0.5f, 0.5f}, {1, 3}, lfs::core::Device::CUDA);
+
+    SurfaceConsolidationParameters params;
+    params.remove_outliers = true;
+    params.carve_visibility = true;
+    params.projective_surfels = true;
+    params.tube_height_fraction = 0.f;
+
+    std::stop_source stop;
+    consolidateDepthSurface(fused, cameras, /*scene_span=*/2.0f, stop.get_token(), params, views);
+
+    EXPECT_TRUE(fused.surface_consolidation.enabled);
+    EXPECT_EQ(fused.surface_consolidation.carving_views, views.size());
+    EXPECT_GT(fused.points.shape()[0], 256u);
+    EXPECT_GT(fused.surface_consolidation.median_radius, 0.0);
+}
+
+TEST(DepthFusionConsolidation, VoxelRebuildRejectsSkyContradictedGhost) {
+    using namespace lfs::slam;
+    constexpr int kW = 64, kH = 64;
+    constexpr float kF = 60.f, kCx = 32.f, kCy = 32.f;
+    auto rgb = lfs::core::Tensor::empty({size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    std::memset(rgb.data_ptr(), 150, rgb.bytes());
+    std::vector<float> nrm_vec(kW * kH * 3, 0.f);
+    for (int i = 0; i < kW * kH; ++i)
+        nrm_vec[3 * i + 2] = -1.f;
+    const auto nrm = lfs::core::Tensor::from_vector(nrm_vec, {size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU);
+
+    std::vector<DepthFusionInput> views;
+    std::vector<lfs::core::Tensor> masks;
+    // 2 views see a ghost surface at z = 2.0 on the right half (x > 36),
+    // while 4 neighboring views see confirmed open sky on the right half and solid wall on the left half.
+    for (int i = 0; i < 6; ++i) {
+        std::vector<float> depth(kW * kH, 0.f);
+        std::vector<float> mask(kW * kH, 0.f);
+        const bool ghost_view = i < 2;
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const float wx = float(i) * 0.08f + (float(x) - kCx) * 2.0f / kF;
+                if (wx <= -0.08f) {
+                    depth[size_t(y) * kW + x] = 2.0f;
+                    mask[size_t(y) * kW + x] = 1.f;
+                } else if (ghost_view && wx >= 0.25f && wx <= 0.75f && y >= 8 && y < kH - 8) {
+                    depth[size_t(y) * kW + x] = 2.0f;
+                    mask[size_t(y) * kW + x] = 1.f;
+                }
+            }
+        }
+        masks.push_back(lfs::core::Tensor::from_vector(mask, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU));
+        const auto m = masks.back();
+        DepthFusionInput v;
+        v.depth = lfs::core::Tensor::from_vector(depth, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
+        v.normal = nrm;
+        v.rgb = rgb;
+        v.materialize_mask = [m] { return m; };
+        v.width = kW;
+        v.height = kH;
+        v.fx = kF;
+        v.fy = kF;
+        v.cx = kCx;
+        v.cy = kCy;
+        v.rotation = glm::mat3(1.f);
+        v.center = {float(i) * 0.08f, 0.f, 0.f};
+        v.keyframe_id = uint32_t(i);
+        v.timestamp = double(i);
+        v.monocular = true;
+        views.push_back(std::move(v));
+    }
+
+    DepthFusionAccumulator acc(DepthFusionConsistency{SurfacePolicy::Balanced});
+    std::stop_source stop;
+    const auto res = acc.rebuild(views, /*scene_span=*/2.0f, stop.get_token(), {});
+    ASSERT_TRUE(res.points.is_valid());
+    const auto out_pts = res.points.cpu().contiguous();
+    const float* p = out_pts.ptr<float>();
+    size_t solid = 0, ghost = 0;
+    for (size_t i = 0; i < out_pts.shape()[0]; ++i) {
+        if (p[3 * i + 0] < 0.f)
+            ++solid;
+        else if (p[3 * i + 0] > 0.20f)
+            ++ghost;
+    }
+    EXPECT_GT(solid, 50u);
+    EXPECT_EQ(ghost, 0u);
+}
+
 TEST(SharedGpuService, ConcurrentWorkersShareOnePopSiftWithoutDuplication) {
     int device_count = 0;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0)

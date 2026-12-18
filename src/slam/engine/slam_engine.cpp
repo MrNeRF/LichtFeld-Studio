@@ -9981,7 +9981,7 @@ namespace lfs::slam::engine {
                 if (!camera_.isRig()) {
                     const Eigen::Vector3d za = ka.pose_cw.R.row(2).transpose();
                     const Eigen::Vector3d zb = kb.pose_cw.R.row(2).transpose();
-                    if (za.dot(zb) < 0.45) // require viewing directions within ~63 deg
+                    if (za.dot(zb) < 0.35) // require viewing directions within ~70 deg
                         continue;
                 }
                 const auto cov_it = ka.kf->covisibility.find(kb.id);
@@ -10005,8 +10005,9 @@ namespace lfs::slam::engine {
         std::sort(near_cands.begin(), near_cands.end(), by_score);
 
         const size_t kMaxRetriPairs =
-            is_rig ? std::clamp<size_t>(kfs.size() * 10, 4400, 8000) : 4800;
-        const size_t kWideReserved = is_rig ? (kMaxRetriPairs * 3) / 5 : 2800;
+            is_rig ? std::clamp<size_t>(kfs.size() * 10, 4400, 8000)
+                   : std::clamp<size_t>(kfs.size() * 24, 4800, 9600);
+        const size_t kWideReserved = is_rig ? (kMaxRetriPairs * 3) / 5 : (kMaxRetriPairs * 3) / 5;
         std::vector<PairCand> candidates;
         candidates.reserve(kMaxRetriPairs);
         std::vector<uint8_t> kf_deg(kfs.size(), 0);
@@ -10021,8 +10022,8 @@ namespace lfs::slam::engine {
                 ++kf_deg[c.b];
             }
         };
-        const uint8_t wide_deg = is_rig ? 22 : 26;
-        const uint8_t total_deg = is_rig ? 30 : 34;
+        const uint8_t wide_deg = is_rig ? 22 : 36;
+        const uint8_t total_deg = is_rig ? 30 : 48;
         if (is_rig)
             add_from(wide_cands, kWideReserved, 8);
         add_from(wide_cands, kWideReserved, wide_deg);
@@ -11157,6 +11158,7 @@ namespace lfs::slam::engine {
                 global_depth_priors_applied = addGlobalDepthPriors(map_, ba_poses, ba_points, ba_edges);
             }
             if (!global_depth_priors_applied && !camera_.isRig() && free_scale_gauge &&
+                loop_closures_.load(std::memory_order_relaxed) == 0 &&
                 mono_metric_scale_initialized_.load(std::memory_order_acquire)) {
                 std::vector<double> all_ratios;
                 all_ratios.reserve(std::min<size_t>(ba_edges.size(), 4096));
@@ -12165,67 +12167,73 @@ namespace lfs::slam::engine {
                 on_progress();
         }
         if (!soft_rig_refined && stats.applied && !stop_.stop_requested()) {
-            const size_t retri_links = retriangulateAndFilterMap();
-            if (retri_links >= 200 && !stop_.stop_requested()) {
+            const int max_retri_rounds = opt_mono_intrinsics ? 2 : 1;
+            for (int r_round = 0; r_round < max_retri_rounds && !stop_.stop_requested(); ++r_round) {
+                const size_t retri_links = retriangulateAndFilterMap();
+                if (retri_links < 200 || stop_.stop_requested())
+                    break;
                 const double elapsed_r =
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
                 const double rem_r = std::max(0.0, total_budget - elapsed_r);
                 const double reserve_u = (vi_state.active && rem_r > 3.5) ? 2.0 : 0.0;
                 const double retri_budget = std::min(24.0, std::max(0.0, rem_r - reserve_u));
-                if (retri_budget > 0.5) {
-                    // Jointly optimize the newly retriangulated wide-baseline tracks with light IMU
-                    // triplets (when VI is active) to preserve long-span corridor geometry, followed
-                    // by a brief damped visual-only polish (3 iterations at initial_lambda = 1e-1)
-                    // to relax high-frequency per-keyframe pose residuals off local accelerometer
-                    // noise without unwinding long-span corridor scale.
-                    const auto pass_r = run_global_ba_pass(
-                        retri_budget,
-                        opt_mono_intrinsics ? 30 : 35,
-                        opt_mono_intrinsics ? 12 : 12,
-                        16.0,
-                        opt_mono_intrinsics,
-                        1.5,
-                        3.0,
-                        1e-5,
-                        4.0,
-                        vi_state.active ? 25.0 : 0.0,
-                        /*lock_metric_scale=*/vi_state.active,
-                        /*gps_noise_mult=*/2.5);
-                    if (pass_r.applied) {
-                        stats.iterations += pass_r.iterations;
-                        stats.outlier_edges += pass_r.outlier_edges;
-                        stats.final_cost = pass_r.final_cost;
-                        stats.final_lambda = pass_r.final_lambda;
-                        stats.budget_exhausted = stats.budget_exhausted || pass_r.budget_exhausted;
-                        if (vi_state.active && !stop_.stop_requested()) {
-                            const double elapsed_u =
-                                std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
-                            const double unbias_budget = std::min(6.0, std::max(0.0, total_budget - elapsed_u));
-                            if (unbias_budget > 0.4) {
-                                // Generous reprojection gate (1e6) keeps collapsed-depth pre-gating active
-                                // while avoiding destructive pruning after pass_r already filtered outliers.
-                                const auto pass_u = run_global_ba_pass(
-                                    unbias_budget,
-                                    3,
-                                    0,
-                                    1e6,
-                                    /*opt_mono=*/false,
-                                    1.5,
-                                    3.0,
-                                    1e-1,
-                                    1e6,
-                                    0.0,
-                                    /*lock_metric_scale=*/true);
-                                if (pass_u.applied) {
-                                    stats.iterations += pass_u.iterations;
-                                    stats.final_cost = pass_u.final_cost;
-                                    stats.final_lambda = pass_u.final_lambda;
-                                    stats.budget_exhausted = stats.budget_exhausted || pass_u.budget_exhausted;
-                                }
-                            }
+                if (retri_budget <= 0.5)
+                    break;
+                const auto cal_pre_r = opt_mono_intrinsics ? camera_.monoCalibration() : Calibration{};
+                // Jointly optimize the newly retriangulated wide-baseline tracks with light IMU
+                // triplets (when VI is active) to preserve long-span corridor geometry, followed
+                // by a brief damped visual-only polish (3 iterations at initial_lambda = 1e-1)
+                // to relax high-frequency per-keyframe pose residuals off local accelerometer
+                // noise without unwinding long-span corridor scale.
+                const auto pass_r = run_global_ba_pass(
+                    retri_budget,
+                    opt_mono_intrinsics ? (r_round == 0 ? 60 : 35) : 35,
+                    opt_mono_intrinsics ? 20 : 12,
+                    16.0,
+                    opt_mono_intrinsics,
+                    1.5,
+                    3.0,
+                    1e-5,
+                    4.0,
+                    vi_state.active ? 25.0 : 0.0,
+                    /*lock_metric_scale=*/vi_state.active,
+                    /*gps_noise_mult=*/2.5);
+                if (!pass_r.applied)
+                    break;
+                stats.iterations += pass_r.iterations;
+                stats.outlier_edges += pass_r.outlier_edges;
+                stats.final_cost = pass_r.final_cost;
+                stats.final_lambda = pass_r.final_lambda;
+                stats.budget_exhausted = stats.budget_exhausted || pass_r.budget_exhausted;
+                if (vi_state.active && !stop_.stop_requested()) {
+                    const double elapsed_u =
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
+                    const double unbias_budget = std::min(6.0, std::max(0.0, total_budget - elapsed_u));
+                    if (unbias_budget > 0.4) {
+                        // Generous reprojection gate (1e6) keeps collapsed-depth pre-gating active
+                        // while avoiding destructive pruning after pass_r already filtered outliers.
+                        const auto pass_u = run_global_ba_pass(
+                            unbias_budget,
+                            3,
+                            0,
+                            1e6,
+                            /*opt_mono=*/false,
+                            1.5,
+                            3.0,
+                            1e-1,
+                            1e6,
+                            0.0,
+                            /*lock_metric_scale=*/true);
+                        if (pass_u.applied) {
+                            stats.iterations += pass_u.iterations;
+                            stats.final_cost = pass_u.final_cost;
+                            stats.final_lambda = pass_u.final_lambda;
+                            stats.budget_exhausted = stats.budget_exhausted || pass_u.budget_exhausted;
                         }
                     }
                 }
+                if (r_round + 1 < max_retri_rounds && !intr_shifted_since(cal_pre_r))
+                    break;
             }
             if (on_progress)
                 on_progress();

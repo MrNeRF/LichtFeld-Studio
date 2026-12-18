@@ -2576,7 +2576,16 @@ namespace lfs::slam::engine {
                         ++stats.iterations;
                         stats.applied = true;
                         accepted = true;
-                        if (rel_gain < 1e-5) {
+                        const bool intr_moving = opt_mono && [&]() {
+                            for (size_t slot = 0; slot < opt_specs.size(); ++slot) {
+                                const auto di = delta_i.segment<kIntrDim>(kIntrDim * int(slot));
+                                if (std::abs(di[0]) > 0.05 || std::hypot(di[1], di[2]) > 0.05 ||
+                                    std::hypot(di[3], di[4]) > 1e-4)
+                                    return true;
+                            }
+                            return false;
+                        }();
+                        if (rel_gain < 1e-5 && !intr_moving) {
                             ++small_gain_streak;
                         } else {
                             small_gain_streak = 0;

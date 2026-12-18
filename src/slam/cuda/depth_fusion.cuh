@@ -81,6 +81,8 @@ namespace lfs::slam {
         float carve_dense_normal_dot = .9f;
         int carve_dense_override_see_through = 5;
         float carve_dense_override_ratio = 1.05f;
+        int carve_sky_min_see_through = 4;
+        float carve_sky_see_through_ratio = .40f;
         bool carve_photometric = true;
         int carve_photo_min_contra = 4;
         float carve_photo_contra_ratio = 1.15f;
