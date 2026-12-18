@@ -1104,6 +1104,22 @@ namespace lfs::slam {
                                                 output.rgb,
                                                 configured_matrix(d.options.color_matrix),
                                                 d.cuda_stream);
+                        // Optional high-res luma capture on GPU (~18us) for keyframe-only final BA refinement.
+                        if (d.options.native_luma_max_width > d.width &&
+                            d.frame->width * 4 >= d.width * 5) {
+                            const int lw = std::min(d.frame->width, d.options.native_luma_max_width) & ~1;
+                            const int lh = std::max(2, (d.frame->height * lw / d.frame->width) & ~1);
+                            if (lw > d.width && lh > d.height) {
+                                output.highres_luma = core::Tensor::empty(
+                                    {size_t(lh), size_t(lw)}, core::Device::CUDA, core::DataType::UInt8);
+                                output.highres_luma.set_stream(d.cuda_stream);
+                                cuda::extract_luma_u8_resize({d.frame->data[0], nullptr,
+                                                              static_cast<size_t>(d.frame->linesize[0]), 0,
+                                                              d.frame->width, d.frame->height, p010,
+                                                              full_range, chroma.selected},
+                                                             output.highres_luma, d.cuda_stream);
+                            }
+                        }
                         // The conversion kernel was queued above. Record its
                         // end marker after it, before any preview work.
                         if (cudaEventRecord(d.convert_end, d.cuda_stream) != cudaSuccess)
@@ -1225,12 +1241,14 @@ namespace lfs::slam {
                 if (converted_on_gpu) {
                     // The frame escapes Video::next, while the decoder stream
                     // is owned by Video.  Conversion and any CPU download are
-                    // complete above, so detach the returned Tensor before
+                    // complete above, so detach the returned Tensors before
                     // Video can destroy the stream.  This keeps downstream
                     // Tensor operations ordered on the default stream and
                     // prevents a later allocator bridge from probing a dead
                     // handle.
                     output.rgb.set_stream(nullptr);
+                    if (output.highres_luma.is_valid())
+                        output.highres_luma.set_stream(nullptr);
                 }
                 d.diagnostics.convert_seconds += output.convert_seconds;
                 d.diagnostics.preview_seconds += output.preview_seconds;

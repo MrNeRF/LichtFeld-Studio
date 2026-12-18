@@ -14,6 +14,8 @@
 #include <map>
 #include <numbers>
 #include <numeric>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -8360,7 +8362,8 @@ namespace lfs::slam::engine {
 
     size_t SlamEngine::enrichSpatialCovisibility(const bool allow_pnp_bridge,
                                                  std::vector<DeferredLoopSeed>* loop_seeds,
-                                                 const double reproj_gate_px) {
+                                                 const double reproj_gate_px,
+                                                 const bool wide_baseline) {
         // Discover spatially nearby AND visually overlapping (PlaceDB) non-adjacent keyframe pairs,
         // run a single batched GPU SIFT match, fuse duplicate landmarks, extract verified cross-wing
         // loop seeds, and triangulate long-baseline multi-view constraints before Global BA.
@@ -8460,7 +8463,8 @@ namespace lfs::slam::engine {
             double dist = 0.0;
         };
         const bool is_rig_enrich = camera_.isRig();
-        const double max_dist = (is_rig_enrich ? 3.5 : 1.35) * median_depth;
+        const bool mono_wide = !is_rig_enrich && wide_baseline;
+        const double max_dist = (is_rig_enrich ? 3.5 : (mono_wide ? 3.0 : 1.35)) * median_depth;
         std::vector<PairCand> far_candidates;
         std::vector<PairCand> near_candidates;
         far_candidates.reserve(4096);
@@ -8486,7 +8490,8 @@ namespace lfs::slam::engine {
                 auto cov_it = ka.kf->covisibility.find(kb.id);
                 if (cov_it != ka.kf->covisibility.end() && cov_it->second >= 80)
                     continue;
-                // For monocular cameras, require viewing directions within ~70 deg to avoid opposite-wall matches.
+                // For monocular cameras, require viewing directions within ~75 deg to avoid opposite-wall matches
+                // while still allowing wide-baseline orbital / cross-bay pairs.
                 if (!camera_.isRig()) {
                     const Eigen::Vector3d za = ka.pose_cw.R.row(2).transpose();
                     const Eigen::Vector3d zb = kb.pose_cw.R.row(2).transpose();
@@ -8501,11 +8506,12 @@ namespace lfs::slam::engine {
                             continue;
                         cos_dir = std::max(cos_dir, cos_gim);
                     }
-                    if (cos_dir < 0.34)
+                    if (cos_dir < (mono_wide ? 0.25 : 0.34))
                         continue;
                 }
                 const PairCand cand{i, j, d_use};
-                if (j - i >= 30)
+                const size_t far_gap = mono_wide ? 14 : 30;
+                if (j - i >= far_gap || (mono_wide && d_use >= 0.45 * median_depth))
                     far_candidates.push_back(cand);
                 else
                     near_candidates.push_back(cand);
@@ -8552,19 +8558,32 @@ namespace lfs::slam::engine {
         }
         if (far_candidates.empty() && near_candidates.empty() && placedb_pairs.empty() && seam_candidates.empty())
             return 0;
-        auto by_dist = [](const PairCand& x, const PairCand& y) { return x.dist < y.dist; };
+        auto by_dist = [](const PairCand& x, const PairCand& y) {
+            if (x.dist != y.dist)
+                return x.dist < y.dist;
+            if (x.a != y.a)
+                return x.a < y.a;
+            return x.b < y.b;
+        };
         std::sort(far_candidates.begin(), far_candidates.end(), by_dist);
         std::sort(near_candidates.begin(), near_candidates.end(), by_dist);
         std::sort(seam_candidates.begin(), seam_candidates.end(), by_dist);
-        std::sort(placedb_pairs.begin(), placedb_pairs.end(),
-                  [](const auto& x, const auto& y) { return std::get<2>(x) > std::get<2>(y); });
+        std::sort(placedb_pairs.begin(), placedb_pairs.end(), [](const auto& x, const auto& y) {
+            if (std::get<2>(x) != std::get<2>(y))
+                return std::get<2>(x) > std::get<2>(y);
+            if (std::get<0>(x) != std::get<0>(y))
+                return std::get<0>(x) < std::get<0>(y);
+            return std::get<1>(x) < std::get<1>(y);
+        });
 
         const size_t kMaxSpatialPairs =
-            is_rig_enrich ? std::clamp<size_t>(kfs.size() * 12, 3600, 8400) : 1200;
+            is_rig_enrich ? std::clamp<size_t>(kfs.size() * 12, 3600, 8400)
+                          : (mono_wide ? std::clamp<size_t>(kfs.size() * 14, 2400, 6400) : 1200);
         const size_t kMaxPlaceDbPairs =
-            is_rig_enrich ? std::clamp<size_t>(kfs.size() * 4, 1200, 2800) : 500;
+            is_rig_enrich ? std::clamp<size_t>(kfs.size() * 4, 1200, 2800)
+                          : (mono_wide ? std::clamp<size_t>(kfs.size() * 3, 600, 1800) : 500);
         constexpr size_t kMaxSeamPairs = 160;
-        const size_t kFarReservedPairs = is_rig_enrich ? (kMaxSpatialPairs * 3) / 4 : 750;
+        const size_t kFarReservedPairs = (is_rig_enrich || mono_wide) ? (kMaxSpatialPairs * 3) / 4 : 750;
         std::vector<PairCand> candidates;
         candidates.reserve(kMaxSpatialPairs + kMaxPlaceDbPairs + kMaxSeamPairs);
         std::unordered_set<uint64_t> selected_pair_keys;
@@ -8603,12 +8622,28 @@ namespace lfs::slam::engine {
                 ++kf_deg[c.b];
             }
         };
-        const uint8_t far_deg_cap = is_rig_enrich ? 18 : 10;
-        const uint8_t tot_deg_cap = is_rig_enrich ? 26 : 14;
-        if (is_rig_enrich) {
+        const uint8_t far_deg_cap = (is_rig_enrich || mono_wide) ? 18 : 10;
+        const uint8_t tot_deg_cap = (is_rig_enrich || mono_wide) ? 26 : 14;
+        if (is_rig_enrich || mono_wide) {
             // Guarantee balanced cross-pass coverage across every keyframe before allowing
             // dense local clusters to consume the remaining far-pair budget.
             select_from(far_candidates, kFarReservedPairs, 8);
+        }
+        if (mono_wide && !far_candidates.empty()) {
+            // Also guarantee wide-baseline parallax pairs (~0.85 * median_depth) per keyframe
+            // so orbital/cross-bay arcs without exact loop revisits lock global curvature and focal length.
+            std::vector<PairCand> wide_far = far_candidates;
+            const double ideal_wide = 0.85 * median_depth;
+            std::sort(wide_far.begin(), wide_far.end(), [ideal_wide](const PairCand& x, const PairCand& y) {
+                const double sx = std::abs(x.dist - ideal_wide);
+                const double sy = std::abs(y.dist - ideal_wide);
+                if (sx != sy)
+                    return sx < sy;
+                if (x.a != y.a)
+                    return x.a < y.a;
+                return x.b < y.b;
+            });
+            select_from(wide_far, kFarReservedPairs, 14);
         }
         select_from(far_candidates, kFarReservedPairs, far_deg_cap);
         select_from(near_candidates, kMaxSpatialPairs, tot_deg_cap);
@@ -9684,7 +9719,7 @@ namespace lfs::slam::engine {
         return repaired + removed;
     }
 
-    size_t SlamEngine::retriangulateAndFilterMap() {
+    size_t SlamEngine::retriangulateAndFilterMap(const double reproj_gate_px) {
         // Post-BA filter & wide-baseline multi-view retriangulation using final locked poses and
         // calibrated intrinsics: cleans stale/drifted online observations and recovers crisp
         // foreground + far-background multi-view tracks.
@@ -9981,7 +10016,7 @@ namespace lfs::slam::engine {
                 if (!camera_.isRig()) {
                     const Eigen::Vector3d za = ka.pose_cw.R.row(2).transpose();
                     const Eigen::Vector3d zb = kb.pose_cw.R.row(2).transpose();
-                    if (za.dot(zb) < 0.35) // require viewing directions within ~70 deg
+                    if (za.dot(zb) < 0.20) // allow wide-baseline cross-bay views up to ~78 deg
                         continue;
                 }
                 const auto cov_it = ka.kf->covisibility.find(kb.id);
@@ -10000,22 +10035,35 @@ namespace lfs::slam::engine {
             }
             return 0;
         }
-        auto by_score = [](const PairCand& x, const PairCand& y) { return x.score < y.score; };
+        auto by_score = [](const PairCand& x, const PairCand& y) {
+            if (x.score != y.score)
+                return x.score < y.score;
+            if (x.a != y.a)
+                return x.a < y.a;
+            return x.b < y.b;
+        };
         std::sort(wide_cands.begin(), wide_cands.end(), by_score);
         std::sort(near_cands.begin(), near_cands.end(), by_score);
 
         const size_t kMaxRetriPairs =
             is_rig ? std::clamp<size_t>(kfs.size() * 10, 4400, 8000)
                    : std::clamp<size_t>(kfs.size() * 24, 4800, 9600);
-        const size_t kWideReserved = is_rig ? (kMaxRetriPairs * 3) / 5 : (kMaxRetriPairs * 3) / 5;
+        const size_t kWideReserved = (kMaxRetriPairs * 3) / 5;
         std::vector<PairCand> candidates;
         candidates.reserve(kMaxRetriPairs);
+        std::unordered_set<uint64_t> selected_pair_keys;
+        selected_pair_keys.reserve(kMaxRetriPairs * 2);
         std::vector<uint8_t> kf_deg(kfs.size(), 0);
         auto add_from = [&](const std::vector<PairCand>& src, size_t limit, uint8_t max_deg) {
             for (const auto& c : src) {
                 if (candidates.size() >= limit)
                     break;
                 if (kf_deg[c.a] >= max_deg || kf_deg[c.b] >= max_deg)
+                    continue;
+                const size_t lo = std::min(c.a, c.b);
+                const size_t hi = std::max(c.a, c.b);
+                const uint64_t key = (uint64_t(lo) << 32) | uint64_t(hi);
+                if (!selected_pair_keys.insert(key).second)
                     continue;
                 candidates.push_back(c);
                 ++kf_deg[c.a];
@@ -10024,8 +10072,7 @@ namespace lfs::slam::engine {
         };
         const uint8_t wide_deg = is_rig ? 22 : 36;
         const uint8_t total_deg = is_rig ? 30 : 48;
-        if (is_rig)
-            add_from(wide_cands, kWideReserved, 8);
+        add_from(wide_cands, kWideReserved, is_rig ? 8 : 12);
         add_from(wide_cands, kWideReserved, wide_deg);
         add_from(near_cands, kMaxRetriPairs, total_deg);
         if (candidates.size() < kMaxRetriPairs)
@@ -10066,7 +10113,8 @@ namespace lfs::slam::engine {
         size_t merged_lms = 0;
         std::unordered_set<uint32_t> touched_lms;
         std::unordered_set<uint32_t> touched_kfs;
-        constexpr double kRetriGateSq = 4.0; // 2.0 px strict gate under final locked poses
+        const double retri_gate = std::clamp(reproj_gate_px, 1.5, 4.0);
+        const double kRetriGateSq = retri_gate * retri_gate;
 
         for (size_t ci = 0; ci < candidates.size(); ++ci) {
             const auto& matches = batch[ci];
@@ -10206,7 +10254,7 @@ namespace lfs::slam::engine {
         size_t part3_erased_lms = 0;
         if (!touched_lms.empty()) {
             std::vector<uint32_t> touched_vec(touched_lms.begin(), touched_lms.end());
-            filter_and_refine_landmarks(touched_vec, 2.0, 0.8, 0.35, part3_removed_obs, part3_erased_lms);
+            filter_and_refine_landmarks(touched_vec, retri_gate, 0.8, 0.35, part3_removed_obs, part3_erased_lms);
         }
         for (const uint32_t id : touched_kfs)
             map_.updateCovisibility(id);
@@ -10651,8 +10699,2487 @@ namespace lfs::slam::engine {
         return result;
     }
 
+    namespace {
+        void appendConsecutiveRelRotPriors(const std::vector<std::shared_ptr<Keyframe>>& ordered_kfs,
+                                           std::vector<BaRelRotPrior>& rot_priors,
+                                           const bool vi_active = false,
+                                           const uint32_t vi_clip_id = 0,
+                                           const ImuMeasurements* vi_imu_src = nullptr,
+                                           const Eigen::Vector3d& vi_gyro_bias = Eigen::Vector3d::Zero(),
+                                           const double vi_timeshift_s = 0.0,
+                                           const double vi_base_rot_sig = 0.005,
+                                           const Eigen::Matrix3d& R_vi_delta = Eigen::Matrix3d::Identity()) {
+            for (size_t i = 1; i < ordered_kfs.size(); ++i) {
+                const auto& ka = ordered_kfs[i - 1];
+                const auto& kb = ordered_kfs[i];
+                if (ka->clip_id != kb->clip_id)
+                    continue;
+                if (!ka->motion.rotation_enabled || !kb->motion.rotation_enabled)
+                    continue;
+                if (kb->timestamp - ka->timestamp > 1.5)
+                    continue;
+                const bool use_vi_cal =
+                    vi_active && ka->clip_id == vi_clip_id && kb->motion.source.get() == vi_imu_src;
+                const auto interval =
+                    use_vi_cal ? integrateRelativeRotation(ka->motion, kb->motion, vi_gyro_bias, 2.0, vi_timeshift_s)
+                               : integrateRelativeRotation(ka->motion, kb->motion);
+                if (!interval)
+                    continue;
+                double sigma = std::max(0.004, interval->sigma_rad);
+                double mult = 1.0;
+                Eigen::Matrix3d R_ji = interval->current_from_previous;
+                if (use_vi_cal) {
+                    sigma = std::hypot(vi_base_rot_sig, 0.0007 * std::sqrt(interval->dt));
+                    mult = 25.0;
+                    R_ji = R_vi_delta * R_ji * R_vi_delta.transpose();
+                } else if (kb->motion.source && kb->motion.source->has_calibrated_accel) {
+                    sigma = std::max(0.012, interval->sigma_rad);
+                }
+                rot_priors.push_back(
+                    {int(i - 1), int(i), R_ji, mult / (sigma * sigma), 2.5 * std::sqrt(mult)});
+            }
+        }
+
+        // Anchor every connected component in monocular BA that lacks sufficient per-component GPS
+        // coverage (never leaving a GPS-less disconnected component unanchored just because another
+        // component has GPS priors).
+        void anchorMonocularBaComponents(std::vector<BaPose>& ba_poses,
+                                         const std::vector<BaPoint>& ba_points,
+                                         const std::vector<BaEdge>& ba_edges,
+                                         const std::vector<uint32_t>& pose_clips,
+                                         const std::vector<BaPosPrior>& pos_priors,
+                                         std::vector<BaDistPrior>& dist_priors,
+                                         const bool opt_mono_intrinsics) {
+            const size_t n_kf = ba_poses.size();
+            if (n_kf == 0)
+                return;
+            std::vector<int> uf(n_kf);
+            std::iota(uf.begin(), uf.end(), 0);
+            auto uf_find = [&](int x) {
+                while (uf[x] != x) {
+                    uf[x] = uf[uf[x]];
+                    x = uf[x];
+                }
+                return x;
+            };
+            std::vector<int> pt_first(ba_points.size(), -1);
+            std::vector<int> pose_edges(n_kf, 0);
+            for (const auto& e : ba_edges) {
+                if (e.outlier || e.pose_idx < 0 || size_t(e.pose_idx) >= n_kf ||
+                    e.point_idx < 0 || size_t(e.point_idx) >= ba_points.size())
+                    continue;
+                ++pose_edges[size_t(e.pose_idx)];
+                int& fp = pt_first[size_t(e.point_idx)];
+                if (fp < 0) {
+                    fp = e.pose_idx;
+                } else {
+                    const int ra = uf_find(fp);
+                    const int rb = uf_find(e.pose_idx);
+                    if (ra != rb)
+                        uf[rb] = ra;
+                }
+            }
+            for (size_t i = 0; i < n_kf; ++i) {
+                if (pose_edges[i] < 12)
+                    ba_poses[i].fixed = true;
+            }
+            std::unordered_map<int, std::vector<int>> comp_map;
+            for (size_t i = 0; i < n_kf; ++i)
+                comp_map[uf_find(int(i))].push_back(int(i));
+
+            std::unordered_map<int, size_t> comp_gps_count;
+            for (const auto& pp : pos_priors) {
+                if (pp.pose_idx >= 0 && size_t(pp.pose_idx) < n_kf)
+                    ++comp_gps_count[uf_find(pp.pose_idx)];
+            }
+
+            std::vector<std::pair<int, std::vector<int>>> comps;
+            comps.reserve(comp_map.size());
+            for (auto& [root, members] : comp_map) {
+                std::sort(members.begin(), members.end());
+                comps.emplace_back(root, std::move(members));
+            }
+            std::sort(comps.begin(), comps.end(), [](const auto& a, const auto& b) {
+                return a.second.front() < b.second.front();
+            });
+
+            std::vector<double> steps;
+            for (size_t i = 1; i < n_kf; ++i) {
+                if (pose_clips[i] == pose_clips[i - 1]) {
+                    const double d = (ba_poses[i].pose_cw.center() - ba_poses[i - 1].pose_cw.center()).norm();
+                    if (std::isfinite(d) && d > 1e-6)
+                        steps.push_back(d);
+                }
+            }
+            const double med_b = steps.empty() ? 0.1 : std::max(1e-4, medianOf(std::move(steps)));
+
+            for (auto& [root, members] : comps) {
+                if (members.empty())
+                    continue;
+                if (comp_gps_count[root] >= 10)
+                    continue;
+                const int anchor_a = *std::max_element(
+                    members.begin(), members.end(), [&](int x, int y) {
+                        if (pose_edges[size_t(x)] != pose_edges[size_t(y)])
+                            return pose_edges[size_t(x)] < pose_edges[size_t(y)];
+                        return x > y; // prefer smaller index on tie
+                    });
+                ba_poses[size_t(anchor_a)].fixed = true;
+                if (members.size() >= 2) {
+                    const Eigen::Vector3d c0 = ba_poses[size_t(anchor_a)].pose_cw.center();
+                    std::sort(members.begin(), members.end(), [&](int x, int y) {
+                        const int dx = std::abs(x - anchor_a);
+                        const int dy = std::abs(y - anchor_a);
+                        return dx != dy ? dx < dy : x < y;
+                    });
+                    int anchor_b = members.back();
+                    double d_ab = (ba_poses[size_t(anchor_b)].pose_cw.center() - c0).norm();
+                    for (size_t k = 1; k < members.size(); ++k) {
+                        const int idx = members[k];
+                        const double d = (ba_poses[size_t(idx)].pose_cw.center() - c0).norm();
+                        if (std::isfinite(d) && d >= med_b) {
+                            anchor_b = idx;
+                            d_ab = d;
+                            break;
+                        }
+                    }
+                    if (opt_mono_intrinsics && std::isfinite(d_ab) && d_ab > 1e-5) {
+                        const double sig_d = std::max(1e-4, 0.01 * d_ab);
+                        dist_priors.push_back({anchor_a, anchor_b, d_ab, 1.0 / (sig_d * sig_d)});
+                    } else {
+                        ba_poses[size_t(anchor_b)].fixed = true;
+                    }
+                }
+            }
+        }
+
+        struct LandmarkSnapshotObs {
+            uint32_t kf_id = 0;
+            uint32_t obs_idx = 0;
+            Eigen::Vector2d pixel = Eigen::Vector2d::Zero();
+            double inv_var = 1.0;
+        };
+
+        struct LandmarkSnapshot {
+            uint32_t lm_id = 0;
+            Eigen::Vector3d orig_pos = Eigen::Vector3d::Zero();
+            std::vector<LandmarkSnapshotObs> obs;
+        };
+
+        double exactMedian(std::vector<double>& v) {
+            if (v.empty())
+                return 0.0;
+            const size_t n = v.size();
+            const size_t mid = n / 2;
+            std::nth_element(v.begin(), v.begin() + mid, v.end());
+            const double hi = v[mid];
+            if ((n & 1u) != 0)
+                return hi;
+            const double lo = *std::max_element(v.begin(), v.begin() + mid);
+            return 0.5 * (lo + hi);
+        }
+
+        struct HrKfData {
+            uint32_t kf_id = 0;
+            uint32_t clip_id = 0;
+            std::shared_ptr<Keyframe> orig;
+            SE3 pose_cw;
+            Eigen::Vector3d center = Eigen::Vector3d::Zero();
+            Eigen::Vector3d z_dir = Eigen::Vector3d::UnitZ();
+            int extract_width = 0;
+            int extract_height = 0;
+            std::vector<Eigen::Vector2d> pixels;
+            std::vector<float> sigmas;
+            std::vector<uint8_t> descriptors;
+        };
+
+        struct VoxelKey {
+            int64_t x = 0;
+            int64_t y = 0;
+            int64_t z = 0;
+            bool operator==(const VoxelKey& o) const = default;
+        };
+
+        struct VoxelKeyHash {
+            size_t operator()(const VoxelKey& k) const noexcept {
+                uint64_t h = static_cast<uint64_t>(k.x) * 73856093ULL;
+                h ^= static_cast<uint64_t>(k.y) * 19349663ULL;
+                h ^= static_cast<uint64_t>(k.z) * 83492791ULL;
+                return static_cast<size_t>(h ^ (h >> 33));
+            }
+        };
+
+        bool selectHighResCandidatePairs(const std::vector<HrKfData>& hr_kfs,
+                                         const std::unordered_map<uint32_t, size_t>& kf_id_to_hr,
+                                         const SlamMap& map,
+                                         const bool is_fisheye,
+                                         const double median_depth,
+                                         const std::stop_token& stop,
+                                         const std::chrono::steady_clock::time_point deadline,
+                                         std::vector<std::pair<uint32_t, uint32_t>>& cand_pairs) {
+            cand_pairs.clear();
+            const size_t n_kf = hr_kfs.size();
+            const size_t kMaxHrPairs = std::clamp<size_t>(n_kf * 26, 3200, 8000);
+            cand_pairs.reserve(kMaxHrPairs);
+            std::unordered_set<uint64_t> seen_pairs;
+            seen_pairs.reserve(kMaxHrPairs * 2);
+            std::vector<uint32_t> kf_deg(n_kf, 0);
+            auto try_add_pair = [&](size_t a, size_t b, uint32_t max_deg, size_t limit) -> bool {
+                if (a == b || cand_pairs.size() >= limit)
+                    return false;
+                if (a > b)
+                    std::swap(a, b);
+                if (max_deg > 0 && (kf_deg[a] >= max_deg || kf_deg[b] >= max_deg))
+                    return false;
+                const uint64_t key = (uint64_t(a) << 32) | uint64_t(b);
+                if (!seen_pairs.insert(key).second)
+                    return false;
+                cand_pairs.emplace_back(static_cast<uint32_t>(a), static_cast<uint32_t>(b));
+                ++kf_deg[a];
+                ++kf_deg[b];
+                return true;
+            };
+            auto is_aborted = [&]() {
+                return stop.stop_requested() ||
+                       (deadline != std::chrono::steady_clock::time_point::max() &&
+                        std::chrono::steady_clock::now() >= deadline);
+            };
+
+            // 1. Temporal chain (i+1..i+5 within same clip) for unbroken local tracks.
+            for (size_t i = 0; i < n_kf; ++i) {
+                for (size_t j = i + 1; j < std::min(n_kf, i + 6); ++j) {
+                    if (hr_kfs[i].clip_id == hr_kfs[j].clip_id)
+                        try_add_pair(i, j, 0, kMaxHrPairs);
+                }
+            }
+            // 2. Existing strong covisibility neighbors and loop edges from the converged tracking map.
+            {
+                std::lock_guard lock(map.mutex);
+                for (size_t i = 0; i < n_kf; ++i) {
+                    const auto& okf = *hr_kfs[i].orig;
+                    std::vector<uint32_t> sorted_loops(okf.loop_edges.begin(), okf.loop_edges.end());
+                    std::sort(sorted_loops.begin(), sorted_loops.end());
+                    for (const uint32_t lid : sorted_loops) {
+                        if (const auto it = kf_id_to_hr.find(lid); it != kf_id_to_hr.end())
+                            try_add_pair(i, it->second, 0, kMaxHrPairs);
+                    }
+                    std::vector<std::pair<int, size_t>> covs;
+                    covs.reserve(okf.covisibility.size());
+                    for (const auto& [nid, weight] : okf.covisibility) {
+                        if (weight < 18)
+                            continue;
+                        if (const auto it = kf_id_to_hr.find(nid); it != kf_id_to_hr.end())
+                            covs.emplace_back(weight, it->second);
+                    }
+                    std::sort(covs.begin(), covs.end(), [](const auto& x, const auto& y) {
+                        return x.first != y.first ? x.first > y.first : x.second < y.second;
+                    });
+                    for (size_t k = 0; k < std::min<size_t>(10, covs.size()); ++k)
+                        try_add_pair(i, covs[k].second, 24, kMaxHrPairs);
+                }
+            }
+            if (is_aborted())
+                return false;
+
+            // 3. Sub-quadratic 3D spatial voxel hash for balanced near-revisit and wide-baseline pairs.
+            struct GeoPair {
+                uint32_t a = 0;
+                uint32_t b = 0;
+                double score = 0.0;
+            };
+            auto geo_cmp = [](const GeoPair& x, const GeoPair& y) {
+                if (x.score != y.score)
+                    return x.score < y.score;
+                if (x.a != y.a)
+                    return x.a < y.a;
+                return x.b < y.b;
+            };
+            const double max_geo_dist = 3.5 * median_depth;
+            const double ideal_wide = 0.85 * median_depth;
+            const double cell_size = std::max(0.25, max_geo_dist);
+            const double inv_cell = 1.0 / cell_size;
+            auto to_voxel = [inv_cell](const Eigen::Vector3d& p) -> VoxelKey {
+                return {static_cast<int64_t>(std::floor(p.x() * inv_cell)),
+                        static_cast<int64_t>(std::floor(p.y() * inv_cell)),
+                        static_cast<int64_t>(std::floor(p.z() * inv_cell))};
+            };
+            std::unordered_map<VoxelKey, std::vector<uint32_t>, VoxelKeyHash> grid;
+            grid.reserve(n_kf);
+            for (size_t i = 0; i < n_kf; ++i) {
+                if (hr_kfs[i].center.allFinite())
+                    grid[to_voxel(hr_kfs[i].center)].push_back(static_cast<uint32_t>(i));
+            }
+
+            constexpr size_t kPerKfNear = 16;
+            constexpr size_t kPerKfWide = 24;
+            constexpr size_t kMaxBucketVisit = 256;
+            std::vector<GeoPair> near_cands;
+            std::vector<GeoPair> wide_cands;
+            near_cands.reserve(std::min<size_t>(n_kf * kPerKfNear, kMaxHrPairs * 4));
+            wide_cands.reserve(std::min<size_t>(n_kf * kPerKfWide, kMaxHrPairs * 6));
+            std::vector<GeoPair> row_near;
+            std::vector<GeoPair> row_wide;
+            for (size_t i = 0; i < n_kf; ++i) {
+                if ((i & 63u) == 0 && is_aborted())
+                    return false;
+                if (!hr_kfs[i].center.allFinite())
+                    continue;
+                row_near.clear();
+                row_wide.clear();
+                const VoxelKey base = to_voxel(hr_kfs[i].center);
+                for (int64_t dx = -1; dx <= 1; ++dx) {
+                    for (int64_t dy = -1; dy <= 1; ++dy) {
+                        for (int64_t dz = -1; dz <= 1; ++dz) {
+                            const auto git = grid.find({base.x + dx, base.y + dy, base.z + dz});
+                            if (git == grid.end())
+                                continue;
+                            const auto& bucket = git->second;
+                            const size_t stride = std::max<size_t>(1, bucket.size() / kMaxBucketVisit);
+                            for (size_t bi = 0; bi < bucket.size(); bi += stride) {
+                                const size_t j = bucket[bi];
+                                if (std::abs(int64_t(i) - int64_t(j)) < 6)
+                                    continue;
+                                const double d = (hr_kfs[i].center - hr_kfs[j].center).norm();
+                                if (!std::isfinite(d) || d < 1e-4 || d > max_geo_dist)
+                                    continue;
+                                if (!is_fisheye && hr_kfs[i].z_dir.dot(hr_kfs[j].z_dir) < 0.20)
+                                    continue;
+                                const uint32_t lo = static_cast<uint32_t>(std::min(i, j));
+                                const uint32_t hi = static_cast<uint32_t>(std::max(i, j));
+                                row_near.push_back({lo, hi, d});
+                                row_wide.push_back({lo, hi, std::abs(d - ideal_wide)});
+                            }
+                        }
+                    }
+                }
+                if (row_near.size() > kPerKfNear) {
+                    std::nth_element(row_near.begin(), row_near.begin() + kPerKfNear, row_near.end(), geo_cmp);
+                    row_near.resize(kPerKfNear);
+                }
+                if (row_wide.size() > kPerKfWide) {
+                    std::nth_element(row_wide.begin(), row_wide.begin() + kPerKfWide, row_wide.end(), geo_cmp);
+                    row_wide.resize(kPerKfWide);
+                }
+                near_cands.insert(near_cands.end(), row_near.begin(), row_near.end());
+                wide_cands.insert(wide_cands.end(), row_wide.begin(), row_wide.end());
+            }
+            if (!near_cands.empty()) {
+                std::sort(near_cands.begin(), near_cands.end(), geo_cmp);
+                for (const auto& gp : near_cands)
+                    try_add_pair(gp.a, gp.b, 26, (kMaxHrPairs * 3) / 5);
+            }
+            if (!wide_cands.empty()) {
+                std::sort(wide_cands.begin(), wide_cands.end(), geo_cmp);
+                for (const auto& gp : wide_cands)
+                    try_add_pair(gp.a, gp.b, 42, (kMaxHrPairs * 9) / 10);
+                for (const auto& gp : wide_cands)
+                    try_add_pair(gp.a, gp.b, 56, kMaxHrPairs);
+            }
+            return !cand_pairs.empty() && !is_aborted();
+        }
+
+        // Bounded-VRAM chunked GPU RootSIFT matching: uploads at most kMaxChunkKfs / kMaxChunkDescBytes
+        // per GPU call so peak descriptor VRAM remains bounded on long captures, and releases all host
+        // descriptor buffers immediately upon completion.
+        bool matchHighResPairsChunked(std::vector<HrKfData>& hr_kfs,
+                                      const std::vector<std::pair<uint32_t, uint32_t>>& cand_pairs,
+                                      const std::stop_token& stop,
+                                      const std::chrono::steady_clock::time_point deadline,
+                                      std::vector<std::vector<std::pair<int, int>>>& match_batch) {
+            struct ReleaseDescsGuard {
+                std::vector<HrKfData>& kfs;
+                ~ReleaseDescsGuard() {
+                    for (auto& hk : kfs) {
+                        hk.descriptors.clear();
+                        hk.descriptors.shrink_to_fit();
+                    }
+                }
+            } release_guard{hr_kfs};
+
+            match_batch.assign(cand_pairs.size(), {});
+            if (cand_pairs.empty())
+                return false;
+            auto is_aborted = [&]() {
+                return stop.stop_requested() ||
+                       (deadline != std::chrono::steady_clock::time_point::max() &&
+                        std::chrono::steady_clock::now() >= deadline);
+            };
+            if (is_aborted())
+                return false;
+
+            SiftMatchConfig mcfg;
+            mcfg.max_ratio = 0.82f;
+            mcfg.max_distance = 0.72f;
+            mcfg.cross_check = true;
+            mcfg.min_num_matches = 12;
+
+            constexpr size_t kMaxChunkKfs = 320;
+            constexpr size_t kMaxChunkDescBytes = 192ULL * 1024ULL * 1024ULL;
+            constexpr size_t kMaxChunkPairs = 2500;
+            size_t total_desc_bytes = 0;
+            for (const auto& hk : hr_kfs)
+                total_desc_bytes += hk.descriptors.size();
+
+            if (hr_kfs.size() <= kMaxChunkKfs && total_desc_bytes <= kMaxChunkDescBytes &&
+                cand_pairs.size() <= kMaxChunkPairs) {
+                std::vector<DescriptorBatchItem> items;
+                std::vector<DescriptorBatchPair> gpu_pairs;
+                items.reserve(hr_kfs.size());
+                gpu_pairs.reserve(cand_pairs.size());
+                for (const auto& hk : hr_kfs)
+                    items.push_back({hk.descriptors, static_cast<uint32_t>(hk.pixels.size())});
+                for (const auto& [a, b] : cand_pairs)
+                    gpu_pairs.push_back({a, b});
+                match_batch = matchSiftGpuBatch(items, gpu_pairs, mcfg);
+                return !is_aborted();
+            }
+
+            std::vector<int32_t> kf_to_local(hr_kfs.size(), -1);
+            std::vector<uint32_t> touched_local;
+            std::vector<DescriptorBatchItem> items;
+            std::vector<DescriptorBatchPair> gpu_pairs;
+            std::vector<size_t> orig_indices;
+            size_t pi = 0;
+            while (pi < cand_pairs.size()) {
+                if (is_aborted())
+                    return false;
+                items.clear();
+                gpu_pairs.clear();
+                orig_indices.clear();
+                touched_local.clear();
+                size_t chunk_bytes = 0;
+                while (pi < cand_pairs.size() && gpu_pairs.size() < kMaxChunkPairs) {
+                    const auto [a, b] = cand_pairs[pi];
+                    const bool need_a = kf_to_local[a] < 0;
+                    const bool need_b = (b != a) && (kf_to_local[b] < 0);
+                    const size_t add_kfs = (need_a ? 1u : 0u) + (need_b ? 1u : 0u);
+                    const size_t add_bytes =
+                        (need_a ? hr_kfs[a].descriptors.size() : 0u) + (need_b ? hr_kfs[b].descriptors.size() : 0u);
+                    if (!gpu_pairs.empty() &&
+                        (items.size() + add_kfs > kMaxChunkKfs || chunk_bytes + add_bytes > kMaxChunkDescBytes)) {
+                        break;
+                    }
+                    auto map_kf = [&](const uint32_t idx) -> uint32_t {
+                        int32_t& loc = kf_to_local[idx];
+                        if (loc < 0) {
+                            loc = static_cast<int32_t>(items.size());
+                            items.push_back({hr_kfs[idx].descriptors, static_cast<uint32_t>(hr_kfs[idx].pixels.size())});
+                            touched_local.push_back(idx);
+                            chunk_bytes += hr_kfs[idx].descriptors.size();
+                        }
+                        return static_cast<uint32_t>(loc);
+                    };
+                    gpu_pairs.push_back({map_kf(a), map_kf(b)});
+                    orig_indices.push_back(pi);
+                    ++pi;
+                }
+                auto chunk_res = matchSiftGpuBatch(items, gpu_pairs, mcfg);
+                for (size_t j = 0; j < orig_indices.size(); ++j)
+                    match_batch[orig_indices[j]] = std::move(chunk_res[j]);
+                for (const uint32_t idx : touched_local)
+                    kf_to_local[idx] = -1;
+            }
+            return !is_aborted();
+        }
+
+        size_t buildHighResBaProblem(const std::vector<HrKfData>& hr_kfs,
+                                     const std::vector<uint32_t>& kf_kp_offset,
+                                     const std::vector<std::pair<uint32_t, uint32_t>>& cand_pairs,
+                                     const std::vector<std::vector<std::pair<int, int>>>& match_batch,
+                                     const std::vector<SE3>& poses_in,
+                                     const CameraModel& cam_in,
+                                     const double res_ratio,
+                                     const double tri_gate_px,
+                                     const double epi_gate_px,
+                                     const double final_obs_gate_px,
+                                     const double min_2view_par_deg,
+                                     const size_t max_ba_pts,
+                                     const size_t max_ba_obs,
+                                     const std::stop_token& stop,
+                                     const std::chrono::steady_clock::time_point deadline,
+                                     std::vector<BaPoint>& out_points,
+                                     std::vector<BaEdge>& out_edges) {
+            out_points.clear();
+            out_edges.clear();
+            const size_t n_kf = hr_kfs.size();
+            const uint32_t total_kps = kf_kp_offset[n_kf];
+            std::atomic<bool> aborted{false};
+            auto check_abort = [&]() {
+                if (aborted.load(std::memory_order_relaxed))
+                    return true;
+                if (stop.stop_requested() ||
+                    (deadline != std::chrono::steady_clock::time_point::max() &&
+                     std::chrono::steady_clock::now() >= deadline)) {
+                    aborted.store(true, std::memory_order_relaxed);
+                    return true;
+                }
+                return false;
+            };
+            if (check_abort())
+                return 0;
+
+            const double focal_px = std::max(50.0, cam_in.focal(0));
+            std::vector<Eigen::Vector3d> bearings(total_kps, Eigen::Vector3d::Zero());
+            std::vector<uint8_t> bearing_ok(total_kps, 0);
+            tbb::parallel_for(tbb::blocked_range<size_t>(0, n_kf, 4), [&](const tbb::blocked_range<size_t>& r) {
+                if (check_abort())
+                    return;
+                for (size_t ki = r.begin(); ki < r.end(); ++ki) {
+                    const uint32_t base = kf_kp_offset[ki];
+                    const auto& pix = hr_kfs[ki].pixels;
+                    for (size_t j = 0; j < pix.size(); ++j) {
+                        if (const auto b = cam_in.unprojectSensor(0, pix[j])) {
+                            bearings[base + j] = *b;
+                            bearing_ok[base + j] = 1;
+                        }
+                    }
+                }
+            });
+            if (aborted.load(std::memory_order_relaxed))
+                return 0;
+
+            struct VerifiedPair {
+                size_t ci = 0;
+                double med_err = 1e9;
+                std::vector<std::pair<uint32_t, uint32_t>> matches;
+            };
+            std::vector<VerifiedPair> ver_pairs(cand_pairs.size());
+            const double tri_gate_sq = tri_gate_px * tri_gate_px;
+            tbb::parallel_for(tbb::blocked_range<size_t>(0, cand_pairs.size(), 64),
+                              [&](const tbb::blocked_range<size_t>& r) {
+                                  if (check_abort())
+                                      return;
+                                  std::vector<double> errs;
+                                  for (size_t ci = r.begin(); ci < r.end(); ++ci) {
+                                      if ((ci & 31u) == 0 && check_abort())
+                                          return;
+                                      const auto& raw = match_batch[ci];
+                                      if (raw.size() < 12)
+                                          continue;
+                                      const auto [ia_kf, ib_kf] = cand_pairs[ci];
+                                      const SE3& Ta = poses_in[ia_kf];
+                                      const SE3& Tb = poses_in[ib_kf];
+                                      const SE3 T_ba = Tb * Ta.inverse();
+                                      const double tn = T_ba.t.norm();
+                                      const Eigen::Matrix3d E =
+                                          (tn > 1e-6) ? Eigen::Matrix3d(skew(T_ba.t / tn) * T_ba.R)
+                                                      : Eigen::Matrix3d::Zero();
+                                      const uint32_t base_a = kf_kp_offset[ia_kf];
+                                      const uint32_t base_b = kf_kp_offset[ib_kf];
+                                      const auto& pixa = hr_kfs[ia_kf].pixels;
+                                      const auto& pixb = hr_kfs[ib_kf].pixels;
+
+                                      auto& vp = ver_pairs[ci];
+                                      vp.ci = ci;
+                                      errs.clear();
+                                      errs.reserve(raw.size());
+                                      vp.matches.reserve(raw.size());
+                                      for (const auto& [ka, kb] : raw) {
+                                          const uint32_t ga = base_a + uint32_t(ka);
+                                          const uint32_t gb = base_b + uint32_t(kb);
+                                          if (!bearing_ok[ga] || !bearing_ok[gb])
+                                              continue;
+                                          const Eigen::Vector3d& ba = bearings[ga];
+                                          const Eigen::Vector3d& bb = bearings[gb];
+                                          double epi_px = 0.0;
+                                          if (tn > 1e-6) {
+                                              const Eigen::Vector3d Eba = E * ba;
+                                              const Eigen::Vector3d Etbb = E.transpose() * bb;
+                                              const double denom = std::sqrt(Eba.squaredNorm() + Etbb.squaredNorm());
+                                              if (denom > 1e-9) {
+                                                  epi_px = focal_px * std::abs(bb.dot(Eba)) / denom;
+                                                  if (!std::isfinite(epi_px) || epi_px > epi_gate_px)
+                                                      continue;
+                                              }
+                                          }
+                                          const auto tri = triangulateRigObservations(
+                                              Ta, Eigen::Vector3d::Zero(), ba, Tb, Eigen::Vector3d::Zero(), bb);
+                                          bool ok = false;
+                                          double err_score = epi_px;
+                                          if (tri.valid && tri.position.allFinite()) {
+                                              const double par_deg =
+                                                  std::acos(std::clamp(tri.cos_parallax, -1.0, 1.0)) * kRadToDeg;
+                                              Eigen::Vector2d uva, uvb;
+                                              if (par_deg >= 0.35 && par_deg <= 165.0 &&
+                                                  cam_in.projectRig(0, Ta * tri.position, uva, true) &&
+                                                  cam_in.projectRig(0, Tb * tri.position, uvb, true)) {
+                                                  const double ea2 = (uva - pixa[size_t(ka)]).squaredNorm();
+                                                  const double eb2 = (uvb - pixb[size_t(kb)]).squaredNorm();
+                                                  if (ea2 <= tri_gate_sq && eb2 <= tri_gate_sq) {
+                                                      ok = true;
+                                                      err_score = 0.5 * (std::sqrt(ea2) + std::sqrt(eb2));
+                                                  }
+                                              } else if (par_deg < 0.35 && ba.dot(T_ba.R.transpose() * bb) > 0.70 &&
+                                                         epi_px <= 0.70 * epi_gate_px) {
+                                                  ok = true;
+                                                  err_score = epi_px + 0.5;
+                                              }
+                                          } else if (ba.dot(T_ba.R.transpose() * bb) > 0.85 &&
+                                                     epi_px <= 0.60 * epi_gate_px) {
+                                              ok = true;
+                                              err_score = epi_px + 0.5;
+                                          }
+                                          if (ok) {
+                                              vp.matches.emplace_back(uint32_t(ka), uint32_t(kb));
+                                              errs.push_back(err_score);
+                                          }
+                                      }
+                                      if (vp.matches.size() < 10) {
+                                          vp.matches.clear();
+                                      } else {
+                                          vp.med_err = exactMedian(errs);
+                                      }
+                                  }
+                              });
+            if (aborted.load(std::memory_order_relaxed))
+                return 0;
+
+            // Compact conflict-free Union-Find over matched keypoints with inline singletons.
+            std::vector<size_t> active_vp;
+            active_vp.reserve(ver_pairs.size());
+            for (size_t i = 0; i < ver_pairs.size(); ++i) {
+                if (!ver_pairs[i].matches.empty())
+                    active_vp.push_back(i);
+            }
+            if (active_vp.empty())
+                return 0;
+            std::sort(active_vp.begin(), active_vp.end(), [&](size_t a, size_t b) {
+                if (ver_pairs[a].med_err != ver_pairs[b].med_err)
+                    return ver_pairs[a].med_err < ver_pairs[b].med_err;
+                return a < b;
+            });
+
+            std::vector<int32_t> kp_to_node(total_kps, -1);
+            std::vector<uint32_t> node_kf;
+            std::vector<uint32_t> node_kp;
+            std::vector<uint32_t> uf_parent;
+            std::vector<int32_t> comp_multi_idx;
+            std::vector<std::vector<uint32_t>> multi_kfs;
+            const size_t init_reserve = std::min<size_t>(total_kps, active_vp.size() * 32);
+            node_kf.reserve(init_reserve);
+            node_kp.reserve(init_reserve);
+            uf_parent.reserve(init_reserve);
+            comp_multi_idx.reserve(init_reserve);
+            auto get_node = [&](uint32_t gid, uint32_t ki, uint32_t local_kp) -> uint32_t {
+                int32_t& id = kp_to_node[gid];
+                if (id < 0) {
+                    id = static_cast<int32_t>(node_kf.size());
+                    node_kf.push_back(ki);
+                    node_kp.push_back(local_kp);
+                    uf_parent.push_back(static_cast<uint32_t>(id));
+                    comp_multi_idx.push_back(-1);
+                }
+                return static_cast<uint32_t>(id);
+            };
+            auto uf_find = [&](uint32_t x) {
+                uint32_t r = x;
+                while (uf_parent[r] != r)
+                    r = uf_parent[r];
+                while (uf_parent[x] != r) {
+                    const uint32_t nxt = uf_parent[x];
+                    uf_parent[x] = r;
+                    x = nxt;
+                }
+                return r;
+            };
+            auto has_overlap_sorted = [](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+                size_t i = 0, j = 0;
+                while (i < a.size() && j < b.size()) {
+                    if (a[i] == b[j])
+                        return true;
+                    if (a[i] < b[j])
+                        ++i;
+                    else
+                        ++j;
+                }
+                return false;
+            };
+            std::vector<uint32_t> merged_buf;
+            merged_buf.reserve(128);
+            for (size_t av_i = 0; av_i < active_vp.size(); ++av_i) {
+                if ((av_i & 255u) == 0 && check_abort())
+                    return 0;
+                const auto& vp = ver_pairs[active_vp[av_i]];
+                const auto [ia_kf, ib_kf] = cand_pairs[vp.ci];
+                const uint32_t base_a = kf_kp_offset[ia_kf];
+                const uint32_t base_b = kf_kp_offset[ib_kf];
+                for (const auto& [ka, kb] : vp.matches) {
+                    const uint32_t na = get_node(base_a + ka, ia_kf, ka);
+                    const uint32_t nb = get_node(base_b + kb, ib_kf, kb);
+                    uint32_t ra = uf_find(na);
+                    uint32_t rb = uf_find(nb);
+                    if (ra == rb)
+                        continue;
+                    const int32_t ma = comp_multi_idx[ra];
+                    const int32_t mb = comp_multi_idx[rb];
+                    if (ma < 0 && mb < 0) {
+                        if (node_kf[ra] == node_kf[rb])
+                            continue;
+                        const int32_t midx = static_cast<int32_t>(multi_kfs.size());
+                        if (node_kf[ra] < node_kf[rb])
+                            multi_kfs.push_back({node_kf[ra], node_kf[rb]});
+                        else
+                            multi_kfs.push_back({node_kf[rb], node_kf[ra]});
+                        comp_multi_idx[ra] = midx;
+                        uf_parent[rb] = ra;
+                    } else if (ma >= 0 && mb < 0) {
+                        auto& va = multi_kfs[size_t(ma)];
+                        const auto pos = std::lower_bound(va.begin(), va.end(), node_kf[rb]);
+                        if (pos != va.end() && *pos == node_kf[rb])
+                            continue;
+                        va.insert(pos, node_kf[rb]);
+                        uf_parent[rb] = ra;
+                    } else if (ma < 0 && mb >= 0) {
+                        auto& vb = multi_kfs[size_t(mb)];
+                        const auto pos = std::lower_bound(vb.begin(), vb.end(), node_kf[ra]);
+                        if (pos != vb.end() && *pos == node_kf[ra])
+                            continue;
+                        vb.insert(pos, node_kf[ra]);
+                        uf_parent[ra] = rb;
+                    } else {
+                        auto& va = multi_kfs[size_t(ma)];
+                        auto& vb = multi_kfs[size_t(mb)];
+                        if (has_overlap_sorted(va, vb))
+                            continue;
+                        if (va.size() < vb.size()) {
+                            std::swap(ra, rb);
+                            merged_buf.clear();
+                            merged_buf.resize(vb.size() + va.size());
+                            std::merge(vb.begin(), vb.end(), va.begin(), va.end(), merged_buf.begin());
+                            vb = merged_buf;
+                            va.clear();
+                            va.shrink_to_fit();
+                            comp_multi_idx[rb] = -1;
+                            uf_parent[rb] = ra;
+                        } else {
+                            merged_buf.clear();
+                            merged_buf.resize(va.size() + vb.size());
+                            std::merge(va.begin(), va.end(), vb.begin(), vb.end(), merged_buf.begin());
+                            va = merged_buf;
+                            vb.clear();
+                            vb.shrink_to_fit();
+                            comp_multi_idx[rb] = -1;
+                            uf_parent[rb] = ra;
+                        }
+                    }
+                }
+            }
+            multi_kfs.clear();
+            multi_kfs.shrink_to_fit();
+            comp_multi_idx.clear();
+            comp_multi_idx.shrink_to_fit();
+            kp_to_node.clear();
+            kp_to_node.shrink_to_fit();
+
+            struct RawObs {
+                uint32_t kf_idx = 0;
+                uint32_t kp_idx = 0;
+            };
+            const size_t n_nodes = node_kf.size();
+            std::vector<uint32_t> root_to_track(n_nodes, std::numeric_limits<uint32_t>::max());
+            std::vector<std::vector<RawObs>> raw_tracks;
+            raw_tracks.reserve(n_nodes / 3);
+            for (size_t ni = 0; ni < n_nodes; ++ni) {
+                const uint32_t r = uf_find(static_cast<uint32_t>(ni));
+                uint32_t& ti = root_to_track[r];
+                if (ti == std::numeric_limits<uint32_t>::max()) {
+                    ti = static_cast<uint32_t>(raw_tracks.size());
+                    raw_tracks.emplace_back();
+                }
+                raw_tracks[ti].push_back({node_kf[ni], node_kp[ni]});
+            }
+            for (auto& trk : raw_tracks) {
+                if (trk.size() >= 2) {
+                    std::sort(trk.begin(), trk.end(), [](const RawObs& x, const RawObs& y) {
+                        return x.kf_idx != y.kf_idx ? x.kf_idx < y.kf_idx : x.kp_idx < y.kp_idx;
+                    });
+                }
+            }
+            if (check_abort())
+                return 0;
+
+            struct BuiltTrack {
+                bool valid = false;
+                Eigen::Vector3d pos = Eigen::Vector3d::Zero();
+                double parallax_deg = 0.0;
+                std::vector<RawObs> inliers;
+            };
+            std::vector<BuiltTrack> built(raw_tracks.size());
+            const double obs_gate_sq = final_obs_gate_px * final_obs_gate_px;
+            const double seed_gate_sq = std::max(obs_gate_sq * 1.6, tri_gate_sq);
+            const double gn_huber = 1.5 * res_ratio;
+            const double gn_active_sq = std::max(16.0 * res_ratio * res_ratio, obs_gate_sq * 4.0);
+            tbb::parallel_for(tbb::blocked_range<size_t>(0, raw_tracks.size(), 128),
+                              [&](const tbb::blocked_range<size_t>& r) {
+                                  if (check_abort())
+                                      return;
+                                  std::vector<Eigen::Vector3d> dirs;
+                                  dirs.reserve(16);
+                                  for (size_t ti = r.begin(); ti < r.end(); ++ti) {
+                                      if ((ti & 127u) == 0 && check_abort())
+                                          return;
+                                      const auto& obs_list = raw_tracks[ti];
+                                      const size_t n = obs_list.size();
+                                      if (n < 2)
+                                          continue;
+                                      const double min_par_req = (n == 2) ? min_2view_par_deg : 0.35;
+                                      const size_t step = std::max<size_t>(1, n / 10);
+                                      size_t best_inl = 0;
+                                      double best_par = -1.0;
+                                      Eigen::Vector3d best_pos = Eigen::Vector3d::Zero();
+                                      for (size_t a = 0; a < n; a += step) {
+                                          const auto& oa = obs_list[a];
+                                          const uint32_t ga = kf_kp_offset[oa.kf_idx] + oa.kp_idx;
+                                          for (size_t b = a + step; b < n; b += step) {
+                                              const auto& ob = obs_list[b];
+                                              const uint32_t gb = kf_kp_offset[ob.kf_idx] + ob.kp_idx;
+                                              const auto tri = triangulateRigObservations(
+                                                  poses_in[oa.kf_idx], Eigen::Vector3d::Zero(), bearings[ga],
+                                                  poses_in[ob.kf_idx], Eigen::Vector3d::Zero(), bearings[gb]);
+                                              if (!tri.valid || !tri.position.allFinite())
+                                                  continue;
+                                              const double par_deg =
+                                                  std::acos(std::clamp(tri.cos_parallax, -1.0, 1.0)) * kRadToDeg;
+                                              if (par_deg < min_par_req || par_deg > 165.0)
+                                                  continue;
+                                              size_t inl = 0;
+                                              for (const auto& oc : obs_list) {
+                                                  Eigen::Vector2d uv;
+                                                  if (cam_in.projectRig(0, poses_in[oc.kf_idx] * tri.position, uv,
+                                                                        true) &&
+                                                      (uv - hr_kfs[oc.kf_idx].pixels[oc.kp_idx]).squaredNorm() <=
+                                                          seed_gate_sq)
+                                                      ++inl;
+                                              }
+                                              if (inl >= 2 &&
+                                                  (inl > best_inl || (inl == best_inl && par_deg > best_par))) {
+                                                  best_inl = inl;
+                                                  best_par = par_deg;
+                                                  best_pos = tri.position;
+                                              }
+                                          }
+                                      }
+                                      if (best_inl < 2)
+                                          continue;
+
+                                      Eigen::Vector3d pos = best_pos;
+                                      double lam = 1e-4;
+                                      for (int iter = 0; iter < 4; ++iter) {
+                                          Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
+                                          Eigen::Vector3d g = Eigen::Vector3d::Zero();
+                                          double cost = 0.0;
+                                          size_t used = 0;
+                                          for (const auto& oc : obs_list) {
+                                              const SE3& Tc = poses_in[oc.kf_idx];
+                                              Eigen::Vector2d uv;
+                                              Eigen::Matrix<double, 2, 3> Jp;
+                                              if (!cam_in.projectRigWithJacobian(0, Tc * pos, uv, Jp, true))
+                                                  continue;
+                                              const Eigen::Vector2d res = uv - hr_kfs[oc.kf_idx].pixels[oc.kp_idx];
+                                              const double r2 = res.squaredNorm();
+                                              if (!std::isfinite(r2) || r2 > gn_active_sq)
+                                                  continue;
+                                              const Eigen::Matrix<double, 2, 3> J = Jp * Tc.R;
+                                              if (!J.allFinite())
+                                                  continue;
+                                              const double rn = std::sqrt(r2);
+                                              const double w = (rn > gn_huber) ? (gn_huber / rn) : 1.0;
+                                              H.noalias() += w * (J.transpose() * J);
+                                              g.noalias() += w * (J.transpose() * res);
+                                              cost +=
+                                                  (rn <= gn_huber) ? (0.5 * r2) : (gn_huber * (rn - 0.5 * gn_huber));
+                                              ++used;
+                                          }
+                                          if (used < 2)
+                                              break;
+                                          Eigen::Matrix3d Hd = H;
+                                          for (int d = 0; d < 3; ++d)
+                                              Hd(d, d) += lam * std::max(1.0, H(d, d));
+                                          const Eigen::Vector3d dx = -Hd.ldlt().solve(g);
+                                          if (!dx.allFinite())
+                                              break;
+                                          const Eigen::Vector3d cand = pos + dx;
+                                          double cand_cost = 0.0;
+                                          size_t cand_used = 0;
+                                          for (const auto& oc : obs_list) {
+                                              Eigen::Vector2d uv;
+                                              if (!cam_in.projectRig(0, poses_in[oc.kf_idx] * cand, uv, true))
+                                                  continue;
+                                              const double r2 =
+                                                  (uv - hr_kfs[oc.kf_idx].pixels[oc.kp_idx]).squaredNorm();
+                                              if (!std::isfinite(r2) || r2 > gn_active_sq)
+                                                  continue;
+                                              const double rn = std::sqrt(r2);
+                                              cand_cost +=
+                                                  (rn <= gn_huber) ? (0.5 * r2) : (gn_huber * (rn - 0.5 * gn_huber));
+                                              ++cand_used;
+                                          }
+                                          if (cand_used >= used && cand_cost < cost) {
+                                              pos = cand;
+                                              lam = std::max(1e-7, lam * 0.3);
+                                              if (dx.norm() < 1e-6)
+                                                  break;
+                                          } else {
+                                              lam = std::min(1e6, lam * 5.0);
+                                          }
+                                      }
+
+                                      auto& bt = built[ti];
+                                      bt.inliers.reserve(obs_list.size());
+                                      dirs.clear();
+                                      for (const auto& oc : obs_list) {
+                                          Eigen::Vector2d uv;
+                                          if (cam_in.projectRig(0, poses_in[oc.kf_idx] * pos, uv, true) &&
+                                              (uv - hr_kfs[oc.kf_idx].pixels[oc.kp_idx]).squaredNorm() <= obs_gate_sq) {
+                                              bt.inliers.push_back(oc);
+                                              if (dirs.size() < 16) {
+                                                  const Eigen::Vector3d dv = pos - poses_in[oc.kf_idx].center();
+                                                  const double dn = dv.norm();
+                                                  if (dn > 1e-4 && std::isfinite(dn))
+                                                      dirs.push_back(dv / dn);
+                                              }
+                                          }
+                                      }
+                                      if (bt.inliers.size() < 2) {
+                                          bt.inliers.clear();
+                                          continue;
+                                      }
+                                      double min_cos = 1.0;
+                                      for (size_t a = 0; a < dirs.size(); ++a)
+                                          for (size_t b = a + 1; b < dirs.size(); ++b)
+                                              min_cos = std::min(min_cos, dirs[a].dot(dirs[b]));
+                                      const double par_deg = std::acos(std::clamp(min_cos, -1.0, 1.0)) * kRadToDeg;
+                                      const double min_final_par = (bt.inliers.size() <= 2) ? min_2view_par_deg : 0.35;
+                                      if (!std::isfinite(par_deg) || par_deg < min_final_par) {
+                                          bt.inliers.clear();
+                                          continue;
+                                      }
+                                      bt.valid = true;
+                                      bt.pos = pos;
+                                      bt.parallax_deg = par_deg;
+                                  }
+                              });
+            if (aborted.load(std::memory_order_relaxed))
+                return 0;
+
+            std::vector<size_t> valid_idx;
+            valid_idx.reserve(built.size());
+            for (size_t i = 0; i < built.size(); ++i) {
+                if (built[i].valid)
+                    valid_idx.push_back(i);
+            }
+            if (valid_idx.size() < 40)
+                return 0;
+
+            std::sort(valid_idx.begin(), valid_idx.end(), [&](size_t a, size_t b) {
+                const auto& ta = built[a];
+                const auto& tb = built[b];
+                if (ta.inliers.size() != tb.inliers.size())
+                    return ta.inliers.size() > tb.inliers.size();
+                const double pa = std::min(ta.parallax_deg, 35.0);
+                const double pb = std::min(tb.parallax_deg, 35.0);
+                if (pa != pb)
+                    return pa > pb;
+                return a < b;
+            });
+
+            constexpr size_t kMinKfObsFloor = 900;
+            std::vector<uint8_t> selected(built.size(), 0);
+            std::vector<size_t> kf_obs_cnt(n_kf, 0);
+            size_t tot_obs = 0;
+            size_t tot_pts = 0;
+            for (const size_t idx : valid_idx) {
+                if (tot_obs >= max_ba_obs || tot_pts >= max_ba_pts)
+                    break;
+                const auto& bt = built[idx];
+                bool helps_floor = bt.inliers.size() >= 4;
+                if (!helps_floor) {
+                    for (const auto& ob : bt.inliers) {
+                        if (kf_obs_cnt[ob.kf_idx] < kMinKfObsFloor) {
+                            helps_floor = true;
+                            break;
+                        }
+                    }
+                }
+                if (!helps_floor)
+                    continue;
+                selected[idx] = 1;
+                ++tot_pts;
+                tot_obs += bt.inliers.size();
+                for (const auto& ob : bt.inliers)
+                    ++kf_obs_cnt[ob.kf_idx];
+            }
+            for (const size_t idx : valid_idx) {
+                if (tot_obs >= max_ba_obs || tot_pts >= max_ba_pts)
+                    break;
+                if (selected[idx])
+                    continue;
+                selected[idx] = 1;
+                ++tot_pts;
+                tot_obs += built[idx].inliers.size();
+            }
+
+            out_points.reserve(tot_pts);
+            out_edges.reserve(tot_obs);
+            for (const size_t idx : valid_idx) {
+                if (!selected[idx])
+                    continue;
+                const auto& bt = built[idx];
+                const int pt_idx = static_cast<int>(out_points.size());
+                out_points.push_back({static_cast<uint32_t>(pt_idx + 1), bt.pos, false});
+                for (const auto& ob : bt.inliers) {
+                    const float sig = hr_kfs[ob.kf_idx].sigmas[ob.kp_idx];
+                    const double iv = 1.0 / std::max(0.08, double(sig) * double(sig));
+                    out_edges.push_back({int(ob.kf_idx), pt_idx, ob.kp_idx, 0u,
+                                         hr_kfs[ob.kf_idx].pixels[ob.kp_idx], iv, false, 0.0, 0.0});
+                }
+            }
+            return out_points.size();
+        }
+
+        struct LandmarkRefineCandidate {
+            Eigen::Vector3d pos = Eigen::Vector3d::Zero();
+            bool ok = false;
+            std::vector<std::pair<uint32_t, uint32_t>> drop_obs;
+        };
+
+        bool refineLandmarksOnSnapshot(const std::vector<LandmarkSnapshot>& snaps,
+                                       const std::unordered_map<uint32_t, SE3>& kf_poses,
+                                       const CameraModel& cam,
+                                       const std::stop_token& stop,
+                                       const std::chrono::steady_clock::time_point deadline,
+                                       std::vector<LandmarkRefineCandidate>& outs,
+                                       const std::vector<size_t>* subset_indices = nullptr) {
+            const size_t work_count = subset_indices ? subset_indices->size() : snaps.size();
+            if (outs.size() != snaps.size())
+                outs.resize(snaps.size());
+            std::atomic<bool> aborted{false};
+            auto check_abort = [&]() {
+                if (aborted.load(std::memory_order_relaxed))
+                    return true;
+                if (stop.stop_requested() ||
+                    (deadline != std::chrono::steady_clock::time_point::max() &&
+                     std::chrono::steady_clock::now() >= deadline)) {
+                    aborted.store(true, std::memory_order_relaxed);
+                    return true;
+                }
+                return false;
+            };
+            constexpr double kLmDelta = 2.0;
+            constexpr double kLmDelta2 = kLmDelta * kLmDelta;
+            constexpr double kLmPruneSq = 4.0 * 4.0;
+            tbb::parallel_for(tbb::blocked_range<size_t>(0, work_count, 128), [&](const tbb::blocked_range<size_t>& r) {
+                if (check_abort())
+                    return;
+                struct ObsRef {
+                    uint32_t kf_id = 0;
+                    uint32_t obs_idx = 0;
+                    SE3 pose_cw;
+                    Eigen::Vector2d pixel = Eigen::Vector2d::Zero();
+                    double inv_var = 1.0;
+                };
+                std::vector<ObsRef> obs_refs;
+                obs_refs.reserve(16);
+                std::vector<double> init_errs;
+                init_errs.reserve(16);
+                for (size_t wi = r.begin(); wi < r.end(); ++wi) {
+                    if ((wi & 63u) == 0 && check_abort())
+                        return;
+                    const size_t li = subset_indices ? (*subset_indices)[wi] : wi;
+                    const auto& snap = snaps[li];
+                    auto& out = outs[li];
+                    out = LandmarkRefineCandidate{};
+                    obs_refs.clear();
+                    for (const auto& o : snap.obs) {
+                        const auto pit = kf_poses.find(o.kf_id);
+                        if (pit == kf_poses.end())
+                            continue;
+                        obs_refs.push_back({o.kf_id, o.obs_idx, pit->second, o.pixel, o.inv_var});
+                    }
+                    if (obs_refs.size() < 2)
+                        continue;
+
+                    auto eval_cost = [&](const Eigen::Vector3d& P, size_t& valid_cnt, double& med_err) -> double {
+                        double c = 0.0;
+                        valid_cnt = 0;
+                        init_errs.clear();
+                        for (const auto& o : obs_refs) {
+                            Eigen::Vector2d uv;
+                            if (!cam.projectRig(0, o.pose_cw * P, uv, true))
+                                continue;
+                            const double r2 = (uv - o.pixel).squaredNorm();
+                            if (!std::isfinite(r2))
+                                continue;
+                            const double e2 = o.inv_var * r2;
+                            c += (e2 <= kLmDelta2) ? e2 : (2.0 * kLmDelta * std::sqrt(e2) - kLmDelta2);
+                            init_errs.push_back(std::sqrt(r2));
+                            ++valid_cnt;
+                        }
+                        med_err = init_errs.empty() ? 1e9 : exactMedian(init_errs);
+                        return c;
+                    };
+
+                    Eigen::Vector3d X = snap.orig_pos;
+                    size_t valid0 = 0;
+                    double med0 = 1e9;
+                    double cur_cost = X.allFinite() ? eval_cost(X, valid0, med0) : 1e18;
+
+                    if (!X.allFinite() || valid0 < 2 || med0 > 2.0) {
+                        const size_t n = obs_refs.size();
+                        const size_t step = std::max<size_t>(1, n / 8);
+                        size_t best_inl = valid0;
+                        double best_med = med0;
+                        Eigen::Vector3d best_X = X;
+                        for (size_t a = 0; a < n; a += step) {
+                            const auto ba = cam.unprojectSensor(0, obs_refs[a].pixel);
+                            if (!ba)
+                                continue;
+                            for (size_t b = a + step; b < n; b += step) {
+                                const auto bb = cam.unprojectSensor(0, obs_refs[b].pixel);
+                                if (!bb)
+                                    continue;
+                                const auto tri = triangulateRigObservations(
+                                    obs_refs[a].pose_cw, Eigen::Vector3d::Zero(), *ba,
+                                    obs_refs[b].pose_cw, Eigen::Vector3d::Zero(), *bb);
+                                if (!tri.valid || !tri.position.allFinite())
+                                    continue;
+                                size_t vc = 0;
+                                double mc = 1e9;
+                                const double tc = eval_cost(tri.position, vc, mc);
+                                if (vc >= 2 && (vc > best_inl || (vc == best_inl && mc < best_med))) {
+                                    best_inl = vc;
+                                    best_med = mc;
+                                    best_X = tri.position;
+                                    cur_cost = tc;
+                                }
+                            }
+                        }
+                        if (best_X.allFinite() && best_inl >= 2) {
+                            X = best_X;
+                            valid0 = best_inl;
+                        }
+                    }
+                    if (!X.allFinite() || valid0 < 2)
+                        continue;
+
+                    double lam = 1e-4;
+                    size_t cur_valid = valid0;
+                    for (int iter = 0; iter < 8; ++iter) {
+                        Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
+                        Eigen::Vector3d g = Eigen::Vector3d::Zero();
+                        int used = 0;
+                        for (const auto& o : obs_refs) {
+                            Eigen::Vector2d uv;
+                            Eigen::Matrix<double, 2, 3> Jp;
+                            if (!cam.projectRigWithJacobian(0, o.pose_cw * X, uv, Jp, true))
+                                continue;
+                            const Eigen::Vector2d res = uv - o.pixel;
+                            const double e2 = o.inv_var * res.squaredNorm();
+                            if (!std::isfinite(e2))
+                                continue;
+                            const double w = e2 <= kLmDelta2 ? 1.0 : std::sqrt(kLmDelta2 / e2);
+                            const Eigen::Matrix<double, 2, 3> J = Jp * o.pose_cw.R;
+                            if (!J.allFinite())
+                                continue;
+                            H.noalias() += (w * o.inv_var) * (J.transpose() * J);
+                            g.noalias() += (w * o.inv_var) * (J.transpose() * res);
+                            ++used;
+                        }
+                        if (used < 2)
+                            break;
+                        Eigen::Matrix3d Hd = H;
+                        for (int d = 0; d < 3; ++d)
+                            Hd(d, d) += lam * std::max(1.0, H(d, d));
+                        const Eigen::Vector3d dX = Hd.ldlt().solve(-g);
+                        if (!dX.allFinite())
+                            break;
+                        const Eigen::Vector3d cand = X + dX;
+                        size_t cand_valid = 0;
+                        double cand_med = 1e9;
+                        const double cand_cost = eval_cost(cand, cand_valid, cand_med);
+                        if (cand_valid >= cur_valid && cand_cost < cur_cost) {
+                            X = cand;
+                            cur_cost = cand_cost;
+                            cur_valid = cand_valid;
+                            lam = std::max(1e-7, lam * 0.3);
+                            if (dX.squaredNorm() < 1e-10)
+                                break;
+                        } else {
+                            lam = std::min(1e6, lam * 5.0);
+                        }
+                    }
+
+                    out.pos = X;
+                    size_t kept = 0;
+                    for (const auto& o : obs_refs) {
+                        Eigen::Vector2d uv;
+                        if (!cam.projectRig(0, o.pose_cw * X, uv, true) ||
+                            (uv - o.pixel).squaredNorm() > kLmPruneSq) {
+                            out.drop_obs.emplace_back(o.kf_id, o.obs_idx);
+                        } else {
+                            ++kept;
+                        }
+                    }
+                    out.ok = kept >= 2;
+                }
+            });
+            return !aborted.load(std::memory_order_relaxed);
+        }
+
+        struct FrozenSupportEval {
+            bool accepted = false;
+            bool aborted = false;
+            double pre_cost = 0.0;
+            double post_cost = 0.0;
+            double max_cost = 0.0;
+            double pre_med_px = 0.0;
+            double post_med_px = 0.0;
+            double max_med_px = 0.0;
+            double pre_high3_frac = 0.0;
+            double post_high3_frac = 0.0;
+            size_t total_frozen_lms = 0;
+            size_t retained_lms = 0;
+            size_t surviving_frozen_obs = 0;
+            size_t degraded_kfs = 0;
+        };
+
+        FrozenSupportEval evaluateFrozenSupportGuard(const CameraModel& orig_cam,
+                                                     const CameraModel& cand_cam,
+                                                     const std::vector<BaPose>& orig_ba_poses,
+                                                     const std::vector<BaPoint>& orig_ba_points,
+                                                     const std::vector<BaEdge>& orig_ba_edges,
+                                                     const std::unordered_map<uint32_t, SE3>& cand_kf_poses,
+                                                     const std::vector<LandmarkSnapshot>& lm_snaps,
+                                                     const std::vector<LandmarkRefineCandidate>& lm_outs,
+                                                     const std::stop_token& stop,
+                                                     const std::chrono::steady_clock::time_point deadline) {
+            FrozenSupportEval ev;
+            auto is_aborted = [&]() {
+                return stop.stop_requested() ||
+                       (deadline != std::chrono::steady_clock::time_point::max() &&
+                        std::chrono::steady_clock::now() >= deadline);
+            };
+            if (is_aborted()) {
+                ev.aborted = true;
+                return ev;
+            }
+            if (orig_ba_edges.size() < 100 || orig_ba_poses.empty() || lm_snaps.empty())
+                return ev;
+
+            // Count distinct landmarks participating in the frozen original observation support.
+            std::vector<uint8_t> lm_in_frozen(lm_snaps.size(), 0);
+            for (const auto& e : orig_ba_edges) {
+                if (e.point_idx >= 0 && size_t(e.point_idx) < lm_snaps.size())
+                    lm_in_frozen[size_t(e.point_idx)] = 1;
+            }
+            for (size_t li = 0; li < lm_snaps.size(); ++li) {
+                if (!lm_in_frozen[li])
+                    continue;
+                ++ev.total_frozen_lms;
+                if (lm_outs[li].ok && lm_outs[li].pos.allFinite())
+                    ++ev.retained_lms;
+            }
+            // Require non-empty, meaningful frozen original tracking support (never pass automatically).
+            if (ev.total_frozen_lms < 20)
+                return ev;
+
+            constexpr double kFrozenCutoffSq = 9.0; // 3-sigma truncated squared error for cost guard
+            constexpr double kUnclippedPenaltyPx = 100.0;
+            constexpr double kHighErrThreshPx = 3.0;
+            constexpr double kMaxHighErrFracDelta = 0.028; // Strictly < 3% while tolerating ~2% post-truncation bow-fix crossings
+            constexpr double kSurviveGatePx = 4.0;
+
+            ev.pre_cost =
+                frozenReprojectionCost(orig_cam, orig_ba_poses, orig_ba_points, orig_ba_edges, kFrozenCutoffSq,
+                                       is_aborted);
+            if (is_aborted()) {
+                ev.aborted = true;
+                return ev;
+            }
+
+            std::vector<BaPose> cand_ba_poses = orig_ba_poses;
+            for (auto& bp : cand_ba_poses)
+                bp.pose_cw = cand_kf_poses.at(bp.kf_id);
+            std::vector<BaPoint> cand_ba_points = orig_ba_points;
+            for (size_t li = 0; li < lm_snaps.size(); ++li) {
+                if (lm_outs[li].ok && lm_outs[li].pos.allFinite()) {
+                    cand_ba_points[li].pos = lm_outs[li].pos;
+                } else {
+                    // Erased landmarks incur the saturated penalty on every frozen observation.
+                    cand_ba_points[li].pos.setConstant(std::numeric_limits<double>::quiet_NaN());
+                }
+            }
+            ev.post_cost =
+                frozenReprojectionCost(cand_cam, cand_ba_poses, cand_ba_points, orig_ba_edges, kFrozenCutoffSq,
+                                       is_aborted);
+            if (is_aborted()) {
+                ev.aborted = true;
+                return ev;
+            }
+
+            const size_t n_kfs = orig_ba_poses.size();
+            const size_t n_edges = orig_ba_edges.size();
+            std::vector<double> pre_errs;
+            std::vector<double> post_errs;
+            pre_errs.reserve(n_edges);
+            post_errs.reserve(n_edges);
+            std::vector<std::vector<double>> pre_kf_errs(n_kfs);
+            std::vector<std::vector<double>> post_kf_errs(n_kfs);
+            std::vector<size_t> orig_kf_obs(n_kfs, 0);
+            std::vector<size_t> post_kf_obs(n_kfs, 0);
+            size_t pre_high3_sig = 0;
+            size_t post_high3_sig = 0;
+
+            for (size_t ei = 0; ei < n_edges; ++ei) {
+                if ((ei & 1023u) == 0 && is_aborted()) {
+                    ev.aborted = true;
+                    return ev;
+                }
+                const auto& e = orig_ba_edges[ei];
+                const size_t kidx = size_t(e.pose_idx);
+                const size_t pidx = size_t(e.point_idx);
+                ++orig_kf_obs[kidx];
+
+                double pre_px = kUnclippedPenaltyPx;
+                Eigen::Vector2d uv_pre;
+                if (orig_ba_points[pidx].pos.allFinite() &&
+                    orig_cam.projectRig(e.sensor, orig_ba_poses[kidx].pose_cw * orig_ba_points[pidx].pos, uv_pre,
+                                        false) &&
+                    uv_pre.allFinite()) {
+                    pre_px = (uv_pre - e.pixel).norm();
+                    if (!std::isfinite(pre_px))
+                        pre_px = kUnclippedPenaltyPx;
+                }
+
+                double post_px = kUnclippedPenaltyPx;
+                Eigen::Vector2d uv_post;
+                if (lm_outs[pidx].ok && cand_ba_points[pidx].pos.allFinite() &&
+                    cand_cam.projectRig(e.sensor, cand_ba_poses[kidx].pose_cw * cand_ba_points[pidx].pos, uv_post,
+                                        false) &&
+                    uv_post.allFinite()) {
+                    post_px = (uv_post - e.pixel).norm();
+                    if (!std::isfinite(post_px))
+                        post_px = kUnclippedPenaltyPx;
+                }
+
+                const double inv_sig = std::sqrt(std::max(1e-6, e.inv_var));
+                pre_errs.push_back(pre_px);
+                post_errs.push_back(post_px);
+                pre_kf_errs[kidx].push_back(pre_px);
+                post_kf_errs[kidx].push_back(post_px);
+                if (pre_px * inv_sig >= kHighErrThreshPx)
+                    ++pre_high3_sig;
+                if (post_px * inv_sig >= kHighErrThreshPx)
+                    ++post_high3_sig;
+                bool dropped_by_refine = false;
+                if (lm_outs[pidx].ok && !lm_outs[pidx].drop_obs.empty()) {
+                    const uint32_t kf_id = orig_ba_poses[kidx].kf_id;
+                    for (const auto& [dkf, dobs] : lm_outs[pidx].drop_obs) {
+                        if (dkf == kf_id && dobs == e.obs_idx) {
+                            dropped_by_refine = true;
+                            break;
+                        }
+                    }
+                }
+                if (lm_outs[pidx].ok && !dropped_by_refine && post_px <= kSurviveGatePx) {
+                    ++ev.surviving_frozen_obs;
+                    ++post_kf_obs[kidx];
+                }
+            }
+
+            ev.pre_med_px = exactMedian(pre_errs);
+            ev.post_med_px = exactMedian(post_errs);
+            ev.pre_high3_frac = double(pre_high3_sig) / double(n_edges);
+            ev.post_high3_frac = double(post_high3_sig) / double(n_edges);
+
+            for (size_t k = 0; k < n_kfs; ++k) {
+                if ((k & 31u) == 0 && is_aborted()) {
+                    ev.aborted = true;
+                    return ev;
+                }
+                const size_t orig_cnt = orig_kf_obs[k];
+                if (orig_cnt == 0)
+                    continue;
+                if (orig_cnt >= 8) {
+                    // Never allow a keyframe at or above Stage 4's 12-obs pruning threshold to drop below 12.
+                    const size_t floor_obs = (orig_cnt >= 12) ? 12u : 8u;
+                    const size_t min_surv = std::max<size_t>(floor_obs, (orig_cnt * 65 + 99) / 100);
+                    const double kf_pre_med = exactMedian(pre_kf_errs[k]);
+                    const double kf_post_med = exactMedian(post_kf_errs[k]);
+                    const double kf_med_lim = std::max(2.0, kf_pre_med * 2.0);
+                    if (post_kf_obs[k] < min_surv || !std::isfinite(kf_post_med) || kf_post_med > kf_med_lim)
+                        ++ev.degraded_kfs;
+                } else {
+                    if (post_kf_obs[k] < (orig_cnt + 1) / 2)
+                        ++ev.degraded_kfs;
+                }
+            }
+
+            ev.max_cost = std::max(ev.pre_cost * 1.65, ev.pre_cost + 0.50 * double(n_edges));
+            ev.max_med_px = std::max(1.25, ev.pre_med_px * 1.50);
+            const bool cost_ok = std::isfinite(ev.post_cost) && ev.post_cost <= ev.max_cost;
+            const bool med_ok = std::isfinite(ev.post_med_px) && ev.post_med_px <= ev.max_med_px;
+            const bool high3_ok = ev.post_high3_frac <= ev.pre_high3_frac + kMaxHighErrFracDelta;
+            const bool lm_ok = ev.retained_lms * 100 >= ev.total_frozen_lms * 85;
+            const bool obs_ok = ev.surviving_frozen_obs * 100 >= n_edges * 85;
+            const bool kf_ok = (ev.degraded_kfs == 0);
+            ev.accepted = cost_ok && med_ok && high3_ok && lm_ok && obs_ok && kf_ok;
+            return ev;
+        }
+
+        struct Stage3EKfSnapshot {
+            uint32_t kf_id = 0;
+            std::shared_ptr<Keyframe> kf;
+            SE3 orig_pose;
+            std::vector<Eigen::Vector2d> obs_pixels;
+            std::vector<unsigned> obs_sensors;
+            std::vector<uint8_t> obs_had_valid_bearing;
+        };
+
+        struct Stage3ECommitPlan {
+            struct PrecomputedBearing {
+                bool valid = false;
+                Eigen::Vector3d bearing_sensor = Eigen::Vector3d::Zero();
+                Eigen::Vector3d rig_origin = Eigen::Vector3d::Zero();
+                Eigen::Vector3d rig_dir = Eigen::Vector3d::Zero();
+            };
+            struct PreparedLandmark {
+                uint32_t lm_id = 0;
+                std::shared_ptr<Landmark> lm;
+                bool erase = false;
+                Eigen::Vector3d pos = Eigen::Vector3d::Zero();
+                Eigen::Vector3d mean_normal = Eigen::Vector3d::UnitZ();
+                double min_dist = 0.0;
+                double max_dist = 1e6;
+                float max_parallax_deg = 0.0f;
+                QuantizedDesc descriptor{};
+                bool update_descriptor = false;
+                std::vector<std::pair<uint32_t, uint32_t>> new_obs;
+                std::vector<std::pair<uint32_t, uint32_t>> drop_obs;
+            };
+
+            bool opt_mono_intrinsics = false;
+            CameraModel next_cam;
+            std::optional<Initializer> next_submap_init;
+            std::vector<std::shared_ptr<Keyframe>> kfs;
+            std::vector<SE3> new_kf_poses;
+            std::vector<std::vector<PrecomputedBearing>> bearings;
+            std::vector<PreparedLandmark> landmarks;
+            std::vector<std::unordered_map<uint32_t, uint32_t>> new_covisibility;
+            std::vector<std::vector<std::pair<uint32_t, uint32_t>>> new_ordered_covisibles;
+            std::vector<uint8_t> covis_changed;
+            std::unordered_set<uint32_t> next_dirty_keyframes;
+            std::unordered_set<uint32_t> next_dirty_pose_keyframes;
+            std::unordered_set<uint32_t> next_dirty_covisibility_keyframes;
+            std::unordered_set<uint32_t> next_dirty_landmarks;
+            std::unordered_set<uint32_t> next_removed_landmarks;
+            std::unordered_map<uint32_t, uint8_t> next_landmark_erasures;
+            std::vector<TrackedPoseRecord> next_trajectory;
+            uint64_t next_warp_epoch = 0;
+            size_t covis_rebuilt_count = 0;
+        };
+
+        // Precompute EVERY allocating structure before touching live map_ or camera_.
+        // Rejects the candidate if any previously valid observation fails unprojection under cand_cam
+        // (preventing stale calibration-dependent bearings) or if deadline/stop expires.
+        bool prepareTransactionalStage3ECommit(const SlamMap& map,
+                                               const std::vector<Stage3EKfSnapshot>& kf_snaps,
+                                               const std::unordered_map<uint32_t, size_t>& kf_id_to_snap,
+                                               const std::unordered_map<uint32_t, SE3>& cand_kf_poses,
+                                               const std::vector<LandmarkSnapshot>& lm_snaps,
+                                               const std::vector<LandmarkRefineCandidate>& lm_outs,
+                                               const CameraModel& cand_cam,
+                                               const bool opt_mono_intrinsics,
+                                               const std::stop_token& stop,
+                                               const std::chrono::steady_clock::time_point deadline,
+                                               Stage3ECommitPlan& plan) {
+            auto is_aborted = [&]() {
+                return stop.stop_requested() ||
+                       (deadline != std::chrono::steady_clock::time_point::max() &&
+                        std::chrono::steady_clock::now() >= deadline);
+            };
+            if (is_aborted())
+                return false;
+
+            const size_t n_kfs = kf_snaps.size();
+            plan.opt_mono_intrinsics = opt_mono_intrinsics;
+            plan.kfs.resize(n_kfs);
+            plan.new_kf_poses.resize(n_kfs);
+            for (size_t k = 0; k < n_kfs; ++k) {
+                plan.kfs[k] = kf_snaps[k].kf;
+                plan.new_kf_poses[k] = cand_kf_poses.at(kf_snaps[k].kf_id);
+            }
+
+            if (opt_mono_intrinsics) {
+                plan.next_cam = cand_cam;
+                plan.next_submap_init.emplace(cand_cam);
+                plan.bearings.resize(n_kfs);
+                std::atomic<bool> bearing_failed{false};
+                std::atomic<bool> aborted{false};
+                tbb::parallel_for(tbb::blocked_range<size_t>(0, n_kfs, 4), [&](const tbb::blocked_range<size_t>& r) {
+                    if (bearing_failed.load(std::memory_order_relaxed) || aborted.load(std::memory_order_relaxed))
+                        return;
+                    if (is_aborted()) {
+                        aborted.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    for (size_t k = r.begin(); k < r.end(); ++k) {
+                        const auto& ks = kf_snaps[k];
+                        auto& dst = plan.bearings[k];
+                        dst.resize(ks.obs_pixels.size());
+                        for (size_t oi = 0; oi < ks.obs_pixels.size(); ++oi) {
+                            const unsigned s = ks.obs_sensors[oi];
+                            const auto b = cand_cam.unprojectSensor(s, ks.obs_pixels[oi]);
+                            if (!b) {
+                                if (ks.obs_had_valid_bearing[oi]) {
+                                    bearing_failed.store(true, std::memory_order_relaxed);
+                                    return;
+                                }
+                                continue;
+                            }
+                            dst[oi].valid = true;
+                            dst[oi].bearing_sensor = *b;
+                            dst[oi].rig_origin = cand_cam.sensorOriginInRig(s);
+                            dst[oi].rig_dir = (cand_cam.R_sr(s).transpose() * (*b)).normalized();
+                        }
+                    }
+                });
+                if (aborted.load(std::memory_order_relaxed))
+                    return false;
+                if (bearing_failed.load(std::memory_order_relaxed)) {
+                    LOG_WARN("High-res monocular refinement rejected: candidate intrinsics failed unprojection on active observations");
+                    return false;
+                }
+            }
+            if (is_aborted())
+                return false;
+
+            // Prepare landmark updates & precompute geometry/medoids off-lock under read-only snapshot.
+            const size_t n_lms = lm_snaps.size();
+            plan.landmarks.resize(n_lms);
+            std::vector<uint8_t> lm_need_desc(n_lms, 0);
+            {
+                std::lock_guard lock(map.mutex);
+                plan.next_dirty_keyframes = map.dirty_keyframes;
+                plan.next_dirty_pose_keyframes = map.dirty_pose_keyframes;
+                plan.next_dirty_covisibility_keyframes = map.dirty_covisibility_keyframes;
+                plan.next_dirty_landmarks = map.dirty_landmarks;
+                plan.next_removed_landmarks = map.removed_landmarks;
+                plan.next_landmark_erasures = map.landmark_erasures;
+                plan.next_trajectory = map.trajectory;
+                plan.next_warp_epoch = map.warp_epoch + 1;
+                for (size_t li = 0; li < n_lms; ++li) {
+                    const auto lm = map.getLandmark(lm_snaps[li].lm_id);
+                    plan.landmarks[li].lm_id = lm_snaps[li].lm_id;
+                    plan.landmarks[li].lm = lm;
+                    if (lm) {
+                        plan.landmarks[li].mean_normal = lm->mean_normal;
+                        plan.landmarks[li].min_dist = lm->min_dist;
+                        plan.landmarks[li].max_dist = lm->max_dist;
+                        plan.landmarks[li].max_parallax_deg = lm->max_parallax_deg;
+                        plan.landmarks[li].descriptor = lm->descriptor;
+                        lm_need_desc[li] = lm->descriptor_dirty ? 1 : 0;
+                    }
+                }
+            }
+
+            std::atomic<bool> prep_aborted{false};
+            tbb::parallel_for(tbb::blocked_range<size_t>(0, n_lms, 128), [&](const tbb::blocked_range<size_t>& r) {
+                if (prep_aborted.load(std::memory_order_relaxed))
+                    return;
+                std::vector<Eigen::Vector3d> view_dirs;
+                view_dirs.reserve(16);
+                std::vector<const uint8_t*> descs;
+                descs.reserve(16);
+                for (size_t li = r.begin(); li < r.end(); ++li) {
+                    if ((li & 63u) == 0 && is_aborted()) {
+                        prep_aborted.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    auto& pl = plan.landmarks[li];
+                    if (!pl.lm || pl.lm->erased) {
+                        pl.erase = false;
+                        continue;
+                    }
+                    const auto& snap = lm_snaps[li];
+                    const auto& out = lm_outs[li];
+                    if (!out.ok) {
+                        pl.erase = true;
+                        continue;
+                    }
+                    pl.drop_obs = out.drop_obs;
+                    pl.new_obs.reserve(snap.obs.size());
+                    for (const auto& o : snap.obs) {
+                        const bool dropped = std::any_of(out.drop_obs.begin(), out.drop_obs.end(), [&](const auto& d) {
+                            return d.first == o.kf_id && d.second == o.obs_idx;
+                        });
+                        if (!dropped)
+                            pl.new_obs.emplace_back(o.kf_id, o.obs_idx);
+                    }
+                    if (pl.new_obs.size() < 2) {
+                        pl.erase = true;
+                        pl.new_obs.clear();
+                        continue;
+                    }
+                    pl.pos = out.pos;
+                    const bool need_desc = (lm_need_desc[li] != 0) || !pl.drop_obs.empty();
+                    view_dirs.clear();
+                    descs.clear();
+                    Eigen::Vector3d normal_sum = Eigen::Vector3d::Zero();
+                    double min_d = std::numeric_limits<double>::infinity();
+                    double max_d = 0.0;
+                    size_t valid_views = 0;
+                    for (const auto& [kf_id, obs_idx] : pl.new_obs) {
+                        const auto kit = kf_id_to_snap.find(kf_id);
+                        if (kit == kf_id_to_snap.end())
+                            continue;
+                        const size_t k = kit->second;
+                        const auto& kf = *plan.kfs[k];
+                        if (obs_idx >= kf.observations.size())
+                            continue;
+                        const auto& obs = kf.observations[obs_idx];
+                        const Eigen::Vector3d rig_origin =
+                            (opt_mono_intrinsics && obs_idx < plan.bearings[k].size() && plan.bearings[k][obs_idx].valid)
+                                ? plan.bearings[k][obs_idx].rig_origin
+                                : obs.rig_origin;
+                        const SE3 T_wc = plan.new_kf_poses[k].inverse();
+                        const Eigen::Vector3d sensor_w = T_wc * rig_origin;
+                        const Eigen::Vector3d vec = pl.pos - sensor_w;
+                        const double dist = vec.norm();
+                        if (dist > 1e-4 && std::isfinite(dist)) {
+                            const Eigen::Vector3d unit_dir = vec / dist;
+                            normal_sum += unit_dir;
+                            if (view_dirs.size() < 16)
+                                view_dirs.push_back(unit_dir);
+                            const double sf = std::max(0.5, double(obs.sigma_px));
+                            min_d = std::min(min_d, dist / (sf * 2.5));
+                            max_d = std::max(max_d, dist * sf * 2.5);
+                            ++valid_views;
+                        }
+                        if (need_desc)
+                            descs.push_back(kf.descRow(obs_idx));
+                    }
+                    if (valid_views > 0 && normal_sum.squaredNorm() > 1e-12) {
+                        pl.mean_normal = normal_sum.normalized();
+                        pl.min_dist = std::max(0.01, min_d);
+                        pl.max_dist = std::max(pl.min_dist * 4.0, max_d);
+                        double min_cos = 1.0;
+                        for (size_t a = 0; a < view_dirs.size(); ++a) {
+                            for (size_t b = a + 1; b < view_dirs.size(); ++b)
+                                min_cos = std::min(min_cos, view_dirs[a].dot(view_dirs[b]));
+                        }
+                        pl.max_parallax_deg =
+                            view_dirs.size() >= 2
+                                ? float(std::acos(std::clamp(min_cos, -1.0, 1.0)) * kRadToDeg)
+                                : 0.0f;
+                    }
+                    if (need_desc && !descs.empty()) {
+                        pl.update_descriptor = true;
+                        if (descs.size() == 1) {
+                            std::memcpy(pl.descriptor.data(), descs[0], kRootSiftDim);
+                        } else {
+                            const size_t m = std::min<size_t>(descs.size(), 16);
+                            size_t best_idx = 0;
+                            int64_t best_score = std::numeric_limits<int64_t>::min();
+                            for (size_t i = 0; i < m; ++i) {
+                                int64_t sum = 0;
+                                for (size_t j = 0; j < m; ++j) {
+                                    if (i != j)
+                                        sum += dotUint8x128(descs[i], descs[j]);
+                                }
+                                if (sum > best_score) {
+                                    best_score = sum;
+                                    best_idx = i;
+                                }
+                            }
+                            std::memcpy(pl.descriptor.data(), descs[best_idx], kRootSiftDim);
+                        }
+                    }
+                }
+            });
+            if (prep_aborted.load(std::memory_order_relaxed) || is_aborted())
+                return false;
+
+            // Update prepared dirty/removed/erasure sets for all keyframes and landmarks.
+            for (const auto& ks : kf_snaps) {
+                plan.next_dirty_keyframes.insert(ks.kf_id);
+                plan.next_dirty_pose_keyframes.insert(ks.kf_id);
+            }
+            for (const auto& pl : plan.landmarks) {
+                if (!pl.lm || pl.lm->erased)
+                    continue;
+                if (pl.erase) {
+                    plan.next_dirty_landmarks.erase(pl.lm_id);
+                    plan.next_removed_landmarks.insert(pl.lm_id);
+                    plan.next_landmark_erasures[pl.lm_id] = 2;
+                } else {
+                    plan.next_dirty_landmarks.insert(pl.lm_id);
+                }
+            }
+
+            // Precompute full symmetric covisibility graph off-lock matching SlamMap::updateCovisibility().
+            std::vector<std::unordered_map<uint32_t, uint32_t>> raw_counts(n_kfs);
+            std::vector<size_t> lm_kf_indices;
+            lm_kf_indices.reserve(16);
+            size_t pair_ops = 0;
+            for (size_t li = 0; li < plan.landmarks.size(); ++li) {
+                if ((li & 511u) == 0 && is_aborted())
+                    return false;
+                const auto& pl = plan.landmarks[li];
+                if (!pl.lm || pl.lm->erased || pl.erase)
+                    continue;
+                lm_kf_indices.clear();
+                for (const auto& [kf_id, obs_idx] : pl.new_obs) {
+                    (void)obs_idx;
+                    if (const auto kit = kf_id_to_snap.find(kf_id); kit != kf_id_to_snap.end())
+                        lm_kf_indices.push_back(kit->second);
+                }
+                std::sort(lm_kf_indices.begin(), lm_kf_indices.end());
+                lm_kf_indices.erase(std::unique(lm_kf_indices.begin(), lm_kf_indices.end()), lm_kf_indices.end());
+                for (size_t a = 0; a < lm_kf_indices.size(); ++a) {
+                    const size_t ka = lm_kf_indices[a];
+                    const uint32_t id_a = kf_snaps[ka].kf_id;
+                    for (size_t b = a + 1; b < lm_kf_indices.size(); ++b) {
+                        if ((pair_ops++ & 1023u) == 0 && is_aborted())
+                            return false;
+                        const size_t kb = lm_kf_indices[b];
+                        const uint32_t id_b = kf_snaps[kb].kf_id;
+                        ++raw_counts[ka][id_b];
+                        ++raw_counts[kb][id_a];
+                    }
+                }
+            }
+            if (is_aborted())
+                return false;
+
+            constexpr uint32_t kMinCovisWeight = 12;
+            plan.new_covisibility.resize(n_kfs);
+            plan.new_ordered_covisibles.resize(n_kfs);
+            plan.covis_changed.assign(n_kfs, 0);
+            for (size_t k = 0; k < n_kfs; ++k) {
+                if ((k & 31u) == 0 && is_aborted())
+                    return false;
+                uint32_t best_other = 0;
+                uint32_t best_weight = 0;
+                for (const auto& [other_id, w] : raw_counts[k]) {
+                    if (w > best_weight || (w == best_weight && other_id < best_other)) {
+                        best_weight = w;
+                        best_other = other_id;
+                    }
+                    if (w >= kMinCovisWeight)
+                        plan.new_covisibility[k][other_id] = w;
+                }
+                if (plan.new_covisibility[k].empty() && best_other != 0)
+                    plan.new_covisibility[k][best_other] = best_weight;
+            }
+            // Enforce reciprocal symmetry including strongest-neighbor fallback.
+            for (size_t k = 0; k < n_kfs; ++k) {
+                if ((k & 31u) == 0 && is_aborted())
+                    return false;
+                const uint32_t kf_id = kf_snaps[k].kf_id;
+                for (const auto& [other_id, w] : plan.new_covisibility[k]) {
+                    if (const auto oit = kf_id_to_snap.find(other_id); oit != kf_id_to_snap.end())
+                        plan.new_covisibility[oit->second][kf_id] = w;
+                }
+            }
+            for (size_t k = 0; k < n_kfs; ++k) {
+                if ((k & 31u) == 0 && is_aborted())
+                    return false;
+                auto& ord = plan.new_ordered_covisibles[k];
+                ord.reserve(plan.new_covisibility[k].size());
+                for (const auto& [other_id, w] : plan.new_covisibility[k])
+                    ord.emplace_back(other_id, w);
+                std::sort(ord.begin(), ord.end(), [](const auto& a, const auto& b) {
+                    return a.second != b.second ? a.second > b.second : a.first < b.first;
+                });
+                if (plan.kfs[k]->covisibility != plan.new_covisibility[k]) {
+                    plan.covis_changed[k] = 1;
+                    plan.next_dirty_covisibility_keyframes.insert(kf_snaps[k].kf_id);
+                    ++plan.covis_rebuilt_count;
+                }
+            }
+
+            // Precompute warped & interval-smoothed trajectory off-lock via SlamMap's shared helper
+            // so applyTransactionalStage3ECommit() performs zero allocations inside noexcept.
+            if (!plan.next_trajectory.empty()) {
+                const auto cand_lookup = [&](const uint32_t kf_id, SE3& out_pose, uint32_t& out_clip,
+                                             uint64_t& out_frame) -> bool {
+                    const auto kit = kf_id_to_snap.find(kf_id);
+                    if (kit == kf_id_to_snap.end())
+                        return false;
+                    const auto& kf = *plan.kfs[kit->second];
+                    if (kf.erased)
+                        return false;
+                    out_pose = plan.new_kf_poses[kit->second];
+                    out_clip = kf.clip_id;
+                    out_frame = kf.frame_id;
+                    return true;
+                };
+                if (!SlamMap::prepareAdvancedWarpEpoch(plan.next_trajectory, plan.next_warp_epoch, n_kfs, cand_lookup,
+                                                       is_aborted)) {
+                    return false;
+                }
+            }
+            return !is_aborted();
+        }
+
+        // Strictly non-throwing prepare-and-swap commit: zero allocations or throwing copies occur
+        // after the first live state write.
+        void applyTransactionalStage3ECommit(SlamMap& map,
+                                             CameraModel& camera,
+                                             Initializer& submap_initializer,
+                                             Stage3ECommitPlan& plan) noexcept {
+            static_assert(std::is_nothrow_swappable_v<CameraModel>);
+            static_assert(std::is_nothrow_swappable_v<Initializer>);
+            static_assert(std::is_nothrow_swappable_v<decltype(Landmark::observations)>);
+            static_assert(std::is_nothrow_swappable_v<decltype(Keyframe::covisibility)>);
+            static_assert(std::is_nothrow_swappable_v<decltype(Keyframe::ordered_covisibles)>);
+            static_assert(std::is_nothrow_swappable_v<decltype(map.trajectory)>);
+            static_assert(std::is_nothrow_swappable_v<decltype(map.dirty_keyframes)>);
+            static_assert(std::is_nothrow_swappable_v<decltype(map.landmark_erasures)>);
+            const size_t n_kfs = plan.kfs.size();
+            for (size_t k = 0; k < n_kfs; ++k) {
+                auto& kf = *plan.kfs[k];
+                if (kf.erased)
+                    continue;
+                kf.pose_cw = plan.new_kf_poses[k];
+            }
+            if (plan.opt_mono_intrinsics) {
+                std::swap(camera, plan.next_cam);
+                if (plan.next_submap_init)
+                    std::swap(submap_initializer, *plan.next_submap_init);
+                for (size_t k = 0; k < n_kfs; ++k) {
+                    auto& kf = *plan.kfs[k];
+                    if (kf.erased)
+                        continue;
+                    const auto& pb = plan.bearings[k];
+                    const size_t n_obs = std::min(kf.observations.size(), pb.size());
+                    for (size_t oi = 0; oi < n_obs; ++oi) {
+                        if (!pb[oi].valid)
+                            continue;
+                        kf.observations[oi].bearing_sensor = pb[oi].bearing_sensor;
+                        kf.observations[oi].rig_origin = pb[oi].rig_origin;
+                        kf.observations[oi].rig_dir = pb[oi].rig_dir;
+                    }
+                }
+            }
+            for (auto& pl : plan.landmarks) {
+                if (!pl.lm || pl.lm->erased)
+                    continue;
+                auto& lm = *pl.lm;
+                if (pl.erase) {
+                    lm.erased = true;
+                    for (const auto& [kf_id, obs_idx] : lm.observations) {
+                        if (const auto kit = map.keyframes.find(kf_id);
+                            kit != map.keyframes.end() && kit->second && obs_idx < kit->second->landmark_ids.size() &&
+                            kit->second->landmark_ids[obs_idx] == pl.lm_id) {
+                            kit->second->landmark_ids[obs_idx] = 0;
+                            ++kit->second->landmark_revision;
+                        }
+                    }
+                    lm.observations.clear();
+                    if (const auto lit = map.landmarks.find(pl.lm_id); lit != map.landmarks.end())
+                        map.landmarks.erase(lit);
+                    continue;
+                }
+                for (const auto& [kf_id, obs_idx] : pl.drop_obs) {
+                    if (const auto kit = map.keyframes.find(kf_id);
+                        kit != map.keyframes.end() && kit->second && obs_idx < kit->second->landmark_ids.size() &&
+                        kit->second->landmark_ids[obs_idx] == pl.lm_id) {
+                        kit->second->landmark_ids[obs_idx] = 0;
+                        ++kit->second->landmark_revision;
+                    }
+                }
+                lm.observations.swap(pl.new_obs);
+                lm.position = pl.pos;
+                lm.mean_normal = pl.mean_normal;
+                lm.min_dist = pl.min_dist;
+                lm.max_dist = pl.max_dist;
+                lm.max_parallax_deg = pl.max_parallax_deg;
+                if (pl.update_descriptor) {
+                    lm.descriptor = pl.descriptor;
+                    lm.descriptor_dirty = false;
+                }
+            }
+            for (size_t k = 0; k < n_kfs; ++k) {
+                if (!plan.covis_changed[k])
+                    continue;
+                auto& kf = *plan.kfs[k];
+                if (kf.erased)
+                    continue;
+                kf.covisibility.swap(plan.new_covisibility[k]);
+                kf.ordered_covisibles.swap(plan.new_ordered_covisibles[k]);
+            }
+            map.dirty_keyframes.swap(plan.next_dirty_keyframes);
+            map.dirty_pose_keyframes.swap(plan.next_dirty_pose_keyframes);
+            map.dirty_covisibility_keyframes.swap(plan.next_dirty_covisibility_keyframes);
+            map.dirty_landmarks.swap(plan.next_dirty_landmarks);
+            map.removed_landmarks.swap(plan.next_removed_landmarks);
+            map.landmark_erasures.swap(plan.next_landmark_erasures);
+            map.trajectory.swap(plan.next_trajectory);
+            map.warp_epoch = plan.next_warp_epoch;
+            map.publication_reset = true;
+            map.bumpGeometryVersion();
+        }
+    } // namespace
+
+    BaStats SlamEngine::refineHighResMonocular(const HighResExtractFn& on_extract_highres,
+                                               const double budget_seconds,
+                                               const bool opt_mono_intrinsics) {
+        BaStats result;
+        last_highres_diag_ = {};
+        if (!on_extract_highres || camera_.isRig() || camera_.monoCameraCount() != 1 ||
+            !(budget_seconds > 1.0) || stop_.stop_requested()) {
+            return result;
+        }
+        const auto t_start = Clock::now();
+        const bool finite_budget = std::isfinite(budget_seconds);
+        const auto deadline =
+            finite_budget
+                ? (t_start + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(budget_seconds)))
+                : Clock::time_point::max();
+        auto rem_seconds = [&]() {
+            if (!finite_budget)
+                return std::numeric_limits<double>::infinity();
+            const double el = std::chrono::duration<double>(Clock::now() - t_start).count();
+            return std::max(0.0, budget_seconds - el);
+        };
+        auto expired = [&](const double margin_s = 0.0) {
+            return stop_.stop_requested() || rem_seconds() <= margin_s;
+        };
+
+        std::vector<HighResKeyframeRequest> requests;
+        std::vector<std::shared_ptr<Keyframe>> orig_kfs;
+        double median_depth = 3.0;
+        {
+            std::lock_guard lock(map_.mutex);
+            requests.reserve(map_.keyframe_order.size());
+            orig_kfs.reserve(map_.keyframe_order.size());
+            std::vector<double> depths;
+            for (const uint32_t id : map_.keyframe_order) {
+                const auto kf = map_.getKeyframe(id);
+                if (!kf || kf->erased)
+                    continue;
+                HighResKeyframeRequest req;
+                req.kf_id = kf->id;
+                req.clip_id = kf->clip_id;
+                req.timestamp = kf->timestamp;
+                req.source_local_timestamp = kf->source_local_timestamp;
+                req.source_pts = kf->source_pts;
+                req.source_width = kf->source_image_width;
+                req.source_height = kf->source_image_height;
+                req.source_video_path = kf->source_video_path;
+                req.source_image_path = kf->source_image_path;
+                requests.push_back(std::move(req));
+                orig_kfs.push_back(kf);
+                if (depths.size() < 4000) {
+                    for (size_t i = 0; i < kf->landmark_ids.size() && depths.size() < 4000; i += 8) {
+                        if (const uint32_t lm_id = kf->landmark_ids[i]; lm_id != 0) {
+                            if (const auto lm = map_.getLandmark(lm_id)) {
+                                const double d = (kf->pose_cw * lm->position).norm();
+                                if (std::isfinite(d) && d > 1e-3)
+                                    depths.push_back(d);
+                            }
+                        }
+                    }
+                }
+            }
+            if (!depths.empty())
+                median_depth = std::max(0.25, exactMedian(depths));
+        }
+        if (requests.size() < 8 ||
+            requests.size() > static_cast<size_t>(std::numeric_limits<uint32_t>::max()) ||
+            expired(0.8)) {
+            return result;
+        }
+
+        // 1. Extract high-resolution SIFT keypoints + quantized RootSIFT descriptors on surviving keyframes only.
+        const auto extract_deadline =
+            finite_budget
+                ? (t_start + std::chrono::duration_cast<Clock::duration>(
+                                 std::chrono::duration<double>(std::max(0.5, budget_seconds * 0.60))))
+                : Clock::time_point::max();
+        std::vector<HighResKeyframeFeatures> extracted;
+        if (!on_extract_highres(requests, extracted, extract_deadline) || expired(0.8))
+            return result;
+        const double t_extract = std::chrono::duration<double>(Clock::now() - t_start).count();
+
+        std::unordered_map<uint32_t, size_t> kf_id_to_orig;
+        kf_id_to_orig.reserve(orig_kfs.size());
+        for (size_t i = 0; i < orig_kfs.size(); ++i)
+            kf_id_to_orig[orig_kfs[i]->id] = i;
+
+        std::vector<HrKfData> hr_kfs;
+        hr_kfs.reserve(extracted.size());
+        std::unordered_map<uint32_t, size_t> kf_id_to_hr;
+        kf_id_to_hr.reserve(extracted.size());
+        for (auto& feat : extracted) {
+            const auto oit = kf_id_to_orig.find(feat.kf_id);
+            if (oit == kf_id_to_orig.end() || kf_id_to_hr.contains(feat.kf_id))
+                continue;
+            const size_t n_pts = feat.pixels.size();
+            if (n_pts < 60 || feat.sigmas.size() != n_pts || feat.descriptors.size() != n_pts * kRootSiftDim)
+                continue;
+            const auto& orig = orig_kfs[oit->second];
+            HrKfData hk;
+            hk.kf_id = feat.kf_id;
+            hk.clip_id = orig->clip_id;
+            hk.orig = orig;
+            hk.pose_cw = orig->pose_cw;
+            hk.center = orig->pose_cw.center();
+            hk.z_dir = orig->pose_cw.R.row(2).transpose();
+            hk.extract_width = feat.extract_width;
+            hk.extract_height = feat.extract_height;
+            hk.pixels = std::move(feat.pixels);
+            hk.sigmas = std::move(feat.sigmas);
+            hk.descriptors = std::move(feat.descriptors);
+            kf_id_to_hr[hk.kf_id] = hr_kfs.size();
+            hr_kfs.push_back(std::move(hk));
+        }
+        extracted.clear();
+        extracted.shrink_to_fit();
+
+        // Require >= 85% keyframe extraction coverage across ALL active keyframes.
+        if (hr_kfs.size() < 8 || hr_kfs.size() * 100 < orig_kfs.size() * 85 || expired(0.8))
+            return result;
+
+        // 2. Select candidate pairs via O(N*K) 3D voxel hash and run chunked bounded-VRAM GPU matching.
+        std::vector<std::pair<uint32_t, uint32_t>> cand_pairs;
+        if (!selectHighResCandidatePairs(hr_kfs, kf_id_to_hr, map_, camera_.isFisheye(), median_depth,
+                                         stop_, deadline, cand_pairs) ||
+            expired(0.6)) {
+            return result;
+        }
+        const auto t_match0 = Clock::now();
+        std::vector<std::vector<std::pair<int, int>>> match_batch;
+        if (!matchHighResPairsChunked(hr_kfs, cand_pairs, stop_, deadline, match_batch) || expired(0.6))
+            return result;
+        const double t_match = std::chrono::duration<double>(Clock::now() - t_match0).count();
+
+        const size_t n_kf = hr_kfs.size();
+        std::vector<uint32_t> kf_kp_offset(n_kf + 1, 0);
+        size_t total_kps_sz = 0;
+        for (size_t i = 0; i < n_kf; ++i) {
+            total_kps_sz += hr_kfs[i].pixels.size();
+            if (total_kps_sz > static_cast<size_t>(std::numeric_limits<uint32_t>::max() / 2))
+                return result;
+            kf_kp_offset[i + 1] = static_cast<uint32_t>(total_kps_sz);
+        }
+        if (kf_kp_offset[n_kf] == 0)
+            return result;
+
+        const Calibration& trk_cal0 = camera_.monoCalibration(0);
+        const int ext_w = hr_kfs.front().extract_width > 0 ? hr_kfs.front().extract_width : trk_cal0.width;
+        const int ext_h = hr_kfs.front().extract_height > 0 ? hr_kfs.front().extract_height : trk_cal0.height;
+        const double res_ratio =
+            (trk_cal0.width > 0 && ext_w > 0) ? std::clamp(double(trk_cal0.width) / double(ext_w), 0.25, 1.0) : 1.0;
+
+        // Prepare GPS / gimbal / consecutive relative-rotation priors once.
+        std::vector<std::shared_ptr<Keyframe>> ordered_orig;
+        std::vector<uint32_t> pose_clips;
+        ordered_orig.reserve(n_kf);
+        pose_clips.reserve(n_kf);
+        for (const auto& hk : hr_kfs) {
+            ordered_orig.push_back(hk.orig);
+            pose_clips.push_back(hk.clip_id);
+        }
+        const GpsSim3Fit gps_fit = fitGpsSim3(ordered_orig);
+        const GimbalWorldFit gimbal_fit = fitGimbalWorldRotation(ordered_orig);
+        std::vector<BaRelRotPrior> hr_rot_priors;
+        appendConsecutiveRelRotPriors(ordered_orig, hr_rot_priors);
+
+        std::vector<SE3> cur_poses(n_kf);
+        for (size_t i = 0; i < n_kf; ++i)
+            cur_poses[i] = hr_kfs[i].pose_cw;
+        CameraModel cur_cam = camera_;
+
+        auto run_hr_ba_pass = [&](std::vector<SE3>& poses_io,
+                                  CameraModel& cam_io,
+                                  std::vector<BaPoint>& ba_points,
+                                  std::vector<BaEdge>& ba_edges,
+                                  const double pass_budget,
+                                  const int max_iters,
+                                  const int second_pass_iters,
+                                  const double huber_px,
+                                  const double outlier_chi2) -> BaStats {
+            BaStats ps;
+            if (ba_points.size() < 40 || ba_edges.size() < 200 || !(pass_budget > 0.35) || expired(0.0))
+                return ps;
+            std::vector<BaPose> ba_poses(n_kf);
+            for (size_t i = 0; i < n_kf; ++i)
+                ba_poses[i] = {hr_kfs[i].kf_id, poses_io[i], false};
+
+            std::vector<BaPosPrior> pos_priors;
+            std::vector<BaAbsRotPrior> abs_rot_priors;
+            std::vector<BaDistPrior> dist_priors;
+            if (gps_fit.valid) {
+                const double eff_sigma_m = effectiveGpsSigmaM(1.5, gps_fit.median_err_m, 2.5);
+                const double sigma_map = gps_fit.scale * eff_sigma_m;
+                const double inv_var = 1.0 / std::max(1e-8, sigma_map * sigma_map);
+                for (size_t i = 0; i < n_kf; ++i) {
+                    if (const auto p_enu = framePositionEnu(
+                            hr_kfs[i].orig->motion,
+                            gps_fit.timeOffsetFor(hr_kfs[i].clip_id, hr_kfs[i].orig->motion))) {
+                        pos_priors.push_back({int(i), gps_fit.mapCenter(*p_enu), inv_var, 2.5});
+                    }
+                }
+            }
+            if (gimbal_fit.valid) {
+                const double sigma_rad = 3.0 * kDegToRad;
+                const double inv_var = 1.0 / std::max(1e-8, sigma_rad * sigma_rad);
+                for (size_t i = 0; i < n_kf; ++i) {
+                    if (hr_kfs[i].orig->motion.attitude_is_gimbal &&
+                        hr_kfs[i].orig->motion.world_from_camera_attitude) {
+                        abs_rot_priors.push_back(
+                            {int(i), gimbal_fit.priorRcw(*hr_kfs[i].orig->motion.world_from_camera_attitude),
+                             inv_var, 2.5});
+                    }
+                }
+            }
+            anchorMonocularBaComponents(ba_poses, ba_points, ba_edges, pose_clips, pos_priors, dist_priors,
+                                        opt_mono_intrinsics);
+
+            BaOptions opts;
+            opts.max_iterations = max_iters;
+            opts.second_pass_iterations = second_pass_iters;
+            opts.huber_delta_px = huber_px;
+            opts.outlier_chi2 = outlier_chi2;
+            opts.budget_seconds = pass_budget;
+            opts.reject_outliers = true;
+            opts.optimize_mono_intrinsics = opt_mono_intrinsics;
+            opts.relative_gain_tol = opt_mono_intrinsics ? 2e-6 : 1e-5;
+            opts.optimize_principal_point =
+                opt_mono_intrinsics && (ba_poses.size() >= 15 && ba_points.size() >= 500);
+            opts.initial_lambda = 1e-5;
+
+            CameraModel refined_cam = cam_io;
+            const std::vector<BaImuTripletPrior> no_imu_triplets;
+            ps = optimizeBundleAdjustment(
+                cam_io, ba_poses, ba_points, ba_edges, hr_rot_priors, opts, stop_,
+                opt_mono_intrinsics ? &refined_cam : nullptr, pos_priors, abs_rot_priors, dist_priors,
+                no_imu_triplets);
+            if (!ps.applied || stop_.stop_requested()) {
+                ps.applied = false;
+                return ps;
+            }
+            for (const auto& bp : ba_poses) {
+                if (!bp.pose_cw.R.allFinite() || !bp.pose_cw.t.allFinite()) {
+                    ps.applied = false;
+                    return ps;
+                }
+            }
+            const double pre_f = cam_io.focal(0);
+            const double post_f = refined_cam.focal(0);
+            if (!std::isfinite(post_f) || post_f < 0.70 * pre_f || post_f > 1.40 * pre_f) {
+                ps.applied = false;
+                return ps;
+            }
+            for (size_t i = 0; i < n_kf; ++i)
+                poses_io[i] = ba_poses[i].pose_cw;
+            if (opt_mono_intrinsics)
+                cam_io = refined_cam;
+            return ps;
+        };
+
+        // 3. Pass 1: Generous track build + warm-started Global BA.
+        const auto t_trk1_0 = Clock::now();
+        std::vector<BaPoint> ba_pts1;
+        std::vector<BaEdge> ba_edges1;
+        const size_t n_pts1 = buildHighResBaProblem(
+            hr_kfs, kf_kp_offset, cand_pairs, match_batch, cur_poses, cur_cam, res_ratio,
+            4.5, 3.0, 4.0, 1.2, 48000, 220000, stop_, deadline, ba_pts1, ba_edges1);
+        const double t_trk1 = std::chrono::duration<double>(Clock::now() - t_trk1_0).count();
+        if (n_pts1 < 40 || expired(0.4))
+            return result;
+
+        const auto t_ba1_0 = Clock::now();
+        const double ba1_budget = std::min(12.0, rem_seconds() * 0.55);
+        const auto pass1 = run_hr_ba_pass(
+            cur_poses, cur_cam, ba_pts1, ba_edges1, ba1_budget, 32, 12, 2.0, 6.25);
+        const double t_ba1 = std::chrono::duration<double>(Clock::now() - t_ba1_0).count();
+        if (!pass1.applied || expired(0.2))
+            return result;
+
+        result = pass1;
+        last_highres_diag_.ran_ba = true;
+
+        // 4. Pass 2: Tight re-verification of cached matches under straightened Pass-1 poses/intrinsics + polish BA.
+        double t_trk2 = 0.0;
+        double t_ba2 = 0.0;
+        size_t final_pts = ba_pts1.size();
+        std::vector<BaPoint> final_ba_pts = std::move(ba_pts1);
+        std::vector<BaEdge> final_ba_edges = std::move(ba_edges1);
+        if (!expired(0.8)) {
+            const auto t_trk2_0 = Clock::now();
+            std::vector<BaPoint> ba_pts2;
+            std::vector<BaEdge> ba_edges2;
+            const size_t n_pts2 = buildHighResBaProblem(
+                hr_kfs, kf_kp_offset, cand_pairs, match_batch, cur_poses, cur_cam, res_ratio,
+                2.0, 1.5, 1.6, 0.9, 60000, 270000, stop_, deadline, ba_pts2, ba_edges2);
+            t_trk2 = std::chrono::duration<double>(Clock::now() - t_trk2_0).count();
+            if (n_pts2 >= 40 && !expired(0.5)) {
+                const auto t_ba2_0 = Clock::now();
+                // Reserve at least 0.35s for post-BA landmark refinement, frozen-support verification, and commit.
+                const double ba2_budget = std::min(10.0, std::max(0.0, rem_seconds() - 0.35));
+                const auto pass2 = run_hr_ba_pass(
+                    cur_poses, cur_cam, ba_pts2, ba_edges2, ba2_budget, 26, 12, 1.5, 4.0);
+                t_ba2 = std::chrono::duration<double>(Clock::now() - t_ba2_0).count();
+                if (stop_.stop_requested())
+                    return {};
+                if (pass2.applied) {
+                    result.iterations += pass2.iterations;
+                    result.outlier_edges += pass2.outlier_edges;
+                    result.initial_cost = pass2.initial_cost;
+                    result.final_cost = pass2.final_cost;
+                    result.final_lambda = pass2.final_lambda;
+                    result.budget_exhausted = result.budget_exhausted || pass2.budget_exhausted;
+                    final_pts = ba_pts2.size();
+                    final_ba_pts = std::move(ba_pts2);
+                    final_ba_edges = std::move(ba_edges2);
+                }
+            }
+        }
+        if (expired(0.0))
+            return {};
+
+        // Verify post-BA high-res reprojection quality AND total-active-KF HR coverage (>= 85% of orig_kfs).
+        std::vector<double> hr_errs;
+        hr_errs.reserve(final_ba_edges.size());
+        std::vector<size_t> hr_kf_surviving_obs(n_kf, 0);
+        for (const auto& e : final_ba_edges) {
+            if (e.outlier || e.point_idx < 0 || size_t(e.point_idx) >= final_ba_pts.size() ||
+                e.pose_idx < 0 || size_t(e.pose_idx) >= n_kf)
+                continue;
+            Eigen::Vector2d uv;
+            if (cur_cam.projectRig(0, cur_poses[size_t(e.pose_idx)] * final_ba_pts[size_t(e.point_idx)].pos, uv,
+                                   true)) {
+                const double err = (uv - e.pixel).norm();
+                if (std::isfinite(err)) {
+                    hr_errs.push_back(err);
+                    ++hr_kf_surviving_obs[size_t(e.pose_idx)];
+                }
+            }
+        }
+        if (hr_errs.size() < 200)
+            return {};
+        const double med_err_trk = exactMedian(hr_errs);
+        if (!std::isfinite(med_err_trk) || med_err_trk > 1.5)
+            return {};
+        size_t hr_well_supported_kfs = 0;
+        for (size_t i = 0; i < n_kf; ++i) {
+            if (hr_kf_surviving_obs[i] >= 20)
+                ++hr_well_supported_kfs;
+        }
+        if (hr_well_supported_kfs * 100 < orig_kfs.size() * 85) {
+            LOG_WARN("High-res monocular refinement rejected: insufficient post-BA total-KF coverage ({}/{})",
+                     hr_well_supported_kfs, orig_kfs.size());
+            return {};
+        }
+
+        // 5. Snapshot tracking map, refine landmarks off-lock, align excluded KFs, verify frozen support,
+        // and execute a strictly non-throwing prepare-and-swap commit (enforcing deadline throughout).
+        const auto t_commit0 = Clock::now();
+        std::vector<Stage3EKfSnapshot> kf_snaps;
+        std::unordered_map<uint32_t, size_t> kf_id_to_snap;
+        std::vector<LandmarkSnapshot> lm_snaps;
+        std::vector<BaPose> orig_ba_poses;
+        std::vector<BaPoint> orig_ba_points;
+        std::vector<BaEdge> orig_ba_edges;
+        {
+            std::lock_guard lock(map_.mutex);
+            kf_snaps.reserve(map_.keyframe_order.size());
+            kf_id_to_snap.reserve(map_.keyframe_order.size());
+            orig_ba_poses.reserve(map_.keyframe_order.size());
+            for (const uint32_t id : map_.keyframe_order) {
+                const auto kf = map_.getKeyframe(id);
+                if (!kf || kf->erased)
+                    continue;
+                const size_t sidx = kf_snaps.size();
+                kf_id_to_snap[kf->id] = sidx;
+                Stage3EKfSnapshot ks;
+                ks.kf_id = kf->id;
+                ks.kf = kf;
+                ks.orig_pose = kf->pose_cw;
+                if (opt_mono_intrinsics) {
+                    ks.obs_pixels.reserve(kf->observations.size());
+                    ks.obs_sensors.reserve(kf->observations.size());
+                    ks.obs_had_valid_bearing.reserve(kf->observations.size());
+                    for (const auto& obs : kf->observations) {
+                        ks.obs_pixels.push_back(obs.pixel);
+                        ks.obs_sensors.push_back(camera_.effectiveSensor(obs.sensor, kf->mono_camera_index));
+                        ks.obs_had_valid_bearing.push_back(
+                            (obs.bearing_sensor.allFinite() && obs.bearing_sensor.squaredNorm() > 0.5) ? 1 : 0);
+                    }
+                }
+                kf_snaps.push_back(std::move(ks));
+                orig_ba_poses.push_back({kf->id, kf->pose_cw, false});
+            }
+            lm_snaps.reserve(map_.landmarks.size());
+            orig_ba_points.reserve(map_.landmarks.size());
+            for (const auto& [lm_id, lm] : map_.landmarks) {
+                if (!lm || lm->erased || lm->observations.size() < 2)
+                    continue;
+                LandmarkSnapshot ls;
+                ls.lm_id = lm->id;
+                ls.orig_pos = lm->position;
+                ls.obs.reserve(lm->observations.size());
+                for (const auto& [kf_id, obs_idx] : lm->observations) {
+                    const auto kf = map_.getKeyframe(kf_id);
+                    if (!kf || kf->erased || obs_idx >= kf->observations.size())
+                        continue;
+                    const auto& obs = kf->observations[obs_idx];
+                    const double iv = 1.0 / std::max(0.25, double(obs.sigma_px) * double(obs.sigma_px));
+                    ls.obs.push_back({kf_id, obs_idx, obs.pixel, iv});
+                }
+                if (ls.obs.size() < 2)
+                    continue;
+                const int pt_idx = static_cast<int>(orig_ba_points.size());
+                orig_ba_points.push_back({ls.lm_id, ls.orig_pos, false});
+                for (const auto& o : ls.obs) {
+                    const auto kit = kf_id_to_snap.find(o.kf_id);
+                    if (kit == kf_id_to_snap.end())
+                        continue;
+                    Eigen::Vector2d uv_pre;
+                    if (ls.orig_pos.allFinite() &&
+                        camera_.projectRig(0, kf_snaps[kit->second].orig_pose * ls.orig_pos, uv_pre, false) &&
+                        uv_pre.allFinite()) {
+                        orig_ba_edges.push_back(
+                            {int(kit->second), pt_idx, o.obs_idx, 0u, o.pixel, o.inv_var, false, 0.0, 0.0});
+                    }
+                }
+                lm_snaps.push_back(std::move(ls));
+            }
+        }
+        if (expired(0.0))
+            return {};
+
+        std::unordered_map<uint32_t, SE3> cand_kf_poses;
+        cand_kf_poses.reserve(kf_snaps.size());
+        std::vector<uint32_t> unoptimized_kf_ids;
+        for (const auto& ks : kf_snaps) {
+            const auto hit = kf_id_to_hr.find(ks.kf_id);
+            if (hit != kf_id_to_hr.end() && hr_kf_surviving_obs[hit->second] >= 12) {
+                cand_kf_poses[ks.kf_id] = cur_poses[hit->second];
+            } else {
+                cand_kf_poses[ks.kf_id] = ks.orig_pose;
+                unoptimized_kf_ids.push_back(ks.kf_id);
+            }
+        }
+
+        std::vector<LandmarkRefineCandidate> lm_outs;
+        if (!refineLandmarksOnSnapshot(lm_snaps, cand_kf_poses, cur_cam, stop_, deadline, lm_outs))
+            return {};
+
+        // Align any active KF excluded from HR BA via pose-only BA against candidate landmarks + calibration.
+        if (!unoptimized_kf_ids.empty()) {
+            std::unordered_set<uint32_t> unopt_set(unoptimized_kf_ids.begin(), unoptimized_kf_ids.end());
+            std::unordered_map<uint32_t, std::vector<PoseOnlyObs>> unopt_obs;
+            std::vector<size_t> touched_lm_indices;
+            for (size_t li = 0; li < lm_snaps.size(); ++li) {
+                bool touches_unopt = false;
+                for (const auto& o : lm_snaps[li].obs) {
+                    if (unopt_set.contains(o.kf_id)) {
+                        touches_unopt = true;
+                        if (lm_outs[li].ok && lm_outs[li].pos.allFinite())
+                            unopt_obs[o.kf_id].push_back({lm_outs[li].pos, o.pixel, 0u, o.inv_var, false});
+                    }
+                }
+                if (touches_unopt)
+                    touched_lm_indices.push_back(li);
+            }
+            for (const uint32_t uid : unoptimized_kf_ids) {
+                if (expired(0.0))
+                    return {};
+                auto& pobs = unopt_obs[uid];
+                if (pobs.size() < 12) {
+                    LOG_WARN("High-res monocular refinement rejected: excluded KF {} has only {} landmark obs for pose alignment",
+                             uid, pobs.size());
+                    return {};
+                }
+                const auto opt = optimizePoseOnly(cur_cam, cand_kf_poses[uid], pobs, std::nullopt, 10);
+                if (opt.inliers < 12 || !opt.pose_cw.R.allFinite() || !opt.pose_cw.t.allFinite()) {
+                    LOG_WARN("High-res monocular refinement rejected: excluded KF {} failed pose alignment (inliers={})",
+                             uid, opt.inliers);
+                    return {};
+                }
+                cand_kf_poses[uid] = opt.pose_cw;
+            }
+            if (!touched_lm_indices.empty() &&
+                !refineLandmarksOnSnapshot(lm_snaps, cand_kf_poses, cur_cam, stop_, deadline, lm_outs,
+                                           &touched_lm_indices)) {
+                return {};
+            }
+        }
+        if (expired(0.0))
+            return {};
+
+        const FrozenSupportEval guard = evaluateFrozenSupportGuard(
+            camera_, cur_cam, orig_ba_poses, orig_ba_points, orig_ba_edges, cand_kf_poses, lm_snaps, lm_outs,
+            stop_, deadline);
+        if (guard.aborted)
+            return {};
+        last_highres_diag_.frozen_guard_evaluated = true;
+        last_highres_diag_.frozen_guard_accepted = guard.accepted;
+        last_highres_diag_.degraded_kfs = guard.degraded_kfs;
+        last_highres_diag_.pre_high3_frac = guard.pre_high3_frac;
+        last_highres_diag_.post_high3_frac = guard.post_high3_frac;
+        if (!guard.accepted) {
+            LOG_WARN("High-res monocular refinement rejected by frozen-support guard: "
+                     "frozen_cost {:.1f}->{:.1f} (limit {:.1f}), frozen_med {:.3f}->{:.3f}px (limit {:.3f}px), "
+                     "high3 {:.2f}%->{:.2f}%, retained_lms {}/{}, surviving_frozen_obs {}/{}, degraded_kfs {}",
+                     guard.pre_cost, guard.post_cost, guard.max_cost,
+                     guard.pre_med_px, guard.post_med_px, guard.max_med_px,
+                     guard.pre_high3_frac * 100.0, guard.post_high3_frac * 100.0,
+                     guard.retained_lms, guard.total_frozen_lms,
+                     guard.surviving_frozen_obs, orig_ba_edges.size(), guard.degraded_kfs);
+            return {};
+        }
+
+        Stage3ECommitPlan plan;
+        if (!prepareTransactionalStage3ECommit(map_, kf_snaps, kf_id_to_snap, cand_kf_poses, lm_snaps, lm_outs,
+                                               cur_cam, opt_mono_intrinsics, stop_, deadline, plan)) {
+            return {};
+        }
+
+        if (highres_before_commit_hook_)
+            highres_before_commit_hook_();
+
+        {
+            std::lock_guard lock(map_.mutex);
+            if (expired(0.0))
+                return {};
+            applyTransactionalStage3ECommit(map_, camera_, submap_initializer_, plan);
+        }
+        last_highres_diag_.committed = true;
+
+        // Report matched frozen-support pre/post costs so Stage 3E and finish() telemetry always describe
+        // the same tracking observation domain.
+        result.initial_cost = guard.pre_cost;
+        result.final_cost = guard.post_cost;
+
+        const double t_commit = std::chrono::duration<double>(Clock::now() - t_commit0).count();
+        const double t_total = std::chrono::duration<double>(Clock::now() - t_start).count();
+        const Calibration& fin_cal = camera_.monoCalibration(0);
+        const double ext_med_px = med_err_trk / res_ratio;
+        LOG_INFO("High-res monocular keyframe refinement ({}x{}): {} KFs, {} pairs, {} tracks, {} obs, "
+                 "reproj med {:.3f}px @ {}x{} ({:.3f}px @ {}x{}), "
+                 "frozen_cost {:.1f}->{:.1f}, frozen_med {:.3f}->{:.3f}px, high3 {:.2f}%->{:.2f}%, "
+                 "retained_lms {}/{}, surviving_obs {}/{}, covis_rebuilt {}, "
+                 "intr f={:.2f} cx={:.2f} cy={:.2f} k1={:.5f} k2={:.5f}, "
+                 "t={:.2f}s (extract={:.2f}s match={:.2f}s trk={:.2f}s ba={:.2f}s commit={:.2f}s)",
+                 ext_w, ext_h, n_kf, cand_pairs.size(), final_pts, hr_errs.size(),
+                 ext_med_px, ext_w, ext_h, med_err_trk, fin_cal.width, fin_cal.height,
+                 guard.pre_cost, guard.post_cost, guard.pre_med_px, guard.post_med_px,
+                 guard.pre_high3_frac * 100.0, guard.post_high3_frac * 100.0,
+                 guard.retained_lms, guard.total_frozen_lms, guard.surviving_frozen_obs, orig_ba_edges.size(),
+                 plan.covis_rebuilt_count, fin_cal.fx, fin_cal.cx, fin_cal.cy, fin_cal.k[0], fin_cal.k[1],
+                 t_total, t_extract, t_match, t_trk1 + t_trk2, t_ba1 + t_ba2, t_commit);
+        return result;
+    }
+
     BaStats SlamEngine::finish(const std::function<void()>& on_progress,
-                               const std::function<bool(SlamMap&, CameraModel&)>& on_refine_camera) {
+                               const std::function<bool(SlamMap&, CameraModel&)>& on_refine_camera,
+                               const HighResExtractFn& on_extract_highres) {
         // Drain mapping & loop queues cooperatively while allowing UI progress updates.
         if (!config_.deterministic_ordered_mapping) {
             for (;;) {
@@ -10872,37 +13399,9 @@ namespace lfs::slam::engine {
                     (vi_state.active && vi_state.imu_src)
                         ? Eigen::Matrix3d(vi_state.R_rig_imu * vi_state.imu_src->rig_from_imu.transpose())
                         : Eigen::Matrix3d::Identity();
-                for (size_t i = 1; i < ordered_kfs.size(); ++i) {
-                    const auto& ka = ordered_kfs[i - 1];
-                    const auto& kb = ordered_kfs[i];
-                    if (ka->clip_id != kb->clip_id)
-                        continue;
-                    if (!ka->motion.rotation_enabled || !kb->motion.rotation_enabled)
-                        continue;
-                    if (kb->timestamp - ka->timestamp > 1.5)
-                        continue;
-                    const bool use_vi_cal = vi_state.active && ka->clip_id == vi_state.clip_id &&
-                                            kb->motion.source == vi_state.imu_src;
-                    const auto interval = use_vi_cal
-                                              ? integrateRelativeRotation(ka->motion, kb->motion,
-                                                                          vi_state.gyro_bias, 2.0,
-                                                                          vi_state.timeshift_s)
-                                              : integrateRelativeRotation(ka->motion, kb->motion);
-                    if (!interval)
-                        continue;
-                    double sigma = std::max(0.004, interval->sigma_rad);
-                    double mult = 1.0;
-                    Eigen::Matrix3d R_ji = interval->current_from_previous;
-                    if (use_vi_cal) {
-                        sigma = std::hypot(vi_base_rot_sig, 0.0007 * std::sqrt(interval->dt));
-                        mult = 25.0;
-                        R_ji = R_vi_delta * R_ji * R_vi_delta.transpose();
-                    } else if (kb->motion.source && kb->motion.source->has_calibrated_accel) {
-                        sigma = std::max(0.012, interval->sigma_rad);
-                    }
-                    rot_priors.push_back({int(i - 1), int(i), R_ji,
-                                          mult / (sigma * sigma), 2.5 * std::sqrt(mult)});
-                }
+                appendConsecutiveRelRotPriors(ordered_kfs, rot_priors, vi_state.active, vi_state.clip_id,
+                                              vi_state.imu_src.get(), vi_state.gyro_bias, vi_state.timeshift_s,
+                                              vi_base_rot_sig, R_vi_delta);
 
                 // Multi-stride calibrated gyro rotation priors (2s..12s spans) directly stiffen
                 // low-frequency corridor yaw bending that consecutive-only edges cannot resist.
@@ -11283,6 +13782,7 @@ namespace lfs::slam::engine {
             opts.reject_outliers = true;
             const bool opt_nominal_embedded = opt_mono && camera_.monoCalibration().isNominalEmbeddedFisheye();
             opts.optimize_mono_intrinsics = opt_mono;
+            opts.relative_gain_tol = (opt_mono && !camera_.isRig()) ? 2e-6 : 1e-5;
             opts.optimize_principal_point =
                 opt_mono && (opt_nominal_embedded ? (ba_poses.size() >= 10 && ba_points.size() >= 80)
                                                   : (ba_poses.size() >= 15 && ba_points.size() >= 500));
@@ -12014,12 +14514,43 @@ namespace lfs::slam::engine {
             const auto& cur = camera_.monoCalibration();
             const double rel_f = std::abs(cur.fx - prev.fx) / prev.fx;
             const double pp_shift = std::hypot(cur.cx - prev.cx, cur.cy - prev.cy);
-            return rel_f > 0.005 || pp_shift > 1.5;
+            return rel_f > 0.0015 || pp_shift > 0.4;
         };
         bool prev_intr_shifted = intr_shifted_since(cal_pre_stage3a);
         bool any_intr_shifted = prev_intr_shifted;
         size_t prev_pass_links = 0;
-        const int max_polish_passes = opt_mono_intrinsics ? 4 : 2;
+        const bool can_run_highres = [&]() -> bool {
+            if (is_multi_cam_rig || vi_state.active || !on_extract_highres ||
+                camera_.isRig() || camera_.monoCameraCount() != 1) {
+                return false;
+            }
+            const Calibration& trk_cal = camera_.monoCalibration(0);
+            const int trk_max = std::max(trk_cal.width, trk_cal.height);
+            if (trk_max <= 0)
+                return false;
+            size_t active_kfs = 0;
+            size_t eligible_kfs = 0;
+            {
+                std::lock_guard lock(map_.mutex);
+                for (const uint32_t id : map_.keyframe_order) {
+                    const auto kf = map_.getKeyframe(id);
+                    if (!kf || kf->erased)
+                        continue;
+                    ++active_kfs;
+                    const int nat_max = std::max(kf->source_image_width, kf->source_image_height);
+                    if (nat_max > 0 && nat_max * 4 >= trk_max * 5)
+                        ++eligible_kfs;
+                }
+            }
+            if (active_kfs < 8 || eligible_kfs * 100 < active_kfs * 85)
+                return false;
+            const double elapsed_now =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
+            return (total_budget - elapsed_now) > 3.0;
+        }();
+        // When Stage 3E high-res keyframe refinement is genuinely eligible, one wide-baseline Stage 3B
+        // pass is sufficient to straighten warm-start poses before switching to high-res SIFT.
+        const int max_polish_passes = can_run_highres ? 1 : (opt_mono_intrinsics ? 4 : 2);
         for (int polish = 0; polish < max_polish_passes && stats.applied && !stop_.stop_requested(); ++polish) {
             const double elapsed_p =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
@@ -12036,7 +14567,8 @@ namespace lfs::slam::engine {
             size_t links = enrichSpatialCovisibility(
                 /*allow_pnp_bridge=*/allow_pnp,
                 (polish == 0 && config_.enable_loop_closure) ? &polish_seeds : nullptr,
-                gate_px);
+                gate_px,
+                /*wide_baseline=*/true);
             bool applied_polish_seeds = false;
             if (!polish_seeds.empty() && config_.enable_loop_closure && !stop_.stop_requested()) {
                 std::sort(polish_seeds.begin(), polish_seeds.end(),
@@ -12060,7 +14592,8 @@ namespace lfs::slam::engine {
                 }
                 if (!sel.empty() && applyDeferredLoopSeeds(sel) > 0 && !stop_.stop_requested()) {
                     applied_polish_seeds = true;
-                    links += enrichSpatialCovisibility(/*allow_pnp_bridge=*/true, nullptr, gate_px);
+                    links += enrichSpatialCovisibility(/*allow_pnp_bridge=*/true, nullptr, gate_px,
+                                                       /*wide_baseline=*/true);
                 }
             }
             prev_pass_links = links;
@@ -12166,10 +14699,47 @@ namespace lfs::slam::engine {
             if (on_progress)
                 on_progress();
         }
-        if (!soft_rig_refined && stats.applied && !stop_.stop_requested()) {
-            const int max_retri_rounds = opt_mono_intrinsics ? 2 : 1;
+        // Stage 3E: High-resolution keyframes-only SIFT refinement for monocular captures whose native
+        // source resolution exceeds live tracking resolution (e.g. 4K video tracked at 1080p).
+        // Sharpens intrinsics (f, cx, cy, k1, k2) and reduces wide-baseline pose bow while reserving
+        // fallback budget for Stage 3D if Stage 3E declines to commit or encounters a recoverable error.
+        bool highres_refined = false;
+        if (!soft_rig_refined && can_run_highres && stats.applied && !stop_.stop_requested()) {
+            const double elapsed_hr =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
+            const double rem_hr = std::max(0.0, total_budget - elapsed_hr);
+            const double reserve_stage3d_fallback =
+                std::isfinite(total_budget) ? std::min(6.0, 0.25 * rem_hr) : 0.0;
+            const double hr_budget = std::min(25.0, std::max(0.0, rem_hr - reserve_stage3d_fallback));
+            if (hr_budget > 1.5) {
+                try {
+                    const auto hr_stats = refineHighResMonocular(
+                        on_extract_highres, hr_budget, opt_mono_intrinsics);
+                    if (hr_stats.applied) {
+                        highres_refined = true;
+                        stats.iterations += hr_stats.iterations;
+                        stats.outlier_edges += hr_stats.outlier_edges;
+                        stats.initial_cost = hr_stats.initial_cost;
+                        stats.final_cost = hr_stats.final_cost;
+                        stats.final_lambda = hr_stats.final_lambda;
+                        stats.budget_exhausted = stats.budget_exhausted || hr_stats.budget_exhausted;
+                        if (on_progress)
+                            on_progress();
+                    }
+                } catch (const std::exception& e) {
+                    LOG_WARN("High-res monocular refinement skipped due to error (falling back to Stage 3D): {}",
+                             e.what());
+                } catch (...) {
+                    LOG_WARN("High-res monocular refinement skipped due to unknown error (falling back to Stage 3D)");
+                }
+            }
+        }
+        // Fallback Stage 3D for non-rig maps (or when Stage 3E was unavailable / did not apply).
+        if (!soft_rig_refined && !highres_refined && stats.applied && !stop_.stop_requested()) {
+            const int max_retri_rounds = opt_mono_intrinsics ? 3 : 1;
             for (int r_round = 0; r_round < max_retri_rounds && !stop_.stop_requested(); ++r_round) {
-                const size_t retri_links = retriangulateAndFilterMap();
+                const double retri_gate = (opt_mono_intrinsics && r_round == 0) ? 2.75 : 2.0;
+                const size_t retri_links = retriangulateAndFilterMap(retri_gate);
                 if (retri_links < 200 || stop_.stop_requested())
                     break;
                 const double elapsed_r =

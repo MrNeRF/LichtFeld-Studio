@@ -1630,6 +1630,71 @@ namespace lfs::core::image_codecs {
     }
 
     namespace {
+        struct JpegMemEncodeState {
+            jpeg_compress_struct codec{};
+            JpegError error;
+            bool created = false;
+            unsigned char* mem_buf = nullptr;
+            unsigned long mem_size = 0;
+
+            ~JpegMemEncodeState() {
+                if (created)
+                    jpeg_destroy_compress(&codec);
+                if (mem_buf)
+                    std::free(mem_buf);
+            }
+        };
+
+        bool encode_jpeg_mem(JpegMemEncodeState* state, const std::uint8_t* data,
+                             const int width, const int height, const int channels, const int quality) {
+            state->codec.err = jpeg_std_error(&state->error.base);
+            state->error.base.error_exit = jpeg_error_exit;
+            if (setjmp(state->error.jump))
+                return false;
+            state->created = true;
+            jpeg_create_compress(&state->codec);
+            jpeg_mem_dest(&state->codec, &state->mem_buf, &state->mem_size);
+            state->codec.image_width = width;
+            state->codec.image_height = height;
+            state->codec.input_components = channels;
+            state->codec.in_color_space = channels == 1 ? JCS_GRAYSCALE : JCS_RGB;
+            jpeg_set_defaults(&state->codec);
+            jpeg_set_quality(&state->codec, std::clamp(quality, 1, 100), TRUE);
+            jpeg_start_compress(&state->codec, TRUE);
+            while (state->codec.next_scanline < state->codec.image_height) {
+                JSAMPROW row = const_cast<JSAMPROW>(
+                    data + static_cast<std::size_t>(state->codec.next_scanline) *
+                               static_cast<std::size_t>(width) * static_cast<std::size_t>(channels));
+                jpeg_write_scanlines(&state->codec, &row, 1);
+            }
+            jpeg_finish_compress(&state->codec);
+            return true;
+        }
+    } // namespace
+
+    bool encode_jpeg_memory(const std::uint8_t* data, const int width, const int height,
+                            const int channels, const int quality,
+                            std::vector<std::uint8_t>& out, std::string& error) {
+        out.clear();
+        if (!data || width <= 0 || height <= 0 || width > JPEG_MAX_DIMENSION || height > JPEG_MAX_DIMENSION ||
+            (channels != 1 && channels != 3)) {
+            error = "Unsupported JPEG layout";
+            return false;
+        }
+        auto state = std::make_unique<JpegMemEncodeState>();
+        if (!encode_jpeg_mem(state.get(), data, width, height, channels, quality)) {
+            set_error(error, "JPEG memory encode failed", state->error.message);
+            return false;
+        }
+        if (!state->mem_buf || state->mem_size == 0) {
+            error = "JPEG memory encode produced empty buffer";
+            return false;
+        }
+        out.assign(state->mem_buf, state->mem_buf + state->mem_size);
+        return true;
+    }
+
+    namespace {
         // Large 8-bit images: filter and deflate horizontal stripes on all cores. Each stripe ends
         // on a byte-aligned sync flush, so the stripes concatenate into one zlib stream (as pigz does).
         constexpr std::size_t kParallelPngMinPixels = std::size_t{1} << 20;

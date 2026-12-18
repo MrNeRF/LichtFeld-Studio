@@ -581,15 +581,21 @@ namespace lfs::slam::engine {
         static constexpr size_t kMaxMonoCameras = 255;
         struct CopyableAtomicSize {
             std::atomic<size_t> value{0};
-            CopyableAtomicSize() = default;
-            CopyableAtomicSize(const CopyableAtomicSize& other)
+            CopyableAtomicSize() noexcept = default;
+            CopyableAtomicSize(const CopyableAtomicSize& other) noexcept
                 : value(other.value.load(std::memory_order_acquire)) {}
-            CopyableAtomicSize& operator=(const CopyableAtomicSize& other) {
+            CopyableAtomicSize(CopyableAtomicSize&& other) noexcept
+                : value(other.value.load(std::memory_order_acquire)) {}
+            CopyableAtomicSize& operator=(const CopyableAtomicSize& other) noexcept {
                 value.store(other.value.load(std::memory_order_acquire), std::memory_order_release);
                 return *this;
             }
-            size_t load(std::memory_order order = std::memory_order_seq_cst) const { return value.load(order); }
-            void store(size_t v, std::memory_order order = std::memory_order_seq_cst) { value.store(v, order); }
+            CopyableAtomicSize& operator=(CopyableAtomicSize&& other) noexcept {
+                value.store(other.value.load(std::memory_order_acquire), std::memory_order_release);
+                return *this;
+            }
+            size_t load(std::memory_order order = std::memory_order_seq_cst) const noexcept { return value.load(order); }
+            void store(size_t v, std::memory_order order = std::memory_order_seq_cst) noexcept { value.store(v, order); }
         };
 
         void initSingleSensorStorage() { resizeSensorStorage(1); }

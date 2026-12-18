@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -152,6 +153,27 @@ namespace lfs::slam::cuda {
             dst[2] = src[2];
         }
 
+        __global__ void extract_luma_kernel(const std::uint8_t* y_plane,
+                                            const std::size_t y_pitch,
+                                            const int src_width, const int src_height,
+                                            const int dst_width, const int dst_height,
+                                            const bool p010, const bool full_range,
+                                            std::uint8_t* output) {
+            const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+            const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
+            if (x >= dst_width || y >= dst_height)
+                return;
+            const float src_x = (x + 0.5f) * src_width / dst_width - 0.5f;
+            const float src_y = (y + 0.5f) * src_height / dst_height - 0.5f;
+            const float yc = sample_y(y_plane, y_pitch, src_width, src_height, src_x, src_y, p010);
+            const float max_code = p010 ? 1023.0f : 255.0f;
+            const float y_offset = p010 ? 64.0f : 16.0f;
+            const float y_span = p010 ? 876.0f : 219.0f;
+            const float yn = full_range ? (yc / max_code) : ((yc - y_offset) / y_span);
+            output[static_cast<std::size_t>(y) * dst_width + x] =
+                static_cast<std::uint8_t>(fminf(255.0f, fmaxf(0.0f, yn * 255.0f + 0.5f)));
+        }
+
         void validate_rgb(const lfs::core::Tensor& tensor, const char* label) {
             if (!tensor.is_valid() || tensor.device() != lfs::core::Device::CUDA ||
                 tensor.dtype() != lfs::core::DataType::UInt8 || tensor.ndim() != 3 ||
@@ -209,5 +231,35 @@ namespace lfs::slam::cuda {
             input.ptr<std::uint8_t>(), src_width, src_height, dst_width, dst_height,
             output.ptr<std::uint8_t>());
         check_launch(cudaGetLastError(), "video CUDA RGB resize");
+    }
+
+    void extract_luma_u8_resize(const VideoSurface& surface, lfs::core::Tensor& output,
+                                const cudaStream_t stream) {
+        if (!output.is_valid() || output.device() != lfs::core::Device::CUDA ||
+            output.dtype() != lfs::core::DataType::UInt8 || output.ndim() != 2 ||
+            !output.is_contiguous() || output.data_ptr() == nullptr)
+            throw std::invalid_argument("luma output must be contiguous CUDA HW uint8");
+        const std::size_t out_h = output.shape()[0];
+        const std::size_t out_w = output.shape()[1];
+        if (out_h == 0 || out_w == 0 ||
+            out_h > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+            out_w > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+            throw std::invalid_argument("luma output has invalid dimensions");
+        if (!surface.y || surface.y_pitch == 0 || surface.width <= 0 || surface.height <= 0 ||
+            surface.y_pitch < static_cast<std::size_t>(surface.width) * (surface.p010 ? 2 : 1))
+            throw std::invalid_argument("video CUDA luma surface has invalid dimensions or format");
+        if (surface.p010 &&
+            ((reinterpret_cast<std::uintptr_t>(surface.y) & 1u) != 0 || (surface.y_pitch & 1u) != 0))
+            throw std::invalid_argument("video CUDA P010 luma surface must be 2-byte aligned");
+        const int dst_width = static_cast<int>(out_w);
+        const int dst_height = static_cast<int>(out_h);
+        const dim3 block(16, 16);
+        const dim3 grid((dst_width + block.x - 1) / block.x,
+                        (dst_height + block.y - 1) / block.y);
+        extract_luma_kernel<<<grid, block, 0, stream>>>(
+            static_cast<const std::uint8_t*>(surface.y), surface.y_pitch,
+            surface.width, surface.height, dst_width, dst_height,
+            surface.p010, surface.full_range, output.ptr<std::uint8_t>());
+        check_launch(cudaGetLastError(), "video CUDA luma extraction");
     }
 } // namespace lfs::slam::cuda

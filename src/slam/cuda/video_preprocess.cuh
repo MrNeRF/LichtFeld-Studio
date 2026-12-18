@@ -109,4 +109,10 @@ namespace lfs::slam::cuda {
                        lfs::core::Tensor& output,
                        cudaStream_t stream);
 
+    // Extract bilinearly resized 8-bit full-range luma [dst_h, dst_w] from an
+    // NV12 or P010 VideoSurface without touching chroma planes.
+    void extract_luma_u8_resize(const VideoSurface& surface,
+                                lfs::core::Tensor& output,
+                                cudaStream_t stream);
+
 } // namespace lfs::slam::cuda

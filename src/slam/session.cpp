@@ -2589,6 +2589,10 @@ namespace lfs::slam {
                                                                                                                                          : VideoColorMatrix::SoftwareDefault;
                 video_options.causal_replay = options.realtime;
                 video_options.sequence_fps = options.target_fps;
+                // Capture GPU-resized high-res luma during live tracking for single-camera mono videos
+                // so finalization can run keyframe-only high-res SIFT refinement without a second video decode.
+                if (options.final_sparse_ba_budget_seconds > 0.0 && !metadata.vi_mcap)
+                    video_options.native_luma_max_width = 3200;
 
                 const auto refreshed_metadata =
                     (clip_paths.size() > 1 && options.auto_order_clips)

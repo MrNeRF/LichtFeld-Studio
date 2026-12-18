@@ -12,6 +12,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -361,6 +362,25 @@ namespace lfs::slam::engine {
         void markKeyframePoseDirty(uint32_t kf_id);
         void rebindLastTrajectoryKeyframe(uint64_t frame_id, uint32_t new_kf_id);
         void truncateTrajectory(size_t new_size);
+        // Resolves trajectory poses for indices [out_base_idx..n) against active keyframe poses
+        // supplied by `lookup_kf` (returning true iff `kf_id` is an active non-erased keyframe).
+        // Returns false if `should_abort` triggers during resolution.
+        using KeyframePoseLookupFn =
+            std::function<bool(uint32_t kf_id, SE3& out_pose, uint32_t& out_clip_id, uint64_t& out_frame_id)>;
+        static bool resolveTrajectoryPosesWithLookup(const std::vector<TrackedPoseRecord>& traj,
+                                                     size_t start_idx,
+                                                     size_t kf_hint_count,
+                                                     const KeyframePoseLookupFn& lookup_kf,
+                                                     std::vector<SE3>& out_resolved,
+                                                     size_t& out_base_idx,
+                                                     const std::function<bool()>& should_abort = {});
+        // Rebases every non-pruned record in `traj` into candidate keyframe poses with Sim(3)
+        // interval smoothing and advances `pose_epoch` to `next_warp_epoch`. Returns false if aborted.
+        static bool prepareAdvancedWarpEpoch(std::vector<TrackedPoseRecord>& traj,
+                                             uint64_t next_warp_epoch,
+                                             size_t kf_hint_count,
+                                             const KeyframePoseLookupFn& lookup_kf,
+                                             const std::function<bool()>& should_abort = {});
         // Rebases every trajectory record's cached_pose_cw & rel_pose_from_ref into the post-warp
         // coordinate frame before advancing warp_epoch so resolveTrajectoryPoses never mixes frames.
         void advanceWarpEpoch();

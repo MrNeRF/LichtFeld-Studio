@@ -54,6 +54,9 @@ namespace lfs::slam {
         bool retain_cpu_preview = true;
         bool tonemap_preview = false;
         int preview_max_width = 640;
+        // Optional high-resolution luma plane extraction width for post-capture
+        // keyframe-only SIFT refinement (0 disables; only triggers when native > 1.25x tracking width).
+        int native_luma_max_width = 0;
         // Synthetic frame rate used when opening an image-sequence directory.
         double sequence_fps = 30.0;
         // When enabled, packets are withheld until their source timestamp is
@@ -167,6 +170,8 @@ namespace lfs::slam {
         // hardware frame rgb remains CUDA-resident and only this image is
         // read back.
         core::Tensor preview_rgb;
+        // Optional GPU-resident [H, W] uint8 high-res luma captured from native NVDEC surface.
+        core::Tensor highres_luma;
         double timestamp = 0;
         // Raw timing from the selected video stream. ``timestamp`` remains
         // the normalized tracking clock; these fields preserve the source
