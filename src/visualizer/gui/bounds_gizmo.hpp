@@ -52,7 +52,7 @@ namespace lfs::vis::gui {
         bool returned_to_start = false;
     };
 
-    BoundsGizmoResult drawBoundsGizmo(const BoundsGizmoConfig& config);
+    LFS_VIS_API BoundsGizmoResult drawBoundsGizmo(const BoundsGizmoConfig& config);
 
     [[nodiscard]] LFS_VIS_API bool isBoundsGizmoHovered();
     [[nodiscard]] LFS_VIS_API bool isBoundsGizmoActive();
