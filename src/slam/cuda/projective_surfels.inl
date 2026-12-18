@@ -30,25 +30,29 @@ __global__ void projective_surfels(const View* views, int src, int stride, int c
     const float l = v.depth[p - 2], r = v.depth[p + 2];
     const float t = v.depth[p - 2 * v.width], b = v.depth[p + 2 * v.width];
     const float jump = fmaxf(fmaxf(fabsf(l - z), fabsf(r - z)), fmaxf(fabsf(t - z), fabsf(b - z)));
-    if (!(jump < .08f * z))
+    if (!(jump < .045f * z))
         return;
     const float3 tx = make_float3((r + l) * 2.f / v.fx + (r - l) * dx, (r - l) * dy, r - l);
     const float3 ty = make_float3((b - t) * dx, (b + t) * 2.f / v.fy + (b - t) * dy, b - t);
     const float3 n = rotate(v, cross(ty, tx));
     const float incidence = -dot(n, ray) * rsqrtf(dot(n, n) * dot(ray, ray));
-    if (!(incidence > .14f))
+    if (!(incidence > .16f))
         return;
 
     const float conf = v.confidence ? v.confidence[p] : 0.f;
     const float3 color = make_float3(v.rgb[3 * p], v.rgb[3 * p + 1], v.rgb[3 * p + 2]);
+    const float3 from_v = sub(world, center);
+    const float from_v_len2 = dot(from_v, from_v);
     float total = conf == 1.f ? 2.f : 1.f;
     float correction = 0;
-    int support = 0, free_space = 0, tight = 0;
+    int support = 0, parallax_support = 0, free_space = 0, tight = 0;
     for (int k = 0; k < v.count; ++k) {
         const auto& o = views[v.neighbors[k]];
         if (o.physical_image == v.physical_image)
             continue;
-        const float3 q = inverse_rotate(o, sub(world, read3(o.center)));
+        const float3 o_center = read3(o.center);
+        const float3 from_o = sub(world, o_center);
+        const float3 q = inverse_rotate(o, from_o);
         if (!(q.z > 0))
             continue;
         const int u = __float2int_rn(o.fx * q.x / q.z + o.cx);
@@ -57,33 +61,47 @@ __global__ void projective_surfels(const View* views, int src, int stride, int c
             continue;
         const int op = w * o.width + u;
         const float d = o.depth[op];
-        if (!(d > 0 && isfinite(d)))
+        if (!(d > 0 && isfinite(d))) {
+            if (carve_confirmed_sky(o.sky_mask, o.width, o.height, u, w, 3))
+                ++free_space;
             continue;
+        }
         const float rel = (d - q.z) / q.z;
-        if (rel > .10f) {
+        if (rel > .06f) {
             ++free_space;
             continue;
         }
-        if (rel < -.10f)
+        if (rel < -.06f)
             continue; // occluded
         const float slope = inverse_rotate(o, ray).z;
         if (slope < .35f)
             continue;
+        const float denom = from_v_len2 * dot(from_o, from_o);
+        const float parallax_cos = (denom > 1e-12f && isfinite(denom)) ? (dot(from_v, from_o) * rsqrtf(denom)) : 1.f;
+        const bool has_parallax = parallax_cos < 0.99975f; // >= ~1.28 deg
         const float3 other = make_float3(o.rgb[3 * op], o.rgb[3 * op + 1], o.rgb[3 * op + 2]);
         const float3 delta = sub(other, color);
         const float photo = dot(delta, delta) / (3.f * 35.f * 35.f);
-        const float weight = 1.f / (1.f + photo + 625.f * rel * rel);
+        const float parallax_w = has_parallax ? 1.f : 0.25f;
+        const float weight = parallax_w / (1.f + photo + 1000.f * rel * rel);
         correction += weight * (d - q.z) / slope;
         total += weight;
-        support += photo < 4.f;
-        tight += fabsf(rel) < .035f && photo < 1.5f;
+        if (photo < 4.f) {
+            ++support;
+            if (has_parallax)
+                ++parallax_support;
+        }
+        if (has_parallax && fabsf(rel) < .025f && photo < 1.5f)
+            ++tight;
     }
-    if (free_space >= 2 && free_space > support)
+    if (free_space >= 2 && free_space > parallax_support)
         return;
-    // In weakly constrained regions retain a coarser surface, provided the
-    // neighborhood is locally smooth and there is no free-space conflict.
-    if (!tight && support < 2) {
-        if (free_space || conf < -.5f || jump > .035f * z || incidence < .28f)
+    // In weakly constrained regions retain a coarser surface only when locally smooth
+    // with zero free-space conflict and non-contradicted MVS confidence.
+    if (!tight && parallax_support < 2) {
+        if (free_space || conf < -.5f || jump > .025f * z || incidence < .30f)
+            return;
+        if (support < 1 && conf < .5f)
             return;
         if ((i % cols) % 3 || (i / cols) % 3)
             return;
@@ -124,7 +142,9 @@ bool build_projective_surface(DepthFusionResult& result, std::span<const DepthFu
     std::vector<View> host;
     fill_host(host, inputs, span);
     std::vector<Tensor> uploads;
-    uploads.reserve(3 * inputs.size());
+    std::vector<Tensor> cpu_keep;
+    uploads.reserve(4 * inputs.size());
+    cpu_keep.reserve(3 * inputs.size());
     size_t count = 0;
     for (size_t i = 0; i < inputs.size(); ++i) {
         if (stop.stop_requested())
@@ -134,12 +154,26 @@ bool build_projective_surface(DepthFusionResult& result, std::span<const DepthFu
         auto rgb = carve_cpu_rgb(inputs[i]);
         if (!depth.is_valid() || !rgb.is_valid())
             return false;
+        cpu_keep.push_back(depth);
         uploads.push_back(depth.to(Device::CUDA, stream));
+        home_cuda(uploads.back(), stream);
         v.depth = uploads.back().ptr<float>();
+        cpu_keep.push_back(rgb);
         uploads.push_back(rgb.to(Device::CUDA, stream));
+        home_cuda(uploads.back(), stream);
         v.rgb = uploads.back().ptr<uint8_t>();
+        auto sky_mask = carve_cpu_sky_mask(inputs[i]);
+        if (sky_mask.is_valid()) {
+            cpu_keep.push_back(sky_mask);
+            uploads.push_back(sky_mask.to(Device::CUDA, stream));
+            home_cuda(uploads.back(), stream);
+            v.sky_mask = uploads.back().ptr<uint8_t>();
+        } else {
+            v.sky_mask = nullptr;
+        }
         if (inputs[i].confidence.is_valid()) {
             uploads.push_back(inputs[i].confidence.to(Device::CUDA, stream));
+            home_cuda(uploads.back(), stream);
             v.confidence = uploads.back().ptr<float>();
         }
         v.normal = nullptr;

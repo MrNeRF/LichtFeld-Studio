@@ -36,7 +36,11 @@ namespace lfs::slam {
         // Optional immutable CPU payload loader. Fusion retains both returned
         // tensors until their asynchronous uploads complete, including eviction.
         std::function<std::pair<core::Tensor, core::Tensor>()> materialize_depth_normal;
-        std::function<core::Tensor()> materialize_mask;
+        // Optional [H, W] confirmed-sky mask: UInt8 (0 = non-sky / invalid / excluded;
+        // binary 0/1 maps 1 -> confirmed sky, [0..255] probability maps >= 242 -> confirmed sky)
+        // or Float32 ([0, 1] sky probability, >= 0.95 -> confirmed sky). Must never mark
+        // excluded camera regions, invalid depths, or depth-edge-suppressed pixels as sky.
+        std::function<core::Tensor()> materialize_sky_mask;
         std::function<core::Tensor()> materialize_rgb;
         int width = 0, height = 0;
         float fx = 0, fy = 0, cx = 0, cy = 0;
@@ -81,6 +85,8 @@ namespace lfs::slam {
         float carve_dense_normal_dot = .9f;
         int carve_dense_override_see_through = 5;
         float carve_dense_override_ratio = 1.05f;
+        int carve_sky_min_see_through = 4;
+        float carve_sky_see_through_ratio = .40f;
         bool carve_photometric = true;
         int carve_photo_min_contra = 4;
         float carve_photo_contra_ratio = 1.15f;
@@ -222,4 +228,16 @@ namespace lfs::slam {
         std::shared_ptr<DepthFusionContributionCache> contribution_cache_;
         size_t reused_source_views_ = 0, recomputed_source_views_ = 0;
     };
+
+    // Builds a canonical [H*W] binary confirmed-sky mask (1 = confirmed sky, 0 = non-sky /
+    // excluded / invalid depth / depth-edge-suppressed) matching DA3's suppress_depth_edges
+    // discontinuity gate (rel_lo = 0.06f). Returns nullptr when no confirmed sky pixels exist.
+    std::shared_ptr<std::vector<uint8_t>> buildConfirmedSkyMask(
+        const float* sky_prob,
+        const float* raw_depth,
+        const uint8_t* domain_mask,
+        int width,
+        int height,
+        float sky_threshold,
+        float edge_rel_lo = 0.06f);
 } // namespace lfs::slam
