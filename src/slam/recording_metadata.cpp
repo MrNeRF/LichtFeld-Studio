@@ -582,11 +582,29 @@ namespace lfs::slam {
         return path == track.end() ? default_path : core::utf8_to_path(path->get<std::string>());
     }
 
+    std::array<size_t, 2> recordingRigTrackIndices(
+        const RecordingMetadata& metadata, const std::array<int, 2>& stream_indices) {
+        std::array<size_t, 2> indices{0, 1};
+        // Packed and split recordings can share a stream number across both lenses.
+        if (metadata.packed_fisheye || metadata.hasPairedSplitInsvTracks())
+            return indices;
+        const auto& tracks = metadata.report.at("video_tracks");
+        for (size_t lens = 0; lens < indices.size(); ++lens) {
+            const auto matched = std::find_if(tracks.begin(), tracks.end(), [&](const auto& track) {
+                return track.at("stream_index") == stream_indices[lens];
+            });
+            if (matched != tracks.end())
+                indices[lens] = static_cast<size_t>(std::distance(tracks.begin(), matched));
+        }
+        return indices;
+    }
+
     void configureRecordingRigInputs(RigVideoOptions& options, const RecordingMetadata& metadata,
-                                     const std::filesystem::path& default_path) {
+                                     const std::filesystem::path& default_path,
+                                     const std::array<size_t, 2>& track_indices) {
         const auto& tracks = metadata.report.at("video_tracks");
         for (size_t lens = 0; lens < options.cameras.size(); ++lens) {
-            const auto& track = tracks.at(lens);
+            const auto& track = tracks.at(track_indices[lens]);
             auto& camera = options.cameras[lens];
             camera.path = recordingTrackPath(track, default_path);
             camera.video_stream_index = track.at("stream_index").get<int>();
@@ -596,7 +614,7 @@ namespace lfs::slam {
         }
         // Split INSV probing establishes a zero-based shared clock and a common
         // duration. The reader must not decode trailing frames of either lens.
-        if (!metadata.split_insv_companion.empty() && tracks[1].contains("source_path"))
+        if (metadata.hasPairedSplitInsvTracks())
             options.common_end_time = tracks[0].at("duration_seconds").get<double>();
     }
 

@@ -649,6 +649,8 @@ namespace lfs::slam {
                 throw std::invalid_argument("Two-lens tracking needs a valid rig calibration JSON for packed dual-fisheye video.");
             throw std::invalid_argument("Two-lens tracking needs a fixed rig calibration JSON. Lens intrinsics were imported from the video.");
         }
+        if (metadata.hasPairedSplitInsvTracks())
+            throw std::invalid_argument(LOC("capture.err_split_insv_calibration"));
         std::ifstream input(lfs::core::native_fs::native_path(path));
         const auto config = json::parse(input);
         if (config.at("schema") != "lichtfeld-rig-v1" || config.at("cameras").size() != 2 ||

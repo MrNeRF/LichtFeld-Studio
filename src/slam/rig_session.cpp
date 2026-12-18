@@ -706,6 +706,7 @@ namespace lfs::slam {
             double fps = 30.0;
             std::array<std::filesystem::path, 2> track_paths;
             std::array<int, 2> stream_indices{0, 1};
+            std::array<size_t, 2> track_indices{0, 1};
             std::array<int, 2> track_width{0, 0};
             std::array<int, 2> track_height{0, 0};
             uint8_t body_index = 0;
@@ -747,7 +748,7 @@ namespace lfs::slam {
                 reader.packed_layout = entry.metadata->packed_fisheye->layout;
                 reader.reverse_packed_lenses = entry.metadata->packed_fisheye->reverse_lenses;
             }
-            configureRecordingRigInputs(reader, *entry.metadata, entry.path);
+            configureRecordingRigInputs(reader, *entry.metadata, entry.path, entry.track_indices);
             video = std::make_unique<RigVideo>(reader, stop);
             active_clip_offset = time_offset;
             if (has_source_epoch) {
@@ -1054,20 +1055,13 @@ namespace lfs::slam {
                 auto& entry = clip_entries[i];
                 auto& body = bodies[entry.body_index];
                 const auto& tracks = entry.metadata->report.at("video_tracks");
+                entry.track_indices = recordingRigTrackIndices(
+                    *entry.metadata, {body.cameras.cameras[0].video_stream_index,
+                                      body.cameras.cameras[1].video_stream_index});
                 for (unsigned lens = 0; lens < 2; ++lens) {
-                    int stream_idx = body.cameras.cameras[lens].video_stream_index;
-                    const nlohmann::json* matched = nullptr;
-                    for (const auto& track : tracks) {
-                        if (track.at("stream_index").get<int>() == stream_idx) {
-                            matched = &track;
-                            break;
-                        }
-                    }
-                    if (!matched) {
-                        matched = &tracks[lens];
-                        stream_idx = matched->at("stream_index").get<int>();
-                    }
-                    entry.stream_indices[lens] = stream_idx;
+                    const auto* matched = &tracks.at(entry.track_indices[lens]);
+                    entry.stream_indices[lens] = matched->at("stream_index").get<int>();
+                    entry.track_paths[lens] = recordingTrackPath(*matched, entry.path);
                     if (body.source_width[lens] == 0 || body.source_height[lens] == 0) {
                         body.source_width[lens] = body.cameras.cameras[lens].calibration.width;
                         body.source_height[lens] = body.cameras.cameras[lens].calibration.height;

@@ -599,6 +599,36 @@ TEST(ImageSequenceAndMasks, DualSequenceDiscoveryAndStaticMaskReuse) {
     EXPECT_EQ(f0.cameras[0].mask.data_ptr(), f1.cameras[0].mask.data_ptr());
     EXPECT_EQ(f1.cameras[0].mask.data_ptr(), f2.cameras[0].mask.data_ptr());
     EXPECT_EQ(f0.cameras[1].mask.data_ptr(), f1.cameras[1].mask.data_ptr());
+
+    const auto calibration = base / "swapped.rig.json";
+    const auto lens_calibration = nlohmann::json{
+        {"model", "ThetaPolynomial4"},
+        {"width", W},
+        {"height", H},
+        {"theta_polynomial4", {0.0, 0.0, 0.0, 0.0}},
+        {"theta_max", 1.8},
+        {"camera_matrix", {{90., 0., W / 2.}, {0., 90., H / 2.}, {0., 0., 1.}}}};
+    nlohmann::json cameras = nlohmann::json::array();
+    for (const int lens : {0, 1}) {
+        cameras.push_back({{"profile_id", "inline"}, {"stream_index", 1 - lens}, {"lens_calibration", lens_calibration}, {"sensor_from_rig_rotation", {{1., 0., 0.}, {0., 1., 0.}, {0., 0., 1.}}}, {"sensor_from_rig_translation", {-0.06 * lens, 0., 0.}}});
+    }
+    {
+        std::ofstream file(lfs::core::native_fs::native_path(calibration));
+        file << nlohmann::json{{"schema", "lichtfeld-rig-v1"}, {"provenance", "synthetic fixture"}, {"cameras", cameras}};
+    }
+    const auto rig = loadRecordingRigConfiguration(meta, calibration, W);
+    const auto indices = recordingRigTrackIndices(
+        meta, {rig.cameras[0].video_stream_index, rig.cameras[1].video_stream_index});
+    EXPECT_EQ(indices, (std::array<size_t, 2>{1, 0}));
+    RigVideoOptions swapped_inputs = ropts;
+    configureRecordingRigInputs(swapped_inputs, meta, base, indices);
+    EXPECT_EQ(swapped_inputs.cameras[0].video_stream_index, 1);
+    EXPECT_EQ(swapped_inputs.cameras[1].video_stream_index, 0);
+    RigVideo swapped_reader(swapped_inputs);
+    RigVideoFrame swapped_pair;
+    ASSERT_TRUE(swapped_reader.next(swapped_pair, 0.0));
+    EXPECT_EQ(swapped_pair.cameras[0].source_image_path, f0.cameras[1].source_image_path);
+    EXPECT_EQ(swapped_pair.cameras[1].source_image_path, f0.cameras[0].source_image_path);
 }
 
 TEST(SlamImageWriter, PropagatesEncoderFailureAfterJoiningWorkers) {
@@ -11270,9 +11300,20 @@ TEST(MultiBodyDualFisheye, SplitInsvExportsCommonTailAndRejectsRemovedLens) {
     EXPECT_EQ(source->frameTimes(0), (std::vector<double>{0.0, 0.25, 0.5, 0.75}));
     EXPECT_EQ(source->frameTimes(0), source->frameTimes(1));
     const auto metadata = readRecordingMetadata(primary, CameraVendor::Auto);
+    EXPECT_TRUE(metadata.hasPairedSplitInsvTracks());
+    const auto explicit_calibration = dir / "rig.json";
+    {
+        std::ofstream file(lfs::core::native_fs::native_path(explicit_calibration));
+        file << "{}";
+    }
+    EXPECT_THROW(loadRecordingRigConfiguration(metadata, explicit_calibration, 64), std::invalid_argument);
     {
         RigVideoOptions reader_options;
-        configureRecordingRigInputs(reader_options, metadata, primary);
+        const auto indices = recordingRigTrackIndices(metadata, {0, 0});
+        EXPECT_EQ(indices, (std::array<size_t, 2>{0, 1}));
+        configureRecordingRigInputs(reader_options, metadata, primary, indices);
+        EXPECT_EQ(reader_options.cameras[0].path, primary);
+        EXPECT_EQ(reader_options.cameras[1].path, secondary);
         RigVideo reader(reader_options);
         RigVideoFrame pair;
         for (size_t i = 0; i < 4; ++i)

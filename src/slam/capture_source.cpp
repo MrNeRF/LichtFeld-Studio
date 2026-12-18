@@ -359,8 +359,7 @@ namespace lfs::slam {
                 if (const auto probe = probed_by_path.find(clip.path); probe != probed_by_path.end()) {
                     const auto& companion = probe->second->metadata.split_insv_companion;
                     if (!companion.empty()) {
-                        const auto& tracks = probe->second->metadata.report.at("video_tracks");
-                        const bool paired = tracks.size() == 2 && tracks[1].contains("source_path");
+                        const bool paired = probe->second->metadata.hasPairedSplitInsvTracks();
                         const auto companion_stamp = probe->second->companion_stamp;
                         split_video_tracks.emplace(clip.path, SplitVideoTracks{
                                                                   {clip.path, companion},

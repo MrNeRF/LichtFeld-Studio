@@ -6,6 +6,7 @@
 #include "gpmf_metadata.hpp"
 #include "insv_metadata.hpp"
 #include "osmo_metadata.hpp"
+#include <array>
 #include <functional>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -35,6 +36,13 @@ namespace lfs::slam {
         std::filesystem::path split_insv_companion;
         nlohmann::json report;
         std::vector<RecordingPreviewInfo> clip_previews;
+
+        [[nodiscard]] bool hasPairedSplitInsvTracks() const {
+            if (split_insv_companion.empty())
+                return false;
+            const auto& tracks = report.at("video_tracks");
+            return tracks.size() == 2 && tracks[1].contains("source_path");
+        }
     };
 
     struct ClipTimelineEntry {
@@ -67,8 +75,12 @@ namespace lfs::slam {
     [[nodiscard]] std::filesystem::path recordingTrackPath(const nlohmann::json& track,
                                                            const std::filesystem::path& default_path);
 
+    [[nodiscard]] std::array<size_t, 2> recordingRigTrackIndices(
+        const RecordingMetadata& metadata, const std::array<int, 2>& stream_indices);
+
     void configureRecordingRigInputs(RigVideoOptions& options, const RecordingMetadata& metadata,
-                                     const std::filesystem::path& default_path);
+                                     const std::filesystem::path& default_path,
+                                     const std::array<size_t, 2>& track_indices = {0, 1});
 
     [[nodiscard]] RecordingPreviewInfo recordingPreviewInfo(const RecordingMetadata& metadata);
 
